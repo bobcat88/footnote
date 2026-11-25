@@ -1669,6 +1669,113 @@ pub fn search(
     }))
 }
 
+/// Quantize a unit vector to `[scale: f32 LE][dim x i8]`, matching `embeddings.vector` storage.
+pub fn quantize_vector(v: &[f64]) -> Vec<u8> {
+    quantize(v)
+}
+
+/// Content signature stored in `embeddings.signature` for a chunk with `(heading, text)`.
+pub fn chunk_vector_signature(heading: &str, text: &str) -> String {
+    chunk_signature(&chunk_text(heading, text))
+}
+
+/// Mean dense cosine similarity between each chunk in `targets` and each chunk in `candidates`,
+/// using the stored int8 vectors of `model_identities` (which must all be live and match in signature).
+///
+/// Only candidates with mean cosine strictly greater than `min_cosine` are returned, up to `limit` per
+/// target, ordered by descending cosine then descending chunk id. Returns an empty map when embeddings
+/// are absent or exceed `scan_limit()`.
+pub fn similar_chunks(
+    c: &Connection,
+    model_identities: &[String],
+    targets: &[i64],
+    candidates: &HashSet<i64>,
+    min_cosine: f64,
+    limit: usize,
+) -> Result<HashMap<i64, Vec<(i64, f64)>>> {
+    if model_identities.is_empty() || targets.is_empty() || candidates.is_empty() || limit == 0 {
+        return Ok(HashMap::new());
+    }
+    let stored: i64 = c.query_row(
+        "SELECT count(*) FROM embeddings WHERE model=?1",
+        [&model_identities[0]],
+        |r| r.get(0),
+    )?;
+    if stored == 0 || stored as usize > scan_limit() {
+        return Ok(HashMap::new());
+    }
+    let mats = model_identities
+        .iter()
+        .map(|id| matrix(c, id))
+        .collect::<Result<Vec<_>>>()?;
+    if mats.iter().any(|m| m.keys.is_empty() || m.dim == 0) {
+        return Ok(HashMap::new());
+    }
+    let v = verified(c, &model_identities[0], &mats[0])?;
+    let m0 = &mats[0];
+
+    let resolve = |chunk_id: i64| -> Option<Vec<usize>> {
+        let i0 = m0.keys.binary_search(&(0, chunk_id)).ok()?;
+        if !v.current[i0] {
+            return None;
+        }
+        let sig0 = &m0.sigs[i0];
+        let mut indices = Vec::with_capacity(mats.len());
+        indices.push(i0);
+        for m in &mats[1..] {
+            let j = m.keys.binary_search(&(0, chunk_id)).ok()?;
+            if m.sigs[j] != *sig0 {
+                return None;
+            }
+            indices.push(j);
+        }
+        Some(indices)
+    };
+
+    let mut cand_ids: Vec<i64> = candidates.iter().copied().collect();
+    cand_ids.sort_unstable();
+    let cand_rows: Vec<(i64, Vec<usize>)> = cand_ids
+        .into_iter()
+        .filter_map(|cid| resolve(cid).map(|idx| (cid, idx)))
+        .collect();
+    if cand_rows.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let inv_models = 1.0 / (mats.len() as f64);
+    let mut out: HashMap<i64, Vec<(i64, f64)>> = HashMap::new();
+    for &tid in targets {
+        let Some(t_idx) = resolve(tid) else {
+            continue;
+        };
+        let mut hits: Vec<(i64, f64)> = Vec::new();
+        for (cid, c_idx) in &cand_rows {
+            if *cid == tid {
+                continue;
+            }
+            let mut sum = 0.0f64;
+            for (m, (&ti, &ci)) in mats.iter().zip(t_idx.iter().zip(c_idx.iter())) {
+                let t_row = &m.q[ti * m.dim..(ti + 1) * m.dim];
+                let c_row = &m.q[ci * m.dim..(ci + 1) * m.dim];
+                let cos = ((dot_i8(t_row, c_row) as f64)
+                    * (m.scale[ti] as f64 * m.scale[ci] as f64))
+                    .clamp(-1.0, 1.0);
+                sum += cos;
+            }
+            let mean = sum * inv_models;
+            if mean > min_cosine {
+                hits.push((*cid, mean));
+            }
+        }
+        if !hits.is_empty() {
+            hits.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+            hits.truncate(limit);
+            out.insert(tid, hits);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3188,5 +3295,103 @@ mod resident_tests {
         assert_eq!(r["models"][0]["reused"], 1);
         c.execute_batch("PRAGMA query_only = OFF").unwrap();
         writer.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn similar_chunks_averages_models_respects_threshold_and_skips_private_or_stale() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("sim.db");
+        let c = crate::store::open(&db, true).unwrap();
+        for m in ["m1", "m2"] {
+            c.execute("INSERT INTO embedding_models VALUES(?1,'{}','h',384)", [m])
+                .unwrap();
+        }
+        let unit = |cos: f64| -> Vec<f64> {
+            let mut v = vec![0.0; DIM];
+            v[0] = cos;
+            v[1] = (1.0 - cos * cos).max(0.0).sqrt();
+            v
+        };
+        let add = |sid: i64, status: &str, scope: &str, text: &str| -> i64 {
+            c.execute(
+                "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(?1,'memory:a',?2,'h',1,?3,'memory-v1')",
+                params![sid, format!("memory:{sid}"), status],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO memories VALUES(?1,'fact',?2,'2026-11-25',NULL,NULL)",
+                params![sid, scope],
+            )
+            .unwrap();
+            crate::store::add_chunk(&c, sid, "H", None, 1, text, "").unwrap();
+            c.query_row("SELECT id FROM chunks WHERE source_id=?1", [sid], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        let target = add(1, "indexed", "alpha", "Target fact");
+        let high = add(2, "indexed", "alpha", "High similarity fact");
+        let mid = add(3, "indexed", "alpha", "Mean above threshold");
+        let low = add(4, "indexed", "alpha", "Mean below threshold");
+        let personal = add(5, "indexed", "personal", "Private personal fact");
+        let retired = add(6, "superseded", "alpha", "Superseded fact");
+        let stale = add(7, "indexed", "alpha", "Mismatched signature fact");
+
+        let seed = |cid: i64, text: &str, c1: f64, c2: f64, bad_m2_sig: bool| {
+            let sig = chunk_vector_signature("H", text);
+            let sig2 = if bad_m2_sig {
+                "wrong-sig".to_string()
+            } else {
+                sig.clone()
+            };
+            c.execute(
+                "INSERT INTO embeddings VALUES('m1','chunk',?1,?2,?3)",
+                params![cid, sig, quantize_vector(&unit(c1))],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO embeddings VALUES('m2','chunk',?1,?2,?3)",
+                params![cid, sig2, quantize_vector(&unit(c2))],
+            )
+            .unwrap();
+        };
+        seed(target, "Target fact", 1.0, 1.0, false);
+        seed(high, "High similarity fact", 0.95, 0.93, false); // mean 0.94
+        seed(mid, "Mean above threshold", 0.90, 0.80, false); // mean 0.85
+        seed(low, "Mean below threshold", 0.85, 0.70, false); // mean 0.775
+        seed(personal, "Private personal fact", 1.0, 1.0, false);
+        seed(retired, "Superseded fact", 1.0, 1.0, false);
+        seed(stale, "Mismatched signature fact", 1.0, 1.0, true);
+
+        let cands: HashSet<i64> = [target, high, mid, low, personal, retired, stale]
+            .into_iter()
+            .collect();
+        let got = similar_chunks(
+            &c,
+            &["m1".to_string(), "m2".to_string()],
+            &[target],
+            &cands,
+            0.80,
+            5,
+        )
+        .unwrap();
+        let hits = &got[&target];
+        let ids: Vec<i64> = hits.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, vec![high, mid]);
+        assert!((hits[0].1 - 0.94).abs() < 0.01);
+        assert!((hits[1].1 - 0.85).abs() < 0.01);
+
+        // Missing model identity gracefully returns empty.
+        let missing = similar_chunks(
+            &c,
+            &["no-such-model".to_string()],
+            &[target],
+            &cands,
+            0.80,
+            5,
+        )
+        .unwrap();
+        assert!(missing.is_empty());
     }
 }

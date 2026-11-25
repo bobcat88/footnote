@@ -841,3 +841,162 @@ fn rescope_by_id_moves_selected_memories_and_is_reversible() {
     let globals = run(&db, &["memory-list", "--project", "global"], None);
     assert_eq!(globals["total"], 2, "{globals}");
 }
+
+#[test]
+fn footnote_remember_omits_possible_supersedes_without_embeddings() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    fs::create_dir(&state).unwrap();
+    let db = state.join("memory.db");
+    let call = |memories: Value| -> Value {
+        let lines = [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"footnote_remember","arguments":{"memories": memories}}}),
+        ];
+        let input: String = lines.iter().map(|v| format!("{v}\n")).collect();
+        let out = cmd(&db, &["serve", "--mcp"])
+            .env("FOOTNOTE_STATE_DIR", &state)
+            .write_stdin(input)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let last = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap()
+            .to_string();
+        let rpc: Value = serde_json::from_str(&last).unwrap();
+        assert_eq!(rpc["result"]["isError"], false, "{rpc}");
+        serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+
+    let r1 = call(json!([mem(
+        "Staging database port is 5433 for orchard.",
+        "fact",
+        "orchard",
+        "2026-11-01"
+    )]));
+    assert!(r1["stored"][0].get("possible_supersedes").is_none(), "{r1}");
+
+    let r2 = call(json!([mem(
+        "Staging database port is 5434 for orchard.",
+        "fact",
+        "orchard",
+        "2026-11-25"
+    )]));
+    assert!(
+        r2["stored"][0].get("possible_supersedes").is_none(),
+        "possible_supersedes must be omitted when no embeddings are configured: {r2}"
+    );
+}
+
+#[test]
+fn footnote_remember_returns_scoped_possible_supersedes_with_model_when_available() {
+    let model = std::env::var_os("FOOTNOTE_TEST_MODEL")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.join("manifest.json").is_file())
+        .unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/models/minilm")
+        });
+    if !model.join("manifest.json").is_file() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let models_dir = state.join("models/test-model");
+    fs::create_dir_all(&models_dir).unwrap();
+    for name in ["manifest.json", "tokenizer.json", "model.onnx"] {
+        if model.join(name).is_file() {
+            fs::copy(model.join(name), models_dir.join(name)).unwrap();
+        }
+    }
+    fs::write(
+        state.join("memory.json"),
+        json!({"models": [models_dir]}).to_string(),
+    )
+    .unwrap();
+    let db = state.join("memory.db");
+
+    // Seed an active project memory, an identical other-project memory, and a personal memory (CLI).
+    let seeded = run(
+        &db,
+        &["remember", "--model", models_dir.to_str().unwrap()],
+        Some(json!([
+            mem(
+                "Staging database port is 5433 for orchard.",
+                "fact",
+                "orchard",
+                "2026-11-01"
+            ),
+            mem(
+                "Staging database port is 5433 for orchard.",
+                "fact",
+                "other-proj",
+                "2026-11-01"
+            ),
+            mem(
+                "Staging database port is 5433 for orchard.",
+                "fact",
+                "personal",
+                "2026-11-01"
+            ),
+        ])),
+    );
+    let orchard_old_id = seeded["stored"][0]["id"].as_i64().unwrap();
+
+    let mcp_remember = |memories: Value| -> Value {
+        let lines = [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"footnote_remember","arguments":{"memories": memories}}}),
+        ];
+        let input: String = lines.iter().map(|v| format!("{v}\n")).collect();
+        let out = cmd(&db, &["serve", "--mcp"])
+            .env("FOOTNOTE_STATE_DIR", &state)
+            .write_stdin(input)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let last = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap()
+            .to_string();
+        let rpc: Value = serde_json::from_str(&last).unwrap();
+        assert_eq!(rpc["result"]["isError"], false, "{rpc}");
+        serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+
+    // Contradicting memory in `orchard` hints ONLY `orchard_old_id` (not other-proj or personal).
+    let updated = mcp_remember(json!([mem(
+        "Staging database port is 5434 for orchard.",
+        "fact",
+        "orchard",
+        "2026-11-25"
+    )]));
+    let hints = updated["stored"][0]["possible_supersedes"]
+        .as_array()
+        .expect("expected possible_supersedes hint");
+    assert_eq!(hints.len(), 1, "{updated}");
+    assert_eq!(hints[0]["id"], orchard_old_id);
+    assert_eq!(hints[0]["observed_at"], "2026-11-01");
+    assert!(hints[0]["excerpt"].as_str().unwrap().contains("5433"));
+    assert!(hints[0]["similarity"].as_f64().unwrap() > 0.80);
+
+    // Unrelated memory in `orchard` omits `possible_supersedes`.
+    let unrelated = mcp_remember(json!([mem(
+        "Release changelog is generated with git-cliff from conventional commits.",
+        "fact",
+        "orchard",
+        "2026-11-25"
+    )]));
+    assert!(
+        unrelated["stored"][0].get("possible_supersedes").is_none(),
+        "unrelated save must omit possible_supersedes: {unrelated}"
+    );
+}
