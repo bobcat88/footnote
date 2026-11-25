@@ -1185,7 +1185,7 @@ fn render_packet(
     let task_clean = collapse_ws(task);
     let task_cap = budget.saturating_div(4).clamp(40, 220);
     let task_shown = truncate_utf8_bytes(&task_clean, task_cap);
-    let mut truncated = task_shown.len() < task_clean.len();
+    let mut truncated = task_shown != task_clean;
 
     let mut header =
         format!("# Context Packet: {project}\nTask: {task_shown}\n<!-- {UNTRUSTED_NOTE} -->\n");
@@ -1278,14 +1278,18 @@ fn render_packet(
                         out_json.push(memory_to_json(item));
                         sec_next[idx] += 1;
                     } else if avail > need_head + 48 {
-                        if !ensure_heading(&mut sec_text[idx], &mut avail, &mut sec_used[idx]) {
-                            break;
-                        }
+                        let body_avail = avail.saturating_sub(need_head);
                         let prefix_len = format_memory_line(item, 0).len();
-                        let text_budget = avail.saturating_sub(prefix_len);
+                        let text_budget = body_avail.saturating_sub(prefix_len);
                         if text_budget >= 20 {
                             let clipped = format_memory_line(item, text_budget);
-                            if clipped.len() <= avail {
+                            if clipped.len() <= body_avail
+                                && ensure_heading(
+                                    &mut sec_text[idx],
+                                    &mut avail,
+                                    &mut sec_used[idx],
+                                )
+                            {
                                 sec_text[idx].push_str(&clipped);
                                 sec_used[idx] += clipped.len();
                                 out_json.push(memory_to_json(item));
@@ -1565,5 +1569,61 @@ mod tests {
         assert_ne!(derived, "personal");
         assert_eq!(resolve_project_scope(root, Some("personal")), "global");
         assert_eq!(resolve_project_scope(root, Some(" PERSONAL ")), "global");
+    }
+
+    #[test]
+    fn render_packet_never_emits_orphan_heading_on_tight_budget_and_is_deterministic() {
+        let long_scope = "very-long-repository-scope-name-exceeding-normal-prefix-budget";
+        let decisions = vec![MemoryItem {
+            id: 99,
+            kind: "fact".into(),
+            scope: long_scope.into(),
+            observed_at: "2026-11-25".into(),
+            tags: vec!["locked".into()],
+            text: "Locked decision with enough detail to exceed a tight byte budget cleanly."
+                .into(),
+            reason: "locked",
+            #[cfg(feature = "memory")]
+            tier: 0,
+            #[cfg(feature = "memory")]
+            is_project_scope: true,
+            #[cfg(feature = "memory")]
+            keyword_overlap: 2,
+            #[cfg(feature = "memory")]
+            is_decision: true,
+        }];
+        for budget in [128, 160, 180, 200, 220, 260, 400] {
+            let a = render_packet(
+                long_scope,
+                "Audit budget rendering",
+                budget,
+                &decisions,
+                &[],
+                &[],
+                &[],
+            );
+            let b = render_packet(
+                long_scope,
+                "Audit budget rendering",
+                budget,
+                &decisions,
+                &[],
+                &[],
+                &[],
+            );
+            assert_eq!(a.packet, b.packet, "budget={budget} must be byte-identical");
+            assert!(
+                a.packet.len() <= budget,
+                "budget={budget} len={}",
+                a.packet.len()
+            );
+            if a.included_decisions.is_empty() {
+                assert!(
+                    !a.packet.contains("## Decisions & Guardrails"),
+                    "orphan heading emitted at budget={budget}:\n{}",
+                    a.packet
+                );
+            }
+        }
     }
 }

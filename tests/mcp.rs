@@ -2097,3 +2097,143 @@ fn joined_recall_enforces_strict_scope_isolation_for_personal_and_other_projects
         }
     }
 }
+
+/// #60: Daemon-proxied MCP (`footnote --db <DB> mcp`) propagates the caller's validated
+/// session binding over the authenticated daemon handshake so Claude Code, Antigravity,
+/// and Codex share the `"already shown"` log even when talking to the shared resident daemon.
+#[cfg(feature = "memory")]
+#[test]
+fn daemon_proxied_mcp_shares_shown_log_and_respects_tools_list_budget() {
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let t = tmp();
+    let root = t.path().canonicalize().unwrap();
+    let state = root.join("state");
+    let cwd = root.join("daemon-proj");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+    let db = state.join("memory.db");
+
+    let fact = "Daemon proxy dedup invariant for #60.";
+    let saved = cmd(&db)
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .arg("remember")
+        .write_stdin(
+            json!([{
+                "kind": "fact",
+                "scope": "daemon-proj",
+                "observed_at": "2026-11-25",
+                "text": fact,
+                "tags": ["project-context"]
+            }])
+            .to_string(),
+        )
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let id = serde_json::from_slice::<Value>(&saved).unwrap()["stored"][0]["id"]
+        .as_i64()
+        .unwrap();
+
+    let session_id = "019a9d4e-918b-7000-a027-38fe53eec960";
+    let binding_path = root.join("binding.json");
+    fs::write(
+        &binding_path,
+        json!({"session": session_id, "project": "daemon-proj", "cwd": cwd}).to_string(),
+    )
+    .unwrap();
+
+    // 1. Hook SessionStart injects the project-context memory in full.
+    Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .env("FOOTNOTE_NO_LIVE_FETCH", "1")
+        .env("FOOTNOTE_CONTEXT_SESSION_FILE", &binding_path)
+        .arg("hook")
+        .write_stdin(
+            json!({"hook_event_name": "SessionStart", "session_id": session_id, "cwd": cwd})
+                .to_string(),
+        )
+        .assert()
+        .success();
+
+    // 2. Start a real shared daemon for this DB.
+    let bin = assert_cmd::cargo::cargo_bin!("footnote");
+    let _daemon = KillOnDrop(
+        std::process::Command::new(bin)
+            .env("FOOTNOTE_STATE_DIR", &state)
+            .env("FOOTNOTE_NO_LIVE_FETCH", "1")
+            .arg("--db")
+            .arg(&db)
+            .args(["serve", "--mcp", "--daemon", "--no-audit"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+
+    // Wait briefly for the daemon to write daemon.pid and bind its socket/pipe.
+    let pid_file = state.join("daemon.pid");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !pid_file.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(pid_file.exists(), "daemon did not start in time");
+
+    // 3. Talk through `footnote --db <DB> mcp` (the real daemon proxy!) with the session binding.
+    let calls = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"footnote_get","arguments":{"id":id,"verbose":true}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"footnote_get","arguments":{"id":id,"full":true,"verbose":true}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"footnote_recall","arguments":{"query":"Daemon proxy dedup"}}}),
+    ];
+    let stdin_data: String = calls.iter().map(|v| format!("{v}\n")).collect();
+    let out = cmd(&db)
+        .current_dir(&cwd)
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .env("FOOTNOTE_CONTEXT_SESSION_FILE", &binding_path)
+        .arg("mcp")
+        .write_stdin(stdin_data)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let lines: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 4, "{lines:?}");
+
+    // `tools/list` must stay <= 5000 bytes.
+    let tools_bytes = serde_json::to_vec(&lines[0]["result"]).unwrap().len();
+    assert!(tools_bytes <= 5_000, "tools/list was {tools_bytes} bytes");
+
+    // `footnote_get` deduplicates via daemon handshake binding.
+    let got_text = lines[1]["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(got_text).unwrap(),
+        json!({"id": id, "already_shown": true})
+    );
+
+    // `full: true` returns full text through the daemon proxy.
+    let full_text = lines[2]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(full_text.contains(fact), "{full_text}");
+
+    // `footnote_recall` (even without explicit `project` arg) marks the memory already shown.
+    let recall_text = lines[3]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        recall_text.contains(&format!("[{id}] already shown in this session")),
+        "{recall_text}"
+    );
+}
