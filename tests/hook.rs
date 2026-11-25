@@ -1046,6 +1046,14 @@ fn pack_recall_save_and_stop_loop_match_the_existing_contract() {
             .unwrap()
             .is_u64()
     );
+    // Short SHA-256 prefix of the last seen git branch/worktree state (#88): hash only, never branch text.
+    let branch_hash = st.as_object_mut().unwrap().remove("branch_hash").unwrap();
+    assert!(
+        branch_hash
+            .as_str()
+            .is_some_and(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit())),
+        "{branch_hash}"
+    );
     assert_eq!(
         st,
         json!({"turns":3,"asked_at":3,"embed":false,"handoff_asked":false})
@@ -2993,4 +3001,254 @@ fn failed_command_error_signature_recall_e2e_scope_dedup_and_latency() {
         warm_min < 20.0,
         "warm hook.failed_command lookup exceeded 20 ms: {lookup_ms:?}"
     );
+}
+
+/// #88: branch and worktree context-switch memory cue on SessionStart and branch switch:
+/// linked worktree detection, base-relative diff + issue auto-anchors, strict project+global scope
+/// (zero personal/other-repo leaks), compact startup budget, per-session dedup, zero noise on
+/// unmatched branches, and zero secret/branch-name leakage in logs or session JSON.
+#[test]
+fn branch_and_worktree_context_switch_cue_e2e_scope_budget_dedup_and_zero_noise() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let state = root.join("state");
+    let hooks = root.join("empty-hooks");
+    let primary = root.join("alpha-app");
+    let wt_search = root.join("wt-search");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&hooks).unwrap();
+    fs::create_dir_all(primary.join("src")).unwrap();
+    fs::write(
+        state.join("memory.json"),
+        r#"{"resident":false,"metrics":true,"activity":true,"clean_days":0}"#,
+    )
+    .unwrap();
+
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .arg("-c")
+            .arg(format!("core.hooksPath={}", hooks.display()))
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+
+    run_git(&primary, &["init", "-q", "-b", "main"]);
+    fs::write(primary.join("src/billing.rs"), "fn bill() {}\n").unwrap();
+    fs::write(primary.join("src/search.rs"), "fn search() {}\n").unwrap();
+    fs::write(primary.join("README.md"), "# alpha-app\n").unwrap();
+    run_git(&primary, &["add", "."]);
+    run_git(&primary, &["commit", "-qm", "init"]);
+
+    // Feature branch `feat/billing-88` in primary checkout modifies `src/billing.rs`.
+    run_git(&primary, &["checkout", "-qb", "feat/billing-88"]);
+    fs::write(primary.join("src/billing.rs"), "fn bill() { /* v2 */ }\n").unwrap();
+    run_git(&primary, &["commit", "-qam", "billing update"]);
+
+    // Linked worktree `wt-search` on `feat/search-77` modifies `src/search.rs`.
+    run_git(
+        &primary,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/search-77",
+            wt_search.to_str().unwrap(),
+            "main",
+        ],
+    );
+    fs::write(
+        wt_search.join("src/search.rs"),
+        "fn search() { /* v2 */ }\n",
+    )
+    .unwrap();
+    run_git(&wt_search, &["commit", "-qam", "search update"]);
+
+    // Unmatched branch `feat/docs-only` modifies only `README.md`.
+    run_git(&primary, &["branch", "feat/docs-only", "main"]);
+
+    command(&state)
+        .arg("--db")
+        .arg(state.join("memory.db"))
+        .arg("remember")
+        .write_stdin(
+            json!([
+                {
+                    "text": "Locked search rule: keep hybrid search ranking deterministic across worktrees.",
+                    "kind": "fact",
+                    "scope": "alpha-app",
+                    "observed_at": "2026-11-24",
+                    "tags": ["locked"],
+                    "code": ["src/search.rs"]
+                },
+                {
+                    "text": "Decision on #77: normalize query terms before lexical fallback.",
+                    "kind": "fact",
+                    "scope": "alpha-app",
+                    "observed_at": "2026-11-25",
+                    "tags": ["decision"]
+                },
+                {
+                    "text": "Personal search secret anchored to src/search.rs that MUST NEVER leak.",
+                    "kind": "fact",
+                    "scope": "personal",
+                    "observed_at": "2026-11-25",
+                    "tags": ["locked"],
+                    "code": ["src/search.rs"]
+                },
+                {
+                    "text": "Other-repo search note anchored to src/search.rs that MUST NEVER leak.",
+                    "kind": "fact",
+                    "scope": "other-repo",
+                    "observed_at": "2026-11-25",
+                    "tags": ["locked"],
+                    "code": ["src/search.rs"]
+                },
+                {
+                    "text": "Billing fix: round invoice subtotals in integer cents before tax.",
+                    "kind": "fix",
+                    "scope": "alpha-app",
+                    "observed_at": "2026-11-25",
+                    "code": ["src/billing.rs"]
+                },
+                {
+                    "text": "Global #88 reminder: verify currency precision in unit tests.",
+                    "kind": "fact",
+                    "scope": "global",
+                    "observed_at": "2026-11-25",
+                    "tags": ["decision"]
+                },
+                {
+                    "text": "Personal billing secret for #88 that MUST NEVER leak.",
+                    "kind": "fix",
+                    "scope": "personal",
+                    "observed_at": "2026-11-25",
+                    "code": ["src/billing.rs"]
+                }
+            ])
+            .to_string(),
+        )
+        .assert()
+        .success();
+
+    // 1. SessionStart inside linked worktree `wt-search` (`feat/search-77`) detects `alpha-app`,
+    //    surfaces locked + decision memories for `src/search.rs` and `#77`, excludes personal/other-repo.
+    let start_out = hook(
+        &state,
+        json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "e2e-branch-1",
+            "cwd": wt_search
+        }),
+    );
+    assert!(
+        start_out.contains("Branch context memories (feat/search-77)"),
+        "{start_out}"
+    );
+    assert!(start_out.contains("Locked search rule"), "{start_out}");
+    assert!(start_out.contains("Decision on #77"), "{start_out}");
+    assert!(!start_out.contains("Personal search secret"), "{start_out}");
+    assert!(!start_out.contains("Other-repo search note"), "{start_out}");
+    assert!(!start_out.contains("Billing fix"), "{start_out}");
+
+    // 2. Normal prompt in the same linked worktree does NOT re-inject the branch cue.
+    assert_eq!(
+        hook(
+            &state,
+            json!({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "e2e-branch-1",
+                "cwd": wt_search,
+                "prompt": "unmatched xyzzy prompt"
+            }),
+        ),
+        ""
+    );
+
+    // 3. Switching to the primary checkout on `feat/billing-88` triggers the branch-switch cue
+    //    (surfacing project fix + global #88 decision, excluding personal).
+    let switch_out = hook(
+        &state,
+        json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "e2e-branch-1",
+            "cwd": primary,
+            "prompt": "unmatched xyzzy prompt"
+        }),
+    );
+    assert!(
+        switch_out.contains("Branch context memories (feat/billing-88)"),
+        "{switch_out}"
+    );
+    assert!(switch_out.contains("Billing fix"), "{switch_out}");
+    assert!(switch_out.contains("Global #88 reminder"), "{switch_out}");
+    assert!(
+        !switch_out.contains("Personal billing secret"),
+        "{switch_out}"
+    );
+    assert!(!switch_out.contains("Locked search rule"), "{switch_out}");
+
+    // 4. Switching back to `wt-search` (`feat/search-77`) is strictly deduplicated (already shown).
+    assert_eq!(
+        hook(
+            &state,
+            json!({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "e2e-branch-1",
+                "cwd": wt_search,
+                "prompt": "unmatched xyzzy prompt"
+            }),
+        ),
+        ""
+    );
+
+    // 5. Switching to unmatched branch `feat/docs-only` injects zero noise.
+    run_git(&primary, &["checkout", "-q", "feat/docs-only"]);
+    fs::write(primary.join("README.md"), "# alpha-app updated\n").unwrap();
+    run_git(&primary, &["commit", "-qam", "docs only"]);
+    assert_eq!(
+        hook(
+            &state,
+            json!({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "e2e-branch-1",
+                "cwd": primary,
+                "prompt": "unmatched xyzzy prompt"
+            }),
+        ),
+        ""
+    );
+
+    // 6. Verify privacy & telemetry: logs and session JSON never retain branch names, file paths, or memory text.
+    let session_raw = fs::read_to_string(state.join("memory-hook/e2e-branch-1.json")).unwrap();
+    let activity_raw = fs::read_to_string(state.join("memory-hook/activity.jsonl")).unwrap();
+    let metrics_raw = fs::read_to_string(state.join("metrics.jsonl")).unwrap();
+    for secret in [
+        "feat/search-77",
+        "feat/billing-88",
+        "feat/docs-only",
+        "src/search.rs",
+        "src/billing.rs",
+        "Locked search rule",
+        "Personal search secret",
+    ] {
+        assert!(!session_raw.contains(secret), "session leaked {secret}");
+        assert!(!activity_raw.contains(secret), "activity leaked {secret}");
+        assert!(!metrics_raw.contains(secret), "metrics leaked {secret}");
+    }
+    assert!(activity_raw.contains("\"event\":\"branch_cue\""));
+    assert!(activity_raw.contains("\"reason\":\"session_start\""));
+    assert!(activity_raw.contains("\"reason\":\"branch_switch\""));
+    assert!(metrics_raw.contains("\"span\":\"hook.branch_cue\""));
 }
