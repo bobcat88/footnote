@@ -2,7 +2,8 @@
 every manifest.
 
     python scripts/next-version.py              the next version, and the commits that decide it
-    python scripts/next-version.py --set X.Y.Z  write X.Y.Z into every manifest and lock file (no suffix)
+    python scripts/next-version.py --set X.Y.Z [--sync-prices]
+                                                write X.Y.Z into every manifest and lock file (and optionally refresh bundled LiteLLM pricing)
     python scripts/next-version.py --check      every manifest carries the workspace version (CI)
 
 Breaking (`type!:` or a `BREAKING CHANGE:` line) bumps MINOR before 1.0 and MAJOR from 1.0; `feat` bumps MINOR; any other
@@ -87,11 +88,16 @@ def set_version(new: str) -> None:
         edit(path, lambda t: re.sub(rf'(\[\[package\]\]\r?\nname = "(?:{names})"\r?\nversion = ")[^"]+', rf"\g<1>{new}", t))
 
 
-def main() -> int:
-    args = sys.argv[1:]
-    if args[:1] == ["--set"] and len(args) == 2:
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args[:1] == ["--set"] and len(args) in (2, 3) and (len(args) == 2 or args[2] == "--sync-prices"):
         set_version(args[1])
         print(f"version {args[1]} written; run `cargo check` once to confirm the lock files agree")
+        if len(args) == 3:
+            sync_script = Path(__file__).with_name("sync_prices.py")
+            rc = subprocess.run([sys.executable, str(sync_script)], cwd=ROOT).returncode
+            if rc != 0:
+                return rc
         return 0
     if args == ["--check"]:
         found = manifests()
