@@ -26,15 +26,18 @@ pub enum Place {
 }
 
 /// Threads and texts per decode for a model on the GPU: the CPU only feeds it, so it keeps almost every core free (the point of
-/// the offload). One text per decode, as on the CPU: a quick sweep on the RX 6800 gave 70, 49, 44, 39 and 28 chunks/s for 1, 4, 8,
-/// 16 and 32 texts per decode, because attention runs over the whole batch (#657).
+/// the offload). One text per decode, as on the CPU: in llama.cpp, non-causal encoders (`eurobert` / `jina-v5-nano`) require
+/// `n_ubatch >= n_tokens` and compute a single `n_tokens x n_tokens` attention mask across the whole batch (`[TAG_NO_CACHE_PAD]`).
+/// Naive multi-chunk batching (`seqs = 4..32`, `budget = seqs * 512`) regressed on the RX 6800 (`0.57-0.99x`; #657, #76 / INF-31),
+/// and even capped `budget = 1024` + length-sorted packing + multi-context + overlapped tokenization stayed below the `1.5x` gate
+/// on realistic Footnote docs chunks, so production stays `seqs = 1`.
 pub const GPU_TUNING: Tuning = Tuning {
     threads: 2,
     seqs: 1,
 };
 
 /// What a worker may tune: how many threads one decode uses, and how many texts share one decode (#629).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tuning {
     pub threads: usize,
     /// Texts per decode, 1 to `MAX_SEQS`. Each text keeps its own sequence id and its own pooled vector.
@@ -43,6 +46,47 @@ pub struct Tuning {
 
 /// More sequences per decode would grow the compute buffer (attention is computed over the whole batch) for no measured gain.
 pub const MAX_SEQS: usize = 64;
+
+/// Token capacity of one micro-batch (`n_batch` / `n_ubatch`) for `seqs` concurrent sequences.
+#[must_use]
+pub(crate) fn token_budget(seqs: usize) -> usize {
+    (seqs.saturating_mul(512)).max(CTX as usize)
+}
+
+/// Validate worker tuning bounds before loading weights or creating a context.
+pub(crate) fn validate_tuning(tuning: Tuning) -> Result<()> {
+    if !(1..=MAX_SEQS).contains(&tuning.seqs) || tuning.threads == 0 {
+        bail!("unsupported tuning for a GGUF model");
+    }
+    Ok(())
+}
+
+/// Partition token lengths into contiguous decode groups bounded by `seqs` and `budget`.
+///
+/// Every group takes at least one item so a single text up to `CTX` tokens always makes progress.
+#[must_use]
+pub(crate) fn plan_groups(
+    lengths: &[usize],
+    seqs: usize,
+    budget: usize,
+) -> Vec<std::ops::Range<usize>> {
+    let max_seqs = seqs.max(1);
+    let mut groups = Vec::new();
+    let mut start = 0;
+    while start < lengths.len() {
+        let (mut end, mut tokens) = (start, 0usize);
+        while end < lengths.len()
+            && end - start < max_seqs
+            && (end == start || tokens.saturating_add(lengths[end]) <= budget)
+        {
+            tokens = tokens.saturating_add(lengths[end]);
+            end += 1;
+        }
+        groups.push(start..end);
+        start = end;
+    }
+    groups
+}
 
 impl Default for Tuning {
     fn default() -> Self {
@@ -235,9 +279,7 @@ impl Gguf {
         tuning: Tuning,
         place: Place,
     ) -> Result<Self> {
-        if !(1..=MAX_SEQS).contains(&tuning.seqs) || tuning.threads == 0 {
-            bail!("unsupported tuning for a GGUF model");
-        }
+        validate_tuning(tuning)?;
         let pooling = match pooling {
             "last" => LlamaPoolingType::Last,
             "mean" => LlamaPoolingType::Mean,
@@ -261,7 +303,7 @@ impl Gguf {
         };
         let threads = tuning.threads as i32;
         // An encoder decode needs every token of the batch in one micro-batch, so the micro-batch bounds the tokens per decode.
-        let budget = (tuning.seqs * 512).max(CTX as usize);
+        let budget = token_budget(tuning.seqs);
         let params = LlamaContextParams::default()
             .with_n_ctx(NonZeroU32::new(CTX * tuning.seqs as u32))
             .with_n_seq_max(tuning.seqs as u32)
@@ -332,19 +374,10 @@ impl Gguf {
         for t in texts {
             all.push(self.tokens(t.as_ref())?);
         }
+        let lengths: Vec<usize> = all.iter().map(|(t, _)| t.len()).collect();
         let mut out = Vec::with_capacity(all.len());
-        let mut start = 0;
-        while start < all.len() {
-            let (mut end, mut tokens) = (start, 0);
-            while end < all.len()
-                && end - start < self.seqs
-                && (end == start || tokens + all[end].0.len() <= self.budget)
-            {
-                tokens += all[end].0.len();
-                end += 1;
-            }
-            self.decode_group(&all[start..end], &mut out)?;
-            start = end;
+        for range in plan_groups(&lengths, self.seqs, self.budget) {
+            self.decode_group(&all[range], &mut out)?;
         }
         Ok(out)
     }
@@ -389,5 +422,84 @@ impl Gguf {
             out.push((unit, *cut));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_tuning_stays_single_sequence_and_valid() {
+        // INF-31 (#76): multi-chunk Vulkan batching stayed below the 1.5x gate on realistic docs chunks.
+        assert_eq!(
+            GPU_TUNING,
+            Tuning {
+                threads: 2,
+                seqs: 1
+            }
+        );
+        validate_tuning(GPU_TUNING).unwrap();
+        assert_eq!(token_budget(GPU_TUNING.seqs), CTX as usize);
+    }
+
+    #[test]
+    fn validate_tuning_rejects_invalid_bounds() {
+        assert!(
+            validate_tuning(Tuning {
+                threads: 0,
+                seqs: 1
+            })
+            .is_err()
+        );
+        assert!(
+            validate_tuning(Tuning {
+                threads: 2,
+                seqs: 0
+            })
+            .is_err()
+        );
+        assert!(
+            validate_tuning(Tuning {
+                threads: 2,
+                seqs: MAX_SEQS + 1
+            })
+            .is_err()
+        );
+        assert!(
+            validate_tuning(Tuning {
+                threads: 1,
+                seqs: MAX_SEQS
+            })
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn token_budget_floors_at_ctx_and_scales_linearly() {
+        assert_eq!(token_budget(1), 1024);
+        assert_eq!(token_budget(2), 1024);
+        assert_eq!(token_budget(4), 2048);
+        assert_eq!(token_budget(8), 4096);
+    }
+
+    #[test]
+    fn plan_groups_respects_seqs_budget_order_and_oversized_items() {
+        assert!(plan_groups(&[], 4, 1024).is_empty());
+
+        // Single-sequence mode (GPU_TUNING default) emits one item per decode in exact order.
+        let lens = [120, 340, 512, 80];
+        assert_eq!(plan_groups(&lens, 1, 1024), vec![0..1, 1..2, 2..3, 3..4]);
+
+        // Multi-sequence mode packs up to `seqs` and `budget` without reordering.
+        let mixed = [300, 300, 300, 300, 200, 200];
+        assert_eq!(plan_groups(&mixed, 4, 1024), vec![0..3, 3..6]);
+        assert_eq!(plan_groups(&mixed, 2, 1024), vec![0..2, 2..4, 4..6]);
+
+        // An item larger than budget still makes forward progress as a singleton group.
+        assert_eq!(
+            plan_groups(&[600, 1200, 300], 4, 1024),
+            vec![0..1, 1..2, 2..3]
+        );
     }
 }
