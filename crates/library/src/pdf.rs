@@ -1,0 +1,837 @@
+//! In-process digital PDF text extraction via dynamically loaded PDFium (ADR 0004, #109).
+//!
+//! Compiles only the thin pure-Rust `pdfium-render` dynamic FFI wrapper into `footnote`.
+//! At runtime, discovers an already-installed PDFium shared library (`pdfium.dll` /
+//! `libpdfium.so` / `libpdfium.dylib`) in this order:
+//!   1. `FOOTNOTE_PDFIUM_PATH` (explicit file or directory override; empty string disables)
+//!   2. `<state>/modules/pdfium/`
+//!   3. `.venv/.../pypdfium2_raw/` (near `FOOTNOTE_PYTHON`, executable, or checkout root)
+//!   4. System library search path
+//!
+//! When dynamic PDFium is unavailable or any page triggers OCR escalation (scans,
+//! low-text watermarked scans, or raster images covering >= 25% of page area), the caller
+//! transparently delegates to `tools/extract.py` (`pypdfium2` + `rapidocr-onnxruntime`).
+//! Encrypted, malformed, or over-limit PDFs fail closed immediately with zero panics.
+
+use crate::extract::{Extraction, Page};
+use anyhow::{Context, Result, bail};
+use pdfium_render::prelude::*;
+use std::{
+    ffi::OsStr,
+    fs,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
+
+pub const PDF_EXTRACTOR: &str = "native-pdfium-v1";
+pub const MAX_PAGES: usize = 100;
+pub const MAX_CHARS: usize = 1_000_000;
+const MAX_UTF8_BYTES: usize = 4_000_000;
+pub const OCR_MIN_TEXT_CHARS: usize = 80;
+pub const OCR_IMAGE_AREA_RATIO: f64 = 0.25;
+const MAX_FORM_DEPTH: usize = 16;
+
+/// Outcome of attempting in-process PDFium extraction.
+#[derive(Debug)]
+pub enum PdfOutcome {
+    /// Digital PDF extracted completely in-process with zero OCR needed.
+    Extracted(Extraction),
+    /// Dynamic PDFium shared library was not found on this machine.
+    Unavailable,
+    /// At least one page needs OCR escalation via `tools/extract.py`.
+    NeedsOcr,
+}
+
+#[must_use]
+pub fn is_pdf_ext(ext: &str) -> bool {
+    ext.eq_ignore_ascii_case("pdf")
+}
+
+/// Returns `true` if the dynamic PDFium library is loaded and ready in this process.
+#[must_use]
+pub fn is_available() -> bool {
+    pdfium().is_some()
+}
+
+/// Process-wide PDFium singleton. `pdfium-render` stores its C bindings in a process-wide
+/// `OnceCell`, so dynamic binding happens once per process.
+fn pdfium() -> Option<&'static Pdfium> {
+    static PDFIUM: OnceLock<Option<Pdfium>> = OnceLock::new();
+    PDFIUM.get_or_init(load_pdfium).as_ref()
+}
+
+fn load_pdfium() -> Option<Pdfium> {
+    let lib_name = Pdfium::pdfium_platform_library_name();
+    let lib_name_str = lib_name.as_os_str();
+
+    // 1. Explicit override via FOOTNOTE_PDFIUM_PATH.
+    // An empty value explicitly disables the native loader (used by fallback tests).
+    if let Some(raw) = std::env::var_os("FOOTNOTE_PDFIUM_PATH") {
+        if raw.is_empty() {
+            return None;
+        }
+        let target = resolve_override_path(Path::new(&raw), lib_name_str);
+        return try_bind_path(&target);
+    }
+
+    // 2 & 3. Ordered local discovery: <state>/modules/pdfium/ -> .venv/.../pypdfium2_raw/.
+    let state = footnote_core::state::state_dir().ok();
+    let exe = std::env::current_exe().ok();
+    let cwd = std::env::current_dir().ok();
+    let python = std::env::var_os("FOOTNOTE_PYTHON").map(PathBuf::from);
+    let candidates = discovery_candidates(
+        state.as_deref(),
+        exe.as_deref(),
+        cwd.as_deref(),
+        python.as_deref(),
+        lib_name_str,
+    );
+    for path in candidates {
+        if let Some(instance) = try_bind_path(&path) {
+            return Some(instance);
+        }
+    }
+
+    // 4. System library search path.
+    Pdfium::bind_to_system_library().ok().map(Pdfium::new)
+}
+
+fn resolve_override_path(raw: &Path, lib_name: &OsStr) -> PathBuf {
+    if raw.is_dir() {
+        raw.join(lib_name)
+    } else {
+        raw.to_path_buf()
+    }
+}
+
+fn try_bind_path(path: &Path) -> Option<Pdfium> {
+    if !path.is_file() || footnote_core::is_link(path) {
+        return None;
+    }
+    Pdfium::bind_to_library(path).ok().map(Pdfium::new)
+}
+
+/// Build the ordered list of local PDFium shared-library candidate paths:
+/// `<state>/modules/pdfium/` first, then `.venv/.../pypdfium2_raw/` derived from
+/// `FOOTNOTE_PYTHON`, the running binary's location / cargo target checkout root,
+/// and the current working directory's enclosing repository root.
+fn discovery_candidates(
+    state_dir: Option<&Path>,
+    exe_path: Option<&Path>,
+    cwd: Option<&Path>,
+    footnote_python: Option<&Path>,
+    lib_name: &OsStr,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    };
+
+    // Priority 2: <state>/modules/pdfium/<libname>
+    if let Some(state) = state_dir {
+        push_unique(state.join("modules").join("pdfium").join(lib_name));
+    }
+
+    // Priority 3: .venv/.../pypdfium2_raw/<libname>
+    let mut venv_roots: Vec<PathBuf> = Vec::new();
+    if let Some(py) = footnote_python {
+        // <venv>/Scripts/python.exe or <venv>/bin/python -> <venv>
+        if let Some(venv_dir) = py.parent().and_then(Path::parent) {
+            venv_roots.push(venv_dir.to_path_buf());
+        }
+    }
+
+    let mut project_roots: Vec<PathBuf> = Vec::new();
+    if let Some(exe) = exe_path
+        && let Some(bin) = exe.parent()
+    {
+        project_roots.push(bin.to_path_buf());
+        // Cargo binaries live at <checkout>/target/<profile>/footnote or .../deps/<test>.
+        for ancestor in bin.ancestors() {
+            if ancestor.file_name() == Some(OsStr::new("target"))
+                && let Some(repo) = ancestor.parent()
+            {
+                project_roots.push(repo.to_path_buf());
+                break;
+            }
+        }
+    }
+    if let Some(dir) = cwd {
+        project_roots.push(dir.to_path_buf());
+        for ancestor in dir.ancestors().skip(1) {
+            if ancestor.join(".venv").is_dir() || ancestor.join(".git").exists() {
+                project_roots.push(ancestor.to_path_buf());
+                if ancestor.join(".git").exists() {
+                    break;
+                }
+            }
+        }
+    }
+
+    for root in project_roots {
+        venv_roots.push(root.join(".venv"));
+    }
+
+    for venv in venv_roots {
+        // Windows venv layout: <venv>/Lib/site-packages/pypdfium2_raw/<libname>
+        push_unique(
+            venv.join("Lib")
+                .join("site-packages")
+                .join("pypdfium2_raw")
+                .join(lib_name),
+        );
+        // Unix venv layout: <venv>/lib/python3.X/site-packages/pypdfium2_raw/<libname>
+        let lib_dir = venv.join("lib");
+        if let Ok(entries) = fs::read_dir(&lib_dir) {
+            let mut py_dirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(OsStr::to_str)
+                        .is_some_and(|name| name.starts_with("python"))
+                })
+                .collect();
+            py_dirs.sort();
+            for py_dir in py_dirs {
+                push_unique(
+                    py_dir
+                        .join("site-packages")
+                        .join("pypdfium2_raw")
+                        .join(lib_name),
+                );
+            }
+        }
+        // Flat site-packages fallback: <venv>/lib/site-packages/pypdfium2_raw/<libname>
+        push_unique(
+            lib_dir
+                .join("site-packages")
+                .join("pypdfium2_raw")
+                .join(lib_name),
+        );
+    }
+
+    out
+}
+
+/// Normalize PDFium's `\r\n` and bare `\r` line endings to `\n`.
+#[must_use]
+pub(crate) fn normalize_newlines(s: &str) -> String {
+    if !s.contains('\r') {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Decide whether a PDF page must be escalated to `tools/extract.py` (`rapidocr-onnxruntime`).
+///
+/// Mirrors `tools/extract.py::page_needs_ocr`:
+/// - Pages with zero extractable text escalate when visual objects are present (scans or
+///   vector-outlined text), while completely blank pages do not waste OCR time.
+/// - Pages with images escalate ONLY when `text.trim().chars().count() < 80` (catches
+///   watermarked scans like 23-char overlays) OR any image covers `>= 25%` of page area
+///   (catches embedded raster diagrams), avoiding false 19-26 s OCR on digital academic
+///   papers with small figures or logos.
+#[must_use]
+pub(crate) fn page_needs_ocr(
+    text: &str,
+    has_images: bool,
+    max_image_area_ratio: f64,
+    has_non_text_objects: bool,
+) -> bool {
+    let trimmed_chars = text.trim().chars().count();
+    if trimmed_chars == 0 {
+        return has_images || has_non_text_objects;
+    }
+    has_images
+        && (trimmed_chars < OCR_MIN_TEXT_CHARS || max_image_area_ratio >= OCR_IMAGE_AREA_RATIO)
+}
+
+#[derive(Default)]
+struct PageObjectStats {
+    has_images: bool,
+    max_image_area_ratio: f64,
+    has_non_text_objects: bool,
+}
+
+fn inspect_page_objects(page: &PdfPage<'_>, page_area: f64) -> PageObjectStats {
+    let mut stats = PageObjectStats::default();
+    for obj in page.objects().iter() {
+        visit_object(&obj, 1.0, page_area, 0, &mut stats);
+    }
+    stats
+}
+
+fn visit_object(
+    obj: &PdfPageObject<'_>,
+    area_scale: f64,
+    page_area: f64,
+    depth: usize,
+    stats: &mut PageObjectStats,
+) {
+    match obj {
+        PdfPageObject::Image(img) => {
+            stats.has_images = true;
+            stats.has_non_text_objects = true;
+            if page_area > 0.0
+                && let Ok(bounds) = img.bounds()
+            {
+                let w = f64::from(bounds.width().value).abs();
+                let h = f64::from(bounds.height().value).abs();
+                let ratio = (w * h * area_scale) / page_area;
+                if ratio > stats.max_image_area_ratio {
+                    stats.max_image_area_ratio = ratio;
+                }
+            }
+        }
+        PdfPageObject::XObjectForm(form) => {
+            if depth >= MAX_FORM_DEPTH {
+                return;
+            }
+            let child_scale = form
+                .matrix()
+                .ok()
+                .map(|m| {
+                    let det = (f64::from(m.a()) * f64::from(m.d())
+                        - f64::from(m.b()) * f64::from(m.c()))
+                    .abs();
+                    if det > 0.0 {
+                        area_scale * det
+                    } else {
+                        area_scale
+                    }
+                })
+                .unwrap_or(area_scale);
+            for child in form.iter() {
+                visit_object(&child, child_scale, page_area, depth + 1, stats);
+            }
+        }
+        PdfPageObject::Text(_) => {}
+        _ => {
+            stats.has_non_text_objects = true;
+        }
+    }
+}
+
+/// Extract all text from a PDFium page without triggering `pdfium-render`'s rotated-page bug.
+///
+/// In `pdfium-render 0.9.6`, `PdfPageText::all()` delegates to `inside_rect(page.page_size())`.
+/// `page.page_size()` returns rotated visual dimensions (`FPDF_GetPageWidthF` x
+/// `FPDF_GetPageHeightF`, e.g. `792x612` for a portrait `612x792` page with `/Rotate 90`),
+/// while `FPDFText_GetBoundedText` evaluates coordinates in the unrotated PDF canvas space
+/// (`[0, 0, 612, 792]`), clipping any text above `y = 612` (ADR 0004).
+///
+/// Querying `inside_rect` over an unbounded canvas rectangle (`[-1e9, 1e9]^2`) matches
+/// `pypdfium2`'s `get_text_range()` across `/Rotate 90`/`180`/`270`, negative MediaBox
+/// origins, and Form XObjects while preserving full UTF-16 surrogate-pair Unicode support,
+/// with a `chars()` fallback if `FPDFText_GetBoundedText` ever returns empty on a non-empty
+/// text page.
+fn extract_page_text(page: &PdfPage<'_>) -> Result<String> {
+    let text_page = page.text().context("loading PDF text page")?;
+    if text_page.len() <= 0 {
+        return Ok(String::new());
+    }
+    let unbounded = PdfRect::new(
+        PdfPoints::new(-1.0e9),
+        PdfPoints::new(-1.0e9),
+        PdfPoints::new(1.0e9),
+        PdfPoints::new(1.0e9),
+    );
+    let raw = text_page.inside_rect(unbounded);
+    let raw = if raw.is_empty() {
+        text_page
+            .chars()
+            .iter()
+            .filter_map(|c| c.unicode_char())
+            .collect()
+    } else {
+        raw
+    };
+    Ok(normalize_newlines(&raw))
+}
+
+/// Attempt to extract a digital PDF in-process via dynamically loaded PDFium.
+///
+/// - Returns `Ok(PdfOutcome::Unavailable)` when no dynamic PDFium library is installed.
+/// - Returns `Ok(PdfOutcome::NeedsOcr)` when any page triggers the OCR escalation rule.
+/// - Returns `Err(...)` (fail-closed, zero panics) on password-encrypted, malformed,
+///   corrupted, >100-page, or >1,000,000-char PDFs.
+pub fn try_extract_pdf(bytes: &[u8]) -> Result<PdfOutcome> {
+    let Some(pdfium) = pdfium() else {
+        return Ok(PdfOutcome::Unavailable);
+    };
+    extract_with_pdfium(pdfium, bytes)
+}
+
+fn extract_with_pdfium(pdfium: &Pdfium, bytes: &[u8]) -> Result<PdfOutcome> {
+    let doc = pdfium
+        .load_pdf_from_byte_slice(bytes, None)
+        .map_err(|err| match err {
+            PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::PasswordError) => {
+                anyhow::anyhow!("encrypted PDF requires a password (PasswordError)")
+            }
+            PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::FormatError) => {
+                anyhow::anyhow!("malformed or unreadable PDF (FormatError)")
+            }
+            PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::SecurityError) => {
+                anyhow::anyhow!("unsupported PDF security handler (SecurityError)")
+            }
+            other => anyhow::anyhow!("PDFium failed to open PDF: {other}"),
+        })?;
+
+    let page_count = usize::try_from(doc.pages().len())
+        .map_err(|_| anyhow::anyhow!("PDF reported negative page count"))?;
+    if page_count > MAX_PAGES {
+        bail!("PDF page limit exceeded ({page_count} > {MAX_PAGES})");
+    }
+
+    let mut pages = Vec::with_capacity(page_count);
+    let mut total_chars: usize = 0;
+    let mut total_bytes: usize = 0;
+
+    for (idx, page) in doc.pages().iter().enumerate() {
+        let text = extract_page_text(&page)?;
+        let page_area = (f64::from(page.width().value) * f64::from(page.height().value)).abs();
+        let stats = inspect_page_objects(&page, page_area);
+        if page_needs_ocr(
+            &text,
+            stats.has_images,
+            stats.max_image_area_ratio,
+            stats.has_non_text_objects,
+        ) {
+            return Ok(PdfOutcome::NeedsOcr);
+        }
+
+        total_chars += text.chars().count();
+        total_bytes += text.len();
+        if total_chars > MAX_CHARS || total_bytes > MAX_UTF8_BYTES {
+            bail!("extracted PDF text limit exceeded");
+        }
+
+        pages.push(Page {
+            page: i64::try_from(idx + 1).context("page index overflow")?,
+            text,
+        });
+    }
+
+    let has_text = pages.iter().any(|p| !p.text.trim().is_empty());
+    Ok(PdfOutcome::Extracted(Extraction {
+        status: if has_text { "indexed" } else { "empty" }.into(),
+        extractor: format!("{PDF_EXTRACTOR};chunker-v2"),
+        pages,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_pdf(objects: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::with_capacity(objects.len() + 1);
+        offsets.push(0usize);
+        for (idx, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n", idx + 1).as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let xref_pos = out.len();
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+        );
+        for off in offsets.iter().skip(1) {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    fn rotated_form_xobject_pdf() -> Vec<u8> {
+        let s5 =
+            b"BT /F1 14 Tf 72 720 Td (Main page body text) Tj ET\nq 1 0 0 1 72 680 cm /Fm1 Do Q\n";
+        let s6 = b"BT /F1 12 Tf 0 10 Td (Form XObject stamped text) Tj ET\n";
+        let mut obj5 = format!("<< /Length {} >>\nstream\n", s5.len()).into_bytes();
+        obj5.extend_from_slice(s5);
+        obj5.extend_from_slice(b"endstream");
+
+        let mut obj6 = format!(
+            "<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 300 40] /Resources << /Font << /F1 4 0 R >> >> /Length {} >>\nstream\n",
+            s6.len()
+        )
+        .into_bytes();
+        obj6.extend_from_slice(s6);
+        obj6.extend_from_slice(b"endstream");
+
+        build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Rotate 90 /Resources << /Font << /F1 4 0 R >> /XObject << /Fm1 6 0 R >> >> /Contents 5 0 R >>".to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            obj5,
+            obj6,
+        ])
+    }
+
+    fn french_winansi_pdf() -> Vec<u8> {
+        // WinAnsiEncoding bytes for: "Café résumé naïve façade cœur État Çà œuvre"
+        let mut stream = Vec::new();
+        stream.extend_from_slice(b"BT /F1 12 Tf 72 720 Td (Caf");
+        stream.push(0xE9); // é
+        stream.extend_from_slice(b" r");
+        stream.push(0xE9); // é
+        stream.extend_from_slice(b"sum");
+        stream.push(0xE9); // é
+        stream.extend_from_slice(b" na");
+        stream.push(0xEF); // ï
+        stream.extend_from_slice(b"ve fa");
+        stream.push(0xE7); // ç
+        stream.extend_from_slice(b"ade c");
+        stream.push(0x9C); // œ
+        stream.extend_from_slice(b"ur ");
+        stream.push(0xC9); // É
+        stream.extend_from_slice(b"tat ");
+        stream.push(0xC7); // Ç
+        stream.push(0xE0); // à
+        stream.extend_from_slice(b" ");
+        stream.push(0x8C); // Œ
+        stream.extend_from_slice(b"uvre) Tj ET\n");
+        let mut obj5 = format!("<< /Length {} >>\nstream\n", stream.len()).into_bytes();
+        obj5.extend_from_slice(&stream);
+        obj5.extend_from_slice(b"endstream");
+
+        build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec(),
+            obj5,
+        ])
+    }
+
+    fn pdf_with_text_and_image(text: &str, img_w: u32, img_h: u32) -> Vec<u8> {
+        let img_data = [0x80u8; 2 * 2 * 3]; // 2x2 RGB
+        let content = format!(
+            "BT /F1 8 Tf 36 720 Td ({text}) Tj ET\nq {img_w} 0 0 {img_h} 50 50 cm /Im1 Do Q\n"
+        );
+        let mut obj5 = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
+        obj5.extend_from_slice(content.as_bytes());
+        obj5.extend_from_slice(b"endstream");
+
+        let mut obj6 = format!(
+            "<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length {} >>\nstream\n",
+            img_data.len()
+        )
+        .into_bytes();
+        obj6.extend_from_slice(&img_data);
+        obj6.extend_from_slice(b"\nendstream");
+
+        build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> /XObject << /Im1 6 0 R >> >> /Contents 5 0 R >>".to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            obj5,
+            obj6,
+        ])
+    }
+
+    fn multi_page_pdf(page_count: usize) -> Vec<u8> {
+        // Object 1: Catalog, 2: Pages, 3: Font, 4: shared Content stream, 5..: Page objects
+        let kids: String = (0..page_count)
+            .map(|i| format!("{} 0 R", i + 5))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let content = b"BT /F1 12 Tf 72 720 Td (Page text) Tj ET\n";
+        let mut obj4 = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
+        obj4.extend_from_slice(content);
+        obj4.extend_from_slice(b"endstream");
+
+        let mut objects = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            format!("<< /Type /Pages /Kids [{kids}] /Count {page_count} >>").into_bytes(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            obj4,
+        ];
+        for _ in 0..page_count {
+            objects.push(
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 4 0 R >>"
+                    .to_vec(),
+            );
+        }
+        build_pdf(&objects)
+    }
+
+    #[test]
+    fn normalize_newlines_handles_crlf_cr_and_lf() {
+        assert_eq!(normalize_newlines("a\r\nb\rc\nd\r\n"), "a\nb\nc\nd\n");
+        assert_eq!(normalize_newlines("café\névénement"), "café\névénement");
+    }
+
+    #[test]
+    fn ocr_escalation_rule_distinguishes_digital_papers_from_scans_and_diagrams() {
+        // Short pure-digital text-layer page (e.g. text-layer.pdf, 24 chars, 0 images): no OCR.
+        assert!(!page_needs_ocr(
+            "PDFcheckpoint provenance",
+            false,
+            0.0,
+            false
+        ));
+        // Completely blank page: no OCR.
+        assert!(!page_needs_ocr("   \n\t ", false, 0.0, false));
+        // Vector-only page with 0 extractable text: OCR.
+        assert!(page_needs_ocr("", false, 0.0, true));
+        // Image-only scan (0 chars): OCR.
+        assert!(page_needs_ocr("", true, 0.95, true));
+        // Watermarked scan (23 chars < 80, even with tiled/small image): OCR.
+        assert!(page_needs_ocr("Scanned by OfficeScan 1", true, 0.10, true));
+        // Digital academic paper (>= 80 chars) with small logo/figure (< 25% area): NO OCR.
+        let prose = "Attention Is All You Need introduces the Transformer architecture based solely on self-attention mechanisms.";
+        assert!(prose.chars().count() >= OCR_MIN_TEXT_CHARS);
+        assert!(!page_needs_ocr(prose, true, 0.12, true));
+        assert!(!page_needs_ocr(prose, true, 0.249, true));
+        // Mixed digital page (>= 80 chars) with large raster diagram (>= 25% area): OCR.
+        assert!(page_needs_ocr(prose, true, 0.25, true));
+        assert!(page_needs_ocr(prose, true, 0.42, true));
+    }
+
+    #[test]
+    fn discovery_candidates_respect_priority_order_and_venv_layouts() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let repo = dir.path().join("repo");
+        let py_unix = repo.join(".venv/lib/python3.12/site-packages/pypdfium2_raw");
+        fs::create_dir_all(&py_unix).unwrap();
+        let exe = repo.join("target/release/footnote");
+        let lib = OsStr::new("libpdfium.so");
+
+        let candidates = discovery_candidates(Some(&state), Some(&exe), Some(&repo), None, lib);
+        assert_eq!(
+            candidates[0],
+            state.join("modules/pdfium/libpdfium.so"),
+            "state/modules/pdfium must come before .venv"
+        );
+        assert!(
+            candidates.contains(&py_unix.join("libpdfium.so")),
+            "must discover Unix .venv/lib/python3.X/site-packages/pypdfium2_raw"
+        );
+        assert!(
+            candidates.contains(&repo.join(".venv/Lib/site-packages/pypdfium2_raw/libpdfium.so")),
+            "must include Windows .venv/Lib/site-packages/pypdfium2_raw layout"
+        );
+    }
+
+    #[test]
+    fn rotated_page_and_form_xobject_text_extracts_completely() {
+        if !is_available() {
+            return;
+        }
+        let pdf = rotated_form_xobject_pdf();
+        let PdfOutcome::Extracted(ex) = try_extract_pdf(&pdf).expect("rotated PDF must extract")
+        else {
+            panic!("expected native extraction for rotated digital PDF");
+        };
+        assert_eq!(ex.status, "indexed");
+        assert_eq!(ex.extractor, format!("{PDF_EXTRACTOR};chunker-v2"));
+        assert_eq!(ex.pages.len(), 1);
+        assert!(
+            ex.pages[0].text.contains("Main page body text"),
+            "missing main body text on /Rotate 90 page: {:?}",
+            ex.pages[0].text
+        );
+        assert!(
+            ex.pages[0].text.contains("Form XObject stamped text"),
+            "missing Form XObject text on /Rotate 90 page: {:?}",
+            ex.pages[0].text
+        );
+        assert!(!ex.pages[0].text.contains('\r'));
+    }
+
+    #[test]
+    fn french_diacritics_extract_without_replacement_chars() {
+        if !is_available() {
+            return;
+        }
+        let pdf = french_winansi_pdf();
+        let PdfOutcome::Extracted(ex) = try_extract_pdf(&pdf).expect("French PDF must extract")
+        else {
+            panic!("expected native extraction for French digital PDF");
+        };
+        let text = &ex.pages[0].text;
+        assert!(!text.contains('\u{FFFD}'), "unexpected U+FFFD in {text:?}");
+        for expected in [
+            "Café", "résumé", "naïve", "façade", "cœur", "État", "Çà", "Œuvre",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in {text:?}");
+        }
+    }
+
+    #[test]
+    fn malformed_and_over_limit_pdfs_fail_closed_without_panics() {
+        if !is_available() {
+            return;
+        }
+        let err = try_extract_pdf(b"%PDF-1.4\ntruncated garbage").unwrap_err();
+        assert!(
+            err.to_string().contains("FormatError") || err.to_string().contains("PDFium"),
+            "unexpected error: {err}"
+        );
+
+        let too_many_pages = multi_page_pdf(MAX_PAGES + 1);
+        let err = try_extract_pdf(&too_many_pages).unwrap_err();
+        assert!(
+            err.to_string().contains("page limit"),
+            "unexpected page-limit error: {err}"
+        );
+
+        let encrypted = encrypted_password_pdf();
+        let err = try_extract_pdf(&encrypted).unwrap_err();
+        assert!(
+            err.to_string().contains("PasswordError") || err.to_string().contains("encrypted"),
+            "unexpected encrypted error: {err}"
+        );
+    }
+
+    fn encrypted_password_pdf() -> Vec<u8> {
+        let content = b"BT /F1 12 Tf 72 720 Td (Secret text) Tj ET\n";
+        let mut obj5 = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
+        obj5.extend_from_slice(content);
+        obj5.extend_from_slice(b"endstream");
+
+        let objects = [
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            obj5,
+            b"<< /Filter /Standard /V 1 /R 2 /O (01234567890123456789012345678901) /U (01234567890123456789012345678901) /P -44 >>".to_vec(),
+        ];
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = vec![0usize];
+        for (idx, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n", idx + 1).as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let xref_pos = out.len();
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+        );
+        for off in offsets.iter().skip(1) {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R /Encrypt 6 0 R /ID [<0011223344556677> <0011223344556677>] >>\nstartxref\n{xref_pos}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn image_coverage_and_text_density_control_ocr_escalation() {
+        if !is_available() {
+            return;
+        }
+        let long_prose = "This digital academic document contains ample selectable text exceeding eighty characters on the page plus a small decorative logo.";
+        assert!(long_prose.chars().count() >= OCR_MIN_TEXT_CHARS);
+
+        // Small logo: 100x100 = 10,000 / 484,704 (~2.1% < 25%) with >= 80 chars -> native!
+        let small_logo_pdf = pdf_with_text_and_image(long_prose, 100, 100);
+        match try_extract_pdf(&small_logo_pdf).unwrap() {
+            PdfOutcome::Extracted(ex) => {
+                assert!(ex.pages[0].text.contains("decorative logo"));
+            }
+            other => panic!("expected native extraction for small logo, got {other:?}"),
+        }
+
+        // Large diagram: 400x400 = 160,000 / 484,704 (~33% >= 25%) -> NeedsOcr!
+        let large_diagram_pdf = pdf_with_text_and_image(long_prose, 400, 400);
+        assert!(matches!(
+            try_extract_pdf(&large_diagram_pdf).unwrap(),
+            PdfOutcome::NeedsOcr
+        ));
+
+        // 23-char watermarked scan with image -> NeedsOcr!
+        let watermark_scan_pdf = pdf_with_text_and_image("Scanned watermark 2026!", 100, 100);
+        assert!(matches!(
+            try_extract_pdf(&watermark_scan_pdf).unwrap(),
+            PdfOutcome::NeedsOcr
+        ));
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: set FOOTNOTE_RUN_BENCHES=1 to run"]
+    fn bench_pdf_extraction() {
+        if std::env::var_os("FOOTNOTE_RUN_BENCHES").is_none() {
+            return;
+        }
+        let text_layer = include_bytes!("../../../tests/fixtures/text-layer.pdf").to_vec();
+        let french = french_winansi_pdf();
+        let rotated = rotated_form_xobject_pdf();
+        let long_prose = "This digital academic document contains ample selectable text exceeding eighty characters on the page plus a small decorative logo.";
+        let small_logo = pdf_with_text_and_image(long_prose, 100, 100);
+        let encrypted = encrypted_password_pdf();
+        let malformed = b"%PDF-1.4\ntruncated garbage".to_vec();
+        let watermark_scan = pdf_with_text_and_image("Scanned watermark 2026!", 500, 600);
+
+        let cases: &[(&str, &[u8], usize, usize)] = &[
+            ("text-layer.pdf", &text_layer, 2, 15),
+            ("french_diacritics", &french, 2, 15),
+            ("rotate90_form_xobject", &rotated, 2, 15),
+            ("digital_small_logo (<25%)", &small_logo, 2, 15),
+            ("encrypted_fail_closed", &encrypted, 1, 5),
+            ("malformed_fail_closed", &malformed, 1, 5),
+            ("watermark_scan_ocr (23 chars)", &watermark_scan, 1, 2),
+        ];
+
+        let mode = if is_available() {
+            "native-pdfium-v1"
+        } else {
+            "python-fallback"
+        };
+        println!("mode={mode}");
+        for &(name, data, warmup, runs) in cases {
+            let mut times_ms = Vec::with_capacity(runs);
+            let mut last_tag = String::new();
+            for i in 0..(warmup + runs) {
+                let t0 = std::time::Instant::now();
+                let res = crate::extract::extract(data, "pdf");
+                let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                last_tag = match &res {
+                    Ok(ex) => format!("ok:{}:{}", ex.status, ex.extractor),
+                    Err(e) => format!("err:{e}"),
+                };
+                if i >= warmup {
+                    times_ms.push(dt_ms);
+                }
+            }
+            times_ms.sort_by(|a, b| a.total_cmp(b));
+            let p50 = times_ms[times_ms.len() / 2];
+            println!("{name:<30} | p50={p50:8.3} ms | {last_tag}");
+        }
+    }
+}

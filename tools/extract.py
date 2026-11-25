@@ -5,6 +5,7 @@ PDF text extraction and page rasterization use PDFium through pypdfium2
 (Apache-2.0 / BSD-3-Clause). PyMuPDF (AGPL-3.0) is deliberately not imported:
 it made every distribution of this tool copyleft.
 """
+import ctypes
 import importlib.metadata
 import json
 from pathlib import Path
@@ -13,7 +14,91 @@ import sys
 MAX_CHARS = 1_000_000
 MAX_PAGES = 100
 MAX_PIXELS = 20_000_000
+OCR_MIN_TEXT_CHARS = 80
+OCR_IMAGE_AREA_RATIO = 0.25
+MAX_FORM_DEPTH = 16
 SAFE_IMAGE_FORMATS = ('PNG', 'JPEG', 'WEBP', 'BMP', 'GIF', 'TIFF')
+
+
+def _inspect_page_objects(pdfium_c, page, page_area):
+    """Return (has_images, max_image_area_ratio, has_non_text_objects) for a PDF page.
+
+    Recurses into Form XObjects (bounded by MAX_FORM_DEPTH) and scales nested
+    image areas by the enclosing Form XObject affine determinant so small logos
+    inside scaled Form XObjects do not falsely trigger OCR.
+    """
+    has_images = False
+    max_ratio = 0.0
+    has_non_text = False
+    left = ctypes.c_float()
+    bottom = ctypes.c_float()
+    right = ctypes.c_float()
+    top = ctypes.c_float()
+    matrix = pdfium_c.FS_MATRIX()
+
+    def visit(obj_handle, area_scale, depth):
+        nonlocal has_images, max_ratio, has_non_text
+        obj_type = pdfium_c.FPDFPageObj_GetType(obj_handle)
+        if obj_type == pdfium_c.FPDF_PAGEOBJ_IMAGE:
+            has_images = True
+            has_non_text = True
+            if page_area > 0.0 and pdfium_c.FPDFPageObj_GetBounds(
+                obj_handle,
+                ctypes.byref(left),
+                ctypes.byref(bottom),
+                ctypes.byref(right),
+                ctypes.byref(top),
+            ):
+                w = abs(float(right.value) - float(left.value))
+                h = abs(float(top.value) - float(bottom.value))
+                ratio = (w * h * area_scale) / page_area
+                if ratio > max_ratio:
+                    max_ratio = ratio
+        elif obj_type == pdfium_c.FPDF_PAGEOBJ_FORM:
+            if depth >= MAX_FORM_DEPTH:
+                return
+            child_scale = area_scale
+            if pdfium_c.FPDFPageObj_GetMatrix(obj_handle, ctypes.byref(matrix)):
+                det = abs(
+                    float(matrix.a) * float(matrix.d)
+                    - float(matrix.b) * float(matrix.c)
+                )
+                if det > 0.0:
+                    child_scale = area_scale * det
+            child_count = pdfium_c.FPDFFormObj_CountObjects(obj_handle)
+            for idx in range(max(child_count, 0)):
+                child = pdfium_c.FPDFFormObj_GetObject(obj_handle, idx)
+                if child:
+                    visit(child, child_scale, depth + 1)
+        elif obj_type != pdfium_c.FPDF_PAGEOBJ_TEXT:
+            has_non_text = True
+
+    top_count = pdfium_c.FPDFPage_CountObjects(page)
+    for idx in range(max(top_count, 0)):
+        obj = pdfium_c.FPDFPage_GetObject(page, idx)
+        if obj:
+            visit(obj, 1.0, 0)
+    return has_images, max_ratio, has_non_text
+
+
+def page_needs_ocr(text, has_images, max_image_area_ratio, has_non_text_objects):
+    """Escalate a PDF page to RapidOCR only when scans or large raster diagrams need it.
+
+    Matches `crates/library/src/pdf.rs::page_needs_ocr`:
+    - Empty text layer with visual content (scans, vector-outlined text): OCR.
+    - Page containing images with sparse text (< 80 chars, e.g. watermarked scans)
+      or any image covering >= 25% of page area (large diagrams): OCR.
+    - Digital pages with >= 80 chars and only small figures/logos (< 25% area),
+      or pure text-layer pages with no images: skip OCR.
+    """
+    trimmed_chars = len(text.strip())
+    if trimmed_chars == 0:
+        return has_images or has_non_text_objects
+    return has_images and (
+        trimmed_chars < OCR_MIN_TEXT_CHARS
+        or max_image_area_ratio >= OCR_IMAGE_AREA_RATIO
+    )
+
 
 def extract(path):
     import pypdfium2 as pdfium
@@ -53,12 +138,12 @@ def extract(path):
                         text = textpage.get_text_range().replace('\r\n', '\n').replace('\r', '\n')
                     finally:
                         textpage.close()
-                    # OCR full raster for scans and mixed pages containing images.
-                    has_images = any(
-                        obj.type == pdfium_c.FPDF_PAGEOBJ_IMAGE for obj in page.get_objects()
+                    width, height = page.get_size()
+                    page_area = abs(float(width) * float(height))
+                    has_images, max_ratio, has_non_text = _inspect_page_objects(
+                        pdfium_c, page, page_area
                     )
-                    if not text.strip() or has_images:
-                        width, height = page.get_size()
+                    if page_needs_ocr(text, has_images, max_ratio, has_non_text):
                         scale = min(2.0, (MAX_PIXELS / max(width * height, 1)) ** 0.5 * 0.9)
                         bitmap = page.render(scale=scale)
                         try:

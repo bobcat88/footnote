@@ -1,6 +1,8 @@
 //! Text extraction for Library: Office formats (`.docx`, `.pptx`, `.xlsx`, `.xls`, `.ods`) are extracted natively in
-//! pure Rust; `.pdf` and raster images delegate to the bundled Python helper (`tools/extract.py`) on one document
-//! snapshot and read its pages back as JSON. The interpreter is `FOOTNOTE_PYTHON` or the `.venv` beside the binary or checkout.
+//! pure Rust; digital `.pdf` files extract in-process via dynamically loaded PDFium when available and no page needs
+//! OCR (ADR 0004, #109); scanned/image-heavy `.pdf` files, `.pdf` when PDFium is absent, and raster images delegate
+//! to the bundled Python helper (`tools/extract.py`) on one document snapshot and read its pages back as JSON.
+//! The interpreter is `FOOTNOTE_PYTHON` or the `.venv` beside the binary or checkout.
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::{
@@ -32,6 +34,12 @@ pub(crate) fn helper_hash() -> &'static str {
 pub fn extract(bytes: &[u8], ext: &str) -> Result<Extraction> {
     if crate::office::is_office_ext(ext) {
         return crate::office::extract_office(bytes, ext);
+    }
+    if crate::pdf::is_pdf_ext(ext) {
+        match crate::pdf::try_extract_pdf(bytes)? {
+            crate::pdf::PdfOutcome::Extracted(extraction) => return Ok(extraction),
+            crate::pdf::PdfOutcome::Unavailable | crate::pdf::PdfOutcome::NeedsOcr => {}
+        }
     }
     let scratch = footnote_core::scratch_dir()?;
     let dir = tempfile::tempdir_in(scratch)?;

@@ -16,6 +16,7 @@ pub mod crawl;
 pub mod extract;
 pub mod miss;
 pub mod office;
+pub mod pdf;
 /// Extractor of `.md` and `.txt` files; v3 cleans Markdown for search (#634), so v2 sources re-index once.
 pub const UTF8_EXTRACTOR: &str = "utf8-v3";
 #[cfg(test)]
@@ -268,6 +269,9 @@ pub fn index_with(
                 ex == UTF8_EXTRACTOR
             } else if office::is_office_ext(&ext) {
                 ex.contains(office::OFFICE_EXTRACTOR) && ex.contains("chunker-v2")
+            } else if pdf::is_pdf_ext(&ext) {
+                ex.contains("chunker-v2")
+                    && (ex.contains(pdf::PDF_EXTRACTOR) || ex.contains(extract::helper_hash()))
             } else {
                 ex.contains(extract::helper_hash()) && ex.contains("chunker-v2")
             }
