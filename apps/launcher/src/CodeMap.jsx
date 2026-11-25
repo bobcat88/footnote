@@ -1,7 +1,28 @@
-import { useEffect, useRef, useState } from "react";
-import { Boxes, ChevronLeft, FileCode2 } from "lucide-react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  ArrowLeftRight,
+  Boxes,
+  ChevronLeft,
+  Database,
+  FileCode2,
+  FileText,
+  KeyRound,
+  RefreshCw,
+  Route,
+  Search,
+  SlidersHorizontal,
+  X,
+} from "lucide-react";
 import "./codemap.css";
 import { footnote, num } from "./data.js";
+import {
+  IO_CATEGORIES,
+  IO_DIRECTIONS,
+  directionLabel,
+  filterIoMap,
+  nextCategoryId,
+  nodeIdForEvidence,
+} from "./ioMap.js";
 import { closure, engineLevel, filesLevel } from "./layout.js";
 
 // The architecture map by zoom level (#360; the mockup of 22 Nov 2026 approved in chat): the project's blocks, then the
@@ -156,17 +177,66 @@ function render(vp, L, G, engine, zoneTitle) {
   return { cards, edges, flow: gFlow };
 }
 
-export default function CodeMap({ root, project }) {
+const IO_ICONS = {
+  files: FileText,
+  config: SlidersHorizontal,
+  env_vars: KeyRound,
+  tables: Database,
+  routes: Route,
+};
+
+export default function CodeMap({ root, project, ioRequested = false, onIoChange }) {
   const stage = useRef(null), vp = useRef(null), measure = useRef(null);
   const drawn = useRef(null);
   const view = useRef({ x: 0, y: 0, k: 1 });
+  const ioPanelId = useId();
+  const ioSearchId = useId();
   const [trail, setTrail] = useState(["engine"]);
   const [blocks, setBlocks] = useState(null); // level 1's block count, kept for the level switch on level 2
   const [level, setLevel] = useState({ loading: true });
   const [sel, setSel] = useState(null);
+  const [ioOpen, setIoOpen] = useState(Boolean(ioRequested));
+  const [ioState, setIoState] = useState({ status: "idle" });
+  const [ioReloadSeq, setIoReloadSeq] = useState(0);
+  const [ioCat, setIoCat] = useState("all");
+  const [ioDir, setIoDir] = useState("all");
+  const [ioQuery, setIoQuery] = useState("");
+  const [ioScoped, setIoScoped] = useState(true);
+  const [ioNotice, setIoNotice] = useState("");
+  const prevRequested = useRef(Boolean(ioRequested));
   const at = trail[trail.length - 1];
   const engine = at === "engine";
   const reduced = typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  // Sync with the top-level Code tab (`#/code/io` vs `#/code/map`) without auto-running on startup.
+  useEffect(() => {
+    const req = Boolean(ioRequested);
+    if (req !== prevRequested.current) {
+      prevRequested.current = req;
+      setIoOpen(req);
+    }
+  }, [ioRequested]);
+
+  // Strictly on-demand load of the Inputs & Outputs map when the split pane is opened (never at startup).
+  useEffect(() => {
+    if (!ioOpen) return;
+    if (ioState.status === "ready" && ioReloadSeq === 0) return;
+    let live = true;
+    setIoState((prev) => ({ ...prev, status: "loading", error: null }));
+    footnote("code-map", "--root", root, "--depth", "0")
+      .then((data) => live && setIoState({ status: "ready", data }))
+      .catch((err) => live && setIoState({ status: "error", error: String(err) }));
+    return () => { live = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ioOpen, root, ioReloadSeq]);
+
+  const toggleIo = () => {
+    setIoOpen((open) => {
+      const next = !open;
+      onIoChange?.(next);
+      return next;
+    });
+  };
 
   const apply = () => {
     const { x, y, k } = view.current;
@@ -212,6 +282,12 @@ export default function CodeMap({ root, project }) {
   }, [root, at]);
 
   useEffect(() => { if (level.G) fit(); }, [level.G]);
+  useEffect(() => {
+    if (!level.G) return;
+    const raf = requestAnimationFrame(() => fit());
+    return () => cancelAnimationFrame(raf);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ioOpen]);
   useEffect(() => {
     const on = () => level.G && fit();
     addEventListener("resize", on);
@@ -281,6 +357,31 @@ export default function CodeMap({ root, project }) {
 
   const L = level.L;
   const node = sel && L?.nodes.find((n) => n.id === sel);
+  const activeScopeNode = node && (node.kind === "block" || node.kind === "file") ? node : null;
+  const activeScopeId = activeScopeNode && ioScoped ? activeScopeNode.id : null;
+  const filteredIo = useMemo(
+    () =>
+      filterIoMap(ioState.data, {
+        category: ioCat,
+        direction: ioDir,
+        query: ioQuery,
+        scopeId: activeScopeId,
+        engine,
+      }),
+    [ioState.data, ioCat, ioDir, ioQuery, activeScopeId, engine],
+  );
+  const focusCitation = (ev) => {
+    const cite = ev.cite || `${ev.path}:${ev.line}`;
+    const targetId = nodeIdForEvidence(ev.path, L?.nodes, engine);
+    if (targetId) {
+      setSel(targetId);
+      drawn.current?.cards[targetId]?.focus({ preventScroll: true });
+      setIoNotice(`Highlighted ${targetId} · ${cite}`);
+    } else {
+      setIoNotice(cite);
+    }
+    navigator?.clipboard?.writeText?.(cite).catch(() => {});
+  };
   const edgeTo = (id) => edges.find((x) => (x.from === sel && x.to === id) || (x.to === sel && x.from === id));
   const rows = (ids, color) =>
     ids.length === 0 ? <p className="hint">None.</p> : (
@@ -328,8 +429,18 @@ export default function CodeMap({ root, project }) {
             <FileCode2 size={13} strokeWidth={1.9} />{!engine && L && num(L.nodes.length)}
           </span>
         </div>
+        <button
+          type="button"
+          className={`cmap-io-toggle${ioOpen ? " on" : ""}`}
+          aria-pressed={ioOpen}
+          aria-controls={ioPanelId}
+          onClick={toggleIo}
+        >
+          <ArrowLeftRight size={13} strokeWidth={1.9} aria-hidden="true" />
+          <span>Inputs &amp; Outputs</span>
+        </button>
       </div>
-      <div className="cmap-main">
+      <div className={`cmap-main${ioOpen ? " io-open" : ""}`}>
         <div className="stage" ref={stage} aria-label={engine ? "Architecture map" : `Files of ${at.slice(6)}`} role="group"
           onPointerDown={(ev) => {
             if (ev.target.closest(".card, .zoom")) return;
@@ -385,8 +496,33 @@ export default function CodeMap({ root, project }) {
           {level.loading && <div className="overlay loading">Laying out…</div>}
           {level.error && <div className="overlay loading warn" role="alert">{level.error === "ENGINE_MISSING" ? "The Footnote engine was not found." : level.error}</div>}
         </div>
-        <aside className="cmap-panel" aria-label="Details">
-          {!L ? null : !node ? (
+        <aside
+          id={ioPanelId}
+          className={`cmap-panel${ioOpen ? " io-pane" : ""}`}
+          aria-label={ioOpen ? "Inputs and outputs map" : "Details"}
+          aria-busy={ioOpen && ioState.status === "loading" ? true : undefined}
+        >
+          {ioOpen ? (
+            <IoSplitPane
+              project={project}
+              ioState={ioState}
+              filtered={filteredIo}
+              category={ioCat}
+              setCategory={setIoCat}
+              direction={ioDir}
+              setDirection={setIoDir}
+              query={ioQuery}
+              setQuery={setIoQuery}
+              searchId={ioSearchId}
+              activeScopeNode={activeScopeNode}
+              ioScoped={ioScoped}
+              setIoScoped={setIoScoped}
+              notice={ioNotice}
+              onCite={focusCitation}
+              onRefresh={() => setIoReloadSeq((n) => n + 1)}
+              onClose={toggleIo}
+            />
+          ) : !L ? null : !node ? (
             <>
               <span className="eyebrow">{engine ? "Level 1 · blocks" : "Level 2 · files"}</span>
               <h2>{engine ? project : at.slice(6)}</h2>
@@ -447,7 +583,280 @@ export default function CodeMap({ root, project }) {
         </aside>
       </div>
       <div ref={measure} className="cmap-measure" aria-hidden="true" />
-      <div className="sr-only" aria-live="polite">{node ? `${node.title} selected. ${up.size} affected if it changes, relies on ${down.size}.` : ""}</div>
+      <div className="sr-only" aria-live="polite">
+        {ioNotice || (node ? `${node.title} selected. ${up.size} affected if it changes, relies on ${down.size}.` : "")}
+      </div>
+    </div>
+  );
+}
+
+function IoSplitPane({
+  project,
+  ioState,
+  filtered,
+  category,
+  setCategory,
+  direction,
+  setDirection,
+  query,
+  setQuery,
+  searchId,
+  activeScopeNode,
+  ioScoped,
+  setIoScoped,
+  notice,
+  onCite,
+  onRefresh,
+  onClose,
+}) {
+  const tablistRef = useRef(null);
+  const onCategoryKeyDown = (e) => {
+    const next = nextCategoryId(category, e.key);
+    if (!next) return;
+    e.preventDefault();
+    setCategory(next);
+    requestAnimationFrame(() => {
+      tablistRef.current?.querySelector(`[data-cat="${next}"]`)?.focus();
+    });
+  };
+  const hasFilters = Boolean(query.trim()) || direction !== "all" || category !== "all";
+
+  return (
+    <div className="io-wrap">
+      <div className="io-head">
+        <div>
+          <span className="eyebrow">On-demand I/O map</span>
+          <h2>Inputs &amp; Outputs</h2>
+        </div>
+        <div className="io-head-actions">
+          <button
+            type="button"
+            className="io-ic-btn"
+            onClick={onRefresh}
+            disabled={ioState.status === "loading"}
+            aria-label="Refresh inputs and outputs"
+            title="Refresh"
+          >
+            <RefreshCw size={13} strokeWidth={1.9} className={ioState.status === "loading" ? "spin" : ""} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="io-ic-btn"
+            onClick={onClose}
+            aria-label="Close inputs and outputs split pane"
+            title="Close split pane"
+          >
+            <X size={14} strokeWidth={1.9} aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+
+      {activeScopeNode && (
+        <div className="io-scope" role="group" aria-label="Scope">
+          <button
+            type="button"
+            className={ioScoped ? "on" : ""}
+            aria-pressed={ioScoped}
+            onClick={() => setIoScoped(true)}
+          >
+            In <span className="mono">{activeScopeNode.title}</span>
+          </button>
+          <button
+            type="button"
+            className={!ioScoped ? "on" : ""}
+            aria-pressed={!ioScoped}
+            onClick={() => setIoScoped(false)}
+          >
+            All of {project}
+          </button>
+        </div>
+      )}
+
+      {ioState.status === "loading" ? (
+        <div className="io-loading" role="status" aria-label="Scanning inputs and outputs">
+          <span className="io-skel w60" />
+          <span className="io-skel w90" />
+          <span className="io-skel w75" />
+          <span className="io-skel w85" />
+          <span className="io-skel w50" />
+        </div>
+      ) : ioState.status === "error" ? (
+        <div className="io-error" role="alert">
+          <p>{ioState.error === "ENGINE_MISSING" ? "The Footnote engine was not found." : ioState.error}</p>
+          <button type="button" className="primary" onClick={onRefresh}>Retry</button>
+        </div>
+      ) : (
+        <>
+          <div className="io-controls">
+            <div className="io-search">
+              <Search size={13} strokeWidth={1.9} aria-hidden="true" className="io-search-ic" />
+              <label htmlFor={searchId} className="sr-only">Filter inputs and outputs</label>
+              <input
+                id={searchId}
+                type="search"
+                className="io-input mono"
+                placeholder="Filter path, env, table, route…"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape" && query) {
+                    e.stopPropagation();
+                    setQuery("");
+                  }
+                }}
+                autoComplete="off"
+                spellCheck="false"
+              />
+              {query && (
+                <button type="button" className="io-clear" onClick={() => setQuery("")} aria-label="Clear filter">
+                  <X size={12} strokeWidth={2} aria-hidden="true" />
+                </button>
+              )}
+            </div>
+            <div className="io-dirs" role="group" aria-label="Direction">
+              {IO_DIRECTIONS.map((d) => (
+                <button
+                  key={d.id}
+                  type="button"
+                  className={direction === d.id ? "on" : ""}
+                  aria-pressed={direction === d.id}
+                  onClick={() => setDirection(d.id)}
+                >
+                  {d.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div
+            ref={tablistRef}
+            className="io-cats"
+            role="tablist"
+            aria-label="I/O categories"
+            onKeyDown={onCategoryKeyDown}
+          >
+            <button
+              type="button"
+              role="tab"
+              data-cat="all"
+              aria-selected={category === "all"}
+              tabIndex={category === "all" ? 0 : -1}
+              className={`io-cat${category === "all" ? " on" : ""}`}
+              onClick={() => setCategory("all")}
+            >
+              <span>All</span>
+              <span className="io-cnt">{num(filtered.counts.total)}</span>
+            </button>
+            {IO_CATEGORIES.map((c) => {
+              const Icon = IO_ICONS[c.id];
+              const selected = category === c.id;
+              return (
+                <button
+                  key={c.id}
+                  type="button"
+                  role="tab"
+                  data-cat={c.id}
+                  aria-selected={selected}
+                  tabIndex={selected ? 0 : -1}
+                  className={`io-cat${selected ? " on" : ""}`}
+                  onClick={() => setCategory(c.id)}
+                >
+                  <Icon size={12} strokeWidth={1.9} aria-hidden="true" />
+                  <span>{c.short}</span>
+                  <span className="io-cnt">{num(filtered.counts[c.id])}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="io-meta">
+            <span>
+              {num(filtered.visibleTotal)} item{filtered.visibleTotal === 1 ? "" : "s"}
+              {ioState.data?.files_scanned != null ? ` · ${num(ioState.data.files_scanned)} files scanned` : ""}
+              {ioState.data?.truncated ? " · bounded" : ""}
+            </span>
+            {notice && <span className="io-notice mono">{notice}</span>}
+          </div>
+
+          {filtered.visibleTotal === 0 ? (
+            <div className="io-empty">
+              {filtered.unscopedTotal === 0 ? (
+                <p className="hint">No static files, config, env vars, tables, or routes were detected in this repository.</p>
+              ) : activeScopeNode && ioScoped ? (
+                <>
+                  <p className="hint">No matching inputs or outputs in <code>{activeScopeNode.title}</code>.</p>
+                  <button type="button" className="io-reset" onClick={() => setIoScoped(false)}>
+                    Show whole project ({num(filtered.unscopedTotal)})
+                  </button>
+                </>
+              ) : (
+                <>
+                  <p className="hint">No entries match the current filter.</p>
+                  {hasFilters && (
+                    <button
+                      type="button"
+                      className="io-reset"
+                      onClick={() => {
+                        setCategory("all");
+                        setDirection("all");
+                        setQuery("");
+                      }}
+                    >
+                      Clear filters
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+          ) : (
+            <div className="io-sections" role="tabpanel" aria-label={category === "all" ? "All I/O categories" : category}>
+              {filtered.sections.map((sec) => {
+                if (category === "all" && sec.items.length === 0) return null;
+                const Icon = IO_ICONS[sec.id];
+                return (
+                  <section key={sec.id} className="io-sec" aria-label={sec.label}>
+                    <h3 className="io-sec-h">
+                      <Icon size={12} strokeWidth={1.9} aria-hidden="true" />
+                      <span>{sec.label}</span>
+                      <span className="io-cnt">{num(sec.items.length)}</span>
+                    </h3>
+                    <ul className="io-list">
+                      {sec.items.map((item) => (
+                        <li key={`${sec.id}:${item.name}`} className="io-item">
+                          <div className="io-item-top">
+                            <span className="io-name mono" title={item.name}>{item.name}</span>
+                            <span className={`io-dir d-${item.direction}`}>{directionLabel(item.direction)}</span>
+                          </div>
+                          {item.detail && <div className="io-detail">{item.detail}</div>}
+                          {item.evidence?.length > 0 && (
+                            <div className="io-cites">
+                              {item.evidence.map((ev) => {
+                                const cite = ev.cite || `${ev.path}:${ev.line}`;
+                                return (
+                                  <button
+                                    key={`${cite}:${ev.direction}`}
+                                    type="button"
+                                    className="io-cite mono"
+                                    onClick={() => onCite(ev)}
+                                    aria-label={`Locate ${cite} on map and copy citation`}
+                                    title={`Highlight on map & copy ${cite}`}
+                                  >
+                                    {cite}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  </section>
+                );
+              })}
+            </div>
+          )}
+        </>
+      )}
     </div>
   );
 }

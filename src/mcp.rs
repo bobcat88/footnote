@@ -1110,6 +1110,7 @@ fn dispatch(
                     "outline",
                     "unresolved",
                     "map",
+                    "io",
                     "stack",
                     "frame",
                 ],
@@ -1141,6 +1142,18 @@ fn dispatch(
                     )?;
                     crate::find::add_block_memories(&mut map);
                     Ok(map)
+                }
+                // On-demand inputs and outputs map (files, config, env vars, tables, routes) (#16).
+                "io" => {
+                    let db = app::code_db(&root).ok();
+                    footnote_code::io_map(
+                        db.as_deref(),
+                        &root,
+                        footnote_code::IoMapOptions {
+                            target,
+                            limit: number("limit", 200, footnote_code::DEFAULT_IO_LIMIT as u64)?,
+                        },
+                    )
                 }
                 // The libraries the project uses, from manifests, else imports; reports the difference from the recorded
                 // stack but records nothing (recording is `footnote stack` on the command line).
@@ -2764,11 +2777,11 @@ fn tool_definitions() -> Value {
     if let Some(list) = tools.as_array_mut() {
         list.push(json!({
             "name": "footnote_code",
-            "description": "Read-only code graph. op: read (graph-first: symbol body+callers+callees, large-file outline, or path:a-b slice), symbol (defs, callers, callees), impact, outline (file), unresolved, map (blocks), stack, frame.",
+            "description": "Read-only code graph. op: read (symbol body+callers+callees, large-file outline, or path:a-b), symbol, impact, outline, unresolved, map (blocks), io (files/config/env/tables/routes), stack, frame.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "op": {"type": "string", "enum": ["symbol", "read", "impact", "outline", "unresolved", "map", "stack", "frame"], "default": "symbol"},
+                    "op": {"type": "string", "enum": ["symbol", "read", "impact", "outline", "unresolved", "map", "io", "stack", "frame"], "default": "symbol"},
                     "target": {"type": "string", "description": "Symbol, file, path:a-b slice, or block."},
                     "body": {"type": "boolean", "description": "Include guarded def source (<=150 lines)."},
                     "targeted": {"type": "boolean", "description": "Definition previews and cross-file links for op=symbol. Separate from body."},
