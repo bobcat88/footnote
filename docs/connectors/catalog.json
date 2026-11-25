@@ -21,12 +21,12 @@
       "runtime": {
         "transport": "stdio",
         "requires": "Node.js 24 or later",
-        "dependencies": "five direct, in semver ranges (@modelcontextprotocol/server ^2.3.1, @modelcontextprotocol/node ^2.1.1, zod ^4.2.0, diff ^8.0.3, minimatch ^11.0.4); 12 packages installed on 2026-11-25"
+        "dependencies": "five direct, in semver ranges (@modelcontextprotocol/server ^2.3.1, @modelcontextprotocol/node ^2.1.1, zod ^4.2.0, diff ^8.0.3, minimatch ^11.0.4), resolved once when npx first installs into <npm cache>/_npx/<hash> and kept there; 12 packages installed on 2026-11-25"
       },
       "permissions": {
         "files": "read the folders given on the command line and what is inside them; --confine-roots keeps a client's MCP Roots inside them (without it, a 2025-era client that supports Roots replaces them); on Windows a local process that can write inside a shared folder can redirect a read outside it with a junction",
         "writes": "none through the connector: --read-only withholds every tool that changes files; the client's own tools (Claude Code Write, Edit, Bash; Codex shell) follow the client's permissions",
-        "network": "none while it runs; npx downloads the package once",
+        "network": "none on stdio: the package's only network code is an HTTP server for --transport streamable-http, which these commands do not pass (dependencies not read); npx downloads the package on the first start",
         "credentials": "none"
       },
       "tools": [
@@ -56,7 +56,8 @@
         },
         "codex": {
           "enable": [
-            "codex mcp add fs-readonly -- npx -y @modelcontextprotocol/server-filesystem@2.4.0 --read-only --confine-roots <folder>"
+            "codex mcp add fs-readonly -- npx -y @modelcontextprotocol/server-filesystem@2.4.0 --read-only --confine-roots <folder>",
+            "codex mcp add fs-readonly -- cmd /c npx -y @modelcontextprotocol/server-filesystem@2.4.0 --read-only --confine-roots <folder>"
           ],
           "verify": [
             "codex mcp get fs-readonly"
@@ -78,17 +79,18 @@
         "tools_listed": 10,
         "tools_list_bytes": 12169,
         "model_facing_bytes": 8460,
+        "evidence": "saved outputs 00-18 of the 2026-11-25 run with both flags, kept by the maintainer outside the repository (they hold local paths)",
         "checked": [
-          "claude-code: add (Windows command, --read-only without --confine-roots), claude mcp list and get: connected, remove",
-          "codex: add (--read-only without --confine-roots), codex mcp list and get: listed and enabled, remove",
-          "Inspector, --read-only: tools/list, read_text_file on a test file, write_file refused as not found",
-          "Inspector, --read-only --confine-roots: list_allowed_directories answers the test folder"
+          "claude-code: Windows enable command with --read-only --confine-roots added, claude mcp list and get Connected, removed, list empty (outputs 01-05)",
+          "codex: both enable forms (npx, cmd /c npx) added, codex mcp get shows both flags, removed, list empty; the server was not started (outputs 06-12)",
+          "Inspector 2.16.0 with both flags: tools/list gives the ten tools, list_allowed_directories only the test folder, read_text_file the file, write_file tool_not_found and no new file (outputs 13-17)",
+          "the account's own Claude Code and Codex configs do not name fs-readonly (output 18)",
+          "the registry's dist.integrity and the npx package-lock.json integrity equal source.integrity"
         ],
         "gaps": [
-          "both clients: the steps inside an agent session (tool list, list_allowed_directories, read and write); a fresh profile has no sign-in",
-          "both clients: the enable commands with --confine-roots; the client runs used --read-only only",
-          "--confine-roots against a client that sends MCP Roots; the Inspector sends none",
-          "codex: starting the server; codex mcp list and get do not start it, and on Windows npx is a .cmd script",
+          "both clients: the steps inside a signed-in agent session (tool list through /mcp, list_allowed_directories, a read and a write through the agent)",
+          "codex: starting the server; codex mcp add and get do not start it, so which Windows form Codex needs is not known",
+          "--confine-roots against a client that sends a real root; the Inspector answered roots/list with no valid root",
           "macOS and Linux"
         ]
       }
