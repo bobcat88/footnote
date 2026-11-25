@@ -5,6 +5,68 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.11.0 - 2026-11-25
+
+Upgrades Footnote's Antigravity CLI lean mode with Code Graph read/search interception, unchanged-file re-read guards,
+a single cross-channel hook + MCP turn budget with shared shown-log deduplication, and opt-in Lean B write-less controls
+in the launcher — while extracting digital PDFs over 200× faster natively via PDFium and moving personal encryption to a
+pure-Rust SQLCipher provider.
+
+### New
+
+- **Antigravity lean mode & re-read guard** (#65, #569): intercepts `read_file` and `view_file` whole-file reads of
+  indexed code files (`>= 500` lines) with Code Graph outlines, caps unindexed oversized reads, blocks identical repeat
+  reads within 20 steps unless modified, and nudges `grep_search` toward `footnote_code` across `footnote install --lean`.
+- **Unified hook + MCP turn budget & shared shown-log** (#60, #242): merges all hook injections under one hard byte
+  ceiling (`TurnAllocator` with cache-stable section order and quantitative push-or-pull pointers, `-57.1%` at
+  `SessionStart` in replay) and shares `"already shown"` state automatically across parent-process and resident daemon
+  MCP sessions (`0` repeat deliveries).
+- **Opt-in Lean B rules & Launcher effort pictogram** (#45, #119): finalizes Lean B write-less rules (`memory.lean_rules`,
+  opt-in off by default, durable prose untouched across `off`/`lite`/`full`) backed by a 126-call Haiku benchmark, and
+  adds an Experimental Lean B card on the Launcher Usage screen pairing a toggle with a clickable animated 4-bar effort
+  pictogram and company policy locks.
+- **MCP surface benchmark & joined recall completion** (#61, #512): retains the 8-tool MCP menu (`3,979 B <= 5,000 B`)
+  with zero added round trips, wires `footnote_recall(all: true)` into the shared shown-log, and closes line-range,
+  trailing punctuation, and backticked `#NNN` anchor gaps (`48.8%` anchored coverage on isolated snapshot backfill).
+- **Pure-Rust SQLCipher encryption backend** (#104, ADR 0003): compiles SQLCipher v4 (`footnote-sqlcipher-rust` over
+  `ring`, `aes`, `cbc`, and `getrandom`) with zero OpenSSL, Perl, or NASM dependencies on Windows and Linux.
+- **Graph-first code reads & pre-edit guards** (#46): adds `footnote_code(op="read")` returning bounded symbol bodies,
+  callers, callees, and `outline_first` for large files with repo containment and reparse-point checks (`-93.5%`
+  pre-edit tokens and `-63.0%` turns across the 8-task `LEAN-C1` suite).
+- **On-demand Code Inputs & Outputs map & split view** (#16): extracts project files, config keys, environment
+  variables, SQL tables/views, and HTTP/CLI/IPC routes with `path:line` citations via `footnote code-io` and a Launcher
+  Code Map split panel.
+- **Diff impact, branch switch cues & error fix recall** (#84, #85, #88): `footnote code-impact --diff` summarizes
+  affected callers, tests, and locked memories before commits; branch/worktree transitions surface newly relevant
+  decisions without spawning `git.exe`; failed shell/build commands fingerprint error codes and tests for instant `< 20 ms`
+  fix recall.
+- **Context packs, stale-anchor sweeper & save supersession hints** (#82, #83, #86): `footnote pack` builds deterministic
+  `1–2 KB` handoff packets; `memory-clean --stale-anchors` flags renamed or deleted targets with reversible fix/archive
+  commands; `footnote_remember` surfaces same-scope `possible_supersedes` candidates at cosine `> 0.80`.
+- **Launcher Quick Palette, Skills workbench & curated catalog** (#41, #59, #87): adds an opt-in global
+  `Ctrl+Shift+Space` Quick Palette for instant search and 1-line capture, Skills review provenance/split workbench/busy
+  states, and a SHA-256-verified catalog index (`skills/catalog.json`) across all 23 curated skills.
+
+### Faster and smaller
+
+- **212×–282× faster digital PDF extraction** (#109, `LIB-46`): dynamic `pdfium-render` extracts digital PDFs in
+  `0.529–0.707 ms` p50 with zero Python spawns (handling `/Rotate 90`, Form XObjects, and French accents), fails closed
+  on encrypted/malformed files in `< 0.01 ms`, and escalates only `< 80`-char or `>= 25%` image pages to OCR.
+- **Global content-addressed embedding cache** (#77, `INF-32`): bounded `256 MiB` WAL cache (`embed-cache.db`) skips
+  redundant re-embedding (`44.2%` reduction on simulated Sphinx upgrades, up to `100%` across matching worktrees) while
+  excluding `personal` and encrypted records.
+- **French & bilingual lexical search** (#79, `LIB-45`): strips 13 French elision prefixes (`footnote_subword_v2`),
+  raising `Alloprof FR` (`+0.0181` lexical / `+0.0083` hybrid nDCG@10) and `mix-fr-en` (`+0.0124` / `+0.0039`) while
+  shrinking Tantivy disk size and lowering lexical latency (`−5.7% to −11.9%`).
+- **Pre-registered search & GPU evaluations** (#76, #80, #81): recorded Vulkan multi-chunk batching (`INF-31`, kept
+  `seqs = 1`), ADR 0006 INT8 cross-encoder reranker evaluation, and the frozen 150-query FR/EN memory baseline (`MEM-31`).
+
+### Fixed
+
+- Drains `{app}\\footnote.exe` before Inno Setup removes bundled DLLs on Windows uninstall/reinstall (#98).
+- Upgraded `sha2` to `0.11.1` and simplified hex formatting (#99).
+- Skips gracefully in the ignored PPR test when optional `footnote-lab` data is absent (#92).
+
 ## 0.10.0 - 2026-11-25
 
 The tray launcher frees WebView2 when closed (cutting idle tray RAM by over 95 %), Office documents extract natively in

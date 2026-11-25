@@ -111,6 +111,7 @@ Design pass selected D1's structure for the full window and D2's lenses for the 
   more are the viewer's choice since 22 Nov 2026 (see the glass rework below).
 - **Motion:** full window subtle (160 ms, transform and opacity only); mini mode lively (the lenses and data flow); nothing moves
   under reduced motion.
+- **Pictogram-first actions (25 Nov 2026):** whenever clarity holds, favor compact, clickable, subtly animated pictograms (such as `.stat` / `.stat-ic` tiles and signal-bar effort pictograms with inactive bars greyed out) over text buttons, verbose labels, or complex dropdown selectors, always paired with tooltips, screen-reader labels, and `prefers-reduced-motion` fallbacks.
 - **Code views, by zoom level:** architecture map (blocks with import counts and outside services as dashed nodes: the inputs and
   outputs), then a block's files, then one symbol's callers and callees. Never the whole graph at once; the full "hairball" only
   as ambient decoration in mini mode.
