@@ -196,6 +196,63 @@ const codeMapSrc = {
   ],
 };
 
+// `code-map --root D:/work/atlas-api --depth 0`: on-demand Inputs & Outputs map (#16).
+const codeIo = {
+  root: "D:/work/atlas-api",
+  indexed: true,
+  target: null,
+  limit: 50,
+  files_scanned: 44,
+  files_total: 44,
+  files_skipped: 0,
+  truncated: false,
+  counts: { files: 2, config: 3, env_vars: 3, tables: 3, routes: 4, total: 15 },
+  files: [
+    { name: "data/orders-export.csv", direction: "output", detail: "write", occurrences: 1,
+      evidence: [{ path: "src/jobs/export.rs", line: 48, cite: "src/jobs/export.rs:48", direction: "output" }] },
+    { name: "templates/invoice.html", direction: "input", detail: "read", occurrences: 1,
+      evidence: [{ path: "src/routes/invoices.rs", line: 29, cite: "src/routes/invoices.rs:29", direction: "input" }] },
+  ],
+  config: [
+    { name: "Cargo.toml", direction: "input", detail: "config_file", occurrences: 1,
+      evidence: [{ path: "Cargo.toml", line: 1, cite: "Cargo.toml:1", direction: "input" }] },
+    { name: "config/atlas.toml", direction: "input", detail: "config_file", occurrences: 2,
+      evidence: [{ path: "config/atlas.toml", line: 1, cite: "config/atlas.toml:1", direction: "input" },
+        { path: "src/config.rs", line: 14, cite: "src/config.rs:14", direction: "input" }] },
+    { name: "pagination.page_size", direction: "input", detail: "config_key", occurrences: 1,
+      evidence: [{ path: "src/config.rs", line: 33, cite: "src/config.rs:33", direction: "input" }] },
+  ],
+  env_vars: [
+    { name: "ATLAS_BIND_ADDR", direction: "input", detail: "env", occurrences: 1,
+      evidence: [{ path: "src/main.rs", line: 12, cite: "src/main.rs:12", direction: "input" }] },
+    { name: "DATABASE_URL", direction: "input", detail: "env", occurrences: 2,
+      evidence: [{ path: "crates/store/src/orders.rs", line: 19, cite: "crates/store/src/orders.rs:19", direction: "input" },
+        { path: "src/config.rs", line: 21, cite: "src/config.rs:21", direction: "input" }] },
+    { name: "REDIS_URL", direction: "input", detail: "env", occurrences: 1,
+      evidence: [{ path: "crates/jobs/src/retry.rs", line: 8, cite: "crates/jobs/src/retry.rs:8", direction: "input" }] },
+  ],
+  tables: [
+    { name: "active_orders", direction: "both", detail: "view", occurrences: 2,
+      evidence: [{ path: "crates/store/src/orders.rs", line: 44, cite: "crates/store/src/orders.rs:44", direction: "input" },
+        { path: "crates/store/src/schema.sql", line: 18, cite: "crates/store/src/schema.sql:18", direction: "output" }] },
+    { name: "invoices", direction: "input", detail: "table", occurrences: 1,
+      evidence: [{ path: "src/routes/invoices.rs", line: 41, cite: "src/routes/invoices.rs:41", direction: "input" }] },
+    { name: "orders", direction: "both", detail: "table", occurrences: 3,
+      evidence: [{ path: "crates/store/src/orders.rs", line: 25, cite: "crates/store/src/orders.rs:25", direction: "output" },
+        { path: "crates/store/src/orders.rs", line: 61, cite: "crates/store/src/orders.rs:61", direction: "input" }] },
+  ],
+  routes: [
+    { name: "GET /v1/invoices", direction: "input", detail: "http:GET", occurrences: 1,
+      evidence: [{ path: "src/routes/invoices.rs", line: 14, cite: "src/routes/invoices.rs:14", direction: "input" }] },
+    { name: "GET /v1/orders", direction: "input", detail: "http:GET", occurrences: 1,
+      evidence: [{ path: "src/routes/orders.rs", line: 18, cite: "src/routes/orders.rs:18", direction: "input" }] },
+    { name: "POST /v1/orders", direction: "input", detail: "http:POST", occurrences: 1,
+      evidence: [{ path: "src/routes/orders.rs", line: 34, cite: "src/routes/orders.rs:34", direction: "input" }] },
+    { name: "cli:export-orders", direction: "input", detail: "cli", occurrences: 1,
+      evidence: [{ path: "src/app.rs", line: 27, cite: "src/app.rs:27", direction: "input" }] },
+  ],
+};
+
 const code = {
   root: "D:/work/atlas-api", origin: "compiler", stale: [],
   symbols: [{
@@ -369,7 +426,7 @@ const docsList = { docs: [
   ...(prog ? { state: idle ?? "embedding", done: prog[0], total: prog[1] } : { state: "ready" }) })), paused: false, effort: "medium" };
 
 export const fixtures = {
-  ok: { status, projects, activity, "models list": models, "models import": { imported: true, name: "embeddinggemma-300m-q8_0", note: "`footnote models use embeddinggemma-300m-q8_0` makes Footnote Memory use it; its vectors are computed at the next session start. It uses the embeddinggemma family's query and passage prefixes. Its licence is unknown: check the model card before use at work." }, "code-map": codeMap, "code-map --root D:/work/atlas-api --block src": codeMapSrc, "code-impact": codeImpact, code, usage, "config set": {},
+  ok: { status, projects, activity, "models list": models, "models import": { imported: true, name: "embeddinggemma-300m-q8_0", note: "`footnote models use embeddinggemma-300m-q8_0` makes Footnote Memory use it; its vectors are computed at the next session start. It uses the embeddinggemma family's query and passage prefixes. Its licence is unknown: check the model card before use at work." }, "code-map": codeMap, "code-map --root D:/work/atlas-api --block src": codeMapSrc, "code-map --root D:/work/atlas-api --depth 0": codeIo, "code-map --root D:/work/ledger-sync --depth 0": { ...codeIo, root: "D:/work/ledger-sync" }, "code-impact": codeImpact, code, usage, "config set": {},
     options: options(), "agent-ask": { queued: true, agent: "claude", session: "3f2a1b9c-77aa-4e0b-9d51-0c2e6a1f8b47", delivery: "next-turn" }, "agent-commit": { agent: "claude", before: 4, uncommitted: 0, unpushed: 0, said: "Committed 2 commits (feat: sync retries; docs: README). Pushed main to origin. Left nothing." }, "projects add": { added: true, name: "shop-api", path: "D:/work/shop-api" }, "projects ignore": { ignored: true }, "projects unignore": { ignored: false }, "install --memory": { installed: true },
     "update --check": { installed: "0.1.0-alpha.3", latest: "0.1.0-alpha.4", newer: true, installer: "Footnote-Setup-0.1.0-alpha.4-x64.exe",
       published_at: new Date(Date.now() - 51 * 60000).toISOString(),

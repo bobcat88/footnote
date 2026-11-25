@@ -2,9 +2,11 @@
 //! (`rust-analyzer scip` for Rust); Footnote keeps the project's definitions, references and who calls whom in one SQLite file.
 //! Every edge says how it was made (`origin`: `compiler` here); the tree-sitter pass for other languages comes later.
 pub mod deep;
+pub mod io_map;
 pub mod read;
 pub mod scip;
 mod ts;
+pub use io_map::{DEFAULT_IO_LIMIT, IoMapOptions, MAX_IO_FILES, MAX_IO_LIMIT, io_map};
 pub use read::{
     BodyMode, BoundedSlice, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_BODY_LINES,
     DEFAULT_OUTLINE_FIRST_LINES, DEFAULT_OUTLINE_LIMIT, GraphReadStats, GuardReason, GuardedFile,

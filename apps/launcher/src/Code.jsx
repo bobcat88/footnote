@@ -35,9 +35,23 @@ export default function Code({ projects, view, go }) {
         ) : (
           <b>{project.name}</b>
         )}
-        <Tabs value={view} options={[["map", "Architecture"], ["layers", "Layers"], ["symbol", "Symbol"]]} onChange={go} label="Code view" />
+        <Tabs value={view || "map"} options={[["map", "Architecture"], ["io", "Inputs & Outputs"], ["layers", "Layers"], ["symbol", "Symbol"]]} onChange={go} label="Code view" />
       </div>
-      {view === "symbol" ? <Symbol root={project.path} key={project.path} /> : view === "layers" ? <Layers root={project.path} key={project.path} /> : <CodeMap root={project.path} project={project.name} key={project.path} />}
+      {view === "symbol" ? (
+        <Symbol root={project.path} key={project.path} />
+      ) : view === "layers" ? (
+        <Layers root={project.path} key={project.path} />
+      ) : (
+        <CodeMap
+          root={project.path}
+          project={project.name}
+          key={project.path}
+          ioRequested={view === "io"}
+          onIoChange={(open) => {
+            if (!open && view === "io") go("map");
+          }}
+        />
+      )}
     </div>
   );
 }

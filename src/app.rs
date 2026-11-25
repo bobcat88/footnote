@@ -613,12 +613,33 @@ enum Action {
         /// Project folder indexed with `code-index`.
         #[arg(long, default_value = ".")]
         root: PathBuf,
-        /// How many folders deep a block goes (`crates/code` is 2).
+        /// How many folders deep a block goes (`crates/code` is 2; `0` returns the on-demand I/O map).
         #[arg(long, default_value_t = 2)]
         depth: usize,
         /// Only the files under this folder (a block's name, e.g. `src`), each file its own block.
         #[arg(long)]
         block: Option<String>,
+        /// Return the on-demand Inputs and Outputs map (files, config, env vars, tables, routes) instead of blocks.
+        #[arg(long)]
+        io: bool,
+    },
+    /// Footnote Code: on-demand inputs and outputs map (files, config, env vars, SQL tables/views, HTTP/CLI routes)
+    /// with exact repo-relative `path:line` evidence citations (#16).
+    #[cfg(feature = "code")]
+    CodeIo {
+        /// Project folder (indexed or unindexed).
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Optional repo-relative file path, folder/block prefix, or indexed symbol name to narrow the map.
+        #[arg(long)]
+        target: Option<String>,
+        /// Maximum items returned per category (1..=200).
+        #[arg(
+            long,
+            default_value_t = footnote_code::DEFAULT_IO_LIMIT as u16,
+            value_parser = clap::value_parser!(u16).range(1..=200)
+        )]
+        limit: u16,
     },
     /// Footnote Code: a symbol's signature, place, callers and callees, from the compiler's index.
     #[cfg(feature = "code")]
@@ -1288,10 +1309,44 @@ fn execute(cli: Cli) -> Result<Value> {
             return Ok(out);
         }
         #[cfg(feature = "code")]
-        Action::CodeMap { root, depth, block } => {
+        Action::CodeMap {
+            root,
+            depth,
+            block,
+            io,
+        } => {
+            if *io || *depth == 0 {
+                let abs = canonical(root)?;
+                let db = code_db(root).ok();
+                return footnote_code::io_map(
+                    db.as_deref(),
+                    &abs,
+                    footnote_code::IoMapOptions {
+                        target: block.clone(),
+                        limit: footnote_code::DEFAULT_IO_LIMIT,
+                    },
+                );
+            }
             let mut map = footnote_code::map(&code_db(root)?, (*depth).max(1), block.as_deref())?;
             crate::find::add_block_memories(&mut map);
             return Ok(map);
+        }
+        #[cfg(feature = "code")]
+        Action::CodeIo {
+            root,
+            target,
+            limit,
+        } => {
+            let abs = canonical(root)?;
+            let db = code_db(root).ok();
+            return footnote_code::io_map(
+                db.as_deref(),
+                &abs,
+                footnote_code::IoMapOptions {
+                    target: target.clone(),
+                    limit: usize::from(*limit),
+                },
+            );
         }
         #[cfg(feature = "code")]
         Action::Stack {
@@ -2063,6 +2118,7 @@ fn execute(cli: Cli) -> Result<Value> {
         Action::CodeIndex { .. }
         | Action::Code { .. }
         | Action::CodeMap { .. }
+        | Action::CodeIo { .. }
         | Action::CodeImpact { .. }
         | Action::CodeUnresolved { .. }
         | Action::Stack { .. }
@@ -2445,6 +2501,8 @@ fn action_name(a: &Action) -> &'static str {
         Action::Frame { .. } => "frame",
         #[cfg(feature = "code")]
         Action::CodeMap { .. } => "code-map",
+        #[cfg(feature = "code")]
+        Action::CodeIo { .. } => "code-io",
         Action::Options => "options",
         Action::Status => "status",
         #[cfg(feature = "library")]
