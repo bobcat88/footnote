@@ -1047,13 +1047,16 @@ fn pack_recall_save_and_stop_loop_match_the_existing_contract() {
             .is_u64()
     );
     // Short SHA-256 prefix of the last seen git branch/worktree state (#88): hash only, never branch text.
-    let branch_hash = st.as_object_mut().unwrap().remove("branch_hash").unwrap();
-    assert!(
-        branch_hash
-            .as_str()
-            .is_some_and(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit())),
-        "{branch_hash}"
-    );
+    // Present when `read_repo` parses `.git` directly; absent when `.git/config` falls back to `Repo::AskGit`
+    // (for example, `includeIf` credentials injected by `actions/checkout` in CI).
+    if let Some(branch_hash) = st.as_object_mut().unwrap().remove("branch_hash") {
+        assert!(
+            branch_hash
+                .as_str()
+                .is_some_and(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit())),
+            "{branch_hash}"
+        );
+    }
     assert_eq!(
         st,
         json!({"turns":3,"asked_at":3,"embed":false,"handoff_asked":false})
