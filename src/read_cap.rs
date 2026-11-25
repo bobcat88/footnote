@@ -31,8 +31,11 @@ const EDGE: u64 = 64 * 1024;
 const COUNT_MAX: u64 = 64 * 1024 * 1024;
 /// A transcript larger than this is not scanned for the user's prompts; the read then passes.
 const TRANSCRIPT_MAX: u64 = 64 * 1024 * 1024;
-/// `Read` handles these itself (images, PDFs, notebooks).
-const EXEMPT_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "pdf", "ipynb"];
+/// `Read` / `read_file` handle these themselves (images, PDFs, notebooks, audio, video).
+const EXEMPT_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg", "pdf", "ipynb", "mp4", "webm", "mov",
+    "mp3", "wav", "ogg", "flac",
+];
 
 struct Sample {
     lines: Option<usize>,
@@ -40,14 +43,65 @@ struct Sample {
     tail: Vec<String>,
 }
 
-/// The reason to deny a whole-file Claude Code `Read`, or `None` to let it through. Call it after the graph-first outline:
-/// an indexed file gets its outline, and only what the graph left gets this.
+fn is_antigravity(event: &Value) -> bool {
+    event.get("toolCall").is_some()
+        || event.get("conversationId").is_some()
+        || event.get("hookEventName").is_some()
+        || event.get("workspacePaths").is_some()
+}
+
+fn event_cwd(event: &Value) -> Option<&Path> {
+    ["cwd", "workspaceRoot"]
+        .into_iter()
+        .filter_map(|k| event[k].as_str())
+        .find(|s| !s.is_empty())
+        .or_else(|| {
+            event["workspacePaths"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .map(Path::new)
+}
+
+/// The reason to deny a whole-file Claude Code `Read` or Antigravity `read_file`/`view_file`, or `None` to let it through.
+/// Call it after the graph-first outline: an indexed file gets its outline, and only what the graph left gets this.
 pub(crate) fn cap_instead(event: &Value) -> Option<String> {
-    let input = event["tool_input"].as_object()?;
-    if input.contains_key("offset") || input.contains_key("limit") {
+    let input = event
+        .get("tool_input")
+        .or_else(|| event.get("toolInput"))
+        .or_else(|| event.get("toolCall").and_then(|tc| tc.get("args")))
+        .and_then(Value::as_object)?;
+    let has_slice = [
+        "offset",
+        "limit",
+        "StartLine",
+        "EndLine",
+        "ByteOffset",
+        "start_line",
+        "end_line",
+    ]
+    .iter()
+    .any(|k| input.get(*k).is_some_and(|v| !v.is_null()));
+    if has_slice {
         return None;
     }
-    let file = Path::new(input.get("file_path")?.as_str()?);
+    let raw_path = ["file_path", "Path", "path", "AbsolutePath"]
+        .iter()
+        .filter_map(|k| input.get(*k).and_then(Value::as_str))
+        .find(|s| !s.is_empty())?;
+    let path_buf = {
+        let p = Path::new(raw_path);
+        if p.is_relative()
+            && let Some(cwd) = event_cwd(event)
+        {
+            cwd.join(p)
+        } else {
+            p.to_path_buf()
+        }
+    };
+    let file = path_buf.as_path();
     let ext = file
         .extension()
         .and_then(|e| e.to_str())
@@ -108,21 +162,37 @@ pub(crate) fn cap_instead(event: &Value) -> Option<String> {
         reason.push_str("\nLast lines:\n");
         reason.push_str(&last.join("\n"));
     }
-    reason.push_str(
-        "\nRead it again with offset and limit for the part you need, or search it with Grep.",
-    );
+    if is_antigravity(event) {
+        reason.push_str(
+            "\nRead it again with StartLine and EndLine for the part you need, or search it with grep_search / run_command.",
+        );
+    } else {
+        reason.push_str(
+            "\nRead it again with offset and limit for the part you need, or search it with Grep.",
+        );
+    }
     Some(reason)
 }
 
 /// Whether the session's transcript holds a prompt that names this file (its path or its file name) or an attachment of
 /// it. `None` when that cannot be told (no transcript, unreadable, too large).
 fn user_named(event: &Value, file: &Path) -> Option<bool> {
-    let transcript = Path::new(event["transcript_path"].as_str()?);
+    let want = normal(&file.to_string_lossy());
+    let base = want.rsplit('/').next().filter(|b| !b.is_empty())?;
+    if let Some(last_input) = event["lastUserInput"].as_str() {
+        let folded = normal(last_input);
+        if folded.contains(&want) || folded.contains(base) {
+            return Some(true);
+        }
+    }
+    let transcript = event["transcript_path"]
+        .as_str()
+        .or_else(|| event["transcriptPath"].as_str())
+        .filter(|s| !s.is_empty())
+        .map(Path::new)?;
     if fs::metadata(transcript).ok()?.len() > TRANSCRIPT_MAX {
         return None;
     }
-    let want = normal(&file.to_string_lossy());
-    let base = want.rsplit('/').next().filter(|b| !b.is_empty())?;
     let raw = String::from_utf8_lossy(&fs::read(transcript).ok()?).into_owned();
     // ASCII lowercasing keeps every line boundary, so the rows can be matched without parsing each of them.
     let lower = raw.to_ascii_lowercase();
@@ -140,6 +210,10 @@ fn user_named(event: &Value, file: &Path) -> Option<bool> {
                     let t = normal(&t);
                     t.contains(&want) || t.contains(base)
                 }),
+            Some("USER_INPUT") => row["content"].as_str().is_some_and(|t| {
+                let t = normal(t);
+                t.contains(&want) || t.contains(base)
+            }),
             Some("attachment") if row["attachment"]["type"] == "file" => {
                 let a = &row["attachment"];
                 [&a["filename"], &a["content"]["file"]["filePath"]]
@@ -440,5 +514,78 @@ mod tests {
         let f = Fixture::new();
         let path = f.file("blob.bin", &vec![0u8; 300 * 1024]);
         assert_eq!(cap_instead(&f.event(json!({"file_path": path}))), None);
+    }
+
+    #[test]
+    fn antigravity_read_file_caps_huge_unindexed_files_and_respects_slices_and_user_prompts() {
+        let f = Fixture::new();
+        let path = f.file("server.log", &numbered_lines(2500));
+        let transcript = f.dir.path().join("agy-transcript.jsonl");
+        fs::write(
+            &transcript,
+            json!({"type": "USER_INPUT", "content": "Check why the deployment failed"}).to_string(),
+        )
+        .unwrap();
+
+        let agy_event = |args: Value, last_input: &str| {
+            json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": "conv-agy-1",
+                "transcriptPath": transcript,
+                "lastUserInput": last_input,
+                "toolCall": {
+                    "id": "t1",
+                    "name": "read_file",
+                    "args": args,
+                }
+            })
+        };
+
+        // Whole-file read of huge unindexed file gets Antigravity StartLine/EndLine guidance.
+        let reason = cap_instead(&agy_event(json!({"Path": path}), "Check why it failed")).unwrap();
+        assert!(reason.contains("2500 lines"), "{reason}");
+        assert!(reason.contains("StartLine and EndLine"), "{reason}");
+        assert!(!reason.contains("offset and limit"), "{reason}");
+
+        // Explicit StartLine or EndLine slice always passes through.
+        assert_eq!(
+            cap_instead(&agy_event(
+                json!({"Path": path, "StartLine": 1, "EndLine": 100}),
+                "Check why it failed",
+            )),
+            None
+        );
+
+        // Named in lastUserInput passes through.
+        assert_eq!(
+            cap_instead(&agy_event(
+                json!({"Path": path}),
+                "Please inspect server.log completely",
+            )),
+            None
+        );
+
+        // Named in Antigravity transcript USER_INPUT row passes through.
+        let transcript_named = f.dir.path().join("agy-named.jsonl");
+        fs::write(
+            &transcript_named,
+            json!({"type": "USER_INPUT", "content": "Look at server.log"}).to_string(),
+        )
+        .unwrap();
+        let ev_named = json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-agy-1",
+            "transcriptPath": transcript_named,
+            "toolCall": {"name": "read_file", "args": {"Path": path}}
+        });
+        assert_eq!(cap_instead(&ev_named), None);
+
+        // Missing transcript fails open.
+        let ev_no_tx = json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-agy-1",
+            "toolCall": {"name": "read_file", "args": {"Path": path}}
+        });
+        assert_eq!(cap_instead(&ev_no_tx), None);
     }
 }

@@ -903,11 +903,18 @@ pub fn lean(dry_run: bool, remove_rtk: bool) -> Result<Value> {
     for (agent, cfg) in antigravity_config_dirs(&home) {
         let hooks = cfg.join("hooks.json");
         // Antigravity tool hooks (`PreToolUse`, `PostToolUse`) require grouped `{matcher, hooks}` entries.
+        // Keep `run_command` as the first group and add a disjoint file/search matcher group (#65).
         let desired = json!({
-            "PreToolUse": [{
-                "matcher": "run_command",
-                "hooks": [{"type": "command", "command": command, "timeout": 5}],
-            }],
+            "PreToolUse": [
+                {
+                    "matcher": "run_command",
+                    "hooks": [{"type": "command", "command": command, "timeout": 5}],
+                },
+                {
+                    "matcher": "read_file|view_file|edit_file|write_file|grep_search",
+                    "hooks": [{"type": "command", "command": command, "timeout": 5}],
+                },
+            ],
         });
         let st = merge_json(&hooks, dry_run, |root| {
             if root.get(LEAN_SERVER) == Some(&desired) {
