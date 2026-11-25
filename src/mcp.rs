@@ -886,6 +886,10 @@ fn dispatch(
         let found = joined_find(db, args, session_project)?;
         return Ok(compact_find(found, args));
     }
+    // Lightweight read-only context packet helper (#83); omitted from tools/list to keep schema overhead flat.
+    if name == "footnote_pack" {
+        return pack_tool(db, args, session_project);
+    }
     let product = product_of(db, name);
     ensure!(
         switched_on(product),
@@ -1140,6 +1144,32 @@ fn dispatch(
         }
         other => bail!("unknown tool: {other}"),
     }
+}
+
+/// Read-only context packet helper (`footnote_pack`, #83): bounded `1-2 KB` deterministic
+/// packet combining anchored memories, locked decisions, target code graph slice, and files.
+fn pack_tool(db: &Path, args: &Value, session_project: Option<&str>) -> Result<Value> {
+    let allow_fs = |root: &Path| -> bool {
+        #[cfg(feature = "code")]
+        {
+            crate::state::state_dir()
+                .ok()
+                .is_some_and(|state| known_project(&state, root))
+        }
+        #[cfg(not(feature = "code"))]
+        {
+            let _ = root;
+            false
+        }
+    };
+    let opts = crate::pack::parse_mcp_options(db, args, session_project, allow_fs)?;
+    let out = crate::pack::build(&opts)?;
+    if opts.format == crate::pack::OutputFormat::Markdown {
+        return Ok(Value::String(
+            out["packet"].as_str().unwrap_or_default().to_string(),
+        ));
+    }
+    Ok(out)
 }
 
 /// Whether `root` is a project recorded by the memory hook (`<state>/projects/*.json`), has an indexed code graph

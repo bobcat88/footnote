@@ -31,6 +31,7 @@ mod mcp;
 #[cfg(feature = "library")]
 mod miss;
 mod models;
+mod pack;
 #[cfg(all(feature = "encryption", windows))]
 mod personal;
 #[cfg(feature = "memory")]
