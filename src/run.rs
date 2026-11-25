@@ -3376,11 +3376,9 @@ fn canonical_path_hash(path: &Path) -> Option<String> {
         let parent = fs::canonicalize(path.parent()?).ok()?;
         Some(parent.join(path.file_name()?))
     })?;
-    let mut normalized = canon.to_string_lossy().replace('\\', "/");
+    let normalized = canon.to_string_lossy().replace('\\', "/");
     #[cfg(windows)]
-    {
-        normalized = normalized.to_ascii_lowercase();
-    }
+    let normalized = normalized.to_ascii_lowercase();
     Some(footnote_core::hash(normalized.as_bytes()))
 }
 
@@ -3650,7 +3648,7 @@ fn agy_grep_guidance(event: &Value) -> Option<String> {
         .into_iter()
         .any(|root| crate::app::code_db(&root).is_ok_and(|db| db.exists()));
     has_index.then(|| {
-        "Footnote Code index is available for this workspace; prefer `footnote_code` (op: \"lookup\" / \"read\") \
+        "Footnote Code index is available for this workspace; prefer `footnote_code` (op: \"symbol\" / \"read\") \
          or `footnote grep` for symbol-aware matches."
             .to_string()
     })
