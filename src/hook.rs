@@ -2245,10 +2245,37 @@ fn merge_tool_context(e: &Event, lean_out: Option<Value>, text: String) -> Optio
 }
 
 fn render_tool_moment(memories: &[Value], title: &str) -> String {
+    render_tool_moment_with_delivery(memories, title, None, None)
+}
+
+fn render_tool_moment_with_delivery(
+    memories: &[Value],
+    title: &str,
+    s: Option<&Settings>,
+    delivery: Option<&mut Delivery>,
+) -> String {
     if memories.is_empty() {
         return String::new();
     }
-    let text = render(&json!({ "memories": memories }), title, true, None);
+    let payload = json!({ "memories": memories });
+    let text = if let Some(s) = s
+        && s.pointer_packing
+    {
+        let budget = if s.recall_max_chars == 0 {
+            600
+        } else {
+            s.recall_max_chars.min(TOOL_MOMENT_MAX_CHARS)
+        };
+        render_packed(
+            &payload,
+            title,
+            s.recall_full_top_k.min(TOOL_MOMENT_LIMIT),
+            budget,
+            delivery,
+        )
+    } else {
+        render(&payload, title, true, delivery)
+    };
     if text.len() <= TOOL_MOMENT_MAX_CHARS {
         return text;
     }
@@ -2443,16 +2470,21 @@ fn value_text(v: &Value, out: &mut String) {
     }
 }
 
-fn extract_failed_command_text(event: &Value) -> String {
+fn extract_failed_command_line(event: &Value) -> &str {
+    hook_tool_input(event)
+        .and_then(|input| {
+            input
+                .get("command")
+                .or_else(|| input.get("CommandLine"))
+                .or_else(|| input.get("cmd"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .unwrap_or("")
+}
+
+fn extract_failed_command_output(event: &Value) -> String {
     let mut text = String::new();
-    if let Some(input) = hook_tool_input(event)
-        && let Some(cmd) = input
-            .get("command")
-            .or_else(|| input.get("CommandLine"))
-            .and_then(Value::as_str)
-    {
-        text.push_str(cmd.trim());
-    }
     for key in [
         "error",
         "stderr",
@@ -2466,6 +2498,22 @@ fn extract_failed_command_text(event: &Value) -> String {
         if let Some(val) = event.get(key) {
             value_text(val, &mut text);
         }
+    }
+    text
+}
+
+fn extract_failed_command_text(event: &Value) -> String {
+    let mut text = String::new();
+    let cmd = extract_failed_command_line(event);
+    if !cmd.is_empty() {
+        text.push_str(cmd);
+    }
+    let out = extract_failed_command_output(event);
+    if !out.is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&out);
     }
     text
 }
@@ -2687,31 +2735,62 @@ fn handle_post_tool_failure(
     if !db.exists() {
         return Ok(None);
     }
+    let command = extract_failed_command_line(event);
+    let output = extract_failed_command_output(event);
     let combined = extract_failed_command_text(event);
     if combined.trim().is_empty() {
         return Ok(None);
     }
+    let exit_code = exit_code_of(event);
+    let signatures = crate::memory::extract_command_failure_signatures(command, &output, exit_code);
     let dir = state.join("memory-hook");
     crate::state::ensure_private_dir(&dir)?;
     let session_id = safe_session_id(&e.session);
     let path = session_path(&dir, &e.session);
-    let mut st = load_session(&path);
-    let signals = extract_task_signals(&combined, &e.cwd);
-    let query = build_recall_query(&combined, &signals);
-    let mut hits = recall(s, &db, &project, &query, &signals.anchors, 12)?;
-    let mut raw_count = 0usize;
-    let mut fixes = Vec::new();
-    if let Some(list) = hits["memories"].as_array_mut() {
-        list.retain(|m| {
-            m["kind"] == "fix"
-                && is_non_personal_in_scope(m, &project)
-                && passes_floors(m, s.cos_floor, s.inject_floor)
-        });
-        raw_count = list.len();
-        list.retain(|m| m["id"].as_i64().is_some_and(|id| !st.shown.contains(&id)));
-        list.truncate(TOOL_MOMENT_LIMIT);
-        fixes = list.clone();
+    if signatures.is_empty() {
+        note_recall_outcome(
+            s,
+            &dir,
+            "tool_moment_skip",
+            &project,
+            &session_id,
+            &[],
+            Some("no_signature"),
+            0,
+        );
+        return Ok(None);
     }
+    let mut st = load_session(&path);
+    let binding = Binding::load().filter(|b| b.accepts(&e.session, &project, Path::new(&e.cwd)));
+    st.delivery = match binding {
+        Some(b) if st.delivery.as_ref().is_some_and(|d| d.matches(&b, &db)) => st.delivery.take(),
+        Some(b) => Delivery::new(b, &db),
+        None => None,
+    };
+    let signals = extract_task_signals(&combined, &e.cwd);
+    let mut list = timed(
+        state,
+        s.metrics,
+        "hook.failed_command",
+        SpanStart::Skip,
+        || {
+            let conn = crate::app::open(&db, false)?;
+            crate::memory::match_error_signatures(
+                &conn,
+                &signatures,
+                &signals.anchors,
+                Some(&project),
+                TOOL_MOMENT_LIMIT * 4,
+            )
+        },
+    )?;
+    list.retain(|m| {
+        is_non_personal_in_scope(m, &project) && passes_floors(m, s.cos_floor, s.inject_floor)
+    });
+    let raw_count = list.len();
+    list.retain(|m| m["id"].as_i64().is_some_and(|id| !st.shown.contains(&id)));
+    list.truncate(TOOL_MOMENT_LIMIT);
+    let fixes = list;
     if fixes.is_empty() {
         note_recall_outcome(
             s,
@@ -2730,7 +2809,16 @@ fn handle_post_tool_failure(
         return Ok(None);
     }
     let hit_ids: Vec<Value> = fixes.iter().map(|m| m["id"].clone()).collect();
-    let anchor_hits = fixes.iter().filter(|m| m["match"] == "anchor").count();
+    let anchor_hits = fixes
+        .iter()
+        .filter(|m| matches!(m["match"].as_str(), Some("anchor" | "error_signature")))
+        .count();
+    let rendered = render_tool_moment_with_delivery(
+        &fixes,
+        "Matching fixes for failed command",
+        Some(s),
+        st.delivery.as_mut(),
+    );
     st.shown
         .extend(fixes.iter().filter_map(|m| m["id"].as_i64()));
     save_session(&dir, &path, &st)?;
@@ -2744,10 +2832,7 @@ fn handle_post_tool_failure(
         Some("failed_command"),
         anchor_hits,
     );
-    Ok(context(
-        e,
-        render_tool_moment(&fixes, "Matching fixes for failed command"),
-    ))
+    Ok(context(e, rendered))
 }
 
 fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
@@ -4590,5 +4675,175 @@ mod tests {
             format_hook_stdout(&norm_miss, false, None).as_deref(),
             Some("{\"decision\":\"allow\"}")
         );
+    }
+
+    #[test]
+    fn failed_command_fingerprint_recall_covers_python_js_cmd_exit_gotcha_and_pointer_budget() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let repo = t.path().join("delta");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        let db = state.join("memory.db");
+        {
+            let mut c = crate::app::open(&db, true).unwrap();
+            crate::memory::remember(
+                &mut c,
+                &json!([
+                    {
+                        "text": "Fixed KeyError in parse_config by defaulting missing timeout keys with .get().",
+                        "kind": "fix",
+                        "scope": "delta",
+                        "observed_at": "2026-11-25"
+                    },
+                    {
+                        "text": "Fixed TypeError in validateSession when req.session is absent on public endpoints.",
+                        "kind": "fix",
+                        "scope": "delta",
+                        "observed_at": "2026-11-25"
+                    },
+                    {
+                        "text": "When cargo build fails with exit code 101 on Windows Vulkan builds, point CARGO_TARGET_DIR to a short path.",
+                        "kind": "fix",
+                        "scope": "global",
+                        "observed_at": "2026-11-25"
+                    },
+                    {
+                        "text": "Fixed E0597 lifetime borrow error by storing an owned PathBuf before returning. ".to_string() + &"extra context ".repeat(14),
+                        "kind": "fix",
+                        "scope": "delta",
+                        "observed_at": "2026-11-24"
+                    },
+                    {
+                        "text": "Gotcha for E0597: temporary slices dropped at semicolon fail borrow check. ".to_string() + &"more details ".repeat(14),
+                        "kind": "fact",
+                        "scope": "global",
+                        "observed_at": "2026-11-25",
+                        "tags": ["gotcha"]
+                    },
+                    {
+                        "text": "Personal KeyError fix in parse_config that must never leak.",
+                        "kind": "fix",
+                        "scope": "personal",
+                        "observed_at": "2026-11-25"
+                    },
+                    {
+                        "text": "Other-repo KeyError fix in parse_config that must stay isolated.",
+                        "kind": "fix",
+                        "scope": "other-repo",
+                        "observed_at": "2026-11-25"
+                    }
+                ]),
+                &[],
+                "cli",
+            )
+            .unwrap();
+        }
+        let settings = Settings {
+            resident: false,
+            pointer_packing: true,
+            recall_full_top_k: 1,
+            recall_max_chars: 360,
+            activity: true,
+            ..Default::default()
+        };
+
+        // 1. Python traceback matches composite KeyError:parse_config and excludes personal/other-repo.
+        let py_ev = json!({
+            "hook_event_name": "PostToolUseFailure",
+            "session_id": "sess-fp-1",
+            "cwd": repo.to_string_lossy(),
+            "tool_name": "Bash",
+            "tool_input": {"command": "pytest -q tests/test_cfg.py"},
+            "error": "Traceback (most recent call last):\n  File \"src/cfg.py\", line 14, in parse_config\n    return cfg['timeout']\nKeyError: 'timeout'"
+        });
+        let py_resp = handle(&state, &settings, &py_ev).unwrap().unwrap();
+        let py_ctx = py_resp["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(
+            py_ctx.contains("defaulting missing timeout keys"),
+            "{py_ctx}"
+        );
+        assert!(!py_ctx.contains("Personal KeyError"), "{py_ctx}");
+        assert!(!py_ctx.contains("Other-repo KeyError"), "{py_ctx}");
+        // Second identical failure is strictly deduplicated.
+        assert!(handle(&state, &settings, &py_ev).unwrap().is_none());
+
+        // 2. JS stack trace matches TypeError:validateSession.
+        let js_ev = json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "sess-fp-1",
+            "cwd": repo.to_string_lossy(),
+            "tool_name": "Bash",
+            "tool_input": {"command": "npm test"},
+            "tool_response": {
+                "exit_code": 1,
+                "stderr": "TypeError: Cannot read properties of undefined\n    at validateSession (/app/src/auth.js:22:7)"
+            }
+        });
+        let js_resp = handle(&state, &settings, &js_ev).unwrap().unwrap();
+        let js_ctx = js_resp["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(js_ctx.contains("req.session is absent"), "{js_ctx}");
+
+        // 3. Tool + exit code (global fix) surfaces when command fails without a specific code.
+        let cmd_ev = json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "sess-fp-1",
+            "cwd": repo.to_string_lossy(),
+            "tool_name": "run_command",
+            "tool_input": {"CommandLine": "cargo build --features vulkan"},
+            "tool_response": {"exit_code": 101, "stderr": "error: failed to run custom build command"}
+        });
+        let cmd_resp = handle(&state, &settings, &cmd_ev).unwrap().unwrap();
+        let cmd_ctx = cmd_resp["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(cmd_ctx.contains("CARGO_TARGET_DIR"), "{cmd_ctx}");
+
+        // 4. Rust E0597 surfaces `fix` first + tagged `gotcha` under pointer-packing budget.
+        let rs_ev = json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "sess-fp-1",
+            "cwd": repo.to_string_lossy(),
+            "tool_name": "Bash",
+            "tool_input": {"command": "cargo check"},
+            "tool_response": {"exit_code": 101, "stderr": "error[E0597]: `p` does not live long enough"}
+        });
+        let rs_resp = handle(&state, &settings, &rs_ev).unwrap().unwrap();
+        let rs_ctx = rs_resp["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        let fix_pos = rs_ctx
+            .find("storing an owned PathBuf")
+            .unwrap_or_else(|| panic!("missing fix in: {rs_ctx}"));
+        let gotcha_pos = rs_ctx
+            .find("Gotcha for E0597")
+            .unwrap_or_else(|| panic!("missing gotcha in: {rs_ctx}"));
+        assert!(
+            fix_pos < gotcha_pos,
+            "fix must rank before gotcha: {rs_ctx}"
+        );
+        assert!(
+            !rs_ctx.contains("more details more details"),
+            "secondary gotcha hit should be packed as a short pointer: {rs_ctx}"
+        );
+        assert!(
+            rs_ctx.contains("footnote_get id=["),
+            "pointer packing should include pointer hint: {rs_ctx}"
+        );
+
+        // 5. No-signature / unrelated failure injects zero noise.
+        let noise_ev = json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "sess-fp-1",
+            "cwd": repo.to_string_lossy(),
+            "tool_name": "Bash",
+            "tool_input": {"command": "echo nope"},
+            "tool_response": {"exit_code": 1, "stderr": "plain text error with no signature"}
+        });
+        assert!(handle(&state, &settings, &noise_ev).unwrap().is_none());
     }
 }

@@ -89,6 +89,128 @@ const TAGS: &str = "CREATE TABLE IF NOT EXISTS memory_tags(source_id INTEGER NOT
 const ANCHORS: &str = "CREATE TABLE IF NOT EXISTS memory_anchors(source_id INTEGER NOT NULL REFERENCES sources(id),anchor TEXT NOT NULL,PRIMARY KEY(source_id,anchor)) WITHOUT ROWID;CREATE INDEX IF NOT EXISTS memory_anchors_by_anchor ON memory_anchors(anchor)";
 const MAX_ANCHORS: usize = 20;
 const MAX_AUTO_ANCHORS: usize = 16;
+const MAX_ERROR_SIGNATURES: usize = 12;
+const MAX_ERROR_SCAN_BYTES: usize = 65_536;
+const ERROR_SCAN_HEAD_BYTES: usize = 16_384;
+const ERROR_SCAN_TAIL_BYTES: usize = 49_152;
+
+const KNOWN_RUNTIME_ERROR_CODES: &[&str] = &[
+    "EADDRINUSE",
+    "EADDRNOTAVAIL",
+    "EACCES",
+    "ECONNREFUSED",
+    "ECONNRESET",
+    "EEXIST",
+    "EISDIR",
+    "EMFILE",
+    "ENFILE",
+    "ENOENT",
+    "ENOMEM",
+    "ENOSPC",
+    "ENOTDIR",
+    "ENOTEMPTY",
+    "EPERM",
+    "EPIPE",
+    "ETIMEDOUT",
+    "ERR_MODULE_NOT_FOUND",
+    "ERR_REQUIRE_ESM",
+    "ERR_INVALID_ARG_TYPE",
+    "ERR_UNHANDLED_REJECTION",
+    "SQLITE_BUSY",
+    "SQLITE_LOCKED",
+    "SQLITE_READONLY",
+    "SQLITE_CORRUPT",
+    "SQLITE_CONSTRAINT",
+    "SQLITE_FULL",
+    "SQLITE_IOERR",
+    "SQLITE_CANTOPEN",
+];
+
+const KNOWN_SINGLE_TOOLS: &[&str] = &[
+    "rustc",
+    "rustfmt",
+    "pytest",
+    "jest",
+    "vitest",
+    "mocha",
+    "tsc",
+    "eslint",
+    "prettier",
+    "biome",
+    "ruff",
+    "mypy",
+    "flake8",
+    "black",
+    "pip",
+    "node",
+    "deno",
+    "make",
+    "cmake",
+    "ninja",
+    "msbuild",
+    "gcc",
+    "clang",
+    "g++",
+    "javac",
+    "mvn",
+    "gradle",
+    "kubectl",
+    "terraform",
+    "wrangler",
+    "cf",
+    "sqlite3",
+    "psql",
+    "mysql",
+    "curl",
+    "ssh",
+    "scp",
+    "rsync",
+    "tar",
+    "footnote",
+];
+
+const CARGO_SUBCMDS: &[&str] = &[
+    "build", "test", "clippy", "check", "run", "fmt", "doc", "bench", "install", "publish",
+    "update", "nextest", "add", "fetch", "package",
+];
+const GIT_SUBCMDS: &[&str] = &[
+    "commit",
+    "push",
+    "pull",
+    "fetch",
+    "merge",
+    "rebase",
+    "checkout",
+    "switch",
+    "worktree",
+    "clone",
+    "cherry-pick",
+    "bisect",
+    "apply",
+    "am",
+    "stash",
+    "tag",
+    "status",
+    "diff",
+];
+const PM_SUBCMDS: &[&str] = &[
+    "test",
+    "build",
+    "install",
+    "ci",
+    "publish",
+    "lint",
+    "exec",
+    "add",
+    "typecheck",
+    "check",
+    "dev",
+];
+const GO_SUBCMDS: &[&str] = &["test", "build", "vet", "run", "mod", "generate", "install"];
+const DOCKER_SUBCMDS: &[&str] = &["build", "compose", "run", "push", "pull", "exec"];
+const GH_SUBCMDS: &[&str] = &["pr", "issue", "run", "workflow", "release", "api", "auth"];
+const UV_SUBCMDS: &[&str] = &["sync", "run", "pip", "venv", "build", "publish", "test"];
+const DOTNET_SUBCMDS: &[&str] = &["build", "test", "run", "restore", "publish"];
 
 const KNOWN_PATH_PREFIXES: &[&str] = &[
     "src/",
@@ -346,6 +468,997 @@ pub fn extract_text_anchors(text: &str) -> Vec<String> {
         rest = &after[end + 1..];
     }
 
+    // 4. Normalized failure / error signatures (#84)
+    for sig in extract_error_signatures(&cleaned) {
+        push(sig);
+    }
+
+    out
+}
+
+fn bounded_error_slice(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.len() <= MAX_ERROR_SCAN_BYTES {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let head_end = text.floor_char_boundary(ERROR_SCAN_HEAD_BYTES.min(text.len()));
+    let tail_start = text.ceil_char_boundary(text.len().saturating_sub(ERROR_SCAN_TAIL_BYTES));
+    let mut combined = String::with_capacity(head_end + (text.len() - tail_start) + 1);
+    combined.push_str(&text[..head_end]);
+    combined.push('\n');
+    combined.push_str(&text[tail_start..]);
+    std::borrow::Cow::Owned(combined)
+}
+
+fn sanitize_sig_part(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_matches(|c: char| {
+        matches!(
+            c,
+            '\'' | '"'
+                | '`'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | ','
+                | ';'
+                | ':'
+                | '.'
+                | '!'
+                | '?'
+        )
+    });
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    let mut prev_underscore = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_underscore = false;
+        } else if matches!(ch, '_' | '-' | '.') {
+            if !prev_underscore && !out.is_empty() {
+                out.push('_');
+                prev_underscore = true;
+            }
+        } else {
+            return None;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if out.len() < 2 || !out.bytes().any(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    Some(out)
+}
+
+fn file_stem_sig(path: &str) -> Option<String> {
+    let norm = path.trim().replace('\\', "/");
+    let file = norm.rsplit('/').next()?.trim();
+    if file.is_empty() || file.starts_with('<') {
+        return None;
+    }
+    let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+    let stem = stem
+        .strip_suffix(".test")
+        .or_else(|| stem.strip_suffix(".spec"))
+        .unwrap_or(stem);
+    if matches!(
+        stem.to_ascii_lowercase().as_str(),
+        "" | "__init__" | "__main__" | "index" | "mod" | "lib" | "main"
+    ) {
+        return None;
+    }
+    sanitize_sig_part(stem)
+}
+
+fn is_token_boundary(bytes: &[u8], start: usize, end: usize) -> bool {
+    let left_ok = start == 0
+        || !(bytes[start - 1].is_ascii_alphanumeric()
+            || bytes[start - 1] == b'_'
+            || bytes[start - 1] == b'#');
+    let right_ok =
+        end >= bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+    left_ok && right_ok
+}
+
+fn is_prefixed_code(tok: &str, prefix: &str, min_digits: usize, max_digits: usize) -> bool {
+    let Some(rest) = tok.strip_prefix(prefix) else {
+        return false;
+    };
+    (min_digits..=max_digits).contains(&rest.len())
+        && rest.bytes().all(|b| b.is_ascii_digit())
+        && rest.bytes().any(|b| b != b'0')
+}
+
+fn extract_compiler_and_runtime_codes(text: &str, out: &mut Vec<String>) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        let end = i;
+        let tok = &text[start..end];
+
+        // `clippy::<lint_name>`
+        if tok == "clippy" && text[end..].starts_with("::") {
+            let lint_start = end + 2;
+            let lint_len = bytes[lint_start..]
+                .iter()
+                .take_while(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || **b == b'_')
+                .count();
+            if lint_len >= 3 {
+                let lint = &text[lint_start..lint_start + lint_len];
+                if lint.as_bytes()[0].is_ascii_lowercase() {
+                    out.push(format!("err:lint:clippy::{lint}"));
+                    i = lint_start + lint_len;
+                    continue;
+                }
+            }
+        }
+
+        if !is_token_boundary(bytes, start, end) {
+            continue;
+        }
+
+        if is_prefixed_code(tok, "E", 4, 4)
+            || is_prefixed_code(tok, "TS", 4, 5)
+            || is_prefixed_code(tok, "CS", 4, 4)
+            || is_prefixed_code(tok, "LNK", 4, 4)
+            || is_prefixed_code(tok, "MSB", 4, 4)
+            || KNOWN_RUNTIME_ERROR_CODES.contains(&tok)
+        {
+            out.push(format!("err:code:{}", tok.to_ascii_lowercase()));
+        }
+    }
+}
+
+fn is_exception_class(tok: &str) -> bool {
+    if !(6..=64).contains(&tok.len())
+        || !tok.as_bytes()[0].is_ascii_uppercase()
+        || !tok.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return false;
+    }
+    let prefix = tok
+        .strip_suffix("Error")
+        .or_else(|| tok.strip_suffix("Exception"));
+    let Some(prefix) = prefix else {
+        return false;
+    };
+    prefix.len() >= 2 && prefix.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+fn is_stdlib_python_path(path: &str) -> bool {
+    let low = path.to_ascii_lowercase().replace('\\', "/");
+    low.contains("site-packages/")
+        || low.contains("dist-packages/")
+        || low.contains("/usr/lib/python")
+        || low.contains("/lib/python")
+        || low.contains("/python3")
+        || low.starts_with("<frozen")
+        || low.contains("importlib")
+}
+
+fn is_internal_js_frame(line: &str) -> bool {
+    let low = line.to_ascii_lowercase().replace('\\', "/");
+    low.contains("node:internal") || low.contains("(internal/") || low.contains("node_modules/")
+}
+
+fn parse_python_traceback_frame(line: &str) -> Option<(String, Option<String>)> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix("File \"")?;
+    let (file_path, after_file) = rest.split_once("\", line ")?;
+    let (_, func_raw) = after_file.split_once(", in ")?;
+    let func_raw = func_raw.trim();
+    let frame_key = if !func_raw.starts_with('<')
+        && !matches!(func_raw, "main" | "wrapper" | "run" | "inner")
+        && func_raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        sanitize_sig_part(func_raw)
+    } else {
+        file_stem_sig(file_path)
+    };
+    Some((file_path.to_string(), frame_key))
+}
+
+fn parse_js_stack_frame(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix("at ")?;
+    if rest.is_empty() {
+        return None;
+    }
+    let rest = rest
+        .strip_prefix("async ")
+        .or_else(|| rest.strip_prefix("new "))
+        .unwrap_or(rest)
+        .trim();
+    if let Some((before_paren, inside)) = rest.split_once(" (") {
+        let fn_raw = before_paren
+            .split(" [as ")
+            .next()
+            .unwrap_or(before_paren)
+            .trim();
+        let fn_tail = fn_raw.rsplit('.').next().unwrap_or(fn_raw);
+        if !fn_tail.is_empty()
+            && !fn_tail.starts_with('<')
+            && !matches!(
+                fn_tail.to_ascii_lowercase().as_str(),
+                "anonymous" | "object" | "module" | "exports" | "run" | "main"
+            )
+            && let Some(key) = sanitize_sig_part(fn_tail)
+        {
+            return Some(key);
+        }
+        let path_part = inside.trim_end_matches(')');
+        let file_only = strip_line_suffix(path_part);
+        return file_stem_sig(file_only);
+    }
+    let file_only = strip_line_suffix(rest);
+    file_stem_sig(file_only)
+}
+
+fn extract_quoted_after(text: &str, needle: &str) -> Option<String> {
+    let low = text.to_ascii_lowercase();
+    let pos = low.find(needle)?;
+    let after = text[pos + needle.len()..].trim_start();
+    let quote = after.as_bytes().first().copied()?;
+    if !matches!(quote, b'\'' | b'"' | b'`') {
+        return None;
+    }
+    let inner = &after[1..];
+    let end = inner.find(quote as char)?;
+    let raw = inner[..end].trim();
+    let cleaned = raw.trim_start_matches("./").trim_start_matches("../");
+    sanitize_sig_part(cleaned)
+}
+
+fn looks_like_code_target(raw: &str) -> Option<String> {
+    let quoted = raw.starts_with('`')
+        || raw.starts_with('\'')
+        || raw.starts_with('"')
+        || raw.ends_with('`')
+        || raw.ends_with('\'')
+        || raw.ends_with('"');
+    let stripped = raw.trim_matches(|c: char| {
+        matches!(
+            c,
+            '`' | '\'' | '"' | '(' | ')' | '[' | ']' | ',' | ';' | ':' | '.'
+        )
+    });
+    let stripped = stripped.strip_suffix("()").unwrap_or(stripped);
+    if stripped.len() < 2 || stripped.len() > 80 {
+        return None;
+    }
+    if has_known_extension(stripped) {
+        return file_stem_sig(stripped);
+    }
+    let has_code_shape = quoted
+        || stripped.contains('_')
+        || stripped.contains("::")
+        || stripped.contains('-')
+        || (stripped.bytes().skip(1).any(|b| b.is_ascii_uppercase())
+            && stripped.bytes().any(|b| b.is_ascii_lowercase()));
+    if !has_code_shape {
+        return None;
+    }
+    let tail = stripped.rsplit("::").next().unwrap_or(stripped);
+    sanitize_sig_part(tail)
+}
+
+fn extract_exceptions_and_frames(
+    text: &str,
+    composite_out: &mut Vec<String>,
+    bare_out: &mut Vec<String>,
+    codes_out: &mut Vec<String>,
+) {
+    // 1. Collect Python traceback & JS stack frames across lines.
+    let mut py_project_frame: Option<String> = None;
+    let mut py_any_frame: Option<String> = None;
+    let mut js_frame: Option<String> = None;
+    let mut js_any_frame: Option<String> = None;
+
+    for line in text.lines() {
+        if let Some((file_path, key)) = parse_python_traceback_frame(line)
+            && let Some(key) = key
+        {
+            py_any_frame = Some(key.clone());
+            if !is_stdlib_python_path(&file_path) {
+                py_project_frame = Some(key);
+            }
+        }
+        if line.trim_start().starts_with("at ")
+            && let Some(key) = parse_js_stack_frame(line)
+        {
+            if js_any_frame.is_none() {
+                js_any_frame = Some(key.clone());
+            }
+            if js_frame.is_none() && !is_internal_js_frame(line) {
+                js_frame = Some(key);
+            }
+        }
+    }
+    let trace_frame = py_project_frame
+        .or(js_frame)
+        .or(py_any_frame)
+        .or(js_any_frame);
+
+    // 2. Special-case Node/JS `Cannot find module '<mod>'` (often printed with bare `Error:`).
+    if let Some(mod_key) = extract_quoted_after(text, "cannot find module ") {
+        composite_out.push(format!("err:exc:module_not_found:{mod_key}"));
+        codes_out.push("err:code:err_module_not_found".to_string());
+    }
+
+    // 3. Scan line-by-line for exception classes + local/traceback details.
+    for line in text.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        for (idx, &raw) in tokens.iter().enumerate() {
+            let trimmed = raw.trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '`' | '\''
+                        | '"'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | ','
+                        | ';'
+                        | ':'
+                        | '!'
+                        | '?'
+                )
+            });
+            let trimmed = trimmed.trim_end_matches('.');
+            let class_tok = trimmed.rsplit(['.', ':']).next().unwrap_or(trimmed);
+            if !is_exception_class(class_tok) {
+                continue;
+            }
+            let cls = class_tok.to_ascii_lowercase();
+
+            // 3a. Python `No module named '<mod>'` on this line.
+            if let Some(mod_key) = extract_quoted_after(line, "no module named ") {
+                composite_out.push(format!("err:exc:{cls}:{mod_key}"));
+            }
+            // 3b. Python `cannot import name '<sym>'` on this line.
+            if let Some(sym_key) = extract_quoted_after(line, "cannot import name ") {
+                composite_out.push(format!("err:exc:{cls}:{sym_key}"));
+            }
+            // 3c. Traceback/stack frame paired with this exception.
+            if let Some(ref frame) = trace_frame {
+                composite_out.push(format!("err:exc:{cls}:{frame}"));
+            }
+            // 3d. Prose context: `<Exception> in/at/for/from/on/during/of <code_target>`.
+            for j in (idx + 1)..tokens.len().min(idx + 7) {
+                let prep = tokens[j]
+                    .trim_matches(|c: char| !c.is_ascii_alphabetic())
+                    .to_ascii_lowercase();
+                if matches!(
+                    prep.as_str(),
+                    "in" | "at" | "for" | "from" | "on" | "during" | "of"
+                ) && let Some(&next_tok) = tokens.get(j + 1)
+                    && let Some(target) = looks_like_code_target(next_tok)
+                    && target != cls
+                {
+                    composite_out.push(format!("err:exc:{cls}:{target}"));
+                    break;
+                }
+            }
+            // 3e. Backticked code symbol on the same line (prose fix memories).
+            let mut rest = line;
+            while let Some(s) = rest.find('`') {
+                let after = &rest[s + 1..];
+                let Some(e) = after.find('`') else {
+                    break;
+                };
+                let inner = after[..e].trim();
+                if !inner.is_empty()
+                    && !inner.contains(char::is_whitespace)
+                    && let Some(target) = looks_like_code_target(&format!("`{inner}`"))
+                    && target != cls
+                {
+                    composite_out.push(format!("err:exc:{cls}:{target}"));
+                }
+                rest = &after[e + 1..];
+            }
+
+            bare_out.push(format!("err:exc:{cls}"));
+        }
+    }
+}
+
+fn extract_failing_tests(text: &str, out: &mut Vec<String>) {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        // Rust `cargo test`: `test foo::bar::my_test ... FAILED`
+        if let Some(rest) = trimmed.strip_prefix("test ")
+            && let Some((name, status)) = rest.split_once(" ... ")
+            && status.trim().starts_with("FAILED")
+        {
+            let tail = name.trim().rsplit("::").next().unwrap_or(name.trim());
+            if let Some(sig) = sanitize_sig_part(tail) {
+                out.push(format!("err:test:{sig}"));
+            }
+        }
+        // Rust panic: `thread 'foo::bar' panicked at ...`
+        if let Some(rest) = trimmed.strip_prefix("thread '")
+            && let Some((name, after)) = rest.split_once("' panicked at")
+            && !after.is_empty()
+        {
+            let tail = name.trim().rsplit("::").next().unwrap_or(name.trim());
+            if !matches!(tail, "main" | "<unnamed>" | "unnamed")
+                && let Some(sig) = sanitize_sig_part(tail)
+            {
+                out.push(format!("err:test:{sig}"));
+            }
+        }
+        // Pytest: `FAILED tests/test_auth.py::TestCls::test_refresh[param] - ...`
+        if let Some(rest) = trimmed.strip_prefix("FAILED ")
+            && let Some(target) = rest.split_whitespace().next()
+            && target.contains("::")
+        {
+            let tail = target.rsplit("::").next().unwrap_or(target);
+            let base = tail.split('[').next().unwrap_or(tail);
+            if let Some(sig) = sanitize_sig_part(base) {
+                out.push(format!("err:test:{sig}"));
+            }
+        }
+    }
+
+    // Prose fix memories naming a `test_<name>` alongside failure/fix terminology.
+    let low = text.to_ascii_lowercase();
+    let has_fail_context = [
+        "fail", "failed", "failure", "panic", "panicked", "assert", "broke", "broken", "flaky",
+        "fix", "fixed",
+    ]
+    .iter()
+    .any(|w| low.contains(w));
+    if has_fail_context {
+        for raw in text.split_whitespace() {
+            let tok =
+                raw.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != ':');
+            let tail = tok.rsplit("::").next().unwrap_or(tok);
+            if tail.len() >= 6
+                && tail.starts_with("test_")
+                && tail.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && let Some(sig) = sanitize_sig_part(tail)
+            {
+                out.push(format!("err:test:{sig}"));
+            }
+        }
+    }
+}
+
+fn split_shell_segments(cmd: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            cur.push(c);
+            if c == q {
+                quote = None;
+            } else if c == '\\'
+                && q == '"'
+                && let Some(next) = chars.next()
+            {
+                cur.push(next);
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => {
+                quote = Some(c);
+                cur.push(c);
+            }
+            ';' => {
+                if !cur.trim().is_empty() {
+                    segments.push(std::mem::take(&mut cur));
+                } else {
+                    cur.clear();
+                }
+            }
+            '&' if chars.peek() == Some(&'&') => {
+                chars.next();
+                if !cur.trim().is_empty() {
+                    segments.push(std::mem::take(&mut cur));
+                } else {
+                    cur.clear();
+                }
+            }
+            '|' if chars.peek() == Some(&'|') => {
+                chars.next();
+                if !cur.trim().is_empty() {
+                    segments.push(std::mem::take(&mut cur));
+                } else {
+                    cur.clear();
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() {
+        segments.push(cur);
+    }
+    segments
+}
+
+fn tokenize_shell(seg: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = seg.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else if c == '\\'
+                && q == '"'
+                && let Some(next) = chars.next()
+            {
+                cur.push(next);
+            } else {
+                cur.push(c);
+            }
+        } else if c == '"' || c == '\'' {
+            quote = Some(c);
+        } else if c.is_whitespace() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn normalize_bin_name(raw: &str) -> String {
+    let base = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(raw)
+        .to_ascii_lowercase();
+    let stripped = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".cmd"))
+        .or_else(|| base.strip_suffix(".bat"))
+        .or_else(|| base.strip_suffix(".ps1"))
+        .unwrap_or(&base);
+    if stripped == "py" || stripped == "python3" || stripped.starts_with("python3.") {
+        "python".to_string()
+    } else if stripped == "pip3" {
+        "pip".to_string()
+    } else if stripped == "nodejs" {
+        "node".to_string()
+    } else {
+        stripped.to_string()
+    }
+}
+
+fn first_subcmd<'a>(args: &'a [String], allowed: &[&str]) -> Option<&'a str> {
+    for arg in args {
+        if arg.starts_with('-') || arg.starts_with('+') {
+            continue;
+        }
+        let low = arg.to_ascii_lowercase();
+        if allowed.contains(&low.as_str()) {
+            return Some(arg.as_str());
+        }
+        return None;
+    }
+    None
+}
+
+fn normalize_segment_tool(seg: &str, depth: usize) -> Option<String> {
+    if depth > 2 {
+        return None;
+    }
+    let tokens = tokenize_shell(seg);
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        let low = t.to_ascii_lowercase();
+        // Skip env assignments (`FOO=bar`, `$env:FOO=...`) and transparent wrappers.
+        if t.starts_with("$env:") || (t.contains('=') && !t.starts_with('-')) {
+            // PowerShell `$env:VAR = 'val'` has separate `=` and value tokens.
+            if t.starts_with("$env:") && tokens.get(i + 1).is_some_and(|n| n == "=") {
+                i += 3;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if matches!(
+            low.as_str(),
+            "sudo" | "env" | "time" | "nice" | "nohup" | "npx"
+        ) {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    let bin = normalize_bin_name(tokens.get(i)?);
+    let args = &tokens[i + 1..];
+
+    // Skip non-tool directory/env setup builtins.
+    if matches!(
+        bin.as_str(),
+        "cd" | "set-location"
+            | "sl"
+            | "pushd"
+            | "popd"
+            | "export"
+            | "set"
+            | "unset"
+            | "echo"
+            | "write-output"
+            | "true"
+            | "false"
+            | "sleep"
+            | "start-sleep"
+    ) {
+        return None;
+    }
+
+    // Unwrap shell wrappers (`pwsh -Command "..."`, `bash -c "..."`, `cmd /c "..."`).
+    if matches!(
+        bin.as_str(),
+        "bash" | "sh" | "zsh" | "pwsh" | "powershell" | "cmd"
+    ) {
+        for (idx, arg) in args.iter().enumerate() {
+            let low = arg.to_ascii_lowercase();
+            if matches!(low.as_str(), "-c" | "/c" | "-command")
+                && let Some(inner) = args.get(idx + 1)
+            {
+                return normalize_command_tool_inner(inner, depth + 1);
+            }
+        }
+        return None;
+    }
+
+    // Unwrap `footnote run -- <cmd>` and `uv run <cmd>`.
+    if bin == "footnote"
+        && args.first().is_some_and(|a| a == "run")
+        && let Some(sep) = args.iter().position(|a| a == "--")
+        && let Some(rest) = args.get(sep + 1..)
+        && !rest.is_empty()
+    {
+        return normalize_segment_tool(&rest.join(" "), depth + 1);
+    }
+    if bin == "uv" && args.first().is_some_and(|a| a == "run") && args.len() > 1 {
+        let rest = &args[1..];
+        if let Some(inner) = normalize_segment_tool(&rest.join(" "), depth + 1) {
+            return Some(inner);
+        }
+    }
+
+    match bin.as_str() {
+        "cargo" => Some(match first_subcmd(args, CARGO_SUBCMDS) {
+            Some(sub) => format!("cargo_{}", sub.to_ascii_lowercase()),
+            None => "cargo".to_string(),
+        }),
+        "git" => Some(match first_subcmd(args, GIT_SUBCMDS) {
+            Some(sub) => format!("git_{}", sub.to_ascii_lowercase().replace('-', "_")),
+            None => "git".to_string(),
+        }),
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            if args.first().is_some_and(|a| a.eq_ignore_ascii_case("run"))
+                && let Some(script) = args.get(1)
+                && let Some(s) = sanitize_sig_part(script)
+            {
+                return Some(format!("{bin}_{s}"));
+            }
+            Some(match first_subcmd(args, PM_SUBCMDS) {
+                Some(sub) => format!("{bin}_{}", sub.to_ascii_lowercase()),
+                None => bin,
+            })
+        }
+        "go" => Some(match first_subcmd(args, GO_SUBCMDS) {
+            Some(sub) => format!("go_{}", sub.to_ascii_lowercase()),
+            None => "go".to_string(),
+        }),
+        "docker" => Some(match first_subcmd(args, DOCKER_SUBCMDS) {
+            Some(sub) => format!("docker_{}", sub.to_ascii_lowercase()),
+            None => "docker".to_string(),
+        }),
+        "gh" => Some(match first_subcmd(args, GH_SUBCMDS) {
+            Some(sub) => format!("gh_{}", sub.to_ascii_lowercase()),
+            None => "gh".to_string(),
+        }),
+        "uv" => Some(match first_subcmd(args, UV_SUBCMDS) {
+            Some(sub) => format!("uv_{}", sub.to_ascii_lowercase()),
+            None => "uv".to_string(),
+        }),
+        "dotnet" => Some(match first_subcmd(args, DOTNET_SUBCMDS) {
+            Some(sub) => format!("dotnet_{}", sub.to_ascii_lowercase()),
+            None => "dotnet".to_string(),
+        }),
+        "python" => {
+            if let Some(pos) = args.iter().position(|a| a == "-m")
+                && let Some(module) = args.get(pos + 1)
+                && let Some(m) = sanitize_sig_part(module)
+            {
+                if m == "pytest" {
+                    return Some("pytest".to_string());
+                }
+                return Some(format!("python_{m}"));
+            }
+            Some("python".to_string())
+        }
+        other if KNOWN_SINGLE_TOOLS.contains(&other) => Some(other.replace('+', "pp")),
+        _ => None,
+    }
+}
+
+fn normalize_command_tool_inner(cmd: &str, depth: usize) -> Option<String> {
+    let segments = split_shell_segments(cmd);
+    for seg in segments.iter().rev() {
+        if let Some(tool) = normalize_segment_tool(seg, depth) {
+            return Some(tool);
+        }
+    }
+    None
+}
+
+/// Normalize a shell command line into a canonical tool identifier (e.g. `cargo_test`, `pytest`,
+/// `git_push`, `npm_build`) suitable for `err:cmd:<tool>:exit<N>` signatures (#84).
+#[must_use]
+pub fn normalize_command_tool(cmd: &str) -> Option<String> {
+    normalize_command_tool_inner(cmd, 0)
+}
+
+fn parse_nonzero_exit_num(after: &str) -> Option<i64> {
+    let trimmed =
+        after.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '=' | '('));
+    let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() || digits.len() > 5 {
+        return None;
+    }
+    let next_char = trimmed[digits.len()..].chars().next();
+    if next_char.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let code: i64 = digits.parse().ok()?;
+    (1..=65_535).contains(&code).then_some(code)
+}
+
+/// Extract a non-zero exit code from command output or memory prose (e.g. `exit code 101`,
+/// `exited with status 128`, `returncode 2`).
+#[must_use]
+pub fn extract_exit_code_from_text(text: &str) -> Option<i64> {
+    let low = text.to_ascii_lowercase();
+    for marker in [
+        "exit code ",
+        "exit code:",
+        "exit_code=",
+        "exit_code:",
+        "exit status ",
+        "exit status:",
+        "exited with code ",
+        "exited with status ",
+        "exited with ",
+        "returncode ",
+        "returncode=",
+        "return code ",
+        "return code:",
+    ] {
+        if let Some(pos) = low.find(marker)
+            && let Some(code) = parse_nonzero_exit_num(&text[pos + marker.len()..])
+        {
+            return Some(code);
+        }
+    }
+    None
+}
+
+fn extract_text_command_exit_signatures(text: &str, out: &mut Vec<String>) {
+    let Some(code) = extract_exit_code_from_text(text) else {
+        return;
+    };
+    let words: Vec<String> = text
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '`' | '\'' | '"' | '(' | ')' | '[' | ']' | ',' | ';' | ':'
+                )
+        })
+        .filter(|w| !w.is_empty())
+        .map(normalize_bin_name)
+        .collect();
+    let mut i = 0;
+    while i < words.len() {
+        let w = words[i].as_str();
+        let next = words.get(i + 1).map(String::as_str);
+        let next2 = words.get(i + 2).map(String::as_str);
+        let matched = match w {
+            "cargo" => match next {
+                Some(sub) if CARGO_SUBCMDS.contains(&sub) => Some(format!("cargo_{sub}")),
+                _ => Some("cargo".to_string()),
+            },
+            "git" => match next {
+                Some(sub) if GIT_SUBCMDS.contains(&sub) => {
+                    Some(format!("git_{}", sub.replace('-', "_")))
+                }
+                _ => Some("git".to_string()),
+            },
+            "npm" | "pnpm" | "yarn" | "bun" => {
+                if next == Some("run")
+                    && let Some(script) = next2
+                    && let Some(s) = sanitize_sig_part(script)
+                {
+                    Some(format!("{w}_{s}"))
+                } else if let Some(sub) = next
+                    && PM_SUBCMDS.contains(&sub)
+                {
+                    Some(format!("{w}_{sub}"))
+                } else {
+                    Some(w.to_string())
+                }
+            }
+            "go" => match next {
+                Some(sub) if GO_SUBCMDS.contains(&sub) => Some(format!("go_{sub}")),
+                _ => None, // Avoid matching English word "go" without a subcommand
+            },
+            "docker" => match next {
+                Some(sub) if DOCKER_SUBCMDS.contains(&sub) => Some(format!("docker_{sub}")),
+                _ => Some("docker".to_string()),
+            },
+            "gh" => match next {
+                Some(sub) if GH_SUBCMDS.contains(&sub) => Some(format!("gh_{sub}")),
+                _ => None,
+            },
+            "uv" => match next {
+                Some(sub) if UV_SUBCMDS.contains(&sub) => Some(format!("uv_{sub}")),
+                _ => None,
+            },
+            "dotnet" => match next {
+                Some(sub) if DOTNET_SUBCMDS.contains(&sub) => Some(format!("dotnet_{sub}")),
+                _ => Some("dotnet".to_string()),
+            },
+            "pytest" | "jest" | "vitest" | "tsc" | "rustc" | "eslint" | "ruff" | "mypy"
+            | "cmake" | "msbuild" | "ninja" | "wrangler" | "webpack" | "gradle" | "mvn"
+            | "kubectl" | "terraform" | "python" => Some(w.to_string()),
+            _ => None,
+        };
+        if let Some(tool) = matched {
+            out.push(format!("err:cmd:{tool}:exit{code}"));
+        }
+        i += 1;
+    }
+}
+
+/// Extract deterministic, normalized failure signatures from error text, stack traces, or memory
+/// prose (#84). Ordered from highest specificity to broadest and capped at `MAX_ERROR_SIGNATURES`.
+#[must_use]
+pub fn extract_error_signatures(text: &str) -> Vec<String> {
+    let bounded = bounded_error_slice(text);
+    let cleaned = strip_urls(&bounded);
+    let mut codes = Vec::new();
+    let mut composite_exc = Vec::new();
+    let mut tests = Vec::new();
+    let mut cmd_exits = Vec::new();
+    let mut bare_exc = Vec::new();
+
+    extract_compiler_and_runtime_codes(&cleaned, &mut codes);
+    extract_exceptions_and_frames(&cleaned, &mut composite_exc, &mut bare_exc, &mut codes);
+    extract_failing_tests(&cleaned, &mut tests);
+    extract_text_command_exit_signatures(&cleaned, &mut cmd_exits);
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for sig in codes
+        .into_iter()
+        .chain(composite_exc)
+        .chain(tests)
+        .chain(cmd_exits)
+        .chain(bare_exc)
+    {
+        if out.len() >= MAX_ERROR_SIGNATURES {
+            break;
+        }
+        if let Some(norm) = anchor(&sig)
+            && seen.insert(norm.clone())
+        {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+/// Extract deterministic, normalized failure signatures for a failed command invocation (#84).
+/// Combines `extract_error_signatures(output)` with normalized `err:cmd:<tool>:exit<N>` when a
+/// recognized tool and non-zero exit code are present.
+#[must_use]
+pub fn extract_command_failure_signatures(
+    command: &str,
+    output: &str,
+    exit_code: Option<i64>,
+) -> Vec<String> {
+    let mut sigs = extract_error_signatures(output);
+    let effective_exit = exit_code
+        .filter(|&c| (1..=65_535).contains(&c))
+        .or_else(|| extract_exit_code_from_text(output));
+    if let (Some(code), Some(tool)) = (effective_exit, normalize_command_tool(command)) {
+        let cmd_sig = format!("err:cmd:{tool}:exit{code}");
+        if !sigs.contains(&cmd_sig) {
+            // Place `err:cmd:*` after Tier-1 signatures and before bare `err:exc:*`.
+            let pos = sigs
+                .iter()
+                .position(|s| sig_specificity(s) < 90 && !s.starts_with("err:cmd:"))
+                .unwrap_or(sigs.len());
+            sigs.insert(pos, cmd_sig);
+            sigs.truncate(MAX_ERROR_SIGNATURES);
+        }
+    }
+    sigs
+}
+
+fn sig_specificity(sig: &str) -> u32 {
+    if let Some(rest) = sig.strip_prefix("err:exc:") {
+        if rest.contains(':') { 120 } else { 45 }
+    } else if sig.starts_with("err:code:") || sig.starts_with("err:lint:") {
+        100
+    } else if sig.starts_with("err:test:") {
+        90
+    } else if sig.starts_with("err:cmd:") {
+        35
+    } else {
+        0
+    }
+}
+
+fn fts_probe_tokens_for_tier1(signatures: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for sig in signatures {
+        if sig_specificity(sig) < 90 {
+            continue;
+        }
+        let raw = if let Some(code) = sig.strip_prefix("err:code:") {
+            Some(code.to_string())
+        } else if let Some(lint) = sig.strip_prefix("err:lint:") {
+            lint.rsplit("::").next().map(str::to_string)
+        } else if let Some(rest) = sig.strip_prefix("err:exc:") {
+            rest.split_once(':').map(|(_, detail)| detail.to_string())
+        } else {
+            sig.strip_prefix("err:test:").map(str::to_string)
+        };
+        if let Some(tok) = raw
+            && tok.len() >= 3
+            && tok.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && seen.insert(tok.clone())
+        {
+            out.push(tok);
+            if out.len() >= 6 {
+                break;
+            }
+        }
+    }
     out
 }
 
@@ -459,6 +1572,380 @@ pub fn anchored_in_scope(
             "origin": origins_map.get(&id).cloned(),
             "text": text,
             "match": "anchor",
+        }));
+    }
+    Ok(out)
+}
+
+/// Fast, deterministic lookup of active `fix` (and tagged `gotcha`/`locked`/`decision` on strong
+/// Tier-1 signatures) memories matching normalized failure signatures (#84).
+///
+/// Strictly enforces `scope = global OR scope = project` with zero `personal` leaks, ranks `fix`
+/// memories first by signature specificity + corroborating context anchors, rejects conflicting
+/// generic fallback hits, and uses a bounded FTS5 fallback only when indexed anchors return no hits
+/// on legacy un-backfilled databases.
+pub fn match_error_signatures(
+    c: &Connection,
+    signatures: &[String],
+    context_anchors: &[String],
+    project: Option<&str>,
+    limit: usize,
+) -> Result<Vec<Value>> {
+    if signatures.is_empty() || limit == 0 {
+        return Ok(vec![]);
+    }
+    let scoped_project = match project {
+        Some(p) => {
+            let norm = normalize_scope(p);
+            if norm.is_empty() || norm == "personal" {
+                return Ok(vec![]);
+            }
+            Some(norm)
+        }
+        None => None,
+    };
+
+    let mut sig_weights: HashMap<String, u32> = HashMap::new();
+    let mut query_anchors: Vec<String> = Vec::new();
+    let mut query_seen: HashSet<String> = HashSet::new();
+    let mut test_symbols: HashSet<String> = HashSet::new();
+    let mut query_has_code_or_exc = false;
+    let mut query_composite_exc_classes: HashSet<String> = HashSet::new();
+
+    for raw in signatures {
+        let Some(norm) = anchor(raw) else {
+            continue;
+        };
+        let w = sig_specificity(&norm);
+        if w == 0 {
+            continue;
+        }
+        if norm.starts_with("err:code:")
+            || norm.starts_with("err:lint:")
+            || norm.starts_with("err:exc:")
+        {
+            query_has_code_or_exc = true;
+        }
+        if let Some(rest) = norm.strip_prefix("err:exc:")
+            && let Some((cls, _)) = rest.split_once(':')
+        {
+            query_composite_exc_classes.insert(cls.to_string());
+        }
+        if let Some(test_name) = norm.strip_prefix("err:test:")
+            && test_name.len() >= 4
+        {
+            test_symbols.insert(test_name.to_string());
+            if query_seen.insert(test_name.to_string()) {
+                query_anchors.push(test_name.to_string());
+            }
+        }
+        sig_weights.insert(norm.clone(), w);
+        if query_seen.insert(norm.clone()) {
+            query_anchors.push(norm);
+        }
+    }
+    if sig_weights.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let mut context_set: HashSet<String> = HashSet::new();
+    for raw in context_anchors {
+        if let Some(norm) = anchor(raw)
+            && !sig_weights.contains_key(&norm)
+            && !test_symbols.contains(&norm)
+            && context_set.insert(norm.clone())
+            && query_seen.insert(norm.clone())
+        {
+            query_anchors.push(norm);
+        }
+    }
+
+    struct Candidate {
+        id: i64,
+        kind: String,
+        scope: String,
+        observed_at: String,
+        text: String,
+        matched_sigs: Vec<String>,
+        best_sig_weight: u32,
+        sig_score: u32,
+        corroboration: u32,
+        has_tier1: bool,
+        only_cmd_match: bool,
+        only_bare_exc_classes: Vec<String>,
+    }
+
+    let mut candidates: HashMap<i64, Candidate> = HashMap::new();
+
+    if has_anchors(c)? {
+        let mut s = c.prepare(&format!(
+            "SELECT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text, a.anchor
+             FROM memory_anchors a
+             JOIN sources s ON s.id=a.source_id
+             JOIN memories m ON m.source_id=s.id
+             JOIN chunks ch ON ch.source_id=s.id
+             WHERE s.status='indexed'
+               AND {PUBLIC_MEMORY}
+               AND (?1 IS NULL OR {MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}=?1)
+               AND m.kind IN ('fix','fact')
+               AND a.anchor IN (SELECT value FROM json_each(?2))"
+        ))?;
+        let rows = s.query_map(
+            params![
+                scoped_project.as_deref(),
+                serde_json::to_string(&query_anchors)?
+            ],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            },
+        )?;
+        for row in rows {
+            let (id, kind, sc, observed_at, text, matched_anchor) = row?;
+            let entry = candidates.entry(id).or_insert_with(|| Candidate {
+                id,
+                kind,
+                scope: sc,
+                observed_at,
+                text,
+                matched_sigs: Vec::new(),
+                best_sig_weight: 0,
+                sig_score: 0,
+                corroboration: 0,
+                has_tier1: false,
+                only_cmd_match: true,
+                only_bare_exc_classes: Vec::new(),
+            });
+            if let Some(&w) = sig_weights.get(&matched_anchor) {
+                if !entry.matched_sigs.contains(&matched_anchor) {
+                    entry.matched_sigs.push(matched_anchor.clone());
+                    entry.sig_score = entry.sig_score.saturating_add(w);
+                    if w > entry.best_sig_weight {
+                        entry.best_sig_weight = w;
+                    }
+                    if w >= 90 {
+                        entry.has_tier1 = true;
+                    }
+                    if !matched_anchor.starts_with("err:cmd:") {
+                        entry.only_cmd_match = false;
+                    }
+                    if let Some(rest) = matched_anchor.strip_prefix("err:exc:")
+                        && !rest.contains(':')
+                    {
+                        entry.only_bare_exc_classes.push(rest.to_string());
+                    }
+                }
+            } else if test_symbols.contains(&matched_anchor) {
+                // Exact failing test symbol match on a `fix` memory (e.g. backticked Rust test name).
+                let w = 85;
+                if entry.kind == "fix" && !entry.matched_sigs.contains(&matched_anchor) {
+                    entry.matched_sigs.push(matched_anchor);
+                    entry.sig_score = entry.sig_score.saturating_add(w);
+                    if w > entry.best_sig_weight {
+                        entry.best_sig_weight = w;
+                    }
+                    entry.has_tier1 = true;
+                    entry.only_cmd_match = false;
+                }
+            } else if context_set.contains(&matched_anchor) {
+                entry.corroboration = (entry.corroboration + 20).min(40);
+            }
+        }
+    }
+
+    // Drop context-only rows that did not match any failure signature.
+    candidates.retain(|_, cand| cand.best_sig_weight > 0);
+
+    // Hydrate tags/origins/anchors for conflict checks and kind gating.
+    let cand_ids: Vec<i64> = candidates.keys().copied().collect();
+    if !cand_ids.is_empty() {
+        let tags_map = tags_for_ids(c, &cand_ids)?;
+        let origins_map = origins_for_ids(c, &cand_ids)?;
+        let tier2_ids: Vec<i64> = candidates
+            .values()
+            .filter(|cand| !cand.has_tier1)
+            .map(|cand| cand.id)
+            .collect();
+        let tier2_anchors = anchors_for_ids(c, &tier2_ids)?;
+
+        let mut ranked: Vec<(bool, u32, String, i64, Value)> = Vec::new();
+        for cand in candidates.into_values() {
+            let mem_tags = tags_map.get(&cand.id).cloned().unwrap_or_default();
+            if cand.kind != "fix" {
+                let tagged_decision_or_gotcha = mem_tags
+                    .iter()
+                    .any(|t| matches!(t.as_str(), "gotcha" | "locked" | "decision"));
+                if !cand.has_tier1 || !tagged_decision_or_gotcha {
+                    continue;
+                }
+            }
+
+            // Conflict guard for Tier-2-only matches so a generic `err:cmd:*` or bare `err:exc:*`
+            // never surfaces a fix anchored to a different error code or stack frame.
+            if !cand.has_tier1
+                && let Some(own_anchors) = tier2_anchors.get(&cand.id)
+            {
+                if cand.only_cmd_match
+                    && query_has_code_or_exc
+                    && own_anchors.iter().any(|a| {
+                        a.starts_with("err:code:")
+                            || a.starts_with("err:lint:")
+                            || a.starts_with("err:exc:")
+                    })
+                {
+                    continue;
+                }
+                if !cand.only_bare_exc_classes.is_empty()
+                    && cand.only_bare_exc_classes.iter().any(|cls| {
+                        query_composite_exc_classes.contains(cls)
+                            && own_anchors
+                                .iter()
+                                .any(|a| a.starts_with(&format!("err:exc:{cls}:")))
+                    })
+                {
+                    continue;
+                }
+            }
+
+            let mut matched_sigs = cand.matched_sigs;
+            matched_sigs.sort_unstable();
+            let total_score = cand.sig_score.saturating_add(cand.corroboration);
+            let is_non_fix = cand.kind != "fix";
+            let obs = cand.observed_at.clone();
+            let id = cand.id;
+            let row = json!({
+                "id": id,
+                "kind": cand.kind,
+                "scope": cand.scope,
+                "observed_at": cand.observed_at,
+                "tags": mem_tags,
+                "origin": origins_map.get(&id).cloned(),
+                "text": cand.text,
+                "match": "error_signature",
+                "matched_signatures": matched_sigs,
+            });
+            ranked.push((is_non_fix, total_score, obs, id, row));
+        }
+
+        if !ranked.is_empty() {
+            ranked.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| b.2.cmp(&a.2))
+                    .then_with(|| b.3.cmp(&a.3))
+            });
+            ranked.truncate(limit);
+            return Ok(ranked.into_iter().map(|(_, _, _, _, v)| v).collect());
+        }
+    }
+
+    // Legacy un-backfilled DB fallback: only if indexed anchors returned nothing AND query has
+    // Tier-1 signatures. Probes FTS5 strictly on Tier-1 diagnostic tokens and verifies exact
+    // normalized signature overlap so zero noise is ever injected.
+    let fts_tokens = fts_probe_tokens_for_tier1(signatures);
+    if fts_tokens.is_empty() || !has_table(c, "search_fts")? {
+        return Ok(vec![]);
+    }
+    let fts_query = fts_tokens
+        .iter()
+        .map(|t| format!("\"{t}\""))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let mut stmt = c.prepare(&format!(
+        "SELECT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text
+         FROM search_fts
+         JOIN chunks ch ON ch.id=search_fts.rowid
+         JOIN sources s ON s.id=ch.source_id
+         JOIN memories m ON m.source_id=s.id
+         WHERE search_fts MATCH ?1
+           AND s.status='indexed'
+           AND {PUBLIC_MEMORY}
+           AND (?2 IS NULL OR {MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}=?2)
+           AND m.kind='fix'
+         ORDER BY m.observed_at DESC, ch.id DESC
+         LIMIT 20"
+    ))?;
+    let rows = match stmt.query_map(params![fts_query, scoped_project.as_deref()], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+        ))
+    }) {
+        Ok(r) => r.collect::<rusqlite::Result<Vec<_>>>()?,
+        Err(_) => return Ok(vec![]),
+    };
+    struct FallbackHit {
+        score: u32,
+        observed_at: String,
+        id: i64,
+        kind: String,
+        scope: String,
+        text: String,
+        overlap: Vec<String>,
+    }
+    let mut verified: Vec<FallbackHit> = Vec::new();
+    for (id, kind, sc, observed_at, text) in rows {
+        let mem_sigs = extract_error_signatures(&text);
+        let mut overlap = Vec::new();
+        let mut score = 0u32;
+        let mut has_tier1 = false;
+        for s in mem_sigs {
+            if let Some(&w) = sig_weights.get(&s) {
+                score = score.saturating_add(w);
+                if w >= 90 {
+                    has_tier1 = true;
+                }
+                overlap.push(s);
+            }
+        }
+        if has_tier1 {
+            overlap.sort_unstable();
+            overlap.dedup();
+            verified.push(FallbackHit {
+                score,
+                observed_at,
+                id,
+                kind,
+                scope: sc,
+                text,
+                overlap,
+            });
+        }
+    }
+    if verified.is_empty() {
+        return Ok(vec![]);
+    }
+    verified.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| b.observed_at.cmp(&a.observed_at))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    verified.truncate(limit);
+    let ids: Vec<i64> = verified.iter().map(|v| v.id).collect();
+    let tags_map = tags_for_ids(c, &ids)?;
+    let origins_map = origins_for_ids(c, &ids)?;
+    let mut out = Vec::with_capacity(verified.len());
+    for hit in verified {
+        out.push(json!({
+            "id": hit.id,
+            "kind": hit.kind,
+            "scope": hit.scope,
+            "observed_at": hit.observed_at,
+            "tags": tags_map.get(&hit.id).cloned().unwrap_or_default(),
+            "origin": origins_map.get(&hit.id).cloned(),
+            "text": hit.text,
+            "match": "error_signature",
+            "matched_signatures": hit.overlap,
         }));
     }
     Ok(out)
@@ -3776,6 +5263,343 @@ mod tests {
         assert!(
             report["stored"][0].get("possible_supersedes").is_none(),
             "possible_supersedes must be omitted when embeddings are unavailable: {report}"
+        );
+    }
+
+    #[test]
+    fn error_signatures_extract_compiler_runtime_exceptions_tests_and_commands() {
+        // 1. Compiler, linter, and runtime error codes + noise rejection.
+        let rust_out = "error[E0308]: mismatched types\n\
+                        error[E0597]: `x` does not live long enough\n\
+                        error TS2322: Type 'string' is not assignable to type 'number'\n\
+                        fatal error LNK2019: unresolved external symbol\n\
+                        error: too many args (-D clippy::too_many_arguments)\n\
+                        OperationalError: database is locked (SQLITE_BUSY) EADDRINUSE\n\
+                        Ignore #E0308 0xE0308 E0000 E12345 1E0001 fooE0308";
+        let sigs = super::extract_error_signatures(rust_out);
+        for expected in [
+            "err:code:e0308",
+            "err:code:e0597",
+            "err:code:ts2322",
+            "err:code:lnk2019",
+            "err:lint:clippy::too_many_arguments",
+            "err:code:sqlite_busy",
+            "err:code:eaddrinuse",
+        ] {
+            assert!(
+                sigs.iter().any(|s| s == expected),
+                "missing `{expected}` in {sigs:?}"
+            );
+        }
+        for rejected in ["err:code:e0000", "err:code:e12345", "err:code:e0001"] {
+            assert!(
+                !sigs.iter().any(|s| s == rejected),
+                "unexpected `{rejected}` in {sigs:?}"
+            );
+        }
+
+        // 2. Python traceback skips stdlib frames in favor of deepest project frame.
+        let py_tb = "Traceback (most recent call last):\n\
+                       File \"/repo/src/config.py\", line 42, in parse_config\n\
+                         return json.loads(raw)\n\
+                       File \"/usr/lib/python3.12/json/__init__.py\", line 346, in loads\n\
+                         return _default_decoder.decode(s)\n\
+                     json.decoder.JSONDecodeError: Expecting value: line 1 column 1";
+        let py_sigs = super::extract_error_signatures(py_tb);
+        assert!(
+            py_sigs.contains(&"err:exc:jsondecodeerror:parse_config".to_string()),
+            "{py_sigs:?}"
+        );
+        assert!(
+            py_sigs.contains(&"err:exc:jsondecodeerror".to_string()),
+            "{py_sigs:?}"
+        );
+        assert!(
+            !py_sigs.contains(&"err:exc:jsondecodeerror:loads".to_string()),
+            "stdlib frame should not displace project frame: {py_sigs:?}"
+        );
+
+        // 3. Python ModuleNotFoundError extracts module name.
+        let py_mod = "Traceback (most recent call last):\n\
+                        File \"scripts/bench.py\", line 3, in <module>\n\
+                          import pydantic_settings\n\
+                      ModuleNotFoundError: No module named 'pydantic_settings'";
+        let mod_sigs = super::extract_error_signatures(py_mod);
+        assert!(
+            mod_sigs.contains(&"err:exc:modulenotfounderror:pydantic_settings".to_string()),
+            "{mod_sigs:?}"
+        );
+
+        // 4. JS stack trace skips node_modules and picks first application frame.
+        let js_tb = "TypeError: Cannot read properties of undefined (reading 'userId')\n\
+                         at node:internal/process/task_queues:95:5\n\
+                         at validateSession (/srv/app/src/auth/session.js:54:19)\n\
+                         at Layer.handle (/srv/app/node_modules/express/lib/router/layer.js:95:5)";
+        let js_sigs = super::extract_error_signatures(js_tb);
+        assert!(
+            js_sigs.contains(&"err:exc:typeerror:validatesession".to_string()),
+            "{js_sigs:?}"
+        );
+        assert!(
+            js_sigs.contains(&"err:exc:typeerror".to_string()),
+            "{js_sigs:?}"
+        );
+
+        // 5. Node Cannot find module.
+        let node_mod = "Error: Cannot find module 'better-sqlite3'\nRequire stack:\n- /app/db.js";
+        let node_sigs = super::extract_error_signatures(node_mod);
+        assert!(
+            node_sigs.contains(&"err:exc:module_not_found:better_sqlite3".to_string()),
+            "{node_sigs:?}"
+        );
+        assert!(
+            node_sigs.contains(&"err:code:err_module_not_found".to_string()),
+            "{node_sigs:?}"
+        );
+
+        // 6. Failing Rust & pytest test names.
+        let test_out = "thread 'hook::tests::anchor_lookup_fast' panicked at src/hook.rs:42:9:\n\
+                        test hook::tests::anchor_lookup_fast ... FAILED\n\
+                        FAILED tests/test_auth.py::TestAuth::test_refresh_token[expired] - AssertionError";
+        let test_sigs = super::extract_error_signatures(test_out);
+        assert!(
+            test_sigs.contains(&"err:test:anchor_lookup_fast".to_string()),
+            "{test_sigs:?}"
+        );
+        assert!(
+            test_sigs.contains(&"err:test:test_refresh_token".to_string()),
+            "{test_sigs:?}"
+        );
+
+        // 7. Normalized command + exit code across wrappers and platforms.
+        let cmd_sigs = super::extract_command_failure_signatures(
+            "Set-Location D:\\wt\\w3-84; $env:CARGO_TARGET_DIR = 'D:\\t\\w3-84'; cargo clippy --locked --workspace",
+            "error: build failed",
+            Some(101),
+        );
+        assert_eq!(cmd_sigs, vec!["err:cmd:cargo_clippy:exit101"]);
+
+        let py_cmd_sigs = super::extract_command_failure_signatures(
+            "footnote run -- python3 -m pytest -q tests",
+            "Exit code 2\ncollection error",
+            None,
+        );
+        assert_eq!(py_cmd_sigs, vec!["err:cmd:pytest:exit2"]);
+
+        let npm_cmd_sigs = super::extract_command_failure_signatures(
+            "bash -c \"cd web && npm run build\"",
+            "build failed",
+            Some(1),
+        );
+        assert_eq!(npm_cmd_sigs, vec!["err:cmd:npm_build:exit1"]);
+
+        // 8. Large output (> 64 KB) still extracts tail compiler error deterministically.
+        let big_out = format!(
+            "{}\nerror[E0597]: borrowed value does not live long enough",
+            "compiling noisy line of build log\n".repeat(3000)
+        );
+        assert!(big_out.len() > super::MAX_ERROR_SCAN_BYTES);
+        let big_sigs = super::extract_error_signatures(&big_out);
+        assert!(
+            big_sigs.contains(&"err:code:e0597".to_string()),
+            "{big_sigs:?}"
+        );
+        assert_eq!(big_sigs, super::extract_error_signatures(&big_out));
+    }
+
+    #[test]
+    fn remember_auto_anchors_error_signatures_deterministically() {
+        let (_dir, mut c) = test_db();
+        let report = super::remember(
+            &mut c,
+            &serde_json::json!([{
+                "text": "When cargo build fails with exit code 101 and E0308 or KeyError in parse_config, pass --locked and check optional keys.",
+                "kind": "fix",
+                "scope": "alpha",
+                "observed_at": "2026-11-25"
+            }]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        let code: Vec<&str> = report["stored"][0]["code"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        for expected in [
+            "err:code:e0308",
+            "err:exc:keyerror:parse_config",
+            "err:cmd:cargo_build:exit101",
+            "err:exc:keyerror",
+        ] {
+            assert!(
+                code.contains(&expected),
+                "missing auto-anchor `{expected}` in {code:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn match_error_signatures_prioritizes_fix_enforces_scope_and_blocks_conflicts() {
+        let (_dir, mut c) = test_db();
+        let saved = save_test(
+            &mut c,
+            serde_json::json!([
+                {
+                    "text": "When cargo test fails with E0308 in src/parser.rs, convert PathBuf with as_path().",
+                    "kind": "fix",
+                    "scope": "alpha",
+                    "observed_at": "2026-11-20"
+                },
+                {
+                    "text": "Global gotcha for E0308: always align lifetimes before casting.",
+                    "kind": "fact",
+                    "scope": "global",
+                    "observed_at": "2026-11-25",
+                    "tags": ["gotcha"]
+                },
+                {
+                    "text": "Plain fact about E0308 type mismatch that is not a fix or gotcha.",
+                    "kind": "fact",
+                    "scope": "alpha",
+                    "observed_at": "2026-11-25"
+                },
+                {
+                    "text": "Personal secret fix for E0308 that must never leak.",
+                    "kind": "fix",
+                    "scope": "personal",
+                    "observed_at": "2026-11-25"
+                },
+                {
+                    "text": "Other project fix for E0308 that must stay isolated.",
+                    "kind": "fix",
+                    "scope": "beta",
+                    "observed_at": "2026-11-25"
+                },
+                {
+                    "text": "When cargo test fails with E0433 and exit code 101, pass --locked.",
+                    "kind": "fix",
+                    "scope": "alpha",
+                    "observed_at": "2026-11-24"
+                },
+                {
+                    "text": "Fixed KeyError in other_loader when optional section is missing.",
+                    "kind": "fix",
+                    "scope": "alpha",
+                    "observed_at": "2026-11-24"
+                },
+                {
+                    "text": "Forgotten fix for E0308 that must not resurface.",
+                    "kind": "fix",
+                    "scope": "alpha",
+                    "observed_at": "2026-11-25"
+                }
+            ]),
+        );
+        super::forget(&mut c, saved[7]).unwrap();
+
+        // 1. E0308 + cargo_test:exit101: ranks `fix` before tagged `gotcha`, excludes untagged
+        //    `fact`, `personal`, `beta`, `forgotten`, AND rejects conflicting `E0433`+`exit101` fix.
+        let sigs = super::extract_command_failure_signatures(
+            "cargo test --locked",
+            "error[E0308]: mismatched types\n --> src/parser.rs:12:5",
+            Some(101),
+        );
+        let hits =
+            super::match_error_signatures(&c, &sigs, &["src/parser.rs".into()], Some("alpha"), 10)
+                .unwrap();
+        let hit_ids: Vec<i64> = hits.iter().map(|h| h["id"].as_i64().unwrap()).collect();
+        assert_eq!(hit_ids, vec![saved[0], saved[1]], "hits: {hits:?}");
+
+        // 2. Frame conflict guard: KeyError in `parse_config` must NOT match `other_loader` fix.
+        let py_sigs = super::extract_error_signatures(
+            "Traceback (most recent call last):\n  File \"src/cfg.py\", line 8, in parse_config\nKeyError: 'k'",
+        );
+        let py_hits = super::match_error_signatures(&c, &py_sigs, &[], Some("alpha"), 5).unwrap();
+        assert!(
+            py_hits.is_empty(),
+            "conflicting frame fix should not match: {py_hits:?}"
+        );
+
+        // 3. Legacy DB without memory_anchors rows still matches Tier-1 `fix` via FTS fallback.
+        c.execute("DELETE FROM memory_anchors", []).unwrap();
+        let legacy_hits = super::match_error_signatures(&c, &sigs, &[], Some("alpha"), 5).unwrap();
+        let legacy_ids: Vec<i64> = legacy_hits
+            .iter()
+            .map(|h| h["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(legacy_ids, vec![saved[0]], "legacy hits: {legacy_hits:?}");
+    }
+
+    #[test]
+    fn match_error_signatures_warm_lookup_under_20ms_on_populated_db() {
+        let (_dir, mut c) = test_db();
+        // Populate 500 representative memories across projects, kinds, and scopes.
+        for batch in 0..10 {
+            let mut items = Vec::with_capacity(50);
+            for j in 0..50 {
+                let idx = batch * 50 + j;
+                let scope = match idx % 5 {
+                    0 => "alpha",
+                    1 => "beta",
+                    2 => "global",
+                    3 => "personal",
+                    _ => "gamma",
+                };
+                let kind = match idx % 4 {
+                    0 => "fix",
+                    1 => "fact",
+                    2 => "preference",
+                    _ => "session",
+                };
+                let code = 1000 + (idx % 120);
+                items.push(serde_json::json!({
+                    "text": format!("Synthetic memory #{idx} about E{code:04} in src/mod_{idx}.rs with KeyError in handler_{idx}."),
+                    "kind": kind,
+                    "scope": scope,
+                    "observed_at": "2026-11-25"
+                }));
+            }
+            save_test(&mut c, serde_json::Value::Array(items));
+        }
+        let target_id = save_test(
+            &mut c,
+            serde_json::json!([{
+                "text": "When cargo test fails with E0597 borrow error in src/hook.rs, clone the owned buffer before the loop.",
+                "kind": "fix",
+                "scope": "alpha",
+                "observed_at": "2026-11-25"
+            }]),
+        )[0];
+
+        let sigs = super::extract_command_failure_signatures(
+            "cargo test --locked",
+            "error[E0597]: `buf` does not live long enough\n --> src/hook.rs:88:12",
+            Some(101),
+        );
+        let ctx_anchors = vec!["src/hook.rs".to_string()];
+
+        // Warm SQLite page cache.
+        let warm =
+            super::match_error_signatures(&c, &sigs, &ctx_anchors, Some("alpha"), 5).unwrap();
+        assert_eq!(warm[0]["id"], target_id);
+        assert!(warm.iter().all(|m| m["scope"] != "personal"));
+
+        let mut samples_ms = Vec::with_capacity(50);
+        for _ in 0..50 {
+            let t0 = std::time::Instant::now();
+            let hits =
+                super::match_error_signatures(&c, &sigs, &ctx_anchors, Some("alpha"), 5).unwrap();
+            samples_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(hits[0]["id"], target_id);
+        }
+        samples_ms.sort_by(|a, b| a.total_cmp(b));
+        let p95 = samples_ms[(samples_ms.len() * 95) / 100];
+        assert!(
+            p95 < 20.0,
+            "warm error-signature lookup p95 {p95:.3} ms exceeded 20 ms budget"
         );
     }
 }
