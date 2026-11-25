@@ -152,6 +152,7 @@ pub(crate) fn status(state: &Path) -> Value {
     let st = read_state(state);
     json!({"next_due": st["next_due"], "last_success": st["last_success"], "failures": st["failures"], "warning": st["warning"],
         "retired_last_run": st["report"]["retired"].as_array().map(Vec::len),
+        "stale_anchors_last_run": st["report"]["stale_anchors"]["counts"]["stale_memories"],
         "merge_approval_pending": proposal_file(state).is_file()})
 }
 
@@ -163,53 +164,112 @@ struct Passes {
     merge: bool,
 }
 
-/// `footnote memory-clean`. `agent` / `model` given by hand are kept for the scheduled runs. `merge` runs the merge pass alone;
-/// `approve` applies groups from the last `--merge --dry-run` (`all`, or group numbers) without asking a model again.
-pub fn run(
-    dry_run: bool,
-    agent: Option<&str>,
-    model: Option<&str>,
-    scheduled: bool,
-    merge: bool,
-    approve: &[String],
-) -> Result<Value> {
+/// CLI options for `footnote memory-clean` (#437, #694, #86).
+pub struct Options<'a> {
+    pub db: Option<&'a Path>,
+    pub dry_run: bool,
+    pub agent: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub scheduled: bool,
+    pub merge: bool,
+    pub approve: &'a [String],
+    pub stale_anchors: bool,
+    pub root: Option<&'a Path>,
+    pub project: Option<&'a str>,
+    pub code_db: Option<&'a Path>,
+    pub reanchor: Option<i64>,
+    pub from: Option<&'a str>,
+    pub to: Option<&'a str>,
+    pub undo_reanchor: Option<i64>,
+    pub supersede: Option<i64>,
+    pub text: Option<&'a str>,
+    pub anchors: &'a [String],
+    pub archive: Option<i64>,
+}
+
+/// `footnote memory-clean` entry point (#437, #694, #86).
+pub fn run_with_options(opts: &Options<'_>) -> Result<Value> {
     let state = crate::state::state_dir()?;
     let settings = footnote_core::config::product_settings(&state, "memory")?;
-    if !scheduled {
-        if let Some(a) = agent {
+    let db = match opts.db {
+        Some(p) => p.to_path_buf(),
+        None => crate::status::memory_db(&state)?,
+    };
+
+    if let Some(id) = opts.reanchor {
+        anyhow::ensure!(db.exists(), "no memory database at {}", db.display());
+        let from = opts.from.context("`--reanchor` requires `--from <old>`")?;
+        let to = opts.to.context("`--reanchor` requires `--to <new>`")?;
+        let mut w = crate::app::open(&db, true)?;
+        return footnote_memory::reanchor(&mut w, id, from, to);
+    }
+    if let Some(id) = opts.undo_reanchor {
+        anyhow::ensure!(db.exists(), "no memory database at {}", db.display());
+        let mut w = crate::app::open(&db, true)?;
+        return footnote_memory::undo_reanchor(&mut w, id);
+    }
+    if let Some(id) = opts.supersede {
+        anyhow::ensure!(db.exists(), "no memory database at {}", db.display());
+        let text = opts.text.context("`--supersede` requires `--text <new>`")?;
+        let models: Vec<std::path::PathBuf> = settings["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m.as_str().map(std::path::PathBuf::from))
+            .filter(|p| p.join("manifest.json").is_file())
+            .collect();
+        let new_anchors = (!opts.anchors.is_empty()).then_some(opts.anchors);
+        let mut w = crate::app::open(&db, true)?;
+        return footnote_memory::supersede_memory(&mut w, id, text, new_anchors, &models);
+    }
+    if let Some(id) = opts.archive {
+        anyhow::ensure!(db.exists(), "no memory database at {}", db.display());
+        let mut w = crate::app::open(&db, true)?;
+        return footnote_memory::archive_memory(&mut w, id);
+    }
+    if opts.stale_anchors {
+        return run_stale_anchors(&db, &state, opts.root, opts.project, opts.code_db, true);
+    }
+
+    if !opts.scheduled {
+        if let Some(a) = opts.agent {
             footnote_core::config::set_value(&state, "memory", "clean_agent", json!(a))?;
         }
-        if let Some(m) = model {
+        if let Some(m) = opts.model {
             footnote_core::config::set_value(&state, "memory", "clean_model", json!(m))?;
         }
     }
-    if !approve.is_empty() {
-        return review_merges(&state, &settings, approve);
+    if !opts.approve.is_empty() {
+        return review_merges(&state, &settings, opts.approve);
     }
     let pending = proposal_file(&state).is_file();
-    if merge && !dry_run && pending {
+    if opts.merge && !opts.dry_run && pending {
         return review_merges(&state, &settings, &[]);
     }
-    let passes = if scheduled {
+    let passes = if opts.scheduled {
         Passes {
             retire: true,
             merge: !pending && settings["clean_merge"].as_bool().unwrap_or(true),
         }
     } else {
         Passes {
-            retire: !merge,
-            merge,
+            retire: !opts.merge,
+            merge: opts.merge,
         }
     };
     let outcome = clean(
+        &db,
         &state,
         &settings,
-        !scheduled && (dry_run || merge),
-        agent,
-        model,
+        !opts.scheduled && (opts.dry_run || opts.merge),
+        opts.agent,
+        opts.model,
         passes,
+        opts.root,
+        opts.project,
+        opts.code_db,
     );
-    if scheduled {
+    if opts.scheduled {
         let interval = settings["clean_days"].as_u64().unwrap_or(7);
         let st = next_state(read_state(&state), &outcome, today(), interval);
         write_state(&state, &st)?;
@@ -217,18 +277,222 @@ pub fn run(
     outcome
 }
 
+fn norm_path_key(p: &Path) -> String {
+    let s = std::path::absolute(p)
+        .unwrap_or_else(|_| p.to_path_buf())
+        .to_string_lossy()
+        .replace('\\', "/");
+    let s = s.strip_prefix("//?/").unwrap_or(&s);
+    let s = s.trim_end_matches('/');
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        s.to_string()
+    }
+}
+
+/// Locate the Code Graph SQLite DB for `root` in `<state>/code/` without requiring the `code` feature (#86).
+fn find_code_db(state: &Path, root: &Path, explicit: Option<&Path>) -> Option<std::path::PathBuf> {
+    if let Some(p) = explicit {
+        return p.is_file().then(|| p.to_path_buf());
+    }
+    let abs = std::path::absolute(root).ok()?;
+    let key = footnote_core::hash(abs.to_string_lossy().as_bytes());
+    let direct = state.join("code").join(format!("{}.db", &key[..16]));
+    if direct.is_file() {
+        return Some(direct);
+    }
+    // Fallback: match normalized `meta.root` across `<state>/code/*.db` to tolerate Windows `/` vs `\` differences.
+    let target_key = norm_path_key(&abs);
+    let entries = std::fs::read_dir(state.join("code")).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.extension().is_some_and(|x| x == "db") {
+            continue;
+        }
+        let Ok(conn) = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ) else {
+            continue;
+        };
+        let Ok(stored_root) = conn.query_row("SELECT value FROM meta WHERE key='root'", [], |r| {
+            r.get::<_, String>(0)
+        }) else {
+            continue;
+        };
+        if norm_path_key(Path::new(&stored_root)) == target_key {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Read registered project `(name, root)` pairs from `<state>/projects/*.json` without spawning `git.exe` (#86).
+fn registered_project_roots(state: &Path) -> Vec<(String, std::path::PathBuf)> {
+    let ignored: HashSet<String> = std::fs::read(state.join("projects-ignored.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| {
+            v["names"].as_array().map(|a| {
+                a.iter()
+                    .filter_map(|n| n.as_str().map(footnote_memory::normalize_scope))
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+    let Ok(entries) = std::fs::read_dir(state.join("projects")) else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.extension().is_some_and(|x| x == "json") {
+            continue;
+        }
+        let Some(v) = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        else {
+            continue;
+        };
+        let Some(name) = v["name"].as_str().map(footnote_memory::normalize_scope) else {
+            continue;
+        };
+        if name.is_empty()
+            || matches!(name.as_str(), "global" | "personal")
+            || ignored.contains(&name)
+        {
+            continue;
+        }
+        let Some(root_str) = v["path"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let root = std::path::PathBuf::from(root_str);
+        if root.is_dir() {
+            out.push((name, root));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Run the read-only stale-anchor sweeper against an explicit `--root`, `--project`, registered projects,
+/// or (when `fallback_to_cwd` is true and no projects are registered) the current working directory (#86).
+fn run_stale_anchors(
+    db: &Path,
+    state: &Path,
+    root: Option<&Path>,
+    project: Option<&str>,
+    code_db: Option<&Path>,
+    fallback_to_cwd: bool,
+) -> Result<Value> {
+    if !db.exists() {
+        return Ok(json!({
+            "projects_checked": [],
+            "counts": {
+                "checked_memories": 0,
+                "checked_anchors": 0,
+                "stale_memories": 0,
+                "stale_anchors": 0,
+                "missing_paths": 0,
+                "missing_symbols": 0,
+                "skipped_symbols_no_graph": 0,
+                "skipped_non_code": 0,
+            },
+            "stale": [],
+            "changed": false,
+            "note": "no memories yet",
+        }));
+    }
+    let read = crate::app::open(db, false)?;
+    sweep_with_conn(&read, state, root, project, code_db, fallback_to_cwd)
+}
+
+fn sweep_with_conn(
+    read: &rusqlite::Connection,
+    state: &Path,
+    root: Option<&Path>,
+    project: Option<&str>,
+    code_db: Option<&Path>,
+    fallback_to_cwd: bool,
+) -> Result<Value> {
+    if let Some(root_path) = root {
+        let abs = std::path::absolute(root_path)
+            .with_context(|| format!("repository folder {}", root_path.display()))?;
+        let scope = match project {
+            Some(p) => footnote_memory::normalize_scope(p),
+            None => {
+                footnote_memory::normalize_scope(&crate::hook::project_of(&abs.to_string_lossy()))
+            }
+        };
+        anyhow::ensure!(
+            !scope.is_empty() && scope != "personal",
+            "cannot resolve a valid project scope for {}",
+            abs.display()
+        );
+        let graph_db = find_code_db(state, &abs, code_db);
+        let ctx = footnote_memory::RepoAnchorContext::load(&abs, graph_db.as_deref())?;
+        return footnote_memory::sweep_stale_anchors(read, &scope, &ctx);
+    }
+
+    let mut targets = registered_project_roots(state);
+    if let Some(want_project) = project {
+        let norm = footnote_memory::normalize_scope(want_project);
+        anyhow::ensure!(
+            !norm.is_empty() && norm != "personal",
+            "cannot sweep stale anchors for scope {want_project:?}"
+        );
+        targets.retain(|(name, _)| *name == norm);
+        if targets.is_empty() && fallback_to_cwd {
+            let cwd = std::env::current_dir()?;
+            let graph_db = find_code_db(state, &cwd, code_db);
+            let ctx = footnote_memory::RepoAnchorContext::load(&cwd, graph_db.as_deref())?;
+            return footnote_memory::sweep_stale_anchors(read, &norm, &ctx);
+        }
+    }
+
+    if targets.is_empty() && fallback_to_cwd {
+        let cwd = std::env::current_dir()?;
+        let scope =
+            footnote_memory::normalize_scope(&crate::hook::project_of(&cwd.to_string_lossy()));
+        if !scope.is_empty() && scope != "personal" {
+            let graph_db = find_code_db(state, &cwd, code_db);
+            let ctx = footnote_memory::RepoAnchorContext::load(&cwd, graph_db.as_deref())?;
+            return footnote_memory::sweep_stale_anchors(read, &scope, &ctx);
+        }
+    }
+
+    let mut loaded: Vec<(String, footnote_memory::RepoAnchorContext)> = Vec::new();
+    for (name, repo_root) in targets {
+        let graph_db = find_code_db(state, &repo_root, code_db);
+        if let Ok(ctx) = footnote_memory::RepoAnchorContext::load(&repo_root, graph_db.as_deref()) {
+            loaded.push((name, ctx));
+        }
+    }
+    let refs: Vec<(&str, &footnote_memory::RepoAnchorContext)> = loaded
+        .iter()
+        .map(|(name, ctx)| (name.as_str(), ctx))
+        .collect();
+    footnote_memory::sweep_stale_anchors_multi(read, &refs)
+}
+
 /// Asks the agent one question: the answer text and the token usage.
 type Ask<'a> = &'a dyn Fn(&str) -> Result<(String, Value)>;
 
+#[allow(clippy::too_many_arguments)]
 fn clean(
+    db: &Path,
     state: &Path,
     settings: &Value,
     dry_run: bool,
     agent: Option<&str>,
     model: Option<&str>,
     passes: Passes,
+    root: Option<&Path>,
+    project: Option<&str>,
+    code_db: Option<&Path>,
 ) -> Result<Value> {
-    let db = crate::status::memory_db(state)?;
     if !db.exists() {
         return Ok(json!({"retired": [], "note": "no memories yet"}));
     }
@@ -237,22 +501,29 @@ fn clean(
         model.or(settings["clean_model"].as_str()),
     )?;
     let ask = |prompt: &str| ask_claude(state, &model, prompt);
-    let mut report = clean_with(&db, state, dry_run, &agent, passes, &ask)?;
+    let mut report = clean_with(
+        db, state, dry_run, &agent, passes, root, project, code_db, &ask,
+    )?;
     report["agent"] = json!(agent);
     report["model"] = json!(model);
     Ok(report)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn clean_with(
     db: &Path,
     state: &Path,
     dry_run: bool,
     agent: &str,
     passes: Passes,
+    root: Option<&Path>,
+    project: Option<&str>,
+    code_db: Option<&Path>,
     ask: Ask<'_>,
 ) -> Result<Value> {
     let read = crate::app::open(db, false)?;
     let live = live(&read)?;
+    let stale_anchors = sweep_with_conn(&read, state, root, project, code_db, false)?;
     let mut retire = if passes.retire {
         deterministic(&live)
     } else {
@@ -324,7 +595,8 @@ fn clean_with(
         "live": live.len(), "cap": cap, "over_cap": over_cap,
         "retired": if changed { list.clone() } else { vec![] },
         "would_retire": if changed { vec![] } else { list },
-        "how": "`footnote memory-restore <id>` brings a retired or merged memory back; `footnote config set memory.clean_days 0` turns the schedule off.",
+        "stale_anchors": stale_anchors,
+        "how": "`footnote memory-restore <id>` brings a retired or merged memory back; `footnote memory-clean --stale-anchors` inspects stale code anchors without deleting memories; `footnote config set memory.clean_days 0` turns the schedule off.",
     });
     if let Some(m) = merging {
         let described: Vec<Value> = m
@@ -1184,7 +1456,18 @@ mod tests {
             prompts.borrow_mut().push(p.to_string());
             Ok(script(&ids, p))
         };
-        let report = clean_with(&db, dir.path(), true, "claude", MERGE_ONLY, &ask).unwrap();
+        let report = clean_with(
+            &db,
+            dir.path(),
+            true,
+            "claude",
+            MERGE_ONLY,
+            None,
+            None,
+            None,
+            &ask,
+        )
+        .unwrap();
         assert_eq!(live_ids(&db), before, "a dry run changes nothing");
         assert_eq!(prompts.borrow().len(), 1);
         let prompt = prompts.borrow()[0].clone();
@@ -1220,7 +1503,18 @@ mod tests {
         let (dir, db, ids) = merge_fixture();
         let before = live_ids(&db);
         let ask = |p: &str| Ok(script(&ids, p));
-        clean_with(&db, dir.path(), true, "claude", MERGE_ONLY, &ask).unwrap();
+        clean_with(
+            &db,
+            dir.path(),
+            true,
+            "claude",
+            MERGE_ONLY,
+            None,
+            None,
+            None,
+            &ask,
+        )
+        .unwrap();
         // Out of range, or not a number: nothing happens.
         assert!(review_merges(dir.path(), &json!({}), &["3".into()]).is_err());
         assert!(review_merges(dir.path(), &json!({}), &["x".into()]).is_err());
@@ -1283,7 +1577,18 @@ mod tests {
         assert_eq!(before.len() * CAP_PERCENT / 100, 3);
         // Two groups are 4 sources, over the cap: nothing changes, and the groups are only listed.
         let ask = |p: &str| Ok(script(&ids, p));
-        let report = clean_with(&db, dir.path(), false, "claude", MERGE_ONLY, &ask).unwrap();
+        let report = clean_with(
+            &db,
+            dir.path(),
+            false,
+            "claude",
+            MERGE_ONLY,
+            None,
+            None,
+            None,
+            &ask,
+        )
+        .unwrap();
         assert_eq!(report["over_cap"], true);
         assert_eq!(report["merge"]["merged"], Value::Null);
         assert_eq!(report["merge"]["proposed"].as_array().unwrap().len(), 2);
@@ -1299,7 +1604,18 @@ mod tests {
                 ))
             }
         };
-        let report = clean_with(&db, dir.path(), false, "claude", BOTH, &one).unwrap();
+        let report = clean_with(
+            &db,
+            dir.path(),
+            false,
+            "claude",
+            BOTH,
+            None,
+            None,
+            None,
+            &one,
+        )
+        .unwrap();
         assert_eq!(report["over_cap"], false);
         assert_eq!(report["retired"].as_array().unwrap().len(), 1);
         assert_eq!(report["merge"]["pending_approval"], 1);
@@ -1314,7 +1630,18 @@ mod tests {
         // The same pair of passes with a second group would be 5 sources: over the cap, so the duplicate stays too.
         let (dir, db, ids) = merge_fixture();
         let both = |p: &str| Ok(script(&ids, p));
-        let report = clean_with(&db, dir.path(), false, "claude", BOTH, &both).unwrap();
+        let report = clean_with(
+            &db,
+            dir.path(),
+            false,
+            "claude",
+            BOTH,
+            None,
+            None,
+            None,
+            &both,
+        )
+        .unwrap();
         assert_eq!(report["over_cap"], true);
         assert_eq!(report["retired"], json!([]));
         assert_eq!(report["would_retire"].as_array().unwrap().len(), 1);
@@ -1359,7 +1686,18 @@ mod tests {
                 Value::Null,
             ))
         };
-        let report = clean_with(&db, dir.path(), false, "claude", MERGE_ONLY, &ask).unwrap();
+        let report = clean_with(
+            &db,
+            dir.path(),
+            false,
+            "claude",
+            MERGE_ONLY,
+            None,
+            None,
+            None,
+            &ask,
+        )
+        .unwrap();
         assert_eq!(report["merge"]["proposed"], json!([]));
         assert_eq!(report["merge"]["skipped"][0]["groups"], 5);
         assert_eq!(live_ids(&db), before);
@@ -1394,7 +1732,18 @@ mod tests {
     fn codex_has_no_tool_free_mode_so_no_merge_is_proposed() {
         let (dir, db, _ids) = merge_fixture();
         let ask = |_: &str| -> Result<(String, Value)> { panic!("no model is asked") };
-        let report = clean_with(&db, dir.path(), true, "codex", MERGE_ONLY, &ask).unwrap();
+        let report = clean_with(
+            &db,
+            dir.path(),
+            true,
+            "codex",
+            MERGE_ONLY,
+            None,
+            None,
+            None,
+            &ask,
+        )
+        .unwrap();
         assert_eq!(report["merge"]["review"], "skipped_no_tool_free_mode");
         assert_eq!(report["merge"]["proposed"], json!([]));
     }
@@ -1416,5 +1765,77 @@ mod tests {
         assert!(st["warning"].is_null());
         st = next_state(st, &Ok(json!({"over_cap": true})), d, 7);
         assert!(st["warning"].as_str().unwrap().contains("15%"));
+    }
+
+    #[test]
+    fn clean_with_surfaces_stale_anchors_from_registered_project_without_retiring_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let repo = state.join("demo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/live.rs"), "pub fn live_fn() {}\n").unwrap();
+        std::fs::create_dir_all(state.join("projects")).unwrap();
+        std::fs::write(
+            state.join("projects/demo.json"),
+            json!({"name": "demo", "path": repo.to_string_lossy()}).to_string(),
+        )
+        .unwrap();
+
+        let db = state.join("memory.db");
+        {
+            let mut c = crate::app::open(&db, true).unwrap();
+            crate::memory::remember(
+                &mut c,
+                &json!([
+                    item(
+                        "Stale note on src/deleted.rs.",
+                        "demo",
+                        "fact",
+                        &[],
+                        &["src/deleted.rs"]
+                    ),
+                    item(
+                        "Live note on src/live.rs.",
+                        "demo",
+                        "fact",
+                        &[],
+                        &["src/live.rs"]
+                    ),
+                ]),
+                &[],
+                "cli",
+            )
+            .unwrap();
+        }
+        let before = live_ids(&db);
+        let ask = |_: &str| -> Result<(String, Value)> {
+            Ok((json!({"retire": []}).to_string(), Value::Null))
+        };
+        let report = clean_with(
+            &db,
+            state,
+            false,
+            "codex",
+            Passes {
+                retire: true,
+                merge: false,
+            },
+            None,
+            None,
+            None,
+            &ask,
+        )
+        .unwrap();
+        assert_eq!(
+            report["stale_anchors"]["counts"]["stale_memories"], 1,
+            "{report}"
+        );
+        assert_eq!(report["stale_anchors"]["changed"], false);
+        assert_eq!(report["retired"], json!([]));
+        assert_eq!(
+            live_ids(&db),
+            before,
+            "stale anchors are never silently retired"
+        );
     }
 }

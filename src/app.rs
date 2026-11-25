@@ -224,7 +224,7 @@ enum Action {
         limit: u16,
     },
     #[cfg(feature = "memory")]
-    /// Retire stale project memories with local rules and optional tool-free Claude Code review, or review near-duplicate merge proposals (`--merge`); `memory-restore` undoes both.
+    /// Retire stale project memories with local rules and optional tool-free Claude Code review, merge near-duplicates (`--merge`), or sweep and safely remediate stale code anchors (`--stale-anchors`); `memory-restore` undoes retire/merge/archive/supersede.
     MemoryClean {
         /// Show what would be retired (with `--merge`: merged); change nothing.
         #[arg(long)]
@@ -236,6 +236,42 @@ enum Action {
         /// With `--merge`: apply groups from the pending proposal: `all`, or group numbers such as `1,3` (others are skipped).
         #[arg(long, requires = "merge", conflicts_with_all = ["dry_run", "agent", "model"], value_delimiter = ',')]
         approve: Vec<String>,
+        /// Cross-check live `memory_anchors` against the repository tree and Code Graph to surface renamed/missing files and symbols (read-only; never deletes memories).
+        #[arg(long, conflicts_with_all = ["merge", "scheduled", "approve", "reanchor", "undo_reanchor", "supersede", "archive"])]
+        stale_anchors: bool,
+        /// Repository folder to check anchors against (defaults to registered projects, or the current directory with `--stale-anchors`).
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Project scope to check against `--root` (defaults to the scope inferred from `--root`).
+        #[arg(long)]
+        project: Option<String>,
+        /// Optional explicit Code Graph SQLite database path for `--root` (defaults to `<state>/code/<hash>.db`).
+        #[arg(long)]
+        code_db: Option<PathBuf>,
+        /// Safely replace one stale code anchor on memory `<ID>` (`--from <OLD> --to <NEW>`). Reversible via `--undo-reanchor <ID>`.
+        #[arg(long, value_name = "ID", requires_all = ["from", "to"], conflicts_with_all = ["dry_run", "merge", "approve", "scheduled", "stale_anchors", "undo_reanchor", "supersede", "archive"])]
+        reanchor: Option<i64>,
+        /// Existing anchor on `<ID>` to replace (with `--reanchor`).
+        #[arg(long, requires = "reanchor")]
+        from: Option<String>,
+        /// Replacement anchor for `<ID>` (with `--reanchor`).
+        #[arg(long, requires = "reanchor")]
+        to: Option<String>,
+        /// Undo the most recent `--reanchor` on memory `<ID>`, restoring its previous anchor.
+        #[arg(long, value_name = "ID", conflicts_with_all = ["dry_run", "merge", "approve", "scheduled", "stale_anchors", "reanchor", "supersede", "archive"])]
+        undo_reanchor: Option<i64>,
+        /// Safely supersede memory `<ID>` with `--text` (keeping `<ID>` as restorable history).
+        #[arg(long, value_name = "ID", requires = "text", conflicts_with_all = ["dry_run", "merge", "approve", "scheduled", "stale_anchors", "reanchor", "undo_reanchor", "archive"])]
+        supersede: Option<i64>,
+        /// Replacement memory text (with `--supersede`).
+        #[arg(long, requires = "supersede")]
+        text: Option<String>,
+        /// Replacement code anchor(s) for `--supersede` (repeatable; text anchors are also extracted automatically).
+        #[arg(long, requires = "supersede")]
+        anchor: Vec<String>,
+        /// Safely soft-archive memory `<ID>` (never physically deleted; reversible via `footnote memory-restore <ID>`).
+        #[arg(long, value_name = "ID", conflicts_with_all = ["dry_run", "merge", "approve", "scheduled", "stale_anchors", "reanchor", "undo_reanchor", "supersede"])]
+        archive: Option<i64>,
         /// claude or codex; kept for the scheduled runs.
         #[arg(long)]
         agent: Option<String>,
@@ -1378,18 +1414,43 @@ fn execute(cli: Cli) -> Result<Value> {
             dry_run,
             merge,
             approve,
+            stale_anchors,
+            root,
+            project,
+            code_db,
+            reanchor,
+            from,
+            to,
+            undo_reanchor,
+            supersede,
+            text,
+            anchor,
+            archive,
             agent,
             model,
             scheduled,
         } => {
-            return crate::clean::run(
-                *dry_run,
-                agent.as_deref(),
-                model.as_deref(),
-                *scheduled,
-                *merge,
+            return crate::clean::run_with_options(&crate::clean::Options {
+                db: cli.db.as_deref(),
+                dry_run: *dry_run,
+                agent: agent.as_deref(),
+                model: model.as_deref(),
+                scheduled: *scheduled,
+                merge: *merge,
                 approve,
-            );
+                stale_anchors: *stale_anchors,
+                root: root.as_deref(),
+                project: project.as_deref(),
+                code_db: code_db.as_deref(),
+                reanchor: *reanchor,
+                from: from.as_deref(),
+                to: to.as_deref(),
+                undo_reanchor: *undo_reanchor,
+                supersede: *supersede,
+                text: text.as_deref(),
+                anchors: anchor,
+                archive: *archive,
+            });
         }
         Action::Usage {
             days,
