@@ -19,6 +19,8 @@ const getMockDelay = () => {
   return Number.isFinite(raw) && raw > 0 ? Math.min(raw, 15_000) : 0;
 };
 
+const mockLeanState = { rules: null, prose: null };
+
 export function footnote(...args) {
   if (inApp) return invoke("footnote", { args });
   const mockState = getMockState();
@@ -33,6 +35,16 @@ export function footnote(...args) {
     const hit = Object.entries(set).filter(([k]) => key === k || key.startsWith(k + " ")).sort((a, b) => b[0].length - a[0].length)[0];
     if (!hit) return Promise.reject(`no sample for: footnote ${key}`);
     const val = structuredClone(hit[1]);
+    if (args[0] === "config" && args[1] === "set" && typeof val?.error !== "string" && mockState !== "off") {
+      if (args[2] === "memory.lean_rules") mockLeanState.rules = args[3] === "true";
+      if (args[2] === "memory.lean_prose") mockLeanState.prose = args[3];
+    }
+    if (args[0] === "options" && Array.isArray(val?.options)) {
+      for (const o of val.options) {
+        if (!o.locked && o.key === "memory.lean_rules" && mockLeanState.rules != null) o.value = mockLeanState.rules;
+        if (!o.locked && o.key === "memory.lean_prose" && mockLeanState.prose != null) o.value = mockLeanState.prose;
+      }
+    }
     const delay = typeof val?._delayMs === "number" ? val._delayMs : getMockDelay();
     if (val && typeof val === "object" && "_delayMs" in val) delete val._delayMs;
     const finish = () => (typeof val?.error === "string" ? Promise.reject(val.error) : Promise.resolve(val));
