@@ -179,7 +179,7 @@ fn french_diacritics_pdf() -> Vec<u8> {
 }
 
 fn pdf_with_text_and_image(text: &str, img_w: u32, img_h: u32) -> Vec<u8> {
-    let img_data = vec![0x90u8; 4 * 4 * 3];
+    let img_data = [0x90u8; 4 * 4 * 3];
     let content =
         format!("BT /F1 8 Tf 36 720 Td ({text}) Tj ET\nq {img_w} 0 0 {img_h} 50 50 cm /Im1 Do Q\n");
     let mut obj5 = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();

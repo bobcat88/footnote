@@ -530,7 +530,7 @@ mod tests {
     }
 
     fn pdf_with_text_and_image(text: &str, img_w: u32, img_h: u32) -> Vec<u8> {
-        let img_data = vec![0x80u8; 2 * 2 * 3]; // 2x2 RGB
+        let img_data = [0x80u8; 2 * 2 * 3]; // 2x2 RGB
         let content = format!(
             "BT /F1 8 Tf 36 720 Td ({text}) Tj ET\nq {img_w} 0 0 {img_h} 50 50 cm /Im1 Do Q\n"
         );
@@ -718,7 +718,7 @@ mod tests {
         obj5.extend_from_slice(content);
         obj5.extend_from_slice(b"endstream");
 
-        let objects = vec![
+        let objects = [
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
