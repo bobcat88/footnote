@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { BookOpen, Cpu, Globe } from "lucide-react";
 import { cancelInstall, footnote, mb, num, restartApp, shortDate } from "./data.js";
 import { gpuView, runningWorkers } from "./gpu.js";
+import { corpusName, partitionOwnCorpora, sameCorpusPath as samePath } from "./corpora.js";
 import { PathPill, Switch, Tip, Trash, clip, toast } from "./ui.jsx";
 import { UNUSED, groupDocs } from "./docGroups.js";
 import { autoDocsConsentLabel, formatLibList, passiveDocJobs, pendingAutoDocs, promptTitle } from "./autoDocs.js";
@@ -29,14 +30,38 @@ function EmbedPicto() {
   );
 }
 
-function corpusName(path) {
-  const parts = path.replace(/\\/g, "/").split("/").filter(Boolean);
-  const file = parts[parts.length - 1] ?? path;
-  const parent = parts[parts.length - 2];
-  return parent && (file === "latest.db" || /^\d/.test(file)) ? `${parent} (${file.replace(/\.db$/, "")})` : file.replace(/\.db$/, "");
+/** Compact animated broom pictogram pill to clear every missing corpus registration in one click (#122). */
+function ClearMissingPicto({ count, busy, onClear }) {
+  const tip = busy
+    ? `Clearing ${num(count)} missing…`
+    : `Clear ${num(count)} missing ${count === 1 ? "corpus" : "corpora"} (unregisters entries; files stay on disk)`;
+  const label = busy
+    ? `Clearing ${num(count)} missing corpora`
+    : `Clear ${num(count)} missing ${count === 1 ? "corpus" : "corpora"}`;
+  return (
+    <Tip tip={tip}>
+      <button
+        type="button"
+        className={`stat clear-missing-stat warn${busy ? " busy" : ""}`}
+        aria-label={label}
+        disabled={busy}
+        onClick={onClear}
+      >
+        <span className="stat-ic" aria-hidden="true">
+          <svg className="sweep-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+            <g className="g-sweep">
+              <path d="M11.8 2.2 7.6 6.4" />
+              <path d="M5.4 6.1 9.9 10.6 7.5 13.5 2.5 8.5Z" />
+              <path d="M4.2 10.2 3.1 11.4M6 12 4.8 13.1" />
+            </g>
+          </svg>
+        </span>
+        <span className="clear-missing-count">{num(count)}</span>
+      </button>
+    </Tip>
+  );
 }
 
-const samePath = (p) => p.replace(/\\/g, "/").toLowerCase();
 const pct = (d) => (d.total ? Math.floor((100 * d.done) / d.total) : null);
 
 function DocState({ d, paused }) {
@@ -78,6 +103,8 @@ export default function Library({ status: parentStatus, refresh }) {
   const [round, setRound] = useState(0);
   const [state, setState] = useState({ loading: true });
   const [busyPath, setBusyPath] = useState(null);
+  const [pruning, setPruning] = useState(false);
+  const [pruneError, setPruneError] = useState(null);
   const [ctlBusy, setCtlBusy] = useState(false);
   const sliderRef = useRef(null);
   const anchor = `--effort-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
@@ -188,10 +215,26 @@ export default function Library({ status: parentStatus, refresh }) {
     }
   };
 
+  const pruneMissing = async () => {
+    if (pruning) return;
+    setPruning(true);
+    setPruneError(null);
+    try {
+      const res = await footnote("corpora", "prune", "--missing");
+      const n = Number(res?.count ?? 0);
+      toast(n > 0 ? `Cleared ${num(n)} missing ${n === 1 ? "corpus" : "corpora"}.` : "No missing corpora to clear.");
+      setRound((r) => r + 1);
+      refresh?.();
+    } catch (e) {
+      setPruneError(String(e));
+    } finally {
+      setPruning(false);
+    }
+  };
+
   const docs = state.docs ?? [];
   // `docs add` also registers each site as a corpus: list it once, as a doc site.
-  const docPaths = new Set(docs.map((d) => samePath(String(d.db ?? ""))));
-  const own = (state.data?.corpora ?? []).filter((c) => !docPaths.has(samePath(c.path)));
+  const { own, missingCount } = partitionOwnCorpora(state.data?.corpora, docs);
   const ready = docs.filter((d) => d.state === "ready").length;
   const pages = docs.reduce((n, d) => n + (d.pages ?? 0), 0);
   const usage = docs.some((d) => Array.isArray(d.used_by));
@@ -316,8 +359,14 @@ export default function Library({ status: parentStatus, refresh }) {
 
           {own.length > 0 && (
             <section className="group sub lib-group" aria-labelledby="own-title">
-              <h2 id="own-title" className="heading">Your corpora<span className="count">{own.length}</span></h2>
+              <div className="own-head">
+                <h2 id="own-title" className="heading">Your corpora<span className="count">{own.length}</span></h2>
+                {missingCount > 0 && (
+                  <ClearMissingPicto count={missingCount} busy={pruning} onClear={pruneMissing} />
+                )}
+              </div>
               <p className="dimmed small">Folders and sites you indexed yourself. Removing one unregisters it; the file stays on disk.</p>
+              {pruneError && <p className="copy warn small" role="alert">{pruneError}</p>}
               <div className="corpora">
                 <div className="row-head" aria-hidden="true"><span>Corpus</span><span>Database</span><span>State</span><span /></div>
                 <ul className="rows" aria-label="Your corpora">

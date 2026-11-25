@@ -20,6 +20,7 @@ const getMockDelay = () => {
 };
 
 const mockLeanState = { rules: null, prose: null };
+let mockPrunedMissing = false;
 
 export function footnote(...args) {
   if (inApp) return invoke("footnote", { args });
@@ -35,6 +36,14 @@ export function footnote(...args) {
     const hit = Object.entries(set).filter(([k]) => key === k || key.startsWith(k + " ")).sort((a, b) => b[0].length - a[0].length)[0];
     if (!hit) return Promise.reject(`no sample for: footnote ${key}`);
     const val = structuredClone(hit[1]);
+    if (args[0] === "corpora" && args[1] === "prune" && args[2] === "--missing") {
+      mockPrunedMissing = true;
+      const missing = (set.corpora?.corpora ?? []).filter((c) => !c.exists).map((c) => c.path);
+      return Promise.resolve({ removed: missing, count: missing.length });
+    }
+    if (args[0] === "corpora" && args.length === 1 && mockPrunedMissing && Array.isArray(val?.corpora)) {
+      val.corpora = val.corpora.filter((c) => c.exists);
+    }
     if (args[0] === "config" && args[1] === "set" && typeof val?.error !== "string" && mockState !== "off") {
       if (args[2] === "memory.lean_rules") mockLeanState.rules = args[3] === "true";
       if (args[2] === "memory.lean_prose") mockLeanState.prose = args[3];

@@ -57,23 +57,61 @@ pub fn corpora_unused(state: &Path) -> Result<Value> {
     Ok(json!({"unused": unused, "count": unused.len()}))
 }
 
-/// Remove never-searched corpora from `corpora.json` without deleting database files on disk.
-pub fn corpora_prune(state: &Path, dry_run: bool) -> Result<Value> {
-    let searched = searched_map(state);
+fn prune_where(
+    state: &Path,
+    dry_run: bool,
+    mut should_remove: impl FnMut(&PathBuf) -> bool,
+) -> Result<Value> {
     let mut list = corpora(state);
     let mut removed = Vec::new();
     list.retain(|p| {
-        let keep = searched.contains_key(&searched_key(p));
-        if !keep {
+        let drop_it = should_remove(p);
+        if drop_it {
             removed.push(p.clone());
         }
-        keep
+        !drop_it
     });
     if dry_run {
         return Ok(json!({"dry_run": true, "would_remove": removed, "count": removed.len()}));
     }
     write(state, &list)?;
     Ok(json!({"removed": removed, "count": removed.len()}))
+}
+
+/// Remove never-searched corpora from `corpora.json` without deleting database files on disk.
+pub fn corpora_prune(state: &Path, dry_run: bool) -> Result<Value> {
+    let searched = searched_map(state);
+    prune_where(state, dry_run, |p| !searched.contains_key(&searched_key(p)))
+}
+
+/// Remove missing corpora (`!path.exists()`) from `corpora.json` without touching files on disk.
+pub fn corpora_prune_missing(state: &Path, dry_run: bool) -> Result<Value> {
+    prune_where(state, dry_run, |p| !p.exists())
+}
+
+fn is_transient_corpus_path(path: &Path) -> bool {
+    if path.starts_with(std::env::temp_dir()) {
+        return true;
+    }
+    let parts: Vec<String> = path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    if parts.windows(2).any(|w| w == ["bench", "work"]) {
+        return true;
+    }
+    if let Some(wt_idx) = parts
+        .windows(2)
+        .position(|w| w == [".t3", "worktrees"] || w == [".claude", "worktrees"])
+    {
+        return parts[wt_idx + 2..]
+            .iter()
+            .any(|seg| matches!(seg.as_str(), "bench" | "target" | "scratch"));
+    }
+    false
 }
 
 /// The Library corpora this machine knows: every database `footnote index` built or `footnote install` registered.
@@ -90,9 +128,9 @@ pub fn record_corpus(db: &Path) {
         return;
     };
     let db = std::path::absolute(db).unwrap_or_else(|_| db.to_path_buf());
-    // shortcut: corpora in the system temp folder are not recorded (test runs and scratch indexes vanish there, and the test
-    // suite would otherwise fill the user's list); someone who keeps a real corpus in %TEMP% would not see it in search.
-    if db.starts_with(std::env::temp_dir()) {
+    // shortcut: skip temp folders, bench/work artifacts, and worktree scratch directories so transient test/benchmark runs
+    // do not pollute `corpora.json`; explicit `footnote corpora add` still registers any valid corpus.
+    if is_transient_corpus_path(&db) {
         return;
     }
     let mut list = corpora(&state);
@@ -726,5 +764,50 @@ mod tests {
         let pruned = super::corpora_prune(t.path(), false).unwrap();
         assert_eq!(pruned["count"], 1);
         assert_eq!(super::corpora(t.path()), vec![used]);
+    }
+
+    #[test]
+    fn prune_missing_removes_only_nonexistent_entries_and_supports_dry_run() {
+        let t = tempfile::tempdir().unwrap();
+        let existing = t.path().join("present.db");
+        std::fs::write(&existing, b"db").unwrap();
+        let missing = t.path().join("gone.db");
+        super::write(t.path(), &[existing.clone(), missing.clone()]).unwrap();
+
+        let dry = super::corpora_prune_missing(t.path(), true).unwrap();
+        assert_eq!(dry["dry_run"], true);
+        assert_eq!(dry["count"], 1);
+        assert_eq!(dry["would_remove"][0], missing.to_string_lossy().as_ref());
+        assert_eq!(super::corpora(t.path()).len(), 2);
+
+        let pruned = super::corpora_prune_missing(t.path(), false).unwrap();
+        assert_eq!(pruned["count"], 1);
+        assert_eq!(super::corpora(t.path()), vec![existing.clone()]);
+        assert!(existing.is_file(), "existing corpus file must stay on disk");
+    }
+
+    #[test]
+    fn transient_corpus_paths_are_rejected_while_real_paths_pass() {
+        use std::path::Path;
+        let in_temp = std::env::temp_dir().join("scratch.db");
+        assert!(super::is_transient_corpus_path(&in_temp));
+        assert!(super::is_transient_corpus_path(Path::new(
+            "D:/Projets/Footnote/bench/work/run-1/ens/k.db"
+        )));
+        assert!(super::is_transient_corpus_path(Path::new(
+            "C:/Users/johan/.t3/worktrees/Footnote/feat-foo/BENCH/work/ens/k.db"
+        )));
+        assert!(super::is_transient_corpus_path(Path::new(
+            "C:/Users/johan/.claude/worktrees/wt-1/scratch/k.db"
+        )));
+        assert!(super::is_transient_corpus_path(Path::new(
+            "C:/Users/johan/.t3/worktrees/Footnote/feat-foo/target/tmp/k.db"
+        )));
+        assert!(!super::is_transient_corpus_path(Path::new(
+            "D:/docs/atlas.db"
+        )));
+        assert!(!super::is_transient_corpus_path(Path::new(
+            "C:/Users/johan/AppData/Local/footnote/docs/react/19.db"
+        )));
     }
 }

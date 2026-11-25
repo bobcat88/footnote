@@ -109,6 +109,8 @@ fn allowed(args: &[String]) -> bool {
         ["corpora", "remove", p] => {
             !p.is_empty() && !p.starts_with('-') && !p.chars().any(char::is_control)
         }
+        // Unregister every missing corpus path from `corpora.json` (never touches files on disk, #122).
+        ["corpora", "prune", "--missing"] => true,
         [
             "config",
             "set",
@@ -1878,6 +1880,14 @@ mod tests {
         );
         assert!(
             ok("find -- daemon") && ok("find -- --db") && !ok("find daemon") && !ok("find -- ")
+        );
+        assert!(
+            ok("corpora")
+                && ok("corpora remove D:/old/k.db")
+                && ok("corpora prune --missing")
+                && !ok("corpora prune")
+                && !ok("corpora prune --missing --dry-run")
+                && !ok("corpora prune --missing extra")
         );
         assert!(
             ok("config set memory.resident false")
