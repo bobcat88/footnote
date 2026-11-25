@@ -4,7 +4,7 @@
     <div>
       <h1>Noise goes. Failures stay.</h1>
       <p class="sub">Less for your agent to read, every turn.</p>
-      <p class="lead">Lean trims noisy shell output before your coding agent reads it and keeps every line that says what failed. It also measures what your MCP servers, rules and skills add to every turn. It is early: the numbers below come from one benchmark.</p>
+      <p class="lead">Lean trims verbose shell output before your coding agent reads it while preserving every error line, intercepts bloated Antigravity file reads, enforces a shared hook + MCP turn budget and audits Turn-1 prefix bloat.</p>
       <div class="cta"><a class="btn primary" href="#start">Turn on Lean</a><a class="btn" href="#numbers">Read the numbers</a></div>
       <p class="hint">Claude Code · Codex · Antigravity CLI · runs on your machine</p>
     </div>
@@ -12,66 +12,120 @@
   </div>
   </div>
 
-  <section id="status" class="wrap">
-    <h2 class="t">Current scope</h2>
-    <p class="prose">Shell compaction, Antigravity file read/re-read interception, the unified hook + MCP turn budget (<code>TurnAllocator</code>), graph-first code reads (<code>LEAN-C1</code>) and prefix auditing ship today. The opt-in rules that ask an agent to write less code and prose (Lean B) remain off by default (<code>memory.lean_rules</code>) and can be toggled with a 4-bar effort pictogram in Launcher Usage.</p>
-  </section>
-
   <section id="how" class="wrap">
-    <h2 class="t">How it works</h2>
-    <ul class="facts">
-      <li><b>Shell filter.</b> <code>footnote install --lean</code> adds a hook to Claude Code, Codex and Antigravity CLI (<code>agy</code>, including T3 Code) that routes noisy commands through <code>footnote run</code>: builds, tests, git, linters and search. Output that would not get smaller passes through untouched.</li>
-      <li><b>Read &amp; re-read guards (Antigravity).</b> Intercepts whole-file <code>read_file</code>/<code>view_file</code> calls on large indexed files (<code>&gt;= 500</code> lines) with Code Graph symbol outlines, caps unindexed oversized reads, blocks identical unchanged whole-file repeat reads within 20 steps, and guides <code>grep_search</code> toward <code>footnote_code</code>.</li>
-      <li><b>Unified hook + MCP budget &amp; shared shown-log.</b> Enforces one hard byte ceiling per hook event (3,400 B <code>SessionStart</code>, 1,200 B prompt/tool), switches lower-confidence hits to 60-char pointers, and shares delivered IDs between hooks and MCP (<code>SessionStart</code> dropped 6,267 B to 2,688 B, −57.1 %, with 0 repeats in replay).</li>
-      <li><b>Nothing is lost.</b> Full shell output stays local via <code>footnote output &lt;id&gt;</code>; outputs looking like credentials are never stored.</li>
-      <li><b>Prefix audit &amp; Handoff.</b> <code>footnote audit-prefix --probe-mcp</code> checks Turn-1 MCP/rule/skill bloat (keeping Footnote's own 8-tool MCP schema at 3,979 B). With Memory on, sessions past 140,000 tokens or resumed after 55 idle minutes above 60,000 tokens prompt for a clean handoff.</li>
-    </ul>
+    <h2 class="t">Five ways Lean shrinks every turn</h2>
+    <div class="bento two wide-first">
+      <article class="tile">
+        <div class="tile-top"><span class="picto" aria-hidden="true"><svg class="mk"><use href="#ic-filter"/></svg></span><span class="tag on">T8 · 100 % markers kept</span></div>
+        <h3>Shell compaction via <code>footnote run</code></h3>
+        <p>Hooks installed by <code>footnote install --lean</code> wrap builds, tests, linters, git and search commands in Claude Code, Codex and Antigravity CLI (<code>agy</code> / T3 Code). Passes through untouched whenever filtering wouldn't make output smaller; full logs stay local via <code>footnote output &lt;id&gt;</code> (secrets never cached).</p>
+      </article>
+      <article class="tile">
+        <div class="tile-top"><span class="picto" aria-hidden="true"><svg class="mk"><use href="#ic-guard"/></svg></span><span class="tag">Antigravity</span></div>
+        <h3>Read &amp; re-read guards</h3>
+        <p>Intercepts oversized whole-file reads (<code>&ge; 500</code> lines) on indexed repos with Code Graph outlines, caps unindexed files, blocks unchanged repeat whole-file reads within 20 steps, and guides grep calls toward symbol search.</p>
+      </article>
+      <article class="tile">
+        <div class="tile-top"><span class="picto" aria-hidden="true"><svg class="mk"><use href="#ic-budget"/></svg></span><span class="tag on">HOOK-BUDGET · −57.1 %</span></div>
+        <h3>Unified hook + MCP turn budget</h3>
+        <p>Hard per-event caps (<code>3,400 B</code> start, <code>1,200 B</code> prompt/tool) plus an HMAC-verified shared shown-log eliminate <b>100 %</b> of hook ↔ MCP duplicates.</p>
+        <div class="meter-pair" role="img" aria-label="154k-token session replay (HOOK-BUDGET, 25 Nov 2026): SessionStart payload dropped from 6,267 B to 2,688 B (-57.1%), with zero hook-to-MCP repeats">
+          <div class="m-row us"><span>TurnAllocator</span><span class="m-track"><i class="p43"></i></span><span>2,688 B</span></div>
+          <div class="m-row"><span>Prior start</span><span class="m-track"><i class="p100"></i></span><span>6,267 B</span></div>
+        </div>
+      </article>
+      <article class="tile">
+        <div class="tile-top"><span class="picto" aria-hidden="true"><svg class="mk"><use href="#ic-audit"/></svg></span><span class="tag">MCP-61 · 3,979 B</span></div>
+        <h3>Turn-1 prefix audit</h3>
+        <p><code>footnote audit-prefix --probe-mcp</code> measures what MCP schemas, instructions and skills send on every turn. Footnote's 8-tool MCP schema fits in <b>3,979 B</b> (under the <code>5,000 B</code> budget).</p>
+      </article>
+      <article class="tile">
+        <div class="tile-top"><span class="picto" aria-hidden="true"><svg class="mk"><use href="#ic-sunrise"/></svg></span><span class="tag">Handoff &amp; Lean B</span></div>
+        <h3>Clean handoff &amp; opt-in effort</h3>
+        <p>With Memory active, warns past <b>140,000</b> tokens (or <b>55 idle min</b> above 60k) to capture a clean handoff. Opt-in concise output rules (<code>memory.lean_rules</code>) toggle via a 4-bar picto in Launcher Usage.</p>
+      </article>
+    </div>
   </section>
 
   <section id="numbers" class="wrap">
-    <h2 class="t">What we measured</h2>
-    <p class="prose">13 cases in 6 command families, 20 Nov 2026, on this repository. The bar was written before the run: keep at least 99 % of the lines that say what failed, save at least 20 % of the bytes, never make output bigger. Every family passed.</p>
+    <h2 class="t">Shell filter measurements (T8)</h2>
+    <p class="prose">13 cases across 6 command families (20 Nov 2026). Pre-registered gate: keep at least 99 % of failure markers, save at least 20 % of bytes, never bloat output. Every family kept 100 % of failure markers (99 of 99).</p>
     <div class="tablebox" tabindex="0" role="region" aria-label="Shell filter results by command family">
       <table>
-        <thead><tr><th>Family</th><th>Cases</th><th>Bytes saved</th><th>Failure lines kept</th></tr></thead>
+        <thead><tr><th>Command family</th><th>Cases</th><th>Bytes saved</th><th>Failure lines kept</th></tr></thead>
         <tbody>
-          <tr><td>cargo test</td><td>3</td><td class="us">88.8 %</td><td>9 of 9</td></tr>
-          <tr><td>cargo build</td><td>1</td><td class="us">80.6 %</td><td>6 of 6</td></tr>
-          <tr><td>test runners</td><td>2</td><td class="us">69.4 %</td><td>7 of 7</td></tr>
-          <tr><td>linters</td><td>2</td><td class="us">52.0 %</td><td>10 of 10</td></tr>
-          <tr><td>git</td><td>3</td><td class="us">24.7 %</td><td>27 of 27</td></tr>
-          <tr><td>search</td><td>2</td><td class="us">22.5 %</td><td>40 of 40</td></tr>
+          <tr><td><code>cargo test</code></td><td>3</td><td class="us">88.8 %<span class="tmeter" aria-hidden="true"><i class="p89"></i></span></td><td>9 of 9 <span class="badge good">100 %</span></td></tr>
+          <tr><td><code>cargo build</code></td><td>1</td><td class="us">80.6 %<span class="tmeter" aria-hidden="true"><i class="p81"></i></span></td><td>6 of 6 <span class="badge good">100 %</span></td></tr>
+          <tr><td>test runners</td><td>2</td><td class="us">69.4 %<span class="tmeter" aria-hidden="true"><i class="p69"></i></span></td><td>7 of 7 <span class="badge good">100 %</span></td></tr>
+          <tr><td>linters</td><td>2</td><td class="us">52.0 %<span class="tmeter" aria-hidden="true"><i class="p52"></i></span></td><td>10 of 10 <span class="badge good">100 %</span></td></tr>
+          <tr><td>git</td><td>3</td><td class="us">24.7 %<span class="tmeter" aria-hidden="true"><i class="p25"></i></span></td><td>27 of 27 <span class="badge good">100 %</span></td></tr>
+          <tr><td>search</td><td>2</td><td class="us">22.5 %<span class="tmeter" aria-hidden="true"><i class="p23"></i></span></td><td>40 of 40 <span class="badge good">100 %</span></td></tr>
         </tbody>
       </table>
     </div>
-    <ul class="facts">
-      <li><b>Failure lines</b> are error codes, failing assertions, panic locations, diff anchors, match line numbers and lint rule codes.</li>
-      <li><b>Small set.</b> 13 cases, one repository, one run. Five are fixed recordings; eight are live commands.</li>
-    </ul>
+    <p class="tnote">Failure markers cover compiler error codes, failing assertions, panic locations, diff hunks, search line numbers and lint rule codes (5 recordings + 8 live commands on this repository; pre-registered gate, not a broad field study).</p>
   </section>
 
   <section id="others" class="wrap">
-    <h2 class="t">Against RTK 1.2.0: same commands</h2>
-    <p class="prose">RTK sometimes saves more bytes. It also drops lines that say what failed. On search it saves nothing.</p>
-    <div class="tablebox" tabindex="0" role="region" aria-label="Footnote Lean and RTK on the same live commands">
+    <h2 class="t">Against RTK 1.2.0: same live commands</h2>
+    <p class="prose">RTK compresses aggressively on tests and diffs, at the cost of dropping actual failure lines. On <code>rg</code> search it saves nothing. Chart compares failure marker retention rate directly above the raw table.</p>
+
+    <div class="chart" role="img" aria-label="Failure markers kept on live commands (higher is safer): cargo test Footnote 2 of 2 (100%) vs RTK 1.2.0 1 of 2 (50%); git diff Footnote 12 of 12 (100%) vs RTK 6 of 12 (50%); git log -20 both 10 of 10; rg search both 20 of 20 (Footnote 20.9% bytes saved vs RTK 0%)">
+      <div class="chart-head">
+        <h3>Failure-marker retention vs bytes saved</h3>
+        <div class="chart-legend">
+          <span class="leg-item"><i class="leg-dot us"></i>Footnote kept (%)</span>
+          <span class="leg-item"><i class="leg-dot warn"></i>RTK 1.2.0 kept (%)</span>
+        </div>
+      </div>
+      <div class="cmp-grid">
+        <div class="cmp-group">
+          <div class="cmp-label"><b><code>cargo test</code> failure markers</b><small>saved: 88.0 % Footnote vs 96.9 % RTK</small></div>
+          <div class="cmp-bars">
+            <div class="cmp-row us"><span class="who">Footnote</span><span class="cmp-track"><i class="cmp-fill p100"></i></span><span class="cmp-val">2 / 2 (100%)</span></div>
+            <div class="cmp-row warn"><span class="who">RTK 1.2.0</span><span class="cmp-track"><i class="cmp-fill p50"></i></span><span class="cmp-val">1 / 2 (50%)</span></div>
+          </div>
+        </div>
+        <div class="cmp-group">
+          <div class="cmp-label"><b><code>git diff</code> 3 commits markers</b><small>saved: 10.2 % Footnote vs 16.2 % RTK</small></div>
+          <div class="cmp-bars">
+            <div class="cmp-row us"><span class="who">Footnote</span><span class="cmp-track"><i class="cmp-fill p100"></i></span><span class="cmp-val">12 / 12 (100%)</span></div>
+            <div class="cmp-row warn"><span class="who">RTK 1.2.0</span><span class="cmp-track"><i class="cmp-fill p50"></i></span><span class="cmp-val">6 / 12 (50%)</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="tablebox" tabindex="0" role="region" aria-label="Footnote Lean versus RTK 1.2.0 table">
       <table>
         <thead><tr><th>Command</th><th>Footnote saved</th><th>Footnote kept</th><th>RTK saved</th><th>RTK kept</th></tr></thead>
         <tbody>
-          <tr><td>cargo test</td><td class="us">88.0 %</td><td class="us">2 of 2</td><td>96.9 %</td><td>1 of 2</td></tr>
-          <tr><td>git diff, 3 commits</td><td class="us">10.2 %</td><td class="us">12 of 12</td><td>16.2 %</td><td>6 of 12</td></tr>
-          <tr><td>git log -20</td><td class="us">70.1 %</td><td class="us">10 of 10</td><td>56.7 %</td><td>10 of 10</td></tr>
-          <tr><td>rg, one pattern</td><td class="us">20.9 %</td><td class="us">20 of 20</td><td>0.0 %</td><td>20 of 20</td></tr>
+          <tr><td><code>cargo test</code></td><td class="us">88.0 %</td><td class="us">2 of 2 <span class="badge good">100 %</span></td><td>96.9 %</td><td class="warn">1 of 2 <span class="badge warn">dropped</span></td></tr>
+          <tr><td><code>git diff</code> (3 commits)</td><td class="us">10.2 %</td><td class="us">12 of 12 <span class="badge good">100 %</span></td><td>16.2 %</td><td class="warn">6 of 12 <span class="badge warn">dropped</span></td></tr>
+          <tr><td><code>git log -20</code></td><td class="us">70.1 %</td><td class="us">10 of 10 <span class="badge good">100 %</span></td><td>56.7 %</td><td>10 of 10</td></tr>
+          <tr><td><code>rg</code> (one pattern)</td><td class="us">20.9 %</td><td class="us">20 of 20 <span class="badge good">100 %</span></td><td>0.0 %</td><td>20 of 20</td></tr>
         </tbody>
       </table>
     </div>
   </section>
 
   <section id="next" class="wrap">
-    <h2 class="t">Not measured yet</h2>
+    <h2 class="t">Opt-in Lean B &amp; open measurements</h2>
+    <p class="prose">In our 7-arm <code>claude-haiku-5-5</code> single-turn evaluation (126 calls, 25 Nov 2026, <code>LEAN-B</code>), <code>lean_b_lite</code> delivered the lowest cost per accepted answer while keeping 6/6 durable-prose compliance. Paired 95% confidence intervals vs Control crossed zero, so concise output rules remain opt-in (<code>memory.lean_rules = false</code> by default).</p>
+    <div class="tablebox" tabindex="0" role="region" aria-label="Lean B 7-arm benchmark summary">
+      <table>
+        <thead><tr><th>Arm (<code>claude-haiku-5-5</code>)</th><th>Cost / accepted</th><th>Durable-prose exclusion</th><th>Note</th></tr></thead>
+        <tbody>
+          <tr><td><code>lean_b_lite</code></td><td class="us">$0.000803</td><td class="us">6 / 6 (100 %)</td><td>−237.4 output tokens [−442.2, −32.6] vs Control</td></tr>
+          <tr><td>Control (off)</td><td>$0.000867</td><td>6 / 6 (100 %)</td><td>Default baseline (memory.lean_rules = false)</td></tr>
+          <tr><td>Ponytail</td><td>$0.000871</td><td>—</td><td>External terse prompt arm</td></tr>
+          <tr><td>Caveman</td><td class="warn">$0.001058</td><td>—</td><td>50.0 % task acceptance rate</td></tr>
+        </tbody>
+      </table>
+    </div>
     <ul class="facts">
-      <li>End-to-end monthly billing savings on full multi-turn, multi-model sessions (<code>HOOK-BUDGET</code> and <code>LEAN-C1</code> are deterministic replay/paired suites; live quota savings remain open).</li>
-      <li>Opt-in Lean B rules (<code>LEAN-B</code>, 25 Nov 2026): a 126-call <code>claude-haiku-5-5</code> 7-arm benchmark found <code>lean_b_lite</code> lowest cost/accepted ($0.000803 vs Control $0.000867 / Ponytail $0.000871 / Caveman $0.001058) and 6/6 durable-prose compliance across <code>off</code>/<code>lite</code>/<code>full</code>, while paired cost CIs crossed zero — so <code>memory.lean_rules</code> stays off by default pending multi-turn/multi-model trials.</li>
-      <li>Prefix audit numbers across many real user setups. Run <code>footnote audit-prefix --probe-mcp</code> on yours to measure your own prefix.</li>
+      <li>Live monthly quota savings across multi-turn, multi-model sessions remain unmeasured (<code>HOOK-BUDGET</code> and <code>LEAN-C1</code> measure deterministic replay/paired suites; <code>T1</code> Opus pilot measured 20–34 % fewer output tokens at small sample size).</li>
+      <li>Prefix sizes across diverse real user setups vary—measure yours directly with <code>footnote audit-prefix --probe-mcp</code>.</li>
     </ul>
   </section>
 
@@ -79,7 +133,7 @@
     <h2 class="blocks"><span>Turn it on.</span></h2>
     <p class="note">You need Footnote installed first: see <a href="/#install">install</a>.</p>
     <div class="install two">
-      <div class="step"><h3>Filter</h3><p>Adds the shell filter hook to your agents.</p><div class="cmd"><code tabindex="0">footnote install --lean</code><button class="copy" type="button" aria-label="Copy the Lean install command">Copy</button></div></div>
-      <div class="step"><h3>Audit</h3><p>What every turn carries before you type.</p><div class="cmd"><code tabindex="0">footnote audit-prefix --probe-mcp</code><button class="copy" type="button" aria-label="Copy the prefix audit command">Copy</button></div></div>
+      <div class="step"><h3>Filter</h3><p>Adds the shell filter and read/budget hooks to your agents.</p><div class="cmd"><code tabindex="0">footnote install --lean</code><button class="copy" type="button" aria-label="Copy the Lean install command">Copy</button></div></div>
+      <div class="step"><h3>Audit</h3><p>See what every turn sends before you type a word.</p><div class="cmd"><code tabindex="0">footnote audit-prefix --probe-mcp</code><button class="copy" type="button" aria-label="Copy the prefix audit command">Copy</button></div></div>
     </div>
   </section>

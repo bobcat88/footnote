@@ -26,7 +26,7 @@
           <div class="sl"><span><b>Use a cursor, not an offset, past 10k rows</b><small>docs/api.md:142</small></span><span class="chip cur">current</span></div>
           <div class="sl"><span><b>Offsets re-read every skipped row</b><small>notes/db.md:88</small></span><span class="chip stale">changed since</span></div>
         </div>
-        <p>Search your own notes, Office documents, PDFs and library docs locally. Digital PDFs extract over 200x faster natively, and every hit names the file, line and freshness.</p>
+        <p>Search your own notes, Office documents, PDFs and library docs locally. Digital PDFs extract over 200× faster natively, and every hit names the file, line and freshness.</p>
         <div class="meta"><span>Markdown · Office · PDF · library docs</span></div>
       </article>
       <article class="pcard">
@@ -71,46 +71,235 @@
   <section id="launcher" class="wrap">
     <div class="intro">
       <div>
-        <h2 class="t">The Launcher: one small window for all four.</h2>
+        <h2 class="t">The Launcher: one tray app for all four.</h2>
       </div>
-      <p>A desktop tray app freeing WebView2 when closed (11.4 MB tray idle RAM, 265 ms reopen). Switch modules, toggle GPU embedding, search everything via the opt-in Quick Palette (<code>Ctrl+Shift+Space</code>), inspect the Code &amp; I/O split map, review Skills diffs, and toggle Lean B effort.</p>
+      <p>Ships on Windows inside <code>Footnote-Setup-x64.exe</code> alongside the engine. Manage corpora, search across Library, Memory and Code via Quick Palette (<code>Ctrl+Shift+Space</code>), inspect the Code + I/O split map, review skill diffs and toggle Lean B effort.</p>
     </div>
-    <ul class="facts">
-      <li><b>Ships in the Windows Setup installer.</b> Linux and macOS launcher builds are not done yet (the CLI engine supports Windows and Linux).</li>
-      <li><b>96.3 % less idle RAM.</b> Releases WebView2 when closed to the tray (306.2 MB to 11.4 MB, 0 background browser processes).</li>
-      <li><b>Allowlisted engine actions.</b> Runs only a fixed list of reads, reversible config switches, skill approvals, model downloads and quick captures.</li>
-    </ul>
+    <div class="bento three">
+      <article class="tile">
+        <div class="tile-top"><span class="picto" aria-hidden="true"><svg class="mk"><use href="#ic-installer"/></svg></span><span class="tag on">Windows Setup</span></div>
+        <h3>Per-user Windows installer</h3>
+        <p><b>No administrator rights needed.</b> <code>Footnote-Setup-x64.exe</code> installs both <code>footnote.exe</code> and <code>footnote-launcher.exe</code>, adds a Start menu shortcut and starts in the tray on sign-in. Linux &amp; macOS launcher builds are not done yet (the CLI engine supports Windows and Linux).</p>
+      </article>
+      <article class="tile">
+        <div class="tile-top"><span class="picto" aria-hidden="true"><svg class="mk"><use href="#ic-ram"/></svg></span><span class="tag">INF-29</span></div>
+        <h3>11.4 MB tray idle RAM <span>−96.3 %</span></h3>
+        <p>Frees all WebView2 processes when closed to tray, holding <b>11.4 MB</b> idle working set (<b>27.4 MB</b> after close) vs <b>306.2 MB</b> previously, with <b>265.0 ms</b> median reopen.</p>
+        <div class="meter-pair" role="img" aria-label="Launcher working set RAM: 11.4 MB idle in tray versus 306.2 MB with background WebView2, 96.3% reduction">
+          <div class="m-row us"><span>Tray idle</span><span class="m-track"><i class="p4"></i></span><span>11.4 MB</span></div>
+          <div class="m-row"><span>Prior UI</span><span class="m-track"><i class="p100"></i></span><span>306.2 MB</span></div>
+        </div>
+      </article>
+      <article class="tile">
+        <div class="tile-top"><span class="picto" aria-hidden="true"><svg class="mk"><use href="#ic-shield"/></svg></span><span class="tag">allowlisted</span></div>
+        <h3>Safe control surface</h3>
+        <p>Runs only allowlisted engine reads, reversible switches, missing-corpus cleanup, skill approvals, optional Vulkan GPU downloads and quick memory captures. Never runs arbitrary shell commands.</p>
+      </article>
+    </div>
   </section>
 
   <section id="install" class="wrap">
     <h2 class="blocks"><span>Three steps to start.</span></h2>
-    <p class="note">Download <code>Footnote-Setup-&lt;version&gt;-x64.exe</code> from <a href="https://github.com/bobcat88/footnote/releases">GitHub Releases</a> on Windows (engine + Launcher), use the Windows/Linux CLI scripts below, or build from source with Rust 1.100+ (Python 3.11+ optional for scanned PDF OCR fallback).</p>
-    <div class="install">
-      <div class="step"><h3>1 · Install</h3><p>Prebuilt CLI for Windows PowerShell (or run Setup / Linux installer).</p><div class="cmd"><code tabindex="0">irm https://github.com/bobcat88/footnote/releases/latest/download/footnote-installer.ps1 | iex</code><button class="copy" type="button" aria-label="Copy the PowerShell install command">Copy</button></div></div>
-      <div class="step"><h3>2 · Models</h3><p>A one-time native download of two small public models, verified by SHA-256.</p><div class="cmd"><code tabindex="0">footnote models install bekko-a8m gte-small
-footnote models use bekko-a8m gte-small</code><button class="copy" type="button" aria-label="Copy the model download command">Copy</button></div></div>
-      <div class="step"><h3>3 · Connect</h3><p>Wires Memory + Lean hooks and MCP in Claude Code, Codex, Antigravity (including T3 Code), Grok and DeepSeek.</p><div class="cmd"><code tabindex="0">footnote install</code><button class="copy" type="button" aria-label="Copy the agent install command">Copy</button></div></div>
+    <p class="note">Pick your platform for Step 1, then download the local embedding pair and wire your agents.</p>
+    <div class="tabs-wrap">
+      <div class="seg-tabs cols4" role="tablist" aria-label="Step 1 install method" data-active="0">
+        <span class="seg-ind" aria-hidden="true"></span>
+        <button class="seg-btn" role="tab" type="button" id="itab-0" aria-selected="true" aria-controls="ipanel-0" tabindex="0">Windows Setup</button>
+        <button class="seg-btn" role="tab" type="button" id="itab-1" aria-selected="false" aria-controls="ipanel-1" tabindex="-1">PowerShell CLI</button>
+        <button class="seg-btn" role="tab" type="button" id="itab-2" aria-selected="false" aria-controls="ipanel-2" tabindex="-1">Linux CLI</button>
+        <button class="seg-btn" role="tab" type="button" id="itab-3" aria-selected="false" aria-controls="ipanel-3" tabindex="-1">From source</button>
+      </div>
+      <div class="tab-panels">
+        <div role="tabpanel" id="ipanel-0" aria-labelledby="itab-0">
+          <div class="install two">
+            <div class="step">
+              <h3>1 · Windows Setup (Engine + Tray Launcher)</h3>
+              <p>Download <code>Footnote-Setup-&lt;version&gt;-x64.exe</code> from <a href="https://github.com/bobcat88/footnote/releases">GitHub Releases</a>. Installs per-user without admin rights and bundles the Visual C++ runtime. Unsigned binary: SmartScreen asks once (<b>More info</b> → <b>Run anyway</b>).</p>
+              <a class="btn primary linkbtn" href="https://github.com/bobcat88/footnote/releases/latest">Download latest Release</a>
+            </div>
+            <div class="step">
+              <h3>Silent install flag (optional)</h3>
+              <p>Automate setup in scripts or machine provisioning using the Inno Setup silent flags documented in <code>installer/README.md</code>.</p>
+              <div class="cmd"><code tabindex="0">.\Footnote-Setup-x64.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART</code><button class="copy" type="button" aria-label="Copy silent installer command">Copy</button></div>
+            </div>
+          </div>
+        </div>
+        <div role="tabpanel" id="ipanel-1" aria-labelledby="itab-1" hidden>
+          <div class="install two">
+            <div class="step">
+              <h3>1 · PowerShell CLI installer (Windows x64)</h3>
+              <p>Installs the standalone CLI engine. Skip the VC++ Redistributable line if Visual Studio or another app already installed it.</p>
+              <div class="cmd"><code tabindex="0">winget install --id Microsoft.VCRedist.2015+.x64 -e
+irm https://github.com/bobcat88/footnote/releases/latest/download/footnote-installer.ps1 | iex</code><button class="copy" type="button" aria-label="Copy the PowerShell install command">Copy</button></div>
+            </div>
+            <div class="step">
+              <h3>In-place binary update &amp; rollback</h3>
+              <p>Swap to a newer binary while agents remain running, or revert cleanly with one command.</p>
+              <div class="cmd"><code tabindex="0">footnote update --from .\footnote.exe
+footnote rollback</code><button class="copy" type="button" aria-label="Copy update and rollback commands">Copy</button></div>
+            </div>
+          </div>
+        </div>
+        <div role="tabpanel" id="ipanel-2" aria-labelledby="itab-2" hidden>
+          <div class="install two">
+            <div class="step">
+              <h3>1 · Linux CLI installer (x86_64)</h3>
+              <p>Targets glibc 2.38+ (Ubuntu 24.04, Debian 13, Fedora 39+). Debian &amp; Ubuntu need OpenMP and OpenSSL 3 libraries first.</p>
+              <div class="cmd"><code tabindex="0">sudo apt install libgomp1 libssl3t64
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/bobcat88/footnote/releases/latest/download/footnote-installer.sh | sh</code><button class="copy" type="button" aria-label="Copy Linux install command">Copy</button></div>
+            </div>
+            <div class="step">
+              <h3>Self-contained CLI engine</h3>
+              <p>Office docs and digital PDFs extract natively in Rust/PDFium; Python 3.11+ is optional only for scanned/diagram PDF OCR fallback.</p>
+              <a class="btn linkbtn" href="https://github.com/bobcat88/footnote/releases">Browse release tarballs</a>
+            </div>
+          </div>
+        </div>
+        <div role="tabpanel" id="ipanel-3" aria-labelledby="itab-3" hidden>
+          <div class="install two">
+            <div class="step">
+              <h3>1 · Build from source</h3>
+              <p>Requires <b>Rust 1.100+</b>. Produces a single release binary on Windows and Linux.</p>
+              <div class="cmd"><code tabindex="0">git clone https://github.com/bobcat88/footnote
+cd footnote
+cargo build --locked --release</code><button class="copy" type="button" aria-label="Copy build from source command">Copy</button></div>
+            </div>
+            <div class="step">
+              <h3>Optional features</h3>
+              <p>Add <code>--features llama</code> for GGUF models, <code>--features gpu-module</code> for Vulkan GPU embedding, or <code>--features encryption</code> for pure-Rust SQLCipher v4.</p>
+              <div class="cmd"><code tabindex="0">cargo build --locked --release --features gpu-module,encryption</code><button class="copy" type="button" aria-label="Copy build with features command">Copy</button></div>
+            </div>
+          </div>
+        </div>
+      </div>
     </div>
-    <p class="tnote">Update with <code>footnote update --from &lt;binary&gt;</code>, go back with <code>footnote rollback</code>, remove hooks with <code>footnote uninstall --memory --lean</code>. Your data stays in its own folder. Something failed? <a href="https://github.com/bobcat88/footnote/issues">Open an issue on GitHub</a> or write to <a href="mailto:johan.velocity.lab@pm.me">johan.velocity.lab@pm.me</a>.</p>
-    <p class="tnote">Next: <a href="/library">index your documents</a>, <a href="/memory">see what Memory saves</a>.</p>
+
+    <div class="install two mt24">
+      <div class="step">
+        <h3>2 · Models</h3>
+        <p>A one-time native download of two quantized local models (~200 MB), verified by SHA-256 with no Python needed.</p>
+        <div class="cmd"><code tabindex="0">footnote models install bekko-a8m gte-small
+footnote models use bekko-a8m gte-small</code><button class="copy" type="button" aria-label="Copy the model download command">Copy</button></div>
+      </div>
+      <div class="step">
+        <h3>3 · Connect</h3>
+        <p>Wires Memory + Lean hooks and MCP in Claude Code, Codex CLI, Antigravity (<code>agy</code>, incl. T3 Code), Grok and DeepSeek Harness.</p>
+        <div class="cmd"><code tabindex="0">footnote install</code><button class="copy" type="button" aria-label="Copy the agent install command">Copy</button></div>
+      </div>
+    </div>
+
+    <p class="tnote">Remove hooks with <code>footnote uninstall --memory --lean</code> while keeping your databases. Something failed? <a href="https://github.com/bobcat88/footnote/issues">Open an issue on GitHub</a> or write to <a href="mailto:johan.velocity.lab@pm.me">johan.velocity.lab@pm.me</a>.</p>
+    <p class="tnote">Next: <a href="/library">index your documents</a>, <a href="/memory">see what Memory saves</a>, <a href="/code">build a code graph</a>, <a href="/lean">trim turn bloat</a>.</p>
   </section>
 
   <section id="evidence" class="wrap">
-    <h2 class="label">How we know</h2>
+    <h2 class="label">How we know · verified receipts</h2>
     <div class="proof">
-      <div>
-        <div class="big">24 of 26</div>
-        <p>comparisons against mem0, Cognee and ICM where Footnote ranks better. The other two are ties.</p>
-        <p class="src">nDCG@10 on five test sets, 95% interval above zero · 14 Nov 2026 baseline (12/12 French comparisons re-verified 25 Nov 2026) · one machine · mem0 without LLM extraction, Cognee on its chunk index, ICM keyword-only</p>
-        <div class="mini"><div><b>0.747</b><span>SciFact nDCG@10 (published BM25: 0.665)</span></div><div><b>212×–282×</b><span>faster digital PDFs via native PDFium (0.53–0.71 ms p50)</span></div><div><b>−93.5 %</b><span>pre-edit tokens via graph-first reads (8-task fixture)</span></div><div><b>52 ms</b><span>median search at 100,000 chunks (random vectors, speed only)</span></div></div>
-      </div>
-      <div class="bars" role="img" aria-label="nDCG@10 on the mixed French and English corpus: Footnote 0.489, mem0 0.343, ICM 0.342, Cognee failed on this corpus">
-        <div class="bar us"><span>Footnote</span><i class="w1"></i><span>0.489</span></div>
-        <div class="bar"><span>mem0</span><i class="w2"></i><span>0.343</span></div>
-        <div class="bar"><span>ICM</span><i class="w3"></i><span>0.342</span></div>
-        <div class="bar"><span>Cognee</span><span class="na">failed on this corpus</span></div>
+      <div class="tabs-wrap">
+        <div class="seg-tabs cols4 mint-tabs" role="tablist" aria-label="Benchmark category" data-active="0">
+          <span class="seg-ind" aria-hidden="true"></span>
+          <button class="seg-btn" role="tab" type="button" id="ptab-0" aria-selected="true" aria-controls="ppanel-0" tabindex="0">Retrieval</button>
+          <button class="seg-btn" role="tab" type="button" id="ptab-1" aria-selected="false" aria-controls="ppanel-1" tabindex="-1">Engine Speed</button>
+          <button class="seg-btn" role="tab" type="button" id="ptab-2" aria-selected="false" aria-controls="ppanel-2" tabindex="-1">Memory</button>
+          <button class="seg-btn" role="tab" type="button" id="ptab-3" aria-selected="false" aria-controls="ppanel-3" tabindex="-1">Lean</button>
+        </div>
+
+        <div class="tab-panels">
+          <div role="tabpanel" id="ppanel-0" aria-labelledby="ptab-0">
+            <h3 class="sr">Library Retrieval Quality (L1, L2)</h3>
+            <div class="proof-grid">
+              <div>
+                <div class="big">24 of 26</div>
+                <p>paired comparisons against mem0, Cognee and ICM where Footnote ranks higher (nDCG@10 across 5 corpora). The other two are ties.</p>
+                <p class="src">14 Nov 2026 baseline · 12/12 French comparisons re-verified 25 Nov 2026 · mem0 without LLM extraction, Cognee chunk index, ICM keyword-only</p>
+                <div class="mini">
+                  <div><b>0.795</b><span>Syntec FR nDCG@10 (25 Nov)</span></div>
+                  <div><b>0.747</b><span>SciFact EN (BM25 ref: 0.665)</span></div>
+                  <div><b>52 ms</b><span>MCP query at 100k chunks (L3, speed)</span></div>
+                  <div><b>280 s vs 162 s</b><span>L5 tradeoff: slower CPU build</span></div>
+                </div>
+              </div>
+              <div class="bars" role="img" aria-label="nDCG@10 on mixed French and English corpus (3,039 queries): Footnote 0.489, mem0 0.343, ICM 0.342, Cognee failed">
+                <div class="bar us"><span>Footnote</span><i class="p98"></i><span>0.489</span></div>
+                <div class="bar"><span>mem0</span><i class="p69"></i><span>0.343</span></div>
+                <div class="bar"><span>ICM</span><i class="p68"></i><span>0.342</span></div>
+                <div class="bar"><span>Cognee</span><span class="na">failed on mixed FR+EN corpus</span></div>
+              </div>
+            </div>
+          </div>
+
+          <div role="tabpanel" id="ppanel-1" aria-labelledby="ptab-1" hidden>
+            <h3 class="sr">Engine Extraction, SIMD &amp; Cache Speed (LIB-44, LIB-46, INF-26, INF-30, INF-32, INF-22)</h3>
+            <div class="proof-grid">
+              <div>
+                <div class="big">212×–282×</div>
+                <p>faster digital PDF extraction natively via <code>pdfium-render</code> (0.53–0.71 ms p50 vs 149–157 ms Python subprocess), with 0 Python spawns.</p>
+                <p class="src">24–25 Nov 2026 release receipts (INF-22, INF-26, INF-29, INF-30, INF-32, LIB-44, LIB-46) · single machine (Core Ultra 7 270K Plus)</p>
+                <div class="mini">
+                  <div><b>0.02 ms</b><span>Native Rust Office docs (LIB-44)</span></div>
+                  <div><b>26.5k / s</b><span>Embed cache worktree rebuild (INF-32)</span></div>
+                  <div><b>16.4 ms</b><span>Windows hook prompt recall (INF-22)</span></div>
+                  <div><b>11.4 MB</b><span>Launcher tray idle RAM (INF-29)</span></div>
+                </div>
+              </div>
+              <div class="bars" role="img" aria-label="Latency comparison before and after native optimization: digital PDF 153 ms Python down to 0.6 ms PDFium; Office 74 ms down to 0.02 ms; 250k scan 12.9 ms down to 4.95 ms; 50k scan 10.7 ms down to 3.21 ms">
+                <div class="bar"><span>PDF (Python)</span><i class="p100"></i><span>149–157 ms</span></div>
+                <div class="bar us"><span>PDF (PDFium)</span><i class="p1"></i><span>0.53–0.71 ms</span></div>
+                <div class="bar"><span>Scan 250k (1t)</span><i class="p84"></i><span>12.88 ms</span></div>
+                <div class="bar us"><span>Scan 250k (Par)</span><i class="p32"></i><span>4.95 ms</span></div>
+                <div class="bar"><span>Scan 50k (Scal)</span><i class="p70"></i><span>10.66 ms</span></div>
+                <div class="bar us"><span>Scan 50k (AVX2)</span><i class="p21"></i><span>3.21 ms</span></div>
+              </div>
+            </div>
+          </div>
+
+          <div role="tabpanel" id="ppanel-2" aria-labelledby="ptab-2" hidden>
+            <h3 class="sr">Memory Recall Accuracy &amp; Bilingual Baseline (M1, MEM-25, MEM-28, MEM-31)</h3>
+            <div class="proof-grid">
+              <div>
+                <div class="big">0.941</div>
+                <p>LongMemEval-S session nDCG@10 (500 questions, 25 Nov post-#681), with <b>0.978 any@5</b> and <b>0.910 all@5</b> vs ICM keyword-only (0.875 nDCG@10).</p>
+                <p class="src">M1 (25 Nov 2026) · MEM-31 FR &amp; FR/EN eval (150 q, 25 Nov) · MEM-25 1-hop PPR · MEM-28 compact startup</p>
+                <div class="mini">
+                  <div><b>0.9250</b><span>FR/EN hybrid any@5 (MEM-31)</span></div>
+                  <div><b>0 / 150</b><span>Scope &amp; superseded leaks (MEM-31)</span></div>
+                  <div><b>1.000</b><span>PPR multi-decision all@4 (MEM-25)</span></div>
+                  <div><b>810 B</b><span>Startup context pack (MEM-28)</span></div>
+                </div>
+              </div>
+              <div class="bars" role="img" aria-label="Memory recall comparison: LongMemEval-S nDCG@10 Footnote 0.941 vs ICM keyword-only 0.875; FR/EN any@5 Hybrid 0.925 vs Lexical 0.750">
+                <div class="bar us"><span>LME Footnote</span><i class="p94"></i><span>0.941</span></div>
+                <div class="bar"><span>LME ICM (kw)</span><i class="p88"></i><span>0.875</span></div>
+                <div class="bar us"><span>FR/EN Hybrid</span><i class="p93"></i><span>0.925</span></div>
+                <div class="bar"><span>FR/EN Lexical</span><i class="p75"></i><span>0.750</span></div>
+              </div>
+            </div>
+          </div>
+
+          <div role="tabpanel" id="ppanel-3" aria-labelledby="ptab-3" hidden>
+            <h3 class="sr">Lean Token &amp; Payload Reductions (LEAN-C1, HOOK-BUDGET, T8, MCP-61)</h3>
+            <div class="proof-grid">
+              <div>
+                <div class="big">−93.5 %</div>
+                <p>estimated pre-edit tokens on the paired 8-task multi-language suite using graph-first reads (28,109 down to 1,815 tokens, 8/8 exact parity).</p>
+                <p class="src">20 &amp; 25 Nov 2026 receipts (LEAN-C1 8-task fixture, HOOK-BUDGET 154k replay, T8 13 shell cases, MCP-61)</p>
+                <div class="mini">
+                  <div><b>99 of 99</b><span>Failure markers kept (T8, 100%)</span></div>
+                  <div><b>27 → 10</b><span>Turns before first edit (LEAN-C1)</span></div>
+                  <div><b>0 repeats</b><span>Hook ↔ MCP dedup (HOOK-BUDGET)</span></div>
+                  <div><b>3,979 B</b><span>8-tool MCP schema size (MCP-61)</span></div>
+                </div>
+              </div>
+              <div class="bars" role="img" aria-label="Byte reductions: pre-edit read bytes 112.4 KB down to 7.3 KB (-93.6%); SessionStart context 6,267 B down to 2,688 B (-57.1%); cargo test output -88.8% bytes saved">
+                <div class="bar"><span>Bare file read</span><i class="p100"></i><span>112.4 KB</span></div>
+                <div class="bar us"><span>Graph read</span><i class="p7"></i><span>7.3 KB</span></div>
+                <div class="bar"><span>Old Start hook</span><i class="p100"></i><span>6,267 B</span></div>
+                <div class="bar us"><span>TurnAllocator</span><i class="p43"></i><span>2,688 B</span></div>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
-    <p class="tnote">Bars: mixed French and English documents, 3,039 questions. Where we lose: Footnote builds its index more slowly than mem0 and ICM, about 1.7 to 7 times. Public test sets may overlap with data the models were trained on. Competitor versions are snapshots.</p>
-    <p class="tnote">All tables, intervals and files: <a href="/library#quality">Library results</a>, <a href="/memory#recall">Memory results</a>, <a href="https://github.com/bobcat88/footnote/blob/main/BENCHMARKS.md">benchmarks on GitHub</a>.</p>
+    <p class="tnote">Public test sets may overlap with data upstream models were trained on; competitor versions are dated snapshots. All tables, intervals and reproduction commands: <a href="/library#quality">Library results</a>, <a href="/memory#recall">Memory results</a>, <a href="/code#precision">Code precision</a>, <a href="/lean#numbers">Lean benchmarks</a>, <a href="https://github.com/bobcat88/footnote/blob/main/BENCHMARKS.md">BENCHMARKS.md on GitHub</a>.</p>
   </section>
