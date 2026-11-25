@@ -1,16 +1,13 @@
 //! Integration tests for `footnote gpu` and `footnote status` / `footnote options` readiness (#677).
 use assert_cmd::Command;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
 use std::time::Duration;
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    format!("{:x}", h.finalize())
+    footnote_core::hash(bytes)
 }
 
 fn dll_name() -> String {

@@ -239,9 +239,18 @@ pub fn bundle(
 }
 
 fn sha256_file(p: &Path) -> Result<String> {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(p)?;
     let mut h = Sha256::new();
-    std::io::copy(&mut std::fs::File::open(p)?, &mut h)?;
-    Ok(hex(&h.finalize()))
+    let mut buf = [0_u8; 65_536];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(footnote_core::hex_lower(&h.finalize()))
 }
 
 /// Install a bundle from a file or an https URL. Nothing reaches the cache until every check has passed.

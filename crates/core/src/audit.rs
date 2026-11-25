@@ -86,7 +86,7 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> String {
     let mut second = Sha256::new();
     second.update(&outer);
     second.update(first.finalize());
-    format!("{:x}", second.finalize())
+    crate::hex_lower(&second.finalize())
 }
 
 /// Canonical encoding of a JSON value. `serde_json` maps are key-sorted here, so
