@@ -1,6 +1,6 @@
 # Footnote Benchmarks
 
-Public scorecard of verified, shipped measurements for **Footnote** (`v0.10.0` baseline and November 2026 release verification).
+Public scorecard of verified, shipped measurements for **Footnote** (`v0.11.0` baseline and November 2026 release verification).
 
 Every number below is copied verbatim from recorded receipts and pre-registered reports. Changes to retrieval, chunking, ranking, or compaction ship only after meeting a written decision rule on held-out data. Failed experiments stay recorded as dead ends rather than being omitted.
 
@@ -16,7 +16,7 @@ Every number below is copied verbatim from recorded receipts and pre-registered 
 
 ---
 
-## 1. Library Quality & Speed (`L1`–`L8`, `LIB-44`, `LIB-45`)
+## 1. Library Quality & Speed (`L1`–`L8`, `LIB-44`, `LIB-45`, `LIB-46`)
 
 ### Retrieval quality (`L1`) — Grade `S`
 
@@ -44,7 +44,7 @@ Held-out hybrid `nDCG@10` and latency comparison across Footnote's shipped defau
 | `embeddinggemma-300m` (`Q8_0` GGUF / ONNX) | **0.560** (`+0.061 vs pair`) / **0.562** ONNX (`+0.063 vs pair`) | **0.786** (`+0.040 vs pair`) | — | Encoding p95 **61 ms** (vs pair **17 ms**) | Best English score (importable GGUF candidate) |
 | `e5-small`, `minilm` | Below default pair | Below default pair | Below default pair | — | Evaluated; did not beat default pair |
 
-### Head-to-head, speed, docs crawl & extraction (`L2`–`L8`, `LIB-44`, `LIB-45`, `DOC-20`)
+### Head-to-head, speed, docs crawl & extraction (`L2`–`L8`, `LIB-44`, `LIB-45`, `LIB-46`, `DOC-20`)
 
 | Claim | Grade | Verified measurement | Date | Caveat / Scope |
 |---|---|---|---|---|
@@ -58,6 +58,7 @@ Held-out hybrid `nDCG@10` and latency comparison across Footnote's shipped defau
 | **LIB-44** Native Office extraction | `C` | Pure-Rust `native-office-v1` (`.docx`, `.pptx`, `.xlsx`, `.xls`, `.ods`): **1.0000** token recall vs `python-docx`, **0** `U+FFFD` replacement chars, **0.02 ms** p50 (vs **73.68–74.38 ms** Python subprocess), zero Python subprocesses, `+569,344` bytes (`+556 KiB`, `+1.24%`) release binary delta. | 2026-11-25 | Synthetic EN/FR Office corpus (2 `.docx` timed, plus `.pptx`/`.xlsx` unit/integration tests). `.pdf` remains on `pypdfium2` + `rapidocr-onnxruntime` fallback. |
 | **DOC-20** Cross-version doc chunk reuse (#107) | `C` | Shipped `03d7b5e` pipeline (`crawl` + `index` + `text_chunks`): **30.25%** normalized SHA-256 reuse overall (`2,488 / 8,226` chunks; **36.70%** on matched URLs) and **44.21%** across Sphinx upgrades (**60.84%** Django 5.0 → 5.1, **26.56%** Python 3.12 → 3.13); React 18 → 19 dropped to **1.91%** (HTML vs `llms.txt` MDX). | 2026-11-25 | Clears `>= 30%` gate for a content-addressed vector cache (#744); cross-version DB storage (#107) skipped. |
 | **LIB-45** French & bilingual lexical analysis (#79, ADR 0005) | `C` | Pre-registered 4-arm A/B on `#681` `SubwordTokenizer` (`bekko-a8m` + `gte-small`, paired bootstrap 10,000 resamples): **adopted `footnote_subword_v2`** (strict 13-prefix French elision stripping + `en_stem`) — **Alloprof FR** (`n = 2,316`) lexical **0.3261 → 0.3442** (`+0.0181`, 95% CI `[+0.0137, +0.0226]`), hybrid **0.4741 → 0.4824** (`+0.0083`, `[+0.0049, +0.0118]`; unseen heldout `n = 1,624` `+0.0193` lex / `+0.0089` hyb); **Syntec FR** (`n = 100`) `+0.0056` lex / `+0.0007` hyb; **mix-fr-en** (`n = 3,039`) lexical **0.3454 → 0.3578** (`+0.0124`, `[+0.0087, +0.0159]`), hybrid **0.4851 → 0.4890** (`+0.0039`, `[+0.0013, +0.0065]`); **SciFact EN** (`0.0000` lex / `0.0000` hyb), **NFCorpus EN** (`+0.00001` lex / `0.0000` hyb), **`#681` identifiers** (`n = 20`: `0.9250` R@10 / `0.8300` lex & `0.8583` hyb MRR@10, `0/0` W/L), **docs prose** (`pydantic` + `pytest`, `n = 40`: `0.8417` / `0.5394` lex & `0.9542` / `0.7146` hyb, `0/0` W/L), and **`memory-hook-prompts`** (`19` true / `1` miss / `12` false hook; `0.950` `any@1` / `1.000` `any@4` / `0.9667` `MRR@4` hyb) all bit-exact; Tantivy disk **−1.3%** (Alloprof), **−0.5%** (mix), **−0.23%** (`rust-std`), **−0.02%** (`pyo3`), and lex p50 **−5.7% to −11.9%**. **Rejected Snowball FR dual-stem arms:** 1-field prefixed dual (`+23.7–40.2%` disk, `+85.9–150.8%` build, significant SciFact hybrid regression `−0.0060`, `[−0.0114, −0.0010]`) and 2-field routed (`+83.9–104.5%` disk, `+84.4–163.7%` build, lower Alloprof/mix nDCG@10 than elision+`en_stem`). | 2026-11-25 | Full 4-arm tables and `#681` identifier/prose/hook regression receipts in [`docs/adr/0005-bilingual-lexical-stemming.md`](docs/adr/0005-bilingual-lexical-stemming.md). |
+| **LIB-46** Native dynamic PDF extraction (#109, ADR 0004) | `C` | Dynamic `pdfium-render 0.9.6` (`native-pdfium-v1;chunker-v2`) with refined `< 80` chars / `>= 25%` image-area OCR escalation and transparent `tools/extract.py` fallback: controlled digital fixtures (`text-layer.pdf`, French diacritics, `/Rotate 90` + Form XObject, digital + `< 25%` logo) extract in **0.529–0.707 ms** p50 vs **149.3–157.1 ms** Python subprocess (**212×–282×** faster, `0` `U+FFFD`, `0` Python spawns), encrypted/malformed fail closed in **0.001–0.008 ms** (`0` panics), 23-char watermarked scans escalate cleanly (`ocr_used=True`), and stripped release `footnote.exe` grows by **+376,320 B (+367.5 KiB, +0.79%)** (`47,519,744 → 47,896,064 B`, `5.5×` under `+2 MB` gate). | 2026-11-25 | Controlled synthetic fixtures on Windows 11 (`FOOTNOTE_RUN_BENCHES=1`, `--release`); requires runtime `pdfium` shared library (`.venv/pypdfium2_raw`, `<state>/modules/pdfium/`, `FOOTNOTE_PDFIUM_PATH`, or system path), else transparently falls back to `tools/extract.py`. |
 
 ---
 
@@ -88,12 +89,15 @@ Held-out hybrid `nDCG@10` and latency comparison across Footnote's shipped defau
 
 ---
 
-## 4. Lean & Skill Routing (`T1`, `T8`, `LEAN-18`, `LEAN-C1`)
+## 4. Lean & Skill Routing (`T1`, `T8`, `LEAN-18`, `LEAN-B`, `LEAN-C1`, `HOOK-BUDGET`, `MCP-61`)
 
 | Claim | Grade | Verified measurement | Date | Caveat / Scope |
 |---|---|---|---|---|
 | **T8** Lean D (`footnote run`) | `C` | **100.0% failure-marker recall (99 of 99)** across 6 shipped command families, 13 cases; bytes saved **22.5%** (`search`) to **88.8%** (`cargo-test`), **0** bloat, **0** credential leaks. | 2026-11-20 | 13 cases; pre-registered gate against RTK 1.2.0, not a broad field test. |
 | **T1** Lean B output rules | `C` | Output tokens **20 to 34% lower**, runs **15 to 22% faster**, total tokens **0 to 7% lower** (`claude-opus-5-5`, low reasoning, ladder L1 and L2, 6 runs per arm, list price $3.70). | 2026-11-20 | Small pilot; Opus, not Haiku; rules are opt-in and off by default. |
+| **LEAN-B** 7-arm rule & prose benchmark (#45) | `C` | 7-arm `claude-haiku-5-5` single-turn benchmark (6 tasks × 3 runs = 18/arm, 126 calls, `$0.0894` spend): **`lean_b_lite`** **$0.000803** / accepted (**−237.4** output tok `[−442.2, −32.6]` vs Control **$0.000867**; Ponytail **$0.000871**; Caveman **$0.001058** with **50.0%** acceptance) and **`lean_b_off` / `lite` / `full`** hit **6/6 (100%)** on durable-prose exclusions; `lean_b_full` was **$0.000903** / accepted and paired cost 95% CIs vs Control and Ponytail crossed zero, so **`memory.lean_rules` stays `false` (opt-in)** with `memory.lean_prose = "full"`. | 2026-11-25 | Single model (`claude-haiku-5-5`), single-turn harness; full multi-turn/multi-model report in [`docs/LEAN-B-BENCHMARK.md`](docs/LEAN-B-BENCHMARK.md). |
+| **HOOK-BUDGET** Unified hook + MCP turn budget & shared shown-log (#60, #242) | `C` | Deterministic replay of 154k-token session (`TurnAllocator` + push-or-pull + parent-process/daemon-HMAC shared shown-log): `SessionStart` drops from **6,267 B → 2,688 B** (**−57.1%**, cap `3,400 B`), prompt turns hold **982 B** (Turn 1) and **734 B** (Turn 2) strictly under `1,200 B`, hook↔MCP duplicate full deliveries drop to **0** (**−100%**), and identical sessions remain **byte-identical**. | 2026-11-25 | Replay fixture modeled on #60; design, thresholds, and replay measurements in [`docs/HOOK-MCP-BUDGET.md`](docs/HOOK-MCP-BUDGET.md). |
+| **MCP-61** MCP tool surface & `#512` backfill (#61, #512) | `S` / `C` | **`Decision: KEEP`** 8-tool MCP surface (**3,979 B** `tools/list`, `1,021 B` under `5,000 B` cap vs 4-tool **3,425 B**, `−554 B` / `0` discovery round trips saved on common coding loops); `#512` backfill on isolated 422-memory snapshot raises anchored coverage from **89 (21.1%) → 206 (48.8%, +117)** with **61/61** repo paths and **110/110** `#NNN` issues anchored (`0` changes on pass 2). | 2026-11-25 | Live multi-model tool-choice accuracy unmeasured (`S` schema/determinism, `C` single-snapshot backfill); details in [`bench/MCP-TOOLS.md`](bench/MCP-TOOLS.md). |
 | **LEAN-18** Skill suggestions (#278, #469) | `C` | Held-out 60-prompt set at 100 skills: `extract_task_query` alone raises right suggestions from **44.4% (16/36)** to **88.9% (32/36)**; `dense_cosine >= 0.65` meaning gate alone reaches **83.3% (30/36)**; both combined reach **94.4% (34/36)**, with wrong suggestions at **2.8% (1/36, ≤ 4%)** and plain-prompt suggestions at **0.0% (0/24, ≤ 7%)** in every arm. | 2026-11-25 | 100-skill corpus (seed `0`) with 60 held-out prompts (36 target, 24 plain). |
 | **LEAN-C1** Graph-first reads (#46) | `C` | Paired 8-task pre-edit suite (Rust, TypeScript, Python + unindexed TOML control, tree-sitter index): read+search bytes **112,422 → 7,250 (−93.6%)**, estimated tokens **28,109 → 1,815 (−93.5%)**, turns before first edit **27 → 10 (−63.0%)**, task success **8/8 vs 8/8** (exact answer parity; unindexed control adds 1 fallback probe turn and falls back cleanly to normal Read). | 2026-11-25 | Deterministic 8-task multi-language paired fixture (`tests/lean_graph_reads.rs`), not a live multi-model LLM trial. |
 | **Skill edit cost** (#456) | `C` | Opt-in `memory.skill_rewrite`: each triggered edit request adds ~1 extra agent turn (~3× context in prompt-cache reads plus ~2k written and ~1k output tokens, roughly 1/3 session context as fresh input). | 2026-11-21 | Measured on two live Sonnet sessions; opt-in and off by default. |
@@ -153,6 +157,15 @@ python scripts/eval_fr_en_memory.py --mode both
 python bench/run.py syntec shipped-ensemble-mcp
 python bench/run.py alloprof shipped-ensemble-mcp
 python bench/compare.py <receipt-a.json> <receipt-b.json>
+
+# LIB-46: Dynamic pdfium-render digital PDF extraction vs Python fallback (#109)
+FOOTNOTE_RUN_BENCHES=1 cargo test --release --locked -p footnote-library bench_pdf_extraction -- --ignored --nocapture
+
+# LEAN-B: Lean B rule invariants, exclusions, and TurnAllocator coexistence (#45)
+cargo test --locked --test lean_b
+
+# HOOK-BUDGET: Deterministic replay of unified TurnAllocator + shared shown-log (#60, #242)
+cargo test --locked --bin footnote replay_154k_session_measures_budget_and_zero_repeats_deterministically -- --nocapture
 
 # LEAN-C1: Paired graph-first vs bare Read/Grep pre-edit comparison (#46)
 cargo test --locked --test lean_graph_reads paired_benchmark_graph_first_reads_reduces_tokens_and_turns -- --nocapture
