@@ -1,0 +1,1727 @@
+//! Lean C1: graph-first code reads, guarded source slicing, outline-first file navigation,
+//! and pre-edit read/search telemetry (#46).
+//!
+//! All live file reads enforce strict path containment (no traversal or absolute paths),
+//! reject symlinks and Windows reparse points inside the repository, cap file size, reject
+//! binary/non-UTF-8 files, and bound returned source slices by both line count and byte budget.
+
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::Read as _;
+use std::path::{Component, Path};
+
+/// Maximum live source file size read from disk (4 MiB).
+pub const MAX_SOURCE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Default maximum lines returned for a single symbol body or explicit slice.
+pub const DEFAULT_MAX_BODY_LINES: usize = 150;
+/// Default maximum UTF-8 bytes returned for a single symbol body or explicit slice.
+pub const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024;
+/// Default line count above which an indexed file read returns its outline first.
+pub const DEFAULT_OUTLINE_FIRST_LINES: usize = 150;
+/// Default maximum symbols listed in a bounded outline response.
+pub const DEFAULT_OUTLINE_LIMIT: usize = 150;
+/// Preview line cap for `BodyMode::Preview` (`targeted: true`).
+const PREVIEW_MAX_LINES: usize = 6;
+/// Preview character cap for `BodyMode::Preview` (`targeted: true`).
+const PREVIEW_MAX_CHARS: usize = 480;
+/// Bytes inspected for NUL bytes to detect binary files.
+const BINARY_PROBE_BYTES: usize = 8192;
+
+/// How much source code to attach to symbol lookup responses.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyMode {
+    /// Signatures, line spans, callers, and callees only.
+    None,
+    /// Short bounded preview (at most 6 lines / 480 chars) for targeted inspection.
+    Preview,
+    /// Line- and byte-bounded full definition source slice.
+    Full,
+}
+
+/// Options controlling graph-first code reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadOptions {
+    /// Maximum callers/callees per symbol or symbols per outline.
+    pub limit: usize,
+    /// Source body inclusion mode for symbol lookups.
+    pub body: BodyMode,
+    /// Maximum lines included in one body or explicit slice.
+    pub max_body_lines: usize,
+    /// Maximum UTF-8 bytes included in one body or explicit slice.
+    pub max_body_bytes: usize,
+    /// Line threshold above which an indexed file read returns its outline first.
+    pub outline_threshold_lines: usize,
+}
+
+impl Default for ReadOptions {
+    fn default() -> Self {
+        Self {
+            limit: 30,
+            body: BodyMode::Full,
+            max_body_lines: DEFAULT_MAX_BODY_LINES,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            outline_threshold_lines: DEFAULT_OUTLINE_FIRST_LINES,
+        }
+    }
+}
+
+/// Privacy-safe byte and cardinality accounting for one graph-first read call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphReadStats {
+    pub op: &'static str,
+    pub mode: &'static str,
+    /// Whole-file bytes of the indexed file(s) whose full reads were avoided.
+    pub baseline_bytes: usize,
+    /// Serialized bytes returned by the graph-first response.
+    pub returned_bytes: usize,
+    pub symbols_returned: usize,
+    pub files_touched: usize,
+    pub outline_first: bool,
+    pub fallback: bool,
+}
+
+impl GraphReadStats {
+    #[must_use]
+    pub fn saved_bytes(&self) -> usize {
+        self.baseline_bytes.saturating_sub(self.returned_bytes)
+    }
+
+    #[must_use]
+    pub fn baseline_tokens_est(&self) -> usize {
+        estimate_tokens(self.baseline_bytes)
+    }
+
+    #[must_use]
+    pub fn returned_tokens_est(&self) -> usize {
+        estimate_tokens(self.returned_bytes)
+    }
+}
+
+/// Standard Footnote token estimator (~4 bytes per token, rounded up for non-zero payloads).
+#[must_use]
+pub const fn estimate_tokens(bytes: usize) -> usize {
+    bytes.div_ceil(4)
+}
+
+/// Reason a live source file read was refused by safety guards.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardReason {
+    PathEscape,
+    Symlink,
+    NotRegularFile,
+    FileTooLarge,
+    BinaryFile,
+    InvalidUtf8,
+    Missing,
+    IoError,
+}
+
+impl GuardReason {
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::PathEscape => "path_outside_root",
+            Self::Symlink => "symlink_refused",
+            Self::NotRegularFile => "not_regular_file",
+            Self::FileTooLarge => "file_too_large",
+            Self::BinaryFile => "binary_file",
+            Self::InvalidUtf8 => "invalid_utf8",
+            Self::Missing => "file_missing",
+            Self::IoError => "io_error",
+        }
+    }
+
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::PathEscape => "path escapes repository root or uses disallowed components",
+            Self::Symlink => "symlinks and reparse points are not allowed inside the repository",
+            Self::NotRegularFile => "target is not a regular file",
+            Self::FileTooLarge => "source file exceeds the 4 MiB safety limit",
+            Self::BinaryFile => "binary file refused by text source guard",
+            Self::InvalidUtf8 => "source file is not valid UTF-8",
+            Self::Missing => "source file does not exist on disk",
+            Self::IoError => "failed to read source file",
+        }
+    }
+}
+
+/// Validated live UTF-8 source text read from inside a repository root.
+#[derive(Debug, Clone)]
+pub struct GuardedFile {
+    pub rel_path: String,
+    pub text: String,
+    pub bytes: usize,
+    pub total_lines: usize,
+    pub sha256: String,
+}
+
+/// Bounded source slice extracted from a [`GuardedFile`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundedSlice {
+    pub text: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub truncated_lines: bool,
+    pub truncated_bytes: bool,
+    pub cut_at_lines: Option<usize>,
+}
+
+/// Parsed intent for a graph-first read target.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadTarget {
+    /// Explicit 1-based inclusive line slice of a repo-relative file (`path:start-end` or `path:line`).
+    FileSlice {
+        path: String,
+        start: usize,
+        end: usize,
+    },
+    /// Whole repo-relative file path (answered outline-first when large).
+    File(String),
+    /// Unqualified, module-qualified (`a::b`), or file-qualified (`src/a.rs::b`) symbol.
+    Symbol {
+        name: String,
+        qualifier: Option<String>,
+        file_filter: Option<String>,
+    },
+}
+
+/// Normalize and validate a repo-relative path, rejecting traversal, drive prefixes, and control chars.
+pub fn normalize_rel_path(raw: &str) -> std::result::Result<String, GuardReason> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.chars().any(char::is_control)
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+    {
+        return Err(GuardReason::PathEscape);
+    }
+    // Reject Windows drive prefixes (e.g., `C:...`) on every platform so DB rows cannot spoof them.
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(GuardReason::PathEscape);
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let mut parts = Vec::new();
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_str().ok_or(GuardReason::PathEscape)?;
+                if s.is_empty() {
+                    return Err(GuardReason::PathEscape);
+                }
+                parts.push(s);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(GuardReason::PathEscape);
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(GuardReason::PathEscape);
+    }
+    Ok(parts.join("/"))
+}
+
+/// Safely read a live UTF-8 source file under `root` with traversal, symlink/reparse-point,
+/// file-type, size, and binary guards.
+pub fn safe_read_source(
+    root: &Path,
+    rel_path: &str,
+) -> std::result::Result<GuardedFile, GuardReason> {
+    let norm = normalize_rel_path(rel_path)?;
+    let canon_root = fs::canonicalize(root).map_err(|_| GuardReason::IoError)?;
+    let mut current = root.to_path_buf();
+    for seg in norm.split('/') {
+        current.push(seg);
+        let meta = match fs::symlink_metadata(&current) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(GuardReason::Missing),
+            Err(_) => return Err(GuardReason::IoError),
+        };
+        if footnote_core::is_link(&current) || meta.file_type().is_symlink() {
+            return Err(GuardReason::Symlink);
+        }
+    }
+    let meta = match fs::symlink_metadata(&current) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(GuardReason::Missing),
+        Err(_) => return Err(GuardReason::IoError),
+    };
+    if footnote_core::is_link(&current) || meta.file_type().is_symlink() {
+        return Err(GuardReason::Symlink);
+    }
+    if !meta.is_file() {
+        return Err(GuardReason::NotRegularFile);
+    }
+    if meta.len() > MAX_SOURCE_FILE_BYTES {
+        return Err(GuardReason::FileTooLarge);
+    }
+    let canon_file = fs::canonicalize(&current).map_err(|_| GuardReason::IoError)?;
+    if !canon_file.starts_with(&canon_root) {
+        return Err(GuardReason::PathEscape);
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+    File::open(&current)
+        .map_err(|_| GuardReason::IoError)?
+        .take(MAX_SOURCE_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| GuardReason::IoError)?;
+    if buf.len() as u64 > MAX_SOURCE_FILE_BYTES {
+        return Err(GuardReason::FileTooLarge);
+    }
+    let probe = &buf[..buf.len().min(BINARY_PROBE_BYTES)];
+    if probe.contains(&0) {
+        return Err(GuardReason::BinaryFile);
+    }
+    let sha256 = footnote_core::hash(&buf);
+    let bytes = buf.len();
+    let text = String::from_utf8(buf).map_err(|_| GuardReason::InvalidUtf8)?;
+    let total_lines = text.lines().count();
+    Ok(GuardedFile {
+        rel_path: norm,
+        text,
+        bytes,
+        total_lines,
+        sha256,
+    })
+}
+
+/// Extract a 1-based inclusive line slice bounded by both `max_lines` and `max_bytes`.
+#[must_use]
+pub fn slice_guarded_text(
+    text: &str,
+    start_line: usize,
+    end_line: usize,
+    max_lines: usize,
+    max_bytes: usize,
+) -> BoundedSlice {
+    if start_line == 0 || end_line < start_line || max_lines == 0 || max_bytes == 0 {
+        return BoundedSlice {
+            text: String::new(),
+            start_line,
+            end_line: start_line.saturating_sub(1),
+            truncated_lines: false,
+            truncated_bytes: false,
+            cut_at_lines: None,
+        };
+    }
+    let requested = end_line - start_line + 1;
+    let mut out = String::new();
+    let mut emitted = 0usize;
+    let mut truncated_lines = false;
+    let mut truncated_bytes = false;
+    let mut iter = text.lines().skip(start_line - 1).take(requested);
+
+    for line in iter.by_ref() {
+        if emitted >= max_lines {
+            truncated_lines = true;
+            break;
+        }
+        let sep = usize::from(!out.is_empty());
+        let needed = sep + line.len();
+        if out.len() + needed > max_bytes {
+            let avail = max_bytes.saturating_sub(out.len() + sep);
+            if avail > 0 {
+                if sep == 1 {
+                    out.push('\n');
+                }
+                let cut = line.floor_char_boundary(avail);
+                out.push_str(&line[..cut]);
+                emitted += 1;
+            }
+            truncated_bytes = true;
+            break;
+        }
+        if sep == 1 {
+            out.push('\n');
+        }
+        out.push_str(line);
+        emitted += 1;
+    }
+
+    if !truncated_lines && !truncated_bytes && emitted == max_lines && iter.next().is_some() {
+        truncated_lines = true;
+    }
+
+    let actual_end = if emitted == 0 {
+        start_line.saturating_sub(1)
+    } else {
+        start_line + emitted - 1
+    };
+
+    BoundedSlice {
+        text: out,
+        start_line,
+        end_line: actual_end,
+        truncated_lines,
+        truncated_bytes,
+        cut_at_lines: truncated_lines.then_some(max_lines),
+    }
+}
+
+fn is_valid_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn has_known_file_ext(path: &str) -> bool {
+    let Some((_, ext)) = path.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "rs" | "py"
+            | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "go"
+            | "java"
+            | "c"
+            | "h"
+            | "cpp"
+            | "hpp"
+            | "toml"
+            | "json"
+            | "yaml"
+            | "yml"
+            | "md"
+            | "txt"
+            | "sql"
+            | "sh"
+            | "ps1"
+            | "cfg"
+            | "ini"
+            | "log"
+            | "csv"
+            | "xml"
+            | "html"
+            | "css"
+    )
+}
+
+fn looks_like_file_path(s: &str) -> bool {
+    s.contains('/') || s.contains('\\') || has_known_file_ext(s)
+}
+
+fn parse_line_range(spec: &str) -> Option<(usize, usize)> {
+    if let Some((a, b)) = spec.split_once('-') {
+        let start: usize = a.parse().ok()?;
+        let end: usize = b.parse().ok()?;
+        (start > 0 && end >= start).then_some((start, end))
+    } else {
+        let line: usize = spec.parse().ok()?;
+        (line > 0).then_some((line, line))
+    }
+}
+
+/// Parse a target string into a file slice, whole file path, or (optionally qualified) symbol.
+#[must_use]
+pub fn parse_read_target(raw: &str, db: Option<&Connection>) -> ReadTarget {
+    let trimmed = raw.trim();
+
+    // 1. Explicit file slice: `path:start-end` or `path:line`.
+    if let Some((lhs, rhs)) = trimmed.rsplit_once(':')
+        && !lhs.is_empty()
+        && !lhs.ends_with(':')
+        && let Some((start, end)) = parse_line_range(rhs)
+        && looks_like_file_path(lhs)
+    {
+        return ReadTarget::FileSlice {
+            path: lhs.replace('\\', "/").trim_start_matches("./").to_string(),
+            start,
+            end,
+        };
+    }
+
+    // 2. File-qualified symbol: `path/to/file.rs::symbol` or `path/to/file.rs:symbol`.
+    if let Some((lhs, rhs)) = trimmed
+        .rsplit_once("::")
+        .or_else(|| trimmed.rsplit_once(':'))
+        && looks_like_file_path(lhs)
+        && is_valid_ident(rhs)
+    {
+        let file = lhs.replace('\\', "/").trim_start_matches("./").to_string();
+        return ReadTarget::Symbol {
+            name: rhs.to_string(),
+            qualifier: None,
+            file_filter: Some(file),
+        };
+    }
+
+    // 3. Exact indexed file path in the database, or explicit file path syntax.
+    let norm = trimmed
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string();
+    let indexed_file = db.is_some_and(|c| {
+        c.query_row(
+            "SELECT 1 FROM files WHERE path = ?1 LIMIT 1",
+            [&norm],
+            |_| Ok(true),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+    });
+    if indexed_file || looks_like_file_path(trimmed) {
+        return ReadTarget::File(norm);
+    }
+
+    // 4. Module/type-qualified or bare symbol (`a::b`, `a.b`, `sym`).
+    parse_symbol_query(trimmed)
+}
+
+/// Parse a symbol query string (`sym`, `mod::sym`, `file.rs::sym`, `mod.sym`).
+#[must_use]
+pub fn parse_symbol_query(raw: &str) -> ReadTarget {
+    let trimmed = raw.trim();
+    if let Some((lhs, rhs)) = trimmed
+        .rsplit_once("::")
+        .or_else(|| trimmed.rsplit_once(':'))
+        && looks_like_file_path(lhs)
+        && is_valid_ident(rhs)
+    {
+        return ReadTarget::Symbol {
+            name: rhs.to_string(),
+            qualifier: None,
+            file_filter: Some(lhs.replace('\\', "/").trim_start_matches("./").to_string()),
+        };
+    }
+    if let Some((qual, name)) = trimmed.rsplit_once("::")
+        && !qual.is_empty()
+        && !name.is_empty()
+    {
+        return ReadTarget::Symbol {
+            name: name.to_string(),
+            qualifier: Some(qual.to_string()),
+            file_filter: None,
+        };
+    }
+    if let Some((qual, name)) = trimmed.rsplit_once('.')
+        && !qual.is_empty()
+        && is_valid_ident(name)
+        && !has_known_file_ext(trimmed)
+    {
+        return ReadTarget::Symbol {
+            name: name.to_string(),
+            qualifier: Some(qual.to_string()),
+            file_filter: None,
+        };
+    }
+    ReadTarget::Symbol {
+        name: trimmed.to_string(),
+        qualifier: None,
+        file_filter: None,
+    }
+}
+
+fn open_graph_ro(db: &Path) -> Result<Connection> {
+    Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).with_context(|| {
+        format!(
+            "no code graph at {}; run `footnote code-index` first",
+            db.display()
+        )
+    })
+}
+
+fn qualifier_matches(qualifier: &str, path: &str, signature: &str, scip: &str) -> bool {
+    let hay = format!(
+        "{} {} {}",
+        path.replace('\\', "/"),
+        signature,
+        scip.replace('\\', "/")
+    )
+    .to_ascii_lowercase();
+    let ql = qualifier.to_ascii_lowercase();
+    if hay.contains(&ql) {
+        return true;
+    }
+    let parts: Vec<&str> = ql
+        .split("::")
+        .flat_map(|p| p.split('.'))
+        .filter(|p| !p.is_empty())
+        .collect();
+    !parts.is_empty() && parts.iter().all(|part| hay.contains(part))
+}
+
+/// Bounded file outline with live line/byte counts, staleness check, and savings stats.
+pub fn outline_bounded(
+    db: &Path,
+    root: &Path,
+    path: &str,
+    limit: usize,
+) -> Result<(Value, GraphReadStats)> {
+    let c = open_graph_ro(db)?;
+    let norm = normalize_rel_path(path).map_err(|r| anyhow::anyhow!("{}", r.message()))?;
+    let cap = limit.max(1);
+
+    let file_row: Option<(i64, String)> = c
+        .query_row(
+            "SELECT id, sha256 FROM files WHERE path = ?1",
+            [&norm],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+
+    let Some((file_id, indexed_sha)) = file_row else {
+        let payload = json!({
+            "path": norm,
+            "indexed": false,
+            "symbols": [],
+            "note": "file is not in the code graph; use Read, Grep, or Glob directly",
+        });
+        let returned_bytes = serialized_len(&payload);
+        return Ok((
+            payload,
+            GraphReadStats {
+                op: "outline",
+                mode: "fallback",
+                baseline_bytes: 0,
+                returned_bytes,
+                symbols_returned: 0,
+                files_touched: 0,
+                outline_first: false,
+                fallback: true,
+            },
+        ));
+    };
+
+    let total_symbols: usize = c.query_row(
+        "SELECT count(*) FROM symbols WHERE file_id = ?1 AND kind != 'module'",
+        [file_id],
+        |r| r.get::<_, i64>(0),
+    )? as usize;
+
+    let mut stmt = c.prepare(
+        "SELECT s.name, s.kind, s.signature, s.line, s.end_line
+         FROM symbols s
+         WHERE s.file_id = ?1 AND s.kind != 'module'
+         ORDER BY s.line
+         LIMIT ?2",
+    )?;
+    let symbols: Vec<Value> = stmt
+        .query_map(params![file_id, cap as i64], |r| {
+            Ok(json!({
+                "name": r.get::<_, String>(0)?,
+                "kind": r.get::<_, String>(1)?,
+                "signature": r.get::<_, String>(2)?,
+                "lines": [r.get::<_, i64>(3)?, r.get::<_, i64>(4)?],
+            }))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+
+    let mut payload = json!({
+        "path": norm,
+        "indexed": true,
+        "symbols": symbols,
+        "total_symbols": total_symbols,
+        "truncated": total_symbols > symbols.len(),
+    });
+
+    let mut baseline_bytes = 0usize;
+    match safe_read_source(root, &norm) {
+        Ok(file) => {
+            baseline_bytes = file.bytes;
+            payload["total_lines"] = json!(file.total_lines);
+            payload["file_bytes"] = json!(file.bytes);
+            payload["stale"] = json!(indexed_sha != file.sha256);
+            if file.total_lines > DEFAULT_OUTLINE_FIRST_LINES {
+                payload["hint"] = json!(format!(
+                    "Use footnote_code(op=\"read\", target=\"<symbol>\") for body+callers+callees, or target=\"{norm}:start-end\" for a slice."
+                ));
+            }
+        }
+        Err(reason) => {
+            payload["stale"] = json!(true);
+            payload["file_guard"] = json!(reason.code());
+        }
+    }
+
+    let returned_bytes = serialized_len(&payload);
+    let stats = GraphReadStats {
+        op: "outline",
+        mode: "outline",
+        baseline_bytes,
+        returned_bytes,
+        symbols_returned: symbols.len(),
+        files_touched: usize::from(baseline_bytes > 0),
+        outline_first: true,
+        fallback: false,
+    };
+    Ok((payload, stats))
+}
+
+/// Lookup one or more definitions matching `target` (bare, module-qualified, or file-qualified),
+/// optionally attaching guarded line-bounded bodies (or previews) plus callers and callees in one call.
+pub fn lookup_with_stats(
+    db: &Path,
+    root: &Path,
+    target: &str,
+    opts: ReadOptions,
+) -> Result<(Value, GraphReadStats)> {
+    let c = open_graph_ro(db)?;
+    let parsed = parse_symbol_query(target);
+    let (name, qualifier, file_filter) = match parsed {
+        ReadTarget::Symbol {
+            name,
+            qualifier,
+            file_filter,
+        } => (name, qualifier, file_filter),
+        _ => (target.trim().to_string(), None, None),
+    };
+
+    let graph_root: String =
+        c.query_row("SELECT value FROM meta WHERE key='root'", [], |r| r.get(0))?;
+    let limit = opts.limit.max(1);
+    let targeted = opts.body == BodyMode::Preview;
+
+    type DefRow = (i64, String, String, String, String, i64, i64, String);
+    let raw_rows: Vec<DefRow> = if let Some(ref fpath) = file_filter {
+        let mut defs = c.prepare(
+            "SELECT s.id, s.name, s.kind, s.signature, f.path, s.line, s.end_line, s.scip
+             FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE s.name = ?1 AND f.path = ?2 AND s.kind != 'module'
+             ORDER BY s.line LIMIT 10",
+        )?;
+        let rows = defs.query_map(params![&name, fpath], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<_>>()?
+    } else {
+        let row_cap: i64 = if qualifier.is_some() { 100 } else { 10 };
+        let mut defs = c.prepare(
+            "SELECT s.id, s.name, s.kind, s.signature, f.path, s.line, s.end_line, s.scip
+             FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE s.name = ?1 AND s.kind != 'module'
+             ORDER BY f.path, s.line LIMIT ?2",
+        )?;
+        let rows = defs.query_map(params![&name, row_cap], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+
+    let matched_rows: Vec<DefRow> = raw_rows
+        .into_iter()
+        .filter(|(_, _, _, sig, path, _, _, scip)| {
+            qualifier
+                .as_deref()
+                .is_none_or(|q| qualifier_matches(q, path, sig, scip))
+        })
+        .take(10)
+        .collect();
+
+    let edges = |sql: &str, id: i64| -> Result<Vec<Value>> {
+        let mut q = c.prepare(sql)?;
+        let rows = q.query_map(params![id, limit as i64], |r| {
+            Ok(json!({
+                "name": r.get::<_, String>(0)?,
+                "kind": r.get::<_, String>(1)?,
+                "path": r.get::<_, String>(2)?,
+                "lines": r.get::<_, String>(3)?
+                    .split(',')
+                    .filter_map(|l| l.parse::<i64>().ok())
+                    .collect::<Vec<_>>(),
+            }))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    };
+
+    // Cache guarded file reads per unique relative path so multi-symbol responses read each file once.
+    let mut file_cache: BTreeMap<String, std::result::Result<GuardedFile, GuardReason>> =
+        BTreeMap::new();
+    let mut def_paths: BTreeSet<String> = BTreeSet::new();
+    let mut all_paths: BTreeSet<String> = BTreeSet::new();
+    let mut found = Vec::new();
+
+    // First pass: gather graph edges and populate guarded file cache for definition files.
+    let mut entries = Vec::with_capacity(matched_rows.len());
+    for (id, sym_name, kind, signature, path, line, end, scip) in matched_rows {
+        let callers = edges(
+            "SELECT s.name, s.kind, f.path, group_concat(r.line)
+             FROM refs r JOIN symbols s ON s.id = r.caller_id
+             JOIN files f ON f.id = r.file_id
+             WHERE r.symbol_id = ?1 AND r.caller_id != ?1
+             GROUP BY r.caller_id, r.file_id ORDER BY f.path LIMIT ?2",
+            id,
+        )?;
+        let callees = edges(
+            "SELECT s.name, s.kind, f.path, group_concat(r.line)
+             FROM refs r JOIN symbols s ON s.id = r.symbol_id
+             JOIN files f ON f.id = s.file_id
+             WHERE r.caller_id = ?1 AND r.symbol_id != ?1 AND s.kind != 'module'
+             GROUP BY r.symbol_id ORDER BY s.name LIMIT ?2",
+            id,
+        )?;
+        def_paths.insert(path.clone());
+        all_paths.insert(path.clone());
+        for caller in &callers {
+            if let Some(cp) = caller["path"].as_str() {
+                all_paths.insert(cp.to_string());
+            }
+        }
+        if opts.body != BodyMode::None && !file_cache.contains_key(&path) {
+            file_cache.insert(path.clone(), safe_read_source(root, &path));
+        }
+        entries.push((
+            id, sym_name, kind, signature, path, line, end, scip, callers, callees,
+        ));
+    }
+
+    // Compute stale files using guarded reads (reusing cached SHA-256 where already read).
+    let mut stale = Vec::new();
+    for p in &all_paths {
+        let indexed: Option<String> = c
+            .query_row("SELECT sha256 FROM files WHERE path = ?1", [p], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let live_sha = if let Some(cached) = file_cache.get(p) {
+            cached.as_ref().ok().map(|f| f.sha256.clone())
+        } else {
+            safe_read_source(root, p).ok().map(|f| f.sha256)
+        };
+        if indexed != live_sha {
+            stale.push(p.clone());
+        }
+    }
+    let stale_set: BTreeSet<&str> = stale.iter().map(String::as_str).collect();
+
+    for (id, sym_name, kind, signature, path, line, end, scip, callers, callees) in entries {
+        let mut hit = if targeted {
+            let qualified = scip.splitn(5, ' ').nth(4).unwrap_or(&scip);
+            let preview_edges = |edges: &[Value], line_key: &str| {
+                edges
+                    .iter()
+                    .filter(|edge| edge["path"] != path)
+                    .chain(edges.iter().filter(|edge| edge["path"] == path))
+                    .take(2)
+                    .map(|edge| {
+                        json!({
+                            "name": edge["name"],
+                            "path": edge["path"],
+                            (line_key): edge["lines"][0],
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let mut h = json!({
+                "name": sym_name,
+                "qualified": qualified,
+                "signature": signature,
+                "path": path,
+                "lines": [line, end],
+                "callers": preview_edges(&callers, "line"),
+                "callees": preview_edges(&callees, "call_site_line"),
+            });
+            if callers.len() > 2 {
+                h["more_callers"] = true.into();
+            }
+            if callees.len() > 2 {
+                h["more_callees"] = true.into();
+            }
+            h
+        } else {
+            let references: i64 = c.query_row(
+                "SELECT count(*) FROM refs WHERE symbol_id = ?1",
+                [id],
+                |r| r.get(0),
+            )?;
+            let guessed = crate::edges_rule(&c, id, limit);
+            let mut h = json!({
+                "name": sym_name,
+                "kind": kind,
+                "signature": signature,
+                "path": path,
+                "lines": [line, end],
+                "references": references,
+                "callers": callers,
+                "callees": callees,
+            });
+            if !guessed.is_empty() {
+                h["guessed_callers"] = json!(guessed);
+            }
+            h
+        };
+
+        if opts.body != BodyMode::None && line > 0 && end >= line {
+            let skip_stale_preview = targeted && stale_set.contains(path.as_str());
+            if !skip_stale_preview {
+                match file_cache.get(&path) {
+                    Some(Ok(file)) => {
+                        let max_lines = if targeted {
+                            PREVIEW_MAX_LINES
+                        } else {
+                            opts.max_body_lines
+                        };
+                        let sliced = slice_guarded_text(
+                            &file.text,
+                            line as usize,
+                            end as usize,
+                            max_lines,
+                            opts.max_body_bytes,
+                        );
+                        if targeted {
+                            hit["preview"] = json!(
+                                sliced
+                                    .text
+                                    .chars()
+                                    .take(PREVIEW_MAX_CHARS)
+                                    .collect::<String>()
+                            );
+                        } else {
+                            hit["body"] = json!(sliced.text);
+                            if let Some(cut) = sliced.cut_at_lines {
+                                hit["body_cut_at"] = json!(cut);
+                            }
+                            if sliced.truncated_bytes {
+                                hit["body_truncated_bytes"] = json!(true);
+                            }
+                        }
+                    }
+                    Some(Err(reason)) => {
+                        hit["body_error"] = json!(reason.code());
+                    }
+                    None => {}
+                }
+            }
+        }
+        found.push(hit);
+    }
+
+    // Baseline bytes: full size of each unique definition file whose whole-file Read was avoided.
+    let mut baseline_bytes = 0usize;
+    for p in &def_paths {
+        if let Some(Ok(file)) = file_cache.get(p) {
+            baseline_bytes += file.bytes;
+        } else if let Ok(file) = safe_read_source(root, p) {
+            baseline_bytes += file.bytes;
+        }
+    }
+
+    let payload = json!({
+        "root": graph_root,
+        "origin": crate::origin(&c)?,
+        "symbols": found,
+        "stale": stale,
+    });
+    let returned_bytes = serialized_len(&payload);
+    let symbols_returned = payload["symbols"].as_array().map_or(0, Vec::len);
+    let mode = match opts.body {
+        BodyMode::None => "symbol",
+        BodyMode::Preview => "symbol_targeted",
+        BodyMode::Full => "symbol_body",
+    };
+    let stats = GraphReadStats {
+        op: "symbol",
+        mode,
+        baseline_bytes,
+        returned_bytes,
+        symbols_returned,
+        files_touched: def_paths.len(),
+        outline_first: false,
+        fallback: symbols_returned == 0,
+    };
+    Ok((payload, stats))
+}
+
+/// Unified graph-first read (`footnote_code(op="read", target=...)`):
+/// - Symbol target (`foo`, `mod::foo`, `src/a.rs::foo`): returns guarded body + callers + callees in one call.
+/// - Large indexed file target (`src/big.rs`): returns its outline FIRST before any slice is read.
+/// - Small indexed file target (`src/small.rs`): returns outline + bounded source in one call.
+/// - Explicit slice target (`src/big.rs:40-85`): returns guarded line-bounded slice + enclosing symbols.
+/// - Unindexed file or missing symbol: returns a clean `fallback` response pointing to normal Read/Grep/Glob.
+pub fn graph_read(
+    db: &Path,
+    root: &Path,
+    target: &str,
+    opts: ReadOptions,
+) -> Result<(Value, GraphReadStats)> {
+    let trimmed = target.trim();
+    ensure!(!trimmed.is_empty(), "`target` must not be empty");
+    let c = open_graph_ro(db)?;
+
+    match parse_read_target(trimmed, Some(&c)) {
+        ReadTarget::FileSlice { path, start, end } => {
+            graph_read_file_slice(&c, root, &path, start, end, opts)
+        }
+        ReadTarget::File(path) => graph_read_file(&c, db, root, &path, opts),
+        ReadTarget::Symbol { .. } => {
+            let sym_opts = ReadOptions {
+                body: BodyMode::Full,
+                ..opts
+            };
+            let (mut payload, mut stats) = lookup_with_stats(db, root, trimmed, sym_opts)?;
+            stats.op = "read";
+            if stats.symbols_returned == 0 {
+                payload["mode"] = json!("fallback");
+                payload["indexed"] = json!(false);
+                payload["target"] = json!(trimmed);
+                payload["note"] =
+                    json!("symbol not found in the code graph; use Grep, Glob, or Read directly");
+                stats.mode = "fallback";
+                stats.fallback = true;
+                stats.returned_bytes = serialized_len(&payload);
+            } else {
+                payload["mode"] = json!("symbol");
+                stats.mode = "symbol";
+                stats.returned_bytes = serialized_len(&payload);
+            }
+            Ok((payload, stats))
+        }
+    }
+}
+
+fn graph_read_file(
+    c: &Connection,
+    db: &Path,
+    root: &Path,
+    path: &str,
+    opts: ReadOptions,
+) -> Result<(Value, GraphReadStats)> {
+    let norm = normalize_rel_path(path).map_err(|r| anyhow::anyhow!("{}", r.message()))?;
+    let file_row: Option<(i64, String)> = c
+        .query_row(
+            "SELECT id, sha256 FROM files WHERE path = ?1",
+            [&norm],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+
+    let Some((_, indexed_sha)) = file_row else {
+        let payload = json!({
+            "mode": "fallback",
+            "indexed": false,
+            "path": norm,
+            "note": "file is not in the code graph; use Read, Grep, or Glob directly",
+        });
+        let returned_bytes = serialized_len(&payload);
+        return Ok((
+            payload,
+            GraphReadStats {
+                op: "read",
+                mode: "fallback",
+                baseline_bytes: 0,
+                returned_bytes,
+                symbols_returned: 0,
+                files_touched: 0,
+                outline_first: false,
+                fallback: true,
+            },
+        ));
+    };
+
+    let file =
+        safe_read_source(root, &norm).map_err(|r| anyhow::anyhow!("{norm}: {}", r.message()))?;
+    let outline_cap = opts.limit.max(DEFAULT_OUTLINE_LIMIT);
+    let (mut outlined, _) = outline_bounded(db, root, &norm, outline_cap)?;
+    let has_symbols = outlined["symbols"]
+        .as_array()
+        .is_some_and(|s| !s.is_empty());
+
+    if file.total_lines > opts.outline_threshold_lines && has_symbols {
+        let compact_outline: Vec<String> = outlined["symbols"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|s| {
+                format!(
+                    "{}-{} {} {}",
+                    s["lines"][0],
+                    s["lines"][1],
+                    s["kind"].as_str().unwrap_or_default(),
+                    s["name"].as_str().unwrap_or_default()
+                )
+            })
+            .collect();
+        let symbols_returned = compact_outline.len();
+        let payload = json!({
+            "mode": "outline_first",
+            "indexed": true,
+            "path": norm,
+            "total_lines": file.total_lines,
+            "file_bytes": file.bytes,
+            "stale": indexed_sha != file.sha256,
+            "total_symbols": outlined["total_symbols"],
+            "truncated": outlined["truncated"],
+            "outline": compact_outline,
+            "hint": format!(
+                "Large file ({} lines) outlined first; call footnote_code(op=\"read\", target=\"<symbol>\") for body+callers+callees, target=\"{norm}:start-end\" for a slice, or Read(offset, limit).",
+                file.total_lines
+            ),
+        });
+        let returned_bytes = serialized_len(&payload);
+        return Ok((
+            payload,
+            GraphReadStats {
+                op: "read",
+                mode: "outline_first",
+                baseline_bytes: file.bytes,
+                returned_bytes,
+                symbols_returned,
+                files_touched: 1,
+                outline_first: true,
+                fallback: false,
+            },
+        ));
+    }
+
+    // Small indexed file (or file with no non-module symbols): return bounded source + outline in one call.
+    let sliced = slice_guarded_text(
+        &file.text,
+        1,
+        file.total_lines.max(1),
+        opts.max_body_lines,
+        opts.max_body_bytes,
+    );
+    outlined["mode"] = json!("file_slice");
+    outlined["lines"] = json!([sliced.start_line, sliced.end_line]);
+    outlined["body"] = json!(sliced.text);
+    outlined["stale"] = json!(indexed_sha != file.sha256);
+    if let Some(cut) = sliced.cut_at_lines {
+        outlined["body_cut_at"] = json!(cut);
+    }
+    if sliced.truncated_bytes {
+        outlined["body_truncated_bytes"] = json!(true);
+    }
+    let returned_bytes = serialized_len(&outlined);
+    let symbols_returned = outlined["symbols"].as_array().map_or(0, Vec::len);
+    Ok((
+        outlined,
+        GraphReadStats {
+            op: "read",
+            mode: "file_slice",
+            baseline_bytes: file.bytes,
+            returned_bytes,
+            symbols_returned,
+            files_touched: 1,
+            outline_first: false,
+            fallback: false,
+        },
+    ))
+}
+
+fn graph_read_file_slice(
+    c: &Connection,
+    root: &Path,
+    path: &str,
+    start: usize,
+    end: usize,
+    opts: ReadOptions,
+) -> Result<(Value, GraphReadStats)> {
+    let norm = normalize_rel_path(path).map_err(|r| anyhow::anyhow!("{}", r.message()))?;
+    let file_row: Option<(i64, String)> = c
+        .query_row(
+            "SELECT id, sha256 FROM files WHERE path = ?1",
+            [&norm],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+
+    let Some((file_id, indexed_sha)) = file_row else {
+        let payload = json!({
+            "mode": "fallback",
+            "indexed": false,
+            "path": norm,
+            "requested_lines": [start, end],
+            "note": "file is not in the code graph; use Read, Grep, or Glob directly",
+        });
+        let returned_bytes = serialized_len(&payload);
+        return Ok((
+            payload,
+            GraphReadStats {
+                op: "read",
+                mode: "fallback",
+                baseline_bytes: 0,
+                returned_bytes,
+                symbols_returned: 0,
+                files_touched: 0,
+                outline_first: false,
+                fallback: true,
+            },
+        ));
+    };
+
+    let file =
+        safe_read_source(root, &norm).map_err(|r| anyhow::anyhow!("{norm}: {}", r.message()))?;
+    let clamped_end = end.min(file.total_lines.max(start));
+    let sliced = slice_guarded_text(
+        &file.text,
+        start,
+        clamped_end,
+        opts.max_body_lines,
+        opts.max_body_bytes,
+    );
+
+    let mut stmt = c.prepare(
+        "SELECT s.name, s.kind, s.signature, s.line, s.end_line
+         FROM symbols s
+         WHERE s.file_id = ?1 AND s.kind != 'module' AND s.line <= ?2 AND s.end_line >= ?3
+         ORDER BY s.line
+         LIMIT 20",
+    )?;
+    let enclosing: Vec<Value> = stmt
+        .query_map(params![file_id, end as i64, start as i64], |r| {
+            Ok(json!({
+                "name": r.get::<_, String>(0)?,
+                "kind": r.get::<_, String>(1)?,
+                "signature": r.get::<_, String>(2)?,
+                "lines": [r.get::<_, i64>(3)?, r.get::<_, i64>(4)?],
+            }))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+
+    let mut payload = json!({
+        "mode": "slice",
+        "indexed": true,
+        "path": norm,
+        "lines": [sliced.start_line, sliced.end_line],
+        "total_lines": file.total_lines,
+        "file_bytes": file.bytes,
+        "stale": indexed_sha != file.sha256,
+        "enclosing_symbols": enclosing,
+        "body": sliced.text,
+    });
+    if let Some(cut) = sliced.cut_at_lines {
+        payload["body_cut_at"] = json!(cut);
+    }
+    if sliced.truncated_bytes {
+        payload["body_truncated_bytes"] = json!(true);
+    }
+    let returned_bytes = serialized_len(&payload);
+    let symbols_returned = payload["enclosing_symbols"].as_array().map_or(0, Vec::len);
+    Ok((
+        payload,
+        GraphReadStats {
+            op: "read",
+            mode: "slice",
+            baseline_bytes: file.bytes,
+            returned_bytes,
+            symbols_returned,
+            files_touched: 1,
+            outline_first: false,
+            fallback: false,
+        },
+    ))
+}
+
+fn serialized_len(value: &Value) -> usize {
+    serde_json::to_vec(value).map_or(0, |b| b.len())
+}
+
+// ---------------------------------------------------------------------------
+// Pre-edit read/search telemetry & paired comparison benchmark evaluation (#46)
+// ---------------------------------------------------------------------------
+
+/// Event kinds tracked prior to the first edit of a task.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreEditEventKind {
+    GraphRead,
+    FileRead,
+    Search,
+    Edit,
+}
+
+/// Summary of read/search bytes, estimated tokens, and turns before the first edit in one task arm.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskMetrics {
+    pub task_id: String,
+    pub arm: String,
+    pub read_bytes_before_edit: usize,
+    pub search_bytes_before_edit: usize,
+    pub turns_before_first_edit: usize,
+    pub graph_reads_before_edit: usize,
+    pub fallback_reads_before_edit: usize,
+    pub outline_first_count: usize,
+    pub first_edit_recorded: bool,
+    pub task_success: bool,
+}
+
+impl TaskMetrics {
+    #[must_use]
+    pub const fn total_bytes_before_edit(&self) -> usize {
+        self.read_bytes_before_edit + self.search_bytes_before_edit
+    }
+
+    #[must_use]
+    pub const fn read_tokens_before_edit(&self) -> usize {
+        estimate_tokens(self.read_bytes_before_edit)
+    }
+
+    #[must_use]
+    pub const fn search_tokens_before_edit(&self) -> usize {
+        estimate_tokens(self.search_bytes_before_edit)
+    }
+
+    #[must_use]
+    pub const fn total_tokens_before_edit(&self) -> usize {
+        estimate_tokens(self.total_bytes_before_edit())
+    }
+
+    /// Privacy-safe JSONL record (counts and bytes only; never source text or file paths).
+    #[must_use]
+    pub fn to_telemetry_json(&self) -> Value {
+        json!({
+            "t": footnote_core::audit::now_ms(),
+            "tool": "lean_c1_task",
+            "task_id": self.task_id,
+            "arm": self.arm,
+            "read_bytes_before_edit": self.read_bytes_before_edit,
+            "search_bytes_before_edit": self.search_bytes_before_edit,
+            "total_bytes_before_edit": self.total_bytes_before_edit(),
+            "read_tokens_before_edit": self.read_tokens_before_edit(),
+            "search_tokens_before_edit": self.search_tokens_before_edit(),
+            "total_tokens_before_edit": self.total_tokens_before_edit(),
+            "turns_before_first_edit": self.turns_before_first_edit,
+            "graph_reads_before_edit": self.graph_reads_before_edit,
+            "fallback_reads_before_edit": self.fallback_reads_before_edit,
+            "outline_first_count": self.outline_first_count,
+            "task_success": self.task_success,
+        })
+    }
+
+    /// Append one privacy-safe JSONL telemetry row to `log_path`.
+    pub fn append_telemetry_jsonl(&self, log_path: &Path) -> Result<()> {
+        if let Some(parent) = log_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        footnote_core::state::append_line(log_path, &self.to_telemetry_json().to_string())?;
+        Ok(())
+    }
+}
+
+/// Stateful per-task tracker that freezes read/search/turn counts at the first edit.
+#[derive(Debug, Clone)]
+pub struct PreEditTracker {
+    metrics: TaskMetrics,
+}
+
+impl PreEditTracker {
+    #[must_use]
+    pub fn new(task_id: impl Into<String>, arm: impl Into<String>) -> Self {
+        Self {
+            metrics: TaskMetrics {
+                task_id: task_id.into(),
+                arm: arm.into(),
+                read_bytes_before_edit: 0,
+                search_bytes_before_edit: 0,
+                turns_before_first_edit: 0,
+                graph_reads_before_edit: 0,
+                fallback_reads_before_edit: 0,
+                outline_first_count: 0,
+                first_edit_recorded: false,
+                task_success: false,
+            },
+        }
+    }
+
+    /// Record one graph-first read turn (`footnote_code`). Ignored for pre-edit totals once edited.
+    pub fn record_graph_read(&mut self, stats: &GraphReadStats) {
+        if self.metrics.first_edit_recorded {
+            return;
+        }
+        self.metrics.turns_before_first_edit += 1;
+        self.metrics.read_bytes_before_edit += stats.returned_bytes;
+        self.metrics.graph_reads_before_edit += 1;
+        if stats.outline_first {
+            self.metrics.outline_first_count += 1;
+        }
+        if stats.fallback {
+            self.metrics.fallback_reads_before_edit += 1;
+        }
+    }
+
+    /// Record one normal file `Read` turn. Ignored for pre-edit totals once edited.
+    pub fn record_file_read(&mut self, bytes: usize) {
+        if self.metrics.first_edit_recorded {
+            return;
+        }
+        self.metrics.turns_before_first_edit += 1;
+        self.metrics.read_bytes_before_edit += bytes;
+    }
+
+    /// Record one `Grep`/`Glob` search turn. Ignored for pre-edit totals once edited.
+    pub fn record_search(&mut self, bytes: usize) {
+        if self.metrics.first_edit_recorded {
+            return;
+        }
+        self.metrics.turns_before_first_edit += 1;
+        self.metrics.search_bytes_before_edit += bytes;
+    }
+
+    /// Mark the first edit boundary; subsequent reads/searches do not inflate pre-edit totals.
+    pub fn record_first_edit(&mut self) {
+        self.metrics.first_edit_recorded = true;
+    }
+
+    /// Finalize the task with its verified correctness outcome.
+    #[must_use]
+    pub fn finish(mut self, task_success: bool) -> TaskMetrics {
+        self.metrics.task_success = task_success;
+        self.metrics
+    }
+}
+
+/// Per-task paired delta between bare (Read/Grep/Glob) and graph-first arms.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PairedTaskDelta {
+    pub task_id: String,
+    pub bare_bytes: usize,
+    pub graph_bytes: usize,
+    pub bare_tokens: usize,
+    pub graph_tokens: usize,
+    pub bare_turns: usize,
+    pub graph_turns: usize,
+    pub bare_success: bool,
+    pub graph_success: bool,
+}
+
+/// Aggregate paired comparison report verifying the three Issue #46 acceptance gates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PairedComparisonReport {
+    pub tasks: Vec<PairedTaskDelta>,
+    pub bare_total_bytes: usize,
+    pub graph_total_bytes: usize,
+    pub bare_total_tokens: usize,
+    pub graph_total_tokens: usize,
+    pub bare_total_turns: usize,
+    pub graph_total_turns: usize,
+    pub bare_successes: usize,
+    pub graph_successes: usize,
+    pub bytes_reduction_pct: f64,
+    pub tokens_reduction_pct: f64,
+    pub turns_reduction_pct: f64,
+    pub lower_tokens: bool,
+    pub lower_turns: bool,
+    pub success_unchanged: bool,
+    pub all_gates_passed: bool,
+}
+
+/// Pair bare and graph-first task metrics by `task_id` and evaluate Issue #46 gates.
+pub fn compare_paired(
+    bare: &[TaskMetrics],
+    graph: &[TaskMetrics],
+) -> Result<PairedComparisonReport> {
+    ensure!(
+        !bare.is_empty() && bare.len() == graph.len(),
+        "paired comparison requires equal non-empty bare and graph task slices"
+    );
+    let by_id: BTreeMap<&str, &TaskMetrics> =
+        graph.iter().map(|m| (m.task_id.as_str(), m)).collect();
+    let mut tasks = Vec::with_capacity(bare.len());
+
+    let mut bare_total_bytes = 0usize;
+    let mut graph_total_bytes = 0usize;
+    let mut bare_total_tokens = 0usize;
+    let mut graph_total_tokens = 0usize;
+    let mut bare_total_turns = 0usize;
+    let mut graph_total_turns = 0usize;
+    let mut bare_successes = 0usize;
+    let mut graph_successes = 0usize;
+
+    for b in bare {
+        let Some(&g) = by_id.get(b.task_id.as_str()) else {
+            bail!("missing graph arm measurement for task `{}`", b.task_id);
+        };
+        let b_bytes = b.total_bytes_before_edit();
+        let g_bytes = g.total_bytes_before_edit();
+        let b_toks = b.total_tokens_before_edit();
+        let g_toks = g.total_tokens_before_edit();
+        bare_total_bytes += b_bytes;
+        graph_total_bytes += g_bytes;
+        bare_total_tokens += b_toks;
+        graph_total_tokens += g_toks;
+        bare_total_turns += b.turns_before_first_edit;
+        graph_total_turns += g.turns_before_first_edit;
+        bare_successes += usize::from(b.task_success);
+        graph_successes += usize::from(g.task_success);
+
+        tasks.push(PairedTaskDelta {
+            task_id: b.task_id.clone(),
+            bare_bytes: b_bytes,
+            graph_bytes: g_bytes,
+            bare_tokens: b_toks,
+            graph_tokens: g_toks,
+            bare_turns: b.turns_before_first_edit,
+            graph_turns: g.turns_before_first_edit,
+            bare_success: b.task_success,
+            graph_success: g.task_success,
+        });
+    }
+
+    let pct_drop = |before: usize, after: usize| -> f64 {
+        if before == 0 {
+            0.0
+        } else {
+            ((before as f64 - after as f64) / before as f64) * 100.0
+        }
+    };
+
+    let bytes_reduction_pct = pct_drop(bare_total_bytes, graph_total_bytes);
+    let tokens_reduction_pct = pct_drop(bare_total_tokens, graph_total_tokens);
+    let turns_reduction_pct = pct_drop(bare_total_turns, graph_total_turns);
+    let lower_tokens = graph_total_tokens < bare_total_tokens;
+    let lower_turns = graph_total_turns < bare_total_turns;
+    let success_unchanged = graph_successes == bare_successes
+        && tasks.iter().all(|t| t.bare_success == t.graph_success);
+
+    Ok(PairedComparisonReport {
+        tasks,
+        bare_total_bytes,
+        graph_total_bytes,
+        bare_total_tokens,
+        graph_total_tokens,
+        bare_total_turns,
+        graph_total_turns,
+        bare_successes,
+        graph_successes,
+        bytes_reduction_pct,
+        tokens_reduction_pct,
+        turns_reduction_pct,
+        lower_tokens,
+        lower_turns,
+        success_unchanged,
+        all_gates_passed: lower_tokens && lower_turns && success_unchanged,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_rel_path_rejects_traversal_and_absolute_paths() {
+        assert_eq!(normalize_rel_path("src/lib.rs"), Ok("src/lib.rs".into()));
+        assert_eq!(normalize_rel_path("./src\\a.rs"), Ok("src/a.rs".into()));
+        for bad in [
+            "",
+            "   ",
+            "../secret.txt",
+            "src/../../secret.txt",
+            "/etc/passwd",
+            "\\windows\\system32\\cmd.exe",
+            "C:\\Users\\secret.txt",
+            "C:/Users/secret.txt",
+            "src/a\0b.rs",
+            "src/a\nb.rs",
+        ] {
+            assert_eq!(
+                normalize_rel_path(bad),
+                Err(GuardReason::PathEscape),
+                "expected PathEscape for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn slice_guarded_text_bounds_lines_and_bytes_on_utf8_boundaries() {
+        let text = "line1\nline2\nline3\nline4\nline5\n";
+        let s = slice_guarded_text(text, 2, 5, 2, 1024);
+        assert_eq!(s.text, "line2\nline3");
+        assert_eq!((s.start_line, s.end_line), (2, 3));
+        assert!(s.truncated_lines);
+        assert_eq!(s.cut_at_lines, Some(2));
+        assert!(!s.truncated_bytes);
+
+        // Multi-byte UTF-8 boundary check: "é" is 2 bytes; capping at 5 bytes must never panic.
+        let utf8 = "héllo_world\nsecond_line\n";
+        let capped = slice_guarded_text(utf8, 1, 2, 10, 5);
+        assert!(capped.truncated_bytes);
+        assert!(capped.text.len() <= 5);
+        assert_eq!(capped.text, "héll");
+    }
+
+    #[test]
+    fn parse_read_target_distinguishes_slices_files_and_qualified_symbols() {
+        assert_eq!(
+            parse_read_target("src/billing.rs:42-68", None),
+            ReadTarget::FileSlice {
+                path: "src/billing.rs".into(),
+                start: 42,
+                end: 68
+            }
+        );
+        assert_eq!(
+            parse_read_target("src/billing.rs:42", None),
+            ReadTarget::FileSlice {
+                path: "src/billing.rs".into(),
+                start: 42,
+                end: 42
+            }
+        );
+        assert_eq!(
+            parse_read_target("src/billing.rs::compute_fee", None),
+            ReadTarget::Symbol {
+                name: "compute_fee".into(),
+                qualifier: None,
+                file_filter: Some("src/billing.rs".into())
+            }
+        );
+        assert_eq!(
+            parse_read_target("billing::compute_fee", None),
+            ReadTarget::Symbol {
+                name: "compute_fee".into(),
+                qualifier: Some("billing".into()),
+                file_filter: None
+            }
+        );
+        assert_eq!(
+            parse_read_target("src/billing.rs", None),
+            ReadTarget::File("src/billing.rs".into())
+        );
+        assert_eq!(
+            parse_read_target("compute_fee", None),
+            ReadTarget::Symbol {
+                name: "compute_fee".into(),
+                qualifier: None,
+                file_filter: None
+            }
+        );
+    }
+
+    #[test]
+    fn safe_read_source_rejects_binary_oversized_and_invalid_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("bin.rs"), b"fn a() {}\0\x01\x02").unwrap();
+        assert_eq!(
+            safe_read_source(dir.path(), "bin.rs").unwrap_err(),
+            GuardReason::BinaryFile
+        );
+
+        fs::write(dir.path().join("bad_utf8.rs"), [0xff, 0xfe, b'a']).unwrap();
+        assert_eq!(
+            safe_read_source(dir.path(), "bad_utf8.rs").unwrap_err(),
+            GuardReason::InvalidUtf8
+        );
+
+        let huge = vec![b'a'; (MAX_SOURCE_FILE_BYTES as usize) + 16];
+        fs::write(dir.path().join("huge.rs"), huge).unwrap();
+        assert_eq!(
+            safe_read_source(dir.path(), "huge.rs").unwrap_err(),
+            GuardReason::FileTooLarge
+        );
+    }
+
+    #[test]
+    fn pre_edit_tracker_freezes_counters_at_first_edit() {
+        let mut t = PreEditTracker::new("t1", "graph");
+        t.record_graph_read(&GraphReadStats {
+            op: "read",
+            mode: "symbol",
+            baseline_bytes: 20_000,
+            returned_bytes: 800,
+            symbols_returned: 1,
+            files_touched: 1,
+            outline_first: false,
+            fallback: false,
+        });
+        t.record_first_edit();
+        // Post-edit reads/searches must not change pre-edit metrics.
+        t.record_file_read(50_000);
+        t.record_search(10_000);
+        let m = t.finish(true);
+        assert_eq!(m.read_bytes_before_edit, 800);
+        assert_eq!(m.search_bytes_before_edit, 0);
+        assert_eq!(m.turns_before_first_edit, 1);
+        assert_eq!(m.total_tokens_before_edit(), 200);
+        assert!(m.task_success);
+    }
+
+    #[test]
+    fn explain_query_plan_read_queries_use_indexes_without_table_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("code.db");
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch(crate::SCHEMA).unwrap();
+        c.execute(
+            "INSERT INTO files(id, path, sha256) VALUES (1, 'src/a.rs', 'h1')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+             (1, 's1', 'alpha', 'function', 'fn alpha()', 1, 10, 20)",
+            [],
+        )
+        .unwrap();
+        for (label, sql) in [
+            (
+                "file_filtered_lookup",
+                "SELECT s.id, s.name, s.kind, s.signature, f.path, s.line, s.end_line, s.scip
+                 FROM symbols s JOIN files f ON f.id = s.file_id
+                 WHERE s.name = 'alpha' AND f.path = 'src/a.rs' AND s.kind != 'module'
+                 ORDER BY s.line LIMIT 10",
+            ),
+            (
+                "bounded_outline",
+                "SELECT s.name, s.kind, s.signature, s.line, s.end_line
+                 FROM symbols s
+                 WHERE s.file_id = 1 AND s.kind != 'module'
+                 ORDER BY s.line LIMIT 150",
+            ),
+            (
+                "enclosing_slice",
+                "SELECT s.name, s.kind, s.signature, s.line, s.end_line
+                 FROM symbols s
+                 WHERE s.file_id = 1 AND s.kind != 'module' AND s.line <= 20 AND s.end_line >= 10
+                 ORDER BY s.line LIMIT 20",
+            ),
+        ] {
+            let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let lines: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            let joined = lines.join("\n");
+            assert!(
+                lines.iter().any(|l| l.contains("SEARCH")),
+                "{label}: expected SEARCH:\n{joined}"
+            );
+            assert!(
+                !lines
+                    .iter()
+                    .any(|l| l.contains("SCAN files") || l.contains("SCAN symbols")),
+                "{label}: unexpected table scan:\n{joined}"
+            );
+        }
+    }
+}

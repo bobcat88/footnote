@@ -86,13 +86,14 @@ Held-out hybrid `nDCG@10` and latency comparison across Footnote's shipped defau
 
 ---
 
-## 4. Lean & Skill Routing (`T1`, `T8`, `LEAN-18`)
+## 4. Lean & Skill Routing (`T1`, `T8`, `LEAN-18`, `LEAN-C1`)
 
 | Claim | Grade | Verified measurement | Date | Caveat / Scope |
 |---|---|---|---|---|
 | **T8** Lean D (`footnote run`) | `C` | **100.0% failure-marker recall (99 of 99)** across 6 shipped command families, 13 cases; bytes saved **22.5%** (`search`) to **88.8%** (`cargo-test`), **0** bloat, **0** credential leaks. | 2026-11-20 | 13 cases; pre-registered gate against RTK 1.2.0, not a broad field test. |
 | **T1** Lean B output rules | `C` | Output tokens **20 to 34% lower**, runs **15 to 22% faster**, total tokens **0 to 7% lower** (`claude-opus-5-5`, low reasoning, ladder L1 and L2, 6 runs per arm, list price $3.70). | 2026-11-20 | Small pilot; Opus, not Haiku; rules are opt-in and off by default. |
 | **LEAN-18** Skill suggestions (#278, #469) | `C` | Held-out 60-prompt set at 100 skills: `extract_task_query` alone raises right suggestions from **44.4% (16/36)** to **88.9% (32/36)**; `dense_cosine >= 0.65` meaning gate alone reaches **83.3% (30/36)**; both combined reach **94.4% (34/36)**, with wrong suggestions at **2.8% (1/36, ≤ 4%)** and plain-prompt suggestions at **0.0% (0/24, ≤ 7%)** in every arm. | 2026-11-25 | 100-skill corpus (seed `0`) with 60 held-out prompts (36 target, 24 plain). |
+| **LEAN-C1** Graph-first reads (#46) | `C` | Paired 8-task pre-edit suite (Rust, TypeScript, Python + unindexed TOML control, tree-sitter index): read+search bytes **112,422 → 7,250 (−93.6%)**, estimated tokens **28,109 → 1,815 (−93.5%)**, turns before first edit **27 → 10 (−63.0%)**, task success **8/8 vs 8/8** (exact answer parity; unindexed control adds 1 fallback probe turn and falls back cleanly to normal Read). | 2026-11-25 | Deterministic 8-task multi-language paired fixture (`tests/lean_graph_reads.rs`), not a live multi-model LLM trial. |
 | **Skill edit cost** (#456) | `C` | Opt-in `memory.skill_rewrite`: each triggered edit request adds ~1 extra agent turn (~3× context in prompt-cache reads plus ~2k written and ~1k output tokens, roughly 1/3 session context as fresh input). | 2026-11-21 | Measured on two live Sonnet sessions; opt-in and off by default. |
 
 ---
@@ -143,6 +144,9 @@ cargo test --release --locked -p footnote-memory ablation_associative_ppr_eval -
 python bench/run.py syntec shipped-ensemble-mcp
 python bench/run.py alloprof shipped-ensemble-mcp
 python bench/compare.py <receipt-a.json> <receipt-b.json>
+
+# LEAN-C1: Paired graph-first vs bare Read/Grep pre-edit comparison (#46)
+cargo test --locked --test lean_graph_reads paired_benchmark_graph_first_reads_reduces_tokens_and_turns -- --nocapture
 
 # Core correctness & regression suite
 cargo test --locked --workspace
