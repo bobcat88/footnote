@@ -1,6 +1,6 @@
 ---
 name: launch-website
-description: Use before a website goes live or is handed to a client, and when auditing a live site: HTTPS and redirects, security headers and CSP, metadata and sharing previews, broken links, real 404s, robots and sitemap, Core Web Vitals, accessibility, cookies and consent, legal notices, backups and monitoring. Runs launch-check to crawl the site.
+description: "Use before a website goes live or is handed to a client, and when auditing a live site: HTTPS and redirects, security headers and CSP, metadata and sharing previews, broken links, real 404s, robots and sitemap, Core Web Vitals, accessibility, cookies and consent, legal notices, backups and monitoring. Runs launch-check to crawl the site."
 license: MIT
 ---
 

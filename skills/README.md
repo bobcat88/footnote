@@ -2,8 +2,15 @@
 
 Agent skills in the [Agent Skills](https://agentskills.io/specification) format: one folder per job, a short `SKILL.md`, and scripts the agent runs instead of reasoning through the same checks every time. Scripts need Node 20+ or Python 3.10+ and nothing else.
 
+Machine-readable index (generated, never edited by hand): [`catalog.json`](catalog.json).
+Curation rules, corpus cap, and security review policy: [`docs/SKILLS-CURATION.md`](../docs/SKILLS-CURATION.md).
+
 ## Install
-Copy a skill folder into your agent's skills directory (for Claude Code, `~/.claude/skills/<name>/`). Leave out files and folders whose names start with `_`: `_sources.md` holds the citations behind the rules, for maintainers only.
+- **Claude Code:** `/plugin marketplace add bobcat88/footnote` (or copy a skill folder into `~/.claude/skills/<name>/`, leaving out `_`-prefixed maintainer files such as `_sources.md`).
+- **Codex CLI:** copy a skill folder into `~/.codex/skills/<name>/` (or `.codex/skills/<name>/`), leaving out `_`-prefixed maintainer files.
+- **Footnote router:** `footnote skills index <theme> skills/<name>` and `footnote config set memory.skills true`.
+
+Full OS-specific install commands and security review checklist: [`docs/SKILLS-CURATION.md`](../docs/SKILLS-CURATION.md#5-installing-skills).
 
 ## Skills
 | Skill | Use it for | Scripts |
@@ -34,4 +41,5 @@ Copy a skill folder into your agent's skills directory (for Claude Code, `~/.cla
 
 ## Maintaining
 - `node write-a-skill/scripts/skill-check/skill-check.mjs .` checks names, sizes, links and source freshness; `--stamp` records the skill hash after a source review.
+- `python ../scripts/skills_catalog.py --write` regenerates `catalog.json`; `python ../scripts/skills_catalog.py --check` verifies all skills and checks for catalog drift.
 - Tests: `node --test $(find . -name '*.test.mjs')`, `python -m unittest` in each folder that holds a `test_*.py`.

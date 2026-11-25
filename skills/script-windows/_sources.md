@@ -1,6 +1,6 @@
 ---
-skill_hash: 524439e4e382657b
-reviewed: 2026-11-21
+skill_hash: 7fd69c33e3dae5f6
+reviewed: 2026-11-25
 ---
 # script-windows: sources
 

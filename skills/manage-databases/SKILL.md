@@ -1,6 +1,6 @@
 ---
 name: manage-databases
-description: Use when designing a schema, writing or tuning queries, adding indexes, writing migrations, setting up backups, or choosing a store, for SQLite, Postgres or analytics files (DuckDB, Parquet, Polars): EXPLAIN plans, N+1 and pagination, WAL and locking, connection pooling, row-level security, safe migrations and tested restores. Runs sqlite-health for a read-only SQLite checkup.
+description: "Use when designing a schema, writing or tuning queries, adding indexes, writing migrations, setting up backups, or choosing a store, for SQLite, Postgres or analytics files (DuckDB, Parquet, Polars): EXPLAIN plans, N+1 and pagination, WAL and locking, connection pooling, row-level security, safe migrations and tested restores. Runs sqlite-health for a read-only SQLite checkup."
 license: MIT
 ---
 

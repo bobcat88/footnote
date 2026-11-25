@@ -1,6 +1,6 @@
 ---
 name: apple-style-ui
-description: Use for Apple-inspired interface design or review on any platform, from Apple's public Human Interface Guidelines: hierarchy, Liquid Glass and materials, layout, typography, SF Symbols, motion, accessibility, privacy and widgets, plus an Apple HIG audit of an existing screen. Native Apple apps use system components; web and Windows products get the craft without pretending to be Apple.
+description: "Use for Apple-inspired interface design or review on any platform, from Apple's public Human Interface Guidelines: hierarchy, Liquid Glass and materials, layout, typography, SF Symbols, motion, accessibility, privacy and widgets, plus an Apple HIG audit of an existing screen. Native Apple apps use system components; web and Windows products get the craft without pretending to be Apple."
 license: MIT
 ---
 

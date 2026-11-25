@@ -1,6 +1,6 @@
 ---
 name: fix-ci-and-releases
-description: Use when a CI run fails or is slow, when writing or reviewing GitHub Actions workflows, or when cutting a release: failing logs, flaky tests, caching, action pinning, token permissions, script injection, pull_request_target risks, release artifacts, checksums, signing and provenance. Runs workflow-check.
+description: "Use when a CI run fails or is slow, when writing or reviewing GitHub Actions workflows, or when cutting a release: failing logs, flaky tests, caching, action pinning, token permissions, script injection, pull_request_target risks, release artifacts, checksums, signing and provenance. Runs workflow-check."
 license: MIT
 ---
 

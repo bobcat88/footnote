@@ -1,6 +1,6 @@
 ---
 name: analyze-data
-description: Use when answering a question from data (CSV, Parquet, spreadsheets, SQL exports, logs, market data) or reviewing someone's analysis or backtest: question first, provenance, joins and duplicates checked, numbers reconciled, uncertainty shown, no look-ahead in time-series work. DuckDB and Polars one-liners.
+description: "Use when answering a question from data (CSV, Parquet, spreadsheets, SQL exports, logs, market data) or reviewing someone's analysis or backtest: question first, provenance, joins and duplicates checked, numbers reconciled, uncertainty shown, no look-ahead in time-series work. DuckDB and Polars one-liners."
 license: MIT
 ---
 

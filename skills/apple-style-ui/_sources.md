@@ -1,6 +1,6 @@
 ---
-skill_hash: 5b2605442aebcf19
-reviewed: 2026-11-21
+skill_hash: 50eb1434cfbec6bf
+reviewed: 2026-11-25
 ---
 # Apple UI/UX research sources
 

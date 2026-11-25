@@ -1,6 +1,6 @@
 ---
-skill_hash: 59a5f64130d7dee7
-reviewed: 2026-11-21
+skill_hash: 241afd607bfeff0f
+reviewed: 2026-11-25
 ---
 # draw-architecture-diagrams: sources
 

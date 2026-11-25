@@ -1,6 +1,6 @@
 ---
 name: write-a-skill
-description: Use when creating, rewriting, merging or reviewing an agent skill (a SKILL.md folder): naming, the description that makes it trigger, terse body format, references and scripts, the _sources.md research file tied to the skill hash, trigger tests, and the skill-check lint.
+description: "Use when creating, rewriting, merging or reviewing an agent skill (a SKILL.md folder): naming, the description that makes it trigger, terse body format, references and scripts, the _sources.md research file tied to the skill hash, trigger tests, and the skill-check lint."
 license: MIT
 ---
 

@@ -1,6 +1,6 @@
 ---
 name: build-ai-features
-description: Use when building or changing an LLM feature (RAG, semantic search, embeddings, classification, extraction, summarisation, agents with tools) or choosing a model: frozen eval set first, retrieval scored apart from generation, grounding and abstention checks, prompt-injection limits, token cost and latency budgets, local vs hosted model fit. Runs ir-score.
+description: "Use when building or changing an LLM feature (RAG, semantic search, embeddings, classification, extraction, summarisation, agents with tools) or choosing a model: frozen eval set first, retrieval scored apart from generation, grounding and abstention checks, prompt-injection limits, token cost and latency budgets, local vs hosted model fit. Runs ir-score."
 license: MIT
 ---
 

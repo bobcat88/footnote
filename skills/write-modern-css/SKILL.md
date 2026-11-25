@@ -1,6 +1,6 @@
 ---
 name: write-modern-css
-description: Use when writing or reviewing CSS for any UI, whatever its design language: styling every control past the browser default, tokens, layout-shift hygiene, transitions and micro-interactions (dropdowns, dialogs, toasts, accordions, tabs, skeletons, number changes), scroll and timeline animation, WebGL fit, Material 3 values, and current CSS features with their browser support. Runs design-check's CSS rules.
+description: "Use when writing or reviewing CSS for any UI, whatever its design language: styling every control past the browser default, tokens, layout-shift hygiene, transitions and micro-interactions (dropdowns, dialogs, toasts, accordions, tabs, skeletons, number changes), scroll and timeline animation, WebGL fit, Material 3 values, and current CSS features with their browser support. Runs design-check's CSS rules."
 license: MIT
 ---
 
