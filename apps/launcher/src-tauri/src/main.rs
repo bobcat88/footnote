@@ -6,9 +6,9 @@
 use serde_json::Value;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The model download in progress, so `cancel_install` can stop it.
 static INSTALL: Mutex<Option<Child>> = Mutex::new(None);
@@ -19,6 +19,13 @@ static LAST_ROUTE: Mutex<Option<String>> = Mutex::new(None);
 /// Timestamp of the most recent `show_main` window-creation request for reopen-to-first-paint instrumentation.
 static REOPEN_START: Mutex<Option<Instant>> = Mutex::new(None);
 static LAST_REOPEN_MS: Mutex<Option<u64>> = Mutex::new(None);
+/// Timestamp when the Quick Palette window was shown, to avoid spurious focus-loss during WebView2 startup.
+static PALETTE_SHOWN_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+const QUICK_PALETTE_SHORTCUT: &str = "Ctrl+Shift+Space";
+const PALETTE_WIDTH: f64 = 640.0;
+const PALETTE_HEIGHT: f64 = 460.0;
+const PALETTE_BLUR_GRACE: Duration = Duration::from_millis(350);
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -111,9 +118,11 @@ fn allowed(args: &[String]) -> bool {
             | "memory.skill_rewrite"
             | "memory.resident"
             | "library.embed_paused"
-            | "library.auto_docs",
+            | "library.auto_docs"
+            | "launcher.quick_palette_hotkey",
             "true" | "false",
         ] => true,
+        ["config", "get", "launcher.quick_palette_hotkey"] => true,
         [
             "config",
             "set",
@@ -577,6 +586,397 @@ fn cancel_install() -> bool {
     })
 }
 
+/// Format a UNIX timestamp (seconds) as a UTC `YYYY-MM-DD` date without external crates.
+fn utc_date_from_secs(secs: u64) -> String {
+    // Howard Hinnant's civil-from-days algorithm (public domain).
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+fn today_utc_date() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    utc_date_from_secs(secs)
+}
+
+/// Validate a quick-captured memory and serialize the JSON array sent on stdin to `footnote remember`.
+fn build_remember_payload(
+    text: &str,
+    scope: &str,
+    kind: &str,
+    tags: &[String],
+    observed_at: &str,
+) -> Result<(String, Option<String>), String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("memory text cannot be empty".into());
+    }
+    if text.chars().count() > 2000 {
+        return Err("memory text must be at most 2000 characters".into());
+    }
+    if !matches!(kind, "fact" | "preference" | "fix" | "session") {
+        return Err(format!("unsupported memory kind: {kind}"));
+    }
+    let scope = scope.trim();
+    let scope = if scope.is_empty() || scope.eq_ignore_ascii_case("user") {
+        "global"
+    } else {
+        scope
+    };
+    if scope != "global" && !plain(scope) {
+        return Err("invalid project scope".into());
+    }
+    if tags.len() > 10 {
+        return Err("at most 10 tags are allowed".into());
+    }
+    let mut clean_tags = Vec::with_capacity(tags.len());
+    for t in tags {
+        let trimmed = t.trim();
+        if trimmed.is_empty() || trimmed.len() > 40 || trimmed.chars().any(char::is_control) {
+            return Err(format!("invalid tag: {trimmed}"));
+        }
+        if !clean_tags.iter().any(|x| x == trimmed) {
+            clean_tags.push(trimmed.to_string());
+        }
+    }
+    let payload = serde_json::json!([{
+        "text": text,
+        "kind": kind,
+        "scope": scope,
+        "observed_at": observed_at,
+        "tags": clean_tags,
+    }]);
+    let json = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+    let project_arg = (scope != "global").then(|| scope.to_string());
+    Ok((json, project_arg))
+}
+
+/// Save one memory captured from the Quick Palette (#87). Resolves the memory database path from `footnote status` so the
+/// frontend never names a file path, then pipes the validated JSON payload to `footnote --db <db> remember`.
+#[tauri::command(async)]
+fn remember_memory(
+    text: String,
+    scope: Option<String>,
+    kind: Option<String>,
+    tags: Option<Vec<String>>,
+) -> Result<Value, String> {
+    let scope = scope.unwrap_or_else(|| "global".into());
+    let kind = kind.unwrap_or_else(|| "fact".into());
+    let tags = tags.unwrap_or_default();
+    let (payload, project_arg) =
+        build_remember_payload(&text, &scope, &kind, &tags, &today_utc_date())?;
+
+    let status = footnote(vec!["status".into()])?;
+    let mem = &status["products"]["memory"];
+    if mem["built"] == false {
+        return Err("Footnote Memory is not in this build.".into());
+    }
+    if mem["enabled"] == false {
+        return Err("Footnote Memory is switched off. Turn it on from Overview.".into());
+    }
+    let db = mem["db"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("the engine reported no memory database path")?;
+
+    let mut cmd = Command::new(engine());
+    cmd.args(["--db", db, "remember"]);
+    if let Some(project) = project_arg {
+        cmd.args(["--project", &project]);
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn().map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => "ENGINE_MISSING".to_string(),
+        _ => e.to_string(),
+    })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        stdin
+            .write_all(payload.as_bytes())
+            .map_err(|e| format!("failed to send memory to engine: {e}"))?;
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let json: Value = serde_json::from_slice(&out.stdout)
+        .map_err(|_| String::from_utf8_lossy(&out.stderr).trim().to_string())?;
+    match json.get("error").and_then(Value::as_str) {
+        Some(e) => Err(e.to_string()),
+        None if !out.status.success() => {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        }
+        None => Ok(json),
+    }
+}
+
+/// Format a Win32 `RegisterHotKey` error code into an actionable user message.
+fn hotkey_error_message(code: u32) -> String {
+    const ERROR_HOTKEY_ALREADY_REGISTERED: u32 = 1409;
+    if code == ERROR_HOTKEY_ALREADY_REGISTERED {
+        format!("{QUICK_PALETTE_SHORTCUT} is already used by another app.")
+    } else {
+        format!("Could not register {QUICK_PALETTE_SHORTCUT} (Windows error {code}).")
+    }
+}
+
+#[cfg(windows)]
+struct HotkeyHandle {
+    thread_id: u32,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+static HOTKEY_STATE: Mutex<Option<HotkeyHandle>> = Mutex::new(None);
+
+#[cfg(windows)]
+fn is_hotkey_registered() -> bool {
+    HOTKEY_STATE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_some()
+}
+
+#[cfg(not(windows))]
+fn is_hotkey_registered() -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn enable_global_hotkey(app: &tauri::AppHandle) -> Result<(), String> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Msg {
+        hwnd: isize,
+        message: u32,
+        w_param: usize,
+        l_param: isize,
+        time: u32,
+        pt: Point,
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn RegisterHotKey(hwnd: isize, id: i32, modifiers: u32, vk: u32) -> i32;
+        fn UnregisterHotKey(hwnd: isize, id: i32) -> i32;
+        fn PeekMessageW(
+            msg: *mut Msg,
+            hwnd: isize,
+            filter_min: u32,
+            filter_max: u32,
+            remove: u32,
+        ) -> i32;
+        fn GetMessageW(msg: *mut Msg, hwnd: isize, filter_min: u32, filter_max: u32) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThreadId() -> u32;
+        fn GetLastError() -> u32;
+    }
+    const HOTKEY_ID: i32 = 0x464E;
+    const MOD_CONTROL: u32 = 0x0002;
+    const MOD_SHIFT: u32 = 0x0004;
+    const MOD_NOREPEAT: u32 = 0x4000;
+    const VK_SPACE: u32 = 0x20;
+    const WM_HOTKEY: u32 = 0x0312;
+
+    let mut guard = HOTKEY_STATE.lock().unwrap_or_else(|p| p.into_inner());
+    if guard.is_some() {
+        return Ok(());
+    }
+    let app_handle = app.clone();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<u32, String>>(1);
+    let join = std::thread::Builder::new()
+        .name("footnote-hotkey".into())
+        .spawn(move || {
+            // SAFETY: Win32 thread-local message queue and global hotkey registration for this thread only.
+            unsafe {
+                let mut msg = Msg::default();
+                PeekMessageW(&mut msg, 0, 0, 0, 0);
+                let tid = GetCurrentThreadId();
+                if RegisterHotKey(
+                    0,
+                    HOTKEY_ID,
+                    MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
+                    VK_SPACE,
+                ) == 0
+                {
+                    let err = GetLastError();
+                    let _ = tx.send(Err(hotkey_error_message(err)));
+                    return;
+                }
+                let _ = tx.send(Ok(tid));
+                while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+                    if msg.message == WM_HOTKEY && msg.w_param == HOTKEY_ID as usize {
+                        let app_copy = app_handle.clone();
+                        let _ = app_handle.run_on_main_thread(move || toggle_palette(&app_copy));
+                    }
+                }
+                UnregisterHotKey(0, HOTKEY_ID);
+            }
+        })
+        .map_err(|e| format!("failed to start hotkey thread: {e}"))?;
+
+    match rx.recv() {
+        Ok(Ok(thread_id)) => {
+            *guard = Some(HotkeyHandle {
+                thread_id,
+                join: Some(join),
+            });
+            Ok(())
+        }
+        Ok(Err(msg)) => {
+            let _ = join.join();
+            Err(msg)
+        }
+        Err(_) => {
+            let _ = join.join();
+            Err(format!("Could not register {QUICK_PALETTE_SHORTCUT}."))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn enable_global_hotkey(_app: &tauri::AppHandle) -> Result<(), String> {
+    Err("Global shortcut is available on Windows.".into())
+}
+
+#[cfg(windows)]
+fn disable_global_hotkey() {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn PostThreadMessageW(thread_id: u32, msg: u32, w_param: usize, l_param: isize) -> i32;
+    }
+    const WM_QUIT: u32 = 0x0012;
+    let taken = HOTKEY_STATE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take();
+    if let Some(mut handle) = taken {
+        // SAFETY: `thread_id` belongs to our live hotkey listener thread; WM_QUIT exits GetMessageW cleanly.
+        unsafe {
+            PostThreadMessageW(handle.thread_id, WM_QUIT, 0, 0);
+        }
+        if let Some(join) = handle.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn disable_global_hotkey() {}
+
+#[cfg(windows)]
+fn cursor_position() -> Option<(i32, i32)> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetCursorPos(pt: *mut Point) -> i32;
+    }
+    let mut pt = Point::default();
+    // SAFETY: `pt` is a valid stack-allocated POINT.
+    let ok = unsafe { GetCursorPos(&mut pt) };
+    (ok != 0).then_some((pt.x, pt.y))
+}
+
+#[cfg(not(windows))]
+fn cursor_position() -> Option<(i32, i32)> {
+    None
+}
+
+fn read_hotkey_config() -> (bool, bool, Option<String>) {
+    match footnote(vec![
+        "config".into(),
+        "get".into(),
+        "launcher.quick_palette_hotkey".into(),
+    ]) {
+        Ok(v) => (
+            v["value"].as_bool().unwrap_or(false),
+            v["locked"].as_bool().unwrap_or(false),
+            v["reason"].as_str().map(String::from),
+        ),
+        Err(_) => (false, false, None),
+    }
+}
+
+fn hotkey_status_json(
+    enabled: bool,
+    locked: bool,
+    reason: Option<String>,
+    error: Option<String>,
+) -> Value {
+    serde_json::json!({
+        "enabled": enabled,
+        "registered": is_hotkey_registered(),
+        "supported": cfg!(windows),
+        "shortcut": QUICK_PALETTE_SHORTCUT,
+        "locked": locked,
+        "reason": reason,
+        "error": error,
+    })
+}
+
+#[tauri::command(async)]
+fn get_quick_palette_hotkey() -> Value {
+    let (enabled, locked, reason) = read_hotkey_config();
+    hotkey_status_json(enabled, locked, reason, None)
+}
+
+#[tauri::command(async)]
+fn set_quick_palette_hotkey(app: tauri::AppHandle, enabled: bool) -> Result<Value, String> {
+    if enabled {
+        footnote(vec![
+            "config".into(),
+            "set".into(),
+            "launcher.quick_palette_hotkey".into(),
+            "true".into(),
+        ])?;
+        if let Err(err) = enable_global_hotkey(&app) {
+            let _ = footnote(vec![
+                "config".into(),
+                "set".into(),
+                "launcher.quick_palette_hotkey".into(),
+                "false".into(),
+            ]);
+            return Err(err);
+        }
+        Ok(hotkey_status_json(true, false, None, None))
+    } else {
+        disable_global_hotkey();
+        footnote(vec![
+            "config".into(),
+            "set".into(),
+            "launcher.quick_palette_hotkey".into(),
+            "false".into(),
+        ])?;
+        Ok(hotkey_status_json(false, false, None, None))
+    }
+}
+
 /// Docked physical position for the non-movable mini info bubble and the last tray anchor point.
 static MINI_DOCK: Mutex<Option<tauri::PhysicalPosition<i32>>> = Mutex::new(None);
 static TRAY_ANCHOR: Mutex<Option<(i32, i32)>> = Mutex::new(None);
@@ -707,8 +1107,64 @@ fn dock_mini(window: &tauri::WebviewWindow, anchor: Option<(i32, i32)>) {
 }
 
 fn request_quit(app: &tauri::AppHandle) {
+    disable_global_hotkey();
     QUIT_REQUESTED.store(true, Ordering::Release);
     app.exit(0);
+}
+
+/// Center the Quick Palette horizontally and place it in the upper-middle third of `work`.
+fn palette_position(work: BoxRect, win_w: i32, win_h: i32, scale: f64) -> (i32, i32) {
+    let margin = (12.0 * scale.max(1.0)).round() as i32;
+    let min_x = work.x + margin;
+    let max_x = (work.right() - margin - win_w).max(work.x);
+    let min_y = work.y + margin;
+    let max_y = (work.bottom() - margin - win_h).max(work.y);
+    let x = clamp_range(work.x + (work.w - win_w) / 2, min_x, max_x);
+    let desired_y = work.y + ((f64::from(work.h) * 0.18).round() as i32);
+    let y = clamp_range(desired_y, min_y, max_y);
+    (x, y)
+}
+
+fn should_dismiss_palette_on_blur(shown_at: Option<Instant>, now: Instant) -> bool {
+    shown_at.is_none_or(|t| now.saturating_duration_since(t) >= PALETTE_BLUR_GRACE)
+}
+
+fn position_palette(window: &tauri::WebviewWindow) {
+    let cursor = cursor_position();
+    let monitor = cursor
+        .and_then(|pt| {
+            window
+                .available_monitors()
+                .ok()
+                .and_then(|list| list.into_iter().find(|m| monitor_box(m).contains(pt)))
+        })
+        .or_else(|| window.primary_monitor().ok().flatten())
+        .or_else(|| window.current_monitor().ok().flatten());
+    let Some(m) = monitor else {
+        return;
+    };
+    let scale = m.scale_factor();
+    let wa = m.work_area();
+    let work_rect = BoxRect {
+        x: wa.position.x,
+        y: wa.position.y,
+        w: i32::try_from(wa.size.width).unwrap_or(i32::MAX),
+        h: i32::try_from(wa.size.height).unwrap_or(i32::MAX),
+    };
+    let outer = window
+        .outer_size()
+        .ok()
+        .filter(|s| s.width > 0 && s.height > 0);
+    let win_w = outer
+        .and_then(|s| i32::try_from(s.width).ok())
+        .unwrap_or_else(|| (PALETTE_WIDTH * scale.max(1.0)).round() as i32);
+    let win_h = outer
+        .and_then(|s| i32::try_from(s.height).ok())
+        .unwrap_or_else(|| (PALETTE_HEIGHT * scale.max(1.0)).round() as i32);
+    let (x, y) = palette_position(work_rect, win_w, win_h, scale);
+    let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+        x, y,
+    )));
 }
 
 fn should_prevent_exit(quit_requested: bool) -> bool {
@@ -770,12 +1226,19 @@ fn set_last_route(route: String) {
 
 #[tauri::command]
 fn report_ready() -> Option<u64> {
-    let start = REOPEN_START.lock().unwrap_or_else(|p| p.into_inner()).take()?;
+    let start = REOPEN_START
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take()?;
     let ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
     *LAST_REOPEN_MS.lock().unwrap_or_else(|p| p.into_inner()) = Some(ms);
     if let Some(path) = std::env::var_os("FOOTNOTE_BENCH_LOG") {
         use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
             let _ = writeln!(f, "reopen_first_paint_ms={ms}");
         }
     }
@@ -797,6 +1260,7 @@ fn show_main_at(app: &tauri::AppHandle, route: Option<&str>) {
             let _ = w.emit("footnote-go", &target_route);
         }
         destroy_window(app, "mini");
+        destroy_window(app, "palette");
         return;
     }
     *REOPEN_START.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
@@ -812,6 +1276,7 @@ fn show_main_at(app: &tauri::AppHandle, route: Option<&str>) {
         let _ = w.show();
         let _ = w.set_focus();
         destroy_window(app, "mini");
+        destroy_window(app, "palette");
     }
 }
 
@@ -823,6 +1288,7 @@ fn show_mini_at(app: &tauri::AppHandle, anchor: Option<(i32, i32)>) {
         dock_mini(&w, anchor);
         let _ = w.set_focus();
         destroy_window(app, "main");
+        destroy_window(app, "palette");
         return;
     }
     if let Ok(w) = WebviewWindowBuilder::new(app, "mini", WebviewUrl::App("index.html".into()))
@@ -845,7 +1311,53 @@ fn show_mini_at(app: &tauri::AppHandle, anchor: Option<(i32, i32)>) {
         dock_mini(&w, anchor);
         let _ = w.set_focus();
         destroy_window(app, "main");
+        destroy_window(app, "palette");
     }
+}
+
+fn show_palette_at(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("palette") {
+        let _ = w.unminimize();
+        position_palette(&w);
+        *PALETTE_SHOWN_AT.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+        let _ = w.show();
+        let _ = w.set_focus();
+        destroy_window(app, "mini");
+        return;
+    }
+    *REOPEN_START.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+    if let Ok(w) = WebviewWindowBuilder::new(app, "palette", WebviewUrl::App("index.html".into()))
+        .initialization_script("window.location.hash = \"#/palette\";")
+        .title("Footnote Quick Palette")
+        .inner_size(PALETTE_WIDTH, PALETTE_HEIGHT)
+        .resizable(false)
+        .always_on_top(true)
+        .decorations(false)
+        .shadow(false)
+        .visible(false)
+        .skip_taskbar(true)
+        .build()
+    {
+        #[cfg(windows)]
+        if let (Ok(size), Ok(scale)) = (w.outer_size(), w.scale_factor()) {
+            round_mini(&w.as_ref().window(), size, scale);
+        }
+        position_palette(&w);
+        *PALETTE_SHOWN_AT.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+        let _ = w.show();
+        let _ = w.set_focus();
+        destroy_window(app, "mini");
+    }
+}
+
+fn toggle_palette(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("palette")
+        && w.is_visible().unwrap_or(false)
+    {
+        let _ = w.destroy();
+        return;
+    }
+    show_palette_at(app);
 }
 
 fn toggle_mini(app: &tauri::AppHandle, anchor: Option<(i32, i32)>) {
@@ -866,6 +1378,16 @@ fn show_mini(app: tauri::AppHandle) {
 #[tauri::command(async)]
 fn show_main(app: tauri::AppHandle, route: Option<String>) {
     show_main_at(&app, route.as_deref());
+}
+
+#[tauri::command(async)]
+fn show_palette(app: tauri::AppHandle) {
+    show_palette_at(&app);
+}
+
+#[tauri::command(async)]
+fn close_palette(app: tauri::AppHandle) {
+    destroy_window(&app, "palette");
 }
 
 /// Show one of the two windows and destroy the other: one Footnote WebView2 window at a time, zero while in tray.
@@ -943,21 +1465,28 @@ fn main() {
             restart_app,
             show_mini,
             show_main,
+            show_palette,
+            close_palette,
+            get_quick_palette_hotkey,
+            set_quick_palette_hotkey,
+            remember_memory,
             set_last_route,
             report_ready
         ])
         // The tray (decided 15 Nov: a compact tray panel plus the full window): a left click toggles the taskbar-docked
-        // mini info bubble; the menu opens either window or quits. Quitting is only ever from this menu.
+        // mini info bubble; the menu opens either window, the Quick Palette, or quits. Quitting is only ever from this menu.
         .setup(|app| {
             let open = MenuItem::with_id(app, "open", "Open Footnote", true, None::<&str>)?;
+            let palette = MenuItem::with_id(app, "palette", "Quick Palette", true, None::<&str>)?;
             let mini = MenuItem::with_id(app, "mini", "Mini mode", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit Footnote", true, None::<&str>)?;
             let mut tray = TrayIconBuilder::with_id("footnote")
                 .tooltip("Footnote")
-                .menu(&Menu::with_items(app, &[&open, &mini, &quit])?)
+                .menu(&Menu::with_items(app, &[&open, &palette, &mini, &quit])?)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "open" => show(app, "main"),
+                    "palette" => show_palette_at(app),
                     "mini" => show(app, "mini"),
                     "quit" => request_quit(app),
                     _ => {}
@@ -990,6 +1519,14 @@ fn main() {
                 tray = tray.icon(icon.clone());
             }
             tray.build(app)?;
+            // Register the global Ctrl+Shift+Space hotkey ONLY if the user explicitly opted in via config.
+            let hotkey_app = app.handle().clone();
+            std::thread::spawn(move || {
+                let (enabled, locked, _) = read_hotkey_config();
+                if enabled && !locked {
+                    let _ = enable_global_hotkey(&hotkey_app);
+                }
+            });
             // With `--tray`, no WebView2 window is created at startup.
             if !tray_only(&std::env::args().collect::<Vec<_>>()) {
                 show(app.handle(), "main");
@@ -997,7 +1534,8 @@ fn main() {
             Ok(())
         })
         // Closing a window destroys its WebView2 process; the app stays in the tray until "Quit Footnote". Keep the mini
-        // bubble stuck to its taskbar dock position if dragged or when display scaling changes.
+        // bubble stuck to its taskbar dock position if dragged or when display scaling changes, and release the Quick
+        // Palette cleanly back to tray RAM when focus leaves it.
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::Moved(pos) if window.label() == "mini" => {
                 if window.is_visible().unwrap_or(false) {
@@ -1023,6 +1561,28 @@ fn main() {
                     dock_mini(&mini, None);
                 }
             }
+            tauri::WindowEvent::ScaleFactorChanged {
+                scale_factor,
+                new_inner_size,
+                ..
+            } if window.label() == "palette" => {
+                #[cfg(windows)]
+                round_mini(window, *new_inner_size, *scale_factor);
+                #[cfg(not(windows))]
+                let _ = (new_inner_size, scale_factor);
+                if let Some(palette) = window.app_handle().get_webview_window("palette") {
+                    position_palette(&palette);
+                }
+            }
+            tauri::WindowEvent::Focused(false) if window.label() == "palette" => {
+                let shown = *PALETTE_SHOWN_AT.lock().unwrap_or_else(|p| p.into_inner());
+                if should_dismiss_palette_on_blur(shown, Instant::now()) {
+                    let app = window.app_handle().clone();
+                    let _ = window
+                        .app_handle()
+                        .run_on_main_thread(move || destroy_window(&app, "palette"));
+                }
+            }
             _ => {}
         })
         .build(tauri::generate_context!())
@@ -1039,9 +1599,12 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        BoxRect, allowed, dock_position, main_route_init_script, receipt_url,
-        resolve_reopen_route, sanitize_route, should_prevent_exit, tray_only,
+        BoxRect, allowed, build_remember_payload, dock_position, hotkey_error_message,
+        main_route_init_script, palette_position, receipt_url, resolve_reopen_route,
+        sanitize_route, should_dismiss_palette_on_blur, should_prevent_exit, tray_only,
+        utc_date_from_secs,
     };
+    use std::time::{Duration, Instant};
 
     #[test]
     fn mini_docks_to_taskbar_work_area_on_every_edge() {
@@ -1356,6 +1919,78 @@ mod tests {
                 && !ok("skills diff --project x")
                 && !ok("memory-review --limit 5")
                 && !ok("options --set")
+        );
+    }
+
+    #[test]
+    fn quick_palette_config_and_positioning_rules() {
+        assert!(ok("config get launcher.quick_palette_hotkey"));
+        assert!(ok("config set launcher.quick_palette_hotkey true"));
+        assert!(ok("config set launcher.quick_palette_hotkey false"));
+        assert!(!ok("config set launcher.quick_palette_hotkey maybe"));
+        assert!(!ok("config get memory.enabled"));
+
+        let work = BoxRect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1032,
+        };
+        assert_eq!(palette_position(work, 640, 460, 1.0), (640, 186));
+
+        let small = BoxRect {
+            x: 100,
+            y: 50,
+            w: 700,
+            h: 500,
+        };
+        let (sx, sy) = palette_position(small, 640, 460, 1.0);
+        assert!(sx >= small.x && sx + 640 <= small.right());
+        assert!(sy >= small.y && sy + 460 <= small.bottom());
+
+        let now = Instant::now();
+        assert!(!should_dismiss_palette_on_blur(Some(now), now));
+        assert!(should_dismiss_palette_on_blur(
+            Some(now),
+            now + Duration::from_millis(400)
+        ));
+        assert!(should_dismiss_palette_on_blur(None, now));
+        assert!(hotkey_error_message(1409).contains("already used"));
+        assert!(hotkey_error_message(5).contains("error 5"));
+    }
+
+    #[test]
+    fn remember_payload_validation_and_utc_date_formatting() {
+        assert_eq!(utc_date_from_secs(0), "1970-01-01");
+        assert_eq!(utc_date_from_secs(951_782_400), "2000-02-29");
+        assert_eq!(utc_date_from_secs(1_795_564_800), "2026-11-25");
+
+        let (json, project) = build_remember_payload(
+            "Keep cursor pagination",
+            "atlas-api",
+            "fact",
+            &["api".into(), "api".into()],
+            "2026-11-25",
+        )
+        .unwrap();
+        assert_eq!(project.as_deref(), Some("atlas-api"));
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed[0]["text"], "Keep cursor pagination");
+        assert_eq!(parsed[0]["scope"], "atlas-api");
+        assert_eq!(parsed[0]["kind"], "fact");
+        assert_eq!(parsed[0]["observed_at"], "2026-11-25");
+        assert_eq!(parsed[0]["tags"], serde_json::json!(["api"]));
+
+        let (_, global_proj) =
+            build_remember_payload("Small PRs", "user", "preference", &[], "2026-11-25").unwrap();
+        assert!(global_proj.is_none());
+
+        assert!(build_remember_payload("   ", "global", "fact", &[], "2026-11-25").is_err());
+        assert!(build_remember_payload("hi", "--bad", "fact", &[], "2026-11-25").is_err());
+        assert!(build_remember_payload("hi", "global", "unknown", &[], "2026-11-25").is_err());
+        assert!(
+            build_remember_payload("hi", "global", "fact", &["bad\ntag".into()], "2026-11-25")
+                .is_err()
         );
     }
 }

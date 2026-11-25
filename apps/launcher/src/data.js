@@ -56,6 +56,91 @@ export function showMain(route = null) {
   return inApp ? invoke("show_main", { route }) : Promise.resolve();
 }
 
+/** Open the compact Quick Palette window (centered on the active monitor). Outside the app, navigates to `#/palette`. */
+export function showPalette() {
+  if (inApp) return invoke("show_palette");
+  const q = location.hash.includes("?") ? "?" + location.hash.split("?")[1] : location.search || "";
+  location.hash = `/palette${q}`;
+  return Promise.resolve();
+}
+
+/** Close and destroy the Quick Palette window so WebView2 releases back to tray RAM. */
+export function closePalette() {
+  if (inApp) return invoke("close_palette");
+  const q = location.hash.includes("?") ? "?" + location.hash.split("?")[1] : location.search || "";
+  location.hash = `/overview${q}`;
+  return Promise.resolve();
+}
+
+let mockHotkeyEnabled = false;
+let mockMemorySeq = 319;
+
+/** Read the opt-in global Ctrl+Shift+Space hotkey status (always off by default). */
+export function getQuickPaletteHotkey() {
+  if (inApp) return invoke("get_quick_palette_hotkey");
+  const mockState = getMockState();
+  if (mockState === "off") {
+    return Promise.resolve({
+      enabled: false,
+      registered: false,
+      supported: true,
+      shortcut: "Ctrl+Shift+Space",
+      locked: true,
+      reason: "global hotkeys are disabled on managed laptops",
+      error: null,
+    });
+  }
+  return Promise.resolve({
+    enabled: mockHotkeyEnabled,
+    registered: mockHotkeyEnabled,
+    supported: true,
+    shortcut: "Ctrl+Shift+Space",
+    locked: false,
+    reason: null,
+    error: null,
+  });
+}
+
+/** Toggle the opt-in global Ctrl+Shift+Space hotkey, registering or unregistering cleanly with the OS. */
+export function setQuickPaletteHotkey(enabled) {
+  if (inApp) return invoke("set_quick_palette_hotkey", { enabled: Boolean(enabled) });
+  const mockState = getMockState();
+  if (mockState === "off") {
+    return Promise.reject("`launcher.quick_palette_hotkey` is set by your company policy: global hotkeys are disabled on managed laptops");
+  }
+  mockHotkeyEnabled = Boolean(enabled);
+  return Promise.resolve({
+    enabled: mockHotkeyEnabled,
+    registered: mockHotkeyEnabled,
+    supported: true,
+    shortcut: "Ctrl+Shift+Space",
+    locked: false,
+    reason: null,
+    error: null,
+  });
+}
+
+/** Save one quick-captured memory through the Footnote engine without blocking the UI. */
+export function rememberMemory({ text, scope = "global", kind = "fact", tags = [] }) {
+  if (inApp) return invoke("remember_memory", { text, scope, kind, tags });
+  const mockState = getMockState();
+  if (mockState === "loading") return new Promise(() => {});
+  if (mockState === "missing") return Promise.reject("ENGINE_MISSING");
+  if (mockState) {
+    const clean = String(text ?? "").trim();
+    if (!clean) return Promise.reject("memory text cannot be empty");
+    const delay = getMockDelay();
+    const id = mockMemorySeq++;
+    const today = new Date().toISOString().slice(0, 10);
+    const result = {
+      stored: [{ id, kind, scope, text: clean, observed_at: today, tags }],
+      duplicates: 0,
+    };
+    return delay > 0 ? new Promise((resolve) => setTimeout(() => resolve(result), delay)) : Promise.resolve(result);
+  }
+  return Promise.reject("ENGINE_MISSING");
+}
+
 /** Remember the active screen in Rust state so reopening from the tray restores it. */
 export function setLastRoute(route) {
   return inApp ? invoke("set_last_route", { route }) : Promise.resolve();

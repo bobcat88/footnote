@@ -246,6 +246,14 @@ pub fn catalogue() -> Vec<OptionSpec> {
             gain: "Timings of each hook step, for reviews and support",
             cost: "A local file, metrics.jsonl in the state folder; nothing leaves the machine",
         },
+        OptionSpec {
+            key: "launcher.quick_palette_hotkey",
+            default: json!(false),
+            range: None,
+            choices: None,
+            gain: "Press Ctrl+Shift+Space from anywhere on Windows to open Footnote's quick-search and memory capture palette",
+            cost: "Registers a global Ctrl+Shift+Space shortcut while Footnote runs in the tray; off by default so it never overrides another app's shortcut",
+        },
     ]
 }
 
@@ -414,5 +422,28 @@ pub fn get(state: &Path, key: Option<&str>) -> Result<Value> {
                 .and_then(|list| list.iter().find(|o| o["key"] == k).cloned())
                 .unwrap_or(Value::Null))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{get, set};
+
+    #[test]
+    fn quick_palette_hotkey_defaults_false_and_toggles_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let initial = get(dir.path(), Some("launcher.quick_palette_hotkey")).unwrap();
+        assert_eq!(initial["value"], false);
+        assert_eq!(initial["default"], false);
+        assert_eq!(initial["source"], "default");
+
+        let on = set(dir.path(), "launcher.quick_palette_hotkey", "true").unwrap();
+        assert_eq!(on["value"], true);
+        let after_on = get(dir.path(), Some("launcher.quick_palette_hotkey")).unwrap();
+        assert_eq!(after_on["value"], true);
+        assert_eq!(after_on["source"], "user");
+
+        let off = set(dir.path(), "launcher.quick_palette_hotkey", "false").unwrap();
+        assert_eq!(off["value"], false);
     }
 }

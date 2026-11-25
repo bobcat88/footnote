@@ -8,12 +8,14 @@ import {
   Building2,
   Check,
   CircleAlert,
+  Command,
   Copy,
   Cpu,
   FolderGit2,
   GitCommitHorizontal,
   GitFork,
   LayoutDashboard,
+  Lock,
   Minimize2,
   Minus,
   Download,
@@ -41,7 +43,7 @@ import { switchTo } from "./Mini.jsx";
 import { GRID_W, ROW_H, SLOT, buildActivityGrid, hh } from "./activityGrid.js";
 import { buildRailKpis, nextRailKpiId } from "./railKpi.js";
 import { Activity as ActivityScreen, Models, ProjectCard, Projects as ProjectsScreen } from "./Screens.jsx";
-import { AGENTS, footnote, inApp, installUpdate, load, mb, num, openCodex, openSupport, reportReady, setLastRoute, shortDate } from "./data.js";
+import { AGENTS, footnote, getQuickPaletteHotkey, inApp, installUpdate, load, mb, num, openCodex, openSupport, reportReady, setLastRoute, setQuickPaletteHotkey, shortDate, showPalette } from "./data.js";
 import { formatRoute, loadLastRoute, parseRoute, resolveInitialRoute, saveLastRoute } from "./route.js";
 import { PALETTES, Scroll, Switch, Tip, Toasts, clip, toast, usePalette, useSpotlight } from "./ui.jsx";
 
@@ -202,6 +204,11 @@ export default function App() {
           {meta.note && <span className="top-note">· {meta.note}</span>}
         </div>
         <div className="end">
+          <Tip tip="Quick Palette (search & capture)" side="bottom">
+            <button type="button" className="ic-btn top-ctl" onClick={() => showPalette().catch(() => {})} aria-label="Open Quick Palette">
+              <Command size={15} strokeWidth={1.75} />
+            </button>
+          </Tip>
           <Tip tip="Mini window" side="bottom">
             <button type="button" className="ic-btn top-ctl" onClick={() => switchTo("mini")} aria-label="Switch to the mini window">
               <Minimize2 size={15} strokeWidth={1.75} />
@@ -252,12 +259,34 @@ export default function App() {
   );
 }
 
-/** Options, from the gear at the foot of the sidebar: the palette (both windows follow it), the version, and help. */
+/** Options, from the gear at the foot of the sidebar: the palette (both windows follow it), the opt-in global Quick
+ * Palette shortcut (off by default), the version, and help. */
 function Options({ version }) {
   const [palette, choose] = usePalette();
+  const [hotkey, setHotkey] = useState({ enabled: false, registered: false, supported: true, shortcut: "Ctrl+Shift+Space", locked: false, reason: null, error: null });
+  const [hkBusy, setHkBusy] = useState(false);
   const menu = useRef(null);
+  const loadHotkey = useCallback(() => {
+    getQuickPaletteHotkey().then((s) => s && setHotkey((prev) => ({ ...prev, ...s })), () => {});
+  }, []);
+  useEffect(() => { loadHotkey(); }, [loadHotkey]);
   const onToggle = (e) => {
-    if (e.newState === "open") requestAnimationFrame(() => menu.current?.querySelector("[aria-checked='true']")?.focus());
+    if (e.newState === "open") {
+      loadHotkey();
+      requestAnimationFrame(() => menu.current?.querySelector("[aria-checked='true']")?.focus());
+    }
+  };
+  const flipHotkey = async (next) => {
+    setHkBusy(true);
+    try {
+      const updated = await setQuickPaletteHotkey(next);
+      setHotkey((prev) => ({ ...prev, ...updated, error: null }));
+      toast(next ? `Global Quick Palette enabled (${updated.shortcut})` : "Global Quick Palette shortcut off");
+    } catch (e) {
+      setHotkey((prev) => ({ ...prev, error: String(e) }));
+    } finally {
+      setHkBusy(false);
+    }
   };
   const onKey = (e) => {
     if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
@@ -285,6 +314,38 @@ function Options({ version }) {
               {palette === p.id && <Check size={13} strokeWidth={2.6} aria-hidden="true" />}
             </button>
           ))}
+        </div>
+        <div className="menu-title">Quick Palette</div>
+        <div className="opt-hotkey">
+          <div className="opt-hotkey-row">
+            <div className="opt-hotkey-copy">
+              <span>Global shortcut</span>
+              <span className="mono dimmed">{hotkey.shortcut}</span>
+            </div>
+            {hotkey.locked ? (
+              <span className="opt-lock" title={hotkey.reason ?? "Locked by policy"}>
+                <Lock size={12} strokeWidth={2} aria-hidden="true" />
+                <span>Off</span>
+              </span>
+            ) : (
+              <Switch
+                checked={Boolean(hotkey.enabled)}
+                label={`Global Quick Palette shortcut (${hotkey.shortcut})`}
+                disabled={hkBusy || !hotkey.supported}
+                onChange={flipHotkey}
+              />
+            )}
+          </div>
+          {hotkey.locked && hotkey.reason && <p className="small warn">{hotkey.reason}</p>}
+          {hotkey.error && <p className="small warn" role="alert">{hotkey.error}</p>}
+          {!hotkey.supported && <p className="small dimmed">Global shortcut is available on Windows.</p>}
+          <button
+            type="button"
+            className="help-link small"
+            onClick={() => { menu.current?.hidePopover?.(); showPalette().catch(() => {}); }}
+          >
+            Open Quick Palette now
+          </button>
         </div>
         <div className="menu-title">Footnote One</div>
         <div className="upd">
