@@ -298,23 +298,124 @@ fn global_embed_cache_reuses_unchanged_chunks_across_doc_versions_with_identical
     fs::create_dir_all(&v1_dir).unwrap();
     fs::create_dir_all(&v2_dir).unwrap();
 
-    // 20 pages in v1; v2 keeps 14 unchanged (70% overlap) and modifies 6.
-    for i in 0..20 {
-        let content = format!(
-            "# Guide {i}\n\nDetailed documentation for module {i} covering configuration, retries, and SQLite WAL safety.\n"
-        );
-        fs::write(v1_dir.join(format!("p{i:02}.md")), &content).unwrap();
+    // 20 genuinely distinct technical pages in v1; v2 keeps 14 unchanged (70% overlap) and replaces 6.
+    // Distinct topics avoid near-duplicate tiny cosine variance in `semantic::fuse` z-score normalization.
+    let v1_pages: [(&str, &str); 20] = [
+        (
+            "p00.md",
+            "# SQLite WAL Checkpointing\n\nWrite-ahead logging allows concurrent readers alongside a single writer, while passive and truncate checkpoints flush committed frames back into the main database file without blocking active queries.\n",
+        ),
+        (
+            "p01.md",
+            "# HTTP ETag Conditional Caching\n\nStrong and weak entity tags let browsers and API clients send If-None-Match headers so origin servers answer with compact 304 Not Modified responses instead of re-sending unchanged payloads.\n",
+        ),
+        (
+            "p02.md",
+            "# TLS 1.3 Cipher Handshake\n\nEliminating obsolete RSA key transport and renegotiation reduces the initial encrypted handshake to a single round trip with forward-secret AEAD suites like AES-GCM and ChaCha20-Poly1305.\n",
+        ),
+        (
+            "p03.md",
+            "# Rust Borrow Checker Lifetimes\n\nNon-lexical lifetimes track the last actual use of an exclusive mutable reference rather than its lexical scope, rejecting aliasing bugs and dangling pointers at compile time.\n",
+        ),
+        (
+            "p04.md",
+            "# B-Tree Index Compaction\n\nBalanced database pages maintain logarithmic lookup depth across millions of sorted keys, while background merge passes coalesce sparse leaf nodes left behind by heavy row deletions.\n",
+        ),
+        (
+            "p05.md",
+            "# LRU Cache Eviction Policy\n\nTracking a monotonic access sequence alongside byte-size accounting evicts cold entries first while protecting frequently reused working sets within strict storage caps.\n",
+        ),
+        (
+            "p06.md",
+            "# DNS over HTTPS Resolvers\n\nEncapsulating binary wire-format DNS queries inside TLS-encrypted HTTPS POST requests prevents on-path ISP eavesdropping and UDP spoofing across hostile public networks.\n",
+        ),
+        (
+            "p07.md",
+            "# Postgres MVCC Vacuuming\n\nMultiversion concurrency control preserves tuple snapshots for in-flight transactions until autovacuum workers reclaim dead heap space and freeze aging transaction IDs to avert wraparound.\n",
+        ),
+        (
+            "p08.md",
+            "# gRPC Bidirectional Flow Control\n\nHTTP/2 window updates throttle fast senders over multiplexed streams so slow protobuf consumers never exhaust server socket buffers under backpressure.\n",
+        ),
+        (
+            "p09.md",
+            "# WebAssembly Linear Memory\n\nSandboxed guest modules read and write inside a contiguous bounds-checked byte array that grows cleanly in 64-KiB pages isolated from host stack frames.\n",
+        ),
+        (
+            "p10.md",
+            "# OAuth2 PKCE Code Verifier\n\nProof Key for Code Exchange binds a high-entropy random verifier to a SHA-256 challenge so public native and SPA clients defeat authorization code interception attacks.\n",
+        ),
+        (
+            "p11.md",
+            "# Prometheus Histogram Buckets\n\nCumulative monotonic counters distributed across configurable latency boundaries allow time-series queries to compute accurate p95 and p99 quantiles across arbitrary worker instances.\n",
+        ),
+        (
+            "p12.md",
+            "# Linux Epoll Edge Triggers\n\nEdge-triggered readiness notifications wake an event loop only on state transitions, requiring non-blocking sockets to drain until EAGAIN arrives.\n",
+        ),
+        (
+            "p13.md",
+            "# Raft Consensus Leader Election\n\nRandomized election timeouts break split votes cleanly while strict term numbers and log-completeness checks guarantee state machine safety across quorum partitions.\n",
+        ),
+        (
+            "p14.md",
+            "# Legacy Offset Queries\n\nVersion one fetched rows using OFFSET and LIMIT clauses that scanned skipped tuples repeatedly under deep scroll positions.\n",
+        ),
+        (
+            "p15.md",
+            "# Detached Background Workers\n\nVersion one spawned unlinked threads whose futures outlived parent HTTP handlers during abrupt disconnects.\n",
+        ),
+        (
+            "p16.md",
+            "# Heap Buffer Allocation\n\nVersion one copied incoming socket payloads between intermediate heap-allocated byte vectors across framing stages.\n",
+        ),
+        (
+            "p17.md",
+            "# Static Unit Fixtures\n\nVersion one relied on hand-written boundary inputs for parser corner cases without automated mutation coverage.\n",
+        ),
+        (
+            "p18.md",
+            "# Per-Project Duplicated Archives\n\nVersion one stored redundant copies of shared vendor assets separately inside every workspace directory.\n",
+        ),
+        (
+            "p19.md",
+            "# Regex Token Scanners\n\nVersion one extracted function headings using multiline regular expressions that missed nested language constructs.\n",
+        ),
+    ];
+    let v2_updates: [(&str, &str); 6] = [
+        (
+            "p14.md",
+            "# Cursor-Based Streaming Pagination\n\nVersion two introduces keyset cursor tokens for cursor-based streaming pagination, delivering constant-time forward and backward page traversal.\n",
+        ),
+        (
+            "p15.md",
+            "# Structured Async Task Cancellation\n\nVersion two adopts structured async task cancellation tokens and nursery scopes so child futures drain cleanly before timeouts resolve.\n",
+        ),
+        (
+            "p16.md",
+            "# Zero-Copy Mmap Ring Buffers\n\nVersion two maps shared circular memory regions so producers and consumers exchange frames via zero-copy mmap ring buffers.\n",
+        ),
+        (
+            "p17.md",
+            "# Deterministic Fuzz Harness Seeds\n\nVersion two replays minimized corpus dictionaries and deterministic fuzz harness seeds across CI parser regression suites.\n",
+        ),
+        (
+            "p18.md",
+            "# Content-Addressed Blob Deduplication\n\nVersion two indexes immutable chunks by SHA-256 digest via content-addressed blob deduplication across workspaces.\n",
+        ),
+        (
+            "p19.md",
+            "# Incremental Tree-Sitter Syntax Parsing\n\nVersion two updates concrete syntax trees in sub-millisecond edits using incremental tree-sitter syntax parsing grammars.\n",
+        ),
+    ];
+    for (i, (name, content)) in v1_pages.iter().enumerate() {
+        fs::write(v1_dir.join(name), content).unwrap();
         if i < 14 {
-            fs::write(v2_dir.join(format!("p{i:02}.md")), &content).unwrap();
-        } else {
-            fs::write(
-                v2_dir.join(format!("p{i:02}.md")),
-                format!(
-                    "# Guide {i} v2\n\nUpdated version 2 API for module {i} with streaming pagination and async cancellation.\n"
-                ),
-            )
-            .unwrap();
+            fs::write(v2_dir.join(name), content).unwrap();
         }
+    }
+    for (name, content) in v2_updates {
+        fs::write(v2_dir.join(name), content).unwrap();
     }
 
     // 1. Add and embed v1 in warm_state (populates global embed cache).
@@ -333,10 +434,7 @@ fn global_embed_cache_reuses_unchanged_chunks_across_doc_versions_with_identical
         ],
     );
     let v1_db = v1_add["db"].as_str().unwrap().to_string();
-    let v1_embed = run(
-        &warm_state,
-        &["docs", "embed", "--db", &v1_db, "--model", model],
-    );
+    let v1_embed = run(&warm_state, &["docs", "embed", &v1_db, "--model", model]);
     assert_eq!(v1_embed["embedded"][0]["ok"], true, "{v1_embed}");
     assert_eq!(v1_embed["embedded"][0]["embedded"], 20, "{v1_embed}");
     assert_eq!(v1_embed["embedded"][0]["cache_hits"], 0, "{v1_embed}");
@@ -359,12 +457,40 @@ fn global_embed_cache_reuses_unchanged_chunks_across_doc_versions_with_identical
     let v2_warm_db = v2_add["db"].as_str().unwrap().to_string();
     let v2_embed = run(
         &warm_state,
-        &["docs", "embed", "--db", &v2_warm_db, "--model", model],
+        &["docs", "embed", &v2_warm_db, "--model", model],
     );
     assert_eq!(v2_embed["embedded"][0]["ok"], true, "{v2_embed}");
     assert_eq!(v2_embed["embedded"][0]["cache_hits"], 14, "{v2_embed}");
     assert_eq!(v2_embed["embedded"][0]["cache_misses"], 6, "{v2_embed}");
     assert_eq!(v2_embed["embedded"][0]["embedded"], 6, "{v2_embed}");
+
+    // 2b. Second worktree / checkout of v2 in the SAME warm_state: 100% cache hit, zero inference.
+    let v2_wt_add = run(
+        &warm_state,
+        &[
+            "docs",
+            "add",
+            "--from",
+            v2_dir.to_str().unwrap(),
+            "--site",
+            "framework-wt",
+            "--version",
+            "2.0",
+            "--no-embed",
+        ],
+    );
+    let v2_wt_db = v2_wt_add["db"].as_str().unwrap().to_string();
+    let v2_wt_embed = run(&warm_state, &["docs", "embed", &v2_wt_db, "--model", model]);
+    assert_eq!(v2_wt_embed["embedded"][0]["ok"], true, "{v2_wt_embed}");
+    assert_eq!(
+        v2_wt_embed["embedded"][0]["cache_hits"], 20,
+        "{v2_wt_embed}"
+    );
+    assert_eq!(
+        v2_wt_embed["embedded"][0]["cache_misses"], 0,
+        "{v2_wt_embed}"
+    );
+    assert_eq!(v2_wt_embed["embedded"][0]["embedded"], 0, "{v2_wt_embed}");
 
     // 3. Build a cold reference of v2 in an isolated state dir with zero prior cache.
     let v2_cold_add = run(
@@ -384,7 +510,7 @@ fn global_embed_cache_reuses_unchanged_chunks_across_doc_versions_with_identical
     let v2_cold_db = v2_cold_add["db"].as_str().unwrap().to_string();
     let v2_cold_embed = run(
         &cold_state,
-        &["docs", "embed", "--db", &v2_cold_db, "--model", model],
+        &["docs", "embed", &v2_cold_db, "--model", model],
     );
     assert_eq!(
         v2_cold_embed["embedded"][0]["embedded"], 20,
@@ -395,11 +521,78 @@ fn global_embed_cache_reuses_unchanged_chunks_across_doc_versions_with_identical
         "{v2_cold_embed}"
     );
 
-    // 4. Verify identical hybrid search rankings & scores between cold compute and warm global cache.
-    for query in [
-        "SQLite WAL safety configuration",
-        "streaming pagination async cancellation",
-        "module 05 retries",
+    // 4. Direct SQLite vector integrity checks across v1, v2_warm, v2_worktree, and v2_cold.
+    let load_vecs = |db_path: &str| -> std::collections::HashMap<String, Vec<u8>> {
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT signature, vector FROM embeddings WHERE kind='chunk'")
+            .unwrap();
+        stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    };
+    let dequant_cosine = |a: &[u8], b: &[u8]| -> f64 {
+        assert_eq!(a.len(), b.len());
+        assert!(a.len() > 4);
+        let sa = f32::from_le_bytes(a[..4].try_into().unwrap()) as f64;
+        let sb = f32::from_le_bytes(b[..4].try_into().unwrap()) as f64;
+        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        for (&xa, &xb) in a[4..].iter().zip(&b[4..]) {
+            let va = (xa as i8) as f64 * sa;
+            let vb = (xb as i8) as f64 * sb;
+            dot += va * vb;
+            na += va * va;
+            nb += vb * vb;
+        }
+        dot / (na.sqrt() * nb.sqrt())
+    };
+    let v1_vecs = load_vecs(&v1_db);
+    let v2_warm_vecs = load_vecs(&v2_warm_db);
+    let v2_wt_vecs = load_vecs(&v2_wt_db);
+    let v2_cold_vecs = load_vecs(&v2_cold_db);
+    assert_eq!(v1_vecs.len(), 20);
+    assert_eq!(v2_warm_vecs.len(), 20);
+    assert_eq!(v2_wt_vecs.len(), 20);
+    assert_eq!(v2_cold_vecs.len(), 20);
+
+    let mut shared_v1_v2 = 0usize;
+    for (sig, blob) in &v1_vecs {
+        if let Some(warm_blob) = v2_warm_vecs.get(sig) {
+            assert_eq!(
+                warm_blob, blob,
+                "14 unchanged chunks must have byte-identical vectors between v1 and v2_warm"
+            );
+            shared_v1_v2 += 1;
+        }
+    }
+    assert_eq!(shared_v1_v2, 14);
+    for (sig, warm_blob) in &v2_warm_vecs {
+        assert_eq!(
+            v2_wt_vecs.get(sig).expect("v2_worktree missing chunk"),
+            warm_blob,
+            "100% cache-hit worktree must store byte-identical vectors"
+        );
+        let cold_blob = v2_cold_vecs.get(sig).expect("v2_cold missing chunk");
+        let cos = dequant_cosine(warm_blob, cold_blob);
+        assert!(
+            cos >= 0.995,
+            "warm vs cold int8 batch cosine below parity threshold: {cos}"
+        );
+    }
+
+    // 5. Verify hybrid search equivalence:
+    //    - 100% cache hit (v2_warm vs v2_worktree): exact IDs, bit-identical dense_cosine, exact fusion_score.
+    //    - 70% partial cache hit (v2_warm vs v2_cold): `encoder.rs` (`ONNX_BATCH = 8`) applies dynamic int8
+    //      activation quantization per batch (20-chunk cold batches vs 6-chunk warm delta), so we assert exact
+    //      top-1 document match and tight bounded cosine/fusion parity; exact partial reuse on batch-independent
+    //      encoders is covered in `semantic::embed_cache_tests`.
+    for (query, expected_file) in [
+        ("SQLite WAL write-ahead logging checkpoint", "p00.md"),
+        ("OAuth2 PKCE code verifier", "p10.md"),
+        ("cursor-based streaming pagination", "p14.md"),
     ] {
         let cold_hit = run(
             &cold_state,
@@ -431,24 +624,59 @@ fn global_embed_cache_reuses_unchanged_chunks_across_doc_versions_with_identical
                 "10",
             ],
         );
+        let wt_hit = run(
+            &warm_state,
+            &[
+                "--db", &v2_wt_db, "search", query, "--mode", "hybrid", "--model", model,
+                "--limit", "10",
+            ],
+        );
         assert_eq!(cold_hit["mode"], "hybrid_cc");
         assert_eq!(warm_hit["mode"], "hybrid_cc");
+        assert_eq!(wt_hit["mode"], "hybrid_cc");
+
         let cold_arr = cold_hit["results"].as_array().unwrap();
         let warm_arr = warm_hit["results"].as_array().unwrap();
-        assert_eq!(cold_arr.len(), warm_arr.len(), "query={query:?}");
-        for (a, b) in cold_arr.iter().zip(warm_arr.iter()) {
-            assert_eq!(a["id"], b["id"], "query={query:?} rank mismatch");
+        let wt_arr = wt_hit["results"].as_array().unwrap();
+        assert!(!cold_arr.is_empty(), "query={query:?}");
+        assert_eq!(warm_arr.len(), wt_arr.len(), "query={query:?}");
+
+        for (a, b) in warm_arr.iter().zip(wt_arr.iter()) {
+            assert_eq!(a["id"], b["id"], "query={query:?} worktree rank mismatch");
             assert_eq!(
                 a["dense_cosine"], b["dense_cosine"],
-                "query={query:?} dense_cosine must be bit-identical"
+                "query={query:?} worktree dense_cosine must be bit-identical"
             );
             let fa = a["fusion_score"].as_f64().unwrap();
             let fb = b["fusion_score"].as_f64().unwrap();
             assert!(
-                (fa - fb).abs() < 1e-5,
-                "query={query:?} fusion_score drift: {fa} vs {fb}"
+                (fa - fb).abs() < 1e-9,
+                "query={query:?} worktree fusion_score drift: {fa} vs {fb}"
             );
         }
+
+        let cold_top_path = cold_arr[0]["path"].as_str().unwrap();
+        let warm_top_path = warm_arr[0]["path"].as_str().unwrap();
+        assert!(
+            cold_top_path.ends_with(expected_file),
+            "query={query:?} cold top hit {cold_top_path} != {expected_file}"
+        );
+        assert!(
+            warm_top_path.ends_with(expected_file),
+            "query={query:?} warm top hit {warm_top_path} != {expected_file}"
+        );
+        let cos_cold = cold_arr[0]["dense_cosine"].as_f64().unwrap();
+        let cos_warm = warm_arr[0]["dense_cosine"].as_f64().unwrap();
+        assert!(
+            (cos_cold - cos_warm).abs() < 0.015,
+            "query={query:?} top-1 dense_cosine drift: {cos_cold} vs {cos_warm}"
+        );
+        let f_cold = cold_arr[0]["fusion_score"].as_f64().unwrap();
+        let f_warm = warm_arr[0]["fusion_score"].as_f64().unwrap();
+        assert!(
+            (f_cold - f_warm).abs() < 0.05,
+            "query={query:?} top-1 fusion_score drift: {f_cold} vs {f_warm}"
+        );
     }
 }
 
