@@ -60,7 +60,7 @@ if [[ -n $PY ]]; then
   "$PY" scripts/check_repo_hygiene.py --strict
   "$PY" scripts/test_check_repo_hygiene.py
   "$PY" scripts/test_backlog_rank.py
-  "$PY" scripts/connectors_catalog.py --check
+  "$PY" scripts/connectors_catalog.py --check --strict
   "$PY" scripts/test_connectors_catalog.py
 else
   printf '%s\n' 'Optional .venv missing: skipped Python environment check' >&2
@@ -69,7 +69,7 @@ else
     "$PY_SYS" scripts/check_repo_hygiene.py --strict
     "$PY_SYS" scripts/test_check_repo_hygiene.py
     "$PY_SYS" scripts/test_backlog_rank.py
-    "$PY_SYS" scripts/connectors_catalog.py --check
+    "$PY_SYS" scripts/connectors_catalog.py --check --strict
     "$PY_SYS" scripts/test_connectors_catalog.py
   fi
 fi

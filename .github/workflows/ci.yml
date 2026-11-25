@@ -96,7 +96,7 @@ jobs:
           python scripts/check_repo_hygiene.py --strict
           python scripts/test_check_repo_hygiene.py
           python scripts/test_backlog_rank.py
-          python scripts/connectors_catalog.py --check
+          python scripts/connectors_catalog.py --check --strict
           python scripts/test_connectors_catalog.py
       - name: Launcher JS tests and site build
         run: |

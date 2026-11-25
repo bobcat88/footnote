@@ -4,26 +4,28 @@
     {
       "id": "filesystem-read-only",
       "name": "Filesystem, read-only",
-      "purpose": "Read and search files in the folders you name; nothing can be written, moved or deleted.",
+      "purpose": "Read and search files in the folders you name; the connector adds no tool that writes, moves or deletes.",
       "doc": "filesystem.md",
       "reviewed": "2026-11-25",
       "source": {
         "repository": "https://github.com/modelcontextprotocol/servers",
         "path": "src/filesystem",
+        "commit": "c799c8552b0f27b7a33a7b9233773da144dddcf5",
         "registry": "npm",
         "package": "@modelcontextprotocol/server-filesystem",
         "version": "2.4.0",
         "integrity": "sha512-BoT8Gws5MsetfAey4vDyuzy8WYQES6mGYLSShuqSNGAC0X0NBV4p78/R78KfW4RkxtWz+zxhS9jwhzJrQUTt2Q==",
-        "provenance": "npm provenance attestation",
-        "license": "MIT"
+        "provenance": "npm provenance (SLSA v1): GitHub Actions, .github/workflows/release.yml, tag v2.5.0, commit c799c8552b0f27b7a33a7b9233773da144dddcf5; subject digest equals the integrity hash; signature not checked",
+        "license": "Apache-2.0 and MIT, mixed, per the repository LICENSE at c799c8552b0f27b7a33a7b9233773da144dddcf5 (npm metadata: SEE LICENSE IN LICENSE; the tarball has no LICENSE file)"
       },
       "runtime": {
         "transport": "stdio",
-        "requires": "Node.js 24 or later"
+        "requires": "Node.js 24 or later",
+        "dependencies": "five direct, in semver ranges (@modelcontextprotocol/server ^2.3.1, @modelcontextprotocol/node ^2.1.1, zod ^4.2.0, diff ^8.0.3, minimatch ^11.0.4); 12 packages installed on 2026-11-25"
       },
       "permissions": {
-        "files": "read the folders given on the command line, nothing outside them",
-        "writes": "none: --read-only withholds every tool that changes files",
+        "files": "read the folders given on the command line and what is inside them; --confine-roots keeps a client's MCP Roots inside them (without it, a 2025-era client that supports Roots replaces them); on Windows a local process that can write inside a shared folder can redirect a read outside it with a junction",
+        "writes": "none through the connector: --read-only withholds every tool that changes files; the client's own tools (Claude Code Write, Edit, Bash; Codex shell) follow the client's permissions",
         "network": "none while it runs; npx downloads the package once",
         "credentials": "none"
       },
@@ -42,8 +44,8 @@
       "clients": {
         "claude-code": {
           "enable": [
-            "claude mcp add --scope user fs-readonly -- npx -y @modelcontextprotocol/server-filesystem@2.4.0 --read-only <folder>",
-            "claude mcp add --scope user fs-readonly -- cmd /c npx -y @modelcontextprotocol/server-filesystem@2.4.0 --read-only <folder>"
+            "claude mcp add --scope user fs-readonly -- npx -y @modelcontextprotocol/server-filesystem@2.4.0 --read-only --confine-roots <folder>",
+            "claude mcp add --scope user fs-readonly -- cmd /c npx -y @modelcontextprotocol/server-filesystem@2.4.0 --read-only --confine-roots <folder>"
           ],
           "verify": [
             "claude mcp list"
@@ -54,7 +56,7 @@
         },
         "codex": {
           "enable": [
-            "codex mcp add fs-readonly -- npx -y @modelcontextprotocol/server-filesystem@2.4.0 --read-only <folder>"
+            "codex mcp add fs-readonly -- npx -y @modelcontextprotocol/server-filesystem@2.4.0 --read-only --confine-roots <folder>"
           ],
           "verify": [
             "codex mcp get fs-readonly"
@@ -65,16 +67,30 @@
         }
       },
       "verified": {
-        "status": "passed",
+        "status": "partial",
         "date": "2026-11-25",
         "platform": "Windows 11, Node.js 24.22.3",
         "clients": {
           "claude-code": "2.1.332",
           "codex": "0.170.0"
         },
+        "inspector": "2.16.0",
         "tools_listed": 10,
-        "schema_bytes": 12169,
-        "note": "Fresh profiles: enable, list, remove in both clients; tool list, read_text_file and refused write_file through Inspector 2.16.0. Not run: the steps inside an agent session (a fresh profile has no sign-in), and Codex starting npx on Windows."
+        "tools_list_bytes": 12169,
+        "model_facing_bytes": 8460,
+        "checked": [
+          "claude-code: add (Windows command, --read-only without --confine-roots), claude mcp list and get: connected, remove",
+          "codex: add (--read-only without --confine-roots), codex mcp list and get: listed and enabled, remove",
+          "Inspector, --read-only: tools/list, read_text_file on a test file, write_file refused as not found",
+          "Inspector, --read-only --confine-roots: list_allowed_directories answers the test folder"
+        ],
+        "gaps": [
+          "both clients: the steps inside an agent session (tool list, list_allowed_directories, read and write); a fresh profile has no sign-in",
+          "both clients: the enable commands with --confine-roots; the client runs used --read-only only",
+          "--confine-roots against a client that sends MCP Roots; the Inspector sends none",
+          "codex: starting the server; codex mcp list and get do not start it, and on Windows npx is a .cmd script",
+          "macOS and Linux"
+        ]
       }
     }
   ]
