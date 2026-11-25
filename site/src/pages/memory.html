@@ -15,29 +15,29 @@
   <section id="how" class="wrap">
     <h2 class="t">What is saved, and when it comes back</h2>
     <ul class="facts">
-      <li><b>Saved by your agent.</b> Preferences, decisions, fixes and sessions. The agent writes them itself, in its own session. No second model reads your conversation.</li>
-      <li><b>At session start</b> Footnote adds your preferences and the project's memories.</li>
-      <li><b>On each prompt</b> it adds the memories that match the prompt.</li>
-      <li><b>Every 10 prompts</b>, at the end of a turn, it asks the agent once to save what it learned. <code>/remember</code> does the same on demand.</li>
-      <li><b>Agents.</b> Memory hooks work with Claude Code, Codex, Grok and DeepSeek Harness. Search over your documents works in any MCP host.</li>
+      <li><b>Saved by your agent.</b> Preferences, decisions, fixes and sessions. The agent writes them itself, in its own session (no second model reads your chat), and gets same-scope <code>possible_supersedes</code> hints when a new save closely overlaps an existing memory (<code>cosine &gt; 0.80</code>).</li>
+      <li><b>At session start</b> Footnote sends a compact pack (810 bytes average in <code>MEM-28</code>) with your latest handoff, <code>binding</code> rules and <code>project-context</code> records, plus decisions relevant to your active branch or worktree.</li>
+      <li><b>On each prompt &amp; failure</b> it blends semantic similarity, 1-hop associative PageRank over shared files/issues (<code>MEM-25</code>: multi-decision <code>all@4</code> 0.000 to 1.000) and error-signature fingerprints (surfacing prior fixes in &lt; 20 ms after build or test failures), capped inside a unified per-turn byte budget alongside MCP so hooks and MCP never repeat the same memory twice.</li>
+      <li><b>After tool work</b>, at the end of a turn, it asks once to save what was learned and auto-anchors file paths, symbols and <code>#NNN</code> issue links; <code>/remember</code> or Launcher Quick Palette (<code>Ctrl+Shift+Space</code>) captures on demand, and <code>footnote pack</code> assembles deterministic 1–2 KB subagent packets.</li>
+      <li><b>Agents.</b> Memory hooks and MCP auto-install for Claude Code, Codex, Antigravity CLI (<code>agy</code>, including T3 Code), Grok and DeepSeek Harness; <code>footnote_recall(all: true)</code> returns joined Memory, Code and Library hits in one call.</li>
     </ul>
   </section>
 
   <section id="control" class="wrap">
     <h2 class="t">See it, change it, delete it</h2>
-    <p class="prose">Control is the reason to trust it, so it comes first. A global preference saved by an agent waits for your review before any agent sees it.</p>
+    <p class="prose">Control is the reason to trust it, so it comes first. A global preference saved by an agent waits for your review before any agent sees it, and <code>personal</code> memories stay completely isolated from project search and hooks.</p>
     <ul class="facts">
-      <li><code>footnote memory-list</code> lists what is stored.</li>
-      <li><code>footnote memory-review</code> lists the memories worth a second look, and the preferences waiting for you. <code>footnote memory-restore &lt;id&gt;</code> approves one.</li>
-      <li><code>footnote forget &lt;id&gt;</code> deletes one, or rejects a pending preference.</li>
-      <li>Once a week, an agent you already use (Claude Code with Haiku, or Codex) retires stale project memories: finished work, replaced decisions, repeats. It reads memory text only, never your conversations, and global memories never leave. It also proposes merges of near-duplicate project memories. Review the groups with <code>footnote memory-clean --merge</code>, then approve the ones you want to apply. Each merge keeps the tags and code anchors, and restoring any source undoes the merge. <code>footnote memory-clean --dry-run</code> shows what it would retire, <code>footnote memory-restore &lt;id&gt;</code> brings one back, and <code>footnote config set memory.clean_days 0</code> turns it off.</li>
-      <li>The Launcher shows recent memory activity and token use.</li>
+      <li><code>footnote memory-list</code> lists what is stored (pass <code>--project personal</code> for private-life notes).</li>
+      <li><code>footnote memory-review</code> lists pending global preferences, and <code>footnote memory-clean --stale-anchors</code> flags memories pointing at renamed or deleted files/symbols with reversible <code>--reanchor</code>, <code>--supersede</code> or <code>--archive</code> actions.</li>
+      <li><code>footnote forget &lt;id&gt;</code> deletes a memory or rejects a pending preference; <code>footnote memory-restore &lt;id&gt;</code> approves a preference or restores an archived/merged record.</li>
+      <li>Once a week, an agent you already use (Claude Code with Haiku, or Codex) proposes retiring stale project memories and merging near-duplicates (<code>footnote memory-clean --merge</code>). Review and approve changes in the CLI or Launcher Memory screen; global and personal memories never leave your machine.</li>
+      <li>The Launcher shows daily memory activity, token savings and pending skill revisions with line diffs and agent provenance.</li>
     </ul>
   </section>
 
   <section id="recall" class="wrap">
     <h2 class="t">Recall quality</h2>
-    <p class="prose">LongMemEval-S, retrieval only, at session level: 500 questions, the shipped binary, 14 Nov 2026. These numbers measure finding the right session. We have no number yet for whether an agent saves the right things.</p>
+    <p class="prose">LongMemEval-S, retrieval only, at session level: 500 questions, the shipped binary, 14 Nov 2026 baseline (25 Nov re-check: <code>any@5</code> 0.978, <code>all@5</code> 0.910, <code>nDCG@10</code> 0.941). These numbers measure finding the right session. We have no number yet for whether an agent saves the right things.</p>
     <div class="tablebox" tabindex="0" role="region" aria-label="LongMemEval-S recall">
       <table>
         <thead><tr><th>Tool</th><th>any@5</th><th>all@5</th><th>nDCG@10</th></tr></thead>
@@ -48,7 +48,8 @@
       </table>
     </div>
     <ul class="facts">
-      <li><b>Intervals.</b> Every difference above has a 95% interval that excludes zero.</li>
+      <li><b>FR &amp; FR/EN code-switching eval (25 Nov 2026, <code>MEM-31</code>).</b> On our frozen 150-query developer eval, Hybrid reaches <code>any@5</code> 0.9250 and <code>nDCG@10</code> 0.8433 at 13.68 ms p50 (<code>top1_cosine</code> AUROC 0.9136) with 0/150 scope or superseded leaks.</li>
+      <li><b>Intervals.</b> Every LongMemEval-S difference above has a 95% interval that excludes zero.</li>
       <li><b>Caveat.</b> We did not run ICM's local hybrid mode. Against ICM's own published hybrid numbers, a run on other hardware and software, Footnote is better on all@10 and nDCG@10 and tied on the rest.</li>
       <li><b>Same documents, other tools.</b> On our five document-retrieval sets we rank above Cognee and above or level with mem0; see <a href="/library#quality">Library results</a>. Those sets test document search, not memory extraction.</li>
     </ul>
@@ -57,9 +58,9 @@
   <section id="privacy" class="wrap">
     <h2 class="t">What stays on your machine</h2>
     <ul class="facts">
-      <li>Memories live in one SQLite file. There is no telemetry.</li>
+      <li>Memories live in one SQLite file. Warm Windows hooks run in 16.4–19.3 ms p50 with zero <code>git.exe</code> spawns (<code>INF-22</code>). There is no telemetry.</li>
       <li>Three commands you run use the network: <code>footnote models install</code>, <code>footnote docs add</code> and <code>footnote crawl</code>. Search and memory open no outbound connection.</li>
-      <li>An encrypted store exists, but it is experimental and Windows only.</li>
+      <li>Encrypted SQLCipher v4 storage (<code>--features encryption</code>) now builds purely in Rust on both Windows and Linux with zero OpenSSL, Perl or NASM dependencies (<code>footnote-sqlcipher-rust</code>), still opt-in/experimental.</li>
       <li>The memories an agent receives are in its prompt, so the agent's own transcripts keep them in plain text. Encryption protects Footnote's store, not what agents write down.</li>
     </ul>
   </section>

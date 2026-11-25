@@ -14,16 +14,17 @@
 
   <section id="status" class="wrap">
     <h2 class="t">Current scope</h2>
-    <p class="prose">The shell filter and the prefix audit ship in the default source build today. The filter has one benchmark, on this repository. The handoff prompt needs Footnote Memory. We have not measured what Lean saves on a real bill, and the rules that make an agent write less are an experiment, off by default.</p>
+    <p class="prose">Shell compaction, Antigravity file read/re-read interception, the unified hook + MCP turn budget (<code>TurnAllocator</code>), graph-first code reads (<code>LEAN-C1</code>) and prefix auditing ship today. The opt-in rules that ask an agent to write less code and prose (Lean B) remain off by default (<code>memory.lean_rules</code>) and can be toggled with a 4-bar effort pictogram in Launcher Usage.</p>
   </section>
 
   <section id="how" class="wrap">
     <h2 class="t">How it works</h2>
     <ul class="facts">
-      <li><b>Shell filter.</b> <code>footnote install --lean</code> adds a hook to Claude Code, Codex and Antigravity CLI that routes noisy commands through <code>footnote run</code>: builds, tests, git, linters and search. Output that would not get smaller passes through untouched.</li>
-      <li><b>Nothing is lost.</b> The full output is kept on your machine. <code>footnote output &lt;id&gt;</code> brings it back. Output that looks like a credential is never stored.</li>
-      <li><b>Prefix audit.</b> <code>footnote audit-prefix --probe-mcp</code> measures the tool schemas of each MCP server, your instruction files and your skill headers: what every turn carries before you type. It only reads, and prints no contents or secrets.</li>
-      <li><b>Handoff.</b> With Footnote Memory, a session past 140,000 tokens, or resumed after 55 idle minutes with more than 60,000 tokens in context (the prompt cache has gone cold), is asked to save a one-paragraph handoff so you can start fresh without losing the thread.</li>
+      <li><b>Shell filter.</b> <code>footnote install --lean</code> adds a hook to Claude Code, Codex and Antigravity CLI (<code>agy</code>, including T3 Code) that routes noisy commands through <code>footnote run</code>: builds, tests, git, linters and search. Output that would not get smaller passes through untouched.</li>
+      <li><b>Read &amp; re-read guards (Antigravity).</b> Intercepts whole-file <code>read_file</code>/<code>view_file</code> calls on large indexed files (<code>&gt;= 500</code> lines) with Code Graph symbol outlines, caps unindexed oversized reads, blocks identical unchanged whole-file repeat reads within 20 steps, and guides <code>grep_search</code> toward <code>footnote_code</code>.</li>
+      <li><b>Unified hook + MCP budget &amp; shared shown-log.</b> Enforces one hard byte ceiling per hook event (3,400 B <code>SessionStart</code>, 1,200 B prompt/tool), switches lower-confidence hits to 60-char pointers, and shares delivered IDs between hooks and MCP (<code>SessionStart</code> dropped 6,267 B to 2,688 B, −57.1 %, with 0 repeats in replay).</li>
+      <li><b>Nothing is lost.</b> Full shell output stays local via <code>footnote output &lt;id&gt;</code>; outputs looking like credentials are never stored.</li>
+      <li><b>Prefix audit &amp; Handoff.</b> <code>footnote audit-prefix --probe-mcp</code> checks Turn-1 MCP/rule/skill bloat (keeping Footnote's own 8-tool MCP schema at 3,979 B). With Memory on, sessions past 140,000 tokens or resumed after 55 idle minutes above 60,000 tokens prompt for a clean handoff.</li>
     </ul>
   </section>
 
@@ -68,9 +69,9 @@
   <section id="next" class="wrap">
     <h2 class="t">Not measured yet</h2>
     <ul class="facts">
-      <li>What Lean saves on a real bill, end to end. That run is open; until it lands we make no claim about cost.</li>
-      <li>Prefix audit numbers across many real setups. Run it on yours and you will see your own.</li>
-      <li>The rules that make an agent write less (Lean B). A pilot of 6 runs per setup cut output tokens by 20 to 25 % at the same pass rate, too few runs to call a saving. Off by default.</li>
+      <li>End-to-end monthly billing savings on full multi-turn, multi-model sessions (<code>HOOK-BUDGET</code> and <code>LEAN-C1</code> are deterministic replay/paired suites; live quota savings remain open).</li>
+      <li>Opt-in Lean B rules (<code>LEAN-B</code>, 25 Nov 2026): a 126-call <code>claude-haiku-5-5</code> 7-arm benchmark found <code>lean_b_lite</code> lowest cost/accepted ($0.000803 vs Control $0.000867 / Ponytail $0.000871 / Caveman $0.001058) and 6/6 durable-prose compliance across <code>off</code>/<code>lite</code>/<code>full</code>, while paired cost CIs crossed zero — so <code>memory.lean_rules</code> stays off by default pending multi-turn/multi-model trials.</li>
+      <li>Prefix audit numbers across many real user setups. Run <code>footnote audit-prefix --probe-mcp</code> on yours to measure your own prefix.</li>
     </ul>
   </section>
 
