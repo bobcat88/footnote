@@ -99,6 +99,9 @@ Filename: "{app}\footnote-launcher.exe"; Parameters: "--tray"; Flags: nowait ski
 Filename: "{sys}\taskkill.exe"; Parameters: "/IM footnote-launcher.exe /T /F"; Flags: runhidden waituntilterminated; RunOnceId: "StopLauncher"
 ; Take Footnote out of the agents first, so their hooks do not point at a missing program. Data and settings are kept.
 Filename: "{app}\footnote.exe"; Parameters: "uninstall --memory --lean"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveAgentHooks"
+; Stop any remaining footnote.exe running from {app} (e.g. resident daemon or launcher-spawned check)
+; and wait briefly for Windows to release DLL section handles before Inno deletes {app}\footnote.exe and *.dll.
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -WindowStyle Hidden -Command ""$t = Join-Path '{app}' 'footnote.exe'; for ($i = 0; $i -lt 50; $i++) {{ $p = @(Get-Process -Name footnote -ErrorAction SilentlyContinue | Where-Object Path -EQ $t); if (-not $p.Count) {{ break }; $p | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 100 }; Start-Sleep -Milliseconds 300"""; Flags: runhidden waituntilterminated; RunOnceId: "StopAppEngine"
 
 [UninstallDelete]
 ; Copies set aside by an upgrade or by `footnote update`.
