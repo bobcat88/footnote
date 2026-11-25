@@ -135,16 +135,25 @@ fn litellm_price_lookup(cache: &LiteLlmCache, model: &str) -> Option<Price> {
     if let Some(&p) = cache.models.get(&m) {
         return Some(p);
     }
-    // Strip common provider prefixes or effort suffixes (e.g. `-high`, `-medium`).
-    let stripped = m
-        .trim_end_matches("-high")
-        .trim_end_matches("-medium")
-        .trim_end_matches("-low");
+    // Strip common effort suffixes (e.g. `-xhigh`, `-high`, `-medium`, `-low`, `-minimal`).
+    let mut stripped = m.as_str();
+    for suffix in ["-xhigh", "-high", "-medium", "-low", "-minimal"] {
+        if let Some(s) = stripped.strip_suffix(suffix) {
+            stripped = s;
+            break;
+        }
+    }
     if let Some(&p) = cache.models.get(stripped) {
         return Some(p);
     }
-    // Try `provider/model` keys in LiteLLM (e.g. `anthropic/claude-...`, `gemini/gemini-...`).
-    for prefix in ["anthropic/", "openai/", "gemini/", "deepseek/"] {
+    // Try `provider/model` keys in LiteLLM (e.g. `anthropic/claude-...`, `vertex_ai/gemini-...`).
+    for prefix in [
+        "anthropic/",
+        "openai/",
+        "gemini/",
+        "vertex_ai/",
+        "deepseek/",
+    ] {
         if let Some(&p) = cache.models.get(&format!("{prefix}{stripped}")) {
             return Some(p);
         }
@@ -153,6 +162,13 @@ fn litellm_price_lookup(cache: &LiteLlmCache, model: &str) -> Option<Price> {
 }
 
 static LITELLM_ACTIVE: std::sync::RwLock<Option<LiteLlmCache>> = std::sync::RwLock::new(None);
+static BUNDLED_LITELLM: std::sync::OnceLock<Option<LiteLlmCache>> = std::sync::OnceLock::new();
+
+fn bundled_litellm() -> Option<&'static LiteLlmCache> {
+    BUNDLED_LITELLM
+        .get_or_init(|| serde_json::from_str(include_str!("litellm_bundled.json")).ok())
+        .as_ref()
+}
 
 const fn p(input: f64, write_5m: f64, write_1h: f64, read: f64, output: f64) -> Price {
     Price {
@@ -287,8 +303,9 @@ fn price(model: &str) -> Option<&'static Row> {
         .max_by_key(|(id, ..)| id.len())
 }
 
-/// One request, priced: our curated `TABLE` overrides take priority, then the local LiteLLM catalog if synced.
-/// The long-context price applies when the whole prompt (input, reads, writes) passes the threshold.
+/// One request, priced: our curated `TABLE` overrides take priority, then the local LiteLLM catalog if synced, then
+/// the bundled release LiteLLM snapshot. The long-context price applies when the whole prompt (input, reads, writes)
+/// passes the threshold.
 fn request(model: &str, mut t: Tokens) -> Tokens {
     t.requests = 1;
     let prompt = t.input + t.cache_read + t.cache_write_5m + t.cache_write_1h;
@@ -301,6 +318,7 @@ fn request(model: &str, mut t: Tokens) -> Tokens {
         .read()
         .ok()
         .and_then(|g| g.as_ref().and_then(|c| litellm_price_lookup(c, model)))
+        .or_else(|| bundled_litellm().and_then(|c| litellm_price_lookup(c, model)))
     {
         lp
     } else {
@@ -761,9 +779,12 @@ pub fn usage(days: u16) -> Result<Value> {
     if let Ok(mut g) = LITELLM_ACTIVE.write() {
         *g = litellm;
     }
-    let price_version = match &litellm_synced_at {
-        Some(d) => format!("{PRICES}+litellm:{d}"),
-        None => PRICES.to_string(),
+    let bundled_synced_at = bundled_litellm().map(|c| c.synced_at.as_str());
+    let price_version = match (&litellm_synced_at, bundled_synced_at) {
+        (Some(d), Some(b)) => format!("{PRICES}+litellm:{d}+bundled:{b}"),
+        (Some(d), None) => format!("{PRICES}+litellm:{d}"),
+        (None, Some(b)) => format!("{PRICES}+bundled:{b}"),
+        (None, None) => PRICES.to_string(),
     };
     let path = crate::state::state_dir()?.join("usage").join("index.json");
     let mut index: Index = std::fs::read(&path)
@@ -869,6 +890,7 @@ pub fn usage(days: u16) -> Result<Value> {
             "name": "LiteLLM",
             "url": LITELLM_SITE,
             "synced_at": litellm_synced_at,
+            "bundled_at": bundled_synced_at,
             "overrides_date": PRICES,
         },
         "totals": totals,
@@ -1918,5 +1940,53 @@ mod tests {
         assert_eq!(v["fixed_overhead"]["first_prompt_tokens"], 1000);
         // 1000 x 2 later requests / 2100 cache reads.
         assert_eq!(v["fixed_overhead"]["share_of_cache_reads_at_least"], 0.952);
+    }
+
+    #[test]
+    fn bundled_litellm_and_vertex_lookup_and_curated_priority() {
+        let bundled = bundled_litellm().expect("bundled LiteLLM snapshot must parse");
+        assert!(
+            !bundled.models.is_empty(),
+            "bundled snapshot must include models"
+        );
+        // `vertex_ai/gemini-3.6-flash` is resolved through vertex_ai/ prefix + effort stripping.
+        let synthetic = LiteLlmCache {
+            synced_at: "2026-11-25".into(),
+            models: HashMap::from([(
+                "vertex_ai/gemini-synthetic-test".into(),
+                p(1.25, 1.25, 1.25, 0.125, 5.0),
+            )]),
+        };
+        for m in [
+            "vertex_ai/gemini-synthetic-test",
+            "gemini-synthetic-test-xhigh",
+            "gemini-synthetic-test-minimal",
+        ] {
+            let hit = litellm_price_lookup(&synthetic, m).expect("vertex_ai/ lookup hit");
+            assert!((hit.input - 1.25).abs() < 1e-9);
+        }
+        assert!(litellm_price_lookup(bundled, "gemini-3.6-flash-high").is_some());
+
+        // Bundled snapshot prices models absent from `TABLE` even without runtime sync.
+        let bundled_hit = request(
+            "gpt-4o",
+            Tokens {
+                input: 1_000_000,
+                ..Default::default()
+            },
+        );
+        assert_eq!(bundled_hit.unpriced_requests, 0);
+        assert!(bundled_hit.api_price_usd > 0.0);
+
+        // Curated `TABLE` overrides take priority over bundled LiteLLM rates.
+        let argon = request(
+            "gemini-pro-orchestrator",
+            Tokens {
+                input: 100_000,
+                ..Default::default()
+            },
+        );
+        assert_eq!(argon.unpriced_requests, 0);
+        assert!((argon.cost_input - 0.40).abs() < 1e-9);
     }
 }

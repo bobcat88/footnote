@@ -33,6 +33,9 @@ class Rule(unittest.TestCase):
         self.assertTrue(found, "no manifest read")
         self.assertEqual(set(found.values()), {found["Cargo.toml"]}, found)
 
+    def test_main_rejects_unknown_set_flag(self):
+        self.assertEqual(nv.main(["--set", "0.11.0", "--unknown-flag"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
