@@ -2237,3 +2237,235 @@ fn daemon_proxied_mcp_shares_shown_log_and_respects_tools_list_budget() {
         "{recall_text}"
     );
 }
+
+#[cfg(all(feature = "memory", feature = "code", feature = "library"))]
+#[test]
+fn joined_recall_shares_shown_log_across_corpus_db_and_filters_tags() {
+    let t = tmp();
+    let root = t.path().canonicalize().unwrap();
+    let state = root.join("state");
+    let cwd = root.join("alpha");
+    let notes = root.join("notes");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(cwd.join("crates/code/src")).unwrap();
+    fs::create_dir_all(&notes).unwrap();
+    fs::write(
+        cwd.join("crates/code/src/lib.rs"),
+        "pub fn joined_probe() -> i32 {\n    42\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        notes.join("code_guide.md"),
+        "# Code Graph\nSee crates/code/src/lib.rs for joined_probe details.\n",
+    )
+    .unwrap();
+
+    // Index code graph and a separate library corpus DB (not memory.db).
+    Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .env("FOOTNOTE_NO_LIVE_FETCH", "1")
+        .args(["code-index"])
+        .arg(&cwd)
+        .assert()
+        .success();
+
+    let corpus_db = root.join("docs.db");
+    cmd(&corpus_db)
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .args(["index", "--root"])
+        .arg(&notes)
+        .arg("--allow")
+        .arg(&notes)
+        .assert()
+        .success();
+    cmd(&corpus_db)
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .args(["corpora", "add"])
+        .arg(&corpus_db)
+        .assert()
+        .success();
+
+    let mem_db = state.join("memory.db");
+    let long_alpha = format!(
+        "Long alpha note on crates/code/src/lib.rs for #61: {}",
+        "x".repeat(320)
+    );
+    let saved = cmd(&mem_db)
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .arg("remember")
+        .write_stdin(
+            json!([
+                {
+                    "text": "Short alpha fix on crates/code/src/lib.rs for #61.",
+                    "kind": "fix",
+                    "scope": "alpha",
+                    "observed_at": "2026-11-25",
+                    "tags": ["special"]
+                },
+                {
+                    "text": long_alpha,
+                    "kind": "fact",
+                    "scope": "alpha",
+                    "observed_at": "2026-11-25",
+                    "tags": ["other-topic"]
+                },
+                {
+                    "text": "Global note on crates/code/src/lib.rs for #61.",
+                    "kind": "fact",
+                    "scope": "global",
+                    "observed_at": "2026-11-25"
+                },
+                {
+                    "text": "Beta secret on crates/code/src/lib.rs for #61.",
+                    "kind": "fact",
+                    "scope": "beta",
+                    "observed_at": "2026-11-25"
+                }
+            ])
+            .to_string(),
+        )
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let stored = serde_json::from_slice::<Value>(&saved).unwrap()["stored"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let short_id = stored[0]["id"].as_i64().unwrap();
+    let long_id = stored[1]["id"].as_i64().unwrap();
+    let global_id = stored[2]["id"].as_i64().unwrap();
+
+    let binding = root.join("binding.json");
+    fs::write(
+        &binding,
+        json!({
+            "session": "019a9d4e-918b-7000-a027-38fe53eec061",
+            "project": "alpha",
+            "cwd": cwd,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. Joined lookup run against `docs.db` (not `memory.db`) still opens `<state>/memory.db`,
+    //    returns memory + library + code in one call, and records ONLY the complete short alpha memory.
+    let call_corpus = |req: Value| -> Value {
+        let out = cmd(&corpus_db)
+            .env("FOOTNOTE_STATE_DIR", &state)
+            .env("FOOTNOTE_NO_LIVE_FETCH", "1")
+            .env("FOOTNOTE_CONTEXT_SESSION_FILE", &binding)
+            .args(["serve", "--mcp"])
+            .write_stdin(format!("{req}\n"))
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        responses(&String::from_utf8(out).unwrap()).remove(0)["result"].clone()
+    };
+
+    let first_res = call_corpus(json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {
+            "name": "footnote_recall",
+            "arguments": {"query": "crates/code/src/lib.rs", "all": true, "project": "alpha", "limit": 10}
+        }
+    }));
+    assert_eq!(first_res["isError"], json!(false), "{first_res}");
+    let first: Value = serde_json::from_str(&text(&first_res)).unwrap();
+    assert_eq!(first["products"][0]["state"], "ok", "{first}");
+    assert_eq!(first["products"][1]["state"], "ok", "{first}");
+    assert_eq!(first["products"][2]["state"], "ok", "{first}");
+    assert!(
+        !text(&first_res).contains("Beta secret"),
+        "other project leaked: {first}"
+    );
+
+    // 2. Subsequent `footnote_get` on `memory.db` in the same session:
+    //    - short_id is already_shown (delivered in full by joined lookup)
+    //    - long_id is NOT suppressed (joined lookup truncated it to 300 chars)
+    //    - global_id is NOT suppressed (global scope is excluded from project shown-log)
+    let get_out = cmd(&mem_db)
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .env("FOOTNOTE_CONTEXT_SESSION_FILE", &binding)
+        .args(["serve", "--mcp"])
+        .write_stdin(format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "footnote_get", "arguments": {"id": [short_id, long_id, global_id], "verbose": true}}
+            })
+        ))
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let get_res = responses(&String::from_utf8(get_out).unwrap()).remove(0)["result"].clone();
+    let got: Vec<Value> = serde_json::from_str(&text(&get_res)).unwrap();
+    assert_eq!(got[0], json!({"id": short_id, "already_shown": true}));
+    assert_eq!(
+        got[1]["text"].as_str().unwrap(),
+        long_alpha,
+        "truncated joined excerpt must not suppress full footnote_get"
+    );
+    assert!(
+        got[2]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Global note on crates/code/src/lib.rs")
+    );
+
+    // 3. Second joined lookup now marks both short_id and long_id (now shown in full via get) as
+    //    `already_shown: true` while keeping cross-links, and leaves global_id un-suppressed.
+    let second_res = call_corpus(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {
+            "name": "footnote_recall",
+            "arguments": {"query": "crates/code/src/lib.rs", "all": true, "project": "alpha", "limit": 10}
+        }
+    }));
+    let second: Value = serde_json::from_str(&text(&second_res)).unwrap();
+    let mems2 = second["products"][0]["results"].as_array().unwrap();
+    let short2 = mems2.iter().find(|m| m["id"] == short_id).unwrap();
+    assert_eq!(short2["already_shown"], json!(true), "{short2}");
+    assert!(short2.get("title").is_none(), "{short2}");
+    assert!(
+        short2["links"]["issues"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("#61")),
+        "links must stay on already_shown joined hit: {short2}"
+    );
+    let long2 = mems2.iter().find(|m| m["id"] == long_id).unwrap();
+    assert_eq!(long2["already_shown"], json!(true), "{long2}");
+    let global2 = mems2.iter().find(|m| m["id"] == global_id).unwrap();
+    assert!(
+        global2["already_shown"].is_null() && global2["title"].is_string(),
+        "global memory must not be suppressed: {global2}"
+    );
+
+    // 4. `tags` filter on `footnote_recall(all: true)` also filters anchored hits
+    //    (excludes memories tagged with another topic, keeping matching + untagged).
+    let tagged_res = call_corpus(json!({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {
+            "name": "footnote_recall",
+            "arguments": {"query": "crates/code/src/lib.rs", "all": true, "project": "alpha", "tags": ["special"], "limit": 10}
+        }
+    }));
+    let tagged: Value = serde_json::from_str(&text(&tagged_res)).unwrap();
+    let tagged_ids: Vec<i64> = tagged["products"][0]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_i64())
+        .collect();
+    assert!(tagged_ids.contains(&short_id), "{tagged}");
+    assert!(
+        !tagged_ids.contains(&long_id),
+        "anchored hit with mismatched topic tag must be filtered out: {tagged}"
+    );
+}
