@@ -787,7 +787,28 @@ pub fn rebuild_while(
     models: &[PathBuf],
     keep_going: &mut dyn FnMut(usize, usize) -> bool,
 ) -> Result<Value> {
-    rebuild_batches(c, models, keep_going, usize::MAX)
+    rebuild_batches(c, models, CacheTarget::Default, keep_going, usize::MAX)
+}
+
+/// Like `rebuild`, using the global embedding cache inside an explicit Footnote `state_dir` (#77).
+pub fn rebuild_in_state(c: &mut Connection, models: &[PathBuf], state_dir: &Path) -> Result<Value> {
+    rebuild_while_in_state(c, models, state_dir, &mut |_, _| true)
+}
+
+/// Like `rebuild_while`, using the global embedding cache inside an explicit Footnote `state_dir` (#77).
+pub fn rebuild_while_in_state(
+    c: &mut Connection,
+    models: &[PathBuf],
+    state_dir: &Path,
+    keep_going: &mut dyn FnMut(usize, usize) -> bool,
+) -> Result<Value> {
+    rebuild_batches(
+        c,
+        models,
+        CacheTarget::StateDir(state_dir),
+        keep_going,
+        usize::MAX,
+    )
 }
 
 /// `rebuild_with` that stops with an error after `max_batches` committed batches (tests simulate a killed run with it).
@@ -801,12 +822,79 @@ pub fn rebuild_stopping(
     rebuild_batches(
         c,
         models,
+        CacheTarget::Default,
         &mut |d, t| {
             progress(d, t);
             true
         },
         max_batches,
     )
+}
+
+enum CacheTarget<'a> {
+    Default,
+    StateDir(&'a Path),
+    #[cfg(test)]
+    Explicit(&'a crate::embed_cache::EmbedCache),
+}
+
+struct PendingEntry {
+    kind: String,
+    id: i64,
+    signature: String,
+    text: String,
+    cacheable: bool,
+}
+
+fn is_encrypted_db(c: &Connection) -> bool {
+    #[cfg(feature = "encryption")]
+    {
+        c.pragma_query_value(None, "cipher_status", |r| r.get::<_, String>(0))
+            .is_ok_and(|s| s == "1")
+    }
+    #[cfg(not(feature = "encryption"))]
+    {
+        let _ = c;
+        false
+    }
+}
+
+fn personal_chunk_set(c: &Connection) -> Result<HashSet<i64>> {
+    let has_memories: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_memories {
+        return Ok(HashSet::new());
+    }
+    crate::store::personal_chunk_ids(c)
+}
+
+/// Verify model artifact SHA-256 hashes against `manifest.json` without allocating an encoder session (#77).
+fn verify_model_files(model: &Path, manifest_json: &str) -> Result<()> {
+    let parsed: Value = serde_json::from_str(manifest_json)?;
+    let runtime = parsed["runtime"].as_str().unwrap_or("onnx");
+    if runtime == "llama.cpp" {
+        if cfg!(not(feature = "llama")) {
+            bail!("this build has no llama.cpp support; rebuild with --features llama");
+        }
+    } else if runtime != "onnx" {
+        bail!("unsupported embedding runtime: {runtime}");
+    }
+    for name in crate::encoder::files(runtime) {
+        let path = model.join(name);
+        footnote_core::no_links(&path)?;
+        let expected = parsed["files"][name]["sha256"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .context("manifest lists no hash for a model file")?;
+        let bytes = std::fs::read(&path).with_context(|| format!("read {name}"))?;
+        if footnote_core::hash(&bytes) != expected {
+            bail!("model artifact hash mismatch: {name}");
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -856,16 +944,42 @@ fn apply_removals(tx: &Connection, identity: &str, removals: &[(String, i64)]) -
 fn rebuild_batches(
     c: &mut Connection,
     models: &[PathBuf],
+    cache_target: CacheTarget<'_>,
     keep_going: &mut dyn FnMut(usize, usize) -> bool,
     max_batches: usize,
+) -> Result<Value> {
+    rebuild_batches_with_encoder(
+        c,
+        models,
+        cache_target,
+        keep_going,
+        max_batches,
+        &mut encode,
+    )
+}
+
+type EncodeFn<'a> = &'a mut dyn FnMut(&Path, &[String], &str) -> Result<Encoded>;
+
+fn rebuild_batches_with_encoder(
+    c: &mut Connection,
+    models: &[PathBuf],
+    cache_target: CacheTarget<'_>,
+    keep_going: &mut dyn FnMut(usize, usize) -> bool,
+    max_batches: usize,
+    encode_fn: EncodeFn<'_>,
 ) -> Result<Value> {
     if models.is_empty() || models.len() > MAX_MODELS {
         bail!("give 1 to {MAX_MODELS} --model directories");
     }
     let helper = helper_hash()?;
+    let db_encrypted = is_encrypted_db(c);
+    let personal_ids = personal_chunk_set(c)?;
+    let mut owned_cache: Option<Option<crate::embed_cache::EmbedCache>> = None;
     let mut batches = 0usize;
     let mut report = Vec::new();
     let mut embedded_total = 0usize;
+    let mut cache_hits_total = 0usize;
+    let mut cache_misses_total = 0usize;
     let mut dimensions = Vec::new();
     for model in models {
         let (identity, manifest) = identity(model)?;
@@ -912,9 +1026,10 @@ fn rebuild_batches(
         )? as usize;
         let mut live: HashSet<(String, i64)> = HashSet::new();
         let (mut embedded, mut reused, mut truncated) = (0usize, 0usize, 0usize);
+        let (mut cache_hits, mut cache_misses) = (0usize, 0usize);
         let mut sig_updates: Vec<(i64, String)> = Vec::new();
         let mut reused_copies: Vec<(i64, String, Vec<u8>)> = Vec::new();
-        let mut pending: Vec<(String, i64, String, String)> = Vec::new(); // kind, id, signature, text
+        let mut unmatched_chunks: Vec<(i64, String, String, bool)> = Vec::new();
         {
             let mut s = c.prepare("SELECT c.id,s.sha256,s.revision,c.heading,c.text FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed' ORDER BY c.id")?;
             let mut rows = s.query([])?;
@@ -934,8 +1049,61 @@ fn rebuild_batches(
                     reused_copies.push((id, signature, vector.clone()));
                     reused += 1;
                 } else {
-                    pending.push(("chunk".into(), id, signature, text));
+                    let cacheable = !db_encrypted && !personal_ids.contains(&id);
+                    unmatched_chunks.push((id, signature, text, cacheable));
                 }
+            }
+        }
+        let has_cacheable = unmatched_chunks.iter().any(|(_, _, _, ok)| *ok);
+        let active_cache: Option<&crate::embed_cache::EmbedCache> = if has_cacheable {
+            match cache_target {
+                CacheTarget::Default => owned_cache
+                    .get_or_insert_with(crate::embed_cache::EmbedCache::open_default)
+                    .as_ref(),
+                CacheTarget::StateDir(dir) => owned_cache
+                    .get_or_insert_with(|| crate::embed_cache::EmbedCache::open_in_state(dir))
+                    .as_ref(),
+                #[cfg(test)]
+                CacheTarget::Explicit(cache) => Some(cache),
+            }
+        } else {
+            None
+        };
+        let mut pending: Vec<PendingEntry> = Vec::new();
+        if let Some(cache) = active_cache {
+            let lookup_keys: Vec<&str> = unmatched_chunks
+                .iter()
+                .filter(|(_, _, _, ok)| *ok)
+                .map(|(_, sig, _, _)| sig.as_str())
+                .collect();
+            let lookup = cache.get_batch(&identity, &helper, dim, &lookup_keys);
+            for (id, signature, text, cacheable) in unmatched_chunks {
+                if cacheable && let Some(vector) = lookup.hits.get(&signature) {
+                    reused_copies.push((id, signature, vector.clone()));
+                    reused += 1;
+                    cache_hits += 1;
+                } else {
+                    if cacheable {
+                        cache_misses += 1;
+                    }
+                    pending.push(PendingEntry {
+                        kind: "chunk".into(),
+                        id,
+                        signature,
+                        text,
+                        cacheable,
+                    });
+                }
+            }
+        } else {
+            for (id, signature, text, _) in unmatched_chunks {
+                pending.push(PendingEntry {
+                    kind: "chunk".into(),
+                    id,
+                    signature,
+                    text,
+                    cacheable: false,
+                });
             }
         }
         {
@@ -950,7 +1118,13 @@ fn rebuild_batches(
                 if have.get(&("record".to_string(), id)) == Some(&signature) {
                     reused += 1;
                 } else {
-                    pending.push(("record".into(), id, signature, record_text(&payload)?));
+                    pending.push(PendingEntry {
+                        kind: "record".into(),
+                        id,
+                        signature,
+                        text: record_text(&payload)?,
+                        cacheable: false,
+                    });
                 }
             }
         }
@@ -962,10 +1136,16 @@ fn rebuild_batches(
         let mut header_written =
             !need_model_reset && sig_updates.is_empty() && reused_copies.is_empty();
         if pending.is_empty() {
-            // Verify the model files against the manifest even when nothing needs embedding; when chunks are pending,
-            // batch 0 verifies the model on the passage path without opening an unused query session (#669).
-            let probe = encode(model, &["verify".to_string()], "query")?;
-            check_identity(&identity, &probe)?;
+            if cache_hits == 0 {
+                // Verify the model files against the manifest even when nothing needs embedding; when chunks are pending,
+                // batch 0 verifies the model on the passage path without opening an unused query session (#669).
+                let probe = encode_fn(model, &["verify".to_string()], "query")?;
+                check_identity(&identity, &probe)?;
+            } else {
+                // Every needed vector came from the global content-addressed cache: verify model artifact hashes
+                // against the manifest without allocating an encoder session or running inference (#77).
+                verify_model_files(model, &manifest)?;
+            }
             if !header_written || !removals.is_empty() {
                 write_tx(c, |tx| {
                     if !header_written {
@@ -984,13 +1164,21 @@ fn rebuild_batches(
                     Ok(())
                 })?;
             }
+            if cache_hits > 0 {
+                let _ = keep_going(total, total);
+            }
             embedded_total += embedded;
-            report.push(json!({"model_sha256":identity,"embedded":embedded,"reused":reused,"removed":removals.len(),"truncated_at_limit":truncated}));
+            cache_hits_total += cache_hits;
+            cache_misses_total += cache_misses;
+            report.push(json!({"model_sha256":identity,"embedded":embedded,"reused":reused,"cache_hits":cache_hits,"cache_misses":cache_misses,"removed":removals.len(),"truncated_at_limit":truncated}));
             continue;
         }
         let first = total.saturating_sub(pending.len()); // entries already done, so a resumed run starts at its real n
         if !keep_going(first, total) {
             if !header_written {
+                if cache_hits > 0 {
+                    verify_model_files(model, &manifest)?;
+                }
                 write_tx(c, |tx| {
                     apply_model_writes(
                         tx,
@@ -1004,18 +1192,21 @@ fn rebuild_batches(
                     )
                 })?;
             }
+            cache_hits_total += cache_hits;
+            cache_misses_total += cache_misses;
             return Ok(
-                json!({"paused":true,"embedded":embedded_total,"models":report,"dimension":dimensions[0],"dimensions":dimensions,"storage":"int8","derived_only":true}),
+                json!({"paused":true,"embedded":embedded_total,"cache_hits":cache_hits_total,"cache_misses":cache_misses_total,"models":report,"dimension":dimensions[0],"dimensions":dimensions,"storage":"int8","derived_only":true}),
             );
         }
         for (n, batch) in pending.chunks(BATCH).enumerate() {
             if batches >= max_batches {
                 bail!("stopped after {batches} batches");
             }
-            let texts: Vec<String> = batch.iter().map(|b| b.3.clone()).collect();
-            let encoded = encode(model, &texts, "passage")?;
+            let texts: Vec<String> = batch.iter().map(|b| b.text.clone()).collect();
+            let encoded = encode_fn(model, &texts, "passage")?;
             check_identity(&identity, &encoded)?;
             truncated += encoded.truncated_at_limit;
+            let quantized: Vec<Vec<u8>> = encoded.vectors.iter().map(|v| quantize(v)).collect();
             write_tx(c, |tx| {
                 if !header_written {
                     apply_model_writes(
@@ -1029,23 +1220,36 @@ fn rebuild_batches(
                         &reused_copies,
                     )?;
                 }
-                for ((kind, id, signature, _), vector) in batch.iter().zip(&encoded.vectors) {
+                for (entry, blob) in batch.iter().zip(&quantized) {
                     tx.execute(
                         "INSERT OR REPLACE INTO embeddings VALUES(?1,?2,?3,?4,?5)",
-                        params![identity, kind, id, signature, quantize(vector)],
+                        params![identity, entry.kind, entry.id, entry.signature, blob],
                     )?;
                 }
                 Ok(())
             })?;
+            if let Some(cache) = active_cache {
+                let to_cache: Vec<(&str, &[u8])> = batch
+                    .iter()
+                    .zip(&quantized)
+                    .filter(|(entry, _)| entry.cacheable && entry.kind == "chunk")
+                    .map(|(entry, blob)| (entry.signature.as_str(), blob.as_slice()))
+                    .collect();
+                if !to_cache.is_empty() {
+                    let _ = cache.put_batch(&identity, &helper, dim, &to_cache);
+                }
+            }
             header_written = true;
             embedded += batch.len();
             batches += 1;
             let done = first + n * BATCH + batch.len();
             if !keep_going(done, total) && done < total {
                 embedded_total += embedded;
-                report.push(json!({"model_sha256":identity,"embedded":embedded,"reused":reused,"removed":0,"truncated_at_limit":truncated}));
+                cache_hits_total += cache_hits;
+                cache_misses_total += cache_misses;
+                report.push(json!({"model_sha256":identity,"embedded":embedded,"reused":reused,"cache_hits":cache_hits,"cache_misses":cache_misses,"removed":0,"truncated_at_limit":truncated}));
                 return Ok(
-                    json!({"paused":true,"embedded":embedded_total,"models":report,"dimension":dimensions[0],"dimensions":dimensions,"storage":"int8","derived_only":true}),
+                    json!({"paused":true,"embedded":embedded_total,"cache_hits":cache_hits_total,"cache_misses":cache_misses_total,"models":report,"dimension":dimensions[0],"dimensions":dimensions,"storage":"int8","derived_only":true}),
                 );
             }
         }
@@ -1053,10 +1257,12 @@ fn rebuild_batches(
             write_tx(c, |tx| apply_removals(tx, &identity, &removals))?;
         }
         embedded_total += embedded;
-        report.push(json!({"model_sha256":identity,"embedded":embedded,"reused":reused,"removed":removals.len(),"truncated_at_limit":truncated}));
+        cache_hits_total += cache_hits;
+        cache_misses_total += cache_misses;
+        report.push(json!({"model_sha256":identity,"embedded":embedded,"reused":reused,"cache_hits":cache_hits,"cache_misses":cache_misses,"removed":removals.len(),"truncated_at_limit":truncated}));
     }
     Ok(
-        json!({"embedded":embedded_total,"models":report,"dimension":dimensions[0],"dimensions":dimensions,"storage":"int8","derived_only":true}),
+        json!({"embedded":embedded_total,"cache_hits":cache_hits_total,"cache_misses":cache_misses_total,"models":report,"dimension":dimensions[0],"dimensions":dimensions,"storage":"int8","derived_only":true}),
     )
 }
 
@@ -1677,6 +1883,12 @@ pub fn quantize_vector(v: &[f64]) -> Vec<u8> {
 /// Content signature stored in `embeddings.signature` for a chunk with `(heading, text)`.
 pub fn chunk_vector_signature(heading: &str, text: &str) -> String {
     chunk_signature(&chunk_text(heading, text))
+}
+
+/// Embedding recipe identifier stored alongside vectors (`embedding_models.helper_sha256` and global cache).
+#[must_use]
+pub fn embedding_recipe() -> &'static str {
+    RECIPE
 }
 
 /// Mean dense cosine similarity between each chunk in `targets` and each chunk in `candidates`,
@@ -3405,5 +3617,776 @@ mod resident_tests {
         )
         .unwrap();
         assert!(missing.is_empty());
+    }
+}
+
+/// #77: global content-addressed int8 embedding cache integration with `semantic::rebuild`.
+#[cfg(test)]
+mod embed_cache_tests {
+    use super::*;
+    use crate::embed_cache::{CACHE_FILENAME, CacheConfig, EmbedCache};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn make_synthetic_model(dir: &Path, name: &str, dim: usize) -> PathBuf {
+        let m = dir.join(name);
+        std::fs::create_dir_all(&m).unwrap();
+        let onnx_bytes = format!("synthetic-onnx-{name}-{dim}");
+        let tok_bytes = format!("synthetic-tok-{name}-{dim}");
+        std::fs::write(m.join("model.onnx"), &onnx_bytes).unwrap();
+        std::fs::write(m.join("tokenizer.json"), &tok_bytes).unwrap();
+        let manifest = json!({
+            "runtime": "onnx",
+            "dimension": dim,
+            "pooling": "mean",
+            "query_prefix": "",
+            "passage_prefix": "",
+            "max_length": 512,
+            "files": {
+                "model.onnx": {"sha256": footnote_core::hash(onnx_bytes.as_bytes())},
+                "tokenizer.json": {"sha256": footnote_core::hash(tok_bytes.as_bytes())},
+            }
+        });
+        std::fs::write(m.join("manifest.json"), manifest.to_string()).unwrap();
+        m
+    }
+
+    fn deterministic_vec(model_sha: &str, text: &str, dim: usize) -> Vec<f64> {
+        let digest = footnote_core::hash(format!("{model_sha}\0{text}").as_bytes());
+        let seed_bytes = digest.as_bytes();
+        let mut state = 0xcbf2_9ce4_8422_2325u64;
+        for &b in seed_bytes {
+            state ^= b as u64;
+            state = state.wrapping_mul(0x0100_0000_01b3);
+        }
+        let mut v = Vec::with_capacity(dim);
+        for _ in 0..dim {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let bits = (state >> 11) as f64 / ((1u64 << 53) as f64);
+            v.push(bits * 2.0 - 1.0);
+        }
+        let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-12);
+        for x in &mut v {
+            *x /= norm;
+        }
+        v
+    }
+
+    fn make_fake_encoder(
+        calls: Arc<AtomicUsize>,
+    ) -> impl FnMut(&Path, &[String], &str) -> Result<Encoded> {
+        move |model: &Path, texts: &[String], _kind: &str| {
+            calls.fetch_add(texts.len(), Ordering::SeqCst);
+            let (model_sha256, manifest) = identity(model)?;
+            let dim = serde_json::from_str::<Value>(&manifest)?["dimension"]
+                .as_u64()
+                .unwrap() as usize;
+            let vectors = texts
+                .iter()
+                .map(|t| deterministic_vec(&model_sha256, t, dim))
+                .collect();
+            Ok(Encoded {
+                vectors,
+                model_sha256,
+                truncated_at_limit: 0,
+                dimension: dim,
+            })
+        }
+    }
+
+    fn seed_doc_chunks(db: &Path, chunks: &[(&str, &str)]) -> Connection {
+        let mut c = crate::store::open(db, true).unwrap();
+        let tx = c.transaction().unwrap();
+        for (i, (heading, text)) in chunks.iter().enumerate() {
+            let sid = i as i64 + 1;
+            let path = format!("docs/p{i}.md");
+            let sha = footnote_core::hash(text.as_bytes());
+            tx.execute(
+                "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(?1,'docs',?2,?3,1,'indexed','utf8-v3')",
+                params![sid, path, sha],
+            )
+            .unwrap();
+            crate::store::add_chunk(&tx, sid, heading, None, 1, text, heading).unwrap();
+        }
+        tx.commit().unwrap();
+        c
+    }
+
+    #[test]
+    fn global_cache_cross_corpus_hit_runs_zero_inference_and_preserves_exact_rankings() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let model = make_synthetic_model(t.path(), "m1", DIM);
+        let (model_id, _) = identity(&model).unwrap();
+        let state_dir = t.path().join("state");
+        let cache =
+            EmbedCache::open(&state_dir.join(CACHE_FILENAME), CacheConfig::default()).unwrap();
+
+        let v1_chunks: Vec<(&str, &str)> = vec![
+            (
+                "Install",
+                "Run cargo build to compile the Rust project cleanly.",
+            ),
+            (
+                "Routing",
+                "Configure HTTP routes with query parameters and middleware.",
+            ),
+            (
+                "Caching",
+                "Content addressed caches reuse vectors by SHA-256 digest.",
+            ),
+            (
+                "Testing",
+                "Write deterministic unit tests with isolated temp directories.",
+            ),
+            (
+                "Storage",
+                "SQLite WAL mode allows concurrent readers alongside one writer.",
+            ),
+            (
+                "Hooks",
+                "React useEffect synchronizes components with external systems.",
+            ),
+            (
+                "State",
+                "React useState returns a stateful value and an updater function.",
+            ),
+            (
+                "Memo",
+                "React useMemo caches expensive derived calculations between renders.",
+            ),
+            (
+                "Refs",
+                "React useRef persists mutable values without triggering rerenders.",
+            ),
+            (
+                "Context",
+                "React useContext reads values provided higher in the tree.",
+            ),
+        ];
+        // Simulated v1 -> v2 upgrade: 7 unchanged chunks, 3 modified chunks.
+        let v2_chunks: Vec<(&str, &str)> = vec![
+            v1_chunks[0],
+            v1_chunks[1],
+            v1_chunks[2],
+            v1_chunks[3],
+            v1_chunks[4],
+            v1_chunks[5],
+            v1_chunks[6],
+            (
+                "Memo",
+                "React 19 compiler automatically memoizes component calculations.",
+            ),
+            (
+                "Actions",
+                "React 19 Actions handle async form transitions and pending state.",
+            ),
+            (
+                "Use",
+                "React 19 use API reads promises and context conditionally in render.",
+            ),
+        ];
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut fake = make_fake_encoder(Arc::clone(&calls));
+
+        // 1. Cold rebuild of v1 populates the global cache.
+        let mut c1 = seed_doc_chunks(&t.path().join("v1.db"), &v1_chunks);
+        let r1 = rebuild_batches_with_encoder(
+            &mut c1,
+            std::slice::from_ref(&model),
+            CacheTarget::Explicit(&cache),
+            &mut |_, _| true,
+            usize::MAX,
+            &mut fake,
+        )
+        .unwrap();
+        assert_eq!(r1["embedded"], 10);
+        assert_eq!(r1["cache_hits"], 0);
+        assert_eq!(r1["cache_misses"], 10);
+        assert_eq!(calls.load(Ordering::SeqCst), 10);
+
+        // 2. Warm rebuild of v2 reuses 7 unchanged chunks from cache and encodes only 3.
+        calls.store(0, Ordering::SeqCst);
+        let mut c2_warm = seed_doc_chunks(&t.path().join("v2_warm.db"), &v2_chunks);
+        let r2 = rebuild_batches_with_encoder(
+            &mut c2_warm,
+            std::slice::from_ref(&model),
+            CacheTarget::Explicit(&cache),
+            &mut |_, _| true,
+            usize::MAX,
+            &mut fake,
+        )
+        .unwrap();
+        assert_eq!(r2["embedded"], 3);
+        assert_eq!(r2["cache_hits"], 7);
+        assert_eq!(r2["cache_misses"], 3);
+        assert_eq!(r2["models"][0]["reused"], 7);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "encoder must run only on the 3 cache misses"
+        );
+
+        // 3. Second worktree / re-crawl with 100% overlap: production `rebuild_in_state`
+        // completes with ZERO encoder sessions (dummy model.onnx would fail if ONNX loaded!).
+        let mut c2_worktree = seed_doc_chunks(&t.path().join("v2_worktree.db"), &v2_chunks);
+        let r3 =
+            rebuild_in_state(&mut c2_worktree, std::slice::from_ref(&model), &state_dir).unwrap();
+        assert_eq!(r3["embedded"], 0);
+        assert_eq!(r3["cache_hits"], 10);
+        assert_eq!(r3["cache_misses"], 0);
+        assert_eq!(r3["models"][0]["reused"], 10);
+        assert_eq!(
+            loaded_sessions(&model),
+            None,
+            "100% cache hit must allocate zero encoder sessions"
+        );
+
+        // 4. Cold reference build of v2 (separate empty cache) produces byte-identical vectors
+        // and identical hybrid search rankings & scores as warm cache reuse.
+        let empty_cache =
+            EmbedCache::open(&t.path().join("cold-cache.db"), CacheConfig::default()).unwrap();
+        let mut c2_cold = seed_doc_chunks(&t.path().join("v2_cold.db"), &v2_chunks);
+        rebuild_batches_with_encoder(
+            &mut c2_cold,
+            std::slice::from_ref(&model),
+            CacheTarget::Explicit(&empty_cache),
+            &mut |_, _| true,
+            usize::MAX,
+            &mut fake,
+        )
+        .unwrap();
+
+        let blobs = |conn: &Connection| -> Vec<(i64, String, Vec<u8>)> {
+            conn.prepare("SELECT id, signature, vector FROM embeddings ORDER BY id")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(blobs(&c2_cold), blobs(&c2_warm));
+        assert_eq!(blobs(&c2_cold), blobs(&c2_worktree));
+
+        // Seed query vectors in QUERY_VECTORS so `search` uses the synthetic model without ONNX.
+        for q in [
+            "React 19 Actions",
+            "SQLite WAL concurrent",
+            "content addressed",
+        ] {
+            let qv = deterministic_vec(&model_id, q, DIM);
+            QUERY_VECTORS
+                .get_or_init(Default::default)
+                .lock()
+                .unwrap()
+                .push(((model_id.clone(), q.to_string()), Arc::new(qv)));
+            let f = crate::records::Filters::default();
+            let cold_res = search(&c2_cold, q, 10, &f, std::slice::from_ref(&model)).unwrap();
+            let warm_res = search(&c2_warm, q, 10, &f, std::slice::from_ref(&model)).unwrap();
+            let wt_res = search(&c2_worktree, q, 10, &f, std::slice::from_ref(&model)).unwrap();
+            let cold_arr = cold_res["results"].as_array().unwrap();
+            let warm_arr = warm_res["results"].as_array().unwrap();
+            let wt_arr = wt_res["results"].as_array().unwrap();
+            assert_eq!(cold_arr.len(), warm_arr.len(), "query={q}");
+            assert_eq!(cold_arr.len(), wt_arr.len(), "query={q}");
+            for (label, other) in [("warm", warm_arr), ("worktree", wt_arr)] {
+                for (a, b) in cold_arr.iter().zip(other.iter()) {
+                    assert_eq!(a["id"], b["id"], "query={q} ({label}) rank mismatch");
+                    assert_eq!(
+                        a["dense_cosine"], b["dense_cosine"],
+                        "query={q} ({label}) dense_cosine must be bit-identical"
+                    );
+                    let fa = a["fusion_score"].as_f64().unwrap();
+                    let fb = b["fusion_score"].as_f64().unwrap();
+                    assert!(
+                        (fa - fb).abs() < 1e-5,
+                        "query={q} ({label}) fusion_score drift: {fa} vs {fb}"
+                    );
+                }
+            }
+        }
+        unload();
+    }
+
+    #[test]
+    fn global_cache_enforces_strict_model_sha256_isolation() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let model_a = make_synthetic_model(t.path(), "model-a", DIM);
+        let model_b = make_synthetic_model(t.path(), "model-b", DIM);
+        let (id_a, _) = identity(&model_a).unwrap();
+        let (id_b, _) = identity(&model_b).unwrap();
+        assert_ne!(id_a, id_b);
+
+        let cache =
+            EmbedCache::open(&t.path().join(CACHE_FILENAME), CacheConfig::default()).unwrap();
+        let chunks = [("Intro", "Shared documentation paragraph across models.")];
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut fake = make_fake_encoder(Arc::clone(&calls));
+
+        let mut c1 = seed_doc_chunks(&t.path().join("c1.db"), &chunks);
+        let r1 = rebuild_batches_with_encoder(
+            &mut c1,
+            std::slice::from_ref(&model_a),
+            CacheTarget::Explicit(&cache),
+            &mut |_, _| true,
+            usize::MAX,
+            &mut fake,
+        )
+        .unwrap();
+        assert_eq!(r1["embedded"], 1);
+        assert_eq!(r1["cache_hits"], 0);
+
+        // Same text rebuilt with model_b must NOT hit model_a's cached vector.
+        calls.store(0, Ordering::SeqCst);
+        let mut c2 = seed_doc_chunks(&t.path().join("c2.db"), &chunks);
+        let r2 = rebuild_batches_with_encoder(
+            &mut c2,
+            std::slice::from_ref(&model_b),
+            CacheTarget::Explicit(&cache),
+            &mut |_, _| true,
+            usize::MAX,
+            &mut fake,
+        )
+        .unwrap();
+        assert_eq!(r2["embedded"], 1);
+        assert_eq!(r2["cache_hits"], 0);
+        assert_eq!(r2["cache_misses"], 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let va: Vec<u8> = c1
+            .query_row("SELECT vector FROM embeddings WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        let vb: Vec<u8> = c2
+            .query_row("SELECT vector FROM embeddings WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        assert_ne!(va, vb, "distinct models must store distinct vectors");
+    }
+
+    #[test]
+    fn global_cache_corrupt_entry_fails_open_and_recovers_and_tampered_model_fails() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let model = make_synthetic_model(t.path(), "m1", DIM);
+        let cache_path = t.path().join("state").join(CACHE_FILENAME);
+        let cache = EmbedCache::open(&cache_path, CacheConfig::default()).unwrap();
+
+        let chunks = [
+            ("One", "First cached documentation chunk."),
+            ("Two", "Second cached documentation chunk."),
+            ("Three", "Third cached documentation chunk."),
+        ];
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut fake = make_fake_encoder(Arc::clone(&calls));
+
+        let mut c1 = seed_doc_chunks(&t.path().join("c1.db"), &chunks);
+        rebuild_batches_with_encoder(
+            &mut c1,
+            std::slice::from_ref(&model),
+            CacheTarget::Explicit(&cache),
+            &mut |_, _| true,
+            usize::MAX,
+            &mut fake,
+        )
+        .unwrap();
+
+        // Corrupt chunk Two in the cache DB.
+        let bad_sig = chunk_vector_signature("Two", "Second cached documentation chunk.");
+        let raw = Connection::open(&cache_path).unwrap();
+        raw.execute(
+            "UPDATE embed_cache SET vector=zeroblob(388) WHERE content_key=?1",
+            [&bad_sig],
+        )
+        .unwrap();
+        drop(raw);
+
+        // Rebuild c2: One and Three hit cache; Two fails open, falls back to encoder, and recovers cache.
+        calls.store(0, Ordering::SeqCst);
+        let mut c2 = seed_doc_chunks(&t.path().join("c2.db"), &chunks);
+        let r2 = rebuild_batches_with_encoder(
+            &mut c2,
+            std::slice::from_ref(&model),
+            CacheTarget::Explicit(&cache),
+            &mut |_, _| true,
+            usize::MAX,
+            &mut fake,
+        )
+        .unwrap();
+        assert_eq!(r2["cache_hits"], 2);
+        assert_eq!(r2["cache_misses"], 1);
+        assert_eq!(r2["embedded"], 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Rebuild c3: Two is now healed in the cache -> 100% cache hit, 0 inference.
+        calls.store(0, Ordering::SeqCst);
+        let mut c3 = seed_doc_chunks(&t.path().join("c3.db"), &chunks);
+        let r3 = rebuild_batches_with_encoder(
+            &mut c3,
+            std::slice::from_ref(&model),
+            CacheTarget::Explicit(&cache),
+            &mut |_, _| true,
+            usize::MAX,
+            &mut fake,
+        )
+        .unwrap();
+        assert_eq!(r3["cache_hits"], 3);
+        assert_eq!(r3["cache_misses"], 0);
+        assert_eq!(r3["embedded"], 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Tampering with model.onnx must still fail even on a 100% cache hit.
+        std::fs::write(model.join("model.onnx"), b"tampered-weights").unwrap();
+        let mut c4 = seed_doc_chunks(&t.path().join("c4.db"), &chunks);
+        let err = rebuild_in_state(
+            &mut c4,
+            std::slice::from_ref(&model),
+            &t.path().join("state"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("hash mismatch"), "unexpected error: {err}");
+        let rows: i64 = c4
+            .query_row("SELECT count(*) FROM embeddings", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0, "failed verification must not write embeddings");
+    }
+
+    #[test]
+    fn global_cache_never_reads_or_writes_personal_scope_memories() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let model = make_synthetic_model(t.path(), "m1", DIM);
+        let (model_id, _) = identity(&model).unwrap();
+        let cache =
+            EmbedCache::open(&t.path().join(CACHE_FILENAME), CacheConfig::default()).unwrap();
+
+        let db1 = t.path().join("mem1.db");
+        let mut c1 = crate::store::open(&db1, true).unwrap();
+        let add_mem = |c: &Connection, sid: i64, scope: &str, text: &str| {
+            c.execute(
+                "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(?1,'memory:a',?2,'h',1,'indexed','memory-v1')",
+                params![sid, format!("memory:{sid}")],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO memories VALUES(?1,'fact',?2,'2026-11-25',NULL,NULL)",
+                params![sid, scope],
+            )
+            .unwrap();
+            crate::store::add_chunk(c, sid, "Memory", None, 1, text, "Memory").unwrap();
+        };
+        add_mem(&c1, 1, "personal", "Private passport number 000-111.");
+        add_mem(&c1, 2, " Personal \t", "Private medical appointment note.");
+        add_mem(&c1, 3, "footnote", "Public project architecture decision.");
+        // Regular non-memory doc chunk.
+        c1.execute(
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(4,'docs','docs/a.md','h4',1,'indexed','utf8-v3')",
+            [],
+        )
+        .unwrap();
+        crate::store::add_chunk(
+            &c1,
+            4,
+            "Guide",
+            None,
+            1,
+            "Public documentation text.",
+            "Guide",
+        )
+        .unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut fake = make_fake_encoder(Arc::clone(&calls));
+
+        let r1 = rebuild_batches_with_encoder(
+            &mut c1,
+            std::slice::from_ref(&model),
+            CacheTarget::Explicit(&cache),
+            &mut |_, _| true,
+            usize::MAX,
+            &mut fake,
+        )
+        .unwrap();
+        assert_eq!(r1["embedded"], 4);
+        assert_eq!(r1["cache_hits"], 0);
+        // Only the 2 non-personal chunks (sid 3 and sid 4) consulted the cache.
+        assert_eq!(r1["cache_misses"], 2);
+        assert_eq!(cache.stats().unwrap().entries, 2);
+
+        let p1_sig = chunk_vector_signature("Memory", "Private passport number 000-111.");
+        let p2_sig = chunk_vector_signature("Memory", "Private medical appointment note.");
+        let pub_sig = chunk_vector_signature("Memory", "Public project architecture decision.");
+        let doc_sig = chunk_vector_signature("Guide", "Public documentation text.");
+
+        let check = cache.get_batch(
+            &model_id,
+            embedding_recipe(),
+            DIM,
+            &[&p1_sig, &p2_sig, &pub_sig, &doc_sig],
+        );
+        assert!(
+            !check.hits.contains_key(&p1_sig),
+            "personal chunk must never be cached"
+        );
+        assert!(
+            !check.hits.contains_key(&p2_sig),
+            "trimmed/cased personal chunk must never be cached"
+        );
+        assert!(check.hits.contains_key(&pub_sig));
+        assert!(check.hits.contains_key(&doc_sig));
+
+        // Even if an attacker or coincidental public corpus pre-seeded the cache with identical text,
+        // a personal scope chunk must NEVER read from the global cache.
+        let seeded_blob = quantize_vector(&deterministic_vec(&model_id, "seeded", DIM));
+        cache
+            .put_batch(
+                &model_id,
+                embedding_recipe(),
+                DIM,
+                &[(&p1_sig, &seeded_blob)],
+            )
+            .unwrap();
+
+        calls.store(0, Ordering::SeqCst);
+        let db2 = t.path().join("mem2.db");
+        let mut c2 = crate::store::open(&db2, true).unwrap();
+        add_mem(&c2, 1, "personal", "Private passport number 000-111.");
+        let r2 = rebuild_batches_with_encoder(
+            &mut c2,
+            std::slice::from_ref(&model),
+            CacheTarget::Explicit(&cache),
+            &mut |_, _| true,
+            usize::MAX,
+            &mut fake,
+        )
+        .unwrap();
+        assert_eq!(
+            r2["cache_hits"], 0,
+            "personal chunk must never read from cache"
+        );
+        assert_eq!(
+            r2["cache_misses"], 0,
+            "personal chunk must bypass cache entirely"
+        );
+        assert_eq!(r2["embedded"], 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn global_cache_lru_eviction_behaves_deterministically_across_rebuilds() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let model = make_synthetic_model(t.path(), "m1", DIM);
+        let cache = EmbedCache::open(
+            &t.path().join(CACHE_FILENAME),
+            CacheConfig {
+                max_entries: 3,
+                max_bytes: u64::MAX,
+            },
+        )
+        .unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut fake = make_fake_encoder(Arc::clone(&calls));
+
+        // Fill cache with 3 entries: c0, c1, c2.
+        let mut a = seed_doc_chunks(
+            &t.path().join("a.db"),
+            &[("H0", "chunk 0"), ("H1", "chunk 1"), ("H2", "chunk 2")],
+        );
+        rebuild_batches_with_encoder(
+            &mut a,
+            std::slice::from_ref(&model),
+            CacheTarget::Explicit(&cache),
+            &mut |_, _| true,
+            usize::MAX,
+            &mut fake,
+        )
+        .unwrap();
+
+        // Touch c0 via a cache hit so c1 becomes the oldest entry.
+        let mut b = seed_doc_chunks(&t.path().join("b.db"), &[("H0", "chunk 0")]);
+        let rb = rebuild_batches_with_encoder(
+            &mut b,
+            std::slice::from_ref(&model),
+            CacheTarget::Explicit(&cache),
+            &mut |_, _| true,
+            usize::MAX,
+            &mut fake,
+        )
+        .unwrap();
+        assert_eq!(rb["cache_hits"], 1);
+
+        // Insert c3 -> evicts c1, keeping c0, c2, c3.
+        let mut c = seed_doc_chunks(&t.path().join("c.db"), &[("H3", "chunk 3")]);
+        rebuild_batches_with_encoder(
+            &mut c,
+            std::slice::from_ref(&model),
+            CacheTarget::Explicit(&cache),
+            &mut |_, _| true,
+            usize::MAX,
+            &mut fake,
+        )
+        .unwrap();
+        assert_eq!(cache.stats().unwrap().entries, 3);
+
+        // Verify c0, c2, c3 hit and c1 misses.
+        calls.store(0, Ordering::SeqCst);
+        let mut d = seed_doc_chunks(
+            &t.path().join("d.db"),
+            &[
+                ("H0", "chunk 0"),
+                ("H1", "chunk 1"),
+                ("H2", "chunk 2"),
+                ("H3", "chunk 3"),
+            ],
+        );
+        let rd = rebuild_batches_with_encoder(
+            &mut d,
+            std::slice::from_ref(&model),
+            CacheTarget::Explicit(&cache),
+            &mut |_, _| true,
+            usize::MAX,
+            &mut fake,
+        )
+        .unwrap();
+        assert_eq!(rd["cache_hits"], 3);
+        assert_eq!(rd["cache_misses"], 1);
+        assert_eq!(rd["embedded"], 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Release-mode benchmark for #77: measures global cache lookup/write-back overhead and
+    /// simulated cross-version doc upgrade (44.2% reuse matching DOC-20 Sphinx overlap and 100%
+    /// worktree/re-crawl reuse) on an isolated fixture.
+    /// Run with: `FOOTNOTE_RUN_BENCHES=1 cargo test --release --locked -p footnote-search bench_global_embed_cache_77 -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_global_embed_cache_77() {
+        if std::env::var_os("FOOTNOTE_RUN_BENCHES").is_none() {
+            eprintln!("skipping bench_global_embed_cache_77 (set FOOTNOTE_RUN_BENCHES=1 to run)");
+            return;
+        }
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let n = 2_000usize;
+        let overlap = 884usize; // 44.2% reuse (DOC-20 Sphinx cross-version median)
+
+        for &dim in &[384usize, 768usize] {
+            let model = make_synthetic_model(t.path(), &format!("bench-m-{dim}"), dim);
+            let (model_id, _) = identity(&model).unwrap();
+            let cache_path = t.path().join(format!("bench-cache-{dim}.db"));
+            let cache = EmbedCache::open(&cache_path, CacheConfig::default()).unwrap();
+
+            let v1_owned: Vec<(String, String)> = (0..n)
+                .map(|i| {
+                    (
+                        format!("Section {i}"),
+                        format!(
+                            "Documentation chunk {i} explaining API behavior, defaults, and edge cases."
+                        ),
+                    )
+                })
+                .collect();
+            let v2_owned: Vec<(String, String)> = (0..n)
+                .map(|i| {
+                    if i < overlap {
+                        v1_owned[i].clone()
+                    } else {
+                        (
+                            format!("Section {i}"),
+                            format!(
+                                "Updated v2 documentation chunk {i} with revised options and migration notes."
+                            ),
+                        )
+                    }
+                })
+                .collect();
+            let v1_refs: Vec<(&str, &str)> = v1_owned
+                .iter()
+                .map(|(h, b)| (h.as_str(), b.as_str()))
+                .collect();
+            let v2_refs: Vec<(&str, &str)> = v2_owned
+                .iter()
+                .map(|(h, b)| (h.as_str(), b.as_str()))
+                .collect();
+
+            // Pre-compute quantized blobs to isolate pure cache overhead + rebuild plumbing.
+            let v1_sigs: Vec<String> = v1_refs
+                .iter()
+                .map(|(h, b)| chunk_vector_signature(h, b))
+                .collect();
+            let v1_blobs: Vec<Vec<u8>> = v1_refs
+                .iter()
+                .map(|(h, b)| {
+                    quantize_vector(&deterministic_vec(&model_id, &chunk_text(h, b), dim))
+                })
+                .collect();
+            let put_pairs: Vec<(&str, &[u8])> = v1_sigs
+                .iter()
+                .zip(&v1_blobs)
+                .map(|(s, b)| (s.as_str(), b.as_slice()))
+                .collect();
+
+            let t_put = std::time::Instant::now();
+            let written = cache
+                .put_batch(&model_id, embedding_recipe(), dim, &put_pairs)
+                .unwrap();
+            let put_ms = t_put.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(written, n);
+
+            let key_refs: Vec<&str> = v1_sigs.iter().map(String::as_str).collect();
+            let t_get = std::time::Instant::now();
+            let got = cache.get_batch(&model_id, embedding_recipe(), dim, &key_refs);
+            let get_ms = t_get.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(got.hits.len(), n);
+
+            // 100% cache-hit worktree rebuild (zero inference, pure SQLite cache -> target DB).
+            let mut c_wt = seed_doc_chunks(&t.path().join(format!("wt-{dim}.db")), &v1_refs);
+            let t_wt = std::time::Instant::now();
+            let r_wt = rebuild_batches_with_encoder(
+                &mut c_wt,
+                std::slice::from_ref(&model),
+                CacheTarget::Explicit(&cache),
+                &mut |_, _| true,
+                usize::MAX,
+                &mut |_, _, _| bail!("encoder must not run on 100% cache hit"),
+            )
+            .unwrap();
+            let wt_ms = t_wt.elapsed().as_secs_f64() * 1000.0;
+
+            // 44.2% overlap doc upgrade rebuild (measures exact re-embed reduction).
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut fake = make_fake_encoder(Arc::clone(&calls));
+            let mut c_v2 = seed_doc_chunks(&t.path().join(format!("v2-{dim}.db")), &v2_refs);
+            let r_v2 = rebuild_batches_with_encoder(
+                &mut c_v2,
+                std::slice::from_ref(&model),
+                CacheTarget::Explicit(&cache),
+                &mut |_, _| true,
+                usize::MAX,
+                &mut fake,
+            )
+            .unwrap();
+            let stats = cache.stats().unwrap();
+            let db_bytes = std::fs::metadata(&cache_path).map(|m| m.len()).unwrap_or(0);
+            println!(
+                "BENCH_77 dim={dim} n={n}: put_{n}={put_ms:.2}ms get_{n}={get_ms:.2}ms worktree_100pct_hit={wt_ms:.2}ms ({:.0} chunks/s) upgrade_hits={} upgrade_embedded={} reduction={:.2}% cache_entries={} cache_logical_bytes={} cache_file_bytes={}",
+                n as f64 / (wt_ms / 1000.0),
+                r_v2["cache_hits"],
+                r_v2["embedded"],
+                100.0 * (r_v2["cache_hits"].as_u64().unwrap() as f64) / (n as f64),
+                stats.entries,
+                stats.bytes,
+                db_bytes,
+            );
+            assert_eq!(r_wt["cache_hits"], n);
+            assert_eq!(r_wt["embedded"], 0);
+            assert_eq!(r_v2["cache_hits"], overlap);
+            assert_eq!(r_v2["embedded"], n - overlap);
+            assert_eq!(calls.load(Ordering::SeqCst), n - overlap);
+        }
     }
 }

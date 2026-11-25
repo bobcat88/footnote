@@ -97,7 +97,7 @@ Held-out hybrid `nDCG@10` and latency comparison across Footnote's shipped defau
 
 ---
 
-## 5. Runtime Footprint & Latency (`INF-21`, `INF-22`, `INF-23`, `INF-26`, `INF-29`, `INF-30`, `INF-31`)
+## 5. Runtime Footprint & Latency (`INF-21`, `INF-22`, `INF-23`, `INF-26`, `INF-29`, `INF-30`, `INF-31`, `INF-32`)
 
 | Claim | Grade | Verified measurement | Date | Caveat / Scope |
 |---|---|---|---|---|
@@ -108,6 +108,7 @@ Held-out hybrid `nDCG@10` and latency comparison across Footnote's shipped defau
 | **INF-29** Launcher tray RAM & reopen (#516) | `C` | `footnote-launcher.exe --tray` uses **11.43 MB** working set (**2.08 MB** private, **0** `msedgewebview2.exe`; **12.78 MB** detached steady state) vs **306.18 MB** (**297.31 MB** private, **6** `msedgewebview2.exe`) before #719 (**−96.3%**). Close-to-tray drops working set from **388.10 MB** median (5 WebView2) to **27.42 MB** median (max **27.48 MB**, **6.98 MB** private, **0** WebView2). Reopen-to-first-paint: **265.0 ms** median (**p95 267.4 ms**, range **255–268 ms**, 5 measured rounds after 298 ms warmup). | 2026-11-25 | Windows 11 Pro, release build with `--features custom-protocol`. |
 | **INF-30** Parallel `Dense::scan` & ARM64 NEON `dot_i8` (#743) | `S` | Zero-copy `DenseMeta::Matrix(Arc<Matrix>)` + `std::thread::scope` gated at `PARALLEL_SCAN_THRESHOLD = 65_536` (`max_threads = 16`): at `N = 250,000`, median latency drops from **8.158 ms → 3.661 ms (2.23×)** at `dim = 384` and **12.883 ms → 4.945 ms (2.61×)** at `dim = 768` with zero regression at `N <= 50,000` (`1.131 ms` at 384d) and bit-exact parity; baseline AArch64 NEON `dot_i8` uses `vmull_s8` + `vpadalq_s16` + `vaddvq_s32`. | 2026-11-25 | `--release` (`opt-level = "z"`), 24 logical CPUs, 15 alternating rounds; `SCAN_LIMIT` remains `50,000` to preserve daemon RAM budget. |
 | **INF-31** Vulkan GPU multi-chunk batching & CPU/GPU overlap (#76, **not adopted**) | `C` | AMD Radeon RX 6800 (`ggml-vulkan.dll`, `jina-v5-nano` Q8_0 EuroBERT, 512 Footnote-chunker markdown chunks, mean 283 tok, 3 alternating rounds): warm `seqs=1` baseline **83.79–85.04 chunks/s** (`166 MiB` VRAM; end-to-end `semantic::rebuild` **84.97 chunks/s**). Naive `seqs=4/8` regressed (**0.99× / 0.80×**, `220–340 MiB`) due to llama.cpp's `O(n_tokens²)` non-causal `self_kq_mask`. Capped `n_ubatch=1024` + length-sorted packing (`fa=auto`) reached **110.12 chunks/s (1.31×, `166 MiB`)**; adding 2 concurrent contexts + overlapped tokenization reached **123.25 chunks/s (1.45×, `216 MiB`)** vendor-neutral (only **1.20×** on Syntec, **1.07×** on 490-tok chunks; **2.19×** only on 85-tok short chunks; RDNA2-only `fa=off` barely touched **127.55 chunks/s, 1.50×, `256 MiB`**). CPU tokenization (**1.9%**) + SQLite `write_tx` (**1.4%**) leave `< 3.7%` overlap headroom (**1.02×** measured). Cosine parity passed (`min ≥ 0.999735` vs CPU, `0` `< 0.9995`) and Syntec `nDCG@10` stayed exact (**0.900911**). Production `GPU_TUNING` stays `seqs = 1`. | 2026-11-25 | Pre-registered `≥ 1.5×` gate not met without vendor-specific hacks; revisit only if upstream llama.cpp adds per-sequence non-causal encoder attention stream splitting (`[TAG_NO_CACHE_PAD]`). |
+| **INF-32** Global content-addressed embedding cache (#77) | `C` | Bounded WAL SQLite cache (`<state>/embed-cache.db`, default `250k` entries / `256 MiB`, deterministic LRU, `(model_sha256, content_key)` isolation, `personal` scope & encrypted DB excluded): on isolated `N = 2,000` fixtures (`bench_global_embed_cache_77`, `--release`), batch put **16.30 ms** (`384d`) / **20.56 ms** (`768d`), batch lookup **33.34 ms** (`384d`) / **59.07 ms** (`768d`), 100%-overlap worktree `semantic::rebuild` **84.68 ms (23,620 chunks/s)** at `384d` and **75.50 ms (26,492 chunks/s)** at `768d` with **0** encoder sessions; simulated `44.2%` doc-upgrade overlap (`DOC-20` Sphinx reuse) cut re-embeds by **44.20%** (`884 / 2,000` cache hits; `2.68 MB` / `3.87 MB` on disk for `3,116` entries) with bit-identical vectors and search rankings. | 2026-11-25 | Isolated synthetic fixture (`N = 2,000`, `--release`); real-world wall-clock speedup scales directly with corpus overlap (`DOC-20`: 30.25% overall, up to 60.84% across Sphinx doc upgrades, ~100% across worktrees/re-crawls). |
 
 ---
 
@@ -130,7 +131,10 @@ Selected reproducible checks included in this repository:
 
 ```bash
 # INF-26: AVX2 vs scalar dot_i8 and N=50,000 Dense::scan parity + timing
-cargo test --release --locked -p footnote-search bench_simd_dot_i8_424 -- --ignored --nocapture
+FOOTNOTE_RUN_BENCHES=1 cargo test --release --locked -p footnote-search bench_simd_dot_i8_424 -- --ignored --nocapture
+
+# INF-32: Global content-addressed embedding cache throughput & doc-upgrade reuse
+FOOTNOTE_RUN_BENCHES=1 cargo test --release --locked -p footnote-search bench_global_embed_cache_77 -- --ignored --nocapture
 
 # MEM-25: 1-hop associative PPR ablation and latency overhead
 cargo test --release --locked -p footnote-memory ablation_associative_ppr_eval -- --ignored --nocapture
