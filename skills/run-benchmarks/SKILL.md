@@ -1,6 +1,6 @@
 ---
 name: run-benchmarks
-description: Use when comparing two systems, models, prompts or configurations on quality (search relevance, accuracy, recall, judged answers) or deciding whether a change is an improvement: pre-registered decision rule, dev and held-out splits, sealed single-use test sets, matched conditions, paired bootstrap interval. Runs paired-bootstrap. Speed comparisons use make-code-faster's bench-gate.
+description: "Use when comparing two systems, models, prompts or configurations on quality (search relevance, accuracy, recall, judged answers) or deciding whether a change is an improvement: pre-registered decision rule, dev and held-out splits, sealed single-use test sets, matched conditions, paired bootstrap interval. Runs paired-bootstrap. Speed comparisons use make-code-faster's bench-gate."
 license: MIT
 ---
 

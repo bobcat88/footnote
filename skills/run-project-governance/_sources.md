@@ -1,6 +1,6 @@
 ---
-skill_hash: a42cad4ce57cb51d
-reviewed: 2026-11-21
+skill_hash: 1368582326822a68
+reviewed: 2026-11-25
 ---
 # run-project-governance: sources
 

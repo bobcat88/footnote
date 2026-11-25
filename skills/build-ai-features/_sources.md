@@ -1,6 +1,6 @@
 ---
-skill_hash: b79b271a7aa72e70
-reviewed: 2026-11-21
+skill_hash: f1df87029bc0ffb4
+reviewed: 2026-11-25
 ---
 # build-ai-features: sources
 

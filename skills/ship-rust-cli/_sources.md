@@ -1,6 +1,6 @@
 ---
-skill_hash: ff3e34e6cb342d73
-reviewed: 2026-11-21
+skill_hash: 38b9083b5cd3c4ea
+reviewed: 2026-11-25
 ---
 # ship-rust-cli: sources
 

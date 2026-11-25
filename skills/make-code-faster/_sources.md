@@ -1,6 +1,6 @@
 ---
-skill_hash: 83858dd588594f32
-reviewed: 2026-11-21
+skill_hash: 244f0053744ac735
+reviewed: 2026-11-25
 ---
 # make-code-faster: sources
 

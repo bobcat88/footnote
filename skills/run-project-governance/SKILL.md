@@ -1,6 +1,6 @@
 ---
 name: run-project-governance
-description: Use when shaping or steering a project rather than writing code: turning a vague request into a spec, interviewing the user to settle decisions, splitting work into tickets, triaging issues, prioritising a backlog, keeping RAID and decision logs, writing status reports or steering packs.
+description: "Use when shaping or steering a project rather than writing code: turning a vague request into a spec, interviewing the user to settle decisions, splitting work into tickets, triaging issues, prioritising a backlog, keeping RAID and decision logs, writing status reports or steering packs."
 license: MIT
 ---
 

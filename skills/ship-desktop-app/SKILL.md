@@ -1,6 +1,6 @@
 ---
 name: ship-desktop-app
-description: Use when choosing a desktop or Rust GUI stack (Tauri 2, egui, Iced, GPUI, Slint, Dioxus, gtk-rs) or building, testing and releasing a desktop app: stack selection by use case, Tauri commands and IPC, capabilities and CSP, startup and process-tree memory, testing the real WebView, installers (NSIS, Inno Setup, MSI, Velopack), code signing, SmartScreen and updaters.
+description: "Use when choosing a desktop or Rust GUI stack (Tauri 2, egui, Iced, GPUI, Slint, Dioxus, gtk-rs) or building, testing and releasing a desktop app: stack selection by use case, Tauri commands and IPC, capabilities and CSP, startup and process-tree memory, testing the real WebView, installers (NSIS, Inno Setup, MSI, Velopack), code signing, SmartScreen and updaters."
 license: MIT
 ---
 

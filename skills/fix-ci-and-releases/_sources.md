@@ -1,6 +1,6 @@
 ---
-skill_hash: c7404392318fed1a
-reviewed: 2026-11-21
+skill_hash: 14cc466636e31028
+reviewed: 2026-11-25
 ---
 # fix-ci-and-releases: sources
 

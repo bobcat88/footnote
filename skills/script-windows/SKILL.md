@@ -1,6 +1,6 @@
 ---
 name: script-windows
-description: Use when writing or fixing PowerShell or batch scripts, automating Windows setup (winget, registry, services, scheduled tasks, unattended installs), or debugging Windows-only failures: paths, quoting, encoding, exit codes, elevation, execution policy, PowerShell 5.1 vs 7 differences.
+description: "Use when writing or fixing PowerShell or batch scripts, automating Windows setup (winget, registry, services, scheduled tasks, unattended installs), or debugging Windows-only failures: paths, quoting, encoding, exit codes, elevation, execution policy, PowerShell 5.1 vs 7 differences."
 license: MIT
 ---
 

@@ -1,6 +1,6 @@
 ---
 name: make-code-faster
-description: Use when code, a query, a build, app startup or a page is too slow or uses too much memory, or before claiming any speed-up: name the workload, profile, change one thing, decide from repeated measurements. Rust, Python (pandas, Polars, asyncio), React and web, desktop apps. Runs bench-gate to turn baseline and candidate samples into promote, inconclusive or reject.
+description: "Use when code, a query, a build, app startup or a page is too slow or uses too much memory, or before claiming any speed-up: name the workload, profile, change one thing, decide from repeated measurements. Rust, Python (pandas, Polars, asyncio), React and web, desktop apps. Runs bench-gate to turn baseline and candidate samples into promote, inconclusive or reject."
 license: MIT
 ---
 

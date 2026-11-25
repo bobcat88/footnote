@@ -1,0 +1,660 @@
+{
+  "$schema_version": 1,
+  "generated_by": "scripts/skills_catalog.py",
+  "do_not_edit": "Generated deterministically from skills/*/. Run `python scripts/skills_catalog.py --write` to update.",
+  "specification": "https://agentskills.io/specification",
+  "repository": "https://github.com/bobcat88/footnote",
+  "curation_policy": "docs/SKILLS-CURATION.md",
+  "corpus_cap": 100,
+  "skill_count": 23,
+  "themes": {
+    "ai-and-data": 4,
+    "docs-and-process": 5,
+    "engineering": 5,
+    "ops-and-web": 5,
+    "ui-design": 4
+  },
+  "marketplace": {
+    "name": "footnote-skills",
+    "claude_code_add": "/plugin marketplace add bobcat88/footnote",
+    "codex_skills_dir": "~/.codex/skills",
+    "footnote_index_example": "footnote skills index <theme> skills/<skill-name>"
+  },
+  "skills": [
+    {
+      "name": "analyze-data",
+      "theme": "ai-and-data",
+      "version": "1.0.0",
+      "license": "MIT",
+      "description": "Use when answering a question from data (CSV, Parquet, spreadsheets, SQL exports, logs, market data) or reviewing someone's analysis or backtest: question first, provenance, joins and duplicates checked, numbers reconciled, uncertainty shown, no look-ahead in time-series work. DuckDB and Polars one-liners.",
+      "path": "skills/analyze-data",
+      "skill_md": "skills/analyze-data/SKILL.md",
+      "content_sha256": "09f19e14ec5c47fb16b3cadb7746cc54e30df6e98b659ab291539f2bbdb52bfe",
+      "skill_hash": "09f19e14ec5c47fb",
+      "proof_status": "field-evidence",
+      "security_review": {
+        "status": "passed",
+        "reviewed": "2026-11-25",
+        "source_hash_matches": true
+      },
+      "skill_md_lines": 43,
+      "file_count": 1,
+      "has_scripts": false,
+      "scripts": [],
+      "has_references": false,
+      "references": [],
+      "has_assets": false,
+      "assets": []
+    },
+    {
+      "name": "apple-style-ui",
+      "theme": "ui-design",
+      "version": "1.0.0",
+      "license": "MIT",
+      "description": "Use for Apple-inspired interface design or review on any platform, from Apple's public Human Interface Guidelines: hierarchy, Liquid Glass and materials, layout, typography, SF Symbols, motion, accessibility, privacy and widgets, plus an Apple HIG audit of an existing screen. Native Apple apps use system components; web and Windows products get the craft without pretending to be Apple.",
+      "path": "skills/apple-style-ui",
+      "skill_md": "skills/apple-style-ui/SKILL.md",
+      "content_sha256": "50eb1434cfbec6bfa2122d1d14e53e5d11f2f2b789cf1e081c18fb8b270b5ebf",
+      "skill_hash": "50eb1434cfbec6bf",
+      "proof_status": "sourced-baseline",
+      "security_review": {
+        "status": "passed",
+        "reviewed": "2026-11-25",
+        "source_hash_matches": true
+      },
+      "skill_md_lines": 47,
+      "file_count": 1,
+      "has_scripts": false,
+      "scripts": [],
+      "has_references": false,
+      "references": [],
+      "has_assets": false,
+      "assets": []
+    },
+    {
+      "name": "automate-and-scrape",
+      "theme": "ops-and-web",
+      "version": "1.0.0",
+      "license": "MIT",
+      "description": "Use when collecting web data or automating a repeated task: scraping, crawling, browser automation (login, forms, pagination), API sync jobs, scheduled scripts, spreadsheet or Apps Script automation, open-data downloads. API before scraping, robots.txt and rate limits, idempotent resume, no double writes on retry. Runs robots-check.",
+      "path": "skills/automate-and-scrape",
+      "skill_md": "skills/automate-and-scrape/SKILL.md",
+      "content_sha256": "e358dc7de33129e57edc69b0aab607853066e62628fc0f1b06e20ab1dd9b3362",
+      "skill_hash": "e358dc7de33129e5",
+      "proof_status": "sourced-baseline",
+      "security_review": {
+        "status": "passed",
+        "reviewed": "2026-11-25",
+        "source_hash_matches": true
+      },
+      "skill_md_lines": 44,
+      "file_count": 3,
+      "has_scripts": true,
+      "scripts": [
+        "scripts/robots-check/robots-check.mjs"
+      ],
+      "has_references": false,
+      "references": [],
+      "has_assets": false,
+      "assets": []
+    },
+    {
+      "name": "build-ai-features",
+      "theme": "ai-and-data",
+      "version": "1.0.0",
+      "license": "MIT",
+      "description": "Use when building or changing an LLM feature (RAG, semantic search, embeddings, classification, extraction, summarisation, agents with tools) or choosing a model: frozen eval set first, retrieval scored apart from generation, grounding and abstention checks, prompt-injection limits, token cost and latency budgets, local vs hosted model fit. Runs ir-score.",
+      "path": "skills/build-ai-features",
+      "skill_md": "skills/build-ai-features/SKILL.md",
+      "content_sha256": "f1df87029bc0ffb430f7235165bfdc9e0755fdc41b669c62f7cd2f1a156d4eff",
+      "skill_hash": "f1df87029bc0ffb4",
+      "proof_status": "field-evidence",
+      "security_review": {
+        "status": "passed",
+        "reviewed": "2026-11-25",
+        "source_hash_matches": true
+      },
+      "skill_md_lines": 42,
+      "file_count": 3,
+      "has_scripts": true,
+      "scripts": [
+        "scripts/ir-score/ir-score.mjs"
+      ],
+      "has_references": false,
+      "references": [],
+      "has_assets": false,
+      "assets": []
+    },
+    {
+      "name": "choose-visual-direction",
+      "theme": "ui-design",
+      "version": "1.0.0",
+      "license": "MIT",
+      "description": "Use when a new app, screen, product page or site has no design yet (no DESIGN.md, brand system or finished mockup), when the user wants to pick a look before building, or wants an existing site's design captured as tokens and references. Captures references from leading products, builds four genuinely different mock directions, lets the user pick and tune one in an interactive studio, then writes DESIGN.md. Use it before inventing a look from scratch.",
+      "path": "skills/choose-visual-direction",
+      "skill_md": "skills/choose-visual-direction/SKILL.md",
+      "content_sha256": "0c80f39624e35180d65655c13886bb1201ab9f109e9c8f915f0f4541c3e0a36a",
+      "skill_hash": "0c80f39624e35180",
+      "proof_status": "sourced-baseline",
+      "security_review": {
+        "status": "passed",
+        "reviewed": "2026-11-21",
+        "source_hash_matches": true
+      },
+      "skill_md_lines": 54,
+      "file_count": 8,
+      "has_scripts": true,
+      "scripts": [
+        "scripts/studio/build.py",
+        "scripts/studio/selfcheck.mjs",
+        "scripts/studio/shot.mjs"
+      ],
+      "has_references": true,
+      "references": [
+        "references/design-md-template.md",
+        "references/studio.md"
+      ],
+      "has_assets": false,
+      "assets": []
+    },
+    {
+      "name": "configure-nixos-hyprland",
+      "theme": "ops-and-web",
+      "version": "1.0.0",
+      "license": "MIT",
+      "description": "Use when changing a NixOS or Home Manager configuration, a flake, or a Hyprland desktop (keybinds, monitors, waybar, services, startup), or debugging a Linux desktop that won't build, log in or render. Match the installed versions, build before switching, keep a rollback, one change at a time.",
+      "path": "skills/configure-nixos-hyprland",
+      "skill_md": "skills/configure-nixos-hyprland/SKILL.md",
+      "content_sha256": "e45a09b18f695efc73170d6aafefd8c80684d3e6aa52a37ff6b756ad6a6dd64f",
+      "skill_hash": "e45a09b18f695efc",
+      "proof_status": "sourced-baseline",
+      "security_review": {
+        "status": "passed",
+        "reviewed": "2026-11-21",
+        "source_hash_matches": true
+      },
+      "skill_md_lines": 36,
+      "file_count": 1,
+      "has_scripts": false,
+      "scripts": [],
+      "has_references": false,
+      "references": [],
+      "has_assets": false,
+      "assets": []
+    },
+    {
+      "name": "debug-and-test",
+      "theme": "engineering",
+      "version": "1.0.0",
+      "license": "MIT",
+      "description": "Use when something is broken or a test fails (bug report, crash, wrong output, flaky test, build error, regression) and before claiming a fix works. A reproducing loop first, one hypothesis at a time, a regression test proved red then green, no completion claim without fresh output. Runs red-green and leftover-check.",
+      "path": "skills/debug-and-test",
+      "skill_md": "skills/debug-and-test/SKILL.md",
+      "content_sha256": "6cb5021365e336c6ad5c70d98ceacdce8cb09ceaf90a7dfa0bf0436fbae9d92e",
+      "skill_hash": "6cb5021365e336c6",
+      "proof_status": "sourced-baseline",
+      "security_review": {
+        "status": "passed",
+        "reviewed": "2026-11-21",
+        "source_hash_matches": true
+      },
+      "skill_md_lines": 54,
+      "file_count": 5,
+      "has_scripts": true,
+      "scripts": [
+        "scripts/leftover-check/leftover-check.mjs",
+        "scripts/red-green/red-green.mjs"
+      ],
+      "has_references": false,
+      "references": [],
+      "has_assets": false,
+      "assets": []
+    },
+    {
+      "name": "draw-architecture-diagrams",
+      "theme": "docs-and-process",
+      "version": "1.0.0",
+      "license": "MIT",
+      "description": "Use when drawing or updating an architecture, system context, deployment or workflow diagram, or turning a codebase into one: diagrams as code in LikeC4 (C4 model), real components only, typed elements with technology logos, ownership boundaries, rendered PNG and editable draw.io exports, visual check.",
+      "path": "skills/draw-architecture-diagrams",
+      "skill_md": "skills/draw-architecture-diagrams/SKILL.md",
+      "content_sha256": "241afd607bfeff0fc7adb040325d62078387acaa3d81e19681b5212f1a5fe3f6",
+      "skill_hash": "241afd607bfeff0f",
+      "proof_status": "field-evidence",
+      "security_review": {
+        "status": "passed",
+        "reviewed": "2026-11-25",
+        "source_hash_matches": true
+      },
+      "skill_md_lines": 40,
+      "file_count": 1,
+      "has_scripts": false,
+      "scripts": [],
+      "has_references": false,
+      "references": [],
+      "has_assets": false,
+      "assets": []
+    },
+    {
+      "name": "fix-ci-and-releases",
+      "theme": "ops-and-web",
+      "version": "1.0.0",
+      "license": "MIT",
+      "description": "Use when a CI run fails or is slow, when writing or reviewing GitHub Actions workflows, or when cutting a release: failing logs, flaky tests, caching, action pinning, token permissions, script injection, pull_request_target risks, release artifacts, checksums, signing and provenance. Runs workflow-check.",
+      "path": "skills/fix-ci-and-releases",
+      "skill_md": "skills/fix-ci-and-releases/SKILL.md",
+      "content_sha256": "14cc466636e3102801b98e79c36297be2f623c84fe15259b4498b423131fb5dc",
+      "skill_hash": "14cc466636e31028",
+      "proof_status": "field-evidence",
+      "security_review": {
+        "status": "passed",
+        "reviewed": "2026-11-25",
+        "source_hash_matches": true
+      },
+      "skill_md_lines": 41,
+      "file_count": 3,
+      "has_scripts": true,
+      "scripts": [
+        "scripts/workflow-check/workflow-check.mjs"
+      ],
+      "has_references": false,
+      "references": [],
+      "has_assets": false,
+      "assets": []
+    },
+    {
+      "name": "launch-website",
+      "theme": "ops-and-web",
+      "version": "1.0.0",
+      "license": "MIT",
+      "description": "Use before a website goes live or is handed to a client, and when auditing a live site: HTTPS and redirects, security headers and CSP, metadata and sharing previews, broken links, real 404s, robots and sitemap, Core Web Vitals, accessibility, cookies and consent, legal notices, backups and monitoring. Runs launch-check to crawl the site.",
+      "path": "skills/launch-website",
+      "skill_md": "skills/launch-website/SKILL.md",
+      "content_sha256": "ae2fe0f7b2ad0e93e00ef96161971bfc1cdca4cdb8bdef33f3558013e8ef5bb3",
+      "skill_hash": "ae2fe0f7b2ad0e93",
+      "proof_status": "field-evidence",
+      "security_review": {
+        "status": "passed",
+        "reviewed": "2026-11-25",
+        "source_hash_matches": true
+      },
+      "skill_md_lines": 41,
+      "file_count": 4,
+      "has_scripts": true,
+      "scripts": [
+        "scripts/launch-check/launch-check.mjs"
+      ],
+      "has_references": true,
+      "references": [
+        "references/legal-and-ops.md"
+      ],
+      "has_assets": false,
+      "assets": []
+    },
+    {
+      "name": "make-code-faster",
+      "theme": "engineering",
+      "version": "1.0.0",
+      "license": "MIT",
+      "description": "Use when code, a query, a build, app startup or a page is too slow or uses too much memory, or before claiming any speed-up: name the workload, profile, change one thing, decide from repeated measurements. Rust, Python (pandas, Polars, asyncio), React and web, desktop apps. Runs bench-gate to turn baseline and candidate samples into promote, inconclusive or reject.",
+      "path": "skills/make-code-faster",
+      "skill_md": "skills/make-code-faster/SKILL.md",
+      "content_sha256": "244f0053744ac7350ad1c161cee6a879bb732486c85807b8452defbd1b17827b",
+      "skill_hash": "244f0053744ac735",
+      "proof_status": "field-evidence",
+      "security_review": {
+        "status": "passed",
+        "reviewed": "2026-11-25",
+        "source_hash_matches": true
+      },
+      "skill_md_lines": 36,
+      "file_count": 4,
+      "has_scripts": true,
+      "scripts": [
+        "scripts/bench-gate/bench-gate.mjs"
+      ],
+      "has_references": true,
+      "references": [
+        "references/by-stack.md"
+      ],
+      "has_assets": false,
+      "assets": []
+    },
+    {
+      "name": "make-slides-and-reports",
+      "theme": "docs-and-process",
+      "version": "1.0.0",
+      "license": "MIT",
+      "description": "Use when producing a deck, report, memo or spreadsheet for other people (PPTX, DOCX, XLSX, ODP, PDF), above all from source documents or contracts: purpose and audience first, one message per slide, claims traceable and labelled, content kept editable, every page rendered and checked, nothing private shipped. Runs office_check.",
+      "path": "skills/make-slides-and-reports",
+      "skill_md": "skills/make-slides-and-reports/SKILL.md",
+      "content_sha256": "578b2e41c7011a4c553b487dfdc4a61202660c639a7af522664aeb08506627da",
+      "skill_hash": "578b2e41c7011a4c",
+      "proof_status": "field-evidence",
+      "security_review": {
+        "status": "passed",
+        "reviewed": "2026-11-25",
+        "source_hash_matches": true
+      },
+      "skill_md_lines": 45,
+      "file_count": 3,
+      "has_scripts": true,
+      "scripts": [
+        "scripts/office_check.py"
+      ],
+      "has_references": false,
+      "references": [],
+      "has_assets": false,
+      "assets": []
+    },
+    {
+      "name": "manage-databases",
+      "theme": "ai-and-data",
+      "version": "1.0.0",
+      "license": "MIT",
+      "description": "Use when designing a schema, writing or tuning queries, adding indexes, writing migrations, setting up backups, or choosing a store, for SQLite, Postgres or analytics files (DuckDB, Parquet, Polars): EXPLAIN plans, N+1 and pagination, WAL and locking, connection pooling, row-level security, safe migrations and tested restores. Runs sqlite-health for a read-only SQLite checkup.",
+      "path": "skills/manage-databases",
+      "skill_md": "skills/manage-databases/SKILL.md",
+      "content_sha256": "1a1391813771dc249fa14fe10707c1a492e448e5845f104a404c49e0d7ad000a",
+      "skill_hash": "1a1391813771dc24",
+      "proof_status": "sourced-baseline",
+      "security_review": {
+        "status": "passed",
+        "reviewed": "2026-11-25",
+        "source_hash_matches": true
+      },
+      "skill_md_lines": 44,
+      "file_count": 3,
+      "has_scripts": true,
+      "scripts": [
+        "scripts/sqlite_health.py"
+      ],
+      "has_references": false,
+      "references": [],
+      "has_assets": false,
+      "assets": []
+    },
+    {
+      "name": "review-code",
+      "theme": "engineering",
+      "version": "1.0.0",
+      "license": "MIT",
+      "description": "Use when reviewing a diff, branch or pull request, asking another agent for a review, or acting on review feedback. Fixed base ref, spec and code checked as separate axes, severity that decides merge, scanner findings limited to changed lines, verify before replying. Runs sarif-diff.",
+      "path": "skills/review-code",
+      "skill_md": "skills/review-code/SKILL.md",
+      "content_sha256": "7e76fb427907c1f1d2e7165f395e4ac9395aa17f69fc5eb4062c9cdec2f6ed11",
+      "skill_hash": "7e76fb427907c1f1",
+      "proof_status": "sourced-baseline",
+      "security_review": {
+        "status": "passed",
+        "reviewed": "2026-11-21",
+        "source_hash_matches": true
+      },
+      "skill_md_lines": 46,
+      "file_count": 3,
+      "has_scripts": true,
+      "scripts": [
+        "scripts/sarif-diff/sarif-diff.mjs"
+      ],
+      "has_references": false,
+      "references": [],
+      "has_assets": false,
+      "assets": []
+    },
+    {
+      "name": "review-ui-quality",
+      "theme": "ui-design",
+      "version": "1.0.0",
+      "license": "MIT",
+      "description": "Use to review, QA, audit, critique or polish a user interface (web page, site, web app, Tauri or WebView2 app, Win32 window, component, theme, motion), when the user says /QLoop-UI or asks for a UI quality loop, or wants to know whether a screen is good enough to ship. Replaces \"looks good to me\" with hard gates, screenshot evidence, one or two independent critics and an anchored 9-category score. Also run it at the end of any substantial UI build, even unasked.",
+      "path": "skills/review-ui-quality",
+      "skill_md": "skills/review-ui-quality/SKILL.md",
+      "content_sha256": "553c5f013890e5f410276f20b66a1ab9686d9785b5200bd6d17613d92d1b7479",
+      "skill_hash": "553c5f013890e5f4",
+      "proof_status": "sourced-baseline",
+      "security_review": {
+        "status": "passed",
+        "reviewed": "2026-11-25",
+        "source_hash_matches": true
+      },
+      "skill_md_lines": 56,
+      "file_count": 73,
+      "has_scripts": true,
+      "scripts": [
+        "scripts/design-check/design-check.mjs",
+        "scripts/design-check/engine.mjs",
+        "scripts/design-check/extras/apple.mjs",
+        "scripts/design-check/extras/css.mjs",
+        "scripts/design-check/extras/material.mjs",
+        "scripts/ref-capture/ref-capture.mjs",
+        "scripts/slop-scan/checks.mjs",
+        "scripts/slop-scan/slop-scan.mjs"
+      ],
+      "has_references": true,
+      "references": [
+        "references/capture.md",
+        "references/critic-prompt.md",
+        "references/polish.md",
+        "references/report.md",
+        "references/rubric.md",
+        "references/slop-patterns.md",
+        "references/windows-native.md"
+      ],
+      "has_assets": false,
+      "assets": []
+    },
+    {
+      "name": "run-benchmarks",
+      "theme": "ai-and-data",
+      "version": "1.0.0",
+      "license": "MIT",
+      "description": "Use when comparing two systems, models, prompts or configurations on quality (search relevance, accuracy, recall, judged answers) or deciding whether a change is an improvement: pre-registered decision rule, dev and held-out splits, sealed single-use test sets, matched conditions, paired bootstrap interval. Runs paired-bootstrap. Speed comparisons use make-code-faster's bench-gate.",
+      "path": "skills/run-benchmarks",
+      "skill_md": "skills/run-benchmarks/SKILL.md",
+      "content_sha256": "225610f830dff21e03cdaeb8567f83c82f825d9178492c55bcde1bdf84817a60",
+      "skill_hash": "225610f830dff21e",
+      "proof_status": "field-evidence",
+      "security_review": {
+        "status": "passed",
+        "reviewed": "2026-11-25",
+        "source_hash_matches": true
+      },
+      "skill_md_lines": 37,
+      "file_count": 3,
+      "has_scripts": true,
+      "scripts": [
+        "scripts/paired-bootstrap/paired-bootstrap.mjs"
+      ],
+      "has_references": false,
+      "references": [],
+      "has_assets": false,
+      "assets": []
+    },
+    {
+      "name": "run-project-governance",
+      "theme": "docs-and-process",
+      "version": "1.0.0",
+      "license": "MIT",
+      "description": "Use when shaping or steering a project rather than writing code: turning a vague request into a spec, interviewing the user to settle decisions, splitting work into tickets, triaging issues, prioritising a backlog, keeping RAID and decision logs, writing status reports or steering packs.",
+      "path": "skills/run-project-governance",
+      "skill_md": "skills/run-project-governance/SKILL.md",
+      "content_sha256": "1368582326822a686206c25afd22c005786ad27a32aba1a2a036da518730107f",
+      "skill_hash": "1368582326822a68",
+      "proof_status": "sourced-baseline",
+      "security_review": {
+        "status": "passed",
+        "reviewed": "2026-11-25",
+        "source_hash_matches": true
+      },
+      "skill_md_lines": 44,
+      "file_count": 1,
+      "has_scripts": false,
+      "scripts": [],
+      "has_references": false,
+      "references": [],
+      "has_assets": false,
+      "assets": []
+    },
+    {
+      "name": "script-windows",
+      "theme": "ops-and-web",
+      "version": "1.0.0",
+      "license": "MIT",
+      "description": "Use when writing or fixing PowerShell or batch scripts, automating Windows setup (winget, registry, services, scheduled tasks, unattended installs), or debugging Windows-only failures: paths, quoting, encoding, exit codes, elevation, execution policy, PowerShell 5.1 vs 7 differences.",
+      "path": "skills/script-windows",
+      "skill_md": "skills/script-windows/SKILL.md",
+      "content_sha256": "7fd69c33e3dae5f61e97b0ed8357aad5e1ddf38cd7aec476d72c2bd0f614a37c",
+      "skill_hash": "7fd69c33e3dae5f6",
+      "proof_status": "field-evidence",
+      "security_review": {
+        "status": "passed",
+        "reviewed": "2026-11-25",
+        "source_hash_matches": true
+      },
+      "skill_md_lines": 45,
+      "file_count": 1,
+      "has_scripts": false,
+      "scripts": [],
+      "has_references": false,
+      "references": [],
+      "has_assets": false,
+      "assets": []
+    },
+    {
+      "name": "ship-desktop-app",
+      "theme": "engineering",
+      "version": "1.0.0",
+      "license": "MIT",
+      "description": "Use when choosing a desktop or Rust GUI stack (Tauri 2, egui, Iced, GPUI, Slint, Dioxus, gtk-rs) or building, testing and releasing a desktop app: stack selection by use case, Tauri commands and IPC, capabilities and CSP, startup and process-tree memory, testing the real WebView, installers (NSIS, Inno Setup, MSI, Velopack), code signing, SmartScreen and updaters.",
+      "path": "skills/ship-desktop-app",
+      "skill_md": "skills/ship-desktop-app/SKILL.md",
+      "content_sha256": "b9e4490fe33919b59db0e3aeb0f85269abf0d7942c20799c0adbd491f67e1f52",
+      "skill_hash": "b9e4490fe33919b5",
+      "proof_status": "field-evidence",
+      "security_review": {
+        "status": "passed",
+        "reviewed": "2026-11-25",
+        "source_hash_matches": true
+      },
+      "skill_md_lines": 44,
+      "file_count": 3,
+      "has_scripts": false,
+      "scripts": [],
+      "has_references": true,
+      "references": [
+        "references/rust-gui-stacks.md",
+        "references/windows-installer.md"
+      ],
+      "has_assets": false,
+      "assets": []
+    },
+    {
+      "name": "ship-rust-cli",
+      "theme": "engineering",
+      "version": "1.0.0",
+      "license": "MIT",
+      "description": "Use when building, changing or releasing a Rust command-line tool, daemon or library: CLI contract and exit codes, error and shutdown handling, Rust review pitfalls, default crates, release profile, Windows CRT and Linux glibc builds, and the measured gate before any speed claim.",
+      "path": "skills/ship-rust-cli",
+      "skill_md": "skills/ship-rust-cli/SKILL.md",
+      "content_sha256": "38b9083b5cd3c4ea6538976d93c10f88c3745411e6eda0820516235bfd89f831",
+      "skill_hash": "38b9083b5cd3c4ea",
+      "proof_status": "field-evidence",
+      "security_review": {
+        "status": "passed",
+        "reviewed": "2026-11-25",
+        "source_hash_matches": true
+      },
+      "skill_md_lines": 39,
+      "file_count": 1,
+      "has_scripts": false,
+      "scripts": [],
+      "has_references": false,
+      "references": [],
+      "has_assets": false,
+      "assets": []
+    },
+    {
+      "name": "write-a-skill",
+      "theme": "docs-and-process",
+      "version": "1.0.0",
+      "license": "MIT",
+      "description": "Use when creating, rewriting, merging or reviewing an agent skill (a SKILL.md folder): naming, the description that makes it trigger, terse body format, references and scripts, the _sources.md research file tied to the skill hash, trigger tests, and the skill-check lint.",
+      "path": "skills/write-a-skill",
+      "skill_md": "skills/write-a-skill/SKILL.md",
+      "content_sha256": "5e8a4cf69a6a3dbd11542ce8d2f97542f9acf2dfbb79810b46374c893506e7cc",
+      "skill_hash": "5e8a4cf69a6a3dbd",
+      "proof_status": "sourced-baseline",
+      "security_review": {
+        "status": "passed",
+        "reviewed": "2026-11-25",
+        "source_hash_matches": true
+      },
+      "skill_md_lines": 54,
+      "file_count": 3,
+      "has_scripts": true,
+      "scripts": [
+        "scripts/skill-check/skill-check.mjs"
+      ],
+      "has_references": false,
+      "references": [],
+      "has_assets": false,
+      "assets": []
+    },
+    {
+      "name": "write-modern-css",
+      "theme": "ui-design",
+      "version": "1.0.0",
+      "license": "MIT",
+      "description": "Use when writing or reviewing CSS for any UI, whatever its design language: styling every control past the browser default, tokens, layout-shift hygiene, transitions and micro-interactions (dropdowns, dialogs, toasts, accordions, tabs, skeletons, number changes), scroll and timeline animation, WebGL fit, Material 3 values, and current CSS features with their browser support. Runs design-check's CSS rules.",
+      "path": "skills/write-modern-css",
+      "skill_md": "skills/write-modern-css/SKILL.md",
+      "content_sha256": "3e2ce1c43f3436149e17fecbea3543abdf9b887758005037281dde8851627cbe",
+      "skill_hash": "3e2ce1c43f343614",
+      "proof_status": "sourced-baseline",
+      "security_review": {
+        "status": "passed",
+        "reviewed": "2026-11-25",
+        "source_hash_matches": true
+      },
+      "skill_md_lines": 40,
+      "file_count": 4,
+      "has_scripts": false,
+      "scripts": [],
+      "has_references": true,
+      "references": [
+        "references/design-trends.md",
+        "references/material.md",
+        "references/motion-recipes.md"
+      ],
+      "has_assets": false,
+      "assets": []
+    },
+    {
+      "name": "write-plainly",
+      "theme": "docs-and-process",
+      "version": "1.0.0",
+      "license": "MIT",
+      "description": "Use for any prose a person or agent will read (docs, READMEs, PR and issue text, commit messages, release notes, UI copy, emails) and for agent-facing text (skills, AGENTS.md, CLAUDE.md, prompts). Cuts machine-written tells, filler and vague claims; keeps agent docs short and pointed. Runs prose-lint.",
+      "path": "skills/write-plainly",
+      "skill_md": "skills/write-plainly/SKILL.md",
+      "content_sha256": "70bc5c460be8d33874c58f99002d6d669e7cc66ba53b29c646f04940b9b9f699",
+      "skill_hash": "70bc5c460be8d338",
+      "proof_status": "sourced-baseline",
+      "security_review": {
+        "status": "passed",
+        "reviewed": "2026-11-21",
+        "source_hash_matches": true
+      },
+      "skill_md_lines": 49,
+      "file_count": 3,
+      "has_scripts": true,
+      "scripts": [
+        "scripts/prose-lint/prose-lint.mjs"
+      ],
+      "has_references": false,
+      "references": [],
+      "has_assets": false,
+      "assets": []
+    }
+  ]
+}

@@ -1,6 +1,6 @@
 ---
-skill_hash: db5dd09d7f5b4758
-reviewed: 2026-11-21
+skill_hash: 5e8a4cf69a6a3dbd
+reviewed: 2026-11-25
 ---
 # write-a-skill: sources
 

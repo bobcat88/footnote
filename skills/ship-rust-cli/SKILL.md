@@ -1,6 +1,6 @@
 ---
 name: ship-rust-cli
-description: Use when building, changing or releasing a Rust command-line tool, daemon or library: CLI contract and exit codes, error and shutdown handling, Rust review pitfalls, default crates, release profile, Windows CRT and Linux glibc builds, and the measured gate before any speed claim.
+description: "Use when building, changing or releasing a Rust command-line tool, daemon or library: CLI contract and exit codes, error and shutdown handling, Rust review pitfalls, default crates, release profile, Windows CRT and Linux glibc builds, and the measured gate before any speed claim."
 license: MIT
 ---
 

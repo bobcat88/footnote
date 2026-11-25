@@ -1,6 +1,6 @@
 ---
 name: make-slides-and-reports
-description: Use when producing a deck, report, memo or spreadsheet for other people (PPTX, DOCX, XLSX, ODP, PDF), above all from source documents or contracts: purpose and audience first, one message per slide, claims traceable and labelled, content kept editable, every page rendered and checked, nothing private shipped. Runs office_check.
+description: "Use when producing a deck, report, memo or spreadsheet for other people (PPTX, DOCX, XLSX, ODP, PDF), above all from source documents or contracts: purpose and audience first, one message per slide, claims traceable and labelled, content kept editable, every page rendered and checked, nothing private shipped. Runs office_check."
 license: MIT
 ---
 

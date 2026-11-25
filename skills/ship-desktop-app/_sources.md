@@ -1,6 +1,6 @@
 ---
-skill_hash: f7577cf8f3c37a5a
-reviewed: 2026-11-21
+skill_hash: b9e4490fe33919b5
+reviewed: 2026-11-25
 ---
 # ship-desktop-app: sources
 

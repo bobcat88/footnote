@@ -1,6 +1,6 @@
 ---
 name: draw-architecture-diagrams
-description: Use when drawing or updating an architecture, system context, deployment or workflow diagram, or turning a codebase into one: diagrams as code in LikeC4 (C4 model), real components only, typed elements with technology logos, ownership boundaries, rendered PNG and editable draw.io exports, visual check.
+description: "Use when drawing or updating an architecture, system context, deployment or workflow diagram, or turning a codebase into one: diagrams as code in LikeC4 (C4 model), real components only, typed elements with technology logos, ownership boundaries, rendered PNG and editable draw.io exports, visual check."
 license: MIT
 ---
 

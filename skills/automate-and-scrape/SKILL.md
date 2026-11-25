@@ -1,6 +1,6 @@
 ---
 name: automate-and-scrape
-description: Use when collecting web data or automating a repeated task: scraping, crawling, browser automation (login, forms, pagination), API sync jobs, scheduled scripts, spreadsheet or Apps Script automation, open-data downloads. API before scraping, robots.txt and rate limits, idempotent resume, no double writes on retry. Runs robots-check.
+description: "Use when collecting web data or automating a repeated task: scraping, crawling, browser automation (login, forms, pagination), API sync jobs, scheduled scripts, spreadsheet or Apps Script automation, open-data downloads. API before scraping, robots.txt and rate limits, idempotent resume, no double writes on retry. Runs robots-check."
 license: MIT
 ---
 

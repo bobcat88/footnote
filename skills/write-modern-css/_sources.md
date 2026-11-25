@@ -1,6 +1,6 @@
 ---
-skill_hash: d4e9aaf412514361
-reviewed: 2026-11-21
+skill_hash: 3e2ce1c43f343614
+reviewed: 2026-11-25
 ---
 # write-modern-css: sources
 
