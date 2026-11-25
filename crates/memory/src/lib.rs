@@ -278,12 +278,20 @@ fn strip_line_suffix(s: &str) -> &str {
     } else {
         s
     };
-    // Strip trailing `:123` or `:123:45`
+    // Strip trailing `:123`, `:123:45`, or `:123-456`
     let mut base = s;
     for _ in 0..2 {
         if let Some(colon) = base.rfind(':') {
             let tail = &base[colon + 1..];
-            if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+            let is_line_or_range = !tail.is_empty()
+                && (tail.bytes().all(|b| b.is_ascii_digit())
+                    || tail.split_once('-').is_some_and(|(a, b)| {
+                        !a.is_empty()
+                            && !b.is_empty()
+                            && a.bytes().all(|c| c.is_ascii_digit())
+                            && b.bytes().all(|c| c.is_ascii_digit())
+                    }));
+            if is_line_or_range {
                 base = &base[..colon];
                 continue;
             }
@@ -314,26 +322,19 @@ fn has_known_extension(file: &str) -> bool {
 }
 
 fn extract_path_candidate(raw_token: &str) -> Option<String> {
-    let trimmed = raw_token.trim_matches(|c: char| {
-        matches!(
-            c,
-            '`' | '\''
-                | '"'
-                | '('
-                | ')'
-                | '['
-                | ']'
-                | '{'
-                | '}'
-                | '<'
-                | '>'
-                | ','
-                | ';'
-                | '!'
-                | '?'
-        )
-    });
-    let trimmed = trimmed.trim_end_matches(['.', ':']);
+    let trimmed = raw_token
+        .trim_start_matches(|c: char| {
+            matches!(
+                c,
+                '`' | '\'' | '"' | '(' | '[' | '{' | '<' | ',' | ';' | '!' | '?'
+            )
+        })
+        .trim_end_matches(|c: char| {
+            matches!(
+                c,
+                '`' | '\'' | '"' | ')' | ']' | '}' | '>' | ',' | ';' | '!' | '?' | '.' | ':'
+            )
+        });
     let trimmed = strip_line_suffix(trimmed);
     if trimmed.is_empty() || trimmed.contains("://") {
         return None;
@@ -431,10 +432,9 @@ pub fn extract_text_anchors(text: &str) -> Vec<String> {
             continue;
         }
         let prev_ok = i == 0
-            || cleaned[..i]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_whitespace() || matches!(c, '(' | '[' | '/'));
+            || cleaned[..i].chars().next_back().is_some_and(|c| {
+                c.is_whitespace() || matches!(c, '(' | '[' | '{' | '/' | '`' | '"' | '\'' | ',')
+            });
         if !prev_ok {
             continue;
         }
@@ -6000,19 +6000,23 @@ mod tests {
 
     #[test]
     fn extract_text_anchors_paths_issues_symbols_and_rejections() {
-        let text = "Updated `src\\hook.rs`, ./crates/memory/src/lib.rs:42, bench/INDEX.md, and apps/launcher/src/App.jsx. \
-                    Fixed #512 and (#668), related to [#94] and /#1234. \
+        let text = "Updated `src\\hook.rs`:, ./crates/memory/src/lib.rs:42, (docs/PLAN.md):, src/mcp.rs:1867-2300, bench/INDEX.md, and apps/launcher/src/App.jsx. \
+                    Fixed #512, `#61`, \"#79\", and (#668), related to [#94] and /#1234. \
                     Called `foo::bar` and `snake_case_fn()` with `plainword` and `123_456`. \
-                    Ignore https://github.com/bobcat88/footnote/blob/main/src/mcp.rs#L10 and http://example.com/#999. \
+                    Ignore https://github.com/bobcat88/footnote/blob/main/src/find.rs#L10 and http://example.com/#999. \
                     Ignore hex #5FD3C3, #fff, #1, #123abc, version 1.2.3, C:\\Windows\\System32\\cmd.exe, /etc/passwd, and yes/no.";
         let anchors = super::extract_text_anchors(text);
 
         for expected in [
             "src/hook.rs",
             "crates/memory/src/lib.rs",
+            "docs/PLAN.md",
+            "src/mcp.rs",
             "bench/INDEX.md",
             "apps/launcher/src/App.jsx",
             "#512",
+            "#61",
+            "#79",
             "#668",
             "#94",
             "#1234",
@@ -6026,7 +6030,7 @@ mod tests {
         }
 
         for rejected in [
-            "src/mcp.rs",
+            "src/find.rs",
             "#5FD3C3",
             "#fff",
             "#1",
