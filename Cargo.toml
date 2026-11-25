@@ -57,6 +57,8 @@ texting_robots = "0.2"
 zip = { version = "9.8", default-features = false, features = ["deflate-flate2"] }
 quick-xml = { version = "0.42", default-features = false }
 calamine = { version = "0.38", default-features = false }
+# Dynamic PDFium bindings for in-process digital PDF extraction (ADR 0004, #109; MIT OR Apache-2.0).
+pdfium-render = { version = "0.9.6", default-features = false, features = ["pdfium_latest", "thread_safe"] }
 
 [package]
 name = "footnote"
