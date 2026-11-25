@@ -81,3 +81,59 @@ export function busyState(busy, item) {
   const statusText = activeVerb === "approve" ? "Approving…" : activeVerb === "reject" ? "Rejecting…" : null;
   return { isAnyBusy, isItemBusy, activeVerb, statusText };
 }
+
+/** Summarize prerequisite readiness for skill rewriting (`memory.skills` + indexed themes). */
+export function skillsPrereqState({ rewriteOpt, skillsOpt, skillsList }) {
+  const rewriteOn = rewriteOpt?.value === true;
+  const skillsOn = skillsOpt?.value === true;
+  const skillsLocked = Boolean(skillsOpt?.locked);
+  const themes = Array.isArray(skillsList?.themes) ? skillsList.themes : [];
+  const detected = Array.isArray(skillsList?.detected) ? skillsList.detected : [];
+  const totalIndexedSkills = themes.reduce((acc, t) => acc + Number(t?.skills ?? 0), 0);
+  const unindexedDetected = detected.filter((d) => !d.indexed && Number(d?.skills ?? 0) > 0);
+  const unindexedDetectedCount = unindexedDetected.reduce((acc, d) => acc + Number(d?.skills ?? 0), 0);
+  const missingSuggestions = !skillsOn;
+  const missingThemes = themes.length === 0;
+  const needsSetup = rewriteOn && (missingSuggestions || missingThemes);
+
+  let actionLabel = "Refresh skill folders";
+  if (missingSuggestions && missingThemes) {
+    actionLabel = skillsLocked ? "Index local skills" : "Turn on & sync skills";
+  } else if (missingSuggestions) {
+    actionLabel = "Turn on skill suggestions";
+  } else if (missingThemes) {
+    actionLabel = "Index local skills";
+  }
+
+  let message = null;
+  if (needsSetup) {
+    if (missingSuggestions && missingThemes) {
+      message = skillsLocked
+        ? "Skill suggestions are locked by your company and no skill themes are indexed, so agents will not be asked to fix failing skills."
+        : "Agents can only propose fixes for skills Footnote suggests. Turn on skill suggestions and index your local skill folders so rewrites can trigger.";
+    } else if (missingSuggestions) {
+      message = skillsLocked
+        ? "Skill suggestions are turned off by your company policy, so Footnote cannot suggest or watch skills for rewrites."
+        : "Skill rewriting is on, but prompt skill suggestions (`memory.skills`) are off, so no skill is suggested or watched yet.";
+    } else {
+      message = detected.length > 0
+        ? `No skill themes are indexed yet (${detected.length} local folder${detected.length === 1 ? "" : "s"} detected). Sync them once so Footnote can suggest and watch them.`
+        : "No skill themes are indexed yet. Index a folder of SKILL.md files (e.g. ~/.claude/skills) so Footnote can suggest and watch them.";
+    }
+  }
+
+  return {
+    rewriteOn,
+    skillsOn,
+    skillsLocked,
+    themes,
+    detected,
+    totalIndexedSkills,
+    unindexedDetectedCount,
+    missingSuggestions,
+    missingThemes,
+    needsSetup,
+    actionLabel,
+    message,
+  };
+}

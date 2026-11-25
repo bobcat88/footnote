@@ -320,7 +320,7 @@ button.stat.embed-stat.warn:hover:not(:disabled) .g-play { translate: 0.65px 0; 
   .effort-stop, .effort-thumb { corner-shape: squircle; border-radius: 11px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .embed-svg .g-pause, .embed-svg .g-play, .embed-svg rect, .effort-stop, .effort-thumb, .clear-missing-stat .stat-ic, .sweep-svg .g-sweep { transition: none !important; animation: none !important; scale: 1 !important; }
+  .embed-svg .g-pause, .embed-svg .g-play, .embed-svg rect, .effort-stop, .effort-thumb, .clear-missing-stat .stat-ic, .sweep-svg .g-sweep, .skills-sync-stat .stat-ic, .skills-sync-ic { transition: none !important; animation: none !important; scale: 1 !important; rotate: 0deg !important; }
 }
 .own-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .stat.clear-missing-stat { gap: 6px; padding-right: 10px; cursor: pointer; font-variant-numeric: tabular-nums;
@@ -338,6 +338,19 @@ button.stat.clear-missing-stat:active:not(:disabled) { scale: 0.96; }
 button.stat.clear-missing-stat.busy .g-sweep { animation: sweep-brush 620ms var(--ease) infinite; }
 @keyframes sweep-brush { 0%, 100% { rotate: 0deg; } 50% { rotate: -18deg; translate: -1.5px 0; } }
 .clear-missing-count { font-size: var(--t-s); font-weight: 600; }
+.stat.skills-sync-stat { gap: 6px; padding-right: 10px; cursor: pointer; font-variant-numeric: tabular-nums;
+  transition: color var(--fast) var(--ease), border-color var(--fast) var(--ease), scale 220ms var(--spring); }
+.stat.skills-sync-stat .stat-ic { transition: color var(--fast) var(--ease), background-color var(--fast) var(--ease), scale 260ms var(--spring); }
+.skills-sync-ic { transition: rotate 320ms var(--spring); }
+button.stat.skills-sync-stat:hover:not(:disabled),
+button.stat.skills-sync-stat:focus-visible { border-color: var(--acc); color: var(--text); }
+button.stat.skills-sync-stat:hover:not(:disabled) .stat-ic,
+button.stat.skills-sync-stat:focus-visible .stat-ic { color: var(--acc-ink); background: var(--acc); scale: 1.06; }
+button.stat.skills-sync-stat:hover:not(:disabled) .skills-sync-ic,
+button.stat.skills-sync-stat:focus-visible .skills-sync-ic { rotate: 180deg; }
+button.stat.skills-sync-stat:active:not(:disabled) { scale: 0.96; }
+button.stat.skills-sync-stat.busy .skills-sync-ic { animation: spin 750ms linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
 .docs.used { --cols: minmax(150px, 1.4fr) 90px minmax(130px, 1fr) 90px 70px 80px 70px; }
 /* Library: compact rows capped to a readable width, grouped by language. */
 .library .lib-group { max-width: 1100px; }

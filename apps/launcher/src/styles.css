@@ -445,6 +445,12 @@ code.cmd { font-family: var(--f-mono); font-size: var(--t-s); color: var(--text)
 .policy { padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--line)); background: var(--raise);
   border-radius: var(--r-ctl);
   color: var(--mute); line-height: 20px; max-width: 60ch; }
+.skills-prereq { padding: 10px 14px; border: 1px solid color-mix(in srgb, var(--warn) 55%, var(--line)); background: var(--raise);
+  border-radius: var(--r-ctl); display: flex; flex-direction: column; gap: 6px; max-width: 68ch; }
+.skills-themes { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.theme-chip { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 7px; font-size: var(--t-xs);
+  color: var(--text); background: var(--raise); border: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+.skills-sync-wrap { margin-left: auto; }
 .confirm { display: flex; flex-direction: column; gap: 4px; padding: 12px 16px; margin: 4px 0 2px; border: 1px solid var(--warn);
   border-radius: var(--r-ctl); background: var(--raise); max-width: 68ch; }
 .confirm p { color: var(--text); max-width: 60ch; }

@@ -321,7 +321,12 @@ const leanProseOpt = {
   gain: "Reply prose level when memory.lean_rules is on (off = code rules only; lite, full or ultra for chat replies; always off for docs, commits, PR bodies and user-facing text)",
   cost: "Stronger compression shortens chat replies only (output is a small share of billed cost); never applied to durable text",
 };
-const options = (o = {}, gpu = {}, lean = {}) => ({ options: [{ key: "memory.enabled", value: true }, { ...rewrite, ...o },
+const skillsOpt = {
+  key: "memory.skills", default: false, value: false, locked: false, reason: null, source: "default", range: null,
+  gain: "Each prompt may get up to 2 skills from the themes you indexed (`footnote skills index`), extracting the task sentence (skipping pasted logs and code) and matching by meaning (`dense_cosine >= 0.65` when resident models are loaded) or 40% topic-word coverage otherwise",
+  cost: "Held-out at 100 skills: 88.9% right lexical / 94.4% right hybrid, 2.8% wrong, 0% on plain prompts (BENCHMARKS.md); a few ms per theme per prompt",
+};
+const options = (o = {}, gpu = {}, lean = {}, sk = {}) => ({ options: [{ key: "memory.enabled", value: true }, { ...skillsOpt, ...sk }, { ...rewrite, ...o },
   { key: "memory.resident", value: true, locked: false }, { key: "memory.idle_seconds", value: 1800, locked: false },
   { key: "library.embed_paused", value: false, locked: false }, { key: "library.embed_effort", value: "medium", locked: false, choices: ["low", "medium", "high"] }, { key: "library.auto_docs", value: true, locked: false },
   { key: "library.embed_gpu", default: false, value: false, locked: false, reason: null, source: "default", ...gpu },
@@ -450,7 +455,9 @@ export const fixtures = {
     "gpu disable": { enabled: false, removed: true, restart_required: false },
     "gpu restart": { stopped: 0, removed_pending_addon: false, resumed_docs: false },
     jobs: { jobs: [], total: 0, hidden: 0 },
-    "memory-review": review(pending), "skills approve": {}, "skills reject": {}, "memory-restore": {}, forget: {},
+    "memory-review": review(pending), "skills list": { themes: [{ theme: "agents", skills: 25 }, { theme: "claude-codex", skills: 18 }], agent: [], detected: [{ theme: "agents", skills: 25, indexed: true, folders: [] }] },
+    "skills sync": { themes: [{ theme: "agents", skills: 25 }, { theme: "claude-codex", skills: 18 }], synced: [], skipped_themes: [], agent: [], detected: [] },
+    "skills approve": {}, "skills reject": {}, "memory-restore": {}, forget: {},
     corpora,
     "memory-list": { total: 6, scopes: [{ scope: "atlas-api", memories: 3 }, { scope: "global", memories: 2 }, { scope: "harbor-web", memories: 1 },
       ...["ledger-sync", "old-prototype", "design-notes", "site", "infra", "mobile-app", "data-pipeline", "billing", "docs-portal",
@@ -543,7 +550,9 @@ export const fixtures = {
       { locked: true, source: "policy", reason: "agents may not write instructions for other agents on managed laptops" },
       { locked: true, source: "policy", reason: "managed laptops keep the GPU free" },
       { locked: true, source: "policy", reason: "managed laptops keep experimental Lean B rules off" },
+      { locked: true, source: "policy", reason: "managed laptops disable skill suggestions" },
     ),
+    "skills list": { themes: [], agent: [], detected: [] },
     "memory-review": review([]),
     "find --": { query: "zebra", products: [
       { product: "memory", state: "nothing_found", results: [] },
@@ -575,7 +584,7 @@ export const fixtures = {
     usage: { ...usage, totals: Object.fromEntries(Object.keys(usage.totals).map((k) => [k, 0])), by_day: [], by_model: [], by_agent: [],
       measured_savings: { source: "Footnote Lean (usage/lean.jsonl)", total_saved_bytes: 0, total_saved_tokens_estimate: 0, shell: { commands: 0, before_bytes: 0, after_bytes: 0, saved_bytes: 0, saved_tokens_estimate: 0, saved_share: 0, handles_stored: 0, handles_retrieved: 0, miss_rate: 0, by_family: [], by_day: [] }, footnote: { calls: 0, saved_bytes: 0, saved_tokens_estimate: 0 } } },
     "models list": { ...models, models: models.models.filter((m) => !m.imported).map((m) => ({ ...m, installed: false, used_by_memory: false, bytes: undefined })) },
-    options: options({ value: true, source: "user" }), "memory-review": review([]), "config set": {},
+    options: options({ value: true, source: "user" }), "memory-review": review([]), "skills list": { themes: [], agent: [], detected: [{ theme: "agents", skills: 12, indexed: false, folders: [] }] }, "skills sync": { themes: [{ theme: "agents", skills: 12 }], synced: [{ theme: "agents", skills: 12 }], skipped_themes: [], agent: [], detected: [] }, "config set": {},
     corpora: { corpora: [] }, "docs list": { docs: [] }, jobs: { jobs: [], total: 0, hidden: 0 },
     "find --": { query: "pagination", products: [
       { product: "memory", state: "empty", results: [] },

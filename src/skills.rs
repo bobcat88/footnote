@@ -87,15 +87,16 @@ pub(crate) fn file_stem(name: &str) -> String {
         .collect()
 }
 
-/// `footnote skills index <theme> <folders>`: every SKILL.md under the folders, the first of each name kept.
-pub fn index(state: &Path, theme: &str, folders: &[PathBuf]) -> Result<Value> {
-    check_theme(theme)?;
+fn collect_skill_entries(folders: &[PathBuf]) -> Result<(Map<String, Value>, usize)> {
     let mut found: Map<String, Value> = Map::new();
     let mut skipped = 0;
     for folder in folders {
         ensure!(folder.is_dir(), "{} is not a folder", folder.display());
         for e in walkdir::WalkDir::new(folder)
             .into_iter()
+            .filter_entry(|e| {
+                e.depth() == 0 || !e.file_name().to_str().is_some_and(|n| n.starts_with('.'))
+            })
             .filter_map(Result::ok)
         {
             if e.file_name() != "SKILL.md" {
@@ -118,6 +119,21 @@ pub fn index(state: &Path, theme: &str, folders: &[PathBuf]) -> Result<Value> {
             }
         }
     }
+    Ok((found, skipped))
+}
+
+fn count_skills_in(folders: &[PathBuf]) -> usize {
+    let existing: Vec<PathBuf> = folders.iter().filter(|p| p.is_dir()).cloned().collect();
+    if existing.is_empty() {
+        return 0;
+    }
+    collect_skill_entries(&existing).map_or(0, |(found, _)| found.len())
+}
+
+/// `footnote skills index <theme> <folders>`: every SKILL.md under the folders, the first of each name kept.
+pub fn index(state: &Path, theme: &str, folders: &[PathBuf]) -> Result<Value> {
+    check_theme(theme)?;
+    let (found, skipped) = collect_skill_entries(folders)?;
     ensure!(
         !found.is_empty(),
         "no SKILL.md with a name and a description under those folders"
@@ -205,13 +221,148 @@ pub(crate) fn clear_index(state: &Path, theme: &str) -> Result<()> {
     Ok(())
 }
 
-/// `footnote skills list`: the themes switched on and their size.
-pub fn list(state: &Path) -> Result<Value> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetectedTheme {
+    pub theme: String,
+    pub folders: Vec<PathBuf>,
+    pub skills: usize,
+}
+
+fn user_home() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+}
+
+/// Discover standard local agent skill directories under `home`.
+pub fn discover_in(home: &Path) -> Vec<DetectedTheme> {
+    let mut detected = Vec::new();
+    let claude = home.join(".claude").join("skills");
+    let codex = home.join(".codex").join("skills");
+    let cc_folders: Vec<PathBuf> = [claude.clone(), codex.clone()]
+        .into_iter()
+        .filter(|p| p.is_dir())
+        .collect();
+    if !cc_folders.is_empty() {
+        let combined = count_skills_in(&cc_folders);
+        if combined > 0 && combined <= MAX_SKILLS {
+            detected.push(DetectedTheme {
+                theme: "claude-codex".into(),
+                folders: cc_folders,
+                skills: combined,
+            });
+        } else if combined > MAX_SKILLS {
+            for (theme, dir_path) in [("claude", claude), ("codex", codex)] {
+                if dir_path.is_dir() {
+                    let count = count_skills_in(std::slice::from_ref(&dir_path));
+                    if count > 0 {
+                        detected.push(DetectedTheme {
+                            theme: theme.into(),
+                            folders: vec![dir_path],
+                            skills: count,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let agents = home.join(".agents").join("skills");
+    if agents.is_dir() {
+        let count = count_skills_in(std::slice::from_ref(&agents));
+        if count > 0 {
+            detected.push(DetectedTheme {
+                theme: "agents".into(),
+                folders: vec![agents],
+                skills: count,
+            });
+        }
+    }
+
+    let mut agy_folders = Vec::new();
+    for cand in [
+        home.join(".gemini").join("config").join("skills"),
+        home.join(".gemini").join("antigravity").join("skills"),
+    ] {
+        if cand.is_dir() {
+            agy_folders.push(cand);
+        }
+    }
+    let providers = home.join(".t3/userdata/providers/antigravity");
+    if let Ok(entries) = fs::read_dir(providers) {
+        let mut extra: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path().join("config").join("skills"))
+            .filter(|p| p.is_dir())
+            .collect();
+        extra.sort();
+        agy_folders.extend(extra);
+    }
+    if !agy_folders.is_empty() {
+        let count = count_skills_in(&agy_folders);
+        if count > 0 {
+            detected.push(DetectedTheme {
+                theme: "antigravity".into(),
+                folders: agy_folders,
+                skills: count,
+            });
+        }
+    }
+    detected
+}
+
+pub fn discover_local_folders() -> Vec<DetectedTheme> {
+    user_home().map_or_else(Vec::new, |h| discover_in(&h))
+}
+
+fn list_with_detected(state: &Path, detected_list: &[DetectedTheme]) -> Value {
     let mut themes = vec![];
+    let mut indexed_names = std::collections::HashSet::new();
     for (theme, map) in themes_on(state) {
+        indexed_names.insert(theme.clone());
         themes.push(json!({"theme": theme, "skills": map.len()}));
     }
-    Ok(json!({"themes": themes, "agent": crate::agent_skills::list(state)}))
+    let detected: Vec<Value> = detected_list
+        .iter()
+        .map(|d| {
+            json!({
+                "theme": d.theme,
+                "skills": d.skills,
+                "indexed": indexed_names.contains(&d.theme),
+                "folders": d.folders,
+            })
+        })
+        .collect();
+    json!({"themes": themes, "agent": crate::agent_skills::list(state), "detected": detected})
+}
+
+/// `footnote skills list`: the themes switched on, agent layer skills, and detected local folders.
+pub fn list(state: &Path) -> Result<Value> {
+    Ok(list_with_detected(state, &discover_local_folders()))
+}
+
+pub fn sync_with(state: &Path, detected: &[DetectedTheme]) -> Result<Value> {
+    let mut synced = Vec::new();
+    let mut skipped_themes = Vec::new();
+    for d in detected {
+        if d.skills == 0 {
+            continue;
+        }
+        if d.skills > MAX_SKILLS {
+            skipped_themes.push(json!({"theme": d.theme, "skills": d.skills, "limit": MAX_SKILLS}));
+            continue;
+        }
+        synced.push(index(state, &d.theme, &d.folders)?);
+    }
+    let mut out = list_with_detected(state, detected);
+    out["synced"] = json!(synced);
+    out["skipped_themes"] = json!(skipped_themes);
+    Ok(out)
+}
+
+/// `footnote skills sync`: discover local agent skill folders and refresh their theme indexes.
+pub fn sync(state: &Path) -> Result<Value> {
+    sync_with(state, &discover_local_folders())
 }
 
 /// `footnote skills remove <theme>`: deletes the theme's index and documents (never the skills themselves).
@@ -776,5 +927,45 @@ mod tests {
         );
         assert_eq!(picked.len(), 1);
         assert_eq!(picked[0]["name"], "css-fade");
+    }
+
+    #[test]
+    fn discover_and_sync_skip_hidden_dirs_and_group_local_folders() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("home");
+        let state = t.path().join("state");
+        let write_skill = |base: &Path, name: &str| {
+            let dir = base.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: Help with {name}.\n---\n"),
+            )
+            .unwrap();
+        };
+        write_skill(&home.join(".claude/skills"), "ui-review");
+        // Hidden .replaced-* dirs must be ignored completely.
+        write_skill(&home.join(".claude/skills/.replaced-123"), "stale-skill");
+        write_skill(&home.join(".codex/skills"), "rust-perf");
+        write_skill(&home.join(".agents/skills"), "cloud-deploy");
+        write_skill(
+            &home.join(".t3/userdata/providers/antigravity/prof1/config/skills"),
+            "agy-helper",
+        );
+
+        let detected = discover_in(&home);
+        let names: Vec<&str> = detected.iter().map(|d| d.theme.as_str()).collect();
+        assert_eq!(names, ["claude-codex", "agents", "antigravity"]);
+        assert_eq!(detected[0].skills, 2);
+
+        let before = list_with_detected(&state, &detected);
+        assert_eq!(before["themes"].as_array().unwrap().len(), 0);
+        assert_eq!(before["detected"].as_array().unwrap().len(), 3);
+        assert_eq!(before["detected"][0]["indexed"], false);
+
+        let after = sync_with(&state, &detected).unwrap();
+        assert_eq!(after["synced"].as_array().unwrap().len(), 3);
+        assert_eq!(after["themes"].as_array().unwrap().len(), 3);
+        assert_eq!(after["detected"][0]["indexed"], true);
     }
 }
