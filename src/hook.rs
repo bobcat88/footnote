@@ -340,6 +340,9 @@ struct Session {
     /// turn's prompt so tool-loop steps only count and recall once; cleared when the turn finishes. Hash only, never text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     turn_prompt_hash: Option<String>,
+    /// Short SHA-256 prefix of the last seen git worktree/branch/base state (#88). Hash only, never branch names or paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branch_hash: Option<String>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -647,20 +650,185 @@ fn changed_hint(status: &str, touched: &[String]) -> String {
     )
 }
 
-/// What `project_of` and `primary_root` need from a repository.
+/// Parsed `HEAD` state of a checkout or linked worktree, read directly from `<git_dir>/HEAD` (#88).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HeadState {
+    Branch(String),
+    Ref(String),
+    Detached(String),
+}
+
+impl HeadState {
+    fn label(&self) -> String {
+        match self {
+            Self::Branch(b) => format!("branch:{b}"),
+            Self::Ref(r) => format!("ref:{r}"),
+            Self::Detached(sha) => format!("detached:{sha}"),
+        }
+    }
+
+    fn display_name(&self) -> Option<&str> {
+        match self {
+            Self::Branch(b) => Some(b.as_str()),
+            Self::Ref(_) | Self::Detached(_) => None,
+        }
+    }
+}
+
+/// What `project_of`, `primary_root`, and branch context cues (#88) need from a repository.
 struct RepoFacts {
     /// The primary checkout: the repository's folder, or for a linked worktree the folder holding the shared `.git`.
     main_root: PathBuf,
+    /// The current checkout root (same as `main_root` for the main checkout, or the linked worktree's folder).
+    worktree_root: PathBuf,
+    /// This checkout's own git directory (`.git` for main checkout, `.git/worktrees/<name>` for linked worktree).
+    git_dir: PathBuf,
+    /// Current `HEAD` state read directly from `<git_dir>/HEAD`.
+    head: HeadState,
+    /// Resolved commit SHA of `HEAD` (loose ref or `packed-refs`), when present.
+    head_oid: Option<String>,
+    /// Detected base branch ref (e.g. `refs/remotes/origin/main`, `refs/heads/main`, `refs/heads/master`), when present.
+    base_ref: Option<String>,
+    /// Resolved commit SHA of `base_ref`, when present.
+    base_oid: Option<String>,
     /// The first `remote.origin.url`, when the repository has one.
     origin: Option<String>,
+    /// Whether `<common_dir>/config` defines any `[filter ...]` section (fail-closed guard for working-tree status).
+    has_repo_filter: bool,
+}
+
+impl RepoFacts {
+    /// Deterministic, privacy-safe fingerprint of `(git_dir, HEAD branch/detached, base ref)` (#88).
+    /// Changes on branch switch or worktree switch; stays stable across normal commits on the same branch.
+    fn branch_context_hash(&self) -> String {
+        let key = format!(
+            "{}\0{}\0{}",
+            self.git_dir.to_string_lossy(),
+            self.head.label(),
+            self.base_ref.as_deref().unwrap_or("")
+        );
+        footnote_core::hash(key.as_bytes())[..16].to_string()
+    }
 }
 
 enum Repo {
-    Read(RepoFacts),
+    Read(Box<RepoFacts>),
     /// No repository at or above the folder.
     Absent,
     /// Anything out of the ordinary: git answers, as it did for every folder before.
     AskGit,
+}
+
+fn is_valid_oid(s: &str) -> bool {
+    (40..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_safe_ref_name(r: &str) -> bool {
+    r.starts_with("refs/")
+        && !r.contains("..")
+        && !r.contains('\\')
+        && !r.ends_with('/')
+        && !r.chars().any(char::is_control)
+}
+
+fn parse_head(git_dir: &Path) -> Option<HeadState> {
+    let head = git_dir.join("HEAD");
+    if footnote_core::is_link(&head) || !fs::symlink_metadata(&head).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let text = small_text(&head, 256)?;
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed.strip_prefix("ref:") {
+        let target = rest.trim();
+        if !is_safe_ref_name(target) {
+            return None;
+        }
+        if let Some(branch) = target.strip_prefix("refs/heads/")
+            && !branch.is_empty()
+        {
+            return Some(HeadState::Branch(branch.to_string()));
+        }
+        return Some(HeadState::Ref(target.to_string()));
+    }
+    is_valid_oid(trimmed).then(|| HeadState::Detached(trimmed.to_ascii_lowercase()))
+}
+
+fn packed_ref_oid(common_dir: &Path, ref_name: &str) -> Option<String> {
+    use std::io::{BufRead, BufReader};
+    let file = open_no_follow(&common_dir.join("packed-refs"))?;
+    let mut reader = BufReader::new(file.take(4 * 1024 * 1024));
+    let mut line = String::new();
+    while reader.read_line(&mut line).ok()? > 0 {
+        let trimmed = line.trim();
+        if !trimmed.is_empty()
+            && !trimmed.starts_with(['#', '^'])
+            && let Some((oid, name)) = trimmed.split_once(' ')
+            && name.trim() == ref_name
+            && is_valid_oid(oid)
+        {
+            return Some(oid.to_ascii_lowercase());
+        }
+        line.clear();
+    }
+    None
+}
+
+fn resolve_ref_oid(common_dir: &Path, git_dir: &Path, ref_name: &str) -> Option<String> {
+    let mut current = ref_name.to_string();
+    for _ in 0..4 {
+        if !is_safe_ref_name(&current) {
+            return None;
+        }
+        let rel = normalize_git_rel(&current);
+        let loose = if git_dir != common_dir {
+            small_text(&git_dir.join(&rel), 256).or_else(|| small_text(&common_dir.join(&rel), 256))
+        } else {
+            small_text(&common_dir.join(&rel), 256)
+        };
+        if let Some(text) = loose {
+            let trimmed = text.trim();
+            if let Some(target) = trimmed.strip_prefix("ref:") {
+                current = target.trim().to_string();
+                continue;
+            }
+            return is_valid_oid(trimmed).then(|| trimmed.to_ascii_lowercase());
+        }
+        return packed_ref_oid(common_dir, &current);
+    }
+    None
+}
+
+fn detect_base_ref(common_dir: &Path, git_dir: &Path) -> Option<(String, String)> {
+    let mut candidates: Vec<String> = Vec::with_capacity(6);
+    if let Some(origin_head) = small_text(
+        &common_dir.join(normalize_git_rel("refs/remotes/origin/HEAD")),
+        256,
+    ) && let Some(target) = origin_head.trim().strip_prefix("ref:").map(str::trim)
+        && is_safe_ref_name(target)
+    {
+        candidates.push(target.to_string());
+        if let Some(name) = target.strip_prefix("refs/remotes/origin/")
+            && !name.is_empty()
+        {
+            candidates.push(format!("refs/heads/{name}"));
+        }
+    }
+    for fallback in [
+        "refs/remotes/origin/main",
+        "refs/heads/main",
+        "refs/remotes/origin/master",
+        "refs/heads/master",
+    ] {
+        if !candidates.iter().any(|c| c == fallback) {
+            candidates.push(fallback.to_string());
+        }
+    }
+    for cand in candidates {
+        if let Some(oid) = resolve_ref_oid(common_dir, git_dir, &cand) {
+            return Some((cand, oid));
+        }
+    }
+    None
 }
 
 fn strip_verbatim(p: PathBuf) -> PathBuf {
@@ -756,17 +924,6 @@ fn read_repo(cwd: &str) -> Repo {
             && objects.is_dir()
             && refs.is_dir()
     };
-    let head_is_valid = |git_dir: &Path| {
-        let head = git_dir.join("HEAD");
-        !footnote_core::is_link(&head)
-            && fs::symlink_metadata(&head).is_ok_and(|m| m.is_file())
-            && small_text(&head, 256).is_some_and(|text| {
-                let text = text.trim();
-                text.strip_prefix("ref:")
-                    .is_some_and(|target| target.trim_start().starts_with("refs/"))
-                    || (text.len() >= 40 && text.bytes().all(|b| b.is_ascii_hexdigit()))
-            })
-    };
     for dir in start.ancestors() {
         // Git stops looking where the filesystem `cwd` is on ends (a mount point, `/mnt/c` in WSL).
         #[cfg(unix)]
@@ -790,14 +947,16 @@ fn read_repo(cwd: &str) -> Repo {
         if footnote_core::is_link(&dot_git) {
             return Repo::AskGit;
         }
-        let (common, main_root) = if entry.is_dir() {
-            if !head_is_valid(&dot_git)
-                || !holds_objects(&dot_git)
-                || dot_git.join("commondir").exists()
-            {
+        let (worktree_root, git_dir, common_dir, main_root, head) = if entry.is_dir() {
+            let Some(head) = parse_head(&dot_git) else {
+                return Repo::AskGit;
+            };
+            if !holds_objects(&dot_git) || dot_git.join("commondir").exists() {
                 return Repo::AskGit;
             }
-            (dot_git, strip_verbatim(dir.to_path_buf()))
+            let root = strip_verbatim(dir.to_path_buf());
+            let git_dir = strip_verbatim(dot_git);
+            (root.clone(), git_dir.clone(), git_dir, root, head)
         } else if entry.is_file() {
             // A linked worktree: `.git` names its own git directory, whose `commondir` names the shared one. Without a
             // `commondir` it is a submodule or a separate git directory, whose work tree only its config knows.
@@ -820,27 +979,56 @@ fn read_repo(cwd: &str) -> Repo {
             }) else {
                 return Repo::AskGit;
             };
+            let Some(head) = parse_head(&git_dir) else {
+                return Repo::AskGit;
+            };
             let main_root = common.parent().map(|p| strip_verbatim(p.to_path_buf()));
             match main_root {
                 Some(main_root)
                     if common.file_name().is_some_and(|name| name == ".git")
-                        && head_is_valid(&git_dir)
                         && holds_objects(&common) =>
                 {
-                    (common, main_root)
+                    (
+                        strip_verbatim(dir.to_path_buf()),
+                        strip_verbatim(git_dir),
+                        strip_verbatim(common),
+                        main_root,
+                        head,
+                    )
                 }
                 _ => return Repo::AskGit,
             }
         } else {
             return Repo::AskGit;
         };
-        return match small_text(&common.join("config"), 64 * 1024)
+        let Some((origin, has_repo_filter)) = small_text(&common_dir.join("config"), 64 * 1024)
             .as_deref()
-            .and_then(origin_in_config)
-        {
-            Some(origin) => Repo::Read(RepoFacts { main_root, origin }),
-            None => Repo::AskGit,
+            .and_then(config_in_repo)
+        else {
+            return Repo::AskGit;
         };
+        let head_oid = match &head {
+            HeadState::Detached(sha) => Some(sha.clone()),
+            HeadState::Branch(b) => {
+                resolve_ref_oid(&common_dir, &git_dir, &format!("refs/heads/{b}"))
+            }
+            HeadState::Ref(r) => resolve_ref_oid(&common_dir, &git_dir, r),
+        };
+        let (base_ref, base_oid) = match detect_base_ref(&common_dir, &git_dir) {
+            Some((r, oid)) => (Some(r), Some(oid)),
+            None => (None, None),
+        };
+        return Repo::Read(Box::new(RepoFacts {
+            main_root,
+            worktree_root,
+            git_dir,
+            head,
+            head_oid,
+            base_ref,
+            base_oid,
+            origin,
+            has_repo_filter,
+        }));
     }
     Repo::Absent
 }
@@ -858,7 +1046,12 @@ fn small_text(path: &Path, limit: u64) -> Option<String> {
 /// The first `remote.origin.url` of a repository's `config`: `Some(None)` when it has none, and `None` when only git can
 /// tell. That is a config that includes other files, rewrites URLs (`url.<base>.insteadOf`), moves the work tree, or is
 /// written in a form this reader does not follow (quotes, escapes, continued lines, a key beside its section header).
+#[cfg(test)]
 fn origin_in_config(config: &str) -> Option<Option<String>> {
+    config_in_repo(config).map(|(origin, _)| origin)
+}
+
+fn config_in_repo(config: &str) -> Option<(Option<String>, bool)> {
     #[derive(PartialEq)]
     enum Section {
         Origin,
@@ -868,6 +1061,7 @@ fn origin_in_config(config: &str) -> Option<Option<String>> {
     }
     let mut section = Section::Other;
     let mut origin = None;
+    let mut has_repo_filter = false;
     for line in config.lines().map(str::trim) {
         if line.is_empty() || line.starts_with(['#', ';']) {
             continue;
@@ -885,7 +1079,11 @@ fn origin_in_config(config: &str) -> Option<Option<String>> {
                 .trim()
                 .split_once(char::is_whitespace)
                 .unwrap_or((header.trim(), ""));
-            section = match name.to_ascii_lowercase().as_str() {
+            let lower = name.to_ascii_lowercase();
+            if lower == "filter" {
+                has_repo_filter = true;
+            }
+            section = match lower.as_str() {
                 "include" | "includeif" | "url" => return None,
                 // The older `[section.subsection]` spelling.
                 name if name.contains('.') => return None,
@@ -921,7 +1119,7 @@ fn origin_in_config(config: &str) -> Option<Option<String>> {
             origin.get_or_insert_with(|| url.to_owned());
         }
     }
-    Some(origin)
+    Some((origin, has_repo_filter))
 }
 
 /// The repository name a remote URL ends with, lowercased: `git@host:org/Repo.git` is `repo`.
@@ -940,17 +1138,21 @@ fn folder_name(path: &Path) -> String {
     crate::memory::project_scope(&name)
 }
 
-/// Resolve the agent's scope from the origin name, primary checkout, or working directory.
-pub(crate) fn project_of(cwd: &str) -> String {
-    match read_repo(cwd) {
-        Repo::Read(repo) => {
-            let name = repo.origin.as_deref().map(name_in_remote);
+fn project_of_repo(cwd: &str, repo: &Repo) -> String {
+    match repo {
+        Repo::Read(facts) => {
+            let name = facts.origin.as_deref().map(name_in_remote);
             name.filter(|name| !name.is_empty())
-                .unwrap_or_else(|| folder_name(&repo.main_root))
+                .unwrap_or_else(|| folder_name(&facts.main_root))
         }
         Repo::Absent => folder_name(Path::new(cwd)),
         Repo::AskGit => project_from_git(cwd),
     }
+}
+
+/// Resolve the agent's scope from the origin name, primary checkout, or working directory.
+pub(crate) fn project_of(cwd: &str) -> String {
+    project_of_repo(cwd, &read_repo(cwd))
 }
 
 fn project_from_git(cwd: &str) -> String {
@@ -961,13 +1163,18 @@ fn project_from_git(cwd: &str) -> String {
     folder_name(Path::new(&primary_root_from_git(cwd)))
 }
 
-/// Map a linked worktree to its primary checkout.
-fn primary_root(cwd: &str) -> String {
-    match read_repo(cwd) {
-        Repo::Read(repo) => repo.main_root.to_string_lossy().into_owned(),
+fn primary_root_of_repo(cwd: &str, repo: &Repo) -> String {
+    match repo {
+        Repo::Read(facts) => facts.main_root.to_string_lossy().into_owned(),
         Repo::Absent => cwd.to_owned(),
         Repo::AskGit => primary_root_from_git(cwd),
     }
+}
+
+/// Map a linked worktree to its primary checkout.
+#[cfg(test)]
+fn primary_root(cwd: &str) -> String {
+    primary_root_of_repo(cwd, &read_repo(cwd))
 }
 
 /// The first entry of `git worktree list` is the primary worktree.
@@ -1008,6 +1215,11 @@ pub(crate) fn git(cwd: &str, args: &[&str]) -> String {
 /// Exit code and trimmed stdout of one bounded, hardened git query (`footnote_core::git_command`); `None` when git cannot
 /// be started, times out, or prints something other than UTF-8.
 fn git_run(cwd: &str, args: &[&str], timeout: Duration) -> Option<(Option<i32>, String)> {
+    git_run_raw(cwd, args, timeout).map(|(code, out)| (code, out.trim().to_string()))
+}
+
+/// Exit code and untrimmed UTF-8 stdout of one bounded, hardened git query (preserves leading spaces and NUL delimiters).
+fn git_run_raw(cwd: &str, args: &[&str], timeout: Duration) -> Option<(Option<i32>, String)> {
     (|| -> Result<Option<(Option<i32>, String)>> {
         let mut child = hidden(
             footnote_core::git_command(Path::new(cwd))
@@ -1030,10 +1242,7 @@ fn git_run(cwd: &str, args: &[&str], timeout: Duration) -> Option<(Option<i32>, 
             return Ok(None);
         };
         let out = reader.join().unwrap_or_default();
-        Ok(Some((
-            status.code(),
-            String::from_utf8(out)?.trim().to_string(),
-        )))
+        Ok(Some((status.code(), String::from_utf8(out)?)))
     })()
     .ok()
     .flatten()
@@ -2717,6 +2926,485 @@ fn handle_pre_tool_use(
     Ok(lean_out)
 }
 
+const BRANCH_CUE_LIMIT: usize = 4;
+const BRANCH_CUE_MAX_CHARS: usize = 900;
+const BRANCH_CUE_MIN_BUDGET: usize = 80;
+const BRANCH_CUE_MAX_ANCHORS: usize = 64;
+
+fn has_memory_tag(m: &Value, tag: &str) -> bool {
+    m["tags"]
+        .as_array()
+        .is_some_and(|tags| tags.iter().any(|t| t.as_str() == Some(tag)))
+}
+
+/// Extract `#NNN` issue anchors (2-6 digits) from a branch name (e.g. `feat/branch-cue-88` -> `#88`),
+/// skipping `YYYY-MM-DD` date triplets so release/date branches inject zero false positives (#88).
+fn branch_issue_anchors(head: &HeadState) -> Vec<String> {
+    let HeadState::Branch(branch) = head else {
+        return vec![];
+    };
+    let parts: Vec<&str> = branch
+        .split(['/', '-', '_'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    let is_num = |s: &str, lo: u32, hi: u32| -> bool {
+        s.bytes().all(|b| b.is_ascii_digit())
+            && s.parse::<u32>().is_ok_and(|n| (lo..=hi).contains(&n))
+    };
+    let mut skip = vec![false; parts.len()];
+    for i in 0..parts.len().saturating_sub(2) {
+        if parts[i].len() == 4
+            && parts[i + 1].len() == 2
+            && parts[i + 2].len() == 2
+            && is_num(parts[i], 1900, 2100)
+            && is_num(parts[i + 1], 1, 12)
+            && is_num(parts[i + 2], 1, 31)
+        {
+            skip[i] = true;
+            skip[i + 1] = true;
+            skip[i + 2] = true;
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    for (idx, part) in parts.iter().enumerate() {
+        if skip[idx] {
+            continue;
+        }
+        let digits = part.strip_prefix('#').unwrap_or(part);
+        if (2..=6).contains(&digits.len())
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && digits.bytes().any(|b| b != b'0')
+            && let Some(a) = footnote_memory::anchor(&format!("#{digits}"))
+        {
+            out.insert(a);
+            if out.len() >= 8 {
+                break;
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// Parse `git status --porcelain=v1 -z` NUL-delimited records into repo-relative file paths.
+fn parse_porcelain_z(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut iter = raw.split('\0');
+    while let Some(entry) = iter.next() {
+        let bytes = entry.as_bytes();
+        if bytes.len() <= 3 || bytes[2] != b' ' {
+            continue;
+        }
+        let (x, y) = (bytes[0], bytes[1]);
+        let path = &entry[3..];
+        if !path.is_empty() && !path.ends_with('/') {
+            out.push(path.to_string());
+        }
+        if (matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C'))
+            && let Some(orig) = iter.next()
+            && !orig.is_empty()
+            && !orig.ends_with('/')
+        {
+            out.push(orig.to_string());
+        }
+    }
+    out
+}
+
+/// Collect normalized file paths changed on the current branch relative to its base (plus working-tree diff)
+/// and any `#NNN` issue anchors in the branch name (#88).
+fn branch_changed_anchors(repo: &RepoFacts) -> Vec<String> {
+    let mut anchors = std::collections::BTreeSet::new();
+    for issue in branch_issue_anchors(&repo.head) {
+        anchors.insert(issue);
+    }
+    let worktree = repo.worktree_root.to_string_lossy();
+    // 1. Committed branch diff vs merge-base with detected base branch (skipped when HEAD == base).
+    if let (Some(base), Some(head)) = (repo.base_oid.as_deref(), repo.head_oid.as_deref())
+        && base != head
+        && is_valid_oid(base)
+        && is_valid_oid(head)
+    {
+        let range = format!("{base}...{head}");
+        if let Some((Some(0), out)) = git_run_raw(
+            &worktree,
+            &[
+                "-c",
+                "diff.relative=false",
+                "diff",
+                "--name-only",
+                "-z",
+                "--no-ext-diff",
+                "--no-textconv",
+                &range,
+            ],
+            Duration::from_millis(800),
+        ) {
+            for raw in out.split('\0') {
+                if !raw.is_empty()
+                    && !raw.ends_with('/')
+                    && let Some(a) = footnote_memory::anchor(raw)
+                {
+                    anchors.insert(a);
+                }
+            }
+        }
+    }
+    // 2. Working-tree diff (staged + unstaged + untracked). Fail closed for working-tree status when
+    // the repository defines its own `[filter ...]` driver (#392), falling back to staged tree diff only.
+    if !repo.has_repo_filter {
+        if let Some((Some(0), out)) = git_run_raw(
+            &worktree,
+            &[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--ignore-submodules=all",
+                "--untracked-files=normal",
+            ],
+            Duration::from_millis(500),
+        ) {
+            for raw in parse_porcelain_z(&out) {
+                if let Some(a) = footnote_memory::anchor(&raw) {
+                    anchors.insert(a);
+                }
+            }
+        }
+    } else if repo.head_oid.is_some()
+        && let Some((Some(0), out)) = git_run_raw(
+            &worktree,
+            &[
+                "-c",
+                "diff.relative=false",
+                "diff",
+                "--cached",
+                "--name-only",
+                "-z",
+                "--no-ext-diff",
+                "--no-textconv",
+                "HEAD",
+            ],
+            Duration::from_millis(500),
+        )
+    {
+        for raw in out.split('\0') {
+            if !raw.is_empty()
+                && !raw.ends_with('/')
+                && let Some(a) = footnote_memory::anchor(raw)
+            {
+                anchors.insert(a);
+            }
+        }
+    }
+    anchors.into_iter().take(BRANCH_CUE_MAX_ANCHORS).collect()
+}
+
+fn branch_cue_rank(m: &Value) -> u8 {
+    if has_memory_tag(m, "locked") {
+        0
+    } else if has_memory_tag(m, "decision") {
+        1
+    } else if m["kind"].as_str() == Some("fix") {
+        2
+    } else {
+        3
+    }
+}
+
+/// Render branch context memories strictly within `max_chars`, returning `(rendered_text, shown_ids)` (#88).
+fn render_branch_cue(
+    memories: &[Value],
+    title: &str,
+    max_chars: usize,
+    s: &Settings,
+    delivery: Option<&mut Delivery>,
+) -> (String, Vec<i64>) {
+    if memories.is_empty() || max_chars < BRANCH_CUE_MIN_BUDGET {
+        return (String::new(), vec![]);
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut shown_ids: Vec<i64> = Vec::new();
+    let mut noted: Vec<(&Value, String)> = Vec::new();
+    let full_top_k = if s.pointer_packing {
+        s.recall_full_top_k.min(2)
+    } else {
+        BRANCH_CUE_LIMIT
+    };
+    for (idx, m) in memories.iter().take(BRANCH_CUE_LIMIT).enumerate() {
+        let Some(id) = m["id"].as_i64() else {
+            continue;
+        };
+        let text = m["text"].as_str().unwrap_or_default();
+        let by = m["origin"]
+            .as_str()
+            .map_or(String::new(), |o| format!(" · {o}"));
+        let prefix = format!(
+            "- [id {id} · {} · {}{by}] ",
+            m["kind"].as_str().unwrap_or_default(),
+            m["observed_at"].as_str().unwrap_or_default()
+        );
+        let default_cap = if idx < full_top_k { 200 } else { 60 };
+        let build_line = |cap: usize| -> (String, &str) {
+            let cut = text.char_indices().nth(cap).map_or(text.len(), |(i, _)| i);
+            let more = if cut < text.len() { "…" } else { "" };
+            (format!("{prefix}{}{more}", &text[..cut]), &text[..cut])
+        };
+        let (mut line, mut delivered) = build_line(default_cap);
+        let mut trial = lines.clone();
+        trial.push(line.clone());
+        if framed(title, &trial).chars().count() > max_chars {
+            // Try a compact pointer snippet when budget is tight.
+            let mut fit = None;
+            let text_chars = text.chars().count();
+            let mut cap = default_cap.min(text_chars).min(60);
+            while cap >= 40 {
+                let (cand_line, cand_deliv) = build_line(cap);
+                let mut t = lines.clone();
+                t.push(cand_line.clone());
+                if framed(title, &t).chars().count() <= max_chars {
+                    fit = Some((cand_line, cand_deliv));
+                    break;
+                }
+                if cap == 40 {
+                    break;
+                }
+                cap = cap.saturating_sub(10).max(40);
+            }
+            let Some((cand_line, cand_deliv)) = fit else {
+                break;
+            };
+            line = cand_line;
+            delivered = cand_deliv;
+        }
+        lines.push(line);
+        shown_ids.push(id);
+        noted.push((m, delivered.to_string()));
+    }
+    if lines.is_empty() {
+        return (String::new(), vec![]);
+    }
+    if let Some(delivery) = delivery {
+        for (m, delivered) in &noted {
+            delivery.note(m, delivered);
+        }
+    }
+    (framed(title, &lines), shown_ids)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn branch_context_cue(
+    state: &Path,
+    dir: &Path,
+    s: &Settings,
+    db: &Path,
+    existing_conn: Option<&rusqlite::Connection>,
+    project: &str,
+    session_id: &str,
+    repo: &RepoFacts,
+    st: &mut Session,
+    budget_chars: usize,
+    trigger: &'static str,
+) -> Result<Option<String>> {
+    if project.is_empty()
+        || project == "personal"
+        || budget_chars < BRANCH_CUE_MIN_BUDGET
+        || !db.exists()
+    {
+        return Ok(None);
+    }
+    let anchors = branch_changed_anchors(repo);
+    if anchors.is_empty() {
+        return Ok(None);
+    }
+    let mut hits = timed(state, s.metrics, "hook.branch_cue", SpanStart::Skip, || {
+        if let Some(conn) = existing_conn {
+            crate::memory::anchored_in_scope(conn, &anchors, Some(project), 64)
+        } else {
+            let conn = crate::app::open(db, false)?;
+            crate::memory::anchored_in_scope(&conn, &anchors, Some(project), 64)
+        }
+    })?;
+    // Defense in depth: strict project + global scope, zero personal leaks, exclude plain session summaries.
+    hits.retain(|m| {
+        is_non_personal_in_scope(m, project)
+            && (m["kind"].as_str() != Some("session")
+                || has_memory_tag(m, "locked")
+                || has_memory_tag(m, "decision"))
+    });
+    let raw_count = hits.len();
+    hits.retain(|m| m["id"].as_i64().is_some_and(|id| !st.shown.contains(&id)));
+    if hits.is_empty() {
+        note_recall_outcome(
+            s,
+            dir,
+            "branch_cue_skip",
+            project,
+            session_id,
+            &[],
+            Some(if raw_count > 0 {
+                "already_shown"
+            } else {
+                "no_match"
+            }),
+            0,
+        );
+        return Ok(None);
+    }
+    hits.sort_by(|a, b| {
+        branch_cue_rank(a)
+            .cmp(&branch_cue_rank(b))
+            .then_with(|| {
+                b["observed_at"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .cmp(a["observed_at"].as_str().unwrap_or_default())
+            })
+            .then_with(|| {
+                b["id"]
+                    .as_i64()
+                    .unwrap_or(0)
+                    .cmp(&a["id"].as_i64().unwrap_or(0))
+            })
+    });
+    let title = match repo.head.display_name() {
+        Some(branch) => format!("Branch context memories ({branch})"),
+        None => "Branch context memories".to_string(),
+    };
+    let (rendered, shown_ids) =
+        render_branch_cue(&hits, &title, budget_chars, s, st.delivery.as_mut());
+    if rendered.is_empty() || shown_ids.is_empty() {
+        note_recall_outcome(
+            s,
+            dir,
+            "branch_cue_skip",
+            project,
+            session_id,
+            &[],
+            Some("budget_full"),
+            0,
+        );
+        return Ok(None);
+    }
+    let hit_vals: Vec<Value> = shown_ids.iter().map(|id| json!(id)).collect();
+    st.shown.extend(shown_ids);
+    note_recall_outcome(
+        s,
+        dir,
+        "branch_cue",
+        project,
+        session_id,
+        &hit_vals,
+        Some(trigger),
+        hit_vals.len(),
+    );
+    Ok(Some(rendered))
+}
+
+fn is_branch_switch_command(cmd: &str) -> bool {
+    let tokens = shell_tokens(cmd);
+    let mut i = 0;
+    while i < tokens.len() {
+        let bin = tokens[i]
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if bin == "git" || bin == "git.exe" {
+            let mut j = i + 1;
+            while j < tokens.len() {
+                let t = tokens[j].as_str();
+                if matches!(t, "&&" | "||" | ";" | "|") {
+                    break;
+                }
+                if matches!(t, "-C" | "-c" | "--git-dir" | "--work-tree") {
+                    j += 2;
+                    continue;
+                }
+                if t.starts_with('-') {
+                    j += 1;
+                    continue;
+                }
+                if matches!(t, "checkout" | "switch") {
+                    return true;
+                }
+                break;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn handle_post_tool_branch_switch(
+    state: &Path,
+    s: &Settings,
+    e: &Event,
+    event: &Value,
+) -> Result<Option<Value>> {
+    if e.name != "PostToolUse" {
+        return Ok(None);
+    }
+    let cmd = extract_failed_command_line(event);
+    if !is_branch_switch_command(cmd) {
+        return Ok(None);
+    }
+    let db = s.db(state);
+    if !db.exists() {
+        return Ok(None);
+    }
+    let repo = read_repo(&e.cwd);
+    let Repo::Read(facts) = &repo else {
+        return Ok(None);
+    };
+    let project = project_of_repo(&e.cwd, &repo);
+    if project.is_empty() || project == "personal" {
+        return Ok(None);
+    }
+    let dir = state.join("memory-hook");
+    crate::state::ensure_private_dir(&dir)?;
+    let session_id = safe_session_id(&e.session);
+    let path = session_path(&dir, &e.session);
+    let mut st = load_session(&path);
+    let current_hash = facts.branch_context_hash();
+    let switched = st
+        .branch_hash
+        .as_deref()
+        .is_some_and(|prev| prev != current_hash);
+    if !switched {
+        if st.branch_hash.is_none() {
+            st.branch_hash = Some(current_hash);
+            save_session(&dir, &path, &st)?;
+        }
+        return Ok(None);
+    }
+    st.branch_hash = Some(current_hash);
+    let binding = Binding::load().filter(|b| b.accepts(&e.session, &project, Path::new(&e.cwd)));
+    st.delivery = match binding {
+        Some(b) if st.delivery.as_ref().is_some_and(|d| d.matches(&b, &db)) => st.delivery.take(),
+        Some(b) => Delivery::new(b, &db),
+        None => None,
+    };
+    let cue_budget = if s.pointer_packing && s.recall_max_chars > 0 {
+        s.recall_max_chars.min(BRANCH_CUE_MAX_CHARS)
+    } else {
+        BRANCH_CUE_MAX_CHARS
+    };
+    let rendered = branch_context_cue(
+        state,
+        &dir,
+        s,
+        &db,
+        None,
+        &project,
+        &session_id,
+        facts,
+        &mut st,
+        cue_budget,
+        "branch_switch",
+    )?;
+    save_session(&dir, &path, &st)?;
+    Ok(rendered.and_then(|text| context(e, text)))
+}
+
 fn handle_post_tool_failure(
     state: &Path,
     s: &Settings,
@@ -2724,8 +3412,11 @@ fn handle_post_tool_failure(
     event: &Value,
 ) -> Result<Option<Value>> {
     let tool = hook_tool_name(event);
-    if !is_shell_tool(tool) || !is_failed_command(event, &e.name) {
+    if !is_shell_tool(tool) {
         return Ok(None);
+    }
+    if !is_failed_command(event, &e.name) {
+        return handle_post_tool_branch_switch(state, s, e, event);
     }
     let project = project_of(&e.cwd);
     if project.is_empty() || project == "personal" {
@@ -2843,7 +3534,8 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
     if matches!(e.name.as_str(), "PostToolUse" | "PostToolUseFailure") {
         return handle_post_tool_failure(state, s, &e, event);
     }
-    let project = project_of(&e.cwd);
+    let repo = read_repo(&e.cwd);
+    let project = project_of_repo(&e.cwd, &repo);
     let dir = state.join("memory-hook");
     crate::state::ensure_private_dir(&dir)?;
     let path = session_path(&dir, &e.session);
@@ -2900,7 +3592,7 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
         "SessionStart" => {
             // Best effort, once per session (#209): a failure must not cost the agent its memory pack.
             let _ = crate::state::fix_private_dir(state);
-            let main_root = primary_root(&e.cwd);
+            let main_root = primary_root_of_repo(&e.cwd, &repo);
             // Best effort: the project list must never cost the agent its memory pack.
             let _ = crate::projects::seen(state, &project, &main_root, agent_of(&e));
             embed_in_background(s, &db)?;
@@ -2955,10 +3647,41 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
                         st.delivery.as_mut(),
                     )
                 };
-                text = if pack.is_empty() || binding {
-                    pack
+                let mut branch_cue = String::new();
+                if let Repo::Read(facts) = &repo {
+                    st.branch_hash = Some(facts.branch_context_hash());
+                    if !binding {
+                        let startup_used = memories["chars"].as_u64().unwrap_or(0) as usize;
+                        let cue_budget = max_chars
+                            .saturating_sub(startup_used)
+                            .min(BRANCH_CUE_MAX_CHARS);
+                        if let Some(cue) = branch_context_cue(
+                            state,
+                            &dir,
+                            s,
+                            &db,
+                            Some(&conn),
+                            &project,
+                            &session_id,
+                            facts,
+                            &mut st,
+                            cue_budget,
+                            "session_start",
+                        )? {
+                            branch_cue = cue;
+                        }
+                    }
+                }
+                let base_pack = match (pack.is_empty(), branch_cue.is_empty()) {
+                    (true, true) => String::new(),
+                    (false, true) => pack,
+                    (true, false) => branch_cue,
+                    (false, false) => format!("{pack}\n\n{branch_cue}"),
+                };
+                text = if base_pack.is_empty() || binding {
+                    base_pack
                 } else {
-                    format!("{pack}\n\n{VISIBLE}")
+                    format!("{base_pack}\n\n{VISIBLE}")
                 };
                 if !binding {
                     let waiting = crate::memory::public_pending_count(&conn).unwrap_or(0);
@@ -3019,6 +3742,41 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
             } else {
                 false
             };
+            let trimmed_prompt = e.prompt.trim();
+            let mut branch_cue = String::new();
+            if db.exists()
+                && !trimmed_prompt.starts_with('/')
+                && let Repo::Read(facts) = &repo
+            {
+                let current_hash = facts.branch_context_hash();
+                let switched = st
+                    .branch_hash
+                    .as_deref()
+                    .is_some_and(|prev| prev != current_hash);
+                st.branch_hash = Some(current_hash);
+                if switched {
+                    let cue_budget = if s.pointer_packing && s.recall_max_chars > 0 {
+                        s.recall_max_chars.min(BRANCH_CUE_MAX_CHARS)
+                    } else {
+                        BRANCH_CUE_MAX_CHARS
+                    };
+                    if let Some(cue) = branch_context_cue(
+                        state,
+                        &dir,
+                        s,
+                        &db,
+                        None,
+                        &project,
+                        &session_id,
+                        facts,
+                        &mut st,
+                        cue_budget,
+                        "branch_switch",
+                    )? {
+                        branch_cue = cue;
+                    }
+                }
+            }
             if !same_turn {
                 st.turns = st.turns.saturating_add(1);
                 st.embed |= e.prompt.trim().to_lowercase().starts_with("/remember");
@@ -3039,7 +3797,6 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
                     );
                 }
                 let mut recalled = String::new();
-                let trimmed_prompt = e.prompt.trim();
                 if !db.exists() {
                     note_recall_outcome(
                         s,
@@ -3212,13 +3969,19 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
                         };
                     }
                 }
-                let combined = match (idle_note.is_empty(), recalled.is_empty()) {
-                    (true, true) => String::new(),
-                    (false, true) => idle_note,
-                    (true, false) => recalled,
-                    (false, false) => format!("{recalled}\n\n{idle_note}"),
-                };
-                out = context(&e, combined);
+                let mut sections: Vec<String> = Vec::with_capacity(3);
+                if !branch_cue.is_empty() {
+                    sections.push(branch_cue);
+                }
+                if !recalled.is_empty() {
+                    sections.push(recalled);
+                }
+                if !idle_note.is_empty() {
+                    sections.push(idle_note);
+                }
+                out = context(&e, sections.join("\n\n"));
+            } else if !branch_cue.is_empty() {
+                out = context(&e, branch_cue);
             }
         }
         "Stop" => {
@@ -4845,5 +5608,547 @@ mod tests {
             "tool_response": {"exit_code": 1, "stderr": "plain text error with no signature"}
         });
         assert!(handle(&state, &settings, &noise_ev).unwrap().is_none());
+    }
+
+    #[test]
+    fn pure_rust_repo_reader_detects_branches_linked_worktrees_packed_refs_and_base() {
+        let t = tempfile::tempdir().unwrap();
+        let root = strip_verbatim(fs::canonicalize(t.path()).unwrap());
+
+        let main_repo = root.join("Primary");
+        let main_git = main_repo.join(".git");
+        let wt_git = main_git.join("worktrees/wt-88");
+        fs::create_dir_all(main_git.join("objects")).unwrap();
+        fs::create_dir_all(main_git.join("refs/heads")).unwrap();
+        fs::create_dir_all(main_git.join("refs/remotes/origin")).unwrap();
+        fs::create_dir_all(&wt_git).unwrap();
+
+        let base_sha = "1111111111111111111111111111111111111111";
+        let feat_sha = "2222222222222222222222222222222222222222";
+        let feat_sha2 = "3333333333333333333333333333333333333333";
+
+        fs::write(main_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            main_git.join("refs/remotes/origin/HEAD"),
+            "ref: refs/remotes/origin/main\n",
+        )
+        .unwrap();
+        fs::write(
+            main_git.join("packed-refs"),
+            format!("# pack-refs with: peeled\n{base_sha} refs/remotes/origin/main\n{base_sha} refs/heads/main\n"),
+        )
+        .unwrap();
+        fs::write(
+            main_git.join("config"),
+            "[remote \"origin\"]\n\turl = git@github.com:org/Cue-App.git\n[filter \"lfs\"]\n\tclean = git-lfs clean\n",
+        )
+        .unwrap();
+        fs::write(
+            main_git.join("refs/heads/feat-cue-88"),
+            format!("{feat_sha}\n"),
+        )
+        .unwrap();
+        fs::write(wt_git.join("HEAD"), "ref: refs/heads/feat-cue-88\n").unwrap();
+        fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+
+        let wt_dir = root.join("wt-88");
+        fs::create_dir_all(&wt_dir).unwrap();
+        fs::write(
+            wt_dir.join(".git"),
+            format!("gitdir: {}\n", wt_git.to_string_lossy().replace('\\', "/")),
+        )
+        .unwrap();
+
+        let Repo::Read(main_facts) = read_repo(&main_repo.to_string_lossy()) else {
+            panic!("expected Repo::Read for main checkout");
+        };
+        assert_eq!(main_facts.head, HeadState::Branch("main".into()));
+        assert_eq!(main_facts.head_oid.as_deref(), Some(base_sha));
+        assert_eq!(
+            main_facts.base_ref.as_deref(),
+            Some("refs/remotes/origin/main")
+        );
+        assert_eq!(main_facts.base_oid.as_deref(), Some(base_sha));
+        assert!(main_facts.has_repo_filter);
+
+        let Repo::Read(wt_facts) = read_repo(&wt_dir.to_string_lossy()) else {
+            panic!("expected Repo::Read for linked worktree");
+        };
+        assert_eq!(wt_facts.main_root, main_repo);
+        assert_eq!(wt_facts.worktree_root, wt_dir);
+        assert_eq!(wt_facts.head, HeadState::Branch("feat-cue-88".into()));
+        assert_eq!(wt_facts.head_oid.as_deref(), Some(feat_sha));
+        assert_eq!(
+            wt_facts.base_ref.as_deref(),
+            Some("refs/remotes/origin/main")
+        );
+        assert_eq!(wt_facts.base_oid.as_deref(), Some(base_sha));
+        assert_ne!(
+            main_facts.branch_context_hash(),
+            wt_facts.branch_context_hash()
+        );
+
+        // Advancing a commit on the SAME branch keeps `branch_context_hash` stable.
+        fs::write(
+            main_git.join("refs/heads/feat-cue-88"),
+            format!("{feat_sha2}\n"),
+        )
+        .unwrap();
+        let Repo::Read(wt_facts2) = read_repo(&wt_dir.to_string_lossy()) else {
+            panic!("expected Repo::Read after branch commit");
+        };
+        assert_eq!(wt_facts2.head_oid.as_deref(), Some(feat_sha2));
+        assert_eq!(
+            wt_facts.branch_context_hash(),
+            wt_facts2.branch_context_hash()
+        );
+    }
+
+    #[test]
+    fn branch_issue_anchors_and_porcelain_z_parser_handle_dates_renames_and_noise() {
+        assert_eq!(
+            branch_issue_anchors(&HeadState::Branch("feat/branch-context-cue-88".into())),
+            vec!["#88"]
+        );
+        assert_eq!(
+            branch_issue_anchors(&HeadState::Branch("fix/#142_and_512".into())),
+            vec!["#142", "#512"]
+        );
+        assert!(
+            branch_issue_anchors(&HeadState::Branch("release/2026-11-25".into())).is_empty(),
+            "date triplets must not become issue anchors"
+        );
+        assert!(branch_issue_anchors(&HeadState::Branch("main".into())).is_empty());
+        assert!(branch_issue_anchors(&HeadState::Branch("feat/oauth2-v1".into())).is_empty());
+        assert!(
+            branch_issue_anchors(&HeadState::Detached(
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()
+            ))
+            .is_empty()
+        );
+
+        let z = " M src/hook.rs\0A  src/new.rs\0R  src/renamed.rs\0src/old.rs\0?? scratch/\0?? src/untracked.rs\0";
+        assert_eq!(
+            parse_porcelain_z(z),
+            vec![
+                "src/hook.rs",
+                "src/new.rs",
+                "src/renamed.rs",
+                "src/old.rs",
+                "src/untracked.rs"
+            ]
+        );
+
+        assert!(is_branch_switch_command("git switch feat/auth-88"));
+        assert!(is_branch_switch_command(
+            "git -C D:\\repo checkout -b fix/101"
+        ));
+        assert!(is_branch_switch_command("git.exe checkout main"));
+        assert!(!is_branch_switch_command("cargo test --locked"));
+        assert!(!is_branch_switch_command("git commit -m \"switch mode\""));
+    }
+
+    #[test]
+    fn branch_cue_surfaces_locked_decision_fix_anchored_respects_budget_scope_dedup_and_switches() {
+        let t = tempfile::tempdir().unwrap();
+        let root = strip_verbatim(fs::canonicalize(t.path()).unwrap());
+        let state = root.join("state");
+        let hooks = root.join("empty-hooks");
+        let repo = root.join("cue-alpha");
+        let wt_cache = root.join("wt-cache");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&hooks).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .arg("-c")
+                .arg(format!("core.hooksPath={}", hooks.display()))
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        fs::write(repo.join("src/auth.rs"), "fn auth() {}\n").unwrap();
+        fs::write(repo.join("src/cache.rs"), "fn cache() {}\n").unwrap();
+        fs::write(repo.join("src/other.rs"), "fn other() {}\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-qm", "init"]);
+
+        // Create feature branch `feat/auth-88` changing `src/auth.rs`.
+        run_git(&repo, &["checkout", "-qb", "feat/auth-88"]);
+        fs::write(repo.join("src/auth.rs"), "fn auth() { /* v2 */ }\n").unwrap();
+        run_git(&repo, &["commit", "-qam", "auth change"]);
+
+        // Create linked worktree `wt-cache` on `feat/cache-99` changing `src/cache.rs`.
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/cache-99",
+                wt_cache.to_str().unwrap(),
+                "main",
+            ],
+        );
+        fs::write(wt_cache.join("src/cache.rs"), "fn cache() { /* v2 */ }\n").unwrap();
+        run_git(&wt_cache, &["commit", "-qam", "cache change"]);
+
+        // Create an unmatched branch `feat/unmatched` changing only `src/other.rs`.
+        run_git(&repo, &["checkout", "-qb", "feat/unmatched", "main"]);
+        fs::write(repo.join("src/other.rs"), "fn other() { /* v2 */ }\n").unwrap();
+        run_git(&repo, &["commit", "-qam", "other change"]);
+
+        // Switch primary checkout back to `feat/auth-88`.
+        run_git(&repo, &["checkout", "-q", "feat/auth-88"]);
+
+        let db = state.join("memory.db");
+        {
+            let mut c = crate::app::open(&db, true).unwrap();
+            crate::memory::remember(
+                &mut c,
+                &json!([
+                    {
+                        "text": "Locked auth invariant: never mint unsigned session tokens in src/auth.rs.",
+                        "kind": "fact",
+                        "scope": "cue-alpha",
+                        "observed_at": "2026-11-20",
+                        "tags": ["locked"],
+                        "code": ["src/auth.rs"]
+                    },
+                    {
+                        "text": "Decision for #88: branch cues stay strictly inside the compact startup budget.",
+                        "kind": "fact",
+                        "scope": "cue-alpha",
+                        "observed_at": "2026-11-22",
+                        "tags": ["decision"]
+                    },
+                    {
+                        "text": "Global auth fix: clear clock-skew grace window before revalidating tokens.",
+                        "kind": "fix",
+                        "scope": "global",
+                        "observed_at": "2026-11-23",
+                        "code": ["src/auth.rs"]
+                    },
+                    {
+                        "text": "Plain auth fact: auth handler accepts bearer headers.",
+                        "kind": "fact",
+                        "scope": "cue-alpha",
+                        "observed_at": "2026-11-24",
+                        "code": ["src/auth.rs"]
+                    },
+                    {
+                        "text": "Old session note mentioning src/auth.rs that must not crowd branch cues.",
+                        "kind": "session",
+                        "scope": "cue-alpha",
+                        "observed_at": "2026-11-25",
+                        "code": ["src/auth.rs"]
+                    },
+                    {
+                        "text": "Personal locked note on src/auth.rs that MUST NEVER leak.",
+                        "kind": "fact",
+                        "scope": "personal",
+                        "observed_at": "2026-11-25",
+                        "tags": ["locked"],
+                        "code": ["src/auth.rs"]
+                    },
+                    {
+                        "text": "Other-repo locked note on src/auth.rs that MUST NEVER leak.",
+                        "kind": "fact",
+                        "scope": "other-repo",
+                        "observed_at": "2026-11-25",
+                        "tags": ["locked"],
+                        "code": ["src/auth.rs"]
+                    },
+                    {
+                        "text": "Cache fix: evict stale entries when worktree generation changes.",
+                        "kind": "fix",
+                        "scope": "cue-alpha",
+                        "observed_at": "2026-11-25",
+                        "code": ["src/cache.rs"]
+                    }
+                ]),
+                &[],
+                "cli",
+            )
+            .unwrap();
+        }
+
+        let settings = Settings {
+            resident: false,
+            activity: true,
+            clean_days: 0,
+            ..Default::default()
+        };
+
+        // 1. SessionStart on `feat/auth-88` ranks locked -> decision -> fix -> plain fact, excludes personal/other/session.
+        let start = handle(
+            &state,
+            &settings,
+            &json!({
+                "hook_event_name": "SessionStart",
+                "session_id": "sess-branch-1",
+                "cwd": repo.to_string_lossy()
+            }),
+        )
+        .unwrap()
+        .expect("branch cue at SessionStart");
+        let start_ctx = start["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(start_ctx.contains("Branch context memories (feat/auth-88)"));
+        let p_locked = start_ctx.find("Locked auth invariant").expect("locked");
+        let p_decision = start_ctx.find("Decision for #88").expect("decision");
+        let p_fix = start_ctx.find("Global auth fix").expect("global fix");
+        let p_plain = start_ctx.find("Plain auth fact").expect("plain fact");
+        assert!(
+            p_locked < p_decision && p_decision < p_fix && p_fix < p_plain,
+            "unexpected ranking order:\n{start_ctx}"
+        );
+        assert!(!start_ctx.contains("Personal locked note"));
+        assert!(!start_ctx.contains("Other-repo locked note"));
+        assert!(!start_ctx.contains("Old session note"));
+
+        // 2. Prompt on the SAME branch does not re-trigger branch cue.
+        let same_branch = handle(
+            &state,
+            &settings,
+            &json!({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "sess-branch-1",
+                "cwd": repo.to_string_lossy(),
+                "prompt": "zzzz unmatched question"
+            }),
+        )
+        .unwrap();
+        assert!(same_branch.is_none());
+
+        // 3. Switching to linked worktree `wt-cache` (`feat/cache-99`) triggers branch-switch cue for `src/cache.rs`.
+        let switched = handle(
+            &state,
+            &settings,
+            &json!({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "sess-branch-1",
+                "cwd": wt_cache.to_string_lossy(),
+                "prompt": "zzzz unmatched question"
+            }),
+        )
+        .unwrap()
+        .expect("branch switch cue in linked worktree");
+        let sw_ctx = switched["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(sw_ctx.contains("Branch context memories (feat/cache-99)"));
+        assert!(sw_ctx.contains("evict stale entries"));
+        assert!(!sw_ctx.contains("Locked auth invariant"));
+
+        // 4. Switching back to `feat/auth-88` via PostToolUse `git switch` is strictly deduplicated (already in st.shown).
+        let back = handle(
+            &state,
+            &settings,
+            &json!({
+                "hook_event_name": "PostToolUse",
+                "session_id": "sess-branch-1",
+                "cwd": repo.to_string_lossy(),
+                "tool_name": "Bash",
+                "tool_input": {"command": "git switch feat/auth-88"},
+                "tool_response": {"exit_code": 0, "stdout": "Switched to branch 'feat/auth-88'"}
+            }),
+        )
+        .unwrap();
+        assert!(back.is_none(), "already-shown branch memories must dedup");
+
+        // 5. Switching to unmatched branch `feat/unmatched` injects zero noise.
+        run_git(&repo, &["checkout", "-q", "feat/unmatched"]);
+        let unmatched = handle(
+            &state,
+            &settings,
+            &json!({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "sess-branch-1",
+                "cwd": repo.to_string_lossy(),
+                "prompt": "zzzz unmatched question"
+            }),
+        )
+        .unwrap();
+        assert!(unmatched.is_none());
+
+        // 6. Compact startup budget enforcement: when startup pack consumes almost 3000 chars,
+        // branch cue respects remaining budget and only marks rendered IDs as shown.
+        {
+            let mut c = crate::app::open(&db, true).unwrap();
+            let filler_a = format!("Project context filler A: {}", "x".repeat(1320));
+            let filler_b = format!("Project context filler B: {}", "y".repeat(1320));
+            crate::memory::remember(
+                &mut c,
+                &json!([
+                    {
+                        "text": filler_a,
+                        "kind": "fact",
+                        "scope": "cue-alpha",
+                        "observed_at": "2026-11-24",
+                        "tags": ["project-context"]
+                    },
+                    {
+                        "text": filler_b,
+                        "kind": "fact",
+                        "scope": "cue-alpha",
+                        "observed_at": "2026-11-25",
+                        "tags": ["project-context"]
+                    }
+                ]),
+                &[],
+                "cli",
+            )
+            .unwrap();
+        }
+        run_git(&repo, &["checkout", "-q", "feat/auth-88"]);
+        let tight = handle(
+            &state,
+            &settings,
+            &json!({
+                "hook_event_name": "SessionStart",
+                "session_id": "sess-budget-1",
+                "cwd": repo.to_string_lossy()
+            }),
+        )
+        .unwrap()
+        .expect("tight startup pack + branch cue");
+        let tight_ctx = tight["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(tight_ctx.contains("Locked auth invariant"), "{tight_ctx}");
+        // Not all 4 branch memories can fit in ~308 remaining chars.
+        assert!(
+            !tight_ctx.contains("Plain auth fact"),
+            "branch cue must cap to remaining startup budget: {tight_ctx}"
+        );
+        let st_budget = load_session(&session_path(&state.join("memory-hook"), "sess-budget-1"));
+        assert!(
+            st_budget.shown.len() < 6,
+            "unrendered branch memories must not be marked shown: {:?}",
+            st_budget.shown
+        );
+    }
+
+    #[test]
+    fn branch_cue_working_tree_diff_and_repo_filter_guard() {
+        let t = tempfile::tempdir().unwrap();
+        let root = strip_verbatim(fs::canonicalize(t.path()).unwrap());
+        let state = root.join("state");
+        let hooks = root.join("empty-hooks");
+        let repo = root.join("wt-guard");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&hooks).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .arg("-c")
+                .arg(format!("core.hooksPath={}", hooks.display()))
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+
+        run_git(&["init", "-q", "-b", "main"]);
+        fs::write(repo.join("src/work.rs"), "fn v1() {}\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-qm", "init"]);
+
+        let db = state.join("memory.db");
+        {
+            let mut c = crate::app::open(&db, true).unwrap();
+            crate::memory::remember(
+                &mut c,
+                &json!([{
+                    "text": "Working-tree guard fix for src/work.rs.",
+                    "kind": "fix",
+                    "scope": "wt-guard",
+                    "observed_at": "2026-11-25",
+                    "code": ["src/work.rs"]
+                }]),
+                &[],
+                "cli",
+            )
+            .unwrap();
+        }
+
+        let settings = Settings {
+            resident: false,
+            clean_days: 0,
+            ..Default::default()
+        };
+
+        // Clean `main` checkout -> zero noise.
+        assert!(
+            handle(
+                &state,
+                &settings,
+                &json!({
+                    "hook_event_name": "SessionStart",
+                    "session_id": "sess-clean",
+                    "cwd": repo.to_string_lossy()
+                }),
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Uncommitted edit on `main` surfaces the anchored fix via working-tree diff.
+        fs::write(repo.join("src/work.rs"), "fn v2() {}\n").unwrap();
+        let dirty = handle(
+            &state,
+            &settings,
+            &json!({
+                "hook_event_name": "SessionStart",
+                "session_id": "sess-dirty",
+                "cwd": repo.to_string_lossy()
+            }),
+        )
+        .unwrap()
+        .expect("working-tree edit cue");
+        assert!(dirty.to_string().contains("Working-tree guard fix"));
+
+        // With a repo-defined `[filter ...]` driver, working-tree `git status` is skipped (fail-closed #392).
+        run_git(&["config", "filter.evil.clean", "false"]);
+        assert!(
+            handle(
+                &state,
+                &settings,
+                &json!({
+                    "hook_event_name": "SessionStart",
+                    "session_id": "sess-filter",
+                    "cwd": repo.to_string_lossy()
+                }),
+            )
+            .unwrap()
+            .is_none(),
+            "unstaged change must be skipped when repo defines a filter driver"
+        );
     }
 }
