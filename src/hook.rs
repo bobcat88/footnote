@@ -204,9 +204,9 @@ struct Settings {
     startup_pack: String,
     /// Legacy subagent switch. `"binding"` selects only preferences tagged binding.
     subagent_context: String,
-    /// Opt-in Lean B rules injected once at SessionStart (#239); off until benchmarked.
+    /// Opt-in Lean B rules injected once at SessionStart (#45 / #239); off by default until benchmarked.
     lean_rules: bool,
-    /// Reply prose level when `lean_rules` is on: `"off"`, `"lite"`, `"full"`, or `"ultra"` (#239).
+    /// Reply prose level when `lean_rules` is on: `"off"`, `"lite"`, `"full"`, or `"ultra"` (#45 / #239).
     lean_prose: String,
 }
 impl Default for Settings {
@@ -2622,21 +2622,30 @@ fn render(v: &Value, title: &str, short: bool, mut delivery: Option<&mut Deliver
     framed(title, &lines)
 }
 
-/// Deterministic Lean B SessionStart rules (#239): strips the meta-preamble before `## 1.`,
-/// and omits `## 4.`+ when `level == "off"` (code rules only). Byte-identical across sessions.
+/// Deterministic Lean B SessionStart rules (#45 / #239): strips the meta-preamble before `## 1.`,
+/// and omits only `## 4.` (prose levels) when `level == "off"` so code rules, edit rules, and
+/// `## 5. Routing` stay active. Byte-identical across sessions.
 fn render_lean_rules(level: &str) -> String {
     let normalized = LEAN_B_RULES.replace("\r\n", "\n");
     let start = normalized.find("## 1.").unwrap_or(0);
     let body = &normalized[start..];
     if level == "off" {
-        let cut = body.find("\n## 4.").unwrap_or(body.len());
-        format!(
-            "Footnote Lean B (code rules only; prose compression off):\n{}",
-            body[..cut].trim()
-        )
+        let before_prose = body.find("\n## 4.").unwrap_or(body.len());
+        let routing = body[before_prose..]
+            .find("\n## 5.")
+            .map_or("", |offset| body[before_prose + offset..].trim());
+        let mut rendered = format!(
+            "Footnote Lean B (code rules only; prose level: off; prose compression off for chat replies, docs, commits, PR/issue bodies, changelog entries, release notes and user-facing text):\n{}",
+            body[..before_prose].trim()
+        );
+        if !routing.is_empty() {
+            rendered.push_str("\n\n");
+            rendered.push_str(routing);
+        }
+        rendered
     } else {
         format!(
-            "Footnote Lean B (prose level: {level}; off for docs, commits, PR/issue bodies, release notes and user-facing text):\n{}",
+            "Footnote Lean B (prose level: {level}; off for docs, commits, PR/issue bodies, changelog entries, release notes and user-facing text):\n{}",
             body.trim()
         )
     }
@@ -7521,5 +7530,28 @@ mod tests {
             p2_a.len().div_ceil(BYTES_PER_TOKEN),
             unique.len()
         );
+    }
+
+    #[test]
+    fn render_lean_rules_preserves_routing_and_exclusions_across_all_levels() {
+        let off = render_lean_rules("off");
+        assert!(off.contains("## 1. Code ladder"));
+        assert!(off.contains("## 2. Never cut"));
+        assert!(off.contains("## 3. Edits, not rewrites"));
+        assert!(!off.contains("## 4. Prose levels"));
+        assert!(off.contains("## 5. Routing"));
+        assert!(off.contains("changelog entries"));
+        assert!(off.len() < SESSION_START_BUDGET_BYTES);
+
+        for level in ["lite", "full", "ultra"] {
+            let rendered = render_lean_rules(level);
+            assert!(rendered.contains(&format!("prose level: {level};")));
+            assert!(rendered.contains("## 4. Prose levels"));
+            assert!(rendered.contains("## 5. Routing"));
+            assert!(rendered.contains("changelog entries"));
+            assert!(rendered.len() < SESSION_START_BUDGET_BYTES);
+            assert_eq!(rendered, render_lean_rules(level));
+            assert!(off.len() < rendered.len());
+        }
     }
 }
