@@ -6,9 +6,9 @@ story's own acceptance criteria both hold. A story that cannot meet a line says 
 ## Shared, every story
 
 1. **One branch, one PR**, Conventional Commit title of at most 72 characters, merged by squash, branch deleted locally and on
-   GitHub. The PR body says what changed, how it was checked, and what was not checked.
+   GitHub. The PR body says what changed, how it was checked, what was not checked, and includes a single plain-language `**User gain:**` line stating the concrete value over the previous baseline without technical jargon (repeated in the closing / merge summary).
 2. **Local checks pass**: `cargo fmt --all --check`; clippy `-D warnings` on the CI feature sets (default,
-   library, memory, code, llama), plus `encryption` when touched; `cargo test --workspace`.
+   library, memory, code, llama), plus `encryption` when touched; `python scripts/check_repo_hygiene.py --strict`; `python scripts/check-commits.py`; and workspace tests via `scripts/check.sh` (which matches CI's `-- --include-ignored` coverage while gating heavy microbenchmarks behind `FOOTNOTE_RUN_BENCHES=1`).
 3. **A test that fails without the change** (for a fix, shown failing first). Tests never write to the real state folder.
 4. **Dependencies:** a new crate or package gets a security review (real upstream, code read, install hooks and build scripts
    checked) and passes `python scripts/third_party.py --check`.

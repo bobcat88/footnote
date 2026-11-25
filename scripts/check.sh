@@ -23,7 +23,12 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo clippy --locked --workspace --all-targets --no-default-features --features library -- -D warnings
 cargo clippy --locked --workspace --all-targets --no-default-features --features memory -- -D warnings
 cargo clippy --locked --workspace --all-targets --no-default-features --features code -- -D warnings
-cargo test --locked --workspace --all-targets
+if [[ -f artifacts/models/gte-small/manifest.json ]]; then
+  cargo test --locked --workspace --all-targets -- --include-ignored
+else
+  printf '%s\n' 'Optional artifacts/models/gte-small missing: skipping background_embeddings_and_opt_in_resident_recall' >&2
+  cargo test --locked --workspace --all-targets -- --include-ignored --skip background_embeddings_and_opt_in_resident_recall
+fi
 
 if command -v node >/dev/null 2>&1; then
   node --test "apps/launcher/src/**/*.test.js"

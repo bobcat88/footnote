@@ -2318,10 +2318,14 @@ mod tests {
     }
 
     /// Release-mode microbenchmark for #672 (`Dense::scan` `f32` vs `i8 x i8 -> i32`).
-    /// Run with: `cargo test --release -p footnote-search bench_dense_scan_int8 -- --ignored --nocapture`
+    /// Run with: `FOOTNOTE_RUN_BENCHES=1 cargo test --release -p footnote-search bench_dense_scan_int8 -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn bench_dense_scan_int8() {
+        if std::env::var_os("FOOTNOTE_RUN_BENCHES").is_none() {
+            eprintln!("skipping bench_dense_scan_int8 (set FOOTNOTE_RUN_BENCHES=1 to run)");
+            return;
+        }
         const D: usize = 768;
         let mut state = 0xfeed_face_cafe_beefu64;
         let mut next_f64 = || -> f64 {
@@ -2469,10 +2473,14 @@ mod tests {
 
     /// Release-mode benchmark for #424: scalar `dot_i8_scalar` vs runtime-dispatched AVX2 `dot_i8`
     /// on both microbenchmark and `N = 50,000` `Dense::scan` (`dim = 384` and `768`) under `opt-level = "z"`.
-    /// Run with: `cargo test --release -p footnote-search bench_simd_dot_i8_424 -- --ignored --nocapture`
+    /// Run with: `FOOTNOTE_RUN_BENCHES=1 cargo test --release -p footnote-search bench_simd_dot_i8_424 -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn bench_simd_dot_i8_424() {
+        if std::env::var_os("FOOTNOTE_RUN_BENCHES").is_none() {
+            eprintln!("skipping bench_simd_dot_i8_424 (set FOOTNOTE_RUN_BENCHES=1 to run)");
+            return;
+        }
         let avx2_detected = {
             #[cfg(target_arch = "x86_64")]
             {
@@ -2820,10 +2828,14 @@ mod tests {
 
     /// Release-mode benchmark for #743: single-threaded AVX2 `Dense::scan` vs parallel chunked
     /// `Dense::scan` (`std::thread::scope`) at N = 10_000, 50_000, 100_000, 250_000 for dim = 384 and 768.
-    /// Run with: `cargo test --release --locked -p footnote-search bench_parallel_dense_scan_743 -- --ignored --nocapture`
+    /// Run with: `FOOTNOTE_RUN_BENCHES=1 cargo test --release --locked -p footnote-search bench_parallel_dense_scan_743 -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn bench_parallel_dense_scan_743() {
+        if std::env::var_os("FOOTNOTE_RUN_BENCHES").is_none() {
+            eprintln!("skipping bench_parallel_dense_scan_743 (set FOOTNOTE_RUN_BENCHES=1 to run)");
+            return;
+        }
         let avx2_detected = {
             #[cfg(target_arch = "x86_64")]
             {
