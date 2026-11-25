@@ -300,13 +300,13 @@ fn proxy_over_stream(stream: Stream, shared: &Shared) -> Result<()> {
         // forwarded to a peer that cannot prove it holds the token.
         let mut reader = BufReader::new(&stream);
         let mut writer = &stream;
-        let project = crate::mcp::current_project_from_cwd();
-        crate::mcp::client_handshake_with_project(
+        let meta = crate::mcp::local_session_meta();
+        crate::mcp::client_handshake_with_meta(
             &mut reader,
             &mut writer,
             &token,
             &crate::state::random_hex(32)?,
-            project.as_deref(),
+            &meta,
         )?;
     }
     let stream = Arc::new(stream);

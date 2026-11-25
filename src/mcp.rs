@@ -145,6 +145,60 @@ pub(crate) fn current_project_from_cwd() -> Option<String> {
     None
 }
 
+/// Caller metadata known for an MCP session: project, optional env/handshake agent/model/session, and MCP `clientInfo.name`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SessionMeta {
+    pub(crate) project: Option<String>,
+    #[cfg_attr(not(all(feature = "memory", feature = "library")), allow(dead_code))]
+    pub(crate) agent: Option<String>,
+    #[cfg_attr(not(all(feature = "memory", feature = "library")), allow(dead_code))]
+    pub(crate) model: Option<String>,
+    #[cfg_attr(not(all(feature = "memory", feature = "library")), allow(dead_code))]
+    pub(crate) session: Option<String>,
+    #[cfg_attr(not(all(feature = "memory", feature = "library")), allow(dead_code))]
+    pub(crate) client_agent: Option<String>,
+}
+
+fn clean_meta_value(value: Option<&str>) -> Option<String> {
+    let trimmed = value?.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("unknown")
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed.chars().take(MAX_FILTER).collect())
+}
+
+fn first_env(keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|k| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| clean_meta_value(Some(&v)))
+    })
+}
+
+/// Caller identity read from the local process environment (in-process MCP or the daemon proxy).
+pub(crate) fn local_session_meta() -> SessionMeta {
+    #[cfg(feature = "memory")]
+    let bound_session = crate::session_context::Binding::load().map(|b| b.session().to_string());
+    #[cfg(not(feature = "memory"))]
+    let bound_session: Option<String> = None;
+    SessionMeta {
+        project: current_project_from_cwd(),
+        agent: first_env(&["FOOTNOTE_SKILL_AGENT", "FOOTNOTE_AGENT"]),
+        model: first_env(&["FOOTNOTE_SKILL_MODEL", "FOOTNOTE_MODEL"]),
+        session: first_env(&[
+            "FOOTNOTE_SKILL_SESSION",
+            "FOOTNOTE_SESSION",
+            "CLAUDE_SESSION_ID",
+            "CODEX_THREAD_ID",
+        ])
+        .or(bound_session),
+        client_agent: None,
+    }
+}
+
 /// One JSON-RPC session over any line-delimited bidirectional transport.
 ///
 /// With `authenticate`, the first line must be `{"footnote":{"token":"<hex>"}}`; a
@@ -156,15 +210,15 @@ pub fn session_loop<R: BufRead, W: Write>(
     shared: &Shared,
     authenticate: bool,
 ) -> Result<()> {
-    let session_project = if authenticate {
+    let mut session_meta = if authenticate {
         // Fail closed: a daemon without a token must not serve anyone.
         let token = shared
             .token
             .as_deref()
             .context("daemon has no token; refusing to serve unauthenticated clients")?;
-        server_handshake(reader, out, token, &crate::state::random_hex(32)?)?
+        server_handshake_meta(reader, out, token, &crate::state::random_hex(32)?)?
     } else {
-        current_project_from_cwd()
+        local_session_meta()
     };
     let session = crate::audit::session_id();
     let mut buf = Vec::new();
@@ -220,7 +274,7 @@ pub fn session_loop<R: BufRead, W: Write>(
             };
             format!("{}.{method}", if authenticate { "daemon" } else { "serve" })
         });
-        let response = handle(shared, &request, &session, session_project.as_deref());
+        let response = handle(shared, &request, &session, &mut session_meta);
         if let Some(span) = span {
             span.finish(response.as_ref().is_none_or(response_ok));
         }
@@ -272,12 +326,22 @@ pub(crate) fn proof(token: &str, side: &str, server_nonce: &str, client_nonce: &
 /// then does the server prove, in turn, that it knows the token. The token itself
 /// never crosses the pipe, so a process squatting on the pipe name learns
 /// nothing, and a recorded exchange cannot be replayed against a new nonce.
+#[cfg(test)]
 pub fn server_handshake<R: BufRead, W: Write>(
     reader: &mut R,
     out: &mut W,
     token: &str,
     server_nonce: &str,
 ) -> Result<Option<String>> {
+    Ok(server_handshake_meta(reader, out, token, server_nonce)?.project)
+}
+
+fn server_handshake_meta<R: BufRead, W: Write>(
+    reader: &mut R,
+    out: &mut W,
+    token: &str,
+    server_nonce: &str,
+) -> Result<SessionMeta> {
     emit(
         out,
         &json!({"footnote": {"hello": {"nonce": server_nonce}}}),
@@ -292,16 +356,22 @@ pub fn server_handshake<R: BufRead, W: Write>(
     if !valid {
         bail!("authentication failed");
     }
-    let project = auth["project"]
-        .as_str()
-        .map(str::trim)
-        .filter(|p| !p.is_empty() && p.chars().count() <= MAX_FILTER)
-        .map(str::to_string);
+    let meta = SessionMeta {
+        project: auth["project"]
+            .as_str()
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && p.chars().count() <= MAX_FILTER)
+            .map(str::to_string),
+        agent: clean_meta_value(auth["agent"].as_str()),
+        model: clean_meta_value(auth["model"].as_str()),
+        session: clean_meta_value(auth["session"].as_str()),
+        client_agent: None,
+    };
     emit(
         out,
         &json!({"footnote": {"ready": {"proof": proof(token, "s", server_nonce, client_nonce)}}}),
     )?;
-    Ok(project)
+    Ok(meta)
 }
 
 /// Client side: answer the daemon's hello, then insist that the daemon proves it
@@ -313,15 +383,15 @@ pub fn client_handshake<R: BufRead, W: Write>(
     token: &str,
     client_nonce: &str,
 ) -> Result<()> {
-    client_handshake_with_project(reader, out, token, client_nonce, None)
+    client_handshake_with_meta(reader, out, token, client_nonce, &SessionMeta::default())
 }
 
-pub(crate) fn client_handshake_with_project<R: BufRead, W: Write>(
+pub(crate) fn client_handshake_with_meta<R: BufRead, W: Write>(
     reader: &mut R,
     out: &mut W,
     token: &str,
     client_nonce: &str,
-    project: Option<&str>,
+    meta: &SessionMeta,
 ) -> Result<()> {
     let hello = handshake_line(reader)?;
     let server_nonce = hello["footnote"]["hello"]["nonce"]
@@ -334,8 +404,17 @@ pub(crate) fn client_handshake_with_project<R: BufRead, W: Write>(
         "nonce": client_nonce,
         "proof": proof(token, "c", server_nonce, client_nonce),
     });
-    if let Some(project) = project.filter(|p| !p.is_empty()) {
+    if let Some(project) = meta.project.as_deref().filter(|p| !p.is_empty()) {
         auth["project"] = json!(project);
+    }
+    if let Some(agent) = meta.agent.as_deref() {
+        auth["agent"] = json!(agent);
+    }
+    if let Some(model) = meta.model.as_deref() {
+        auth["model"] = json!(model);
+    }
+    if let Some(session) = meta.session.as_deref() {
+        auth["session"] = json!(session);
     }
     emit(out, &json!({"footnote": {"auth": auth}}))?;
     let ready = handshake_line(reader)?;
@@ -433,7 +512,7 @@ fn handle(
     shared: &Shared,
     request: &Value,
     session: &str,
-    session_project: Option<&str>,
+    session_meta: &mut SessionMeta,
 ) -> Option<Value> {
     let Some(object) = request.as_object() else {
         return Some(rpc_error(
@@ -468,7 +547,14 @@ fn handle(
         return None;
     }
     Some(match method {
-        "initialize" => rpc_ok(id, initialize(&params)),
+        "initialize" => {
+            if let Some(name) = clean_meta_value(params["clientInfo"]["name"].as_str())
+                .filter(|n| !matches!(n.as_str(), "footnote-cli" | "footnote-audit-prefix"))
+            {
+                session_meta.client_agent = Some(name);
+            }
+            rpc_ok(id, initialize(&params))
+        }
         "ping" => rpc_ok(id, json!({})),
         "tools/list" => {
             let mut tools = tool_definitions();
@@ -508,7 +594,7 @@ fn handle(
             // report a tool error, then keep serving the rest of the conversation.
             let started = std::time::Instant::now();
             let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_tool(shared, name, &arguments, session_project)
+                run_tool(shared, name, &arguments, session_meta)
             })) {
                 Ok(result) => result,
                 Err(_) => tool_envelope(
@@ -539,11 +625,11 @@ fn initialize(params: &Value) -> Value {
     })
 }
 
-fn run_tool(shared: &Shared, name: &str, args: &Value, session_project: Option<&str>) -> Value {
+fn run_tool(shared: &Shared, name: &str, args: &Value, session_meta: &SessionMeta) -> Value {
     footnote_search::store::take_lean_bytes(); // only this call's results count
     let result = crate::metrics::timed!(
         format!("mcp.{name}"),
-        dispatch(shared, name, args, session_project)
+        dispatch(shared, name, args, session_meta)
     );
     log_lean(name);
     match result {
@@ -662,10 +748,40 @@ fn skill_edit_definition() -> Value {
     })
 }
 
+/// Resolve proposing provenance for `footnote_skill_edit` (#59): explicit caller/env context first, then the hook's
+/// latest session for the project (which knows agent, model and session), then MCP `initialize` `clientInfo.name`.
+#[cfg(all(feature = "memory", feature = "library"))]
+fn resolve_skill_provenance(
+    state: &Path,
+    scope: &str,
+    session_meta: &SessionMeta,
+) -> crate::agent_skills::Provenance {
+    let project = session_meta
+        .project
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .or_else(|| (scope != "global" && !scope.is_empty()).then_some(scope));
+    let last = project.and_then(|p| crate::projects::last_session(state, p));
+    let from_last = |k: &str| last.as_ref().and_then(|v| clean_meta_value(v[k].as_str()));
+    crate::agent_skills::Provenance {
+        agent: session_meta
+            .agent
+            .clone()
+            .or_else(|| from_last("agent"))
+            .or_else(|| session_meta.client_agent.clone()),
+        model: session_meta.model.clone().or_else(|| from_last("model")),
+        session: session_meta
+            .session
+            .clone()
+            .or_else(|| from_last("session")),
+    }
+    .normalized()
+}
+
 /// `footnote_skill_edit` (#445): fails closed unless `memory.skill_rewrite` is on. The server never runs a skill's scripts:
 /// a change to them is held for the user, who reads it before anything executes it outside the agent's own shell.
 #[cfg(all(feature = "memory", feature = "library"))]
-fn skill_edit(args: &Value) -> Result<Value> {
+fn skill_edit(args: &Value, session_meta: &SessionMeta) -> Result<Value> {
     ensure!(
         skill_rewrite_on(),
         "skill rewriting is off; the user turns it on with `footnote config set memory.skill_rewrite true`"
@@ -687,13 +803,17 @@ fn skill_edit(args: &Value) -> Result<Value> {
         (1..=20).contains(&files.len()),
         "`files` holds 1 to 20 paths"
     );
-    let mut result = crate::agent_skills::change(
-        &crate::state::state_dir()?,
+    let state = crate::state::state_dir()?;
+    let scope = text("scope", 200)?;
+    let provenance = resolve_skill_provenance(&state, &scope, session_meta);
+    let mut result = crate::agent_skills::change_with_provenance(
+        &state,
         &text("name", 100)?,
-        &text("scope", 200)?,
+        &scope,
         files,
         &text("reason", 2000)?,
         crate::agent_skills::Origin::Agent,
+        &provenance,
     )?;
     if result["status"] == "pending" && !result["rewrite"].is_null() {
         let r = &result["rewrite"];
@@ -756,8 +876,9 @@ fn dispatch(
     shared: &Shared,
     name: &str,
     args: &Value,
-    session_project: Option<&str>,
+    session_meta: &SessionMeta,
 ) -> Result<Value> {
+    let session_project = session_meta.project.as_deref();
     let db = shared.db.as_path();
     known_args(name, args)?;
     // Every product at once (`footnote find`): each one applies its own switch, so no single product gate here (#344).
@@ -912,7 +1033,7 @@ fn dispatch(
             crate::memory::forget_with_visibility(&mut memory_db(db)?, int_arg(args, "id")?, true)
         }
         #[cfg(all(feature = "memory", feature = "library"))]
-        "footnote_skill_edit" => skill_edit(args),
+        "footnote_skill_edit" => skill_edit(args, session_meta),
         // Hidden internal RPC for the prompt hook (#278, #469); omitted from tools/list.
         #[cfg(all(feature = "memory", feature = "library"))]
         "footnote_skills_suggest" => skills_suggest(db, args),
@@ -2661,5 +2782,53 @@ mod tests {
                 .contains("FILE_FLAG_OPEN_REPARSE_POINT")),
             "expected anchored memory in {res}"
         );
+    }
+
+    #[cfg(all(feature = "memory", feature = "library"))]
+    #[test]
+    fn skill_provenance_merges_caller_hook_session_and_mcp_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        crate::projects::turn_with_model(
+            state,
+            "atlas-api",
+            "8c41d07e-2a9f",
+            "claude",
+            Some("claude-opus-5-5"),
+        )
+        .unwrap();
+
+        // Hook last_session fills agent, model, and session for a global edit from that project.
+        let from_hook = resolve_skill_provenance(
+            state,
+            "global",
+            &SessionMeta {
+                project: Some("atlas-api".into()),
+                client_agent: Some("claude-code".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(from_hook.agent.as_deref(), Some("claude"));
+        assert_eq!(from_hook.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(from_hook.session.as_deref(), Some("8c41d07e-2a9f"));
+
+        // Explicit caller context overrides hook values, and MCP clientInfo is used when hook has no session.
+        let explicit = resolve_skill_provenance(
+            state,
+            "global",
+            &SessionMeta {
+                project: Some("other-repo".into()),
+                model: Some("gpt-6.1-terra".into()),
+                client_agent: Some("codex".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(explicit.agent.as_deref(), Some("codex"));
+        assert_eq!(explicit.model.as_deref(), Some("gpt-6.1-terra"));
+        assert_eq!(explicit.session, None);
+
+        // When nothing is known, every field stays None.
+        let empty = resolve_skill_provenance(state, "global", &SessionMeta::default());
+        assert_eq!(empty, crate::agent_skills::Provenance::default());
     }
 }

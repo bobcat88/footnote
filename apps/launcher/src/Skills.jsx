@@ -1,11 +1,19 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { RefreshCw } from "lucide-react";
 import { footnote, openReceipt, openSkillFolder, shortDate } from "./data.js";
-import { Verdict } from "./ui.jsx";
+import {
+  busyState,
+  formatProvenance,
+  pendingKey,
+  resolveSelectedKey,
+  shouldUseSplitLayout,
+} from "./skills.js";
+import { Tip, Verdict } from "./ui.jsx";
 
 // Skills: whether agents may change the skills they use (`memory.skill_rewrite`, #457), and the changes to skill scripts that
 // wait for the user. The switch's gain and cost are the engine's own catalogue text (`footnote options`), never a copy here.
 // Approving serves a change; nothing in the window or the engine runs the scripts it holds. The review happens here: each
-// change shows its line diff (`footnote skills diff`, #472) and opens its folder.
+// change shows its revision provenance, its line diff (`footnote skills diff`, #472, #59), and opens its folder.
 
 const OPTION = "memory.skill_rewrite";
 const NAME = "Agents may change skills";
@@ -23,6 +31,27 @@ function useReads(round) {
     return () => { live = false; };
   }, [round]);
   return state;
+}
+
+/** Tracks whether the Skills workspace container is wide enough for the side-by-side list + diff workbench (#59). */
+function useSplitLayout() {
+  const [node, setNode] = useState(null);
+  const [split, setSplit] = useState(() =>
+    typeof window !== "undefined" ? shouldUseSplitLayout(window.innerWidth - 260) : false,
+  );
+  useEffect(() => {
+    if (!node) return undefined;
+    const update = () => setSplit(shouldUseSplitLayout(node.clientWidth));
+    update();
+    if (typeof ResizeObserver === "undefined") {
+      addEventListener("resize", update);
+      return () => removeEventListener("resize", update);
+    }
+    const ro = new ResizeObserver(update);
+    ro.observe(node);
+    return () => ro.disconnect();
+  }, [node]);
+  return [setNode, split];
 }
 
 /** A measurement report in this repository, which the window can open on the project's site. */
@@ -52,34 +81,46 @@ const Loading = () => (
     <span className="sr-only" role="status">Reading skills…</span>
     <div className="card setting skel-card">
       <span className="skel w30" />
-      {["w70", "w70", "w70", "w40", "w70", "w70", "w70", "w40"].map((w, i) => <span key={i} className={`skel prose ${w}`} />)}
+      <div className="setting-body">
+        <div className="skel-col">
+          {["w70", "w70", "w40"].map((w, i) => <span key={i} className={`skel prose ${w}`} />)}
+        </div>
+        <div className="skel-col">
+          {["w70", "w70", "w40"].map((w, i) => <span key={i} className={`skel prose ${w}`} />)}
+        </div>
+      </div>
     </div>
-    <div className="group"><span className="skel line w30" /><span className="skel-para"><span className="skel w70" /><span className="skel w40" /></span><div className="change skel-card"><span className="skel w30" /><span className="skel" /></div></div>
+    <div className="group">
+      <span className="skel line w30" />
+      <span className="skel-para"><span className="skel w70" /><span className="skel w40" /></span>
+      <div className="change skel-card"><span className="skel w30" /><span className="skel" /></div>
+    </div>
   </div>
 );
 
 export default function Skills({ onChange }) {
   const [round, setRound] = useState(0);
   const { option, pending, error, loading } = useReads(round);
+  const [bodyRef, split] = useSplitLayout();
   const reread = () => {
     setRound((r) => r + 1);
     onChange?.();
   };
-  if (error) return <div className="body skills"><Failed error={error} /></div>;
+  if (error) return <div className="body skills" ref={bodyRef}><Failed error={error} /></div>;
   if (loading && !option && !pending) return <Loading />;
   return (
-    <div className="body skills">
+    <div className={`body skills${split ? " is-wide" : ""}`} ref={bodyRef}>
       {option ? <Rewrite option={option} done={reread} /> : (
         <p className="empty">This engine cannot let agents change skills. Update Footnote to get it.</p>
       )}
       <section className="group" aria-labelledby="pending-title">
-        <h2 id="pending-title" className="heading">
+        <h2 id="pending-title" className="heading" tabIndex={-1}>
           Changes waiting for you{pending?.length ? <span className="count">{pending.length}</span> : null}
           {pending?.length > 0 && option && option.value !== true && (
             <span className="note">proposed while agents could change skills</span>
           )}
         </h2>
-        <Pending list={pending} option={option} done={reread} />
+        <Pending list={pending} option={option} done={reread} split={split} />
       </section>
     </div>
   );
@@ -120,19 +161,21 @@ function Rewrite({ option, done }) {
           </span>
         ) : (
           <span className="toggle">
-            <span aria-hidden="true">{on ? "On" : "Off"}</span>
             <button ref={toggle} type="button" role="switch" aria-checked={on} aria-labelledby="rewrite-title" className="switch"
               disabled={busy || asking} onClick={() => (on ? set(false) : setAsking(true))}>
               <span aria-hidden="true" />
             </button>
+            <span className="toggle-state" aria-hidden="true">{on ? "On" : "Off"}</span>
           </span>
         )}
       </div>
       {option.locked && option.reason && (
         <p className="policy"><strong>Your company's policy:</strong> <Text>{option.reason}</Text></p>
       )}
-      <p className="copy"><Text>{option.gain}</Text></p>
-      <p className="copy cost"><strong>Cost.</strong> <Text>{option.cost}</Text></p>
+      <div className="setting-body">
+        <p className="copy"><Text>{option.gain}</Text></p>
+        <p className="copy cost"><strong>Cost.</strong> <Text>{option.cost}</Text></p>
+      </div>
       {asking && (
         <div className="confirm" role="group" aria-labelledby="confirm-title" aria-describedby="confirm-cost"
           onKeyDown={(e) => e.key === "Escape" && cancel()}>
@@ -161,85 +204,270 @@ function nothing(option) {
   return "No change is waiting. When an agent changes a skill's scripts, the change waits here until you approve or reject it.";
 }
 
+const args = (verb, s) => ["skills", verb, s.name, ...(s.scope === "global" ? [] : ["--project", s.scope])];
+
+/** Specific revision provenance when recorded, falling back gracefully for older revisions. */
+function Provenance({ s, includeDate = false }) {
+  const prov = formatProvenance(s);
+  const date = includeDate && s.at ? shortDate(s.at.slice(0, 10)) : null;
+  if (!prov.hasSpecific) {
+    return (
+      <p className="prov">
+        <span>Proposed by an agent{date ? ` on ${date}` : ""}</span>
+      </p>
+    );
+  }
+  return (
+    <p className="prov" aria-label={`${prov.summary}${date ? ` on ${date}` : ""}`}>
+      <span>Proposed by <strong>{prov.proposedBy}</strong></span>
+      {prov.model && <span className="prov-chip mono">{prov.model}</span>}
+      {prov.shortSession && (
+        <Tip tip={<span className="mono">Session {prov.session}</span>}>
+          <span className="prov-chip mono" tabIndex={0}>session {prov.shortSession}</span>
+        </Tip>
+      )}
+      {date && <span className="prov-date">· {date}</span>}
+    </p>
+  );
+}
+
 /** Agents' changes to skill scripts, held until the user serves or refuses each one. */
-function Pending({ list, option, done }) {
-  const [busy, setBusy] = useState(null);
+function Pending({ list, option, done, split }) {
+  const [busy, setBusy] = useState(null); // { key, verb } | null
+  const inFlight = useRef(false);
   const [error, setError] = useState(null);
+  const [selectedKey, setSelectedKey] = useState(null);
+  const [openInline, setOpenInline] = useState(() => new Set());
+  const [diffs, setDiffs] = useState({});
+  const fetched = useRef(new Set());
+
+  const activeKey = resolveSelectedKey(list, selectedKey);
+  const selectedItem = list?.find((s) => pendingKey(s) === activeKey) ?? null;
+
+  const ensureDiff = useCallback((s) => {
+    if (!s) return;
+    const key = pendingKey(s);
+    if (fetched.current.has(key)) return;
+    fetched.current.add(key);
+    footnote(...args("diff", s)).then(
+      (res) => setDiffs((prev) => ({ ...prev, [key]: res })),
+      (err) => setDiffs((prev) => ({ ...prev, [key]: { error: String(err) } })),
+    );
+  }, []);
+
+  useEffect(() => {
+    if (split && selectedItem) ensureDiff(selectedItem);
+  }, [split, selectedItem, ensureDiff]);
+
   if (!list) return null;
   if (list.length === 0) return <p className="empty"><span>{nothing(option)}</span></p>;
+
+  const toggleInline = (s) => {
+    const key = pendingKey(s);
+    setOpenInline((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+    ensureDiff(s);
+  };
+
+  const selectItem = (s) => {
+    const key = pendingKey(s);
+    setSelectedKey(key);
+    ensureDiff(s);
+  };
+
   const act = async (verb, s) => {
-    setBusy(`${s.name}@${s.scope}`);
+    if (inFlight.current) return;
+    const key = pendingKey(s);
+    inFlight.current = true;
+    setBusy({ key, verb });
     setError(null);
     try {
       await footnote(...args(verb, s));
+      fetched.current.delete(key);
       done();
+      requestAnimationFrame(() => {
+        if (!document.activeElement || document.activeElement === document.body) {
+          document.getElementById("pending-title")?.focus();
+        }
+      });
     } catch (e) {
       setError(`${s.name}: ${e}`);
     } finally {
+      inFlight.current = false;
       setBusy(null);
     }
   };
+
+  const cards = (
+    <ul className="changes">
+      {list.map((s) => {
+        const key = pendingKey(s);
+        return (
+          <Change
+            key={key}
+            s={s}
+            split={split}
+            selected={split && key === activeKey}
+            open={!split && openInline.has(key)}
+            diff={diffs[key] ?? null}
+            busy={busy}
+            onSelect={() => selectItem(s)}
+            onToggleInline={() => toggleInline(s)}
+            act={act}
+          />
+        );
+      })}
+    </ul>
+  );
+
   return (
     <>
       <p className="copy">
         Approving serves the change to every later session in its scope. Read what it changes first: Footnote never runs a
         skill's scripts itself.
       </p>
-      <ul className="changes">
-        {list.map((s) => (
-          <Change key={`${s.name}@${s.scope}`} s={s} busy={busy} act={act} />
-        ))}
-      </ul>
+      {split ? (
+        <div className="skills-split">
+          {cards}
+          {selectedItem && (
+            <DetailPane
+              s={selectedItem}
+              diff={diffs[pendingKey(selectedItem)] ?? null}
+              busy={busy}
+              act={act}
+            />
+          )}
+        </div>
+      ) : cards}
       {error && <p className="empty warn" role="alert">{error}</p>}
     </>
   );
 }
 
-const args = (verb, s) => ["skills", verb, s.name, ...(s.scope === "global" ? [] : ["--project", s.scope])];
-
-/** One pending change: why, what, the diff on demand, and the decision. */
-function Change({ s, busy, act }) {
-  const key = `${s.name}@${s.scope}`;
-  const [open, setOpen] = useState(false);
-  const [diff, setDiff] = useState(null);
+/** One pending change: why, what, provenance, the diff on demand (or in the split pane), and the decision. */
+function Change({ s, split, selected, open, diff, busy, onSelect, onToggleInline, act }) {
+  const key = pendingKey(s);
   const [note, setNote] = useState(null);
-  const show = async () => {
-    setOpen((o) => !o);
-    if (diff) return;
-    try {
-      setDiff(await footnote(...args("diff", s)));
-    } catch (e) {
-      setDiff({ error: String(e) });
-    }
-  };
+  const bs = busyState(busy, s);
   const folder = () => openSkillFolder(s.name, s.scope).catch((e) => setNote(String(e)));
   const id = `diff-${key.replace(/[^a-z0-9]/gi, "-")}`;
+  const scopeLabel = s.scope === "global" ? "every project" : `project ${s.scope}`;
+
   return (
-    <li className="change">
+    <li
+      className={`change${selected ? " is-selected" : ""}${bs.isItemBusy ? " is-busy" : ""}`}
+      aria-busy={bs.isItemBusy || undefined}
+      onClick={split ? (e) => { if (!e.target.closest("button")) onSelect(); } : undefined}
+    >
       <div className="head">
         <span className="mono name">{s.name}</span>
-        <span>
-          {s.scope === "global" ? "every project" : `project ${s.scope}`} · revision {s.revision}
-          {s.at && <> · proposed by an agent on {shortDate(s.at.slice(0, 10))}</>}
+        <span className="meta">
+          {scopeLabel} · revision {s.revision}
+          {s.at && <> · {shortDate(s.at.slice(0, 10))}</>}
         </span>
       </div>
-      <p>{s.reason}</p>
+      <Provenance s={s} />
+      <p className="reason">{s.reason}</p>
       <p className="files">Changes {(s.changed ?? []).map((f, i) => <code key={f} className="mono">{i ? `, ${f}` : f}</code>)}</p>
-      {open && <Diff id={id} diff={diff} folder={folder} />}
+      {!split && open && <Diff id={id} diff={diff} folder={folder} />}
       {note && <p className="warn" role="alert">{note}</p>}
       <div className="actions">
-        <button type="button" className="btn wide" aria-expanded={open} aria-controls={id} onClick={show}
-          aria-label={`${open ? "Hide" : "Show"} the changes to ${s.name}`}>
-          {open ? "Hide the changes" : "Show the changes"}
-        </button>
+        {split ? (
+          <button
+            type="button"
+            className={`btn wide${selected ? " primary" : ""}`}
+            aria-pressed={selected}
+            aria-controls="skills-detail-diff"
+            onClick={onSelect}
+            aria-label={`${selected ? "Inspecting" : "Inspect"} the changes to ${s.name}`}
+          >
+            {selected ? "Inspecting diff" : "Inspect diff"}
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="btn wide"
+            aria-expanded={open}
+            aria-controls={id}
+            onClick={onToggleInline}
+            aria-label={`${open ? "Hide" : "Show"} the changes to ${s.name}`}
+          >
+            {open ? "Hide the changes" : "Show the changes"}
+          </button>
+        )}
         <button type="button" className="btn" onClick={folder} title={s.files} aria-label={`Open folder of ${s.name}`}>
           Open folder
         </button>
         <span className="gap" />
-        <Verdict what={`the change to ${s.name}`} busy={busy !== null} approveTip="Approve: serve this change"
-          rejectTip="Reject: refuse this change" onApprove={() => act("approve", s)} onReject={() => act("reject", s)} />
+        {bs.statusText && (
+          <span className="busy-status" role="status" aria-live="polite">
+            <RefreshCw size={12} strokeWidth={2} className="spin" aria-hidden="true" />
+            {bs.statusText}
+          </span>
+        )}
+        <Verdict
+          what={`the change to ${s.name}`}
+          busy={bs.isAnyBusy}
+          active={bs.activeVerb}
+          approveTip="Approve: serve this change"
+          rejectTip="Reject: refuse this change"
+          onApprove={() => act("approve", s)}
+          onReject={() => act("reject", s)}
+        />
       </div>
     </li>
+  );
+}
+
+/** Right-hand sticky diff pane on wide viewports (`>= 1020px` container). */
+function DetailPane({ s, diff, busy, act }) {
+  const [note, setNote] = useState(null);
+  const bs = busyState(busy, s);
+  const folder = () => openSkillFolder(s.name, s.scope).catch((e) => setNote(String(e)));
+  const scopeLabel = s.scope === "global" ? "every project" : `project ${s.scope}`;
+
+  return (
+    <aside className={`card skills-detail${bs.isItemBusy ? " is-busy" : ""}`} aria-label={`Diff for ${s.name}`} aria-busy={bs.isItemBusy || undefined}>
+      <div className="skills-detail-head">
+        <div className="skills-detail-id">
+          <h3 className="skills-detail-title">
+            <span className="mono name">{s.name}</span>
+            <span className="meta">
+              {scopeLabel} · revision {s.revision}
+              {s.at && <> · {shortDate(s.at.slice(0, 10))}</>}
+            </span>
+          </h3>
+          <Provenance s={s} />
+        </div>
+        <div className="skills-detail-actions">
+          {bs.statusText && (
+            <span className="busy-status" role="status" aria-live="polite">
+              <RefreshCw size={12} strokeWidth={2} className="spin" aria-hidden="true" />
+              {bs.statusText}
+            </span>
+          )}
+          <button type="button" className="btn" onClick={folder} title={s.files} aria-label={`Open folder of ${s.name}`}>
+            Open folder
+          </button>
+          <Verdict
+            what={`the change to ${s.name}`}
+            busy={bs.isAnyBusy}
+            active={bs.activeVerb}
+            approveTip="Approve: serve this change"
+            rejectTip="Reject: refuse this change"
+            onApprove={() => act("approve", s)}
+            onReject={() => act("reject", s)}
+          />
+        </div>
+      </div>
+      <p className="skills-detail-reason">{s.reason}</p>
+      {note && <p className="warn" role="alert">{note}</p>}
+      <Diff id="skills-detail-diff" diff={diff} folder={folder} />
+    </aside>
   );
 }
 

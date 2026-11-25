@@ -6,11 +6,17 @@ import { compactNum, num } from "./format.js";
 export { compactNum, num };
 
 export const inApp = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-const getMockState = () => {
-  const p = typeof location !== "undefined"
+const mockParams = () =>
+  typeof location !== "undefined"
     ? new URLSearchParams(location.search || location.hash.split("?")[1] || "")
     : new URLSearchParams();
+const getMockState = () => {
+  const p = mockParams();
   return p.get("mock") ? p.get("state") || "ok" : null;
+};
+const getMockDelay = () => {
+  const raw = Number(mockParams().get("delay"));
+  return Number.isFinite(raw) && raw > 0 ? Math.min(raw, 15_000) : 0;
 };
 
 export function footnote(...args) {
@@ -27,7 +33,10 @@ export function footnote(...args) {
     const hit = Object.entries(set).filter(([k]) => key === k || key.startsWith(k + " ")).sort((a, b) => b[0].length - a[0].length)[0];
     if (!hit) return Promise.reject(`no sample for: footnote ${key}`);
     const val = structuredClone(hit[1]);
-    return typeof val?.error === "string" ? Promise.reject(val.error) : Promise.resolve(val);
+    const delay = typeof val?._delayMs === "number" ? val._delayMs : getMockDelay();
+    if (val && typeof val === "object" && "_delayMs" in val) delete val._delayMs;
+    const finish = () => (typeof val?.error === "string" ? Promise.reject(val.error) : Promise.resolve(val));
+    return delay > 0 ? new Promise((resolve, reject) => setTimeout(() => finish().then(resolve, reject), delay)) : finish();
   }
   return Promise.reject("ENGINE_MISSING");
 }

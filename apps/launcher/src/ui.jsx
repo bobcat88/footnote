@@ -157,31 +157,37 @@ export function Trash({ onConfirm, busy, what = "this", size = 28 }) {
 }
 
 /** Approve or reject: a green check and a red cross. Hovering draws the mark again; the one clicked pulses until the
- * engine answers. */
-export function Verdict({ onApprove, onReject, busy, what = "this", approveTip = "Approve", rejectTip = "Reject" }) {
-  const [chosen, setChosen] = useState(null);
+ * engine answers. `active` ("approve" | "reject" | null) syncs busy state when multiple surfaces share one action. */
+export function Verdict({ onApprove, onReject, busy, active = null, what = "this", approveTip = "Approve", rejectTip = "Reject" }) {
+  const [localChosen, setLocalChosen] = useState(null);
   useEffect(() => {
-    if (!busy) setChosen(null);
+    if (!busy) setLocalChosen(null);
   }, [busy]);
+  const chosen = active === "approve" ? "yes" : active === "reject" ? "no" : localChosen;
   const pick = (which, run) => (e) => {
     e.stopPropagation();
-    setChosen(which);
+    if (busy) return;
+    setLocalChosen(which);
     run();
   };
+  const approving = Boolean(busy && chosen === "yes");
+  const rejecting = Boolean(busy && chosen === "no");
   return (
     <span className="verdict">
-      <Tip tip={busy && chosen === "yes" ? "Approving…" : approveTip}>
+      <Tip tip={approving ? "Approving…" : approveTip}>
         <button type="button" className={`vd yes${chosen === "yes" ? " chosen" : ""}`} disabled={busy}
-          aria-label={`Approve ${what}`} onClick={pick("yes", onApprove)}>
+          aria-busy={approving || undefined}
+          aria-label={approving ? `Approving ${what}` : `Approve ${what}`} onClick={pick("yes", onApprove)}>
           <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2.4"
             strokeLinecap="round" strokeLinejoin="round">
             <path pathLength="1" d="M5 12.5l4.5 4.5L19 7.5" />
           </svg>
         </button>
       </Tip>
-      <Tip tip={busy && chosen === "no" ? "Rejecting…" : rejectTip}>
+      <Tip tip={rejecting ? "Rejecting…" : rejectTip}>
         <button type="button" className={`vd no${chosen === "no" ? " chosen" : ""}`} disabled={busy}
-          aria-label={`Reject ${what}`} onClick={pick("no", onReject)}>
+          aria-busy={rejecting || undefined}
+          aria-label={rejecting ? `Rejecting ${what}` : `Reject ${what}`} onClick={pick("no", onReject)}>
           <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2.4"
             strokeLinecap="round">
             <path pathLength="1" d="M7 7l10 10" />

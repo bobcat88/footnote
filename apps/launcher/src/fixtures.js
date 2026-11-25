@@ -262,12 +262,15 @@ const review = (skills_pending) => ({ pending: skills_pending.length ? [
   { id: 88, kind: "preference", scope: "global", observed_at: "2026-11-21", text: "Prefers one pull request per issue, merged only after CI passes." }] : [], duplicates: [], old_sessions: [], unused: [], counts: {}, skills_pending });
 const pending = [
   { name: "css-transitions", scope: "global", revision: 3, changed: ["scripts/check.mjs"], at: "2026-11-21T16:42:10Z", by: "agent",
+    agent: "claude-code", model: "claude-opus-5-5", session: "8c41d07e-2a9f-4c11-9b04-2d9f81c3e6a1",
     reason: "The check flagged transitions on prefers-reduced-motion users as missing; it now reads the media query before failing.",
     files: `${history}\\global\\css-transitions\\3\\files` },
   { name: "release-checklist", scope: "atlas-api", revision: 2, changed: ["scripts/verify.sh", "SKILL.md"], at: "2026-11-20T09:15:00Z", by: "agent",
+    agent: "codex", model: "gpt-6.1-terra", session: "019a4c2e-5b1d-7f20-8a33-6e4c9f12b7d0",
     reason: "This repo publishes from the release branch, not main; the verify step checked out the wrong branch and failed every time.",
     files: `${history}\\project-atlas-api\\release-checklist\\2\\files` },
   { name: "postgres-zero-downtime-migrations", scope: "harbor-web", revision: 5, changed: ["scripts/lint_migrations.py"], at: "2026-11-18T13:02:44Z", by: "agent",
+    agent: "claude-code", model: "claude-sonnet-5-5", session: "3f2a1b9c-77aa-4e0b-9d51-0c2e6a1f8b47",
     reason: "Added a guard for the advisory lock the deploy uses, so the lint no longer reports the lock statement as an unsafe migration.",
     files: `${history}\\project-harbor-web\\postgres-zero-downtime-migrations\\5\\files` },
 ];
@@ -308,6 +311,18 @@ const diff2 = {
       line("+", "Run `scripts/verify.sh`; it checks out the release branch (`RELEASE_BRANCH`, default `release`).", null, 11),
     ] },
   ],
+};
+const diff3 = {
+  name: "postgres-zero-downtime-migrations", scope: "harbor-web", revision: 5, base_revision: 4, folder: pending[2].files,
+  files: [{ file: "scripts/lint_migrations.py", status: "changed", lines: [
+    fold(1, 1, ["#!/usr/bin/env python3", "import re, sys", "from pathlib import Path", "", "LOCK_RE = re.compile(r\"\\bLOCK\\s+TABLE\\b\", re.IGNORECASE)"]),
+    line(" ", "def check_statement(sql: str) -> list[str]:", 6, 6),
+    line(" ", "    errors = []", 7, 7),
+    line("-", "    if \"lock\" in sql.lower():", 8),
+    line("+", "    if LOCK_RE.search(sql) and \"pg_advisory_lock\" not in sql.lower():", null, 8),
+    line(" ", "        errors.append(\"explicit table lock blocks concurrent writes\")", 9, 9),
+    line(" ", "    return errors", 10, 10),
+  ] }],
 };
 
 /** The Add project browser's sample tree. */
@@ -374,7 +389,7 @@ export const fixtures = {
       { id: 63, kind: "session", scope: "harbor-web", observed_at: "2026-11-18", text: "Session: moved the checkout form to server actions, kept the old route behind a flag until Friday.", tags: [] },
       { id: 70, kind: "preference", scope: "global", observed_at: "2026-11-19", text: "Wants dates written as 22 Nov 2026 in every user-facing text, never 11/22.", tags: [] },
       { id: 74, kind: "fact", scope: "atlas-api", observed_at: "2026-11-21", text: "The staging database is reset every Monday at 06:00 UTC.", tags: ["ops"] }] },
-    "docs list": docsList, "skills diff release-checklist": diff2, "skills diff": diff,
+    "docs list": docsList, "skills diff release-checklist": diff2, "skills diff postgres-zero-downtime-migrations": diff3, "skills diff": diff,
     "find --": { query: "pagination", products: [
       { product: "memory", state: "ok", results: [
         { id: 17, title: "The API keeps cursor pagination; offset pagination was dropped after the slow-count incident.", detail: "fact · atlas-api · 2026-11-12" },
@@ -479,4 +494,11 @@ export const fixtures = {
     options: options({ value: true, source: "user" }), "memory-review": review([]), "config set": {},
     corpora: { corpora: [] }, "docs list": { docs: [] }, jobs: { jobs: [], total: 0, hidden: 0 },
   },
+};
+
+// Slow Approve/Reject mock state (#59) so in-flight busy indicators and disabled controls can be inspected and captured.
+fixtures.slow_approve = {
+  ...fixtures.ok,
+  "skills approve": { _delayMs: 1800, status: "approved" },
+  "skills reject": { _delayMs: 1800, status: "rejected" },
 };

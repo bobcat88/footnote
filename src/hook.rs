@@ -110,6 +110,34 @@ fn transcript_tail(transcript: &Path) -> Option<TranscriptTail> {
     })
 }
 
+/// Newest model identifier reported in the tail of a Claude Code, Codex, Antigravity or DeepSeek Harness transcript (#59).
+fn transcript_model(transcript: &Path) -> Option<String> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = fs::File::open(transcript).ok()?;
+    let len = f.metadata().ok()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(256 * 1024)))
+        .ok()?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).ok()?;
+    buf.split(|&b| b == b'\n').rev().find_map(|line| {
+        if !line.windows(7).any(|w| w == b"\"model\"") {
+            return None;
+        }
+        let v: Value = serde_json::from_slice(line).ok()?;
+        let found = match v["type"].as_str() {
+            Some("assistant") => v["message"]["model"].as_str(),
+            Some("PLANNER_RESPONSE") => v["model"].as_str(),
+            Some("assistant/message") => v["data"]["message"]["source"]["model"].as_str(),
+            _ => v["payload"]["model"]
+                .as_str()
+                .or_else(|| v["model"].as_str()),
+        }?;
+        let trimmed = found.trim();
+        (!trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("unknown"))
+            .then(|| trimmed.to_string())
+    })
+}
+
 /// Returns idle minutes when the session exceeded the idle-cache-expiry threshold and minimum context size (#379).
 fn idle_handoff_minutes_hit(s: &Settings, tail: TranscriptTail, now_unix: i64) -> Option<u64> {
     if s.idle_handoff_minutes == 0 || tail.tokens < s.idle_handoff_min_tokens {
@@ -529,6 +557,8 @@ struct Event {
     termination_reason: String,
     /// SessionStart cause from Claude Code (`startup`, `resume`, `clear`, `compact`); empty elsewhere.
     source: String,
+    /// Model identifier when the host hook payload supplies one; empty elsewhere.
+    model: String,
 }
 impl Event {
     fn normalize(v: &Value) -> Self {
@@ -575,6 +605,7 @@ impl Event {
             agy,
             termination_reason: text(&["terminationReason"], ""),
             source: text(&["source"], ""),
+            model: text(&["model", "model_id", "modelId"], ""),
         }
     }
 }
@@ -3274,9 +3305,23 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
         e.name.as_str(),
         "SessionStart" | "UserPromptSubmit" | "PreInvocation"
     );
-    if starts_turn {
+    let session_model = || {
+        (!e.model.is_empty()).then(|| e.model.clone()).or_else(|| {
+            (!e.transcript.is_empty())
+                .then(|| transcript_model(Path::new(&e.transcript)))
+                .flatten()
+        })
+    };
+    if starts_turn || (ends_turn && st.skill_edit_asked && out.is_some()) {
         // Best effort: the record must never cost the agent its turn.
-        let _ = crate::projects::turn(state, &project, &e.session, agent_of(&e));
+        let model = session_model();
+        let _ = crate::projects::turn_with_model(
+            state,
+            &project,
+            &e.session,
+            agent_of(&e),
+            model.as_deref(),
+        );
     }
     let via = match e.name.as_str() {
         "SessionStart" => "session start",
