@@ -1,4 +1,4 @@
-//! Lexical ranking with Tantivy (BM25, sub-word identifier tokens, English stemmer, accent folding).
+//! Lexical ranking with Tantivy (BM25, sub-word identifier tokens, French elision handling, English stemmer, accent folding).
 //!
 //! The index is *derived data*: SQLite stays the system of record and decides what exists and what is current. The Tantivy folder
 //! next to the database only answers "which chunk ids match these words best". Chunk ids come from AUTOINCREMENT, so the index is
@@ -28,7 +28,7 @@ use tantivy::{
     },
 };
 
-const ANALYZER: &str = "footnote_subword";
+const ANALYZER: &str = "footnote_subword_v2";
 const META: &str = "footnote.json";
 const WRITER_HEAP: usize = 256_000_000;
 
@@ -75,6 +75,101 @@ struct SubwordStream<'a> {
     tokens: std::vec::IntoIter<(String, usize, usize)>,
     token: &'a mut Token,
 }
+/// True for French vowels (including accented forms) and silent `h`, which trigger orthographic elision.
+fn is_french_vowel_or_h(c: char) -> bool {
+    matches!(
+        c,
+        'a' | 'e'
+            | 'i'
+            | 'o'
+            | 'u'
+            | 'y'
+            | 'h'
+            | 'A'
+            | 'E'
+            | 'I'
+            | 'O'
+            | 'U'
+            | 'Y'
+            | 'H'
+            | 'à'
+            | 'â'
+            | 'ä'
+            | 'é'
+            | 'è'
+            | 'ê'
+            | 'ë'
+            | 'î'
+            | 'ï'
+            | 'ô'
+            | 'ö'
+            | 'ù'
+            | 'û'
+            | 'ü'
+            | 'ÿ'
+            | 'œ'
+            | 'æ'
+            | 'À'
+            | 'Â'
+            | 'Ä'
+            | 'É'
+            | 'È'
+            | 'Ê'
+            | 'Ë'
+            | 'Î'
+            | 'Ï'
+            | 'Ô'
+            | 'Ö'
+            | 'Ù'
+            | 'Û'
+            | 'Ü'
+            | 'Ÿ'
+            | 'Œ'
+            | 'Æ'
+    )
+}
+
+/// True when `text[from..to]` is a French elision prefix (`l'`, `d'`, `c'`, `j'`, `m'`, `n'`, `s'`, `t'`, `qu'`,
+/// `jusqu'`, `lorsqu'`, `puisqu'`, `quoiqu'`) immediately before `'`/`’` followed by a French vowel or `h`, and not itself
+/// preceded by an apostrophe (#79 / ADR 0005). Leaves English contractions (`don't`, `user's`, `M's`, `I'm`), standalone
+/// letters (`Vitamin C`, `T cell`, `fn f(x)`), and code identifiers untouched.
+fn is_french_elision_prefix(text: &str, from: usize, to: usize) -> bool {
+    let mut after = text[to..].chars();
+    let Some(apos) = after.next() else {
+        return false;
+    };
+    if apos != '\'' && apos != '\u{2019}' {
+        return false;
+    }
+    if !after.next().is_some_and(is_french_vowel_or_h) {
+        return false;
+    }
+    if text[..from]
+        .chars()
+        .next_back()
+        .is_some_and(|c| c == '\'' || c == '\u{2019}')
+    {
+        return false;
+    }
+    let word = &text[from..to];
+    if word.len() > 6 || !word.is_ascii() {
+        return false;
+    }
+    word.eq_ignore_ascii_case("l")
+        || word.eq_ignore_ascii_case("d")
+        || word.eq_ignore_ascii_case("c")
+        || word.eq_ignore_ascii_case("j")
+        || word.eq_ignore_ascii_case("m")
+        || word.eq_ignore_ascii_case("n")
+        || word.eq_ignore_ascii_case("s")
+        || word.eq_ignore_ascii_case("t")
+        || word.eq_ignore_ascii_case("qu")
+        || word.eq_ignore_ascii_case("jusqu")
+        || word.eq_ignore_ascii_case("lorsqu")
+        || word.eq_ignore_ascii_case("puisqu")
+        || word.eq_ignore_ascii_case("quoiqu")
+}
+
 /// Tokens of `text` with their byte offsets, in order.
 fn subwords(text: &str) -> Vec<(String, usize, usize)> {
     let mut out = Vec::new();
@@ -83,7 +178,9 @@ fn subwords(text: &str) -> Vec<(String, usize, usize)> {
         match (word, c.is_alphanumeric() || c == '_') {
             (None, true) => word = Some(at),
             (Some(from), false) => {
-                word_parts(text, from, at, &mut out);
+                if !is_french_elision_prefix(text, from, at) {
+                    word_parts(text, from, at, &mut out);
+                }
                 word = None;
             }
             _ => {}
@@ -564,34 +661,120 @@ mod tests {
         assert!(err.contains("missing integer built_seq"), "{err}");
     }
     #[test]
-    fn an_index_of_an_older_analyzer_is_rebuilt() {
-        let t = tempfile::tempdir().unwrap();
-        let c = crate::store::open(&t.path().join("old.db"), true).unwrap();
-        c.execute(
-            "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('','a.md','h',1,'indexed','md')",
-            [],
-        )
-        .unwrap();
-        c.execute(
-            "INSERT INTO chunks(source_id,heading,line,text) VALUES(1,'H','1','struct RunFlags')",
-            [],
-        )
-        .unwrap();
-        sync(&c).unwrap();
-        let dir = dir_of(&c).unwrap();
-        fs::write(
-            dir.join(META),
-            r#"{"built_seq":1,"analyzer":"footnote_en","tantivy":"0.27"}"#,
-        )
-        .unwrap();
-        fs::write(dir.join("left-by-the-old-index"), b"").unwrap();
-        assert_eq!(top_ids(&c, "run_flags", 5).unwrap().unwrap(), vec![1]);
-        assert!(!dir.join("left-by-the-old-index").exists());
-        assert!(
-            fs::read_to_string(dir.join(META))
-                .unwrap()
-                .contains(ANALYZER)
+    fn french_elisions_are_stripped_without_affecting_english_or_code() {
+        let words = |t: &str| subwords(t).into_iter().map(|w| w.0).collect::<Vec<_>>();
+        // All 13 French elision prefixes with ASCII and typographic apostrophes, mixed case, vowels and silent h
+        assert_eq!(
+            words(
+                "l'école d'eau c'est j'ai m'aider n'est s'il t'en qu'est-ce \
+                 jusqu'au lorsqu'on puisqu'il quoiqu'il L'Homme D'HONNEUR l\u{2019}équation"
+            ),
+            [
+                "école",
+                "eau",
+                "est",
+                "ai",
+                "aider",
+                "est",
+                "il",
+                "en",
+                "est",
+                "ce",
+                "au",
+                "on",
+                "il",
+                "il",
+                "Homme",
+                "HONNEUR",
+                "équation"
+            ]
         );
+        // English contractions and possessives stay untouched
+        assert_eq!(
+            words("don't isn't user's M's C's I'm I've it's Rust's"),
+            [
+                "don", "t", "isn", "t", "user", "s", "M", "s", "C", "s", "I", "m", "I", "ve", "it",
+                "s", "Rust", "s"
+            ]
+        );
+        // Standalone letters and scientific terms stay untouched
+        assert_eq!(
+            words("Vitamin C Vitamin D T cell B cell fn f(x) Option<T>"),
+            [
+                "Vitamin", "C", "Vitamin", "D", "T", "cell", "B", "cell", "fn", "f", "x", "Option",
+                "T"
+            ]
+        );
+        // Code identifiers (including compound names ending in a prefix letter before an apostrophe) stay untouched
+        assert_eq!(
+            words("l_value d_bus qu_len foo_l'a 'l'eau l' "),
+            [
+                "l", "value", "lvalue", "d", "bus", "dbus", "qu", "len", "qulen", "foo", "l",
+                "fool", "a", "l", "eau", "l"
+            ]
+        );
+    }
+
+    #[test]
+    fn french_elision_query_ranks_relevant_doc_above_elision_noise() {
+        let t = tempfile::tempdir().unwrap();
+        let c = db(t.path());
+        for (h, x) in [
+            (
+                "grammaire",
+                "En grammaire française, l'antécédent est le mot repris par le pronom relatif.",
+            ),
+            (
+                "journal",
+                "J'aime lire, j'observe la pluie, j'écris souvent qu'on m'écoute d'ailleurs.",
+            ),
+            (
+                "recette",
+                "Chauffer le four et mélanger la farine avec les œufs.",
+            ),
+        ] {
+            c.execute("INSERT INTO chunks(heading,text) VALUES(?1,?2)", [h, x])
+                .unwrap();
+        }
+        let hits = top_ids(&c, "j'ai une question sur l'antécédent, merci d'avance", 5)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hits[0], 1, "expected grammaire doc first, got {hits:?}");
+        // Neither elision prefix ("j", "d", "l") was indexed as a standalone token.
+        assert!(top_ids(&c, "j", 5).unwrap().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_index_of_an_older_analyzer_is_rebuilt() {
+        for old_analyzer in ["footnote_en", "footnote_subword"] {
+            let t = tempfile::tempdir().unwrap();
+            let c = crate::store::open(&t.path().join("old.db"), true).unwrap();
+            c.execute(
+                "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('','a.md','h',1,'indexed','md')",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO chunks(source_id,heading,line,text) VALUES(1,'H','1','struct RunFlags l''école')",
+                [],
+            )
+            .unwrap();
+            sync(&c).unwrap();
+            let dir = dir_of(&c).unwrap();
+            fs::write(
+                dir.join(META),
+                format!(r#"{{"built_seq":1,"analyzer":"{old_analyzer}","tantivy":"0.27"}}"#),
+            )
+            .unwrap();
+            fs::write(dir.join("left-by-the-old-index"), b"").unwrap();
+            assert_eq!(top_ids(&c, "run_flags", 5).unwrap().unwrap(), vec![1]);
+            assert!(!dir.join("left-by-the-old-index").exists());
+            assert!(
+                fs::read_to_string(dir.join(META))
+                    .unwrap()
+                    .contains(ANALYZER)
+            );
+        }
     }
     /// #670: alternating between databases never re-opens an index; a current one is not reloaded; the 33rd evicts the oldest.
     #[test]

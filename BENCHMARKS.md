@@ -16,7 +16,7 @@ Every number below is copied verbatim from recorded receipts and pre-registered 
 
 ---
 
-## 1. Library Quality & Speed (`L1`–`L8`, `LIB-44`)
+## 1. Library Quality & Speed (`L1`–`L8`, `LIB-44`, `LIB-45`)
 
 ### Retrieval quality (`L1`) — Grade `S`
 
@@ -44,7 +44,7 @@ Held-out hybrid `nDCG@10` and latency comparison across Footnote's shipped defau
 | `embeddinggemma-300m` (`Q8_0` GGUF / ONNX) | **0.560** (`+0.061 vs pair`) / **0.562** ONNX (`+0.063 vs pair`) | **0.786** (`+0.040 vs pair`) | — | Encoding p95 **61 ms** (vs pair **17 ms**) | Best English score (importable GGUF candidate) |
 | `e5-small`, `minilm` | Below default pair | Below default pair | Below default pair | — | Evaluated; did not beat default pair |
 
-### Head-to-head, speed, docs crawl & extraction (`L2`–`L8`, `LIB-44`, `DOC-20`)
+### Head-to-head, speed, docs crawl & extraction (`L2`–`L8`, `LIB-44`, `LIB-45`, `DOC-20`)
 
 | Claim | Grade | Verified measurement | Date | Caveat / Scope |
 |---|---|---|---|---|
@@ -57,6 +57,7 @@ Held-out hybrid `nDCG@10` and latency comparison across Footnote's shipped defau
 | **L8** Streaming docs ingest | `C` | First docs hit usable at **5.9 s** (Serde, keyword-only); all 8 libraries keyword-searchable at **44.1 s**; fully embedded at **567.5 s**. | 2026-11-20 | One run, CPU. Total ingest time did not improve (567 s vs 548 s). State as "usable in seconds", never "faster ingest". |
 | **LIB-44** Native Office extraction | `C` | Pure-Rust `native-office-v1` (`.docx`, `.pptx`, `.xlsx`, `.xls`, `.ods`): **1.0000** token recall vs `python-docx`, **0** `U+FFFD` replacement chars, **0.02 ms** p50 (vs **73.68–74.38 ms** Python subprocess), zero Python subprocesses, `+569,344` bytes (`+556 KiB`, `+1.24%`) release binary delta. | 2026-11-25 | Synthetic EN/FR Office corpus (2 `.docx` timed, plus `.pptx`/`.xlsx` unit/integration tests). `.pdf` remains on `pypdfium2` + `rapidocr-onnxruntime` fallback. |
 | **DOC-20** Cross-version doc chunk reuse (#107) | `C` | Shipped `03d7b5e` pipeline (`crawl` + `index` + `text_chunks`): **30.25%** normalized SHA-256 reuse overall (`2,488 / 8,226` chunks; **36.70%** on matched URLs) and **44.21%** across Sphinx upgrades (**60.84%** Django 5.0 → 5.1, **26.56%** Python 3.12 → 3.13); React 18 → 19 dropped to **1.91%** (HTML vs `llms.txt` MDX). | 2026-11-25 | Clears `>= 30%` gate for a content-addressed vector cache (#744); cross-version DB storage (#107) skipped. |
+| **LIB-45** French & bilingual lexical analysis (#79, ADR 0005) | `C` | Pre-registered 4-arm A/B on `#681` `SubwordTokenizer` (`bekko-a8m` + `gte-small`, paired bootstrap 10,000 resamples): **adopted `footnote_subword_v2`** (strict 13-prefix French elision stripping + `en_stem`) — **Alloprof FR** (`n = 2,316`) lexical **0.3261 → 0.3442** (`+0.0181`, 95% CI `[+0.0137, +0.0226]`), hybrid **0.4741 → 0.4824** (`+0.0083`, `[+0.0049, +0.0118]`; unseen heldout `n = 1,624` `+0.0193` lex / `+0.0089` hyb); **Syntec FR** (`n = 100`) `+0.0056` lex / `+0.0007` hyb; **mix-fr-en** (`n = 3,039`) lexical **0.3454 → 0.3578** (`+0.0124`, `[+0.0087, +0.0159]`), hybrid **0.4851 → 0.4890** (`+0.0039`, `[+0.0013, +0.0065]`); **SciFact EN** (`0.0000` lex / `0.0000` hyb), **NFCorpus EN** (`+0.00001` lex / `0.0000` hyb), **`#681` identifiers** (`n = 20`: `0.9250` R@10 / `0.8300` lex & `0.8583` hyb MRR@10, `0/0` W/L), **docs prose** (`pydantic` + `pytest`, `n = 40`: `0.8417` / `0.5394` lex & `0.9542` / `0.7146` hyb, `0/0` W/L), and **`memory-hook-prompts`** (`19` true / `1` miss / `12` false hook; `0.950` `any@1` / `1.000` `any@4` / `0.9667` `MRR@4` hyb) all bit-exact; Tantivy disk **−1.3%** (Alloprof), **−0.5%** (mix), **−0.23%** (`rust-std`), **−0.02%** (`pyo3`), and lex p50 **−5.7% to −11.9%**. **Rejected Snowball FR dual-stem arms:** 1-field prefixed dual (`+23.7–40.2%` disk, `+85.9–150.8%` build, significant SciFact hybrid regression `−0.0060`, `[−0.0114, −0.0010]`) and 2-field routed (`+83.9–104.5%` disk, `+84.4–163.7%` build, lower Alloprof/mix nDCG@10 than elision+`en_stem`). | 2026-11-25 | Full 4-arm tables and `#681` identifier/prose/hook regression receipts in [`docs/adr/0005-bilingual-lexical-stemming.md`](docs/adr/0005-bilingual-lexical-stemming.md). |
 
 ---
 
@@ -134,6 +135,9 @@ Selected reproducible checks included in this repository:
 ```bash
 # INF-26: AVX2 vs scalar dot_i8 and N=50,000 Dense::scan parity + timing
 FOOTNOTE_RUN_BENCHES=1 cargo test --release --locked -p footnote-search bench_simd_dot_i8_424 -- --ignored --nocapture
+
+# LIB-45: French and bilingual lexical stemming pre-registered A/B (#79, requires datasets + local models)
+FOOTNOTE_RUN_BENCHES=1 cargo test --release --locked -p footnote-search --test bilingual_stemming_bench bench_preregistered_ab_79 -- --ignored --nocapture
 
 # INF-32: Global content-addressed embedding cache throughput & doc-upgrade reuse
 FOOTNOTE_RUN_BENCHES=1 cargo test --release --locked -p footnote-search bench_global_embed_cache_77 -- --ignored --nocapture
