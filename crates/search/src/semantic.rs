@@ -1,0 +1,3192 @@
+//! Hybrid search: lexical shortlist, dense re-scoring with one or two local models, convex-combination fusion.
+//!
+//! Design (`BENCHMARKS.md`): a Tantivy BM25 shortlist (top 1000 chunks) is re-scored by the dense model(s) from int8 vectors
+//! stored in SQLite, so a query never scans the corpus and memory does not grow with it. Two models are blended 50/50 (z-scores over the
+//! shortlist), then fused with the BM25 scores: `0.55 * dense + 0.45 * lexical`, each z-scored over its own top-100. Query encoding goes
+//! through a resident helper process (one per model), so the model is loaded once and a query costs milliseconds.
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+};
+
+pub const MIGRATION: &str = "CREATE TABLE embedding_models(identity TEXT PRIMARY KEY,manifest TEXT NOT NULL,helper_sha256 TEXT NOT NULL,dimension INTEGER NOT NULL); CREATE TABLE embeddings(model TEXT NOT NULL REFERENCES embedding_models(identity),kind TEXT NOT NULL,id INTEGER NOT NULL,signature TEXT NOT NULL,vector TEXT NOT NULL,PRIMARY KEY(model,kind,id));";
+/// The shipped models' width; every model's own width comes from its manifest and is stored in `embedding_models.dimension`.
+#[cfg(test)]
+const DIM: usize = 384;
+const SHORTLIST: usize = 1000;
+const POOL: usize = 100;
+const SCAN_LIMIT: usize = 50_000;
+/// Row count at or above which `Dense::scan` fans out dot products across worker threads (#743).
+/// Kept strictly above `SCAN_LIMIT` (50,000) so small/default corpora pay zero thread-spawn overhead,
+/// while larger scans (100k–250k+ rows) clear the `>= 1.5x` speedup gate on both 384d and 768d.
+const PARALLEL_SCAN_THRESHOLD: usize = 65_536;
+const PARALLEL_SCAN_MAX_THREADS: usize = 16;
+/// Entries up to which every stored vector is scored. `FOOTNOTE_SCAN_LIMIT` lowers it (tests, very small machines).
+fn scan_limit() -> usize {
+    std::env::var("FOOTNOTE_SCAN_LIMIT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(SCAN_LIMIT, |n: usize| n.min(SCAN_LIMIT))
+}
+const ALPHA: f64 = 0.55;
+const BATCH: usize = 64;
+const MAX_MODELS: usize = 3;
+
+struct Encoded {
+    vectors: Vec<Vec<f64>>,
+    model_sha256: String,
+    truncated_at_limit: usize,
+    dimension: usize,
+}
+fn check_identity(expected: &str, encoded: &Encoded) -> Result<()> {
+    if encoded.model_sha256 != expected {
+        bail!("embedding model changed during request; retry with immutable model artifacts");
+    }
+    Ok(())
+}
+pub fn identity(model: &Path) -> Result<(String, String)> {
+    footnote_core::no_links(model)?;
+    let manifest = String::from_utf8(footnote_core::bounded_read(&model.join("manifest.json"))?)?;
+    let runtime = serde_json::from_str::<Value>(&manifest)?["runtime"]
+        .as_str()
+        .unwrap_or("onnx")
+        .to_string();
+    for name in crate::encoder::files(&runtime) {
+        footnote_core::no_links(&model.join(name))?;
+    }
+    Ok((footnote_core::hash(manifest.as_bytes()), manifest))
+}
+/// Identity of the embedding recipe (code, not model), stored with each model's vectors: when it changes, stored vectors are rebuilt.
+/// It is still the SHA-256 of the last Python helper (`tools/embed.py`): the Rust encoder gives the same vectors (cosine 1.0) and the
+/// same rankings, so databases built with the helper stay valid.
+const RECIPE: &str = "d69ec768e02c6700472d7d8fed979fa67f576b276f939eee792a9d392ecfcccb";
+fn helper_hash() -> Result<String> {
+    Ok(RECIPE.to_string())
+}
+
+// ------------------------------------------------------------------ resident encoders
+/// One loaded encoder per model directory, for the life of the process (the MCP server, the daemon): loading costs about a second,
+/// a query a few milliseconds.
+/// Each encoder has its own lock (#152): the pool's lock is held only to find or load one, so requests using different models
+/// (the default pair is two) run at the same time instead of queueing behind one lock for every inference. One ONNX session runs
+/// one call at a time (`run` takes `&mut self`); more sessions per model would cost its weights in RAM again.
+type Shared = std::sync::Arc<Mutex<crate::encoder::Encoder>>;
+static ENCODERS: OnceLock<Mutex<HashMap<PathBuf, (String, Shared)>>> = OnceLock::new();
+
+/// Drop every loaded encoder, resident vector matrix, open lexical index and remembered query vector (a resident daemon left
+/// unused): returns how many encoders were loaded. One in use is freed when its request ends; the next request loads it again.
+/// The matrices of a `find` across many corpora and their Tantivy readers stayed in RAM for the life of the daemon before #670.
+pub fn unload() -> usize {
+    if let Some(mut cache) = MATRICES.get().and_then(|c| c.lock().ok()) {
+        cache.clear();
+    }
+    if let Some(mut cache) = VERIFIED.get().and_then(|c| c.lock().ok()) {
+        cache.clear();
+    }
+    if let Some(mut cache) = QUERY_VECTORS.get().and_then(|c| c.lock().ok()) {
+        cache.clear();
+    }
+    crate::lexical::unload();
+    ENCODERS
+        .get()
+        .and_then(|pool| pool.lock().ok())
+        .map_or(0, |mut pool| std::mem::take(&mut *pool).len())
+}
+
+/// Which ONNX sessions `(query, bulk)` are currently allocated for `model` in the resident pool, or `None` if `model` is not loaded.
+pub fn loaded_sessions(model: &Path) -> Option<(bool, bool)> {
+    let pool = ENCODERS.get()?;
+    let guard = pool.lock().ok()?;
+    let (_, enc) = guard.get(model)?;
+    let e = enc.lock().ok()?;
+    Some(e.loaded_sessions())
+}
+
+fn encode_batch(model: &Path, expected: &str, texts: &[String], kind: &str) -> Result<Encoded> {
+    let one: Shared = {
+        let pool = ENCODERS.get_or_init(Default::default);
+        let mut guard = pool
+            .lock()
+            .map_err(|_| anyhow::anyhow!("encoder pool poisoned"))?;
+        match guard.get(model) {
+            Some((sha, e)) if sha == expected => e.clone(),
+            _ => {
+                // Not loaded yet, or the manifest changed on disk since it was loaded: load the model now.
+                let e =
+                    crate::metrics::timed!("encoder.load", crate::encoder::Encoder::load(model))?;
+                let e: Shared = std::sync::Arc::new(Mutex::new(e));
+                guard.insert(model.to_path_buf(), (expected.to_string(), e.clone()));
+                e
+            }
+        }
+    };
+    let mut encoder = one
+        .lock()
+        .map_err(|_| anyhow::anyhow!("encoder poisoned"))?;
+    let e = crate::metrics::timed!(
+        if kind == "query" {
+            "encoder.query"
+        } else {
+            "encoder.passages"
+        },
+        encoder.encode(texts, kind)
+    )?;
+    Ok(Encoded {
+        vectors: e.vectors,
+        model_sha256: encoder.model_sha256.clone(),
+        truncated_at_limit: e.truncated_at_limit,
+        dimension: encoder.dimension(),
+    })
+}
+fn encode(model: &Path, texts: &[String], kind: &str) -> Result<Encoded> {
+    if texts.is_empty() {
+        bail!("embedding batch must not be empty");
+    }
+    let (expected, _) = crate::metrics::timed!("model.identity", identity(model))?;
+    let mut merged: Option<Encoded> = None;
+    for part in texts.chunks(BATCH) {
+        let mut e = encode_batch(model, &expected, part, kind)?;
+        check_identity(&expected, &e)?;
+        if e.vectors.len() != part.len()
+            || e.vectors.iter().any(|v| {
+                v.len() != e.dimension
+                    || v.iter().any(|x| !x.is_finite())
+                    || (v.iter().map(|x| x * x).sum::<f64>() - 1.0).abs() > 0.01
+            })
+        {
+            bail!("embedding model/dimension/norm mismatch");
+        }
+        match merged.as_mut() {
+            None => merged = Some(e),
+            Some(m) => {
+                m.truncated_at_limit += e.truncated_at_limit;
+                m.vectors.append(&mut e.vectors);
+            }
+        }
+    }
+    Ok(merged.expect("texts is not empty"))
+}
+
+/// The `embed` command: the full-precision vectors the index would store, before int8 quantization.
+pub fn embed(model: &Path, texts: &[String], kind: &str) -> Result<Value> {
+    let t = std::time::Instant::now();
+    let e = encode(model, texts, kind)?;
+    Ok(
+        json!({"vectors": e.vectors, "model_sha256": e.model_sha256, "truncated_at_limit": e.truncated_at_limit,
+              "seconds": t.elapsed().as_secs_f64()}),
+    )
+}
+
+// ------------------------------------------------------------------ int8 vectors
+/// `[scale: f32 LE][384 x i8]`: a quarter of the memory of f32, the same ranking (bench E10).
+fn quantize(v: &[f64]) -> Vec<u8> {
+    let max = v.iter().fold(0f64, |m, x| m.max(x.abs()));
+    let scale = if max > 0.0 { max / 127.0 } else { 1.0 };
+    let mut out = Vec::with_capacity(4 + v.len());
+    out.extend_from_slice(&(scale as f32).to_le_bytes());
+    out.extend(
+        v.iter()
+            .map(|x| (x / scale).round().clamp(-127.0, 127.0) as i8 as u8),
+    );
+    out
+}
+/// The scale of a stored vector, or `Err` when it is not a plausible unit vector (wrong length, non-finite or zero scale, norm far
+/// from 1): derived data that was damaged is refused, never ranked.
+fn check_blob(blob: &[u8]) -> Result<f32> {
+    if blob.len() < 5 {
+        bail!("corrupt derived vector; rebuild embeddings");
+    }
+    let scale = f32::from_le_bytes(blob[..4].try_into()?);
+    let norm = blob[4..]
+        .iter()
+        .map(|b| ((*b as i8) as f64).powi(2))
+        .sum::<f64>()
+        .sqrt()
+        * scale as f64;
+    if !scale.is_finite() || scale <= 0.0 || (norm - 1.0).abs() > 0.05 {
+        bail!("corrupt derived vector; rebuild embeddings");
+    }
+    Ok(scale)
+}
+/// Quantize a query vector once to `i8` plus its scale (`max_abs / 127.0`), matching stored row quantization (#672).
+fn quantize_query(q: &[f64]) -> (Vec<i8>, f32) {
+    let max = q.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    if max == 0.0 {
+        return (vec![0i8; q.len()], 0.0);
+    }
+    let inv = 127.0 / max;
+    let qi = q
+        .iter()
+        .map(|x| (x * inv).round().clamp(-127.0, 127.0) as i8)
+        .collect();
+    (qi, (max / 127.0) as f32)
+}
+
+/// Integer dot product over two equal-length `i8` vectors, accumulated in `i32` (#424, #672, #743).
+/// Uses runtime-dispatched AVX2 on `x86_64`, baseline NEON on `aarch64`, and scalar elsewhere.
+#[inline]
+fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: `is_x86_feature_detected!("avx2")` guarantees AVX2 is supported.
+            return unsafe { dot_i8_avx2(a, b) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: Baseline AArch64 always includes NEON.
+        return unsafe { dot_i8_neon(a, b) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    dot_i8_scalar(a, b)
+}
+
+/// Scalar `i8 x i8 -> i32` dot product baseline (#672).
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+#[inline]
+fn dot_i8_scalar(a: &[i8], b: &[i8]) -> i32 {
+    a.iter()
+        .zip(b)
+        .map(|(&x, &y)| (x as i32) * (y as i32))
+        .sum()
+}
+
+/// AVX2 `i8 x i8 -> i32` dot product (#424).
+///
+/// Widens 16 `i8` lanes to `i16` (`_mm256_cvtepi8_epi16`) and accumulates pairwise
+/// products into `i32` (`_mm256_madd_epi16`), avoiding `i16` overflow when
+/// `(-128) * (-128) * 2 = 32,768`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_i8_avx2(a: &[i8], b: &[i8]) -> i32 {
+    use std::arch::x86_64::*;
+
+    let len = a.len().min(b.len());
+    let a_ptr = a.as_ptr();
+    let b_ptr = b.as_ptr();
+    let mut acc0 = _mm256_setzero_si256();
+    let mut acc1 = _mm256_setzero_si256();
+    let mut i = 0usize;
+
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= len <= a.len().min(b.len())` ensures 32 bytes are in-bounds.
+        let va0 = unsafe { _mm_loadu_si128(a_ptr.add(i) as *const __m128i) };
+        let vb0 = unsafe { _mm_loadu_si128(b_ptr.add(i) as *const __m128i) };
+        let va1 = unsafe { _mm_loadu_si128(a_ptr.add(i + 16) as *const __m128i) };
+        let vb1 = unsafe { _mm_loadu_si128(b_ptr.add(i + 16) as *const __m128i) };
+
+        let p0 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(va0), _mm256_cvtepi8_epi16(vb0));
+        let p1 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(va1), _mm256_cvtepi8_epi16(vb1));
+        acc0 = _mm256_add_epi32(acc0, p0);
+        acc1 = _mm256_add_epi32(acc1, p1);
+        i += 32;
+    }
+
+    let mut acc = _mm256_add_epi32(acc0, acc1);
+    while i + 16 <= len {
+        // SAFETY: `i + 16 <= len <= a.len().min(b.len())` ensures 16 bytes are in-bounds.
+        let va = unsafe { _mm_loadu_si128(a_ptr.add(i) as *const __m128i) };
+        let vb = unsafe { _mm_loadu_si128(b_ptr.add(i) as *const __m128i) };
+        let p = _mm256_madd_epi16(_mm256_cvtepi8_epi16(va), _mm256_cvtepi8_epi16(vb));
+        acc = _mm256_add_epi32(acc, p);
+        i += 16;
+    }
+
+    let hi = _mm256_extracti128_si256::<1>(acc);
+    let lo = _mm256_castsi256_si128(acc);
+    let sum128 = _mm_add_epi32(lo, hi);
+    let hi64 = _mm_unpackhi_epi64(sum128, sum128);
+    let sum64 = _mm_add_epi32(sum128, hi64);
+    let hi32 = _mm_shuffle_epi32::<0x01>(sum64);
+    let sum32 = _mm_add_epi32(sum64, hi32);
+    let mut total = _mm_cvtsi128_si32(sum32);
+
+    while i < len {
+        // SAFETY: `i < len <= a.len().min(b.len())`.
+        total += unsafe { (*a_ptr.add(i) as i32) * (*b_ptr.add(i) as i32) };
+        i += 1;
+    }
+    total
+}
+
+/// AArch64 NEON `i8 x i8 -> i32` dot product (#743).
+///
+/// Uses baseline ARMv8-A NEON without requiring optional `dotprod`: `vmull_s8` produces exact
+/// `i16` products (`(-128) * (-128) = 16,384 <= i16::MAX`), and `vpadalq_s16` pairwise-widens
+/// `i16 -> i32` and accumulates into 32-bit lanes, avoiding `i16` overflow when
+/// `(-128) * (-128) * 2 = 32,768`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_i8_neon(a: &[i8], b: &[i8]) -> i32 {
+    use std::arch::aarch64::*;
+
+    let len = a.len().min(b.len());
+    let a_ptr = a.as_ptr();
+    let b_ptr = b.as_ptr();
+    let mut acc0 = vdupq_n_s32(0);
+    let mut acc1 = vdupq_n_s32(0);
+    let mut i = 0usize;
+
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= len <= a.len().min(b.len())` ensures 32 bytes are in-bounds.
+        let va0 = unsafe { vld1q_s8(a_ptr.add(i)) };
+        let vb0 = unsafe { vld1q_s8(b_ptr.add(i)) };
+        let va1 = unsafe { vld1q_s8(a_ptr.add(i + 16)) };
+        let vb1 = unsafe { vld1q_s8(b_ptr.add(i + 16)) };
+
+        let p0_lo = vmull_s8(vget_low_s8(va0), vget_low_s8(vb0));
+        let p0_hi = vmull_s8(vget_high_s8(va0), vget_high_s8(vb0));
+        acc0 = vpadalq_s16(acc0, p0_lo);
+        acc0 = vpadalq_s16(acc0, p0_hi);
+
+        let p1_lo = vmull_s8(vget_low_s8(va1), vget_low_s8(vb1));
+        let p1_hi = vmull_s8(vget_high_s8(va1), vget_high_s8(vb1));
+        acc1 = vpadalq_s16(acc1, p1_lo);
+        acc1 = vpadalq_s16(acc1, p1_hi);
+        i += 32;
+    }
+
+    let mut acc = vaddq_s32(acc0, acc1);
+    while i + 16 <= len {
+        // SAFETY: `i + 16 <= len <= a.len().min(b.len())` ensures 16 bytes are in-bounds.
+        let va = unsafe { vld1q_s8(a_ptr.add(i)) };
+        let vb = unsafe { vld1q_s8(b_ptr.add(i)) };
+        let p_lo = vmull_s8(vget_low_s8(va), vget_low_s8(vb));
+        let p_hi = vmull_s8(vget_high_s8(va), vget_high_s8(vb));
+        acc = vpadalq_s16(acc, p_lo);
+        acc = vpadalq_s16(acc, p_hi);
+        i += 16;
+    }
+
+    let mut total = vaddvq_s32(acc);
+    while i < len {
+        // SAFETY: `i < len <= a.len().min(b.len())`.
+        total += unsafe { (*a_ptr.add(i) as i32) * (*b_ptr.add(i) as i32) };
+        i += 1;
+    }
+    total
+}
+
+/// Cosine of a stored vector with a unit query vector (see `check_blob` for what is refused).
+#[cfg(test)]
+fn dot_q(blob: &[u8], q: &[f64]) -> Result<f64> {
+    let scale = check_blob(blob)? as f64;
+    if blob.len() != 4 + q.len() {
+        bail!("query vector has the wrong dimension");
+    }
+    Ok(blob[4..]
+        .iter()
+        .zip(q)
+        .map(|(b, x)| (*b as i8) as f64 * x)
+        .sum::<f64>()
+        * scale)
+}
+
+// ------------------------------------------------------------------ resident vector matrix
+/// Every stored vector of one model, decoded once per process: a long-lived session (the MCP front-end, the daemon) pays the load on the
+/// first hybrid query and then scores 50,000 entries in a few milliseconds instead of re-reading them from SQLite on every query.
+struct Matrix {
+    dim: usize,
+    keys: Vec<(u8, i64)>,
+    sigs: Vec<Arc<str>>,
+    scale: Vec<f32>,
+    q: Vec<i8>,
+}
+type MatrixKey = (String, String);
+type MatrixEntry = ((i64, i64), Arc<Matrix>);
+static MATRICES: OnceLock<Mutex<HashMap<MatrixKey, MatrixEntry>>> = OnceLock::new();
+
+/// The vectors of `identity`, from the cache when its fingerprint (row count, highest rowid) still matches. Every rebuild that adds,
+/// replaces or removes a vector changes one of the two; damaged vectors are refused while loading, never ranked.
+fn matrix(c: &Connection, identity: &str) -> Result<Arc<Matrix>> {
+    let fingerprint: (i64, i64) = c.query_row(
+        "SELECT count(*),COALESCE(max(rowid),0) FROM embeddings WHERE model=?1",
+        [identity],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let key = (c.path().unwrap_or("").to_string(), identity.to_string());
+    let cache = MATRICES.get_or_init(|| Mutex::new(HashMap::new()));
+    if !key.0.is_empty()
+        && let Some((fp, m)) = cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("vector cache poisoned"))?
+            .get(&key)
+        && *fp == fingerprint
+    {
+        return Ok(m.clone());
+    }
+    let mut m = Matrix {
+        dim: 0,
+        keys: Vec::new(),
+        sigs: Vec::new(),
+        scale: Vec::new(),
+        q: Vec::new(),
+    };
+    let mut s = c.prepare(
+        "SELECT kind,id,signature,vector FROM embeddings WHERE model=?1 ORDER BY kind,id",
+    )?;
+    let mut rows = s.query([identity])?;
+    while let Some(r) = rows.next()? {
+        let (kind, id, sig, blob): (String, i64, String, Vec<u8>) =
+            (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+        let scale = check_blob(&blob)?;
+        if m.dim == 0 {
+            m.dim = blob.len() - 4;
+        } else if blob.len() - 4 != m.dim {
+            bail!("corrupt derived vector; rebuild embeddings");
+        }
+        m.keys.push((u8::from(kind == "record"), id));
+        m.sigs.push(Arc::from(sig));
+        m.scale.push(scale);
+        m.q.extend(blob[4..].iter().map(|b| *b as i8));
+    }
+    let m = Arc::new(m);
+    if !key.0.is_empty() {
+        cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("vector cache poisoned"))?
+            .insert(key, (fingerprint, m.clone()));
+    }
+    Ok(m)
+}
+
+/// What the database says about the entries of one matrix, checked once per state of the corpus instead of once per candidate of
+/// every search (#670): which chunks and records are live (source indexed, memory public, record present) and, per matrix row,
+/// whether the stored vector still matches the text it was made from. A search then fuses on `(id, score)` alone and reads full
+/// chunk rows only for the winners it returns.
+struct Verified {
+    /// Aligned with `Matrix::keys`: the row is live and its signature matches the current text (either signature form).
+    current: Vec<bool>,
+    /// Ids of every live chunk, with or without a vector.
+    chunks: HashSet<i64>,
+    /// Ids of every record.
+    records: HashSet<i64>,
+}
+/// Everything `Verified` depends on besides the vectors: chunk count and last id, source count and revisions, record count and
+/// revisions, private memories. Every change to a chunk, a source, a record or a memory's scope moves one of them (sources and
+/// records bump `revision`, chunks are re-created with new ids), so the cached check is dropped exactly when it could be wrong.
+type CorpusState = (i64, i64, i64, i64, i64, i64, i64);
+fn corpus_state(c: &Connection) -> Result<CorpusState> {
+    Ok(c.query_row(
+        &format!(
+            "SELECT (SELECT count(*) FROM chunks),COALESCE((SELECT seq FROM sqlite_sequence WHERE name='chunks'),0),(SELECT count(*) FROM sources),(SELECT COALESCE(sum(revision),0) FROM sources),(SELECT count(*) FROM records),(SELECT COALESCE(sum(revision),0) FROM records),(SELECT count(*) FROM memories m WHERE NOT ({}))",
+            crate::store::PUBLIC_MEMORY
+        ),
+        [],
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        },
+    )?)
+}
+type VerifiedEntry = (((i64, i64), CorpusState), Arc<Verified>);
+static VERIFIED: OnceLock<Mutex<HashMap<MatrixKey, VerifiedEntry>>> = OnceLock::new();
+
+fn verify(c: &Connection, m: &Matrix) -> Result<Verified> {
+    let mut v = Verified {
+        current: vec![false; m.keys.len()],
+        chunks: HashSet::new(),
+        records: HashSet::new(),
+    };
+    let public = crate::store::public_chunk_sql();
+    let mut s = c.prepare(&format!("SELECT c.id,s.sha256,s.revision,c.heading,c.text FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed' AND {public}"))?;
+    let mut rows = s.query([])?;
+    while let Some(r) = rows.next()? {
+        let id: i64 = r.get(0)?;
+        v.chunks.insert(id);
+        let Ok(i) = m.keys.binary_search(&(0, id)) else {
+            continue; // no vector yet: lexical only
+        };
+        let text = chunk_text(&r.get::<_, String>(3)?, &r.get::<_, String>(4)?);
+        // Both forms: a database not yet rebuilt since the signature change keeps its vectors in use.
+        v.current[i] = *m.sigs[i] == *chunk_signature(&text)
+            || *m.sigs[i] == *old_chunk_signature(&r.get::<_, String>(1)?, r.get(2)?, &text);
+    }
+    let mut s = c.prepare("SELECT id,payload_sha256,revision FROM records")?;
+    let mut rows = s.query([])?;
+    while let Some(r) = rows.next()? {
+        let id: i64 = r.get(0)?;
+        v.records.insert(id);
+        if let Ok(i) = m.keys.binary_search(&(1, id)) {
+            v.current[i] =
+                *m.sigs[i] == *format!("{}:{}", r.get::<_, String>(1)?, r.get::<_, i64>(2)?);
+        }
+    }
+    Ok(v)
+}
+/// The check of `m` for the current state of `c`: cached while the vectors and the corpus are unchanged.
+fn verified(c: &Connection, identity: &str, m: &Matrix) -> Result<Arc<Verified>> {
+    let state = (
+        c.query_row(
+            "SELECT count(*),COALESCE(max(rowid),0) FROM embeddings WHERE model=?1",
+            [identity],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?,
+        corpus_state(c)?,
+    );
+    let key = (c.path().unwrap_or("").to_string(), identity.to_string());
+    let cache = VERIFIED.get_or_init(Default::default);
+    if !key.0.is_empty()
+        && let Some((at, v)) = cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("vector cache poisoned"))?
+            .get(&key)
+        && *at == state
+    {
+        return Ok(v.clone());
+    }
+    let v = Arc::new(crate::metrics::timed!("search.verify", verify(c, m))?);
+    if !key.0.is_empty() {
+        cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("vector cache poisoned"))?
+            .insert(key, (state, v.clone()));
+    }
+    Ok(v)
+}
+
+/// Query vectors already encoded, by model identity and query text, oldest first: one `find` over many corpora asks every corpus
+/// the same question with the same models, and encoding it once is enough (#670). The vector depends on nothing else.
+const QUERY_VECTORS_KEPT: usize = 16;
+type QueryVectors = Vec<((String, String), Arc<Vec<f64>>)>;
+static QUERY_VECTORS: OnceLock<Mutex<QueryVectors>> = OnceLock::new();
+fn query_vector(model: &Path, identity: &str, q: &str) -> Result<Arc<Vec<f64>>> {
+    let cache = QUERY_VECTORS.get_or_init(Default::default);
+    {
+        let mut kept = cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("query vector cache poisoned"))?;
+        if let Some(i) = kept
+            .iter()
+            .position(|((id, text), _)| id == identity && text == q)
+        {
+            let hit = kept.remove(i);
+            let v = hit.1.clone();
+            kept.push(hit);
+            return Ok(v);
+        }
+    }
+    let e = encode(model, &[q.to_string()], "query")?;
+    check_identity(identity, &e)?;
+    let v = Arc::new(e.vectors[0].clone());
+    let mut kept = cache
+        .lock()
+        .map_err(|_| anyhow::anyhow!("query vector cache poisoned"))?;
+    kept.push(((identity.to_string(), q.to_string()), v.clone()));
+    if kept.len() > QUERY_VECTORS_KEPT {
+        kept.remove(0);
+    }
+    Ok(v)
+}
+
+// ------------------------------------------------------------------ entries
+fn chunk_text(heading: &str, text: &str) -> String {
+    format!("{heading}\n{text}")
+}
+#[cfg(test)]
+thread_local! {
+    /// Chunk signatures this thread computed (hashes of chunk text), so a test can show a search computes none.
+    static SIGNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+fn signatures() -> u64 {
+    SIGNED.with(std::cell::Cell::get)
+}
+/// A chunk's vector depends only on the model (the `model` column) and the text embedded, so the signature is the text's hash:
+/// a chunk whose text is unchanged keeps its vector across file edits, re-indexes and documentation versions.
+fn chunk_signature(text: &str) -> String {
+    #[cfg(test)]
+    SIGNED.with(|n| n.set(n.get() + 1));
+    footnote_core::hash(text.as_bytes())
+}
+/// The signature used before 17 Nov 2026 (file hash and revision included), recognised once so an upgrade re-embeds nothing.
+fn old_chunk_signature(sha: &str, revision: i64, text: &str) -> String {
+    #[cfg(test)]
+    SIGNED.with(|n| n.set(n.get() + 1));
+    footnote_core::hash(format!("{sha}:{revision}:{text}").as_bytes())
+}
+fn record_text(payload: &str) -> Result<String> {
+    let p: Value = serde_json::from_str(payload)?;
+    Ok([
+        "technology",
+        "symptom",
+        "root_cause",
+        "remediation",
+        "applicability",
+        "exclusions",
+    ]
+    .iter()
+    .map(|k| p[k].as_str().unwrap_or(""))
+    .collect::<Vec<_>>()
+    .join("\n"))
+}
+
+/// Fast read-only check whether `rebuild` would do any work (embedding, migration, removal, or model verification).
+/// Inspects `manifest.json` and artifact metadata without hashing/loading model weights, and queries SQLite with zero write locks.
+pub fn needs_rebuild(c: &Connection, models: &[PathBuf]) -> Result<bool> {
+    if models.is_empty() || models.len() > MAX_MODELS {
+        bail!("give 1 to {MAX_MODELS} --model directories");
+    }
+    let helper = helper_hash()?;
+    for model in models {
+        let (identity, manifest) = match identity(model) {
+            Ok(pair) => pair,
+            Err(_) => return Ok(true),
+        };
+        let parsed: Value = match serde_json::from_str(&manifest) {
+            Ok(v) => v,
+            Err(_) => return Ok(true),
+        };
+        let runtime = parsed["runtime"].as_str().unwrap_or("onnx");
+        if runtime == "llama.cpp" {
+            if cfg!(not(feature = "llama")) {
+                return Ok(true);
+            }
+        } else if runtime != "onnx" {
+            return Ok(true);
+        }
+        let dim = parsed["dimension"].as_u64().unwrap_or(0);
+        if !(1..=4096).contains(&dim) {
+            return Ok(true);
+        }
+        for name in crate::encoder::files(runtime) {
+            let expected_hash = parsed["files"][name]["sha256"].as_str().unwrap_or("");
+            if expected_hash.is_empty() {
+                return Ok(true);
+            }
+            let Ok(meta) = std::fs::metadata(model.join(name)) else {
+                return Ok(true);
+            };
+            if !meta.is_file() || meta.len() == 0 {
+                return Ok(true);
+            }
+        }
+
+        let stored: Option<String> = c
+            .query_row(
+                "SELECT helper_sha256 FROM embedding_models WHERE identity=?1",
+                [&identity],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if stored.as_deref() != Some(helper.as_str()) {
+            return Ok(true);
+        }
+
+        let mut have_chunks: HashMap<i64, String> = HashMap::new();
+        let mut have_records: HashMap<i64, String> = HashMap::new();
+        {
+            let mut s = c.prepare("SELECT kind,id,signature FROM embeddings WHERE model=?1")?;
+            let mut rows = s.query([&identity])?;
+            while let Some(r) = rows.next()? {
+                let kind: String = r.get(0)?;
+                let id: i64 = r.get(1)?;
+                let sig: String = r.get(2)?;
+                match kind.as_str() {
+                    "chunk" => {
+                        have_chunks.insert(id, sig);
+                    }
+                    "record" => {
+                        have_records.insert(id, sig);
+                    }
+                    _ => return Ok(true),
+                }
+            }
+        }
+
+        let mut live_chunks = 0usize;
+        {
+            let mut s = c.prepare(
+                "SELECT c.id,c.heading,c.text FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed'",
+            )?;
+            let mut rows = s.query([])?;
+            while let Some(r) = rows.next()? {
+                let id: i64 = r.get(0)?;
+                let heading: String = r.get(1)?;
+                let text: String = r.get(2)?;
+                let sig = chunk_signature(&chunk_text(&heading, &text));
+                if have_chunks.get(&id) != Some(&sig) {
+                    return Ok(true);
+                }
+                live_chunks += 1;
+            }
+        }
+        if have_chunks.len() != live_chunks {
+            return Ok(true);
+        }
+
+        let mut live_records = 0usize;
+        {
+            let mut s = c.prepare("SELECT id,payload_sha256,revision FROM records")?;
+            let mut rows = s.query([])?;
+            while let Some(r) = rows.next()? {
+                let id: i64 = r.get(0)?;
+                let sha: String = r.get(1)?;
+                let rev: i64 = r.get(2)?;
+                let sig = format!("{sha}:{revision}", revision = rev);
+                if have_records.get(&id) != Some(&sig) {
+                    return Ok(true);
+                }
+                live_records += 1;
+            }
+        }
+        if have_records.len() != live_records {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn write_tx<T>(c: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    c.execute_batch("BEGIN IMMEDIATE")?;
+    let r = f(c);
+    if r.is_ok() {
+        if let Err(e) = c.execute_batch("COMMIT") {
+            if !c.is_autocommit() {
+                let _ = c.execute_batch("ROLLBACK");
+            }
+            return Err(e.into());
+        }
+    } else if !c.is_autocommit() {
+        let _ = c.execute_batch("ROLLBACK");
+    }
+    r
+}
+
+pub fn rebuild(c: &mut Connection, models: &[PathBuf]) -> Result<Value> {
+    rebuild_with(c, models, &mut |_, _| {})
+}
+
+/// `rebuild` that reports `(entries handled, entries in total)` for the model being embedded.
+pub fn rebuild_with(
+    c: &mut Connection,
+    models: &[PathBuf],
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<Value> {
+    rebuild_while(c, models, &mut |d, t| {
+        progress(d, t);
+        true
+    })
+}
+
+/// Like `rebuild_with`, stopping cleanly after the last committed batch when `keep_going(done, total)` returns `false` (#632).
+pub fn rebuild_while(
+    c: &mut Connection,
+    models: &[PathBuf],
+    keep_going: &mut dyn FnMut(usize, usize) -> bool,
+) -> Result<Value> {
+    rebuild_batches(c, models, keep_going, usize::MAX)
+}
+
+/// `rebuild_with` that stops with an error after `max_batches` committed batches (tests simulate a killed run with it).
+pub fn rebuild_stopping(
+    c: &mut Connection,
+    models: &[PathBuf],
+    progress: &mut dyn FnMut(usize, usize),
+    max_batches: usize,
+) -> Result<Value> {
+    // Each batch of vectors is committed, so a killed run resumes at the first chunk without a vector.
+    rebuild_batches(
+        c,
+        models,
+        &mut |d, t| {
+            progress(d, t);
+            true
+        },
+        max_batches,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_model_writes(
+    tx: &Connection,
+    identity: &str,
+    manifest: &str,
+    helper: &str,
+    dim: usize,
+    need_model_reset: bool,
+    sig_updates: &[(i64, String)],
+    reused_copies: &[(i64, String, Vec<u8>)],
+) -> Result<()> {
+    if need_model_reset {
+        // New model or a changed recipe: nothing stored under this identity can be trusted.
+        tx.execute("DELETE FROM embeddings WHERE model=?1", [identity])?;
+        tx.execute(
+            "INSERT OR REPLACE INTO embedding_models VALUES(?1,?2,?3,?4)",
+            params![identity, manifest, helper, dim as i64],
+        )?;
+    }
+    for (id, signature) in sig_updates {
+        tx.execute(
+            "UPDATE embeddings SET signature=?1 WHERE model=?2 AND kind='chunk' AND id=?3",
+            params![signature, identity, id],
+        )?;
+    }
+    for (id, signature, vector) in reused_copies {
+        tx.execute(
+            "INSERT OR REPLACE INTO embeddings VALUES(?1,'chunk',?2,?3,?4)",
+            params![identity, id, signature, vector],
+        )?;
+    }
+    Ok(())
+}
+
+fn apply_removals(tx: &Connection, identity: &str, removals: &[(String, i64)]) -> Result<()> {
+    for (kind, id) in removals {
+        tx.execute(
+            "DELETE FROM embeddings WHERE model=?1 AND kind=?2 AND id=?3",
+            params![identity, kind, id],
+        )?;
+    }
+    Ok(())
+}
+
+fn rebuild_batches(
+    c: &mut Connection,
+    models: &[PathBuf],
+    keep_going: &mut dyn FnMut(usize, usize) -> bool,
+    max_batches: usize,
+) -> Result<Value> {
+    if models.is_empty() || models.len() > MAX_MODELS {
+        bail!("give 1 to {MAX_MODELS} --model directories");
+    }
+    let helper = helper_hash()?;
+    let mut batches = 0usize;
+    let mut report = Vec::new();
+    let mut embedded_total = 0usize;
+    let mut dimensions = Vec::new();
+    for model in models {
+        let (identity, manifest) = identity(model)?;
+        let dim = serde_json::from_str::<Value>(&manifest)?["dimension"]
+            .as_u64()
+            .filter(|&d| (1..=4096).contains(&d))
+            .context("manifest lists no valid dimension")? as usize;
+        dimensions.push(dim);
+        let stored: Option<String> = c
+            .query_row(
+                "SELECT helper_sha256 FROM embedding_models WHERE identity=?1",
+                [&identity],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let need_model_reset = stored.as_deref() != Some(helper.as_str());
+        let mut have: HashMap<(String, i64), String> = HashMap::new();
+        // Chunk vectors by text signature, to copy one to a chunk with the same text under a new id (a re-indexed or new version).
+        let mut by_text: HashMap<String, Vec<u8>> = HashMap::new();
+        if !need_model_reset {
+            {
+                let mut s = c.prepare("SELECT kind,id,signature FROM embeddings WHERE model=?1")?;
+                for row in s.query_map([&identity], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
+                    let (kind, id, signature): (String, i64, String) = row?;
+                    have.insert((kind, id), signature);
+                }
+            }
+            {
+                let mut s = c.prepare(
+                    "SELECT signature,vector FROM embeddings WHERE model=?1 AND kind='chunk'",
+                )?;
+                for row in s.query_map([&identity], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+                })? {
+                    let (signature, vector) = row?;
+                    by_text.entry(signature).or_insert(vector);
+                }
+            }
+        }
+        let total = c.query_row::<i64, _, _>(
+            "SELECT (SELECT count(*) FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed')+(SELECT count(*) FROM records)",
+            [],
+            |r| r.get(0),
+        )? as usize;
+        let mut live: HashSet<(String, i64)> = HashSet::new();
+        let (mut embedded, mut reused, mut truncated) = (0usize, 0usize, 0usize);
+        let mut sig_updates: Vec<(i64, String)> = Vec::new();
+        let mut reused_copies: Vec<(i64, String, Vec<u8>)> = Vec::new();
+        let mut pending: Vec<(String, i64, String, String)> = Vec::new(); // kind, id, signature, text
+        {
+            let mut s = c.prepare("SELECT c.id,s.sha256,s.revision,c.heading,c.text FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed' ORDER BY c.id")?;
+            let mut rows = s.query([])?;
+            while let Some(r) = rows.next()? {
+                let (id, sha, revision, heading, text): (i64, String, i64, String, String) =
+                    (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+                let text = chunk_text(&heading, &text);
+                let signature = chunk_signature(&text);
+                live.insert(("chunk".into(), id));
+                let current = have.get(&("chunk".to_string(), id));
+                if current == Some(&signature) {
+                    reused += 1;
+                } else if current == Some(&old_chunk_signature(&sha, revision, &text)) {
+                    sig_updates.push((id, signature));
+                    reused += 1;
+                } else if let Some(vector) = by_text.get(&signature) {
+                    reused_copies.push((id, signature, vector.clone()));
+                    reused += 1;
+                } else {
+                    pending.push(("chunk".into(), id, signature, text));
+                }
+            }
+        }
+        {
+            let mut s =
+                c.prepare("SELECT id,payload_sha256,revision,payload FROM records ORDER BY id")?;
+            let mut rows = s.query([])?;
+            while let Some(r) = rows.next()? {
+                let (id, sha, revision, payload): (i64, String, i64, String) =
+                    (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+                let signature = format!("{sha}:{revision}");
+                live.insert(("record".into(), id));
+                if have.get(&("record".to_string(), id)) == Some(&signature) {
+                    reused += 1;
+                } else {
+                    pending.push(("record".into(), id, signature, record_text(&payload)?));
+                }
+            }
+        }
+        let removals: Vec<(String, i64)> = have
+            .keys()
+            .filter(|k| !live.contains(*k))
+            .map(|(k, id)| (k.clone(), *id))
+            .collect();
+        let mut header_written =
+            !need_model_reset && sig_updates.is_empty() && reused_copies.is_empty();
+        if pending.is_empty() {
+            // Verify the model files against the manifest even when nothing needs embedding; when chunks are pending,
+            // batch 0 verifies the model on the passage path without opening an unused query session (#669).
+            let probe = encode(model, &["verify".to_string()], "query")?;
+            check_identity(&identity, &probe)?;
+            if !header_written || !removals.is_empty() {
+                write_tx(c, |tx| {
+                    if !header_written {
+                        apply_model_writes(
+                            tx,
+                            &identity,
+                            &manifest,
+                            &helper,
+                            dim,
+                            need_model_reset,
+                            &sig_updates,
+                            &reused_copies,
+                        )?;
+                    }
+                    apply_removals(tx, &identity, &removals)?;
+                    Ok(())
+                })?;
+            }
+            embedded_total += embedded;
+            report.push(json!({"model_sha256":identity,"embedded":embedded,"reused":reused,"removed":removals.len(),"truncated_at_limit":truncated}));
+            continue;
+        }
+        let first = total.saturating_sub(pending.len()); // entries already done, so a resumed run starts at its real n
+        if !keep_going(first, total) {
+            if !header_written {
+                write_tx(c, |tx| {
+                    apply_model_writes(
+                        tx,
+                        &identity,
+                        &manifest,
+                        &helper,
+                        dim,
+                        need_model_reset,
+                        &sig_updates,
+                        &reused_copies,
+                    )
+                })?;
+            }
+            return Ok(
+                json!({"paused":true,"embedded":embedded_total,"models":report,"dimension":dimensions[0],"dimensions":dimensions,"storage":"int8","derived_only":true}),
+            );
+        }
+        for (n, batch) in pending.chunks(BATCH).enumerate() {
+            if batches >= max_batches {
+                bail!("stopped after {batches} batches");
+            }
+            let texts: Vec<String> = batch.iter().map(|b| b.3.clone()).collect();
+            let encoded = encode(model, &texts, "passage")?;
+            check_identity(&identity, &encoded)?;
+            truncated += encoded.truncated_at_limit;
+            write_tx(c, |tx| {
+                if !header_written {
+                    apply_model_writes(
+                        tx,
+                        &identity,
+                        &manifest,
+                        &helper,
+                        dim,
+                        need_model_reset,
+                        &sig_updates,
+                        &reused_copies,
+                    )?;
+                }
+                for ((kind, id, signature, _), vector) in batch.iter().zip(&encoded.vectors) {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO embeddings VALUES(?1,?2,?3,?4,?5)",
+                        params![identity, kind, id, signature, quantize(vector)],
+                    )?;
+                }
+                Ok(())
+            })?;
+            header_written = true;
+            embedded += batch.len();
+            batches += 1;
+            let done = first + n * BATCH + batch.len();
+            if !keep_going(done, total) && done < total {
+                embedded_total += embedded;
+                report.push(json!({"model_sha256":identity,"embedded":embedded,"reused":reused,"removed":0,"truncated_at_limit":truncated}));
+                return Ok(
+                    json!({"paused":true,"embedded":embedded_total,"models":report,"dimension":dimensions[0],"dimensions":dimensions,"storage":"int8","derived_only":true}),
+                );
+            }
+        }
+        if !removals.is_empty() {
+            write_tx(c, |tx| apply_removals(tx, &identity, &removals))?;
+        }
+        embedded_total += embedded;
+        report.push(json!({"model_sha256":identity,"embedded":embedded,"reused":reused,"removed":removals.len(),"truncated_at_limit":truncated}));
+    }
+    Ok(
+        json!({"embedded":embedded_total,"models":report,"dimension":dimensions[0],"dimensions":dimensions,"storage":"int8","derived_only":true}),
+    )
+}
+
+// ------------------------------------------------------------------ dense scores
+/// The blended dense score of every entry that has a current vector in every model: per model the cosines are z-scored over those
+/// entries, then averaged. `z` is NaN where an entry has no usable vector (missing from a model, other signature, filtered out).
+/// Keys are sorted, so a lookup is a binary search and a query never builds a hash map over the corpus.
+enum DenseMeta {
+    Matrix(Arc<Matrix>),
+    Owned {
+        keys: Vec<(u8, i64)>,
+        sigs: Vec<Arc<str>>,
+    },
+}
+impl DenseMeta {
+    fn keys(&self) -> &[(u8, i64)] {
+        match self {
+            DenseMeta::Matrix(m) => &m.keys,
+            DenseMeta::Owned { keys, .. } => keys,
+        }
+    }
+    fn sigs(&self) -> &[Arc<str>] {
+        match self {
+            DenseMeta::Matrix(m) => &m.sigs,
+            DenseMeta::Owned { sigs, .. } => sigs,
+        }
+    }
+}
+
+struct Dense {
+    meta: DenseMeta,
+    z: Vec<f64>,
+    /// Mean raw cosine similarity across models (NaN when invalid), used for optional relevance floors (#356).
+    cos: Vec<f64>,
+}
+impl Dense {
+    fn blend(meta: DenseMeta, cos: Vec<Vec<f32>>) -> Dense {
+        let len = meta.keys().len();
+        let mut z = vec![0.0; len];
+        let mut mean_cos = vec![0.0; len];
+        let inv_models = 1.0 / cos.len().max(1) as f64;
+        for per_model in &cos {
+            // Two-pass mean/variance avoids allocating an up-to-SCAN_LIMIT Vec<f64> per model per query (#355).
+            let (mut count, mut sum) = (0usize, 0.0f64);
+            for &c in per_model {
+                if !c.is_nan() {
+                    count += 1;
+                    sum += c as f64;
+                }
+            }
+            let n = count.max(1) as f64;
+            let mean = sum / n;
+            let mut var_sum = 0.0f64;
+            for &c in per_model {
+                if !c.is_nan() {
+                    let d = c as f64 - mean;
+                    var_sum += d * d;
+                }
+            }
+            let var = var_sum / n;
+            let sd = if var > 0.0 { var.sqrt() } else { 1.0 };
+            for ((zi, ci), &c) in z.iter_mut().zip(&mut mean_cos).zip(per_model) {
+                *zi += (c as f64 - mean) / sd * inv_models; // NaN stays NaN
+                *ci += c as f64 * inv_models; // NaN stays NaN
+            }
+        }
+        Dense {
+            meta,
+            z,
+            cos: mean_cos,
+        }
+    }
+    /// Exact: score every stored vector of every model (eligible entries only).
+    /// With `verified`, only entries that are live and whose vector matches their text are scored; the other models must then
+    /// carry the same signature, so they match the text too.
+    fn scan(
+        mats: &[Arc<Matrix>],
+        qvecs: &[Vec<f64>],
+        verified: Option<&Verified>,
+        keep: impl Fn(&str, i64) -> bool,
+    ) -> Dense {
+        Self::scan_with_dot(mats, qvecs, verified, keep, dot_i8)
+    }
+
+    fn scan_with_dot(
+        mats: &[Arc<Matrix>],
+        qvecs: &[Vec<f64>],
+        verified: Option<&Verified>,
+        keep: impl Fn(&str, i64) -> bool,
+        dot: fn(&[i8], &[i8]) -> i32,
+    ) -> Dense {
+        Self::scan_with_options(
+            mats,
+            qvecs,
+            verified,
+            keep,
+            dot,
+            PARALLEL_SCAN_THRESHOLD,
+            PARALLEL_SCAN_MAX_THREADS,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_with_options(
+        mats: &[Arc<Matrix>],
+        qvecs: &[Vec<f64>],
+        verified: Option<&Verified>,
+        keep: impl Fn(&str, i64) -> bool,
+        dot: fn(&[i8], &[i8]) -> i32,
+        parallel_threshold: usize,
+        max_threads: usize,
+    ) -> Dense {
+        let m0 = &mats[0];
+        let n = m0.keys.len();
+        let mut cos: Vec<Vec<f32>> = Vec::with_capacity(mats.len());
+        let mut valid: Vec<bool> = m0
+            .keys
+            .iter()
+            .enumerate()
+            .map(|(i, (kind, id))| {
+                verified.is_none_or(|v| v.current[i])
+                    && keep(if *kind == 1 { "record" } else { "chunk" }, *id)
+            })
+            .collect();
+        let threads = if n >= parallel_threshold && max_threads > 1 {
+            std::thread::available_parallelism()
+                .map_or(1, |p| p.get())
+                .min(max_threads)
+                .min(n)
+        } else {
+            1
+        };
+        for (mi, (m, qv)) in mats.iter().zip(qvecs).enumerate() {
+            let (qi, q_scale) = quantize_query(qv);
+            let mut v = vec![f32::NAN; n];
+            let score_range = |start: usize, v_chunk: &mut [f32], valid_chunk: &mut [bool]| {
+                for (offset, (out, ok)) in
+                    v_chunk.iter_mut().zip(valid_chunk.iter_mut()).enumerate()
+                {
+                    if !*ok {
+                        continue;
+                    }
+                    let i = start + offset;
+                    let j = if mi == 0 {
+                        Some(i)
+                    } else {
+                        m.keys.binary_search(&m0.keys[i]).ok()
+                    };
+                    match j {
+                        Some(j) if m.sigs[j] == m0.sigs[i] => {
+                            let row = &m.q[j * m.dim..(j + 1) * m.dim];
+                            *out = (dot(row, &qi) as f32) * (m.scale[j] * q_scale);
+                        }
+                        _ => *ok = false,
+                    }
+                }
+            };
+            if threads > 1 {
+                let chunk_size = n.div_ceil(threads);
+                std::thread::scope(|s| {
+                    let mut v_chunks = v.chunks_mut(chunk_size);
+                    let mut valid_chunks = valid.chunks_mut(chunk_size);
+                    let first_v = v_chunks.next();
+                    let first_valid = valid_chunks.next();
+                    let mut start = chunk_size;
+                    for (vc, okc) in v_chunks.zip(valid_chunks) {
+                        let chunk_start = start;
+                        start += vc.len();
+                        s.spawn(move || score_range(chunk_start, vc, okc));
+                    }
+                    if let (Some(vc), Some(okc)) = (first_v, first_valid) {
+                        score_range(0, vc, okc);
+                    }
+                });
+            } else {
+                score_range(0, &mut v, &mut valid);
+            }
+            cos.push(v);
+        }
+        for v in &mut cos {
+            for (c, ok) in v.iter_mut().zip(&valid) {
+                if !ok {
+                    *c = f32::NAN;
+                }
+            }
+        }
+        Dense::blend(DenseMeta::Matrix(Arc::clone(m0)), cos)
+    }
+    /// Large corpora: only the lexical shortlist is scored, from vectors fetched by id.
+    fn shortlist(
+        c: &Connection,
+        recipes: &[(PathBuf, String, String)],
+        qvecs: &[Vec<f64>],
+        lex: &HashMap<(u8, i64), f64>,
+    ) -> Result<Dense> {
+        let mut keys: Vec<(u8, i64)> = lex.keys().cloned().collect();
+        keys.sort();
+        let mut s = c.prepare(
+            "SELECT signature,vector FROM embeddings WHERE model=?1 AND kind=?2 AND id=?3",
+        )?;
+        let mut sigs: Vec<Arc<str>> = vec![Arc::from(""); keys.len()];
+        let mut cos: Vec<Vec<f32>> = vec![vec![f32::NAN; keys.len()]; recipes.len()];
+        let mut ok = vec![true; keys.len()];
+        for (mi, ((_, identity, _), qv)) in recipes.iter().zip(qvecs).enumerate() {
+            let (qi, q_scale) = quantize_query(qv);
+            for (i, (kind, id)) in keys.iter().enumerate() {
+                if !ok[i] {
+                    continue;
+                }
+                let name = if *kind == 1 { "record" } else { "chunk" };
+                let row: Option<(String, Vec<u8>)> = s
+                    .query_row(params![identity, name, id], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .optional()?;
+                match row {
+                    Some((sig, blob)) if mi == 0 || *sigs[i] == *sig => {
+                        if mi == 0 {
+                            sigs[i] = Arc::from(sig);
+                        }
+                        let scale = check_blob(&blob)?;
+                        if blob.len() != 4 + qi.len() {
+                            bail!("query vector has the wrong dimension");
+                        }
+                        let dot: i32 = blob[4..]
+                            .iter()
+                            .zip(&qi)
+                            .map(|(&b, &q)| (b as i8 as i32) * (q as i32))
+                            .sum();
+                        cos[mi][i] = (dot as f32) * (scale * q_scale);
+                    }
+                    _ => ok[i] = false,
+                }
+            }
+        }
+        for v in &mut cos {
+            for (c, good) in v.iter_mut().zip(&ok) {
+                if !good {
+                    *c = f32::NAN;
+                }
+            }
+        }
+        Ok(Dense::blend(DenseMeta::Owned { keys, sigs }, cos))
+    }
+    fn get(&self, key: &(u8, i64)) -> Option<(f64, f64, &Arc<str>)> {
+        let i = self.meta.keys().binary_search(key).ok()?;
+        (!self.z[i].is_nan()).then(|| (self.z[i], self.cos[i], &self.meta.sigs()[i]))
+    }
+    /// The `n` best keys by blended score (ties by key).
+    fn top(&self, n: usize) -> Vec<(u8, i64)> {
+        let keys = self.meta.keys();
+        let mut idx: Vec<usize> = (0..keys.len()).filter(|i| !self.z[*i].is_nan()).collect();
+        let cmp = |a: &usize, b: &usize| {
+            self.z[*b]
+                .total_cmp(&self.z[*a])
+                .then(keys[*a].cmp(&keys[*b]))
+        };
+        if idx.len() > n {
+            idx.select_nth_unstable_by(n, cmp);
+            idx.truncate(n);
+        }
+        idx.sort_by(cmp);
+        idx.into_iter().map(|i| keys[i]).collect()
+    }
+}
+
+// ------------------------------------------------------------------ fusion
+#[derive(Debug, Clone)]
+struct Cand {
+    kind: u8, // 0 chunk, 1 record
+    id: i64,
+    lex: Option<f64>,
+    dense: Option<f64>, // blended z-score over the shortlist, None when any model has no current vector
+    dense_cos: Option<f64>, // mean raw cosine across models, None when any model has no current vector
+}
+fn zscore_stats<I>(len: usize, values: impl Fn() -> I) -> (f64, f64)
+where
+    I: Iterator<Item = f64>,
+{
+    if len == 0 {
+        return (0.0, 1.0);
+    }
+    let n = len as f64;
+    let mean = values().sum::<f64>() / n;
+    let var = values()
+        .map(|x| {
+            let d = x - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / n;
+    let sd = if var > 0.0 { var.sqrt() } else { 1.0 };
+    (mean, sd)
+}
+#[cfg(test)]
+fn zscore(values: &[f64]) -> Vec<f64> {
+    if values.is_empty() {
+        return vec![];
+    }
+    let (mean, sd) = zscore_stats(values.len(), || values.iter().copied());
+    values.iter().map(|x| (x - mean) / sd).collect()
+}
+/// Convex combination of z-scored BM25 and z-scored dense similarity over their own top `pool`, best first.
+/// Without any lexical match the dense order decides; without any dense score the lexical order does.
+fn fuse(cands: &[Cand], pool: usize, alpha: f64) -> Vec<(usize, f64)> {
+    let order = |a: &(usize, f64), b: &(usize, f64)| {
+        b.1.total_cmp(&a.1)
+            .then(cands[a.0].kind.cmp(&cands[b.0].kind))
+            .then(cands[a.0].id.cmp(&cands[b.0].id))
+    };
+    let mut lex: Vec<(usize, f64)> = cands
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| c.lex.filter(|l| *l > 0.0).map(|l| (i, l)))
+        .collect();
+    let mut den: Vec<(usize, f64)> = cands
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| c.dense.map(|d| (i, d)))
+        .collect();
+    lex.sort_by(order);
+    den.sort_by(order);
+    lex.truncate(pool);
+    den.truncate(pool);
+    if lex.is_empty() {
+        return den;
+    }
+    if den.is_empty() {
+        return lex;
+    }
+    // Zero-allocation z-score stats + direct-indexed buffer instead of 4 temporary Vec<f64> + HashMap (#355).
+    let (mean_l, sd_l) = zscore_stats(lex.len(), || lex.iter().map(|x| x.1));
+    let (mean_d, sd_d) = zscore_stats(den.len(), || den.iter().map(|x| x.1));
+    let mut floor_l = f64::INFINITY;
+    for &(_, v) in &lex {
+        floor_l = floor_l.min((v - mean_l) / sd_l);
+    }
+    // No keyword hit sits one sd below the weakest hit, so a single or tied hit keeps an edge over candidates without the
+    // words (#666).
+    floor_l -= 1.0;
+    let mut floor_d = f64::INFINITY;
+    for &(_, v) in &den {
+        floor_d = floor_d.min((v - mean_d) / sd_d);
+    }
+    floor_d -= 1e-9;
+
+    let mut slots = vec![(false, floor_d, floor_l); cands.len()];
+    for &(i, v) in &lex {
+        slots[i].0 = true;
+        slots[i].2 = (v - mean_l) / sd_l;
+    }
+    for &(i, v) in &den {
+        slots[i].0 = true;
+        slots[i].1 = (v - mean_d) / sd_d;
+    }
+    let mut out: Vec<(usize, f64)> = Vec::with_capacity(lex.len().max(den.len()));
+    for (i, &(seen, d, l)) in slots.iter().enumerate() {
+        if seen {
+            out.push((i, alpha * d + (1.0 - alpha) * l));
+        }
+    }
+    out.sort_by(order);
+    out
+}
+
+/// The model directories among `dirs` whose vectors this database holds (same manifest identity), at most three, in the given
+/// order: what hybrid search uses when the caller names no model.
+pub fn embedded_with(c: &Connection, dirs: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let has = |id: &str| {
+        c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM embeddings WHERE model=?1)",
+            [id],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false) // a database without the embeddings table has no vectors
+    };
+    dirs.into_iter()
+        .filter(|d| identity(d).is_ok_and(|(id, _)| has(&id)))
+        .take(MAX_MODELS)
+        .collect()
+}
+
+pub fn search(
+    c: &Connection,
+    q: &str,
+    limit: usize,
+    f: &crate::records::Filters,
+    models: &[PathBuf],
+) -> Result<Value> {
+    if q.len() > 512 || q.trim().is_empty() || !(1..=20).contains(&limit) {
+        bail!("query must be 1..512 bytes and limit 1..20");
+    }
+    if models.is_empty() || models.len() > MAX_MODELS {
+        bail!("give 1 to {MAX_MODELS} embedding models");
+    }
+    let helper = helper_hash()?;
+    let mut recipes = Vec::new();
+    for m in models {
+        let (identity, manifest) = identity(m)?;
+        let stored: String = c
+            .query_row(
+                "SELECT helper_sha256 FROM embedding_models WHERE identity=?1",
+                [&identity],
+                |r| r.get(0),
+            )
+            .context("model not indexed; run rebuild-embeddings explicitly")?;
+        if stored != helper {
+            bail!("embedding recipe changed; run rebuild-embeddings");
+        }
+        recipes.push((m.clone(), identity, manifest));
+    }
+    let structured = f.technology.is_some()
+        || f.project.is_some()
+        || f.tested_version.is_some()
+        || f.status.is_some();
+    let eligible = crate::records::eligible(c, f)?;
+    // 1. lexical shortlist: chunks (Tantivy, FTS5 fallback) and structured records
+    let expr = crate::store::match_expr(q);
+    let visible = crate::store::public_chunk_filter(c, f.only.as_ref())?;
+    let only = visible.as_ref().or(f.only.as_ref());
+    let allowed = |id: &i64| only.is_none_or(|o| o.contains(id));
+    let chunk_lex: Vec<(i64, f64)> = if structured {
+        vec![]
+    } else {
+        crate::metrics::timed!(
+            "search.keywords",
+            crate::store::filtered_lexical_chunks(c, q, SHORTLIST, only)
+        )?
+    };
+    let record_lex = crate::records::lexical_hits(c, &expr, POOL, f)?;
+    let mut lex: HashMap<(u8, i64), f64> = HashMap::new();
+    for (id, s) in &chunk_lex {
+        lex.insert((0, *id), *s);
+    }
+    for (id, s) in &record_lex {
+        lex.insert((1, *id), *s);
+    }
+    // 2. query vectors, one per model (resident helpers)
+    let mut qvecs = Vec::new();
+    for (m, identity, _) in &recipes {
+        let v = crate::metrics::timed!("search.query_vector", query_vector(m, identity, q))?;
+        qvecs.push(v.to_vec());
+    }
+    // 3. dense scores from the stored int8 vectors. Up to SCAN_LIMIT entries every vector is scored (exact, finds paraphrases and
+    //    other-language matches that share no word with the query); beyond that only the lexical shortlist is re-scored.
+    let stored: i64 = c.query_row(
+        "SELECT count(*) FROM embeddings WHERE model=?1",
+        [&recipes[0].1],
+        |r| r.get(0),
+    )?;
+    let scan = stored as usize <= scan_limit();
+    let keep = |kind: &str, id: i64| match kind {
+        "record" => eligible.contains(&id),
+        _ => !structured && allowed(&id),
+    };
+    let (dense, verified) = crate::metrics::timed!(
+        "search.vectors",
+        (|| -> Result<_> {
+            Ok(if scan {
+                let mats = recipes
+                    .iter()
+                    .map(|(_, identity, _)| matrix(c, identity))
+                    .collect::<Result<Vec<_>>>()?;
+                if mats
+                    .iter()
+                    .zip(&qvecs)
+                    .any(|(m, qv)| !m.keys.is_empty() && m.dim != qv.len())
+                {
+                    bail!("stored vectors do not match the model's width; rebuild embeddings");
+                }
+                // Liveness and signatures are checked once per corpus state, not per candidate per search (#670).
+                let v = verified(c, &recipes[0].1, &mats[0])?;
+                let dense = Dense::scan(&mats, &qvecs, Some(&v), |kind, id| keep(kind, id));
+                (dense, Some(v))
+            } else {
+                (Dense::shortlist(c, &recipes, &qvecs, &lex)?, None)
+            })
+        })()
+    )?;
+    // 4. candidates: the lexical shortlist plus the best dense entries, each checked against the live source and its signature
+    // Only the best lexical entries can reach the fusion (it keeps the top POOL by score); twice that many are checked so that
+    // entries dropped as stale or deleted are replaced by the next ones. Validating the whole shortlist cost one query and one hash each.
+    let mut lex_order: Vec<((u8, i64), f64)> = lex.iter().map(|(k, v)| (*k, *v)).collect();
+    lex_order.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    let mut wanted: Vec<(u8, i64)> = lex_order.iter().take(2 * POOL).map(|(k, _)| *k).collect();
+    wanted.extend(dense.top(POOL));
+    wanted.sort();
+    wanted.dedup();
+    let mut cands: Vec<Cand> = Vec::new();
+    let public = crate::store::public_chunk_sql();
+    let mut with_vectors = 0usize;
+    // A full scan has the live ids and the signature check in `verified`: no query and no hash here. Only the shortlist of a
+    // very large corpus (no resident matrix) still reads each candidate to check it.
+    let mut chunk_row = None;
+    let mut record_row = None;
+    if verified.is_none() {
+        chunk_row = Some(c.prepare(&format!("SELECT s.sha256,s.revision,c.heading,c.text FROM chunks c JOIN sources s ON s.id=c.source_id WHERE c.id=?1 AND s.status='indexed' AND {public}"))?);
+        record_row = Some(c.prepare("SELECT payload_sha256,revision FROM records WHERE id=?1")?);
+    }
+    for (kind, id) in wanted {
+        let d_entry = if let Some(v) = &verified {
+            let live = if kind == 1 {
+                v.records.contains(&id)
+            } else {
+                v.chunks.contains(&id)
+            };
+            if !live {
+                continue; // deleted, or its source is no longer indexed
+            }
+            dense.get(&(kind, id)).map(|(z, cos, _)| (z, cos))
+        } else {
+            let live = if kind == 1 {
+                record_row
+                    .as_mut()
+                    .expect("prepared without a verified matrix")
+                    .query_row([id], |r| {
+                        Ok(format!(
+                            "{}:{}",
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?
+                        ))
+                    })
+                    .optional()?
+            } else {
+                chunk_row
+                    .as_mut()
+                    .expect("prepared without a verified matrix")
+                    .query_row([id], |r| {
+                        let text = chunk_text(&r.get::<_, String>(2)?, &r.get::<_, String>(3)?);
+                        // Both forms: a database not yet rebuilt since the signature change keeps its vectors in use.
+                        Ok(format!(
+                            "{}|{}",
+                            chunk_signature(&text),
+                            old_chunk_signature(
+                                &r.get::<_, String>(0)?,
+                                r.get::<_, i64>(1)?,
+                                &text
+                            )
+                        ))
+                    })
+                    .optional()?
+            };
+            let Some(signature) = live else {
+                continue; // deleted, or its source is no longer indexed
+            };
+            dense
+                .get(&(kind, id))
+                .filter(|(_, _, sig)| signature.split('|').any(|s| *s == ***sig))
+                .map(|(z, cos, _)| (z, cos))
+        };
+        let d = d_entry.map(|(b, _)| b);
+        let d_cos = d_entry.map(|(_, c)| c);
+        with_vectors += usize::from(d.is_some());
+        cands.push(Cand {
+            kind,
+            id,
+            lex: lex.get(&(kind, id)).copied(),
+            dense: d,
+            dense_cos: d_cos,
+        });
+    }
+    let ranked = fuse(&cands, POOL, ALPHA);
+    // 4. build the answer: same hit shape as lexical search, de-duplicated by content
+    let mut results = Vec::new();
+    let mut records = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cap = crate::store::PerSource::new(f.per_source);
+    let mut fresh = crate::store::FreshnessCache::new();
+    let mut chunk = c.prepare(&format!(
+        "{} WHERE c.id=?1 AND s.status='indexed' AND {public}",
+        crate::store::HIT
+    ))?;
+    for (i, score) in &ranked {
+        if results.len() + records.len() >= limit {
+            break;
+        }
+        let cand = &cands[*i];
+        let mut v = if cand.kind == 1 {
+            crate::records::get(c, cand.id, false)?
+        } else {
+            let mut rows = chunk.query([cand.id])?;
+            let Some(row) = rows.next()? else {
+                continue;
+            };
+            let key: (String, String, Option<i64>, i64, String) = (
+                row.get(2)?,
+                row.get(6)?,
+                row.get(7)?,
+                row.get(8)?,
+                row.get(9)?,
+            );
+            if !seen.insert(key) || !cap.allow(row.get_ref(1)?.as_str()?) {
+                continue;
+            }
+            crate::store::cached_hit(row, false, &mut fresh)?
+        };
+        v["fusion_score"] = json!(score);
+        if let Some(c) = cand.dense_cos
+            && c.is_finite()
+        {
+            v["dense_cosine"] = json!(c);
+        }
+        if cand.kind == 1 {
+            records.push(v)
+        } else {
+            results.push(v)
+        }
+    }
+    Ok(json!({
+        "mode":"hybrid_cc","results":crate::store::lean(results),"records":records,"trust":crate::store::TRUST,
+        "strategy":if scan {"full_dense_scan"} else {"lexical_shortlist"},"candidates":cands.len(),"with_vectors":with_vectors
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn model_identity_changed_between_request_and_response_is_refused() {
+        let encoded = Encoded {
+            vectors: vec![],
+            model_sha256: "other-manifest".into(),
+            truncated_at_limit: 0,
+            dimension: DIM,
+        };
+        assert!(check_identity("pinned-manifest", &encoded).is_err());
+        assert!(check_identity("other-manifest", &encoded).is_ok());
+    }
+    #[test]
+    fn int8_round_trip_keeps_the_cosine_within_a_percent() {
+        let mut v: Vec<f64> = (0..DIM)
+            .map(|i| ((i * 37 % 101) as f64 - 50.0) / 50.0)
+            .collect();
+        let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        v.iter_mut().for_each(|x| *x /= norm);
+        let blob = quantize(&v);
+        assert_eq!(blob.len(), 4 + DIM);
+        let cos = dot_q(&blob, &v).unwrap();
+        assert!((cos - 1.0).abs() < 0.01, "{cos}");
+        assert!(dot_q(&blob[..10], &v).is_err());
+        assert!(dot_q(&[0u8; 4 + DIM], &v).is_err()); // zero scale
+        let mut zero = quantize(&v);
+        zero[4..].fill(0);
+        assert!(dot_q(&zero, &v).is_err()); // zero norm
+    }
+    fn cand(kind: u8, id: i64, lex: Option<f64>, dense: Option<f64>) -> Cand {
+        Cand {
+            kind,
+            id,
+            lex,
+            dense,
+            dense_cos: None,
+        }
+    }
+    #[test]
+    fn fusion_blends_both_signals_and_breaks_ties_by_id() {
+        // doc 1 is best lexically, doc 2 best densely, doc 3 is decent on both: the blend must put 3 first at alpha 0.5.
+        let c = vec![
+            cand(0, 1, Some(9.0), Some(-1.0)),
+            cand(0, 2, Some(1.0), Some(2.0)),
+            cand(0, 3, Some(7.0), Some(1.5)),
+        ];
+        let out: Vec<i64> = fuse(&c, 100, 0.5).iter().map(|(i, _)| c[*i].id).collect();
+        assert_eq!(out[0], 3);
+        let tie = vec![
+            cand(0, 5, Some(1.0), Some(1.0)),
+            cand(0, 4, Some(1.0), Some(1.0)),
+        ];
+        let out: Vec<i64> = fuse(&tie, 100, 0.55)
+            .iter()
+            .map(|(i, _)| tie[*i].id)
+            .collect();
+        assert_eq!(out, vec![4, 5]);
+    }
+    #[test]
+    fn fusion_falls_back_to_the_signal_that_exists() {
+        let only_dense = vec![cand(0, 1, None, Some(0.1)), cand(0, 2, None, Some(0.9))];
+        let out: Vec<i64> = fuse(&only_dense, 100, 0.55)
+            .iter()
+            .map(|(i, _)| only_dense[*i].id)
+            .collect();
+        assert_eq!(out, vec![2, 1]);
+        let only_lex = vec![cand(0, 1, Some(1.0), None), cand(0, 2, Some(3.0), None)];
+        let out: Vec<i64> = fuse(&only_lex, 100, 0.55)
+            .iter()
+            .map(|(i, _)| only_lex[*i].id)
+            .collect();
+        assert_eq!(out, vec![2, 1]);
+        assert!(fuse(&[], 100, 0.55).is_empty());
+    }
+    /// #666: the only keyword hit keeps an edge over a candidate without one that is a little closer by meaning (dense z-scores
+    /// 0.70 and 1.26). Before, a single hit had z = 0, the same as the candidates without a hit, so dense alone decided.
+    #[test]
+    fn a_single_keyword_hit_beats_a_slightly_closer_candidate_without_one() {
+        let c = vec![
+            cand(0, 1, Some(8.0), Some(0.0)),
+            cand(0, 2, None, Some(0.2)),
+            cand(0, 3, None, Some(-0.6)),
+            cand(0, 4, None, Some(-0.6)),
+        ];
+        let out: Vec<i64> = fuse(&c, 100, ALPHA).iter().map(|(i, _)| c[*i].id).collect();
+        assert_eq!(out, vec![1, 2, 3, 4]);
+    }
+    /// #152: requests on two models at once (one lock per model) give exactly the vectors sequential calls give.
+    #[test]
+    fn concurrent_queries_on_two_models_match_sequential_ones() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/models");
+        let models = [root.join("minilm"), root.join("e5-small")];
+        if models.iter().any(|m| !m.join("manifest.json").is_file()) {
+            return; // models are not in a fresh checkout; the root crate's tests cover the CLI path
+        }
+        let texts = vec!["checkpoint latency and concurrent readers".to_string()];
+        let want: Vec<Vec<f64>> = models
+            .iter()
+            .map(|m| encode(m, &texts, "query").unwrap().vectors[0].clone())
+            .collect();
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let (m, t) = (models[i % 2].clone(), texts.clone());
+                std::thread::spawn(move || {
+                    (
+                        i % 2,
+                        (0..5)
+                            .map(|_| encode(&m, &t, "query").unwrap().vectors[0].clone())
+                            .collect::<Vec<_>>(),
+                    )
+                })
+            })
+            .collect();
+        for t in threads {
+            let (which, got) = t.join().unwrap();
+            assert!(
+                got.iter().all(|v| *v == want[which]),
+                "model {which} gave a different vector under concurrency"
+            );
+        }
+    }
+
+    #[test]
+    fn the_vector_matrix_is_cached_and_follows_rebuilds() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let c = Connection::open(t.path().join("k.db")).unwrap();
+        c.execute_batch(MIGRATION).unwrap();
+        c.execute("INSERT INTO embedding_models VALUES('m','{}','h',384)", [])
+            .unwrap();
+        let unit: Vec<f64> = (0..DIM).map(|i| if i == 0 { 1.0 } else { 0.0 }).collect();
+        let add = |id: i64| {
+            c.execute(
+                "INSERT INTO embeddings VALUES('m','chunk',?1,'sig',?2)",
+                params![id, quantize(&unit)],
+            )
+            .unwrap();
+        };
+        add(1);
+        let first = matrix(&c, "m").unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &matrix(&c, "m").unwrap()),
+            "same fingerprint, same matrix"
+        );
+        assert_eq!(first.keys, vec![(0, 1)]);
+        add(2);
+        let second = matrix(&c, "m").unwrap();
+        assert!(
+            !Arc::ptr_eq(&first, &second),
+            "a new vector must invalidate the cache"
+        );
+        assert_eq!(second.keys.len(), 2);
+        c.execute("UPDATE embeddings SET vector=zeroblob(388) WHERE id=2", [])
+            .unwrap();
+        c.execute("DELETE FROM embeddings WHERE id=1", []).unwrap();
+        assert!(
+            matrix(&c, "m").is_err(),
+            "a damaged vector is refused while loading"
+        );
+    }
+    #[test]
+    fn a_model_takes_its_width_from_its_vectors_and_mixed_widths_are_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let c = Connection::open(t.path().join("k.db")).unwrap();
+        c.execute_batch(MIGRATION).unwrap();
+        c.execute("INSERT INTO embedding_models VALUES('m','{}','h',768)", [])
+            .unwrap();
+        let unit =
+            |dim: usize| -> Vec<f64> { (0..dim).map(|i| if i == 0 { 1.0 } else { 0.0 }).collect() };
+        c.execute(
+            "INSERT INTO embeddings VALUES('m','chunk',1,'sig',?1)",
+            params![quantize(&unit(768))],
+        )
+        .unwrap();
+        assert_eq!(matrix(&c, "m").unwrap().dim, 768);
+        assert!((dot_q(&quantize(&unit(768)), &unit(768)).unwrap() - 1.0).abs() < 1e-3);
+        assert!(
+            dot_q(&quantize(&unit(768)), &unit(384)).is_err(),
+            "a query of another width is refused"
+        );
+        c.execute(
+            "INSERT INTO embeddings VALUES('m','chunk',2,'sig',?1)",
+            params![quantize(&unit(384))],
+        )
+        .unwrap();
+        assert!(matrix(&c, "m").is_err(), "one model, two widths: refused");
+    }
+    #[test]
+    fn zscore_of_a_constant_is_zero_not_nan() {
+        assert_eq!(zscore(&[2.0, 2.0, 2.0]), vec![0.0, 0.0, 0.0]);
+    }
+
+    /// Named fast-path equivalence test (#354): `Dense::scan` (used <= `SCAN_LIMIT`) and
+    /// `Dense::shortlist` (used > `SCAN_LIMIT`) must produce identical blended z-scores,
+    /// identical mismatch exclusions, and identical fused rankings + tie-breaks on the same candidate set.
+    #[test]
+    fn fast_path_equivalence_scan_and_shortlist_match_on_shared_candidates() {
+        let t = tempfile::tempdir().unwrap();
+        let c = Connection::open(t.path().join("equiv.db")).unwrap();
+        c.execute_batch(MIGRATION).unwrap();
+        for m in ["m1", "m2"] {
+            c.execute("INSERT INTO embedding_models VALUES(?1,'{}','h',384)", [m])
+                .unwrap();
+        }
+        let unit = |a: f64, b: f64| -> Vec<f64> {
+            let mut v = vec![0.0; DIM];
+            v[0] = a;
+            v[1] = b;
+            let norm = (a * a + b * b).sqrt();
+            v[0] /= norm;
+            v[1] /= norm;
+            v
+        };
+        struct Entry {
+            kind: u8,
+            id: i64,
+            s1: &'static str,
+            s2: &'static str,
+            v1: (f64, f64),
+            v2: (f64, f64),
+        }
+        let entries = [
+            Entry {
+                kind: 0,
+                id: 1,
+                s1: "sig1",
+                s2: "sig1",
+                v1: (1.0, 0.0),
+                v2: (0.9, 0.1),
+            },
+            Entry {
+                kind: 0,
+                id: 2,
+                s1: "sig2",
+                s2: "sig2",
+                v1: (0.6, 0.8),
+                v2: (0.5, 0.85),
+            },
+            // Exact dense tie with chunk 4 to verify deterministic id tie-breaking
+            Entry {
+                kind: 0,
+                id: 3,
+                s1: "sig3",
+                s2: "sig3",
+                v1: (0.8, 0.6),
+                v2: (0.7, 0.7),
+            },
+            Entry {
+                kind: 0,
+                id: 4,
+                s1: "sig4",
+                s2: "sig4",
+                v1: (0.8, 0.6),
+                v2: (0.7, 0.7),
+            },
+            // Cross-model signature mismatch: both paths must exclude this candidate
+            Entry {
+                kind: 0,
+                id: 5,
+                s1: "sig5-a",
+                s2: "sig5-b",
+                v1: (1.0, 0.0),
+                v2: (1.0, 0.0),
+            },
+            // Record entry to cover both kind=0 and kind=1
+            Entry {
+                kind: 1,
+                id: 10,
+                s1: "rsig",
+                s2: "rsig",
+                v1: (0.2, 0.98),
+                v2: (0.3, 0.95),
+            },
+        ];
+        let mut lex: HashMap<(u8, i64), f64> = HashMap::new();
+        for e in &entries {
+            let kname = if e.kind == 1 { "record" } else { "chunk" };
+            c.execute(
+                "INSERT INTO embeddings VALUES('m1',?1,?2,?3,?4)",
+                params![kname, e.id, e.s1, quantize(&unit(e.v1.0, e.v1.1))],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO embeddings VALUES('m2',?1,?2,?3,?4)",
+                params![kname, e.id, e.s2, quantize(&unit(e.v2.0, e.v2.1))],
+            )
+            .unwrap();
+            lex.insert((e.kind, e.id), (e.id as f64) * 1.5);
+        }
+        let qvecs = vec![unit(1.0, 0.0), unit(0.95, 0.05)];
+        let mats = vec![matrix(&c, "m1").unwrap(), matrix(&c, "m2").unwrap()];
+        let recipes = vec![
+            (PathBuf::from("m1"), "m1".to_string(), "{}".to_string()),
+            (PathBuf::from("m2"), "m2".to_string(), "{}".to_string()),
+        ];
+
+        let scan_dense = Dense::scan(&mats, &qvecs, None, |_, _| true);
+        let short_dense = Dense::shortlist(&c, &recipes, &qvecs, &lex).unwrap();
+
+        // Both paths must exclude the mismatched signature entry (0, 5) identically.
+        assert!(scan_dense.get(&(0, 5)).is_none());
+        assert!(short_dense.get(&(0, 5)).is_none());
+
+        // Exact blended z-score parity on every valid candidate.
+        for e in &entries {
+            if (e.kind, e.id) == (0, 5) {
+                continue;
+            }
+            let (zs, cs, sig_s) = scan_dense.get(&(e.kind, e.id)).expect("scan hit");
+            let (zh, ch, sig_h) = short_dense.get(&(e.kind, e.id)).expect("shortlist hit");
+            assert_eq!(sig_s, sig_h);
+            assert!(
+                (zs - zh).abs() < 1e-5 && (cs - ch).abs() < 1e-5,
+                "score drift on ({},{}): scan=({zs},{cs}) shortlist=({zh},{ch})",
+                e.kind,
+                e.id
+            );
+        }
+
+        // Identical top-k ordering and tie-breaking.
+        assert_eq!(scan_dense.top(10), short_dense.top(10));
+
+        // Identical fused rankings when passed through the single canonical `fuse`.
+        let build_cands = |d: &Dense| -> Vec<Cand> {
+            entries
+                .iter()
+                .map(|e| {
+                    let hit = d.get(&(e.kind, e.id));
+                    Cand {
+                        kind: e.kind,
+                        id: e.id,
+                        lex: lex.get(&(e.kind, e.id)).copied(),
+                        dense: hit.map(|(z, _, _)| z),
+                        dense_cos: hit.map(|(_, c, _)| c),
+                    }
+                })
+                .collect()
+        };
+        let c_scan = build_cands(&scan_dense);
+        let c_short = build_cands(&short_dense);
+        let f_scan: Vec<(u8, i64)> = fuse(&c_scan, POOL, ALPHA)
+            .into_iter()
+            .map(|(i, _)| (c_scan[i].kind, c_scan[i].id))
+            .collect();
+        let f_short: Vec<(u8, i64)> = fuse(&c_short, POOL, ALPHA)
+            .into_iter()
+            .map(|(i, _)| (c_short[i].kind, c_short[i].id))
+            .collect();
+        assert_eq!(f_scan, f_short);
+    }
+
+    /// Named boundary test (#354): when the lexical shortlist omits a pure-dense candidate
+    /// (as happens above `SCAN_LIMIT`), `Dense::shortlist` scores only the lexical subset
+    /// deterministically without NaNs and preserves the exact relative order of shared hits.
+    #[test]
+    fn fast_path_shortlist_degrades_deterministically_when_pure_dense_hit_excluded() {
+        let t = tempfile::tempdir().unwrap();
+        let c = Connection::open(t.path().join("boundary.db")).unwrap();
+        c.execute_batch(MIGRATION).unwrap();
+        c.execute("INSERT INTO embedding_models VALUES('m1','{}','h',384)", [])
+            .unwrap();
+        let unit = |a: f64, b: f64| -> Vec<f64> {
+            let mut v = vec![0.0; DIM];
+            v[0] = a;
+            v[1] = b;
+            let norm = (a * a + b * b).sqrt();
+            v[0] /= norm;
+            v[1] /= norm;
+            v
+        };
+        // Chunk 1 is a pure-dense paraphrase (absent from lex); chunks 2 and 3 are in lex.
+        for (id, a, b) in [(1, 1.0, 0.0), (2, 0.8, 0.6), (3, 0.2, 0.98)] {
+            c.execute(
+                "INSERT INTO embeddings VALUES('m1','chunk',?1,'sig',?2)",
+                params![id, quantize(&unit(a, b))],
+            )
+            .unwrap();
+        }
+        let mut lex: HashMap<(u8, i64), f64> = HashMap::new();
+        lex.insert((0, 2), 2.0);
+        lex.insert((0, 3), 1.0);
+
+        let qvecs = vec![unit(1.0, 0.0)];
+        let mats = vec![matrix(&c, "m1").unwrap()];
+        let recipes = vec![(PathBuf::from("m1"), "m1".to_string(), "{}".to_string())];
+
+        let scan_dense = Dense::scan(&mats, &qvecs, None, |_, _| true);
+        let short_dense = Dense::shortlist(&c, &recipes, &qvecs, &lex).unwrap();
+
+        assert_eq!(scan_dense.top(3), vec![(0, 1), (0, 2), (0, 3)]);
+        assert_eq!(short_dense.top(3), vec![(0, 2), (0, 3)]);
+        assert!(short_dense.get(&(0, 1)).is_none());
+        assert!(short_dense.get(&(0, 2)).unwrap().0.is_finite());
+        assert!(short_dense.get(&(0, 3)).unwrap().0.is_finite());
+    }
+
+    /// #669:
+    /// 1. A cold bulk `rebuild` with pending chunks skips the `"verify"` `"query"` probe and allocates only the
+    ///    `bulk` ONNX session `(false, true)`, never the `query` session (avoiding hashing/loading `model.onnx` twice
+    ///    and avoiding a CPU GGUF load on GPU runs).
+    /// 2. When 0 chunks are pending (`pending.is_empty()`), `rebuild` still verifies the model via the `"query"` probe.
+    #[test]
+    fn bulk_rebuild_allocates_only_passage_session_and_zero_work_still_verifies() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/models/minilm");
+        if !fixture.join("manifest.json").is_file() {
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        // Other ONNX tests use the fixture path in the same process-wide encoder cache.
+        let model = t.path().join("model");
+        std::fs::create_dir(&model).unwrap();
+        for name in ["manifest.json", "tokenizer.json", "model.onnx"] {
+            std::fs::copy(fixture.join(name), model.join(name)).unwrap();
+        }
+        let db_path = t.path().join("r.db");
+        let mut c = crate::store::open(&db_path, true).unwrap();
+        let tx = c.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(1,'r','r/a.md','h1',1,'indexed','md')",
+            [],
+        )
+        .unwrap();
+        crate::store::add_chunk(&tx, 1, "H1", None, 1, "First chunk for bulk session.", "")
+            .unwrap();
+        tx.commit().unwrap();
+
+        // 1. Cold bulk rebuild with 1 pending chunk must allocate ONLY `bulk` (false, true), never `query`.
+        let r1 = rebuild(&mut c, std::slice::from_ref(&model)).unwrap();
+        assert_eq!(r1["embedded"], 1);
+        assert_eq!(r1["dimension"], 384);
+        assert_eq!(
+            loaded_sessions(&model),
+            Some((false, true)),
+            "cold rebuild must only allocate bulk session, not query"
+        );
+
+        // 2. Cold zero-work rebuild (0 pending chunks) still verifies the model via the lightweight query session.
+        let pool = ENCODERS.get().unwrap();
+        pool.lock().unwrap().remove(&model);
+        let r2 = rebuild(&mut c, std::slice::from_ref(&model)).unwrap();
+        assert_eq!(r2["embedded"], 0);
+        assert_eq!(r2["models"][0]["reused"], 1);
+        assert_eq!(loaded_sessions(&model), Some((true, false)));
+        pool.lock().unwrap().remove(&model);
+    }
+
+    /// #672: `Dense::scan` with `i8 x i8 -> i32` matches `f32` reference cosines within `< 0.002`
+    /// and preserves top-100 ranking.
+    #[test]
+    fn dense_scan_int8_matches_f32_cosine_and_top100() {
+        const D: usize = 768;
+        const N: usize = 500;
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next_f64 = || -> f64 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let bits = (state >> 11) as f64 / ((1u64 << 53) as f64);
+            bits * 2.0 - 1.0
+        };
+        let mut unit_vec = || -> Vec<f64> {
+            let mut v: Vec<f64> = (0..D).map(|_| next_f64()).collect();
+            let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+            for x in &mut v {
+                *x /= norm;
+            }
+            v
+        };
+
+        let q = unit_vec();
+        let qf: Vec<f32> = q.iter().map(|&x| x as f32).collect();
+
+        let mut keys = Vec::with_capacity(N);
+        let mut sigs = Vec::with_capacity(N);
+        let mut scale = Vec::with_capacity(N);
+        let mut q_data = Vec::with_capacity(N * D);
+        let mut ref_cos = Vec::with_capacity(N);
+
+        for i in 0..N {
+            // Mix a planted signal with random noise so top-100 ranks have realistic separation.
+            let mut v = unit_vec();
+            let blend = (i as f64) / (N as f64);
+            for (vi, &qi) in v.iter_mut().zip(&q) {
+                *vi = *vi * (1.0 - 0.5 * blend) + qi * (0.5 * blend);
+            }
+            let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+            for x in &mut v {
+                *x /= norm;
+            }
+            let blob = quantize(&v);
+            let s = f32::from_le_bytes(blob[..4].try_into().unwrap());
+            let row: Vec<i8> = blob[4..].iter().map(|&b| b as i8).collect();
+            let exact: f32 = row
+                .iter()
+                .zip(&qf)
+                .map(|(&b, &x)| b as f32 * x)
+                .sum::<f32>()
+                * s;
+            ref_cos.push(((0u8, i as i64), exact));
+            keys.push((0u8, i as i64));
+            sigs.push(Arc::from("s"));
+            scale.push(s);
+            q_data.extend_from_slice(&row);
+        }
+
+        let mat = Arc::new(Matrix {
+            dim: D,
+            keys,
+            sigs,
+            scale,
+            q: q_data,
+        });
+        let dense = Dense::scan(&[mat], &[q], None, |_, _| true);
+
+        let mut max_diff = 0.0f64;
+        for (i, &(_, exact)) in ref_cos.iter().enumerate() {
+            let diff = (dense.cos[i] - exact as f64).abs();
+            if diff > max_diff {
+                max_diff = diff;
+            }
+        }
+        assert!(
+            max_diff < 0.002,
+            "max cosine abs diff {max_diff} exceeded 0.002"
+        );
+
+        ref_cos.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let ref_top100: std::collections::HashSet<(u8, i64)> =
+            ref_cos.iter().take(100).map(|(k, _)| *k).collect();
+        let got_top100: std::collections::HashSet<(u8, i64)> = dense.top(100).into_iter().collect();
+        let overlap = ref_top100.intersection(&got_top100).count();
+        assert!(
+            overlap >= 98,
+            "expected >= 98/100 top-100 overlap, got {overlap}"
+        );
+    }
+
+    /// Release-mode microbenchmark for #672 (`Dense::scan` `f32` vs `i8 x i8 -> i32`).
+    /// Run with: `cargo test --release -p footnote-search bench_dense_scan_int8 -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_dense_scan_int8() {
+        const D: usize = 768;
+        let mut state = 0xfeed_face_cafe_beefu64;
+        let mut next_f64 = || -> f64 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let bits = (state >> 11) as f64 / ((1u64 << 53) as f64);
+            bits * 2.0 - 1.0
+        };
+        let mut unit_vec = || -> Vec<f64> {
+            let mut v: Vec<f64> = (0..D).map(|_| next_f64()).collect();
+            let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+            for x in &mut v {
+                *x /= norm;
+            }
+            v
+        };
+        let q = unit_vec();
+        let qf: Vec<f32> = q.iter().map(|&x| x as f32).collect();
+
+        for &n in &[10_000usize, 50_000usize] {
+            let mut keys = Vec::with_capacity(n);
+            let mut sigs = Vec::with_capacity(n);
+            let mut scale = Vec::with_capacity(n);
+            let mut q_data = Vec::with_capacity(n * D);
+            for i in 0..n {
+                let v = unit_vec();
+                let blob = quantize(&v);
+                scale.push(f32::from_le_bytes(blob[..4].try_into().unwrap()));
+                q_data.extend(blob[4..].iter().map(|&b| b as i8));
+                keys.push((0u8, i as i64));
+                sigs.push(Arc::from("s"));
+            }
+            let mat = Arc::new(Matrix {
+                dim: D,
+                keys,
+                sigs,
+                scale,
+                q: q_data,
+            });
+            let iters = 20;
+
+            // Baseline: old i8->f32 inner loop
+            let mut ref_out = vec![0.0f32; n];
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                for j in 0..n {
+                    let row = &mat.q[j * D..(j + 1) * D];
+                    ref_out[j] =
+                        row.iter().zip(&qf).map(|(b, x)| *b as f32 * x).sum::<f32>() * mat.scale[j];
+                }
+                std::hint::black_box(&ref_out);
+            }
+            let f32_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+            // New: i8 x i8 -> i32 inner loop
+            let (qi, q_scale) = quantize_query(&q);
+            let mut i8_out = vec![0.0f32; n];
+            let t1 = std::time::Instant::now();
+            for _ in 0..iters {
+                for j in 0..n {
+                    let row = &mat.q[j * D..(j + 1) * D];
+                    i8_out[j] = (dot_i8(row, &qi) as f32) * (mat.scale[j] * q_scale);
+                }
+                std::hint::black_box(&i8_out);
+            }
+            let i8_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+            let max_diff = ref_out
+                .iter()
+                .zip(&i8_out)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            println!(
+                "N={n} D={D}: f32={f32_ms:.3} ms, i8={i8_ms:.3} ms, speedup={:.2}x, max_cos_diff={max_diff:.6}",
+                f32_ms / i8_ms
+            );
+        }
+    }
+
+    /// #424, #743: `dot_i8` (runtime-dispatched AVX2 on `x86_64`, baseline NEON on `aarch64`)
+    /// matches `dot_i8_scalar` bit-for-bit across `i8::MIN..=i8::MAX`, unaligned slices, and
+    /// non-32-multiple dimensions.
+    #[test]
+    fn dot_i8_exact_parity_edge_values_and_unaligned() {
+        // 1. All 256 values of i8::MIN..=i8::MAX paired with extremes.
+        let all_vals: Vec<i8> = (i8::MIN..=i8::MAX).collect();
+        let all_min = vec![i8::MIN; all_vals.len()];
+        let all_max = vec![i8::MAX; all_vals.len()];
+        let all_zero = vec![0i8; all_vals.len()];
+        assert_eq!(
+            dot_i8(&all_vals, &all_vals),
+            dot_i8_scalar(&all_vals, &all_vals)
+        );
+        assert_eq!(
+            dot_i8(&all_vals, &all_min),
+            dot_i8_scalar(&all_vals, &all_min)
+        );
+        assert_eq!(
+            dot_i8(&all_vals, &all_max),
+            dot_i8_scalar(&all_vals, &all_max)
+        );
+        assert_eq!(
+            dot_i8(&all_min, &all_min),
+            dot_i8_scalar(&all_min, &all_min)
+        );
+        assert_eq!(
+            dot_i8(&all_min, &all_max),
+            dot_i8_scalar(&all_min, &all_max)
+        );
+        assert_eq!(dot_i8(&all_vals, &all_zero), 0);
+
+        // 2. Specifically test (-128)*(-128)*2 = 32,768 (would overflow i16 if not widened).
+        let min32 = vec![i8::MIN; 32];
+        assert_eq!(dot_i8(&min32, &min32), 32 * 128 * 128);
+        assert_eq!(dot_i8(&min32, &min32), dot_i8_scalar(&min32, &min32));
+
+        // 3. Non-32-multiple lengths & unaligned slice offsets.
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next_i8 = || -> i8 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 56) as i8
+        };
+        let buf_a: Vec<i8> = (0..800).map(|_| next_i8()).collect();
+        let buf_b: Vec<i8> = (0..800).map(|_| next_i8()).collect();
+        for offset_a in 0..4 {
+            for offset_b in 0..4 {
+                for &len in &[
+                    0usize, 1, 2, 3, 15, 16, 17, 31, 32, 33, 63, 64, 65, 97, 383, 384, 385, 767,
+                    768, 769,
+                ] {
+                    let a = &buf_a[offset_a..offset_a + len];
+                    let b = &buf_b[offset_b..offset_b + len];
+                    assert_eq!(
+                        dot_i8(a, b),
+                        dot_i8_scalar(a, b),
+                        "mismatch at offset_a={offset_a}, offset_b={offset_b}, len={len}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Release-mode benchmark for #424: scalar `dot_i8_scalar` vs runtime-dispatched AVX2 `dot_i8`
+    /// on both microbenchmark and `N = 50,000` `Dense::scan` (`dim = 384` and `768`) under `opt-level = "z"`.
+    /// Run with: `cargo test --release -p footnote-search bench_simd_dot_i8_424 -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_simd_dot_i8_424() {
+        let avx2_detected = {
+            #[cfg(target_arch = "x86_64")]
+            {
+                std::arch::is_x86_feature_detected!("avx2")
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                false
+            }
+        };
+        let n = 50_000usize;
+        let rounds = 15usize;
+        let warmup = 2usize;
+        let mut results_json = Vec::new();
+
+        for &dim in &[384usize, 768usize] {
+            let mut state = 0xfeed_face_cafe_beefu64 ^ (dim as u64);
+            let mut next_f64 = || -> f64 {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let bits = (state >> 11) as f64 / ((1u64 << 53) as f64);
+                bits * 2.0 - 1.0
+            };
+            let mut unit_vec = || -> Vec<f64> {
+                let mut v: Vec<f64> = (0..dim).map(|_| next_f64()).collect();
+                let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+                for x in &mut v {
+                    *x /= norm;
+                }
+                v
+            };
+
+            let q = unit_vec();
+            let (qi, _) = quantize_query(&q);
+            let mut keys = Vec::with_capacity(n);
+            let mut sigs = Vec::with_capacity(n);
+            let mut scale = Vec::with_capacity(n);
+            let mut q_data = Vec::with_capacity(n * dim);
+            for i in 0..n {
+                let v = unit_vec();
+                let blob = quantize(&v);
+                scale.push(f32::from_le_bytes(blob[..4].try_into().unwrap()));
+                q_data.extend(blob[4..].iter().map(|&b| b as i8));
+                keys.push((0u8, i as i64));
+                sigs.push(Arc::from("s"));
+            }
+            let mat = Arc::new(Matrix {
+                dim,
+                keys,
+                sigs,
+                scale,
+                q: q_data,
+            });
+
+            // Verify bit-exact parity across all 50,000 rows.
+            for j in 0..n {
+                let row = &mat.q[j * dim..(j + 1) * dim];
+                assert_eq!(dot_i8(row, &qi), dot_i8_scalar(row, &qi));
+            }
+
+            // 1. Microbenchmark: 50,000 dot products
+            let mut micro_scalar_ms = Vec::with_capacity(rounds);
+            let mut micro_avx2_ms = Vec::with_capacity(rounds);
+            let mut out_s = vec![0i32; n];
+            let mut out_a = vec![0i32; n];
+
+            for r in 0..(warmup + rounds) {
+                let t0 = std::time::Instant::now();
+                for j in 0..n {
+                    let row = &mat.q[j * dim..(j + 1) * dim];
+                    out_s[j] = dot_i8_scalar(row, &qi);
+                }
+                std::hint::black_box(&out_s);
+                let dt_s = t0.elapsed().as_secs_f64() * 1000.0;
+
+                let t1 = std::time::Instant::now();
+                for j in 0..n {
+                    let row = &mat.q[j * dim..(j + 1) * dim];
+                    out_a[j] = dot_i8(row, &qi);
+                }
+                std::hint::black_box(&out_a);
+                let dt_a = t1.elapsed().as_secs_f64() * 1000.0;
+
+                assert_eq!(out_s, out_a);
+                if r >= warmup {
+                    micro_scalar_ms.push(dt_s);
+                    micro_avx2_ms.push(dt_a);
+                }
+            }
+
+            // 2. End-to-end Dense::scan(N = 50,000)
+            let mut scan_scalar_ms = Vec::with_capacity(rounds);
+            let mut scan_avx2_ms = Vec::with_capacity(rounds);
+            let mats = [Arc::clone(&mat)];
+            let qvecs = [q.clone()];
+
+            for r in 0..(warmup + rounds) {
+                let t0 = std::time::Instant::now();
+                let d0 = Dense::scan_with_dot(&mats, &qvecs, None, |_, _| true, dot_i8_scalar);
+                std::hint::black_box(&d0);
+                let dt_s = t0.elapsed().as_secs_f64() * 1000.0;
+
+                let t1 = std::time::Instant::now();
+                let d1 = Dense::scan_with_dot(&mats, &qvecs, None, |_, _| true, dot_i8);
+                std::hint::black_box(&d1);
+                let dt_a = t1.elapsed().as_secs_f64() * 1000.0;
+
+                assert_eq!(d0.cos, d1.cos);
+                assert_eq!(d0.z, d1.z);
+                if r >= warmup {
+                    scan_scalar_ms.push(dt_s);
+                    scan_avx2_ms.push(dt_a);
+                }
+            }
+
+            let stats = |v: &[f64]| -> (f64, f64, f64, f64) {
+                let mut s = v.to_vec();
+                s.sort_by(|a, b| a.total_cmp(b));
+                let med = s[s.len() / 2];
+                let p95 = s[((s.len() as f64 * 0.95).ceil() as usize)
+                    .saturating_sub(1)
+                    .min(s.len() - 1)];
+                (med, p95, s[0], s[s.len() - 1])
+            };
+            let (ms_med, ms_p95, ms_min, ms_max) = stats(&micro_scalar_ms);
+            let (ma_med, ma_p95, ma_min, ma_max) = stats(&micro_avx2_ms);
+            let (ss_med, ss_p95, ss_min, ss_max) = stats(&scan_scalar_ms);
+            let (sa_med, sa_p95, sa_min, sa_max) = stats(&scan_avx2_ms);
+
+            println!(
+                "BENCH_DIM_{dim}: avx2={avx2_detected} micro_scalar_med={ms_med:.3} micro_avx2_med={ma_med:.3} micro_speedup={:.3}x scan_scalar_med={ss_med:.3} scan_avx2_med={sa_med:.3} scan_speedup={:.3}x",
+                ms_med / ma_med,
+                ss_med / sa_med
+            );
+
+            let fmt_arr = |v: &[f64]| -> String {
+                let items: Vec<String> = v.iter().map(|x| format!("{x:.4}")).collect();
+                format!("[{}]", items.join(", "))
+            };
+            results_json.push(format!(
+                concat!(
+                    "    {{\n",
+                    "      \"dim\": {},\n",
+                    "      \"n\": {},\n",
+                    "      \"rounds\": {},\n",
+                    "      \"bit_exact_parity\": true,\n",
+                    "      \"micro\": {{\n",
+                    "        \"scalar_ms\": {{\"median\": {:.4}, \"p95\": {:.4}, \"min\": {:.4}, \"max\": {:.4}, \"runs\": {}}},\n",
+                    "        \"avx2_ms\": {{\"median\": {:.4}, \"p95\": {:.4}, \"min\": {:.4}, \"max\": {:.4}, \"runs\": {}}},\n",
+                    "        \"median_speedup\": {:.4}\n",
+                    "      }},\n",
+                    "      \"dense_scan\": {{\n",
+                    "        \"scalar_ms\": {{\"median\": {:.4}, \"p95\": {:.4}, \"min\": {:.4}, \"max\": {:.4}, \"runs\": {}}},\n",
+                    "        \"avx2_ms\": {{\"median\": {:.4}, \"p95\": {:.4}, \"min\": {:.4}, \"max\": {:.4}, \"runs\": {}}},\n",
+                    "        \"median_speedup\": {:.4}\n",
+                    "      }}\n",
+                    "    }}"
+                ),
+                dim, n, rounds,
+                ms_med, ms_p95, ms_min, ms_max, fmt_arr(&micro_scalar_ms),
+                ma_med, ma_p95, ma_min, ma_max, fmt_arr(&micro_avx2_ms),
+                ms_med / ma_med,
+                ss_med, ss_p95, ss_min, ss_max, fmt_arr(&scan_scalar_ms),
+                sa_med, sa_p95, sa_min, sa_max, fmt_arr(&scan_avx2_ms),
+                ss_med / sa_med,
+            ));
+        }
+
+        println!("RECEIPT_JSON_BEGIN");
+        println!(
+            "{{\n  \"issue\": 424,\n  \"date\": \"2026-11-25\",\n  \"profile\": \"release (opt-level = \\\"z\\\", lto = \\\"thin\\\", codegen-units = 1)\",\n  \"avx2_detected\": {avx2_detected},\n  \"benchmarks\": [\n{}\n  ]\n}}",
+            results_json.join(",\n")
+        );
+        println!("RECEIPT_JSON_END");
+    }
+
+    /// #743: parallel chunked `Dense::scan` matches single-threaded `Dense::scan` bit-for-bit
+    /// across edge row counts, non-multiple dimensions, tails, filtering, and multi-model mismatches.
+    #[test]
+    fn dense_scan_parallel_exact_parity_edge_counts_dims_and_multi_model() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_f64 = || -> f64 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let bits = (state >> 11) as f64 / ((1u64 << 53) as f64);
+            bits * 2.0 - 1.0
+        };
+        let mut unit_vec = |dim: usize| -> Vec<f64> {
+            let mut v: Vec<f64> = (0..dim).map(|_| next_f64()).collect();
+            let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-12);
+            for x in &mut v {
+                *x /= norm;
+            }
+            v
+        };
+        let assert_dense_bit_exact = |a: &Dense, b: &Dense, label: &str| {
+            assert_eq!(a.cos.len(), b.cos.len(), "{label}: cos len");
+            assert_eq!(a.z.len(), b.z.len(), "{label}: z len");
+            for (i, (&ca, &cb)) in a.cos.iter().zip(&b.cos).enumerate() {
+                assert_eq!(
+                    ca.is_nan(),
+                    cb.is_nan(),
+                    "{label}: cos NaN mismatch at row {i}"
+                );
+                if !ca.is_nan() {
+                    assert_eq!(
+                        ca.to_bits(),
+                        cb.to_bits(),
+                        "{label}: cos bit mismatch at row {i}: {ca} vs {cb}"
+                    );
+                }
+            }
+            for (i, (&za, &zb)) in a.z.iter().zip(&b.z).enumerate() {
+                assert_eq!(
+                    za.is_nan(),
+                    zb.is_nan(),
+                    "{label}: z NaN mismatch at row {i}"
+                );
+                if !za.is_nan() {
+                    assert_eq!(
+                        za.to_bits(),
+                        zb.to_bits(),
+                        "{label}: z bit mismatch at row {i}: {za} vs {zb}"
+                    );
+                }
+            }
+            assert_eq!(a.top(100), b.top(100), "{label}: top(100) mismatch");
+        };
+
+        // 1. Edge row counts (including 0, 1, primes, and chunk-boundary tails) across thread counts.
+        for &n in &[0usize, 1, 2, 3, 7, 15, 16, 17, 31, 32, 33, 127, 257] {
+            let dim = 37usize;
+            let q1 = unit_vec(dim);
+            let q2 = unit_vec(dim);
+            let mut m1 = Matrix {
+                dim,
+                keys: Vec::with_capacity(n),
+                sigs: Vec::with_capacity(n),
+                scale: Vec::with_capacity(n),
+                q: Vec::with_capacity(n * dim),
+            };
+            let mut m2 = Matrix {
+                dim,
+                keys: Vec::with_capacity(n),
+                sigs: Vec::with_capacity(n),
+                scale: Vec::with_capacity(n),
+                q: Vec::with_capacity(n * dim),
+            };
+            let mut current = Vec::with_capacity(n);
+            for i in 0..n {
+                let kind = u8::from(i % 5 == 0);
+                let id = i as i64 + 1;
+                let sig: Arc<str> = Arc::from(format!("sig-{i}"));
+                let b1 = quantize(&unit_vec(dim));
+                m1.keys.push((kind, id));
+                m1.sigs.push(Arc::clone(&sig));
+                m1.scale
+                    .push(f32::from_le_bytes(b1[..4].try_into().unwrap()));
+                m1.q.extend(b1[4..].iter().map(|&b| b as i8));
+                current.push(i % 11 != 0);
+
+                // Omit every 13th row from m2 and mismatch every 17th row's signature.
+                if i % 13 != 0 {
+                    let b2 = quantize(&unit_vec(dim));
+                    m2.keys.push((kind, id));
+                    m2.sigs.push(if i % 17 == 0 {
+                        Arc::from(format!("stale-{i}"))
+                    } else {
+                        sig
+                    });
+                    m2.scale
+                        .push(f32::from_le_bytes(b2[..4].try_into().unwrap()));
+                    m2.q.extend(b2[4..].iter().map(|&b| b as i8));
+                }
+            }
+            let verified = Verified {
+                current,
+                chunks: HashSet::new(),
+                records: HashSet::new(),
+            };
+            let mats = [Arc::new(m1), Arc::new(m2)];
+            let qvecs = [q1, q2];
+            let keep = |_kind: &str, id: i64| id % 7 != 0;
+
+            let seq = Dense::scan_with_options(
+                &mats,
+                &qvecs,
+                Some(&verified),
+                keep,
+                dot_i8,
+                usize::MAX,
+                1,
+            );
+            for &threads in &[2usize, 4, 8, 16] {
+                let par = Dense::scan_with_options(
+                    &mats,
+                    &qvecs,
+                    Some(&verified),
+                    keep,
+                    dot_i8,
+                    0,
+                    threads,
+                );
+                assert_dense_bit_exact(&seq, &par, &format!("n={n} threads={threads}"));
+            }
+        }
+
+        // 2. Edge dimensions (1, 15..17, 31..33, 383..385, 767..769) with scalar vs SIMD parity.
+        for &dim in &[1usize, 15, 16, 17, 31, 32, 33, 383, 384, 385, 767, 768, 769] {
+            let n = 65usize;
+            let q = unit_vec(dim);
+            let mut m = Matrix {
+                dim,
+                keys: Vec::with_capacity(n),
+                sigs: Vec::with_capacity(n),
+                scale: Vec::with_capacity(n),
+                q: Vec::with_capacity(n * dim),
+            };
+            let sig: Arc<str> = Arc::from("s");
+            for i in 0..n {
+                let blob = quantize(&unit_vec(dim));
+                m.keys.push((0, i as i64));
+                m.sigs.push(Arc::clone(&sig));
+                m.scale
+                    .push(f32::from_le_bytes(blob[..4].try_into().unwrap()));
+                m.q.extend(blob[4..].iter().map(|&b| b as i8));
+            }
+            let mats = [Arc::new(m)];
+            let qvecs = [q];
+            let seq_scalar = Dense::scan_with_options(
+                &mats,
+                &qvecs,
+                None,
+                |_, _| true,
+                dot_i8_scalar,
+                usize::MAX,
+                1,
+            );
+            let par_simd = Dense::scan_with_options(&mats, &qvecs, None, |_, _| true, dot_i8, 0, 8);
+            assert_dense_bit_exact(&seq_scalar, &par_simd, &format!("dim={dim}"));
+        }
+    }
+
+    /// Release-mode benchmark for #743: single-threaded AVX2 `Dense::scan` vs parallel chunked
+    /// `Dense::scan` (`std::thread::scope`) at N = 10_000, 50_000, 100_000, 250_000 for dim = 384 and 768.
+    /// Run with: `cargo test --release --locked -p footnote-search bench_parallel_dense_scan_743 -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_parallel_dense_scan_743() {
+        let avx2_detected = {
+            #[cfg(target_arch = "x86_64")]
+            {
+                std::arch::is_x86_feature_detected!("avx2")
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                false
+            }
+        };
+        let avail_cpus = std::thread::available_parallelism().map_or(1, |p| p.get());
+        let rounds = 15usize;
+        let warmup = 2usize;
+
+        let stats = |v: &[f64]| -> (f64, f64, f64, f64) {
+            let mut s = v.to_vec();
+            s.sort_by(|a, b| a.total_cmp(b));
+            let med = s[s.len() / 2];
+            let p95 = s[((s.len() as f64 * 0.95).ceil() as usize)
+                .saturating_sub(1)
+                .min(s.len() - 1)];
+            (med, p95, s[0], s[s.len() - 1])
+        };
+
+        println!(
+            "INFO: avx2={avx2_detected} avail_cpus={avail_cpus} rounds={rounds} warmup={warmup}"
+        );
+        for &dim in &[384usize, 768usize] {
+            for &n in &[10_000usize, 50_000usize, 100_000usize, 250_000usize] {
+                let mut state = 0xfeed_face_cafe_beefu64 ^ (dim as u64) ^ ((n as u64) << 16);
+                let mut next_f64 = || -> f64 {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let bits = (state >> 11) as f64 / ((1u64 << 53) as f64);
+                    bits * 2.0 - 1.0
+                };
+                let mut unit_vec = || -> Vec<f64> {
+                    let mut v: Vec<f64> = (0..dim).map(|_| next_f64()).collect();
+                    let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+                    for x in &mut v {
+                        *x /= norm;
+                    }
+                    v
+                };
+
+                let q = unit_vec();
+                let mut keys = Vec::with_capacity(n);
+                let mut sigs = Vec::with_capacity(n);
+                let mut scale = Vec::with_capacity(n);
+                let mut q_data = Vec::with_capacity(n * dim);
+                let shared_sig: Arc<str> = Arc::from("s");
+                for i in 0..n {
+                    let v = unit_vec();
+                    let blob = quantize(&v);
+                    scale.push(f32::from_le_bytes(blob[..4].try_into().unwrap()));
+                    q_data.extend(blob[4..].iter().map(|&b| b as i8));
+                    keys.push((0u8, i as i64));
+                    sigs.push(Arc::clone(&shared_sig));
+                }
+                let mat = Arc::new(Matrix {
+                    dim,
+                    keys,
+                    sigs,
+                    scale,
+                    q: q_data,
+                });
+                let mats = [Arc::clone(&mat)];
+                let qvecs = [q];
+
+                for &max_threads in &[4usize, 8usize, 16usize] {
+                    let mut single_ms = Vec::with_capacity(rounds);
+                    let mut par_ms = Vec::with_capacity(rounds);
+
+                    for r in 0..(warmup + rounds) {
+                        let (dt_s, dt_p) = if r % 2 == 0 {
+                            let t0 = std::time::Instant::now();
+                            let d0 = Dense::scan_with_options(
+                                &mats,
+                                &qvecs,
+                                None,
+                                |_, _| true,
+                                dot_i8,
+                                usize::MAX,
+                                1,
+                            );
+                            std::hint::black_box(&d0);
+                            let dt_s = t0.elapsed().as_secs_f64() * 1000.0;
+
+                            let t1 = std::time::Instant::now();
+                            let d1 = Dense::scan_with_options(
+                                &mats,
+                                &qvecs,
+                                None,
+                                |_, _| true,
+                                dot_i8,
+                                0,
+                                max_threads,
+                            );
+                            std::hint::black_box(&d1);
+                            let dt_p = t1.elapsed().as_secs_f64() * 1000.0;
+
+                            assert_eq!(d0.cos, d1.cos);
+                            assert_eq!(d0.z, d1.z);
+                            assert_eq!(d0.top(100), d1.top(100));
+                            (dt_s, dt_p)
+                        } else {
+                            let t1 = std::time::Instant::now();
+                            let d1 = Dense::scan_with_options(
+                                &mats,
+                                &qvecs,
+                                None,
+                                |_, _| true,
+                                dot_i8,
+                                0,
+                                max_threads,
+                            );
+                            std::hint::black_box(&d1);
+                            let dt_p = t1.elapsed().as_secs_f64() * 1000.0;
+
+                            let t0 = std::time::Instant::now();
+                            let d0 = Dense::scan_with_options(
+                                &mats,
+                                &qvecs,
+                                None,
+                                |_, _| true,
+                                dot_i8,
+                                usize::MAX,
+                                1,
+                            );
+                            std::hint::black_box(&d0);
+                            let dt_s = t0.elapsed().as_secs_f64() * 1000.0;
+
+                            assert_eq!(d0.cos, d1.cos);
+                            assert_eq!(d0.z, d1.z);
+                            assert_eq!(d0.top(100), d1.top(100));
+                            (dt_s, dt_p)
+                        };
+                        if r >= warmup {
+                            single_ms.push(dt_s);
+                            par_ms.push(dt_p);
+                        }
+                    }
+
+                    let (sm, sp95, smin, smax) = stats(&single_ms);
+                    let (pm, pp95, pmin, pmax) = stats(&par_ms);
+                    println!(
+                        "BENCH dim={dim} n={n} threads={max_threads}: single_med={sm:.3} (p95={sp95:.3}, min={smin:.3}, max={smax:.3}) par_med={pm:.3} (p95={pp95:.3}, min={pmin:.3}, max={pmax:.3}) speedup={:.3}x",
+                        sm / pm
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// #670: what a scan search checks per corpus state instead of per query, and what `unload` drops.
+#[cfg(test)]
+mod resident_tests {
+    use super::*;
+
+    /// A corpus of `n` chunks (one source each, all holding "alpha") with vectors, and a model folder that is never loaded: the
+    /// query vector of "alpha" is already in the cache, so a search that reaches an encoder fails.
+    fn corpus(dir: &Path, n: usize) -> (Connection, PathBuf) {
+        let c = crate::store::open(&dir.join("k.db"), true).unwrap();
+        let model = dir.join("model");
+        std::fs::create_dir(&model).unwrap();
+        std::fs::write(model.join("manifest.json"), br#"{"runtime":"onnx"}"#).unwrap();
+        let (id, manifest) = identity(&model).unwrap();
+        c.execute(
+            "INSERT INTO embedding_models VALUES(?1,?2,?3,?4)",
+            params![id, manifest, helper_hash().unwrap(), DIM as i64],
+        )
+        .unwrap();
+        for i in 0..n {
+            let (heading, text) = (format!("H{i}"), format!("alpha number {i}"));
+            c.execute(
+                "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('',?1,'h',1,'indexed','md')",
+                [format!("p{i}.md")],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO chunks(source_id,heading,line,text) VALUES(?1,?2,'1',?3)",
+                params![i as i64 + 1, heading, text],
+            )
+            .unwrap();
+            // Chunk i leans toward the query more the lower i is.
+            let mut v = vec![0.0; DIM];
+            v[0] = 1.0 - i as f64 * 0.05;
+            v[1 + i % 7] = 0.3;
+            let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+            v.iter_mut().for_each(|x| *x /= norm);
+            c.execute(
+                "INSERT INTO embeddings VALUES(?1,'chunk',?2,?3,?4)",
+                params![
+                    id,
+                    i as i64 + 1,
+                    chunk_signature(&chunk_text(&heading, &text)),
+                    quantize(&v)
+                ],
+            )
+            .unwrap();
+        }
+        let mut q = vec![0.0; DIM];
+        q[0] = 1.0;
+        QUERY_VECTORS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .push(((id, "alpha".to_string()), Arc::new(q)));
+        (c, model)
+    }
+    fn ids(v: &Value) -> Vec<i64> {
+        v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["id"].as_i64().unwrap())
+            .collect()
+    }
+    fn go(c: &Connection, model: &Path) -> Result<Value> {
+        search(
+            c,
+            "alpha",
+            20,
+            &crate::records::Filters::default(),
+            &[model.to_path_buf()],
+        )
+    }
+
+    #[test]
+    fn a_scan_search_checks_signatures_once_per_corpus_state_not_per_search() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let (c, model) = corpus(t.path(), 12);
+        let before = signatures();
+        let first = go(&c, &model).unwrap();
+        assert_eq!(first["strategy"], "full_dense_scan");
+        assert_eq!(first["with_vectors"], 12, "{first}");
+        assert_eq!(ids(&first).len(), 12);
+        assert_eq!(
+            ids(&first)[0],
+            1,
+            "the chunk closest to the query ranks first"
+        );
+        let after_first = signatures();
+        assert_eq!(
+            after_first - before,
+            12,
+            "one signature per chunk to verify the vectors"
+        );
+        for _ in 0..5 {
+            assert_eq!(ids(&go(&c, &model).unwrap()), ids(&first));
+        }
+        assert_eq!(
+            signatures(),
+            after_first,
+            "later searches of the same corpus state hash nothing"
+        );
+
+        // A source retired (its revision moves): the chunk leaves the results and the check runs again.
+        c.execute(
+            "UPDATE sources SET status='deleted',revision=revision+1 WHERE id=1",
+            [],
+        )
+        .unwrap();
+        let second = go(&c, &model).unwrap();
+        assert!(!ids(&second).contains(&1), "{second}");
+        assert_eq!(ids(&second).len(), 11);
+        assert!(signatures() > after_first);
+
+        // A chunk whose text changed since its vector was made stays a keyword result but loses its dense score.
+        c.execute("UPDATE chunks SET heading='changed' WHERE id=2", [])
+            .unwrap();
+        c.execute("UPDATE sources SET revision=revision+1 WHERE id=2", [])
+            .unwrap();
+        let third = go(&c, &model).unwrap();
+        assert_eq!(third["with_vectors"], 10, "{third}");
+        let hit = |id: i64| {
+            third["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|h| h["id"] == id)
+                .unwrap()
+                .clone()
+        };
+        assert!(hit(2)["dense_cosine"].is_null(), "stale vector not scored");
+        assert!(hit(3)["dense_cosine"].is_number());
+    }
+
+    #[test]
+    fn unload_drops_the_matrices_the_checks_the_query_vectors_and_the_open_indexes() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let (c, model) = corpus(t.path(), 5);
+        go(&c, &model).unwrap();
+        let held = || {
+            (
+                MATRICES.get().map_or(0, |m| m.lock().unwrap().len()),
+                VERIFIED.get().map_or(0, |m| m.lock().unwrap().len()),
+            )
+        };
+        let (matrices, checks) = held();
+        assert!(matrices >= 1 && checks >= 1, "{matrices} {checks}");
+        unload();
+        assert_eq!(held(), (0, 0));
+        assert!(QUERY_VECTORS.get().unwrap().lock().unwrap().is_empty());
+        assert_eq!(crate::lexical::unload(), 0, "no index left open");
+        // The cached query vector went too: this search would have to load the (absent) model.
+        assert!(go(&c, &model).is_err());
+    }
+
+    #[test]
+    fn needs_rebuild_covers_clean_dirty_and_manifest_cases() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = std::env::var_os("FOOTNOTE_TEST_MODEL")
+            .map(PathBuf::from)
+            .filter(|p| p.join("manifest.json").is_file())
+            .unwrap_or_else(|| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../artifacts/models/minilm")
+            });
+        if !fixture.join("manifest.json").is_file() {
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let model = t.path().join("model");
+        std::fs::create_dir(&model).unwrap();
+        for name in ["manifest.json", "tokenizer.json", "model.onnx"] {
+            std::fs::copy(fixture.join(name), model.join(name)).unwrap();
+        }
+        let db_path = t.path().join("nr.db");
+        let mut c = crate::store::open(&db_path, true).unwrap();
+
+        // Empty DB with no embedding_models row needs rebuild.
+        assert!(needs_rebuild(&c, std::slice::from_ref(&model)).unwrap());
+
+        // Insert a chunk + a record and rebuild.
+        let tx = c.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(1,'r','r/a.md','h1',1,'indexed','md')",
+            [],
+        )
+        .unwrap();
+        crate::store::add_chunk(&tx, 1, "H1", None, 1, "Chunk one.", "").unwrap();
+        tx.execute(
+            "INSERT INTO records(id,fingerprint,payload,payload_sha256,status,revision) VALUES(1,'fp1','{\"body\":\"hello\"}','rsha1','validated',1)",
+            [],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        assert!(needs_rebuild(&c, std::slice::from_ref(&model)).unwrap());
+
+        rebuild(&mut c, std::slice::from_ref(&model)).unwrap();
+        assert!(!needs_rebuild(&c, std::slice::from_ref(&model)).unwrap());
+
+        // Mismatched helper_sha256 -> needs rebuild.
+        c.execute("UPDATE embedding_models SET helper_sha256='stale'", [])
+            .unwrap();
+        assert!(needs_rebuild(&c, std::slice::from_ref(&model)).unwrap());
+        c.execute(
+            "UPDATE embedding_models SET helper_sha256=?1",
+            [helper_hash().unwrap()],
+        )
+        .unwrap();
+        assert!(!needs_rebuild(&c, std::slice::from_ref(&model)).unwrap());
+
+        // Old chunk signature needing migration -> needs rebuild.
+        let (id_str, _) = identity(&model).unwrap();
+        let old_sig = old_chunk_signature("h1", 1, &chunk_text("H1", "Chunk one."));
+        c.execute(
+            "UPDATE embeddings SET signature=?1 WHERE model=?2 AND kind='chunk' AND id=1",
+            params![old_sig, id_str],
+        )
+        .unwrap();
+        assert!(needs_rebuild(&c, std::slice::from_ref(&model)).unwrap());
+        rebuild(&mut c, std::slice::from_ref(&model)).unwrap();
+        assert!(!needs_rebuild(&c, std::slice::from_ref(&model)).unwrap());
+
+        // Stale embedding needing removal -> needs rebuild.
+        c.execute(
+            "INSERT INTO embeddings VALUES(?1,'chunk',999,'sig',X'0000803f')",
+            [&id_str],
+        )
+        .unwrap();
+        assert!(needs_rebuild(&c, std::slice::from_ref(&model)).unwrap());
+        rebuild(&mut c, std::slice::from_ref(&model)).unwrap();
+        assert!(!needs_rebuild(&c, std::slice::from_ref(&model)).unwrap());
+
+        // Modified record revision -> needs rebuild.
+        c.execute("UPDATE records SET revision=2 WHERE id=1", [])
+            .unwrap();
+        assert!(needs_rebuild(&c, std::slice::from_ref(&model)).unwrap());
+        rebuild(&mut c, std::slice::from_ref(&model)).unwrap();
+        assert!(!needs_rebuild(&c, std::slice::from_ref(&model)).unwrap());
+
+        // Empty model artifact file -> returns true without hashing.
+        let empty_model = t.path().join("empty_model");
+        std::fs::create_dir(&empty_model).unwrap();
+        std::fs::copy(
+            fixture.join("manifest.json"),
+            empty_model.join("manifest.json"),
+        )
+        .unwrap();
+        std::fs::copy(
+            fixture.join("tokenizer.json"),
+            empty_model.join("tokenizer.json"),
+        )
+        .unwrap();
+        std::fs::write(empty_model.join("model.onnx"), b"").unwrap();
+        assert!(needs_rebuild(&c, &[empty_model]).unwrap());
+
+        // llama.cpp manifest when built without --features llama -> returns true.
+        if cfg!(not(feature = "llama")) {
+            let gguf_model = t.path().join("gguf_model");
+            std::fs::create_dir(&gguf_model).unwrap();
+            std::fs::write(
+                gguf_model.join("manifest.json"),
+                r#"{"runtime":"llama.cpp","dimension":384,"pooling":"mean","query_prefix":"","passage_prefix":"","max_length":512,"files":{"model.gguf":{"sha256":"abc"}}}"#,
+            )
+            .unwrap();
+            std::fs::write(gguf_model.join("model.gguf"), b"dummy").unwrap();
+            assert!(needs_rebuild(&c, &[gguf_model]).unwrap());
+        }
+    }
+
+    #[test]
+    fn zero_work_rebuild_and_needs_rebuild_acquire_no_write_locks() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = std::env::var_os("FOOTNOTE_TEST_MODEL")
+            .map(PathBuf::from)
+            .filter(|p| p.join("manifest.json").is_file())
+            .unwrap_or_else(|| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../artifacts/models/minilm")
+            });
+        if !fixture.join("manifest.json").is_file() {
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let model = t.path().join("model");
+        std::fs::create_dir(&model).unwrap();
+        for name in ["manifest.json", "tokenizer.json", "model.onnx"] {
+            std::fs::copy(fixture.join(name), model.join(name)).unwrap();
+        }
+        let db_path = t.path().join("zw.db");
+        let mut c = crate::store::open(&db_path, true).unwrap();
+        let tx = c.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(1,'r','r/a.md','h1',1,'indexed','md')",
+            [],
+        )
+        .unwrap();
+        crate::store::add_chunk(&tx, 1, "H1", None, 1, "Clean chunk.", "").unwrap();
+        tx.commit().unwrap();
+        rebuild(&mut c, std::slice::from_ref(&model)).unwrap();
+
+        // Hold an active BEGIN IMMEDIATE write lock on a second connection.
+        let writer = crate::store::open(&db_path, false).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        // Both needs_rebuild and zero-work rebuild must succeed without blocking or failing on SQLITE_BUSY,
+        // and also succeed under PRAGMA query_only = ON (proving zero write transactions).
+        c.execute_batch("PRAGMA query_only = ON").unwrap();
+        assert!(!needs_rebuild(&c, std::slice::from_ref(&model)).unwrap());
+        let r = rebuild(&mut c, std::slice::from_ref(&model)).unwrap();
+        assert_eq!(r["embedded"], 0);
+        assert_eq!(r["models"][0]["reused"], 1);
+        c.execute_batch("PRAGMA query_only = OFF").unwrap();
+        writer.execute_batch("ROLLBACK").unwrap();
+    }
+}

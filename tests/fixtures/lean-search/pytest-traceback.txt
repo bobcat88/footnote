@@ -1,0 +1,88 @@
+============================= test session starts =============================
+platform win32 -- Python 3.13.0, pytest-8.3.4, pluggy-1.5.0
+rootdir: C:\work\footnote\tools
+configfile: pytest.ini
+collected 61 items
+
+tests/test_config.py .....F......   [ 19%]
+tests/test_extract.py ....F......F......   [ 49%]
+tests/test_tables.py ......F.......   [ 72%]
+tests/test_ocr.py .........E.......   [100%]
+
+==================================== ERRORS ====================================
+___________________ ERROR at setup of test_ocr_scan ____________________
+
+    @pytest.fixture
+    def engine():
+>       return OcrEngine(model_dir=MODELS / 'ocr')
+E       FileNotFoundError: [Errno 2] No such file or directory: 'C:\\work\\footnote\\models\\ocr'
+
+tests/test_ocr.py:22: FileNotFoundError
+=================================== FAILURES ===================================
+_________________________ test_unknown_key_is_rejected _________________________
+
+    def test_unknown_key_is_rejected():
+        cfg = {'colour': 'red'}
+>       load(cfg)
+
+tests/test_config.py:41: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+cfg = {'colour': 'red'}
+
+    def load(cfg):
+        for key in cfg:
+            if key not in KNOWN:
+>               raise ConfigError(f'unknown key {key!r}')
+E               config.ConfigError: unknown key 'colour'
+
+src/config.py:57: ConfigError
+______________________ test_pdf_page_provenance[scan-3] ______________________
+
+fixture = 'scan-3.pdf'
+
+    def test_pdf_page_provenance(fixture):
+        doc = extract(FIXTURES / fixture)
+>       assert doc.chunks[2].page == 3
+E       assert 2 == 3
+E        +  where 2 = Chunk(page=2, text='Total ...').page
+
+tests/test_extract.py:88: AssertionError
+______________________ test_pdf_page_provenance[scan-5] ______________________
+
+fixture = 'scan-5.pdf'
+
+    def test_pdf_page_provenance(fixture):
+        doc = extract(FIXTURES / fixture)
+>       assert doc.chunks[2].page == 3
+E       assert 2 == 3
+E        +  where 2 = Chunk(page=2, text='Total ...').page
+
+tests/test_extract.py:88: AssertionError
+____________________________ test_table_merge_cells ____________________________
+
+    def test_table_merge_cells():
+        t = parse_table(HTML)
+>       assert t.rows[1][0].span == 2
+E       AttributeError: 'NoneType' object has no attribute 'span'
+
+tests/test_tables.py:63: AttributeError
+------------------------------ Captured stderr call ------------------------------
+Traceback (most recent call last):
+  File "C:\work\footnote\tools\tables.py", line 120, in parse_cell
+    return Cell(text, span=int(node.attrs['colspan']))
+KeyError: 'colspan'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "C:\work\footnote\tools\tables.py", line 124, in parse_cell
+    return None
+RuntimeError: cell dropped after 0.03s
+=========================== short test summary info ============================
+FAILED tests/test_config.py::test_unknown_key_is_rejected - config.ConfigError: unknown key 'colour'
+FAILED tests/test_extract.py::test_pdf_page_provenance[scan-3] - assert 2 == 3
+FAILED tests/test_extract.py::test_pdf_page_provenance[scan-5] - assert 2 == 3
+FAILED tests/test_tables.py::test_table_merge_cells - AttributeError: 'NoneType' object has no attribute 'span'
+ERROR tests/test_ocr.py::test_ocr_scan - FileNotFoundError: [Errno 2] No such file or directory
+============== 4 failed, 55 passed, 1 error in 6.84s ==============

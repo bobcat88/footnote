@@ -1,0 +1,1427 @@
+//! `footnote docs`: one documentation index per site and version on this machine, shared by every project.
+//!
+//! A corpus is searchable once its keyword index is built. Embeddings are computed afterwards by a detached `docs embed`
+//! worker (one `docs.embed` job per library, smallest first) and search upgrades to hybrid by itself when the vectors are
+//! committed. Embedding commits in batches: a crash leaves the keyword corpus intact with the batches already embedded, and
+//! re-running `docs add` resumes from there.
+//! Layout: `<state>/docs/<site>/<version>.db`, each registered in the corpora list so Search finds it.
+//! Old-version rule: a new version is added beside the old ones and nothing is deleted on its own; `docs prune` deletes,
+//! per site, every version older than the newest (numbers compare as numbers, so 10.0 > 9.2; any non-numeric version such
+//! as `latest` counts as newer than every numeric one).
+use crate::find;
+use anyhow::{Context, Result, bail, ensure};
+use footnote_core::jobs::{self, Job};
+use footnote_library::{crawl, index};
+use serde_json::{Value, json};
+use std::cmp::Ordering;
+use std::path::{Path, PathBuf};
+
+/// A path component made of `[a-z0-9._-]` only and never starting with a dot, so it cannot climb out of the docs folder.
+pub(crate) fn safe(what: &str, raw: &str) -> Result<String> {
+    let s: String = raw
+        .trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let s = s.trim_start_matches('.').to_string();
+    ensure!(!s.is_empty(), "{what} {raw:?} has no usable characters");
+    Ok(s)
+}
+
+/// Numeric parts sort before text parts, each by value.
+fn parts(v: &str) -> Vec<(bool, u64, String)> {
+    v.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|p| !p.is_empty())
+        .map(|p| match p.parse::<u64>() {
+            Ok(n) => (false, n, String::new()),
+            Err(_) => (true, 0, p.to_string()),
+        })
+        .collect()
+}
+
+fn compare(a: &str, b: &str) -> Ordering {
+    parts(a).cmp(&parts(b))
+}
+
+fn root(state: &Path) -> PathBuf {
+    state.join("docs")
+}
+
+/// Every `(site, version, db)` in the cache, oldest version first within a site.
+pub(crate) fn entries(state: &Path) -> Vec<(String, String, PathBuf)> {
+    let mut out: Vec<(String, String, PathBuf)> = Vec::new();
+    for site in std::fs::read_dir(root(state))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        for f in std::fs::read_dir(site.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let p = f.path();
+            if let Some(v) = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".db"))
+            {
+                out.push((site.file_name().to_string_lossy().into(), v.to_string(), p));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| compare(&a.1, &b.1)));
+    out
+}
+
+/// The cache entry for a library (site) and an optional version, else its newest.
+pub fn find_entry(
+    state: &Path,
+    library: &str,
+    version: Option<&str>,
+) -> Result<(String, String, PathBuf)> {
+    let site = safe("library", library)?;
+    let version = version.map(|v| safe("version", v)).transpose()?;
+    entries(state)
+        .into_iter()
+        .rfind(|e| e.0 == site && version.as_ref().is_none_or(|v| &e.1 == v))
+        .with_context(|| format!("{library} is not in the docs cache (see `footnote docs list`)"))
+}
+
+pub struct Add<'a> {
+    pub url: Option<&'a str>,
+    pub from: Option<&'a Path>,
+    pub site: Option<&'a str>,
+    pub version: Option<&'a str>,
+    pub max_pages: usize,
+    /// Embedding model folders; empty means the models Footnote Memory uses.
+    pub models: &'a [PathBuf],
+    /// Keyword index only, no background embedding.
+    pub no_embed: bool,
+    /// Re-crawl and replace an existing `(site, version)` corpus.
+    pub force: bool,
+}
+
+/// Keyword index first, then the background embedding when the corpus lacks vectors.
+pub fn add(state: &Path, a: &Add) -> Result<Value> {
+    let mut v = add_keyword(state, a)?;
+    let db = PathBuf::from(v["db"].as_str().unwrap_or_default());
+    v["state"] = json!(status(&db, &now(state)).0);
+    v["embedding"] = embed_missing(state, &[db], a)?;
+    Ok(v)
+}
+
+/// A library/site target for `ingest_targets`.
+pub(crate) struct IngestTarget<'a> {
+    pub url: &'a str,
+    pub site: Option<&'a str>,
+    pub version: Option<&'a str>,
+    pub library: Option<&'a str>,
+}
+
+/// `docs ingest <url>...`: each library's keyword index in turn, then one worker embedding them, largest last. A library
+/// that fails does not stop the others.
+pub fn ingest(state: &Path, urls: &[String], a: &Add, project: Option<&Path>) -> Result<Value> {
+    let targets: Vec<IngestTarget<'_>> = urls
+        .iter()
+        .map(|u| IngestTarget {
+            url: u,
+            site: None,
+            version: None,
+            library: None,
+        })
+        .collect();
+    ingest_targets(state, &targets, a, project)
+}
+
+/// Ingest `targets`, most-imported first in `project`, keyword index first, then background embedding (#628, #633).
+pub(crate) fn ingest_targets(
+    state: &Path,
+    targets: &[IngestTarget<'_>],
+    a: &Add,
+    project: Option<&Path>,
+) -> Result<Value> {
+    let (mut dbs, mut libraries) = (Vec::new(), Vec::new());
+    #[cfg(feature = "code")]
+    let counts: Vec<((&str, String), usize)> = project
+        .map(footnote_code::import_counts)
+        .unwrap_or_default();
+    #[cfg(not(feature = "code"))]
+    let counts: Vec<((&str, String), usize)> = {
+        let _ = project; // import ranking needs the code feature
+        Vec::new()
+    };
+    let mut ranked: Vec<(usize, &IngestTarget<'_>)> = targets
+        .iter()
+        .map(|t| (import_rank(t.url, t.library, &counts), t))
+        .collect();
+    ranked.sort_by_key(|(n, _)| std::cmp::Reverse(*n)); // stable: equal ranks keep the given order
+    for (rank, t) in ranked {
+        let one = Add {
+            url: Some(t.url),
+            from: None,
+            site: t.site,
+            version: t.version,
+            max_pages: a.max_pages,
+            models: a.models,
+            no_embed: a.no_embed,
+            force: a.force,
+        };
+        match add_keyword(state, &one) {
+            Ok(mut v) => {
+                let db = PathBuf::from(v["db"].as_str().unwrap_or_default());
+                v["state"] = json!(status(&db, &now(state)).0);
+                if let Some(lib) = t.library {
+                    v["library"] = json!(lib);
+                }
+                dbs.push((rank, db));
+                libraries.push(v);
+            }
+            Err(e) => libraries
+                .push(json!({"url": t.url, "library": t.library, "error": format!("{e:#}")})),
+        }
+    }
+    Ok(json!({"libraries": libraries, "embedding": embed_ranked(state, &dbs, a)?}))
+}
+
+/// How many import statements of the project name the library a docs target belongs to: exact library name if known,
+/// else the most-imported package whose name is part of the URL.
+fn import_rank(url: &str, library: Option<&str>, counts: &[((&str, String), usize)]) -> usize {
+    let norm = |t: &str| t.to_lowercase().replace('_', "-");
+    if let Some(lib) = library {
+        let needle = norm(lib);
+        if let Some(n) = counts
+            .iter()
+            .filter(|((_, name), _)| norm(name) == needle)
+            .map(|(_, n)| *n)
+            .max()
+        {
+            return n;
+        }
+    }
+    let url = norm(url);
+    counts
+        .iter()
+        .filter(|((_, name), _)| name.len() >= 3 && url.contains(&norm(name)))
+        .map(|(_, n)| *n)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Whether `library.auto_docs` is enabled (default `true`, #633).
+#[cfg(feature = "code")]
+pub(crate) fn auto_enabled(state: &Path) -> bool {
+    footnote_core::config::product_settings(state, "library")
+        .ok()
+        .and_then(|v| v["auto_docs"].as_bool())
+        .unwrap_or(true)
+}
+
+/// Whether `(site, version)` is already cached on disk (#633).
+#[cfg(feature = "code")]
+pub(crate) fn is_cached(state: &Path, site: &str, version: &str) -> Result<bool> {
+    let s = safe("site", site)?;
+    let v = safe("version", version)?;
+    Ok(root(state).join(s).join(format!("{v}.db")).is_file())
+}
+
+/// Whether background document embedding is paused (`library.embed_paused`, #632).
+pub fn is_paused(state: &Path) -> bool {
+    footnote_core::config::product_settings(state, "library")
+        .ok()
+        .and_then(|v| v["embed_paused"].as_bool())
+        .unwrap_or(false)
+}
+
+/// Configured CPU effort for background document embedding (`library.embed_effort`, default `medium`, #632).
+pub(crate) fn effort(state: &Path) -> crate::cores::Effort {
+    let raw = footnote_core::config::product_settings(state, "library")
+        .ok()
+        .and_then(|v| v["embed_effort"].as_str().map(String::from))
+        .unwrap_or_else(|| "medium".to_string());
+    crate::cores::Effort::parse(&raw)
+}
+
+/// `footnote docs pause`: stop background document embedding after the batch in flight (#632).
+pub fn pause(state: &Path) -> Result<Value> {
+    footnote_core::config::set(state, "library.embed_paused", "true")?;
+    Ok(json!({"paused": true}))
+}
+
+/// `footnote docs resume`: clear `library.embed_paused` and wake the background worker for queued or unfinished libraries (#632).
+pub fn resume(state: &Path, models: &[PathBuf]) -> Result<Value> {
+    footnote_core::config::set(state, "library.embed_paused", "false")?;
+    let embedding = wake_with(state, models)?;
+    Ok(json!({"paused": false, "embedding": embedding}))
+}
+
+/// Wake a background embedding worker for any queued or keyword-only cached doc sites when not paused.
+pub fn wake(state: &Path) -> Result<Value> {
+    wake_with(state, &[])
+}
+
+fn wake_with(state: &Path, models: &[PathBuf]) -> Result<Value> {
+    if is_paused(state) {
+        return Ok(json!("paused"));
+    }
+    let now = now(state);
+    let mut dbs: Vec<PathBuf> = now.queue.clone();
+    for (_, _, db) in entries(state) {
+        if !dbs.contains(&db) && status(&db, &now).0 == "keyword-only" {
+            dbs.push(db);
+        }
+    }
+    if dbs.is_empty() {
+        return Ok(json!("nothing to embed"));
+    }
+    embed_missing(
+        state,
+        &dbs,
+        &Add {
+            url: None,
+            from: None,
+            site: None,
+            version: None,
+            max_pages: 0,
+            models,
+            no_embed: false,
+            force: false,
+        },
+    )
+}
+
+/// The jobs and the embedding queue, read once per command.
+struct Now {
+    jobs: Vec<Value>,
+    queue: Vec<PathBuf>,
+}
+
+fn now(state: &Path) -> Now {
+    let jobs = jobs::list(state)
+        .ok()
+        .and_then(|v| v["jobs"].as_array().cloned())
+        .unwrap_or_default();
+    let running_dbs: Vec<PathBuf> = jobs
+        .iter()
+        .filter(|j| j["kind"] == "docs.embed" && j["state"] == "running")
+        .filter_map(|j| j["label"].as_str().map(PathBuf::from))
+        .collect();
+    let queue = ordered_queue(state)
+        .into_iter()
+        .filter(|db| !running_dbs.iter().any(|r| r == db))
+        .collect();
+    Now { jobs, queue }
+}
+
+/// "embedding" with `(done, total)` while a live `docs.embed` job holds the database, "queued" with `(position, total)`
+/// while it waits for the live worker, "ready" once every chunk has a vector, otherwise "keyword-only" (a corpus whose worker
+/// died is keyword-only again, with the n/m already committed; its job shows as interrupted).
+fn status(db: &Path, now: &Now) -> (&'static str, Option<(u64, u64)>) {
+    let label = db.to_string_lossy();
+    let running = |j: &&Value| j["kind"] == "docs.embed" && j["state"] == "running";
+    if let Some(j) = now
+        .jobs
+        .iter()
+        .filter(running)
+        .find(|j| j["label"] == label.as_ref())
+    {
+        let n = |k: &str| j[k].as_u64().unwrap_or(0);
+        return ("embedding", Some((n("done"), n("total"))));
+    }
+    // shortcut: "a docs.embed job is running" stands for "the worker is alive"; between two libraries this reads
+    // keyword-only for an instant. Upgrade if the Library list ever flickers.
+    if let Some(pos) = now.queue.iter().position(|q| q == db)
+        && now.jobs.iter().any(|j| running(&j))
+    {
+        return ("queued", Some((pos as u64 + 1, now.queue.len() as u64)));
+    }
+    let Ok(c) = crate::app::open(db, false) else {
+        return ("keyword-only", None);
+    };
+    let n = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
+    let chunks = n(
+        "SELECT count(*) FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed'",
+    );
+    let embedded = n(
+        "SELECT coalesce(max(n),0) FROM (SELECT count(*) n FROM embeddings WHERE kind='chunk' GROUP BY model)",
+    );
+    if embedded >= chunks {
+        ("ready", None)
+    } else if embedded > 0 {
+        // A killed worker's batches are committed: show the real n/m, the next run resumes there.
+        ("keyword-only", Some((embedded as u64, chunks as u64)))
+    } else {
+        ("keyword-only", None)
+    }
+}
+
+/// Whether the cached corpus at `db` has every vector.
+#[cfg(feature = "code")]
+pub(crate) fn is_ready(state: &Path, db: &Path) -> bool {
+    status(db, &now(state)).0 == "ready"
+}
+
+fn chunk_count(db: &Path) -> i64 {
+    crate::app::open(db, false)
+        .ok()
+        .and_then(|c| {
+            c.query_row("SELECT count(*) FROM chunks", [], |r| r.get(0))
+                .ok()
+        })
+        .unwrap_or(0)
+}
+
+/// Start one detached worker for the keyword-only corpora among `dbs`, smallest first so a big one never holds up the rest.
+pub(crate) fn embed_missing(state: &Path, dbs: &[PathBuf], a: &Add) -> Result<Value> {
+    let ranked: Vec<(usize, PathBuf)> = dbs.iter().map(|d| (0, d.clone())).collect();
+    embed_ranked(state, &ranked, a)
+}
+
+/// Like `embed_missing`, most-imported library first, smallest first among equals.
+fn embed_ranked(state: &Path, dbs: &[(usize, PathBuf)], a: &Add) -> Result<Value> {
+    if a.no_embed {
+        return Ok(json!("skipped (--no-embed)"));
+    }
+    let now = now(state);
+    let mut todo: Vec<(std::cmp::Reverse<usize>, i64, &PathBuf)> = dbs
+        .iter()
+        .filter(|(_, d)| status(d, &now).0 == "keyword-only")
+        .map(|(n, d)| (std::cmp::Reverse(*n), chunk_count(d), d))
+        .collect();
+    if todo.is_empty() {
+        return Ok(json!("nothing to embed"));
+    }
+    let models: Vec<PathBuf> = if a.models.is_empty() {
+        crate::models::in_use(state)?
+            .into_iter()
+            .map(PathBuf::from)
+            .collect()
+    } else {
+        a.models.to_vec()
+    };
+    if models.is_empty() {
+        return Ok(json!(
+            "no embedding models selected: keyword search only (`footnote models install`, `footnote models use`)"
+        ));
+    }
+    todo.sort();
+    // The live worker, if any, picks these up; otherwise the one started here drains the whole queue.
+    enqueue(state, todo.iter().map(|(n, _, d)| (n.0, (*d).clone())))?;
+    if is_paused(state) {
+        return Ok(
+            json!({"queued": todo.len(), "paused": true, "note": "embedding is paused (`footnote docs resume` continues where it stopped)"}),
+        );
+    }
+    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    cmd.args(["docs", "embed"]);
+    for m in &models {
+        cmd.arg("--model").arg(m);
+    }
+    #[cfg(feature = "memory")]
+    crate::hook::spawn_background(&mut cmd)?;
+    #[cfg(not(feature = "memory"))]
+    {
+        use std::process::Stdio;
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+    }
+    Ok(
+        json!({"started": todo.len(), "note": "search answers by keywords now and upgrades to hybrid as each library finishes; progress in `footnote jobs`"}),
+    )
+}
+
+/// The machine-wide embedding queue (#628): one `<import rank>TAB<db>` line per library waiting for vectors.
+fn with_queue<T>(state: &Path, f: impl FnOnce(&mut Vec<(usize, PathBuf)>) -> T) -> Result<T> {
+    use std::io::{Read, Seek, Write};
+    std::fs::create_dir_all(root(state))?;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root(state).join("embed-queue"))?;
+    file.lock()?; // released when `file` drops
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    let mut q: Vec<(usize, PathBuf)> = text
+        .lines()
+        .filter_map(|l| {
+            let (rank, db) = l.split_once('\t')?;
+            Some((rank.parse().ok()?, PathBuf::from(db)))
+        })
+        .collect();
+    let before = q.clone();
+    let out = f(&mut q);
+    if q != before {
+        let body: String = q
+            .iter()
+            .map(|(r, d)| format!("{r}\t{}\n", d.display()))
+            .collect();
+        file.set_len(0)?;
+        file.rewind()?;
+        file.write_all(body.as_bytes())?;
+    }
+    Ok(out)
+}
+
+fn enqueue(state: &Path, dbs: impl IntoIterator<Item = (usize, PathBuf)>) -> Result<()> {
+    with_queue(state, |q| {
+        for (rank, db) in dbs {
+            if !q.iter().any(|e| e.1 == db) {
+                q.push((rank, db));
+            }
+        }
+    })
+}
+
+/// The next library to embed: most-imported first, then the fewest chunks.
+fn pick(q: &[(usize, PathBuf)], size: impl Fn(&Path) -> i64) -> Option<PathBuf> {
+    q.iter()
+        .min_by_key(|(rank, db)| (std::cmp::Reverse(*rank), size(db)))
+        .map(|e| e.1.clone())
+}
+
+/// The embedding queue in the exact order `pick` will drain it.
+fn ordered_queue(state: &Path) -> Vec<PathBuf> {
+    let mut items = with_queue(state, |q| {
+        q.iter()
+            .map(|(rank, db)| (*rank, chunk_count(db), db.clone()))
+            .collect::<Vec<_>>()
+    })
+    .unwrap_or_default();
+    items.sort_by_key(|(rank, chunks, _)| (std::cmp::Reverse(*rank), *chunks));
+    items.into_iter().map(|(_, _, db)| db).collect()
+}
+
+fn unembedded_chunks(db: &Path) -> u64 {
+    let Ok(c) = crate::app::open(db, false) else {
+        return 0;
+    };
+    let n = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
+    let chunks = n(
+        "SELECT count(*) FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed'",
+    );
+    let embedded = n(
+        "SELECT coalesce(max(n),0) FROM (SELECT count(*) n FROM embeddings WHERE kind='chunk' GROUP BY model)",
+    );
+    (chunks - embedded).max(0) as u64
+}
+
+fn format_eta(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+fn site_version(state: &Path, db: &Path) -> (String, String) {
+    if let Ok(rel) = db.strip_prefix(root(state)) {
+        let mut comps = rel.components();
+        let site = comps
+            .next()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let version = comps
+            .next()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let version = version.strip_suffix(".db").unwrap_or(&version).to_string();
+        if !site.is_empty() && !version.is_empty() {
+            return (site, version);
+        }
+    }
+    let name = db
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    (name, String::new())
+}
+
+fn measured_rate(jobs: &[Value]) -> Option<f64> {
+    let rate_of = |j: &Value| -> Option<f64> {
+        let done = j["done"].as_u64()?;
+        let started = j["started"].as_u64()?;
+        let updated = j["updated"].as_u64()?;
+        if done == 0 || updated <= started {
+            return None;
+        }
+        let secs = (updated - started) as f64 / 1000.0;
+        (secs > 0.0).then_some(done as f64 / secs)
+    };
+    jobs.iter()
+        .filter(|j| j["kind"] == "docs.embed" && j["state"] == "running")
+        .find_map(rate_of)
+        .or_else(|| {
+            jobs.iter()
+                .filter(|j| {
+                    j["kind"] == "docs.embed"
+                        && matches!(j["state"].as_str(), Some("done" | "cancelled"))
+                })
+                .find_map(rate_of)
+        })
+}
+
+/// Add measured `chunks_per_sec`, ETA, and `embed_queue` positions/ETAs to `footnote jobs` output.
+pub fn attach_embed_queue(state: &Path, jobs_out: &mut Value) {
+    let rate = jobs_out["jobs"].as_array().and_then(|j| measured_rate(j));
+    let mut running_dbs = Vec::new();
+    let mut running_remaining = 0u64;
+    if let Some(jobs) = jobs_out["jobs"].as_array_mut() {
+        for j in jobs.iter_mut() {
+            if j["kind"] == "docs.embed" && j["state"] == "running" {
+                if let Some(label) = j["label"].as_str() {
+                    running_dbs.push(PathBuf::from(label));
+                }
+                let done = j["done"].as_u64().unwrap_or(0);
+                let total = j["total"].as_u64().unwrap_or(0);
+                let rem = total.saturating_sub(done);
+                running_remaining += rem;
+                if let Some(r) = rate
+                    && r > 0.0
+                    && total > 0
+                {
+                    let eta_s = (rem as f64 / r).ceil() as u64;
+                    j["chunks_per_sec"] = json!((r * 10.0).round() / 10.0);
+                    j["eta_seconds"] = json!(eta_s);
+                    j["eta"] = json!(format_eta(eta_s));
+                }
+            }
+        }
+    }
+    let waiting: Vec<PathBuf> = ordered_queue(state)
+        .into_iter()
+        .filter(|db| !running_dbs.iter().any(|r| r == db))
+        .collect();
+    let queue_total = waiting.len();
+    let mut cum_chunks = running_remaining;
+    let queue_rows: Vec<Value> = waiting
+        .into_iter()
+        .enumerate()
+        .map(|(i, db)| {
+            let pos = i + 1;
+            let chunks = unembedded_chunks(&db);
+            cum_chunks += chunks;
+            let (site, version) = site_version(state, &db);
+            let mut row = json!({
+                "id": if version.is_empty() { site.clone() } else { format!("{site}/{version}") },
+                "site": site,
+                "version": version,
+                "db": db,
+                "status": format!("queued {pos}/{queue_total}"),
+                "queue_position": pos,
+                "queue_total": queue_total,
+                "chunks": chunks,
+            });
+            if let Some(r) = rate
+                && r > 0.0
+            {
+                let eta_s = (cum_chunks as f64 / r).ceil() as u64;
+                row["eta_seconds"] = json!(eta_s);
+                row["eta"] = json!(format_eta(eta_s));
+            }
+            row
+        })
+        .collect();
+    if let Some(r) = rate
+        && r > 0.0
+    {
+        jobs_out["chunks_per_sec"] = json!((r * 10.0).round() / 10.0);
+    }
+    jobs_out["embed_queue"] = json!(queue_rows);
+}
+
+fn matches_target(state: &Path, db: &Path, target: &str) -> bool {
+    if db.to_string_lossy() == target {
+        return true;
+    }
+    let (site, version) = site_version(state, db);
+    target == site || (!version.is_empty() && target == format!("{site}/{version}"))
+}
+
+/// Cancel a running `docs.embed` job or drop a queued library from `embed-queue`, keeping its keyword index intact.
+pub fn cancel_job(state: &Path, id: &str) -> Result<Value> {
+    let jobs = jobs::list(state)
+        .ok()
+        .and_then(|v| v["jobs"].as_array().cloned())
+        .unwrap_or_default();
+    if let Some(j) = jobs.iter().find(|j| {
+        j["kind"] == "docs.embed"
+            && j["state"] == "running"
+            && (j["id"].as_str() == Some(id)
+                || j["label"]
+                    .as_str()
+                    .is_some_and(|l| matches_target(state, Path::new(l), id)))
+    }) {
+        let job_id = j["id"].as_str().unwrap_or_default();
+        let db = PathBuf::from(j["label"].as_str().unwrap_or_default());
+        crate::state::ensure_private_dir(&state.join("jobs"))?;
+        let cancel = jobs::cancel_path(state, job_id).context("invalid job id")?;
+        std::fs::write(cancel, b"1")?;
+        with_queue(state, |q| q.retain(|e| e.1 != db))?;
+        return Ok(json!({"cancelled": true, "id": job_id, "db": db, "was": "running"}));
+    }
+    let removed = with_queue(state, |q| {
+        let before = q.len();
+        let mut dropped = Vec::new();
+        q.retain(|e| {
+            if matches_target(state, &e.1, id) {
+                dropped.push(e.1.clone());
+                false
+            } else {
+                true
+            }
+        });
+        (before - q.len(), dropped)
+    })?;
+    if removed.0 > 0 {
+        return Ok(
+            json!({"cancelled": true, "db": removed.1.first(), "removed": removed.1, "was": "queued"}),
+        );
+    }
+    bail!("no running or queued embedding job matching '{id}'")
+}
+
+/// Drop one or more libraries from the embedding queue (or cancel them if running), keeping keyword search working.
+pub fn skip_embed(state: &Path, names: &[String]) -> Result<Value> {
+    let mut skipped = Vec::new();
+    for name in names {
+        skipped.push(cancel_job(state, name)?);
+    }
+    Ok(json!({"skipped": skipped}))
+}
+
+/// The detached worker: `dbs` join the queue, then whichever worker holds `embed.lock` drains it one library at a time,
+/// applying the configured CPU effort (`low`, `medium`, `high`). A library leaves the queue once its run ends, so a crash
+/// or `docs pause` resumes from the committed batches on the next run. A worker that finds the lock taken exits: the holder
+/// takes its libraries.
+pub fn embed(state: &Path, dbs: &[PathBuf], models: &[PathBuf]) -> Result<Value> {
+    enqueue(state, dbs.iter().map(|d| (0, d.clone())))?;
+    if is_paused(state) {
+        return Ok(json!({"paused": true, "embedded": []}));
+    }
+    // This process embeds documents in bulk: a build with a GPU backend may use it (#657); the CPU path is the fallback.
+    footnote_search::device::allow_gpu_for_bulk();
+    let lock = std::fs::File::create(root(state).join("embed.lock"))?;
+    let mut done = Vec::new();
+    let mut current_effort = None;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => break,
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+        let mut paused = false;
+        while let Some(db) = with_queue(state, |q| pick(q, chunk_count))? {
+            if is_paused(state) {
+                paused = true;
+                break;
+            }
+            let out = embed_one(state, &db, models, &mut current_effort);
+            let stopped_for_pause = out["paused"] == true;
+            done.push(out);
+            if stopped_for_pause {
+                paused = true;
+                break;
+            }
+            with_queue(state, |q| q.retain(|e| e.1 != db))?;
+        }
+        lock.unlock()?;
+        if paused || is_paused(state) {
+            return Ok(json!({"paused": true, "embedded": done}));
+        }
+        // A library queued after the last pick found the lock taken and its worker left: take it now.
+        if with_queue(state, |q| q.is_empty())? {
+            break;
+        }
+    }
+    Ok(json!({"embedded": done}))
+}
+
+fn embed_one(
+    state: &Path,
+    db: &Path,
+    models: &[PathBuf],
+    current_effort: &mut Option<crate::cores::Effort>,
+) -> Value {
+    let Ok(mut job) = Job::start(state, "docs.embed", &db.to_string_lossy(), "chunks") else {
+        return json!({"db": db, "ok": false});
+    };
+    let job_id = job.id().to_string();
+    let mut total = 0;
+    let mut paused = false;
+    let mut cancelled = false;
+    let r = (|| {
+        let mut c = crate::app::open(db, true)?;
+        footnote_search::semantic::rebuild_while(&mut c, models, &mut |d, t| {
+            total = t as u64;
+            job.progress(d as u64, Some(total));
+            let want = effort(state);
+            if *current_effort != Some(want) {
+                let prev = current_effort.replace(want);
+                crate::cores::apply(want);
+                if prev.is_some() {
+                    footnote_search::semantic::unload();
+                }
+            }
+            if jobs::is_cancelled(state, &job_id) {
+                cancelled = true;
+                return false;
+            }
+            if is_paused(state) {
+                paused = true;
+                return false;
+            }
+            true
+        })
+    })();
+    if cancelled {
+        job.cancel();
+        jobs::clear_cancel(state, &job_id);
+        return json!({"db": db, "ok": false, "cancelled": true});
+    }
+    if r.is_ok() && !paused {
+        job.progress(total, Some(total)); // the throttled writes may stop short of the end
+    }
+    job.finish(&r);
+    crate::status::note_embed_device(state);
+    let mut out = json!({"db": db, "ok": r.is_ok(), "device": footnote_search::device::used()});
+    if paused {
+        out["paused"] = json!(true);
+    }
+    out
+}
+
+fn add_keyword(state: &Path, a: &Add) -> Result<Value> {
+    ensure!(
+        a.url.is_some() != a.from.is_some(),
+        "give a start URL or --from <folder>, not both"
+    );
+    let site = match (a.site, a.url) {
+        (Some(s), _) => s.to_string(),
+        (None, Some(u)) => url::Url::parse(u)?
+            .host_str()
+            .unwrap_or_default()
+            .to_string(),
+        (None, None) => bail!("give --site when indexing a folder with --from"),
+    };
+    let site = safe("site", &site)?;
+    let version = safe("version", a.version.unwrap_or("latest"))?;
+    let db = root(state).join(&site).join(format!("{version}.db"));
+    if db.is_file() && !a.force {
+        find::register(state, &db)?;
+        return Ok(json!({"site": site, "version": version, "db": db, "reused": true}));
+    }
+    if let Some(parent) = db.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // Crawl/build beside the final paths and swap at the end, so a failed run (including `--force`) leaves existing data intact.
+    let part = db.with_extension("db.part");
+    let _ = std::fs::remove_file(&part);
+    // The crawled pages stay beside the database: `docs refresh` re-checks them and re-indexes only what changed.
+    let pages = db.with_extension("pages");
+    let pages_part = db.with_extension("pages.part");
+    let pages_old = db.with_extension("pages.old");
+    let _ = std::fs::remove_dir_all(&pages_part);
+    let _ = std::fs::remove_dir_all(&pages_old);
+    let mut had_pages = false;
+    let folder = match (a.url, a.from) {
+        (Some(u), _) => {
+            let hosts_file = state.join("crawl-hosts.json");
+            let mut hosts: serde_json::Map<String, Value> = std::fs::read_to_string(&hosts_file)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            let host = url::Url::parse(u)
+                .ok()
+                .and_then(|parsed| parsed.host_str().map(str::to_string))
+                .unwrap_or_default();
+            let remembered = hosts.get(&host).and_then(Value::as_u64).map(|n| n as usize);
+            let options = crawl::Options {
+                start: u,
+                max_pages: a.max_pages,
+                exclude: None,
+                concurrency: remembered.unwrap_or(2),
+            };
+            let mut job = Job::start(state, "docs.crawl", &site, "pages").ok();
+            let res = crawl::crawl(&pages_part, &options, &mut |done, total| {
+                if let Some(j) = job.as_mut() {
+                    j.progress(done, Some(total));
+                }
+            });
+            if let Some(j) = job {
+                j.finish(&res);
+            }
+            let report = res?;
+            if report["pages"].as_u64().unwrap_or(0) == 0
+                && let Some(empty) = report["empty_pages"].as_u64()
+                && empty > 0
+            {
+                let _ = std::fs::remove_dir_all(&pages_part);
+                let unit = if empty == 1 { "page" } else { "pages" };
+                bail!("{empty} {unit}, no text: the site may need JavaScript");
+            }
+            if let (false, Some(n)) = (host.is_empty(), report["concurrency"].as_u64()) {
+                hosts.insert(host, json!(n));
+                let _ = std::fs::write(&hosts_file, Value::Object(hosts).to_string());
+            }
+            had_pages = pages.exists();
+            if had_pages {
+                std::fs::rename(&pages, &pages_old)?;
+            }
+            if let Err(e) = std::fs::rename(&pages_part, &pages) {
+                if had_pages {
+                    let _ = std::fs::rename(&pages_old, &pages);
+                }
+                return Err(e.into());
+            }
+            pages.clone()
+        }
+        (None, Some(f)) => f.to_path_buf(),
+        (None, None) => bail!("give a start URL or --from <folder>"),
+    };
+    let built = (|| {
+        let mut c = crate::app::open(&part, true)?;
+        let report = index(
+            &mut c,
+            &folder,
+            std::slice::from_ref(&folder),
+            100_000,
+            2_048,
+            &mut |_, _| {},
+        )?;
+        // A failure only means searches fall back to FTS5, as for `index`.
+        let _ = crate::lexical::sync(&c);
+        Ok::<_, anyhow::Error>(report)
+    })();
+    // An unreachable site or empty folder must not be cached as an empty corpus that later reads as ready.
+    let built = built.and_then(|r| {
+        ensure!(
+            r["indexed"].as_u64().unwrap_or(0) > 0,
+            "no pages found to index"
+        );
+        Ok(r)
+    });
+    let report = match built {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = std::fs::remove_file(&part);
+            if a.url.is_some() {
+                let _ = std::fs::remove_dir_all(&pages);
+                if had_pages {
+                    let _ = std::fs::rename(&pages_old, &pages);
+                }
+            }
+            return Err(e);
+        }
+    };
+    if a.url.is_some() {
+        let _ = std::fs::remove_dir_all(&pages_old);
+    }
+    std::fs::rename(&part, &db)?;
+    find::register(state, &db)?;
+    Ok(json!({"site": site, "version": version, "db": db, "reused": false, "index": report}))
+}
+
+type ProjectLibs = Vec<(String, Vec<(String, String)>)>;
+
+/// Each registered project's name and manifest libraries, read in parallel.
+#[cfg(all(feature = "memory", feature = "code"))]
+fn project_libs(state: &Path) -> Option<ProjectLibs> {
+    let list = crate::projects::list(state, true).ok()?;
+    let roots: Vec<(String, PathBuf)> = list["projects"]
+        .as_array()?
+        .iter()
+        .filter_map(|p| {
+            Some((
+                p["name"].as_str()?.to_string(),
+                PathBuf::from(p["path"].as_str()?),
+            ))
+        })
+        .collect();
+    Some(std::thread::scope(|s| {
+        let runs: Vec<_> = roots
+            .iter()
+            .map(|(name, root)| s.spawn(move || (name.clone(), crate::stack::manifest_libs(root))))
+            .collect();
+        runs.into_iter().filter_map(|h| h.join().ok()).collect()
+    }))
+}
+
+#[cfg(not(all(feature = "memory", feature = "code")))]
+fn project_libs(_: &Path) -> Option<ProjectLibs> {
+    None
+}
+
+/// A docs site's ecosystem (`cargo`, `npm`, `pypi`, `go`) and the projects whose manifests name it. Language docs
+/// (`rust-book`, `python`) count as used by every project in that language. shortcut: matched on name tokens, not on
+/// the site's URL; upgrade when #305 stores the URL per library.
+fn usage(
+    site: &str,
+    projects: &[(String, Vec<(String, String)>)],
+) -> (Option<String>, Vec<String>) {
+    const GENERIC: &[&str] = &[
+        "book",
+        "perf",
+        "style",
+        "google",
+        "guide",
+        "std",
+        "docs",
+        "reference",
+        "tutorial",
+    ];
+    fn tokens(s: &str) -> Vec<String> {
+        s.to_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| !t.is_empty() && *t != "docsrs")
+            .map(|t| {
+                if t.len() > 4 {
+                    t.strip_suffix("js").unwrap_or(t)
+                } else {
+                    t
+                }
+                .to_string()
+            }) // nextjs ~ next
+            .collect()
+    }
+    let lang = |t: &str| match t {
+        "rust" => Some("cargo"),
+        "python" => Some("pypi"),
+        "go" | "golang" => Some("go"),
+        "node" | "javascript" | "typescript" => Some("npm"),
+        _ => None,
+    };
+    let site_t = tokens(site);
+    let keyword = if site.starts_with("docsrs-") {
+        Some("cargo")
+    } else {
+        site_t.iter().find_map(|t| lang(t))
+    };
+    let within = |a: &[String], b: &[String]| !a.is_empty() && a.iter().all(|t| b.contains(t));
+    let (mut eco, mut users) = (keyword.map(str::to_string), Vec::new());
+    for (name, libs) in projects {
+        let hit = libs.iter().find(|(e, n)| {
+            let lib_t = tokens(n);
+            keyword.is_none_or(|k| k == e) && (within(&lib_t, &site_t) || within(&site_t, &lib_t))
+        });
+        if let Some((e, _)) = hit {
+            eco.get_or_insert_with(|| e.clone());
+            users.push(name.clone());
+        }
+    }
+    if users.is_empty()
+        && let Some(k) = keyword
+        && site_t
+            .iter()
+            .all(|t| lang(t).is_some() || GENERIC.contains(&t.as_str()))
+    {
+        users = projects
+            .iter()
+            .filter(|(_, libs)| libs.iter().any(|(e, _)| e == k))
+            .map(|(n, _)| n.clone())
+            .collect();
+    }
+    (eco, users)
+}
+
+pub fn list(state: &Path) -> Result<Value> {
+    let now = now(state);
+    let projects = project_libs(state);
+    let rows: Vec<Value> = entries(state)
+        .into_iter()
+        .map(|(site, version, db)| {
+            let pages: Option<i64> = crate::app::open(&db, false).ok().and_then(|c| {
+                c.query_row("SELECT count(*) FROM sources WHERE status='indexed'", [], |r| r.get(0))
+                    .ok()
+            });
+            let meta = std::fs::metadata(&db).ok();
+            let date = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs());
+            let progress = status(&db, &now);
+            let state_text = match progress {
+                ("queued", _) => "queued".to_string(),
+                (s, Some((d, t))) => format!("{s} {d}/{t}"),
+                (s, None) => s.to_string(),
+            };
+            let mut v = json!({"site": site, "version": version, "state": state_text, "pages": pages, "bytes": meta.map(|m| m.len()), "modified_unix": date, "db": db});
+            if let Some((d, t)) = progress.1 {
+                if progress.0 == "queued" {
+                    v["queue_position"] = json!(d);
+                    v["queue_total"] = json!(t);
+                } else {
+                    v["done"] = json!(d);
+                    v["total"] = json!(t);
+                }
+            }
+            // Absent, not empty, when the build cannot read projects: the launcher then shows no usage at all.
+            if let Some(p) = &projects {
+                let (eco, users) = usage(&site, p);
+                v["ecosystem"] = json!(eco);
+                v["used_by"] = json!(users);
+            }
+            v
+        })
+        .collect();
+    Ok(json!({
+        "docs": rows,
+        "paused": is_paused(state),
+        "effort": effort(state).as_str(),
+    }))
+}
+
+/// Delete every version older than the newest of its site, and drop it from the corpora list.
+pub fn prune(state: &Path) -> Result<Value> {
+    let all = entries(state);
+    let mut removed = Vec::new();
+    let mut list = find::corpora(state);
+    for (i, (site, version, db)) in all.iter().enumerate() {
+        if all.get(i + 1).is_some_and(|n| &n.0 == site) {
+            for ext in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{ext}", db.display()));
+            }
+            let _ = std::fs::remove_file(db.with_extension("licence.json"));
+            let _ = std::fs::remove_dir_all(db.with_extension("pages"));
+            list.retain(|p| p != db);
+            removed.push(json!({"site": site, "version": version}));
+        }
+    }
+    find::write(state, &list)?;
+    Ok(json!({"removed": removed}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn docs_sites_map_to_the_projects_that_use_them() {
+        let lib = |e: &str, n: &str| (e.to_string(), n.to_string());
+        let projects = vec![
+            (
+                "web".to_string(),
+                vec![lib("npm", "next"), lib("npm", "@tanstack/react-table")],
+            ),
+            (
+                "tool".to_string(),
+                vec![lib("cargo", "pyo3"), lib("cargo", "serde")],
+            ),
+            (
+                "data".to_string(),
+                vec![lib("pypi", "numpy"), lib("pypi", "pandas")],
+            ),
+        ];
+        let u = |site: &str| usage(site, &projects);
+        assert_eq!(u("nextjs"), (Some("npm".into()), vec!["web".into()]));
+        assert_eq!(
+            u("tanstack-table"),
+            (Some("npm".into()), vec!["web".into()])
+        );
+        assert_eq!(u("pyo3-guide"), (Some("cargo".into()), vec!["tool".into()]));
+        assert_eq!(
+            u("docsrs-pyo3"),
+            (Some("cargo".into()), vec!["tool".into()])
+        );
+        // The Rust numpy crate's docs are not the Python project's numpy.
+        assert_eq!(u("docsrs-numpy"), (Some("cargo".into()), vec![]));
+        assert_eq!(
+            u("rust-perf-book"),
+            (Some("cargo".into()), vec!["tool".into()])
+        );
+        assert_eq!(u("python"), (Some("pypi".into()), vec!["data".into()]));
+        // A library named with its language is not every project's docs in that language.
+        assert_eq!(u("polars-python"), (Some("pypi".into()), vec![]));
+        assert_eq!(u("duckdb"), (None, vec![]));
+    }
+
+    #[test]
+    fn the_queue_takes_the_most_imported_then_the_smallest() {
+        let q = |v: &[(usize, &str)]| {
+            v.iter()
+                .map(|(r, d)| (*r, PathBuf::from(d)))
+                .collect::<Vec<_>>()
+        };
+        let size = |d: &Path| match d.to_str() {
+            Some("big") => 900,
+            Some("mid") => 50,
+            _ => 5,
+        };
+        assert_eq!(
+            pick(&q(&[(0, "big"), (0, "mid"), (0, "small")]), size),
+            Some("small".into())
+        );
+        assert_eq!(
+            pick(&q(&[(0, "small"), (3, "big"), (1, "mid")]), size),
+            Some("big".into())
+        );
+        assert_eq!(pick(&[], size), None);
+    }
+
+    #[test]
+    fn libraries_rank_by_how_often_the_project_imports_them() {
+        let counts = vec![
+            (("python", "requests".to_string()), 12),
+            (("python", "sqlalchemy".to_string()), 3),
+        ];
+        let urls = [
+            "https://docs.sqlalchemy.org/en/20/",
+            "https://docs.rs/serde/",
+            "https://requests.readthedocs.io/",
+        ];
+        let mut ranked: Vec<(usize, &str)> = urls
+            .iter()
+            .map(|u| (import_rank(u, None, &counts), *u))
+            .collect();
+        ranked.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+        assert_eq!(ranked.iter().map(|r| r.0).collect::<Vec<_>>(), [12, 3, 0]);
+        assert!(ranked[0].1.contains("requests") && ranked[2].1.contains("serde"));
+    }
+
+    fn make_corpus_with_chunks(db: &Path, text: &str, count: usize) {
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let dir = db.with_extension("src");
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..count {
+            std::fs::write(
+                dir.join(format!("p{i}.md")),
+                format!("# Page {i}\n\n{text} item {i}\n"),
+            )
+            .unwrap();
+        }
+        let mut c = crate::app::open(db, true).unwrap();
+        index(
+            &mut c,
+            &dir,
+            std::slice::from_ref(&dir),
+            100_000,
+            2_048,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let _ = crate::lexical::sync(&c);
+    }
+
+    #[test]
+    fn queue_position_and_eta_are_reported_in_jobs() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let alpha = root(state).join("alpha").join("latest.db");
+        let beta = root(state).join("beta").join("latest.db");
+        let gamma = root(state).join("gamma").join("latest.db");
+        make_corpus_with_chunks(&alpha, "alpha documentation content", 2);
+        make_corpus_with_chunks(&beta, "beta documentation content", 4);
+        make_corpus_with_chunks(&gamma, "gamma documentation content", 1);
+        enqueue(
+            state,
+            [(0, beta.clone()), (0, alpha.clone()), (0, gamma.clone())],
+        )
+        .unwrap();
+
+        let jobs_dir = state.join("jobs");
+        std::fs::create_dir_all(&jobs_dir).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        std::fs::write(
+            jobs_dir.join("run.json"),
+            json!({
+                "id": "job-gamma",
+                "kind": "docs.embed",
+                "label": gamma.to_string_lossy(),
+                "unit": "chunks",
+                "pid": std::process::id(),
+                "state": "running",
+                "done": 20,
+                "total": 40,
+                "started": now - 2000,
+                "updated": now,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut out = jobs::list(state).unwrap();
+        attach_embed_queue(state, &mut out);
+        assert_eq!(out["chunks_per_sec"], 10.0);
+        let q = out["embed_queue"].as_array().unwrap();
+        assert_eq!(q.len(), 2);
+        assert_eq!(q[0]["site"], "alpha");
+        assert_eq!(q[0]["status"], "queued 1/2");
+        assert_eq!(q[0]["queue_position"], 1);
+        assert_eq!(q[0]["queue_total"], 2);
+        assert!(q[0]["eta_seconds"].as_u64().unwrap() >= 2);
+        assert_eq!(q[1]["site"], "beta");
+        assert_eq!(q[1]["status"], "queued 2/2");
+        assert_eq!(q[1]["queue_position"], 2);
+    }
+
+    #[test]
+    fn cancelling_a_queued_or_running_embedding_keeps_keyword_search() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let alpha = root(state).join("alpha").join("latest.db");
+        let beta = root(state).join("beta").join("latest.db");
+        make_corpus_with_chunks(&alpha, "unique_keyword_needle in alpha", 1);
+        make_corpus_with_chunks(&beta, "beta documentation content", 1);
+        enqueue(state, [(0, alpha.clone()), (0, beta.clone())]).unwrap();
+
+        let res = cancel_job(state, "alpha").unwrap();
+        assert_eq!(res["cancelled"], true);
+        assert_eq!(res["was"], "queued");
+        let remaining = ordered_queue(state);
+        assert_eq!(remaining, vec![beta.clone()]);
+
+        // Keyword search on the cancelled corpus still works.
+        let c = crate::app::open(&alpha, false).unwrap();
+        let found = crate::app::search(
+            &c,
+            "unique_keyword_needle",
+            5,
+            &crate::records::Filters::default(),
+        )
+        .unwrap();
+        assert!(
+            !found["results"].as_array().unwrap().is_empty(),
+            "keyword search must still return results after cancelling embedding"
+        );
+    }
+
+    #[test]
+    fn add_force_recrawls_with_larger_cap_and_js_page_warns() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let mut buf = [0u8; 2048];
+                let n = c.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let text =
+                    "Documentation paragraph with enough words to pass extraction. ".repeat(4);
+                let reply = match path.as_str() {
+                    "/docs/" => {
+                        let body = format!(
+                            "<html><body><main><h1>Home</h1><p>{text}</p><a href=\"/docs/p2/\">p2</a><a href=\"/docs/p3/\">p3</a></main></body></html>"
+                        );
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    "/docs/p2/" | "/docs/p3/" => {
+                        let body = format!(
+                            "<html><body><main><h1>{path}</h1><p>{text}</p></main></body></html>"
+                        );
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    "/js/" => {
+                        let body = "<html><body><div id=\"root\"></div><script src=\"/app.js\"></script></body></html>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string(),
+                };
+                let _ = c.write_all(reply.as_bytes());
+            }
+        });
+
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let docs_url = format!("http://127.0.0.1:{port}/docs/");
+        let first = add(
+            state,
+            &Add {
+                url: Some(&docs_url),
+                from: None,
+                site: Some("mockdocs"),
+                version: None,
+                max_pages: 1,
+                models: &[],
+                no_embed: true,
+                force: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(first["reused"], false);
+        assert_eq!(first["index"]["indexed"], 1);
+
+        let reused = add(
+            state,
+            &Add {
+                url: Some(&docs_url),
+                from: None,
+                site: Some("mockdocs"),
+                version: None,
+                max_pages: 3,
+                models: &[],
+                no_embed: true,
+                force: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(reused["reused"], true);
+
+        let forced = add(
+            state,
+            &Add {
+                url: Some(&docs_url),
+                from: None,
+                site: Some("mockdocs"),
+                version: None,
+                max_pages: 3,
+                models: &[],
+                no_embed: true,
+                force: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(forced["reused"], false);
+        assert_eq!(forced["index"]["indexed"], 3);
+
+        let js_url = format!("http://127.0.0.1:{port}/js/");
+        let err = add(
+            state,
+            &Add {
+                url: Some(&js_url),
+                from: None,
+                site: Some("jsdocs"),
+                version: None,
+                max_pages: 5,
+                models: &[],
+                no_embed: true,
+                force: false,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("1 page, no text: the site may need JavaScript"),
+            "unexpected error: {err}"
+        );
+    }
+}

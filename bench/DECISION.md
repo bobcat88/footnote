@@ -1,0 +1,178 @@
+> **Footprint qualification (2026-11-12):** The scale bake-off compares an FTS5 database that stores the document body with a Tantivy index that stores IDs and search structures but not the body. The 5.6× artifact-size ratio below is not an index-only or full-product storage comparison. Footnote also retains source content and vectors in SQLite. A like-for-like full-stack measurement is still required.
+
+# Decision rules (written before the optimization results)
+
+Written 2026-11-11, while the model sweep was still running. The weights below are fixed; changing them after seeing results requires a
+dated entry at the bottom saying why.
+
+## Two profiles, one codebase
+
+The product ships two retrieval profiles selected by one setting. Same code, different parameters, each tuned for its audience and never
+tuned on the data it is reported on.
+
+| Profile | For | Tuned on (dev) | Reported on (heldout) |
+|---|---|---|---|
+| `en` | English-only users | SciFact train queries, NFCorpus dev | SciFact test, NFCorpus test |
+| `mixed` | French and English content in one index | Alloprof dev (30%), `mix-fr-en` dev | Alloprof heldout (70%), Syntec, `mix-fr-en` heldout, plus SciFact/NFCorpus test as an English sanity check |
+
+LongMemEval (memory use case, English) is reported for both profiles; its dev split (30% of questions by hash) tunes chunking only.
+
+## Hard requirements (a candidate that fails one is out, whatever its score)
+
+1. Passes the model validation gate (reproduces its published MTEB score within 0.03) or has a documented reason.
+2. Licence MIT or Apache-2.0 for weights and code.
+3. Runs on CPU, no GPU, no network at query time, fully local.
+4. Deterministic rankings (identical on a second run).
+5. Resident cost fits a laptop daemon: model file at most 600 MB, index memory at most 1 GB for 100k chunks.
+
+## Scoring (only among candidates that pass the hard requirements)
+
+| Criterion | `en` | `mixed` | Measured by |
+|---|---|---|---|
+| Precision | 55% | 55% | mean nDCG@10 over the reported datasets (heldout) |
+| Mixed-language robustness | 0% | 15% | `mix-fr-en` heldout nDCG@10 minus the best single-language index score on the same queries (smaller gap is better) |
+| Query latency (warm, in-process) | 20% | 15% | p95 of encode + search, milliseconds |
+| Footprint | 15% | 10% | model MB + index bytes per 1000 chunks |
+| Simplicity | 10% | 5% | moving parts (models, stages, languages detected) |
+
+Scores are normalized per criterion to the best candidate (precision uses absolute nDCG). A difference below 0.01 nDCG is a tie
+(roughly the sampling noise of a 700-query dev set); ties go to the smaller and simpler candidate. Final claims use a paired bootstrap on
+the heldout set (95% interval on the nDCG difference) and are reported with that interval.
+
+## What counts as an optimization worth shipping
+
+An addition (reranker, second stemmer, language centering, bigger chunks) ships only if its gain on the heldout set is above 0.01 nDCG
+**and** its latency or footprint cost is stated next to the gain. A reranker that adds 800 ms per query for +0.02 does not ship in the
+interactive path; it may ship as an optional high-precision mode.
+
+## Order, so earlier choices do not silently depend on later ones
+
+1. Dense model (dense-only, whole documents) 2. lexical tokenizer and BM25 parameters 3. fusion 4. chunking and token window
+5. reranker 6. mixed-language mitigations. Each stage takes the previous stage's winner as its base configuration.
+
+## Stage 4-6 results on dev (2026-11-12)
+
+Dev numbers choose candidates only; none of this is a reported result until it is confirmed on heldout.
+
+- **Chunking, Alloprof (French, bekko-a8m hybrid):** whole documents win (0.4832). sent/para 2000 0.4735, chars 2000 0.4736, chars/sent 1000 0.458-0.460, 500 chars 0.433-0.439, overlap 200 0.4476. Token window 256/128 is worse than 512. Rule: do not chunk below the model window for short documents.
+- **Chunking, LongMemEval-S (English, 40 dev questions, bge-small-en hybrid):** user turns only, whole session 0.9600 nDCG@10 / recall_all@5 0.925; user-only rounds 0.9604 (tie); rounds 2000 0.9568; rounds 1000 0.9496; sentences 1000 0.9351; whole session 0.9271. Candidate: index the user turns of a session; confirm on heldout with all dev questions.
+- **Rerank (200 dev queries, pools 5/10/20):** English SciFact mxbai-xsmall +0.007 at pool 5 only, negative beyond: does not ship. French Alloprof mmarco-mminilm negative at every pool: does not ship. bge-reranker-v2-m3 +0.039 (pool 10, ~1.4 s/query) and +0.045 (pool 20, ~2.8 s/query) on CPU: fails the interactive-latency rule, may ship as an optional high-precision mode.
+- **Mixed-language crowding (`mix-fr-en`, 11,462 docs):** per-language mean centering gives no gain (bekko-a8m hybrid 0.5635 vs 0.5661 without; dense-only 0.5228 vs 0.5222; e5-small-multi dense-only 0.4107 vs 0.4403, worse). Stemming: English stemmer alone 0.5661 is best, no stemming 0.5525, both 0.5578, auto 0.5577. bekko-a8m beats e5-small-multi by about 0.04 nDCG on the mixed index. Language centering is dropped.
+
+## Heldout validation of the frozen candidates (2026-11-12)
+
+All candidates: BM25 (English stemmer, k1 1.5) + dense, convex combination (z-score, alpha 0.55), whole documents. nDCG@10 on heldout:
+
+| Dataset | en-bge-small | en-gte-small | ml-bekko-a8m | ml-bekko-a25m |
+|---|---|---|---|---|
+| SciFact (300 q) | 0.7459 | 0.7493 | 0.7335 | - |
+| NFCorpus (323 q) | 0.3625 | 0.3649 | 0.3514 | - |
+| Alloprof (1624 q) | - | - | 0.4785 | 0.4741 |
+| Syntec (73 q) | - | - | 0.8127 | 0.8381 |
+| mix-fr-en (2320 q) | - | - | 0.4865 | 0.4878 |
+
+Reading (differences below 0.01 are ties by the rule above):
+- `en`: bge-small and gte-small tie. gte-small is the pick on latency (p95 about 4 ms vs 4.5 ms) and score. Bekko-a8m gives up 0.012-0.016 on English: a single multilingual model is a defensible "simple" option, not the precision option.
+- `mixed`: a8m and a25m tie on Alloprof and mix-fr-en. a25m wins Syntec by 0.025 on only 73 queries (not significant without the bootstrap) at twice the p95 latency (12.5 ms vs 5 ms). Pick a8m.
+- Every run was deterministic with 0 empty result lists.
+
+Paired bootstrap on heldout (10,000 query resamples, 95% interval on the nDCG@10 difference, `compare.py`):
+
+| Comparison | Difference | 95% interval | Verdict |
+|---|---|---|---|
+| SciFact: a8m minus gte-small | -0.0158 | [-0.0338, +0.0019] | no consistent difference |
+| NFCorpus: a8m minus gte-small | -0.0135 | [-0.0283, +0.0008] | no consistent difference |
+| SciFact: bge-small minus gte-small | -0.0034 | [-0.0191, +0.0114] | tie |
+| NFCorpus: bge-small minus gte-small | -0.0024 | [-0.0112, +0.0064] | tie |
+| Syntec: a8m minus a25m | -0.0254 | [-0.0574, +0.0045] | no consistent difference (73 q) |
+| Alloprof: a25m minus a8m | -0.0043 | [-0.0155, +0.0062] | tie |
+| mix-fr-en: a8m minus a25m | -0.0013 | [-0.0096, +0.0066] | tie |
+
+**Decision (confirmed on `test`, see below):** by the tie rule the simpler candidate wins everywhere, so **bekko-a8m is the single default model for both profiles** (one model, no language detection, 5 ms p95). Its English deficit against gte-small is small (-0.014 to -0.016) and not distinguishable from zero on these sets, but the point estimates are consistently negative, so `en-gte-small` stays as an optional English-only variant for English-only customers who want the last point. a25m is not worth twice the latency. Reranker, chunking below the model window and language centering do not ship by default.
+
+## Official `test` split and LongMemEval heldout (2026-11-12)
+
+Note: on SciFact and NFCorpus heldout equals the official test set (an official dev set exists), so those rows reproduce the heldout numbers exactly. That is expected, not a copy.
+
+| Dataset | Config | nDCG@10 | p95 ms |
+|---|---|---|---|
+| SciFact (300 q) | gte-small / bekko-a8m | 0.7493 / 0.7335 | 4.1 / 2.9 |
+| NFCorpus (323 q) | gte-small / bekko-a8m | 0.3649 / 0.3514 | 2.5 / 1.8 |
+| Alloprof (2316 q) | bekko-a8m | 0.4799 | 5.0 |
+| Syntec (100 q) | bekko-a8m | 0.8191 | 1.9 |
+| mix-fr-en (3039 q) | bekko-a8m | 0.4874 | 5.8 |
+| LongMemEval-S heldout (user turns only, 343 q) | gte-small / bekko-a8m | 0.9378 / 0.9389 | n/a (p50 2.6 / 1.8) |
+
+LongMemEval: recall_any@5 is 0.971 for both models, recall_all@5 0.915 / 0.918; they tie, so the multilingual model also covers the English chat-memory case. Weak spots: single-session-assistant questions (0.925 any@5, because only user turns are indexed) and single-session-preference (0.870-0.913). Indexing assistant turns for those question types is a candidate for a later pass.
+
+## Storage engine bake-off (2026-11-12)
+
+Rule applied: an engine is only worth adding if it changes precision, or latency/footprint at the size we expect, by more than it costs in dependencies.
+
+**Track A, lexical (BM25, OR semantics, same text and queries, heldout; whole documents).**
+
+| Engine and tokenizer | SciFact nDCG@10 | mix-fr-en nDCG@10 | p50 ms (SciFact) | Disk MB (SciFact) |
+|---|---|---|---|---|
+| SQLite FTS5 unicode61 / porter | 0.670 / 0.687 | 0.345 / 0.353 | 3.6 / 3.8 | 14.9 |
+| Tantivy default / en_stem / fr_stem | 0.661 / 0.687 / 0.671 | 0.338 / 0.350 / 0.341 | 0.07-0.08 | 2.8-3.0 |
+| DuckDB FTS none / porter / french | 0.669 / 0.692 / 0.681 | 0.342 / 0.349 / 0.343 | 22 | 10.5-10.8 |
+| LanceDB FTS no stem / english / french | 0.662 / 0.687 / 0.671 | 0.345 / 0.352 / 0.346 | 2.2 | 6.8-7.2 |
+
+Engines with the same tokenizer agree within 0.01 nDCG: the engine does not move precision, the tokenizer does (English stemmer +0.017 to +0.026 on SciFact, +0.007 to +0.012 on the mixed index, and a French stemmer does not beat no stemming on the mixed index). Tantivy is 40-90 times faster per query in this test; its artifact is smaller, but stores less content; FTS5 at 4-8 ms is already far below the dense encode step (about 2 ms resident, 1 s today in the CLI helper).
+
+**Track B, vector index (384 dimensions, 1000 real queries, recall against exact search).** 11,462 vectors are real; 100k and 1M are synthetic resamples with noise (clustered, a hard case for ANN: absolute recall there is pessimistic and only the ordering is indicative).
+
+| Index | 11k recall / p50 ms | 100k recall / p50 ms | 1M recall / p50 ms |
+|---|---|---|---|
+| numpy exact (in memory) | 1.000 / 0.12 | 1.000 / 2.1 | 1.000 / 21 |
+| sqlite-vec exact | 1.000 / 8.6 | 1.000 / 71 | 1.000 / 700 |
+| LanceDB flat | 1.000 / 11.4 | 1.000 / 83 | 1.000 / 666 |
+| USearch HNSW f32 (ef 128) | 0.987 / 0.12 | 0.972 / 0.29 | 0.822 / 0.40 |
+| USearch HNSW f32 (ef 64) | 0.973 / 0.07 | 0.932 / 0.18 | 0.721 / 0.23 |
+| USearch HNSW int8 (ef 64) | 0.920 / 0.07 | 0.865 / 0.13 | 0.651 / 0.21 |
+| LanceDB IVF_PQ | 0.954 / 2.7 | 0.873 / 3.9 | 0.619 / 5.2 |
+| LanceDB HNSW_SQ | 0.911 / 2.1 | 0.771 / 2.3 | did not finish building in 40 min |
+
+Qdrant Edge was not measured: it ships as a Rust crate, and the Python client's local mode is brute force, which would not represent it. Turso and Infino stay on the watch list.
+
+**Track A at scale (synthetic documents, 150-word spans of the real corpus; 300 real queries; porter / en_stem tokenizers).**
+
+| Documents | Engine | p50 ms | p95 ms | Disk MB | Build s |
+|---|---|---|---|---|---|
+| 100,000 | SQLite FTS5 | 43.1 | 169.7 | 172 | 8.0 |
+| 100,000 | Tantivy | 0.38 | 0.91 | 31 | 3.6 |
+| 1,000,000 | SQLite FTS5 | 422.8 | 1,669 | 1,715 | 62.0 |
+| 1,000,000 | Tantivy | 3.0 | 7.7 | 304 | 35.0 |
+
+At 5k-11k documents the gap looked harmless (4-8 ms against 0.08 ms); it grows linearly with the corpus: FTS5 reaches 0.4 s median and 1.7 s at the 95th percentile at 1M chunks, while Tantivy stays under 8 ms. The two artifacts are 5.6 times apart on disk, but store different content as qualified above. The top-10 lists of the two engines overlap only partly (Jaccard 0.65 at 100k, 0.58 at 1M) because scoring details differ; precision parity is established on the judged sets above, where equal tokenizers gave equal nDCG within 0.01, and the synthetic documents have no judgments.
+
+**Decision (revised 2026-11-12 after the scale test).**
+- **Lexical layer: Tantivy** (`en_stem`, OR queries, BM25). Similar judged-set precision to FTS5 and 100-140 times faster lexical queries at 100k-1M synthetic documents; artifact sizes are not like-for-like. It replaces FTS5 for ranking.
+- **Vectors: exact search over a matrix held in the daemon's memory** (2 ms at 100k chunks, 21 ms at 1M, perfect recall). Approximate indexes (USearch HNSW f32 ef 128) only beyond about 1M chunks, after re-measuring on real vectors. sqlite-vec, LanceDB and Qdrant are not needed.
+- **System of record stays SQLite** (documents, chunks, vectors as blobs, audit, provenance). The Tantivy index is derived data: it is rebuilt from SQLite (35 s for 1M chunks) whenever it is missing or its generation number does not match the database, so there is no second source of truth to keep consistent. Writes go to SQLite first, then to Tantivy; a crash between the two is repaired by the rebuild.
+- Costs accepted: one more crate (`tantivy`, MIT) and one extra folder on disk. The stemmer is language-fixed at index time (English, per the mixed-language results above).
+- Re-open this decision if the mixed-language profile needs per-language stemming, which Tantivy supports through per-field tokenizers, or if the corpus stays far below 10k chunks (then the engines are equivalent in practice).
+
+## Native Office and PDF extraction rules (pre-registered 2026-11-25, #370)
+
+Written 2026-11-25, before implementing or running the Office/PDF extraction benchmarks.
+
+1. **License hard requirement:** Every new crate must carry a permissive license (MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, or Unicode-3.0) and pass `scripts/third_party.py --check`.
+2. **Character/token fidelity:** Pure-Rust Office extraction (`.docx`, `.xlsx`, `.pptx`) must achieve `>= 99%` token/character recall against the Python reference (`python-docx` / `openpyxl` / `python-pptx`) on representative EN/FR fixtures, with zero Python subprocess calls. Pure-Rust PDF extraction must achieve `>= 95%` token/character recall against `pypdfium2` on a mixed EN/FR corpus (headings, tables, multi-column layouts, accents) to replace the Python PDF path by default.
+3. **Table, heading, and boundary structure:** Document headings, table row/cell separations, worksheet names/rows, and slide boundaries must be preserved deterministically without fusing adjacent cells or dropping section breaks.
+4. **Accented French / UTF-8 handling:** `100%` preservation of French diacritics (`é, è, ê, ë, à, â, ç, î, ï, ô, ù, û, ü, ÿ, œ, æ`) with zero `U+FFFD` replacement characters or encoding mojibake.
+5. **Extraction speed:** Pure-Rust Office extraction must beat Python subprocess startup + extraction (target p50 `< 10 ms` per fixture). Pure-Rust PDF extraction p50/p95 latency must be `<=` `pypdfium2` subprocess latency.
+6. **Retrieval quality (nDCG@10):** On a mixed EN/FR query set over extracted documents, `nDCG@10` must stay within `0.01` of the reference extractor (`Delta nDCG@10 >= -0.01`).
+7. **Binary size budget:** New extraction crates must add `<= 2.0 MB` to the stripped release binary (`footnote.exe`).
+8. **PDF verdict rule:** **Adopt** pure-Rust PDF if it passes all gates above; **Hybrid** if it passes on simple text-layer PDFs while keeping `pypdfium2` + OCR for complex/scanned PDFs; **Defer** (keep `tools/extract.py` fallback, evaluate `pdfium-render` as a separate DLL option) if pure-Rust PDF fails the fidelity, French accent, or multi-column reading-order gate.
+
+## Log of changes to this file
+
+- 2026-11-11: created.
+- 2026-11-12: added stage 4-6 dev results.
+- 2026-11-12: added heldout validation of the four frozen candidates.
+- 2026-11-12: added paired bootstrap results and the provisional default-model decision.
+- 2026-11-12: confirmed on the test split and LongMemEval heldout; default model stays bekko-a8m.
+- 2026-11-12: added the storage engine bake-off and the no-new-database decision.
+- 2026-11-12: lexical engine decision revised after the scale test: Tantivy replaces FTS5 for ranking, SQLite stays the system of record.
+- 2026-11-25: pre-registered native Office and PDF extraction decision rules (#370).

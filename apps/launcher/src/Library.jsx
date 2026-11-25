@@ -1,0 +1,689 @@
+import { useEffect, useId, useRef, useState } from "react";
+import { BookOpen, Cpu, Globe } from "lucide-react";
+import { cancelInstall, footnote, mb, num, restartApp, shortDate } from "./data.js";
+import { gpuView, runningWorkers } from "./gpu.js";
+import { PathPill, Switch, Tip, Trash, clip, toast } from "./ui.jsx";
+import { UNUSED, groupDocs } from "./docGroups.js";
+import { autoDocsConsentLabel, formatLibList, passiveDocJobs, pendingAutoDocs, promptTitle } from "./autoDocs.js";
+
+const EFFORTS = [
+  { id: "low", label: "Low", tip: "Low: 1–2 threads. Keeps CPU load light while you work." },
+  { id: "medium", label: "Medium", tip: "Medium: half the physical cores (default). Busy, not hammered." },
+  { id: "high", label: "High", tip: "High: every physical core except one Performance core. Fastest." },
+];
+
+/** The Pause / Play pictogram inside `.stat-ic`: both marks stay mounted so CSS transitions their scale, rotation and
+ * opacity on `--spring`, and hovering squeezes the pause bars or nudges the play wedge forward. */
+function EmbedPicto() {
+  return (
+    <svg className="embed-svg" viewBox="0 0 14 14" width="13" height="13" fill="currentColor" aria-hidden="true">
+      <g className="g-pause">
+        <rect className="bar-l" x="3.3" y="2.8" width="2.4" height="8.4" rx="1.1" />
+        <rect className="bar-r" x="8.3" y="2.8" width="2.4" height="8.4" rx="1.1" />
+      </g>
+      <path
+        className="g-play"
+        d="M4.2 3.1c0-.7.75-1.12 1.35-.76l6.1 3.9c.58.37.58 1.15 0 1.52l-6.1 3.9c-.6.36-1.35-.06-1.35-.76V3.1Z"
+      />
+    </svg>
+  );
+}
+
+function corpusName(path) {
+  const parts = path.replace(/\\/g, "/").split("/").filter(Boolean);
+  const file = parts[parts.length - 1] ?? path;
+  const parent = parts[parts.length - 2];
+  return parent && (file === "latest.db" || /^\d/.test(file)) ? `${parent} (${file.replace(/\.db$/, "")})` : file.replace(/\.db$/, "");
+}
+
+const samePath = (p) => p.replace(/\\/g, "/").toLowerCase();
+const pct = (d) => (d.total ? Math.floor((100 * d.done) / d.total) : null);
+
+function DocState({ d, paused }) {
+  const p = pct(d);
+  if (d.state === "ready") return <span className="state-dot">Ready</span>;
+  if (d.state === "queued") return <span className="state-dot idle">{paused ? "Paused" : "Queued"}</span>;
+  if (d.state === "embedding" || String(d.state).startsWith("embedding "))
+    return (
+      <span className="doc-progress">
+        <span className="shimmer">{p != null ? `${p} %` : "Embedding"}</span>
+        {p != null && <progress value={d.done} max={d.total} aria-label={`${d.site} embedding ${p} %`} />}
+      </span>
+    );
+  return <span className="state-dot idle">{p != null ? `Paused at ${p} %` : "Keyword only"}</span>;
+}
+
+function DocRow({ d, paused }) {
+  const users = d.used_by ?? [];
+  return (
+    <li className="line-row surface sq lit">
+      <span className="cell-name">{d.site}</span>
+      <span className="cell-dim mono">{clip(d.version, 12)}</span>
+      <DocState d={d} paused={paused} />
+      {d.used_by && (
+        <Tip tip={users.length ? users.join(", ") : null}>
+          <span className="cell-dim">{users.length ? `${users.length} ${users.length === 1 ? "project" : "projects"}` : "–"}</span>
+        </Tip>
+      )}
+      <span className="num-r mono small">{d.pages != null ? num(d.pages) : "–"}</span>
+      <span className="num-r mono small">{d.bytes != null ? mb(d.bytes) : "–"}</span>
+      <span className="num-r mono small dimmed">
+        {d.modified_unix ? shortDate(new Date(d.modified_unix * 1000).toISOString().slice(0, 10)) : "–"}
+      </span>
+    </li>
+  );
+}
+
+export default function Library({ status: parentStatus, refresh }) {
+  const [round, setRound] = useState(0);
+  const [state, setState] = useState({ loading: true });
+  const [busyPath, setBusyPath] = useState(null);
+  const [ctlBusy, setCtlBusy] = useState(false);
+  const sliderRef = useRef(null);
+  const anchor = `--effort-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
+
+  useEffect(() => {
+    let live = true;
+    setState((s) => ({ ...s, loading: true, error: null }));
+    Promise.all([
+      footnote("corpora"),
+      footnote("docs", "list").catch(() => ({ docs: [] })),
+      footnote("options").catch(() => ({ options: [] })),
+      footnote("status").catch(() => parentStatus ?? null),
+      footnote("jobs").catch(() => ({ jobs: [] })),
+      footnote("docs", "auto").catch(() => ({ enabled: true, projects: [] })),
+    ]).then(
+      ([data, docs, opts, st, jobsRes, autoRes]) => {
+        if (!live) return;
+        const findOpt = (k) => (opts.options ?? []).find((o) => o.key === k);
+        const pausedOpt = findOpt("library.embed_paused");
+        const effortOpt = findOpt("library.embed_effort");
+        const autoOpt = findOpt("library.auto_docs");
+        setState({
+          loading: false,
+          data,
+          docs: docs.docs ?? [],
+          options: opts.options ?? [],
+          status: st ?? parentStatus ?? null,
+          jobs: jobsRes?.jobs ?? [],
+          autoDocs: autoRes ?? { enabled: true, projects: [] },
+          autoEnabled: Boolean(autoOpt?.value ?? autoRes?.enabled ?? true),
+          autoLocked: Boolean(autoOpt?.locked),
+          paused: Boolean(pausedOpt?.value ?? docs.paused ?? false),
+          pausedLocked: Boolean(pausedOpt?.locked),
+          effort: String(effortOpt?.value ?? docs.effort ?? "medium"),
+          effortLocked: Boolean(effortOpt?.locked),
+        });
+      },
+      (error) => live && setState({ loading: false, error: String(error) }),
+    );
+    return () => { live = false; };
+  }, [round, parentStatus]);
+
+  const togglePause = async () => {
+    const next = !state.paused;
+    setCtlBusy(true);
+    setState((s) => ({ ...s, paused: next }));
+    try {
+      await footnote("config", "set", "library.embed_paused", String(next));
+      setRound((r) => r + 1);
+    } catch (e) {
+      toast(String(e), "warn");
+      setState((s) => ({ ...s, paused: !next }));
+    } finally {
+      setCtlBusy(false);
+    }
+  };
+
+  const chooseEffort = async (next) => {
+    if (next === state.effort || state.effortLocked) return;
+    const prev = state.effort;
+    setState((s) => ({ ...s, effort: next }));
+    try {
+      await footnote("config", "set", "library.embed_effort", next);
+    } catch (e) {
+      toast(String(e), "warn");
+      setState((s) => ({ ...s, effort: prev }));
+    }
+  };
+
+  const onEffortKey = (e) => {
+    const idx = Math.max(0, EFFORTS.findIndex((x) => x.id === state.effort));
+    let nextIdx = null;
+    if (e.key === "ArrowRight" || e.key === "ArrowUp") nextIdx = (idx + 1) % EFFORTS.length;
+    else if (e.key === "ArrowLeft" || e.key === "ArrowDown") nextIdx = (idx + EFFORTS.length - 1) % EFFORTS.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = EFFORTS.length - 1;
+    if (nextIdx !== null) {
+      e.preventDefault();
+      const target = EFFORTS[nextIdx].id;
+      chooseEffort(target);
+      requestAnimationFrame(() =>
+        sliderRef.current?.querySelector(`[data-effort="${target}"]`)?.focus(),
+      );
+    }
+  };
+
+  // Re-read while a site crawls or embeds, so its percentage moves.
+  const activeJobs = passiveDocJobs(state.jobs);
+  const embedding = activeJobs.length > 0 || (state.docs ?? []).some(
+    (d) => d.state === "embedding" || d.state === "queued" || String(d.state).startsWith("embedding "),
+  );
+  useEffect(() => {
+    if (!embedding) return;
+    const t = setTimeout(() => setRound((r) => r + 1), 5000);
+    return () => clearTimeout(t);
+  }, [embedding, round]);
+
+  const remove = async (path) => {
+    setBusyPath(path);
+    try {
+      await footnote("corpora", "remove", path);
+      setRound((r) => r + 1);
+      refresh?.();
+    } catch (e) {
+      setState((s) => ({ ...s, error: String(e) }));
+    } finally {
+      setBusyPath(null);
+    }
+  };
+
+  const docs = state.docs ?? [];
+  // `docs add` also registers each site as a corpus: list it once, as a doc site.
+  const docPaths = new Set(docs.map((d) => samePath(String(d.db ?? ""))));
+  const own = (state.data?.corpora ?? []).filter((c) => !docPaths.has(samePath(c.path)));
+  const ready = docs.filter((d) => d.state === "ready").length;
+  const pages = docs.reduce((n, d) => n + (d.pages ?? 0), 0);
+  const usage = docs.some((d) => Array.isArray(d.used_by));
+  const groups = groupDocs(docs);
+
+  return (
+    <div className="body library">
+      {state.error ? (
+        <p className="empty warn" role="alert">{state.error}</p>
+      ) : state.loading && !state.data ? (
+        <span className="skel big" />
+      ) : (
+        <>
+          <section className="hero lglass sq">
+            <div>
+              <div className="kicker">Library</div>
+              <div className="big">{num(docs.length)} <span className="dimmed" style={{ fontSize: 18, fontWeight: 600 }}>{docs.length === 1 ? "doc site" : "doc sites"}</span></div>
+              <div className="sub">Indexed once per machine with <code>footnote docs add</code> and searched by every project.</div>
+            </div>
+            <div className="kpis">
+              <div className="kpi"><span><Globe size={12} strokeWidth={1.9} /> Ready</span><b className={ready === docs.length ? "ok" : "warn"}>{num(ready)}<span className="dimmed"> / {num(docs.length)}</span></b></div>
+              <div className="kpi"><span>Pages cached</span><b>{num(pages)}</b></div>
+              {own.length > 0 && <div className="kpi"><span><BookOpen size={12} strokeWidth={1.9} /> Your corpora</span><b>{num(own.length)}</b></div>}
+            </div>
+            <div className="stats lib-stats">
+              <Tip side="bottom" tip={state.paused
+                ? "Resume from the last committed batch."
+                : "Pause after the current batch finishes."}>
+                <button
+                  type="button"
+                  className={`stat embed-stat${state.paused ? " warn" : " on"}`}
+                  disabled={ctlBusy || state.pausedLocked}
+                  onClick={togglePause}
+                >
+                  <span className="stat-ic"><EmbedPicto /></span>
+                  <span>{state.paused ? "Resume embedding" : "Pause embedding"}</span>
+                </button>
+              </Tip>
+              <div className={`effort-stat${state.effortLocked ? " locked" : ""}`}>
+                <span className="stat-ic" aria-hidden="true"><Cpu size={13} strokeWidth={1.9} /></span>
+                <span id="effort-lbl" className="effort-label">CPU effort</span>
+                <div
+                  ref={sliderRef}
+                  className="effort-track"
+                  role="radiogroup"
+                  aria-labelledby="effort-lbl"
+                  style={{ "--effort-anchor": anchor }}
+                  onKeyDown={onEffortKey}
+                >
+                  {EFFORTS.map((e) => {
+                    const active = state.effort === e.id;
+                    return (
+                      <Tip key={e.id} tip={e.tip}>
+                        <button
+                          type="button"
+                          role="radio"
+                          data-effort={e.id}
+                          aria-checked={active}
+                          tabIndex={active ? 0 : -1}
+                          disabled={state.effortLocked}
+                          className="effort-stop"
+                          onClick={() => chooseEffort(e.id)}
+                        >
+                          {e.label}
+                        </button>
+                      </Tip>
+                    );
+                  })}
+                  <span className="effort-thumb" aria-hidden="true" />
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <GpuEmbedding
+            status={state.status}
+            options={state.options}
+            jobs={state.jobs}
+            onChanged={() => { setRound((r) => r + 1); refresh?.(); }}
+          />
+
+          <AutoDocsPanel
+            autoDocs={state.autoDocs}
+            autoEnabled={state.autoEnabled}
+            autoLocked={state.autoLocked}
+            activeJobs={activeJobs}
+            onChanged={() => { setRound((r) => r + 1); refresh?.(); }}
+          />
+
+          {docs.length === 0 && own.length === 0 && (
+            <p className="empty">
+              Nothing in the Library yet. Add a docs site with <code>footnote docs add</code> or index a folder with <code>footnote index</code>.
+            </p>
+          )}
+
+          {groups.map((g) => {
+            const rows = (
+              <div className={`docs${usage ? " used" : ""}`}>
+                <div className="row-head" aria-hidden="true">
+                  <span>Site</span><span>Version</span><span>State</span>{usage && <span>Used by</span>}
+                  <span className="num-r">Pages</span><span className="num-r">Size</span><span className="num-r">Updated</span>
+                </div>
+                <ul className="rows" aria-label={g.name ?? "Doc sites"}>
+                  {g.docs.map((d) => <DocRow key={`${d.site}@${d.version}`} d={d} paused={state.paused} />)}
+                </ul>
+              </div>
+            );
+            const heading = <>{g.name ?? "Doc sites"}<span className="count">{g.docs.length}</span></>;
+            return g.name === UNUSED ? (
+              <details key={g.name} className="group sub lib-group">
+                <summary className="heading">{heading}</summary>
+                <p className="dimmed small">No registered project's manifest names these. Remove old versions with <code>footnote docs prune</code>.</p>
+                {rows}
+              </details>
+            ) : (
+              <section key={g.name ?? "docs"} className="group sub lib-group" aria-label={g.name ?? "Doc sites"}>
+                <h2 className="heading">{heading}</h2>
+                {rows}
+              </section>
+            );
+          })}
+
+          {own.length > 0 && (
+            <section className="group sub lib-group" aria-labelledby="own-title">
+              <h2 id="own-title" className="heading">Your corpora<span className="count">{own.length}</span></h2>
+              <p className="dimmed small">Folders and sites you indexed yourself. Removing one unregisters it; the file stays on disk.</p>
+              <div className="corpora">
+                <div className="row-head" aria-hidden="true"><span>Corpus</span><span>Database</span><span>State</span><span /></div>
+                <ul className="rows" aria-label="Your corpora">
+                  {own.map((c) => {
+                    const name = corpusName(c.path);
+                    return (
+                      <li key={c.path} className="line-row surface sq lit">
+                        <Tip tip={name.length > 32 ? name : null}><span className="cell-name">{clip(name, 32)}</span></Tip>
+                        <span><PathPill path={c.path} keep={2} missing={!c.exists} /></span>
+                        <span className={`state-dot${c.exists ? "" : " warn"}`}>{c.exists ? "On disk" : "Missing"}</span>
+                        <Trash what={name} busy={busyPath === c.path} onConfirm={() => remove(c.path)} />
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            </section>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+/** Opt-in GPU bulk embedding add-on (#677): shown only when a discrete GPU is detected. Checks Vulkan driver
+ * readiness before downloading, streams progress from `jobs`, and runs a clean daemon + app restart (silent when
+ * nothing is running, confirmed by the user otherwise). */
+function GpuEmbedding({ status, options, jobs, onChanged }) {
+  const view = gpuView(status, options, jobs);
+  const [pendingToggle, setPendingToggle] = useState(null);
+  const busy = pendingToggle !== null;
+  const cancelling = useRef(false);
+  const [progress, setProgress] = useState(null);
+  const [error, setError] = useState(null);
+  const [restartAsk, setRestartAsk] = useState(null); // { next: boolean, reason: string } | null
+  const [restarting, setRestarting] = useState(false);
+  const toggleRef = useRef(null);
+
+  const externalRunning = Boolean(view.activeJob);
+  const downloading = pendingToggle === true || externalRunning;
+  const liveProgress = progress ?? (view.activeJob ? { done: view.activeJob.done, total: view.activeJob.total } : null);
+
+  useEffect(() => {
+    if (!downloading) return;
+    let active = true;
+    const poll = () => {
+      footnote("jobs").then((j) => {
+        if (!active) return;
+        const job = (j?.jobs ?? []).find((x) => x.kind === "gpu.download" && x.state === "running");
+        if (job) setProgress({ done: job.done, total: job.total });
+      }, () => {});
+    };
+    const timer = setInterval(poll, 400);
+    return () => { active = false; clearInterval(timer); };
+  }, [downloading]);
+
+  if (!view.discrete) return null;
+
+  const finishRestart = async (next) => {
+    const [latestStatus, latestJobs] = await Promise.all([
+      footnote("status").catch(() => status),
+      footnote("jobs").catch(() => ({ jobs })),
+    ]);
+    const workers = runningWorkers(latestStatus, latestJobs?.jobs ?? jobs);
+    if (!workers.any) {
+      setRestarting(true);
+      try {
+        await restartApp();
+        toast(next ? "GPU embedding enabled." : "Switched document embedding back to the CPU.");
+      } catch (e) {
+        setError(String(e));
+      } finally {
+        setRestarting(false);
+        onChanged?.();
+      }
+      return;
+    }
+    setRestartAsk({ next, reason: workers.reason });
+  };
+
+  const onToggle = async (next) => {
+    if (!view.canToggle || busy || restarting) return;
+    setError(null);
+    cancelling.current = false;
+    setProgress(null);
+    setRestartAsk(null);
+    setPendingToggle(next);
+    try {
+      await footnote("gpu", next ? "enable" : "disable");
+      await finishRestart(next);
+    } catch (e) {
+      if (!cancelling.current) {
+        const message = String(e);
+        setError(message.includes("does not match the release checksum")
+          ? "The downloaded GPU add-on failed verification. Try downloading it again."
+          : message);
+      }
+      onChanged?.();
+    } finally {
+      setPendingToggle(null);
+      setProgress(null);
+    }
+  };
+
+  const cancelDownload = () => {
+    cancelling.current = true;
+    cancelInstall().catch((e) => setError(String(e)));
+  };
+
+  const dismissRestart = () => {
+    setRestartAsk(null);
+    onChanged?.();
+    requestAnimationFrame(() => toggleRef.current?.focus());
+  };
+
+  const doRestart = async () => {
+    setRestarting(true);
+    setError(null);
+    try {
+      await restartApp();
+      setRestartAsk(null);
+      toast(restartAsk?.next ? "Restarted with GPU embedding." : "Restarted with CPU embedding.");
+      onChanged?.();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setRestarting(false);
+    }
+  };
+
+  const dlPct = liveProgress?.total ? Math.min(100, Math.round((100 * (liveProgress.done ?? 0)) / liveProgress.total)) : null;
+
+  return (
+    <section className="card setting sq lit gpu-setting" aria-labelledby="gpu-embed-title">
+      <div className="title">
+        <h2 id="gpu-embed-title">Embed documents on the GPU</h2>
+        {view.locked ? (
+          <span className="locked">
+            <svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12">
+              <rect x="2" y="5.5" width="8" height="5.5" rx="1.5" fill="currentColor" />
+              <path d="M4 5.5V4a2 2 0 0 1 4 0v1.5" fill="none" stroke="currentColor" strokeWidth="1.3" />
+            </svg>
+            {view.enabled ? "On" : "Off"}, set by your company
+          </span>
+        ) : (
+          <span className="toggle">
+            {view.activeLabel && !restartAsk && <span className="state-dot">{view.activeLabel}</span>}
+            <span aria-hidden="true">
+              {downloading ? "Downloading" : restartAsk ? "Restart required" : !view.canToggle ? "Unavailable" : view.enabled ? "On" : "Off"}
+            </span>
+            <Switch
+              innerRef={toggleRef}
+              checked={restartAsk?.next ?? view.enabled}
+              labelledBy="gpu-embed-title"
+              disabled={!view.canToggle || busy || downloading || restarting || Boolean(restartAsk)}
+              onChange={onToggle}
+            />
+          </span>
+        )}
+      </div>
+
+      {view.locked && view.policyReason && (
+        <p className="policy"><strong>Your company's policy:</strong> {view.policyReason}</p>
+      )}
+
+      <p className="copy">
+        When enabled, Footnote uses <strong>{view.gpuName}</strong> to embed Library documents in bulk and downloads{" "}
+        <code className="mono">ggml-vulkan.dll</code> with SHA-256 verification.
+      </p>
+      <p className="copy cost">
+        <strong>Warning.</strong> The GPU is shared with games and video while a Library embeds; queries stay on the CPU.
+      </p>
+
+      {!view.vulkanDriver && (
+        <p className="policy" role="status">
+          <strong>Vulkan driver needed.</strong>{" "}
+          {view.detail || "No Vulkan driver (vulkan-1.dll) was found. Install your GPU vendor's graphics driver to enable GPU embedding — no Vulkan SDK is needed."}
+        </p>
+      )}
+
+      {view.vulkanDriver && !view.gpuModuleBuilt && (
+        <p className="policy" role="status">
+          <strong>Release build needed.</strong> This build cannot load GPU backend modules; install a release build to use GPU embedding.
+        </p>
+      )}
+
+      {downloading && (
+        <div className="gpu-progress" role="status" aria-live="polite">
+          <span className="shimmer">
+            Downloading and verifying <code className="mono">ggml-vulkan.dll</code>
+            {dlPct != null ? ` · ${dlPct} %` : "…"}
+          </span>
+          <progress max={100} value={dlPct ?? undefined} aria-label="Downloading and verifying ggml-vulkan.dll" />
+          <span className="mono dimmed small">
+            {liveProgress?.done != null && liveProgress?.total
+              ? `${mb(liveProgress.done)} / ${mb(liveProgress.total)}`
+              : "Preparing download…"}
+          </span>
+          {busy && (
+            <button type="button" className="btn" onClick={cancelDownload}>Cancel</button>
+          )}
+        </div>
+      )}
+
+      {restartAsk && (
+        <div
+          className="confirm"
+          role="group"
+          aria-labelledby="gpu-restart-title"
+          aria-describedby="gpu-restart-desc"
+          onKeyDown={(e) => e.key === "Escape" && dismissRestart()}
+        >
+          <p id="gpu-restart-title">
+            <strong>{restartAsk.next ? "Restart Footnote to use the GPU?" : "Restart Footnote to resume on the CPU?"}</strong>
+          </p>
+          <p id="gpu-restart-desc">
+            {restartAsk.reason} Restarting stops current background work and reopens Footnote.
+          </p>
+          <div className="actions">
+            <button type="button" className="btn primary" disabled={restarting} onClick={doRestart}>
+              {restarting ? "Restarting…" : "Restart now"}
+            </button>
+            <button type="button" className="btn" disabled={restarting} onClick={dismissRestart} autoFocus>
+              Later
+            </button>
+          </div>
+        </div>
+      )}
+
+      {error && (
+        <p className="copy warn" role="alert">
+          {error}{" "}
+          {view.canToggle && !downloading && (
+            <button type="button" className="btn" onClick={() => onToggle(!view.enabled)}>Try again</button>
+          )}
+        </p>
+      )}
+    </section>
+  );
+}
+
+/** Auto-fetch library docs (#633): inline ask-once prompt per project, toggle for `library.auto_docs`,
+ * per-project consent controls, and passive crawling/embedding job status. */
+function AutoDocsPanel({ autoDocs, autoEnabled, autoLocked, activeJobs, onChanged }) {
+  const [busyProject, setBusyProject] = useState(null);
+  const [togglingGlobal, setTogglingGlobal] = useState(false);
+  const pending = pendingAutoDocs(autoDocs);
+  const projects = autoDocs?.projects ?? [];
+
+  const answer = async (projectRoot, yes) => {
+    setBusyProject(projectRoot);
+    try {
+      await footnote("docs", "auto", yes ? "--yes" : "--no", projectRoot);
+      toast(yes ? "Queued library docs." : "Skipped auto-fetching docs for this project.");
+      onChanged?.();
+    } catch (e) {
+      toast(String(e), "warn");
+    } finally {
+      setBusyProject(null);
+    }
+  };
+
+  const toggleGlobal = async (next) => {
+    setTogglingGlobal(true);
+    try {
+      await footnote("config", "set", "library.auto_docs", String(next));
+      onChanged?.();
+    } catch (e) {
+      toast(String(e), "warn");
+    } finally {
+      setTogglingGlobal(false);
+    }
+  };
+
+  if (pending.length === 0 && projects.length === 0 && activeJobs.length === 0 && autoEnabled) {
+    return null;
+  }
+
+  return (
+    <section className="card setting sq lit" aria-labelledby="auto-docs-title">
+      <div className="title">
+        <h2 id="auto-docs-title">Auto-fetch project library docs</h2>
+        <span className="toggle">
+          <span aria-hidden="true">{autoEnabled ? "On" : "Off"}</span>
+          <Switch
+            checked={autoEnabled}
+            labelledBy="auto-docs-title"
+            disabled={autoLocked || togglingGlobal}
+            onChange={toggleGlobal}
+          />
+        </span>
+      </div>
+      <p className="copy">
+        After <code>footnote code-index</code> detects a project's stack, Footnote asks once before contacting registries (crates.io, PyPI, npm) and caches its docs in the background.
+      </p>
+
+      {pending.map((p) => (
+        <div key={p.root} className="confirm" role="region" aria-label={promptTitle(p)}>
+          <p>
+            <strong>{promptTitle(p)}</strong> <span className="dimmed">({p.name})</span>
+          </p>
+          <p className="small">
+            <strong>Libraries:</strong> {formatLibList(p.libraries, 8)}
+          </p>
+          {p.hosts?.length > 0 && (
+            <p className="small dimmed">
+              <strong>Hosts to contact:</strong> <span className="mono">{p.hosts.join(", ")}</span>
+            </p>
+          )}
+          <div className="actions">
+            <button
+              type="button"
+              className="btn primary"
+              disabled={busyProject === p.root}
+              onClick={() => answer(p.root, true)}
+            >
+              {busyProject === p.root ? "Fetching…" : "Yes, fetch docs"}
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={busyProject === p.root}
+              onClick={() => answer(p.root, false)}
+            >
+              No, skip
+            </button>
+          </div>
+        </div>
+      ))}
+
+      {activeJobs.length > 0 && (
+        <ul className="rows" aria-label="Background library jobs">
+          {activeJobs.map((j) => (
+            <li key={j.id} className="line-row surface sq lit">
+              <span className="cell-name">{j.kind === "docs.crawl" ? `Crawling ${j.label}` : `Embedding ${j.label}`}</span>
+              <span className="shimmer small">
+                {j.total ? `${j.done ?? 0} / ${j.total} ${j.unit ?? ""}` : "Running"}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {projects.filter((p) => p.consent !== "pending").length > 0 && (
+        <ul className="rows" aria-label="Project auto-docs settings">
+          {projects
+            .filter((p) => p.consent !== "pending")
+            .map((p) => (
+              <li key={p.root} className="line-row surface sq lit">
+                <span className="cell-name">{p.name}</span>
+                <span className="cell-dim mono">{clip(p.root, 36)}</span>
+                <span className={`state-dot${p.consent === "yes" ? "" : " idle"}`}>
+                  {autoDocsConsentLabel(p.consent)}
+                </span>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={busyProject === p.root || !autoEnabled}
+                  onClick={() => answer(p.root, p.consent !== "yes")}
+                >
+                  {p.consent === "yes" ? "Turn off" : "Fetch now"}
+                </button>
+              </li>
+            ))}
+        </ul>
+      )}
+    </section>
+  );
+}

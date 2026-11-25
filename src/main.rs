@@ -1,0 +1,83 @@
+//! The `footnote` binary's entry point: declares the modules and runs `app::run` on a thread with an 8 MB stack, because
+//! Windows gives the main thread 1 MB, which a debug build with every feature overflows (#265).
+#[cfg(feature = "memory")]
+mod activity;
+mod app;
+mod audit_prefix;
+#[cfg(feature = "library")]
+mod bundle;
+#[cfg(feature = "memory")]
+mod clean;
+#[cfg(feature = "library")]
+mod cores;
+mod daemon;
+#[cfg(feature = "library")]
+mod docs;
+#[cfg(all(feature = "library", feature = "code"))]
+mod docs_auto;
+mod find;
+#[cfg(feature = "memory")]
+mod fix_capture;
+#[cfg(feature = "code")]
+mod frame;
+mod gguf;
+mod gpu;
+mod grep;
+mod hardware;
+#[cfg(feature = "memory")]
+mod hook;
+mod install;
+mod mcp;
+#[cfg(feature = "library")]
+mod miss;
+mod models;
+#[cfg(all(feature = "encryption", windows))]
+mod personal;
+#[cfg(feature = "memory")]
+mod projects;
+#[cfg(feature = "code")]
+mod read_cap;
+#[cfg(feature = "library")]
+mod refresh;
+#[cfg(feature = "memory")]
+mod review;
+mod run;
+mod run_search;
+#[cfg(feature = "memory")]
+mod session_context;
+// Skills the agent revised from use (#444), served in place of curated ones; review and the hook need Memory.
+#[cfg(feature = "library")]
+#[cfg_attr(not(feature = "memory"), allow(dead_code))]
+mod agent_skills;
+// Written by the Memory hook, read by `footnote skills stats` (Library).
+#[cfg_attr(not(all(feature = "memory", feature = "library")), allow(dead_code))]
+mod skill_outcomes;
+#[cfg(feature = "library")]
+// The prompt hook that suggests skills is Memory's; a Library-only build keeps just the index commands.
+#[cfg_attr(not(feature = "memory"), allow(dead_code))]
+mod skills;
+#[cfg(feature = "code")]
+mod stack;
+mod status;
+mod update;
+mod usage;
+
+// Moved to library crates (ADR 0001); imported here so `crate::<module>` paths keep working.
+use footnote_core::{audit, metrics, state};
+#[cfg(feature = "memory")]
+use footnote_memory as memory;
+#[cfg(feature = "library")]
+use footnote_search::lexical;
+use footnote_search::{records, semantic};
+
+fn main() {
+    // Windows gives the main thread 1 MB, which a debug build with every feature overflows (#265): the command runs on a
+    // thread with 8 MB, the default on Linux. process::exit inside it still ends the process with its code.
+    let worker = std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(app::run)
+        .expect("start the command thread");
+    if worker.join().is_err() {
+        std::process::exit(101); // a panic, already reported by the default hook
+    }
+}

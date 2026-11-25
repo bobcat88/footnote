@@ -1,0 +1,351 @@
+//! What the machine offers for embedding models: CPU threads, RAM, GPUs with their dedicated memory, from any vendor.
+//! Windows: the display adapters' registry keys (the driver's 64-bit memory size; WMI caps VRAM at 4 GB). Linux: /proc and
+//! /sys/class/drm. macOS: RAM only for now.
+use serde_json::{Value, json};
+#[cfg(any(windows, debug_assertions))]
+use std::path::PathBuf;
+
+pub fn detect() -> Value {
+    let gpus = gpus();
+    let discrete_gpu = best_discrete_gpu(&gpus);
+    #[cfg(debug_assertions)]
+    let discrete_gpu = match std::env::var("FOOTNOTE_DISCRETE_GPU") {
+        Ok(value) => {
+            let name = value.trim();
+            (!name.is_empty() && !matches!(name, "0" | "false" | "no")).then(|| name.to_owned())
+        }
+        Err(_) => discrete_gpu,
+    };
+    json!({
+        "cpu_threads": std::thread::available_parallelism().map_or(0, usize::from),
+        "ram_bytes": ram_bytes(),
+        "gpus": gpus,
+        "discrete_gpu": discrete_gpu,
+        "vulkan_driver": vulkan_loader_present(),
+    })
+}
+
+/// Name of the roomiest discrete GPU in `gpus`, if any.
+fn best_discrete_gpu(gpus: &[Value]) -> Option<String> {
+    gpus.iter()
+        .filter(|g| g["discrete"] == true)
+        .max_by_key(|g| g["vram_bytes"].as_u64().unwrap_or(0))
+        .and_then(|g| g["name"].as_str())
+        .map(str::to_string)
+}
+
+/// Whether an adapter looks like a discrete GPU rather than an integrated, virtual, or Microsoft Basic adapter.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn is_discrete_gpu(name: &str, vram_bytes: Option<u64>, pnp_id: Option<&str>) -> bool {
+    if let Some(id) = pnp_id
+        && !id.to_ascii_uppercase().starts_with("PCI\\")
+    {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    for skip in [
+        "microsoft basic",
+        "virtual",
+        "vmware",
+        "virtualbox",
+        "vbox",
+        "parsec",
+        "citrix",
+        "qxl",
+        "remote",
+        "intel(r) graphics",
+        "intel(r) uhd",
+        "intel(r) hd",
+        "intel(r) iris",
+    ] {
+        if lower.contains(skip) {
+            return false;
+        }
+    }
+    // Integrated AMD APUs report as "AMD Radeon(TM) Graphics", "AMD Radeon Graphics", or "Radeon(TM) Vega 8 Graphics".
+    if (lower == "amd radeon(tm) graphics"
+        || lower == "amd radeon graphics"
+        || lower == "radeon(tm) graphics"
+        || lower == "radeon graphics")
+        || (lower.contains("radeon") && lower.contains("vega") && lower.contains("graphics"))
+    {
+        return false;
+    }
+    for discrete_hint in [
+        "geforce",
+        "rtx",
+        "gtx",
+        "quadro",
+        "tesla",
+        "titan",
+        "radeon rx",
+        "radeon pro",
+        "radeon vii",
+        "firepro",
+        "instinct",
+        "intel(r) arc",
+        "arc(tm)",
+    ] {
+        if lower.contains(discrete_hint) {
+            return true;
+        }
+    }
+    vram_bytes.is_some_and(|b| b >= (1 << 30))
+}
+
+/// Whether the OS Vulkan loader (`vulkan-1.dll` on Windows, `libvulkan.so.1` on Linux) is present on this machine.
+/// Never loads or initializes a Vulkan instance.
+pub fn vulkan_loader_present() -> bool {
+    #[cfg(debug_assertions)]
+    if let Some(v) = std::env::var_os("FOOTNOTE_VULKAN_LOADER") {
+        let s = v.to_string_lossy();
+        return match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" => true,
+            "0" | "false" | "no" => false,
+            _ => PathBuf::from(v).is_file(),
+        };
+    }
+    #[cfg(windows)]
+    {
+        let beside = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("vulkan-1.dll")))
+            .is_some_and(|p| p.is_file());
+        let sys = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("WINDIR"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join("System32")
+            .join("vulkan-1.dll")
+            .is_file();
+        let on_path = std::env::var_os("PATH")
+            .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("vulkan-1.dll").is_file()));
+        beside || sys || on_path
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let standard = [
+            "/usr/lib/x86_64-linux-gnu/libvulkan.so.1",
+            "/usr/lib/aarch64-linux-gnu/libvulkan.so.1",
+            "/usr/lib64/libvulkan.so.1",
+            "/usr/lib/libvulkan.so.1",
+            "/run/opengl-driver/lib/libvulkan.so.1",
+        ]
+        .iter()
+        .any(|p| std::path::Path::new(p).is_file());
+        let on_ld = std::env::var_os("LD_LIBRARY_PATH")
+            .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("libvulkan.so.1").is_file()));
+        standard || on_ld
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        false
+    }
+}
+
+#[cfg(windows)]
+fn ram_bytes() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullTotalPhys)
+}
+
+#[cfg(target_os = "linux")]
+fn ram_bytes() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb: u64 = info
+        .lines()
+        .find(|l| l.starts_with("MemTotal:"))?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()?;
+    Some(kb * 1024)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn ram_bytes() -> Option<u64> {
+    let out = std::process::Command::new("sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        .ok()?;
+    String::from_utf8(out.stdout).ok()?.trim().parse().ok()
+}
+
+#[cfg(windows)]
+fn reg_sz(key: &[u16], value_name: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let mut buf = [0u16; 256];
+    let mut size = std::mem::size_of_val(&buf) as u32;
+    let ok = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            wide(value_name).as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut size,
+        )
+    } == 0;
+    ok.then(|| String::from_utf16_lossy(&buf[..(size as usize / 2).saturating_sub(1)]))
+}
+
+#[cfg(windows)]
+fn gpus() -> Vec<Value> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RRF_RT_REG_QWORD, RegGetValueW,
+    };
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    // Display adapters class; one numbered subkey per adapter.
+    const CLASS: &str =
+        r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+    let mut out = Vec::new();
+    for i in 0..16 {
+        let key = wide(&format!(r"{CLASS}\{i:04}"));
+        let Some(name) = reg_sz(&key, "DriverDesc") else {
+            continue;
+        };
+        let pnp_id = reg_sz(&key, "MatchingDeviceId");
+        let mut vram = None;
+        for (value, flags) in [
+            (
+                "HardwareInformation.qwMemorySize",
+                RRF_RT_REG_QWORD | RRF_RT_REG_BINARY,
+            ),
+            (
+                "HardwareInformation.MemorySize",
+                RRF_RT_REG_DWORD | RRF_RT_REG_BINARY,
+            ),
+        ] {
+            let mut bytes = [0u8; 8];
+            let mut size = 8u32;
+            let ok = unsafe {
+                RegGetValueW(
+                    HKEY_LOCAL_MACHINE,
+                    key.as_ptr(),
+                    wide(value).as_ptr(),
+                    flags,
+                    std::ptr::null_mut(),
+                    bytes.as_mut_ptr().cast(),
+                    &mut size,
+                )
+            } == 0;
+            if ok {
+                vram = Some(u64::from_le_bytes(bytes));
+                break;
+            }
+        }
+        let discrete = is_discrete_gpu(&name, vram, pnp_id.as_deref());
+        out.push(json!({"name": name, "vram_bytes": vram, "discrete": discrete}));
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn gpus() -> Vec<Value> {
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if !name.starts_with("card") || name.contains('-') {
+            continue; // card0, not its connectors (card0-HDMI-A-1)
+        }
+        let dev = e.path().join("device");
+        let read = |f: &str| {
+            std::fs::read_to_string(dev.join(f))
+                .ok()
+                .map(|s| s.trim().to_string())
+        };
+        let vendor_id = read("vendor");
+        let vendor = match vendor_id.as_deref() {
+            Some("0x1002") => "AMD",
+            Some("0x10de") => "NVIDIA",
+            Some("0x8086") => "Intel",
+            _ => "unknown vendor",
+        };
+        // AMD and Intel drivers expose dedicated memory here; NVIDIA's proprietary driver does not.
+        let vram = read("mem_info_vram_total").and_then(|s| s.parse::<u64>().ok());
+        let discrete =
+            vendor_id.as_deref() == Some("0x10de") || vram.is_some_and(|b| b >= (1 << 30));
+        out.push(json!({"name": format!("{vendor} GPU ({name})"), "vram_bytes": vram, "discrete": discrete}));
+    }
+    out
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn gpus() -> Vec<Value> {
+    vec![]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_discrete_vs_integrated_and_virtual_gpus() {
+        assert!(is_discrete_gpu(
+            "AMD Radeon RX 6800",
+            Some(16 * (1 << 30)),
+            Some(r"PCI\VEN_1002&DEV_73BF")
+        ));
+        assert!(is_discrete_gpu(
+            "NVIDIA GeForce RTX 4070",
+            None,
+            Some(r"PCI\VEN_10DE&DEV_2786")
+        ));
+        assert!(is_discrete_gpu(
+            "Intel(R) Arc(TM) A770 Graphics",
+            Some(16 * (1 << 30)),
+            Some(r"PCI\VEN_8086&DEV_56A0")
+        ));
+        assert!(!is_discrete_gpu(
+            "Intel(R) Graphics",
+            None,
+            Some(r"PCI\VEN_8086&DEV_7D67")
+        ));
+        assert!(!is_discrete_gpu(
+            "Intel(R) UHD Graphics 770",
+            Some(128 * (1 << 20)),
+            Some(r"PCI\VEN_8086&DEV_4680")
+        ));
+        assert!(!is_discrete_gpu(
+            "AMD Radeon(TM) Graphics",
+            Some(2 * (1 << 30)),
+            Some(r"PCI\VEN_1002&DEV_164E")
+        ));
+        assert!(!is_discrete_gpu(
+            "Microsoft Basic Display Adapter",
+            None,
+            Some(r"ROOT\BasicDisplay")
+        ));
+        assert!(!is_discrete_gpu(
+            "Parsec Virtual Display Adapter",
+            Some(4 * (1 << 30)),
+            Some(r"ROOT\IndirectKmd")
+        ));
+    }
+
+    #[test]
+    fn best_discrete_gpu_picks_roomiest_discrete() {
+        let list = vec![
+            json!({"name": "Intel(R) Graphics", "vram_bytes": null, "discrete": false}),
+            json!({"name": "NVIDIA GeForce RTX 3060", "vram_bytes": 12u64 << 30, "discrete": true}),
+            json!({"name": "AMD Radeon RX 6800", "vram_bytes": 16u64 << 30, "discrete": true}),
+        ];
+        assert_eq!(
+            best_discrete_gpu(&list).as_deref(),
+            Some("AMD Radeon RX 6800")
+        );
+        assert_eq!(
+            best_discrete_gpu(&[
+                json!({"name": "Intel(R) Graphics", "vram_bytes": null, "discrete": false})
+            ]),
+            None
+        );
+    }
+}

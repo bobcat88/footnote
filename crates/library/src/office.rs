@@ -1,0 +1,734 @@
+//! Pure-Rust text extraction for Office formats (`.docx`, `.pptx`, `.xlsx`, `.xls`, `.ods`).
+//! Replaces Python `.venv` delegation for Office documents (#370).
+use crate::extract::{Extraction, Page};
+use anyhow::{Context, Result, bail};
+use calamine::{Data, Reader, open_workbook_auto_from_rs};
+use quick_xml::{Reader as XmlReader, events::Event};
+use std::io::{Cursor, Read};
+use zip::ZipArchive;
+
+pub const OFFICE_EXTRACTOR: &str = "native-office-v1";
+const MAX_CHARS: usize = 1_000_000;
+const MAX_PAGES: usize = 100;
+const MAX_XML_BYTES: u64 = 16_000_000;
+
+pub fn is_office_ext(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "docx" | "pptx" | "xlsx" | "xls" | "ods"
+    )
+}
+
+pub fn extract_office(bytes: &[u8], ext: &str) -> Result<Extraction> {
+    let ext = ext.to_ascii_lowercase();
+    let pages = match ext.as_str() {
+        "docx" => extract_docx(bytes)?,
+        "pptx" => extract_pptx(bytes)?,
+        "xlsx" | "xls" | "ods" => extract_spreadsheet(bytes)?,
+        _ => bail!("unsupported office extension: {ext}"),
+    };
+    let total_chars: usize = pages.iter().map(|p| p.text.len()).sum();
+    if total_chars > MAX_CHARS {
+        bail!("extracted text limit exceeded");
+    }
+    let has_text = pages.iter().any(|p| !p.text.trim().is_empty());
+    Ok(Extraction {
+        status: if has_text { "indexed" } else { "empty" }.into(),
+        extractor: format!("{OFFICE_EXTRACTOR};chunker-v2"),
+        pages,
+    })
+}
+
+fn read_zip_entry(archive: &mut ZipArchive<Cursor<&[u8]>>, name: &str) -> Result<Option<String>> {
+    let Ok(file) = archive.by_name(name) else {
+        return Ok(None);
+    };
+    let mut buf = Vec::new();
+    file.take(MAX_XML_BYTES + 1)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("reading {name}"))?;
+    if buf.len() as u64 > MAX_XML_BYTES {
+        bail!("zip entry {name} exceeded XML size limit");
+    }
+    let text = String::from_utf8(buf).with_context(|| format!("decoding UTF-8 in {name}"))?;
+    Ok(Some(text))
+}
+
+fn heading_level_from_style(style: &str) -> Option<usize> {
+    let lower = style.trim().to_ascii_lowercase();
+    if lower == "title" || lower == "titre" {
+        return Some(1);
+    }
+    if lower == "subtitle" || lower == "soustitre" {
+        return Some(2);
+    }
+    for prefix in ["heading", "titre"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let digits = rest.trim();
+            if let Ok(lvl) = digits.parse::<usize>()
+                && (1..=6).contains(&lvl)
+            {
+                return Some(lvl);
+            }
+        }
+    }
+    None
+}
+
+fn attr_value(e: &quick_xml::events::BytesStart<'_>, target: &str) -> Option<String> {
+    for attr in e.attributes().flatten() {
+        if attr.key.as_ref() == target || attr.key.local_name().as_ref() == target {
+            return Some(attr.value.as_ref().to_string());
+        }
+    }
+    None
+}
+
+fn push_general_ref(out: &mut String, e: &quick_xml::events::BytesRef<'_>) {
+    if let Ok(Some(ch)) = e.resolve_char_ref() {
+        out.push(ch);
+    } else {
+        match e.as_ref() {
+            "amp" => out.push('&'),
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            _ => {}
+        }
+    }
+}
+
+fn extract_docx(bytes: &[u8]) -> Result<Vec<Page>> {
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).context("opening .docx zip")?;
+    let Some(xml) = read_zip_entry(&mut archive, "word/document.xml")? else {
+        bail!("missing word/document.xml");
+    };
+    let text = parse_docx_xml(&xml)?;
+    Ok(vec![Page { page: 0, text }])
+}
+
+fn parse_docx_xml(xml: &str) -> Result<String> {
+    let mut reader = XmlReader::from_str(xml);
+    reader.config_mut().trim_text(false);
+
+    let mut out = String::new();
+    let mut in_table: usize = 0;
+    let mut in_row = false;
+    let mut in_cell = false;
+    let mut in_para = false;
+    let mut in_text = false;
+    let mut para_buf = String::new();
+    let mut heading_lvl: Option<usize> = None;
+    let mut cell_buf = String::new();
+    let mut row_cells: Vec<String> = Vec::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => match e.local_name().as_ref() {
+                "tbl" => in_table += 1,
+                "tr" if in_table == 1 => {
+                    in_row = true;
+                    row_cells.clear();
+                }
+                "tc" if in_table == 1 && in_row => {
+                    in_cell = true;
+                    cell_buf.clear();
+                }
+                "p" => {
+                    in_para = true;
+                    para_buf.clear();
+                    heading_lvl = None;
+                }
+                "pStyle" if in_para && in_table == 0 => {
+                    if let Some(val) = attr_value(&e, "val") {
+                        heading_lvl = heading_level_from_style(&val);
+                    }
+                }
+                "t" if in_para => in_text = true,
+                "tab" if in_para => para_buf.push('\t'),
+                "br" | "cr" if in_para => para_buf.push('\n'),
+                _ => {}
+            },
+            Ok(Event::Empty(e)) => match e.local_name().as_ref() {
+                "pStyle" if in_para && in_table == 0 => {
+                    if let Some(val) = attr_value(&e, "val") {
+                        heading_lvl = heading_level_from_style(&val);
+                    }
+                }
+                "tab" if in_para => para_buf.push('\t'),
+                "br" | "cr" if in_para => para_buf.push('\n'),
+                _ => {}
+            },
+            Ok(Event::Text(e)) if in_text => {
+                para_buf.push_str(e.as_ref());
+            }
+            Ok(Event::GeneralRef(e)) if in_text => push_general_ref(&mut para_buf, &e),
+            Ok(Event::End(e)) => match e.local_name().as_ref() {
+                "t" => in_text = false,
+                "p" if in_para => {
+                    in_para = false;
+                    let trimmed = para_buf.trim();
+                    if !trimmed.is_empty() {
+                        if in_cell {
+                            if !cell_buf.is_empty() {
+                                cell_buf.push(' ');
+                            }
+                            cell_buf.push_str(trimmed);
+                        } else if let Some(lvl) = heading_lvl {
+                            for _ in 0..lvl {
+                                out.push('#');
+                            }
+                            out.push(' ');
+                            out.push_str(trimmed);
+                            out.push('\n');
+                        } else {
+                            out.push_str(trimmed);
+                            out.push('\n');
+                        }
+                    }
+                    if out.len() > MAX_CHARS {
+                        bail!("extracted text limit exceeded");
+                    }
+                }
+                "tc" if in_table == 1 && in_cell => {
+                    in_cell = false;
+                    row_cells.push(cell_buf.trim().to_string());
+                }
+                "tr" if in_table == 1 && in_row => {
+                    in_row = false;
+                    if row_cells.iter().any(|c| !c.is_empty()) {
+                        out.push_str(&row_cells.join(" | "));
+                        out.push('\n');
+                        if out.len() > MAX_CHARS {
+                            bail!("extracted text limit exceeded");
+                        }
+                    }
+                }
+                "tbl" => in_table = in_table.saturating_sub(1),
+                _ => {}
+            },
+            Ok(Event::Eof) => break,
+            Err(e) => bail!("XML parse error in docx: {e}"),
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+fn extract_pptx(bytes: &[u8]) -> Result<Vec<Page>> {
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).context("opening .pptx zip")?;
+    let mut slides: Vec<(u32, String)> = Vec::new();
+    for i in 0..archive.len() {
+        let Some(Ok(name)) = archive.name_for_index(i) else {
+            continue;
+        };
+        let name = name.into_owned();
+        if let Some(rest) = name
+            .strip_prefix("ppt/slides/slide")
+            .and_then(|s| s.strip_suffix(".xml"))
+            && let Ok(num) = rest.parse::<u32>()
+        {
+            slides.push((num, name));
+        }
+    }
+    slides.sort_by_key(|(n, _)| *n);
+    if slides.len() > MAX_PAGES {
+        bail!("presentation exceeds {MAX_PAGES} slides");
+    }
+
+    let mut pages = Vec::with_capacity(slides.len());
+    let mut total = 0usize;
+    for (num, path) in slides {
+        let Some(xml) = read_zip_entry(&mut archive, &path)? else {
+            continue;
+        };
+        let mut text = parse_pptx_xml(&xml, true)?;
+        let notes_path = format!("ppt/notesSlides/notesSlide{num}.xml");
+        if let Some(notes_xml) = read_zip_entry(&mut archive, &notes_path)? {
+            let notes = parse_pptx_xml(&notes_xml, false)?;
+            if !notes.trim().is_empty() {
+                text.push_str("\n[Notes]\n");
+                text.push_str(notes.trim());
+                text.push('\n');
+            }
+        }
+        total += text.len();
+        if total > MAX_CHARS {
+            bail!("extracted text limit exceeded");
+        }
+        pages.push(Page {
+            page: i64::from(num),
+            text,
+        });
+    }
+    Ok(pages)
+}
+
+fn parse_pptx_xml(xml: &str, emit_headings: bool) -> Result<String> {
+    let mut reader = XmlReader::from_str(xml);
+    reader.config_mut().trim_text(false);
+
+    let mut out = String::new();
+    let mut in_table: usize = 0;
+    let mut in_row = false;
+    let mut in_cell = false;
+    let mut in_shape = false;
+    let mut shape_heading_lvl: Option<usize> = None;
+    let mut shape_emitted_heading = false;
+    let mut in_para = false;
+    let mut in_text = false;
+    let mut para_buf = String::new();
+    let mut cell_buf = String::new();
+    let mut row_cells: Vec<String> = Vec::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => match e.local_name().as_ref() {
+                "sp" => {
+                    in_shape = true;
+                    shape_heading_lvl = None;
+                    shape_emitted_heading = false;
+                }
+                "ph" if in_shape && emit_headings => {
+                    if let Some(t) = attr_value(&e, "type") {
+                        shape_heading_lvl = match t.as_str() {
+                            "title" | "ctrTitle" => Some(1),
+                            "subTitle" => Some(2),
+                            _ => None,
+                        };
+                    }
+                }
+                "tbl" => in_table += 1,
+                "tr" if in_table == 1 => {
+                    in_row = true;
+                    row_cells.clear();
+                }
+                "tc" if in_table == 1 && in_row => {
+                    in_cell = true;
+                    cell_buf.clear();
+                }
+                "p" => {
+                    in_para = true;
+                    para_buf.clear();
+                }
+                "t" if in_para => in_text = true,
+                "br" if in_para => para_buf.push('\n'),
+                _ => {}
+            },
+            Ok(Event::Empty(e)) => match e.local_name().as_ref() {
+                "ph" if in_shape && emit_headings => {
+                    if let Some(t) = attr_value(&e, "type") {
+                        shape_heading_lvl = match t.as_str() {
+                            "title" | "ctrTitle" => Some(1),
+                            "subTitle" => Some(2),
+                            _ => None,
+                        };
+                    }
+                }
+                "br" if in_para => para_buf.push('\n'),
+                _ => {}
+            },
+            Ok(Event::Text(e)) if in_text => {
+                para_buf.push_str(e.as_ref());
+            }
+            Ok(Event::GeneralRef(e)) if in_text => push_general_ref(&mut para_buf, &e),
+            Ok(Event::End(e)) => match e.local_name().as_ref() {
+                "t" => in_text = false,
+                "p" if in_para => {
+                    in_para = false;
+                    let trimmed = para_buf.trim();
+                    if !trimmed.is_empty() {
+                        if in_cell {
+                            if !cell_buf.is_empty() {
+                                cell_buf.push(' ');
+                            }
+                            cell_buf.push_str(trimmed);
+                        } else if !shape_emitted_heading && let Some(lvl) = shape_heading_lvl {
+                            shape_emitted_heading = true;
+                            for _ in 0..lvl {
+                                out.push('#');
+                            }
+                            out.push(' ');
+                            out.push_str(trimmed);
+                            out.push('\n');
+                        } else {
+                            out.push_str(trimmed);
+                            out.push('\n');
+                        }
+                    }
+                    if out.len() > MAX_CHARS {
+                        bail!("extracted text limit exceeded");
+                    }
+                }
+                "tc" if in_table == 1 && in_cell => {
+                    in_cell = false;
+                    row_cells.push(cell_buf.trim().to_string());
+                }
+                "tr" if in_table == 1 && in_row => {
+                    in_row = false;
+                    if row_cells.iter().any(|c| !c.is_empty()) {
+                        out.push_str(&row_cells.join(" | "));
+                        out.push('\n');
+                        if out.len() > MAX_CHARS {
+                            bail!("extracted text limit exceeded");
+                        }
+                    }
+                }
+                "tbl" => in_table = in_table.saturating_sub(1),
+                "sp" => {
+                    in_shape = false;
+                    shape_heading_lvl = None;
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) => break,
+            Err(e) => bail!("XML parse error in pptx: {e}"),
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+fn format_cell(cell: &Data) -> String {
+    match cell {
+        Data::Empty => String::new(),
+        Data::String(s) => s.trim().to_string(),
+        Data::Float(f) => {
+            if f.fract() == 0.0 && f.abs() < 1e15 {
+                format!("{}", *f as i64)
+            } else {
+                format!("{f}")
+            }
+        }
+        Data::Int(i) => i.to_string(),
+        Data::Bool(b) => b.to_string(),
+        Data::DateTime(dt) => format!("{dt}"),
+        Data::DateTimeIso(s) | Data::DurationIso(s) => s.trim().to_string(),
+        Data::Error(e) => format!("{e}"),
+    }
+}
+
+fn extract_spreadsheet(bytes: &[u8]) -> Result<Vec<Page>> {
+    let mut workbook =
+        open_workbook_auto_from_rs(Cursor::new(bytes)).context("opening spreadsheet workbook")?;
+    let names = workbook.sheet_names();
+    if names.len() > MAX_PAGES {
+        bail!("workbook exceeds {MAX_PAGES} sheets");
+    }
+
+    let mut pages = Vec::with_capacity(names.len());
+    let mut total = 0usize;
+    for (idx, name) in names.iter().enumerate() {
+        let range = workbook
+            .worksheet_range(name)
+            .with_context(|| format!("reading sheet {name}"))?;
+        let mut text = format!("# {name}\n");
+        let mut has_data = false;
+        for row in range.rows() {
+            let mut cells: Vec<String> = row.iter().map(format_cell).collect();
+            while cells.last().is_some_and(|c| c.is_empty()) {
+                cells.pop();
+            }
+            if cells.iter().any(|c| !c.is_empty()) {
+                has_data = true;
+                text.push_str(&cells.join(" | "));
+                text.push('\n');
+                if total + text.len() > MAX_CHARS {
+                    bail!("extracted text limit exceeded");
+                }
+            }
+        }
+        if !has_data {
+            text.clear();
+        }
+        total += text.len();
+        if total > MAX_CHARS {
+            bail!("extracted text limit exceeded");
+        }
+        pages.push(Page {
+            page: (idx + 1) as i64,
+            text,
+        });
+    }
+    Ok(pages)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    fn build_zip(entries: &[(&str, &str)]) -> Vec<u8> {
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            let opts = SimpleFileOptions::default();
+            for (name, content) in entries {
+                zw.start_file(*name, opts).unwrap();
+                zw.write_all(content.as_bytes()).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    pub(crate) fn sample_docx_bytes() -> Vec<u8> {
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+      <w:r><w:t>Architecture &amp; Sécurité</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Heading2"/></w:pPr>
+      <w:r><w:t>Résumé exécutif</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t>Évaluation complète : à bientôt, œuvre, garçon, Noël, déjà vu.</w:t></w:r>
+    </w:p>
+    <w:tbl>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>Composant</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Latence p95</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>Tantivy</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>3.0 ms</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+  </w:body>
+</w:document>"#;
+        build_zip(&[("word/document.xml", doc_xml)])
+    }
+
+    pub(crate) fn sample_pptx_bytes() -> Vec<u8> {
+        let slide1 = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="ctrTitle"/></p:nvPr></p:nvSpPr>
+      <p:txBody><a:p><a:r><a:t>Présentation Produit</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="3" name="Body"/><p:cNvSpPr/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr>
+      <p:txBody><a:p><a:r><a:t>Déploiement local sans dépendance Python.</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+    <p:graphicFrame><a:graphic><a:graphicData><a:tbl>
+      <a:tr>
+        <a:tc><a:txBody><a:p><a:r><a:t>Format</a:t></a:r></a:p></a:txBody></a:tc>
+        <a:tc><a:txBody><a:p><a:r><a:t>Moteur</a:t></a:r></a:p></a:txBody></a:tc>
+      </a:tr>
+      <a:tr>
+        <a:tc><a:txBody><a:p><a:r><a:t>PPTX</a:t></a:r></a:p></a:txBody></a:tc>
+        <a:tc><a:txBody><a:p><a:r><a:t>quick-xml</a:t></a:r></a:p></a:txBody></a:tc>
+      </a:tr>
+    </a:tbl></a:graphicData></a:graphic></p:graphicFrame>
+  </p:spTree></p:cSld>
+</p:sld>"#;
+        let notes1 = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:notes xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Note orateur : vérifier les accents français.</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld>
+</p:notes>"#;
+        let slide2 = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+      <p:txBody><a:p><a:r><a:t>Résultats Clés</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="3" name="Body"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+      <p:txBody><a:p><a:r><a:t>Fidélité supérieure à 99%.</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+  </p:spTree></p:cSld>
+</p:sld>"#;
+        build_zip(&[
+            ("ppt/slides/slide1.xml", slide1),
+            ("ppt/notesSlides/notesSlide1.xml", notes1),
+            ("ppt/slides/slide2.xml", slide2),
+        ])
+    }
+
+    pub(crate) fn sample_xlsx_bytes() -> Vec<u8> {
+        let content_types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>
+</Types>"#;
+        let root_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#;
+        let wb_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>
+</Relationships>"#;
+        let workbook = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="Résumé" sheetId="1" r:id="rId1"/>
+    <sheet name="Données" sheetId="2" r:id="rId2"/>
+  </sheets>
+</workbook>"#;
+        let shared = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="4" uniqueCount="4">
+  <si><t>Critère</t></si>
+  <si><t>Score</t></si>
+  <si><t>Précision FR</t></si>
+  <si><t>Latence</t></si>
+</sst>"#;
+        let sheet1 = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>
+    <row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>0.995</v></c></row>
+  </sheetData>
+</worksheet>"#;
+        let sheet2 = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" t="s"><v>3</v></c><c r="B1"><v>42</v></c></row>
+  </sheetData>
+</worksheet>"#;
+        build_zip(&[
+            ("[Content_Types].xml", content_types),
+            ("_rels/.rels", root_rels),
+            ("xl/_rels/workbook.xml.rels", wb_rels),
+            ("xl/workbook.xml", workbook),
+            ("xl/sharedStrings.xml", shared),
+            ("xl/worksheets/sheet1.xml", sheet1),
+            ("xl/worksheets/sheet2.xml", sheet2),
+        ])
+    }
+
+    #[test]
+    fn docx_preserves_headings_tables_and_french_utf8() {
+        let ex = crate::extract::extract(&sample_docx_bytes(), "docx").unwrap();
+        assert_eq!(ex.status, "indexed");
+        assert!(ex.extractor.starts_with(OFFICE_EXTRACTOR));
+        assert_eq!(ex.pages.len(), 1);
+        let text = &ex.pages[0].text;
+        assert!(text.contains("# Architecture & Sécurité"));
+        assert!(text.contains("## Résumé exécutif"));
+        assert!(text.contains("Évaluation complète : à bientôt, œuvre, garçon, Noël, déjà vu."));
+        assert!(text.contains("Composant | Latence p95"));
+        assert!(text.contains("Tantivy | 3.0 ms"));
+        assert!(!text.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn pptx_preserves_slides_titles_tables_and_notes() {
+        let ex = crate::extract::extract(&sample_pptx_bytes(), "pptx").unwrap();
+        assert_eq!(ex.status, "indexed");
+        assert_eq!(ex.pages.len(), 2);
+        assert_eq!(ex.pages[0].page, 1);
+        assert!(ex.pages[0].text.contains("# Présentation Produit"));
+        assert!(ex.pages[0].text.contains("Format | Moteur"));
+        assert!(ex.pages[0].text.contains("PPTX | quick-xml"));
+        assert!(ex.pages[0].text.contains("[Notes]"));
+        assert!(ex.pages[0].text.contains("vérifier les accents français."));
+        assert_eq!(ex.pages[1].page, 2);
+        assert!(ex.pages[1].text.contains("# Résultats Clés"));
+        assert!(ex.pages[1].text.contains("Fidélité supérieure à 99%."));
+    }
+
+    #[test]
+    fn xlsx_preserves_sheets_rows_and_french_utf8() {
+        let ex = crate::extract::extract(&sample_xlsx_bytes(), "xlsx").unwrap();
+        assert_eq!(ex.status, "indexed");
+        assert_eq!(ex.pages.len(), 2);
+        assert_eq!(ex.pages[0].page, 1);
+        assert!(ex.pages[0].text.contains("# Résumé"));
+        assert!(ex.pages[0].text.contains("Critère | Score"));
+        assert!(ex.pages[0].text.contains("Précision FR | 0.995"));
+        assert_eq!(ex.pages[1].page, 2);
+        assert!(ex.pages[1].text.contains("# Données"));
+        assert!(ex.pages[1].text.contains("Latence | 42"));
+    }
+
+    #[test]
+    fn empty_docx_reports_empty_status() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body/></w:document>"#;
+        let bytes = build_zip(&[("word/document.xml", xml)]);
+        let ex = crate::extract::extract(&bytes, "docx").unwrap();
+        assert_eq!(ex.status, "empty");
+    }
+
+    #[test]
+    fn office_indexing_runs_end_to_end_without_python() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("docs");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("note.docx"), sample_docx_bytes()).unwrap();
+        std::fs::write(root.join("deck.pptx"), sample_pptx_bytes()).unwrap();
+        std::fs::write(root.join("sheet.xlsx"), sample_xlsx_bytes()).unwrap();
+
+        let mut db = footnote_search::store::open(&dir.path().join("lib.db"), true).unwrap();
+        let res = crate::index(
+            &mut db,
+            &root,
+            std::slice::from_ref(&root),
+            100,
+            100,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(res["indexed"], 3);
+        assert_eq!(res["failed"], 0);
+
+        let count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM chunks WHERE text LIKE '%Tantivy%' OR text LIKE '%quick-xml%' OR text LIKE '%0.995%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            count >= 3,
+            "expected chunks from all 3 Office files, got {count}"
+        );
+    }
+
+    #[test]
+    fn docx_nested_table_preserves_outer_cells() {
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:tbl>
+      <w:tr>
+        <w:tc>
+          <w:p><w:r><w:t>Outer1</w:t></w:r></w:p>
+          <w:tbl><w:tr><w:tc><w:p><w:r><w:t>NestedCell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+        </w:tc>
+        <w:tc><w:p><w:r><w:t>Outer2</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+  </w:body>
+</w:document>"#;
+        let bytes = build_zip(&[("word/document.xml", doc_xml)]);
+        let ex = crate::extract::extract(&bytes, "docx").unwrap();
+        let text = &ex.pages[0].text;
+        assert!(
+            text.contains("Outer1 NestedCell | Outer2"),
+            "unexpected nested table output: {text:?}"
+        );
+    }
+
+    #[test]
+    fn office_ext_check_is_case_insensitive() {
+        assert!(is_office_ext("DOCX"));
+        assert!(is_office_ext("Xlsx"));
+        let ex = crate::extract::extract(&sample_docx_bytes(), "DOCX").unwrap();
+        assert_eq!(ex.status, "indexed");
+    }
+}

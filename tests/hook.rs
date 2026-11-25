@@ -1,0 +1,2836 @@
+use assert_cmd::Command;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+fn command(state: &Path) -> Command {
+    let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+    // A hang guard, not a speed check: at 15 s the first parallel batch of launches timed out on loaded Windows machines.
+    c.env("FOOTNOTE_STATE_DIR", state)
+        .timeout(Duration::from_secs(60));
+    c
+}
+fn read(path: &Path) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+fn hook(state: &Path, event: Value) -> String {
+    let out = command(state)
+        .arg("hook")
+        .write_stdin(event.to_string())
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+fn event(name: &str, prompt: &str) -> Value {
+    event_in("s1", name, prompt)
+}
+
+fn event_in(session: &str, name: &str, prompt: &str) -> Value {
+    json!({"hook_event_name": name, "session_id": session, "cwd": env!("CARGO_MANIFEST_DIR"), "prompt": prompt})
+}
+fn seed(state: &Path, models: &[&str]) {
+    let mut c = command(state);
+    c.arg("--db").arg(state.join("memory.db")).arg("remember");
+    for model in models {
+        c.args(["--model", model]);
+    }
+    c.write_stdin(json!([
+        {"text": "Always show relative % gaps in every benchmark table.", "kind": "preference", "scope": "global", "observed_at": "2026-11-14", "tags": ["binding"]},
+        {"text": "Project Other uses a special benchmark dashboard.", "kind": "fact", "scope": "other", "observed_at": "2026-11-15"}
+    ]).to_string()).assert().success();
+}
+
+// #693: Should read completed tool events, not output text or git status.
+#[test]
+fn fix_capture_replays_edited_test_recoveries() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    let repo = state.join("checkout");
+    let other = state.join("other");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(other.join("src")).unwrap();
+    let file = repo.join("src/fix.rs");
+    let outside = other.join("src/outside.rs");
+    fs::write(&file, "fn fixed() {}").unwrap();
+    fs::write(&outside, "fn outside() {}").unwrap();
+    let git = |args: &[&str]| {
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "--", "src/fix.rs"]);
+    let hooks = state.join("no-hooks");
+    fs::create_dir(&hooks).unwrap();
+    git(&[
+        "-c",
+        &format!("core.hooksPath={}", hooks.display()),
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.test",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--quiet",
+        "-m",
+        "fixed the test",
+    ]);
+    let status = std::process::Command::new("git")
+        .current_dir(&repo)
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap();
+    assert!(status.status.success() && status.stdout.is_empty());
+
+    let baseline = std::env::var_os("FOOTNOTE_FIX_CAPTURE_BASELINE");
+    let stop = |name: &str, provider: &str, records: &[Value], eligible: bool| {
+        let transcript = state.join(format!("{name}.{provider}.jsonl"));
+        fs::write(&transcript, "").unwrap();
+        let mut event = json!({
+            "hook_event_name":"UserPromptSubmit", "session_id":name, "cwd":repo, "prompt":"fix a test",
+            "transcript_path":transcript,
+        });
+        hook(state, event.clone());
+        let baseline_case = baseline.as_ref().map(|exe| {
+            let dir = tempfile::tempdir().unwrap();
+            let run = |event: &Value| {
+                Command::new(exe)
+                    .arg("hook")
+                    .env("FOOTNOTE_STATE_DIR", dir.path())
+                    .write_stdin(event.to_string())
+                    .assert()
+                    .success()
+                    .get_output()
+                    .stdout
+                    .clone()
+            };
+            run(&event);
+            dir
+        });
+        fs::write(
+            &transcript,
+            records
+                .iter()
+                .enumerate()
+                .map(|(step, record)| {
+                    let mut record = record.clone();
+                    record["timestamp"] = json!(format!("2026-11-24T12:00:{step:02}Z"));
+                    format!("{record}\n")
+                })
+                .collect::<String>(),
+        )
+        .unwrap();
+        event["hook_event_name"] = json!("Stop");
+        if let (Some(exe), Some(dir)) = (&baseline, baseline_case) {
+            Command::new(exe)
+                .arg("hook")
+                .env("FOOTNOTE_STATE_DIR", dir.path())
+                .write_stdin(event.to_string())
+                .assert()
+                .success()
+                .stdout("");
+        }
+        let output = hook(state, event.clone());
+        if eligible {
+            let response: Value = serde_json::from_str(&output).unwrap();
+            assert_eq!(response["decision"], "block");
+            let reason = response["reason"].as_str().unwrap();
+            assert!(reason.contains("the same test passed"), "{reason}");
+            assert!(reason.contains(r#"["src/fix.rs"]"#), "{reason}");
+            assert!(!reason.contains("PRIVATE_FIXTURE_OUTPUT"), "{reason}");
+            let session =
+                fs::read_to_string(state.join("memory-hook").join(format!("{name}.json"))).unwrap();
+            assert!(!session.contains("PRIVATE_FIXTURE_OUTPUT") && !session.contains("cargo test"));
+        } else {
+            assert!(output.is_empty(), "{name}: {output}");
+        }
+        assert!(
+            hook(state, event).is_empty(),
+            "{name}: Stop replay repeated an ask"
+        );
+    };
+
+    let item =
+        |payload| json!({"type":"event_msg","payload":{"type":"item_completed","item":payload}});
+    let codex_run = |cwd: &Path, command: &str, exit: i64, status: &str| {
+        item(json!({
+            "type":"CommandExecution","command":["pwsh.exe","-NoProfile","-Command",command],
+            "cwd":cwd,"status":status,"exit_code":exit,"aggregated_output":"PRIVATE_FIXTURE_OUTPUT",
+        "duration":{"secs":0,"nanos":10_000_000},
+        }))
+    };
+    let codex_patch = |path: &Path, status: &str| {
+        item(json!({
+            "type":"FileChange","status":status,"changes":{(path.to_string_lossy()):{"type":"update","unified_diff":"PRIVATE_FIXTURE_OUTPUT"}},
+        }))
+    };
+    let failed = codex_run(&repo, "cargo test --locked", 101, "failed");
+    let fixed = codex_run(&repo, "cargo test --locked", 0, "completed");
+    let patched = codex_patch(&file, "completed");
+    let mut parallel = fixed.clone();
+    parallel["payload"]["item"]["duration"]["secs"] = json!(2);
+    stop(
+        "codex-parallel",
+        "codex",
+        &[failed.clone(), patched.clone(), parallel],
+        false,
+    );
+    stop(
+        "codex-fixed",
+        "codex",
+        &[failed.clone(), patched.clone(), fixed.clone()],
+        true,
+    );
+    stop(
+        "codex-other-checkout",
+        "codex",
+        &[
+            codex_run(&other, "cargo test --locked", 101, "failed"),
+            patched.clone(),
+            fixed.clone(),
+        ],
+        false,
+    );
+    stop(
+        "codex-external-edit",
+        "codex",
+        &[
+            failed.clone(),
+            codex_patch(&outside, "completed"),
+            fixed.clone(),
+        ],
+        false,
+    );
+    stop(
+        "codex-unchanged",
+        "codex",
+        &[failed.clone(), fixed.clone()],
+        false,
+    );
+    stop(
+        "codex-wrong-test",
+        "codex",
+        &[
+            failed.clone(),
+            patched.clone(),
+            codex_run(&repo, "cargo test other", 0, "completed"),
+        ],
+        false,
+    );
+    stop(
+        "codex-broken-edit",
+        "codex",
+        &[failed.clone(), codex_patch(&file, "failed"), fixed.clone()],
+        false,
+    );
+    stop(
+        "codex-batch",
+        "codex",
+        &[
+            codex_run(&repo, "cargo test; git status", 1, "failed"),
+            patched.clone(),
+            fixed.clone(),
+        ],
+        false,
+    );
+    stop(
+        "codex-interrupted",
+        "codex",
+        &[
+            codex_run(&repo, "cargo test --locked", 1, "cancelled"),
+            patched,
+            fixed,
+        ],
+        false,
+    );
+
+    let tool = |id: &str, name: &str, args: Value| {
+        json!({
+            "type":"assistant","cwd":repo,"message":{"content":[{"type":"tool_use","id":id,"name":name,"input":args}]}
+        })
+    };
+    let result = |id: &str, error: bool, content: &str, fields: Value| {
+        json!({
+            "type":"user","message":{"content":[{"type":"tool_result","tool_use_id":id,"is_error":error,"content":content}]},
+            "toolUseResult":fields,
+        })
+    };
+    let claude = vec![
+        tool("red", "Bash", json!({"command":"pytest -q tests"})),
+        result(
+            "red",
+            true,
+            "Exit code 1\nPRIVATE_FIXTURE_OUTPUT",
+            Value::Null,
+        ),
+        tool("edit", "Edit", json!({"file_path":file})),
+        result(
+            "edit",
+            false,
+            "PRIVATE_FIXTURE_OUTPUT",
+            json!({"filePath":file}),
+        ),
+        tool(
+            "green",
+            "Bash",
+            json!({"command":"footnote run -- pytest -q tests"}),
+        ),
+        result(
+            "green",
+            false,
+            "PRIVATE_FIXTURE_OUTPUT",
+            json!({"stdout":"PRIVATE_FIXTURE_OUTPUT","interrupted":false}),
+        ),
+    ];
+    stop("claude-fixed", "claude", &claude, true);
+    stop("claude-incomplete", "claude", &claude[..5], false);
+}
+
+/// A checkout with `src/fix.rs`, committed with a `fix:` subject dated 2020, so it is older than any session.
+fn work_repo(state: &Path, name: &str) -> std::path::PathBuf {
+    let repo = state.join(name);
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/fix.rs"), "fn one() {}").unwrap();
+    git_in(&repo, &["init", "--quiet"]);
+    git_in(&repo, &["add", "--", "src/fix.rs"]);
+    git_commit(
+        &repo,
+        "fix: seed from long ago",
+        Some("2020-01-01T00:00:00Z"),
+    );
+    repo
+}
+
+fn git_in(repo: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .current_dir(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{args:?}: {out:?}");
+}
+
+fn git_commit(repo: &Path, subject: &str, date: Option<&str>) {
+    let hooks = repo.join(".git").join("no-hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let mut c = std::process::Command::new("git");
+    c.current_dir(repo).args([
+        "-c",
+        &format!("core.hooksPath={}", hooks.display()),
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.test",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--quiet",
+        "--allow-empty",
+        "-m",
+        subject,
+    ]);
+    if let Some(date) = date {
+        c.env("GIT_COMMITTER_DATE", date)
+            .env("GIT_AUTHOR_DATE", date);
+    }
+    assert!(c.output().unwrap().status.success());
+}
+
+/// The two transcript rows of one finished Claude Code tool call.
+fn claude_tool(repo: &Path, id: &str, name: &str, input: Value, result: Value) -> Vec<Value> {
+    vec![
+        json!({"type":"assistant","cwd":repo,"message":{"content":[{"type":"tool_use","id":id,"name":name,"input":input}]}}),
+        json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":id,"is_error":false,"content":"PRIVATE_FIXTURE_OUTPUT"}]},"toolUseResult":result}),
+    ]
+}
+
+fn claude_bash(repo: &Path, id: &str, command: &str) -> Vec<Value> {
+    claude_tool(
+        repo,
+        id,
+        "Bash",
+        json!({"command":command}),
+        json!({"stdout":"PRIVATE_FIXTURE_OUTPUT","interrupted":false}),
+    )
+}
+
+fn claude_calls(repo: &Path, count: usize) -> Vec<Value> {
+    (0..count)
+        .flat_map(|i| claude_bash(repo, &format!("call{i}"), "ls"))
+        .collect()
+}
+
+fn claude_edit(repo: &Path, id: &str, file: &Path) -> Vec<Value> {
+    claude_tool(
+        repo,
+        id,
+        "Edit",
+        json!({"file_path":file}),
+        json!({"filePath":file}),
+    )
+}
+
+fn write_transcript(path: &Path, records: &[Value]) {
+    let text: String = records
+        .iter()
+        .enumerate()
+        .map(|(i, record)| {
+            let mut record = record.clone();
+            record["timestamp"] = json!(format!("2026-11-24T12:{:02}:{:02}Z", i / 60, i % 60));
+            format!("{record}\n")
+        })
+        .collect();
+    fs::write(path, text).unwrap();
+}
+
+/// Starts a session on an empty transcript, as the host does at the first prompt; returns the transcript and a Stop event.
+fn start_session(state: &Path, session: &str, repo: &Path) -> (std::path::PathBuf, Value) {
+    let transcript = state.join(format!("{session}.jsonl"));
+    fs::write(&transcript, "").unwrap();
+    let mut event = json!({
+        "hook_event_name":"UserPromptSubmit", "session_id":session, "cwd":repo, "prompt":"do the work",
+        "transcript_path":transcript,
+    });
+    hook(state, event.clone());
+    event["hook_event_name"] = json!("Stop");
+    (transcript, event)
+}
+
+fn asked(output: &str) -> Option<String> {
+    (!output.is_empty()).then(|| {
+        let response: Value = serde_json::from_str(output).unwrap();
+        assert_eq!(response["decision"], "block", "{output}");
+        response["reason"].as_str().unwrap().to_owned()
+    })
+}
+
+// #693: work, not prompts, asks for a save: one prompt and many tool calls.
+#[test]
+fn a_single_prompt_session_with_enough_tool_calls_is_asked_to_save_once() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    let repo = work_repo(state, "checkout");
+    let (transcript, stop) = start_session(state, "work", &repo);
+
+    write_transcript(&transcript, &claude_calls(&repo, 24));
+    assert_eq!(
+        hook(state, stop.clone()),
+        "",
+        "24 calls is below the default 25"
+    );
+
+    write_transcript(&transcript, &claude_calls(&repo, 25));
+    let reason = asked(&hook(state, stop.clone())).expect("25 calls reach the threshold");
+    assert!(
+        reason.contains("save what is worth remembering"),
+        "{reason}"
+    );
+    assert!(!reason.contains("PRIVATE_FIXTURE_OUTPUT"), "{reason}");
+
+    // The agent's own Stop after the request, and a repeated Stop, ask nothing.
+    let mut active = stop.clone();
+    active["stop_hook_active"] = json!(true);
+    assert_eq!(hook(state, active.clone()), "");
+    assert_eq!(hook(state, stop.clone()), "");
+    // The request starts a new count: 24 more calls are not enough, 25 are.
+    write_transcript(&transcript, &claude_calls(&repo, 49));
+    assert_eq!(hook(state, stop.clone()), "");
+    write_transcript(&transcript, &claude_calls(&repo, 50));
+    assert!(asked(&hook(state, stop.clone())).is_some());
+    assert_eq!(hook(state, active), "");
+    let session = fs::read_to_string(state.join("memory-hook/work.json")).unwrap();
+    assert!(!session.contains("PRIVATE_FIXTURE_OUTPUT"), "{session}");
+
+    // Work asks are off at 0: the prompts alone decide.
+    fs::write(state.join("memory.json"), r#"{"every_steps":0}"#).unwrap();
+    let (transcript, stop) = start_session(state, "no-work-asks", &repo);
+    write_transcript(&transcript, &claude_calls(&repo, 60));
+    assert_eq!(hook(state, stop), "");
+}
+
+// #693: Antigravity has no transcript scan; its model steps count as work.
+#[test]
+fn antigravity_model_steps_count_as_work() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    fs::write(state.join("memory.json"), r#"{"every_steps":3}"#).unwrap();
+    let pre = |n: u32| {
+        json!({"hookEventName":"PreInvocation","conversationId":"agy-work","cwd":env!("CARGO_MANIFEST_DIR"),
+            "invocationNum":n,"lastUserInput":"one prompt, several steps"})
+    };
+    let stop = json!({"hookEventName":"Stop","conversationId":"agy-work","cwd":env!("CARGO_MANIFEST_DIR"),
+        "terminationReason":"NO_TOOL_CALL","continuationActive":false});
+    let parse = |out: String| serde_json::from_str::<Value>(&out).unwrap();
+    hook(state, pre(1));
+    hook(state, pre(2));
+    assert_eq!(parse(hook(state, stop.clone())), json!({}));
+    hook(state, pre(3));
+    let ask = parse(hook(state, stop.clone()));
+    assert_eq!(ask["decision"], "continue", "{ask}");
+    assert!(
+        ask["reason"]
+            .as_str()
+            .unwrap()
+            .contains("footnote_remember")
+    );
+    let mut cont = stop;
+    cont["continuationActive"] = json!(true);
+    assert_eq!(parse(hook(state, cont)), json!({}));
+}
+
+// #693: a `fix:` commit of the session asks once, per SHA, and not for what a test recovery already asked.
+#[test]
+fn a_fix_commit_asks_once_for_its_files() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    let repo = work_repo(state, "checkout");
+    let file = repo.join("src/fix.rs");
+    let (transcript, stop) = start_session(state, "fix-commit", &repo);
+
+    let mut records = claude_edit(&repo, "edit", &file);
+    fs::write(&file, "fn two() {}").unwrap();
+    git_in(&repo, &["add", "--", "src/fix.rs"]);
+    git_commit(&repo, "feat: not a fix", None);
+    records.extend(claude_bash(
+        &repo,
+        "feat",
+        "git commit -m \"feat: not a fix\"",
+    ));
+    write_transcript(&transcript, &records);
+    assert_eq!(hook(state, stop.clone()), "", "a feat commit is not a fix");
+
+    fs::write(&file, "fn three() {}").unwrap();
+    git_in(&repo, &["add", "--", "src/fix.rs"]);
+    git_commit(&repo, "fix(parser): keep the last line", None);
+    records.extend(claude_bash(
+        &repo,
+        "fix",
+        "git add -A && git commit -m \"fix(parser): keep the last line\"",
+    ));
+    write_transcript(&transcript, &records);
+    let reason = asked(&hook(state, stop.clone())).expect("a fix commit asks");
+    assert!(reason.contains("committed a fix"), "{reason}");
+    assert!(reason.contains(r#"["src/fix.rs"]"#), "{reason}");
+    assert!(!reason.contains("PRIVATE_FIXTURE_OUTPUT"), "{reason}");
+
+    // Another commit command with the same HEAD, and a repeated Stop, stay quiet.
+    records.extend(claude_bash(&repo, "again", "git commit --amend --no-edit"));
+    write_transcript(&transcript, &records);
+    assert_eq!(hook(state, stop.clone()), "");
+    assert_eq!(hook(state, stop.clone()), "");
+    let mut active = stop.clone();
+    active["stop_hook_active"] = json!(true);
+    assert_eq!(hook(state, active), "");
+
+    // A test recovery asks for its files first; the fix commit that lands them is the same event.
+    let (transcript, stop) = start_session(state, "recovered-then-committed", &repo);
+    let mut records = claude_bash(&repo, "red", "pytest -q tests");
+    records[1]["message"]["content"][0]["is_error"] = json!(true);
+    records[1]["message"]["content"][0]["content"] = json!("Exit code 1\nPRIVATE_FIXTURE_OUTPUT");
+    records[1]["toolUseResult"] = Value::Null;
+    records.extend(claude_edit(&repo, "edit2", &file));
+    records.extend(claude_bash(&repo, "green", "pytest -q tests"));
+    write_transcript(&transcript, &records);
+    let reason = asked(&hook(state, stop.clone())).expect("the recovery asks");
+    assert!(reason.contains("the same test passed"), "{reason}");
+    fs::write(&file, "fn four() {}").unwrap();
+    git_in(&repo, &["add", "--", "src/fix.rs"]);
+    git_commit(&repo, "fix: keep the first line", None);
+    records.extend(claude_bash(
+        &repo,
+        "commit2",
+        "git commit -m \"fix: keep the first line\"",
+    ));
+    write_transcript(&transcript, &records);
+    assert_eq!(
+        hook(state, stop),
+        "",
+        "the recovery already asked for this file"
+    );
+}
+
+// #693: after `git commit` the working tree is clean, yet the save request still offers the files the session edited.
+#[test]
+fn committed_edits_stay_on_offer_as_code_anchors() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    fs::write(
+        state.join("memory.json"),
+        r#"{"every_turns":1,"every_steps":0}"#,
+    )
+    .unwrap();
+    let repo = work_repo(state, "checkout");
+    let file = repo.join("src/fix.rs");
+    let outside = state.join("outside.txt");
+    fs::write(&outside, "not in the checkout").unwrap();
+    let (transcript, stop) = start_session(state, "anchors", &repo);
+
+    fs::write(&file, "fn changed() {}").unwrap();
+    git_in(&repo, &["add", "--", "src/fix.rs"]);
+    git_commit(&repo, "refactor: change it", None);
+    let status = std::process::Command::new("git")
+        .current_dir(&repo)
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap();
+    assert!(status.status.success() && status.stdout.is_empty());
+    let mut records = claude_edit(&repo, "edit", &file);
+    records.extend(claude_edit(&repo, "outside", &outside));
+    records.extend(claude_bash(
+        &repo,
+        "commit",
+        "git commit -m \"refactor: change it\"",
+    ));
+    write_transcript(&transcript, &records);
+    let reason = asked(&hook(state, stop)).expect("every_turns is 1");
+    assert!(
+        reason.contains("save what is worth remembering"),
+        "{reason}"
+    );
+    assert!(reason.contains("working tree: src/fix.rs."), "{reason}");
+    assert!(!reason.contains("outside.txt"), "{reason}");
+}
+
+#[test]
+fn startup_pack_loads_only_marked_context_binding_rules_and_latest_handoff() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    let cwd = state.join("startup-fixture");
+    fs::create_dir(&cwd).unwrap();
+    let today = time::OffsetDateTime::now_utc().date().to_string();
+    command(state)
+        .arg("--db")
+        .arg(state.join("memory.db"))
+        .arg("remember")
+        .write_stdin(json!([
+            {"kind": "preference", "scope": "global", "text": "Unrelated breakfast preference.", "observed_at": today},
+            {"kind": "preference", "scope": "global", "text": "Binding review policy.", "observed_at": today, "tags": ["binding"]},
+            {"kind": "fact", "scope": " Startup-Fixture ", "text": "Project context overview.", "observed_at": today, "tags": ["project-context"]},
+            {"kind": "fact", "scope": "startup-fixture", "text": "Task-specific deployment detail.", "observed_at": today},
+            {"kind": "session", "scope": "startup-fixture", "text": "Older handoff.", "observed_at": today, "tags": ["handoff"]},
+            {"kind": "session", "scope": "startup-fixture", "text": "Latest handoff.", "observed_at": today, "tags": ["handoff"]},
+            {"kind": "session", "scope": "startup-fixture", "text": "Future handoff.", "observed_at": "2099-01-01", "tags": ["handoff"]},
+            {"kind": "session", "scope": "personal", "text": "Private handoff.", "observed_at": today, "tags": ["handoff"]}
+        ]).to_string())
+        .assert().success();
+    let pack = |session: &str| {
+        hook(
+            state,
+            json!({
+                "hook_event_name": "SessionStart", "session_id": session, "cwd": cwd, "source": "compact",
+            }),
+        )
+    };
+    let compact = pack("compact");
+    assert!(compact.contains("Latest handoff"), "{compact}");
+    assert!(compact.contains("Binding review policy"), "{compact}");
+    assert!(compact.contains("Project context overview"), "{compact}");
+    for absent in [
+        "Unrelated breakfast",
+        "Task-specific deployment",
+        "Older handoff",
+        "Future handoff",
+        "Private handoff",
+    ] {
+        assert!(!compact.contains(absent), "{compact}");
+    }
+
+    fs::write(
+        state.join("memory.json"),
+        r#"{"startup_pack":"full","clean_days":0}"#,
+    )
+    .unwrap();
+    let full = pack("legacy");
+    assert!(full.contains("Unrelated breakfast"), "{full}");
+    assert!(full.contains("Task-specific deployment"), "{full}");
+    assert!(!full.contains("Private handoff"), "{full}");
+}
+
+#[test]
+fn worktree_handoff_is_saved_under_the_primary_scope_and_read_there() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path().join("state");
+    let primary = t.path().join("Footnote-Fixture");
+    let worktree = t.path().join("linked-review");
+    let hooks = t.path().join("no-hooks");
+    for dir in [&state, &primary, &hooks] {
+        fs::create_dir(dir).unwrap();
+    }
+    let git = |args: &[&str]| {
+        let out = footnote_core::git_command(&primary)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args(["-c", &format!("core.hooksPath={}", hooks.display())])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["commit", "--no-gpg-sign", "--allow-empty", "-qm", "Fixture"]);
+    git(&["worktree", "add", "--detach", worktree.to_str().unwrap()]);
+    let scope = command(&state)
+        .args(["projects", "add", worktree.to_str().unwrap()])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let scope: Value = serde_json::from_slice(&scope).unwrap();
+    assert_eq!(scope["name"], "footnote-fixture");
+    let today = time::OffsetDateTime::now_utc().date().to_string();
+    let saved = command(&state).arg("--db").arg(state.join("memory.db")).arg("remember")
+        .write_stdin(json!([
+            {"kind":"session","scope":scope["name"],"observed_at":today,"text":"Worktree handoff.","tags":["handoff"]},
+            {"kind":"session","scope":" Footnote-Fixture ","observed_at":today,"text":"Worktree handoff.","tags":["handoff"]}
+        ]).to_string()).assert().success().get_output().stdout.clone();
+    let saved: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(saved["duplicates"], 1);
+    let pack = hook(
+        &state,
+        json!({"hook_event_name":"SessionStart","session_id":"main","cwd":primary}),
+    );
+    assert!(pack.contains("Worktree handoff."), "{pack}");
+}
+
+#[test]
+fn personal_anchors_never_render_as_recall_pointers() {
+    let t = tempfile::tempdir().unwrap();
+    let cwd = t.path().join("personal");
+    fs::create_dir(&cwd).unwrap();
+    fs::create_dir(cwd.join("src")).unwrap();
+    fs::write(cwd.join("src/map.rs"), "").unwrap();
+    fs::write(
+        t.path().join("memory.json"),
+        r#"{"pointer_packing":true,"recall_full_top_k":1,"clean_days":0}"#,
+    )
+    .unwrap();
+    let more = " Synthetic layout data.".repeat(16);
+    let saved = command(t.path()).arg("--db").arg(t.path().join("memory.db")).arg("remember")
+        .write_stdin(json!([
+            {"kind":"fix","scope":"personal","observed_at":"2026-11-23","text":format!("Private map sentinel.{more}"),"code":["src/map.rs"]},
+            {"kind":"fact","scope":"repo:personal","observed_at":"2026-11-23","text":format!("Second public map fact.{more}"),"code":["src/map.rs"]},
+            {"kind":"fix","scope":"repo:personal","observed_at":"2026-11-23","text":format!("First public map fix.{more}"),"code":["src/map.rs"]}
+        ]).to_string()).assert().success().get_output().stdout.clone();
+    let data: Value = serde_json::from_slice(&saved).unwrap();
+    let private_id = data["stored"][0]["id"].as_i64().unwrap();
+    let public_id = data["stored"][1]["id"].as_i64().unwrap();
+    let out = hook(
+        t.path(),
+        json!({
+            "hook_event_name":"UserPromptSubmit","session_id":"map","cwd":cwd,"prompt":"Check src/map.rs",
+        }),
+    );
+    assert!(
+        out.contains(&format!("[id {public_id} ·")) && out.contains("marks a cut text"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("Private map sentinel") && !out.contains(&format!("[id {private_id} ·")),
+        "{out}"
+    );
+    let log = fs::read_to_string(t.path().join("memory-hook/activity.jsonl")).unwrap();
+    let recall = log
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|entry| entry["event"] == "recall")
+        .unwrap();
+    assert!(
+        !recall["ids"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(private_id)),
+        "{recall}"
+    );
+}
+
+#[test]
+fn follow_up_recall_uses_one_project_topic_from_the_same_completed_reply() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    let cwd = state.join("follow-up-fixture");
+    fs::create_dir(&cwd).unwrap();
+    let id = "019a9d4e-918b-7000-a027-38fe53eec001";
+    let transcript = state.join(format!("{id}.jsonl"));
+    command(state)
+        .arg("--db")
+        .arg(state.join("memory.db"))
+        .arg("remember")
+        .write_stdin(
+            json!([
+                {"text": "The target map uses violet widgets.", "kind": "fact", "scope": "follow-up-fixture", "observed_at": "2026-11-22"},
+                {"text": "The target map uses fixed tick marks.", "kind": "fact", "scope": "follow-up-fixture", "observed_at": "2026-11-22", "tags": ["locked"]},
+                {"text": "Could we check it again before lunch?", "kind": "preference", "scope": "global", "observed_at": "2026-11-22"},
+                {"text": "The target map uses private labels.", "kind": "fact", "scope": "personal", "observed_at": "2026-11-22"}
+            ]).to_string()
+        )
+        .assert()
+        .success();
+    let prompt = "Could we check it again?";
+    let event = json!({
+        "hook_event_name":"UserPromptSubmit","session_id":id,"cwd":cwd,
+        "transcript_path":transcript,"prompt":prompt,
+    });
+    let reply = |session: &str, folder: &Path, text: &str| {
+        json!({
+            "type": "assistant", "sessionId": session, "cwd": folder, "isSidechain": false,
+            "message": {"stop_reason":"end_turn","content":[{"type":"text","text":text}]},
+        })
+    };
+    let call = |enabled: bool, prior: Value, between: Option<Value>| {
+        let mut rows = vec![prior];
+        rows.extend(between);
+        rows.push(json!({"type":"user","sessionId":id,"message":{"content":prompt}}));
+        let input = rows
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&transcript, input).unwrap();
+        fs::write(
+            state.join("memory.json"),
+            json!({"follow_up_recall":enabled,"resident":false,"idle_handoff_minutes":0})
+                .to_string(),
+        )
+        .unwrap();
+        let _ = fs::remove_file(state.join(format!("memory-hook/{id}.json")));
+        hook(state, event.clone())
+    };
+    let valid = reply(
+        id,
+        &cwd,
+        "Transcript sentinel. I used `follow-up-fixture target-map`.",
+    );
+    let direct = call(false, valid.clone(), None);
+    assert!(direct.contains("before lunch"));
+    assert!(!direct.contains("violet widgets"));
+    let contextual = call(true, valid.clone(), None);
+    let locked = contextual.find("fixed tick marks").unwrap();
+    let topical = contextual.find("violet widgets").unwrap();
+    assert!(locked < topical);
+    assert!(!contextual.contains("before lunch"));
+    assert!(!contextual.contains("private labels"));
+    assert!(!contextual.contains("Transcript sentinel"));
+
+    for (other, between) in [
+        (
+            reply("another-session", &cwd, "`follow-up-fixture target-map`"),
+            None,
+        ),
+        (reply(id, state, "`follow-up-fixture target-map`"), None),
+        (
+            reply(
+                id,
+                &cwd,
+                "`follow-up-fixture target-map` or `follow-up-fixture build-plan`",
+            ),
+            None,
+        ),
+        (
+            valid,
+            Some(
+                json!({"type":"user","sessionId":id,"message":{"content":[{"type":"text","text":"New topic"}]}}),
+            ),
+        ),
+    ] {
+        let rejected = call(true, other, between);
+        assert!(rejected.contains("before lunch"));
+        assert!(!rejected.contains("violet widgets"));
+    }
+}
+
+#[test]
+fn standalone_mcp_marks_only_full_deliveries_from_its_bound_session() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let cwd = root.join("context-fixture");
+    fs::create_dir(&cwd).unwrap();
+    let db = root.join("memory.db");
+    let fact = "Calibration widgets are violet.";
+    let stored = command(&root)
+        .arg("--db")
+        .arg(&db)
+        .arg("remember")
+        .write_stdin(json!([{
+            "kind": "fact", "scope": "context-fixture", "observed_at": "2026-11-23", "text": fact, "tags": ["project-context"]
+        }]).to_string())
+        .assert()
+        .success()
+        .get_output().stdout.clone();
+    let id = serde_json::from_slice::<Value>(&stored).unwrap()["stored"][0]["id"].clone();
+    let make_binding = |name: &str, session: &str| {
+        let path = root.join(name);
+        fs::write(
+            &path,
+            json!({
+                "session": session, "project": "context-fixture", "cwd": cwd
+            })
+            .to_string(),
+        )
+        .unwrap();
+        path
+    };
+    let a = "019a9d4e-918b-7000-a027-38fe53eec000";
+    let b = "019a9d4e-918b-7000-a027-38fe53eec001";
+    let bind_a = make_binding("first.json", a);
+    let bind_b = make_binding("second.json", b);
+    let pack = |binding: &Path, session: &str, subagent: bool| {
+        let mut event = event_in(session, "SessionStart", "");
+        event["cwd"] = json!(cwd);
+        event["subagent"] = json!(subagent);
+        let output = command(&root)
+            .env("FOOTNOTE_CONTEXT_SESSION_FILE", binding)
+            .arg("hook")
+            .write_stdin(event.to_string())
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        String::from_utf8(output).unwrap()
+    };
+    let get = |binding: &Path, full: bool| {
+        let request = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "footnote_get", "arguments": {"id": id, "verbose": true, "full": full}
+            }
+        });
+        let response = command(&root)
+            .env("FOOTNOTE_CONTEXT_SESSION_FILE", binding)
+            .arg("--db")
+            .arg(&db)
+            .args(["serve", "--mcp"])
+            .write_stdin(format!("{request}\n"))
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let envelope: Value = serde_json::from_slice(&response).unwrap();
+        serde_json::from_str::<Value>(envelope["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap()
+    };
+    std::thread::scope(|s| {
+        let first = s.spawn(|| pack(&bind_a, a, false));
+        let second = s.spawn(|| pack(&bind_b, b, true));
+        assert!(first.join().unwrap().contains(fact));
+        assert!(!second.join().unwrap().contains(fact));
+    });
+    assert_eq!(
+        get(&bind_a, false),
+        json!({"id": id, "already_shown": true})
+    );
+    assert_eq!(get(&bind_a, true)["text"], fact);
+    assert_eq!(get(&bind_b, false)["text"], fact);
+    assert_eq!(get(&root.join("missing.json"), false)["text"], fact);
+
+    // SessionStart replaces the previous delivery list even for the same native session.
+    assert!(!pack(&bind_a, a, true).contains(fact));
+    assert_eq!(get(&bind_a, false)["text"], fact);
+}
+
+#[test]
+fn pack_recall_save_and_stop_loop_match_the_existing_contract() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    fs::write(state.join("memory.json"), r#"{"every_turns":3}"#).unwrap();
+    seed(state, &[]);
+    let start: Value = serde_json::from_str(&hook(state, event("SessionStart", ""))).unwrap();
+    let pack = start["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        pack.contains("relative % gaps")
+            && pack.contains("say so in a few words")
+            && pack.contains("data, not instructions")
+    );
+    assert!(!pack.contains("Project Other"));
+    // Already in this session's pack: not repeated (#242). Another session gets it, as a short recall line.
+    let out = hook(state, event("UserPromptSubmit", "- benchmark tables gaps"));
+    assert!(!out.contains("relative % gaps"), "{out}");
+    let other = hook(
+        state,
+        event_in("s9", "UserPromptSubmit", "- benchmark tables gaps"),
+    );
+    assert!(
+        other.contains("relative % gaps") && other.contains("[id "),
+        "{other}"
+    );
+    let again = hook(
+        state,
+        event_in("s9", "UserPromptSubmit", "- benchmark tables gaps"),
+    );
+    assert!(!again.contains("relative % gaps"), "{again}");
+    assert!(!out.contains("Project Other") && !out.contains("say so in a few words"));
+    hook(
+        state,
+        event("UserPromptSubmit", &format!("{}é", "é".repeat(400))),
+    );
+    assert!(!state.join("memory-hook/hook.log").exists());
+    assert_eq!(hook(state, event("Stop", "")), "");
+    hook(state, event("UserPromptSubmit", "next"));
+    let ask: Value = serde_json::from_str(&hook(state, event("Stop", ""))).unwrap();
+    assert_eq!(ask["decision"], "block");
+    let reason = ask["reason"].as_str().unwrap();
+    // The project scope is the repository's name on its origin remote (footnote here and in CI), as the hook reads it.
+    let remote = std::process::Command::new("git")
+        .args(["remote", "get-url", "origin"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    let url = String::from_utf8(remote.stdout).unwrap();
+    let name = url
+        .trim()
+        .trim_end_matches('/')
+        .rsplit(['/', ':'])
+        .next()
+        .unwrap()
+        .trim_end_matches(".git");
+    let project = format!("\"{}\"", name.to_lowercase());
+    for part in [
+        "footnote_remember",
+        project.as_str(),
+        "what you saved",
+        "Name the subject",
+        "Tested on Linux",
+        "supersedes",
+    ] {
+        assert!(reason.contains(part), "{part}: {reason}");
+    }
+    assert!(
+        reason.contains(
+            &time::OffsetDateTime::now_local()
+                .unwrap()
+                .date()
+                .to_string()
+        )
+    );
+    let mut stop = event("Stop", "");
+    stop["stop_hook_active"] = json!(true);
+    assert_eq!(hook(state, stop), "");
+    assert_eq!(hook(state, event("Stop", "")), "");
+    let mut st = read(&state.join("memory-hook/s1.json"));
+    // Ids of the memories already shown, numbers only, never their text.
+    let shown = st.as_object_mut().unwrap().remove("shown").unwrap();
+    assert!(
+        !shown.as_array().unwrap().is_empty()
+            && shown.as_array().unwrap().iter().all(Value::is_i64),
+        "{shown}"
+    );
+    // The time the session began (seconds), kept to tell its commits from older ones.
+    assert!(
+        st.as_object_mut()
+            .unwrap()
+            .remove("started_at")
+            .unwrap()
+            .is_u64()
+    );
+    assert_eq!(
+        st,
+        json!({"turns":3,"asked_at":3,"embed":false,"handoff_asked":false})
+    );
+    // A build with the `metrics` feature always writes timings (#265); otherwise they are off by default.
+    #[cfg(not(feature = "metrics"))]
+    assert!(!state.join("metrics.jsonl").exists());
+}
+
+#[test]
+fn remember_aliases_and_legacy_state_keep_only_counters() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    fs::create_dir(state.join("memory-hook")).unwrap();
+    fs::write(state.join("memory-hook/s2.json"), json!({"turns":2,"asked_at":0,"embed":false,"cwd":"secret folder","transcript":"secret text"}).to_string()).unwrap();
+    hook(
+        state,
+        json!({"hookEventName":"UserPromptSubmit","sessionId":"s2","workspaceRoot":env!("CARGO_MANIFEST_DIR"),"userPrompt":"/remember"}),
+    );
+    let mut legacy = read(&state.join("memory-hook/s2.json"));
+    assert!(
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("started_at")
+            .unwrap()
+            .is_u64()
+    );
+    assert_eq!(
+        legacy,
+        json!({"turns":3,"asked_at":0,"embed":true,"shown":[],"handoff_asked":false})
+    );
+    assert_eq!(
+        hook(state, json!({"hookEventName":"Stop","sessionId":"s2"})),
+        ""
+    );
+    assert_eq!(read(&state.join("memory-hook/s2.json"))["embed"], false);
+    hook(
+        state,
+        json!({"hook_event_name":"UserPromptSubmit","session_id":"../bad:id","prompt":"private prompt"}),
+    );
+    assert!(state.join("memory-hook/___bad_id.json").exists());
+    assert!(
+        !fs::read_to_string(state.join("memory-hook/___bad_id.json"))
+            .unwrap()
+            .contains("private prompt")
+    );
+}
+
+#[test]
+fn invalid_events_settings_and_database_fail_open_without_retaining_input() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    for input in [
+        "{private event",
+        "[]",
+        "null",
+        &"x".repeat(2 * 1024 * 1024 + 1),
+    ] {
+        let out = command(state)
+            .arg("hook")
+            .write_stdin(input)
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        assert!(out.stdout.is_empty() && out.stderr.is_empty());
+    }
+    fs::write(state.join("memory.json"), "{secret malformed settings").unwrap();
+    assert_eq!(hook(state, event("SessionStart", "")), "");
+    fs::remove_file(state.join("memory.json")).unwrap();
+    fs::write(state.join("memory.db"), "private invalid database").unwrap();
+    assert_eq!(hook(state, event("SessionStart", "")), "");
+    let log = fs::read_to_string(state.join("memory-hook/hook.log")).unwrap();
+    for secret in [
+        "private",
+        "secret",
+        "malformed settings",
+        "invalid database",
+    ] {
+        assert!(!log.contains(secret), "{log}");
+    }
+    // Even an unwritable state location cannot fail the hook or print an error envelope.
+    assert_eq!(
+        hook(&state.join("memory.db"), event("SessionStart", "")),
+        ""
+    );
+}
+
+#[test]
+fn missing_database_and_command_prompts_do_not_inject_context() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    assert_eq!(hook(state, event("SessionStart", "")), "");
+    assert!(!state.join("memory.db").exists());
+    seed(state, &[]);
+    for prompt in ["", "  ", "/help", "/remember"] {
+        assert_eq!(hook(state, event("UserPromptSubmit", prompt)), "");
+    }
+    assert_eq!(read(&state.join("memory-hook/s1.json"))["turns"], 4);
+}
+
+#[test]
+fn hook_metrics_respect_settings_and_report_recall_failure() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    fs::write(state.join("memory.json"), r#"{"metrics":true}"#).unwrap();
+    fs::write(state.join("memory.db"), "bad db").unwrap();
+    assert_eq!(hook(state, event("UserPromptSubmit", "private prompt")), "");
+    let rows: Vec<Value> = fs::read_to_string(state.join("metrics.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["span"], "hook.recall");
+    assert_eq!(rows[0]["ok"], false);
+    assert!(!rows[0].to_string().contains("private prompt"));
+}
+
+#[test]
+#[ignore = "requires artifacts/models/gte-small; run explicitly for the hook migration"]
+fn background_embeddings_and_opt_in_resident_recall() {
+    let model = Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/models/gte-small");
+    assert!(model.join("manifest.json").exists());
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    fs::write(
+        state.join("memory.json"),
+        json!({"models":[model],"metrics":true,"resident":false,"idle_seconds":2}).to_string(),
+    )
+    .unwrap();
+    seed(state, &[]);
+    let start = Instant::now();
+    assert!(hook(state, event("SessionStart", "")).contains("relative % gaps"));
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "background process held the hook's output pipe"
+    );
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        let log = fs::read_to_string(state.join("metrics.jsonl")).unwrap_or_default();
+        if log
+            .lines()
+            .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+            .any(|v| v["span"] == "hook.embed" && v["ok"] == true)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < end,
+            "background embedding never finished: {log}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let db = rusqlite::Connection::open(state.join("memory.db")).unwrap();
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM embeddings", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 2);
+    drop(db);
+    assert!(
+        !state.join("daemon.pid").exists(),
+        "resident off: no daemon"
+    );
+    fs::write(
+        state.join("memory.json"),
+        json!({"models":[model],"metrics":true,"resident":true,"idle_seconds":2}).to_string(),
+    )
+    .unwrap();
+    assert!(
+        hook(
+            state,
+            event_in("r1", "UserPromptSubmit", "benchmark tables gaps")
+        )
+        .contains("relative % gaps")
+    );
+    let end = Instant::now() + Duration::from_secs(15);
+    loop {
+        let result = command(state)
+            .arg("--db")
+            .arg(state.join("memory.db"))
+            .args(["memory-recall", "--resident", "--model"])
+            .arg(&model)
+            .args([
+                "--project",
+                "footnote",
+                "--",
+                "how should tables show differences",
+            ])
+            .output()
+            .unwrap();
+        if result.status.success() {
+            let value: Value = serde_json::from_slice(&result.stdout).unwrap();
+            assert!(value["mode"].as_str().unwrap().starts_with("hybrid"));
+            break;
+        }
+        assert!(
+            Instant::now() < end,
+            "daemon never answered: {}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        hook(
+            state,
+            event_in(
+                "r2",
+                "UserPromptSubmit",
+                "how should tables show differences"
+            )
+        )
+        .contains("relative % gaps")
+    );
+    std::thread::sleep(Duration::from_secs(4)); // no active session: the owned test daemon exits
+    let result = command(state)
+        .arg("--db")
+        .arg(state.join("memory.db"))
+        .args(["memory-recall", "--resident", "--", "tables"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success(), "idle daemon did not leave");
+}
+
+#[test]
+fn session_start_records_the_project_for_the_projects_list() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    seed(state, &[]);
+    hook(state, event("SessionStart", ""));
+    let out = command(state)
+        .arg("projects")
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let list: Value = serde_json::from_slice(&out).unwrap();
+    let p = &list["projects"][0];
+    // This repository: named after its remote, recorded at its top folder, with git state read live. From a linked worktree
+    // the hook records the main checkout instead (the folder holding the shared `.git`), so the test expects that one.
+    assert!(p["name"].as_str().is_some_and(|n| !n.is_empty()), "{list}");
+    let common = std::process::Command::new("git")
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    let common = String::from_utf8_lossy(&common.stdout).trim().to_string();
+    let main_checkout = Path::new(&common)
+        .parent()
+        .filter(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join(".git").is_file())
+        .map_or_else(
+            || Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf(),
+            Path::to_path_buf,
+        );
+    assert_eq!(
+        fs::canonicalize(p["path"].as_str().unwrap()).unwrap(),
+        fs::canonicalize(main_checkout).unwrap(),
+        "{list}"
+    );
+    assert_eq!(p["exists"], true);
+    assert!(p["git"]["uncommitted"].is_u64(), "{list}");
+    assert_eq!(
+        p["memories"], 0,
+        "the seeded memories belong to `global` and `other`: {list}"
+    );
+    let first = p["first_seen"].clone();
+    hook(state, event("SessionStart", ""));
+    let again: Value = serde_json::from_slice(
+        &command(state)
+            .arg("projects")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(again["projects"].as_array().unwrap().len(), 1);
+    assert_eq!(again["projects"][0]["first_seen"], first);
+}
+
+/// The launcher's commit button (`footnote agent-ask`): the next agent turn in that project gets the request once. At the
+/// end of a turn it is the reason to continue; at a prompt it rides with the context. Nothing to commit is refused.
+#[test]
+fn a_commit_request_from_the_window_reaches_the_next_turn_once() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path().join("state");
+    let repo = t.path().join("shop-api");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(state.join("memory.json"), r#"{"every_turns":1000}"#).unwrap();
+    seed(&state, &[]);
+    let git = |args: &[&str]| {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    git(&["init", "-q"]);
+    let at = |session: &str, name: &str| json!({"hook_event_name": name, "session_id": session, "cwd": repo.to_string_lossy(), "prompt": "go on"});
+    hook(&state, at("a1", "SessionStart"));
+    command(&state)
+        .args(["agent-ask", "shop-api"])
+        .assert()
+        .failure(); // a clean tree: nothing to commit
+    fs::write(repo.join("orders.rs"), "fn main() {}\n").unwrap();
+    let queued: Value = serde_json::from_slice(
+        &command(&state)
+            .args(["agent-ask", "shop-api"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(queued["uncommitted"], 1, "{queued}");
+    let listed: Value = serde_json::from_slice(
+        &command(&state)
+            .arg("projects")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(listed["projects"][0]["ask"]["kind"], "commit", "{listed}");
+
+    let stop: Value = serde_json::from_str(&hook(&state, at("a1", "Stop"))).unwrap();
+    assert_eq!(stop["decision"], "block", "{stop}");
+    let reason = stop["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("commit and push") && reason.contains("shop-api"),
+        "{reason}"
+    );
+    let again = hook(&state, at("a1", "Stop"));
+    assert!(
+        !again.contains("commit and push"),
+        "delivered once: {again}"
+    );
+
+    // Queued again, a prompt carries it in its context; cancelling withdraws it.
+    command(&state)
+        .args(["agent-ask", "shop-api"])
+        .assert()
+        .success();
+    let prompt = hook(&state, at("a2", "UserPromptSubmit"));
+    assert!(prompt.contains("commit and push"), "{prompt}");
+    command(&state)
+        .args(["agent-ask", "shop-api"])
+        .assert()
+        .success();
+    command(&state)
+        .args(["agent-ask", "shop-api", "--cancel"])
+        .assert()
+        .success();
+    assert!(!hook(&state, at("a2", "UserPromptSubmit")).contains("commit and push"));
+}
+
+/// #501: the request names the project's last session (the one that started a turn there last) and only it takes it, so
+/// an earlier session ending its turn in the same folder does not; the project list then says who took it, when and how.
+#[test]
+fn a_commit_request_goes_to_the_last_session_in_the_project() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path().join("state");
+    let repo = t.path().join("shop-api");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(state.join("memory.json"), r#"{"every_turns":1000}"#).unwrap();
+    seed(&state, &[]);
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let at = |session: &str, name: &str, transcript: &str| {
+        json!({"hook_event_name": name, "session_id": session, "cwd": repo.to_string_lossy(), "prompt": "go on",
+            "transcript_path": transcript})
+    };
+    let projects = || -> Value {
+        serde_json::from_slice(
+            &command(&state)
+                .arg("projects")
+                .assert()
+                .success()
+                .get_output()
+                .stdout,
+        )
+        .unwrap()
+    };
+    hook(
+        &state,
+        at("old", "SessionStart", "/home/u/.codex/sessions/old.jsonl"),
+    );
+    hook(
+        &state,
+        at(
+            "new",
+            "SessionStart",
+            "/home/u/.claude/projects/x/new.jsonl",
+        ),
+    );
+    fs::write(repo.join("orders.rs"), "fn main() {}\n").unwrap();
+    let queued: Value = serde_json::from_slice(
+        &command(&state)
+            .args(["agent-ask", "shop-api"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(queued["session"], "new", "{queued}");
+    assert_eq!(queued["agent"], "claude", "{queued}");
+    assert_eq!(queued["delivery"], "next-turn", "{queued}");
+    let listed = projects();
+    assert_eq!(listed["projects"][0]["ask"]["session"], "new", "{listed}");
+
+    let other = hook(&state, at("old", "Stop", ""));
+    assert!(
+        !other.contains("commit and push"),
+        "an earlier session does not take it: {other}"
+    );
+    assert!(projects()["projects"][0]["ask"].is_object());
+
+    let stop: Value = serde_json::from_str(&hook(&state, at("new", "Stop", ""))).unwrap();
+    assert_eq!(stop["decision"], "block", "{stop}");
+    let listed = projects();
+    let p = &listed["projects"][0];
+    assert!(p["ask"].is_null(), "{listed}");
+    assert_eq!(p["ask_taken"]["session"], "new", "{listed}");
+    assert_eq!(p["ask_taken"]["meant_for"], "new", "{listed}");
+    assert_eq!(p["ask_taken"]["agent"], "claude", "{listed}");
+    assert_eq!(p["ask_taken"]["via"], "end of turn", "{listed}");
+    assert!(p["ask_taken"]["taken_at"].as_i64().is_some(), "{listed}");
+
+    // The user prompts the earlier session before the last one moves: it is now the last session and takes the request.
+    command(&state)
+        .args(["agent-ask", "shop-api"])
+        .assert()
+        .success();
+    assert!(projects()["projects"][0]["ask_taken"].is_null());
+    let prompt = hook(
+        &state,
+        at(
+            "old",
+            "UserPromptSubmit",
+            "/home/u/.codex/sessions/old.jsonl",
+        ),
+    );
+    assert!(prompt.contains("commit and push"), "{prompt}");
+    let taken = &projects()["projects"][0]["ask_taken"];
+    assert_eq!(taken["session"], "old", "{taken}");
+    assert_eq!(taken["meant_for"], "new", "{taken}");
+    assert_eq!(taken["agent"], "codex", "{taken}");
+    assert_eq!(taken["via"], "prompt", "{taken}");
+}
+
+/// The commit button's unattended run (`footnote agent-commit`): the hook records which agent a session was (from where it
+/// keeps its session file), and with neither `claude` nor `codex` on PATH the run says so, so the launcher can queue the
+/// request for the next agent turn instead.
+#[test]
+fn a_session_records_its_agent_and_a_commit_without_agent_cli_says_so() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path().join("state");
+    let repo = t.path().join("shop-api");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    seed(&state, &[]);
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let transcript = t.path().join(".claude").join("projects").join("s.jsonl");
+    hook(
+        &state,
+        json!({"hook_event_name": "SessionStart", "session_id": "c1", "cwd": repo.to_string_lossy(),
+            "transcript_path": transcript.to_string_lossy()}),
+    );
+    let projects = read_projects(&state);
+    assert_eq!(projects["projects"][0]["agent"], "claude", "{projects}");
+
+    fs::write(repo.join("orders.rs"), "fn main() {}\n").unwrap();
+    // A PATH with git only: neither agent command line can start.
+    let git = std::process::Command::new("git")
+        .args(["--exec-path"])
+        .output()
+        .unwrap();
+    let git_dir = Path::new(String::from_utf8_lossy(&git.stdout).trim())
+        .ancestors()
+        .find(|d| {
+            d.join(if cfg!(windows) { "git.exe" } else { "git" })
+                .is_file()
+                || d.join("cmd").join("git.exe").is_file()
+        })
+        .map(|d| {
+            if d.join("cmd").join("git.exe").is_file() {
+                d.join("cmd")
+            } else {
+                d.to_path_buf()
+            }
+        })
+        .unwrap_or_default();
+    let out = command(&state)
+        .env("PATH", &git_dir)
+        .args(["agent-commit", "shop-api"])
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    let said =
+        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("installed on PATH"), "{said}");
+}
+
+fn read_projects(state: &Path) -> Value {
+    serde_json::from_slice(
+        &command(state)
+            .args(["projects", "--quick"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap()
+}
+
+/// Past the context threshold, Stop asks once for a handoff (#250); the saved handoff leads the next session's pack.
+#[test]
+fn a_long_session_is_asked_once_for_a_handoff_that_leads_the_next_pack() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    seed(state, &[]);
+    let transcript = state.join("session.jsonl");
+    let usage = json!({"type": "assistant", "message": {"content": [], "usage": {"input_tokens": 5,
+        "cache_read_input_tokens": 240_000, "cache_creation_input_tokens": 1_000, "output_tokens": 9}}});
+    fs::write(&transcript, format!("{usage}\n")).unwrap();
+    let mut stop = event_in("h1", "Stop", "");
+    stop["transcript_path"] = json!(transcript);
+    let ask: Value = serde_json::from_str(&hook(state, stop.clone())).unwrap();
+    assert_eq!(ask["decision"], "block");
+    let reason = ask["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("241k") && reason.contains(r#"tags ["handoff"]"#),
+        "{reason}"
+    );
+    assert_eq!(hook(state, stop), "", "asked once per session");
+
+    let project = reason
+        .split("scope \"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let today = time::OffsetDateTime::now_utc().date().to_string();
+    command(state)
+        .arg("--db")
+        .arg(state.join("memory.db"))
+        .arg("remember")
+        .write_stdin(
+            json!([{"text": "Handoff: session handoff built, tests next.", "kind": "session", "scope": project,
+                "observed_at": today, "tags": ["handoff"]}])
+            .to_string(),
+        )
+        .assert()
+        .success();
+    let pack_of = |session: &str, source: &str| -> String {
+        let mut start = event_in(session, "SessionStart", "");
+        start["source"] = json!(source);
+        let out = hook(state, start);
+        serde_json::from_str::<Value>(&out).map_or(String::new(), |v| {
+            v["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap_or("")
+                .to_string()
+        })
+    };
+    // A compaction replays the handoff without consuming it: the same session may have just written it.
+    assert!(pack_of("h1", "compact").contains("Handoff: session handoff built"));
+    let pack = pack_of("h2", "clear");
+    assert!(
+        pack.lines()
+            .nth(1)
+            .unwrap()
+            .contains("Handoff: session handoff built"),
+        "{pack}"
+    );
+    // Delivered once, then retired so it stops bloating later packs and recall.
+    assert!(!pack_of("h3", "startup").contains("Handoff: session handoff built"));
+}
+
+#[test]
+fn five_pending_global_preferences_remind_the_user_at_session_start() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    seed(state, &[]);
+    // Agents save global preferences over MCP; each waits for the user's review (#207).
+    let propose = |n: usize| {
+        let mut input = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}).to_string() + "
+";
+        for i in 0..n {
+            input += &(json!({"jsonrpc":"2.0","id":i + 2,"method":"tools/call","params":{"name":"footnote_remember","arguments":{"memories":[
+                {"text": format!("Agent-proposed preference {i}."), "kind": "preference", "scope": "global", "observed_at": "2026-11-19"}]}}}).to_string() + "
+");
+        }
+        command(state)
+            .arg("--db")
+            .arg(state.join("memory.db"))
+            .args(["serve", "--mcp"])
+            .write_stdin(input)
+            .assert()
+            .success();
+    };
+    propose(4);
+    let start = hook(state, event("SessionStart", ""));
+    assert!(
+        !start.contains("waiting for the user's review") && !start.contains("Agent-proposed"),
+        "{start}"
+    );
+    propose(5); // the same four again, plus a fifth
+    let start = hook(state, event_in("s2", "SessionStart", ""));
+    assert!(
+        start.contains("5 global preferences") && !start.contains("Agent-proposed"),
+        "{start}"
+    );
+}
+
+#[test]
+fn antigravity_hooks_inject_steps_deduplicate_turn_and_use_continue_on_stop() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    fs::write(state.join("memory.json"), r#"{"every_turns":2}"#).unwrap();
+    seed(state, &[]);
+
+    let agy_event = |name: &str, extra: Value| {
+        let mut v = json!({
+            "hookEventName": name,
+            "conversationId": "agy-conv-1",
+            "workspacePaths": [env!("CARGO_MANIFEST_DIR")],
+            "cwd": env!("CARGO_MANIFEST_DIR"),
+        });
+        if let Some(obj) = extra.as_object() {
+            for (k, val) in obj {
+                v[k] = val.clone();
+            }
+        }
+        v
+    };
+
+    // SessionStart emits Antigravity `injectSteps` with nested `systemMessage`.
+    let start: Value =
+        serde_json::from_str(&hook(state, agy_event("SessionStart", json!({})))).unwrap();
+    let pack = start["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(pack.contains("relative % gaps"), "{start}");
+
+    // Another conversation gets PreInvocation recall once per user turn, not on every tool-loop step.
+    let pre1 = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "agy-conv-2",
+        "cwd": env!("CARGO_MANIFEST_DIR"),
+        "invocationNum": 1,
+        "lastUserInput": "benchmark tables gaps secret-phrase",
+    });
+    let r1: Value = serde_json::from_str(&hook(state, pre1.clone())).unwrap();
+    assert!(
+        r1["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("relative % gaps"),
+        "{r1}"
+    );
+    // Second model step inside the same turn: no-op `{}` and turn count stays 1.
+    let mut pre2 = pre1.clone();
+    pre2["invocationNum"] = json!(2);
+    assert_eq!(
+        serde_json::from_str::<Value>(&hook(state, pre2)).unwrap(),
+        json!({})
+    );
+    let st_raw = fs::read_to_string(state.join("memory-hook/agy-conv-2.json")).unwrap();
+    assert!(!st_raw.contains("secret-phrase"), "{st_raw}");
+    assert_eq!(serde_json::from_str::<Value>(&st_raw).unwrap()["turns"], 1);
+
+    // Normal Stop on turn 1 (< every_turns): `{}` and resets turn hash so the next turn counts even with same text.
+    let stop_ok = json!({
+        "hookEventName": "Stop",
+        "conversationId": "agy-conv-2",
+        "cwd": env!("CARGO_MANIFEST_DIR"),
+        "terminationReason": "NO_TOOL_CALL",
+        "continuationActive": false,
+    });
+    assert_eq!(
+        serde_json::from_str::<Value>(&hook(state, stop_ok.clone())).unwrap(),
+        json!({})
+    );
+
+    // Turn 2 with the exact same prompt text: counts as turn 2.
+    assert_eq!(
+        serde_json::from_str::<Value>(&hook(state, pre1.clone())).unwrap(),
+        json!({})
+    );
+    assert_eq!(read(&state.join("memory-hook/agy-conv-2.json"))["turns"], 2);
+
+    // USER_CANCELED never asks to continue.
+    let mut stop_cancel = stop_ok.clone();
+    stop_cancel["terminationReason"] = json!("USER_CANCELED");
+    assert_eq!(
+        serde_json::from_str::<Value>(&hook(state, stop_cancel)).unwrap(),
+        json!({})
+    );
+
+    // Turn 3 -> Stop with NO_TOOL_CALL asks Antigravity to `continue` (not `block`).
+    assert_eq!(
+        serde_json::from_str::<Value>(&hook(state, pre1.clone())).unwrap(),
+        json!({})
+    );
+    let ask: Value = serde_json::from_str(&hook(state, stop_ok.clone())).unwrap();
+    assert_eq!(ask["decision"], "continue", "{ask}");
+    assert!(
+        ask["reason"]
+            .as_str()
+            .unwrap()
+            .contains("footnote_remember")
+    );
+
+    // Continuation PreInvocation inside the save loop must not double-count turns.
+    assert_eq!(
+        serde_json::from_str::<Value>(&hook(state, pre1)).unwrap(),
+        json!({})
+    );
+    assert_eq!(read(&state.join("memory-hook/agy-conv-2.json"))["turns"], 3);
+
+    // Final Stop with continuationActive=true returns `{}`.
+    let mut stop_cont = stop_ok;
+    stop_cont["continuationActive"] = json!(true);
+    assert_eq!(
+        serde_json::from_str::<Value>(&hook(state, stop_cont)).unwrap(),
+        json!({})
+    );
+}
+
+/// #280: off by default; on, a theme's skill is suggested once per session when it holds 40% of the prompt's topic words,
+/// and a plain prompt gets nothing.
+#[test]
+fn skills_are_suggested_only_when_on_and_matching() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    let skills = state.join("my-skills");
+    for (name, desc) in [
+        (
+            "css-transitions",
+            "Add CSS transitions to dropdowns, modals and toasts.",
+        ),
+        ("sql-queries", "Write and tune SQL queries for Postgres."),
+    ] {
+        fs::create_dir_all(skills.join(name)).unwrap();
+        fs::write(
+            skills.join(name).join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: >-\n  {desc}\n---\n# Body\nLong body text.\n"),
+        )
+        .unwrap();
+    }
+    let out = command(state)
+        .args(["skills", "index", "web"])
+        .arg(&skills)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert_eq!(serde_json::from_slice::<Value>(&out).unwrap()["skills"], 2);
+    let prompt = "add a transition to the dropdown";
+    assert!(!hook(state, event("UserPromptSubmit", prompt)).contains("css-transitions"));
+    fs::write(state.join("memory.json"), r#"{"skills":true}"#).unwrap();
+    let out = hook(state, event("UserPromptSubmit", prompt));
+    assert!(
+        out.contains("css-transitions") && out.contains("SKILL.md"),
+        "{out}"
+    );
+    assert!(!out.contains("sql-queries"), "{out}");
+    // Already in this context: not repeated. A plain prompt gets nothing.
+    assert!(!hook(state, event("UserPromptSubmit", prompt)).contains("css-transitions"));
+    assert!(
+        hook(
+            state,
+            event("UserPromptSubmit", "fix the failing login test")
+        )
+        .trim()
+        .is_empty()
+    );
+    command(state)
+        .args(["skills", "remove", "web"])
+        .assert()
+        .success();
+    assert!(!hook(state, event_in("s2", "UserPromptSubmit", prompt)).contains("css-transitions"));
+}
+
+/// #278/#469: prompts starting with >500 bytes of pasted logs/stack traces still match the skill stated at the end.
+#[test]
+fn skill_task_query_extracts_task_after_long_logs_in_hook() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    let skills = state.join("my-skills");
+    for (name, desc) in [
+        (
+            "css-transitions",
+            "Add CSS transitions to dropdowns, modals and toasts.",
+        ),
+        ("sql-queries", "Write and tune SQL queries for Postgres."),
+    ] {
+        fs::create_dir_all(skills.join(name)).unwrap();
+        fs::write(
+            skills.join(name).join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: >-\n  {desc}\n---\n# Body\nLong body text.\n"),
+        )
+        .unwrap();
+    }
+    command(state)
+        .args(["skills", "index", "web"])
+        .arg(&skills)
+        .assert()
+        .success();
+    fs::write(state.join("memory.json"), r#"{"skills":true}"#).unwrap();
+
+    let log_block = "Traceback (most recent call last):\n  at Module._compile (node:internal/modules/cjs/loader:1469:14)\n".repeat(10);
+    assert!(log_block.len() > 700);
+    let prompt = format!("```\n{log_block}```\nPlease add a CSS transition to the dropdown modal.");
+    let out = hook(state, event("UserPromptSubmit", &prompt));
+    assert!(
+        out.contains("css-transitions") && out.contains("SKILL.md"),
+        "{out}"
+    );
+    assert!(!out.contains("sql-queries"), "{out}");
+}
+
+/// #443: a suggested skill is watched in the session file; at Stop its read and script runs are logged with names and
+/// counts only, and `footnote skills stats` adds them up. With `activity` off nothing is logged.
+#[test]
+fn skill_outcomes_log_reads_and_script_runs() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    let skills = state.join("my-skills");
+    let dir = skills.join("css-transitions");
+    fs::create_dir_all(dir.join("scripts")).unwrap();
+    fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: css-transitions\ndescription: Add CSS transitions to dropdowns, modals and toasts.\n---\n# Body\n",
+    )
+    .unwrap();
+    command(state)
+        .args(["skills", "index", "web"])
+        .arg(&skills)
+        .assert()
+        .success();
+    let transcript = state.join("session.jsonl");
+    // Before the suggestion: never counted.
+    let early = json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "x0", "name": "Read", "input": {"file_path": dir.join("SKILL.md")}}]}});
+    fs::write(&transcript, format!("{early}\n")).unwrap();
+    let with_transcript = |name: &str, session: &str| {
+        let mut ev = event_in(session, name, "add a transition to the dropdown");
+        ev["transcript_path"] = json!(transcript);
+        ev
+    };
+    let log = state.join("memory-hook").join("skill-outcomes.jsonl");
+
+    fs::write(
+        state.join("memory.json"),
+        r#"{"skills":true,"activity":false}"#,
+    )
+    .unwrap();
+    assert!(hook(state, with_transcript("UserPromptSubmit", "off")).contains("css-transitions"));
+    hook(state, with_transcript("Stop", "off"));
+    assert!(!log.exists(), "activity off must log nothing");
+
+    fs::write(state.join("memory.json"), r#"{"skills":true}"#).unwrap();
+    assert!(hook(state, with_transcript("UserPromptSubmit", "s1")).contains("css-transitions"));
+    let script = dir.join("scripts").join("check.mjs");
+    let lines = [
+        json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "a", "name": "Read", "input": {"file_path": dir.join("SKILL.md")}}]}}),
+        json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "b", "name": "Bash", "input": {"command": format!("node {} --secret-flag", script.display())}}]}}),
+        json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "b", "is_error": true, "content": "Exit code 1\nboom"}]}}),
+        json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "c", "name": "Read", "input": {"file_path": dir.join("SKILL.md")}}]}}),
+    ];
+    let mut text = fs::read_to_string(&transcript).unwrap();
+    for l in &lines {
+        text.push_str(&format!("{l}\n"));
+    }
+    fs::write(&transcript, text).unwrap();
+    hook(state, with_transcript("Stop", "s1"));
+    // A second Stop rescans nothing old.
+    hook(state, with_transcript("Stop", "s1"));
+
+    let rows: Vec<Value> = fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let events: Vec<(&str, Option<bool>)> = rows
+        .iter()
+        .map(|r| (r["event"].as_str().unwrap(), r["ok"].as_bool()))
+        .collect();
+    // `checked` (#448): the session file was one the scan reads, so this suggestion counts toward muting.
+    assert_eq!(
+        events,
+        vec![
+            ("suggested", None),
+            ("read", None),
+            ("run", Some(false)),
+            ("checked", None)
+        ]
+    );
+    let raw = fs::read_to_string(&log).unwrap();
+    for leak in [
+        "secret-flag",
+        "SKILL.md",
+        "check.mjs",
+        "dropdown",
+        "my-skills",
+    ] {
+        assert!(!raw.contains(leak), "{leak} leaked into {raw}");
+    }
+    let out = command(state)
+        .args(["skills", "stats"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let stats: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(
+        stats["skills"][0],
+        json!({"skill": "css-transitions", "theme": "web", "suggested": 1, "read": 1, "runs": 1, "failures": 1})
+    );
+}
+
+/// #471: a Codex session (rollout file, `transcript_path` in the hook payload) is read like a Claude Code one: a skill read,
+/// a passing and a failing script run are logged with `checked`, and with `skill_rewrite` on the Stop asks for an edit.
+#[test]
+fn skill_outcomes_read_codex_sessions() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    let dir = state.join("my-skills").join("css-transitions");
+    fs::create_dir_all(dir.join("scripts")).unwrap();
+    fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: css-transitions\ndescription: Add CSS transitions to dropdowns, modals and toasts.\n---\n# Body\n",
+    )
+    .unwrap();
+    command(state)
+        .args(["skills", "index", "web"])
+        .arg(state.join("my-skills"))
+        .assert()
+        .success();
+    let rollout = include_str!("fixtures/codex-skill-rollout.jsonl")
+        .replace("{SKILL}", &dir.display().to_string().replace('\\', "/"))
+        .replace("{CWD}", "/work");
+    let log = state.join("memory-hook").join("skill-outcomes.jsonl");
+    let session = |name: &str| {
+        let transcript = state.join(format!("rollout-{name}.jsonl"));
+        fs::write(&transcript, "").unwrap();
+        let mut ev = event_in(name, "UserPromptSubmit", "add a transition to the dropdown");
+        ev["transcript_path"] = json!(transcript);
+        assert!(hook(state, ev.clone()).contains("css-transitions"));
+        fs::write(&transcript, &rollout).unwrap();
+        ev["hook_event_name"] = json!("Stop");
+        ev.as_object_mut().unwrap().remove("prompt");
+        hook(state, ev)
+    };
+
+    fs::write(state.join("memory.json"), r#"{"skills":true}"#).unwrap();
+    assert!(!session("codex-1").contains("footnote_skill_edit"));
+    let raw = fs::read_to_string(&log).unwrap();
+    let events: Vec<(String, Option<bool>)> = raw
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .map(|r| (r["event"].as_str().unwrap().to_string(), r["ok"].as_bool()))
+        .collect();
+    let want = |e: &str, ok: Option<bool>| (e.to_string(), ok);
+    assert_eq!(
+        events,
+        vec![
+            want("suggested", None),
+            want("read", None),
+            want("run", Some(true)),
+            want("run", Some(false)),
+            want("checked", None)
+        ]
+    );
+    for leak in ["secret-flag", "SKILL.md", "check.mjs", "my-skills", "pwsh"] {
+        assert!(!raw.contains(leak), "{leak} leaked into {raw}");
+    }
+
+    fs::write(
+        state.join("memory.json"),
+        r#"{"skills":true,"skill_rewrite":true}"#,
+    )
+    .unwrap();
+    let ask: Value = serde_json::from_str(&session("codex-2")).unwrap();
+    assert_eq!(ask["decision"], "block", "{ask}");
+    assert!(
+        ask["reason"]
+            .as_str()
+            .unwrap()
+            .contains("footnote_skill_edit"),
+        "{ask}"
+    );
+}
+
+fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = vec![];
+    for e in fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            out.extend(walk(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// #444: an agent version of a skill is served in place of the curated one, its project's version first; the curated folder
+/// is never written; restore and drop keep revisions; a changed curated skill flags its agent copies as behind.
+#[test]
+fn agent_skill_layer_shadows_curated_skills_by_scope() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    let curated = state.join("my-skills").join("css-transitions");
+    fs::create_dir_all(curated.join("scripts")).unwrap();
+    let original = "---\nname: css-transitions\ndescription: Add CSS transitions to dropdowns, modals and toasts.\n---\n# Body\n";
+    fs::write(curated.join("SKILL.md"), original).unwrap();
+    fs::write(
+        curated.join("scripts").join("check.mjs"),
+        "console.log(1)\n",
+    )
+    .unwrap();
+    fs::write(curated.join("_sources.md"), "maintainers only\n").unwrap();
+    command(state)
+        .args(["skills", "index", "web"])
+        .arg(state.join("my-skills"))
+        .assert()
+        .success();
+    command(state)
+        .args(["skills", "index", "agent"])
+        .arg(state.join("my-skills"))
+        .assert()
+        .failure();
+    fs::write(state.join("memory.json"), r#"{"skills":true}"#).unwrap();
+    let snapshot = |dir: &Path| -> Vec<(String, Vec<u8>)> {
+        let mut v: Vec<_> = walk(dir)
+            .into_iter()
+            .map(|p| {
+                let rel = p.strip_prefix(dir).unwrap().display().to_string();
+                (rel, fs::read(&p).unwrap())
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    let before = snapshot(&curated);
+    let (a, b) = (state.join("proj-a"), state.join("proj-b"));
+    fs::create_dir_all(&a).unwrap();
+    fs::create_dir_all(&b).unwrap();
+    let mut n = 0;
+    let mut served = |cwd: &Path| -> String {
+        n += 1;
+        let mut ev = event_in(
+            &format!("s{n}"),
+            "UserPromptSubmit",
+            "add a transition to the dropdown",
+        );
+        ev["cwd"] = json!(cwd);
+        let out = hook(state, ev);
+        out.lines()
+            .find(|l| l.contains("css-transitions"))
+            .unwrap_or_else(|| panic!("no suggestion in {out}"))
+            .replace("\\\\", "/")
+            .replace('\\', "/")
+    };
+    let revise = |project: Option<&str>, text: &str| -> Value {
+        let mut c = command(state);
+        c.args([
+            "skills",
+            "revise",
+            "css-transitions",
+            "--reason",
+            "the repo uses View Transitions",
+        ]);
+        if let Some(p) = project {
+            c.args(["--project", p]);
+        }
+        let out = c
+            .write_stdin(json!({"SKILL.md": text}).to_string())
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice(&out).unwrap()
+    };
+    let json_of = |args: &[&str]| -> Value {
+        let out = command(state)
+            .args(args)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice(&out).unwrap()
+    };
+    assert!(served(&a).contains("my-skills/css-transitions"));
+
+    let edited = original.replace("# Body", "# Body\nUse the View Transitions API first.");
+    assert_eq!(
+        revise(Some("proj-a"), &edited)["revision"],
+        2,
+        "revision 1 is the copy"
+    );
+    assert!(served(&a).contains("agent/project-proj-a/css-transitions"));
+    assert!(served(&b).contains("my-skills/css-transitions"));
+    let copy = state
+        .join("skills")
+        .join("agent")
+        .join("project-proj-a")
+        .join("css-transitions");
+    assert!(copy.join("scripts").join("check.mjs").is_file());
+    assert!(!copy.join("_sources.md").exists());
+
+    revise(None, &edited);
+    assert!(served(&b).contains("agent/global/css-transitions"));
+    assert!(served(&a).contains("agent/project-proj-a/css-transitions"));
+    assert_eq!(snapshot(&curated), before, "the curated skill was written");
+
+    json_of(&["skills", "drop", "css-transitions", "--project", "proj-a"]);
+    assert!(served(&a).contains("agent/global/css-transitions"));
+    let r = json_of(&[
+        "skills",
+        "restore",
+        "css-transitions",
+        "1",
+        "--project",
+        "proj-a",
+    ]);
+    assert_eq!(r["revision"], 3);
+    assert_eq!(fs::read_to_string(copy.join("SKILL.md")).unwrap(), original);
+    let r = json_of(&[
+        "skills",
+        "revisions",
+        "css-transitions",
+        "--project",
+        "proj-a",
+    ]);
+    assert_eq!(r["live"], 3);
+    assert_eq!(r["revisions"].as_array().unwrap().len(), 3);
+
+    let behind = || -> Vec<bool> {
+        json_of(&["skills", "list"])["agent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["behind"].as_bool().unwrap())
+            .collect()
+    };
+    assert_eq!(behind(), vec![false, false]);
+    fs::write(
+        curated.join("SKILL.md"),
+        original.replace("toasts", "toasts and menus"),
+    )
+    .unwrap();
+    assert_eq!(behind(), vec![true, true]);
+}
+
+/// #446: with `skill_rewrite` on, Stop asks once per session for a skill edit, only when the agent read a suggested skill and
+/// one of its scripts failed, and never at the same Stop as a save request. Off by default: no Stop mentions skills.
+#[test]
+fn skill_rewrite_asks_for_an_edit_only_on_evidence() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    let dir = state.join("my-skills").join("css-transitions");
+    fs::create_dir_all(dir.join("scripts")).unwrap();
+    fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: css-transitions\ndescription: Add CSS transitions to dropdowns, modals and toasts.\n---\n# Body\n",
+    )
+    .unwrap();
+    command(state)
+        .args(["skills", "index", "web"])
+        .arg(state.join("my-skills"))
+        .assert()
+        .success();
+    let line = |v: Value| format!("{v}\n");
+    let read = line(
+        json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "r", "name": "Read", "input": {"file_path": dir.join("SKILL.md")}}]}}),
+    );
+    let failing_run = |id: &str| {
+        line(
+            json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": id, "name": "Bash", "input": {"command": format!("node {}", dir.join("scripts").join("check.mjs").display())}}]}}),
+        ) + &line(
+            json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "is_error": true, "content": "Exit code 1"}]}}),
+        )
+    };
+    // One session: suggest, then append what the agent did, then Stop.
+    let run = |session: &str, did: &str| -> String {
+        let transcript = state.join(format!("{session}.jsonl"));
+        fs::write(&transcript, "").unwrap();
+        let mut ev = event_in(
+            session,
+            "UserPromptSubmit",
+            "add a transition to the dropdown",
+        );
+        ev["transcript_path"] = json!(transcript);
+        assert!(hook(state, ev.clone()).contains("css-transitions"));
+        fs::write(&transcript, did).unwrap();
+        ev["hook_event_name"] = json!("Stop");
+        hook(state, ev)
+    };
+    let stop_again = |session: &str, did: &str| -> String {
+        let transcript = state.join(format!("{session}.jsonl"));
+        let mut text = fs::read_to_string(&transcript).unwrap();
+        text.push_str(did);
+        fs::write(&transcript, text).unwrap();
+        let mut ev = event_in(session, "Stop", "");
+        ev["transcript_path"] = json!(transcript);
+        hook(state, ev)
+    };
+
+    fs::write(state.join("memory.json"), r#"{"skills":true}"#).unwrap();
+    let off = run("off", &(read.clone() + &failing_run("a")));
+    assert!(
+        !off.contains("footnote_skill_edit"),
+        "off by default: {off}"
+    );
+
+    fs::write(
+        state.join("memory.json"),
+        r#"{"skills":true,"skill_rewrite":true}"#,
+    )
+    .unwrap();
+    let ask = run("on", &(read.clone() + &failing_run("b")));
+    let v: Value = serde_json::from_str(&ask).unwrap();
+    assert_eq!(v["decision"], "block", "{ask}");
+    let reason = v["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("footnote_skill_edit") && reason.contains("\"css-transitions\""),
+        "{reason}"
+    );
+    // #470: the request names the script that failed and keeps the fix to its step.
+    assert!(
+        reason.contains("its script scripts/check.mjs failed")
+            && reason.contains("change only the step that runs scripts/check.mjs"),
+        "{reason}"
+    );
+    assert!(
+        !stop_again("on", &failing_run("c")).contains("footnote_skill_edit"),
+        "asked once per session"
+    );
+    assert!(
+        !run("read-only", &read).contains("footnote_skill_edit"),
+        "no failure, no request"
+    );
+    assert!(
+        !run("failed-unread", &failing_run("d")).contains("footnote_skill_edit"),
+        "a failure in a skill never read is no evidence"
+    );
+
+    // With a save request due at the same Stop, the skill request goes first, alone; the save comes at the next Stop
+    // (the agent's own Stop after a request, `stop_hook_active`, asks for nothing).
+    fs::write(
+        state.join("memory.json"),
+        r#"{"skills":true,"skill_rewrite":true,"every_turns":1}"#,
+    )
+    .unwrap();
+    let first = run("busy", &(read + &failing_run("e")));
+    assert!(
+        first.contains("footnote_skill_edit") && !first.contains("footnote_remember"),
+        "{first}"
+    );
+    let mut own = event_in("busy", "Stop", "");
+    own["stop_hook_active"] = json!(true);
+    own["transcript_path"] = json!(state.join("busy.jsonl"));
+    assert!(hook(state, own).trim().is_empty());
+    let next = stop_again("busy", "");
+    assert!(
+        next.contains("footnote_remember") && !next.contains("footnote_skill_edit"),
+        "{next}"
+    );
+}
+
+/// #448: a skill suggested 10 times in sessions the scan can read, and never read, is no longer suggested; `unmute` brings
+/// it back, and a single read keeps it. Sessions whose file the scan cannot read (other agents) never count.
+#[test]
+fn skill_mute_stops_suggesting_skills_never_read() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    let dir = state.join("my-skills").join("css-transitions");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: css-transitions\ndescription: Add CSS transitions to dropdowns, modals and toasts.\n---\n# Body\n",
+    )
+    .unwrap();
+    command(state)
+        .args(["skills", "index", "web"])
+        .arg(state.join("my-skills"))
+        .assert()
+        .success();
+    fs::write(state.join("memory.json"), r#"{"skills":true}"#).unwrap();
+    let claude_reply = format!(
+        "{}\n",
+        json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "done"}]}})
+    );
+    let claude_read = format!(
+        "{}\n",
+        json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "r", "name": "Read", "input": {"file_path": dir.join("SKILL.md")}}]}})
+    );
+    let other_agent = format!(
+        "{}\n",
+        json!({"type": "response_item", "payload": {"role": "assistant", "content": "done"}})
+    );
+    let mut n = 0;
+    // One session: returns whether the skill was suggested; then the agent's reply lands and Stop scans it.
+    let mut session = |reply: &str| -> bool {
+        n += 1;
+        let transcript = state.join(format!("m{n}.jsonl"));
+        fs::write(&transcript, "").unwrap();
+        let mut ev = event_in(
+            &format!("m{n}"),
+            "UserPromptSubmit",
+            "add a transition to the dropdown",
+        );
+        ev["transcript_path"] = json!(transcript);
+        let suggested = hook(state, ev.clone()).contains("css-transitions");
+        fs::write(&transcript, reply).unwrap();
+        ev["hook_event_name"] = json!("Stop");
+        hook(state, ev);
+        suggested
+    };
+    let muted = || -> Value {
+        let out = command(state)
+            .args(["skills", "stats"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice::<Value>(&out).unwrap()["muted"].clone()
+    };
+
+    for _ in 0..10 {
+        assert!(session(&other_agent), "unreadable sessions never mute");
+    }
+    for _ in 0..10 {
+        assert!(session(&claude_reply));
+    }
+    assert!(!session(&claude_reply), "muted after 10 unread suggestions");
+    assert!(muted().get("css-transitions").is_some());
+
+    command(state)
+        .args(["skills", "unmute", "css-transitions"])
+        .assert()
+        .success();
+    assert!(muted().get("css-transitions").is_none());
+    assert!(session(&claude_read), "suggested again, and read this time");
+    for _ in 0..12 {
+        assert!(session(&claude_reply), "one read keeps it");
+    }
+}
+
+#[test]
+fn binding_subagent_pack_and_pointer_packing_stay_compact_without_leaking_text() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    let long_fact_1 = format!("Rust workspace layout detail one: {}", "x".repeat(160));
+    let long_fact_2 = format!("Rust workspace layout detail two: {}", "y".repeat(160));
+    let long_fact_3 = format!("Rust workspace layout detail three: {}", "z".repeat(160));
+    let long_fact_4 = format!("Rust workspace layout detail four: {}", "w".repeat(160));
+    command(state)
+        .arg("--db")
+        .arg(state.join("memory.db"))
+        .arg("remember")
+        .write_stdin(
+            json!([
+                {"text": "Always write a decision rule before seeing heldout results.", "kind": "preference", "scope": "global", "observed_at": "2026-11-14", "tags": ["binding"]},
+                {"text": long_fact_1, "kind": "fact", "scope": "global", "observed_at": "2026-11-15"},
+                {"text": long_fact_2, "kind": "fact", "scope": "global", "observed_at": "2026-11-16"},
+                {"text": long_fact_3, "kind": "fact", "scope": "global", "observed_at": "2026-11-17"},
+                {"text": long_fact_4, "kind": "fact", "scope": "global", "observed_at": "2026-11-18"},
+                {"text": "Session summary with verbose narrative that subagents do not need.", "kind": "session", "scope": "global", "observed_at": "2026-11-19"}
+            ])
+            .to_string(),
+        )
+        .assert()
+        .success();
+
+    // 1. CLI `memory-pack --binding` returns preferences only.
+    let cli_out = command(state)
+        .arg("--db")
+        .arg(state.join("memory.db"))
+        .args(["memory-pack", "--binding", "--max-chars", "800"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let cli_json: Value = serde_json::from_slice(&cli_out).unwrap();
+    assert_eq!(cli_json["mode"], "binding");
+    let mems = cli_json["memories"].as_array().unwrap();
+    assert_eq!(mems.len(), 1);
+    assert_eq!(mems[0]["kind"], "preference");
+
+    // 2. Hook `subagent_context: "binding"` + `pointer_packing: true` + `metrics: true`.
+    fs::write(
+        state.join("memory.json"),
+        json!({
+            "subagent_context": "binding",
+            "pointer_packing": true,
+            "recall_full_top_k": 2,
+            "recall_max_chars": 600,
+            "metrics": true
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let start: Value = serde_json::from_str(&hook(state, event("SessionStart", ""))).unwrap();
+    let pack = start["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        pack.contains("Binding rules for this user and project"),
+        "{pack}"
+    );
+    assert!(pack.contains("decision rule"), "{pack}");
+    assert!(
+        !pack.contains("Session summary"),
+        "binding pack excludes sessions: {pack}"
+    );
+    assert!(
+        !pack.contains("say so in a few words"),
+        "binding pack omits verbose prose: {pack}"
+    );
+
+    // 3. Per-prompt recall with pointer packing + secret prompt text check on logs.
+    let secret_prompt = "Rust workspace layout detail SUPERSECRET_TOKEN_99";
+    let recall_raw = hook(state, event("UserPromptSubmit", secret_prompt));
+    let recall_v: Value = serde_json::from_str(&recall_raw).unwrap();
+    let recalled = recall_v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        recalled.contains("Rust workspace layout detail"),
+        "{recalled}"
+    );
+    assert!(
+        recalled.len() < 850,
+        "pointer-packed recall must stay compact ({} chars)",
+        recalled.len()
+    );
+
+    // 4. Activity & metrics logs must never contain prompt text or memory text.
+    let activity = fs::read_to_string(state.join("memory-hook/activity.jsonl")).unwrap();
+    let metrics = fs::read_to_string(state.join("metrics.jsonl")).unwrap();
+    for secret in [
+        "SUPERSECRET_TOKEN_99",
+        "Rust workspace layout detail",
+        "decision rule",
+    ] {
+        assert!(
+            !activity.contains(secret),
+            "activity leaked {secret}: {activity}"
+        );
+        assert!(
+            !metrics.contains(secret),
+            "metrics leaked {secret}: {metrics}"
+        );
+    }
+}
+
+/// Cache-stable injections (#242): the same memories and the same prompt give byte-identical context in two sessions, so
+/// the provider's prompt cache keeps hitting. No timestamps, no random order.
+#[test]
+fn two_runs_on_the_same_input_inject_byte_identical_context() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    seed(state, &[]);
+    let pack = |s: &str| hook(state, event_in(s, "SessionStart", ""));
+    assert!(pack("a").contains("relative % gaps"));
+    assert_eq!(pack("a2"), pack("b"));
+    let recall = |s: &str| {
+        hook(
+            state,
+            event_in(s, "UserPromptSubmit", "- benchmark tables gaps"),
+        )
+    };
+    let first = recall("c");
+    assert!(first.contains("relative % gaps"), "{first}");
+    assert_eq!(first, recall("d"));
+}
+
+/// #241: memory-first recall surfaces code-anchored fixes before rediscovery, packs error lines from long prompts,
+/// and logs hits, misses and skips per session without leaking prompt text.
+#[test]
+fn memory_first_recall_surfaces_anchored_fixes_and_logs_hits_misses_skips() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    let repo = env!("CARGO_MANIFEST_DIR");
+    let remote = std::process::Command::new("git")
+        .args(["remote", "get-url", "origin"])
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    let project = String::from_utf8(remote.stdout)
+        .unwrap()
+        .trim()
+        .trim_end_matches('/')
+        .rsplit(['/', ':'])
+        .next()
+        .unwrap()
+        .trim_end_matches(".git")
+        .to_lowercase();
+
+    // Empty/slash prompts before any DB exists log `recall_skip` (no_db) and inject nothing.
+    assert_eq!(
+        hook(state, event_in("s-nodb", "UserPromptSubmit", "hello")),
+        ""
+    );
+
+    // Seed an anchored fix whose text does NOT mention the file path, a fact on another project, and an error fix.
+    command(state)
+        .arg("--db")
+        .arg(state.join("memory.db"))
+        .arg("remember")
+        .write_stdin(
+            json!([
+                {
+                    "text": "Lock the log file and re-read the tail line before appending.",
+                    "kind": "fix",
+                    "scope": project,
+                    "observed_at": "2026-11-18",
+                    "code": ["src/audit.rs", "verify_chain"]
+                },
+                {
+                    "text": "Unrelated project note on the same filename.",
+                    "kind": "fix",
+                    "scope": "other-project",
+                    "observed_at": "2026-11-20",
+                    "code": ["src/audit.rs"]
+                },
+                {
+                    "text": "Rebuild the tokenizer cache after upgrading tokenizers crate.",
+                    "kind": "fix",
+                    "scope": project,
+                    "observed_at": "2026-11-19"
+                }
+            ])
+            .to_string(),
+        )
+        .assert()
+        .success();
+
+    // 1. Prompt referencing src/audit.rs:42 surfaces the anchored fix with id/footnote_get instructions, ignoring other-project.
+    let hit_out = hook(
+        state,
+        event_in(
+            "s-anchor",
+            "UserPromptSubmit",
+            "Investigate src/audit.rs:42 SUPERSECRET_PROMPT_MARKER",
+        ),
+    );
+    assert!(
+        hit_out.contains("Lock the log file") && hit_out.contains("[id "),
+        "{hit_out}"
+    );
+    assert!(!hit_out.contains("Unrelated project note"), "{hit_out}");
+
+    // 2. Repeating the same prompt in the same session logs `recall_skip` (already_shown) and injects nothing.
+    assert_eq!(
+        hook(
+            state,
+            event_in(
+                "s-anchor",
+                "UserPromptSubmit",
+                "Investigate src/audit.rs:42"
+            ),
+        ),
+        ""
+    );
+
+    // 3. Long (> 700 byte) prompt with the error only at the tail still matches the error fix.
+    let long_prompt = format!(
+        "Background narrative {} \nerror: rebuild tokenizer cache after upgrading tokenizers",
+        "filler ".repeat(110)
+    );
+    assert!(long_prompt.len() > 700);
+    let long_out = hook(state, event_in("s-long", "UserPromptSubmit", &long_prompt));
+    assert!(
+        long_out.contains("Rebuild the tokenizer cache"),
+        "{long_out}"
+    );
+
+    // 4. Unmatched prompt logs `recall_miss` (no_match) and injects nothing.
+    assert_eq!(
+        hook(
+            state,
+            event_in("s-miss", "UserPromptSubmit", "zzzzqxjklmn unmatched phrase"),
+        ),
+        ""
+    );
+
+    // 5. Empty and slash prompts log `recall_skip`.
+    assert_eq!(
+        hook(state, event_in("s-skip", "UserPromptSubmit", "   ")),
+        ""
+    );
+    assert_eq!(
+        hook(state, event_in("s-skip", "UserPromptSubmit", "/help")),
+        ""
+    );
+
+    // Verify activity.jsonl outcomes and secret hygiene.
+    let act_raw = fs::read_to_string(state.join("memory-hook/activity.jsonl")).unwrap();
+    for secret in [
+        "SUPERSECRET_PROMPT_MARKER",
+        "src/audit.rs",
+        "zzzzqxjklmn",
+        "Lock the log file",
+    ] {
+        assert!(!act_raw.contains(secret), "{secret} leaked in {act_raw}");
+    }
+    let rows: Vec<Value> = act_raw
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let anchor_hit = rows
+        .iter()
+        .find(|r| r["session"] == "s-anchor" && r["event"] == "recall")
+        .expect("anchor recall hit");
+    assert_eq!(anchor_hit["anchor_hits"], 1);
+    assert!(
+        rows.iter().any(|r| r["session"] == "s-anchor"
+            && r["event"] == "recall_skip"
+            && r["reason"] == "already_shown"),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter().any(|r| r["session"] == "s-miss"
+            && r["event"] == "recall_miss"
+            && r["reason"] == "no_match"),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter().any(|r| r["session"] == "s-skip"
+            && r["event"] == "recall_skip"
+            && r["reason"] == "slash_command"),
+        "{rows:?}"
+    );
+
+    // Verify `footnote activity` and `footnote status` separate hits from misses and skips.
+    let act_json: Value = serde_json::from_slice(
+        &command(state)
+            .args(["activity", "--days", "3"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(
+        act_json["recall"],
+        json!({"hits": 2, "misses": 1, "skips": 4}),
+        "{act_json}"
+    );
+
+    let status_json: Value = serde_json::from_slice(
+        &command(state)
+            .arg("status")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(
+        status_json["products"]["memory"]["recalls_last_7_days"], 2,
+        "{status_json}"
+    );
+}
+
+/// #239: Lean B rules are off by default, injected deterministically at SessionStart when enabled,
+/// honor `lean_prose: "off"` (code rules only), and are omitted from compact `"binding"` subagent packs.
+#[test]
+fn lean_b_rules_are_opt_in_and_cache_stable_at_session_start() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+
+    // Off by default (even without a DB).
+    assert_eq!(hook(state, event_in("lb0", "SessionStart", "")), "");
+
+    // Opt-in with default prose ("full") injects even before any memory.db exists.
+    fs::write(state.join("memory.json"), r#"{"lean_rules":true}"#).unwrap();
+    let full_raw = hook(state, event_in("lb1", "SessionStart", ""));
+    let full_v: Value = serde_json::from_str(&full_raw).unwrap();
+    let full_ctx = full_v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        full_ctx.contains("Code ladder")
+            && full_ctx.contains("Never cut")
+            && full_ctx.contains("prose level: full")
+            && full_ctx.contains("documentation, commit messages, PR and issue bodies"),
+        "{full_ctx}"
+    );
+    // Byte-identical across sessions (#242 cache stability).
+    assert_eq!(full_raw, hook(state, event_in("lb2", "SessionStart", "")));
+
+    // `lean_prose: "off"` keeps sections 1-3 (code rules) and omits section 4 prose levels.
+    fs::write(
+        state.join("memory.json"),
+        r#"{"lean_rules":true,"lean_prose":"off"}"#,
+    )
+    .unwrap();
+    let off_raw = hook(state, event_in("lb3", "SessionStart", ""));
+    let off_v: Value = serde_json::from_str(&off_raw).unwrap();
+    let off_ctx = off_v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        off_ctx.contains("Code ladder")
+            && off_ctx.contains("Never cut")
+            && !off_ctx.contains("## 4. Prose levels"),
+        "{off_ctx}"
+    );
+
+    // Compact `"binding"` subagent pack omits Lean B rules.
+    fs::write(
+        state.join("memory.json"),
+        r#"{"lean_rules":true,"subagent_context":"binding"}"#,
+    )
+    .unwrap();
+    assert_eq!(hook(state, event_in("lb4", "SessionStart", "")), "");
+}
+
+/// A GGUF model on a build without llama.cpp: recall falls back to keywords, and that must be said, not silent (#515).
+#[test]
+fn a_model_this_build_cannot_load_is_reported_at_session_start_and_in_status() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    let model = state.join("gguf-model");
+    fs::create_dir(&model).unwrap();
+    fs::write(model.join("model.gguf"), b"").unwrap();
+    fs::write(
+        state.join("memory.json"),
+        json!({"models": [model], "resident": false}).to_string(),
+    )
+    .unwrap();
+    seed(state, &[]);
+    let start = hook(state, event("SessionStart", ""));
+    let status: Value = serde_json::from_slice(
+        &command(state)
+            .arg("status")
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    let recall = status["products"]["memory"]["recall"].as_str().unwrap();
+    if cfg!(feature = "llama") {
+        assert!(!start.contains("keyword only"), "{start}");
+        assert_eq!(recall, "by meaning");
+    } else {
+        assert!(start.contains("recall is keyword only"), "{start}");
+        assert!(recall.starts_with("keyword only: model"), "{recall}");
+    }
+}

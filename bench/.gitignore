@@ -1,0 +1,7 @@
+/work/
+/.cache/
+__pycache__/
+/.labenv/
+/.dbenv/
+/.venv-*/
+/agy-history/out/

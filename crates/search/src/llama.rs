@@ -1,0 +1,393 @@
+//! GGUF embedding models through llama.cpp, compiled in (`--features llama`):
+//! called in-process, Jina v5 nano encodes a query in about 26 ms at p95, the same vectors as `llama-server`.
+//!
+//! Recipe, the one the bench lab used: prefix, cut to `max_length - 4` tokens (tokenize without special tokens, keep the first ones,
+//! detokenize), tokenize again with the model's special tokens, the model's pooling, L2 normalization. Several texts can share one
+//! decode (`Tuning::seqs`, one sequence id per text, one pooled vector per sequence; #629).
+use anyhow::{Context, Result, anyhow, bail};
+use llama_cpp_2::context::LlamaContext;
+use llama_cpp_2::context::params::{LlamaContextParams, LlamaPoolingType};
+use llama_cpp_2::llama_backend::LlamaBackend;
+use llama_cpp_2::llama_batch::LlamaBatch;
+use llama_cpp_2::model::LlamaModel;
+use llama_cpp_2::model::params::LlamaModelParams;
+use std::{mem::ManuallyDrop, num::NonZeroU32, path::Path, ptr::NonNull, sync::OnceLock};
+
+const CTX: u32 = 1024;
+
+/// Where a model runs. `Cpu` keeps every weight and every operation on the CPU: in a build with Vulkan, `n_gpu_layers(0)` alone
+/// still lets the scheduler send big matrix products to the GPU (#629 measured 55 chunks/s from a "CPU" arm), so the device list
+/// is emptied too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Cpu,
+    /// A backend device index from `gpu_candidates`.
+    Gpu(usize),
+}
+
+/// Threads and texts per decode for a model on the GPU: the CPU only feeds it, so it keeps almost every core free (the point of
+/// the offload). One text per decode, as on the CPU: a quick sweep on the RX 6800 gave 70, 49, 44, 39 and 28 chunks/s for 1, 4, 8,
+/// 16 and 32 texts per decode, because attention runs over the whole batch (#657).
+pub const GPU_TUNING: Tuning = Tuning {
+    threads: 2,
+    seqs: 1,
+};
+
+/// What a worker may tune: how many threads one decode uses, and how many texts share one decode (#629).
+#[derive(Clone, Copy, Debug)]
+pub struct Tuning {
+    pub threads: usize,
+    /// Texts per decode, 1 to `MAX_SEQS`. Each text keeps its own sequence id and its own pooled vector.
+    pub seqs: usize,
+}
+
+/// More sequences per decode would grow the compute buffer (attention is computed over the whole batch) for no measured gain.
+pub const MAX_SEQS: usize = 64;
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self {
+            threads: crate::encoder::bulk_threads(),
+            seqs: 1,
+        }
+    }
+}
+
+/// A loaded GGUF model and its context. It owns both: the context borrows the model, so the model is kept behind a pointer and
+/// freed after the context in `Drop`. A resident daemon drops encoders after `idle_seconds` unused (#515); the model was leaked
+/// before, which kept its weights (about 200 MB for Jina v5 nano) resident for the life of the process (#517).
+pub struct Gguf {
+    /// Borrows `*model`; dropped first.
+    ctx: ManuallyDrop<LlamaContext<'static>>,
+    /// From `Box::into_raw` in `load`, freed once in `Drop`.
+    model: NonNull<LlamaModel>,
+    max_len: usize,
+    /// Texts per decode, and the tokens one decode may hold (`n_ubatch`).
+    seqs: usize,
+    budget: usize,
+    pub dimension: usize,
+}
+
+// SAFETY: `LlamaModel` is Send and Sync and `LlamaContext` is Send (llama-cpp-2); the model pointer is owned by this value alone.
+unsafe impl Send for Gguf {}
+
+impl Drop for Gguf {
+    fn drop(&mut self) {
+        // SAFETY: the context is the model's only borrower and goes first; the pointer came from `Box::into_raw` and is freed
+        // only here.
+        unsafe {
+            ManuallyDrop::drop(&mut self.ctx);
+            drop(Box::from_raw(self.model.as_ptr()));
+        }
+    }
+}
+
+fn model_params(place: Place) -> Result<LlamaModelParams> {
+    let params = LlamaModelParams::default();
+    match place {
+        // Without the Vulkan module there is no other device: the parameters stay what they always were.
+        Place::Cpu if !crate::device::gpu_installed() => Ok(params.with_n_gpu_layers(0)),
+        Place::Cpu => params
+            .with_n_gpu_layers(0)
+            .with_devices(&[])
+            .map_err(|e| anyhow!("llama.cpp devices: {e}")),
+        Place::Gpu(index) => params
+            .with_n_gpu_layers(999)
+            .with_devices(&[index])
+            .map_err(|e| anyhow!("llama.cpp devices: {e}")),
+    }
+}
+
+/// The devices llama.cpp found, as plain data for `device::pick`. Creates the Vulkan instance on first use in a process that
+/// allowed it (`device::allow_gpu_for_bulk`); otherwise the list holds the CPU only.
+pub fn gpu_candidates() -> Result<Vec<crate::device::Candidate>> {
+    use llama_cpp_2::{LlamaBackendDeviceType as T, list_llama_ggml_backend_devices};
+    backend()?;
+    Ok(list_llama_ggml_backend_devices()
+        .into_iter()
+        .map(|d| crate::device::Candidate {
+            index: d.index,
+            name: if d.description.is_empty() {
+                d.name.clone()
+            } else {
+                d.description.clone()
+            },
+            backend: d.backend,
+            discrete: d.device_type == T::Gpu,
+            memory_free: d.memory_free as u64,
+        })
+        .collect())
+}
+
+fn backend() -> Result<&'static LlamaBackend> {
+    static B: OnceLock<Result<LlamaBackend, String>> = OnceLock::new();
+    B.get_or_init(|| {
+        // Loading a module and the Vulkan backend's device list both log, before `void_logs` below can silence them.
+        llama_cpp_2::send_logs_to_tracing(
+            llama_cpp_2::LogOptions::default().with_logs_enabled(false),
+        );
+        #[cfg(feature = "gpu-module")]
+        load_modules();
+        let mut b = LlamaBackend::init().map_err(|e| e.to_string())?;
+        b.void_logs(); // llama.cpp would otherwise print to stderr on every call
+        Ok(b)
+    })
+    .as_ref()
+    .map_err(|e| anyhow!("llama.cpp backend: {e}"))
+}
+
+/// Registers ggml's backend modules (#677): the CPU ones from beside the executable (a release) or from where the build put them
+/// (a dev build), then the Vulkan one, only in a bulk process that may use a GPU, so a query never starts the Vulkan driver.
+/// A Vulkan module that does not load (no `vulkan-1.dll`, a mismatched build) leaves the CPU, as a GPU without room does.
+#[cfg(feature = "gpu-module")]
+fn load_modules() {
+    let beside_exe = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.to_path_buf()))
+        .filter(|dir| has_cpu_module(dir));
+    match beside_exe {
+        Some(dir) => llama_cpp_2::llama_backend::load_backends_from_path(&dir),
+        // shortcut: a `--features vulkan` dev build loads its Vulkan module here in every process; a release ships the CPU ones only.
+        None => llama_cpp_2::llama_backend::load_backends(),
+    }
+    // SAFETY: a NUL-terminated name; ggml returns null when no backend has it.
+    let registered =
+        !unsafe { llama_cpp_sys_2::ggml_backend_reg_by_name(c"Vulkan".as_ptr()) }.is_null();
+    if registered || !crate::device::gpu_allowed() {
+        return;
+    }
+    let Some(vk) = crate::device::gpu_backend() else {
+        return;
+    };
+    let Ok(path) = std::ffi::CString::new(vk.to_string_lossy().as_bytes()) else {
+        return;
+    };
+    // SAFETY: a NUL-terminated path; ggml returns null when the module does not load and registers it otherwise.
+    if unsafe { llama_cpp_sys_2::ggml_backend_load(path.as_ptr()) }.is_null() {
+        eprintln!(
+            "footnote: the GPU backend at {} did not start (no Vulkan driver, or the module does not load); embedding on the CPU",
+            vk.display()
+        );
+    }
+}
+
+#[cfg(feature = "gpu-module")]
+fn has_cpu_module(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().contains("ggml-cpu"))
+}
+
+/// What a GGUF file declares about itself, to import it as an embedding model (#556).
+pub struct GgufInfo {
+    pub name: String,
+    /// "mean", "cls" or "last": the pooling `Gguf::load` takes.
+    pub pooling: String,
+    pub dimension: usize,
+    pub context: usize,
+}
+
+/// Read a GGUF's metadata (loads the weights, on the CPU). Refuses a file without an embedding pooling type: a chat model or a
+/// reranker would otherwise import fine and fail at the first recall.
+pub fn inspect(path: &Path) -> Result<GgufInfo> {
+    let model = LlamaModel::load_from_file(
+        backend()?,
+        path,
+        &LlamaModelParams::default().with_n_gpu_layers(0),
+    )
+    .map_err(|e| anyhow!("not a GGUF model llama.cpp can load: {e}"))?;
+    let meta = |key: &str| model.meta_val_str(key).ok();
+    let arch = meta("general.architecture").context("GGUF without general.architecture")?;
+    let pooling = match meta(&format!("{arch}.pooling_type")).as_deref() {
+        Some("1") => "mean",
+        Some("2") => "cls",
+        Some("3") => "last",
+        _ => bail!(
+            "{arch} model declares no embedding pooling: not an embedding model (or one llama.cpp cannot pool)"
+        ),
+    };
+    Ok(GgufInfo {
+        name: meta("general.name").unwrap_or_default(),
+        pooling: pooling.into(),
+        dimension: usize::try_from(model.n_embd_out()).context("embedding width")?,
+        context: meta(&format!("{arch}.context_length"))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(512),
+    })
+}
+
+impl Gguf {
+    /// `pooling` is the manifest's: "last" or "mean". The file must already be verified by the caller.
+    pub fn load(path: &Path, pooling: &str, max_len: usize) -> Result<Self> {
+        Self::load_tuned(path, pooling, max_len, Tuning::default())
+    }
+
+    pub fn load_tuned(path: &Path, pooling: &str, max_len: usize, tuning: Tuning) -> Result<Self> {
+        Self::load_placed(path, pooling, max_len, tuning, Place::Cpu)
+    }
+
+    pub fn load_placed(
+        path: &Path,
+        pooling: &str,
+        max_len: usize,
+        tuning: Tuning,
+        place: Place,
+    ) -> Result<Self> {
+        if !(1..=MAX_SEQS).contains(&tuning.seqs) || tuning.threads == 0 {
+            bail!("unsupported tuning for a GGUF model");
+        }
+        let pooling = match pooling {
+            "last" => LlamaPoolingType::Last,
+            "mean" => LlamaPoolingType::Mean,
+            "cls" => LlamaPoolingType::Cls,
+            _ => bail!("unsupported pooling for a GGUF model"),
+        };
+        if !(8..=CTX as usize).contains(&max_len) {
+            bail!("unsupported max_length for a GGUF model");
+        }
+        let b = backend()?;
+        let owned = Box::new(
+            LlamaModel::load_from_file(b, path, &model_params(place)?)
+                .map_err(|e| anyhow!("load GGUF model: {e}"))?,
+        );
+        let ptr = NonNull::from(Box::leak(owned));
+        // SAFETY: the model lives until `Gguf::drop`, which frees the context first; on an error below it is freed here.
+        let model: &'static LlamaModel = unsafe { ptr.as_ref() };
+        let free = || {
+            // SAFETY: nothing borrows the model yet (no context was made); the pointer came from `Box::leak` above.
+            drop(unsafe { Box::from_raw(ptr.as_ptr()) });
+        };
+        let threads = tuning.threads as i32;
+        // An encoder decode needs every token of the batch in one micro-batch, so the micro-batch bounds the tokens per decode.
+        let budget = (tuning.seqs * 512).max(CTX as usize);
+        let params = LlamaContextParams::default()
+            .with_n_ctx(NonZeroU32::new(CTX * tuning.seqs as u32))
+            .with_n_seq_max(tuning.seqs as u32)
+            .with_n_batch(budget as u32)
+            .with_n_ubatch(budget as u32)
+            .with_n_threads(threads)
+            .with_n_threads_batch(threads)
+            .with_embeddings(true)
+            .with_pooling_type(pooling);
+        let dimension = match usize::try_from(model.n_embd_out()) {
+            Ok(d) => d,
+            Err(e) => {
+                free();
+                return Err(e).context("embedding width");
+            }
+        };
+        let ctx = match model.new_context(b, params) {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                free();
+                bail!("llama.cpp context: {e}");
+            }
+        };
+        Ok(Self {
+            ctx: ManuallyDrop::new(ctx),
+            model: ptr,
+            max_len,
+            seqs: tuning.seqs,
+            budget,
+            dimension,
+        })
+    }
+
+    fn model(&self) -> &LlamaModel {
+        // SAFETY: owned by `self` and freed only in `drop`.
+        unsafe { self.model.as_ref() }
+    }
+
+    /// One unit vector per text (`text` already carries its prefix) and whether it was cut at `max_length`.
+    pub fn embed(&mut self, text: &str) -> Result<(Vec<f64>, bool)> {
+        let mut one = self.embed_many(&[text])?;
+        one.pop().context("no embedding")
+    }
+
+    /// The tokens of one text, and whether it was cut at `max_length`.
+    fn tokens(&self, text: &str) -> Result<(Vec<llama_cpp_2::token::LlamaToken>, bool)> {
+        let vocab = self.model().vocab();
+        let mut cut = false;
+        let mut text = text.as_bytes().to_vec();
+        if text.len() >= self.max_len - 4 {
+            // every token covers at least one byte, so a shorter text always fits
+            let plain = vocab.tokenize(&text, false, false);
+            if plain.len() > self.max_len - 4 {
+                text = vocab.detokenize(&plain[..self.max_len - 4], false, false);
+                cut = true;
+            }
+        }
+        let tokens = vocab.tokenize(&text, true, true);
+        if tokens.is_empty() || tokens.len() > CTX as usize {
+            bail!("embedding input bound exceeded");
+        }
+        Ok((tokens, cut))
+    }
+
+    /// One unit vector per text, in order, `seqs` texts per decode (as many as fit the token budget).
+    pub fn embed_many<S: AsRef<str>>(&mut self, texts: &[S]) -> Result<Vec<(Vec<f64>, bool)>> {
+        let mut all = Vec::with_capacity(texts.len());
+        for t in texts {
+            all.push(self.tokens(t.as_ref())?);
+        }
+        let mut out = Vec::with_capacity(all.len());
+        let mut start = 0;
+        while start < all.len() {
+            let (mut end, mut tokens) = (start, 0);
+            while end < all.len()
+                && end - start < self.seqs
+                && (end == start || tokens + all[end].0.len() <= self.budget)
+            {
+                tokens += all[end].0.len();
+                end += 1;
+            }
+            self.decode_group(&all[start..end], &mut out)?;
+            start = end;
+        }
+        Ok(out)
+    }
+
+    fn decode_group(
+        &mut self,
+        group: &[(Vec<llama_cpp_2::token::LlamaToken>, bool)],
+        out: &mut Vec<(Vec<f64>, bool)>,
+    ) -> Result<()> {
+        let total: usize = group.iter().map(|(t, _)| t.len()).sum();
+        let mut batch = LlamaBatch::new(total, 1);
+        for (i, (tokens, _)) in group.iter().enumerate() {
+            batch
+                .add_sequence(tokens, i as i32, true)
+                .map_err(|e| anyhow!("{e}"))?;
+        }
+        self.ctx.clear_kv_cache();
+        // encoder-only models (Jina v5 nano) take encode(); decoder models (Qwen3, Gemma) take decode()
+        if self.ctx.encode(&mut batch).is_err() {
+            self.ctx
+                .decode(&mut batch)
+                .map_err(|e| anyhow!("llama.cpp decode: {e}"))?;
+        }
+        for (i, (_, cut)) in group.iter().enumerate() {
+            let v = self
+                .ctx
+                .embeddings_seq_ith(i as i32)
+                .map_err(|_| anyhow!("no pooled embedding"))?;
+            if v.len() != self.dimension {
+                bail!("invalid embedding output");
+            }
+            let norm = v
+                .iter()
+                .map(|x| (*x as f64).powi(2))
+                .sum::<f64>()
+                .sqrt()
+                .max(1e-12);
+            let unit: Vec<f64> = v.iter().map(|x| *x as f64 / norm).collect();
+            if unit.iter().any(|a| !a.is_finite()) {
+                bail!("invalid embedding output");
+            }
+            out.push((unit, *cut));
+        }
+        Ok(())
+    }
+}

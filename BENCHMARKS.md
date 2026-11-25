@@ -1,0 +1,146 @@
+# Footnote Benchmarks
+
+Public scorecard of verified, shipped measurements for **Footnote** (`v0.10.0` baseline and November 2026 release verification).
+
+Every number below is copied verbatim from recorded receipts and pre-registered reports. Changes to retrieval, chunking, ranking, or compaction ship only after meeting a written decision rule on held-out data. Failed experiments stay recorded as dead ends rather than being omitted.
+
+## Environment & Grading
+
+- **Reference machine (unless noted):** Intel Core Ultra 7 270K Plus, 24 logical CPUs, 47.6 GiB RAM, Windows 11.
+- **Release profile:** `cargo build --locked --release` (`opt-level = "z"`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`).
+- **Default local embedding pair:** `bekko-a8m` (multilingual) + `gte-small` (English), `int8` quantized, running locally on CPU through ONNX Runtime.
+- **Evidence grades:**
+  - **S** — Safe to state directly.
+  - **C** — State with its caveat next to the figure.
+  - **N** — Do not quote as a claim.
+
+---
+
+## 1. Library Quality & Speed (`L1`–`L8`, `LIB-44`)
+
+### Retrieval quality (`L1`) — Grade `S`
+
+Official test splits, shipped binary (`shipped-ensemble-mcp`, `bekko-a8m` + `gte-small`), single machine.
+
+| Corpus | Language | Queries | Published BM25 | Footnote nDCG@10 | Last measured | Notes |
+|---|---|---:|---:|---:|---|---|
+| Alloprof | FR | 2,316 | — | **0.473** (`0.4735`) | 2026-11-25 | Post-#681 (`a6d80ea`); was `0.478` (`0.4784`) on 14 Nov (`Δ −0.0049`, 95% CI `[−0.0078, −0.0021]`) |
+| Syntec | FR | 100 | — | **0.795** (`0.7952`) | 2026-11-25 | Post-#681 (`a6d80ea`); kept (`Δ +0.0000 [+0.0000, +0.0000]`) |
+| SciFact | EN | 300 | 0.665 | **0.747** (`0.7467`) | 2026-11-14 | 25 Nov re-check blocked by upstream BEIR host timeout |
+| NFCorpus | EN | 323 | 0.325 | **0.368** (`0.3680`) | 2026-11-14 | 25 Nov re-check blocked by upstream BEIR host timeout |
+| FR + EN mix | FR + EN | 3,039 | — | **0.489** (`0.4890`) | 2026-11-14 | 25 Nov re-check blocked by upstream BEIR host timeout |
+
+> **Caveat (`L1`):** Public benchmark corpora may overlap with upstream embedding model training data. On 25 November 2026, `public.ukp.informatik.tu-darmstadt.de` timed out (`curl` exit 28 / `WinError 10060`) on `scifact.zip` and `nfcorpus.zip`, so SciFact, NFCorpus, and FR+EN mix retain their 14 November 2026 measurements until the upstream host recovers.
+
+### Embedding model comparison
+
+Held-out hybrid `nDCG@10` and latency comparison across Footnote's shipped default pair, optional GGUF candidates (`--features llama`), and single-model baselines (`C` unless noted):
+
+| Model | Mixed (`nDCG@10`, `Δ vs pair`) | English (`nDCG@10`, `Δ vs pair`) | French (`nDCG@10`, `Δ vs pair`) | Query latency / encode p95 | Status |
+|---|---|---|---|---|---|
+| `bekko-a8m` + `gte-small` (default pair, int8 ONNX) | **0.489** (reference) | **0.747** (reference) | **0.473** (Alloprof) / **0.795** (Syntec) | Search p95 **42 ms**, encoding p95 **17 ms** | Shipped default |
+| `jina-v5-nano` (`Q8_0` GGUF) | **0.572** (`+0.083 vs pair`) | — | **0.578** (`+0.103 vs pair`) | Search p95 **69 ms** (vs pair **42 ms**) | Recommended for French / mixed (`CC-BY-NC-4.0`) |
+| `jina-v5-small` (`Q8_0` GGUF) | **0.579** (`+0.080 vs pair`) | — | **0.589** (`+0.100 vs pair`) | Encoding p95 **98 ms** (vs pair **17 ms**) | Highest French score, slowest (`CC-BY-NC-4.0`) |
+| `embeddinggemma-300m` (`Q8_0` GGUF / ONNX) | **0.560** (`+0.061 vs pair`) / **0.562** ONNX (`+0.063 vs pair`) | **0.786** (`+0.040 vs pair`) | — | Encoding p95 **61 ms** (vs pair **17 ms**) | Best English score (importable GGUF candidate) |
+| `e5-small`, `minilm` | Below default pair | Below default pair | Below default pair | — | Evaluated; did not beat default pair |
+
+### Head-to-head, speed, docs crawl & extraction (`L2`–`L8`, `LIB-44`, `DOC-20`)
+
+| Claim | Grade | Verified measurement | Date | Caveat / Scope |
+|---|---|---|---|---|
+| **L2** Head-to-head quality | `C` | Best nDCG@10 on **5 of 5** corpora vs `mem0`, `Cognee` (chunk index), and `ICM` (keyword-only); significantly better in **24 of 26** paired comparisons (2 ties with `mem0` on English sets). On 25 Nov 2026, all **12 of 12** re-checked comparisons (6/6 Syntec FR, 6/6 Alloprof FR) remained significantly in Footnote's favor. | 2026-11-14 / 2026-11-25 | One run per config; paired bootstrap 10,000 resamples, 95% CI, no multiplicity correction. `mem0` without LLM extraction; `Cognee` on chunk index (crashed on mixed set); `ICM` keyword-only. Footnote loses on index build time (`L5`). Remaining 14 comparisons await BEIR host availability. |
+| **L3** MCP query latency | `C` | End-to-end over MCP (300 real queries): **p50 20 ms** (5k chunks), **45 ms** (40k chunks), **52 ms** (100k chunks, **p95 79 ms**). | 2026-11-12 | 40k and 100k rows use random vectors: measures speed, not precision. |
+| **L4** Lexical engine | `C` | Tantivy lexical index **3.0 ms** vs SQLite FTS5 **423 ms** at 1M documents. | 2026-11-12 | Synthetic text; speed only; never quote as "100x faster than other tools". |
+| **L5** Index build time | `S` | Stated weakness: Footnote **280 s** vs `mem0` **162 s** (SciFact); **712 s** vs **336 s** (FR+EN mix); `ICM` **6 to 7×** faster. | 2026-11-14 | Local CPU encoding of two embedding models is slower to build than single-model or keyword-only indexes. |
+| **L6** Docs crawl & query speed | `C` | Docs crawl **10.1 s** vs **160.6 s** (Scrapy) and **7.6 s** vs **121.8 s** (pytest), about **16×** faster; median query **1.15 s** vs **1.83 s** (−37%). | 2026-11-20 | Sealed protocol, 2 Sphinx sites, 40 questions. Footnote stored 200 pytest pages vs 95. Two sites only. |
+| **L7** Docs search quality | `N` / `C` | vs Grounded Docs: **inconclusive** — nDCG@5 **0.768** vs **0.721** (+6.5%, 95% CI `[−0.054, +0.155]`); earlier 59-query set **0.564** vs **0.635**. | 2026-11-20 | Grade `N` for "better"; grade `C` only as "level within noise on four Sphinx sites". Sealed sets are spent. |
+| **L8** Streaming docs ingest | `C` | First docs hit usable at **5.9 s** (Serde, keyword-only); all 8 libraries keyword-searchable at **44.1 s**; fully embedded at **567.5 s**. | 2026-11-20 | One run, CPU. Total ingest time did not improve (567 s vs 548 s). State as "usable in seconds", never "faster ingest". |
+| **LIB-44** Native Office extraction | `C` | Pure-Rust `native-office-v1` (`.docx`, `.pptx`, `.xlsx`, `.xls`, `.ods`): **1.0000** token recall vs `python-docx`, **0** `U+FFFD` replacement chars, **0.02 ms** p50 (vs **73.68–74.38 ms** Python subprocess), zero Python subprocesses, `+569,344` bytes (`+556 KiB`, `+1.24%`) release binary delta. | 2026-11-25 | Synthetic EN/FR Office corpus (2 `.docx` timed, plus `.pptx`/`.xlsx` unit/integration tests). `.pdf` remains on `pypdfium2` + `rapidocr-onnxruntime` fallback. |
+| **DOC-20** Cross-version doc chunk reuse (#107) | `C` | Shipped `03d7b5e` pipeline (`crawl` + `index` + `text_chunks`): **30.25%** normalized SHA-256 reuse overall (`2,488 / 8,226` chunks; **36.70%** on matched URLs) and **44.21%** across Sphinx upgrades (**60.84%** Django 5.0 → 5.1, **26.56%** Python 3.12 → 3.13); React 18 → 19 dropped to **1.91%** (HTML vs `llms.txt` MDX). | 2026-11-25 | Clears `>= 30%` gate for a content-addressed vector cache (#744); cross-version DB storage (#107) skipped. |
+
+---
+
+## 2. Memory (`M1`, `M6`, `MEM-24`, `MEM-25`, `MEM-28`, `MEM-29`, `MEM-30`)
+
+| Claim | Grade | Verified measurement | Date | Caveat / Scope |
+|---|---|---|---|---|
+| **M1** LongMemEval-S (500 questions) | `C` | Shipped binary, 25 Nov 2026 post-#681 (`a6d80ea`, **kept**): `any@5` **0.978**, `all@5` **0.910**, `any@10` **0.992**, `all@10` **0.970**, `nDCG@10` **0.941** (`0.940953`). Baseline 14 Nov (`MEM-01`): `0.978` / `0.908` / `0.992` / `0.970` / `0.939` vs `ICM` keyword-only `0.952` / `0.820` / `0.875`. | 2026-11-25 | Earlier 12 Nov figures (`0.966` / `0.970` on 470 questions, `MEM-02`) are **SUPERSEDED** and must never be quoted. |
+| **M6** vs ICM published hybrid | `C` | Against ICM's own published hybrid run (multilingual E5-large): Footnote better on `all@10` and `nDCG@10`; tied on `any@5`, `all@5`, and `any@10`. | 2026-11-14 | Vendor-published run on different hardware and software: always attribute it as ICM's published run. |
+| **MEM-24** Activation & priors (#667) | `C` | Soft tag boosts, bi-temporal decay, locked/error-fix priors (`+All(0.35)`): zero regression on `memory-hook-prompts` (`any@1` **0.950**, `any@4` **1.000**, `MRR@4` **0.9667**); on 10-query synthetic activation suite, `any@1` **0.500 → 0.700**, `MRR@3` **0.7500 → 0.8500** (`any@3` **1.000**). | 2026-11-24 | Synthetic 10-query activation suite + 20-prompt `memory-hook-prompts` regression set (60 memories). |
+| **MEM-25** Associative 1-hop PPR (#668) | `C` | 1-hop Personalized PageRank (`alpha = 0.35`) + batch SQLite hydration: zero regression on `memory-hook-prompts` (`0.950` / `1.000` / `0.9667`); 4-cluster synthetic multi-decision suite `all@4` **0.000 → 1.000**, `rec@4` **0.667 → 1.000** (`MRR@4` **1.0000**); latency overhead on 210-memory DB **+1.58 ms** (`1.639 ms → 3.222 ms` p50, p95 `10.960 ms`). | 2026-11-25 | Synthetic 4-cluster multi-decision suite; latency measured in lexical mode (50 warmup + 200 timed calls). |
+| **MEM-28** Startup & tool-moment hooks (#513) | `C` | Compact startup **810 bytes** (3 records, 0 unrelated preferences; down from 3,926 B / 12 records); follow-up recall surfaces all 3 decision analogues (`#268`, `#217`, `#228`); tool-moment hooks inject **295 B** (file edit), **195 B** (failed command), **215 B** (issue create), **0 B** on misses/repeats, **0** `personal` leaks. | 2026-11-25 | Deterministic replay fixtures on isolated databases. |
+| **MEM-29** Auto-anchoring backfill (#512) | `C` | On an isolated read-only copy of local `memory.db` (375 active memories), `backfill_anchors()` raised anchored memories from **48 (12.8%)** to **163 (43.5%, +115)** and `memory_anchors` rows from **139** to **442 (+303**: 262 path, 161 issue/PR `#NNN`, 19 symbol), with **0** rows added on idempotent re-run. | 2026-11-25 | Single real-world database snapshot (`n = 375` active memories). |
+| **MEM-30** Joined MCP lookup (#512) | `C` | One `footnote_recall(query: "crates/code/src/lib.rs", all: true, project: "footnote", limit: 5)` call returned **10,213 bytes**: 5 memory hits, 5 library hits, 5 code symbol hits, 1 code-map block (`crates/code`), and 5 unified ranked results with bidirectional cross-links. | 2026-11-25 | Single isolated snapshot check; measures payload structure and cross-linking. |
+
+---
+
+## 3. Code Graph (`C1`–`C6`, `COD-12`)
+
+| Claim | Grade | Verified measurement | Date | Caveat / Scope |
+|---|---|---|---|---|
+| **C1** Rust conflict rate | `C` | **28 of 7,707** held-out links conflict with the compiler (**0.4%**). 15 projects, `rust-analyzer` SCIP as ground truth. | 2026-11-18 | Recall is **0.04 to 0.20** per project; independent no-edge review remains open. |
+| **C2** TypeScript & Python conflict rate | `C` | **6 of 13,449** held-out comparable links conflict with the compiler (**0.04%**). | 2026-11-18 | "Conflict rate" (`C2`) and "analyzed precision" (`C6`) are distinct metrics — always name which one is quoted. |
+| **C3** Java precision & recall | `C` | Precision **1.00**, recall **0.70 to 0.85** (`gson`, `jsoup`, `commons-lang`), `javac` as ground truth. | 2026-11-19 | Three projects only. |
+| **C4** Rust head-to-head | `C` | One Rust repository (without tests): Footnote **0.98 precision / 0.50 recall** vs CodeGraph 1.6.3 **0.88 / 0.55** vs `codebase-memory-mcp` 0.12.1 **0.61 / 0.41**. | 2026-11-17 | **Heavy caveat:** `n = 1`, the repository the rules were tuned on. Never claim "most accurate". |
+| **C6** Analyzed precision & recall | `C` | Default tier: TypeScript precision **0.934** / recall **0.581**; Python precision **0.865** / recall **0.455**. Follow-up `field_type` rule (`COD-12`, 6 fixtures, 24 Nov 2026): Python precision `0.864 → 0.865`, recall `0.460 → 0.466` (`+54` links, `0` errors); TypeScript precision `0.938 → 0.937`, recall `0.609 → 0.622` (`+80` links, `0` conflicts). | 2026-11-19 / 2026-11-24 | Label explicitly as analyzed precision and recall, not conflict rate (`C2`). |
+
+---
+
+## 4. Lean & Skill Routing (`T1`, `T8`, `LEAN-18`)
+
+| Claim | Grade | Verified measurement | Date | Caveat / Scope |
+|---|---|---|---|---|
+| **T8** Lean D (`footnote run`) | `C` | **100.0% failure-marker recall (99 of 99)** across 6 shipped command families, 13 cases; bytes saved **22.5%** (`search`) to **88.8%** (`cargo-test`), **0** bloat, **0** credential leaks. | 2026-11-20 | 13 cases; pre-registered gate against RTK 1.2.0, not a broad field test. |
+| **T1** Lean B output rules | `C` | Output tokens **20 to 34% lower**, runs **15 to 22% faster**, total tokens **0 to 7% lower** (`claude-opus-5-5`, low reasoning, ladder L1 and L2, 6 runs per arm, list price $3.70). | 2026-11-20 | Small pilot; Opus, not Haiku; rules are opt-in and off by default. |
+| **LEAN-18** Skill suggestions (#278, #469) | `C` | Held-out 60-prompt set at 100 skills: `extract_task_query` alone raises right suggestions from **44.4% (16/36)** to **88.9% (32/36)**; `dense_cosine >= 0.65` meaning gate alone reaches **83.3% (30/36)**; both combined reach **94.4% (34/36)**, with wrong suggestions at **2.8% (1/36, ≤ 4%)** and plain-prompt suggestions at **0.0% (0/24, ≤ 7%)** in every arm. | 2026-11-25 | 100-skill corpus (seed `0`) with 60 held-out prompts (36 target, 24 plain). |
+| **Skill edit cost** (#456) | `C` | Opt-in `memory.skill_rewrite`: each triggered edit request adds ~1 extra agent turn (~3× context in prompt-cache reads plus ~2k written and ~1k output tokens, roughly 1/3 session context as fresh input). | 2026-11-21 | Measured on two live Sonnet sessions; opt-in and off by default. |
+
+---
+
+## 5. Runtime Footprint & Latency (`INF-21`, `INF-22`, `INF-23`, `INF-26`, `INF-29`, `INF-30`)
+
+| Claim | Grade | Verified measurement | Date | Caveat / Scope |
+|---|---|---|---|---|
+| **INF-21** Multi-corpus `footnote_recall(all: true)` (#670) | `C` | 24 corpora, no live fetch: warm latency **363 ms → 100 ms** at `limit: 5` (**71 KB → 4.2 KB**); at `limit: 20`, **refused (> 256 KB) → 134 ms and 16 KB**; warm single-DB (`python`, 9.8k chunks) **17 ms → 11 ms**; after `unload()`, held RAM **137 MB → 26 MB**; **30 of 30** answer parity across 6 DBs × 5 queries. | 2026-11-24 | Offline (`FOOTNOTE_NO_LIVE_FETCH=1`), one machine, one run per arm; cold model load (~2.3–2.5 s) unchanged. |
+| **INF-22** Windows hook latency (#671) | `C` | Pure-Rust `.git`/worktree reader + single-RPC anchor recall + pipelined daemon handshake (Windows 11, 30 warm iterations): `UserPromptSubmit` (`hook.recall`) **p50 16.41 ms** (p95 **17.42 ms**) standard repo / **p50 16.66 ms** (p95 **17.54 ms**) worktree; `SessionStart` (`hook.context`) **p50 19.34 ms** (p95 **20.24 ms**) standard repo / **p50 19.55 ms** (p95 **22.21 ms**) worktree; **0 `git.exe` spawns**. | 2026-11-24 | Isolated temp DB/repo/daemon on Windows 11; prior live `metrics.jsonl` baseline was p50 52.7 ms (`hook.recall`) / 60.4 ms (`hook.context`). |
+| **INF-23** Lock-free zero-work rebuild (#669) | `C` | Clean DB (100 chunks, 50 records, `minilm` ONNX): `semantic::needs_rebuild` completes in **0.647 ms** median (0.889 ms max) with **0** SQLite write locks; zero-work `semantic::rebuild` acquires **0** write locks; 1–2 `"passage"` texts after `"query"` reuse the 2-thread `query` ONNX session without allocating `bulk`. | 2026-11-24 | Unit/integration benchmark on a 100-chunk clean database. |
+| **INF-26** AVX2 `dot_i8` scan (#424) | `S` | Runtime-dispatched AVX2 `dot_i8` under `opt-level = "z"` (`N = 50,000`, 15 alternating rounds after 2 warmup): `Dense::scan` median **5.845 ms → 2.100 ms (2.78×)** at `dim = 384` and **10.663 ms → 3.205 ms (3.33×)** at `dim = 768` (microbenchmark `dot_i8`: **5.59×** / **5.30×**), with bit-exact `i32` parity. | 2026-11-25 | x86_64 CPUs with AVX2; non-AVX2 / non-x86_64 targets fall back to exact scalar `dot_i8`. |
+| **INF-29** Launcher tray RAM & reopen (#516) | `C` | `footnote-launcher.exe --tray` uses **11.43 MB** working set (**2.08 MB** private, **0** `msedgewebview2.exe`; **12.78 MB** detached steady state) vs **306.18 MB** (**297.31 MB** private, **6** `msedgewebview2.exe`) before #719 (**−96.3%**). Close-to-tray drops working set from **388.10 MB** median (5 WebView2) to **27.42 MB** median (max **27.48 MB**, **6.98 MB** private, **0** WebView2). Reopen-to-first-paint: **265.0 ms** median (**p95 267.4 ms**, range **255–268 ms**, 5 measured rounds after 298 ms warmup). | 2026-11-25 | Windows 11 Pro, release build with `--features custom-protocol`. |
+| **INF-30** Parallel `Dense::scan` & ARM64 NEON `dot_i8` (#743) | `S` | Zero-copy `DenseMeta::Matrix(Arc<Matrix>)` + `std::thread::scope` gated at `PARALLEL_SCAN_THRESHOLD = 65_536` (`max_threads = 16`): at `N = 250,000`, median latency drops from **8.158 ms → 3.661 ms (2.23×)** at `dim = 384` and **12.883 ms → 4.945 ms (2.61×)** at `dim = 768` with zero regression at `N <= 50,000` (`1.131 ms` at 384d) and bit-exact parity; baseline AArch64 NEON `dot_i8` uses `vmull_s8` + `vpadalq_s16` + `vaddvq_s32`. | 2026-11-25 | `--release` (`opt-level = "z"`), 24 logical CPUs, 15 alternating rounds; `SCAN_LIMIT` remains `50,000` to preserve daemon RAM budget. |
+
+---
+
+## Do-Not-Quote List
+
+- Ledger grade **N** claims: `L9`, `L10`, `L11`, `M3`, `M5`, `C5`, `T3`, `T6`, `T7`, and `L7` framed as "better".
+- Any row marked `SUPERSEDED` (such as the 12 Nov 470-question LongMemEval-S numbers `0.966` / `0.970`) or `WORK IN PROGRESS`.
+
+---
+
+## Reproducing Public Claims
+
+Build the release binary once:
+
+```bash
+cargo build --locked --release
+```
+
+Selected reproducible checks included in this repository:
+
+```bash
+# INF-26: AVX2 vs scalar dot_i8 and N=50,000 Dense::scan parity + timing
+cargo test --release --locked -p footnote-search bench_simd_dot_i8_424 -- --ignored --nocapture
+
+# MEM-25: 1-hop associative PPR ablation and latency overhead
+cargo test --release --locked -p footnote-memory ablation_associative_ppr_eval -- --ignored --nocapture
+
+# L1 / L2: Library test-split benchmark and paired bootstrap comparison (requires local models)
+python bench/run.py syntec shipped-ensemble-mcp
+python bench/run.py alloprof shipped-ensemble-mcp
+python bench/compare.py <receipt-a.json> <receipt-b.json>
+
+# Core correctness & regression suite
+cargo test --locked --workspace
+```
+
+All public benchmark claims live in this file; reproduction scripts and protocol rules sit in [`bench/README.md`](bench/README.md) and [`bench/DECISION.md`](bench/DECISION.md).

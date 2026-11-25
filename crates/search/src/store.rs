@@ -1,0 +1,796 @@
+//! The one database schema (corpus and agent memory share it), its migrations, chunk storage and keyword search.
+use anyhow::{Result, bail};
+use footnote_core::{bounded_read, hash, no_links};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+pub const SCHEMA: i64 = 5;
+pub const MEMORY_MIGRATION: &str = "CREATE TABLE memories(source_id INTEGER PRIMARY KEY REFERENCES sources(id),kind TEXT NOT NULL CHECK(kind IN ('preference','fact','fix','session')),scope TEXT NOT NULL,observed_at TEXT NOT NULL,session TEXT,supersedes INTEGER REFERENCES sources(id));
+CREATE INDEX memory_scope ON memories(scope,kind);";
+/// Source paths of agent memories start with this marker (no file behind them).
+pub const MEMORY_PREFIX: &str = "memory:";
+
+// SQLite's trim defaults to spaces. Include Rust's whitespace set for legacy scope spellings.
+macro_rules! memory_scope_sql {
+    () => {
+        "lower(trim(m.scope,char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)))"
+    };
+}
+pub const MEMORY_SCOPE: &str = memory_scope_sql!();
+pub const PUBLIC_MEMORY: &str = concat!(memory_scope_sql!(), "<>'personal'");
+
+pub fn personal_chunk_ids(c: &Connection) -> Result<HashSet<i64>> {
+    let mut stmt = c.prepare_cached(&format!(
+        "SELECT ch.id FROM memories m JOIN chunks ch ON ch.source_id=m.source_id WHERE NOT ({PUBLIC_MEMORY})"
+    ))?;
+    Ok(stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Exclude private memories even when a generic search opened a memory DB as a corpus.
+pub(crate) fn public_chunk_filter(
+    c: &Connection,
+    only: Option<&HashSet<i64>>,
+) -> Result<Option<HashSet<i64>>> {
+    let private = personal_chunk_ids(c)?;
+    if private.is_empty() {
+        return Ok(None);
+    }
+    if let Some(only) = only {
+        return Ok(Some(only.difference(&private).copied().collect()));
+    }
+    let mut stmt = c.prepare(
+        "SELECT ch.id FROM chunks ch JOIN sources s ON s.id=ch.source_id WHERE s.status='indexed'",
+    )?;
+    let ids = stmt.query_map([], |r| r.get(0))?;
+    let mut visible = HashSet::new();
+    for id in ids {
+        let id = id?;
+        if !private.contains(&id) {
+            visible.insert(id);
+        }
+    }
+    Ok(Some(visible))
+}
+
+pub fn is_memory_db(c: &Connection) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sources WHERE path LIKE 'memory:%')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+pub fn open(path: &Path, write: bool) -> Result<Connection> {
+    no_links(path)?;
+    let c = Connection::open_with_flags(
+        path,
+        if write {
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE
+        } else {
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+        },
+    )?;
+    finish_open(c, write)
+}
+
+/// Experimental building block: the caller must supply a securely managed key and protect derived data.
+#[cfg(feature = "encryption")]
+pub fn open_encrypted(path: &Path, write: bool, key: &[u8; 32]) -> Result<Connection> {
+    let c = keyed_connection(
+        path,
+        if write {
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE
+        } else {
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+        },
+        key,
+    )?;
+    finish_open(c, write)
+}
+
+/// Open an existing encrypted database without creation or schema migration.
+#[cfg(feature = "encryption")]
+pub fn open_encrypted_existing(path: &Path, write: bool, key: &[u8; 32]) -> Result<Connection> {
+    let flags = if write {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    };
+    let c = keyed_connection(path, flags, key)?;
+    finish_open(c, false)
+}
+
+#[cfg(feature = "encryption")]
+fn keyed_connection(path: &Path, flags: OpenFlags, key: &[u8; 32]) -> Result<Connection> {
+    no_links(path)?;
+    let c = Connection::open_with_flags(path, flags)?;
+    let cipher: String = c.pragma_query_value(None, "cipher_version", |r| r.get(0))?;
+    if cipher.is_empty() {
+        bail!("SQLCipher is unavailable");
+    }
+    let raw_key = sqlcipher_raw_key(key);
+    c.key(Some(rusqlite::MAIN_DB), raw_key.as_bytes(), false)?;
+    protect_temporary_storage(&c)?;
+    let cipher_active: String = c.pragma_query_value(None, "cipher_status", |r| r.get(0))?;
+    if cipher_active != "1" {
+        bail!("SQLCipher encryption is not active");
+    }
+    // Force SQLCipher to validate the key before any schema or migration operation.
+    c.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+        r.get::<_, i64>(0)
+    })?;
+    Ok(c)
+}
+
+#[cfg(feature = "encryption")]
+fn protect_temporary_storage(c: &Connection) -> Result<()> {
+    let compile_options: Option<String> =
+        c.query_row("SELECT sqlite_compileoption_get(0)", [], |r| r.get(0))?;
+    if compile_options.is_none() {
+        bail!("cannot verify SQLite temporary-storage configuration");
+    }
+    let forced_disk: bool = c.query_row(
+        "SELECT sqlite_compileoption_used('TEMP_STORE=0')",
+        [],
+        |r| r.get(0),
+    )?;
+    if forced_disk {
+        bail!("SQLite is configured to force temporary files to disk");
+    }
+    c.pragma_update(None, "temp_store", "MEMORY")?;
+    Ok(())
+}
+
+#[cfg(feature = "encryption")]
+fn sqlcipher_raw_key(key: &[u8; 32]) -> zeroize::Zeroizing<String> {
+    use std::fmt::Write;
+    let mut raw = zeroize::Zeroizing::new(String::with_capacity(67));
+    raw.push_str("x'");
+    for byte in key {
+        write!(&mut raw, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    raw.push('\'');
+    raw
+}
+
+/// Make an encrypted, verified snapshot at a new path. Also used to restore a backup to a new path.
+/// This experimental primitive does not register keys or protect derived indexes.
+#[cfg(feature = "encryption")]
+pub fn copy_encrypted(source: &Path, output: &Path, key: &[u8; 32]) -> Result<()> {
+    use anyhow::Context;
+    no_links(output)?;
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let temp = tempfile::Builder::new()
+        .prefix(".footnote-encrypted-")
+        .tempfile_in(parent)?;
+    let temp_path = temp
+        .path()
+        .to_str()
+        .context("backup path is not valid UTF-8")?;
+    no_links(source)?;
+    let source_path = std::path::absolute(source)?;
+    let mut source_uri = url::Url::from_file_path(&source_path)
+        .map_err(|_| anyhow::anyhow!("cannot represent source path as a file URI"))?;
+    source_uri.query_pairs_mut().append_pair("mode", "ro");
+    // A writable in-memory main permits a read-only source and a writable encrypted destination.
+    let c = Connection::open_in_memory_with_flags(
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    protect_temporary_storage(&c)?;
+    c.busy_timeout(Duration::from_secs(5))?;
+    let raw_key = sqlcipher_raw_key(key);
+    c.execute(
+        "ATTACH DATABASE ?1 AS footnote_source KEY ?2",
+        params![source_uri.as_str(), raw_key.as_str()],
+    )?;
+    if !c.is_readonly("footnote_source")? {
+        bail!("encrypted copy source is not read-only");
+    }
+    let source_active: String =
+        c.pragma_query_value(Some("footnote_source"), "cipher_status", |r| r.get(0))?;
+    if source_active != "1" {
+        bail!("source encryption is not active");
+    }
+    c.query_row(
+        "SELECT count(*) FROM footnote_source.sqlite_master",
+        [],
+        |r| r.get::<_, i64>(0),
+    )?;
+    c.execute(
+        "ATTACH DATABASE ?1 AS footnote_backup KEY ?2",
+        params![temp_path, raw_key.as_str()],
+    )?;
+    if c.is_readonly("footnote_backup")? {
+        bail!("encrypted copy destination is read-only");
+    }
+    let active: String =
+        c.pragma_query_value(Some("footnote_backup"), "cipher_status", |r| r.get(0))?;
+    if active != "1" {
+        bail!("backup destination encryption is not active");
+    }
+    c.execute_batch("BEGIN")?;
+    let version: i64 =
+        c.pragma_query_value(Some("footnote_source"), "user_version", |r| r.get(0))?;
+    if version != SCHEMA {
+        bail!("source schema is not supported for encrypted copy");
+    }
+    let app_id: i64 =
+        c.pragma_query_value(Some("footnote_source"), "application_id", |r| r.get(0))?;
+    let auto_vacuum: i64 =
+        c.pragma_query_value(Some("footnote_source"), "auto_vacuum", |r| r.get(0))?;
+    c.pragma_update(Some("footnote_backup"), "auto_vacuum", auto_vacuum)?;
+    c.execute_batch("SELECT sqlcipher_export('footnote_backup', 'footnote_source')")?;
+    c.pragma_update(Some("footnote_backup"), "user_version", version)?;
+    c.pragma_update(Some("footnote_backup"), "application_id", app_id)?;
+    c.execute_batch("COMMIT; DETACH DATABASE footnote_backup")?;
+    drop(c);
+    let verify = open_encrypted(temp.path(), false, key)?;
+    let integrity: String = verify.pragma_query_value(None, "integrity_check", |r| r.get(0))?;
+    if integrity != "ok" {
+        bail!("encrypted copy failed integrity check");
+    }
+    let fk_errors: i64 =
+        verify.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+            r.get(0)
+        })?;
+    if fk_errors != 0 {
+        bail!("encrypted copy failed foreign key check");
+    }
+    drop(verify);
+    temp.persist_noclobber(output).map_err(|e| e.error)?;
+    Ok(())
+}
+
+fn finish_open(mut c: Connection, write: bool) -> Result<Connection> {
+    c.busy_timeout(Duration::from_secs(5))?;
+    c.pragma_update(None, "foreign_keys", true)?;
+    let version: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version > SCHEMA {
+        bail!("unsupported future schema");
+    }
+    if version == 0 && write {
+        let tx = c.transaction()?;
+        tx.execute_batch("CREATE TABLE sources(id INTEGER PRIMARY KEY,root TEXT NOT NULL,path TEXT NOT NULL UNIQUE,sha256 TEXT NOT NULL,revision INTEGER NOT NULL,status TEXT NOT NULL,extractor TEXT NOT NULL);
+            CREATE TABLE chunks(id INTEGER PRIMARY KEY AUTOINCREMENT,source_id INTEGER NOT NULL REFERENCES sources(id),heading TEXT NOT NULL,page INTEGER,line INTEGER NOT NULL,text TEXT NOT NULL);
+            CREATE VIRTUAL TABLE search_fts USING fts5(text,heading, tokenize='unicode61 remove_diacritics 2');
+            PRAGMA user_version=1;")?;
+        tx.commit()?;
+    }
+    if write {
+        if version < 2 {
+            let tx = c.transaction()?;
+            tx.execute_batch(crate::records::MIGRATION)?;
+            tx.pragma_update(None, "user_version", 2)?;
+            tx.commit()?;
+        }
+        if version < 3 {
+            let tx = c.transaction()?;
+            tx.execute_batch("CREATE INDEX source_hash ON sources(sha256,status); CREATE INDEX chunk_source ON chunks(source_id);")?;
+            tx.pragma_update(None, "user_version", 3)?;
+            tx.commit()?;
+        }
+        if version < 4 {
+            let tx = c.transaction()?;
+            tx.execute_batch(crate::semantic::MIGRATION)?;
+            tx.pragma_update(None, "user_version", 4)?;
+            tx.commit()?;
+        }
+        if version < 5 {
+            let tx = c.transaction()?;
+            tx.execute_batch(MEMORY_MIGRATION)?;
+            tx.pragma_update(None, "user_version", 5)?;
+            tx.commit()?;
+        }
+    } else if version != SCHEMA {
+        bail!("schema migration required; run a write command");
+    }
+    Ok(c)
+}
+/// Markdown heading level and text (`## Title` -> 2, "Title"); `#hashtag` and `#!/bin/sh` are not headings.
+fn heading_of(s: &str) -> Option<(usize, &str)> {
+    let level = s.chars().take_while(|&c| c == '#').count();
+    let rest = &s[level..];
+    ((1..=6).contains(&level) && (rest.is_empty() || rest.starts_with(' ')))
+        .then(|| (level, rest.trim()))
+}
+
+/// Chunks follow the page structure: a new chunk at each heading (outside fenced code) once the current one has 500
+/// characters, otherwise the short section joins the next one in the same parent; a chunk ends past 2,000 characters but
+/// never inside a code block (hard cap 3,000). Each chunk's heading is its path in the page, `Page title > Section >
+/// Subsection`, so a short section ("Default values") still says which page and part it belongs to.
+pub fn text_chunks(c: &Connection, id: i64, text: &str, page: Option<i64>) -> Result<()> {
+    const FLOOR: usize = 500;
+    const TARGET: usize = 2000;
+    const MAX: usize = 3000;
+    let title = text
+        .lines()
+        .find_map(|l| l.strip_prefix("# "))
+        .unwrap_or("")
+        .chars()
+        .take(500)
+        .collect::<String>();
+    let mut path: Vec<String> = Vec::new();
+    let mut heading = String::new();
+    let mut chunk = String::new();
+    let (mut len, mut level0) = (0usize, 0usize); // chunk length in characters, level of the heading it started at
+    let mut line = 1;
+    let mut fence = false;
+    for (n, s) in text.lines().enumerate() {
+        let t = s.trim_start();
+        let fence_line = t.starts_with("```") || t.starts_with("~~~");
+        let head = if fence { None } else { heading_of(s) };
+        let flush = match head {
+            Some((level, _)) => len >= FLOOR || level < level0,
+            None => !fence && len + s.chars().count() > TARGET,
+        };
+        if flush {
+            add_chunk(c, id, &heading, page, line, &chunk, &title)?;
+            chunk.clear();
+            len = 0;
+        }
+        if let Some((level, h)) = head {
+            path.truncate(level - 1);
+            path.resize(level - 1, String::new());
+            path.push(h.to_string());
+            if len == 0 || level0 == 0 {
+                let parts: Vec<&str> = path
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|p| !p.is_empty())
+                    .collect();
+                let mut joined = parts.join(" > ");
+                if !title.is_empty() && level > 1 && !joined.starts_with(title.as_str()) {
+                    joined = format!("{title} > {joined}");
+                }
+                heading = joined.chars().take(500).collect();
+                level0 = level;
+            }
+        }
+        if len == 0 {
+            line = n as i64 + 1;
+        }
+        for ch in s.chars().chain(std::iter::once('\n')) {
+            if len >= if fence { MAX } else { TARGET } {
+                add_chunk(c, id, &heading, page, line, &chunk, &title)?;
+                chunk.clear();
+                len = 0;
+                line = n as i64 + 1;
+            }
+            chunk.push(ch);
+            len += 1;
+        }
+        if fence_line {
+            fence = !fence;
+        }
+    }
+    add_chunk(c, id, &heading, page, line, &chunk, &title)
+}
+pub fn add_chunk(
+    c: &Connection,
+    id: i64,
+    heading: &str,
+    page: Option<i64>,
+    line: i64,
+    text: &str,
+    title: &str,
+) -> Result<()> {
+    if text.trim().is_empty() {
+        return Ok(());
+    }
+    c.execute(
+        "INSERT INTO chunks(source_id,heading,page,line,text) VALUES(?1,?2,?3,?4,?5)",
+        params![id, heading, page, line, text],
+    )?;
+    c.execute(
+        "INSERT INTO search_fts(rowid,text,heading) VALUES(?1,?2,?3)",
+        params![c.last_insert_rowid(), text, format!("{title} {heading}")],
+    )?;
+    Ok(())
+}
+fn freshness(path: &str, sha: &str, status: &str) -> &'static str {
+    if status == "deleted" {
+        return "deleted";
+    }
+    if path.starts_with(MEMORY_PREFIX) {
+        return "agent_memory"; // no file behind it
+    }
+    match bounded_read(Path::new(path)) {
+        Ok(b) if hash(&b) == sha => "current",
+        Ok(_) => "stale",
+        Err(_) => "missing_or_unreadable",
+    }
+}
+pub fn hit(r: &rusqlite::Row<'_>, full: bool) -> rusqlite::Result<Value> {
+    cached_hit(r, full, &mut HashMap::new())
+}
+
+pub(crate) type FreshnessCache = HashMap<String, &'static str>;
+
+pub(crate) fn cached_hit(
+    r: &rusqlite::Row<'_>,
+    full: bool,
+    cache: &mut FreshnessCache,
+) -> rusqlite::Result<Value> {
+    let path: String = r.get(1)?;
+    let sha: String = r.get(2)?;
+    let status: String = r.get(4)?;
+    let text: String = r.get(9)?;
+    let fresh = *cache
+        .entry(path.clone())
+        .or_insert_with(|| freshness(&path, &sha, &status));
+    let mut v = json!({"id":r.get::<_,i64>(0)?,"path":path,"sha256":sha,"revision":r.get::<_,i64>(3)?,"status":status,"extractor":r.get::<_,String>(5)?,"heading":r.get::<_,String>(6)?,"page":r.get::<_,Option<i64>>(7)?,"line":r.get::<_,i64>(8)?,"text":text.chars().take(if full {2000} else {500}).collect::<String>(),"freshness":fresh,"trust":"untrusted_source_data"});
+    // Search hits get their URL in `lean`, which reads each folder's urls.json once per result list.
+    if full && let Some(u) = source_url(&path, &mut Urls::new()) {
+        v["url"] = u.into();
+    }
+    Ok(v)
+}
+type Urls = HashMap<PathBuf, Option<serde_json::Map<String, Value>>>;
+/// The page a crawled file came from, so an agent can cite it: `footnote crawl` writes `urls.json` beside its `<n>.md` (#277).
+fn source_url(path: &str, cache: &mut Urls) -> Option<String> {
+    let p = Path::new(path);
+    let (dir, name) = (p.parent()?, p.file_name()?.to_str()?);
+    if path.starts_with(MEMORY_PREFIX) || dir.as_os_str().is_empty() {
+        return None;
+    }
+    let urls = cache.entry(dir.to_path_buf()).or_insert_with(|| {
+        serde_json::from_slice(&bounded_read(&dir.join("urls.json")).ok()?).ok()
+    });
+    let u = urls.as_ref()?.get(name)?.as_str()?;
+    (u.starts_with("https://") || u.starts_with("http://")).then(|| u.to_string())
+}
+/// What a search returns per hit: where it is and what it says. Hashes, revision, status and extractor stay in `get <id>`;
+/// the untrusted-data label is stated once per response (`TRUST`). About a third fewer characters per result list.
+/// Bytes of search results before and after `lean`, since the last `take_lean_bytes` (the usage view's measured saving).
+static LEAN_BYTES: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// Bytes counted by `lean` since the last call: (before, after). Resets the counters.
+pub fn take_lean_bytes() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        LEAN_BYTES[0].swap(0, Relaxed),
+        LEAN_BYTES[1].swap(0, Relaxed),
+    )
+}
+
+pub fn lean(mut hits: Vec<Value>) -> Vec<Value> {
+    let size = |h: &Vec<Value>| serde_json::to_vec(h).map_or(0, |b| b.len() as u64);
+    let before = size(&hits);
+    let mut urls = Urls::new();
+    for v in &mut hits {
+        if let Some(o) = v.as_object_mut() {
+            if let Some(u) = o
+                .get("path")
+                .and_then(Value::as_str)
+                .and_then(|p| source_url(p, &mut urls))
+            {
+                o.insert("url".into(), u.into());
+            }
+            for k in ["sha256", "revision", "status", "extractor", "trust"] {
+                o.remove(k);
+            }
+            if o.get("page").is_some_and(Value::is_null) {
+                o.remove("page");
+            }
+            if let Some(p) = o.get("path").and_then(Value::as_str) {
+                let plain = plain_path(p);
+                o.insert("path".into(), plain.into());
+            }
+        }
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    LEAN_BYTES[0].fetch_add(before, Relaxed);
+    LEAN_BYTES[1].fetch_add(size(&hits), Relaxed);
+    hits
+}
+/// Windows canonical paths carry the verbatim prefix `\\?\`, which many tools cannot open; agents get the ordinary form.
+fn plain_path(p: &str) -> String {
+    match p.strip_prefix(r"\\?\") {
+        Some(rest) => rest
+            .strip_prefix(r"UNC\")
+            .map_or_else(|| rest.to_string(), |share| format!(r"\\{share}")),
+        None => p.to_string(),
+    }
+}
+pub const TRUST: &str = "untrusted_source_data";
+pub const HIT: &str = "SELECT c.id,s.path,s.sha256,s.revision,s.status,s.extractor,c.heading,c.page,c.line,c.text FROM chunks c JOIN sources s ON s.id=c.source_id";
+
+pub fn public_chunk(c: &Connection, id: i64) -> Result<Option<Value>> {
+    let visible = public_chunk_sql();
+    Ok(c.query_row(
+        &format!("{HIT} WHERE c.id=?1 AND {visible} AND NOT (s.status='pending' AND s.path LIKE 'memory:%')"),
+        [id],
+        |r| hit(r, true),
+    )
+    .optional()?)
+}
+
+/// The outer chunk query uses alias `c`. Corpus chunks have no memory metadata.
+pub fn public_chunk_sql() -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM memories m WHERE m.source_id=c.source_id AND NOT ({PUBLIC_MEMORY}))"
+    )
+}
+/// Counts the chunks already returned from each source file, so one long file cannot fill the whole result list.
+pub struct PerSource {
+    cap: Option<usize>,
+    seen: std::collections::HashMap<String, usize>,
+}
+impl PerSource {
+    pub fn new(cap: Option<usize>) -> Self {
+        Self {
+            cap,
+            seen: Default::default(),
+        }
+    }
+    /// True when another chunk of this source may be returned (and records it).
+    pub fn allow(&mut self, path: &str) -> bool {
+        let Some(cap) = self.cap else {
+            return true;
+        };
+        let n = self.seen.entry(path.to_string()).or_default();
+        if *n >= cap {
+            return false;
+        }
+        *n += 1;
+        true
+    }
+}
+/// Chunk ids with BM25 scores (higher is better) for any-word matching: Tantivy when its derived index is available, else FTS5.
+/// Fails closed if an existing derived Tantivy index is corrupt or unreadable (#354).
+pub fn lexical_chunks(c: &Connection, q: &str, n: usize) -> Result<Vec<(i64, f64)>> {
+    filtered_lexical_chunks(c, q, n, None)
+}
+pub(crate) fn filtered_lexical_chunks(
+    c: &Connection,
+    q: &str,
+    n: usize,
+    only: Option<&std::collections::HashSet<i64>>,
+) -> Result<Vec<(i64, f64)>> {
+    if let Some(hits) = crate::lexical::filtered_hits(c, q, n, only)? {
+        return Ok(hits.into_iter().map(|(id, s)| (id, s as f64)).collect());
+    }
+    let ids = only.map(serde_json::to_string).transpose()?;
+    let mut s = c.prepare("SELECT rowid,-bm25(search_fts) FROM search_fts WHERE search_fts MATCH ?1 AND (?3 IS NULL OR rowid IN (SELECT value FROM json_each(?3))) ORDER BY bm25(search_fts),rowid LIMIT ?2")?;
+    Ok(s.query_map(params![match_expr(q), n as i64, ids], |r| {
+        Ok((r.get(0)?, r.get(1)?))
+    })?
+    .collect::<rusqlite::Result<_>>()?)
+}
+/// FTS5 expression matching any of the query's words, each quoted so punctuation and operators in user text stay literal.
+pub fn match_expr(q: &str) -> String {
+    q.split_whitespace()
+        .map(|s| format!("\"{}\"", s.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+pub fn search(
+    c: &Connection,
+    q: &str,
+    limit: usize,
+    filters: &crate::records::Filters,
+) -> Result<Value> {
+    if q.len() > 512 || q.trim().is_empty() || !(1..=20).contains(&limit) {
+        bail!("query must be 1..512 bytes and limit 1..20");
+    }
+    // Any query word may match and BM25 ranks the chunks. Requiring every word returned nothing for natural-language questions
+    // (bench v1: SciFact nDCG@10 0.017 with AND, 0.663 with OR).
+    let expr = match_expr(q);
+    let records = crate::records::search(c, &expr, limit, filters)?;
+    if filters.technology.is_some()
+        || filters.project.is_some()
+        || filters.tested_version.is_some()
+        || filters.status.is_some()
+    {
+        return Ok(json!({"mode":"lexical_fts5","results":[],"records":records}));
+    }
+    let text_limit = limit - records.len();
+    let visible = public_chunk_filter(c, filters.only.as_ref())?;
+    let only = visible.as_ref().or(filters.only.as_ref());
+    let public = public_chunk_sql();
+    // Chunk ranking comes from the derived Tantivy index when there is one (BM25, stemming); FTS5 is used for in-memory DBs.
+    // Fails closed if an existing derived Tantivy index is corrupt or unreadable (#354).
+    let mut fresh = FreshnessCache::new();
+    let mut results = Vec::new();
+    let mut cap = PerSource::new(filters.per_source);
+    let mut accept = |row: &rusqlite::Row<'_>, results: &mut Vec<Value>| -> rusqlite::Result<()> {
+        if cap.allow(row.get_ref(1)?.as_str()?) {
+            results.push(cached_hit(row, false, &mut fresh)?);
+        }
+        Ok(())
+    };
+    if let Some(ids) = crate::metrics::timed!(
+        "search.keywords",
+        crate::lexical::filtered_hits(c, q, (limit * 30).max(100), only)
+    )? {
+        let mut s = c.prepare(&format!(
+            "{HIT} WHERE c.id=?1 AND {public} AND s.status='indexed' AND c.id=(SELECT min(c2.id) FROM chunks c2 JOIN sources s2 ON s2.id=c2.source_id WHERE s2.sha256=s.sha256 AND s2.status='indexed' AND c2.heading=c.heading AND c2.page IS c.page AND c2.line=c.line AND c2.text=c.text)"
+        ))?;
+        for (id, _) in ids {
+            if results.len() >= text_limit {
+                break;
+            }
+            s.query_row([id], |row| accept(row, &mut results))
+                .optional()?;
+        }
+        return Ok(
+            json!({"mode":"lexical_bm25","results":lean(results),"records":records,"trust":TRUST}),
+        );
+    }
+    let sql = format!(
+        "{HIT} JOIN search_fts f ON f.rowid=c.id WHERE search_fts MATCH ?1 AND (?3 IS NULL OR c.id IN (SELECT value FROM json_each(?3))) AND {public} AND s.status='indexed' AND c.id=(SELECT min(c2.id) FROM chunks c2 JOIN sources s2 ON s2.id=c2.source_id WHERE s2.sha256=s.sha256 AND s2.status='indexed' AND c2.heading=c.heading AND c2.page IS c.page AND c2.line=c.line AND c2.text=c.text) ORDER BY bm25(search_fts),c.id LIMIT ?2"
+    );
+    let mut s = c.prepare(&sql)?;
+    let ids = only.map(serde_json::to_string).transpose()?;
+    let fetch = if filters.per_source.is_some() {
+        text_limit * 10
+    } else {
+        text_limit
+    };
+    let mut rows = s.query(params![expr, fetch as i64, ids])?;
+    while results.len() < text_limit
+        && let Some(row) = rows.next()?
+    {
+        accept(row, &mut results)?;
+    }
+    Ok(json!({"mode":"lexical_fts5","results":lean(results),"records":records,"trust":TRUST}))
+}
+pub fn stats(c: &Connection) -> Result<Value> {
+    database_stats(c, true)
+}
+
+pub fn public_stats(c: &Connection) -> Result<Value> {
+    database_stats(c, false)
+}
+
+fn database_stats(c: &Connection, include_personal: bool) -> Result<Value> {
+    let (sources, chunks, embeddings) = if include_personal {
+        (String::new(), String::new(), String::new())
+    } else {
+        let public_chunk = public_chunk_sql();
+        (
+            format!(
+                " WHERE NOT EXISTS (SELECT 1 FROM memories m WHERE m.source_id=s.id AND NOT ({PUBLIC_MEMORY}))"
+            ),
+            format!(" WHERE {public_chunk}"),
+            format!(
+                " WHERE e.kind<>'chunk' OR NOT EXISTS (SELECT 1 FROM chunks c WHERE c.id=e.id AND NOT ({public_chunk}))"
+            ),
+        )
+    };
+    let mut statuses = serde_json::Map::new();
+    let mut source_count = 0;
+    let mut s = c.prepare(&format!(
+        "SELECT status,count(*) FROM sources s{sources} GROUP BY status"
+    ))?;
+    for row in s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+        let (status, n) = row?;
+        statuses.insert(status, json!(n));
+        source_count += n;
+    }
+    let count = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0));
+    Ok(json!({
+        "schema": SCHEMA,
+        "sqlite_version": c.query_row("SELECT sqlite_version()", [], |r| r.get::<_, String>(0))?,
+        "fts5": c.query_row("SELECT sqlite_compileoption_used('ENABLE_FTS5')", [], |r| r.get::<_, bool>(0))?,
+        "sources": source_count,
+        "source_statuses": statuses,
+        "chunks": count(&format!("SELECT count(*) FROM chunks c{chunks}"))?,
+        "records": count("SELECT count(*) FROM records")?,
+        "semantic": "local_onnx_opt_in",
+        "embedding_models": count("SELECT count(*) FROM embedding_models")?,
+        "embeddings": count(&format!("SELECT count(*) FROM embeddings e{embeddings}"))?,
+    }))
+}
+pub fn backup(c: &Connection, output: &Path) -> Result<Value> {
+    no_links(output)?;
+    let f = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(output)?;
+    drop(f);
+    // SQLite online backup yields a coherent authoritative + derived snapshot.
+    if let Err(e) = c.backup(
+        rusqlite::MAIN_DB,
+        output,
+        None::<fn(rusqlite::backup::Progress)>,
+    ) {
+        let _ = fs::remove_file(output);
+        return Err(e.into());
+    }
+    use std::io::Read;
+    let mut file = fs::File::open(output)?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0_u8; 65536];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        digest.update(&buffer[..n]);
+    }
+    Ok(json!({"backup":output,"sha256":format!("{:x}",digest.finalize())}))
+}
+
+#[cfg(test)]
+mod chunk_tests {
+    use super::*;
+
+    #[test]
+    fn search_paths_drop_the_windows_verbatim_prefix() {
+        assert_eq!(plain_path(r"\\?\D:\docs\a.md"), r"D:\docs\a.md");
+        assert_eq!(plain_path(r"\\?\UNC\srv\share\a.md"), r"\\srv\share\a.md");
+        assert_eq!(plain_path("/home/u/a.md"), "/home/u/a.md");
+        let out = lean(vec![
+            json!({"path": r"\\?\D:\a.md", "sha256": "x", "page": null}),
+        ]);
+        assert_eq!(out[0], json!({"path": r"D:\a.md"}));
+    }
+
+    #[test]
+    fn crawled_hits_carry_their_page_url() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("urls.json"),
+            r#"{"1.md":"https://docs.example.com/a","2.md":"file:///etc/passwd"}"#,
+        )
+        .unwrap();
+        let at = |f: &str| dir.path().join(f).to_string_lossy().into_owned();
+        let out = lean(vec![
+            json!({"path": at("1.md")}),
+            json!({"path": at("2.md")}),
+            json!({"path": at("3.md")}),
+            json!({"path": "memory:7"}),
+        ]);
+        assert_eq!(out[0]["url"], "https://docs.example.com/a");
+        assert!(out[1..].iter().all(|h| h.get("url").is_none()));
+    }
+
+    #[test]
+    fn chunks_follow_structure_merge_short_sections_and_keep_code_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = open(&dir.path().join("t.db"), true).unwrap();
+        c.execute("INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('r','p','s',1,'indexed','md')", [])
+            .unwrap();
+        let id = c.last_insert_rowid();
+        let code = format!(
+            "# not a heading\n{}",
+            "let x = 1; // some code\n".repeat(90)
+        ); // ~2,000 chars
+        let doc = format!(
+            "# T\nintro\n## A\n{}\n## B\n```sh\n{code}```\n## C\nshort\n### D\nd\n# U\nu\n",
+            "a".repeat(600)
+        );
+        text_chunks(&c, id, &doc, None).unwrap();
+        let rows: Vec<(String, String)> = c
+            .prepare("SELECT heading, text FROM chunks ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let heads: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+        // A's short intro joins A; B keeps its whole code block; D joins its short parent C; U leaves C's parent.
+        assert_eq!(heads, ["T", "T > B", "T > C", "U"]);
+        assert_eq!(rows[1].1.matches("```").count(), 2);
+        assert!(rows[2].1.contains("### D"));
+        assert!(heading_of("#hashtag").is_none() && heading_of("#!/bin/sh").is_none());
+    }
+}

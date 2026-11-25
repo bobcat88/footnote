@@ -1,0 +1,33 @@
+[package]
+name = "footnote-library"
+description = "Footnote Library: document corpora, extraction and indexing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+metrics = ["footnote-core/metrics"]
+
+[dependencies]
+footnote-core.workspace = true
+footnote-search.workspace = true
+anyhow.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+time.workspace = true
+wait-timeout.workspace = true
+walkdir.workspace = true
+ureq.workspace = true
+url.workspace = true
+regex.workspace = true
+dom_query.workspace = true
+html-to-markdown-rs.workspace = true
+texting_robots.workspace = true
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+zip.workspace = true
+quick-xml.workspace = true
+calamine.workspace = true

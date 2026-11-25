@@ -1,0 +1,373 @@
+{
+  "arctic-m-v2": {
+    "files": {
+      "model.onnx": {
+        "bytes": 1226099913,
+        "sha256": "c0c53d7f49a2db60761b92b7bbf5be87a7b3cf5d92dbbd7f1b5028bd5a40aa39",
+        "source": "onnx/model.onnx"
+      },
+      "tokenizer.json": {
+        "bytes": 17083009,
+        "sha256": "f1cc44ad7faaeec47241864835473fd5403f2da94673f3f764a77ebcb0a803ec",
+        "source": "tokenizer.json"
+      }
+    },
+    "repo": "Snowflake/snowflake-arctic-embed-m-v2.0",
+    "revision": "95c2741480856aa9666782eb4afe11959938017f"
+  },
+  "bekko-a25m": {
+    "files": {
+      "model.onnx": {
+        "bytes": 199300251,
+        "sha256": "d676a3d4f769e63de4bf6778068761eced1721f29b1b6909e94b3f9544e2edd3",
+        "source": "onnx/model.onnx"
+      },
+      "tokenizer.json": {
+        "bytes": 34363442,
+        "sha256": "8bd47075711f75a143d1b78e01a41cc65c1c591b00d3cfeffc23db07adce1392",
+        "source": "tokenizer.json"
+      }
+    },
+    "repo": "hotchpotch/bekko-embedding-v1-a25m",
+    "revision": "44f0b8af0f487acd0ccf1a7cb7ae7a29a6dfc09c"
+  },
+  "bekko-a8m": {
+    "files": {
+      "model.onnx": {
+        "bytes": 130099079,
+        "sha256": "96d8cc6199e96357b21b2fb12f6d7ffd2d4abc7b182fe94b5468fbd6dc819af7",
+        "source": "onnx/model.onnx"
+      },
+      "tokenizer.json": {
+        "bytes": 34363442,
+        "sha256": "8bd47075711f75a143d1b78e01a41cc65c1c591b00d3cfeffc23db07adce1392",
+        "source": "tokenizer.json"
+      }
+    },
+    "repo": "hotchpotch/bekko-embedding-v1-a8m",
+    "revision": "c721113d59a1d91b447450324f51c4b3332c924a"
+  },
+  "bge-m3": {
+    "files": {
+      "model.onnx": {
+        "bytes": 568479395,
+        "sha256": "2237f770aad5c71bbc1fc2d361a57f9a37400574cc9eff32626f0cdb49234730",
+        "source": "onnx/model_quantized.onnx"
+      },
+      "tokenizer.json": {
+        "bytes": 17082799,
+        "sha256": "249df0778f236f6ece390de0de746838ef25b9d6954b68c2ee71249e0a9d8fd4",
+        "source": "tokenizer.json"
+      }
+    },
+    "repo": "onnx-community/bge-m3-ONNX",
+    "revision": "25b9af8e87a38eb120cfe87125383677b9cd309e"
+  },
+  "bge-reranker-v2-m3": {
+    "files": {
+      "model.onnx": {
+        "bytes": 570727094,
+        "sha256": "912fc1215c2dbff6499700534bd8d31253af01573861abbfc43afd1fab6cce5d",
+        "source": "onnx/model_quantized.onnx"
+      },
+      "tokenizer.json": {
+        "bytes": 17082900,
+        "sha256": "8bf8afbfd11306bd872018c53bfdf2e160a56f8edbcf49933324404791c148d3",
+        "source": "tokenizer.json"
+      }
+    },
+    "repo": "onnx-community/bge-reranker-v2-m3-ONNX",
+    "revision": "6f5ff65298512715a1e669753bc754d2bc8f367b"
+  },
+  "bge-small-en": {
+    "files": {
+      "model.onnx": {
+        "bytes": 34014426,
+        "sha256": "6c9c6101a956d62dfb5e7190c538226c0c5bb9cb27b651234b6df063ee7dbfe4",
+        "source": "onnx/model_quantized.onnx"
+      },
+      "tokenizer.json": {
+        "bytes": 711396,
+        "sha256": "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66",
+        "source": "tokenizer.json"
+      }
+    },
+    "repo": "Xenova/bge-small-en-v1.5",
+    "revision": "ea104dacec62c0de699686887e3f920caeb4f3e3"
+  },
+  "e5-base-multi": {
+    "files": {
+      "model.onnx": {
+        "bytes": 278647662,
+        "sha256": "df7a9a29309e3ad491e1783adf8baee710262cc06079c7cbab63c630277fac94",
+        "source": "onnx/model_quantized.onnx"
+      },
+      "tokenizer.json": {
+        "bytes": 17082660,
+        "sha256": "62c24cdc13d4c9952d63718d6c9fa4c287974249e16b7ade6d5a85e7bbb75626",
+        "source": "tokenizer.json"
+      }
+    },
+    "repo": "Xenova/multilingual-e5-base",
+    "revision": "1ec9243030a27d1a115d5c340572074c125b58b2"
+  },
+  "embeddinggemma-300m": {
+    "files": {
+      "model.onnx": {
+        "bytes": 479932,
+        "sha256": "ea91fd315a7c152d427d231746f0f811a1ac93beaba656abfdf2b24e091265e4",
+        "source": "onnx/model.onnx"
+      },
+      "model.onnx_data": {
+        "bytes": 1234521088,
+        "sha256": "ef835ae565d8695236652475903078e8ed794c7c35faf1164d78ec3238e8a88d",
+        "source": "onnx/model.onnx_data"
+      },
+      "tokenizer.json": {
+        "bytes": 20323312,
+        "sha256": "4dda02faaf32bc91031dc8c88457ac272b00c1016cc679757d1c441b248b9c47",
+        "source": "tokenizer.json"
+      }
+    },
+    "repo": "onnx-community/embeddinggemma-300m-ONNX",
+    "revision": "5090578d9565bb06545b4552f76e6bc2c93e4a66"
+  },
+  "embeddinggemma-300m-q4": {
+    "files": {
+      "model.onnx": {
+        "bytes": 519322,
+        "sha256": "ad1dfee81a70f7944b9b9d1cc6e48075b832881cf33fab2f2b248be78f3f0043",
+        "source": "onnx/model_q4.onnx"
+      },
+      "model_q4.onnx_data": {
+        "bytes": 196725760,
+        "sha256": "599962c3143b040de2dd05e5975be3e9091dd067cacc6a8f7186e3203bab9e02",
+        "source": "onnx/model_q4.onnx_data"
+      },
+      "tokenizer.json": {
+        "bytes": 20323312,
+        "sha256": "4dda02faaf32bc91031dc8c88457ac272b00c1016cc679757d1c441b248b9c47",
+        "source": "tokenizer.json"
+      }
+    },
+    "repo": "onnx-community/embeddinggemma-300m-ONNX",
+    "revision": "5090578d9565bb06545b4552f76e6bc2c93e4a66"
+  },
+  "embeddinggemma-300m-q8": {
+    "files": {
+      "model.onnx": {
+        "bytes": 567874,
+        "sha256": "172efde319fe1542dc41f31be6154910b05b78f7a861c265c4600eec906bd6d8",
+        "source": "onnx/model_quantized.onnx"
+      },
+      "model_quantized.onnx_data": {
+        "bytes": 308890624,
+        "sha256": "705626e28e4c23c82ade34566b4197d97f534c12275fa406dfb71e9937d388c0",
+        "source": "onnx/model_quantized.onnx_data"
+      },
+      "tokenizer.json": {
+        "bytes": 20323312,
+        "sha256": "4dda02faaf32bc91031dc8c88457ac272b00c1016cc679757d1c441b248b9c47",
+        "source": "tokenizer.json"
+      }
+    },
+    "repo": "onnx-community/embeddinggemma-300m-ONNX",
+    "revision": "5090578d9565bb06545b4552f76e6bc2c93e4a66"
+  },
+  "embeddinggemma2-onnx": {
+    "files": {
+      "model.onnx": {
+        "bytes": 421421,
+        "sha256": "bc47de15f81208a5c99e5ab10f746d5e33b51ea228b7dc0bef9c133a94f1c1c3",
+        "source": "onnx/model.onnx"
+      },
+      "model.onnx_data": {
+        "bytes": 1084170240,
+        "sha256": "9fd452bfc6916e5a92f080f8dada35598ca4512b21c65897d4c5974d5f9630a2",
+        "source": "onnx/model.onnx_data"
+      },
+      "tokenizer.json": {
+        "bytes": 32170510,
+        "sha256": "4d777ef5bdc1aa36227abdfb77c3e49e7b9c892d16e1b6bda41c393504828be4",
+        "source": "tokenizer.json"
+      }
+    },
+    "repo": "onnx-community/embeddinggemma-2-ONNX",
+    "revision": "daa72c51243991dfcaf9f9137d2c573d8f7790c0"
+  },
+  "embeddinggemma2-onnx-q8": {
+    "files": {
+      "model.onnx": {
+        "bytes": 495165,
+        "sha256": "d06edd601f851c633a2519304cbeb8dc6170d7ceb61b436625c17fb9b6e74953",
+        "source": "onnx/model_quantized.onnx"
+      },
+      "model_quantized.onnx_data": {
+        "bytes": 313724928,
+        "sha256": "278a7ff1248c3618e4bd11a607fc54f7bdc7778854230f3956d3f86bd9db4f3b",
+        "source": "onnx/model_quantized.onnx_data"
+      },
+      "tokenizer.json": {
+        "bytes": 32170510,
+        "sha256": "4d777ef5bdc1aa36227abdfb77c3e49e7b9c892d16e1b6bda41c393504828be4",
+        "source": "tokenizer.json"
+      }
+    },
+    "repo": "onnx-community/embeddinggemma-2-ONNX",
+    "revision": "daa72c51243991dfcaf9f9137d2c573d8f7790c0"
+  },
+  "granite-311m-multi-r2": {
+    "files": {
+      "model.onnx": {
+        "bytes": 313421909,
+        "sha256": "f1fdd44e7e1ac51f12ab7957c7bd092e064d596c288513bf9d326842f669edee",
+        "source": "onnx/model_quint8_avx2.onnx"
+      },
+      "tokenizer.json": {
+        "bytes": 33384821,
+        "sha256": "0087c868b33bad550a78a08d19798cfd7f713cde4f020803b8f51f405503e15f",
+        "source": "tokenizer.json"
+      }
+    },
+    "repo": "ibm-granite/granite-embedding-311m-multilingual-r2",
+    "revision": "44399559930365213510b1ee2eb15ded83374f0e"
+  },
+  "granite-97m-multi": {
+    "files": {
+      "model.onnx": {
+        "bytes": 98247878,
+        "sha256": "a6022dd8220ea6f6595562a1328ee216f4a94faa55362f2f4747c80f1e78772e",
+        "source": "onnx/model_quint8_avx2.onnx"
+      },
+      "tokenizer.json": {
+        "bytes": 25301672,
+        "sha256": "4f2842d568e2724370aec203652a42ac783c7937f8347a1a2cc7506d71f1582f",
+        "source": "tokenizer.json"
+      }
+    },
+    "repo": "ibm-granite/granite-embedding-97m-multilingual-r2",
+    "revision": "835ad14087e140460703cf0fae09f97d469d65c2"
+  },
+  "granite-small-en-r2": {
+    "files": {
+      "model.onnx": {
+        "bytes": 182504,
+        "sha256": "cddb145cd1147ec24a3908b2ca2602b98b20a3d198365cff270b7cb26c98179e",
+        "source": "onnx/model.onnx"
+      },
+      "model.onnx_data": {
+        "bytes": 194844160,
+        "sha256": "86a3a705d4598615894d89540ea71a3d9bbdb17a315e79edcd5dfc737222834b",
+        "source": "onnx/model.onnx_data"
+      },
+      "tokenizer.json": {
+        "bytes": 2128614,
+        "sha256": "feeb83348dcb033bc6b9d2e1f7906ca9eb2d122845000c9416d894d7c2927149",
+        "source": "tokenizer.json"
+      }
+    },
+    "repo": "onnx-community/granite-embedding-small-english-r2-ONNX",
+    "revision": "1dc7835ba0cb9c76a3618d0bf0c427c97671b3c8"
+  },
+  "gte-small": {
+    "files": {
+      "model.onnx": {
+        "bytes": 34014426,
+        "sha256": "18dec105109b6004369799ca4761fb8fb413c64172c02147bcfac186b5c5f6cb",
+        "source": "onnx/model_quantized.onnx"
+      },
+      "tokenizer.json": {
+        "bytes": 711661,
+        "sha256": "da0e79933b9ed51798a3ae27893d3c5fa4a201126cef75586296df9b4d2c62a0",
+        "source": "tokenizer.json"
+      }
+    },
+    "repo": "Xenova/gte-small",
+    "revision": "5927d1727bb12db490052a1b33265ad78058de08"
+  },
+  "gte-small-fp32": {
+    "files": {
+      "model.onnx": {
+        "bytes": 133093490,
+        "sha256": "398a29991324e0b383afa13375d681ced3079c83e097fb1ebd9290d7498523b3",
+        "source": "onnx/model.onnx"
+      },
+      "tokenizer.json": {
+        "bytes": 711661,
+        "sha256": "da0e79933b9ed51798a3ae27893d3c5fa4a201126cef75586296df9b4d2c62a0",
+        "source": "tokenizer.json"
+      }
+    },
+    "repo": "Xenova/gte-small",
+    "revision": "5927d1727bb12db490052a1b33265ad78058de08"
+  },
+  "harrier-270m": {
+    "files": {
+      "model.onnx": {
+        "bytes": 182338,
+        "sha256": "d5bff170c042556850e4941617bd45e05e7f2dd0868dc9e2beef05b8c5b62d06",
+        "source": "onnx/model.onnx"
+      },
+      "model.onnx_data": {
+        "bytes": 1105947136,
+        "sha256": "f27e5e94060e994a9d79be8be9910fc2513e0f9939d934103489a2156b0ff9a8",
+        "source": "onnx/model.onnx_data"
+      },
+      "tokenizer.json": {
+        "bytes": 20323311,
+        "sha256": "ec95be298bea26f90370854faa650744c9fb0a04ca5e5ff95dd3913393ac5e45",
+        "source": "tokenizer.json"
+      }
+    },
+    "repo": "onnx-community/harrier-oss-v1-270m-ONNX",
+    "revision": "d59c919d0159aea2c19ed7d04288fcdd048d0f9c"
+  },
+  "minilm-l6-en": {
+    "files": {
+      "model.onnx": {
+        "bytes": 22972370,
+        "sha256": "afdb6f1a0e45b715d0bb9b11772f032c399babd23bfc31fed1c170afc848bdb1",
+        "source": "onnx/model_quantized.onnx"
+      },
+      "tokenizer.json": {
+        "bytes": 711661,
+        "sha256": "da0e79933b9ed51798a3ae27893d3c5fa4a201126cef75586296df9b4d2c62a0",
+        "source": "tokenizer.json"
+      }
+    },
+    "repo": "Xenova/all-MiniLM-L6-v2",
+    "revision": "751bff37182d3f1213fa05d7196b954e230abad9"
+  },
+  "mmarco-mminilm": {
+    "files": {
+      "model.onnx": {
+        "bytes": 118620016,
+        "sha256": "6c2513767fb63d008a4377bef7a7a3555433d9436342bb53e35a3a72ffc52d4b",
+        "source": "onnx/model_quint8_avx2.onnx"
+      },
+      "tokenizer.json": {
+        "bytes": 17082660,
+        "sha256": "62c24cdc13d4c9952d63718d6c9fa4c287974249e16b7ade6d5a85e7bbb75626",
+        "source": "tokenizer.json"
+      }
+    },
+    "repo": "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1",
+    "revision": "1427fd652930e4ba29e8149678df786c240d8825"
+  },
+  "mxbai-xsmall": {
+    "files": {
+      "model.onnx": {
+        "bytes": 87245802,
+        "sha256": "15ef19a6de90be7d52b627f2c784107bd806e64826450f41fb75fa4f0179ab30",
+        "source": "onnx/model_quantized.onnx"
+      },
+      "tokenizer.json": {
+        "bytes": 8649139,
+        "sha256": "305674b4d785287feecfb5f73f24aa75e9b57c87c579cfe24fbd207987d4b4c4",
+        "source": "tokenizer.json"
+      }
+    },
+    "repo": "mixedbread-ai/mxbai-rerank-xsmall-v1",
+    "revision": "b5c6e9da73abc3711f593f705371cdbe9e0fe422"
+  }
+}

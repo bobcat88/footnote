@@ -1,0 +1,35 @@
+# Dependabot bumps Cargo.lock and package-lock.json but runs no scripts, so every Rust bump failed the third-party notices
+# check in ci. On Dependabot's own pull requests this job regenerates THIRD-PARTY-NOTICES.md, pushes it to the branch and
+# starts ci on the result. Only official GitHub actions; the dependency code is not built or run here (cargo metadata only).
+name: dependabot-notices
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: write # push the refreshed notices to Dependabot's branch
+  actions: write # start ci: a push made with GITHUB_TOKEN starts no workflow by itself
+
+jobs:
+  notices:
+    if: github.actor == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.head_ref }}
+
+      - name: Regenerate the notices, push them and start ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.head_ref }}
+        run: |
+          python3 scripts/third_party.py
+          if git diff --quiet -- THIRD-PARTY-NOTICES.md; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore(deps): refresh third-party notices" -- THIRD-PARTY-NOTICES.md
+          git push origin "HEAD:$BRANCH"
+          gh workflow run ci.yml --ref "$BRANCH"

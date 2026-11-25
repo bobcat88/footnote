@@ -1,0 +1,43 @@
+
+# Build & local state
+*.db
+*.gate.lock*
+target/
+/.venv/
+/artifacts/
+*.db-shm
+*.db-wal
+__pycache__/
+*.pyc
+*.pyo
+# Local settings (Docker Compose reads `.env`): they hold machine paths such as FOOTNOTE_WORKSPACES.
+.env
+.env.*
+
+# Research bulk: vendored environments, package caches, model weights.
+# These are reproducible from the pinned locks, not source.
+tools/artifacts/
+uv-cache/
+site-packages/
+*.onnx
+*.safetensors
+*.pt
+*.pth
+*.gguf
+*.bin
+
+# Local scratch / editor
+.obsidian/
+.scratch/
+*.log
+*.tmp
+
+site/dist/
+site/node_modules/
+.wrangler/
+.playwright-cli/
+
+# Local review evidence: QLoop passes, critic screenshots, mockups. Never committed.
+/review/
+# Agent worktrees
+/.claude/worktrees/

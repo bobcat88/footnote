@@ -1,0 +1,215 @@
+[2026-11-24T09:14:06.407Z INFO  worker] job 4400 leased from queue `ingest` in 90ms
+[2026-11-24T09:14:06.407Z INFO  worker] job 4400 started
+thread 'tokio-runtime-worker' (18338) panicked at src/queue/lease.rs:88:21:
+called `Option::unwrap()` on a `None` value
+stack backtrace:
+   0:     0x77ac31cb64ed - rust_begin_unwind::h2cccaeab440d1a1a
+                               at /rustc/3a1b9c0d2e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b/library/std/src/panicking.rs:692:5
+   1:     0x11423ebd95d5 - core::panicking::panic::h6c533c0ed2b721f3
+                               at /rustc/3a1b9c0d2e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b/library/core/src/panicking.rs:150:5
+   2:     0x76531591a8f - worker::queue::lease::renew::hb43a7b0a370b20c0
+                               at src/queue/lease.rs:88:21
+   3:     0x7adb5904ebf5 - worker::run_job::hcb90cd27657961e0
+                               at src/worker.rs:203:13
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+[2026-11-24T09:14:06.407Z ERROR worker] worker thread ThreadId(14) exited after 2.87s; restarting
+[2026-11-24T09:14:08.946Z INFO  worker] job 4401 leased from queue `ingest` in 49ms
+[2026-11-24T09:14:08.946Z INFO  worker] job 4401 started
+thread 'tokio-runtime-worker' (18358) panicked at src/queue/lease.rs:88:21:
+called `Option::unwrap()` on a `None` value
+stack backtrace:
+   0:     0x168c592ff80c - rust_begin_unwind::he4d3c6f5a4213b56
+                               at /rustc/3a1b9c0d2e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b/library/std/src/panicking.rs:692:5
+   1:     0x37ac162c9e09 - core::panicking::panic::h167ca20588743282
+                               at /rustc/3a1b9c0d2e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b/library/core/src/panicking.rs:150:5
+   2:     0x62616c98fb06 - worker::queue::lease::renew::h079ac2e12ce022d2
+                               at src/queue/lease.rs:88:21
+   3:     0xb4b49d0ce57 - worker::run_job::h61a5436587c74071
+                               at src/worker.rs:203:13
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+[2026-11-24T09:14:08.946Z ERROR worker] worker thread ThreadId(4) exited after 1.67s; restarting
+[2026-11-24T09:14:16.035Z INFO  worker] job 4402 leased from queue `ingest` in 85ms
+[2026-11-24T09:14:16.035Z INFO  worker] job 4402 started
+thread 'tokio-runtime-worker' (18391) panicked at src/queue/lease.rs:88:21:
+called `Option::unwrap()` on a `None` value
+stack backtrace:
+   0:     0x1acd3591c5ea - rust_begin_unwind::h741814ec4c1a5b97
+                               at /rustc/3a1b9c0d2e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b/library/std/src/panicking.rs:692:5
+   1:     0x55f26f24a949 - core::panicking::panic::h34e2d0f011e2c40d
+                               at /rustc/3a1b9c0d2e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b/library/core/src/panicking.rs:150:5
+   2:     0x5c4e11cea1de - worker::queue::lease::renew::hb8075096f275cd5f
+                               at src/queue/lease.rs:88:21
+   3:     0x3b5ae579dcef - worker::run_job::h9cb5e4456944dcd6
+                               at src/worker.rs:203:13
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+[2026-11-24T09:14:16.035Z ERROR worker] worker thread ThreadId(3) exited after 2.24s; restarting
+[2026-11-24T09:14:19.388Z INFO  worker] job 4403 leased from queue `ingest` in 21ms
+[2026-11-24T09:14:19.388Z INFO  worker] job 4403 started
+thread 'tokio-runtime-worker' (18427) panicked at src/queue/lease.rs:88:21:
+called `Option::unwrap()` on a `None` value
+stack backtrace:
+   0:     0x3080828bd829 - rust_begin_unwind::h2680292d3dea1a7e
+                               at /rustc/3a1b9c0d2e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b/library/std/src/panicking.rs:692:5
+   1:     0x35581cb9d901 - core::panicking::panic::hfd9ae8f2d45cee83
+                               at /rustc/3a1b9c0d2e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b/library/core/src/panicking.rs:150:5
+   2:     0x175fa9e3e1d2 - worker::queue::lease::renew::hea674584fa27b2e9
+                               at src/queue/lease.rs:88:21
+   3:     0x2b612d448b22 - worker::run_job::hfe6d3ebf532c8003
+                               at src/worker.rs:203:13
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+[2026-11-24T09:14:19.388Z ERROR worker] worker thread ThreadId(6) exited after 1.30s; restarting
+[2026-11-24T09:14:24.007Z INFO  worker] job 4404 leased from queue `ingest` in 6ms
+[2026-11-24T09:14:24.007Z INFO  worker] job 4404 started
+thread 'tokio-runtime-worker' (18466) panicked at src/queue/lease.rs:88:21:
+called `Option::unwrap()` on a `None` value
+stack backtrace:
+   0:     0x5139f9d74001 - rust_begin_unwind::h34de5708802da1ef
+                               at /rustc/3a1b9c0d2e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b/library/std/src/panicking.rs:692:5
+   1:     0x7493d5adacc3 - core::panicking::panic::h6967d155ebcfc06d
+                               at /rustc/3a1b9c0d2e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b/library/core/src/panicking.rs:150:5
+   2:     0x17ce170ef7d0 - worker::queue::lease::renew::hcaa8ecf1ec336264
+                               at src/queue/lease.rs:88:21
+   3:     0x16c005054dc4 - worker::run_job::haee44a1f59287061
+                               at src/worker.rs:203:13
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+[2026-11-24T09:14:24.007Z ERROR worker] worker thread ThreadId(12) exited after 0.30s; restarting
+[2026-11-24T09:14:30.321Z INFO  worker] job 4405 leased from queue `ingest` in 87ms
+[2026-11-24T09:14:30.321Z INFO  worker] job 4405 started
+thread 'tokio-runtime-worker' (18473) panicked at src/queue/lease.rs:88:21:
+called `Option::unwrap()` on a `None` value
+stack backtrace:
+   0:     0x155d373962b5 - rust_begin_unwind::h4b24046916477f79
+                               at /rustc/3a1b9c0d2e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b/library/std/src/panicking.rs:692:5
+   1:     0x37e967b75286 - core::panicking::panic::h405ebcb30673c5b4
+                               at /rustc/3a1b9c0d2e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b/library/core/src/panicking.rs:150:5
+   2:     0x7f27b40a4dd9 - worker::queue::lease::renew::h3b8c6bd80c280a9f
+                               at src/queue/lease.rs:88:21
+   3:     0x79021669268e - worker::run_job::ha86f5f27cc674f19
+                               at src/worker.rs:203:13
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+[2026-11-24T09:14:30.321Z ERROR worker] worker thread ThreadId(6) exited after 2.77s; restarting
+[2026-11-24T09:14:39.464Z INFO  worker] job 4406 leased from queue `ingest` in 15ms
+[2026-11-24T09:14:39.464Z INFO  worker] job 4406 started
+thread 'tokio-runtime-worker' (18512) panicked at src/queue/lease.rs:88:21:
+called `Option::unwrap()` on a `None` value
+stack backtrace:
+   0:     0x4d86d13b1fdb - rust_begin_unwind::h84b66231f751b47c
+                               at /rustc/3a1b9c0d2e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b/library/std/src/panicking.rs:692:5
+   1:     0xdd9dc80c712 - core::panicking::panic::h267af32f619c1611
+                               at /rustc/3a1b9c0d2e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b/library/core/src/panicking.rs:150:5
+   2:     0x6172bc9b022 - worker::queue::lease::renew::h8486b88d8407390b
+                               at src/queue/lease.rs:88:21
+   3:     0x7c5c344aa0b8 - worker::run_job::h1e10285dfedf3b9a
+                               at src/worker.rs:203:13
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+[2026-11-24T09:14:39.464Z ERROR worker] worker thread ThreadId(2) exited after 1.53s; restarting
+[2026-11-24T09:14:39.464Z WARN  worker] queue `ingest` depth 212, lease table has 3 stale rows
+thread 'tokio-runtime-worker' (18513) panicked at src/queue/lease.rs:131:17:
+lease table corrupt: expected 3 rows, found 4
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+[2026-11-24T09:14:39.464Z ERROR worker] worker thread ThreadId(9) exited after 0.41s; restarting
+[2026-11-24T09:14:44.149Z INFO  worker] job 4407 leased from queue `ingest` in 27ms
+[2026-11-24T09:14:44.149Z INFO  worker] job 4407 started
+thread 'tokio-runtime-worker' (18523) panicked at src/queue/lease.rs:88:21:
+called `Option::unwrap()` on a `None` value
+stack backtrace:
+   0:     0x503166bbfc6d - rust_begin_unwind::hb2b44af221e2b234
+                               at /rustc/3a1b9c0d2e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b/library/std/src/panicking.rs:692:5
+   1:     0x676799f56313 - core::panicking::panic::hcb855a76f53b144c
+                               at /rustc/3a1b9c0d2e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b/library/core/src/panicking.rs:150:5
+   2:     0x7bc53459d983 - worker::queue::lease::renew::he944ccd5c7494806
+                               at src/queue/lease.rs:88:21
+   3:     0x7ec9b814570e - worker::run_job::h744919dcce6d3598
+                               at src/worker.rs:203:13
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+[2026-11-24T09:14:44.149Z ERROR worker] worker thread ThreadId(7) exited after 1.78s; restarting
+[2026-11-24T09:14:47.894Z INFO  worker] job 4408 leased from queue `ingest` in 70ms
+[2026-11-24T09:14:47.894Z INFO  worker] job 4408 started
+thread 'tokio-runtime-worker' (18531) panicked at src/queue/lease.rs:88:21:
+called `Option::unwrap()` on a `None` value
+stack backtrace:
+   0:     0x3ddcc06c36be - rust_begin_unwind::h62245b780ef2b950
+                               at /rustc/3a1b9c0d2e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b/library/std/src/panicking.rs:692:5
+   1:     0xb8cb91e9658 - core::panicking::panic::h983e50ed414ae1d0
+                               at /rustc/3a1b9c0d2e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b/library/core/src/panicking.rs:150:5
+   2:     0x77381931c7f3 - worker::queue::lease::renew::h77f48cd88511dc2f
+                               at src/queue/lease.rs:88:21
+   3:     0x3417ac9e8950 - worker::run_job::h3ef9387d4b130cea
+                               at src/worker.rs:203:13
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+[2026-11-24T09:14:47.894Z ERROR worker] worker thread ThreadId(4) exited after 1.25s; restarting
+[2026-11-24T09:14:53.855Z INFO  worker] job 4409 leased from queue `ingest` in 70ms
+[2026-11-24T09:14:53.855Z INFO  worker] job 4409 started
+thread 'tokio-runtime-worker' (18550) panicked at src/queue/lease.rs:88:21:
+called `Option::unwrap()` on a `None` value
+stack backtrace:
+   0:     0x52a33df856b7 - rust_begin_unwind::h39306607d5283313
+                               at /rustc/3a1b9c0d2e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b/library/std/src/panicking.rs:692:5
+   1:     0x1de74bceb3c5 - core::panicking::panic::h9fcd42f6051e0b48
+                               at /rustc/3a1b9c0d2e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b/library/core/src/panicking.rs:150:5
+   2:     0x3e14290854ca - worker::queue::lease::renew::h42795d127ae27378
+                               at src/queue/lease.rs:88:21
+   3:     0x39f177ab15f5 - worker::run_job::h20079895843dc85b
+                               at src/worker.rs:203:13
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+[2026-11-24T09:14:53.855Z ERROR worker] worker thread ThreadId(16) exited after 1.86s; restarting
+[2026-11-24T09:15:01.765Z INFO  worker] job 4410 leased from queue `ingest` in 68ms
+[2026-11-24T09:15:01.765Z INFO  worker] job 4410 started
+thread 'tokio-runtime-worker' (18558) panicked at src/queue/lease.rs:88:21:
+called `Option::unwrap()` on a `None` value
+stack backtrace:
+   0:     0x68b77be559b0 - rust_begin_unwind::ha40086ff33aa3835
+                               at /rustc/3a1b9c0d2e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b/library/std/src/panicking.rs:692:5
+   1:     0x397fbf71f545 - core::panicking::panic::h58f2a95a50976dbf
+                               at /rustc/3a1b9c0d2e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b/library/core/src/panicking.rs:150:5
+   2:     0x603ef32d1000 - worker::queue::lease::renew::h11f222acc17b3e36
+                               at src/queue/lease.rs:88:21
+   3:     0x729c1185c164 - worker::run_job::h72d9f540bc9d1991
+                               at src/worker.rs:203:13
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+[2026-11-24T09:15:01.765Z ERROR worker] worker thread ThreadId(9) exited after 0.21s; restarting
+[2026-11-24T09:15:07.536Z INFO  worker] job 4411 leased from queue `ingest` in 54ms
+[2026-11-24T09:15:07.536Z INFO  worker] job 4411 started
+thread 'tokio-runtime-worker' (18564) panicked at src/queue/lease.rs:88:21:
+called `Option::unwrap()` on a `None` value
+stack backtrace:
+   0:     0x613bc2122c7a - rust_begin_unwind::h892e0dcbfda6d472
+                               at /rustc/3a1b9c0d2e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b/library/std/src/panicking.rs:692:5
+   1:     0x636d719f883f - core::panicking::panic::h071215f3660ef59d
+                               at /rustc/3a1b9c0d2e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b/library/core/src/panicking.rs:150:5
+   2:     0x7e97e52c4a6 - worker::queue::lease::renew::hfa3b19867894ba62
+                               at src/queue/lease.rs:88:21
+   3:     0x64bd114be9c1 - worker::run_job::hbc1b602c4fed3d5b
+                               at src/worker.rs:203:13
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+[2026-11-24T09:15:07.536Z ERROR worker] worker thread ThreadId(11) exited after 2.13s; restarting
+[2026-11-24T09:15:12.687Z INFO  worker] job 4412 leased from queue `ingest` in 62ms
+[2026-11-24T09:15:12.687Z INFO  worker] job 4412 started
+thread 'tokio-runtime-worker' (18588) panicked at src/queue/lease.rs:88:21:
+called `Option::unwrap()` on a `None` value
+stack backtrace:
+   0:     0x492880ce9d5f - rust_begin_unwind::h1b939dcb69a78297
+                               at /rustc/3a1b9c0d2e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b/library/std/src/panicking.rs:692:5
+   1:     0x32da44e1bbaf - core::panicking::panic::h05bca3de480942bb
+                               at /rustc/3a1b9c0d2e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b/library/core/src/panicking.rs:150:5
+   2:     0x64bfe9373ee7 - worker::queue::lease::renew::h54e529ef0cded9e7
+                               at src/queue/lease.rs:88:21
+   3:     0xe324cdda8cb - worker::run_job::h7a914cbeee2bcaac
+                               at src/worker.rs:203:13
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+[2026-11-24T09:15:12.687Z ERROR worker] worker thread ThreadId(3) exited after 2.47s; restarting
+[2026-11-24T09:15:18.490Z INFO  worker] job 4413 leased from queue `ingest` in 28ms
+[2026-11-24T09:15:18.490Z INFO  worker] job 4413 started
+thread 'tokio-runtime-worker' (18593) panicked at src/queue/lease.rs:88:21:
+called `Option::unwrap()` on a `None` value
+stack backtrace:
+   0:     0x6879b620f5a4 - rust_begin_unwind::hfac40d3cd1720e68
+                               at /rustc/3a1b9c0d2e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b/library/std/src/panicking.rs:692:5
+   1:     0x2ba98579e391 - core::panicking::panic::hde89daa3f624381c
+                               at /rustc/3a1b9c0d2e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b/library/core/src/panicking.rs:150:5
+   2:     0x290b8ff7c9b0 - worker::queue::lease::renew::h2a678026837901f9
+                               at src/queue/lease.rs:88:21
+   3:     0x65c14b4a23e3 - worker::run_job::h924ddda45cf76526
+                               at src/worker.rs:203:13
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+[2026-11-24T09:15:18.490Z ERROR worker] worker thread ThreadId(12) exited after 2.51s; restarting

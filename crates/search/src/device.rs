@@ -1,0 +1,383 @@
+//! Which device embeds documents (#657).
+//!
+//! A GPU is used only once ggml's Vulkan module is installed (`gpu_backend`, a download apart from the engine; #677), and only a *bulk* process (the docs embedding worker, `rebuild-embeddings`)
+//! asks for it: queries, the daemon and every other command stay on the CPU and never create a Vulkan instance. The choice itself is
+//! plain data (`pick`), so it is tested here without a GPU. Nothing about the device is stored in the index: a GPU vector and a CPU
+//! vector of the same text agree to a cosine of at least 0.999, so one index may mix them.
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+
+/// Free video memory a device needs before the model goes on it (weights, activations, the driver's own use).
+pub const MIN_FREE_BYTES: u64 = 1 << 30;
+
+/// A first batch of fewer documents than this is embedded on the CPU without starting the GPU: loading the model onto the device
+/// and building its pipelines costs about a second, which the CPU spends on about a dozen chunks.
+pub const MIN_FIRST_BATCH: usize = 16;
+
+/// One device the backend found, as plain data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    /// Index in the backend's device list, what the model loader takes.
+    pub index: usize,
+    pub name: String,
+    /// "Vulkan" for the devices this module may use.
+    pub backend: String,
+    /// A discrete GPU. An integrated one shares the CPU's memory and power, and is never chosen.
+    pub discrete: bool,
+    pub memory_free: u64,
+}
+
+/// The discrete Vulkan GPU with the most free memory, or why there is none (a sentence for the status line).
+pub fn pick(devices: &[Candidate]) -> Result<&Candidate, String> {
+    let vulkan: Vec<&Candidate> = devices.iter().filter(|d| d.backend == "Vulkan").collect();
+    if vulkan.is_empty() {
+        return Err("no Vulkan device found".into());
+    }
+    let discrete: Vec<&Candidate> = vulkan.iter().copied().filter(|d| d.discrete).collect();
+    if discrete.is_empty() {
+        return Err("only an integrated GPU, which is not used".into());
+    }
+    discrete
+        .into_iter()
+        .filter(|d| d.memory_free >= MIN_FREE_BYTES)
+        .max_by_key(|d| d.memory_free)
+        .ok_or_else(|| "the GPU has less than 1 GiB of free memory".into())
+}
+
+/// `FOOTNOTE_EMBED_DEVICE=cpu` or `library.embed_gpu = false` keeps document embedding on the CPU even in a build and on a
+/// machine that could use a GPU. Anything else (unset, `auto`, `gpu`) lets a GPU be used when one is found.
+pub fn gpu_disabled_by_setting() -> bool {
+    disabled(std::env::var("FOOTNOTE_EMBED_DEVICE").ok().as_deref())
+        || footnote_core::state::state_dir()
+            .ok()
+            .is_some_and(|s| gpu_disabled_in_settings(&s))
+}
+
+/// Whether GPU embedding is disabled by environment variable or by `library.embed_gpu = false` in `state`.
+pub fn gpu_disabled_in(state: &Path) -> bool {
+    disabled(std::env::var("FOOTNOTE_EMBED_DEVICE").ok().as_deref())
+        || gpu_disabled_in_settings(state)
+}
+
+fn gpu_disabled_in_settings(state: &Path) -> bool {
+    footnote_core::config::product_settings(state, "library")
+        .ok()
+        .is_some_and(|s| s["embed_gpu"].as_bool() == Some(false))
+}
+
+/// Human-readable reason when GPU embedding is turned off by env var, company policy, or user setting.
+pub fn disabled_reason(state: &Path) -> Option<String> {
+    if disabled(std::env::var("FOOTNOTE_EMBED_DEVICE").ok().as_deref()) {
+        return Some("FOOTNOTE_EMBED_DEVICE=cpu".into());
+    }
+    if footnote_core::config::policy()
+        .ok()
+        .and_then(|p| p.get("library.embed_gpu").cloned())
+        .is_some_and(|f| f["value"].as_bool() == Some(false))
+    {
+        return Some("disabled by company policy".into());
+    }
+    if gpu_disabled_in_settings(state) {
+        return Some("library.embed_gpu is off".into());
+    }
+    None
+}
+
+fn disabled(setting: Option<&str>) -> bool {
+    setting.is_some_and(|v| v.trim().eq_ignore_ascii_case("cpu"))
+}
+
+/// Expected path for ggml's Vulkan module inside `state`: `<state dir>/gpu/ggml-vulkan.dll` on Windows.
+pub fn gpu_module_path(state: &Path) -> PathBuf {
+    state.join("gpu").join(format!(
+        "{}ggml-vulkan{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    ))
+}
+
+/// ggml's Vulkan module, downloaded apart from the engine (#677): `<state dir>/gpu/ggml-vulkan.dll`, when it is there.
+pub fn gpu_backend() -> Option<PathBuf> {
+    gpu_backend_in(&footnote_core::state::state_dir().ok()?)
+}
+
+pub fn gpu_backend_in(state: &Path) -> Option<PathBuf> {
+    Some(gpu_module_path(state)).filter(|p| p.is_file())
+}
+
+/// Whether this engine can reach a Vulkan backend at all: it loads backend modules (`--features gpu-module`) and the Vulkan one
+/// is installed.
+pub fn gpu_installed() -> bool {
+    cfg!(feature = "gpu-module") && gpu_backend().is_some()
+}
+
+static BULK: AtomicBool = AtomicBool::new(false);
+
+/// A process that embeds documents in bulk calls this once, before it loads the model: only then may a GPU be used (and the
+/// Vulkan module loaded, which creates the Vulkan instance).
+pub fn allow_gpu_for_bulk() {
+    BULK.store(true, Ordering::Relaxed);
+}
+
+/// Whether this process may create a Vulkan instance and put the document model on the GPU.
+pub fn gpu_allowed() -> bool {
+    BULK.load(Ordering::Relaxed) && !gpu_disabled_by_setting() && gpu_installed()
+}
+
+/// The GPU copy of a model, and what became of the attempt to make one. `G` is the loaded model (a stub in the tests).
+pub enum Slot<G> {
+    Untried,
+    On(G, String),
+    /// No device, a failed load or a failed decode: the CPU embeds from here on, for this process. The reason is the status line.
+    Off(String),
+}
+
+impl<G> Slot<G> {
+    /// Try the GPU once: `found` is the backend's device list (or why it could not be listed), `load` puts the model on the
+    /// device `pick` chose and returns it. Any failure leaves the slot `Off` with the reason.
+    pub fn open(
+        &mut self,
+        found: impl FnOnce() -> Result<Vec<Candidate>, String>,
+        load: impl FnOnce(&Candidate) -> Result<G, String>,
+    ) {
+        if !matches!(self, Slot::Untried) {
+            return;
+        }
+        let opened = found().and_then(|list| {
+            let d = pick(&list)?;
+            Ok((load(d)?, format!("{} (Vulkan)", d.name)))
+        });
+        *self = match opened {
+            Ok((g, name)) => Slot::On(g, name),
+            Err(why) => {
+                eprintln!("footnote: GPU embedding unavailable ({why}); embedding on the CPU");
+                Slot::Off(why)
+            }
+        };
+    }
+
+    /// Run `work` on the GPU model. `None` means "do it on the CPU": there is no GPU model, or `work` failed (the slot turns
+    /// `Off`, with a message, and stays off).
+    pub fn run<R>(&mut self, work: impl FnOnce(&mut G) -> Result<R, String>) -> Option<R> {
+        let Slot::On(g, name) = self else {
+            return None;
+        };
+        match work(g) {
+            Ok(done) => {
+                record(format!("GPU {name}"));
+                Some(done)
+            }
+            Err(why) => {
+                eprintln!("footnote: GPU embedding failed ({why}); embedding on the CPU");
+                *self = Slot::Off(why);
+                None
+            }
+        }
+    }
+
+    /// No attempt was made yet.
+    pub fn is_untried(&self) -> bool {
+        matches!(self, Slot::Untried)
+    }
+
+    /// Why documents are not on the GPU, when they are not.
+    pub fn why_off(&self) -> Option<&str> {
+        match self {
+            Slot::Off(why) => Some(why),
+            _ => None,
+        }
+    }
+}
+
+/// Why documents stay on the CPU when the Vulkan module was never downloaded.
+pub const NOT_INSTALLED: &str = "the GPU backend is not installed";
+
+static USED: Mutex<Option<String>> = Mutex::new(None);
+
+/// What embedded the last batch of documents in this process: "GPU <name> (Vulkan)" or "CPU (<why not the GPU>)".
+pub fn record(used: String) {
+    if let Ok(mut u) = USED.lock() {
+        *u = Some(used);
+    }
+}
+
+pub fn used() -> Option<String> {
+    USED.lock().ok().and_then(|u| u.clone())
+}
+
+/// The device document embedding would use now, for `footnote status` and `footnote models`: `("gpu", name)` or
+/// `("cpu", reason)`. Probes the machine, so with the Vulkan module installed it creates a Vulkan instance here.
+pub fn describe() -> (&'static str, String) {
+    if !gpu_installed() {
+        return ("cpu", NOT_INSTALLED.into());
+    }
+    if gpu_disabled_by_setting() {
+        let why = footnote_core::state::state_dir()
+            .ok()
+            .and_then(|s| disabled_reason(&s))
+            .unwrap_or_else(|| "FOOTNOTE_EMBED_DEVICE=cpu".into());
+        return ("cpu", why);
+    }
+    #[cfg(feature = "llama")]
+    {
+        allow_gpu_for_bulk();
+        match crate::llama::gpu_candidates() {
+            Ok(found) => match pick(&found) {
+                Ok(d) => return ("gpu", format!("{} (Vulkan)", d.name)),
+                Err(why) => return ("cpu", why),
+            },
+            Err(e) => return ("cpu", format!("the GPU backend did not start: {e}")),
+        }
+    }
+    #[allow(unreachable_code)]
+    ("cpu", String::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dev(index: usize, backend: &str, discrete: bool, gib_free: f64) -> Candidate {
+        Candidate {
+            index,
+            name: format!("device {index}"),
+            backend: backend.into(),
+            discrete,
+            memory_free: (gib_free * (1u64 << 30) as f64) as u64,
+        }
+    }
+
+    #[test]
+    fn the_discrete_gpu_is_chosen_over_the_integrated_one() {
+        // the maintainer's machine: Vulkan0 is the RX 6800, Vulkan1 the Intel iGPU, then the CPU backend
+        let found = [
+            dev(0, "Vulkan", true, 15.0),
+            dev(1, "Vulkan", false, 20.0),
+            dev(2, "CPU", false, 40.0),
+        ];
+        assert_eq!(pick(&found).unwrap().index, 0);
+    }
+
+    #[test]
+    fn the_integrated_gpu_alone_is_not_used() {
+        let found = [dev(0, "Vulkan", false, 20.0), dev(1, "CPU", false, 40.0)];
+        assert!(pick(&found).unwrap_err().contains("integrated"));
+    }
+
+    #[test]
+    fn no_vulkan_device_means_the_cpu() {
+        assert!(pick(&[]).unwrap_err().contains("no Vulkan device"));
+        assert!(
+            pick(&[dev(0, "CPU", false, 40.0)])
+                .unwrap_err()
+                .contains("no Vulkan device")
+        );
+        // a CUDA or Metal device is not this module's to use
+        assert!(pick(&[dev(0, "CUDA", true, 20.0)]).is_err());
+    }
+
+    #[test]
+    fn a_gpu_with_no_room_is_left_alone() {
+        let found = [dev(0, "Vulkan", true, 0.4)];
+        assert!(pick(&found).unwrap_err().contains("1 GiB"));
+    }
+
+    fn gpu_list() -> Result<Vec<Candidate>, String> {
+        Ok(vec![
+            dev(0, "Vulkan", true, 15.0),
+            dev(1, "Vulkan", false, 20.0),
+        ])
+    }
+
+    #[test]
+    fn a_working_gpu_takes_the_documents() {
+        let mut slot: Slot<&str> = Slot::Untried;
+        let mut loaded_on = None;
+        slot.open(gpu_list, |d| {
+            loaded_on = Some(d.index);
+            Ok("model")
+        });
+        assert_eq!(loaded_on, Some(0));
+        assert_eq!(slot.run(|g| Ok(g.len())), Some(5));
+        assert!(slot.why_off().is_none());
+    }
+
+    #[test]
+    fn no_device_falls_back_without_loading_anything() {
+        let mut slot: Slot<()> = Slot::Untried;
+        slot.open(
+            || Ok(vec![dev(0, "CPU", false, 40.0)]),
+            |_| panic!("nothing to load on"),
+        );
+        assert!(slot.why_off().unwrap().contains("no Vulkan device"));
+        assert_eq!(slot.run(|_| Ok(1)), None);
+    }
+
+    #[test]
+    fn a_backend_that_cannot_start_falls_back() {
+        let mut slot: Slot<()> = Slot::Untried;
+        slot.open(|| Err("the Vulkan loader is missing".into()), |_| Ok(()));
+        assert_eq!(slot.why_off(), Some("the Vulkan loader is missing"));
+    }
+
+    #[test]
+    fn a_failed_load_falls_back_and_is_not_retried() {
+        let mut slot: Slot<()> = Slot::Untried;
+        slot.open(gpu_list, |_| Err("out of device memory".into()));
+        assert_eq!(slot.why_off(), Some("out of device memory"));
+        // a second `open` does not try again, even with a loader that would now work
+        slot.open(gpu_list, |_| Ok(()));
+        assert_eq!(slot.why_off(), Some("out of device memory"));
+    }
+
+    #[test]
+    fn a_failed_decode_sends_this_and_every_later_batch_to_the_cpu() {
+        let mut slot: Slot<u32> = Slot::Untried;
+        slot.open(gpu_list, |_| Ok(0));
+        assert_eq!(slot.run(|_| Ok("first")), Some("first"));
+        assert_eq!(slot.run::<()>(|_| Err("device lost".into())), None);
+        assert_eq!(slot.why_off(), Some("device lost"));
+        assert_eq!(slot.run(|_| Ok("second")), None);
+    }
+
+    #[test]
+    fn the_roomiest_discrete_gpu_wins() {
+        let found = [dev(0, "Vulkan", true, 6.0), dev(1, "Vulkan", true, 15.0)];
+        assert_eq!(pick(&found).unwrap().index, 1);
+    }
+
+    #[test]
+    fn the_setting_turns_the_gpu_off_and_nothing_else_does() {
+        assert!(disabled(Some("cpu")));
+        assert!(disabled(Some(" CPU ")));
+        for v in [None, Some(""), Some("auto"), Some("gpu"), Some("cuda")] {
+            assert!(!disabled(v), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn a_process_that_did_not_ask_never_gets_a_gpu() {
+        // The flag is process-wide and other tests run in this process, so only the default is asserted here.
+        if !BULK.load(Ordering::Relaxed) {
+            assert!(!gpu_allowed());
+        }
+    }
+
+    #[test]
+    fn the_vulkan_module_is_found_only_where_it_is_installed() {
+        let state = tempfile::tempdir().unwrap();
+        assert_eq!(gpu_backend_in(state.path()), None);
+        let gpu = state.path().join("gpu");
+        std::fs::create_dir(&gpu).unwrap();
+        let file = gpu.join(format!(
+            "{}ggml-vulkan{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_SUFFIX
+        ));
+        std::fs::write(&file, b"module").unwrap();
+        assert_eq!(gpu_backend_in(state.path()), Some(file));
+    }
+}

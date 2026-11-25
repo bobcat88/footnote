@@ -1,0 +1,442 @@
+//! Identify a test recovery from the host's transcript, without storing commands or tool output.
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    fs,
+    io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+};
+
+const MAX_SCAN: u64 = 2 * 1024 * 1024;
+const MAX_PENDING: usize = 16;
+const MAX_FILES: usize = 12;
+
+#[derive(Default, Deserialize, Serialize)]
+pub(crate) struct Capture {
+    source: String,
+    offset: u64,
+    failed: Vec<FailedTest>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct FailedTest {
+    key: String,
+    files: Vec<String>,
+    failed_at: i64,
+    last_edit_at: i64,
+}
+
+enum Action {
+    Test(String, i64),
+    Edit(String),
+    Commit,
+}
+
+/// What one scan of the new transcript lines found (#693). Paths are repo-relative and inside the checkout.
+#[derive(Default)]
+pub(crate) struct Scan {
+    /// Files of a recovery: a test failed, files were edited, and the same test passed.
+    pub(crate) offer: Option<Vec<String>>,
+    /// Tool calls that completed (Claude Code `tool_result`, Codex command and file-change items).
+    pub(crate) steps: u64,
+    /// Files completed edits wrote, oldest first, at most `MAX_FILES`.
+    pub(crate) touched: Vec<String>,
+    /// A `git commit` command completed in this checkout.
+    pub(crate) commit: bool,
+    /// More than `MAX_SCAN` was new since the last scan and only the newest part was read.
+    pub(crate) gap: bool,
+}
+
+impl Capture {
+    fn sync(&mut self, transcript: &str, cwd: &str, len: u64) {
+        let source = footnote_core::hash(format!("{transcript}\0{cwd}").as_bytes());
+        if self.source != source || self.offset > len {
+            *self = Self {
+                source,
+                offset: len,
+                ..Self::default()
+            };
+        }
+    }
+
+    pub(crate) fn start(&mut self, transcript: &str, cwd: &str) {
+        if let Ok(meta) = fs::metadata(transcript) {
+            self.sync(transcript, cwd, meta.len());
+        }
+    }
+
+    pub(crate) fn scan(&mut self, transcript: &str, cwd: &str) -> Scan {
+        self.read(transcript, cwd).unwrap_or_default()
+    }
+
+    fn read(&mut self, transcript: &str, cwd: &str) -> Option<Scan> {
+        let mut file = fs::File::open(transcript).ok()?;
+        let len = file.metadata().ok()?.len();
+        self.sync(transcript, cwd, len);
+        let bounded = len - self.offset > MAX_SCAN;
+        let from = if bounded {
+            self.failed.clear();
+            len - MAX_SCAN
+        } else {
+            self.offset
+        };
+        if from == len {
+            return None;
+        }
+        file.seek(SeekFrom::Start(from)).ok()?;
+        let mut bytes = Vec::new();
+        file.take(len - from).read_to_end(&mut bytes).ok()?;
+        let end = bytes.iter().rposition(|&byte| byte == b'\n')? + 1;
+        self.offset = from + end as u64;
+        let chunk = &bytes[..end];
+        let chunk = if bounded {
+            // The first line might start in the middle of a tool event.
+            let first = chunk.iter().position(|&byte| byte == b'\n')?;
+            &chunk[first + 1..]
+        } else {
+            chunk
+        };
+        let cwd = fs::canonicalize(cwd).ok()?;
+        let root = checkout_of(&cwd)?;
+        let mut scan = self.events(chunk, &cwd, root);
+        scan.gap = bounded;
+        Some(scan)
+    }
+
+    fn events(&mut self, bytes: &[u8], cwd: &Path, root: &Path) -> Scan {
+        let mut running = HashMap::new();
+        let mut scan = Scan::default();
+        for line in bytes.split(|&byte| byte == b'\n') {
+            if ![
+                b"\"CommandExecution\"".as_slice(),
+                b"\"FileChange\"",
+                b"\"tool_use\"",
+                b"\"tool_result\"",
+            ]
+            .iter()
+            .any(|needle| line.windows(needle.len()).any(|part| part == *needle))
+            {
+                continue;
+            }
+            let Ok(row) = serde_json::from_slice::<Value>(line) else {
+                continue;
+            };
+            scan.steps += completed_calls(&row);
+            let Some(at) = timestamp(&row) else {
+                continue;
+            };
+            if row["type"] == "event_msg" && row["payload"]["type"] == "item_completed" {
+                let item = &row["payload"]["item"];
+                match item["type"].as_str() {
+                    Some("CommandExecution") => {
+                        if codex_status(item) == Some(true)
+                            && same_directory(&item["cwd"], cwd)
+                            && codex_raw(item).is_some_and(|raw| mentions_commit(&raw))
+                        {
+                            scan.commit = true;
+                        }
+                        if let (Some(ok), Some(key)) = (codex_status(item), codex_key(item))
+                            && same_directory(&item["cwd"], cwd)
+                        {
+                            let event_time = if ok {
+                                command_start(item, at)
+                            } else {
+                                Some(at)
+                            };
+                            if let Some(event_time) = event_time {
+                                self.test(key, ok, event_time, &mut scan.offer);
+                            }
+                        }
+                    }
+                    Some("FileChange") if item["status"] == "completed" => {
+                        if let Some(changes) = item["changes"].as_object() {
+                            for (path, change) in changes {
+                                if matches!(change["type"].as_str(), Some("add" | "update")) {
+                                    self.edit(
+                                        change["move_path"].as_str().unwrap_or(path),
+                                        cwd,
+                                        root,
+                                        at,
+                                        &mut scan.touched,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            let Some(parts) = row["message"]["content"].as_array() else {
+                continue;
+            };
+            for part in parts {
+                match part["type"].as_str() {
+                    Some("tool_use") if row["type"] == "assistant" => {
+                        if let (Some(id), Some(action)) =
+                            (part["id"].as_str(), claude_action(part, at))
+                            && same_directory(&row["cwd"], cwd)
+                        {
+                            running.insert(id.to_owned(), action);
+                        }
+                    }
+                    Some("tool_result") if row["type"] == "user" => {
+                        let Some(action) = part["tool_use_id"]
+                            .as_str()
+                            .and_then(|id| running.remove(id))
+                        else {
+                            continue;
+                        };
+                        let result = &row["toolUseResult"];
+                        match action {
+                            Action::Test(key, started_at) => {
+                                if let Some(ok) = claude_status(part, result) {
+                                    self.test(
+                                        key,
+                                        ok,
+                                        if ok { started_at } else { at },
+                                        &mut scan.offer,
+                                    );
+                                }
+                            }
+                            Action::Edit(path)
+                                if part["is_error"] != true && result["filePath"] == path =>
+                            {
+                                self.edit(&path, cwd, root, at, &mut scan.touched);
+                            }
+                            Action::Commit if part["is_error"] != true => scan.commit = true,
+                            Action::Edit(_) | Action::Commit => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        scan
+    }
+
+    fn test(&mut self, key: String, ok: bool, at: i64, offer: &mut Option<Vec<String>>) {
+        let previous = self.failed.iter().position(|test| test.key == key);
+        if let Some(index) = previous {
+            let before = self.failed.remove(index);
+            // A parallel test may complete after an edit even though it started before it.
+            if ok && !before.files.is_empty() && at >= before.last_edit_at && offer.is_none() {
+                *offer = Some(before.files);
+            }
+        }
+        if !ok {
+            if self.failed.len() == MAX_PENDING {
+                self.failed.remove(0);
+            }
+            self.failed.push(FailedTest {
+                key,
+                files: vec![],
+                failed_at: at,
+                last_edit_at: at,
+            });
+        }
+    }
+
+    fn edit(&mut self, path: &str, cwd: &Path, root: &Path, at: i64, touched: &mut Vec<String>) {
+        // An explicit path from a completed edit is still untrusted. Resolve it inside this checkout.
+        let Some(file) = checkout_file(path, cwd, root) else {
+            return;
+        };
+        remember_recent(touched, &file);
+        for test in &mut self.failed {
+            if at >= test.failed_at {
+                test.last_edit_at = test.last_edit_at.max(at);
+                if test.files.len() < MAX_FILES && !test.files.contains(&file) {
+                    test.files.push(file.clone());
+                }
+            }
+        }
+    }
+}
+
+/// The repo-relative path (forward slashes) of an existing file inside `root`, or `None` for anything else: outside the
+/// checkout, a hidden folder or file, a control character, a very long path, or a nested repository.
+fn checkout_file(path: &str, cwd: &Path, root: &Path) -> Option<String> {
+    let path = fs::canonicalize(cwd.join(Path::new(path))).ok()?;
+    let file = path.strip_prefix(root).ok()?.to_str()?.replace('\\', "/");
+    (file.len() <= 240
+        && !file.chars().any(char::is_control)
+        && !file.split('/').any(|part| part.starts_with('.'))
+        && path.is_file()
+        && path.parent().and_then(checkout_of) == Some(root))
+    .then_some(file)
+}
+
+/// Adds `file` as the newest entry of a list kept to `MAX_FILES` paths, without duplicates; the oldest entry makes room.
+pub(crate) fn remember_recent(files: &mut Vec<String>, file: &str) {
+    files.retain(|known| known != file);
+    if files.len() == MAX_FILES {
+        files.remove(0);
+    }
+    files.push(file.to_owned());
+}
+
+/// A shell line that runs `git commit` (`git add . && git commit -m x`, `git -C dir commit`). It reads words only, so a
+/// commit that is a no-op or lands in another checkout is not told apart here: the caller asks the repository.
+fn mentions_commit(raw: &str) -> bool {
+    let mut git = false;
+    raw.split_whitespace().any(|word| {
+        let word = word.trim_matches(['"', '\'']);
+        let stem = Path::new(word).file_stem().and_then(|s| s.to_str());
+        git |= stem.is_some_and(|s| s.eq_ignore_ascii_case("git"));
+        git && word == "commit"
+    })
+}
+
+/// Tool calls a transcript row completes: Claude Code `tool_result` parts, Codex command and file-change items.
+fn completed_calls(row: &Value) -> u64 {
+    if row["type"] == "event_msg" && row["payload"]["type"] == "item_completed" {
+        return u64::from(matches!(
+            row["payload"]["item"]["type"].as_str(),
+            Some("CommandExecution" | "FileChange")
+        ));
+    }
+    if row["type"] != "user" {
+        return 0;
+    }
+    row["message"]["content"].as_array().map_or(0, |parts| {
+        parts
+            .iter()
+            .filter(|part| part["type"] == "tool_result")
+            .count() as u64
+    })
+}
+
+fn checkout_of(path: &Path) -> Option<&Path> {
+    path.ancestors().find(|dir| dir.join(".git").exists())
+}
+
+fn timestamp(event: &Value) -> Option<i64> {
+    let at = time::OffsetDateTime::parse(
+        event["timestamp"].as_str()?,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .ok()?;
+    i64::try_from(at.unix_timestamp_nanos() / 1_000).ok()
+}
+
+fn command_start(item: &Value, completed_at: i64) -> Option<i64> {
+    let duration = &item["duration"];
+    let secs = duration["secs"].as_i64()?;
+    let nanos = duration["nanos"].as_i64()?;
+    if secs < 0 || !(0..1_000_000_000).contains(&nanos) {
+        return None;
+    }
+    let micros = secs.checked_mul(1_000_000)?.checked_add(nanos / 1_000)?;
+    completed_at.checked_sub(micros)
+}
+
+fn same_directory(value: &Value, cwd: &Path) -> bool {
+    value
+        .as_str()
+        .and_then(|path| fs::canonicalize(path).ok())
+        .is_some_and(|path: PathBuf| path == cwd)
+}
+
+fn test_key(raw: &str) -> Option<String> {
+    // A shell batch can exit successfully while one of its tests failed.
+    if raw.contains(['&', ';', '|', '<', '>', '$', '`', '\n', '\r', '(', ')']) {
+        return None;
+    }
+    let words = crate::run::split_simple_words(raw)?;
+    let command = if words.len() >= 4
+        && Path::new(&words[0])
+            .file_stem()?
+            .eq_ignore_ascii_case("footnote")
+        && words[1] == "run"
+        && words[2] == "--"
+    {
+        &words[3..]
+    } else {
+        &words[..]
+    };
+    if command.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--help" | "-h" | "--version" | "--list" | "--collect-only"
+        )
+    }) {
+        return None;
+    }
+    let family = crate::run::classify_command(command);
+    if family == crate::run::CommandFamily::CargoTest
+        && crate::run::subcommand_of(command) == Some("nextest")
+        && !command.iter().any(|arg| arg == "run")
+    {
+        return None;
+    }
+    matches!(
+        family,
+        crate::run::CommandFamily::CargoTest | crate::run::CommandFamily::TestRunner
+    )
+    .then(|| footnote_core::hash(&serde_json::to_vec(command).expect("strings serialize")))
+}
+
+fn codex_key(item: &Value) -> Option<String> {
+    test_key(&codex_raw(item)?)
+}
+
+/// The shell line a Codex command item ran.
+fn codex_raw(item: &Value) -> Option<String> {
+    let command = &item["command"];
+    if let Some(raw) = command.as_str() {
+        return Some(raw.to_owned());
+    }
+    let args = command.as_array()?;
+    let shell = Path::new(args.first()?.as_str()?).file_stem()?.to_str()?;
+    if matches!(
+        shell.to_ascii_lowercase().as_str(),
+        "pwsh" | "powershell" | "bash" | "sh" | "zsh"
+    ) && matches!(
+        args.get(args.len().checked_sub(2)?)?.as_str()?,
+        "-Command" | "-command" | "-c" | "-lc"
+    ) {
+        return Some(args.last()?.as_str()?.to_owned());
+    }
+    let words: Vec<_> = args.iter().map(Value::as_str).collect::<Option<_>>()?;
+    Some(words.join(" "))
+}
+
+fn codex_status(item: &Value) -> Option<bool> {
+    match (item["status"].as_str()?, item["exit_code"].as_i64()?) {
+        ("completed", 0) => Some(true),
+        ("failed", 1 | 101) => Some(false),
+        _ => None,
+    }
+}
+
+fn claude_action(part: &Value, at: i64) -> Option<Action> {
+    let input = &part["input"];
+    match part["name"].as_str()? {
+        "Bash" | "PowerShell" if input["run_in_background"] != true => {
+            let command = input["command"].as_str()?;
+            test_key(command)
+                .map(|key| Action::Test(key, at))
+                .or_else(|| mentions_commit(command).then_some(Action::Commit))
+        }
+        "Edit" | "Write" => Some(Action::Edit(input["file_path"].as_str()?.to_owned())),
+        _ => None,
+    }
+}
+
+fn claude_status(part: &Value, result: &Value) -> Option<bool> {
+    if result["interrupted"] == true || !result["backgroundTaskId"].is_null() {
+        return None;
+    }
+    if part["is_error"] != true {
+        return (result["interrupted"] == false && result["stdout"].is_string()).then_some(true);
+    }
+    let text = part["content"].as_str()?;
+    let code = text
+        .trim_start()
+        .strip_prefix("Exit code ")?
+        .split_whitespace()
+        .next()?;
+    matches!(code, "1" | "101").then_some(false)
+}

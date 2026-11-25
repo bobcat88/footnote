@@ -1,0 +1,331 @@
+//! `footnote find`: one search over the products that are in the build and switched on (goal 13).
+use assert_cmd::Command;
+use serde_json::Value;
+use std::fs;
+
+#[test]
+fn find_searches_each_switched_on_product_and_says_why_one_has_nothing() {
+    // Outside the system temp folder: corpora there are deliberately not recorded.
+    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let state = t.path().join("state");
+    let footnote = || {
+        let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+        c.env("FOOTNOTE_STATE_DIR", &state);
+        c
+    };
+    let run = |args: &[&str]| -> Value {
+        let out = footnote().args(args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let product = |v: &Value, name: &str| {
+        v["products"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["product"] == name)
+            .unwrap()
+            .clone()
+    };
+
+    // Nothing indexed yet: Library has no corpus to search, and says so.
+    let v = run(&["find", "checkpoint"]);
+    assert_eq!(product(&v, "library")["state"], "empty", "{v}");
+
+    // Indexing a corpus records it, so status lists it and find searches it.
+    let root = t.path().join("notes");
+    fs::create_dir(&root).unwrap();
+    fs::write(
+        root.join("wal.md"),
+        "# SQLite\n## WAL\nCheckpoint latency is amortized by batching writes.\n",
+    )
+    .unwrap();
+    let db = t.path().join("k.db");
+    let r = root.to_str().unwrap();
+    footnote()
+        .arg("--db")
+        .arg(&db)
+        .args(["index", "--root", r, "--allow", r])
+        .assert()
+        .success();
+    let status = run(&["status"]);
+    assert!(
+        status["products"]["library"]["corpora"]
+            .to_string()
+            .contains("k.db"),
+        "{status}"
+    );
+    let v = run(&["find", "checkpoint latency"]);
+    let lib = product(&v, "library");
+    assert_eq!(lib["state"], "ok", "{v}");
+    assert!(
+        lib["results"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("wal.md"),
+        "{v}"
+    );
+    // Code looks symbols up by name: a phrase is not one.
+    assert_eq!(product(&v, "code")["state"], "not_a_symbol", "{v}");
+    // A word that matches nothing is "nothing found", not an error.
+    assert_eq!(
+        product(&run(&["find", "zebra"]), "library")["state"],
+        "nothing_found"
+    );
+
+    // A corpus in the system temp folder (test runs, scratch indexes) is not recorded.
+    let scratch = tempfile::tempdir().unwrap();
+    let sdb = scratch.path().join("scratch.db");
+    footnote()
+        .arg("--db")
+        .arg(&sdb)
+        .args(["index", "--root", r, "--allow", r])
+        .assert()
+        .success();
+    assert!(
+        !run(&["status"])["products"]["library"]["corpora"]
+            .to_string()
+            .contains("scratch.db")
+    );
+
+    // A corpus deleted since it was indexed is skipped and counted, not an error.
+    fs::remove_file(&db).unwrap();
+    let lib = product(&run(&["find", "checkpoint"]), "library");
+    assert_eq!(
+        (lib["state"].as_str(), lib["missing"].as_u64()),
+        (Some("empty"), Some(1)),
+        "{lib}"
+    );
+
+    // A switched-off product is not searched.
+    footnote()
+        .args(["config", "set", "library.enabled", "false"])
+        .assert()
+        .success();
+    let lib = product(&run(&["find", "checkpoint"]), "library");
+    assert_eq!(
+        (
+            lib["state"].as_str(),
+            lib["results"].as_array().unwrap().len()
+        ),
+        (Some("off"), 0)
+    );
+
+    // An empty query is refused.
+    assert!(
+        !footnote()
+            .args(["find", "  "])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
+/// `footnote corpora`: an existing corpus joins Search without re-indexing (even from a temp folder, since the user asked),
+/// the memory database and missing files are refused, and removing keeps the database.
+#[test]
+fn corpora_are_added_and_removed_by_hand() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path().join("state");
+    let footnote = || {
+        let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+        c.env("FOOTNOTE_STATE_DIR", &state);
+        c
+    };
+    let root = t.path().join("notes");
+    fs::create_dir(&root).unwrap();
+    fs::write(
+        root.join("wal.md"),
+        "# WAL\nCheckpoint latency is amortized by batching writes.\n",
+    )
+    .unwrap();
+    let db = t.path().join("k.db");
+    let r = root.to_str().unwrap();
+    footnote()
+        .arg("--db")
+        .arg(&db)
+        .args(["index", "--root", r, "--allow", r])
+        .assert()
+        .success();
+    let listed = |v: &[u8]| String::from_utf8_lossy(v).contains("k.db");
+    assert!(
+        !listed(&footnote().arg("corpora").output().unwrap().stdout),
+        "temp corpora are not recorded on index"
+    );
+
+    footnote()
+        .args(["corpora", "add"])
+        .arg(&db)
+        .assert()
+        .success();
+    assert!(listed(&footnote().arg("corpora").output().unwrap().stdout));
+    let found: Value = serde_json::from_slice(
+        &footnote()
+            .args(["find", "checkpoint latency"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert!(found.to_string().contains("wal.md"), "{found}");
+
+    let memory = state.join("memory.db");
+    let note = serde_json::json!([{"text": "x memory", "kind": "fact", "scope": "global", "observed_at": "2026-11-17"}]);
+    footnote()
+        .arg("--db")
+        .arg(&memory)
+        .arg("remember")
+        .write_stdin(note.to_string())
+        .assert()
+        .success();
+    assert!(
+        !footnote()
+            .args(["corpora", "add"])
+            .arg(&memory)
+            .output()
+            .unwrap()
+            .status
+            .success(),
+        "memory db refused"
+    );
+    assert!(
+        !footnote()
+            .args(["corpora", "add"])
+            .arg(t.path().join("none.db"))
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    footnote()
+        .args(["corpora", "remove"])
+        .arg(&db)
+        .assert()
+        .success();
+    assert!(!listed(&footnote().arg("corpora").output().unwrap().stdout));
+    assert!(db.exists(), "removing keeps the database");
+}
+
+#[test]
+fn mcp_recall_with_all_searches_every_library_corpus() {
+    // An agent wired to the memory server reaches the Library corpora too, without a server per corpus (#344).
+    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let state = t.path().join("state");
+    let root = t.path().join("notes");
+    fs::create_dir(&root).unwrap();
+    fs::write(
+        root.join("wal.md"),
+        "# SQLite\n## WAL\nCheckpoint latency is amortized by batching writes.\n",
+    )
+    .unwrap();
+    let r = root.to_str().unwrap();
+    Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .arg("--db")
+        .arg(t.path().join("k.db"))
+        .args(["index", "--root", r, "--allow", r])
+        .assert()
+        .success();
+    let input = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"footnote_recall","arguments":{"query":"checkpoint latency","all":true}}}"#,
+        "\n",
+    );
+    let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .env("FOOTNOTE_NO_LIVE_FETCH", "1")
+        .arg("--db")
+        .arg(state.join("memory.db"))
+        .arg("mcp")
+        .write_stdin(input)
+        .output()
+        .unwrap();
+    let reply = String::from_utf8_lossy(&out.stdout);
+    let last: Value = serde_json::from_str(reply.lines().last().unwrap()).unwrap();
+    assert_eq!(last["result"]["isError"], false, "{reply}");
+    let text = last["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("wal.md"), "{text}");
+    assert!(text.contains("Checkpoint latency"), "{text}");
+}
+
+/// #670: every corpus answered `limit` hits, so 24 corpora gave `24 x limit` hits in registration order; the library now
+/// answers with the best `limit` of them all, and the MCP answer drops the database paths.
+#[test]
+fn the_library_answers_with_the_best_hits_of_all_its_corpora_at_most_limit() {
+    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let state = t.path().join("state");
+    let footnote = || {
+        let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+        c.env("FOOTNOTE_STATE_DIR", &state)
+            .env("FOOTNOTE_NO_LIVE_FETCH", "1");
+        c
+    };
+    for n in 0..4 {
+        let root = t.path().join(format!("notes{n}"));
+        fs::create_dir(&root).unwrap();
+        for d in 0..3 {
+            fs::write(
+                root.join(format!("doc{d}.md")),
+                format!("# Doc {n}.{d}\n## WAL\nCheckpoint latency number {n} {d} is amortized by batching writes.\n"),
+            )
+            .unwrap();
+        }
+        let r = root.to_str().unwrap();
+        footnote()
+            .arg("--db")
+            .arg(t.path().join(format!("k{n}.db")))
+            .args(["index", "--root", r, "--allow", r])
+            .assert()
+            .success();
+    }
+    let out = footnote()
+        .args(["find", "checkpoint latency", "--limit", "2"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let library = v["products"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["product"] == "library")
+        .unwrap();
+    assert_eq!(library["corpora"], 4, "{v}");
+    assert_eq!(library["results"].as_array().unwrap().len(), 2, "{v}");
+    assert!(library["results"][0]["source"].is_string(), "{v}");
+
+    let ask = |verbose: bool| -> String {
+        let input = format!(
+            "{}\n{}\n",
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,
+            format_args!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"footnote_recall","arguments":{{"query":"checkpoint latency","all":true,"limit":2,"verbose":{verbose}}}}}}}"#
+            ),
+        );
+        let out = footnote()
+            .arg("--db")
+            .arg(state.join("memory.db"))
+            .arg("mcp")
+            .write_stdin(input)
+            .output()
+            .unwrap();
+        let reply = String::from_utf8_lossy(&out.stdout).to_string();
+        let last: Value = serde_json::from_str(reply.lines().last().unwrap()).unwrap();
+        assert_eq!(last["result"]["isError"], false, "{reply}");
+        last["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let answer = |text: &str| -> Value { serde_json::from_str(text).unwrap() };
+    let lean = answer(&ask(false));
+    let hits = lean["products"][1]["results"].as_array().unwrap().clone();
+    assert_eq!(hits.len(), 2, "{lean}");
+    assert!(hits.iter().all(|h| h["source"].is_null()), "{lean}");
+    assert!(hits.iter().all(|h| h["snippet"].is_string()), "{lean}");
+    let full = answer(&ask(true));
+    assert!(full["products"][1]["results"][0]["source"].is_string());
+}

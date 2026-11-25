@@ -1,0 +1,382 @@
+#![cfg(all(feature = "library", feature = "code"))]
+//! End-to-end tests for automatic library docs discovery and polite queuing (#633) using loopback mock servers.
+
+use assert_cmd::Command;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    io::{Read, Write},
+    net::TcpListener,
+    path::Path,
+    sync::{Arc, Mutex},
+    thread,
+};
+
+type Routes = Arc<Mutex<HashMap<String, (u16, &'static str, Vec<u8>)>>>;
+type Log = Arc<Mutex<Vec<String>>>;
+
+fn serve(routes: Routes) -> (u16, Log) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let log: Log = Arc::default();
+    let seen = log.clone();
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let (routes, seen) = (routes.clone(), seen.clone());
+            thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                seen.lock().unwrap().push(path.clone());
+                let entry = routes.lock().unwrap().get(&path).cloned();
+                let (status, ctype, body) = match entry {
+                    Some((code, ct, b)) => (code, ct, b),
+                    None => (404, "text/plain", Vec::new()),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            });
+        }
+    });
+    (port, log)
+}
+
+fn html_page(title: &str, body: &str) -> Vec<u8> {
+    format!("<html><body><main><h1>{title}</h1><p>{body}</p></main></body></html>").into_bytes()
+}
+
+fn run_cli(state: &Path, envs: &[(&str, &str)], args: &[&str]) -> Value {
+    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+    cmd.env("FOOTNOTE_STATE_DIR", state);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd.args(args).output().unwrap();
+    assert!(
+        out.status.success(),
+        "command {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn code_index_asks_once_resolves_registries_and_skips_cached_and_disabled() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let state = tmp.path().join("state");
+    let proj = tmp.path().join("myproj");
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+
+    // Fixture project with Cargo, PyPI, and npm dependencies.
+    std::fs::write(
+        proj.join("src/main.rs"),
+        "fn main() { println!(\"hello\"); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("Cargo.toml"),
+        "[package]\nname = \"myproj\"\nversion = \"0.1.0\"\n[dependencies]\nserde = \"1.0.210\"\nnodocs = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("Cargo.lock"),
+        "[[package]]\nname = \"serde\"\nversion = \"1.0.210\"\n\n[[package]]\nname = \"nodocs\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(proj.join("requirements.txt"), "requests==2.31.0\n").unwrap();
+    std::fs::write(
+        proj.join("package.json"),
+        "{\"dependencies\":{\"express\":\"4.19.2\",\"@acme/ui\":\"2.1.0\"}}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("package-lock.json"),
+        "{\"packages\":{\"node_modules/@acme/ui\":{\"version\":\"2.1.0\"}}}\n",
+    )
+    .unwrap();
+
+    let reg_routes: Routes = Arc::default();
+    let docs_routes: Routes = Arc::default();
+    let (reg_port, reg_log) = serve(reg_routes.clone());
+    let (docs_port, docs_log) = serve(docs_routes.clone());
+
+    let reg_base = format!("http://127.0.0.1:{reg_port}");
+    let docs_base = format!("http://127.0.0.1:{docs_port}");
+    let envs = [
+        ("FOOTNOTE_CRATES_IO_URL", reg_base.as_str()),
+        ("FOOTNOTE_PYPI_URL", reg_base.as_str()),
+        ("FOOTNOTE_NPM_URL", reg_base.as_str()),
+    ];
+
+    {
+        let mut r = reg_routes.lock().unwrap();
+        r.insert(
+            "/api/v1/crates/serde/1.0.210".into(),
+            (
+                200,
+                "application/json",
+                json!({"version": {"documentation": format!("{docs_base}/serde/")}})
+                    .to_string()
+                    .into_bytes(),
+            ),
+        );
+        r.insert(
+            "/api/v1/crates/nodocs/0.1.0".into(),
+            (
+                200,
+                "application/json",
+                json!({"version": {"documentation": null, "homepage": null}})
+                    .to_string()
+                    .into_bytes(),
+            ),
+        );
+        r.insert(
+            "/api/v1/crates/nodocs".into(),
+            (
+                200,
+                "application/json",
+                json!({"crate": {"documentation": null, "homepage": null}})
+                    .to_string()
+                    .into_bytes(),
+            ),
+        );
+        r.insert(
+            "/pypi/requests/2.31.0/json".into(),
+            (
+                200,
+                "application/json",
+                json!({"info": {"project_urls": {"Documentation": format!("{docs_base}/requests/")}}})
+                    .to_string()
+                    .into_bytes(),
+            ),
+        );
+        r.insert(
+            "/express".into(),
+            (
+                200,
+                "application/json",
+                json!({"homepage": format!("{docs_base}/express/")})
+                    .to_string()
+                    .into_bytes(),
+            ),
+        );
+        // Scoped package with pinned version resolves via the lightweight single-version endpoint without `/{pkg}`.
+        r.insert(
+            "/@acme/ui/2.1.0".into(),
+            (
+                200,
+                "application/json",
+                json!({"homepage": format!("{docs_base}/acme-ui/")})
+                    .to_string()
+                    .into_bytes(),
+            ),
+        );
+        r.insert(
+            "/api/v1/crates/anyhow/1.0.86".into(),
+            (
+                200,
+                "application/json",
+                json!({"version": {"documentation": format!("{docs_base}/anyhow/")}})
+                    .to_string()
+                    .into_bytes(),
+            ),
+        );
+    }
+
+    let filler =
+        "Documentation content for testing automatic library indexing in Footnote. ".repeat(4);
+    {
+        let mut d = docs_routes.lock().unwrap();
+        d.insert(
+            "/serde/".into(),
+            (200, "text/html", html_page("Serde Docs", &filler)),
+        );
+        d.insert(
+            "/serde/llms.txt".into(),
+            (
+                200,
+                "text/plain",
+                format!("# Serde\n- [Guide]({docs_base}/serde/guide.md)\n").into_bytes(),
+            ),
+        );
+        d.insert(
+            "/serde/guide.md".into(),
+            (
+                200,
+                "text/markdown",
+                format!("# Serde Guide\n\n{filler}").into_bytes(),
+            ),
+        );
+        d.insert(
+            "/requests/".into(),
+            (200, "text/html", html_page("Requests Docs", &filler)),
+        );
+        d.insert(
+            "/express/".into(),
+            (200, "text/html", html_page("Express Docs", &filler)),
+        );
+        d.insert(
+            "/acme-ui/".into(),
+            (200, "text/html", html_page("Acme UI Docs", &filler)),
+        );
+        d.insert(
+            "/anyhow/".into(),
+            (200, "text/html", html_page("Anyhow Docs", &filler)),
+        );
+    }
+
+    // 1. First code-index asks once and makes 0 network calls before yes.
+    let idx1 = run_cli(&state, &envs, &["code-index", proj.to_str().unwrap()]);
+    assert_eq!(idx1["auto_docs"]["status"], "ask", "{idx1}");
+    assert_eq!(idx1["auto_docs"]["count"], 5, "{idx1}");
+    assert!(
+        idx1["auto_docs"]["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h.as_str().unwrap().contains("127.0.0.1")),
+        "{idx1}"
+    );
+    assert!(
+        reg_log.lock().unwrap().is_empty(),
+        "zero registry calls before consent"
+    );
+    assert!(
+        docs_log.lock().unwrap().is_empty(),
+        "zero docs calls before consent"
+    );
+
+    // 2. Explicit --yes resolves URLs, ingests uncached libraries, and records why `nodocs` was skipped.
+    let yes = run_cli(
+        &state,
+        &envs,
+        &[
+            "docs",
+            "auto",
+            "--yes",
+            proj.to_str().unwrap(),
+            "--no-embed",
+        ],
+    );
+    assert_eq!(yes["status"], "queued", "{yes}");
+    let ingested: Vec<&str> = yes["libraries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|l| l["site"].as_str())
+        .collect();
+    assert!(ingested.contains(&"serde"), "{yes}");
+    assert!(ingested.contains(&"requests"), "{yes}");
+    assert!(ingested.contains(&"express"), "{yes}");
+    assert!(ingested.contains(&"-acme-ui"), "{yes}");
+
+    let skipped = yes["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1, "{yes}");
+    assert_eq!(skipped[0]["name"], "nodocs", "{yes}");
+    assert!(
+        skipped[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("no documentation URL"),
+        "{yes}"
+    );
+
+    // 3. Repeat code-index with a newly added library queues `anyhow` without re-asking, while skipping cached ones.
+    reg_log.lock().unwrap().clear();
+    docs_log.lock().unwrap().clear();
+    std::fs::write(
+        proj.join("Cargo.toml"),
+        "[package]\nname = \"myproj\"\nversion = \"0.1.0\"\n[dependencies]\nserde = \"1.0.210\"\nanyhow = \"1.0.86\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("Cargo.lock"),
+        "[[package]]\nname = \"serde\"\nversion = \"1.0.210\"\n\n[[package]]\nname = \"anyhow\"\nversion = \"1.0.86\"\n",
+    )
+    .unwrap();
+
+    let idx2 = run_cli(&state, &envs, &["code-index", proj.to_str().unwrap()]);
+    assert_eq!(idx2["auto_docs"]["status"], "queued", "{idx2}");
+    let cached: Vec<&str> = idx2["auto_docs"]["cached"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["site"].as_str())
+        .collect();
+    assert!(cached.contains(&"serde"), "{idx2}");
+    assert!(cached.contains(&"requests"), "{idx2}");
+    assert!(cached.contains(&"express"), "{idx2}");
+    assert!(cached.contains(&"-acme-ui"), "{idx2}");
+    let newly_ingested: Vec<&str> = idx2["auto_docs"]["libraries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|l| l["site"].as_str())
+        .collect();
+    assert_eq!(newly_ingested, vec!["anyhow"], "{idx2}");
+    assert!(
+        !docs_log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.starts_with("/serde/")
+                || p.starts_with("/requests/")
+                || p.starts_with("/express/")
+                || p.starts_with("/acme-ui/")),
+        "cached sites must not be crawled again: {:?}",
+        *docs_log.lock().unwrap()
+    );
+
+    // 4. --no declines without network calls.
+    let proj2 = tmp.path().join("proj2");
+    std::fs::create_dir_all(proj2.join("src")).unwrap();
+    std::fs::write(proj2.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(
+        proj2.join("Cargo.toml"),
+        "[package]\nname = \"proj2\"\nversion = \"0.1.0\"\n[dependencies]\nserde = \"1.0.210\"\n",
+    )
+    .unwrap();
+    reg_log.lock().unwrap().clear();
+    let declined = run_cli(
+        &state,
+        &envs,
+        &["docs", "auto", "--no", proj2.to_str().unwrap()],
+    );
+    assert_eq!(declined["status"], "declined", "{declined}");
+    let idx_declined = run_cli(&state, &envs, &["code-index", proj2.to_str().unwrap()]);
+    assert_eq!(
+        idx_declined["auto_docs"]["status"], "declined",
+        "{idx_declined}"
+    );
+    assert!(reg_log.lock().unwrap().is_empty());
+
+    // 5. library.auto_docs = false disables offering and fetching everywhere.
+    run_cli(
+        &state,
+        &envs,
+        &["config", "set", "library.auto_docs", "false"],
+    );
+    let proj3 = tmp.path().join("proj3");
+    std::fs::create_dir_all(proj3.join("src")).unwrap();
+    std::fs::write(proj3.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(
+        proj3.join("Cargo.toml"),
+        "[package]\nname = \"proj3\"\nversion = \"0.1.0\"\n[dependencies]\nserde = \"1.0.210\"\n",
+    )
+    .unwrap();
+    let idx_off = run_cli(&state, &envs, &["code-index", proj3.to_str().unwrap()]);
+    assert_eq!(idx_off["auto_docs"]["status"], "disabled", "{idx_off}");
+    let auto_off = run_cli(
+        &state,
+        &envs,
+        &["docs", "auto", "--yes", proj3.to_str().unwrap()],
+    );
+    assert_eq!(auto_off["status"], "disabled", "{auto_off}");
+    assert!(reg_log.lock().unwrap().is_empty());
+}

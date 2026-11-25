@@ -1,0 +1,127 @@
+   Compiling footnote-core v0.6.1 (C:\work\footnote\crates\core)
+   Compiling footnote-search v0.6.1 (C:\work\footnote\crates\search)
+   Compiling regex-syntax v0.8.5
+   Compiling tantivy v0.27.0
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 38.12s
+     Running unittests src\lib.rs (target\debug\deps\footnote_search-9f1c2b7d3a40e5c8.exe)
+
+running 68 tests
+test rank::tests::boundary ... ok
+test query::tests::single_term ... ok
+test rank::tests::long_query ... ok
+test fuse::tests::unicode_fold ... ok
+test tokens::tests::single_term ... ok
+test store::tests::boundary ... ok
+test filter::tests::stop_words ... ok
+test tokens::tests::empty_input ... ok
+test filter::tests::empty_input ... ok
+test snippet::tests::repeat_terms ... ok
+test query::tests::phrase_with_gap ... FAILED
+test index::tests::case_fold ... ok
+test index::tests::repeat_terms ... ok
+test tokens::tests::unicode_fold ... ok
+test fuse::tests::stop_words ... ok
+test snippet::tests::empty_input ... ok
+test snippet::tests::long_query ... ok
+test rank::tests::repeat_terms ... ok
+test tokens::tests::repeat_terms ... ok
+test index::tests::single_term ... ok
+test fuse::tests::single_term ... ok
+test query::tests::stop_words ... ok
+test fuse::tests::empty_input ... ok
+test query::tests::boundary ... ok
+test fuse::tests::case_fold ... ok
+test rank::tests::empty_input ... ok
+test fuse::tests::repeat_terms ... ok
+test rank::tests::single_term ... ok
+test index::tests::boundary ... ok
+test store::tests::repeat_terms ... ok
+test tokens::tests::case_fold ... ok
+test store::tests::unicode_fold ... ok
+test store::tests::case_fold ... ok
+test store::tests::single_term ... ok
+test tokens::tests::long_query ... ok
+test rank::tests::case_fold ... ok
+test fuse::tests::reciprocal_rank_is_stable ... FAILED
+test query::tests::unicode_fold ... ok
+test filter::tests::long_query ... ok
+test snippet::tests::stop_words ... ok
+test store::tests::empty_input ... ok
+test filter::tests::repeat_terms ... ok
+test tokens::tests::stop_words ... ok
+test rank::tests::stop_words ... ok
+test query::tests::repeat_terms ... ok
+test snippet::tests::case_fold ... ok
+test fuse::tests::long_query ... ok
+test query::tests::case_fold ... ok
+test query::tests::long_query ... ok
+test index::tests::reopen_after_crash ... FAILED
+test snippet::tests::single_term ... ok
+test snippet::tests::unicode_fold ... ok
+test fuse::tests::boundary ... ok
+test index::tests::empty_input ... ok
+test tokens::tests::boundary ... ok
+test rank::tests::unicode_fold ... ok
+test rank::tests::exact_title_ranks_first ... FAILED
+test store::tests::long_query ... ok
+test index::tests::unicode_fold ... ok
+test index::tests::long_query ... ok
+test filter::tests::boundary ... ok
+test filter::tests::unicode_fold ... ok
+test index::tests::stop_words ... ok
+test filter::tests::single_term ... ok
+test store::tests::stop_words ... ok
+test snippet::tests::boundary ... ok
+test query::tests::empty_input ... ok
+test filter::tests::case_fold ... ok
+
+failures:
+
+---- rank::tests::exact_title_ranks_first stdout ----
+
+thread 'rank::tests::exact_title_ranks_first' panicked at crates/search/src/rank.rs:212:9:
+assertion `left == right` failed: the exact title match must rank first
+  left: "notes/ideas.md"
+ right: "notes/archive/ideas-2019.md"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- fuse::tests::reciprocal_rank_is_stable stdout ----
+fused 3 lists in 41ms
+
+thread 'fuse::tests::reciprocal_rank_is_stable' panicked at crates/search/src/fuse.rs:97:14:
+index out of bounds: the len is 3 but the index is 3
+stack backtrace:
+   0: rust_begin_unwind
+             at /rustc/3a1b9c0d2e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b/library/std/src/panicking.rs:692:5
+   1: core::panicking::panic_fmt
+             at /rustc/3a1b9c0d2e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b/library/core/src/panicking.rs:75:14
+   2: core::panicking::panic_bounds_check
+             at /rustc/3a1b9c0d2e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b/library/core/src/panicking.rs:273:5
+   3: footnote_search::fuse::reciprocal_rank
+             at C:\work\footnote\crates\search\src\fuse.rs:97:14
+   4: footnote_search::fuse::tests::reciprocal_rank_is_stable
+             at C:\work\footnote\crates\search\src\fuse.rs:181:9
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+
+---- index::tests::reopen_after_crash stdout ----
+
+thread 'index::tests::reopen_after_crash' panicked at crates/search/src/index.rs:340:48:
+called `Result::unwrap()` on an `Err` value: Os { code: 32, kind: Uncategorized, message: "The process cannot access the file because it is being used by another process." }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- query::tests::phrase_with_gap stdout ----
+
+thread 'query::tests::phrase_with_gap' panicked at crates/search/src/query.rs:158:9:
+phrase "quick fox" with slop 1 should match "quick brown fox"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    rank::tests::exact_title_ranks_first
+    fuse::tests::reciprocal_rank_is_stable
+    index::tests::reopen_after_crash
+    query::tests::phrase_with_gap
+
+test result: FAILED. 64 passed; 4 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.41s
+
+error: test failed, to rerun pass `-p footnote-search --lib`
