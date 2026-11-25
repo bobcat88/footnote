@@ -12,8 +12,17 @@ pub mod state;
 
 pub const MAX_FILE: u64 = 16 * 1024 * 1024;
 #[must_use]
+pub fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+#[must_use]
 pub fn hash(data: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(data))
+    hex_lower(&Sha256::digest(data))
 }
 /// Build a child process with a scrubbed environment.
 ///

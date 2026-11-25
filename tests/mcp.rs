@@ -435,12 +435,11 @@ fn footnote_propose_refuses_without_weakening_the_allowlist_contract() {
 
 #[test]
 fn record_tools_read_structured_records_and_project_context_packs() {
-    use sha2::{Digest, Sha256};
     let t = tmp();
     let db = fixture(&t);
     let proof = t.path().join("proof.txt");
     fs::write(&proof, "observed 21 evaluations before; 0 after").unwrap();
-    let sha = format!("{:x}", Sha256::digest(fs::read(&proof).unwrap()));
+    let sha = footnote_core::hash(&fs::read(&proof).unwrap());
     let payload = json!({"technology":"SQLite","project":"synthetic","tested_versions":{"sqlite":"3.53.1"},"environment":"Windows synthetic","symptom":"wasteful receipt bodies","root_cause":"unnecessary substr evaluation","root_cause_status":"proven","remediation":"CASE excludes unused body","applicability":"synthetic receipts only","exclusions":"not production health","protocol":"count evaluations and compare exact output","tradeoffs":"branch overhead","rollback":"restore expression","last_verified":"2026-10-16","evidence":[{"path":proof,"sha256":sha}]});
     let record_file = t.path().join("record.json");
     fs::write(&record_file, serde_json::to_vec(&payload).unwrap()).unwrap();
@@ -1624,7 +1623,6 @@ fn path_map_translates_windows_host_paths_for_hook_and_mcp_code() {
 #[cfg(feature = "memory")]
 #[test]
 fn memory_recall_loads_only_configured_models() {
-    use sha2::Digest;
     let t = tmp();
     let state = t.path().join("state");
     let model = state.join("models/old-model");
@@ -1638,7 +1636,7 @@ fn memory_recall_loads_only_configured_models() {
     }
     memory_session(&state, &[three_memories()]);
     // Vectors from that model, as an earlier configuration would have left them.
-    let identity = format!("{:x}", sha2::Sha256::digest(manifest.as_bytes()));
+    let identity = footnote_core::hash(manifest.as_bytes());
     let c = rusqlite::Connection::open(state.join("memory.db")).unwrap();
     c.execute(
         "INSERT INTO embedding_models(identity,manifest,helper_sha256,dimension) VALUES(?1,?2,?3,384)",

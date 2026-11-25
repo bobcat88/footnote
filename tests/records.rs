@@ -28,8 +28,7 @@ fn contributions_require_hashed_evidence_and_revision_checked_validation() {
         "observed 21 evaluations before; 0 after; parity passed",
     )
     .unwrap();
-    use sha2::{Digest, Sha256};
-    let sha = format!("{:x}", Sha256::digest(fs::read(&proof).unwrap()));
+    let sha = footnote_core::hash(&fs::read(&proof).unwrap());
     let record = json!({"technology":"SQLite","project":"synthetic","tested_versions":{"sqlite":"3.53.1"},"environment":"Windows synthetic","symptom":"wasteful receipt bodies","root_cause":"unnecessary substr evaluation","root_cause_status":"proven","remediation":"CASE excludes unused body","applicability":"synthetic receipts only","exclusions":"not production health","protocol":"count evaluations and compare exact output","tradeoffs":"branch overhead","rollback":"restore expression","last_verified":"2026-10-16","evidence":[{"path":proof,"sha256":sha}]});
     fs::write(&input, serde_json::to_vec(&record).unwrap()).unwrap();
     let proposal = run(

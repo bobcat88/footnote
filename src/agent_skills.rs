@@ -12,7 +12,6 @@
 //! A project's version is served in that project only, before the version for every project.
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -59,7 +58,7 @@ fn check(name: &str, scope: &str) -> Result<String> {
 
 fn sha256(path: &Path) -> Option<String> {
     let bytes = fs::read(path).ok()?;
-    Some(format!("{:x}", Sha256::digest(bytes)))
+    Some(footnote_core::hash(&bytes))
 }
 
 fn read_json(path: &Path) -> Option<Value> {

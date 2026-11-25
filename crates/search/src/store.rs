@@ -726,7 +726,7 @@ pub fn backup(c: &Connection, output: &Path) -> Result<Value> {
         }
         digest.update(&buffer[..n]);
     }
-    Ok(json!({"backup":output,"sha256":format!("{:x}",digest.finalize())}))
+    Ok(json!({"backup":output,"sha256":footnote_core::hex_lower(&digest.finalize())}))
 }
 
 #[cfg(test)]

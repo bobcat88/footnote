@@ -406,14 +406,11 @@ fn stop_footnote_pid(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sha2::{Digest, Sha256};
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
     fn sha256_hex(bytes: &[u8]) -> String {
-        let mut h = Sha256::new();
-        h.update(bytes);
-        format!("{:x}", h.finalize())
+        footnote_core::hash(bytes)
     }
 
     fn spawn_mock_release_server(
