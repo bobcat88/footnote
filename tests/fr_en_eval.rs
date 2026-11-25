@@ -4,6 +4,8 @@
 //! Safety: every test uses an isolated `tempfile::TempDir` SQLite database and never
 //! writes to `%LOCALAPPDATA%\footnote`.
 
+#![cfg(feature = "memory")]
+
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
