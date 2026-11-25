@@ -1,6 +1,6 @@
 # Footnote Lean B: write less
 
-Rules for an agent that writes code and replies. Status: **experimental, not on by default** (see `#239` and `BENCHMARKS.md` `T1`). Output is about 15% of a session's bill, so this is a bounded lever.
+Rules for an agent that writes code and replies. Status: **experimental, not on by default** (see `#45`, formerly `#239`, and `BENCHMARKS.md` `T1`). Output is about 15% of a session's bill, so this is a bounded lever.
 
 ## 1. Code ladder
 Take the first rung that fully solves the task:
@@ -26,15 +26,16 @@ accessibility, the callers/tests/fixtures a change breaks, and anything the user
 ## 4. Prose levels (agent chat replies only)
 | Level | Replies |
 |---|---|
+| off | Normal chat prose; code rules, edits, and routing only. |
 | lite | Drop filler, hedging and pleasantries. Full sentences. |
 | full | Short sentences, fragments allowed, no recaps. Default when on. |
 | ultra | Answer first, one to three lines, abbreviations allowed. |
 
-**Off, always, at any level:** documentation, commit messages, PR and issue bodies, release notes, comments left for other
-people, and any text a user or customer reads. Write those in normal, complete prose. Safety warnings and destructive
-confirmations are never compressed.
+**Off, always, at any level:** documentation, commit messages, PR and issue bodies, changelog entries, release notes,
+comments left for other people, and any user-facing text a user or customer reads. Write those in normal, complete
+prose. Safety warnings and destructive confirmations are never compressed.
 
 ## 5. Routing
 After a strong model has structured the work (a plan, a list of issues, an edit recipe), hand the mechanical part (bulk
 edits, issue creation, formatting) to a cheap model. Do not route design, debugging or review. Per-task routing stays a
-suggestion until the activation table from the ladder bench exists (plan section E).
+suggestion until per-task ladder activation data is benchmarked.
