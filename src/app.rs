@@ -1066,10 +1066,13 @@ enum CorporaAction {
     Remove { db: PathBuf },
     /// List registered corpora that have never been searched.
     Unused,
-    /// Remove never-searched corpora from the Search list (database files stay on disk).
+    /// Remove never-searched or missing corpora from the Search list (database files stay on disk).
     Prune {
         #[arg(long)]
         dry_run: bool,
+        /// Remove only entries whose database file is missing on disk.
+        #[arg(long)]
+        missing: bool,
     },
 }
 
@@ -1814,8 +1817,13 @@ fn execute(cli: Cli) -> Result<Value> {
                 Some(CorporaAction::Unused) => {
                     crate::find::corpora_unused(&crate::state::state_dir()?)
                 }
-                Some(CorporaAction::Prune { dry_run }) => {
-                    crate::find::corpora_prune(&crate::state::state_dir()?, *dry_run)
+                Some(CorporaAction::Prune { dry_run, missing }) => {
+                    let state = crate::state::state_dir()?;
+                    if *missing {
+                        crate::find::corpora_prune_missing(&state, *dry_run)
+                    } else {
+                        crate::find::corpora_prune(&state, *dry_run)
+                    }
                 }
             };
         }

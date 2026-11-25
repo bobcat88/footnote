@@ -420,6 +420,7 @@ const corpora = { corpora: [
   { path: "D:/docs/atlas.db", exists: true },
   { path: "C:/Users/sample/AppData/Local/footnote/docs/rust-perf-book/latest.db", exists: true },
   { path: "C:/Users/sample/AppData/Local/footnote/docs/jiff-guide/1.0.db", exists: true },
+  { path: "C:/Users/sample/.t3/worktrees/footnote/wt-1/bench/work/run-1/ens/k.db", exists: false },
   { path: "E:/old/handbook.db", exists: false }] };
 
 const docsList = { docs: [
