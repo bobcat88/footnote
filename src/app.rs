@@ -996,6 +996,8 @@ enum SkillsAction {
     },
     /// The themes switched on.
     List,
+    /// Discover local agent skill folders and refresh their theme indexes.
+    Sync,
     /// Switch a theme off: delete its index.
     Remove { theme: String },
     /// Per skill: times suggested, read by the agent, and its scripts' runs and failures (#443).
@@ -1722,6 +1724,7 @@ fn execute(cli: Cli) -> Result<Value> {
                     crate::skills::index(&state, theme, folders)
                 }
                 SkillsAction::List => crate::skills::list(&state),
+                SkillsAction::Sync => crate::skills::sync(&state),
                 SkillsAction::Remove { theme } => crate::skills::remove(&state, theme),
                 SkillsAction::Stats => crate::skill_outcomes::stats(&state).map(|mut v| {
                     // Agents' skill edits still on trial (#447); each kept or rolled-back result is in its revision.

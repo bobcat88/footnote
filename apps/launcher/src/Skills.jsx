@@ -1,21 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
-import { footnote, openReceipt, openSkillFolder, shortDate } from "./data.js";
+import { footnote, num, openReceipt, openSkillFolder, shortDate } from "./data.js";
 import {
   busyState,
   formatProvenance,
   pendingKey,
   resolveSelectedKey,
   shouldUseSplitLayout,
+  skillsPrereqState,
 } from "./skills.js";
-import { Tip, Verdict } from "./ui.jsx";
+import { Switch, Tip, Verdict, toast } from "./ui.jsx";
 
-// Skills: whether agents may change the skills they use (`memory.skill_rewrite`, #457), and the changes to skill scripts that
-// wait for the user. The switch's gain and cost are the engine's own catalogue text (`footnote options`), never a copy here.
-// Approving serves a change; nothing in the window or the engine runs the scripts it holds. The review happens here: each
-// change shows its revision provenance, its line diff (`footnote skills diff`, #472, #59), and opens its folder.
+// Skills: whether agents may change the skills they use (`memory.skill_rewrite`, #457), whether prompts suggest
+// indexed skills (`memory.skills`, #126), and the changes to skill scripts that wait for the user.
+// Each toggle's gain and cost are the engine's own catalogue text (`footnote options`), never a copy here.
 
 const OPTION = "memory.skill_rewrite";
+const SUGGEST_OPTION = "memory.skills";
 const NAME = "Agents may change skills";
 
 function useReads(round) {
@@ -23,9 +24,19 @@ function useReads(round) {
   useEffect(() => {
     let live = true;
     setState((s) => ({ ...s, loading: true }));
-    Promise.all([footnote("options"), footnote("memory-review")]).then(
-      ([options, review]) =>
-        live && setState({ option: options.options.find((o) => o.key === OPTION), pending: review.skills_pending ?? [] }),
+    Promise.all([
+      footnote("options"),
+      footnote("memory-review"),
+      footnote("skills", "list").catch(() => ({ themes: [], detected: [] })),
+    ]).then(
+      ([options, review, skillsList]) =>
+        live &&
+        setState({
+          option: options.options.find((o) => o.key === OPTION),
+          skillsOpt: options.options.find((o) => o.key === SUGGEST_OPTION),
+          pending: review.skills_pending ?? [],
+          skillsList,
+        }),
       (error) => live && setState({ error: String(error) }),
     );
     return () => { live = false; };
@@ -100,8 +111,9 @@ const Loading = () => (
 
 export default function Skills({ onChange }) {
   const [round, setRound] = useState(0);
-  const { option, pending, error, loading } = useReads(round);
+  const { option, skillsOpt, pending, skillsList, error, loading } = useReads(round);
   const [bodyRef, split] = useSplitLayout();
+  const prereq = skillsPrereqState({ rewriteOpt: option, skillsOpt, skillsList });
   const reread = () => {
     setRound((r) => r + 1);
     onChange?.();
@@ -113,6 +125,9 @@ export default function Skills({ onChange }) {
       {option ? <Rewrite option={option} done={reread} /> : (
         <p className="empty">This engine cannot let agents change skills. Update Footnote to get it.</p>
       )}
+      {skillsOpt && (
+        <SuggestionsCard skillsOpt={skillsOpt} prereq={prereq} done={reread} />
+      )}
       <section className="group" aria-labelledby="pending-title">
         <h2 id="pending-title" className="heading" tabIndex={-1}>
           Changes waiting for you{pending?.length ? <span className="count">{pending.length}</span> : null}
@@ -123,6 +138,147 @@ export default function Skills({ onChange }) {
         <Pending list={pending} option={option} done={reread} split={split} />
       </section>
     </div>
+  );
+}
+
+/** Suggest indexed skills on prompts (`memory.skills`) and sync local agent skill folders (#126). */
+function SuggestionsCard({ skillsOpt, prereq, done }) {
+  const on = skillsOpt.value === true;
+  const [busy, setBusy] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [error, setError] = useState(null);
+
+  const toggle = async (next) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await footnote("config", "set", SUGGEST_OPTION, String(next));
+      done();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const syncFolders = async () => {
+    setSyncing(true);
+    setError(null);
+    try {
+      const res = await footnote("skills", "sync");
+      const count = Array.isArray(res?.themes)
+        ? res.themes.reduce((acc, t) => acc + Number(t?.skills ?? 0), 0)
+        : 0;
+      toast(count > 0 ? `Indexed ${num(count)} skills across ${num(res?.themes?.length ?? 0)} themes.` : "No local skill folders found to index.");
+      done();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const fixSetup = async () => {
+    setSyncing(true);
+    setError(null);
+    try {
+      if (prereq.missingSuggestions && !prereq.skillsLocked) {
+        await footnote("config", "set", SUGGEST_OPTION, "true");
+      }
+      if (prereq.missingThemes) {
+        await footnote("skills", "sync");
+      }
+      toast("Skill suggestions and local folders synced.");
+      done();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const detectedCount = prereq.detected.length;
+  const syncTip = syncing
+    ? "Indexing local skill folders…"
+    : detectedCount > 0
+      ? `Refresh ${num(detectedCount)} detected local skill folder${detectedCount === 1 ? "" : "s"}`
+      : "Scan and index local skill folders (~/.claude, ~/.codex, ~/.agents, Antigravity)";
+
+  return (
+    <section className="card setting" aria-labelledby="suggest-title">
+      <div className="title">
+        <h2 id="suggest-title">Prompt skill suggestions</h2>
+        {skillsOpt.locked ? (
+          <span className="locked">
+            <svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12"><rect x="2" y="5.5" width="8" height="5.5" rx="1.5" fill="currentColor" /><path d="M4 5.5V4a2 2 0 0 1 4 0v1.5" fill="none" stroke="currentColor" strokeWidth="1.3" /></svg>
+            {on ? "On" : "Off"}, set by your company
+          </span>
+        ) : (
+          <span className="toggle">
+            <Switch
+              on={on}
+              busy={busy || syncing}
+              label="Prompt skill suggestions"
+              onChange={toggle}
+            />
+            <span className="toggle-state" aria-hidden="true">{on ? "On" : "Off"}</span>
+          </span>
+        )}
+        <div className="skills-sync-wrap">
+          <Tip tip={syncTip}>
+            <button
+              type="button"
+              className={`stat skills-sync-stat${syncing ? " busy" : ""}`}
+              aria-label="Sync local skill folders"
+              disabled={busy || syncing}
+              onClick={syncFolders}
+            >
+              <span className="stat-ic" aria-hidden="true">
+                <RefreshCw size={12} strokeWidth={2} className="skills-sync-ic" />
+              </span>
+              <span>{prereq.themes.length > 0 ? `${num(prereq.totalIndexedSkills)} indexed` : "Sync folders"}</span>
+            </button>
+          </Tip>
+        </div>
+      </div>
+
+      {skillsOpt.locked && skillsOpt.reason && (
+        <p className="policy"><strong>Your company's policy:</strong> <Text>{skillsOpt.reason}</Text></p>
+      )}
+
+      {prereq.needsSetup && (
+        <div className="skills-prereq" role="status">
+          <p className="copy"><strong>Why rewrites haven't fired:</strong> <Text>{prereq.message}</Text></p>
+          {(!prereq.skillsLocked || prereq.missingThemes) && (
+            <div className="actions">
+              <button type="button" className="btn primary" disabled={busy || syncing} onClick={fixSetup}>
+                {prereq.actionLabel}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className="skills-themes" aria-label="Indexed skill themes">
+        {prereq.themes.length > 0 ? (
+          prereq.themes.map((t) => (
+            <span key={t.theme} className="theme-chip mono">
+              {t.theme} · {num(t.skills)}
+            </span>
+          ))
+        ) : (
+          <span className="dimmed small">
+            No themes indexed yet
+            {prereq.unindexedDetectedCount > 0 ? ` (${num(prereq.unindexedDetectedCount)} skills found locally)` : "."}
+          </span>
+        )}
+      </div>
+
+      <div className="setting-body">
+        <p className="copy"><Text>{skillsOpt.gain}</Text></p>
+      </div>
+      {error && <p className="copy warn" role="alert">{error}</p>}
+    </section>
   );
 }
 

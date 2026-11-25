@@ -10,6 +10,7 @@ import {
   resolveSelectedKey,
   shortSession,
   shouldUseSplitLayout,
+  skillsPrereqState,
 } from "./skills.js";
 import { fixtures } from "./fixtures.js";
 
@@ -105,4 +106,64 @@ test("fixtures provide specific provenance for pending skills and a slow_approve
   assert.ok(fixtures.slow_approve, "expected slow_approve mock fixture state");
   assert.ok(fixtures.slow_approve["skills approve"]._delayMs >= 500);
   assert.ok(fixtures.slow_approve["skills reject"]._delayMs >= 500);
+});
+
+test("skillsPrereqState flags missing suggestions or themes only when rewrite is enabled", () => {
+  const rewriteOff = skillsPrereqState({
+    rewriteOpt: { value: false },
+    skillsOpt: { value: false },
+    skillsList: { themes: [], detected: [] },
+  });
+  assert.equal(rewriteOff.needsSetup, false);
+
+  const bothMissing = skillsPrereqState({
+    rewriteOpt: { value: true },
+    skillsOpt: { value: false, locked: false },
+    skillsList: { themes: [], detected: [{ theme: "agents", skills: 25, indexed: false }] },
+  });
+  assert.equal(bothMissing.needsSetup, true);
+  assert.equal(bothMissing.missingSuggestions, true);
+  assert.equal(bothMissing.missingThemes, true);
+  assert.equal(bothMissing.actionLabel, "Turn on & sync skills");
+  assert.equal(bothMissing.unindexedDetectedCount, 25);
+
+  const onlySuggestionsOff = skillsPrereqState({
+    rewriteOpt: { value: true },
+    skillsOpt: { value: false, locked: false },
+    skillsList: { themes: [{ theme: "agents", skills: 12 }], detected: [] },
+  });
+  assert.equal(onlySuggestionsOff.needsSetup, true);
+  assert.equal(onlySuggestionsOff.missingSuggestions, true);
+  assert.equal(onlySuggestionsOff.missingThemes, false);
+  assert.equal(onlySuggestionsOff.actionLabel, "Turn on skill suggestions");
+
+  const onlyThemesMissing = skillsPrereqState({
+    rewriteOpt: { value: true },
+    skillsOpt: { value: true, locked: false },
+    skillsList: { themes: [], detected: [{ theme: "claude-codex", skills: 10, indexed: false }] },
+  });
+  assert.equal(onlyThemesMissing.needsSetup, true);
+  assert.equal(onlyThemesMissing.missingSuggestions, false);
+  assert.equal(onlyThemesMissing.missingThemes, true);
+  assert.equal(onlyThemesMissing.actionLabel, "Index local skills");
+
+  const ready = skillsPrereqState({
+    rewriteOpt: { value: true },
+    skillsOpt: { value: true, locked: false },
+    skillsList: {
+      themes: [{ theme: "agents", skills: 12 }, { theme: "claude-codex", skills: 8 }],
+      detected: [{ theme: "agents", skills: 12, indexed: true }],
+    },
+  });
+  assert.equal(ready.needsSetup, false);
+  assert.equal(ready.totalIndexedSkills, 20);
+
+  const lockedOff = skillsPrereqState({
+    rewriteOpt: { value: true },
+    skillsOpt: { value: false, locked: true },
+    skillsList: { themes: [{ theme: "agents", skills: 10 }], detected: [] },
+  });
+  assert.equal(lockedOff.needsSetup, true);
+  assert.equal(lockedOff.skillsLocked, true);
+  assert.match(lockedOff.message, /company/i);
 });

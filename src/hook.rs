@@ -22,9 +22,9 @@ const SAVE: &str = r#"Footnote memory: before you stop, save what is worth remem
 Then tell the user in one short line what you saved (count and ids), or that nothing was worth keeping. Then stop."#;
 /// At this many memories waiting for review (#207), the session start reminds the user, so the queue is never missed.
 const REVIEW_AT: i64 = 5;
-/// Asked once per session when the agent read a suggested skill and one of its scripts failed (#446).
-/// `{script}` names the script that failed (#470), so the fix stays on the step that runs it.
-const SKILL_EDIT: &str = r#"Footnote: you read the skill "{name}" ({path}) and its script {script} failed. Decide whether the skill itself was wrong or missed a step, not your own code or input. If it was, fix it with footnote_skill_edit (MCP server footnote-memory): change only the step that runs {script}, and add nothing unrelated to this failure; name "{name}", scope "{project}" if the fix only holds for this project or "global", the full new text of each file you change, and one paragraph on what failed and why. Script changes, and rewrites of more than that step, wait for the user's review. If the skill was right, change nothing. Tell the user in one short line what you did. Then stop."#;
+/// Asked once per session when the agent read a suggested skill and one of its steps or scripts failed (#446).
+/// `{target}` names the failing step/script (#470) so the fix stays scoped cleanly.
+const SKILL_EDIT: &str = r#"Footnote: you read the skill "{name}" ({path}) and {failure} failed. Decide whether the skill itself was wrong or missed a step, not your own code or input. If it was, fix it with footnote_skill_edit (MCP server footnote-memory): change only {target}, and add nothing unrelated to this failure; name "{name}", scope "{project}" if the fix only holds for this project or "global", the full new text of each file you change, and one paragraph on what failed and why. Script changes, and rewrites of more than that step, wait for the user's review. If the skill was right, change nothing. Tell the user in one short line what you did. Then stop."#;
 #[cfg(feature = "library")]
 const SKILLS_REVIEW: &str = "Footnote: {n} change(s) an agent made to skill scripts are waiting for the user's review and are not used until then. Tell the user in one line, and that `footnote memory-review` lists them (`footnote skills approve <name>` serves one, `footnote skills reject <name>` refuses it).";
 const REVIEW: &str = "Footnote: {n} global preferences that agents saved are waiting for the user's review, and no agent sees them until then. Tell the user in one line, and that `footnote memory-review` lists them (`footnote memory-restore <id>` approves one, `footnote forget <id>` rejects it).";
@@ -558,7 +558,7 @@ fn scan_skills(state: &Path, st: &mut Session, e: &Event, project: &str) {
             crate::skill_outcomes::Seen::Run { ok, script } => {
                 if !ok {
                     w.failed = true;
-                    w.failed_script = Some(script);
+                    w.failed_script = (!script.is_empty()).then_some(script);
                 }
                 crate::skill_outcomes::append(state, project, w, "run", Some(ok));
             }
@@ -5083,12 +5083,23 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
                 // Stop (the agent's own Stop after a request is `stop_active`, so a save first could starve it).
                 st.skill_edit_asked = true;
                 let path = Path::new(&w.dir).join("SKILL.md");
-                let script = w.failed_script.as_deref().map_or_else(
-                    || "(one of its scripts)".to_string(),
-                    |s| format!("scripts/{s}"),
+                let (failure, target) = w.failed_script.as_deref().map_or_else(
+                    || {
+                        (
+                            "a command using it".to_string(),
+                            "the failing step".to_string(),
+                        )
+                    },
+                    |s| {
+                        (
+                            format!("its script scripts/{s}"),
+                            format!("the step that runs scripts/{s}"),
+                        )
+                    },
                 );
                 let reason = SKILL_EDIT
-                    .replace("{script}", &script)
+                    .replace("{failure}", &failure)
+                    .replace("{target}", &target)
                     .replace("{name}", &w.name)
                     .replace("{path}", &path.to_string_lossy())
                     .replace("{project}", &project);
@@ -6442,6 +6453,62 @@ mod tests {
             format_hook_stdout(&norm_miss, false, None).as_deref(),
             Some("{\"decision\":\"allow\"}")
         );
+    }
+
+    #[cfg(feature = "library")]
+    #[test]
+    fn antigravity_stop_asks_skill_edit_after_read_and_failure() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+        let skill_dir = t.path().join("deploy-cf");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(skill_dir.join("SKILL.md"), "---\nname: deploy-cf\n---\n").unwrap();
+        let transcript = t.path().join("transcript.jsonl");
+        let lines = [
+            json!({
+                "type": "PLANNER_RESPONSE",
+                "model": "gemini-4-neon",
+                "tool_calls": [
+                    {"name": "read_file", "args": {"Path": serde_json::to_string(&skill_dir.join("SKILL.md").to_string_lossy().as_ref()).unwrap()}},
+                    {"name": "run_command", "args": {"CommandLine": "\"deploy-cf --dry-run\""}}
+                ]
+            })
+            .to_string(),
+            json!({"type": "GENERIC", "content": "ok"}).to_string(),
+            json!({"type": "GENERIC", "content": "Command exited with code 1\nboom"}).to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        fs::write(&transcript, lines).unwrap();
+
+        let mut st = Session::default();
+        st.skill_watch.push(crate::skill_outcomes::Watch {
+            name: "deploy-cf".into(),
+            theme: "agents".into(),
+            dir: skill_dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        let e = Event::normalize(&json!({
+            "hookEventName": "Stop",
+            "sessionId": "agy-s2",
+            "workspaceRoot": t.path().to_string_lossy(),
+            "transcriptPath": transcript.to_string_lossy(),
+        }));
+        scan_skills(&state, &mut st, &e, "proj");
+        assert!(st.skill_watch[0].read);
+        assert!(st.skill_watch[0].failed);
+        assert!(st.skill_watch[0].failed_script.is_none());
+
+        let path = Path::new(&st.skill_watch[0].dir).join("SKILL.md");
+        let reason = SKILL_EDIT
+            .replace("{failure}", "a command using it")
+            .replace("{target}", "the failing step")
+            .replace("{name}", &st.skill_watch[0].name)
+            .replace("{path}", &path.to_string_lossy())
+            .replace("{project}", "proj");
+        assert!(reason.contains("a command using it failed"));
+        assert!(reason.contains("change only the failing step"));
     }
 
     #[test]

@@ -21,6 +21,7 @@ const getMockDelay = () => {
 
 const mockLeanState = { rules: null, prose: null };
 let mockPrunedMissing = false;
+const mockSkillState = { rewrite: null, skills: null, synced: false };
 
 export function footnote(...args) {
   if (inApp) return invoke("footnote", { args });
@@ -47,11 +48,22 @@ export function footnote(...args) {
     if (args[0] === "config" && args[1] === "set" && typeof val?.error !== "string" && mockState !== "off") {
       if (args[2] === "memory.lean_rules") mockLeanState.rules = args[3] === "true";
       if (args[2] === "memory.lean_prose") mockLeanState.prose = args[3];
+      if (args[2] === "memory.skill_rewrite") mockSkillState.rewrite = args[3] === "true";
+      if (args[2] === "memory.skills") mockSkillState.skills = args[3] === "true";
+    }
+    if (args[0] === "skills" && args[1] === "sync" && typeof val?.error !== "string" && mockState !== "off") {
+      mockSkillState.synced = true;
+    }
+    if (args[0] === "skills" && args[1] === "list" && mockSkillState.synced && Array.isArray(val?.detected) && (!Array.isArray(val?.themes) || val.themes.length === 0)) {
+      val.themes = val.detected.map((d) => ({ theme: d.theme, skills: d.skills }));
+      val.detected = val.detected.map((d) => ({ ...d, indexed: true }));
     }
     if (args[0] === "options" && Array.isArray(val?.options)) {
       for (const o of val.options) {
         if (!o.locked && o.key === "memory.lean_rules" && mockLeanState.rules != null) o.value = mockLeanState.rules;
         if (!o.locked && o.key === "memory.lean_prose" && mockLeanState.prose != null) o.value = mockLeanState.prose;
+        if (!o.locked && o.key === "memory.skill_rewrite" && mockSkillState.rewrite != null) o.value = mockSkillState.rewrite;
+        if (!o.locked && o.key === "memory.skills" && mockSkillState.skills != null) o.value = mockSkillState.skills;
       }
     }
     const delay = typeof val?._delayMs === "number" ? val._delayMs : getMockDelay();

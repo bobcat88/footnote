@@ -117,6 +117,7 @@ fn allowed(args: &[String]) -> bool {
             "memory.enabled"
             | "library.enabled"
             | "code.enabled"
+            | "memory.skills"
             | "memory.skill_rewrite"
             | "memory.resident"
             | "library.embed_paused"
@@ -142,7 +143,7 @@ fn allowed(args: &[String]) -> bool {
         // Keep in memory (#555): how long the models stay loaded after the last recall, in whole seconds.
         ["config", "set", "memory.idle_seconds", s] => s.parse::<u32>().is_ok_and(|s| s > 0),
         // The options catalogue (what each option gains and costs) and the review queue: reads.
-        ["options"] | ["memory-review"] => true,
+        ["options"] | ["memory-review"] | ["skills", "list"] | ["skills", "sync"] => true,
         // An agent's pending change to a skill's scripts: the user reads its diff (#472), then serves or refuses it (#457).
         // Nothing runs it.
         ["skills", "approve" | "reject" | "diff", name] => plain(name),
@@ -1923,11 +1924,15 @@ mod tests {
     /// #457: the Skills screen's reads and writes, and nothing around them.
     #[test]
     fn skill_review_commands_pass_and_nothing_else() {
-        assert!(ok("options") && ok("memory-review"));
+        assert!(ok("options") && ok("memory-review") && ok("skills list") && ok("skills sync"));
         assert!(
             ok("config set memory.skill_rewrite true")
                 && ok("config set memory.skill_rewrite false")
+                && ok("config set memory.skills true")
+                && ok("config set memory.skills false")
                 && !ok("config set memory.skill_trial_uses 2")
+                && !ok("skills sync --all")
+                && !ok("skills index C:/tmp")
         );
         assert!(
             ok("skills approve css-transitions")
