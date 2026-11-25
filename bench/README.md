@@ -13,6 +13,7 @@ Written 2026-11-11. Nothing here is a claim of superiority; it is how we find ou
 |---|---|
 | `metrics.py` | nDCG/Recall/MRR/recall_any/all metric implementations |
 | `fetch.py`, `datasets.lock.json` | Public datasets (BEIR SciFact and NFCorpus, MTEB-French Syntec and Alloprof, LongMemEval-S, `mix-fr-en`), SHA-256 locked, official splits or fixed hash split |
+| `datasets/fr_en_memory_eval_v1.json`, `datasets/fr_en_memory_eval_v1.sha256.json` | Frozen 150-query FR & FR/EN code-switching memory recall evaluation set with SHA-256 pin (#81), run via `scripts/eval_fr_en_memory.py` and verified offline in `tests/fr_en_eval.rs` |
 | `models.lock.json` | Pinned embedding model artifacts with SHA-256 hashes |
 | `engines.py`, `run.py` | Product engines (CLI/MCP as shipped) and the receipt-writing benchmark runner |
 | `compare.py` | Paired bootstrap comparison (10,000 resamples, 95% confidence interval) |
