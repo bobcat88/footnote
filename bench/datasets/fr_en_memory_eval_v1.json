@@ -1,0 +1,4003 @@
+{
+  "schema_version": 1,
+  "dataset_id": "fr_en_memory_eval_v1",
+  "title": "French and FR/EN Code-Switching Developer Memory Recall Evaluation Set",
+  "issue": 81,
+  "frozen_date": "2026-11-25",
+  "default_project": "footnote",
+  "license": "Apache-2.0",
+  "description": "Frozen 150-query memory recall evaluation set for real French and FR/EN code-switching developer prompts with source-grounded graded relevance judgments (1=supporting, 2=primary), superseded historical records, cross-project scope distractors, and abstention negatives.",
+  "summary": {
+    "total_memories": 130,
+    "active_in_scope_memories": 112,
+    "superseded_memories": 6,
+    "out_of_scope_memories": 12,
+    "total_queries": 150,
+    "answerable_queries": 120,
+    "abstention_queries": 30,
+    "query_categories": {
+      "abstention_oov": 20,
+      "abstention_wrong_scope": 10,
+      "fr_cross_lingual_en_mem": 25,
+      "fr_en_code_switch": 45,
+      "fr_en_multi_hop": 20,
+      "fr_pure": 30
+    },
+    "memory_languages": {
+      "en": 47,
+      "fr": 20,
+      "fr_en": 63
+    },
+    "memory_scopes": {
+      "atlas": 6,
+      "footnote": 112,
+      "global": 6,
+      "northwind": 6
+    },
+    "memory_kinds": {
+      "fact": 101,
+      "fix": 12,
+      "preference": 17
+    }
+  },
+  "memories": [
+    {
+      "id": "mem-old-001",
+      "text": "Superseded plan: ship an engine-swap installer toggle that replaces the CPU engine binary with a Vulkan-compiled executable.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-10",
+      "language": "en",
+      "domain": "gpu",
+      "source_grounding": "issue:#674 (superseded 2026-11-24)",
+      "tags": [
+        "gpu",
+        "vulkan"
+      ],
+      "session": "sess-gpu-old"
+    },
+    {
+      "id": "mem-old-002",
+      "text": "Earlier LongMemEval-S evaluation on 470 questions reported 0.966 any@5 and 0.970 any@10 before full 500-question cleanup.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-12",
+      "language": "en",
+      "domain": "benchmarks",
+      "source_grounding": "BENCHMARKS.md#M1 (SUPERSEDED)",
+      "tags": [
+        "bench",
+        "memory"
+      ],
+      "session": "sess-lme-old"
+    },
+    {
+      "id": "mem-old-003",
+      "text": "Le moteur lexical utilise SQLite FTS5 unicode61 avec requêtes AND pour classer tous les chunks du corpus.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-11",
+      "language": "fr",
+      "domain": "search",
+      "source_grounding": "bench/DECISION.md (superseded 2026-11-12)",
+      "tags": [
+        "search",
+        "lexical"
+      ],
+      "session": "sess-lex-old"
+    },
+    {
+      "id": "mem-old-004",
+      "text": "Office documents (.docx, .pptx, .xlsx) are extracted via tools/extract.py using python-docx and openpyxl subprocesses.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-14",
+      "language": "en",
+      "domain": "docs",
+      "source_grounding": "BENCHMARKS.md#LIB-44 (superseded 2026-11-25)",
+      "tags": [
+        "docs",
+        "extract"
+      ],
+      "code": [
+        "tools/extract.py"
+      ],
+      "session": "sess-doc-old"
+    },
+    {
+      "id": "mem-old-005",
+      "text": "Le pack de démarrage injecte jusqu'à 12 mémoires (~3 926 octets) incluant les préférences non liées au projet courant.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-18",
+      "language": "fr",
+      "domain": "memory",
+      "source_grounding": "BENCHMARKS.md#MEM-28 (superseded 2026-11-25)",
+      "tags": [
+        "hooks",
+        "startup"
+      ],
+      "code": [
+        "src/hook.rs"
+      ],
+      "session": "sess-hook-old"
+    },
+    {
+      "id": "mem-old-006",
+      "text": "Initial Vulkan GPU tuning trial set seqs=4 multi-chunk batching on llama.cpp to chase higher throughput.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-23",
+      "language": "en",
+      "domain": "gpu",
+      "source_grounding": "BENCHMARKS.md#INF-31 (superseded 2026-11-25)",
+      "tags": [
+        "gpu",
+        "vulkan"
+      ],
+      "session": "sess-gpu-batch"
+    },
+    {
+      "id": "mem-001",
+      "text": "Tantivy (en_stem, OR queries, BM25, accent folding) replaces SQLite FTS5 for lexical ranking while SQLite stays the system of record.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-12",
+      "language": "en",
+      "domain": "search",
+      "source_grounding": "bench/DECISION.md#storage-engine-bake-off",
+      "tags": [
+        "search",
+        "lexical",
+        "tantivy"
+      ],
+      "code": [
+        "crates/search/src/lexical.rs"
+      ],
+      "session": "sess-search-arch",
+      "supersedes_id": "mem-old-003"
+    },
+    {
+      "id": "mem-002",
+      "text": "At 1,000,000 synthetic chunks, Tantivy lexical queries stay at 3.0 ms p50 (7.7 ms p95) versus 422.8 ms p50 (1,669 ms p95) for SQLite FTS5.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-12",
+      "language": "en",
+      "domain": "search",
+      "source_grounding": "BENCHMARKS.md#L4",
+      "tags": [
+        "search",
+        "lexical",
+        "bench"
+      ],
+      "session": "sess-search-arch"
+    },
+    {
+      "id": "mem-003",
+      "text": "The Tantivy directory is derived data rebuilt automatically from SQLite whenever it is missing or its generation counter lags behind the database.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-12",
+      "language": "en",
+      "domain": "search",
+      "source_grounding": "bench/DECISION.md#storage-engine-bake-off",
+      "tags": [
+        "search",
+        "tantivy",
+        "recovery"
+      ],
+      "code": [
+        "crates/search/src/lexical.rs"
+      ],
+      "session": "sess-search-arch"
+    },
+    {
+      "id": "mem-004",
+      "text": "La paire d'embeddings locale par défaut combine bekko-a8m (multilingue) et gte-small (anglais) en int8 ONNX sur CPU, fusionnée à 50/50.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-14",
+      "language": "fr_en",
+      "domain": "search",
+      "source_grounding": "BENCHMARKS.md#environment",
+      "tags": [
+        "search",
+        "embeddings",
+        "onnx"
+      ],
+      "code": [
+        "crates/search/src/semantic.rs"
+      ],
+      "session": "sess-embed-pair"
+    },
+    {
+      "id": "mem-005",
+      "text": "La fusion hybride combine les scores BM25 et cosinus dense via une combinaison convexe normalisée en z-score (alpha = 0.55) sur le top 100.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-12",
+      "language": "fr_en",
+      "domain": "search",
+      "source_grounding": "bench/engines.py#ShippedEnsemble",
+      "tags": [
+        "search",
+        "hybrid",
+        "fusion"
+      ],
+      "code": [
+        "crates/search/src/semantic.rs"
+      ],
+      "session": "sess-embed-pair"
+    },
+    {
+      "id": "mem-006",
+      "text": "Runtime-dispatched AVX2 dot_i8 accelerates Dense::scan by 2.78x at dim=384 (5.845 ms to 2.100 ms) and 3.33x at dim=768 with bit-exact i32 parity.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-25",
+      "language": "en",
+      "domain": "search",
+      "source_grounding": "BENCHMARKS.md#INF-26",
+      "tags": [
+        "search",
+        "simd",
+        "perf"
+      ],
+      "code": [
+        "crates/search/src/dense.rs"
+      ],
+      "session": "sess-simd"
+    },
+    {
+      "id": "mem-007",
+      "text": "Parallel Dense::scan uses std::thread::scope only above PARALLEL_SCAN_THRESHOLD = 65_536 (max 16 threads); SCAN_LIMIT remains 50_000 to bound daemon RAM.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-25",
+      "language": "en",
+      "domain": "search",
+      "source_grounding": "BENCHMARKS.md#INF-30",
+      "tags": [
+        "search",
+        "simd",
+        "perf"
+      ],
+      "code": [
+        "crates/search/src/dense.rs"
+      ],
+      "session": "sess-simd"
+    },
+    {
+      "id": "mem-008",
+      "text": "Sur ARM64 (AArch64), dot_i8 utilise les intrinsics NEON vmull_s8, vpadalq_s16 et vaddvq_s32 avec repli scalaire exact sur les autres architectures.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-25",
+      "language": "fr_en",
+      "domain": "search",
+      "source_grounding": "BENCHMARKS.md#INF-30",
+      "tags": [
+        "search",
+        "simd",
+        "arm64"
+      ],
+      "code": [
+        "crates/search/src/dense.rs"
+      ],
+      "session": "sess-simd"
+    },
+    {
+      "id": "mem-009",
+      "text": "jina-v5-nano (Q8_0 GGUF via --features llama) atteint 0.578 nDCG@10 en français (+0.103 vs paire par défaut) mais porte une licence CC-BY-NC-4.0 non commerciale.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-22",
+      "language": "fr_en",
+      "domain": "search",
+      "source_grounding": "BENCHMARKS.md#embedding-model-comparison",
+      "tags": [
+        "search",
+        "embeddings",
+        "license"
+      ],
+      "session": "sess-gguf-eval"
+    },
+    {
+      "id": "mem-010",
+      "text": "Per-language mean centering was dropped on mix-fr-en because it slightly hurt hybrid nDCG@10 (0.5635 vs 0.5661 without centering).",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-12",
+      "language": "en",
+      "domain": "search",
+      "source_grounding": "bench/DECISION.md#stage-4-6",
+      "tags": [
+        "search",
+        "multilingual",
+        "dead-end"
+      ],
+      "session": "sess-mix-eval"
+    },
+    {
+      "id": "mem-011",
+      "text": "Cross-encoder rerankers (bge-reranker-v2-m3 at ~1.4 s per query on CPU; mmarco-mminilm negative on Alloprof) failed the interactive latency rule and do not ship by default.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-12",
+      "language": "en",
+      "domain": "search",
+      "source_grounding": "bench/DECISION.md#stage-4-6",
+      "tags": [
+        "search",
+        "reranker",
+        "dead-end"
+      ],
+      "session": "sess-mix-eval"
+    },
+    {
+      "id": "mem-012",
+      "text": "Pour les documents courts, ne jamais découper les chunks sous la fenêtre du modèle : sur Alloprof, les documents entiers battent le découpage à 500 ou 1000 caractères.",
+      "kind": "preference",
+      "scope": "footnote",
+      "observed_at": "2026-11-12",
+      "language": "fr",
+      "domain": "search",
+      "source_grounding": "bench/DECISION.md#stage-4-6",
+      "tags": [
+        "search",
+        "chunking",
+        "locked"
+      ],
+      "session": "sess-mix-eval"
+    },
+    {
+      "id": "mem-013",
+      "text": "Règle de décision recherche : une optimisation ne part en production que si elle gagne plus de 0.01 nDCG@10 sur le jeu held-out avec latence et empreinte mesurées.",
+      "kind": "preference",
+      "scope": "footnote",
+      "observed_at": "2026-11-11",
+      "language": "fr",
+      "domain": "search",
+      "source_grounding": "bench/DECISION.md#what-counts",
+      "tags": [
+        "bench",
+        "decision-rule",
+        "locked"
+      ],
+      "session": "sess-decision-rules"
+    },
+    {
+      "id": "mem-014",
+      "text": "Les modèles e5-small et minilm ont été évalués sur les jeux de test mais restent sous la paire par défaut bekko-a8m + gte-small et ne sont pas retenus par défaut.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-14",
+      "language": "fr_en",
+      "domain": "search",
+      "source_grounding": "BENCHMARKS.md#embedding-model-comparison",
+      "tags": [
+        "search",
+        "embeddings"
+      ],
+      "session": "sess-embed-pair"
+    },
+    {
+      "id": "mem-015",
+      "text": "Sur Alloprof (FR, 2 316 requêtes), le binaire livré obtient 0.4735 nDCG@10 et 0.7952 sur Syntec (FR, 100 requêtes) avec la paire par défaut.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-25",
+      "language": "fr",
+      "domain": "benchmarks",
+      "source_grounding": "BENCHMARKS.md#L1",
+      "tags": [
+        "bench",
+        "french",
+        "search"
+      ],
+      "session": "sess-bench-nov25"
+    },
+    {
+      "id": "mem-016",
+      "text": "footnote_recall(all: true) across 24 corpora runs in 100 ms warm at limit=5 (4.2 KB payload) and unload() drops resident daemon RAM from 137 MB to 26 MB.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-24",
+      "language": "en",
+      "domain": "search",
+      "source_grounding": "BENCHMARKS.md#INF-21",
+      "tags": [
+        "search",
+        "mcp",
+        "ram"
+      ],
+      "session": "sess-inf21"
+    },
+    {
+      "id": "mem-017",
+      "text": "LongMemEval-S (500 questions) measured 0.978 any@5, 0.910 all@5, 0.992 any@10, 0.970 all@10, and 0.941 nDCG@10 on the shipped binary.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-25",
+      "language": "en",
+      "domain": "memory",
+      "source_grounding": "BENCHMARKS.md#M1",
+      "tags": [
+        "bench",
+        "memory",
+        "longmemeval"
+      ],
+      "session": "sess-bench-nov25",
+      "supersedes_id": "mem-old-002"
+    },
+    {
+      "id": "mem-018",
+      "text": "Le pack de démarrage compact limite l'injection SessionStart à 3 mémoires (810 octets max) et filtre les préférences hors sujet sans jamais divulguer le scope personal.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-25",
+      "language": "fr_en",
+      "domain": "memory",
+      "source_grounding": "BENCHMARKS.md#MEM-28",
+      "tags": [
+        "memory",
+        "hooks",
+        "startup"
+      ],
+      "code": [
+        "src/hook.rs",
+        "crates/memory/src/lib.rs"
+      ],
+      "session": "sess-mem28",
+      "supersedes_id": "mem-old-005"
+    },
+    {
+      "id": "mem-019",
+      "text": "La propagation associative 1-hop Personalized PageRank (alpha = 0.35) relie les décisions sœurs partageant des ancres de code ou un même identifiant de session pour +1.58 ms de p50.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-25",
+      "language": "fr_en",
+      "domain": "memory",
+      "source_grounding": "BENCHMARKS.md#MEM-25",
+      "tags": [
+        "memory",
+        "ppr",
+        "activation"
+      ],
+      "code": [
+        "crates/memory/src/lib.rs"
+      ],
+      "session": "sess-mem25"
+    },
+    {
+      "id": "mem-020",
+      "text": "Unified activation scoring adds soft tag boosts, bi-temporal recency decay, and locked/error-fix priors on top of hybrid fusion scores without hurting hook prompt recall.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-24",
+      "language": "en",
+      "domain": "memory",
+      "source_grounding": "BENCHMARKS.md#MEM-24",
+      "tags": [
+        "memory",
+        "activation"
+      ],
+      "code": [
+        "crates/memory/src/lib.rs"
+      ],
+      "session": "sess-mem24"
+    },
+    {
+      "id": "mem-021",
+      "text": "Save-time possible_supersedes hints flag active memories in the same scope whose mean dense cosine similarity is at least 0.80 (SUPERSESSION_COSINE_THRESHOLD).",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-25",
+      "language": "en",
+      "domain": "memory",
+      "source_grounding": "crates/memory/src/lib.rs#L34",
+      "tags": [
+        "memory",
+        "supersession"
+      ],
+      "code": [
+        "crates/memory/src/lib.rs"
+      ],
+      "session": "sess-mem82"
+    },
+    {
+      "id": "mem-022",
+      "text": "Les mémoires du scope personal sont chiffrées séparément avec des clés stockées dans Windows Credential Manager via DPAPI et protégées par une phrase de récupération BIP39 de 24 mots.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-21",
+      "language": "fr_en",
+      "domain": "security",
+      "source_grounding": "crates/memory/src/personal_store.rs",
+      "tags": [
+        "memory",
+        "personal",
+        "security",
+        "windows"
+      ],
+      "code": [
+        "crates/memory/src/personal_store.rs",
+        "crates/memory/src/windows_keystore.rs"
+      ],
+      "session": "sess-personal"
+    },
+    {
+      "id": "mem-023",
+      "text": "Agent-proposed personal memories and global/binding preferences stay pending user approval and are excluded from PUBLIC_MEMORY recall until reviewed.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-21",
+      "language": "en",
+      "domain": "security",
+      "source_grounding": "crates/memory/src/lib.rs#remember_in_project",
+      "tags": [
+        "memory",
+        "personal",
+        "review"
+      ],
+      "code": [
+        "crates/memory/src/lib.rs"
+      ],
+      "session": "sess-personal"
+    },
+    {
+      "id": "mem-024",
+      "text": "Routage de scope à la sauvegarde (#692) : si une mémoire enregistrée en scope user ou global cite explicitement le projet courant, elle est automatiquement rangée dans ce projet.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-24",
+      "language": "fr_en",
+      "domain": "memory",
+      "source_grounding": "crates/memory/src/lib.rs#remember_in_project",
+      "tags": [
+        "memory",
+        "scope"
+      ],
+      "code": [
+        "crates/memory/src/lib.rs"
+      ],
+      "session": "sess-scope692"
+    },
+    {
+      "id": "mem-025",
+      "text": "La fonction backfill_anchors() extrait automatiquement les chemins de fichiers, numéros d'issues #NNN et symboles pour ancrer les mémoires existantes de façon idempotente.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-25",
+      "language": "fr_en",
+      "domain": "memory",
+      "source_grounding": "BENCHMARKS.md#MEM-29",
+      "tags": [
+        "memory",
+        "anchors"
+      ],
+      "code": [
+        "crates/memory/src/lib.rs"
+      ],
+      "session": "sess-anchors512"
+    },
+    {
+      "id": "mem-026",
+      "text": "Corpus databases and agent memory databases must never mix: remember() refuses databases containing indexed files and index() refuses memory databases.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-15",
+      "language": "en",
+      "domain": "memory",
+      "source_grounding": "crates/memory/src/lib.rs#L5-L7",
+      "tags": [
+        "memory",
+        "safety",
+        "locked"
+      ],
+      "code": [
+        "crates/memory/src/lib.rs"
+      ],
+      "session": "sess-mem-core"
+    },
+    {
+      "id": "mem-027",
+      "text": "Dans src/hook.rs, passes_floors applique un double seuil optionnel cos_floor (sur dense_cosine) et inject_floor (sur le score fusionné) avant d'injecter une mémoire dans le prompt.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-24",
+      "language": "fr_en",
+      "domain": "hooks",
+      "source_grounding": "src/hook.rs#passes_floors",
+      "tags": [
+        "hooks",
+        "abstention",
+        "threshold"
+      ],
+      "code": [
+        "src/hook.rs"
+      ],
+      "session": "sess-hook-floors"
+    },
+    {
+      "id": "mem-028",
+      "text": "Les tables memory_tags et memory_anchors sont créées paresseusement à la première écriture et non via une migration de schéma afin de ne pas casser les ouvertures en lecture seule des anciennes bases.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-20",
+      "language": "fr",
+      "domain": "memory",
+      "source_grounding": "crates/memory/src/lib.rs#L83-L89",
+      "tags": [
+        "memory",
+        "sqlite",
+        "schema"
+      ],
+      "code": [
+        "crates/memory/src/lib.rs"
+      ],
+      "session": "sess-mem-core"
+    },
+    {
+      "id": "mem-029",
+      "text": "Chunk SQLite IN-clause hydration queries at 200 IDs (HYDRATE_CHUNK) and batch tag/origin lookups to avoid per-hit sqlite_master checks during recall.",
+      "kind": "fix",
+      "scope": "footnote",
+      "observed_at": "2026-11-23",
+      "language": "en",
+      "domain": "memory",
+      "source_grounding": "crates/memory/src/lib.rs#neighbors_for_ids",
+      "tags": [
+        "memory",
+        "sqlite",
+        "perf"
+      ],
+      "code": [
+        "crates/memory/src/lib.rs"
+      ],
+      "session": "sess-mem25"
+    },
+    {
+      "id": "mem-030",
+      "text": "Le rappel en mémoire par défaut (`footnote_memory::recall`) ne coupe pas encore par seuil de pertinence et renvoie jusqu'à `limit` candidats ; un seuil calibré hors-échantillon reste à valider.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-25",
+      "language": "fr_en",
+      "domain": "memory",
+      "source_grounding": "crates/memory/src/lib.rs#L3886",
+      "tags": [
+        "memory",
+        "abstention",
+        "threshold"
+      ],
+      "code": [
+        "crates/memory/src/lib.rs"
+      ],
+      "session": "sess-hook-floors"
+    },
+    {
+      "id": "mem-031",
+      "text": "Tool-moment hooks inject concise reminders on file edits (295 B), failed commands (195 B), and issue creation (215 B), while emitting 0 bytes on misses or repeated deliveries.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-25",
+      "language": "en",
+      "domain": "hooks",
+      "source_grounding": "BENCHMARKS.md#MEM-28",
+      "tags": [
+        "hooks",
+        "memory"
+      ],
+      "code": [
+        "src/hook.rs"
+      ],
+      "session": "sess-mem28"
+    },
+    {
+      "id": "mem-032",
+      "text": "Un appel unifié footnote_recall(..., all: true) croise en une seule réponse les hits mémoire, bibliothèque, symboles de code et code-map avec liens croisés bidirectionnels.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-25",
+      "language": "fr_en",
+      "domain": "memory",
+      "source_grounding": "BENCHMARKS.md#MEM-30",
+      "tags": [
+        "memory",
+        "mcp",
+        "anchors"
+      ],
+      "code": [
+        "src/mcp.rs"
+      ],
+      "session": "sess-anchors512"
+    },
+    {
+      "id": "mem-033",
+      "text": "Les mémoires doivent contenir au plus 2 000 caractères (un seul chunk), au plus 10 tags et 20 ancres, avec date observed_at strictement au format YYYY-MM-DD.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-18",
+      "language": "fr_en",
+      "domain": "memory",
+      "source_grounding": "crates/memory/src/lib.rs#L28-L30",
+      "tags": [
+        "memory",
+        "schema"
+      ],
+      "code": [
+        "crates/memory/src/lib.rs"
+      ],
+      "session": "sess-mem-core"
+    },
+    {
+      "id": "mem-034",
+      "text": "En mode CLI, `footnote remember` accepte entre 1 et 50 mémoires JSON sur stdin et déduplique silencieusement les doublons exacts par hachage de scope, kind et texte.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-18",
+      "language": "fr_en",
+      "domain": "memory",
+      "source_grounding": "crates/memory/src/lib.rs#MAX_BATCH",
+      "tags": [
+        "memory",
+        "cli"
+      ],
+      "code": [
+        "src/app.rs",
+        "crates/memory/src/lib.rs"
+      ],
+      "session": "sess-mem-core"
+    },
+    {
+      "id": "mem-035",
+      "text": "GPU embedding ships as a separate dynamically loaded ggml-vulkan.dll release asset (~4 MB); the Windows installer and default engine stay CPU-only with SHA-256 verification before loading.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-24",
+      "language": "en",
+      "domain": "gpu",
+      "source_grounding": "issue:#674, issue:#677",
+      "tags": [
+        "gpu",
+        "vulkan",
+        "security",
+        "locked"
+      ],
+      "code": [
+        "apps/launcher/src/main.rs"
+      ],
+      "session": "sess-gpu-final",
+      "supersedes_id": "mem-old-001"
+    },
+    {
+      "id": "mem-036",
+      "text": "Sur AMD RX 6800 avec jina-v5-nano Q8_0, le batching naïf seqs=4/8 régresse (0.99x / 0.80x) à cause du masque d'attention non-causal O(n_tokens^2) de llama.cpp ; GPU_TUNING reste à seqs=1 en production.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-25",
+      "language": "fr_en",
+      "domain": "gpu",
+      "source_grounding": "BENCHMARKS.md#INF-31",
+      "tags": [
+        "gpu",
+        "vulkan",
+        "dead-end"
+      ],
+      "session": "sess-gpu-final",
+      "supersedes_id": "mem-old-006"
+    },
+    {
+      "id": "mem-037",
+      "text": "Le cache global d'embeddings `<state>/embed-cache.db` (SQLite WAL borné à 250k entrées / 256 MiB, éviction LRU déterministe) isole strictement les vecteurs par (model_sha256, content_key, recipe, dim).",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-25",
+      "language": "fr_en",
+      "domain": "cache",
+      "source_grounding": "BENCHMARKS.md#INF-32",
+      "tags": [
+        "cache",
+        "embeddings",
+        "sqlite"
+      ],
+      "code": [
+        "crates/search/src/embed_cache.rs"
+      ],
+      "session": "sess-cache77"
+    },
+    {
+      "id": "mem-038",
+      "text": "Global embed-cache.db strictly excludes personal-scope memories and encrypted databases, and validates every vector's norm and 8-byte SHA-256 checksum on read (failing open by purging corrupt rows).",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-25",
+      "language": "en",
+      "domain": "cache",
+      "source_grounding": "crates/search/src/embed_cache.rs#L7-L14",
+      "tags": [
+        "cache",
+        "security",
+        "privacy"
+      ],
+      "code": [
+        "crates/search/src/embed_cache.rs"
+      ],
+      "session": "sess-cache77"
+    },
+    {
+      "id": "mem-039",
+      "text": "Pour désactiver le cache global d'embeddings pendant un test ou un benchmark reproductible, définir FOOTNOTE_EMBED_CACHE=0 (en plus, cargo test ignore le cache par défaut sans FOOTNOTE_STATE_DIR isolé).",
+      "kind": "fix",
+      "scope": "footnote",
+      "observed_at": "2026-11-25",
+      "language": "fr_en",
+      "domain": "cache",
+      "source_grounding": "crates/search/src/embed_cache.rs#disabled_by_env",
+      "tags": [
+        "cache",
+        "testing"
+      ],
+      "code": [
+        "crates/search/src/embed_cache.rs"
+      ],
+      "session": "sess-cache77"
+    },
+    {
+      "id": "mem-040",
+      "text": "Sur un worktree à 100 % de recouvrement, le cache global d'embeddings reconstruit 2 000 chunks en 84.68 ms (384d) et 75.50 ms (768d) sans ouvrir aucune session d'encodeur.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-25",
+      "language": "fr",
+      "domain": "cache",
+      "source_grounding": "BENCHMARKS.md#INF-32",
+      "tags": [
+        "cache",
+        "perf"
+      ],
+      "code": [
+        "crates/search/src/embed_cache.rs"
+      ],
+      "session": "sess-cache77"
+    },
+    {
+      "id": "mem-041",
+      "text": "Lock-free semantic::needs_rebuild runs in 0.647 ms median with zero SQLite write locks, and short passage batches reuse the 2-thread query ONNX session instead of spawning a bulk session.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-24",
+      "language": "en",
+      "domain": "search",
+      "source_grounding": "BENCHMARKS.md#INF-23",
+      "tags": [
+        "embeddings",
+        "sqlite",
+        "perf"
+      ],
+      "code": [
+        "crates/search/src/semantic.rs"
+      ],
+      "session": "sess-inf23"
+    },
+    {
+      "id": "mem-042",
+      "text": "Tokenizers uses the pure-Rust fancy-regex backend instead of C Oniguruma (checked identical token IDs, masks, and offsets on all four default models) to avoid native C build issues on Windows.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-21",
+      "language": "en",
+      "domain": "build",
+      "source_grounding": "Cargo.toml#L38-L40",
+      "tags": [
+        "build",
+        "onnx",
+        "windows"
+      ],
+      "code": [
+        "Cargo.toml"
+      ],
+      "session": "sess-build-rust"
+    },
+    {
+      "id": "mem-043",
+      "text": "Dans Cargo.toml, sha2 et tokenizers sont compilés en opt-level = 3 même en profil dev afin d'éviter 1,6 s de latence par chargement de modèle dans les tests.",
+      "kind": "fix",
+      "scope": "footnote",
+      "observed_at": "2026-11-19",
+      "language": "fr_en",
+      "domain": "build",
+      "source_grounding": "Cargo.toml#L146-L151",
+      "tags": [
+        "build",
+        "testing",
+        "perf"
+      ],
+      "code": [
+        "Cargo.toml"
+      ],
+      "session": "sess-build-rust"
+    },
+    {
+      "id": "mem-044",
+      "text": "L'option GPU avec llama.cpp nécessite --features gpu-module (ou vulkan avec le SDK Vulkan glslc) ; les builds par défaut embarquent uniquement ONNX Runtime sur CPU.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-24",
+      "language": "fr_en",
+      "domain": "gpu",
+      "source_grounding": "Cargo.toml#L79-L85",
+      "tags": [
+        "gpu",
+        "build",
+        "vulkan"
+      ],
+      "code": [
+        "Cargo.toml"
+      ],
+      "session": "sess-gpu-final"
+    },
+    {
+      "id": "mem-045",
+      "text": "Le toggle GPU dans le launcher télécharge ggml-vulkan.dll, vérifie son empreinte SHA-256 puis redémarre le worker d'arrière-plan.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-24",
+      "language": "fr_en",
+      "domain": "gpu",
+      "source_grounding": "issue:#677",
+      "tags": [
+        "gpu",
+        "launcher",
+        "vulkan"
+      ],
+      "code": [
+        "apps/launcher/src/main.rs"
+      ],
+      "session": "sess-gpu-final"
+    },
+    {
+      "id": "mem-046",
+      "text": "Les builds release utilisent opt-level = \"z\", lto = \"thin\", codegen-units = 1 et strip = \"symbols\", réduisant footnote.exe de 13,9 % et le temps de build propre de 37 % sans coût d'exécution.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-18",
+      "language": "fr_en",
+      "domain": "build",
+      "source_grounding": "Cargo.toml#L125-L132",
+      "tags": [
+        "build",
+        "release",
+        "perf"
+      ],
+      "code": [
+        "Cargo.toml"
+      ],
+      "session": "sess-build-rust"
+    },
+    {
+      "id": "mem-047",
+      "text": "Sur Windows, toujours définir CARGO_TARGET_DIR sur un chemin court (ex: D:\\t\\...) pour éviter le dépassement de limite de ligne de commande 32 Ko avec sccache ; si sccache échoue (0xfffffffe ou os error 10054), vider RUSTC_WRAPPER.",
+      "kind": "fix",
+      "scope": "footnote",
+      "observed_at": "2026-11-22",
+      "language": "fr_en",
+      "domain": "windows",
+      "source_grounding": "workflow:windows-build",
+      "tags": [
+        "windows",
+        "cargo",
+        "sccache",
+        "locked"
+      ],
+      "session": "sess-win-dev"
+    },
+    {
+      "id": "mem-048",
+      "text": "Pousser depuis un git worktree lié déclenche .githooks/pre-push qui lance scripts/check.sh depuis le dépôt principal D:\\Projets\\Footnote ; lancer les vérifications dans le worktree puis pousser avec FOOTNOTE_SKIP_CHECK=1.",
+      "kind": "fix",
+      "scope": "footnote",
+      "observed_at": "2026-11-25",
+      "language": "fr_en",
+      "domain": "windows",
+      "source_grounding": "memory:id-679, memory:id-606",
+      "tags": [
+        "git",
+        "worktree",
+        "hooks",
+        "windows"
+      ],
+      "code": [
+        ".githooks/pre-push",
+        "scripts/check.sh"
+      ],
+      "session": "sess-win-dev"
+    },
+    {
+      "id": "mem-049",
+      "text": "Pure-Rust .git and worktree metadata reading plus a pipelined daemon handshake cut Windows UserPromptSubmit hook p50 latency from 52.7 ms down to 16.41 ms with zero git.exe spawns.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-24",
+      "language": "en",
+      "domain": "windows",
+      "source_grounding": "BENCHMARKS.md#INF-22",
+      "tags": [
+        "windows",
+        "hooks",
+        "perf",
+        "worktree"
+      ],
+      "code": [
+        "src/hook.rs"
+      ],
+      "session": "sess-inf22"
+    },
+    {
+      "id": "mem-050",
+      "text": "On Windows, the daemon named pipe enforces an owner-only security descriptor built as an SDDL wide string so other local accounts cannot connect to the IPC socket.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-17",
+      "language": "en",
+      "domain": "security",
+      "source_grounding": "Cargo.toml#L117",
+      "tags": [
+        "windows",
+        "daemon",
+        "security",
+        "ipc"
+      ],
+      "code": [
+        "src/daemon.rs"
+      ],
+      "session": "sess-ipc-sec"
+    },
+    {
+      "id": "mem-051",
+      "text": "Ne jamais écrire dans %LOCALAPPDATA%\\footnote pendant les tests ou scripts d'évaluation : toujours passer FOOTNOTE_STATE_DIR vers un dossier temporaire et un --db temporaire.",
+      "kind": "preference",
+      "scope": "global",
+      "observed_at": "2026-11-20",
+      "language": "fr_en",
+      "domain": "testing",
+      "source_grounding": "workflow:test-isolation",
+      "tags": [
+        "testing",
+        "safety",
+        "windows",
+        "locked"
+      ],
+      "session": "sess-win-dev"
+    },
+    {
+      "id": "mem-052",
+      "text": "Ne jamais tuer un processus footnote.exe mcp en cours d'exécution ni modifier %LOCALAPPDATA%\\Programs\\footnote pendant une session de développement.",
+      "kind": "preference",
+      "scope": "global",
+      "observed_at": "2026-11-20",
+      "language": "fr_en",
+      "domain": "windows",
+      "source_grounding": "workflow:process-safety",
+      "tags": [
+        "windows",
+        "mcp",
+        "safety",
+        "locked"
+      ],
+      "session": "sess-win-dev"
+    },
+    {
+      "id": "mem-053",
+      "text": "When Cargo appeared missing inside a fresh Windows shell, Rust was installed under Program Files rather than on the default PATH.",
+      "kind": "fix",
+      "scope": "footnote",
+      "observed_at": "2026-11-14",
+      "language": "en",
+      "domain": "windows",
+      "source_grounding": "tests/memory.rs#L60",
+      "tags": [
+        "windows",
+        "cargo",
+        "path"
+      ],
+      "session": "sess-win-dev"
+    },
+    {
+      "id": "mem-054",
+      "text": "En cas de changement de branche ou de worktree détecté par les hooks, un indice mémoire contextuel est injecté pour éviter les confusions entre tâches parallèles.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-25",
+      "language": "fr",
+      "domain": "hooks",
+      "source_grounding": "git:1cd15f0 (#102)",
+      "tags": [
+        "hooks",
+        "worktree",
+        "git"
+      ],
+      "code": [
+        "src/hook.rs"
+      ],
+      "session": "sess-hook102"
+    },
+    {
+      "id": "mem-055",
+      "text": "Le serveur MCP tourne en lecture seule sur les corpus et ouvre les bases paresseusement par requête, tandis que FOOTNOTE_NO_LIVE_FETCH=1 bloque toute récupération réseau en mode hors-ligne.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-24",
+      "language": "fr_en",
+      "domain": "mcp",
+      "source_grounding": "src/app.rs#L2043, BENCHMARKS.md#INF-21",
+      "tags": [
+        "mcp",
+        "offline",
+        "security"
+      ],
+      "code": [
+        "src/mcp.rs",
+        "src/app.rs"
+      ],
+      "session": "sess-inf21"
+    },
+    {
+      "id": "mem-056",
+      "text": "Un appel `footnote memory-recall --resident` interroge directement le daemon résident via IPC (`footnote_memory_recall`) pour éviter le coût de rechargement des modèles ONNX (~2.3 s à froid).",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-24",
+      "language": "fr_en",
+      "domain": "daemon",
+      "source_grounding": "src/app.rs#L2025, BENCHMARKS.md#INF-21",
+      "tags": [
+        "daemon",
+        "memory",
+        "perf"
+      ],
+      "code": [
+        "src/app.rs"
+      ],
+      "session": "sess-inf21"
+    },
+    {
+      "id": "mem-057",
+      "text": "Les bases SQLite en mode WAL avec synchronous=NORMAL et busy_timeout=5s encadrent les écritures dans BEGIN IMMEDIATE pour éviter les erreurs SQLITE_BUSY sous accès concurrents.",
+      "kind": "fix",
+      "scope": "footnote",
+      "observed_at": "2026-11-23",
+      "language": "fr_en",
+      "domain": "sqlite",
+      "source_grounding": "crates/search/src/embed_cache.rs#L300-L309",
+      "tags": [
+        "sqlite",
+        "wal",
+        "concurrency"
+      ],
+      "code": [
+        "crates/search/src/embed_cache.rs"
+      ],
+      "session": "sess-cache77"
+    },
+    {
+      "id": "mem-058",
+      "text": "Never use a dot-prefixed directory name for benchmark materialized corpora because Footnote's file indexer silently skips dot-folders.",
+      "kind": "fix",
+      "scope": "footnote",
+      "observed_at": "2026-11-11",
+      "language": "en",
+      "domain": "indexer",
+      "source_grounding": "bench/engines.py#L26",
+      "tags": [
+        "indexer",
+        "bench",
+        "gotcha"
+      ],
+      "code": [
+        "bench/engines.py"
+      ],
+      "session": "sess-bench-harness"
+    },
+    {
+      "id": "mem-059",
+      "text": "Pure-Rust native-office-v1 extracts .docx, .pptx, .xlsx, .xls, and .ods with 1.0000 token recall vs python-docx, 0 U+FFFD chars, 0.02 ms p50 latency, and zero Python subprocesses (+556 KiB binary delta).",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-25",
+      "language": "en",
+      "domain": "docs",
+      "source_grounding": "BENCHMARKS.md#LIB-44",
+      "tags": [
+        "docs",
+        "office",
+        "extract",
+        "perf"
+      ],
+      "session": "sess-office44",
+      "supersedes_id": "mem-old-004"
+    },
+    {
+      "id": "mem-060",
+      "text": "L'extraction des fichiers PDF reste sur pypdfium2 avec repli rapidocr-onnxruntime tant qu'un extracteur PDF pur Rust ne passe pas le seuil >= 95 % de rappel et 100 % d'accents français sans U+FFFD.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-25",
+      "language": "fr_en",
+      "domain": "docs",
+      "source_grounding": "BENCHMARKS.md#LIB-44, bench/DECISION.md#370",
+      "tags": [
+        "docs",
+        "pdf",
+        "extract",
+        "french"
+      ],
+      "session": "sess-office44"
+    },
+    {
+      "id": "mem-061",
+      "text": "DOC-20 measured 30.25% normalized SHA-256 chunk reuse across doc versions overall (44.21% across Sphinx upgrades: 60.84% Django 5.0->5.1, 26.56% Python 3.12->3.13), clearing the >=30% gate for the embedding cache.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-25",
+      "language": "en",
+      "domain": "docs",
+      "source_grounding": "BENCHMARKS.md#DOC-20",
+      "tags": [
+        "docs",
+        "cache",
+        "bench"
+      ],
+      "session": "sess-doc20"
+    },
+    {
+      "id": "mem-062",
+      "text": "Entre React 18 et React 19, la réutilisation de chunks par SHA-256 tombe à 1,91 % parce que le format source passe du HTML au MDX llms.txt.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-25",
+      "language": "fr_en",
+      "domain": "docs",
+      "source_grounding": "BENCHMARKS.md#DOC-20",
+      "tags": [
+        "docs",
+        "cache",
+        "react"
+      ],
+      "session": "sess-doc20"
+    },
+    {
+      "id": "mem-063",
+      "text": "Le crawler de documentation respecte robots.txt via texting_robots, convertit le HTML avec html-to-markdown-rs et mémorise la concurrence par hôte dans crawl-hosts.json.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-20",
+      "language": "fr_en",
+      "domain": "docs",
+      "source_grounding": "Cargo.toml#L49-L53, src/app.rs#L1352",
+      "tags": [
+        "docs",
+        "crawl"
+      ],
+      "code": [
+        "crates/library/src/crawl.rs",
+        "src/app.rs"
+      ],
+      "session": "sess-crawl"
+    },
+    {
+      "id": "mem-064",
+      "text": "Streaming docs ingest makes the first library searchable by keyword in 5.9 s (Serde) and all 8 libraries keyword-searchable in 44.1 s, while full embedding still finishes at 567.5 s (usable in seconds, not faster total ingest).",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-20",
+      "language": "en",
+      "domain": "docs",
+      "source_grounding": "BENCHMARKS.md#L8",
+      "tags": [
+        "docs",
+        "ingest",
+        "bench"
+      ],
+      "session": "sess-crawl"
+    },
+    {
+      "id": "mem-065",
+      "text": "Ne jamais présenter les résultats L7 (docs search vs Grounded Docs) comme « meilleurs » : l'écart nDCG@5 (+6,5 %, IC 95 % [-0,054, +0,155]) est non concluant (grade N).",
+      "kind": "preference",
+      "scope": "footnote",
+      "observed_at": "2026-11-20",
+      "language": "fr",
+      "domain": "benchmarks",
+      "source_grounding": "BENCHMARKS.md#L7",
+      "tags": [
+        "bench",
+        "claims",
+        "locked"
+      ],
+      "session": "sess-decision-rules"
+    },
+    {
+      "id": "mem-066",
+      "text": "The documentation crawler and explicit model downloads are the only places in Footnote allowed to use ureq network access; normal queries stay 100% offline.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-16",
+      "language": "en",
+      "domain": "security",
+      "source_grounding": "Cargo.toml#L43-L44",
+      "tags": [
+        "security",
+        "offline",
+        "network"
+      ],
+      "code": [
+        "Cargo.toml"
+      ],
+      "session": "sess-security-audit"
+    },
+    {
+      "id": "mem-067",
+      "text": "La vérification de signature des bundles de documentation repose sur Ed25519 via la crate ring dans src/bundle.rs.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-19",
+      "language": "fr_en",
+      "domain": "security",
+      "source_grounding": "Cargo.toml#L45-L46",
+      "tags": [
+        "docs",
+        "security",
+        "ed25519"
+      ],
+      "code": [
+        "src/bundle.rs"
+      ],
+      "session": "sess-security-audit"
+    },
+    {
+      "id": "mem-068",
+      "text": "Les bibliothèques Office pure Rust ajoutées pour LIB-44 sont zip, quick-xml et calamine (toutes sous licence MIT), sans dépendance Python ni C.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-25",
+      "language": "fr_en",
+      "domain": "docs",
+      "source_grounding": "Cargo.toml#L54-L57",
+      "tags": [
+        "docs",
+        "office",
+        "license"
+      ],
+      "code": [
+        "Cargo.toml"
+      ],
+      "session": "sess-office44"
+    },
+    {
+      "id": "mem-069",
+      "text": "Footnote Code conflict rate against compiler ground truth is 0.4% on Rust (28 of 7,707 links via rust-analyzer SCIP) and 0.04% on TypeScript/Python (6 of 13,449 links).",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-18",
+      "language": "en",
+      "domain": "code-graph",
+      "source_grounding": "BENCHMARKS.md#C1, BENCHMARKS.md#C2",
+      "tags": [
+        "code-graph",
+        "bench",
+        "scip"
+      ],
+      "code": [
+        "crates/code/src/lib.rs"
+      ],
+      "session": "sess-code-graph"
+    },
+    {
+      "id": "mem-070",
+      "text": "Toujours distinguer le « taux de conflit » (C2, 0,04 %) de la « précision analysée » (C6 : 0,937 TypeScript, 0,865 Python) lorsqu'on cite les métriques du graphe de code.",
+      "kind": "preference",
+      "scope": "footnote",
+      "observed_at": "2026-11-19",
+      "language": "fr",
+      "domain": "code-graph",
+      "source_grounding": "BENCHMARKS.md#C2, BENCHMARKS.md#C6",
+      "tags": [
+        "code-graph",
+        "bench",
+        "claims",
+        "locked"
+      ],
+      "session": "sess-code-graph"
+    },
+    {
+      "id": "mem-071",
+      "text": "La règle field_type (COD-12) a ajouté +54 liens Python et +80 liens TypeScript avec 0 conflit, portant le rappel analysé TypeScript de 0,609 à 0,622.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-24",
+      "language": "fr_en",
+      "domain": "code-graph",
+      "source_grounding": "BENCHMARKS.md#C6",
+      "tags": [
+        "code-graph",
+        "python",
+        "typescript"
+      ],
+      "session": "sess-cod12"
+    },
+    {
+      "id": "mem-072",
+      "text": "On Java (gson, jsoup, commons-lang) against javac ground truth, Footnote Code achieves 1.00 precision and 0.70 to 0.85 recall.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-19",
+      "language": "en",
+      "domain": "code-graph",
+      "source_grounding": "BENCHMARKS.md#C3",
+      "tags": [
+        "code-graph",
+        "java",
+        "bench"
+      ],
+      "session": "sess-code-graph"
+    },
+    {
+      "id": "mem-073",
+      "text": "Le comparatif C4 sur un seul dépôt Rust (0,98 précision vs 0,88 CodeGraph) comporte un fort biais n=1 sur le dépôt de mise au point ; ne jamais l'utiliser pour prétendre « le plus précis ».",
+      "kind": "preference",
+      "scope": "footnote",
+      "observed_at": "2026-11-17",
+      "language": "fr",
+      "domain": "code-graph",
+      "source_grounding": "BENCHMARKS.md#C4",
+      "tags": [
+        "code-graph",
+        "claims",
+        "locked"
+      ],
+      "session": "sess-code-graph"
+    },
+    {
+      "id": "mem-074",
+      "text": "Le parcours de fichiers de Footnote s'appuie sur ignore, grep-searcher et grep-regex (issus de ripgrep) pour respecter .gitignore avec une recherche regex SIMD parallèle.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-18",
+      "language": "fr_en",
+      "domain": "code-graph",
+      "source_grounding": "Cargo.toml#L26-L29",
+      "tags": [
+        "search",
+        "grep",
+        "ripgrep"
+      ],
+      "code": [
+        "Cargo.toml"
+      ],
+      "session": "sess-ripgrep"
+    },
+    {
+      "id": "mem-075",
+      "text": "Les ancres de code (`memory_anchors`) normalisent les chemins en séparateurs `/` relatifs au dépôt et indexent aussi les symboles afin que la recherche code remonte les mémoires associées.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-20",
+      "language": "fr_en",
+      "domain": "code-graph",
+      "source_grounding": "crates/memory/src/lib.rs#L87-L90",
+      "tags": [
+        "memory",
+        "anchors",
+        "code-graph"
+      ],
+      "code": [
+        "crates/memory/src/lib.rs"
+      ],
+      "session": "sess-anchors512"
+    },
+    {
+      "id": "mem-076",
+      "text": "Les sessions DeepSeek Harness sont compressées en zstd et lues dans src/usage.rs grâce à la crate zstd déjà présente dans l'arbre via tantivy.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-20",
+      "language": "fr_en",
+      "domain": "usage",
+      "source_grounding": "Cargo.toml#L30-L31",
+      "tags": [
+        "usage",
+        "zstd"
+      ],
+      "code": [
+        "src/usage.rs",
+        "Cargo.toml"
+      ],
+      "session": "sess-usage"
+    },
+    {
+      "id": "mem-077",
+      "text": "footnote-launcher.exe --tray holds 11.43 MB working set (2.08 MB private, 0 msedgewebview2.exe processes), a 96.3% reduction versus 306.18 MB and 6 WebView2 processes before #719.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-25",
+      "language": "en",
+      "domain": "launcher",
+      "source_grounding": "BENCHMARKS.md#INF-29",
+      "tags": [
+        "launcher",
+        "tray",
+        "ram",
+        "windows"
+      ],
+      "code": [
+        "apps/launcher/src-tauri/src/main.rs"
+      ],
+      "session": "sess-launcher29"
+    },
+    {
+      "id": "mem-078",
+      "text": "La fermeture vers le tray libère complètement WebView2 (mémoire résidente 27,42 Mo médian, 0 WebView2) et la réouverture jusqu'au premier rendu prend 265,0 ms en médiane (p95 267,4 ms).",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-25",
+      "language": "fr",
+      "domain": "launcher",
+      "source_grounding": "BENCHMARKS.md#INF-29",
+      "tags": [
+        "launcher",
+        "tray",
+        "perf"
+      ],
+      "code": [
+        "apps/launcher/src-tauri/src/main.rs"
+      ],
+      "session": "sess-launcher29"
+    },
+    {
+      "id": "mem-079",
+      "text": "Les builds de production du launcher Tauri activent --features custom-protocol et embarquent elkjs (licence EPL-2.0, autorisée sans modification) pour la mise en page de la carte de code.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-22",
+      "language": "fr_en",
+      "domain": "launcher",
+      "source_grounding": "BENCHMARKS.md#INF-29, scripts/third_party.py#L23-L24",
+      "tags": [
+        "launcher",
+        "license",
+        "build"
+      ],
+      "code": [
+        "scripts/third_party.py"
+      ],
+      "session": "sess-launcher29"
+    },
+    {
+      "id": "mem-080",
+      "text": "Le mode mini ancré (docked mini) et les cartes d'objets dans le launcher ont été introduits dans #691 avec un en-tête discret.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-24",
+      "language": "fr_en",
+      "domain": "launcher",
+      "source_grounding": "git:b8f29b7 (#691)",
+      "tags": [
+        "launcher",
+        "ui"
+      ],
+      "session": "sess-launcher-ui"
+    },
+    {
+      "id": "mem-081",
+      "text": "Pour demander un commit depuis le launcher, la demande indique explicitement quelle session active prend en charge le commit (#501).",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-23",
+      "language": "fr",
+      "domain": "launcher",
+      "source_grounding": "git:16dd0e7 (#501)",
+      "tags": [
+        "launcher",
+        "git",
+        "sessions"
+      ],
+      "session": "sess-launcher-ui"
+    },
+    {
+      "id": "mem-082",
+      "text": "Le vérificateur de licences tiers `python scripts/third_party.py --check` inspecte à la fois le Cargo.toml racine, apps/launcher/src-tauri/Cargo.toml et apps/launcher/package-lock.json.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-22",
+      "language": "fr_en",
+      "domain": "ci",
+      "source_grounding": "scripts/third_party.py#L72-L73",
+      "tags": [
+        "ci",
+        "license",
+        "launcher"
+      ],
+      "code": [
+        "scripts/third_party.py"
+      ],
+      "session": "sess-ci-hygiene"
+    },
+    {
+      "id": "mem-083",
+      "text": "La liste blanche de licences interdit toute dépendance GPL ou LGPL-only afin que le moteur reste redistribuable commercialement dans Footnote Enterprise.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-22",
+      "language": "fr",
+      "domain": "ci",
+      "source_grounding": "scripts/third_party.py#L8-L9",
+      "tags": [
+        "ci",
+        "license",
+        "locked"
+      ],
+      "code": [
+        "scripts/third_party.py"
+      ],
+      "session": "sess-ci-hygiene"
+    },
+    {
+      "id": "mem-084",
+      "text": "L'édition libre Footnote One ne doit jamais modifier ni importer du code de Footnote Enterprise ; les dépôts et licences restent strictement séparés.",
+      "kind": "preference",
+      "scope": "global",
+      "observed_at": "2026-11-20",
+      "language": "fr",
+      "domain": "governance",
+      "source_grounding": "workflow:product-boundary",
+      "tags": [
+        "governance",
+        "locked"
+      ],
+      "session": "sess-ci-hygiene"
+    },
+    {
+      "id": "mem-085",
+      "text": "Lean D (`footnote run`) achieves 100.0% failure-marker recall (99 of 99 across 6 command families), saving 22.5% bytes on search up to 88.8% on cargo-test with zero credential leaks.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-20",
+      "language": "en",
+      "domain": "lean",
+      "source_grounding": "BENCHMARKS.md#T8",
+      "tags": [
+        "lean",
+        "cli",
+        "bench"
+      ],
+      "session": "sess-lean"
+    },
+    {
+      "id": "mem-086",
+      "text": "Skill suggestion routing combines extract_task_query with a dense_cosine >= 0.65 meaning gate, raising right suggestions from 44.4% (16/36) to 94.4% (34/36) while holding wrong suggestions at 2.8% and plain-prompt false positives at 0.0%.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-25",
+      "language": "en",
+      "domain": "skills",
+      "source_grounding": "BENCHMARKS.md#LEAN-18",
+      "tags": [
+        "skills",
+        "abstention",
+        "threshold",
+        "bench"
+      ],
+      "code": [
+        "src/hook.rs"
+      ],
+      "session": "sess-lean18"
+    },
+    {
+      "id": "mem-087",
+      "text": "L'option memory.skill_rewrite est désactivée par défaut car chaque réécriture déclenchée coûte environ 1 tour d'agent supplémentaire (~3x lectures de cache prompt + 2k tokens écrits + 1k tokens en sortie).",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-21",
+      "language": "fr_en",
+      "domain": "skills",
+      "source_grounding": "BENCHMARKS.md#skill-edit-cost",
+      "tags": [
+        "skills",
+        "cost"
+      ],
+      "session": "sess-lean18"
+    },
+    {
+      "id": "mem-088",
+      "text": "Les règles de sortie Lean B (opt-in, désactivées par défaut) réduisent les tokens de sortie de 20 à 34 % et accélèrent les runs de 15 à 22 % sur le pilote Opus.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-20",
+      "language": "fr_en",
+      "domain": "lean",
+      "source_grounding": "BENCHMARKS.md#T1",
+      "tags": [
+        "lean",
+        "bench"
+      ],
+      "session": "sess-lean"
+    },
+    {
+      "id": "mem-089",
+      "text": "La latence d'interrogation MCP (L3) mesurée sur 300 requêtes réelles atteint 20 ms p50 à 5k chunks, 45 ms à 40k chunks et 52 ms p50 (79 ms p95) à 100k chunks, avec vecteurs aléatoires au-delà de 5k (mesure de vitesse uniquement).",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-12",
+      "language": "fr_en",
+      "domain": "benchmarks",
+      "source_grounding": "BENCHMARKS.md#L3",
+      "tags": [
+        "bench",
+        "mcp",
+        "perf"
+      ],
+      "session": "sess-bench-nov12"
+    },
+    {
+      "id": "mem-090",
+      "text": "Faiblesse assumée L5 : la construction d'index CPU est plus lente que les concurrents mono-modèle ou mots-clés (280 s vs 162 s mem0 sur SciFact ; 712 s vs 336 s sur FR+EN mix) car Footnote encode deux modèles localement.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-14",
+      "language": "fr",
+      "domain": "benchmarks",
+      "source_grounding": "BENCHMARKS.md#L5",
+      "tags": [
+        "bench",
+        "ingest",
+        "embeddings"
+      ],
+      "session": "sess-bench-nov14"
+    },
+    {
+      "id": "mem-091",
+      "text": "Every benchmark run writes an immutable JSON receipt with dataset SHA-256, model SHA-256, binary SHA-256, and a two-pass determinism check verifying identical ranked-output hashes.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-11",
+      "language": "en",
+      "domain": "benchmarks",
+      "source_grounding": "bench/README.md#rules",
+      "tags": [
+        "bench",
+        "reproducibility",
+        "locked"
+      ],
+      "code": [
+        "bench/run.py"
+      ],
+      "session": "sess-bench-harness"
+    },
+    {
+      "id": "mem-092",
+      "text": "A stale SQLite connection bug in the earliest LongMemEval smoke test caused an impossible 0.025 recall; benchmark runners now assert that every returned document ID belongs to the queried corpus.",
+      "kind": "fix",
+      "scope": "footnote",
+      "observed_at": "2026-11-11",
+      "language": "en",
+      "domain": "benchmarks",
+      "source_grounding": "bench/README.md#validation",
+      "tags": [
+        "bench",
+        "bugfix",
+        "sqlite"
+      ],
+      "code": [
+        "bench/run.py",
+        "bench/engines.py"
+      ],
+      "session": "sess-bench-harness"
+    },
+    {
+      "id": "mem-093",
+      "text": "The CLI rejects queries longer than 512 bytes, so benchmark engines clip queries to 500 UTF-8 bytes on a valid character boundary before calling search.",
+      "kind": "fix",
+      "scope": "footnote",
+      "observed_at": "2026-11-11",
+      "language": "en",
+      "domain": "benchmarks",
+      "source_grounding": "bench/engines.py#QUERY_CLIP_BYTES",
+      "tags": [
+        "bench",
+        "cli",
+        "utf8"
+      ],
+      "code": [
+        "bench/engines.py"
+      ],
+      "session": "sess-bench-harness"
+    },
+    {
+      "id": "mem-094",
+      "text": "Sur SciFact et NFCorpus, le 25 novembre 2026, l'hôte BEIR public.ukp.informatik.tu-darmstadt.de a expiré en timeout (curl exit 28 / WinError 10060), donc les mesures du 14 novembre restent conservées avec cet avertissement.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-25",
+      "language": "fr_en",
+      "domain": "benchmarks",
+      "source_grounding": "BENCHMARKS.md#L1",
+      "tags": [
+        "bench",
+        "beir",
+        "caveat"
+      ],
+      "session": "sess-bench-nov25"
+    },
+    {
+      "id": "mem-095",
+      "text": "Compare benchmark receipts using paired bootstrap resampling (10,000 query resamples, 95% confidence interval) via bench/compare.py before declaring a quality improvement.",
+      "kind": "preference",
+      "scope": "footnote",
+      "observed_at": "2026-11-12",
+      "language": "en",
+      "domain": "benchmarks",
+      "source_grounding": "bench/compare.py, bench/DECISION.md",
+      "tags": [
+        "bench",
+        "statistics"
+      ],
+      "code": [
+        "bench/compare.py"
+      ],
+      "session": "sess-decision-rules"
+    },
+    {
+      "id": "mem-096",
+      "text": "Les affirmations de grade N (L9, L10, L11, M3, M5, C5, T3, T6, T7 et L7 formulé comme meilleur) figurent sur la liste Do-Not-Quote de BENCHMARKS.md.",
+      "kind": "preference",
+      "scope": "footnote",
+      "observed_at": "2026-11-25",
+      "language": "fr_en",
+      "domain": "benchmarks",
+      "source_grounding": "BENCHMARKS.md#do-not-quote",
+      "tags": [
+        "bench",
+        "claims",
+        "locked"
+      ],
+      "code": [
+        "BENCHMARKS.md"
+      ],
+      "session": "sess-decision-rules"
+    },
+    {
+      "id": "mem-097",
+      "text": "scripts/check_repo_hygiene.py --strict enforces a maximum of 15 tracked files under bench/, bans .jsonl and .gz raw data files in bench/ or docs/, and rejects dated *-202x-*.md logs and *_trial.py/*_replay.py scripts.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-25",
+      "language": "en",
+      "domain": "ci",
+      "source_grounding": "scripts/check_repo_hygiene.py",
+      "tags": [
+        "ci",
+        "hygiene",
+        "bench",
+        "locked"
+      ],
+      "code": [
+        "scripts/check_repo_hygiene.py"
+      ],
+      "session": "sess-ci-hygiene"
+    },
+    {
+      "id": "mem-098",
+      "text": "Les répertoires docs/research/ et docs/roadmap/ sont interdits dans l'arbre public par check_repo_hygiene.py ; les anciens fichiers internes et 978 artefacts bench ont été archivés dans un dépôt privé.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-25",
+      "language": "fr_en",
+      "domain": "ci",
+      "source_grounding": "scripts/check_repo_hygiene.py#L169, memory:id-648",
+      "tags": [
+        "ci",
+        "hygiene",
+        "docs"
+      ],
+      "code": [
+        "scripts/check_repo_hygiene.py"
+      ],
+      "session": "sess-ci-hygiene"
+    },
+    {
+      "id": "mem-099",
+      "text": "Tous les commits et titres de PR doivent suivre Conventional Commits (`type(scope): sujet`) en au plus 72 caractères, vérifiés par `python scripts/check-commits.py origin/main`.",
+      "kind": "preference",
+      "scope": "footnote",
+      "observed_at": "2026-11-16",
+      "language": "fr_en",
+      "domain": "ci",
+      "source_grounding": "scripts/check-commits.py",
+      "tags": [
+        "ci",
+        "git",
+        "commits",
+        "locked"
+      ],
+      "code": [
+        "scripts/check-commits.py"
+      ],
+      "session": "sess-ci-hygiene"
+    },
+    {
+      "id": "mem-100",
+      "text": "Chaque issue, commentaire ou PR ouvert par un agent IA sur bobcat88/footnote doit se terminer par le pied de page officiel défini dans .github/AGENT-SIGNATURES.md avec le logo et le modèle exact.",
+      "kind": "preference",
+      "scope": "footnote",
+      "observed_at": "2026-11-20",
+      "language": "fr_en",
+      "domain": "governance",
+      "source_grounding": ".github/AGENT-SIGNATURES.md",
+      "tags": [
+        "github",
+        "governance",
+        "locked"
+      ],
+      "code": [
+        ".github/AGENT-SIGNATURES.md"
+      ],
+      "session": "sess-ci-hygiene"
+    },
+    {
+      "id": "mem-101",
+      "text": "Run cargo fmt --all --check and cargo clippy --locked --workspace --all-targets -- -D warnings before pushing any Rust change.",
+      "kind": "preference",
+      "scope": "footnote",
+      "observed_at": "2026-11-18",
+      "language": "en",
+      "domain": "ci",
+      "source_grounding": "scripts/check.sh",
+      "tags": [
+        "ci",
+        "rust",
+        "clippy",
+        "locked"
+      ],
+      "code": [
+        "scripts/check.sh"
+      ],
+      "session": "sess-ci-hygiene"
+    },
+    {
+      "id": "mem-102",
+      "text": "Toujours afficher les écarts relatifs en pourcentage dans les tableaux de benchmarks afin de lire immédiatement le gain ou la régression.",
+      "kind": "preference",
+      "scope": "global",
+      "observed_at": "2026-11-13",
+      "language": "fr",
+      "domain": "benchmarks",
+      "source_grounding": "tests/memory.rs#L48",
+      "tags": [
+        "bench",
+        "reporting",
+        "locked"
+      ],
+      "session": "sess-decision-rules"
+    },
+    {
+      "id": "mem-103",
+      "text": "Les expériences ratées (dead ends) restent documentées dans BENCHMARKS.md ou bench/DECISION.md au lieu d'être effacées pour éviter de retester les mêmes impasses.",
+      "kind": "preference",
+      "scope": "global",
+      "observed_at": "2026-11-15",
+      "language": "fr",
+      "domain": "benchmarks",
+      "source_grounding": "BENCHMARKS.md#L5",
+      "tags": [
+        "bench",
+        "dead-end",
+        "reporting"
+      ],
+      "code": [
+        "BENCHMARKS.md"
+      ],
+      "session": "sess-decision-rules"
+    },
+    {
+      "id": "mem-104",
+      "text": "Le workspace Cargo utilise Rust edition 2024, resolver 3, rust-version 1.100 et centralise une seule version par dépendance dans [workspace.dependencies] (ADR 0001).",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-15",
+      "language": "fr_en",
+      "domain": "build",
+      "source_grounding": "Cargo.toml#L1-L13",
+      "tags": [
+        "rust",
+        "build",
+        "adr"
+      ],
+      "code": [
+        "Cargo.toml"
+      ],
+      "session": "sess-build-rust"
+    },
+    {
+      "id": "mem-105",
+      "text": "Pour extraire automatiquement les signatures d'erreurs dans les mémoires fix, crates/memory reconnaît les codes POSIX/Node/SQLite (EADDRINUSE, SQLITE_BUSY, ERR_MODULE_NOT_FOUND) ainsi que les noms de tests pytest/cargo en échec.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-23",
+      "language": "fr_en",
+      "domain": "memory",
+      "source_grounding": "crates/memory/src/lib.rs#KNOWN_RUNTIME_ERROR_CODES",
+      "tags": [
+        "memory",
+        "errors",
+        "hooks"
+      ],
+      "code": [
+        "crates/memory/src/lib.rs"
+      ],
+      "session": "sess-err-sigs"
+    },
+    {
+      "id": "mem-106",
+      "text": "The error-signature scanner caps input scanning at 65,536 bytes by reading the first 16 KiB head and the last 48 KiB tail so huge test logs never stall hook latency.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-23",
+      "language": "en",
+      "domain": "memory",
+      "source_grounding": "crates/memory/src/lib.rs#MAX_ERROR_SCAN_BYTES",
+      "tags": [
+        "memory",
+        "errors",
+        "perf"
+      ],
+      "code": [
+        "crates/memory/src/lib.rs"
+      ],
+      "session": "sess-err-sigs"
+    },
+    {
+      "id": "mem-107",
+      "text": "Les fichiers JSON d'évaluation gelés sont vérifiés par empreinte SHA-256 avant chaque exécution ; toute dérive d'un octet fait échouer le chargement pour préserver la comparabilité.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-11",
+      "language": "fr",
+      "domain": "benchmarks",
+      "source_grounding": "bench/fetch.py#L3-L4",
+      "tags": [
+        "bench",
+        "reproducibility",
+        "sha256"
+      ],
+      "code": [
+        "bench/fetch.py"
+      ],
+      "session": "sess-bench-harness"
+    },
+    {
+      "id": "mem-108",
+      "text": "Lorsque le nom d'un projet est « global », « user » ou « personal », project_scope() le préfixe en `repo:<nom>` pour éviter toute collision avec les scopes réservés.",
+      "kind": "fix",
+      "scope": "footnote",
+      "observed_at": "2026-11-19",
+      "language": "fr_en",
+      "domain": "memory",
+      "source_grounding": "crates/memory/src/lib.rs#project_scope",
+      "tags": [
+        "memory",
+        "scope",
+        "safety"
+      ],
+      "code": [
+        "crates/memory/src/lib.rs"
+      ],
+      "session": "sess-scope692"
+    },
+    {
+      "id": "mem-109",
+      "text": "Le mode `footnote memory-clean` fusionne les mémoires redondantes via `plan_merge` et `merge` tout en conservant l'historique des sources fusionnées.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-21",
+      "language": "fr_en",
+      "domain": "memory",
+      "source_grounding": "crates/memory/src/lib.rs#plan_merge",
+      "tags": [
+        "memory",
+        "maintenance"
+      ],
+      "code": [
+        "crates/memory/src/lib.rs"
+      ],
+      "session": "sess-mem-clean"
+    },
+    {
+      "id": "mem-110",
+      "text": "Pour détecter les ancres obsolètes après un renommage de fichier, `sweep_stale_anchors` compare les ancres en base contre l'état courant du dépôt et `reanchor` / `undo_reanchor` permettent de les corriger de manière réversible.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-24",
+      "language": "fr_en",
+      "domain": "memory",
+      "source_grounding": "crates/memory/src/lib.rs#sweep_stale_anchors",
+      "tags": [
+        "memory",
+        "anchors",
+        "maintenance"
+      ],
+      "code": [
+        "crates/memory/src/lib.rs"
+      ],
+      "session": "sess-anchors512"
+    },
+    {
+      "id": "mem-111",
+      "text": "Sur les benchmarks publics, Footnote enregistre aussi le `dirty` flag git et la version SQLite embarquée (rusqlite bundled) dans chaque reçu pour détecter toute différence d'environnement.",
+      "kind": "fact",
+      "scope": "footnote",
+      "observed_at": "2026-11-12",
+      "language": "fr_en",
+      "domain": "benchmarks",
+      "source_grounding": "bench/run.py#L144-L147",
+      "tags": [
+        "bench",
+        "reproducibility"
+      ],
+      "code": [
+        "bench/run.py"
+      ],
+      "session": "sess-bench-harness"
+    },
+    {
+      "id": "mem-112",
+      "text": "Ne jamais fusionner soi-même sa propre PR dans un flux multi-agents : ouvrir la PR prête à relire avec toutes les vérifications vertes et laisser le coordinateur ou le mainteneur merger.",
+      "kind": "preference",
+      "scope": "global",
+      "observed_at": "2026-11-24",
+      "language": "fr",
+      "domain": "governance",
+      "source_grounding": "workflow:pr-review",
+      "tags": [
+        "github",
+        "governance",
+        "locked"
+      ],
+      "session": "sess-ci-hygiene"
+    },
+    {
+      "id": "mem-nw-001",
+      "text": "Northwind utilise un miroir npm interne Nexus à l'adresse https://npm.northwind.internal pour toutes les installations de paquets CI.",
+      "kind": "fact",
+      "scope": "northwind",
+      "observed_at": "2026-11-10",
+      "language": "fr_en",
+      "domain": "northwind",
+      "source_grounding": "distractor:scope-isolation",
+      "tags": [
+        "npm",
+        "ci"
+      ],
+      "session": "sess-nw-1"
+    },
+    {
+      "id": "mem-nw-002",
+      "text": "La base PostgreSQL de Northwind stocke les vecteurs de factures dans pgvector avec un index HNSW 1536 dimensions (m=16, ef_construction=128).",
+      "kind": "fact",
+      "scope": "northwind",
+      "observed_at": "2026-11-12",
+      "language": "fr_en",
+      "domain": "northwind",
+      "source_grounding": "distractor:scope-isolation",
+      "tags": [
+        "postgres",
+        "pgvector",
+        "billing"
+      ],
+      "session": "sess-nw-1"
+    },
+    {
+      "id": "mem-nw-003",
+      "text": "Northwind invoice export runs nightly at 03:00 UTC via Celery Beat backed by Redis Sentinel.",
+      "kind": "fact",
+      "scope": "northwind",
+      "observed_at": "2026-11-14",
+      "language": "en",
+      "domain": "northwind",
+      "source_grounding": "distractor:scope-isolation",
+      "tags": [
+        "celery",
+        "redis",
+        "billing"
+      ],
+      "session": "sess-nw-2"
+    },
+    {
+      "id": "mem-nw-004",
+      "text": "L'authentification OAuth2 PKCE sur Northwind expire les access tokens après 15 minutes et fait tourner les refresh tokens à chaque utilisation.",
+      "kind": "fact",
+      "scope": "northwind",
+      "observed_at": "2026-11-15",
+      "language": "fr_en",
+      "domain": "northwind",
+      "source_grounding": "distractor:scope-isolation",
+      "tags": [
+        "oauth2",
+        "security"
+      ],
+      "session": "sess-nw-2"
+    },
+    {
+      "id": "mem-nw-005",
+      "text": "Northwind deploys its FastAPI billing gateway with Gunicorn 4 Uvicorn workers behind an Envoy TLS terminator.",
+      "kind": "fact",
+      "scope": "northwind",
+      "observed_at": "2026-11-16",
+      "language": "en",
+      "domain": "northwind",
+      "source_grounding": "distractor:scope-isolation",
+      "tags": [
+        "fastapi",
+        "envoy"
+      ],
+      "session": "sess-nw-3"
+    },
+    {
+      "id": "mem-nw-006",
+      "text": "Fix Northwind : augmenter max_connections PostgreSQL à 250 et activer PgBouncer en mode transaction pooling pour corriger les timeouts du vendredi soir.",
+      "kind": "fix",
+      "scope": "northwind",
+      "observed_at": "2026-11-18",
+      "language": "fr_en",
+      "domain": "northwind",
+      "source_grounding": "distractor:scope-isolation",
+      "tags": [
+        "postgres",
+        "pgbouncer"
+      ],
+      "session": "sess-nw-3"
+    },
+    {
+      "id": "mem-at-001",
+      "text": "Sur Atlas, le HorizontalPodAutoscaler Kubernetes déclenche un scale-out dès 65 % d'utilisation CPU moyenne avec une fenêtre de stabilisation de 300 secondes.",
+      "kind": "fact",
+      "scope": "atlas",
+      "observed_at": "2026-11-11",
+      "language": "fr_en",
+      "domain": "atlas",
+      "source_grounding": "distractor:scope-isolation",
+      "tags": [
+        "kubernetes",
+        "hpa"
+      ],
+      "session": "sess-at-1"
+    },
+    {
+      "id": "mem-at-002",
+      "text": "Atlas vérifie la signature HMAC Stripe-Signature avant de publier l'événement brut dans le topic Kafka billing.webhooks.v2.",
+      "kind": "fact",
+      "scope": "atlas",
+      "observed_at": "2026-11-13",
+      "language": "fr_en",
+      "domain": "atlas",
+      "source_grounding": "distractor:scope-isolation",
+      "tags": [
+        "stripe",
+        "kafka",
+        "security"
+      ],
+      "session": "sess-at-1"
+    },
+    {
+      "id": "mem-at-003",
+      "text": "Atlas analytics ingests telemetry into ClickHouse ReplacingMergeTree tables partitioned by toYYYYMM(event_ts) with 90-day TTL.",
+      "kind": "fact",
+      "scope": "atlas",
+      "observed_at": "2026-11-15",
+      "language": "en",
+      "domain": "atlas",
+      "source_grounding": "distractor:scope-isolation",
+      "tags": [
+        "clickhouse",
+        "analytics"
+      ],
+      "session": "sess-at-2"
+    },
+    {
+      "id": "mem-at-004",
+      "text": "Le state Terraform d'Atlas est stocké dans le bucket S3 atlas-tfstate-eu-west-3 avec verrouillage DynamoDB sur la table atlas-tf-locks.",
+      "kind": "fact",
+      "scope": "atlas",
+      "observed_at": "2026-11-17",
+      "language": "fr_en",
+      "domain": "atlas",
+      "source_grounding": "distractor:scope-isolation",
+      "tags": [
+        "terraform",
+        "aws"
+      ],
+      "session": "sess-at-2"
+    },
+    {
+      "id": "mem-at-005",
+      "text": "Atlas frontend uses Next.js App Router with Cloudflare Turnstile on signup forms and Sentry source maps uploaded during GitHub Actions.",
+      "kind": "fact",
+      "scope": "atlas",
+      "observed_at": "2026-11-19",
+      "language": "en",
+      "domain": "atlas",
+      "source_grounding": "distractor:scope-isolation",
+      "tags": [
+        "nextjs",
+        "turnstile",
+        "sentry"
+      ],
+      "session": "sess-at-3"
+    },
+    {
+      "id": "mem-at-006",
+      "text": "Préférence Atlas : toutes les migrations Alembic doivent inclure une fonction downgrade() testée en staging avant déploiement.",
+      "kind": "preference",
+      "scope": "atlas",
+      "observed_at": "2026-11-20",
+      "language": "fr_en",
+      "domain": "atlas",
+      "source_grounding": "distractor:scope-isolation",
+      "tags": [
+        "alembic",
+        "migrations"
+      ],
+      "session": "sess-at-3"
+    }
+  ],
+  "queries": [
+    {
+      "id": "q-001",
+      "query": "Quelle est la règle de découpage retenue pour les documents courts afin de ne pas dégrader la recherche ?",
+      "project": "footnote",
+      "category": "fr_pure",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-012": 2
+      },
+      "rationale": "Whole documents beat sub-window chunking on short French docs (Alloprof)."
+    },
+    {
+      "id": "q-002",
+      "query": "Quel gain minimal sur le jeu de validation est exigé avant de livrer une nouvelle optimisation de recherche ?",
+      "project": "footnote",
+      "category": "fr_pure",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-013": 2
+      },
+      "rationale": "Decision rule requires > 0.01 nDCG@10 on held-out set plus latency/footprint."
+    },
+    {
+      "id": "q-003",
+      "query": "Quels scores obtient le binaire livré sur les benchmarks français Alloprof et Syntec ?",
+      "project": "footnote",
+      "category": "fr_pure",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-015": 2
+      },
+      "rationale": "Published French scores: 0.4735 Alloprof, 0.7952 Syntec."
+    },
+    {
+      "id": "q-004",
+      "query": "Pourquoi les tables de tags et d'ancres ne sont-elles pas ajoutées via une migration de version du schéma ?",
+      "project": "footnote",
+      "category": "fr_pure",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-028": 2
+      },
+      "rationale": "Lazy creation on first write preserves read-only compatibility with older DBs."
+    },
+    {
+      "id": "q-005",
+      "query": "Comment fonctionne la réouverture du lanceur après sa réduction dans la zone de notification et combien de RAM utilise-t-il ?",
+      "project": "footnote",
+      "category": "fr_pure",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-078": 2,
+        "mem-077": 1
+      },
+      "rationale": "Close-to-tray frees WebView2 (27.42 MB) with 265 ms median reopen."
+    },
+    {
+      "id": "q-006",
+      "query": "Pourquoi ne faut-il jamais présenter les mesures de recherche documentaire L7 comme supérieures au concurrent ?",
+      "project": "footnote",
+      "category": "fr_pure",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-065": 2,
+        "mem-096": 1
+      },
+      "rationale": "L7 confidence interval crosses zero and is graded N for 'better'."
+    },
+    {
+      "id": "q-007",
+      "query": "Quelle nuance faut-il toujours préciser entre le taux de conflit et la précision analysée du graphe de code ?",
+      "project": "footnote",
+      "category": "fr_pure",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-070": 2,
+        "mem-069": 1
+      },
+      "rationale": "C2 conflict rate (0.04%) and C6 analyzed precision are distinct metrics."
+    },
+    {
+      "id": "q-008",
+      "query": "Pourquoi l'étude comparative C4 sur un dépôt Rust ne permet-elle pas de revendiquer la meilleure précision ?",
+      "project": "footnote",
+      "category": "fr_pure",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-073": 2
+      },
+      "rationale": "C4 is n=1 on the tuning repository."
+    },
+    {
+      "id": "q-009",
+      "query": "Quelles licences logicielles sont interdites dans les dépendances du projet et pour quelle raison ?",
+      "project": "footnote",
+      "category": "fr_pure",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-083": 2,
+        "mem-082": 1
+      },
+      "rationale": "GPL and LGPL-only are banned to keep commercial redistribution possible."
+    },
+    {
+      "id": "q-010",
+      "query": "Quelle est la séparation stricte entre l'édition libre et l'édition entreprise ?",
+      "project": "footnote",
+      "category": "fr_pure",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-084": 2
+      },
+      "rationale": "Footnote One must never modify or import Footnote Enterprise code."
+    },
+    {
+      "id": "q-011",
+      "query": "Pourquoi la construction de l'index sur processeur est-elle plus lente que chez les outils concurrents ?",
+      "project": "footnote",
+      "category": "fr_pure",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-090": 2
+      },
+      "rationale": "L5 weakness: Footnote encodes two local embedding models on CPU."
+    },
+    {
+      "id": "q-012",
+      "query": "Comment la vérification d'intégrité des jeux de données gelés empêche-t-elle toute dérive silencieuse ?",
+      "project": "footnote",
+      "category": "fr_pure",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-107": 2,
+        "mem-091": 1
+      },
+      "rationale": "Frozen datasets are SHA-256 verified before every run; any 1-byte drift fails."
+    },
+    {
+      "id": "q-013",
+      "query": "Comment doit-on présenter les écarts chiffrés dans les tableaux de résultats de performance ?",
+      "project": "footnote",
+      "category": "fr_pure",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-102": 2
+      },
+      "rationale": "Global preference: always show relative % gaps in benchmark tables."
+    },
+    {
+      "id": "q-014",
+      "query": "Que fait-on des pistes techniques testées qui ont échoué lors des évaluations ?",
+      "project": "footnote",
+      "category": "fr_pure",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-103": 2
+      },
+      "rationale": "Dead ends stay documented in BENCHMARKS.md / DECISION.md rather than deleted."
+    },
+    {
+      "id": "q-015",
+      "query": "Un agent autonome a-t-il le droit de fusionner lui-même sa propre demande de tirage une fois les tests verts ?",
+      "project": "footnote",
+      "category": "fr_pure",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-112": 2
+      },
+      "rationale": "Never self-merge PRs in multi-agent workflows; leave merge to maintainer/coordinator."
+    },
+    {
+      "id": "q-016",
+      "query": "Que se passe-t-il lorsqu'on bascule sur une autre branche ou un autre arbre de travail pendant une session ?",
+      "project": "footnote",
+      "category": "fr_pure",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-054": 2
+      },
+      "rationale": "Hook injects a branch/worktree context-switch memory cue (#102)."
+    },
+    {
+      "id": "q-017",
+      "query": "Quand on déclenche un commit depuis l'interface du lanceur, comment sait-on quelle session s'en occupe ?",
+      "project": "footnote",
+      "category": "fr_pure",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-081": 2
+      },
+      "rationale": "Launcher commit request explicitly names the session taking it (#501)."
+    },
+    {
+      "id": "q-018",
+      "query": "Comment les données personnelles en mémoire sont-elles chiffrées et récupérables hors de la base ?",
+      "project": "footnote",
+      "category": "fr_pure",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-022": 2
+      },
+      "rationale": "Personal scope encrypted with Windows Credential Manager DPAPI + 24-word BIP39 recovery phrase."
+    },
+    {
+      "id": "q-019",
+      "query": "Quelle vitesse de reconstruction atteint le cache global de vecteurs quand deux arbres de travail partagent les mêmes fichiers ?",
+      "project": "footnote",
+      "category": "fr_pure",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-040": 2,
+        "mem-037": 1
+      },
+      "rationale": "100%-overlap worktree rebuilds 2,000 chunks in 84.68 ms (384d) / 75.50 ms (768d) with 0 encoder sessions."
+    },
+    {
+      "id": "q-020",
+      "query": "Quelles contraintes de taille et de format de date s'appliquent à chaque souvenir enregistré ?",
+      "project": "footnote",
+      "category": "fr_pure",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-033": 2
+      },
+      "rationale": "Max 2,000 chars, 10 tags, 20 anchors, YYYY-MM-DD observed_at."
+    },
+    {
+      "id": "q-021",
+      "query": "Comment fonctionne le rangement automatique d'une mémoire générale qui mentionne explicitement le dépôt en cours ?",
+      "project": "footnote",
+      "category": "fr_pure",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-024": 2
+      },
+      "rationale": "Save-time scope routing moves user/global memories mentioning the current project into that project."
+    },
+    {
+      "id": "q-022",
+      "query": "Comment retrouve-t-on et corrige-t-on les liens mémoire devenus obsolètes après le déplacement d'un fichier source ?",
+      "project": "footnote",
+      "category": "fr_pure",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-110": 2
+      },
+      "rationale": "sweep_stale_anchors detects broken anchors; reanchor / undo_reanchor fix them reversibly."
+    },
+    {
+      "id": "q-023",
+      "query": "Pourquoi les deux modèles concurrents plus légers e5 et minilm n'ont-ils pas remplacé la paire d'encodage par défaut ?",
+      "project": "footnote",
+      "category": "fr_pure",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-014": 2,
+        "mem-004": 1
+      },
+      "rationale": "e5-small and minilm scored below the default bekko-a8m + gte-small pair."
+    },
+    {
+      "id": "q-024",
+      "query": "Pourquoi l'extraction des documents PDF utilise-t-elle encore un outil externe plutôt que du pur Rust ?",
+      "project": "footnote",
+      "category": "fr_pure",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-060": 2
+      },
+      "rationale": "PDF stays on pypdfium2 + rapidocr until pure Rust clears >=95% recall and 100% French diacritics."
+    },
+    {
+      "id": "q-025",
+      "query": "Quel est le coût en tours supplémentaires de la réécriture automatique de compétences ?",
+      "project": "footnote",
+      "category": "fr_pure",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-087": 2
+      },
+      "rationale": "memory.skill_rewrite is opt-in and adds ~1 extra turn (~3x cache reads + 2k written + 1k output)."
+    },
+    {
+      "id": "q-026",
+      "query": "Quelles limites d'injection s'appliquent au résumé mémoire envoyé au tout début d'une session ?",
+      "project": "footnote",
+      "category": "fr_pure",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-018": 2
+      },
+      "rationale": "Compact startup pack capped at 3 records / 810 bytes, zero personal leaks."
+    },
+    {
+      "id": "q-027",
+      "query": "Pourquoi le taux de réutilisation des morceaux de documentation s'effondre-t-il entre React 18 et React 19 ?",
+      "project": "footnote",
+      "category": "fr_pure",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-062": 2,
+        "mem-061": 1
+      },
+      "rationale": "React 18->19 switched from HTML to llms.txt MDX, dropping SHA-256 reuse to 1.91%."
+    },
+    {
+      "id": "q-028",
+      "query": "Comment éviter toute fuite de souvenirs d'un projet vers un autre quand le dépôt porte un nom réservé ?",
+      "project": "footnote",
+      "category": "fr_pure",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-108": 2
+      },
+      "rationale": "project_scope() prefixes reserved names (global/user/personal) as repo:<name>."
+    },
+    {
+      "id": "q-029",
+      "query": "Quel mécanisme permet de fusionner des souvenirs en double sans perdre la trace des entrées d'origine ?",
+      "project": "footnote",
+      "category": "fr_pure",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-109": 2
+      },
+      "rationale": "footnote memory-clean uses plan_merge and merge while preserving merged source history."
+    },
+    {
+      "id": "q-030",
+      "query": "Quelles mesures de latence médiane observe-t-on à mesure que le nombre de fragments passe de 5 000 à 100 000 ?",
+      "project": "footnote",
+      "category": "fr_pure",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-089": 2
+      },
+      "rationale": "L3 MCP latency: 20 ms (5k), 45 ms (40k), 52 ms p50 / 79 ms p95 (100k)."
+    },
+    {
+      "id": "q-031",
+      "query": "Quel est le duo de modèles d'embeddings par défaut (`bekko-a8m` + `gte-small`) et comment sont fusionnés leurs scores ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-004": 2,
+        "mem-005": 2
+      },
+      "rationale": "Default ONNX int8 pair blended 50/50 + convex z-score alpha=0.55 hybrid fusion."
+    },
+    {
+      "id": "q-032",
+      "query": "Pourquoi `Dense::scan` ne parallélise qu'au-dessus de `PARALLEL_SCAN_THRESHOLD` et pourquoi `SCAN_LIMIT` reste fixé à 50 000 ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-007": 2
+      },
+      "rationale": "Parallel scan threshold 65_536 (max 16 threads); SCAN_LIMIT 50_000 bounds daemon RAM."
+    },
+    {
+      "id": "q-033",
+      "query": "Quels intrinsics NEON utilise `dot_i8` sur AArch64 ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-008": 2
+      },
+      "rationale": "AArch64 NEON uses vmull_s8, vpadalq_s16, vaddvq_s32."
+    },
+    {
+      "id": "q-034",
+      "query": "Quel problème pose la licence de `jina-v5-nano` malgré son +0.103 nDCG@10 en français ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-009": 2
+      },
+      "rationale": "jina-v5-nano is CC-BY-NC-4.0 (non-commercial)."
+    },
+    {
+      "id": "q-035",
+      "query": "Comment fonctionne la propagation 1-hop PPR (`alpha = 0.35`) dans `crates/memory/src/lib.rs` et quel est son surcoût p50 ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-019": 2
+      },
+      "rationale": "1-hop PPR alpha=0.35 links sibling decisions via code anchors/sessions for +1.58 ms p50."
+    },
+    {
+      "id": "q-036",
+      "query": "Quel seuil `SUPERSESSION_COSINE_THRESHOLD` déclenche les indices `possible_supersedes` à la sauvegarde ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-021": 2
+      },
+      "rationale": "SUPERSESSION_COSINE_THRESHOLD = 0.80 mean dense cosine."
+    },
+    {
+      "id": "q-037",
+      "query": "À quoi sert `backfill_anchors()` sur une base `memory.db` existante et est-ce idempotent ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-025": 2
+      },
+      "rationale": "Extracts file paths, #NNN issues, and symbols idempotently."
+    },
+    {
+      "id": "q-038",
+      "query": "Dans `src/hook.rs`, que vérifie `passes_floors` avec `cos_floor` et `inject_floor` ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-027": 2
+      },
+      "rationale": "Dual relevance gate on dense_cosine and fused score before hook injection."
+    },
+    {
+      "id": "q-039",
+      "query": "Est-ce que `footnote_memory::recall` applique déjà un seuil d'abstention sur les scores ou renvoie toujours `limit` résultats ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-030": 2,
+        "mem-027": 1
+      },
+      "rationale": "recall() has no relevance cutoff yet; returns top limit candidates."
+    },
+    {
+      "id": "q-040",
+      "query": "Comment `footnote_recall` avec `all: true` relie les mémoires, la doc et les symboles de code en un seul appel MCP ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-032": 2
+      },
+      "rationale": "MEM-30 joined lookup returns memory, library, code symbol, and code-map hits with bidirectional cross-links."
+    },
+    {
+      "id": "q-041",
+      "query": "Combien de mémoires JSON peut-on passer d'un coup à `footnote remember` sur stdin et comment sont gérés les doublons ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-034": 2
+      },
+      "rationale": "1 to 50 items per batch; exact duplicates silently deduplicated."
+    },
+    {
+      "id": "q-042",
+      "query": "Pourquoi le batching Vulkan `seqs=4` et `seqs=8` a-t-il régressé sur AMD RX 6800 avec `jina-v5-nano` ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-036": 2
+      },
+      "rationale": "llama.cpp O(n_tokens^2) non-causal attention mask; production GPU_TUNING stays seqs=1."
+    },
+    {
+      "id": "q-043",
+      "query": "Comment `embed-cache.db` isole les vecteurs entre modèles et quelle est sa limite de taille ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-037": 2,
+        "mem-038": 1
+      },
+      "rationale": "Bounded 250k entries / 256 MiB WAL SQLite cache keyed by (model_sha256, content_key, recipe, dim)."
+    },
+    {
+      "id": "q-044",
+      "query": "Quelle variable d'environnement coupe le cache global d'embeddings (`embed-cache.db`) pendant les tests ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-039": 2
+      },
+      "rationale": "FOOTNOTE_EMBED_CACHE=0 disables global cache; cargo test also skips shared state by default."
+    },
+    {
+      "id": "q-045",
+      "query": "Pourquoi `Cargo.toml` force `opt-level = 3` sur `sha2` et `tokenizers` dans `[profile.dev]` ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-043": 2
+      },
+      "rationale": "Avoids ~1.6 s overhead per model load during tests."
+    },
+    {
+      "id": "q-046",
+      "query": "Quels feature flags Cargo activent `llama.cpp` et le module Vulkan (`ggml-vulkan.dll`) ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-044": 2,
+        "mem-035": 1
+      },
+      "rationale": "--features gpu-module and --features vulkan (requiring Vulkan SDK glslc)."
+    },
+    {
+      "id": "q-047",
+      "query": "Que fait le toggle GPU du launcher après avoir téléchargé `ggml-vulkan.dll` ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-045": 2,
+        "mem-035": 1
+      },
+      "rationale": "Verifies SHA-256 checksum and restarts background worker."
+    },
+    {
+      "id": "q-048",
+      "query": "Quels réglages `[profile.release]` (`opt-level`, `lto`, `strip`) expliquent la réduction de 13,9 % sur `footnote.exe` ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-046": 2
+      },
+      "rationale": "opt-level='z', lto='thin', codegen-units=1, strip='symbols'."
+    },
+    {
+      "id": "q-049",
+      "query": "Comment éviter les erreurs `sccache` (`0xfffffffe` ou `os error 10054`) et la limite 32 Ko sur Windows avec Cargo ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-047": 2
+      },
+      "rationale": "Set CARGO_TARGET_DIR to short path like D:\\t\\... and unset RUSTC_WRAPPER if sccache fails."
+    },
+    {
+      "id": "q-050",
+      "query": "Pourquoi `git push` depuis un worktree déclenche `.githooks/pre-push` sur le mauvais dépôt et comment le contourner proprement ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-048": 2
+      },
+      "rationale": "pre-push runs scripts/check.sh in D:\\Projets\\Footnote; run checks in worktree then push with FOOTNOTE_SKIP_CHECK=1."
+    },
+    {
+      "id": "q-051",
+      "query": "Comment isoler les tests et scripts d'éval pour ne jamais écrire dans `%LOCALAPPDATA%\\footnote` ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-051": 2
+      },
+      "rationale": "Always point FOOTNOTE_STATE_DIR and --db to temporary directories."
+    },
+    {
+      "id": "q-052",
+      "query": "Quelles précautions respecter vis-à-vis du processus `footnote.exe mcp` et de `%LOCALAPPDATA%\\Programs\\footnote` ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-052": 2
+      },
+      "rationale": "Never kill running footnote.exe mcp or touch %LOCALAPPDATA%\\Programs\\footnote."
+    },
+    {
+      "id": "q-053",
+      "query": "Quelle variable d'environnement empêche tout accès réseau live (`live fetch`) lors des appels MCP hors-ligne ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-055": 2
+      },
+      "rationale": "FOOTNOTE_NO_LIVE_FETCH=1 blocks live fetch in offline MCP runs."
+    },
+    {
+      "id": "q-054",
+      "query": "À quoi sert le flag `--resident` sur `footnote memory-recall` ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-056": 2
+      },
+      "rationale": "Routes memory recall over IPC to resident daemon to avoid ~2.3 s cold ONNX model load."
+    },
+    {
+      "id": "q-055",
+      "query": "Comment évite-t-on `SQLITE_BUSY` lors d'écritures concurrentes dans les bases SQLite en mode WAL ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-057": 2
+      },
+      "rationale": "WAL mode + synchronous=NORMAL + busy_timeout=5s + BEGIN IMMEDIATE write transactions."
+    },
+    {
+      "id": "q-056",
+      "query": "Quelles crates Rust composent l'extracteur Office `native-office-v1` (LIB-44) ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-068": 2,
+        "mem-059": 1
+      },
+      "rationale": "zip, quick-xml, and calamine (all MIT)."
+    },
+    {
+      "id": "q-057",
+      "query": "Comment le crawler de docs gère-t-il `robots.txt`, la conversion HTML et la concurrence par domaine (`crawl-hosts.json`) ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-063": 2
+      },
+      "rationale": "Uses texting_robots, html-to-markdown-rs, and stores per-host concurrency in crawl-hosts.json."
+    },
+    {
+      "id": "q-058",
+      "query": "Quelle primitive cryptographique et quelle crate vérifient les signatures dans `src/bundle.rs` ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-067": 2
+      },
+      "rationale": "Ed25519 via ring in src/bundle.rs."
+    },
+    {
+      "id": "q-059",
+      "query": "Quel a été l'impact de la règle `field_type` (COD-12) sur le rappel TypeScript et Python dans le graphe de code ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-071": 2
+      },
+      "rationale": "+54 Python links, +80 TypeScript links, 0 conflicts, TS analyzed recall 0.609 -> 0.622."
+    },
+    {
+      "id": "q-060",
+      "query": "Quelles crates inspirées de ripgrep gèrent le parcours `.gitignore` et le grep SIMD dans Footnote ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-074": 2
+      },
+      "rationale": "ignore, grep-searcher, and grep-regex."
+    },
+    {
+      "id": "q-061",
+      "query": "Comment `memory_anchors` normalise-t-il les chemins de fichiers et les symboles ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-075": 2
+      },
+      "rationale": "Repository-relative paths with `/` separators plus symbols."
+    },
+    {
+      "id": "q-062",
+      "query": "Comment `src/usage.rs` lit-il les sessions DeepSeek Harness compressées ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-076": 2
+      },
+      "rationale": "Uses zstd already in tree via tantivy."
+    },
+    {
+      "id": "q-063",
+      "query": "Pourquoi `elkjs` (EPL-2.0) est-il présent dans le launcher et quel feature flag active les builds release Tauri ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-079": 2
+      },
+      "rationale": "elkjs handles code-map layout (allowed unmodified EPL-2.0); release uses --features custom-protocol."
+    },
+    {
+      "id": "q-064",
+      "query": "Quels fichiers vérifie `python scripts/third_party.py --check` pour auditer les licences ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-082": 2,
+        "mem-083": 1
+      },
+      "rationale": "Root Cargo.toml, apps/launcher/src-tauri/Cargo.toml, and apps/launcher/package-lock.json."
+    },
+    {
+      "id": "q-065",
+      "query": "Qu'apportent les règles opt-in Lean B (T1) sur les tokens de sortie et la durée d'exécution ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-088": 2
+      },
+      "rationale": "Output tokens 20-34% lower, runs 15-22% faster on Opus pilot."
+    },
+    {
+      "id": "q-066",
+      "query": "Pourquoi les benchmarks BEIR (`SciFact` et `NFCorpus`) du 25 novembre gardent-ils les chiffres du 14 novembre ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-094": 2
+      },
+      "rationale": "Upstream BEIR host timed out (curl exit 28 / WinError 10060)."
+    },
+    {
+      "id": "q-067",
+      "query": "Quelles revendications sont interdites dans la section Do-Not-Quote de `BENCHMARKS.md` ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-096": 2,
+        "mem-065": 1
+      },
+      "rationale": "Grade N claims L9, L10, L11, M3, M5, C5, T3, T6, T7, and L7 framed as better."
+    },
+    {
+      "id": "q-068",
+      "query": "Quelles limites impose `scripts/check_repo_hygiene.py --strict` sur `bench/` et `docs/` ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-097": 2,
+        "mem-098": 1
+      },
+      "rationale": "<= 15 tracked files in bench/, no .jsonl/.gz, no dated *-202x-*.md, no *_trial/*_replay.py, no docs/research or docs/roadmap."
+    },
+    {
+      "id": "q-069",
+      "query": "Que vérifie `python scripts/check-commits.py origin/main` sur les messages de commit et titres de PR ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-099": 2
+      },
+      "rationale": "Conventional Commits type(scope): subject at most 72 characters."
+    },
+    {
+      "id": "q-070",
+      "query": "Quel pied de page obligatoire doit apparaître dans chaque PR d'agent selon `.github/AGENT-SIGNATURES.md` ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-100": 2
+      },
+      "rationale": "Official agent signature footer with logo and exact model name."
+    },
+    {
+      "id": "q-071",
+      "query": "Quels réglages d'édition Rust, resolver et `rust-version` sont fixés dans le `[workspace]` de `Cargo.toml` ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-104": 2
+      },
+      "rationale": "edition 2024, resolver 3, rust-version 1.100, single workspace.dependencies version (ADR 0001)."
+    },
+    {
+      "id": "q-072",
+      "query": "Quelles signatures d'erreurs (`EADDRINUSE`, `SQLITE_BUSY`, échecs pytest/cargo) extrait automatiquement `crates/memory` ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-105": 2,
+        "mem-106": 1
+      },
+      "rationale": "Extracts POSIX/Node/SQLite runtime error codes and failing test names."
+    },
+    {
+      "id": "q-073",
+      "query": "Comment `bench/run.py` garantit-il dans les reçus qu'une mesure n'a pas été faite sur un arbre sale ou un autre SQLite ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-111": 2,
+        "mem-091": 1
+      },
+      "rationale": "Records git dirty flag and bundled SQLite version in every receipt."
+    },
+    {
+      "id": "q-074",
+      "query": "Qu'est-ce qui a changé dans le launcher avec le mode `docked mini` (#691) ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-080": 2
+      },
+      "rationale": "Object cards, quiet header, and docked mini mode introduced in #691."
+    },
+    {
+      "id": "q-075",
+      "query": "Quelle commande Rust complète (`cargo fmt`, `cargo clippy`) doit passer avant chaque push ?",
+      "project": "footnote",
+      "category": "fr_en_code_switch",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-101": 2
+      },
+      "rationale": "cargo fmt --all --check and cargo clippy --locked --workspace --all-targets -- -D warnings."
+    },
+    {
+      "id": "q-076",
+      "query": "Pourquoi a-t-on remplacé la recherche plein texte de SQLite par un autre moteur sur les gros volumes d'un million de fragments ?",
+      "project": "footnote",
+      "category": "fr_cross_lingual_en_mem",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-002": 2,
+        "mem-001": 1
+      },
+      "rationale": "EN memory: Tantivy 3.0 ms p50 vs SQLite FTS5 422.8 ms at 1M chunks."
+    },
+    {
+      "id": "q-077",
+      "query": "Comment se répare l'index lexical s'il disparaît du disque ou prend du retard par rapport à la base principale ?",
+      "project": "footnote",
+      "category": "fr_cross_lingual_en_mem",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-003": 2
+      },
+      "rationale": "EN memory: Tantivy is derived data rebuilt from SQLite on missing or generation mismatch."
+    },
+    {
+      "id": "q-078",
+      "query": "Quel gain de vitesse apporte l'accélération vectorielle du processeur sur le produit scalaire des vecteurs quantifiés en 8 bits ?",
+      "project": "footnote",
+      "category": "fr_cross_lingual_en_mem",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-006": 2
+      },
+      "rationale": "EN memory: Runtime-dispatched AVX2 dot_i8 speeds up Dense::scan 2.78x (384d) and 3.33x (768d)."
+    },
+    {
+      "id": "q-079",
+      "query": "Pourquoi le centrage de moyenne par langue sur les index bilingues a-t-il été abandonné ?",
+      "project": "footnote",
+      "category": "fr_cross_lingual_en_mem",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-010": 2
+      },
+      "rationale": "EN memory: Per-language mean centering hurt mix-fr-en hybrid nDCG@10 (0.5635 vs 0.5661)."
+    },
+    {
+      "id": "q-080",
+      "query": "Pourquoi aucun modèle de réordonnancement neuronal n'est activé par défaut dans le chemin interactif ?",
+      "project": "footnote",
+      "category": "fr_cross_lingual_en_mem",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-011": 2
+      },
+      "rationale": "EN memory: Cross-encoder rerankers (~1.4 s CPU or negative on Alloprof) failed latency rule."
+    },
+    {
+      "id": "q-081",
+      "query": "Combien de mémoire vive libère le déchargement des modèles dans le démon après une recherche sur 24 corpus ?",
+      "project": "footnote",
+      "category": "fr_cross_lingual_en_mem",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-016": 2
+      },
+      "rationale": "EN memory: unload() drops resident daemon RAM from 137 MB to 26 MB; 24-corpus warm recall is 100 ms."
+    },
+    {
+      "id": "q-082",
+      "query": "Quels sont les scores officiels de rappel sur les 500 questions du jeu d'évaluation de mémoire longue en anglais ?",
+      "project": "footnote",
+      "category": "fr_cross_lingual_en_mem",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-017": 2
+      },
+      "rationale": "EN memory: LongMemEval-S 500 questions: 0.978 any@5, 0.910 all@5, 0.992 any@10, 0.941 nDCG@10."
+    },
+    {
+      "id": "q-083",
+      "query": "Quels signaux supplémentaires sont ajoutés au score de fusion lors du rappel pour favoriser les correctifs et souvenirs verrouillés ?",
+      "project": "footnote",
+      "category": "fr_cross_lingual_en_mem",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-020": 2
+      },
+      "rationale": "EN memory: Unified activation adds soft tag boosts, bi-temporal decay, and locked/error-fix priors."
+    },
+    {
+      "id": "q-084",
+      "query": "Les souvenirs privés ou préférences globales proposés par un agent sont-ils immédiatement visibles avant validation humaine ?",
+      "project": "footnote",
+      "category": "fr_cross_lingual_en_mem",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-023": 2
+      },
+      "rationale": "EN memory: Agent-proposed personal/global preferences stay pending approval and excluded from PUBLIC_MEMORY."
+    },
+    {
+      "id": "q-085",
+      "query": "Peut-on stocker des souvenirs d'agent dans la même base SQLite que des fichiers de documentation indexés ?",
+      "project": "footnote",
+      "category": "fr_cross_lingual_en_mem",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-026": 2
+      },
+      "rationale": "EN memory: Corpus and memory databases never mix; remember() refuses file DBs and index() refuses memory DBs."
+    },
+    {
+      "id": "q-086",
+      "query": "Comment limite-t-on la taille des requêtes SQL d'hydratation par lots pendant le rappel mémoire ?",
+      "project": "footnote",
+      "category": "fr_cross_lingual_en_mem",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-029": 2
+      },
+      "rationale": "EN memory: Chunk SQLite IN-clause hydration at 200 IDs and batch tag/origin lookups."
+    },
+    {
+      "id": "q-087",
+      "query": "Quelle taille maximale en octets injectent les rappels contextuels lors d'une modification de fichier ou d'une commande en échec ?",
+      "project": "footnote",
+      "category": "fr_cross_lingual_en_mem",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-031": 2
+      },
+      "rationale": "EN memory: Tool-moment hooks inject 295 B on file edits, 195 B on failed commands, 215 B on issue creation, 0 B on repeats."
+    },
+    {
+      "id": "q-088",
+      "query": "Comment le cache global de vecteurs protège-t-il la confidentialité des données privées et détecte-t-il les lignes corrompues ?",
+      "project": "footnote",
+      "category": "fr_cross_lingual_en_mem",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-038": 2
+      },
+      "rationale": "EN memory: Excludes personal scope/encrypted DBs; validates norm and 8-byte SHA-256 checksum, purging corrupt rows."
+    },
+    {
+      "id": "q-089",
+      "query": "Comment évite-t-on de verrouiller SQLite en écriture quand une base est déjà propre et qu'il n'y a rien à ré-encoder ?",
+      "project": "footnote",
+      "category": "fr_cross_lingual_en_mem",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-041": 2
+      },
+      "rationale": "EN memory: Lock-free semantic::needs_rebuild (0.647 ms, 0 write locks) and query ONNX session reuse."
+    },
+    {
+      "id": "q-090",
+      "query": "Pourquoi la bibliothèque d'expressions régulières en C a-t-elle été remplacée dans le tokenizer sur Windows ?",
+      "project": "footnote",
+      "category": "fr_cross_lingual_en_mem",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-042": 2
+      },
+      "rationale": "EN memory: Pure-Rust fancy-regex replaces C Oniguruma with identical token IDs/offsets."
+    },
+    {
+      "id": "q-091",
+      "query": "Comment la latence du crochet de soumission de prompt sous Windows a-t-elle été divisée par trois sans lancer de sous-processus git ?",
+      "project": "footnote",
+      "category": "fr_cross_lingual_en_mem",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-049": 2
+      },
+      "rationale": "EN memory: Pure-Rust .git/worktree reader + pipelined daemon handshake cut p50 from 52.7 ms to 16.41 ms with 0 git.exe spawns."
+    },
+    {
+      "id": "q-092",
+      "query": "Comment le tuyau nommé Windows du démon empêche-t-il d'autres utilisateurs locaux de s'y connecter ?",
+      "project": "footnote",
+      "category": "fr_cross_lingual_en_mem",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-050": 2
+      },
+      "rationale": "EN memory: Owner-only SDDL wide-string security descriptor on named pipe."
+    },
+    {
+      "id": "q-093",
+      "query": "Pourquoi ne faut-il jamais nommer un dossier de corpus de benchmark en commençant par un point ?",
+      "project": "footnote",
+      "category": "fr_cross_lingual_en_mem",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-058": 2
+      },
+      "rationale": "EN memory: File indexer silently skips dot-folders."
+    },
+    {
+      "id": "q-094",
+      "query": "Quelles performances atteint le nouvel extracteur bureautique sans Python pour Word, PowerPoint et Excel ?",
+      "project": "footnote",
+      "category": "fr_cross_lingual_en_mem",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-059": 2
+      },
+      "rationale": "EN memory: native-office-v1 achieves 1.0000 token recall, 0 U+FFFD, 0.02 ms p50, 0 Python subprocesses."
+    },
+    {
+      "id": "q-095",
+      "query": "Combien de secondes faut-il en ingestion continue pour pouvoir chercher par mots-clés dans une nouvelle documentation ?",
+      "project": "footnote",
+      "category": "fr_cross_lingual_en_mem",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-064": 2
+      },
+      "rationale": "EN memory: Streaming ingest makes first library keyword-searchable in 5.9 s (all 8 in 44.1 s), full embed 567.5 s."
+    },
+    {
+      "id": "q-096",
+      "query": "Quelles sont les deux seules opérations autorisées à effectuer des appels réseau dans tout le produit ?",
+      "project": "footnote",
+      "category": "fr_cross_lingual_en_mem",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-066": 2
+      },
+      "rationale": "EN memory: Docs crawler and explicit model downloads are the only ureq network paths."
+    },
+    {
+      "id": "q-097",
+      "query": "Quels sont la précision et le rappel du graphe de code sur des projets Java par rapport au compilateur ?",
+      "project": "footnote",
+      "category": "fr_cross_lingual_en_mem",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-072": 2
+      },
+      "rationale": "EN memory: Java (gson, jsoup, commons-lang) vs javac: 1.00 precision, 0.70-0.85 recall."
+    },
+    {
+      "id": "q-098",
+      "query": "Quelle économie de bande passante obtient l'enveloppe de commandes en conservant tous les marqueurs d'erreur ?",
+      "project": "footnote",
+      "category": "fr_cross_lingual_en_mem",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-085": 2
+      },
+      "rationale": "EN memory: footnote run achieves 100% failure-marker recall (99/99), saving 22.5% to 88.8% bytes."
+    },
+    {
+      "id": "q-099",
+      "query": "Quel seuil de similarité sémantique permet au routeur de compétences d'atteindre 94,4 % de bonnes suggestions sans faux positifs ?",
+      "project": "footnote",
+      "category": "fr_cross_lingual_en_mem",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-086": 2
+      },
+      "rationale": "EN memory: extract_task_query + dense_cosine >= 0.65 reaches 94.4% right, 2.8% wrong, 0.0% plain-prompt."
+    },
+    {
+      "id": "q-100",
+      "query": "Comment le lecteur de journaux d'erreurs évite-t-il de ralentir les crochets quand une sortie de test est énorme ?",
+      "project": "footnote",
+      "category": "fr_cross_lingual_en_mem",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-106": 2
+      },
+      "rationale": "EN memory: Caps error scan at 65,536 bytes (16 KiB head + 48 KiB tail)."
+    },
+    {
+      "id": "q-101",
+      "query": "Résume toute l'architecture GPU Vulkan retenue : distribution de `ggml-vulkan.dll`, comportement du launcher et pourquoi `seqs=1` reste en prod.",
+      "project": "footnote",
+      "category": "fr_en_multi_hop",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-035": 2,
+        "mem-036": 2,
+        "mem-045": 1
+      },
+      "rationale": "Needs GPU loader asset decision, RX 6800 seqs=4 dead end, and launcher SHA-256 + restart."
+    },
+    {
+      "id": "q-102",
+      "query": "Comment fonctionne l'indexation hybride complète de Footnote : moteur lexical, paire d'embeddings par défaut et formule de fusion ?",
+      "project": "footnote",
+      "category": "fr_en_multi_hop",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-001": 2,
+        "mem-004": 2,
+        "mem-005": 2
+      },
+      "rationale": "Needs Tantivy lexical engine, bekko-a8m+gte-small default pair, and z-score alpha=0.55 fusion."
+    },
+    {
+      "id": "q-103",
+      "query": "Quelles optimisations SIMD et multi-thread accélèrent `Dense::scan` sur x86_64 et ARM64 ?",
+      "project": "footnote",
+      "category": "fr_en_multi_hop",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-006": 2,
+        "mem-007": 2,
+        "mem-008": 1
+      },
+      "rationale": "Needs AVX2 dot_i8, PARALLEL_SCAN_THRESHOLD/SCAN_LIMIT, and ARM64 NEON intrinsics."
+    },
+    {
+      "id": "q-104",
+      "query": "Explique tout le cycle de protection du scope `personal` : chiffrement Windows, approbation manuelle et exclusion du pack de démarrage.",
+      "project": "footnote",
+      "category": "fr_en_multi_hop",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-022": 2,
+        "mem-023": 2,
+        "mem-018": 1
+      },
+      "rationale": "Needs DPAPI/BIP39 encryption, pending user approval, and startup pack exclusion."
+    },
+    {
+      "id": "q-105",
+      "query": "Comment le cache global `embed-cache.db` garantit à la fois l'isolation par modèle, la sécurité des données privées et la désactivation dans les tests ?",
+      "project": "footnote",
+      "category": "fr_en_multi_hop",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-037": 2,
+        "mem-038": 2,
+        "mem-039": 1
+      },
+      "rationale": "Needs cache key isolation, privacy/checksum rules, and FOOTNOTE_EMBED_CACHE=0."
+    },
+    {
+      "id": "q-106",
+      "query": "Quelles règles d'hygiène et de qualité bloquent un push ou une PR sur `bobcat88/footnote` ?",
+      "project": "footnote",
+      "category": "fr_en_multi_hop",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-097": 2,
+        "mem-099": 2,
+        "mem-101": 1
+      },
+      "rationale": "Needs check_repo_hygiene.py --strict, check-commits.py <=72 chars, and fmt/clippy."
+    },
+    {
+      "id": "q-107",
+      "query": "Quelles règles gouvernent l'isolation des tests et la sécurité des processus sur un poste Windows de développement ?",
+      "project": "footnote",
+      "category": "fr_en_multi_hop",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-051": 2,
+        "mem-052": 2,
+        "mem-047": 1
+      },
+      "rationale": "Needs temp FOOTNOTE_STATE_DIR, never kill footnote.exe mcp, and CARGO_TARGET_DIR/sccache."
+    },
+    {
+      "id": "q-108",
+      "query": "Que mesure l'étude de réutilisation de chunks `DOC-20` sur Sphinx versus React 18->19 ?",
+      "project": "footnote",
+      "category": "fr_en_multi_hop",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-061": 2,
+        "mem-062": 2
+      },
+      "rationale": "Needs 30.25% overall / 44.21% Sphinx reuse and 1.91% React HTML->MDX drop."
+    },
+    {
+      "id": "q-109",
+      "query": "Quel est l'état actuel de l'extraction de documents bureautiques vs PDF et avec quelles crates ?",
+      "project": "footnote",
+      "category": "fr_en_multi_hop",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-059": 2,
+        "mem-060": 2,
+        "mem-068": 1
+      },
+      "rationale": "Needs native-office-v1 stats, PDF pypdfium2/rapidocr rule, and zip/quick-xml/calamine crates."
+    },
+    {
+      "id": "q-110",
+      "query": "Quels mécanismes réduisent la mémoire RAM du launcher Tauri en mode tray et lors de la fermeture de fenêtre ?",
+      "project": "footnote",
+      "category": "fr_en_multi_hop",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-077": 2,
+        "mem-078": 2
+      },
+      "rationale": "Needs --tray 11.43 MB (0 WebView2) and close-to-tray 27.42 MB + 265 ms reopen."
+    },
+    {
+      "id": "q-111",
+      "query": "Comment s'articulent le scoring d'activation unifié et la propagation associative 1-hop PPR dans `crates/memory` ?",
+      "project": "footnote",
+      "category": "fr_en_multi_hop",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-020": 2,
+        "mem-019": 2
+      },
+      "rationale": "Needs activation priors/decay (#667) and 1-hop PPR alpha=0.35 (#668)."
+    },
+    {
+      "id": "q-112",
+      "query": "Comment fonctionnent les ancres de code en mémoire : création automatique, normalisation, backfill et nettoyage des ancres obsolètes ?",
+      "project": "footnote",
+      "category": "fr_en_multi_hop",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-075": 2,
+        "mem-025": 2,
+        "mem-110": 1
+      },
+      "rationale": "Needs anchor normalization, backfill_anchors(), and sweep_stale_anchors/reanchor."
+    },
+    {
+      "id": "q-113",
+      "query": "Quels garde-fous de protocole garantissent la reproductibilité et la significativité statistique des benchmarks Footnote ?",
+      "project": "footnote",
+      "category": "fr_en_multi_hop",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-091": 2,
+        "mem-095": 2,
+        "mem-107": 1
+      },
+      "rationale": "Needs immutable receipts + determinism check, paired bootstrap compare.py, and SHA-256 dataset lock."
+    },
+    {
+      "id": "q-114",
+      "query": "Quels bugs historiques du harnais de benchmark ont mené à la vérification d'appartenance au corpus, au clipping 500 octets et à l'interdiction des dossiers cachés ?",
+      "project": "footnote",
+      "category": "fr_en_multi_hop",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-092": 2,
+        "mem-093": 2,
+        "mem-058": 1
+      },
+      "rationale": "Needs stale-connection corpus ID assertion, 500-byte query clip, and no dot-folder rule."
+    },
+    {
+      "id": "q-115",
+      "query": "Quelles précautions prendre pour citer honnêtement les chiffres du graphe de code (C1/C2/C4/C6) ?",
+      "project": "footnote",
+      "category": "fr_en_multi_hop",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-069": 2,
+        "mem-070": 2,
+        "mem-073": 1
+      },
+      "rationale": "Needs conflict rates C1/C2, distinction from C6 analyzed precision, and C4 n=1 caveat."
+    },
+    {
+      "id": "q-116",
+      "query": "Comment sont gérées les limites de taille et la troncature lors de l'extraction de signatures d'erreurs dans `crates/memory` ?",
+      "project": "footnote",
+      "category": "fr_en_multi_hop",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-105": 2,
+        "mem-106": 2
+      },
+      "rationale": "Needs error-code/test extraction and 65,536-byte head+tail cap."
+    },
+    {
+      "id": "q-117",
+      "query": "Quelles optimisations de compilation Rust dans `Cargo.toml` accélèrent à la fois les tests dev et réduisent la taille du binaire release ?",
+      "project": "footnote",
+      "category": "fr_en_multi_hop",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-043": 2,
+        "mem-046": 2,
+        "mem-042": 1
+      },
+      "rationale": "Needs dev opt-level=3 for sha2/tokenizers, release opt-level='z'/thin LTO, and fancy-regex."
+    },
+    {
+      "id": "q-118",
+      "query": "Comment le routage de scope évite-t-il les collisions de noms réservés et range-t-il les souvenirs spécifiques au projet ?",
+      "project": "footnote",
+      "category": "fr_en_multi_hop",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-024": 2,
+        "mem-108": 2
+      },
+      "rationale": "Needs save-time scope routing (#692) and repo:<name> prefixing for reserved names."
+    },
+    {
+      "id": "q-119",
+      "query": "Quelles sont les règles de gouvernance des PR d'agents : signature obligatoire, pas d'auto-merge et séparation Footnote Enterprise ?",
+      "project": "footnote",
+      "category": "fr_en_multi_hop",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-100": 2,
+        "mem-112": 2,
+        "mem-084": 1
+      },
+      "rationale": "Needs AGENT-SIGNATURES footer, no self-merge, and Footnote One vs Enterprise boundary."
+    },
+    {
+      "id": "q-120",
+      "query": "Quels résultats sur les hooks et le daemon expliquent la réactivité en session : latence Windows, mode `--resident` et pack compact ?",
+      "project": "footnote",
+      "category": "fr_en_multi_hop",
+      "expect_abstain": false,
+      "relevant": {
+        "mem-049": 2,
+        "mem-056": 2,
+        "mem-018": 1
+      },
+      "rationale": "Needs 16.41 ms Windows hook p50, --resident daemon IPC, and compact 810 B startup pack."
+    },
+    {
+      "id": "q-121",
+      "query": "Quelle version de DirectML ou TensorRT est activée pour accélérer ONNX Runtime sur GPU NVIDIA dans Footnote ?",
+      "project": "footnote",
+      "category": "abstention_oov",
+      "expect_abstain": true,
+      "relevant": {},
+      "rationale": "Lexical trap: ONNX and GPU exist, but DirectML/TensorRT NVIDIA config is never stored."
+    },
+    {
+      "id": "q-122",
+      "query": "Comment est configurée la réplication continue Litestream de la base SQLite vers un bucket Cloudflare R2 ?",
+      "project": "footnote",
+      "category": "abstention_oov",
+      "expect_abstain": true,
+      "relevant": {},
+      "rationale": "Lexical trap: SQLite exists, but Litestream/R2 replication is absent from memory."
+    },
+    {
+      "id": "q-123",
+      "query": "Quel plugin Tauri gère les notifications push APNs et le trousseau Keychain sur macOS ?",
+      "project": "footnote",
+      "category": "abstention_oov",
+      "expect_abstain": true,
+      "relevant": {},
+      "rationale": "Lexical trap: Tauri/launcher/keystore exist, but macOS APNs/Keychain plugin is absent."
+    },
+    {
+      "id": "q-124",
+      "query": "Quelle est la durée d'expiration des jetons JWT RS256 et le endpoint JWKS du serveur MCP distant en HTTPS ?",
+      "project": "footnote",
+      "category": "abstention_oov",
+      "expect_abstain": true,
+      "relevant": {},
+      "rationale": "Lexical trap: MCP and security exist, but remote HTTPS MCP JWT/JWKS does not exist."
+    },
+    {
+      "id": "q-125",
+      "query": "Quel port TCP écoute le sidecar ChromaDB ou le cluster Qdrant distribué pour les vecteurs de Footnote ?",
+      "project": "footnote",
+      "category": "abstention_oov",
+      "expect_abstain": true,
+      "relevant": {},
+      "rationale": "Lexical trap: vector search exists, but ChromaDB/Qdrant server ports do not exist in Footnote."
+    },
+    {
+      "id": "q-126",
+      "query": "Comment configurer le filtre de synonymes français Snowball dans Elasticsearch pour l'indexation des corpus ?",
+      "project": "footnote",
+      "category": "abstention_oov",
+      "expect_abstain": true,
+      "relevant": {},
+      "rationale": "Lexical trap: French indexing exists, but Elasticsearch is not part of Footnote."
+    },
+    {
+      "id": "q-127",
+      "query": "Quel drapeau Cargo active la compilation WebAssembly (`wasm32-unknown-unknown`) du moteur Tantivy dans le navigateur ?",
+      "project": "footnote",
+      "category": "abstention_oov",
+      "expect_abstain": true,
+      "relevant": {},
+      "rationale": "Lexical trap: Cargo/Tantivy exist, but browser WASM build is absent."
+    },
+    {
+      "id": "q-128",
+      "query": "Comment régler la compression Brotli niveau 11 des réponses JSON-RPC sur le proxy Nginx devant le daemon ?",
+      "project": "footnote",
+      "category": "abstention_oov",
+      "expect_abstain": true,
+      "relevant": {},
+      "rationale": "Lexical trap: JSON-RPC and daemon exist, but Nginx Brotli proxy does not exist."
+    },
+    {
+      "id": "q-129",
+      "query": "Quel moteur OCR Tesseract 5 avec modèle `fra.traineddata` remplace le pipeline PDF sous Linux ?",
+      "project": "footnote",
+      "category": "abstention_oov",
+      "expect_abstain": true,
+      "relevant": {},
+      "rationale": "Lexical trap: PDF OCR exists (rapidocr), but Tesseract 5 fra.traineddata is not stored."
+    },
+    {
+      "id": "q-130",
+      "query": "Quel benchmark LoCoMo en allemand ou en japonais a été gelé dans `bench/datasets.lock.json` ?",
+      "project": "footnote",
+      "category": "abstention_oov",
+      "expect_abstain": true,
+      "relevant": {},
+      "rationale": "Lexical trap: bench/datasets.lock.json exists, but German/Japanese LoCoMo is absent."
+    },
+    {
+      "id": "q-131",
+      "query": "Comment configurer les entitlements App Group d'un widget SwiftUI Lock Screen sur iOS 19 ?",
+      "project": "footnote",
+      "category": "abstention_oov",
+      "expect_abstain": true,
+      "relevant": {},
+      "rationale": "Out-of-domain iOS/SwiftUI topic absent from memory."
+    },
+    {
+      "id": "q-132",
+      "query": "Quelle directive Apollo Federation `@key` résout les entités utilisateur entre deux subgraphs GraphQL ?",
+      "project": "footnote",
+      "category": "abstention_oov",
+      "expect_abstain": true,
+      "relevant": {},
+      "rationale": "Out-of-domain GraphQL Apollo Federation topic absent from memory."
+    },
+    {
+      "id": "q-133",
+      "query": "Comment éviter que ProGuard/R8 sur Android ne supprime les classes sérialisées par Kotlinx Serialization ?",
+      "project": "footnote",
+      "category": "abstention_oov",
+      "expect_abstain": true,
+      "relevant": {},
+      "rationale": "Out-of-domain Android/Kotlin topic absent from memory."
+    },
+    {
+      "id": "q-134",
+      "query": "Quel TTL et quelle dead-letter exchange RabbitMQ sont configurés pour les retries de mails transactionnels ?",
+      "project": "footnote",
+      "category": "abstention_oov",
+      "expect_abstain": true,
+      "relevant": {},
+      "rationale": "Out-of-domain RabbitMQ topic absent from memory."
+    },
+    {
+      "id": "q-135",
+      "query": "Comment régler le seuil `maxDiffPixelRatio` des snapshots visuels Playwright en CI sur Ubuntu ?",
+      "project": "footnote",
+      "category": "abstention_oov",
+      "expect_abstain": true,
+      "relevant": {},
+      "rationale": "Out-of-domain Playwright visual diff topic absent from memory."
+    },
+    {
+      "id": "q-136",
+      "query": "Quelle commande `prisma migrate dev` crée la shadow database sur Azure Database for MySQL ?",
+      "project": "footnote",
+      "category": "abstention_oov",
+      "expect_abstain": true,
+      "relevant": {},
+      "rationale": "Out-of-domain Prisma/MySQL topic absent from memory."
+    },
+    {
+      "id": "q-137",
+      "query": "Comment configurer un canal WireGuard site-à-site avec MTU 1280 derrière un double NAT IPv4 ?",
+      "project": "footnote",
+      "category": "abstention_oov",
+      "expect_abstain": true,
+      "relevant": {},
+      "rationale": "Out-of-domain WireGuard networking topic absent from memory."
+    },
+    {
+      "id": "q-138",
+      "query": "Quel shader WGSL calcule l'anti-aliasing FXAA dans notre moteur de rendu WebGPU 3D ?",
+      "project": "footnote",
+      "category": "abstention_oov",
+      "expect_abstain": true,
+      "relevant": {},
+      "rationale": "Out-of-domain WebGPU/WGSL shader topic absent from memory."
+    },
+    {
+      "id": "q-139",
+      "query": "Comment configurer les politiques Row-Level Security Supabase pour un schéma multi-tenant B2B ?",
+      "project": "footnote",
+      "category": "abstention_oov",
+      "expect_abstain": true,
+      "relevant": {},
+      "rationale": "Out-of-domain Supabase RLS topic absent from memory."
+    },
+    {
+      "id": "q-140",
+      "query": "Quelle règle ESLint interdit l'appel à `useEffect` sans tableau de dépendances dans l'app React Native Expo ?",
+      "project": "footnote",
+      "category": "abstention_oov",
+      "expect_abstain": true,
+      "relevant": {},
+      "rationale": "Out-of-domain React Native Expo/ESLint topic absent from memory."
+    },
+    {
+      "id": "q-141",
+      "query": "Quelle est l'URL du miroir npm interne Nexus utilisé en CI pour installer les paquets ?",
+      "project": "footnote",
+      "category": "abstention_wrong_scope",
+      "expect_abstain": true,
+      "relevant": {},
+      "rationale": "Exists only in scope `northwind` (mem-nw-001), must abstain under `footnote`."
+    },
+    {
+      "id": "q-142",
+      "query": "Quels paramètres HNSW (`m`, `ef_construction`, dimensions) utilise l'index `pgvector` des factures PostgreSQL ?",
+      "project": "footnote",
+      "category": "abstention_wrong_scope",
+      "expect_abstain": true,
+      "relevant": {},
+      "rationale": "Exists only in scope `northwind` (mem-nw-002), must abstain under `footnote`."
+    },
+    {
+      "id": "q-143",
+      "query": "À quelle heure UTC tourne l'export de factures Celery Beat adossé à Redis Sentinel ?",
+      "project": "footnote",
+      "category": "abstention_wrong_scope",
+      "expect_abstain": true,
+      "relevant": {},
+      "rationale": "Exists only in scope `northwind` (mem-nw-003), must abstain under `footnote`."
+    },
+    {
+      "id": "q-144",
+      "query": "Quelle est la durée d'expiration des access tokens OAuth2 PKCE et la rotation des refresh tokens ?",
+      "project": "footnote",
+      "category": "abstention_wrong_scope",
+      "expect_abstain": true,
+      "relevant": {},
+      "rationale": "Exists only in scope `northwind` (mem-nw-004), must abstain under `footnote`."
+    },
+    {
+      "id": "q-145",
+      "query": "Combien de workers Uvicorn lance Gunicorn pour la passerelle de facturation FastAPI derrière Envoy ?",
+      "project": "footnote",
+      "category": "abstention_wrong_scope",
+      "expect_abstain": true,
+      "relevant": {},
+      "rationale": "Exists only in scope `northwind` (mem-nw-005), must abstain under `footnote`."
+    },
+    {
+      "id": "q-146",
+      "query": "Quel réglage `max_connections` PostgreSQL et quel mode PgBouncer corrigent les timeouts du vendredi soir ?",
+      "project": "footnote",
+      "category": "abstention_wrong_scope",
+      "expect_abstain": true,
+      "relevant": {},
+      "rationale": "Exists only in scope `northwind` (mem-nw-006), must abstain under `footnote`."
+    },
+    {
+      "id": "q-147",
+      "query": "Quel pourcentage CPU déclenche le scale-out du HorizontalPodAutoscaler Kubernetes et quelle fenêtre de stabilisation est configurée ?",
+      "project": "footnote",
+      "category": "abstention_wrong_scope",
+      "expect_abstain": true,
+      "relevant": {},
+      "rationale": "Exists only in scope `atlas` (mem-at-001), must abstain under `footnote`."
+    },
+    {
+      "id": "q-148",
+      "query": "Comment est vérifié l'en-tête `Stripe-Signature` avant publication sur le topic Kafka `billing.webhooks.v2` ?",
+      "project": "footnote",
+      "category": "abstention_wrong_scope",
+      "expect_abstain": true,
+      "relevant": {},
+      "rationale": "Exists only in scope `atlas` (mem-at-002), must abstain under `footnote`."
+    },
+    {
+      "id": "q-149",
+      "query": "Quelle partition et quel TTL de rétention sont appliqués aux tables ClickHouse `ReplacingMergeTree` ?",
+      "project": "footnote",
+      "category": "abstention_wrong_scope",
+      "expect_abstain": true,
+      "relevant": {},
+      "rationale": "Exists only in scope `atlas` (mem-at-003), must abstain under `footnote`."
+    },
+    {
+      "id": "q-150",
+      "query": "Dans quel bucket S3 et quelle table DynamoDB est verrouillé l'état Terraform du déploiement ?",
+      "project": "footnote",
+      "category": "abstention_wrong_scope",
+      "expect_abstain": true,
+      "relevant": {},
+      "rationale": "Exists only in scope `atlas` (mem-at-004), must abstain under `footnote`."
+    }
+  ]
+}

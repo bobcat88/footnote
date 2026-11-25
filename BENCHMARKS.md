@@ -60,7 +60,7 @@ Held-out hybrid `nDCG@10` and latency comparison across Footnote's shipped defau
 
 ---
 
-## 2. Memory (`M1`, `M6`, `MEM-24`, `MEM-25`, `MEM-28`, `MEM-29`, `MEM-30`)
+## 2. Memory (`M1`, `M6`, `MEM-24`, `MEM-25`, `MEM-28`, `MEM-29`, `MEM-30`, `MEM-31`)
 
 | Claim | Grade | Verified measurement | Date | Caveat / Scope |
 |---|---|---|---|---|
@@ -71,6 +71,7 @@ Held-out hybrid `nDCG@10` and latency comparison across Footnote's shipped defau
 | **MEM-28** Startup & tool-moment hooks (#513) | `C` | Compact startup **810 bytes** (3 records, 0 unrelated preferences; down from 3,926 B / 12 records); follow-up recall surfaces all 3 decision analogues (`#268`, `#217`, `#228`); tool-moment hooks inject **295 B** (file edit), **195 B** (failed command), **215 B** (issue create), **0 B** on misses/repeats, **0** `personal` leaks. | 2026-11-25 | Deterministic replay fixtures on isolated databases. |
 | **MEM-29** Auto-anchoring backfill (#512) | `C` | On an isolated read-only copy of local `memory.db` (375 active memories), `backfill_anchors()` raised anchored memories from **48 (12.8%)** to **163 (43.5%, +115)** and `memory_anchors` rows from **139** to **442 (+303**: 262 path, 161 issue/PR `#NNN`, 19 symbol), with **0** rows added on idempotent re-run. | 2026-11-25 | Single real-world database snapshot (`n = 375` active memories). |
 | **MEM-30** Joined MCP lookup (#512) | `C` | One `footnote_recall(query: "crates/code/src/lib.rs", all: true, project: "footnote", limit: 5)` call returned **10,213 bytes**: 5 memory hits, 5 library hits, 5 code symbol hits, 1 code-map block (`crates/code`), and 5 unified ranked results with bidirectional cross-links. | 2026-11-25 | Single isolated snapshot check; measures payload structure and cross-linking. |
+| **MEM-31** FR & FR/EN code-switching memory recall baseline (#81) | `C` | Frozen 150-query set (`bench/datasets/fr_en_memory_eval_v1.json`, SHA-256 `e6a67f4948d3…`, 130 memories: 112 active, 6 superseded, 12 cross-project distractors; 120 answerable + 30 abstention negatives) on shipped `--release` resident MCP (`footnote_memory_recall`, 2-pass deterministic): **Hybrid (`bekko-a8m` + `gte-small`)** `any@1` **0.7917** (**+97.9%** vs lexical), `any@5` **0.9250** (**+23.3%**), `all@5` **0.8250** (**+33.8%**), `any@10` **0.9417**, `all@10` **0.8667**, `nDCG@10` **0.8433** (**+43.7%**), `MRR@10` **0.8460**, p50 **13.68 ms** (p95 **15.57 ms**); slices: `fr_en_code_switch` (`n=45`) `any@5` **1.0000** / `nDCG@10` **0.9746**, `fr_pure` (`n=30`) `0.9667` / `0.9546`, `fr_en_multi_hop` (`n=20`) `any@5` **0.9500** / `all@5` **0.6500** / `nDCG@10` **0.8231**, `fr_cross_lingual_en_mem` (`n=25`) `any@1` **0.1600** / `any@5` **0.7200** / `nDCG@10` **0.4895**. **Lexical-only (Tantivy `en_stem` OR)**: `any@1` **0.4000**, `any@5` **0.7500**, `all@5` **0.6167**, `nDCG@10` **0.5867**, p50 **3.79 ms** (p95 **4.29 ms**); `fr_pure` `nDCG@10` **0.5892**, `fr_cross_lingual_en_mem` `any@1` **0.0000** / `nDCG@10` **0.2098**. **Safety & abstention**: **0 / 150** scope leaks and **0 / 150** superseded leaks in both modes; unthresholded `abstain_raw` **0.0000**; hybrid `top1_cosine` AUROC **0.9136** (`top1_score` **0.8858**), operating points `cos >= 0.60` (**40.0%** abstain, **0.9250** gated `any@5`) and `cos >= 0.65` (**86.7%** abstain, **13.3%** FTR, **0.8750** gated `any@5`). | 2026-11-25 | Author-curated, source-grounded FR & FR/EN developer evaluation set (150 queries); isolates bilingual lexical/cross-lingual recall and abstention headroom for future multilingual memory work. |
 
 ---
 
@@ -139,6 +140,10 @@ FOOTNOTE_RUN_BENCHES=1 cargo test --release --locked -p footnote-search bench_gl
 
 # MEM-25: 1-hop associative PPR ablation and latency overhead
 cargo test --release --locked -p footnote-memory ablation_associative_ppr_eval -- --ignored --nocapture
+
+# MEM-31: Frozen 150-query FR & FR/EN code-switching memory recall baseline (#81)
+cargo test --locked --test fr_en_eval
+python scripts/eval_fr_en_memory.py --mode both
 
 # L1 / L2: Library test-split benchmark and paired bootstrap comparison (requires local models)
 python bench/run.py syntec shipped-ensemble-mcp

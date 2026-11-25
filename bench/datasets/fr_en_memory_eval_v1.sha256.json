@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "dataset_id": "fr_en_memory_eval_v1",
+  "issue": 81,
+  "frozen_date": "2026-11-25",
+  "file": "fr_en_memory_eval_v1.json",
+  "sha256": "e6a67f4948d3d91db0043f59f534bf0526e7783fb4b50c30b295a91cb27cc743",
+  "bytes": 136087,
+  "counts": {
+    "total_memories": 130,
+    "active_in_scope_memories": 112,
+    "superseded_memories": 6,
+    "out_of_scope_memories": 12,
+    "total_queries": 150,
+    "answerable_queries": 120,
+    "abstention_queries": 30,
+    "query_categories": {
+      "abstention_oov": 20,
+      "abstention_wrong_scope": 10,
+      "fr_cross_lingual_en_mem": 25,
+      "fr_en_code_switch": 45,
+      "fr_en_multi_hop": 20,
+      "fr_pure": 30
+    },
+    "memory_languages": {
+      "en": 47,
+      "fr": 20,
+      "fr_en": 63
+    },
+    "memory_scopes": {
+      "atlas": 6,
+      "footnote": 112,
+      "global": 6,
+      "northwind": 6
+    },
+    "memory_kinds": {
+      "fact": 101,
+      "fix": 12,
+      "preference": 17
+    }
+  },
+  "metrics_protocol": {
+    "answerable": [
+      "any@1",
+      "any@5",
+      "all@5",
+      "any@10",
+      "all@10",
+      "ndcg@10",
+      "mrr@10",
+      "recall@5",
+      "recall@10"
+    ],
+    "abstention": [
+      "abstain_raw",
+      "scope_leak_rate",
+      "superseded_leak_rate",
+      "top1_cosine_auroc",
+      "top1_score_auroc",
+      "operating_points"
+    ],
+    "operating_point_cos_floors": [
+      0.5,
+      0.55,
+      0.6,
+      0.65
+    ],
+    "top_k": 10
+  }
+}

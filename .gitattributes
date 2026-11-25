@@ -5,3 +5,5 @@
 *.sh text eol=lf
 # Log fixtures for the handle search tests: line numbers and byte counts are asserted.
 /tests/fixtures/lean-search/** text eol=lf
+# Frozen benchmark datasets: exact byte length and SHA-256 are pinned across platforms (#81).
+/bench/datasets/** text eol=lf
