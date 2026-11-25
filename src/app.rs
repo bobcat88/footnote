@@ -469,6 +469,28 @@ enum Action {
         #[command(subcommand)]
         action: Option<CorporaAction>,
     },
+    /// Deterministic subagent and handoff context packet (1-2 KB bounded): anchored memories,
+    /// locked decisions, target code graph slice, and touched files (#83).
+    Pack {
+        /// Task or handoff description used to select relevant memories, anchors, and symbols.
+        #[arg(long)]
+        task: String,
+        /// Project folder (default: current directory).
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Target or touched file paths (repeatable or space-separated).
+        #[arg(long, num_args = 1..)]
+        files: Vec<PathBuf>,
+        /// Optional project scope override (default: derived from `--root`).
+        #[arg(long)]
+        project: Option<String>,
+        /// Strict UTF-8 byte budget for the rendered packet (default: 1800, range: 128..=32768).
+        #[arg(long, default_value_t = crate::pack::DEFAULT_BUDGET_BYTES)]
+        budget: usize,
+        /// Output format: `json` (default CLI JSON with bounded `packet`) or `markdown` (raw bounded packet).
+        #[arg(long, default_value = "json", value_parser = ["json", "markdown"])]
+        format: String,
+    },
     /// Search every product that is in this build and switched on (Memory, each Library corpus, every code graph); each
     /// product answers on its own, with its results or why it has none.
     Find {
@@ -1640,6 +1662,30 @@ fn execute(cli: Cli) -> Result<Value> {
             };
         }
         Action::Find { query, limit } => return crate::find::find(query, usize::from(*limit)),
+        Action::Pack {
+            task,
+            root,
+            files,
+            project,
+            budget,
+            format,
+        } => {
+            let output_format = if format == "markdown" {
+                crate::pack::OutputFormat::Markdown
+            } else {
+                crate::pack::OutputFormat::Json
+            };
+            return crate::pack::run_cli(&crate::pack::PackOptions {
+                task: task.clone(),
+                root: root.clone(),
+                files: files.clone(),
+                project: project.clone(),
+                budget: *budget,
+                db: cli.db.clone(),
+                format: output_format,
+                allow_fs_read: true,
+            });
+        }
         Action::Corpora { action } => {
             return match action {
                 None => crate::find::corpora_command(None),
@@ -1940,7 +1986,10 @@ fn execute(cli: Cli) -> Result<Value> {
         Action::Activity { .. } | Action::MemoryReview { .. } | Action::MemoryClean { .. } => {
             unreachable!("dispatched before the database is opened")
         }
-        Action::Usage { .. } | Action::Find { .. } | Action::Corpora { .. } => {
+        Action::Usage { .. }
+        | Action::Find { .. }
+        | Action::Pack { .. }
+        | Action::Corpora { .. } => {
             unreachable!("dispatched before the database is opened")
         }
         #[cfg(feature = "library")]
@@ -2351,6 +2400,7 @@ fn action_name(a: &Action) -> &'static str {
         Action::Usage { .. } => "usage",
         Action::Gain { .. } => "gain",
         Action::Find { .. } => "find",
+        Action::Pack { .. } => "pack",
         Action::Corpora { .. } => "corpora",
         #[cfg(feature = "library")]
         Action::Docs { .. } => "docs",
@@ -2491,7 +2541,9 @@ pub fn run() {
     // In MCP mode stdout belongs to the JSON-RPC transport: a serve-level
     // failure is reported on stderr instead of the CLI's JSON envelope.
     let serving = matches!(cli.command, Action::Serve { .. } | Action::Mcp);
-    let raw_stdout = serving || matches!(cli.command, Action::Grep { json: false, .. });
+    let raw_stdout = serving
+        || matches!(cli.command, Action::Grep { json: false, .. })
+        || matches!(&cli.command, Action::Pack { format, .. } if format == "markdown");
     let vectors = matches!(cli.command, Action::Embed { .. }); // bulk output by design: no response cap
     crate::metrics::started!(format!("cli.{}", action_name(&cli.command)));
     match crate::metrics::timed!(format!("cli.{}", action_name(&cli.command)), execute(cli)) {
