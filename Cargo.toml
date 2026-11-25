@@ -16,6 +16,8 @@ footnote-search = { path = "crates/search" }
 footnote-library = { path = "crates/library" }
 footnote-memory = { path = "crates/memory" }
 footnote-code = { path = "crates/code" }
+aes = { version = "0.8", features = ["zeroize"] }
+cbc = { version = "0.1", default-features = false, features = ["zeroize"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 rusqlite = { version = "0.43", features = ["bundled", "backup"] }
@@ -118,9 +120,17 @@ windows-sys.workspace = true
 widestring = "=1.2.1"
 
 [dev-dependencies]
+aes.workspace = true
 assert_cmd.workspace = true
+cbc.workspace = true
 interprocess.workspace = true
 sha2.workspace = true
+
+# Workspace patch for libsqlite3-sys 0.40.0 until upstream ships `bundled-sqlcipher-custom` (ADR 0003, #104).
+# Plain builds compile SQLite 3.54.1 without SQLITE_HAS_CODEC; `--features encryption` compiles SQLCipher 4.20.0
+# with `-DSQLCIPHER_CRYPTO_CUSTOM=footnote_rust_crypto_setup` (zero OpenSSL, Perl, or NASM).
+[patch.crates-io]
+libsqlite3-sys = { path = "crates/sqlcipher-rust/libsqlite3-sys-patch" }
 
 # Release binaries: thin LTO, single codegen unit, and stripped symbols (#368).
 # opt-level "z": Windows exe 13.9 % smaller, clean build 37 % faster, no

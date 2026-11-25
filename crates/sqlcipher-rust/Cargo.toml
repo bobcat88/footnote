@@ -1,0 +1,15 @@
+[package]
+name = "footnote-sqlcipher-rust"
+description = "Pure-Rust SQLCipher 4 crypto provider backed by ring, RustCrypto AES-256-CBC, and getrandom"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aes.workspace = true
+cbc.workspace = true
+getrandom.workspace = true
+ring.workspace = true
+zeroize = "1"

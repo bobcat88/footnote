@@ -110,8 +110,7 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets --no-default-features --features memory -- -D warnings
       - name: Clippy, Code only
         run: cargo clippy --locked --workspace --all-targets --no-default-features --features code -- -D warnings
-      - name: Clippy, encryption (Windows)
-        if: runner.os == 'Windows'
+      - name: Clippy, encryption
         run: cargo clippy --locked --workspace --all-targets --features encryption -- -D warnings
       # Releases include llama.cpp (dist-workspace.toml) for the opt-in French model; it needs CMake and libclang,
       # which both runner images ship.
@@ -124,6 +123,12 @@ jobs:
 
       - name: Tests
         run: cargo test --locked --workspace --no-fail-fast -- --include-ignored
+      - name: Tests, encryption
+        run: |
+          cargo test --locked -p footnote-sqlcipher-rust
+          cargo test --locked --features encryption -p footnote-search --test encrypted_store
+          cargo test --locked --features encryption -p footnote-memory --lib --test recovery
+          cargo test --locked --features encryption --bin footnote --test sqlcipher_rust --test personal_cli
       - name: Tests, Code (needs rust-analyzer, skipped without it)
         run: cargo test --locked --test code
       - name: Tests, Launcher (Windows)

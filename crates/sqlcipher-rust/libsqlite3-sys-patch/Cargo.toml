@@ -1,0 +1,71 @@
+[package]
+edition = "2024"
+rust-version = "1.88.0"
+name = "libsqlite3-sys"
+version = "0.40.0"
+authors = ["The rusqlite developers"]
+build = "build.rs"
+links = "sqlite3"
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Native bindings to the libsqlite3 library (Footnote workspace patch for SQLCIPHER_CRYPTO_CUSTOM)"
+license = "MIT"
+repository = "https://github.com/rusqlite/rusqlite"
+
+[features]
+buildtime_bindgen = []
+bundled = [
+    "cc",
+    "bundled_bindings",
+    "dep:sqlcipher-src",
+]
+bundled-sqlcipher = [
+    "bundled",
+    "dep:sqlcipher-src",
+]
+# Pure-Rust SQLCipher 4.20 custom crypto provider (ADR 0003, #104).
+bundled-sqlcipher-custom = [
+    "bundled-sqlcipher",
+    "dep:footnote-sqlcipher-rust",
+]
+# Route rusqlite's `bundled-sqlcipher-vendored-openssl` onto the pure-Rust provider so
+# openssl-sys / openssl-src / Perl / NASM are never pulled into the build graph.
+bundled-sqlcipher-vendored-openssl = [
+    "bundled-sqlcipher-custom",
+]
+bundled-windows = [
+    "cc",
+    "bundled_bindings",
+    "dep:sqlcipher-src",
+]
+bundled_bindings = []
+column_metadata = []
+default = ["min_sqlite_version_3_45_3"]
+in_gecko = []
+loadable_extension = []
+min_sqlite_version_3_45_3 = []
+preupdate_hook = []
+session = []
+sqlcipher = []
+unlock_notify = []
+wasm32-wasi-vfs = []
+with-asan = []
+
+[lib]
+name = "libsqlite3_sys"
+path = "src/lib.rs"
+
+[dependencies.footnote-sqlcipher-rust]
+path = ".."
+optional = true
+
+[build-dependencies.cc]
+version = "1.2.27"
+optional = true
+
+[build-dependencies.sqlcipher-src]
+version = "=420.0.0"
+optional = true
