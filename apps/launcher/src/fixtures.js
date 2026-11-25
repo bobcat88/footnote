@@ -256,7 +256,8 @@ const rewrite = {
 const options = (o = {}, gpu = {}) => ({ options: [{ key: "memory.enabled", value: true }, { ...rewrite, ...o },
   { key: "memory.resident", value: true, locked: false }, { key: "memory.idle_seconds", value: 1800, locked: false },
   { key: "library.embed_paused", value: false, locked: false }, { key: "library.embed_effort", value: "medium", locked: false, choices: ["low", "medium", "high"] }, { key: "library.auto_docs", value: true, locked: false },
-  { key: "library.embed_gpu", default: false, value: false, locked: false, reason: null, source: "default", ...gpu }] });
+  { key: "library.embed_gpu", default: false, value: false, locked: false, reason: null, source: "default", ...gpu },
+  { key: "launcher.quick_palette_hotkey", default: false, value: false, locked: false, reason: null, source: "default" }] });
 const history = "C:\\Users\\maya\\AppData\\Local\\footnote\\skills\\agent\\.history";
 const review = (skills_pending) => ({ pending: skills_pending.length ? [
   { id: 88, kind: "preference", scope: "global", observed_at: "2026-11-21", text: "Prefers one pull request per issue, merged only after CI passes." }] : [], duplicates: [], old_sessions: [], unused: [], counts: {}, skills_pending });
@@ -390,6 +391,13 @@ export const fixtures = {
       { id: 70, kind: "preference", scope: "global", observed_at: "2026-11-19", text: "Wants dates written as 22 Nov 2026 in every user-facing text, never 11/22.", tags: [] },
       { id: 74, kind: "fact", scope: "atlas-api", observed_at: "2026-11-21", text: "The staging database is reset every Monday at 06:00 UTC.", tags: ["ops"] }] },
     "docs list": docsList, "skills diff release-checklist": diff2, "skills diff postgres-zero-downtime-migrations": diff3, "skills diff": diff,
+    "find -- fetch_page": { query: "fetch_page", products: [
+      { product: "memory", state: "ok", results: [
+        { id: 17, title: "The API keeps cursor pagination; offset pagination was dropped after the slow-count incident.", detail: "fact · atlas-api · 2026-11-12" }] },
+      { product: "library", state: "ok", corpora: 1, problems: [], results: [
+        { id: 311, title: "Pagination", detail: "docs/api/guide.md:84", snippet: "Pass the cursor from the previous page; pages hold 50 items by default.", source: "D:/docs/atlas.db" }] },
+      { product: "code", state: "ok", results: [
+        { title: "function fetch_page", detail: "crates/store/src/pages.rs:41", snippet: "pub async fn fetch_page(db: &Pool, cursor: Option<Cursor>, limit: u32) -> Result<Page>", source: "D:/work/atlas-api", references: 3 }] }] },
     "find --": { query: "pagination", products: [
       { product: "memory", state: "ok", results: [
         { id: 17, title: "The API keeps cursor pagination; offset pagination was dropped after the slow-count incident.", detail: "fact · atlas-api · 2026-11-12" },
@@ -493,6 +501,10 @@ export const fixtures = {
     "models list": { ...models, models: models.models.filter((m) => !m.imported).map((m) => ({ ...m, installed: false, used_by_memory: false, bytes: undefined })) },
     options: options({ value: true, source: "user" }), "memory-review": review([]), "config set": {},
     corpora: { corpora: [] }, "docs list": { docs: [] }, jobs: { jobs: [], total: 0, hidden: 0 },
+    "find --": { query: "pagination", products: [
+      { product: "memory", state: "empty", results: [] },
+      { product: "library", state: "empty", results: [] },
+      { product: "code", state: "empty", results: [] }] },
   },
 };
 

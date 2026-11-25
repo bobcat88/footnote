@@ -12,14 +12,19 @@ import { createRoot } from "react-dom/client";
 import App from "./App.jsx";
 import { inApp } from "./data.js";
 import Mini from "./Mini.jsx";
+import Palette from "./Palette.jsx";
 import { applySavedPalette } from "./ui.jsx";
 
 applySavedPalette();
-// One palette for both windows: a choice made in one reaches the other through storage.
+// One palette for all windows: a choice made in one reaches the others through storage.
 addEventListener("storage", (e) => e.key === "footnote.palette" && applySavedPalette());
 
-// One page, two windows: the `mini` window (tauri.conf.json) shows mini mode; in a browser, the `#/mini` route does.
-const mini = inApp ? getCurrentWindow().label === "mini" : location.hash.startsWith("#/mini");
-// The opaque mini window uses its own palette background and border instead of OS chrome.
+// One page, three windows: `mini` and `palette` show their dedicated compact views; in a browser, `#/mini` and `#/palette` do.
+const winLabel = inApp ? getCurrentWindow().label : null;
+const mini = winLabel ? winLabel === "mini" : location.hash.startsWith("#/mini");
+const palette = winLabel ? winLabel === "palette" : location.hash.startsWith("#/palette");
+// Opaque frameless windows draw their own palette background and border instead of OS chrome.
 document.documentElement.classList.toggle("mini-win", mini);
-createRoot(document.getElementById("root")).render(mini ? <Mini /> : <App />);
+document.documentElement.classList.toggle("palette-win", palette);
+document.documentElement.classList.toggle("palette-browser", palette && !inApp);
+createRoot(document.getElementById("root")).render(mini ? <Mini /> : palette ? <Palette /> : <App />);
