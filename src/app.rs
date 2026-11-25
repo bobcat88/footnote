@@ -615,11 +615,25 @@ enum Action {
         #[command(subcommand)]
         write: Option<StackWrite>,
     },
-    /// Footnote Code: the impact radius of changing a symbol, its callers up to `depth` levels, the tests that reach it, the
-    /// files and blocks affected, and the memories anchored to them.
+    /// Footnote Code: the impact radius of changing a symbol (or pending `git diff` hunks with `--diff [BASE]`),
+    /// its external callers up to `depth` levels, the tests that reach it, the files and blocks affected,
+    /// and any locked decisions or fix memories anchored to them.
     #[cfg(feature = "code")]
+    #[command(visible_alias = "impact")]
     CodeImpact {
-        name: String,
+        /// Symbol name to inspect (omit when using `--diff`).
+        #[arg(required_unless_present = "diff")]
+        name: Option<String>,
+        /// Inspect changed hunks from `git diff` instead of one symbol: omit BASE for working-tree changes
+        /// (staged and unstaged against HEAD), or pass a git ref or range (e.g. `origin/main` or `main..HEAD`).
+        #[arg(
+            long,
+            num_args = 0..=1,
+            default_missing_value = "",
+            value_name = "BASE",
+            conflicts_with = "name"
+        )]
+        diff: Option<String>,
         /// Project folder indexed with `code-index`.
         #[arg(long, default_value = ".")]
         root: PathBuf,
@@ -1233,10 +1247,20 @@ fn execute(cli: Cli) -> Result<Value> {
         #[cfg(feature = "code")]
         Action::CodeImpact {
             name,
+            diff,
             root,
             depth,
             limit,
-        } => return code_impact(root, name, *depth, *limit),
+        } => {
+            if let Some(base) = diff.as_deref() {
+                let base = (!base.trim().is_empty()).then_some(base.trim());
+                return code_impact_diff(root, base, *depth, *limit);
+            }
+            let name = name
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("provide a symbol <name> or pass --diff [BASE]"))?;
+            return code_impact(root, name, *depth, *limit);
+        }
         #[cfg(feature = "code")]
         Action::CodeUnresolved {
             target,
@@ -2082,6 +2106,162 @@ pub(crate) fn code_impact(root: &Path, name: &str, depth: usize, limit: usize) -
         .collect();
     v["memories"] = crate::find::related(name, &files, 5)["memory"].clone();
     Ok(v)
+}
+
+/// Blast radius of a `git diff` plus deterministically anchored `locked` decisions and `fix` memories (#85).
+#[cfg(feature = "code")]
+pub(crate) fn code_impact_diff(
+    root: &Path,
+    base: Option<&str>,
+    depth: usize,
+    limit: usize,
+) -> Result<Value> {
+    let abs = canonical(root)?;
+    let mut v = footnote_code::impact_diff(&code_db(&abs)?, &abs, base, depth, limit)?;
+    let mut anchors: Vec<String> = Vec::new();
+    for f in v["changed_files"].as_array().into_iter().flatten() {
+        if let Some(p) = f["path"].as_str() {
+            anchors.push(p.to_string());
+        }
+    }
+    for s in v["changed_symbols"].as_array().into_iter().flatten() {
+        if let Some(n) = s["name"].as_str() {
+            anchors.push(n.to_string());
+        }
+    }
+    for u in v["untracked_files"].as_array().into_iter().flatten() {
+        if let Some(p) = u.as_str() {
+            anchors.push(p.to_string());
+        }
+    }
+    anchors.sort();
+    anchors.dedup();
+
+    let (locked_decisions, fixes, memories) = diff_anchored_memories(&abs, &anchors, limit);
+    if let Some(counts) = v["counts"].as_object_mut() {
+        counts.insert("locked_decisions".into(), json!(locked_decisions.len()));
+        counts.insert("fixes".into(), json!(fixes.len()));
+        counts.insert("memories".into(), json!(memories.len()));
+    }
+    v["locked_decisions"] = json!(locked_decisions);
+    v["fixes"] = json!(fixes);
+    v["memories"] = json!(memories);
+    Ok(v)
+}
+
+/// Query read-only anchored memories for touched diff files/symbols, scoped to `global` + current project
+/// and strictly excluding `personal` records (#85).
+#[cfg(all(feature = "code", feature = "memory"))]
+fn diff_anchored_memories(
+    abs_root: &Path,
+    anchors: &[String],
+    limit: usize,
+) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+    if anchors.is_empty() || limit == 0 {
+        return (vec![], vec![], vec![]);
+    }
+    let Ok(state) = crate::state::state_dir() else {
+        return (vec![], vec![], vec![]);
+    };
+    let enabled = footnote_core::config::product_settings(&state, "memory")
+        .map_or(true, |s| s["enabled"].as_bool().unwrap_or(true));
+    if !enabled {
+        return (vec![], vec![], vec![]);
+    }
+    let Some(db) = crate::status::memory_db(&state).ok().filter(|p| p.exists()) else {
+        return (vec![], vec![], vec![]);
+    };
+    let project =
+        crate::memory::normalize_scope(&crate::hook::project_of(&abs_root.to_string_lossy()));
+    if project.is_empty() || project == "personal" {
+        return (vec![], vec![], vec![]);
+    }
+    let Ok(conn) = open(&db, false) else {
+        return (vec![], vec![], vec![]);
+    };
+    let fetch_limit = (limit.max(1) * 4).clamp(50, 200);
+    let mut hits = crate::memory::anchored_in_scope(&conn, anchors, Some(&project), fetch_limit)
+        .unwrap_or_default();
+    // Defense in depth: never leak personal or foreign-project memories.
+    hits.retain(|m| {
+        let scope = m["scope"]
+            .as_str()
+            .map(crate::memory::normalize_scope)
+            .unwrap_or_default();
+        scope != "personal" && (scope == "global" || scope == project)
+    });
+
+    let has_tag = |m: &Value, tag: &str| {
+        m["tags"]
+            .as_array()
+            .is_some_and(|tags| tags.iter().any(|t| t.as_str() == Some(tag)))
+    };
+    let compact = |m: &Value| {
+        let text: String = m["text"]
+            .as_str()
+            .unwrap_or_default()
+            .chars()
+            .take(300)
+            .collect();
+        json!({
+            "id": m["id"],
+            "kind": m["kind"],
+            "scope": m["scope"],
+            "observed_at": m["observed_at"],
+            "tags": m["tags"],
+            "text": text,
+        })
+    };
+    let recency_cmp = |a: &Value, b: &Value| {
+        b["observed_at"]
+            .as_str()
+            .unwrap_or_default()
+            .cmp(a["observed_at"].as_str().unwrap_or_default())
+            .then_with(|| {
+                b["id"]
+                    .as_i64()
+                    .unwrap_or(0)
+                    .cmp(&a["id"].as_i64().unwrap_or(0))
+            })
+    };
+
+    let mem_cap = limit.min(20);
+    let mut locked_raw: Vec<&Value> = hits.iter().filter(|m| has_tag(m, "locked")).collect();
+    locked_raw.sort_by(|a, b| recency_cmp(a, b));
+    let locked_decisions: Vec<Value> = locked_raw.into_iter().take(mem_cap).map(compact).collect();
+
+    let mut fixes_raw: Vec<&Value> = hits
+        .iter()
+        .filter(|m| m["kind"].as_str() == Some("fix"))
+        .collect();
+    fixes_raw.sort_by(|a, b| recency_cmp(a, b));
+    let fixes: Vec<Value> = fixes_raw.into_iter().take(mem_cap).map(compact).collect();
+
+    let mut all_raw: Vec<&Value> = hits.iter().collect();
+    all_raw.sort_by(|a, b| {
+        let rank = |m: &Value| -> u8 {
+            if has_tag(m, "locked") {
+                0
+            } else if m["kind"].as_str() == Some("fix") {
+                1
+            } else {
+                2
+            }
+        };
+        rank(a).cmp(&rank(b)).then_with(|| recency_cmp(a, b))
+    });
+    let memories: Vec<Value> = all_raw.into_iter().take(mem_cap).map(compact).collect();
+
+    (locked_decisions, fixes, memories)
+}
+
+#[cfg(all(feature = "code", not(feature = "memory")))]
+fn diff_anchored_memories(
+    _abs_root: &Path,
+    _anchors: &[String],
+    _limit: usize,
+) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+    (vec![], vec![], vec![])
 }
 
 /// One graph per project, in `state` (never inside the repository), named after the project's canonical path.

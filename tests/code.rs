@@ -1210,3 +1210,262 @@ fn a_large_unindexed_whole_file_read_is_capped_and_an_indexed_one_keeps_its_outl
     assert_eq!(hook(json!({"file_path": path("short.log")})), "");
     assert_eq!(hook(json!({"file_path": path("shot.png")})), "");
 }
+
+/// Issue #85: `footnote impact --diff [BASE]` maps git hunks to enclosing symbols, lists external callers
+/// outside the diff, and surfaces anchored `locked` decisions and `fix` memories while strictly isolating
+/// foreign-project and `personal` records.
+#[test]
+fn impact_diff_maps_working_tree_and_base_ref_with_anchored_memory_isolation() {
+    let git = |cwd: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let repo = dir.path().join("diffproj");
+    fs::create_dir_all(repo.join("tests")).unwrap();
+
+    fs::write(
+        repo.join("core.py"),
+        "def helper(x):\n    return x + 1\n\ndef internal_wrap(x):\n    return helper(x)\n\ndef untouched_sibling(x):\n    return helper(x)\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("api.py"),
+        "from core import internal_wrap\n\ndef endpoint(x):\n    return internal_wrap(x)\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_api.py"),
+        "from api import endpoint\n\ndef test_endpoint():\n    return endpoint(1)\n",
+    )
+    .unwrap();
+
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.name", "Test User"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "initial"]);
+
+    let root = repo.to_str().unwrap();
+    footnote(&state, &["code-index", root]);
+
+    #[cfg(feature = "memory")]
+    {
+        fs::create_dir_all(&state).unwrap();
+        let mem_db = state.join("memory.db");
+        let memories = json!([
+            {
+                "text": "Locked rule: core.py helper must stay pure and deterministic.",
+                "kind": "preference",
+                "scope": "diffproj",
+                "observed_at": "2026-11-24",
+                "tags": ["locked"],
+                "code": ["core.py"]
+            },
+            {
+                "text": "Past fix: helper overflowed on negative inputs before clamping.",
+                "kind": "fix",
+                "scope": "global",
+                "observed_at": "2026-11-23",
+                "tags": ["bugfix"],
+                "code": ["helper"]
+            },
+            {
+                "text": "Foreign project locked rule that must not leak into diffproj.",
+                "kind": "preference",
+                "scope": "otherproj",
+                "observed_at": "2026-11-25",
+                "tags": ["locked"],
+                "code": ["core.py", "helper"]
+            },
+            {
+                "text": "Private personal note anchored to core.py that must NEVER leak.",
+                "kind": "fix",
+                "scope": "personal",
+                "observed_at": "2026-11-25",
+                "tags": ["locked"],
+                "code": ["core.py", "helper"]
+            }
+        ]);
+        let rem = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+            .env("FOOTNOTE_STATE_DIR", &state)
+            .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
+            .args(["--db", mem_db.to_str().unwrap(), "remember"])
+            .write_stdin(memories.to_string())
+            .output()
+            .unwrap();
+        assert!(
+            rem.status.success(),
+            "remember failed: {}{}",
+            String::from_utf8_lossy(&rem.stdout),
+            String::from_utf8_lossy(&rem.stderr)
+        );
+    }
+
+    // 1. Clean working tree -> empty diff blast radius.
+    let clean = footnote(&state, &["impact", "--diff", "--root", root]);
+    assert_eq!(clean["mode"], "diff", "{clean}");
+    assert_eq!(clean["changed_files"], json!([]), "{clean}");
+    assert_eq!(clean["changed_symbols"], json!([]), "{clean}");
+    assert_eq!(clean["callers"], json!([]), "{clean}");
+    assert_eq!(clean["tests"], json!([]), "{clean}");
+
+    // 2. Uncommitted working-tree edits (without re-indexing!) + untracked file.
+    //    Insert extra lines in `helper` so `internal_wrap` shifts downward in the working tree:
+    //    stale-aware mapping must still resolve both `helper` and `internal_wrap` accurately.
+    fs::write(
+        repo.join("core.py"),
+        "def helper(x):\n    y = x + 1\n    z = y + 1\n    return z\n\ndef internal_wrap(x):\n    return helper(x) + 2\n\ndef untouched_sibling(x):\n    return helper(x)\n",
+    )
+    .unwrap();
+    fs::write(repo.join("scratch.py"), "def tmp():\n    pass\n").unwrap();
+
+    let wt = footnote(&state, &["impact", "--diff", "--root", root]);
+    assert_eq!(wt["mode"], "diff", "{wt}");
+    assert!(wt["base"].is_null(), "{wt}");
+    assert_eq!(wt["untracked_files"], json!(["scratch.py"]), "{wt}");
+    assert_eq!(wt["stale"], json!(["core.py"]), "{wt}");
+
+    let syms: Vec<&str> = wt["changed_symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(syms, vec!["helper", "internal_wrap"], "{wt}");
+
+    let callers: Vec<(&str, u64)> = wt["callers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["name"].as_str().unwrap(), c["level"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(
+        callers,
+        vec![("endpoint", 1), ("untouched_sibling", 1)],
+        "{wt}"
+    );
+    let tests: Vec<(&str, u64)> = wt["tests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["name"].as_str().unwrap(), c["level"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(tests, vec![("test_endpoint", 2)], "{wt}");
+
+    #[cfg(feature = "memory")]
+    {
+        let locked = wt["locked_decisions"].as_array().unwrap();
+        assert_eq!(locked.len(), 1, "{wt}");
+        assert!(
+            locked[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("core.py helper must stay pure"),
+            "{wt}"
+        );
+        let fixes = wt["fixes"].as_array().unwrap();
+        assert_eq!(fixes.len(), 1, "{wt}");
+        assert!(
+            fixes[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("helper overflowed"),
+            "{wt}"
+        );
+        let dumped = wt.to_string();
+        assert!(
+            !dumped.contains("NEVER leak"),
+            "personal memory leaked: {wt}"
+        );
+        assert!(
+            !dumped.contains("Foreign project"),
+            "foreign scope leaked: {wt}"
+        );
+    }
+
+    // 3. Commit the change, remove untracked file, re-index, and run explicit base-ref diff (`HEAD~1` and `HEAD~1..HEAD`).
+    fs::remove_file(repo.join("scratch.py")).unwrap();
+    git(&repo, &["add", "core.py"]);
+    git(&repo, &["commit", "-m", "update helper and internal_wrap"]);
+    footnote(&state, &["code-index", root]);
+
+    for base_arg in ["HEAD~1", "HEAD~1..HEAD"] {
+        let rev = footnote(&state, &["code-impact", "--diff", base_arg, "--root", root]);
+        assert_eq!(rev["mode"], "diff", "{rev}");
+        assert_eq!(rev["base"], base_arg, "{rev}");
+        assert_eq!(rev["stale"], json!([]), "{rev}");
+        assert_eq!(rev["untracked_files"], json!([]), "{rev}");
+        let rev_syms: Vec<&str> = rev["changed_symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(rev_syms, vec!["helper", "internal_wrap"], "{rev}");
+        let rev_callers: Vec<&str> = rev["callers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(rev_callers, vec!["endpoint", "untouched_sibling"], "{rev}");
+        #[cfg(feature = "memory")]
+        {
+            assert_eq!(rev["counts"]["locked_decisions"], 1, "{rev}");
+            assert_eq!(rev["counts"]["fixes"], 1, "{rev}");
+            assert!(!rev.to_string().contains("NEVER leak"), "{rev}");
+        }
+    }
+
+    // 4. Error cases: non-git folder, mutual exclusivity, missing target, invalid base ref.
+    let non_git = dir.path().join("plain");
+    fs::create_dir_all(&non_git).unwrap();
+    fs::write(non_git.join("a.py"), "def f():\n    pass\n").unwrap();
+    footnote(&state, &["code-index", non_git.to_str().unwrap()]);
+    let run_raw = |args: &[&str]| {
+        Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+            .env("FOOTNOTE_STATE_DIR", &state)
+            .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let not_git = run_raw(&["impact", "--diff", "--root", non_git.to_str().unwrap()]);
+    assert!(!not_git.status.success(), "{not_git:?}");
+    assert!(
+        String::from_utf8_lossy(&not_git.stdout).contains("not a git repository"),
+        "{}",
+        String::from_utf8_lossy(&not_git.stdout)
+    );
+
+    let conflict = run_raw(&["impact", "helper", "--diff", "--root", root]);
+    assert!(!conflict.status.success(), "name + --diff must fail");
+
+    let missing = run_raw(&["impact", "--root", root]);
+    assert!(
+        !missing.status.success(),
+        "missing name and --diff must fail"
+    );
+
+    let bad_ref = run_raw(&["impact", "--diff", "nonexistent-ref-999", "--root", root]);
+    assert!(!bad_ref.status.success(), "bad base ref must fail");
+}
