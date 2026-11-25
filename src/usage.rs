@@ -13,9 +13,10 @@ use std::path::{Path, PathBuf};
 /// gpt-6.2-sol read 18 Nov 2026 from the same OpenAI page (#223);
 /// <https://api-docs.deepseek.com/quick_start/pricing> read 20 Nov 2026 (standard/peak list rates; off-peak 50% discount not modelled);
 /// <https://ai.google.dev/gemini-api/docs/pricing> read 21 Nov 2026 (global standard list rates; implicit cache reads at 5-10% of input).
+/// Antigravity Gemini aliases (`gemini-pro-orchestrator-neon` -> Neon, `gemini-flash-worker-agy` -> Hydrogen, `gemini-pro-orchestrator` -> Argon) added 25 Nov 2026.
 /// Changing a price: edit the row and `PRICES`; every file is then read again so old counts get the new prices.
 /// shortcut: batch, fast tier, US-only inference (x1.1), off-peak discounts and regional endpoints are not priced; add them when someone uses them.
-const PRICES: &str = "2026-11-21";
+const PRICES: &str = "2026-11-25";
 const LITELLM_URL: &str =
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
 const LITELLM_SITE: &str = "https://models.litellm.ai";
@@ -222,6 +223,22 @@ const TABLE: &[Row] = &[
     ("gemini-4-hydrogen", p(1.50, 1.50, 1.50, 0.075, 7.50), None),
     ("gemini-4-argon", p(4.00, 4.00, 4.00, 0.20, 20.0), None),
     ("gemini-4-carbon", p(4.00, 4.00, 4.00, 0.20, 20.0), None),
+    // Antigravity harness aliases for the Gemini 4 models above.
+    (
+        "gemini-pro-orchestrator-neon",
+        p(3.00, 3.00, 3.00, 0.15, 15.0),
+        None,
+    ),
+    (
+        "gemini-flash-worker-agy",
+        p(1.50, 1.50, 1.50, 0.075, 7.50),
+        None,
+    ),
+    (
+        "gemini-pro-orchestrator",
+        p(4.00, 4.00, 4.00, 0.20, 20.0),
+        None,
+    ),
     ("gemini-3.1-pro", p(2.00, 2.00, 2.00, 0.20, 12.0), None),
     ("gemini-2.5-pro", p(0.30, 0.30, 0.30, 0.03, 2.50), None),
     ("gemini-2.5-flash", p(0.30, 0.30, 0.30, 0.03, 2.50), None),
@@ -1838,6 +1855,18 @@ mod tests {
             price("claude-sonnet-4-5-20250929").unwrap().0,
             "claude-sonnet-4"
         );
+        assert_eq!(
+            price("gemini-pro-orchestrator-neon").unwrap().0,
+            "gemini-pro-orchestrator-neon"
+        );
+        assert_eq!(
+            price("gemini-flash-worker-agy").unwrap().0,
+            "gemini-flash-worker-agy"
+        );
+        assert_eq!(
+            price("gemini-pro-orchestrator").unwrap().0,
+            "gemini-pro-orchestrator"
+        );
         assert!(price("some-new-model").is_none());
         let t = |input| Tokens {
             input,
@@ -1849,6 +1878,23 @@ mod tests {
         assert!((usd("claude-haiku-5-5", 100_000) - 0.01).abs() < 1e-9);
         assert!((usd("claude-haiku-5-5", 200_000) - 0.10).abs() < 1e-9);
         assert_eq!(request("some-new-model", t(1)).unpriced_requests, 1);
+
+        let sample = Tokens {
+            input: 100_000,
+            cache_read: 400_000,
+            output: 10_000,
+            ..Default::default()
+        };
+        for (alias, base) in [
+            ("gemini-pro-orchestrator-neon", "gemini-4-neon"),
+            ("gemini-flash-worker-agy", "gemini-4-hydrogen"),
+            ("gemini-pro-orchestrator", "gemini-4-argon"),
+        ] {
+            let got = request(alias, sample);
+            let want = request(base, sample);
+            assert_eq!(got.unpriced_requests, 0);
+            assert!((got.api_price_usd - want.api_price_usd).abs() < 1e-9);
+        }
     }
 
     #[test]
