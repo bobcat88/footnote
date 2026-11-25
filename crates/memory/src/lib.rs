@@ -28,6 +28,12 @@ const KINDS: [&str; 4] = ["preference", "fact", "fix", "session"];
 const MAX_TEXT: usize = 2000; // one chunk
 const MAX_BATCH: usize = 50;
 pub const MAX_TAGS: usize = 10;
+/// Mean dense cosine similarity threshold for save-time `possible_supersedes` hints (#82).
+/// Calibrated on the shipped default pair (`bekko-a8m` + `gte-small`): separates near-contradictions
+/// and updates (`0.815`–`0.995`) from same-scope related-but-distinct facts (`<= 0.799`).
+pub const SUPERSESSION_COSINE_THRESHOLD: f64 = 0.80;
+const MAX_SUPERSESSION_HINTS: usize = 3;
+const MAX_HINT_EXCERPT_CHARS: usize = 160;
 
 #[must_use]
 pub fn normalize_scope(scope: &str) -> String {
@@ -875,6 +881,154 @@ fn retire(c: &Connection, source: i64, status: &str) -> Result<()> {
     Ok(())
 }
 
+fn hint_excerpt(text: &str) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let head: String = chars.by_ref().take(MAX_HINT_EXCERPT_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn round_similarity(cos: f64) -> f64 {
+    (cos.clamp(-1.0, 1.0) * 1000.0).round() / 1000.0
+}
+
+/// Active public memories in one exact scope (`global` matches only `global`/`user`;
+/// a project matches only that exact project; `personal` is always refused).
+fn same_scope_candidates(
+    c: &Connection,
+    scope: &str,
+    exclude_ids: &HashSet<i64>,
+) -> Result<HashMap<i64, (String, String)>> {
+    let scope = normalize_scope(scope);
+    if scope.is_empty() || scope == "personal" {
+        return Ok(HashMap::new());
+    }
+    let scope_clause = if scope == "global" {
+        format!("({MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}='user')")
+    } else {
+        format!("{MEMORY_SCOPE}=?1")
+    };
+    let sql = format!(
+        "SELECT c.id, m.observed_at, c.text
+         FROM memories m
+         JOIN sources s ON s.id=m.source_id
+         JOIN chunks c ON c.source_id=s.id
+         WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND {scope_clause}"
+    );
+    let mut stmt = c.prepare(&sql)?;
+    let mut out = HashMap::new();
+    let mut rows = if scope == "global" {
+        stmt.query([])?
+    } else {
+        stmt.query([scope.as_str()])?
+    };
+    while let Some(r) = rows.next()? {
+        let id: i64 = r.get(0)?;
+        if exclude_ids.contains(&id) {
+            continue;
+        }
+        out.insert(id, (r.get::<_, String>(1)?, r.get::<_, String>(2)?));
+    }
+    Ok(out)
+}
+
+/// Find active same-scope memories whose stored embeddings exceed `min_cosine` against `target_ids`.
+/// Never crosses project/global boundaries and never inspects or returns `personal` records (#82).
+pub fn possible_supersedes(
+    c: &Connection,
+    scope: &str,
+    target_ids: &[i64],
+    exclude_ids: &HashSet<i64>,
+    model_identities: &[String],
+    min_cosine: f64,
+) -> Result<HashMap<i64, Vec<Value>>> {
+    let scope = normalize_scope(scope);
+    if scope.is_empty()
+        || scope == "personal"
+        || target_ids.is_empty()
+        || model_identities.is_empty()
+    {
+        return Ok(HashMap::new());
+    }
+    let mut excluded = exclude_ids.clone();
+    excluded.extend(target_ids.iter().copied());
+    let cands = same_scope_candidates(c, &scope, &excluded)?;
+    if cands.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let cand_set: HashSet<i64> = cands.keys().copied().collect();
+    let matches = semantic::similar_chunks(
+        c,
+        model_identities,
+        target_ids,
+        &cand_set,
+        min_cosine,
+        MAX_SUPERSESSION_HINTS,
+    )?;
+    let mut out = HashMap::new();
+    for (tid, hits) in matches {
+        let items: Vec<Value> = hits
+            .into_iter()
+            .filter_map(|(cid, cos)| {
+                let (observed_at, text) = cands.get(&cid)?;
+                Some(json!({
+                    "id": cid,
+                    "excerpt": hint_excerpt(text),
+                    "observed_at": observed_at,
+                    "similarity": round_similarity(cos),
+                }))
+            })
+            .collect();
+        if !items.is_empty() {
+            out.insert(tid, items);
+        }
+    }
+    Ok(out)
+}
+
+fn attach_possible_supersedes(
+    c: &Connection,
+    stored: &mut [Value],
+    active_saved: &[(usize, i64, String)],
+    exclude_ids: &HashSet<i64>,
+    model_identities: &[String],
+    min_cosine: f64,
+) -> Result<()> {
+    let mut by_scope: std::collections::BTreeMap<&str, Vec<(usize, i64)>> =
+        std::collections::BTreeMap::new();
+    for (idx, chunk_id, scope) in active_saved {
+        if scope != "personal" {
+            by_scope
+                .entry(scope.as_str())
+                .or_default()
+                .push((*idx, *chunk_id));
+        }
+    }
+    for (scope, entries) in by_scope {
+        let targets: Vec<i64> = entries.iter().map(|(_, id)| *id).collect();
+        let hints = possible_supersedes(
+            c,
+            scope,
+            &targets,
+            exclude_ids,
+            model_identities,
+            min_cosine,
+        )?;
+        for (row_idx, chunk_id) in entries {
+            if let Some(items) = hints.get(&chunk_id)
+                && !items.is_empty()
+            {
+                stored[row_idx]["possible_supersedes"] = Value::Array(items.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Store a batch of memories. Each item: `text`, `kind`, `scope` (a project name, "user"/"global", or "personal"), `observed_at` (YYYY-MM-DD),
 /// optional `session`, optional `supersedes` (id of the memory it replaces, which is kept as history but no longer returned).
 /// Agent-proposed user/global preferences, binding preferences and personal memories wait for the user's review.
@@ -916,6 +1070,8 @@ pub fn remember_in_project(
     tx.execute_batch(ORIGINS)?;
     let (mut stored, mut duplicates, mut routed) = (Vec::new(), 0, 0);
     let mut personal_proposals = 0;
+    let mut active_saved: Vec<(usize, i64, String)> = Vec::new();
+    let mut exclude_ids: HashSet<i64> = HashSet::new();
     for m in items {
         let text = field(m, "text", MAX_TEXT)?
             .context("`text` is required")?
@@ -952,18 +1108,17 @@ pub fn remember_in_project(
                 anchors.push(auto);
             }
         }
+        let mut superseded_chunk: Option<i64> = None;
         let supersedes = match &m["supersedes"] {
             Value::Null => None,
             v => {
-                let (source, private) = memory_source(
-                    &tx,
-                    v.as_i64().context("`supersedes` must be a memory id")?,
-                    origin == "mcp",
-                )?;
+                let target_chunk = v.as_i64().context("`supersedes` must be a memory id")?;
+                let (source, private) = memory_source(&tx, target_chunk, origin == "mcp")?;
                 anyhow::ensure!(
                     private == (scope == "personal"),
                     "supersession crosses the personal scope boundary"
                 );
+                superseded_chunk = Some(target_chunk);
                 Some(source)
             }
         };
@@ -1022,6 +1177,9 @@ pub fn remember_in_project(
             retire(&tx, id, "pending")?; // what it supersedes stays live until the user approves it
         } else if let Some(old) = supersedes {
             retire(&tx, old, "superseded")?;
+            if let Some(old_chunk) = superseded_chunk {
+                exclude_ids.insert(old_chunk);
+            }
         }
         // A proposal cannot double as a lookup for a private ID or confirm an existing record.
         if personal_proposal {
@@ -1030,6 +1188,7 @@ pub fn remember_in_project(
         let chunk: i64 = tx.query_row("SELECT id FROM chunks WHERE source_id=?1", [id], |r| {
             r.get(0)
         })?;
+        exclude_ids.insert(chunk);
         let mut row = json!({"id": chunk, "kind": kind, "scope": scope, "tags": tags});
         if let Some(from) = routed_from {
             row["routed_from"] = json!(from);
@@ -1041,9 +1200,41 @@ pub fn remember_in_project(
         if !anchors.is_empty() {
             row["code"] = json!(anchors);
         }
+        let row_idx = stored.len();
         stored.push(row);
+        if !pending && scope != "personal" {
+            active_saved.push((row_idx, chunk, scope));
+        }
     }
     tx.commit()?;
+    let lexical_index = match lexical::sync(c) {
+        Ok(Some(_)) => "ready",
+        Ok(None) => "not_applicable",
+        Err(_) => "unavailable",
+    };
+    let mut embeddings_report = None;
+    if !models.is_empty() {
+        // Only new or changed memories are encoded; the rest are reused.
+        let emb = semantic::rebuild(c, models)?;
+        let model_ids: Vec<String> = emb["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m["model_sha256"].as_str().map(str::to_string))
+            .collect();
+        if !active_saved.is_empty() && !model_ids.is_empty() {
+            let _ = attach_possible_supersedes(
+                c,
+                &mut stored,
+                &active_saved,
+                &exclude_ids,
+                &model_ids,
+                SUPERSESSION_COSINE_THRESHOLD,
+            );
+        }
+        embeddings_report = Some(emb);
+    }
+    let has_pending = stored.iter().any(|r| r["pending_review"] == true);
     let mut report = json!({"stored": stored, "duplicates": duplicates});
     if routed != 0 {
         report["routed"] = json!(routed);
@@ -1051,19 +1242,14 @@ pub fn remember_in_project(
     if personal_proposals != 0 {
         report["personal_proposals"] = json!(personal_proposals);
     }
-    if personal_proposals != 0 || stored.iter().any(|r| r["pending_review"] == true) {
+    if personal_proposals != 0 || has_pending {
         report["note"] = json!(
             "Agent-proposed user/global preferences, binding preferences and personal memories wait for user review in `footnote memory-review`."
         );
     }
-    report["lexical_index"] = json!(match lexical::sync(c) {
-        Ok(Some(_)) => "ready",
-        Ok(None) => "not_applicable",
-        Err(_) => "unavailable",
-    });
-    if !models.is_empty() {
-        // Only new or changed memories are encoded; the rest are reused.
-        report["embeddings"] = semantic::rebuild(c, models)?;
+    report["lexical_index"] = json!(lexical_index);
+    if let Some(emb) = embeddings_report {
+        report["embeddings"] = emb;
     }
     Ok(report)
 }
@@ -3269,6 +3455,327 @@ mod tests {
              first={first} second_added={} \
              path_anchors={path_anchors} issue_anchors={issue_anchors} symbol_anchors={symbol_anchors}",
             second["anchors_added"]
+        );
+    }
+
+    /// Build a 384-d unit vector with exact cosine `cos` against the basis vector `e_0`
+    /// (`v = [cos, sqrt(1 - cos^2), 0, ...]`), so tests control similarity deterministically.
+    fn unit_with_cosine(cos: f64) -> Vec<f64> {
+        let mut v = vec![0.0; 384];
+        v[0] = cos;
+        v[1] = (1.0 - cos * cos).max(0.0).sqrt();
+        v
+    }
+
+    fn seed_chunk_vector(c: &rusqlite::Connection, model: &str, chunk_id: i64, vec: &[f64]) {
+        c.execute(
+            "INSERT OR IGNORE INTO embedding_models VALUES(?1,'{}','h',?2)",
+            rusqlite::params![model, vec.len() as i64],
+        )
+        .unwrap();
+        let (heading, text): (String, String) = c
+            .query_row(
+                "SELECT heading, text FROM chunks WHERE id=?1",
+                [chunk_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let sig = footnote_search::semantic::chunk_vector_signature(&heading, &text);
+        let blob = footnote_search::semantic::quantize_vector(vec);
+        c.execute(
+            "INSERT OR REPLACE INTO embeddings VALUES(?1,'chunk',?2,?3,?4)",
+            rusqlite::params![model, chunk_id, sig, blob],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn possible_supersedes_enforces_threshold_ordering_cap_and_formatting() {
+        let (_dir, mut c) = test_db();
+        let long_text = format!(
+            "Staging   database\nport is 5433 for orchard {}",
+            "details ".repeat(30)
+        );
+        let existing = save_test(
+            &mut c,
+            serde_json::json!([
+                {"text": long_text, "kind": "fact", "scope": "alpha", "observed_at": "2026-11-01"},
+                {"text": "Staging database port is 5432 for orchard.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-02"},
+                {"text": "Staging database port is 5431 for orchard.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-03"},
+                {"text": "Staging database port is 5430 for orchard.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-04"},
+                {"text": "Boundary cosine exactly at threshold.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-05"},
+                {"text": "Unrelated memory well below threshold.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-06"},
+            ]),
+        );
+        let new_id = save_test(
+            &mut c,
+            serde_json::json!([
+                {"text": "Staging database port is 5434 for orchard.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-25"}
+            ]),
+        )[0];
+
+        // Plant deterministic vectors: new_id = e_0; candidates at 0.96, 0.88, 0.83, 0.81, 0.79, 0.50.
+        seed_chunk_vector(&c, "m1", new_id, &unit_with_cosine(1.0));
+        for (&cid, cos) in existing.iter().zip([0.96, 0.88, 0.83, 0.81, 0.79, 0.50]) {
+            seed_chunk_vector(&c, "m1", cid, &unit_with_cosine(cos));
+        }
+
+        let model_ids = vec!["m1".to_string()];
+        let hints = super::possible_supersedes(
+            &c,
+            "alpha",
+            &[new_id],
+            &std::collections::HashSet::new(),
+            &model_ids,
+            super::SUPERSESSION_COSINE_THRESHOLD,
+        )
+        .unwrap();
+        let list = hints.get(&new_id).expect("expected hints above threshold");
+        // 4 candidates exceed 0.80, capped at MAX_SUPERSESSION_HINTS (3), sorted descending.
+        assert_eq!(list.len(), super::MAX_SUPERSESSION_HINTS);
+        let got_ids: Vec<i64> = list.iter().map(|h| h["id"].as_i64().unwrap()).collect();
+        assert_eq!(got_ids, vec![existing[0], existing[1], existing[2]]);
+        assert!(!got_ids.contains(&new_id), "must never hint itself");
+
+        // Check shape, excerpt normalization/truncation, observed_at, and rounded similarity.
+        let top = &list[0];
+        assert_eq!(top["observed_at"], "2026-11-01");
+        let excerpt = top["excerpt"].as_str().unwrap();
+        assert!(!excerpt.contains('\n') && !excerpt.contains("  "));
+        assert!(excerpt.ends_with('…'));
+        assert_eq!(excerpt.chars().count(), super::MAX_HINT_EXCERPT_CHARS + 1);
+        let sim = top["similarity"].as_f64().unwrap();
+        assert!((sim - 0.96).abs() < 0.01, "got {sim}");
+        assert_eq!(sim, (sim * 1000.0).round() / 1000.0);
+
+        // Verify strict `>` threshold: a vector with exact cosine <= 0.80 produces no hint.
+        let low_id = save_test(
+            &mut c,
+            serde_json::json!([
+                {"text": "Completely separate topic.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-25"}
+            ]),
+        )[0];
+        let mut ortho = vec![0.0; 384];
+        ortho[2] = 1.0;
+        seed_chunk_vector(&c, "m1", low_id, &ortho);
+        let none = super::possible_supersedes(
+            &c,
+            "alpha",
+            &[low_id],
+            &std::collections::HashSet::new(),
+            &model_ids,
+            super::SUPERSESSION_COSINE_THRESHOLD,
+        )
+        .unwrap();
+        assert!(none.is_empty(), "unrelated vector must yield no hints");
+    }
+
+    #[test]
+    fn possible_supersedes_enforces_strict_scope_isolation() {
+        let (_dir, mut c) = test_db();
+        let existing = save_test(
+            &mut c,
+            serde_json::json!([
+                {"text": "Alpha memory about port 5433.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-01"},
+                {"text": "Beta memory about port 5433.", "kind": "fact", "scope": "beta", "observed_at": "2026-11-01"},
+                {"text": "Global memory about port 5433.", "kind": "fact", "scope": "global", "observed_at": "2026-11-01"},
+            ]),
+        );
+        let new_alpha = save_test(
+            &mut c,
+            serde_json::json!([
+                {"text": "Alpha memory about port 5434.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-25"}
+            ]),
+        )[0];
+        let new_global = save_test(
+            &mut c,
+            serde_json::json!([
+                {"text": "Global memory about port 5434.", "kind": "fact", "scope": "user", "observed_at": "2026-11-25"}
+            ]),
+        )[0];
+
+        // Every record gets the exact same unit vector (cosine = 1.0).
+        let v = unit_with_cosine(1.0);
+        for id in existing.iter().copied().chain([new_alpha, new_global]) {
+            seed_chunk_vector(&c, "m1", id, &v);
+        }
+        let model_ids = vec!["m1".to_string()];
+
+        // Project `alpha` only hints `alpha`, never `beta` or `global`.
+        let alpha_hints = super::possible_supersedes(
+            &c,
+            "alpha",
+            &[new_alpha],
+            &std::collections::HashSet::new(),
+            &model_ids,
+            super::SUPERSESSION_COSINE_THRESHOLD,
+        )
+        .unwrap();
+        let alpha_ids: Vec<i64> = alpha_hints[&new_alpha]
+            .iter()
+            .map(|h| h["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(alpha_ids, vec![existing[0]]);
+
+        // `global` (and `"user"` alias) only hints `global`, never `alpha` or `beta`.
+        for scope_arg in ["global", "user"] {
+            let global_hints = super::possible_supersedes(
+                &c,
+                scope_arg,
+                &[new_global],
+                &std::collections::HashSet::new(),
+                &model_ids,
+                super::SUPERSESSION_COSINE_THRESHOLD,
+            )
+            .unwrap();
+            let global_ids: Vec<i64> = global_hints[&new_global]
+                .iter()
+                .map(|h| h["id"].as_i64().unwrap())
+                .collect();
+            assert_eq!(global_ids, vec![existing[2]]);
+        }
+    }
+
+    #[test]
+    fn possible_supersedes_never_leaks_or_compares_personal_records() {
+        let (_dir, mut c) = test_db();
+        let ids = save_test(
+            &mut c,
+            serde_json::json!([
+                {"text": "Private personal medical appointment detail.", "kind": "fact", "scope": "personal", "observed_at": "2026-11-01"},
+                {"text": "Second private personal detail.", "kind": "fact", "scope": "personal", "observed_at": "2026-11-02"},
+                {"text": "Alpha project public fact.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-25"},
+                {"text": "Global public fact.", "kind": "fact", "scope": "global", "observed_at": "2026-11-25"},
+            ]),
+        );
+        let v = unit_with_cosine(1.0);
+        for &id in &ids {
+            seed_chunk_vector(&c, "m1", id, &v);
+        }
+        let model_ids = vec!["m1".to_string()];
+
+        // Neither project nor global nor personal saves may hint personal records.
+        for (scope, tid) in [("alpha", ids[2]), ("global", ids[3]), ("personal", ids[1])] {
+            let hints = super::possible_supersedes(
+                &c,
+                scope,
+                &[tid],
+                &std::collections::HashSet::new(),
+                &model_ids,
+                super::SUPERSESSION_COSINE_THRESHOLD,
+            )
+            .unwrap();
+            assert!(
+                hints.is_empty(),
+                "personal record leaked or compared for scope={scope}: {hints:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn possible_supersedes_excludes_inactive_superseded_and_omits_empty() {
+        let (_dir, mut c) = test_db();
+        let base = save_test(
+            &mut c,
+            serde_json::json!([
+                {"text": "Memory to be forgotten.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-01"},
+                {"text": "Memory to be superseded early.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-02"},
+                {"text": "Memory superseded by current save.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-03"},
+            ]),
+        );
+        super::forget(&mut c, base[0]).unwrap();
+        // Supersede base[1] with an unrelated memory whose vector will be orthogonal.
+        let repl_id = save_test(
+            &mut c,
+            serde_json::json!([{
+                "text": "Replacement for second memory.",
+                "kind": "fact",
+                "scope": "alpha",
+                "observed_at": "2026-11-04",
+                "supersedes": base[1]
+            }]),
+        )[0];
+        // Also insert an MCP pending global preference (status = 'pending').
+        let pending_rep = super::remember(
+            &mut c,
+            &serde_json::json!([{
+                "text": "Pending global preference.",
+                "kind": "preference",
+                "scope": "global",
+                "observed_at": "2026-11-05"
+            }]),
+            &[],
+            "mcp",
+        )
+        .unwrap();
+        let pending_id = pending_rep["stored"][0]["id"].as_i64().unwrap();
+
+        // Save new memory that explicitly supersedes base[2].
+        let mut stored_rows = super::remember(
+            &mut c,
+            &serde_json::json!([{
+                "text": "Current memory superseding third.",
+                "kind": "fact",
+                "scope": "alpha",
+                "observed_at": "2026-11-25",
+                "supersedes": base[2]
+            }]),
+            &[],
+            "cli",
+        )
+        .unwrap()["stored"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let new_id = stored_rows[0]["id"].as_i64().unwrap();
+
+        // Give all retired/superseded/pending records cosine 1.0 with new_id, and repl_id orthogonal.
+        let v = unit_with_cosine(1.0);
+        for id in [base[0], base[1], base[2], pending_id, new_id] {
+            seed_chunk_vector(&c, "m1", id, &v);
+        }
+        let mut ortho = vec![0.0; 384];
+        ortho[2] = 1.0;
+        seed_chunk_vector(&c, "m1", repl_id, &ortho);
+
+        let exclude: std::collections::HashSet<i64> = [new_id, base[2]].into_iter().collect();
+        super::attach_possible_supersedes(
+            &c,
+            &mut stored_rows,
+            &[(0, new_id, "alpha".to_string())],
+            &exclude,
+            &["m1".to_string()],
+            super::SUPERSESSION_COSINE_THRESHOLD,
+        )
+        .unwrap();
+        assert!(
+            stored_rows[0].get("possible_supersedes").is_none(),
+            "empty hints must be omitted, got: {}",
+            stored_rows[0]
+        );
+    }
+
+    #[test]
+    fn remember_omits_possible_supersedes_when_embeddings_unavailable() {
+        let (_dir, mut c) = test_db();
+        let _ = save_test(
+            &mut c,
+            serde_json::json!([
+                {"text": "Staging database port is 5433 for orchard.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-01"}
+            ]),
+        );
+        let report = super::remember(
+            &mut c,
+            &serde_json::json!([
+                {"text": "Staging database port is 5434 for orchard.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-25"}
+            ]),
+            &[],
+            "mcp",
+        )
+        .unwrap();
+        assert!(
+            report["stored"][0].get("possible_supersedes").is_none(),
+            "possible_supersedes must be omitted when embeddings are unavailable: {report}"
         );
     }
 }
