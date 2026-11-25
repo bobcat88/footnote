@@ -14,6 +14,8 @@ function decode(s) {
     .replace(/&quot;/g, '"')
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
+    .replace(/&ge;/g, "≥")
+    .replace(/&le;/g, "≤")
     .replace(/&amp;/g, "&")
     .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
     .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCharCode(parseInt(n, 16)));
@@ -138,7 +140,7 @@ function blocks(node, mapHref, out) {
     const items = node.children.filter(c => c.tag === "div").map(d => {
       const b = d.children.find(c => c.tag === "b");
       const s = d.children.find(c => c.tag === "span");
-      const bt = b ? inline(b, mapHref).trim() : "";
+      const bt = b ? b.children.map(c => c.text ?? inline(c, mapHref)).join("").trim() : "";
       const st = s ? inline(s, mapHref).trim() : "";
       return `- **${bt}** — ${st}`;
     });

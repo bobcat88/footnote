@@ -28,6 +28,9 @@
 /code
   Cache-Control: no-cache
 
+/lean
+  Cache-Control: no-cache
+
 /*.md
   Content-Type: text/markdown; charset=utf-8
   Cache-Control: no-cache

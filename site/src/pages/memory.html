@@ -4,8 +4,8 @@
     <div>
       <h1>What your agent learns stays with you.</h1>
       <p class="sub">Saved once, recalled in every session.</p>
-      <p class="lead">Memory lets your coding agent save preferences, decisions and fixes in one file on your machine. The relevant ones come back when a session starts and on each prompt.</p>
-      <div class="cta"><a class="btn primary" href="#start">Turn on Memory</a><a class="btn" href="#control">See and delete it</a></div>
+      <p class="lead">Memory lets your coding agent save preferences, decisions and fixes in one SQLite file on your machine. The relevant ones return at session start, on every prompt, and after build or test failures—without repeating anything twice.</p>
+      <div class="cta"><a class="btn primary" href="#start">Turn on Memory</a><a class="btn" href="#recall">Read the numbers</a></div>
       <p class="hint">one local file · no account · no telemetry</p>
     </div>
     <span class="lens glass big" id="plens" aria-hidden="true"><svg class="mk"><use href="#m-mem"/></svg></span>
@@ -13,63 +13,205 @@
   </div>
 
   <section id="how" class="wrap">
-    <h2 class="t">What is saved, and when it comes back</h2>
-    <ul class="facts">
-      <li><b>Saved by your agent.</b> Preferences, decisions, fixes and sessions. The agent writes them itself, in its own session (no second model reads your chat), and gets same-scope <code>possible_supersedes</code> hints when a new save closely overlaps an existing memory (<code>cosine &gt; 0.80</code>).</li>
-      <li><b>At session start</b> Footnote sends a compact pack (810 bytes average in <code>MEM-28</code>) with your latest handoff, <code>binding</code> rules and <code>project-context</code> records, plus decisions relevant to your active branch or worktree.</li>
-      <li><b>On each prompt &amp; failure</b> it blends semantic similarity, 1-hop associative PageRank over shared files/issues (<code>MEM-25</code>: multi-decision <code>all@4</code> 0.000 to 1.000) and error-signature fingerprints (surfacing prior fixes in &lt; 20 ms after build or test failures), capped inside a unified per-turn byte budget alongside MCP so hooks and MCP never repeat the same memory twice.</li>
-      <li><b>After tool work</b>, at the end of a turn, it asks once to save what was learned and auto-anchors file paths, symbols and <code>#NNN</code> issue links; <code>/remember</code> or Launcher Quick Palette (<code>Ctrl+Shift+Space</code>) captures on demand, and <code>footnote pack</code> assembles deterministic 1–2 KB subagent packets.</li>
-      <li><b>Agents.</b> Memory hooks and MCP auto-install for Claude Code, Codex, Antigravity CLI (<code>agy</code>, including T3 Code), Grok and DeepSeek Harness; <code>footnote_recall(all: true)</code> returns joined Memory, Code and Library hits in one call.</li>
-    </ul>
+    <h2 class="t">How a memory is saved and recalled</h2>
+    <div class="flow-grid">
+      <article class="flow-step">
+        <div class="flow-head"><span class="step-num">01 · Start</span><span class="picto" aria-hidden="true"><svg class="mk"><use href="#ic-sunrise"/></svg></span></div>
+        <h3>Compact startup pack</h3>
+        <p>Sends your latest handoff, <code>binding</code> rules, <code>project-context</code> and active branch/worktree decisions—zero unrelated preference noise.</p>
+        <div class="flow-stat">810 B avg · MEM-28 (down from 3,926 B)</div>
+      </article>
+      <article class="flow-step">
+        <div class="flow-head"><span class="step-num">02 · Prompt</span><span class="picto" aria-hidden="true"><svg class="mk"><use href="#ic-radar"/></svg></span></div>
+        <h3>Associative &amp; error recall</h3>
+        <p>Blends hybrid vectors, 1-hop PageRank over shared files/issues and failed-command fingerprints inside one shared hook + MCP turn budget.</p>
+        <div class="flow-stat">16.4 ms hook (INF-22) · 0 repeats (HOOK-BUDGET)</div>
+      </article>
+      <article class="flow-step">
+        <div class="flow-head"><span class="step-num">03 · Learn</span><span class="picto" aria-hidden="true"><svg class="mk"><use href="#ic-quill"/></svg></span></div>
+        <h3>In-session save &amp; auto-anchors</h3>
+        <p>No second model reads your chat. Agents save directly, receive <code>possible_supersedes</code> warnings above <code>0.80</code> cosine, and auto-anchor files, symbols &amp; <code>#NNN</code>.</p>
+        <div class="flow-stat">12.8% → 43.5% anchored (MEM-29)</div>
+      </article>
+      <article class="flow-step">
+        <div class="flow-head"><span class="step-num">04 · Reuse</span><span class="picto" aria-hidden="true"><svg class="mk"><use href="#ic-pack"/></svg></span></div>
+        <h3>On-demand &amp; joined lookup</h3>
+        <p>Capture immediately via <code>/remember</code> or Quick Palette (<code>Ctrl+Shift+Space</code>), build 1–2 KB subagent packets (<code>footnote pack</code>), or query Memory + Library + Code together.</p>
+        <div class="flow-stat">footnote_recall(all: true) · MEM-30</div>
+      </article>
+    </div>
+
+    <div class="agents-strip" aria-label="Supported coding agents">
+      <p class="agents-label">Hooks + MCP auto-install:</p>
+      <span class="agent-chip"><i></i>Claude Code</span>
+      <span class="agent-chip"><i></i>Codex CLI</span>
+      <span class="agent-chip"><i></i>Antigravity CLI (<code>agy</code> · T3 Code)</span>
+      <span class="agent-chip"><i></i>Grok</span>
+      <span class="agent-chip"><i></i>DeepSeek Harness</span>
+      <span class="agent-chip mcp"><i></i>Any MCP stdio host (incl. Gemini CLI)</span>
+      <p class="sr">Claude Code, Codex CLI, Antigravity CLI (agy and T3 Code), Grok, DeepSeek Harness, and any MCP stdio host including Gemini CLI.</p>
+    </div>
   </section>
 
   <section id="control" class="wrap">
     <h2 class="t">See it, change it, delete it</h2>
-    <p class="prose">Control is the reason to trust it, so it comes first. A global preference saved by an agent waits for your review before any agent sees it, and <code>personal</code> memories stay completely isolated from project search and hooks.</p>
-    <ul class="facts">
-      <li><code>footnote memory-list</code> lists what is stored (pass <code>--project personal</code> for private-life notes).</li>
-      <li><code>footnote memory-review</code> lists pending global preferences, and <code>footnote memory-clean --stale-anchors</code> flags memories pointing at renamed or deleted files/symbols with reversible <code>--reanchor</code>, <code>--supersede</code> or <code>--archive</code> actions.</li>
-      <li><code>footnote forget &lt;id&gt;</code> deletes a memory or rejects a pending preference; <code>footnote memory-restore &lt;id&gt;</code> approves a preference or restores an archived/merged record.</li>
-      <li>Once a week, an agent you already use (Claude Code with Haiku, or Codex) proposes retiring stale project memories and merging near-duplicates (<code>footnote memory-clean --merge</code>). Review and approve changes in the CLI or Launcher Memory screen; global and personal memories never leave your machine.</li>
-      <li>The Launcher shows daily memory activity, token savings and pending skill revisions with line diffs and agent provenance.</li>
-    </ul>
+    <p class="prose">Control is the reason to trust it, so it comes first. A global preference saved by an agent waits for your review before any agent sees it, and <code>personal</code> memories remain completely isolated from project search and hooks.</p>
+    <div class="bento two">
+      <article class="tile">
+        <div class="tile-top"><span class="picto" aria-hidden="true"><svg class="mk"><use href="#ic-eye"/></svg></span><span class="tag">inspect</span></div>
+        <h3>List &amp; isolate scopes</h3>
+        <p>Run <code>footnote memory-list</code> to inspect every record, or pass <code>--project personal</code> for private-life notes that never cross into work queries.</p>
+      </article>
+      <article class="tile">
+        <div class="tile-top"><span class="picto" aria-hidden="true"><svg class="mk"><use href="#ic-clean"/></svg></span><span class="tag">hygiene</span></div>
+        <h3>Review pending &amp; stale anchors</h3>
+        <p><code>footnote memory-review</code> surfaces pending global rules; <code>footnote memory-clean --stale-anchors</code> flags renamed files with reversible <code>--reanchor</code>, <code>--supersede</code> or <code>--archive</code>.</p>
+      </article>
+      <article class="tile">
+        <div class="tile-top"><span class="picto" aria-hidden="true"><svg class="mk"><use href="#ic-shield"/></svg></span><span class="tag">reversible</span></div>
+        <h3>Delete or restore anytime</h3>
+        <p><code>footnote forget &lt;id&gt;</code> removes a memory or rejects a pending preference; <code>footnote memory-restore &lt;id&gt;</code> approves or restores an archived record.</p>
+      </article>
+      <article class="tile">
+        <div class="tile-top"><span class="picto" aria-hidden="true"><svg class="mk"><use href="#ic-merge"/></svg></span><span class="tag on">Launcher</span></div>
+        <h3>Weekly merge &amp; visual timeline</h3>
+        <p>Once a week your own Claude Code or Codex proposes retiring stale records and merging duplicates (<code>footnote memory-clean --merge</code>). Inspect daily activity and skill diffs in the Launcher.</p>
+      </article>
+    </div>
   </section>
 
   <section id="recall" class="wrap">
-    <h2 class="t">Recall quality</h2>
-    <p class="prose">LongMemEval-S, retrieval only, at session level: 500 questions, the shipped binary, 14 Nov 2026 baseline (25 Nov re-check: <code>any@5</code> 0.978, <code>all@5</code> 0.910, <code>nDCG@10</code> 0.941). These numbers measure finding the right session. We have no number yet for whether an agent saves the right things.</p>
-    <div class="tablebox" tabindex="0" role="region" aria-label="LongMemEval-S recall">
+    <h2 class="t">Recall quality (M1, MEM-24, MEM-25, MEM-31)</h2>
+    <p class="prose">Measured on LongMemEval-S (500 questions, session-level retrieval) and our frozen 150-query FR &amp; FR/EN code-switching developer evaluation (25 Nov 2026). These numbers measure finding the right memory; whether an agent writes the right things unprompted has no benchmark yet.</p>
+
+    <div class="chart" role="img" aria-label="LongMemEval-S session retrieval (500 questions, 25 Nov 2026 post-#681): Footnote reaches 0.978 any@5, 0.910 all@5, 0.941 nDCG@10 versus ICM keyword-only 0.952 any@5, 0.820 all@5, 0.875 nDCG@10">
+      <div class="chart-head">
+        <h3>LongMemEval-S · 500 questions (M1)</h3>
+        <div class="chart-legend">
+          <span class="leg-item"><i class="leg-dot us"></i>Footnote (25 Nov)</span>
+          <span class="leg-item"><i class="leg-dot"></i>ICM (keyword-only)</span>
+        </div>
+      </div>
+      <div class="cmp-list">
+        <div class="cmp-group">
+          <div class="cmp-label"><b>any@5 (found at least one evidence session)</b><small>95% CI excludes zero</small></div>
+          <div class="cmp-bars">
+            <div class="cmp-row us"><span class="who">Footnote</span><span class="cmp-track"><i class="cmp-fill p98"></i></span><span class="cmp-val">0.978</span></div>
+            <div class="cmp-row"><span class="who">ICM (keyword)</span><span class="cmp-track"><i class="cmp-fill p95"></i></span><span class="cmp-val">0.952</span></div>
+          </div>
+        </div>
+        <div class="cmp-group">
+          <div class="cmp-label"><b>all@5 (found every required evidence session)</b><small>+9.0 pts over keyword baseline</small></div>
+          <div class="cmp-bars">
+            <div class="cmp-row us"><span class="who">Footnote</span><span class="cmp-track"><i class="cmp-fill p91"></i></span><span class="cmp-val">0.910</span></div>
+            <div class="cmp-row"><span class="who">ICM (keyword)</span><span class="cmp-track"><i class="cmp-fill p82"></i></span><span class="cmp-val">0.820</span></div>
+          </div>
+        </div>
+        <div class="cmp-group">
+          <div class="cmp-label"><b>nDCG@10 ranking score</b><small>14 Nov baseline: 0.939 (p95 all@10: 0.970)</small></div>
+          <div class="cmp-bars">
+            <div class="cmp-row us"><span class="who">Footnote</span><span class="cmp-track"><i class="cmp-fill p94"></i></span><span class="cmp-val">0.941</span></div>
+            <div class="cmp-row"><span class="who">ICM (keyword)</span><span class="cmp-track"><i class="cmp-fill p88"></i></span><span class="cmp-val">0.875</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="tablebox" tabindex="0" role="region" aria-label="LongMemEval-S recall table">
       <table>
-        <thead><tr><th>Tool</th><th>any@5</th><th>all@5</th><th>nDCG@10</th></tr></thead>
+        <thead><tr><th>Tool / Run</th><th>any@5</th><th>all@5</th><th>any@10</th><th>all@10</th><th>nDCG@10</th></tr></thead>
         <tbody>
-          <tr><td>Footnote</td><td class="us">0.978</td><td class="us">0.908</td><td class="us">0.939</td></tr>
-          <tr><td>ICM, keyword-only</td><td>0.952</td><td>0.820</td><td>0.875</td></tr>
+          <tr><td>Footnote (25 Nov post-#681)</td><td class="us">0.978</td><td class="us">0.910</td><td class="us">0.992</td><td class="us">0.970</td><td class="us">0.941</td></tr>
+          <tr><td>Footnote (14 Nov baseline)</td><td>0.978</td><td>0.908</td><td>0.992</td><td>0.970</td><td>0.939</td></tr>
+          <tr><td>ICM, keyword-only</td><td>0.952</td><td>0.820</td><td>—</td><td>—</td><td>0.875</td></tr>
         </tbody>
       </table>
     </div>
-    <ul class="facts">
-      <li><b>FR &amp; FR/EN code-switching eval (25 Nov 2026, <code>MEM-31</code>).</b> On our frozen 150-query developer eval, Hybrid reaches <code>any@5</code> 0.9250 and <code>nDCG@10</code> 0.8433 at 13.68 ms p50 (<code>top1_cosine</code> AUROC 0.9136) with 0/150 scope or superseded leaks.</li>
-      <li><b>Intervals.</b> Every LongMemEval-S difference above has a 95% interval that excludes zero.</li>
-      <li><b>Caveat.</b> We did not run ICM's local hybrid mode. Against ICM's own published hybrid numbers, a run on other hardware and software, Footnote is better on all@10 and nDCG@10 and tied on the rest.</li>
-      <li><b>Same documents, other tools.</b> On our five document-retrieval sets we rank above Cognee and above or level with mem0; see <a href="/library#quality">Library results</a>. Those sets test document search, not memory extraction.</li>
-    </ul>
+
+    <div class="chart" role="img" aria-label="FR and FR/EN code-switching memory recall baseline (MEM-31, 150 queries, 25 Nov 2026): Hybrid reaches any@1 0.7917 (+97.9% vs lexical 0.4000), any@5 0.9250 (+23.3% vs 0.7500), all@5 0.8250 (+33.8% vs 0.6167), nDCG@10 0.8433 (+43.7% vs 0.5867), with 13.68 ms p50 latency and 0/150 scope or superseded leaks">
+      <div class="chart-head">
+        <h3>FR &amp; FR/EN code-switching developer recall (MEM-31, 150 q)</h3>
+        <div class="chart-legend">
+          <span class="leg-item"><i class="leg-dot us"></i>Hybrid (bekko-a8m + gte-small, 13.7 ms p50)</span>
+          <span class="leg-item"><i class="leg-dot"></i>Lexical-only (3.8 ms p50)</span>
+        </div>
+      </div>
+      <div class="cmp-grid">
+        <div class="cmp-group">
+          <div class="cmp-label"><b>any@1 top hit accuracy</b><small>+97.9 % via hybrid vectors</small></div>
+          <div class="cmp-bars">
+            <div class="cmp-row us"><span class="who">Hybrid</span><span class="cmp-track"><i class="cmp-fill p79"></i></span><span class="cmp-val">0.792</span></div>
+            <div class="cmp-row"><span class="who">Lexical</span><span class="cmp-track"><i class="cmp-fill p40"></i></span><span class="cmp-val">0.400</span></div>
+          </div>
+        </div>
+        <div class="cmp-group">
+          <div class="cmp-label"><b>any@5 overall recall</b><small>0 / 150 scope or superseded leaks</small></div>
+          <div class="cmp-bars">
+            <div class="cmp-row us"><span class="who">Hybrid</span><span class="cmp-track"><i class="cmp-fill p93"></i></span><span class="cmp-val">0.925</span></div>
+            <div class="cmp-row"><span class="who">Lexical</span><span class="cmp-track"><i class="cmp-fill p75"></i></span><span class="cmp-val">0.750</span></div>
+          </div>
+        </div>
+        <div class="cmp-group">
+          <div class="cmp-label"><b>all@5 multi-memory completeness</b><small>+33.8 % · AUROC 0.9136</small></div>
+          <div class="cmp-bars">
+            <div class="cmp-row us"><span class="who">Hybrid</span><span class="cmp-track"><i class="cmp-fill p83"></i></span><span class="cmp-val">0.825</span></div>
+            <div class="cmp-row"><span class="who">Lexical</span><span class="cmp-track"><i class="cmp-fill p62"></i></span><span class="cmp-val">0.617</span></div>
+          </div>
+        </div>
+        <div class="cmp-group">
+          <div class="cmp-label"><b>nDCG@10 overall</b><small>cos &ge; 0.60 gate: 40% abstain, 0.925 any@5</small></div>
+          <div class="cmp-bars">
+            <div class="cmp-row us"><span class="who">Hybrid</span><span class="cmp-track"><i class="cmp-fill p84"></i></span><span class="cmp-val">0.843</span></div>
+            <div class="cmp-row"><span class="who">Lexical</span><span class="cmp-track"><i class="cmp-fill p59"></i></span><span class="cmp-val">0.587</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="tablebox" tabindex="0" role="region" aria-label="FR/EN memory slices and graph retrieval checks">
+      <table>
+        <thead><tr><th>Slice / Check</th><th>Sample</th><th>Hybrid score</th><th>Key comparison / note</th></tr></thead>
+        <tbody>
+          <tr><td><code>fr_en_code_switch</code> (MEM-31)</td><td>45 q</td><td class="us">1.0000 any@5</td><td>0.9746 nDCG@10</td></tr>
+          <tr><td><code>fr_pure</code> (MEM-31)</td><td>30 q</td><td class="us">0.9667 any@5</td><td>0.9546 nDCG@10 (vs 0.5892 lex)</td></tr>
+          <tr><td><code>fr_en_multi_hop</code> (MEM-31)</td><td>20 q</td><td class="us">0.9500 any@5</td><td>0.6500 all@5 · 0.8231 nDCG@10</td></tr>
+          <tr><td><code>fr_cross_lingual_en_mem</code> (MEM-31)</td><td>25 q</td><td class="us">0.7200 any@5</td><td>0.4895 nDCG@10 (vs 0.2098 lex)</td></tr>
+          <tr><td>1-hop associative PPR (MEM-25)</td><td>4 clusters</td><td class="us">1.000 all@4</td><td>up from 0.000 (+1.58 ms lexical p50)</td></tr>
+          <tr><td>Bi-temporal &amp; prior activation (MEM-24)</td><td>10 synth</td><td class="us">0.700 any@1</td><td>up from 0.500 (1.000 any@3)</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="caveat"><p><b>Caveats (M1, M6):</b> Every LongMemEval-S difference against ICM keyword-only has a 95% confidence interval excluding zero. We did not run ICM's local hybrid mode locally; against ICM's own published hybrid run on different hardware/software (<code>M6</code>), Footnote ranks higher on <code>all@10</code> and <code>nDCG@10</code> and ties on <code>any@5</code>, <code>all@5</code> and <code>any@10</code>. Document search benchmarks live on <a href="/library#quality">Library results</a>.</p></div>
   </section>
 
   <section id="privacy" class="wrap">
     <h2 class="t">What stays on your machine</h2>
-    <ul class="facts">
-      <li>Memories live in one SQLite file. Warm Windows hooks run in 16.4–19.3 ms p50 with zero <code>git.exe</code> spawns (<code>INF-22</code>). There is no telemetry.</li>
-      <li>Three commands you run use the network: <code>footnote models install</code>, <code>footnote docs add</code> and <code>footnote crawl</code>. Search and memory open no outbound connection.</li>
-      <li>Encrypted SQLCipher v4 storage (<code>--features encryption</code>) now builds purely in Rust on both Windows and Linux with zero OpenSSL, Perl or NASM dependencies (<code>footnote-sqlcipher-rust</code>), still opt-in/experimental.</li>
-      <li>The memories an agent receives are in its prompt, so the agent's own transcripts keep them in plain text. Encryption protects Footnote's store, not what agents write down.</li>
-    </ul>
+    <div class="bento three">
+      <article class="tile">
+        <div class="tile-top"><span class="picto" aria-hidden="true"><svg class="mk"><use href="#ic-bolt"/></svg></span><span class="tag on">INF-22</span></div>
+        <h3>One local SQLite file</h3>
+        <p>Warm Windows hooks complete in <b>16.4 ms</b> (<code>hook.recall</code>) and <b>19.3 ms</b> (<code>hook.context</code>) p50 by reading <code>.git</code> natively in Rust with zero <code>git.exe</code> spawns and zero telemetry.</p>
+      </article>
+      <article class="tile">
+        <div class="tile-top"><span class="picto" aria-hidden="true"><svg class="mk"><use href="#ic-pulse"/></svg></span><span class="tag">offline</span></div>
+        <h3>Zero background network calls</h3>
+        <p>Only three user commands touch the network: <code>footnote models install</code>, <code>footnote docs add</code> and <code>footnote crawl</code>. Hook recall and MCP search open no outbound connection.</p>
+      </article>
+      <article class="tile">
+        <div class="tile-top"><span class="picto" aria-hidden="true"><svg class="mk"><use href="#ic-lock"/></svg></span><span class="tag">experimental</span></div>
+        <h3>Pure-Rust SQLCipher v4</h3>
+        <p>Compile with <code>--features encryption</code> for AES-256 encrypted storage on both Windows and Linux with zero OpenSSL, Perl or NASM build dependencies (still opt-in).</p>
+      </article>
+    </div>
+    <div class="caveat"><p><b>Important boundary:</b> The memories injected into a prompt appear inside your agent's context, so the agent's own session transcripts keep them in plain text. Encryption protects Footnote's local database file, not what third-party agent runtimes log to disk.</p></div>
   </section>
 
   <section id="start" class="wrap">
     <h2 class="blocks"><span>Turn on Memory.</span></h2>
-    <p class="note">You need Footnote installed first: see <a href="/#install">install</a>. The command backs up each settings file it edits and leaves your existing entries alone.</p>
+    <p class="note">You need Footnote installed first: see <a href="/#install">install</a>. The command backs up each settings file it edits and leaves your existing entries intact.</p>
     <div class="install two">
-      <div class="step"><h3>Turn on</h3><p>Registers Memory, its hooks and /remember in every supported agent found.</p><div class="cmd"><code tabindex="0">footnote install --memory</code><button class="copy" type="button" aria-label="Copy the Memory install command">Copy</button></div></div>
-      <div class="step"><h3>Turn off</h3><p>Removes the hooks and MCP server. Your memories and settings are kept.</p><div class="cmd"><code tabindex="0">footnote uninstall --memory</code><button class="copy" type="button" aria-label="Copy the Memory uninstall command">Copy</button></div></div>
+      <div class="step"><h3>Turn on</h3><p>Registers Memory, hooks and <code>/remember</code> in every supported agent found.</p><div class="cmd"><code tabindex="0">footnote install --memory</code><button class="copy" type="button" aria-label="Copy the Memory install command">Copy</button></div></div>
+      <div class="step"><h3>Turn off</h3><p>Removes the hooks and MCP server. Your memories and backups stay safe.</p><div class="cmd"><code tabindex="0">footnote uninstall --memory</code><button class="copy" type="button" aria-label="Copy the Memory uninstall command">Copy</button></div></div>
     </div>
   </section>

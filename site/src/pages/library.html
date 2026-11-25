@@ -4,7 +4,7 @@
     <div>
       <h1>Search your docs and notes. See the source.</h1>
       <p class="sub">Every result says where it came from.</p>
-      <p class="lead">Library indexes the Markdown, text, Office documents (<code>.docx</code>, <code>.pptx</code>, <code>.xlsx</code>, <code>.xls</code>, <code>.ods</code>) and PDF files you allow, plus the documentation of the libraries your project uses. Your agent asks it over MCP and gets back the file, the line and whether the file changed since.</p>
+      <p class="lead">Library indexes the Markdown, text, Office documents (<code>.docx</code>, <code>.pptx</code>, <code>.xlsx</code>, <code>.xls</code>, <code>.ods</code>) and PDF files you allow, plus the documentation of the libraries your project uses. Your agent gets back the file, line, SHA-256 and whether it changed since.</p>
       <div class="cta"><a class="btn primary" href="#start">Index your docs</a><a class="btn" href="#quality">Read the numbers</a></div>
       <p class="hint">runs on your machine · French and English</p>
     </div>
@@ -13,13 +13,29 @@
   </div>
 
   <section id="result" class="wrap">
-    <h2 class="t">What a result contains</h2>
-    <ul class="facts">
-      <li><b>Where.</b> File path, heading, page and line.</li>
-      <li><b>Which bytes.</b> A SHA-256 of the exact text the result came from, and a revision number.</li>
-      <li><b>Still true?</b> <code>current</code>, <code>stale</code> (the file changed since it was indexed) or <code>missing_or_unreadable</code>.</li>
-      <li><b>Read-only.</b> An agent can recall and fetch. It cannot write to your documents. Every call goes into a tamper-evident audit log.</li>
-    </ul>
+    <h2 class="t">What every citation guarantees</h2>
+    <div class="bento four">
+      <article class="tile">
+        <div class="tile-top"><span class="picto" aria-hidden="true"><svg class="mk"><use href="#ic-pin"/></svg></span><span class="tag">location</span></div>
+        <h3>Exact path, heading &amp; line</h3>
+        <p>Every snippet returns the repository-relative path, section heading, page number and start line so agents jump straight to context.</p>
+      </article>
+      <article class="tile">
+        <div class="tile-top"><span class="picto" aria-hidden="true"><svg class="mk"><use href="#ic-hash"/></svg></span><span class="tag">bytes</span></div>
+        <h3>SHA-256 &amp; revision</h3>
+        <p>Carries the cryptographic hash of the exact indexed bytes alongside a monotonic revision counter for every file.</p>
+      </article>
+      <article class="tile">
+        <div class="tile-top"><span class="picto" aria-hidden="true"><svg class="mk"><use href="#ic-pulse"/></svg></span><span class="tag on">freshness</span></div>
+        <h3>Live staleness check</h3>
+        <p>Reports <code>current</code>, <code>stale</code> (modified since indexing) or <code>missing_or_unreadable</code> right in the MCP payload.</p>
+      </article>
+      <article class="tile">
+        <div class="tile-top"><span class="picto" aria-hidden="true"><svg class="mk"><use href="#ic-lock"/></svg></span><span class="tag">isolation</span></div>
+        <h3>Read-only &amp; audited</h3>
+        <p>Agents can query and fetch only allowlisted roots—never modify source files—with every call appended to a tamper-evident audit log.</p>
+      </article>
+    </div>
     <div class="bleed">
       <div class="palette glass" role="img" aria-label="An example answer with two documents from Footnote Library, one marked current and one marked changed since">
         <div class="q"><span class="t">recall</span><span class="text">Why do WAL checkpoints stall under write load?</span></div>
@@ -34,56 +50,225 @@
 
   <section id="stack" class="wrap">
     <h2 class="t">The documentation of your stack</h2>
-    <p class="prose"><code>footnote docs ingest --project .</code> (and automatic stack prompts via <code>footnote docs auto</code>) finds the libraries your project imports and indexes their docs, the most used first. Search works as soon as the keyword index exists; meaning-based search switches on by itself when the background embedding finishes.</p>
-    <ul class="facts">
-      <li><b>Time to first answer.</b> 8 libraries, 507 pages, one run on CPU, 20 Nov 2026: the first search worked after 5.9 s and all eight were searchable by keyword after 44.1 s. Embedding finished at 567.5 s. The total did not get shorter than before (548 s), so we claim the early answer, not a faster ingest.</li>
-      <li><b>Global embedding cache.</b> Re-indexing docs upgrades or switching worktrees reuses prior vectors from <code>embed-cache.db</code> (<code>INF-32</code>), cutting re-embedding work by 44.2 % across Sphinx doc upgrades and up to 100 % across matching worktrees while keeping personal and encrypted stores isolated.</li>
-      <li><b>Optional Vulkan GPU add-on.</b> Discrete Vulkan GPUs can enable opt-in bulk document embedding right from the Launcher (5.95× faster on an RX 6800) without enlarging the CPU-only installer.</li>
-      <li><b>Against Grounded Docs 3.4.1.</b> Crawl and index: 10.1 s against 160.6 s on the Scrapy docs, 7.6 s against 121.8 s on the pytest docs. Median query 1.15 s against 1.83 s. Two sites, 40 questions, a protocol sealed before the run. Footnote stored 200 pytest pages against 95.</li>
-      <li><b>Quality against Grounded Docs: inconclusive.</b> On those 40 questions nDCG@5 was 0.768 against 0.721, inside the noise (95% interval -0.054 to +0.155). On an earlier set of 59 questions we scored lower, 0.564 against 0.635.</li>
-      <li><b>Prebuilt docs bundles.</b> The command exists. None are shipped or hosted yet.</li>
-    </ul>
-  </section>
+    <p class="prose"><code>footnote docs ingest --project .</code> (and automatic stack prompts via <code>footnote docs auto</code>) finds the libraries your project imports and indexes their docs, most-used first. Keyword search goes live in seconds while background embeddings build and content-addressed vector caching reuses prior work.</p>
 
-  <section id="quality" class="wrap">
-    <h2 class="t">Retrieval quality</h2>
-    <p class="prose">nDCG@10 on the official test splits, through the shipped binary over MCP, 14 Nov 2026 baseline (one machine, one run per tool; 12 of 12 French comparisons re-verified on 25 Nov 2026). Higher is better.</p>
-    <div class="tablebox" tabindex="0" role="region" aria-label="Quality per corpus">
+    <div class="timeline" role="img" aria-label="Streaming docs ingest timeline on 8 libraries (507 pages, CPU, 20 Nov 2026): first search usable at 5.9 s, all 8 libraries keyword-searchable at 44.1 s, background embedding finished at 567.5 s">
+      <div class="tl-head">
+        <h3>Streaming time to first answer (L8)</h3>
+        <span>8 libraries · 507 pages · CPU · 20 Nov 2026</span>
+      </div>
+      <div class="tl-track"><i class="tl-seg s1 p2"></i><i class="tl-seg s2 p7"></i><i class="tl-seg s3 p91"></i></div>
+      <div class="tl-steps">
+        <div class="tl-step"><b>5.9 s</b><span>First library searchable by keyword (Serde)</span></div>
+        <div class="tl-step"><b>44.1 s</b><span>All 8 libraries searchable by keyword</span></div>
+        <div class="tl-step"><b>567.5 s</b><span>Hybrid embeddings complete (note: total vs 548 s before — early answer, not faster total ingest)</span></div>
+      </div>
+    </div>
+
+    <div class="bento two">
+      <article class="tile">
+        <div class="tile-top"><span class="picto" aria-hidden="true"><svg class="mk"><use href="#ic-cache"/></svg></span><span class="tag on">INF-32 · DOC-20</span></div>
+        <h3>Global vector cache <span>26.5k chunks/s</span></h3>
+        <p>Normalized SHA-256 caching in <code>embed-cache.db</code> skips re-encoding unchanged docs across worktrees and framework upgrades while excluding personal and encrypted stores.</p>
+        <div class="meter-pair" role="img" aria-label="Measured chunk reuse via normalized content cache: 100% across matching worktrees at 23.6k to 26.5k chunks/s, 60.8% across Django 5.0 to 5.1, 44.2% average across Sphinx upgrades, 30.3% overall across 5 repos">
+          <div class="m-row us"><span>Worktree</span><span class="m-track"><i class="p100"></i></span><span>100.0 %</span></div>
+          <div class="m-row us"><span>Django 5→5.1</span><span class="m-track"><i class="p61"></i></span><span>60.8 %</span></div>
+          <div class="m-row"><span>Sphinx avg</span><span class="m-track"><i class="p44"></i></span><span>44.2 %</span></div>
+          <div class="m-row"><span>5-site avg</span><span class="m-track"><i class="p30"></i></span><span>30.3 %</span></div>
+        </div>
+      </article>
+      <article class="tile">
+        <div class="tile-top"><span class="picto" aria-hidden="true"><svg class="mk"><use href="#ic-gpu"/></svg></span><span class="tag">INF-31</span></div>
+        <h3>Optional Vulkan GPU add-on <span>~85 chunks/s</span></h3>
+        <p>Discrete Vulkan GPUs can enable opt-in bulk embedding (<code>ggml-vulkan.dll</code>) directly in the Launcher without inflating the default CPU-only installer. Measured at <b>83.8–85.0 chunks/s</b> warm (<code>166 MiB</code> VRAM) on a Radeon RX 6800 (<code>jina-v5-nano</code>).</p>
+        <p>Prebuilt remote docs bundles: CLI command exists; none are hosted yet.</p>
+      </article>
+    </div>
+
+    <div class="chart" role="img" aria-label="Footnote Library versus Grounded Docs 3.4.1 (20 Nov 2026 sealed protocol, 2 Sphinx sites, 40 questions): Scrapy crawl 10.1 s vs 160.6 s (15.9x faster), pytest crawl 7.6 s vs 121.8 s (16.0x faster, 200 vs 95 pages stored), median query 1.15 s vs 1.83 s (-37%)">
+      <div class="chart-head">
+        <h3>Against Grounded Docs 3.4.1 (L6 speed &amp; L7 quality)</h3>
+        <div class="chart-legend">
+          <span class="leg-item"><i class="leg-dot us"></i>Footnote</span>
+          <span class="leg-item"><i class="leg-dot"></i>Grounded Docs 3.4.1</span>
+        </div>
+      </div>
+      <div class="cmp-grid">
+        <div class="cmp-group">
+          <div class="cmp-label"><b>Scrapy docs crawl + index</b><small>15.9× faster</small></div>
+          <div class="cmp-bars">
+            <div class="cmp-row us"><span class="who">Footnote</span><span class="cmp-track"><i class="cmp-fill p6"></i></span><span class="cmp-val">10.1 s</span></div>
+            <div class="cmp-row"><span class="who">Grounded Docs</span><span class="cmp-track"><i class="cmp-fill p100"></i></span><span class="cmp-val">160.6 s</span></div>
+          </div>
+        </div>
+        <div class="cmp-group">
+          <div class="cmp-label"><b>pytest docs crawl + index</b><small>16.0× faster (200 vs 95 pages)</small></div>
+          <div class="cmp-bars">
+            <div class="cmp-row us"><span class="who">Footnote</span><span class="cmp-track"><i class="cmp-fill p6"></i></span><span class="cmp-val">7.6 s</span></div>
+            <div class="cmp-row"><span class="who">Grounded Docs</span><span class="cmp-track"><i class="cmp-fill p100"></i></span><span class="cmp-val">121.8 s</span></div>
+          </div>
+        </div>
+        <div class="cmp-group">
+          <div class="cmp-label"><b>Median query latency (40 q)</b><small>−37 % latency</small></div>
+          <div class="cmp-bars">
+            <div class="cmp-row us"><span class="who">Footnote</span><span class="cmp-track"><i class="cmp-fill p63"></i></span><span class="cmp-val">1.15 s</span></div>
+            <div class="cmp-row"><span class="who">Grounded Docs</span><span class="cmp-track"><i class="cmp-fill p100"></i></span><span class="cmp-val">1.83 s</span></div>
+          </div>
+        </div>
+        <div class="cmp-group">
+          <div class="cmp-label"><b>Sealed 40 q quality (L7)</b><small>Inconclusive (within noise)</small></div>
+          <div class="cmp-bars">
+            <div class="cmp-row us"><span class="who">Footnote</span><span class="cmp-track"><i class="cmp-fill p77"></i></span><span class="cmp-val">0.768</span></div>
+            <div class="cmp-row"><span class="who">Grounded Docs</span><span class="cmp-track"><i class="cmp-fill p72"></i></span><span class="cmp-val">0.721</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="tablebox" tabindex="0" role="region" aria-label="Footnote versus Grounded Docs 3.4.1 full comparison">
       <table>
-        <thead><tr><th>Corpus</th><th>Footnote</th><th>mem0</th><th>ICM</th><th>Cognee</th></tr></thead>
+        <thead><tr><th>Check (20 Nov 2026)</th><th>Footnote</th><th>Grounded Docs 3.4.1</th><th>Outcome &amp; scope</th></tr></thead>
         <tbody>
-          <tr><td>Mixed French + English · 3,039 q</td><td class="us">0.489</td><td>0.343<span class="d">+42 %</span></td><td>0.342<span class="d">+43 %</span></td><td>failed</td></tr>
-          <tr><td>Alloprof, French · 2,316 q</td><td class="us">0.478</td><td>0.360<span class="d">+33 %</span></td><td>0.333<span class="d">+44 %</span></td><td>0.305<span class="d">+57 %</span></td></tr>
-          <tr><td>Syntec, French · 100 q</td><td class="us">0.795</td><td>0.745<span class="d">+7 %</span></td><td>0.657<span class="d">+21 %</span></td><td>0.700<span class="d">+14 %</span></td></tr>
-          <tr><td>SciFact, English · 300 q</td><td class="us">0.747</td><td>0.729<span class="d">tie</span></td><td>0.664<span class="d">+12 %</span></td><td>0.719<span class="d">+4 %</span></td></tr>
-          <tr><td>NFCorpus, English · 323 q</td><td class="us">0.368</td><td>0.357<span class="d">tie</span></td><td>0.307<span class="d">+20 %</span></td><td>0.338<span class="d">+9 %</span></td></tr>
+          <tr><td>Scrapy crawl + index (L6)</td><td class="us">10.1 s</td><td>160.6 s</td><td><span class="badge good">15.9× faster</span></td></tr>
+          <tr><td>pytest crawl + index (L6)</td><td class="us">7.6 s</td><td>121.8 s</td><td><span class="badge good">16.0× faster</span> · 200 vs 95 pages</td></tr>
+          <tr><td>Median query (40 q, L6)</td><td class="us">1.15 s</td><td>1.83 s</td><td><span class="badge good">−37 % latency</span> · 2 Sphinx sites</td></tr>
+          <tr><td>nDCG@5 (sealed 40 q, L7)</td><td class="us">0.768</td><td>0.721</td><td><span class="badge warn">inconclusive</span> · 95% CI [−0.054, +0.155]</td></tr>
+          <tr><td>nDCG@5 (earlier 59 q, L7)</td><td class="warn">0.564</td><td>0.635</td><td><span class="badge warn">Footnote scored lower</span></td></tr>
         </tbody>
       </table>
     </div>
-    <ul class="facts">
-      <li><b>French elision boost (25 Nov 2026, LIB-45).</b> Stripping 13 French elision prefixes before English stemming (<code>footnote_subword_v2</code>) raised Alloprof FR lexical nDCG@10 0.3261 to 0.3442 (+0.0181) and hybrid 0.4741 to 0.4824 (+0.0083), and mix-fr-en lexical 0.3454 to 0.3578 (+0.0124) / hybrid 0.4851 to 0.4890 (+0.0039) while keeping English and code identifiers bit-exact.</li>
-      <li><b>Published reference.</b> BM25 from the BEIR paper scores 0.665 on SciFact and 0.325 on NFCorpus.</li>
-      <li><b>Caveats.</b> We ran every tool ourselves. mem0 ran without LLM extraction, Cognee on its chunk index, ICM keyword-only. Cognee failed on the mixed set. Public test sets may overlap with data the models were trained on. Competitor versions are snapshots.</li>
-      <li><b>Where we lose.</b> Building the index takes Footnote 280 s against 162 s for mem0 on SciFact, and 712 s against 336 s on the mixed set. ICM builds 6 to 7 times faster.</li>
-    </ul>
+  </section>
+
+  <section id="quality" class="wrap">
+    <h2 class="t">Retrieval quality (L1 &amp; L2)</h2>
+    <p class="prose">nDCG@10 on official held-out test splits through the shipped binary over MCP (<code>bekko-a8m</code> + <code>gte-small</code> default pair, 14 Nov 2026 baseline with all 12/12 French comparisons re-verified 25 Nov 2026). Higher is better.</p>
+    <div class="tablebox" tabindex="0" role="region" aria-label="Quality per corpus across retrieval engines">
+      <table>
+        <thead><tr><th>Corpus</th><th>Footnote</th><th>mem0</th><th>ICM</th><th>Cognee</th></tr></thead>
+        <tbody>
+          <tr><td>Mixed FR + EN · 3,039 q</td><td class="us">0.489<span class="tmeter" aria-hidden="true"><i class="p49"></i></span></td><td>0.343<span class="d">+42 %</span></td><td>0.342<span class="d">+43 %</span></td><td>failed</td></tr>
+          <tr><td>Alloprof, French · 2,316 q</td><td class="us">0.478<span class="tmeter" aria-hidden="true"><i class="p48"></i></span></td><td>0.360<span class="d">+33 %</span></td><td>0.333<span class="d">+44 %</span></td><td>0.305<span class="d">+57 %</span></td></tr>
+          <tr><td>Syntec, French · 100 q</td><td class="us">0.795<span class="tmeter" aria-hidden="true"><i class="p80"></i></span></td><td>0.745<span class="d">+7 %</span></td><td>0.657<span class="d">+21 %</span></td><td>0.700<span class="d">+14 %</span></td></tr>
+          <tr><td>SciFact, English · 300 q</td><td class="us">0.747<span class="tmeter" aria-hidden="true"><i class="p75"></i></span></td><td>0.729<span class="d">tie</span></td><td>0.664<span class="d">+12 %</span></td><td>0.719<span class="d">+4 %</span></td></tr>
+          <tr><td>NFCorpus, English · 323 q</td><td class="us">0.368<span class="tmeter" aria-hidden="true"><i class="p37"></i></span></td><td>0.357<span class="d">tie</span></td><td>0.307<span class="d">+20 %</span></td><td>0.338<span class="d">+9 %</span></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="tnote">25 Nov 2026 post-<code>#681</code> re-check: Syntec FR <code>0.7952</code> (exact keep), Alloprof FR <code>0.4735</code> (all 12/12 French comparisons remained significantly in Footnote's favor; BEIR EN re-check blocked by upstream server timeout). BEIR published BM25 references: <code>0.665</code> SciFact, <code>0.325</code> NFCorpus.</p>
+
+    <h3 class="mt34 label">Optional GGUF / ONNX embedding candidates</h3>
+    <div class="tablebox" tabindex="0" role="region" aria-label="Embedding model comparison table">
+      <table>
+        <thead><tr><th>Model</th><th>Mixed FR+EN</th><th>French</th><th>English</th><th>Encode / Search p95</th></tr></thead>
+        <tbody>
+          <tr><td><code>bekko-a8m + gte-small</code> (default ONNX)</td><td class="us">0.489</td><td>0.473 / 0.795</td><td>0.747</td><td>17 ms enc / 42 ms search</td></tr>
+          <tr><td><code>jina-v5-nano</code> (Q8_0 GGUF)</td><td class="us">0.572<span class="d">+0.083</span></td><td class="us">0.578<span class="d">+0.103</span></td><td>—</td><td>69 ms search</td></tr>
+          <tr><td><code>jina-v5-small</code> (Q8_0 GGUF)</td><td class="us">0.579<span class="d">+0.080</span></td><td class="us">0.589<span class="d">+0.100</span></td><td>—</td><td>98 ms enc</td></tr>
+          <tr><td><code>embeddinggemma-300m</code> (ONNX / GGUF)</td><td class="us">0.562<span class="d">+0.063</span></td><td>—</td><td class="us">0.786<span class="d">+0.040</span></td><td>61 ms enc</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="chart" role="img" aria-label="Where Footnote loses (L5 index build time, 14 Nov 2026): SciFact Footnote 280 s vs mem0 162 s; FR+EN mix Footnote 712 s vs mem0 336 s; ICM builds 6 to 7 times faster">
+      <div class="chart-head">
+        <h3>Where we lose: CPU index build time (L5)</h3>
+        <div class="chart-legend">
+          <span class="leg-item"><i class="leg-dot warn"></i>Footnote (dual CPU ONNX)</span>
+          <span class="leg-item"><i class="leg-dot"></i>mem0 / ICM</span>
+        </div>
+      </div>
+      <div class="cmp-grid">
+        <div class="cmp-group">
+          <div class="cmp-label"><b>SciFact build time (lower is faster)</b><small>mem0 1.7× faster · ICM 6–7× faster</small></div>
+          <div class="cmp-bars">
+            <div class="cmp-row warn"><span class="who">Footnote (2x)</span><span class="cmp-track"><i class="cmp-fill p100"></i></span><span class="cmp-val">280 s</span></div>
+            <div class="cmp-row"><span class="who">mem0</span><span class="cmp-track"><i class="cmp-fill p58"></i></span><span class="cmp-val">162 s</span></div>
+          </div>
+        </div>
+        <div class="cmp-group">
+          <div class="cmp-label"><b>FR + EN mix build time (lower is faster)</b><small>mem0 2.1× faster · dual model cost</small></div>
+          <div class="cmp-bars">
+            <div class="cmp-row warn"><span class="who">Footnote (2x)</span><span class="cmp-track"><i class="cmp-fill p100"></i></span><span class="cmp-val">712 s</span></div>
+            <div class="cmp-row"><span class="who">mem0</span><span class="cmp-track"><i class="cmp-fill p47"></i></span><span class="cmp-val">336 s</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="caveat teal"><p><b>French elision &amp; caveats (LIB-45, 25 Nov 2026):</b> Stripping 13 French elision prefixes before English stemming (<code>footnote_subword_v2</code>) raised Alloprof FR lexical nDCG@10 <code>0.3261 → 0.3442</code> (<code>+0.0181</code>) and mix-fr-en <code>0.3454 → 0.3578</code> (<code>+0.0124</code>) while keeping English and code identifiers bit-exact. Caveats: mem0 ran without LLM extraction, Cognee on its chunk index, ICM keyword-only; public test sets may overlap upstream model training data.</p></div>
   </section>
 
   <section id="speed" class="wrap">
-    <h2 class="t">Speed</h2>
-    <ul class="facts">
-      <li><b>Search &amp; AVX2 scan.</b> Median 20 ms at 5,183 chunks, 45 ms at 40,018 and 52 ms at 100,044 (95th percentile 79 ms), end to end over MCP, 300 real queries (larger rows use random vectors for speed only). Runtime AVX2 <code>dot_i8</code> speeds <code>Dense::scan</code> 2.78×–3.33× (<code>INF-26</code>), parallel scan speeds 250k vectors 2.23×–2.61× (<code>INF-30</code>), and pooled 24-corpus lookups run in 100 ms warm (<code>INF-21</code>).</li>
-      <li><b>Native PDF &amp; Office extraction (<code>LIB-44</code>, <code>LIB-46</code>).</b> Pure-Rust Office docs extract in 0.02 ms p50 (1.0000 recall vs ~74 ms Python); dynamic <code>pdfium-render</code> extracts digital PDFs in 0.529–0.707 ms p50 (212×–282× faster than Python subprocesses, zero Python spawns, automatic OCR fallback only on scans or large diagrams).</li>
-      <li><b>Keyword index alone.</b> 3.0 ms against 423 ms for SQLite FTS5 at 1,000,000 synthetic documents cut from real text. Speed only; the two stores are not the same size or content.</li>
-    </ul>
+    <h2 class="t">Engine speed (LIB-44, LIB-46, INF-21, INF-26, INF-30, L3)</h2>
+    <p class="prose">Native document extraction and SIMD/parallel vector scans removed Python subprocess spawns from Office and digital PDFs and cut dense vector latency across 50k–250k chunks.</p>
+
+    <div class="chart" role="img" aria-label="Engine latency before and after native optimization (lower is faster): Office docs 74 ms Python subprocess to 0.02 ms Rust; digital PDF 153 ms Python subprocess to 0.53-0.71 ms PDFium (212x to 282x faster); AVX2 768d 50k scan 10.66 ms to 3.21 ms (3.33x faster); Parallel 768d 250k scan 12.88 ms to 4.95 ms (2.61x faster); 24-corpus warm recall 363 ms to 100 ms">
+      <div class="chart-head">
+        <h3>Before vs shipped engine latency (lower is faster)</h3>
+        <div class="chart-legend">
+          <span class="leg-item"><i class="leg-dot us"></i>Shipped v0.11+ engine</span>
+          <span class="leg-item"><i class="leg-dot"></i>Previous baseline</span>
+        </div>
+      </div>
+      <div class="cmp-list">
+        <div class="cmp-group">
+          <div class="cmp-label"><b>Native Office extraction (LIB-44, EN/FR <code>.docx</code>)</b><small>1.0000 recall · zero Python spawns</small></div>
+          <div class="cmp-bars">
+            <div class="cmp-row us"><span class="who">Rust native</span><span class="cmp-track"><i class="cmp-fill p1"></i></span><span class="cmp-val">0.02 ms p50</span></div>
+            <div class="cmp-row"><span class="who">Python</span><span class="cmp-track"><i class="cmp-fill p100"></i></span><span class="cmp-val">73.7–74.4 ms</span></div>
+          </div>
+        </div>
+        <div class="cmp-group">
+          <div class="cmp-label"><b>Native dynamic PDF extraction (LIB-46, digital fixtures)</b><small>212×–282× faster · OCR fallback only for scans</small></div>
+          <div class="cmp-bars">
+            <div class="cmp-row us"><span class="who">pdfium-render</span><span class="cmp-track"><i class="cmp-fill p1"></i></span><span class="cmp-val">0.53–0.71 ms</span></div>
+            <div class="cmp-row"><span class="who">Python</span><span class="cmp-track"><i class="cmp-fill p100"></i></span><span class="cmp-val">149–157 ms</span></div>
+          </div>
+        </div>
+        <div class="cmp-group">
+          <div class="cmp-label"><b>AVX2 <code>dot_i8</code> dense scan (INF-26, 50k × 768d)</b><small>3.33× faster (2.78× at 384d) · bit-exact i32</small></div>
+          <div class="cmp-bars">
+            <div class="cmp-row us"><span class="who">AVX2</span><span class="cmp-track"><i class="cmp-fill p30"></i></span><span class="cmp-val">3.21 ms</span></div>
+            <div class="cmp-row"><span class="who">Scalar</span><span class="cmp-track"><i class="cmp-fill p100"></i></span><span class="cmp-val">10.66 ms</span></div>
+          </div>
+        </div>
+        <div class="cmp-group">
+          <div class="cmp-label"><b>Parallel <code>Dense::scan</code> (INF-30, 250k × 768d)</b><small>2.61× faster (2.23× at 384d) · NEON on ARM64</small></div>
+          <div class="cmp-bars">
+            <div class="cmp-row us"><span class="who">Parallel</span><span class="cmp-track"><i class="cmp-fill p38"></i></span><span class="cmp-val">4.95 ms</span></div>
+            <div class="cmp-row"><span class="who">1 thread</span><span class="cmp-track"><i class="cmp-fill p100"></i></span><span class="cmp-val">12.88 ms</span></div>
+          </div>
+        </div>
+        <div class="cmp-group">
+          <div class="cmp-label"><b>24-corpus <code>footnote_recall(all: true)</code> (INF-21)</b><small>71 KB → 4.2 KB payload · 137 → 26 MB RAM unloaded</small></div>
+          <div class="cmp-bars">
+            <div class="cmp-row us"><span class="who">Pooled v0.11</span><span class="cmp-track"><i class="cmp-fill p28"></i></span><span class="cmp-val">100 ms</span></div>
+            <div class="cmp-row"><span class="who">Prior</span><span class="cmp-track"><i class="cmp-fill p100"></i></span><span class="cmp-val">363 ms</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="tablebox" tabindex="0" role="region" aria-label="End-to-end query scale receipts">
+      <table>
+        <thead><tr><th>Scale check</th><th>Size</th><th>Latency</th><th>Note</th></tr></thead>
+        <tbody>
+          <tr><td>MCP hybrid query (L3, real queries)</td><td>5,183 chunks</td><td class="us">20 ms p50</td><td>Real corpus vectors</td></tr>
+          <tr><td>MCP hybrid query (L3, random vectors)</td><td>40,018 chunks</td><td class="us">45 ms p50</td><td>Speed only (not precision)</td></tr>
+          <tr><td>MCP hybrid query (L3, random vectors)</td><td>100,044 chunks</td><td class="us">52 ms p50</td><td>p95 79 ms · speed only</td></tr>
+          <tr><td>Tantivy lexical vs SQLite FTS5 (L4)</td><td>1,000,000 synthetic docs</td><td class="us">3.0 ms vs 423 ms</td><td>Synthetic speed-only comparison</td></tr>
+        </tbody>
+      </table>
+    </div>
   </section>
 
   <section id="limits" class="wrap">
     <h2 class="t">Limits</h2>
     <ul class="facts">
-      <li>Lexical analysis strips 13 French elision prefixes then runs English stemming (<code>footnote_subword_v2</code>); full Snowball French stemming was tested and rejected because it over-stemmed French suffixes and hurt English recall.</li>
-      <li>We have not measured precision at 100,000 chunks.</li>
-      <li>Office documents extract purely in Rust; digital PDFs extract natively when a <code>pdfium</code> shared library is available and fall back to Python + <code>rapidocr-onnxruntime</code> only for scanned pages or large figures.</li>
-      <li>Meaning-based search needs the two models (about 200 MB). Without them you still get keyword search.</li>
+      <li>Lexical analysis strips 13 French elision prefixes then runs English stemming (<code>footnote_subword_v2</code>); full Snowball French stemming was tested and rejected because it over-stemmed French suffixes and regressed English SciFact recall.</li>
+      <li>Precision has not been measured at 100,000 chunks (L3 uses random vectors at 40k/100k for speed only).</li>
+      <li>Office formats (<code>.docx</code>, <code>.pptx</code>, <code>.xlsx</code>, <code>.xls</code>, <code>.ods</code>) extract purely in Rust; digital PDFs extract natively when a <code>pdfium</code> shared library is present and fall back to Python + <code>rapidocr-onnxruntime</code> on scanned pages or diagrams (<code>&lt; 80</code> chars or <code>&gt;= 25%</code> image area).</li>
+      <li>Meaning-based search uses the two local models (~200 MB). Without them you still get exact keyword search.</li>
     </ul>
   </section>
 
