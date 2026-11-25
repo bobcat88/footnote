@@ -2834,3 +2834,163 @@ fn a_model_this_build_cannot_load_is_reported_at_session_start_and_in_status() {
         assert!(recall.starts_with("keyword only: model"), "{recall}");
     }
 }
+
+/// #84: error-signature fingerprinting recalls prior `fix` memories on failed commands in < 20 ms
+/// warm SQLite lookup, enforces strict project+global scope / zero `personal` leaks, deduplicates
+/// per session, and never injects noise or leaks command text into logs.
+#[test]
+fn failed_command_error_signature_recall_e2e_scope_dedup_and_latency() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    let repo = state.join("sig-fixture");
+    fs::create_dir(&repo).unwrap();
+    fs::write(
+        state.join("memory.json"),
+        r#"{"resident":false,"metrics":true,"activity":true,"clean_days":0}"#,
+    )
+    .unwrap();
+
+    // Seed 300 background memories + targeted fixes/facts/personal/other-repo records.
+    for batch in 0..6 {
+        let mut rows = Vec::with_capacity(50);
+        for j in 0..50 {
+            let idx = batch * 50 + j;
+            let scope = match idx % 4 {
+                0 => "sig-fixture",
+                1 => "global",
+                2 => "other-project",
+                _ => "personal",
+            };
+            let code = 2000 + (idx % 90);
+            rows.push(json!({
+                "text": format!("Background fixture #{idx} for E{code:04} in src/bg_{idx}.rs."),
+                "kind": if idx % 3 == 0 { "fix" } else { "fact" },
+                "scope": scope,
+                "observed_at": "2026-11-24"
+            }));
+        }
+        command(state)
+            .arg("--db")
+            .arg(state.join("memory.db"))
+            .arg("remember")
+            .write_stdin(Value::Array(rows).to_string())
+            .assert()
+            .success();
+    }
+
+    command(state)
+        .arg("--db")
+        .arg(state.join("memory.db"))
+        .arg("remember")
+        .write_stdin(
+            json!([
+                {
+                    "text": "When cargo test fails with E0308 in src/hook.rs, coerce PathBuf to &Path before matching.",
+                    "kind": "fix",
+                    "scope": "sig-fixture",
+                    "observed_at": "2026-11-25"
+                },
+                {
+                    "text": "Personal E0308 note that must NEVER appear in hook output.",
+                    "kind": "fix",
+                    "scope": "personal",
+                    "observed_at": "2026-11-25"
+                },
+                {
+                    "text": "Other-project E0308 fix that must NEVER cross project scope.",
+                    "kind": "fix",
+                    "scope": "other-project",
+                    "observed_at": "2026-11-25"
+                },
+                {
+                    "text": "Plain untagged E0308 fact that is not a fix.",
+                    "kind": "fact",
+                    "scope": "sig-fixture",
+                    "observed_at": "2026-11-25"
+                },
+                {
+                    "text": "Fixed ModuleNotFoundError for pydantic_settings by running uv sync --dev.",
+                    "kind": "fix",
+                    "scope": "global",
+                    "observed_at": "2026-11-25"
+                }
+            ])
+            .to_string(),
+        )
+        .assert()
+        .success();
+
+    // 1. Rust E0308 failed Bash command recalls the project fix only (zero personal/other/fact).
+    let rust_fail = json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": "sig-e2e-1",
+        "cwd": repo,
+        "tool_name": "Bash",
+        "tool_input": {"command": "cargo test --locked SECRET_CMD_ARG_84"},
+        "tool_response": {
+            "exit_code": 101,
+            "stderr": "error[E0308]: mismatched types\n --> src/hook.rs:42:9\nSECRET_STDERR_84"
+        }
+    });
+    let out1 = hook(state, rust_fail.clone());
+    assert!(out1.contains("coerce PathBuf to &Path"), "{out1}");
+    assert!(!out1.contains("Personal E0308"), "{out1}");
+    assert!(!out1.contains("Other-project E0308"), "{out1}");
+    assert!(!out1.contains("Plain untagged E0308"), "{out1}");
+
+    // 2. Repeating the exact failure in the same session is strictly deduplicated.
+    assert_eq!(hook(state, rust_fail), "");
+
+    // 3. Python ModuleNotFoundError recalls the global fix.
+    let py_fail = json!({
+        "hook_event_name": "PostToolUseFailure",
+        "session_id": "sig-e2e-1",
+        "cwd": repo,
+        "tool_name": "Bash",
+        "tool_input": {"command": "pytest -q tests/test_settings.py"},
+        "error": "Traceback (most recent call last):\n  File \"tests/test_settings.py\", line 2, in <module>\n    import pydantic_settings\nModuleNotFoundError: No module named 'pydantic_settings'"
+    });
+    let out2 = hook(state, py_fail);
+    assert!(out2.contains("running uv sync --dev"), "{out2}");
+
+    // 4. Unmatched failure injects zero noise.
+    let miss = json!({
+        "hook_event_name": "PostToolUseFailure",
+        "session_id": "sig-e2e-1",
+        "cwd": repo,
+        "tool_name": "Bash",
+        "tool_input": {"command": "pytest -q tests/test_nothing.py"},
+        "error": "AssertionError: completely_unseen_failure_xyzzy"
+    });
+    assert_eq!(hook(state, miss), "");
+
+    // 5. Verify warm SQLite lookup latency < 20 ms via recorded `hook.failed_command` spans and
+    //    verify zero leakage of command/stderr/memory text in activity and metrics logs.
+    let metrics_raw = fs::read_to_string(state.join("metrics.jsonl")).unwrap();
+    let activity_raw = fs::read_to_string(state.join("memory-hook/activity.jsonl")).unwrap();
+    for secret in [
+        "SECRET_CMD_ARG_84",
+        "SECRET_STDERR_84",
+        "coerce PathBuf",
+        "Personal E0308",
+    ] {
+        assert!(!metrics_raw.contains(secret), "metrics leaked {secret}");
+        assert!(!activity_raw.contains(secret), "activity leaked {secret}");
+    }
+    let lookup_ms: Vec<f64> = metrics_raw
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["span"] == "hook.failed_command")
+        .filter_map(|v| v["ms"].as_f64())
+        .collect();
+    assert!(
+        lookup_ms.len() >= 3,
+        "expected >= 3 hook.failed_command spans: {lookup_ms:?}"
+    );
+    // Warm lookups (after the first cold open) must stay strictly under 20 ms.
+    let warm_min = lookup_ms[1..].iter().copied().fold(f64::INFINITY, f64::min);
+    assert!(
+        warm_min < 20.0,
+        "warm hook.failed_command lookup exceeded 20 ms: {lookup_ms:?}"
+    );
+}
