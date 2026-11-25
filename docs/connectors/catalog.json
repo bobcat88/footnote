@@ -1,0 +1,73 @@
+{
+  "schema": 1,
+  "connectors": [
+    {
+      "id": "filesystem-read-only",
+      "name": "Filesystem, read-only",
+      "purpose": "Read and search files in the folders you name; nothing can be written, moved or deleted.",
+      "doc": "filesystem.md",
+      "reviewed": "2026-11-25",
+      "source": {
+        "repository": "https://github.com/modelcontextprotocol/servers",
+        "path": "src/filesystem",
+        "registry": "npm",
+        "package": "@modelcontextprotocol/server-filesystem",
+        "version": "2.4.0",
+        "integrity": "sha512-BoT8Gws5MsetfAey4vDyuzy8WYQES6mGYLSShuqSNGAC0X0NBV4p78/R78KfW4RkxtWz+zxhS9jwhzJrQUTt2Q==",
+        "provenance": "npm provenance attestation",
+        "license": "MIT"
+      },
+      "runtime": {
+        "transport": "stdio",
+        "requires": "Node.js 24 or later"
+      },
+      "permissions": {
+        "files": "read the folders given on the command line, nothing outside them",
+        "writes": "none: --read-only withholds every tool that changes files",
+        "network": "none while it runs; npx downloads the package once",
+        "credentials": "none"
+      },
+      "tools": [
+        "read_text_file",
+        "read_file",
+        "read_media_file",
+        "read_multiple_files",
+        "list_directory",
+        "list_directory_with_sizes",
+        "directory_tree",
+        "search_files",
+        "get_file_info",
+        "list_allowed_directories"
+      ],
+      "clients": {
+        "claude-code": {
+          "enable": [
+            "claude mcp add --scope user fs-readonly -- npx -y @modelcontextprotocol/server-filesystem@2.4.0 --read-only <folder>",
+            "claude mcp add --scope user fs-readonly -- cmd /c npx -y @modelcontextprotocol/server-filesystem@2.4.0 --read-only <folder>"
+          ],
+          "verify": [
+            "claude mcp list"
+          ],
+          "remove": [
+            "claude mcp remove --scope user fs-readonly"
+          ]
+        },
+        "codex": {
+          "enable": [
+            "codex mcp add fs-readonly -- npx -y @modelcontextprotocol/server-filesystem@2.4.0 --read-only <folder>"
+          ],
+          "verify": [
+            "codex mcp get fs-readonly"
+          ],
+          "remove": [
+            "codex mcp remove fs-readonly"
+          ]
+        }
+      },
+      "verified": {
+        "status": "not-run",
+        "note": "Not yet followed in an isolated client profile for 2.4.0."
+      }
+    }
+  ]
+}
