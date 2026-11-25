@@ -3255,3 +3255,476 @@ fn branch_and_worktree_context_switch_cue_e2e_scope_budget_dedup_and_zero_noise(
     assert!(activity_raw.contains("\"reason\":\"branch_switch\""));
     assert!(metrics_raw.contains("\"span\":\"hook.branch_cue\""));
 }
+
+/// #60: Without `FOOTNOTE_CONTEXT_SESSION_FILE`, hooks and MCP join automatically via the
+/// parent agent process `(parent_pid, parent_start, project, canonical_cwd, db)`:
+/// - Hook -> MCP dedup across SessionStart, UserPromptSubmit, and PreToolUse
+/// - Partial/truncated excerpts (>200 chars) never suppress full `footnote_get`
+/// - `full: true` bypasses `already_shown`
+/// - MCP -> Hook dedup prevents re-injecting a memory fetched via MCP
+/// - Concurrent sessions (different parent PIDs) never share a shown-log
+/// - Switching project/cwd never reads another project's shown-log
+/// - `personal` scope is never written to or readable from the shared shown-log
+#[test]
+fn parent_process_binding_shares_shown_log_across_hook_and_mcp_with_full_isolation() {
+    let t = tempfile::tempdir().unwrap();
+    let canon = t.path().canonicalize().unwrap();
+    let root = {
+        let s = canon.to_string_lossy();
+        std::path::PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s))
+    };
+    let state = root.join("state");
+    let repo_a = root.join("proc-alpha");
+    let repo_b = root.join("proc-beta");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(repo_a.join("src")).unwrap();
+    fs::create_dir_all(&repo_b).unwrap();
+    fs::write(
+        state.join("memory.json"),
+        r#"{"resident":false,"clean_days":0}"#,
+    )
+    .unwrap();
+
+    let db = state.join("memory.db");
+    let long_body = format!(
+        "Long zirconium recall body exceeding two hundred characters: {}",
+        "segment ".repeat(35)
+    );
+    assert!(long_body.len() > 260);
+    let saved = command(&state)
+        .arg("--db")
+        .arg(&db)
+        .arg("remember")
+        .write_stdin(
+            json!([
+                {
+                    "kind": "fact",
+                    "scope": "proc-alpha",
+                    "observed_at": "2026-11-25",
+                    "text": "Pack amethyst invariant for proc-alpha startup.",
+                    "tags": ["project-context"]
+                },
+                {
+                    "kind": "fix",
+                    "scope": "proc-alpha",
+                    "observed_at": "2026-11-25",
+                    "text": "Short quartz fix for prompt recall."
+                },
+                {
+                    "kind": "fact",
+                    "scope": "proc-alpha",
+                    "observed_at": "2026-11-25",
+                    "text": long_body
+                },
+                {
+                    "kind": "fact",
+                    "scope": "proc-alpha",
+                    "observed_at": "2026-11-25",
+                    "text": "Anchored obsidian rule for src/shared.rs edits.",
+                    "code": ["src/shared.rs"]
+                },
+                {
+                    "kind": "fact",
+                    "scope": "proc-alpha",
+                    "observed_at": "2026-11-25",
+                    "text": "MCP-fetched sapphire fact that hook must not repeat later."
+                },
+                {
+                    "kind": "fact",
+                    "scope": "personal",
+                    "observed_at": "2026-11-25",
+                    "text": "Personal topaz secret that must never enter shown-log."
+                }
+            ])
+            .to_string(),
+        )
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let stored = serde_json::from_slice::<Value>(&saved).unwrap()["stored"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let id_pack = stored[0]["id"].as_i64().unwrap();
+    let id_short = stored[1]["id"].as_i64().unwrap();
+    let id_long = stored[2]["id"].as_i64().unwrap();
+    let id_edit = stored[3]["id"].as_i64().unwrap();
+    let id_mcp = stored[4]["id"].as_i64().unwrap();
+    let id_personal = stored[5]["id"].as_i64().unwrap();
+
+    // Prepare JSON input files so the child session shell processes simply pipe stdin/stdout cleanly.
+    let io_dir = root.join("io");
+    fs::create_dir_all(&io_dir).unwrap();
+    let w = |name: &str, content: String| -> std::path::PathBuf {
+        let p = io_dir.join(name);
+        fs::write(&p, content).unwrap();
+        p
+    };
+    let ev_start = w(
+        "start.json",
+        json!({"hook_event_name": "SessionStart", "session_id": "proc-s1", "cwd": repo_a})
+            .to_string(),
+    );
+    let ev_prompt_short = w(
+        "prompt_short.json",
+        json!({"hook_event_name": "UserPromptSubmit", "session_id": "proc-s1", "cwd": repo_a, "prompt": "quartz fix"}).to_string(),
+    );
+    let ev_prompt_long = w(
+        "prompt_long.json",
+        json!({"hook_event_name": "UserPromptSubmit", "session_id": "proc-s1", "cwd": repo_a, "prompt": "zirconium recall"}).to_string(),
+    );
+    let ev_edit = w(
+        "edit.json",
+        json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "proc-s1",
+            "cwd": repo_a,
+            "tool_name": "Edit",
+            "tool_input": {"file_path": repo_a.join("src/shared.rs")}
+        })
+        .to_string(),
+    );
+    let ev_prompt_mcp = w(
+        "prompt_mcp.json",
+        json!({"hook_event_name": "UserPromptSubmit", "session_id": "proc-s1", "cwd": repo_a, "prompt": "sapphire fact"}).to_string(),
+    );
+    let ev_reset = w(
+        "reset.json",
+        json!({"hook_event_name": "SessionStart", "session_id": "proc-s1", "cwd": repo_a, "subagent": true}).to_string(),
+    );
+    let mcp_calls_a = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"footnote_get","arguments":{"id":id_pack,"verbose":true}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"footnote_get","arguments":{"id":id_pack,"full":true,"verbose":true}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"footnote_get","arguments":{"id":id_short,"verbose":true}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"footnote_get","arguments":{"id":id_long,"verbose":true}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"footnote_get","arguments":{"id":id_edit,"verbose":true}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"footnote_recall","arguments":{"query":"amethyst"}}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"footnote_get","arguments":{"id":id_mcp,"verbose":true}}}),
+    ]
+    .iter()
+    .map(|v| format!("{v}\n"))
+    .collect::<String>();
+    let mcp_in_a = w("mcp_a.jsonl", mcp_calls_a);
+    let mcp_in_check = w(
+        "mcp_check.jsonl",
+        format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"footnote_get","arguments":{"id":id_pack,"verbose":true}}})
+        ),
+    );
+    let mcp_in_short = w(
+        "mcp_short.jsonl",
+        format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"footnote_get","arguments":{"id":id_short,"verbose":true}}})
+        ),
+    );
+
+    let bin = assert_cmd::cargo::cargo_bin!("footnote");
+
+    // Helper: spawn a dedicated OS shell process acting as an independent agent host (distinct parent PID).
+    let run_agent_shell = |name: &str, script: &str, cwd: &Path| -> std::process::Output {
+        #[cfg(windows)]
+        let mut cmd = {
+            let bat = io_dir.join(format!("{name}.cmd"));
+            fs::write(&bat, format!("@echo off\r\n{script}\r\n")).unwrap();
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/D", "/C"]).arg(&bat);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let _ = name;
+            let mut c = std::process::Command::new("sh");
+            c.args(["-euc", script]);
+            c
+        };
+        cmd.current_dir(cwd)
+            .env("FOOTNOTE_STATE_DIR", &state)
+            .env("FOOTNOTE_NO_LIVE_FETCH", "1")
+            .env("FOOTNOTE_BIN", bin)
+            .env("FOOTNOTE_DB", &db)
+            .env_remove("FOOTNOTE_CONTEXT_SESSION_FILE")
+            .output()
+            .unwrap()
+    };
+
+    let out_mcp_a = io_dir.join("out_mcp_a.jsonl");
+    let out_hook_after_mcp = io_dir.join("out_hook_after_mcp.txt");
+    let out_mcp_other_cwd = io_dir.join("out_mcp_other_cwd.jsonl");
+    let out_mcp_after_reset = io_dir.join("out_mcp_after_reset.jsonl");
+    let out_mcp_b = io_dir.join("out_mcp_b.jsonl");
+
+    #[cfg(windows)]
+    let script_a = format!(
+        "\"%FOOTNOTE_BIN%\" hook < \"{}\" > NUL || exit /b 1\r\n\
+         \"%FOOTNOTE_BIN%\" hook < \"{}\" > NUL || exit /b 1\r\n\
+         \"%FOOTNOTE_BIN%\" hook < \"{}\" > NUL || exit /b 1\r\n\
+         \"%FOOTNOTE_BIN%\" hook < \"{}\" > NUL || exit /b 1\r\n\
+         \"%FOOTNOTE_BIN%\" --db \"%FOOTNOTE_DB%\" serve --mcp < \"{}\" > \"{}\" || exit /b 1\r\n\
+         \"%FOOTNOTE_BIN%\" hook < \"{}\" > \"{}\" || exit /b 1\r\n\
+         pushd \"{}\" || exit /b 1\r\n\
+         \"%FOOTNOTE_BIN%\" --db \"%FOOTNOTE_DB%\" serve --mcp < \"{}\" > \"{}\" || exit /b 1\r\n\
+         popd\r\n\
+         \"%FOOTNOTE_BIN%\" hook < \"{}\" > NUL || exit /b 1\r\n\
+         \"%FOOTNOTE_BIN%\" --db \"%FOOTNOTE_DB%\" serve --mcp < \"{}\" > \"{}\" || exit /b 1",
+        ev_start.display(),
+        ev_prompt_short.display(),
+        ev_prompt_long.display(),
+        ev_edit.display(),
+        mcp_in_a.display(),
+        out_mcp_a.display(),
+        ev_prompt_mcp.display(),
+        out_hook_after_mcp.display(),
+        repo_b.display(),
+        mcp_in_check.display(),
+        out_mcp_other_cwd.display(),
+        ev_reset.display(),
+        mcp_in_short.display(),
+        out_mcp_after_reset.display(),
+    );
+    #[cfg(not(windows))]
+    let script_a = format!(
+        "\"$FOOTNOTE_BIN\" hook < '{}' >/dev/null; \
+         \"$FOOTNOTE_BIN\" hook < '{}' >/dev/null; \
+         \"$FOOTNOTE_BIN\" hook < '{}' >/dev/null; \
+         \"$FOOTNOTE_BIN\" hook < '{}' >/dev/null; \
+         \"$FOOTNOTE_BIN\" --db \"$FOOTNOTE_DB\" serve --mcp < '{}' > '{}'; \
+         \"$FOOTNOTE_BIN\" hook < '{}' > '{}'; \
+         (cd '{}' && \"$FOOTNOTE_BIN\" --db \"$FOOTNOTE_DB\" serve --mcp < '{}' > '{}'); \
+         \"$FOOTNOTE_BIN\" hook < '{}' >/dev/null; \
+         \"$FOOTNOTE_BIN\" --db \"$FOOTNOTE_DB\" serve --mcp < '{}' > '{}'",
+        ev_start.display(),
+        ev_prompt_short.display(),
+        ev_prompt_long.display(),
+        ev_edit.display(),
+        mcp_in_a.display(),
+        out_mcp_a.display(),
+        ev_prompt_mcp.display(),
+        out_hook_after_mcp.display(),
+        repo_b.display(),
+        mcp_in_check.display(),
+        out_mcp_other_cwd.display(),
+        ev_reset.display(),
+        mcp_in_short.display(),
+        out_mcp_after_reset.display(),
+    );
+
+    #[cfg(windows)]
+    let script_b = format!(
+        "\"%FOOTNOTE_BIN%\" --db \"%FOOTNOTE_DB%\" serve --mcp < \"{}\" > \"{}\"",
+        mcp_in_check.display(),
+        out_mcp_b.display(),
+    );
+    #[cfg(not(windows))]
+    let script_b = format!(
+        "\"$FOOTNOTE_BIN\" --db \"$FOOTNOTE_DB\" serve --mcp < '{}' > '{}'",
+        mcp_in_check.display(),
+        out_mcp_b.display(),
+    );
+
+    // Run Agent A first so its process-bound shown-log exists on disk, then verify concurrent Agent B
+    // (a distinct parent PID in the exact same repo_a + state + db) never sees Agent A's shown-log.
+    let res_a = run_agent_shell("agent_a", &script_a, &repo_a);
+    assert!(
+        res_a.status.success(),
+        "agent A failed: {}",
+        String::from_utf8_lossy(&res_a.stderr)
+    );
+    let res_b = run_agent_shell("agent_b", &script_b, &repo_a);
+    assert!(
+        res_b.status.success(),
+        "agent B failed: {}",
+        String::from_utf8_lossy(&res_b.stderr)
+    );
+
+    let parse_mcp_lines = |path: &Path| -> Vec<String> {
+        fs::read_to_string(path)
+            .unwrap()
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| {
+                let env: Value = serde_json::from_str(l).unwrap();
+                env["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    };
+
+    let replies_a = parse_mcp_lines(&out_mcp_a);
+    assert_eq!(replies_a.len(), 7, "{replies_a:?}");
+    // 1. SessionStart full delivery -> already_shown in MCP get.
+    assert_eq!(
+        serde_json::from_str::<Value>(&replies_a[0]).unwrap(),
+        json!({"id": id_pack, "already_shown": true})
+    );
+    // 2. `full: true` bypasses already_shown.
+    assert!(
+        replies_a[1].contains("Pack amethyst invariant"),
+        "{}",
+        replies_a[1]
+    );
+    // 3. UserPromptSubmit complete delivery -> already_shown in MCP get.
+    assert_eq!(
+        serde_json::from_str::<Value>(&replies_a[2]).unwrap(),
+        json!({"id": id_short, "already_shown": true})
+    );
+    // 4. Truncated >200-char recall excerpt NEVER suppresses full `footnote_get`.
+    assert!(
+        replies_a[3].contains(long_body.trim()),
+        "partial excerpt must not suppress full get: {}",
+        replies_a[3]
+    );
+    // 5. PreToolUse anchored delivery -> already_shown in MCP get.
+    assert_eq!(
+        serde_json::from_str::<Value>(&replies_a[4]).unwrap(),
+        json!({"id": id_edit, "already_shown": true})
+    );
+    // 6. `footnote_recall` WITHOUT explicit `project` arg still marks already shown.
+    assert!(
+        replies_a[5].contains(&format!("[{id_pack}] already shown in this session")),
+        "recall without project arg should dedup: {}",
+        replies_a[5]
+    );
+    // 7. MCP-fetched memory returns full text on first read.
+    assert!(
+        replies_a[6].contains("MCP-fetched sapphire fact"),
+        "{}",
+        replies_a[6]
+    );
+
+    // 8. MCP -> Hook sync: subsequent UserPromptSubmit must NOT re-inject the MCP-fetched memory.
+    let hook_after_mcp = fs::read_to_string(&out_hook_after_mcp).unwrap();
+    assert!(
+        !hook_after_mcp.contains("MCP-fetched sapphire fact"),
+        "hook repeated memory already read over MCP: {hook_after_mcp}"
+    );
+
+    // 9. Switching cwd/project under the SAME parent PID must NOT read proc-alpha's shown-log.
+    let replies_other_cwd = parse_mcp_lines(&out_mcp_other_cwd);
+    assert!(
+        replies_other_cwd[0].contains("Pack amethyst invariant"),
+        "different cwd/project must not read proc-alpha shown-log: {replies_other_cwd:?}"
+    );
+
+    // 10. SessionStart resets the process-bound shown-log.
+    let replies_after_reset = parse_mcp_lines(&out_mcp_after_reset);
+    assert!(
+        replies_after_reset[0].contains("Short quartz fix"),
+        "SessionStart must reset shown-log: {replies_after_reset:?}"
+    );
+
+    // 11. Distinct concurrent parent PID in the SAME cwd/db must NEVER share Agent A's shown-log.
+    let replies_b = parse_mcp_lines(&out_mcp_b);
+    assert!(
+        replies_b[0].contains("Pack amethyst invariant"),
+        "concurrent session must never share shown-log: {replies_b:?}"
+    );
+
+    // 12. Personal scope IDs must never appear in any `proc-*.json` file.
+    for entry in fs::read_dir(state.join("memory-hook")).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("proc-") && name.ends_with(".json") {
+            let raw = fs::read_to_string(entry.path()).unwrap();
+            assert!(
+                !raw.contains(&format!("\"{id_personal}\"")),
+                "personal ID leaked into {name}: {raw}"
+            );
+        }
+    }
+}
+
+/// #60 / #242: CLI end-to-end check that unified `turn_budget_chars` bounds both SessionStart
+/// and UserPromptSubmit across multi-byte UTF-8 text and stays byte-identical across sessions.
+#[test]
+fn unified_turn_budget_and_cache_stability_cli() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path().join("state");
+    let repo = t.path().join("utf8-budget");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(
+        state.join("memory.json"),
+        json!({
+            "resident": false,
+            "clean_days": 0,
+            "lean_rules": true,
+            "turn_budget_chars": 480
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let db = state.join("memory.db");
+    command(&state)
+        .arg("--db")
+        .arg(&db)
+        .arg("remember")
+        .write_stdin(
+            json!([
+                {
+                    "kind": "preference",
+                    "scope": "global",
+                    "observed_at": "2026-11-25",
+                    "text": "Règle verrouillée — vérifier les frontières UTF-8 (é, à, ç, œ).",
+                    "tags": ["binding"]
+                },
+                {
+                    "kind": "fact",
+                    "scope": "utf8-budget",
+                    "observed_at": "2026-11-25",
+                    "text": format!("Décision d'allocation unique pour les hooks: {}", "détail ".repeat(50)),
+                    "tags": ["project-context"]
+                }
+            ])
+            .to_string(),
+        )
+        .assert()
+        .success();
+
+    let run_start = |sid: &str| {
+        hook(
+            &state,
+            json!({"hook_event_name": "SessionStart", "session_id": sid, "cwd": repo}),
+        )
+    };
+    let s1 = run_start("u1");
+    let s2 = run_start("u2");
+    assert_eq!(s1, s2, "SessionStart must be byte-identical (#242)");
+    let ctx1 =
+        serde_json::from_str::<Value>(&s1).unwrap()["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    assert!(ctx1.len() <= 480, "len {} > 480:\n{ctx1}", ctx1.len());
+    assert!(ctx1.contains("Règle verrouillée"), "{ctx1}");
+
+    let run_prompt = |sid: &str| {
+        hook(
+            &state,
+            json!({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": sid,
+                "cwd": repo,
+                "prompt": "Explique la décision d'allocation unique"
+            }),
+        )
+    };
+    let p1 = run_prompt("p1");
+    let p2 = run_prompt("p2");
+    assert_eq!(p1, p2, "UserPromptSubmit must be byte-identical (#242)");
+    let pctx =
+        serde_json::from_str::<Value>(&p1).unwrap()["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    assert!(
+        pctx.len() <= 480,
+        "prompt len {} > 480:\n{pctx}",
+        pctx.len()
+    );
+}

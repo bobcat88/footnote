@@ -22,6 +22,7 @@ The product README is [../README.md](../README.md) and the cross-platform Linux/
 | Document | Topic |
 |---|---|
 | [`AGENT-MEMORY-DESIGN.md`](AGENT-MEMORY-DESIGN.md) | Agent memory design and hook protocol |
+| [`HOOK-MCP-BUDGET.md`](HOOK-MCP-BUDGET.md) | Unified hook + MCP turn budget allocator, push-or-pull thresholds, and shared shown-log (`#60`, `#242`) |
 | [`CODE-GRAPH-DESIGN.md`](CODE-GRAPH-DESIGN.md) | Code graph design, two-tier indexing, and architecture map |
 | [`FEDERATION-DESIGN.md`](FEDERATION-DESIGN.md) | Federated multi-index enterprise design |
 | [`adr/`](adr/) | Architecture Decision Records |

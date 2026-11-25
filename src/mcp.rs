@@ -60,8 +60,6 @@ pub struct Shared {
     pub db: std::path::PathBuf,
     pub audit: std::sync::Mutex<Option<crate::audit::Audit>>,
     pub token: Option<String>,
-    #[cfg(feature = "memory")]
-    bound_context: bool,
 }
 
 impl Shared {
@@ -70,19 +68,6 @@ impl Shared {
             db: db.to_path_buf(),
             audit: std::sync::Mutex::new(audit),
             token,
-            #[cfg(feature = "memory")]
-            bound_context: false,
-        }
-    }
-
-    fn is_bound_context(&self) -> bool {
-        #[cfg(feature = "memory")]
-        {
-            self.bound_context
-        }
-        #[cfg(not(feature = "memory"))]
-        {
-            false
         }
     }
 }
@@ -119,12 +104,7 @@ pub fn serve(
     if !mcp {
         bail!("serve requires --mcp: the MCP stdio transport is the only one implemented");
     }
-    #[allow(unused_mut)]
-    let mut shared = Shared::new(db, open_audit(audit_path, mac_key)?, None);
-    #[cfg(feature = "memory")]
-    {
-        shared.bound_context = true;
-    }
+    let shared = Shared::new(db, open_audit(audit_path, mac_key)?, None);
     let stdin = std::io::stdin();
     let mut reader = BufReader::new(stdin.lock());
     let stdout = std::io::stdout();
@@ -145,7 +125,8 @@ pub(crate) fn current_project_from_cwd() -> Option<String> {
     None
 }
 
-/// Caller metadata known for an MCP session: project, optional env/handshake agent/model/session, and MCP `clientInfo.name`.
+/// Caller metadata known for an MCP session: project, optional env/handshake agent/model/session,
+/// MCP `clientInfo.name`, and validated hook/MCP shown-log binding (#60).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SessionMeta {
     pub(crate) project: Option<String>,
@@ -157,6 +138,8 @@ pub(crate) struct SessionMeta {
     pub(crate) session: Option<String>,
     #[cfg_attr(not(all(feature = "memory", feature = "library")), allow(dead_code))]
     pub(crate) client_agent: Option<String>,
+    #[cfg(feature = "memory")]
+    pub(crate) context_binding: Option<crate::session_context::Binding>,
 }
 
 fn clean_meta_value(value: Option<&str>) -> Option<String> {
@@ -180,12 +163,20 @@ fn first_env(keys: &[&str]) -> Option<String> {
 
 /// Caller identity read from the local process environment (in-process MCP or the daemon proxy).
 pub(crate) fn local_session_meta() -> SessionMeta {
+    let project = current_project_from_cwd();
     #[cfg(feature = "memory")]
-    let bound_session = crate::session_context::Binding::load().map(|b| b.session().to_string());
+    let context_binding = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| crate::session_context::Binding::load_for_mcp(project.as_deref(), &cwd))
+        .or_else(crate::session_context::Binding::load);
+    #[cfg(feature = "memory")]
+    let bound_session = context_binding
+        .as_ref()
+        .and_then(|b| b.session().map(str::to_string));
     #[cfg(not(feature = "memory"))]
     let bound_session: Option<String> = None;
     SessionMeta {
-        project: current_project_from_cwd(),
+        project,
         agent: first_env(&["FOOTNOTE_SKILL_AGENT", "FOOTNOTE_AGENT"]),
         model: first_env(&["FOOTNOTE_SKILL_MODEL", "FOOTNOTE_MODEL"]),
         session: first_env(&[
@@ -196,6 +187,8 @@ pub(crate) fn local_session_meta() -> SessionMeta {
         ])
         .or(bound_session),
         client_agent: None,
+        #[cfg(feature = "memory")]
+        context_binding,
     }
 }
 
@@ -356,6 +349,12 @@ fn server_handshake_meta<R: BufRead, W: Write>(
     if !valid {
         bail!("authentication failed");
     }
+    #[cfg(feature = "memory")]
+    let context_binding = auth
+        .get("context_binding")
+        .filter(|v| !v.is_null())
+        .and_then(|v| serde_json::from_value::<crate::session_context::Binding>(v.clone()).ok())
+        .and_then(crate::session_context::Binding::validate);
     let meta = SessionMeta {
         project: auth["project"]
             .as_str()
@@ -366,6 +365,8 @@ fn server_handshake_meta<R: BufRead, W: Write>(
         model: clean_meta_value(auth["model"].as_str()),
         session: clean_meta_value(auth["session"].as_str()),
         client_agent: None,
+        #[cfg(feature = "memory")]
+        context_binding,
     };
     emit(
         out,
@@ -415,6 +416,12 @@ pub(crate) fn client_handshake_with_meta<R: BufRead, W: Write>(
     }
     if let Some(session) = meta.session.as_deref() {
         auth["session"] = json!(session);
+    }
+    #[cfg(feature = "memory")]
+    if let Some(binding) = meta.context_binding.as_ref()
+        && let Ok(val) = serde_json::to_value(binding)
+    {
+        auth["context_binding"] = val;
     }
     emit(out, &json!({"footnote": {"auth": auth}}))?;
     let ready = handshake_line(reader)?;
@@ -938,15 +945,39 @@ fn dispatch(
     match name {
         "footnote_recall" => {
             #[allow(unused_mut)]
-            let mut results = recall(db, args, shared.is_bound_context(), session_project)?;
+            let mut results = recall(db, args, session_meta)?;
             #[cfg(feature = "memory")]
-            if shared.bound_context
-                && let Some(project) = args["project"].as_str()
-                && let Some(delivery) = crate::hook::delivered(db, Some(project))
-                && let Some(hits) = results["results"].as_array_mut()
-            {
-                for hit in hits {
-                    delivery.mark(hit);
+            if let Some(binding) = session_meta.context_binding.as_ref() {
+                let effective_project = args["project"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .or(session_project);
+                let delivery = crate::hook::load_shared_delivery(db, binding, effective_project);
+                let mut newly_shown: Vec<(i64, String)> = Vec::new();
+                if let Some(hits) = results["results"].as_array_mut() {
+                    for hit in hits {
+                        let already = delivery.as_ref().is_some_and(|d| d.mark(hit));
+                        if !already
+                            && let (Some(id), Some(text), Some(path)) = (
+                                hit["id"].as_i64(),
+                                hit["text"].as_str(),
+                                hit["path"].as_str(),
+                            )
+                            && path.starts_with(footnote_search::store::MEMORY_PREFIX)
+                            && (hit["status"].is_null() || hit["status"] == "indexed")
+                        {
+                            newly_shown.push((id, text.to_string()));
+                        }
+                    }
+                }
+                if !newly_shown.is_empty()
+                    && let Ok(c) = read_db(db)
+                    && is_memory_store(db, &c).unwrap_or(false)
+                {
+                    let verified =
+                        verify_public_project_memories(&c, binding.project(), &newly_shown);
+                    crate::hook::record_mcp_shown(db, binding, &verified);
                 }
             }
             Ok(compact_unless_verbose(results, args))
@@ -957,9 +988,13 @@ fn dispatch(
         "footnote_get" => {
             let c = read_db(db)?;
             let record = enum_arg(args, "kind", &["chunk", "record"], "chunk")? == "record";
+            let is_mem = is_memory_store(db, &c)?;
             #[cfg(feature = "memory")]
-            let delivery = if shared.bound_context && !record && args["full"] != true {
-                crate::hook::delivered(db, None)
+            let delivery = if !record
+                && args["full"] != true
+                && let Some(binding) = session_meta.context_binding.as_ref()
+            {
+                crate::hook::load_shared_delivery(db, binding, None)
             } else {
                 None
             };
@@ -977,23 +1012,29 @@ fn dispatch(
                 }
             };
             // Several ids in one call, so reading the memories a prompt pointed to is one round trip (#511).
-            let is_mem = is_memory_store(db, &c)?;
             let Value::Array(list) = &args["id"] else {
                 let hit = one(int_arg(args, "id")?)?;
                 #[cfg(feature = "memory")]
-                if !record
-                    && is_mem
-                    && let Some(id) = hit["id"].as_i64()
-                {
-                    log_mcp_activity(
-                        db,
-                        &c,
-                        "get",
-                        None,
-                        shared.is_bound_context(),
-                        session_project,
-                        vec![id],
-                    );
+                if !record && is_mem {
+                    if let Some(id) = hit["id"].as_i64() {
+                        log_mcp_activity(db, &c, "get", None, session_meta, vec![id]);
+                    }
+                    if let Some(binding) = session_meta.context_binding.as_ref()
+                        && hit["already_shown"] != true
+                        && let (Some(id), Some(text), Some(path)) = (
+                            hit["id"].as_i64(),
+                            hit["text"].as_str(),
+                            hit["path"].as_str(),
+                        )
+                        && path.starts_with(footnote_search::store::MEMORY_PREFIX)
+                    {
+                        let verified = verify_public_project_memories(
+                            &c,
+                            binding.project(),
+                            &[(id, text.to_string())],
+                        );
+                        crate::hook::record_mcp_shown(db, binding, &verified);
+                    }
                 }
                 #[cfg(not(feature = "memory"))]
                 let _ = is_mem;
@@ -1017,15 +1058,25 @@ fn dispatch(
                     .filter(|h| h["error"].is_null())
                     .filter_map(|h| h["id"].as_i64())
                     .collect();
-                log_mcp_activity(
-                    db,
-                    &c,
-                    "get",
-                    None,
-                    shared.is_bound_context(),
-                    session_project,
-                    ids,
-                );
+                log_mcp_activity(db, &c, "get", None, session_meta, ids);
+                if let Some(binding) = session_meta.context_binding.as_ref() {
+                    let newly_shown: Vec<(i64, String)> = hits
+                        .iter()
+                        .filter(|h| h["error"].is_null() && h["already_shown"] != true)
+                        .filter_map(|h| {
+                            let id = h["id"].as_i64()?;
+                            let text = h["text"].as_str()?;
+                            let path = h["path"].as_str()?;
+                            path.starts_with(footnote_search::store::MEMORY_PREFIX)
+                                .then(|| (id, text.to_string()))
+                        })
+                        .collect();
+                    if !newly_shown.is_empty() {
+                        let verified =
+                            verify_public_project_memories(&c, binding.project(), &newly_shown);
+                        crate::hook::record_mcp_shown(db, binding, &verified);
+                    }
+                }
             }
             #[cfg(not(feature = "memory"))]
             let _ = is_mem;
@@ -1338,6 +1389,46 @@ fn configured_memory_models() -> Result<Vec<PathBuf>> {
 }
 
 #[cfg(feature = "memory")]
+/// Verify in SQLite that each `(chunk_id, text)` pair is an active, public (`PUBLIC_MEMORY`,
+/// never `personal`) memory matching `expected_project` before recording it in the shared shown-log.
+fn verify_public_project_memories(
+    conn: &Connection,
+    expected_project: &str,
+    items: &[(i64, String)],
+) -> Vec<(i64, String, String)> {
+    let want = crate::memory::normalize_scope(expected_project);
+    if want.is_empty() || matches!(want.as_str(), "global" | "personal") || items.is_empty() {
+        return Vec::new();
+    }
+    let sql = format!(
+        "SELECT m.scope, c.text
+         FROM chunks c
+         JOIN sources s ON s.id = c.source_id
+         JOIN memories m ON m.source_id = s.id
+         WHERE c.id = ?1 AND s.status = 'indexed' AND {}",
+        footnote_search::store::PUBLIC_MEMORY
+    );
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return Vec::new();
+    };
+    let mut verified = Vec::new();
+    for (id, text) in items {
+        if let Ok(Some((scope, db_text))) = stmt
+            .query_row([*id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .optional()
+        {
+            let norm = crate::memory::normalize_scope(&scope);
+            if norm == want && db_text == *text {
+                verified.push((*id, norm, db_text));
+            }
+        }
+    }
+    verified
+}
+
+#[cfg(feature = "memory")]
 /// Record an MCP memory event (`recall` or `get`) in `<state>/memory-hook/activity.jsonl`
 /// (ids, counts, project, and bound session only; never query text or personal-scope IDs).
 fn log_mcp_activity(
@@ -1345,8 +1436,7 @@ fn log_mcp_activity(
     conn: &Connection,
     event: &str,
     project: Option<&str>,
-    bound_context: bool,
-    session_project: Option<&str>,
+    session_meta: &SessionMeta,
     ids: Vec<i64>,
 ) {
     if ids.is_empty() {
@@ -1377,15 +1467,11 @@ fn log_mcp_activity(
     if crate::state::ensure_private_dir(&dir).is_err() {
         return;
     }
-    let binding = if bound_context {
-        crate::session_context::Binding::load()
-    } else {
-        None
-    };
+    let binding = session_meta.context_binding.as_ref();
     let project = project
         .filter(|p| !p.is_empty())
-        .or_else(|| binding.as_ref().map(|b| b.project()))
-        .or_else(|| session_project.filter(|p| !p.is_empty()))
+        .or_else(|| binding.map(|b| b.project()))
+        .or_else(|| session_meta.project.as_deref().filter(|p| !p.is_empty()))
         .unwrap_or("");
     let mut entry = json!({
         "t": footnote_core::audit::now_ms(),
@@ -1394,8 +1480,8 @@ fn log_mcp_activity(
         "project": project,
         "ids": ids,
     });
-    if let Some(b) = binding.as_ref() {
-        entry["session"] = json!(b.session());
+    if let Some(session) = binding.and_then(|b| b.session()) {
+        entry["session"] = json!(session);
     }
     crate::hook::append_activity(&dir, &entry);
 }
@@ -1475,12 +1561,7 @@ fn trusted_model(db: &Path, given: &str) -> Result<PathBuf> {
     )
 }
 
-fn recall(
-    db: &Path,
-    args: &Value,
-    bound_context: bool,
-    session_project: Option<&str>,
-) -> Result<Value> {
+fn recall(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Value> {
     let query = query_arg(args)?;
     let mode = (!args["mode"].is_null())
         .then(|| enum_arg(args, "mode", &["lexical", "hybrid"], "hybrid"))
@@ -1552,13 +1633,12 @@ fn recall(
             &c,
             "recall",
             recall_project.as_deref(),
-            bound_context,
-            session_project,
+            session_meta,
             ids,
         );
     }
     #[cfg(not(feature = "memory"))]
-    let _ = (is_mem, bound_context, session_project);
+    let _ = (is_mem, session_meta);
     Ok(out)
 }
 
@@ -1927,13 +2007,14 @@ fn joined_code(
     limit: usize,
     project: Option<&str>,
 ) -> Result<Value> {
-    let graphs: Vec<PathBuf> = std::fs::read_dir(state.join("code"))
+    let mut graphs: Vec<PathBuf> = std::fs::read_dir(state.join("code"))
         .into_iter()
         .flatten()
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|x| x == "db"))
         .collect();
+    graphs.sort();
     if graphs.is_empty() {
         return Ok(json!({"product": "code", "state": "empty", "results": []}));
     }

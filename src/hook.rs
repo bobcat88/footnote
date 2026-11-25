@@ -198,6 +198,9 @@ struct Settings {
     recall_full_top_k: usize,
     /// Character budget across recalled memory lines when `pointer_packing` is enabled (0 = default 600 chars) (#356).
     recall_max_chars: usize,
+    /// Hard per-turn UTF-8 byte budget shared across all hook injections (0 = calibrated event defaults:
+    /// 3400 SessionStart, 900 binding subagent, 1200 prompt/tool turns) (#60).
+    turn_budget_chars: usize,
     startup_pack: String,
     /// Legacy subagent switch. `"binding"` selects only preferences tagged binding.
     subagent_context: String,
@@ -233,6 +236,7 @@ impl Default for Settings {
             pointer_packing: false,
             recall_full_top_k: 2,
             recall_max_chars: 0,
+            turn_budget_chars: 0,
             startup_pack: "compact".into(),
             subagent_context: "full".into(),
             lean_rules: false,
@@ -261,6 +265,10 @@ impl Settings {
             "recall_full_top_k must be between 1 and 20"
         );
         ensure!(
+            s.turn_budget_chars == 0 || (128..=32_768).contains(&s.turn_budget_chars),
+            "turn_budget_chars must be 0 (default) or between 128 and 32768"
+        );
+        ensure!(
             matches!(s.subagent_context.as_str(), "full" | "binding"),
             "subagent_context must be \"full\" or \"binding\""
         );
@@ -281,6 +289,43 @@ impl Settings {
     }
     fn db(&self, state: &Path) -> PathBuf {
         self.db.clone().unwrap_or_else(|| state.join("memory.db"))
+    }
+
+    #[must_use]
+    fn session_start_budget(&self, binding: bool) -> usize {
+        if self.turn_budget_chars > 0 {
+            self.turn_budget_chars
+        } else if binding {
+            SESSION_START_BINDING_BUDGET_BYTES
+        } else {
+            SESSION_START_BUDGET_BYTES
+        }
+    }
+
+    #[must_use]
+    fn prompt_turn_budget(&self) -> usize {
+        if self.turn_budget_chars > 0 {
+            self.turn_budget_chars
+        } else if self.pointer_packing && self.recall_max_chars > 0 {
+            self.recall_max_chars
+                .saturating_add(180)
+                .min(PROMPT_TURN_BUDGET_BYTES)
+        } else {
+            PROMPT_TURN_BUDGET_BYTES
+        }
+    }
+
+    #[must_use]
+    fn tool_moment_budget(&self) -> usize {
+        if self.turn_budget_chars > 0 {
+            self.turn_budget_chars
+        } else if self.pointer_packing && self.recall_max_chars > 0 {
+            self.recall_max_chars
+                .saturating_add(180)
+                .min(TOOL_MOMENT_MAX_CHARS)
+        } else {
+            TOOL_MOMENT_MAX_CHARS
+        }
     }
 }
 
@@ -536,14 +581,6 @@ fn prompt_hash(prompt: &str) -> String {
     }
     let hex = footnote_core::hash(trimmed.as_bytes());
     hex[..16].to_string()
-}
-
-fn ids(v: &Value) -> impl Iterator<Item = i64> + '_ {
-    v["memories"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|m| m["id"].as_i64())
 }
 
 struct Event {
@@ -1327,16 +1364,176 @@ fn session_path(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("{}.json", safe_session_id(id)))
 }
 
-pub(crate) fn delivered(db: &Path, project: Option<&str>) -> Option<Delivery> {
-    let binding = Binding::load()?;
+pub(crate) fn load_shared_delivery(
+    db: &Path,
+    binding: &Binding,
+    project: Option<&str>,
+) -> Option<Delivery> {
     if project.is_some_and(|p| !binding.for_project(p)) {
         return None;
     }
     let dir = crate::state::state_dir().ok()?.join("memory-hook");
-    let path = session_path(&dir, binding.session());
-    let session: Session =
-        serde_json::from_slice(&footnote_core::bounded_read(&path).ok()?).ok()?;
-    session.delivery.filter(|d| d.matches(&binding, db))
+    if binding.is_process() {
+        return crate::session_context::load_process_delivery(&dir, binding, db);
+    }
+    let session = binding.session()?;
+    let path = session_path(&dir, session);
+    let state: Session = serde_json::from_slice(&footnote_core::bounded_read(&path).ok()?).ok()?;
+    state.delivery.filter(|d| d.matches(binding, db))
+}
+
+/// Persist complete, SQLite-verified project memories returned by MCP into the shared
+/// shown-log so subsequent hooks and MCP calls in the same session do not repeat them (#60).
+pub(crate) fn record_mcp_shown(db: &Path, binding: &Binding, items: &[(i64, String, String)]) {
+    if items.is_empty() {
+        return;
+    }
+    let Ok(dir) = crate::state::state_dir().map(|s| s.join("memory-hook")) else {
+        return;
+    };
+    if crate::state::ensure_private_dir(&dir).is_err() {
+        return;
+    }
+    if binding.is_process() {
+        let Some(mut delivery) = crate::session_context::load_process_delivery(&dir, binding, db)
+            .or_else(|| Delivery::new(binding, db))
+        else {
+            return;
+        };
+        let mut changed = false;
+        for (id, scope, text) in items {
+            changed |= delivery.note_verified(*id, scope, text);
+        }
+        if changed {
+            let _ = crate::session_context::save_process_delivery(&dir, binding, db, &delivery);
+        }
+        return;
+    }
+    let Some(session) = binding.session() else {
+        return;
+    };
+    let path = session_path(&dir, session);
+    let mut st = load_session(&path);
+    let mut delivery = match st.delivery.take() {
+        Some(d) if d.matches(binding, db) => d,
+        _ => match Delivery::new_for_session(binding, db, session) {
+            Some(d) => d,
+            None => return,
+        },
+    };
+    let mut changed = false;
+    for (id, scope, text) in items {
+        if delivery.note_verified(*id, scope, text) {
+            changed = true;
+            if !st.shown.contains(id) {
+                st.shown.push(*id);
+            }
+        }
+    }
+    st.delivery = Some(delivery);
+    if changed {
+        let _ = save_session(&dir, &path, &st);
+    }
+}
+
+/// Synchronizes hook shown state with the shared session-context delivery store (either
+/// explicit `FOOTNOTE_CONTEXT_SESSION_FILE` or automatic parent-process join key).
+struct SharedDeliverySync {
+    bindings: Vec<Binding>,
+    delivery: Option<Delivery>,
+    session: String,
+}
+
+impl SharedDeliverySync {
+    fn open(
+        dir: &Path,
+        st: &mut Session,
+        e: &Event,
+        project: &str,
+        db: &Path,
+        reset: bool,
+    ) -> Self {
+        let bindings = Binding::for_hook(&e.session, project, Path::new(&e.cwd));
+        let Some(primary) = bindings.first() else {
+            if reset || Binding::has_explicit_env() {
+                st.delivery = None;
+            }
+            return Self {
+                bindings,
+                delivery: None,
+                session: e.session.clone(),
+            };
+        };
+        if !primary.is_process() {
+            let delivery = if reset {
+                Delivery::new_for_session(primary, db, &e.session)
+            } else if st.delivery.as_ref().is_some_and(|d| d.matches(primary, db)) {
+                st.delivery.take()
+            } else {
+                Delivery::new_for_session(primary, db, &e.session)
+            };
+            if let Some(d) = &delivery {
+                for id in d.shown_ids() {
+                    if !st.shown.contains(&id) {
+                        st.shown.push(id);
+                    }
+                }
+            }
+            return Self {
+                bindings,
+                delivery,
+                session: e.session.clone(),
+            };
+        }
+        // Process-bound fallback: merge any MCP/hook deliveries for this hook session.
+        let mut delivery = Delivery::new_for_session(primary, db, &e.session);
+        if !reset && let Some(active) = delivery.as_mut() {
+            for b in &bindings {
+                if let Some(existing) = crate::session_context::load_process_delivery(dir, b, db)
+                    && existing.belongs_to_hook_session(&e.session)
+                {
+                    active.merge_from(&existing);
+                    for id in existing.shown_ids() {
+                        if !st.shown.contains(&id) {
+                            st.shown.push(id);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        Self {
+            bindings,
+            delivery,
+            session: e.session.clone(),
+        }
+    }
+
+    fn note(&mut self, hit: &Value, delivered: &str) {
+        if let Some(d) = self.delivery.as_mut() {
+            d.note(hit, delivered);
+        }
+    }
+
+    fn commit(self, dir: &Path, st: &mut Session, db: &Path) {
+        let Some(primary) = self.bindings.first() else {
+            return;
+        };
+        if !primary.is_process() {
+            st.delivery = self.delivery;
+            return;
+        }
+        let Some(master) = self.delivery else {
+            return;
+        };
+        for b in &self.bindings {
+            if let Some(mut copy) = Delivery::new_for_session(b, db, &self.session) {
+                copy.merge_from(&master);
+                copy.set_session(&self.session);
+                let _ = crate::session_context::save_process_delivery(dir, b, db, &copy);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -1704,6 +1901,591 @@ fn build_recall_query(prompt: &str, signals: &TaskSignals) -> String {
     q
 }
 
+/// Estimated UTF-8 bytes per LLM token (matches `footnote-code`'s `bytes.div_ceil(4)` convention).
+const BYTES_PER_TOKEN: usize = 4;
+/// Default hard per-turn UTF-8 byte budgets (inclusive of headers, footers, and separators) (#60).
+const SESSION_START_BUDGET_BYTES: usize = 3_400;
+const SESSION_START_BINDING_BUDGET_BYTES: usize = 900;
+const PROMPT_TURN_BUDGET_BYTES: usize = 1_200;
+
+/// Push-or-pull rule parameters calibrated from #60 / #509 / #356 / #456 / MEM-31 / LEAN-18.
+const DEFAULT_CONTEXT_TOKENS: u64 = 12_000;
+const MIN_RT_COST_TOKENS: f64 = 1_500.0;
+const MAX_RT_COST_TOKENS: f64 = 40_000.0;
+const PUSH_FULL_MIN_PROB: f64 = 0.45;
+const PUSH_POINTER_FLOOR: f64 = 0.20;
+const FULL_RECALL_CHARS: usize = 200;
+const POINTER_RECALL_CHARS: usize = 60;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PushDecision {
+    Full,
+    Pointer,
+    Omit,
+}
+
+/// Session-aware cost model for the quantitative push-or-pull rule (#60 / #509):
+/// push full text only when `p_need * C_rt > delta_tokens * calls_left` (and `p_need >= PUSH_FULL_MIN_PROB`),
+/// where `C_rt` is the amortized round-trip re-read cost and `delta_tokens = full_tokens - pointer_tokens`.
+#[derive(Clone, Copy, Debug)]
+struct PushOrPullContext {
+    context_tokens: u64,
+    calls_left: u64,
+}
+
+impl PushOrPullContext {
+    #[must_use]
+    fn from_session(turns: u64, transcript_tokens: Option<u64>) -> Self {
+        let context_tokens = transcript_tokens
+            .filter(|&t| t > 0)
+            .unwrap_or(DEFAULT_CONTEXT_TOKENS);
+        // Deterministic remaining-calls horizon: 40 calls early, decaying by 2 per turn to a floor of 10.
+        let calls_left = 40u64.saturating_sub(turns.saturating_mul(2)).max(10);
+        Self {
+            context_tokens,
+            calls_left,
+        }
+    }
+
+    #[must_use]
+    fn round_trip_cost_tokens(self) -> f64 {
+        ((self.context_tokens as f64) * 0.25).clamp(MIN_RT_COST_TOKENS, MAX_RT_COST_TOKENS)
+    }
+
+    #[must_use]
+    fn decide(self, p_need: f64, full_bytes: usize, pointer_bytes: usize) -> PushDecision {
+        if !p_need.is_finite() || p_need < PUSH_POINTER_FLOOR {
+            return PushDecision::Omit;
+        }
+        let full_tokens = full_bytes.div_ceil(BYTES_PER_TOKEN);
+        let ptr_tokens = pointer_bytes.div_ceil(BYTES_PER_TOKEN);
+        let delta_tokens = full_tokens.saturating_sub(ptr_tokens);
+        if delta_tokens == 0 {
+            return if p_need >= PUSH_FULL_MIN_PROB {
+                PushDecision::Full
+            } else {
+                PushDecision::Pointer
+            };
+        }
+        let pull_expected = p_need * self.round_trip_cost_tokens();
+        let push_extra = (delta_tokens as f64) * (self.calls_left as f64);
+        if p_need >= PUSH_FULL_MIN_PROB && pull_expected > push_extra {
+            PushDecision::Full
+        } else {
+            PushDecision::Pointer
+        }
+    }
+}
+
+/// Calibrated relevance probability `p_need in [0.0, 1.0]` for a recalled memory (#60 / #509 / MEM-31).
+#[must_use]
+fn recall_relevance_prob(m: &Value, rank_idx: usize) -> f64 {
+    if matches!(m["match"].as_str(), Some("anchor" | "error_signature")) {
+        let bonus = if has_memory_tag(m, "locked") || m["kind"].as_str() == Some("fix") {
+            0.05
+        } else {
+            0.0
+        };
+        return (0.90 + bonus - (rank_idx as f64) * 0.04).clamp(0.55, 0.96);
+    }
+    if let Some(cos) = m["dense_cosine"].as_f64().filter(|v| v.is_finite()) {
+        let mut p = ((cos - 0.37) / 0.40).clamp(0.0, 0.95);
+        if has_memory_tag(m, "locked") || has_memory_tag(m, "decision") {
+            p = (p + 0.08).min(0.96);
+        }
+        return (p - (rank_idx as f64) * 0.03).clamp(0.0, 0.96);
+    }
+    let base = match rank_idx {
+        0 => 0.76,
+        1 => 0.64,
+        2 => 0.44,
+        _ => (0.34 - ((rank_idx - 3) as f64) * 0.04).max(0.22),
+    };
+    let boost = if has_memory_tag(m, "locked") || has_memory_tag(m, "decision") {
+        0.08
+    } else if m["kind"].as_str() == Some("fix") {
+        0.04
+    } else {
+        0.0
+    };
+    (base + boost).clamp(0.0, 0.95)
+}
+
+#[must_use]
+fn startup_memory_score(
+    m: &Value,
+    rank_idx: usize,
+    mode: crate::memory::PackMode,
+    handoff_id: Option<i64>,
+) -> f64 {
+    if handoff_id.is_some() && m["id"].as_i64() == handoff_id {
+        return 0.98;
+    }
+    match mode {
+        crate::memory::PackMode::Binding => (0.96 - (rank_idx as f64) * 0.002).max(0.80),
+        crate::memory::PackMode::Compact => {
+            if m["kind"].as_str() == Some("preference") {
+                (0.96 - (rank_idx as f64) * 0.002).max(0.85)
+            } else {
+                // Compact mode admits only explicitly tagged `project-context` facts/fixes.
+                (0.92 - (rank_idx as f64) * 0.002).max(0.84)
+            }
+        }
+        crate::memory::PackMode::Full | _ => {
+            if has_memory_tag(m, "binding") {
+                0.96
+            } else if has_memory_tag(m, "locked")
+                || has_memory_tag(m, "decision")
+                || has_memory_tag(m, "gotcha")
+            {
+                0.92
+            } else {
+                (0.74 - (rank_idx as f64) * 0.01).max(0.45)
+            }
+        }
+    }
+}
+
+#[must_use]
+fn branch_cue_score(m: &Value, rank_idx: usize) -> f64 {
+    let base = match branch_cue_rank(m) {
+        0 => 0.90,
+        1 => 0.87,
+        2 => 0.83,
+        _ => 0.76,
+    };
+    (base - (rank_idx as f64) * 0.005).max(0.40)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum TurnSection {
+    StartupPack,
+    BranchCue,
+    RecalledMemories,
+    ToolMemories,
+    CodeDependents,
+    #[cfg(feature = "library")]
+    Skills,
+    VisibilityNote,
+    IdleNotice,
+    KeywordOnlyNotice,
+    ReviewNotice,
+    #[cfg(feature = "library")]
+    SkillsReviewNotice,
+    LeanRules,
+}
+
+impl TurnSection {
+    #[must_use]
+    fn is_memory(self) -> bool {
+        matches!(
+            self,
+            Self::StartupPack | Self::BranchCue | Self::RecalledMemories | Self::ToolMemories
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MemoryLineStyle {
+    FullPack,
+    ShortRecall,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MemoryFitPolicy {
+    /// Keep full text only (never downgrade to a pointer).
+    FullOnly,
+    /// Prefer full text; gracefully downgrade to a 60-char pointer when remaining budget is tight.
+    FullOrPointer,
+    /// Emit as a 60-char one-line pointer (push-or-pull or secondary `pointer_packing` hit).
+    PointerOnly,
+}
+
+#[must_use]
+fn format_memory_variant(
+    m: &Value,
+    style: MemoryLineStyle,
+    max_chars: Option<usize>,
+) -> (String, String) {
+    let text = m["text"].as_str().unwrap_or_default();
+    let cut = match max_chars {
+        Some(cap) => text.char_indices().nth(cap).map_or(text.len(), |(i, _)| i),
+        None => text.len(),
+    };
+    let delivered = &text[..cut];
+    let by = m["origin"]
+        .as_str()
+        .map_or(String::new(), |o| format!(" · {o}"));
+    let line = match style {
+        MemoryLineStyle::FullPack if cut == text.len() => format!(
+            "- [{} · {} · {} · id {}{by}] {}",
+            m["kind"].as_str().unwrap_or_default(),
+            m["scope"].as_str().unwrap_or_default(),
+            m["observed_at"].as_str().unwrap_or_default(),
+            m["id"],
+            delivered
+        ),
+        _ => {
+            let more = if cut < text.len() { "…" } else { "" };
+            format!(
+                "- [id {} · {} · {}{by}] {delivered}{more}",
+                m["id"],
+                m["kind"].as_str().unwrap_or_default(),
+                m["observed_at"].as_str().unwrap_or_default(),
+            )
+        }
+    };
+    (line, delivered.to_string())
+}
+
+enum CandidatePayload {
+    Memory {
+        value: Value,
+        full_line: String,
+        full_delivered: String,
+        pointer_line: Option<(String, String)>,
+        fit: MemoryFitPolicy,
+    },
+    #[cfg(feature = "library")]
+    Skill {
+        value: Value,
+    },
+    Block {
+        text: String,
+    },
+}
+
+struct TurnCandidate {
+    section: TurnSection,
+    score: f64,
+    tie_rank: usize,
+    payload: CandidatePayload,
+}
+
+#[derive(Clone)]
+enum SelectedItem {
+    Memory {
+        tie_rank: usize,
+        value: Value,
+        line: String,
+        delivered: String,
+    },
+    #[cfg(feature = "library")]
+    Skill {
+        tie_rank: usize,
+        value: Value,
+    },
+    Block {
+        tie_rank: usize,
+        text: String,
+    },
+}
+
+impl SelectedItem {
+    fn tie_rank(&self) -> usize {
+        match self {
+            Self::Memory { tie_rank, .. } | Self::Block { tie_rank, .. } => *tie_rank,
+            #[cfg(feature = "library")]
+            Self::Skill { tie_rank, .. } => *tie_rank,
+        }
+    }
+}
+
+struct AllocatedTurn {
+    text: String,
+    memories: Vec<(TurnSection, Value, String)>,
+    #[cfg(feature = "library")]
+    skills: Vec<Value>,
+}
+
+/// Unified per-turn budget allocator (#60 / #242): every candidate across startup pack,
+/// branch cue, prompt recall, tool moments, skills, advisory notices, and Lean rules competes
+/// on normalized relevance/priority score under one strict UTF-8 byte ceiling, then renders
+/// in a fixed, cache-stable section order.
+struct TurnAllocator {
+    budget_bytes: usize,
+    section_titles: std::collections::BTreeMap<TurnSection, String>,
+    candidates: Vec<TurnCandidate>,
+    compact_join: bool,
+}
+
+impl TurnAllocator {
+    #[must_use]
+    fn new(budget_bytes: usize) -> Self {
+        Self {
+            budget_bytes,
+            section_titles: std::collections::BTreeMap::new(),
+            candidates: Vec::new(),
+            compact_join: false,
+        }
+    }
+
+    fn set_compact_join(&mut self) {
+        self.compact_join = true;
+    }
+
+    fn set_title(&mut self, section: TurnSection, title: impl Into<String>) {
+        self.section_titles.insert(section, title.into());
+    }
+
+    fn push_memory(
+        &mut self,
+        section: TurnSection,
+        score: f64,
+        tie_rank: usize,
+        value: Value,
+        style: MemoryLineStyle,
+        fit: MemoryFitPolicy,
+    ) {
+        let full_cap = match style {
+            MemoryLineStyle::FullPack => None,
+            MemoryLineStyle::ShortRecall => Some(FULL_RECALL_CHARS),
+        };
+        let (full_line, full_delivered) = format_memory_variant(&value, style, full_cap);
+        let text = value["text"].as_str().unwrap_or_default();
+        let pointer_line = (text.chars().count() > POINTER_RECALL_CHARS).then(|| {
+            format_memory_variant(
+                &value,
+                MemoryLineStyle::ShortRecall,
+                Some(POINTER_RECALL_CHARS),
+            )
+        });
+        self.candidates.push(TurnCandidate {
+            section,
+            score,
+            tie_rank,
+            payload: CandidatePayload::Memory {
+                value,
+                full_line,
+                full_delivered,
+                pointer_line,
+                fit,
+            },
+        });
+    }
+
+    #[cfg(feature = "library")]
+    fn push_skill(&mut self, score: f64, tie_rank: usize, value: Value) {
+        self.candidates.push(TurnCandidate {
+            section: TurnSection::Skills,
+            score,
+            tie_rank,
+            payload: CandidatePayload::Skill { value },
+        });
+    }
+
+    fn push_block(&mut self, section: TurnSection, score: f64, tie_rank: usize, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        self.candidates.push(TurnCandidate {
+            section,
+            score,
+            tie_rank,
+            payload: CandidatePayload::Block { text },
+        });
+    }
+
+    fn render_selected(
+        &self,
+        selected: &std::collections::BTreeMap<TurnSection, Vec<SelectedItem>>,
+    ) -> String {
+        let mut rendered_sections: Vec<String> = Vec::new();
+        for (&section, items) in selected {
+            if items.is_empty() {
+                continue;
+            }
+            let mut ordered: Vec<&SelectedItem> = items.iter().collect();
+            ordered.sort_by_key(|item| item.tie_rank());
+            let block = match section {
+                TurnSection::StartupPack
+                | TurnSection::BranchCue
+                | TurnSection::RecalledMemories
+                | TurnSection::ToolMemories => {
+                    let title = self
+                        .section_titles
+                        .get(&section)
+                        .map_or("Memories", String::as_str);
+                    let lines: Vec<String> = ordered
+                        .into_iter()
+                        .filter_map(|item| match item {
+                            SelectedItem::Memory { line, .. } => Some(line.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    framed(title, &lines)
+                }
+                #[cfg(feature = "library")]
+                TurnSection::Skills => {
+                    let picked: Vec<Value> = ordered
+                        .into_iter()
+                        .filter_map(|item| match item {
+                            SelectedItem::Skill { value, .. } => Some(value.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    crate::skills::render(&picked)
+                }
+                _ => ordered
+                    .into_iter()
+                    .filter_map(|item| match item {
+                        SelectedItem::Block { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n"),
+            };
+            if !block.is_empty() {
+                rendered_sections.push(block);
+            }
+        }
+        let sep = if self.compact_join { "\n" } else { "\n\n" };
+        rendered_sections.join(sep)
+    }
+
+    #[must_use]
+    fn allocate(mut self) -> AllocatedTurn {
+        self.candidates.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.section.cmp(&b.section))
+                .then_with(|| a.tie_rank.cmp(&b.tie_rank))
+        });
+
+        let mut selected: std::collections::BTreeMap<TurnSection, Vec<SelectedItem>> =
+            std::collections::BTreeMap::new();
+        let mut seen_memory_ids: std::collections::BTreeSet<i64> =
+            std::collections::BTreeSet::new();
+        let mut capped_sections: std::collections::BTreeSet<TurnSection> =
+            std::collections::BTreeSet::new();
+
+        for cand in &self.candidates {
+            match &cand.payload {
+                CandidatePayload::Memory {
+                    value,
+                    full_line,
+                    full_delivered,
+                    pointer_line,
+                    fit,
+                } => {
+                    if capped_sections.contains(&cand.section) {
+                        continue;
+                    }
+                    if let Some(id) = value["id"].as_i64()
+                        && seen_memory_ids.contains(&id)
+                    {
+                        continue;
+                    }
+                    let mut variants: Vec<(&String, &String)> = Vec::with_capacity(2);
+                    match fit {
+                        MemoryFitPolicy::PointerOnly => {
+                            if let Some((pl, pd)) = pointer_line {
+                                variants.push((pl, pd));
+                            } else {
+                                variants.push((full_line, full_delivered));
+                            }
+                        }
+                        MemoryFitPolicy::FullOrPointer => {
+                            variants.push((full_line, full_delivered));
+                            if let Some((pl, pd)) = pointer_line {
+                                variants.push((pl, pd));
+                            }
+                        }
+                        MemoryFitPolicy::FullOnly => {
+                            variants.push((full_line, full_delivered));
+                        }
+                    }
+                    let mut fitted = false;
+                    for (line, delivered) in variants {
+                        let entry = selected.entry(cand.section).or_default();
+                        entry.push(SelectedItem::Memory {
+                            tie_rank: cand.tie_rank,
+                            value: value.clone(),
+                            line: line.clone(),
+                            delivered: delivered.clone(),
+                        });
+                        if self.render_selected(&selected).len() <= self.budget_bytes {
+                            if let Some(id) = value["id"].as_i64() {
+                                seen_memory_ids.insert(id);
+                            }
+                            fitted = true;
+                            break;
+                        }
+                        if let Some(list) = selected.get_mut(&cand.section) {
+                            list.pop();
+                        }
+                    }
+                    // Prevent rank inversion inside a ranked memory list: once a higher-ranked
+                    // memory cannot fit even as a pointer, lower-ranked items in the same section
+                    // do not jump ahead of it.
+                    if !fitted && cand.section != TurnSection::StartupPack {
+                        capped_sections.insert(cand.section);
+                    }
+                }
+                #[cfg(feature = "library")]
+                CandidatePayload::Skill { value } => {
+                    let entry = selected.entry(cand.section).or_default();
+                    entry.push(SelectedItem::Skill {
+                        tie_rank: cand.tie_rank,
+                        value: value.clone(),
+                    });
+                    if self.render_selected(&selected).len() > self.budget_bytes
+                        && let Some(list) = selected.get_mut(&cand.section)
+                    {
+                        list.pop();
+                    }
+                }
+                CandidatePayload::Block { text } => {
+                    let entry = selected.entry(cand.section).or_default();
+                    entry.push(SelectedItem::Block {
+                        tie_rank: cand.tie_rank,
+                        text: text.clone(),
+                    });
+                    if self.render_selected(&selected).len() > self.budget_bytes
+                        && let Some(list) = selected.get_mut(&cand.section)
+                    {
+                        list.pop();
+                    }
+                }
+            }
+        }
+
+        let any_memory = selected
+            .iter()
+            .any(|(sec, items)| sec.is_memory() && !items.is_empty());
+        if !any_memory {
+            selected.remove(&TurnSection::VisibilityNote);
+        }
+
+        let text = self.render_selected(&selected);
+        debug_assert!(text.len() <= self.budget_bytes);
+
+        let mut memories = Vec::new();
+        #[cfg(feature = "library")]
+        let mut skills = Vec::new();
+        for (section, mut items) in selected {
+            items.sort_by_key(SelectedItem::tie_rank);
+            for item in items {
+                match item {
+                    SelectedItem::Memory {
+                        value, delivered, ..
+                    } => memories.push((section, value, delivered)),
+                    #[cfg(feature = "library")]
+                    SelectedItem::Skill { value, .. } => skills.push(value),
+                    SelectedItem::Block { .. } => {}
+                }
+            }
+        }
+
+        AllocatedTurn {
+            text,
+            memories,
+            #[cfg(feature = "library")]
+            skills,
+        }
+    }
+}
+
 /// Returns true when a recalled memory meets optional dual relevance floors (`cos_floor` on mean raw dense cosine,
 /// `inject_floor` on hybrid fusion score) (#356). Missing score fields (e.g. lexical-only mode without embeddings)
 /// do not fail a floor that does not apply to them.
@@ -1725,6 +2507,7 @@ fn passes_floors(m: &Value, cos_floor: Option<f64>, inject_floor: Option<f64>) -
 
 /// Pointer-packed recall rendering (#356): top `full_top_k` hits keep up to 200-char snippets; remaining hits become
 /// compact 60-char one-line pointers (one `footnote_get id=[..]` fetches every cut one) within `max_chars` total body budget.
+#[cfg(test)]
 fn render_packed(
     v: &Value,
     title: &str,
@@ -1795,6 +2578,7 @@ fn framed(title: &str, lines: &[String]) -> String {
 
 /// `short`: per-prompt recall lines, capped at 200 characters with the id to fetch the rest (#242); the session pack keeps
 /// full text, since it carries the user's standing rules.
+#[cfg(test)]
 fn render(v: &Value, title: &str, short: bool, mut delivery: Option<&mut Delivery>) -> String {
     let lines: Vec<String> = v["memories"]
         .as_array()
@@ -2453,45 +3237,6 @@ fn merge_tool_context(e: &Event, lean_out: Option<Value>, text: String) -> Optio
     Some(v)
 }
 
-fn render_tool_moment(memories: &[Value], title: &str) -> String {
-    render_tool_moment_with_delivery(memories, title, None, None)
-}
-
-fn render_tool_moment_with_delivery(
-    memories: &[Value],
-    title: &str,
-    s: Option<&Settings>,
-    delivery: Option<&mut Delivery>,
-) -> String {
-    if memories.is_empty() {
-        return String::new();
-    }
-    let payload = json!({ "memories": memories });
-    let text = if let Some(s) = s
-        && s.pointer_packing
-    {
-        let budget = if s.recall_max_chars == 0 {
-            600
-        } else {
-            s.recall_max_chars.min(TOOL_MOMENT_MAX_CHARS)
-        };
-        render_packed(
-            &payload,
-            title,
-            s.recall_full_top_k.min(TOOL_MOMENT_LIMIT),
-            budget,
-            delivery,
-        )
-    } else {
-        render(&payload, title, true, delivery)
-    };
-    if text.len() <= TOOL_MOMENT_MAX_CHARS {
-        return text;
-    }
-    let cut = text.floor_char_boundary(TOOL_MOMENT_MAX_CHARS.saturating_sub(1));
-    format!("{}…", text[..cut].trim_end())
-}
-
 fn extract_edit_path(input: &serde_json::Map<String, Value>, cwd: &str) -> Option<String> {
     let raw = [
         "file_path",
@@ -2753,8 +3498,9 @@ fn handle_pre_tool_use(
         };
         crate::state::ensure_private_dir(&dir)?;
         let mut st = load_session(&path);
+        let mut sync = SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false);
         let mut raw_count = 0usize;
-        let mut memories: Vec<Value> = if db.exists() {
+        let memories: Vec<Value> = if db.exists() {
             let conn = crate::app::open(&db, false)?;
             let mut list = crate::memory::anchored_in_scope(
                 &conn,
@@ -2799,16 +3545,26 @@ fn handle_pre_tool_use(
             return Ok(lean_out);
         }
 
-        let mut sections = Vec::new();
-        let hit_ids: Vec<Value> = memories.iter().map(|m| m["id"].clone()).collect();
-        if !memories.is_empty() {
-            st.shown
-                .extend(memories.iter().filter_map(|m| m["id"].as_i64()));
-            save_session(&dir, &path, &st)?;
-            sections.push(render_tool_moment(
-                &memories,
-                &format!("Anchored memories for {anchor}"),
-            ));
+        let mut alloc = TurnAllocator::new(s.tool_moment_budget());
+        alloc.set_compact_join();
+        alloc.set_title(
+            TurnSection::ToolMemories,
+            format!("Anchored memories for {anchor}"),
+        );
+        for (idx, m) in memories.into_iter().enumerate() {
+            let fit = if s.pointer_packing && idx >= s.recall_full_top_k.min(TOOL_MOMENT_LIMIT) {
+                MemoryFitPolicy::PointerOnly
+            } else {
+                MemoryFitPolicy::FullOrPointer
+            };
+            alloc.push_memory(
+                TurnSection::ToolMemories,
+                0.92 - (idx as f64) * 0.03,
+                idx,
+                m,
+                MemoryLineStyle::ShortRecall,
+                fit,
+            );
         }
         if !dependents.is_empty() {
             let shown_deps: Vec<&str> = dependents
@@ -2821,12 +3577,34 @@ fn handle_pre_tool_use(
             } else {
                 ""
             };
-            sections.push(format!(
-                "Code-graph dependents of {anchor}: {}{more}",
-                shown_deps.join(", ")
-            ));
+            alloc.push_block(
+                TurnSection::CodeDependents,
+                0.85,
+                0,
+                format!(
+                    "Code-graph dependents of {anchor}: {}{more}",
+                    shown_deps.join(", ")
+                ),
+            );
         }
-        memories.clear();
+        let allocated = alloc.allocate();
+        let hit_ids: Vec<Value> = allocated
+            .memories
+            .iter()
+            .map(|(_, m, _)| m["id"].clone())
+            .collect();
+        if !allocated.memories.is_empty() {
+            for (_, m, delivered) in &allocated.memories {
+                if let Some(id) = m["id"].as_i64()
+                    && !st.shown.contains(&id)
+                {
+                    st.shown.push(id);
+                }
+                sync.note(m, delivered);
+            }
+            sync.commit(&dir, &mut st, &db);
+            save_session(&dir, &path, &st)?;
+        }
         note_recall_outcome(
             s,
             &dir,
@@ -2837,12 +3615,7 @@ fn handle_pre_tool_use(
             Some("file_edit"),
             hit_ids.len(),
         );
-        let mut combined = sections.join("\n");
-        if combined.len() > TOOL_MOMENT_MAX_CHARS {
-            let cut = combined.floor_char_boundary(TOOL_MOMENT_MAX_CHARS.saturating_sub(1));
-            combined = format!("{}…", combined[..cut].trim_end());
-        }
-        return Ok(merge_tool_context(e, lean_out, combined));
+        return Ok(merge_tool_context(e, lean_out, allocated.text));
     }
 
     let issue_query = if is_shell_tool(tool) {
@@ -2863,6 +3636,7 @@ fn handle_pre_tool_use(
         }
         crate::state::ensure_private_dir(&dir)?;
         let mut st = load_session(&path);
+        let mut sync = SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false);
         let signals = extract_task_signals(&query, &e.cwd);
         let recall_q = build_recall_query(&query, &signals);
         let mut hits = recall(s, &db, &project, &recall_q, &signals.anchors, 12)?;
@@ -2875,12 +3649,7 @@ fn handle_pre_tool_use(
             });
             raw_count = list.len();
             list.retain(|m| m["id"].as_i64().is_some_and(|id| !st.shown.contains(&id)));
-            list.sort_by_key(|m| {
-                let locked = m["tags"]
-                    .as_array()
-                    .is_some_and(|tags| tags.iter().any(|t| t == "locked"));
-                !locked
-            });
+            list.sort_by_key(|m| !has_memory_tag(m, "locked"));
             list.truncate(TOOL_MOMENT_LIMIT);
             picked = list.clone();
         }
@@ -2901,10 +3670,64 @@ fn handle_pre_tool_use(
             );
             return Ok(lean_out);
         }
-        let hit_ids: Vec<Value> = picked.iter().map(|m| m["id"].clone()).collect();
-        let anchor_hits = picked.iter().filter(|m| m["match"] == "anchor").count();
-        st.shown
-            .extend(picked.iter().filter_map(|m| m["id"].as_i64()));
+        let mut alloc = TurnAllocator::new(s.tool_moment_budget());
+        alloc.set_title(
+            TurnSection::ToolMemories,
+            "Relevant decisions and memories for issue",
+        );
+        for (idx, m) in picked.into_iter().enumerate() {
+            let score = if has_memory_tag(&m, "locked") {
+                0.95 - (idx as f64) * 0.01
+            } else {
+                recall_relevance_prob(&m, idx)
+            };
+            let fit = if s.pointer_packing && idx >= s.recall_full_top_k.min(TOOL_MOMENT_LIMIT) {
+                MemoryFitPolicy::PointerOnly
+            } else {
+                MemoryFitPolicy::FullOrPointer
+            };
+            alloc.push_memory(
+                TurnSection::ToolMemories,
+                score,
+                idx,
+                m,
+                MemoryLineStyle::ShortRecall,
+                fit,
+            );
+        }
+        let allocated = alloc.allocate();
+        if allocated.memories.is_empty() {
+            note_recall_outcome(
+                s,
+                &dir,
+                "tool_moment_skip",
+                &project,
+                &session_id,
+                &[],
+                Some("budget_full"),
+                0,
+            );
+            return Ok(lean_out);
+        }
+        let hit_ids: Vec<Value> = allocated
+            .memories
+            .iter()
+            .map(|(_, m, _)| m["id"].clone())
+            .collect();
+        let anchor_hits = allocated
+            .memories
+            .iter()
+            .filter(|(_, m, _)| m["match"] == "anchor")
+            .count();
+        for (_, m, delivered) in &allocated.memories {
+            if let Some(id) = m["id"].as_i64()
+                && !st.shown.contains(&id)
+            {
+                st.shown.push(id);
+            }
+            sync.note(m, delivered);
+        }
+        sync.commit(&dir, &mut st, &db);
         save_session(&dir, &path, &st)?;
         note_recall_outcome(
             s,
@@ -2916,11 +3739,7 @@ fn handle_pre_tool_use(
             Some("issue_create"),
             anchor_hits,
         );
-        return Ok(merge_tool_context(
-            e,
-            lean_out,
-            render_tool_moment(&picked, "Relevant decisions and memories for issue"),
-        ));
+        return Ok(merge_tool_context(e, lean_out, allocated.text));
     }
 
     Ok(lean_out)
@@ -2928,7 +3747,6 @@ fn handle_pre_tool_use(
 
 const BRANCH_CUE_LIMIT: usize = 4;
 const BRANCH_CUE_MAX_CHARS: usize = 900;
-const BRANCH_CUE_MIN_BUDGET: usize = 80;
 const BRANCH_CUE_MAX_ANCHORS: usize = 64;
 
 fn has_memory_tag(m: &Value, tag: &str) -> bool {
@@ -3110,88 +3928,10 @@ fn branch_cue_rank(m: &Value) -> u8 {
     }
 }
 
-/// Render branch context memories strictly within `max_chars`, returning `(rendered_text, shown_ids)` (#88).
-fn render_branch_cue(
-    memories: &[Value],
-    title: &str,
-    max_chars: usize,
-    s: &Settings,
-    delivery: Option<&mut Delivery>,
-) -> (String, Vec<i64>) {
-    if memories.is_empty() || max_chars < BRANCH_CUE_MIN_BUDGET {
-        return (String::new(), vec![]);
-    }
-    let mut lines: Vec<String> = Vec::new();
-    let mut shown_ids: Vec<i64> = Vec::new();
-    let mut noted: Vec<(&Value, String)> = Vec::new();
-    let full_top_k = if s.pointer_packing {
-        s.recall_full_top_k.min(2)
-    } else {
-        BRANCH_CUE_LIMIT
-    };
-    for (idx, m) in memories.iter().take(BRANCH_CUE_LIMIT).enumerate() {
-        let Some(id) = m["id"].as_i64() else {
-            continue;
-        };
-        let text = m["text"].as_str().unwrap_or_default();
-        let by = m["origin"]
-            .as_str()
-            .map_or(String::new(), |o| format!(" · {o}"));
-        let prefix = format!(
-            "- [id {id} · {} · {}{by}] ",
-            m["kind"].as_str().unwrap_or_default(),
-            m["observed_at"].as_str().unwrap_or_default()
-        );
-        let default_cap = if idx < full_top_k { 200 } else { 60 };
-        let build_line = |cap: usize| -> (String, &str) {
-            let cut = text.char_indices().nth(cap).map_or(text.len(), |(i, _)| i);
-            let more = if cut < text.len() { "…" } else { "" };
-            (format!("{prefix}{}{more}", &text[..cut]), &text[..cut])
-        };
-        let (mut line, mut delivered) = build_line(default_cap);
-        let mut trial = lines.clone();
-        trial.push(line.clone());
-        if framed(title, &trial).chars().count() > max_chars {
-            // Try a compact pointer snippet when budget is tight.
-            let mut fit = None;
-            let text_chars = text.chars().count();
-            let mut cap = default_cap.min(text_chars).min(60);
-            while cap >= 40 {
-                let (cand_line, cand_deliv) = build_line(cap);
-                let mut t = lines.clone();
-                t.push(cand_line.clone());
-                if framed(title, &t).chars().count() <= max_chars {
-                    fit = Some((cand_line, cand_deliv));
-                    break;
-                }
-                if cap == 40 {
-                    break;
-                }
-                cap = cap.saturating_sub(10).max(40);
-            }
-            let Some((cand_line, cand_deliv)) = fit else {
-                break;
-            };
-            line = cand_line;
-            delivered = cand_deliv;
-        }
-        lines.push(line);
-        shown_ids.push(id);
-        noted.push((m, delivered.to_string()));
-    }
-    if lines.is_empty() {
-        return (String::new(), vec![]);
-    }
-    if let Some(delivery) = delivery {
-        for (m, delivered) in &noted {
-            delivery.note(m, delivered);
-        }
-    }
-    (framed(title, &lines), shown_ids)
-}
-
+/// Collect ranked, scoped, deduplicated branch context cue candidates (`(title, hits)`)
+/// without rendering them, so they compete directly in the unified `TurnAllocator` (#60, #88).
 #[allow(clippy::too_many_arguments)]
-fn branch_context_cue(
+fn collect_branch_cue_candidates(
     state: &Path,
     dir: &Path,
     s: &Settings,
@@ -3200,15 +3940,9 @@ fn branch_context_cue(
     project: &str,
     session_id: &str,
     repo: &RepoFacts,
-    st: &mut Session,
-    budget_chars: usize,
-    trigger: &'static str,
-) -> Result<Option<String>> {
-    if project.is_empty()
-        || project == "personal"
-        || budget_chars < BRANCH_CUE_MIN_BUDGET
-        || !db.exists()
-    {
+    shown: &[i64],
+) -> Result<Option<(String, Vec<Value>)>> {
+    if project.is_empty() || project == "personal" || !db.exists() {
         return Ok(None);
     }
     let anchors = branch_changed_anchors(repo);
@@ -3231,7 +3965,7 @@ fn branch_context_cue(
                 || has_memory_tag(m, "decision"))
     });
     let raw_count = hits.len();
-    hits.retain(|m| m["id"].as_i64().is_some_and(|id| !st.shown.contains(&id)));
+    hits.retain(|m| m["id"].as_i64().is_some_and(|id| !shown.contains(&id)));
     if hits.is_empty() {
         note_recall_outcome(
             s,
@@ -3265,38 +3999,12 @@ fn branch_context_cue(
                     .cmp(&a["id"].as_i64().unwrap_or(0))
             })
     });
+    hits.truncate(BRANCH_CUE_LIMIT);
     let title = match repo.head.display_name() {
         Some(branch) => format!("Branch context memories ({branch})"),
         None => "Branch context memories".to_string(),
     };
-    let (rendered, shown_ids) =
-        render_branch_cue(&hits, &title, budget_chars, s, st.delivery.as_mut());
-    if rendered.is_empty() || shown_ids.is_empty() {
-        note_recall_outcome(
-            s,
-            dir,
-            "branch_cue_skip",
-            project,
-            session_id,
-            &[],
-            Some("budget_full"),
-            0,
-        );
-        return Ok(None);
-    }
-    let hit_vals: Vec<Value> = shown_ids.iter().map(|id| json!(id)).collect();
-    st.shown.extend(shown_ids);
-    note_recall_outcome(
-        s,
-        dir,
-        "branch_cue",
-        project,
-        session_id,
-        &hit_vals,
-        Some(trigger),
-        hit_vals.len(),
-    );
-    Ok(Some(rendered))
+    Ok(Some((title, hits)))
 }
 
 fn is_branch_switch_command(cmd: &str) -> bool {
@@ -3377,18 +4085,8 @@ fn handle_post_tool_branch_switch(
         return Ok(None);
     }
     st.branch_hash = Some(current_hash);
-    let binding = Binding::load().filter(|b| b.accepts(&e.session, &project, Path::new(&e.cwd)));
-    st.delivery = match binding {
-        Some(b) if st.delivery.as_ref().is_some_and(|d| d.matches(&b, &db)) => st.delivery.take(),
-        Some(b) => Delivery::new(b, &db),
-        None => None,
-    };
-    let cue_budget = if s.pointer_packing && s.recall_max_chars > 0 {
-        s.recall_max_chars.min(BRANCH_CUE_MAX_CHARS)
-    } else {
-        BRANCH_CUE_MAX_CHARS
-    };
-    let rendered = branch_context_cue(
+    let mut sync = SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false);
+    let Some((title, hits)) = collect_branch_cue_candidates(
         state,
         &dir,
         s,
@@ -3397,12 +4095,82 @@ fn handle_post_tool_branch_switch(
         &project,
         &session_id,
         facts,
-        &mut st,
-        cue_budget,
-        "branch_switch",
-    )?;
+        &st.shown,
+    )?
+    else {
+        save_session(&dir, &path, &st)?;
+        return Ok(None);
+    };
+    let cue_budget = if s.turn_budget_chars > 0 {
+        s.turn_budget_chars
+    } else if s.pointer_packing && s.recall_max_chars > 0 {
+        s.recall_max_chars.min(BRANCH_CUE_MAX_CHARS)
+    } else {
+        BRANCH_CUE_MAX_CHARS
+    };
+    let mut alloc = TurnAllocator::new(cue_budget);
+    alloc.set_title(TurnSection::BranchCue, title);
+    let full_top_k = if s.pointer_packing {
+        s.recall_full_top_k.min(2)
+    } else {
+        BRANCH_CUE_LIMIT
+    };
+    for (idx, m) in hits.into_iter().enumerate() {
+        let fit = if idx >= full_top_k {
+            MemoryFitPolicy::PointerOnly
+        } else {
+            MemoryFitPolicy::FullOrPointer
+        };
+        alloc.push_memory(
+            TurnSection::BranchCue,
+            branch_cue_score(&m, idx),
+            idx,
+            m,
+            MemoryLineStyle::ShortRecall,
+            fit,
+        );
+    }
+    let allocated = alloc.allocate();
+    if allocated.memories.is_empty() {
+        note_recall_outcome(
+            s,
+            &dir,
+            "branch_cue_skip",
+            &project,
+            &session_id,
+            &[],
+            Some("budget_full"),
+            0,
+        );
+        save_session(&dir, &path, &st)?;
+        return Ok(None);
+    }
+    let hit_vals: Vec<Value> = allocated
+        .memories
+        .iter()
+        .map(|(_, m, _)| m["id"].clone())
+        .collect();
+    for (_, m, delivered) in &allocated.memories {
+        if let Some(id) = m["id"].as_i64()
+            && !st.shown.contains(&id)
+        {
+            st.shown.push(id);
+        }
+        sync.note(m, delivered);
+    }
+    sync.commit(&dir, &mut st, &db);
+    note_recall_outcome(
+        s,
+        &dir,
+        "branch_cue",
+        &project,
+        &session_id,
+        &hit_vals,
+        Some("branch_switch"),
+        hit_vals.len(),
+    );
     save_session(&dir, &path, &st)?;
-    Ok(rendered.and_then(|text| context(e, text)))
+    Ok(context(e, allocated.text))
 }
 
 fn handle_post_tool_failure(
@@ -3452,12 +4220,7 @@ fn handle_post_tool_failure(
         return Ok(None);
     }
     let mut st = load_session(&path);
-    let binding = Binding::load().filter(|b| b.accepts(&e.session, &project, Path::new(&e.cwd)));
-    st.delivery = match binding {
-        Some(b) if st.delivery.as_ref().is_some_and(|d| d.matches(&b, &db)) => st.delivery.take(),
-        Some(b) => Delivery::new(b, &db),
-        None => None,
-    };
+    let mut sync = SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false);
     let signals = extract_task_signals(&combined, &e.cwd);
     let mut list = timed(
         state,
@@ -3499,19 +4262,69 @@ fn handle_post_tool_failure(
         );
         return Ok(None);
     }
-    let hit_ids: Vec<Value> = fixes.iter().map(|m| m["id"].clone()).collect();
-    let anchor_hits = fixes
-        .iter()
-        .filter(|m| matches!(m["match"].as_str(), Some("anchor" | "error_signature")))
-        .count();
-    let rendered = render_tool_moment_with_delivery(
-        &fixes,
+    let mut alloc = TurnAllocator::new(s.tool_moment_budget());
+    alloc.set_title(
+        TurnSection::ToolMemories,
         "Matching fixes for failed command",
-        Some(s),
-        st.delivery.as_mut(),
     );
-    st.shown
-        .extend(fixes.iter().filter_map(|m| m["id"].as_i64()));
+    let full_top_k = if s.pointer_packing {
+        s.recall_full_top_k.min(TOOL_MOMENT_LIMIT)
+    } else {
+        TOOL_MOMENT_LIMIT
+    };
+    for (idx, m) in fixes.into_iter().enumerate() {
+        let score = if m["kind"].as_str() == Some("fix") {
+            0.94 - (idx as f64) * 0.03
+        } else {
+            0.80 - (idx as f64) * 0.03
+        };
+        let fit = if idx >= full_top_k {
+            MemoryFitPolicy::PointerOnly
+        } else {
+            MemoryFitPolicy::FullOrPointer
+        };
+        alloc.push_memory(
+            TurnSection::ToolMemories,
+            score,
+            idx,
+            m,
+            MemoryLineStyle::ShortRecall,
+            fit,
+        );
+    }
+    let allocated = alloc.allocate();
+    if allocated.memories.is_empty() {
+        note_recall_outcome(
+            s,
+            &dir,
+            "tool_moment_skip",
+            &project,
+            &session_id,
+            &[],
+            Some("budget_full"),
+            0,
+        );
+        return Ok(None);
+    }
+    let hit_ids: Vec<Value> = allocated
+        .memories
+        .iter()
+        .map(|(_, m, _)| m["id"].clone())
+        .collect();
+    let anchor_hits = allocated
+        .memories
+        .iter()
+        .filter(|(_, m, _)| matches!(m["match"].as_str(), Some("anchor" | "error_signature")))
+        .count();
+    for (_, m, delivered) in &allocated.memories {
+        if let Some(id) = m["id"].as_i64()
+            && !st.shown.contains(&id)
+        {
+            st.shown.push(id);
+        }
+        sync.note(m, delivered);
+    }
+    sync.commit(&dir, &mut st, &db);
     save_session(&dir, &path, &st)?;
     note_recall_outcome(
         s,
@@ -3523,7 +4336,7 @@ fn handle_post_tool_failure(
         Some("failed_command"),
         anchor_hits,
     );
-    Ok(context(e, rendered))
+    Ok(context(e, allocated.text))
 }
 
 fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
@@ -3565,7 +4378,7 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
             .unwrap_or(0);
     }
     let db = s.db(state);
-    if matches!(
+    let mut sync = if matches!(
         e.name.as_str(),
         "SessionStart" | "UserPromptSubmit" | "PreInvocation"
     ) {
@@ -3574,19 +4387,17 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
                 .get_or_insert_with(Default::default)
                 .start(&e.transcript, &e.cwd);
         }
-        let binding =
-            Binding::load().filter(|b| b.accepts(&e.session, &project, Path::new(&e.cwd)));
-        st.delivery = match binding {
-            Some(b)
-                if e.name != "SessionStart"
-                    && st.delivery.as_ref().is_some_and(|d| d.matches(&b, &db)) =>
-            {
-                st.delivery.take()
-            }
-            Some(b) => Delivery::new(b, &db),
-            None => None,
-        };
-    }
+        Some(SharedDeliverySync::open(
+            &dir,
+            &mut st,
+            &e,
+            &project,
+            &db,
+            e.name == "SessionStart",
+        ))
+    } else {
+        None
+    };
     let mut out = None;
     match e.name.as_str() {
         "SessionStart" => {
@@ -3602,10 +4413,13 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
             st.idle_handoff_due = None;
             st.turn_prompt_hash = None;
             st.skills_shown.clear();
+            st.shown.clear();
             let binding = s.subagent_context == "binding"
                 || event["subagent"] == true
                 || std::env::var_os("FOOTNOTE_SUBAGENT").is_some();
-            let mut text = String::new();
+            let mut alloc = TurnAllocator::new(s.session_start_budget(binding));
+            let mut delivered_handoff: Option<i64> = None;
+            let mut had_branch_candidates = false;
             if db.exists() {
                 let conn = crate::app::open(&db, false)?;
                 use crate::memory::PackMode;
@@ -3616,46 +4430,52 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
                 } else {
                     (PackMode::Compact, 3000)
                 };
-                let (memories, delivered_handoff) = crate::app::startup_memory_pack(
+                let (memories, handoff_id) = crate::app::startup_memory_pack(
                     &conn,
                     Some(&project),
                     max_chars,
                     usize::MAX,
                     mode,
                 )?;
-                // Compaction can replay the handoff this session just saved for the next one.
-                if let Some(id) = delivered_handoff
-                    && e.source != "compact"
-                {
-                    let _ = crate::app::open(&db, true)
-                        .and_then(|mut w| crate::memory::consume_handoffs(&mut w, &project, id));
-                }
-                note(s, &dir, "pack", &project, &session_id, &memories);
-                st.shown = ids(&memories).collect();
-                let pack = if binding {
-                    render(
-                        &memories,
-                        "Binding rules for this user and project",
-                        true,
-                        st.delivery.as_mut(),
-                    )
+                delivered_handoff = handoff_id;
+                let pack_title = if binding {
+                    "Binding rules for this user and project"
                 } else {
-                    render(
-                        &memories,
-                        "What you remember about this user and project",
-                        false,
-                        st.delivery.as_mut(),
-                    )
+                    "What you remember about this user and project"
                 };
-                let mut branch_cue = String::new();
+                alloc.set_title(TurnSection::StartupPack, pack_title);
+                let pack_style = if binding {
+                    MemoryLineStyle::ShortRecall
+                } else {
+                    MemoryLineStyle::FullPack
+                };
+                let mut pack_ids: Vec<i64> = Vec::new();
+                for (idx, m) in memories["memories"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                {
+                    if let Some(id) = m["id"].as_i64() {
+                        pack_ids.push(id);
+                    }
+                    alloc.push_memory(
+                        TurnSection::StartupPack,
+                        startup_memory_score(m, idx, mode, delivered_handoff),
+                        idx,
+                        m.clone(),
+                        pack_style,
+                        if binding {
+                            MemoryFitPolicy::FullOrPointer
+                        } else {
+                            MemoryFitPolicy::FullOnly
+                        },
+                    );
+                }
                 if let Repo::Read(facts) = &repo {
                     st.branch_hash = Some(facts.branch_context_hash());
-                    if !binding {
-                        let startup_used = memories["chars"].as_u64().unwrap_or(0) as usize;
-                        let cue_budget = max_chars
-                            .saturating_sub(startup_used)
-                            .min(BRANCH_CUE_MAX_CHARS);
-                        if let Some(cue) = branch_context_cue(
+                    if !binding
+                        && let Some((title, branch_hits)) = collect_branch_cue_candidates(
                             state,
                             &dir,
                             s,
@@ -3664,75 +4484,148 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
                             &project,
                             &session_id,
                             facts,
-                            &mut st,
-                            cue_budget,
-                            "session_start",
-                        )? {
-                            branch_cue = cue;
+                            &pack_ids,
+                        )?
+                    {
+                        had_branch_candidates = !branch_hits.is_empty();
+                        alloc.set_title(TurnSection::BranchCue, title);
+                        let full_top_k = if s.pointer_packing {
+                            s.recall_full_top_k.min(2)
+                        } else {
+                            BRANCH_CUE_LIMIT
+                        };
+                        for (idx, m) in branch_hits.into_iter().enumerate() {
+                            let fit = if idx >= full_top_k {
+                                MemoryFitPolicy::PointerOnly
+                            } else {
+                                MemoryFitPolicy::FullOrPointer
+                            };
+                            alloc.push_memory(
+                                TurnSection::BranchCue,
+                                branch_cue_score(&m, idx),
+                                idx,
+                                m,
+                                MemoryLineStyle::ShortRecall,
+                                fit,
+                            );
                         }
                     }
                 }
-                let base_pack = match (pack.is_empty(), branch_cue.is_empty()) {
-                    (true, true) => String::new(),
-                    (false, true) => pack,
-                    (true, false) => branch_cue,
-                    (false, false) => format!("{pack}\n\n{branch_cue}"),
-                };
-                text = if base_pack.is_empty() || binding {
-                    base_pack
-                } else {
-                    format!("{base_pack}\n\n{VISIBLE}")
-                };
+                if !binding && (!pack_ids.is_empty() || had_branch_candidates) {
+                    alloc.push_block(TurnSection::VisibilityNote, 0.91, 0, VISIBLE.to_string());
+                }
                 if !binding {
                     let waiting = crate::memory::public_pending_count(&conn).unwrap_or(0);
                     if waiting >= REVIEW_AT {
-                        let line = REVIEW.replace("{n}", &waiting.to_string());
-                        text = if text.is_empty() {
-                            line
-                        } else {
-                            format!("{text}\n\n{line}")
-                        };
+                        alloc.push_block(
+                            TurnSection::ReviewNotice,
+                            0.89,
+                            0,
+                            REVIEW.replace("{n}", &waiting.to_string()),
+                        );
                     }
                     // An agent's change to a skill's scripts waits for the user (#445): every one is worth a line.
                     #[cfg(feature = "library")]
                     {
                         let skills = crate::agent_skills::pending(state).len();
                         if skills > 0 {
-                            let line = SKILLS_REVIEW.replace("{n}", &skills.to_string());
-                            text = if text.is_empty() {
-                                line
-                            } else {
-                                format!("{text}\n\n{line}")
-                            };
+                            alloc.push_block(
+                                TurnSection::SkillsReviewNotice,
+                                0.88,
+                                0,
+                                SKILLS_REVIEW.replace("{n}", &skills.to_string()),
+                            );
                         }
                     }
                 }
+            } else if let Repo::Read(facts) = &repo {
+                st.branch_hash = Some(facts.branch_context_hash());
             }
             if let Some(model) = unloadable_model(&s.models) {
-                let line = KEYWORD_ONLY.replace("{model}", &model.display().to_string());
-                text = if text.is_empty() {
-                    line
-                } else {
-                    format!("{text}\n\n{line}")
-                };
+                alloc.push_block(
+                    TurnSection::KeywordOnlyNotice,
+                    0.94,
+                    0,
+                    KEYWORD_ONLY.replace("{model}", &model.display().to_string()),
+                );
             }
             if !binding && s.lean_rules {
-                let rules = render_lean_rules(&s.lean_prose);
-                text = if text.is_empty() {
-                    rules
-                } else {
-                    format!("{text}\n\n{rules}")
-                };
+                alloc.push_block(
+                    TurnSection::LeanRules,
+                    0.86,
+                    0,
+                    render_lean_rules(&s.lean_prose),
+                );
             }
-            out = context(&e, text);
+            let allocated = alloc.allocate();
+            let mut pack_selected_vals: Vec<Value> = Vec::new();
+            let mut branch_selected_vals: Vec<Value> = Vec::new();
+            for (section, m, delivered) in &allocated.memories {
+                if let Some(id) = m["id"].as_i64()
+                    && !st.shown.contains(&id)
+                {
+                    st.shown.push(id);
+                }
+                if let Some(sync) = sync.as_mut() {
+                    sync.note(m, delivered);
+                }
+                match section {
+                    TurnSection::StartupPack => pack_selected_vals.push(m.clone()),
+                    TurnSection::BranchCue => branch_selected_vals.push(m["id"].clone()),
+                    _ => {}
+                }
+            }
+            if !pack_selected_vals.is_empty() {
+                note(
+                    s,
+                    &dir,
+                    "pack",
+                    &project,
+                    &session_id,
+                    &json!({"memories": pack_selected_vals}),
+                );
+            }
+            if !branch_selected_vals.is_empty() {
+                note_recall_outcome(
+                    s,
+                    &dir,
+                    "branch_cue",
+                    &project,
+                    &session_id,
+                    &branch_selected_vals,
+                    Some("session_start"),
+                    branch_selected_vals.len(),
+                );
+            } else if had_branch_candidates {
+                note_recall_outcome(
+                    s,
+                    &dir,
+                    "branch_cue_skip",
+                    &project,
+                    &session_id,
+                    &[],
+                    Some("budget_full"),
+                    0,
+                );
+            }
+            // Compaction can replay the handoff this session just saved for the next one.
+            if let Some(id) = delivered_handoff
+                && e.source != "compact"
+                && st.shown.contains(&id)
+            {
+                let _ = crate::app::open(&db, true)
+                    .and_then(|mut w| crate::memory::consume_handoffs(&mut w, &project, id));
+            }
+            out = context(&e, allocated.text);
         }
         "UserPromptSubmit" | "PreInvocation" => {
             if e.name == "PreInvocation" {
                 // Antigravity runs no transcript scan: each model step of a turn is a unit of work (#693).
                 st.steps = st.steps.saturating_add(1);
             }
+            let trimmed_prompt = e.prompt.trim();
+            let h = prompt_hash(&e.prompt);
             let same_turn = if e.name == "PreInvocation" {
-                let h = prompt_hash(&e.prompt);
                 if h.is_empty() || st.turn_prompt_hash.as_deref() == Some(h.as_str()) {
                     true
                 } else {
@@ -3740,10 +4633,16 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
                     false
                 }
             } else {
+                if !h.is_empty() && !trimmed_prompt.starts_with('/') && db.exists() {
+                    // Record the prompt hash so an immediately following `PreInvocation` on the
+                    // same turn does not double-count `st.turns` or duplicate recall (#60).
+                    st.turn_prompt_hash = Some(h);
+                }
                 false
             };
-            let trimmed_prompt = e.prompt.trim();
-            let mut branch_cue = String::new();
+            let mut alloc = TurnAllocator::new(s.prompt_turn_budget());
+            let mut had_branch_candidates = false;
+            let mut branch_candidate_ids: Vec<i64> = Vec::new();
             if db.exists()
                 && !trimmed_prompt.starts_with('/')
                 && let Repo::Read(facts) = &repo
@@ -3754,13 +4653,8 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
                     .as_deref()
                     .is_some_and(|prev| prev != current_hash);
                 st.branch_hash = Some(current_hash);
-                if switched {
-                    let cue_budget = if s.pointer_packing && s.recall_max_chars > 0 {
-                        s.recall_max_chars.min(BRANCH_CUE_MAX_CHARS)
-                    } else {
-                        BRANCH_CUE_MAX_CHARS
-                    };
-                    if let Some(cue) = branch_context_cue(
+                if switched
+                    && let Some((title, branch_hits)) = collect_branch_cue_candidates(
                         state,
                         &dir,
                         s,
@@ -3769,21 +4663,47 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
                         &project,
                         &session_id,
                         facts,
-                        &mut st,
-                        cue_budget,
-                        "branch_switch",
-                    )? {
-                        branch_cue = cue;
+                        &st.shown,
+                    )?
+                {
+                    had_branch_candidates = !branch_hits.is_empty();
+                    alloc.set_title(TurnSection::BranchCue, title);
+                    let full_top_k = if s.pointer_packing {
+                        s.recall_full_top_k.min(2)
+                    } else {
+                        BRANCH_CUE_LIMIT
+                    };
+                    for (idx, m) in branch_hits.into_iter().enumerate() {
+                        if let Some(id) = m["id"].as_i64() {
+                            branch_candidate_ids.push(id);
+                        }
+                        let fit = if idx >= full_top_k {
+                            MemoryFitPolicy::PointerOnly
+                        } else {
+                            MemoryFitPolicy::FullOrPointer
+                        };
+                        alloc.push_memory(
+                            TurnSection::BranchCue,
+                            branch_cue_score(&m, idx),
+                            idx,
+                            m,
+                            MemoryLineStyle::ShortRecall,
+                            fit,
+                        );
                     }
                 }
             }
+            let mut recall_reason: Option<&'static str> = None;
+            let mut recall_candidates_present = false;
             if !same_turn {
                 st.turns = st.turns.saturating_add(1);
-                st.embed |= e.prompt.trim().to_lowercase().starts_with("/remember");
-                let mut idle_note = String::new();
+                st.embed |= trimmed_prompt.to_lowercase().starts_with("/remember");
+                let tail = (!e.transcript.is_empty())
+                    .then(|| transcript_tail(Path::new(&e.transcript)))
+                    .flatten();
+                let push_ctx = PushOrPullContext::from_session(st.turns, tail.map(|t| t.tokens));
                 if !st.handoff_asked
-                    && !e.transcript.is_empty()
-                    && let Some(tail) = transcript_tail(Path::new(&e.transcript))
+                    && let Some(tail) = tail
                     && let Some(idle_min) = idle_handoff_minutes_hit(
                         s,
                         tail,
@@ -3791,12 +4711,16 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
                     )
                 {
                     st.idle_handoff_due = Some((idle_min, tail.tokens));
-                    idle_note = format!(
-                        "Footnote: prompt cache expired ({idle_min} min idle, {}k context). Finish concisely so Stop can save a handoff and let the user /clear.",
-                        tail.tokens / 1000
+                    alloc.push_block(
+                        TurnSection::IdleNotice,
+                        0.93,
+                        0,
+                        format!(
+                            "Footnote: prompt cache expired ({idle_min} min idle, {}k context). Finish concisely so Stop can save a handoff and let the user /clear.",
+                            tail.tokens / 1000
+                        ),
                     );
                 }
-                let mut recalled = String::new();
                 if !db.exists() {
                     note_recall_outcome(
                         s,
@@ -3845,12 +4769,15 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
                         )
                     })?;
                     let (mut raw_total, mut after_floors) = (0usize, 0usize);
-                    let mut reason = None;
                     if let Some(list) = hits["memories"].as_array_mut() {
                         raw_total = list.len();
                         list.retain(|m| passes_floors(m, s.cos_floor, s.inject_floor));
                         after_floors = list.len();
-                        list.retain(|m| m["id"].as_i64().is_none_or(|id| !st.shown.contains(&id)));
+                        list.retain(|m| {
+                            m["id"].as_i64().is_none_or(|id| {
+                                !st.shown.contains(&id) && !branch_candidate_ids.contains(&id)
+                            })
+                        });
                         list.truncate(s.recall_limit);
                         if s.follow_up_recall
                             && e.name == "UserPromptSubmit"
@@ -3865,124 +4792,189 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
                                 list.retain(|m| m["scope"] == project);
                                 list.extend(contextual);
                                 list.truncate(s.recall_limit);
-                                reason = Some("previous_reply");
+                                recall_reason = Some("previous_reply");
                             }
                         }
                     }
-                    let hit_ids: Vec<Value> = hits["memories"]
+                    let mut kept_after_push_or_pull = 0usize;
+                    alloc.set_title(TurnSection::RecalledMemories, "Possibly relevant memories");
+                    for (idx, m) in hits["memories"]
                         .as_array()
                         .into_iter()
                         .flatten()
-                        .map(|m| m["id"].clone())
-                        .collect();
-                    if !hit_ids.is_empty() {
-                        let anchor_hits = hits["memories"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter(|m| m["match"] == "anchor")
-                            .count();
-                        st.shown.extend(ids(&hits));
-                        note_recall_outcome(
-                            s,
-                            &dir,
-                            "recall",
-                            &project,
-                            &session_id,
-                            &hit_ids,
-                            reason,
-                            anchor_hits,
-                        );
-                        recalled = if s.pointer_packing {
-                            render_packed(
-                                &hits,
-                                "Possibly relevant memories",
-                                s.recall_full_top_k,
-                                s.recall_max_chars,
-                                st.delivery.as_mut(),
-                            )
+                        .enumerate()
+                    {
+                        let p_need = recall_relevance_prob(m, idx);
+                        let text = m["text"].as_str().unwrap_or_default();
+                        let full_cut = text
+                            .char_indices()
+                            .nth(FULL_RECALL_CHARS)
+                            .map_or(text.len(), |(i, _)| i);
+                        let ptr_cut = text
+                            .char_indices()
+                            .nth(POINTER_RECALL_CHARS)
+                            .map_or(text.len(), |(i, _)| i);
+                        let decision = push_ctx.decide(p_need, full_cut, ptr_cut);
+                        if decision == PushDecision::Omit {
+                            continue;
+                        }
+                        kept_after_push_or_pull += 1;
+                        let fit = if decision == PushDecision::Pointer
+                            || (s.pointer_packing && idx >= s.recall_full_top_k)
+                        {
+                            MemoryFitPolicy::PointerOnly
                         } else {
-                            render(
-                                &hits,
-                                "Possibly relevant memories",
-                                true,
-                                st.delivery.as_mut(),
-                            )
+                            MemoryFitPolicy::FullOrPointer
                         };
-                    } else if raw_total == 0 {
-                        note_recall_outcome(
-                            s,
-                            &dir,
-                            "recall_miss",
-                            &project,
-                            &session_id,
-                            &[],
-                            Some("no_match"),
-                            0,
+                        alloc.push_memory(
+                            TurnSection::RecalledMemories,
+                            p_need,
+                            idx,
+                            m.clone(),
+                            MemoryLineStyle::ShortRecall,
+                            fit,
                         );
-                    } else if after_floors == 0 {
-                        note_recall_outcome(
-                            s,
-                            &dir,
-                            "recall_miss",
-                            &project,
-                            &session_id,
-                            &[],
-                            Some("below_floor"),
-                            0,
-                        );
-                    } else {
-                        note_recall_outcome(
-                            s,
-                            &dir,
-                            "recall_skip",
-                            &project,
-                            &session_id,
-                            &[],
-                            Some("already_shown"),
-                            0,
-                        );
+                    }
+                    recall_candidates_present = kept_after_push_or_pull > 0;
+                    if !recall_candidates_present {
+                        if raw_total == 0 {
+                            note_recall_outcome(
+                                s,
+                                &dir,
+                                "recall_miss",
+                                &project,
+                                &session_id,
+                                &[],
+                                Some("no_match"),
+                                0,
+                            );
+                        } else if after_floors == 0
+                            || kept_after_push_or_pull == 0
+                                && after_floors > 0
+                                && hits["memories"].as_array().is_some_and(|a| !a.is_empty())
+                        {
+                            note_recall_outcome(
+                                s,
+                                &dir,
+                                "recall_miss",
+                                &project,
+                                &session_id,
+                                &[],
+                                Some("below_floor"),
+                                0,
+                            );
+                        } else {
+                            note_recall_outcome(
+                                s,
+                                &dir,
+                                "recall_skip",
+                                &project,
+                                &session_id,
+                                &[],
+                                Some("already_shown"),
+                                0,
+                            );
+                        }
                     }
                 }
                 #[cfg(feature = "library")]
                 if s.skills && !trimmed_prompt.is_empty() && !trimmed_prompt.starts_with('/') {
                     let picked =
                         suggest_skills(state, &db, s, &e.prompt, &project, &st.skills_shown);
-                    st.skills_shown.extend(
-                        picked
-                            .iter()
-                            .filter_map(|v| v["name"].as_str().map(String::from)),
+                    alloc.set_title(
+                        TurnSection::Skills,
+                        "Skills that may fit this prompt (load one only if it does):",
                     );
-                    if s.activity {
-                        watch_skills(state, &mut st, &e, &project, &picked);
-                    }
-                    let lines = crate::skills::render(&picked);
-                    if !lines.is_empty() {
-                        recalled = if recalled.is_empty() {
-                            lines
-                        } else {
-                            format!(
-                                "{recalled}
-
-{lines}"
-                            )
-                        };
+                    for (idx, skill) in picked.into_iter().enumerate() {
+                        alloc.push_skill((0.84 - (idx as f64) * 0.06).max(0.50), idx, skill);
                     }
                 }
-                let mut sections: Vec<String> = Vec::with_capacity(3);
-                if !branch_cue.is_empty() {
-                    sections.push(branch_cue);
-                }
-                if !recalled.is_empty() {
-                    sections.push(recalled);
-                }
-                if !idle_note.is_empty() {
-                    sections.push(idle_note);
-                }
-                out = context(&e, sections.join("\n\n"));
-            } else if !branch_cue.is_empty() {
-                out = context(&e, branch_cue);
             }
+            let allocated = alloc.allocate();
+            let mut recalled_ids: Vec<Value> = Vec::new();
+            let mut recalled_anchor_hits = 0usize;
+            let mut branch_ids: Vec<Value> = Vec::new();
+            for (section, m, delivered) in &allocated.memories {
+                if let Some(id) = m["id"].as_i64()
+                    && !st.shown.contains(&id)
+                {
+                    st.shown.push(id);
+                }
+                if let Some(sync) = sync.as_mut() {
+                    sync.note(m, delivered);
+                }
+                match section {
+                    TurnSection::RecalledMemories => {
+                        if m["match"] == "anchor" {
+                            recalled_anchor_hits += 1;
+                        }
+                        recalled_ids.push(m["id"].clone());
+                    }
+                    TurnSection::BranchCue => {
+                        branch_ids.push(m["id"].clone());
+                    }
+                    _ => {}
+                }
+            }
+            if !branch_ids.is_empty() {
+                note_recall_outcome(
+                    s,
+                    &dir,
+                    "branch_cue",
+                    &project,
+                    &session_id,
+                    &branch_ids,
+                    Some("branch_switch"),
+                    branch_ids.len(),
+                );
+            } else if had_branch_candidates {
+                note_recall_outcome(
+                    s,
+                    &dir,
+                    "branch_cue_skip",
+                    &project,
+                    &session_id,
+                    &[],
+                    Some("budget_full"),
+                    0,
+                );
+            }
+            if !recalled_ids.is_empty() {
+                note_recall_outcome(
+                    s,
+                    &dir,
+                    "recall",
+                    &project,
+                    &session_id,
+                    &recalled_ids,
+                    recall_reason,
+                    recalled_anchor_hits,
+                );
+            } else if recall_candidates_present {
+                note_recall_outcome(
+                    s,
+                    &dir,
+                    "recall_skip",
+                    &project,
+                    &session_id,
+                    &[],
+                    Some("budget_full"),
+                    0,
+                );
+            }
+            #[cfg(feature = "library")]
+            if !allocated.skills.is_empty() {
+                st.skills_shown.extend(
+                    allocated
+                        .skills
+                        .iter()
+                        .filter_map(|v| v["name"].as_str().map(String::from)),
+                );
+                if s.activity {
+                    watch_skills(state, &mut st, &e, &project, &allocated.skills);
+                }
+            }
+            out = context(&e, allocated.text);
         }
         "Stop" => {
             if s.activity {
@@ -4184,6 +5176,9 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
         } else {
             with_context(&e, out, text)
         };
+    }
+    if let Some(sync) = sync {
+        sync.commit(&dir, &mut st, &db);
     }
     // The atomic replacement lets MCP read a complete snapshot while a hook runs.
     let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
@@ -6149,6 +7144,382 @@ mod tests {
             .unwrap()
             .is_none(),
             "unstaged change must be skipped when repo defines a filter driver"
+        );
+    }
+
+    #[test]
+    fn push_or_pull_rule_decides_full_pointer_or_omit_from_session_economics() {
+        let early = PushOrPullContext::from_session(1, Some(12_000));
+        // Below floor: omit.
+        assert_eq!(early.decide(0.10, 200, 60), PushDecision::Omit);
+        assert_eq!(early.decide(f64::NAN, 200, 60), PushDecision::Omit);
+        // High relevance, moderate snippet: pull_expected (0.85 * 3000 = 2550) > push_extra (35 * 38 = 1330) -> Full.
+        assert_eq!(early.decide(0.85, 200, 60), PushDecision::Full);
+        // Moderate relevance below push min (0.35 < 0.45): Pointer.
+        assert_eq!(early.decide(0.35, 200, 60), PushDecision::Pointer);
+        // Very large item early in session (delta = 100 tok * 38 = 3800 > 0.85 * 3000 = 2550): Pointer.
+        assert_eq!(early.decide(0.85, 460, 60), PushDecision::Pointer);
+        // Late in a 154k session (C_rt = 38_500, calls_left = 10): pull_expected (0.85 * 38_500 = 32_725) > 100 * 10 -> Full.
+        let late = PushOrPullContext::from_session(18, Some(154_000));
+        assert_eq!(late.decide(0.85, 460, 60), PushDecision::Full);
+        // Relevance probability calibration on hybrid dense cosine & anchor matches.
+        assert!(recall_relevance_prob(&json!({"match": "anchor", "kind": "fix"}), 0) >= 0.90);
+        assert!(recall_relevance_prob(&json!({"dense_cosine": 0.75}), 0) >= 0.85);
+        assert!(recall_relevance_prob(&json!({"dense_cosine": 0.50}), 2) < PUSH_FULL_MIN_PROB);
+        assert!(recall_relevance_prob(&json!({"dense_cosine": 0.38}), 2) < PUSH_POINTER_FLOOR);
+    }
+
+    #[test]
+    fn unified_turn_budget_enforces_single_cap_and_avoids_phantom_shown_or_double_turn() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let repo = t.path().join("budget-repo");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        let db = state.join("memory.db");
+        {
+            let mut c = crate::app::open(&db, true).unwrap();
+            crate::memory::remember(
+                &mut c,
+                &json!([
+                    {
+                        "text": "Binding guardrail: always enforce one byte cap across every hook section.",
+                        "kind": "preference",
+                        "scope": "global",
+                        "observed_at": "2026-11-25",
+                        "tags": ["binding"]
+                    },
+                    {
+                        "text": format!("Project architecture note with French accents éàçù: {}", "alpha ".repeat(90)),
+                        "kind": "fact",
+                        "scope": "budget-repo",
+                        "observed_at": "2026-11-25",
+                        "tags": ["project-context"]
+                    },
+                    {
+                        "text": format!("Recall hit one about allocator scoring: {}", "detail ".repeat(40)),
+                        "kind": "fix",
+                        "scope": "budget-repo",
+                        "observed_at": "2026-11-25"
+                    },
+                    {
+                        "text": format!("Recall hit two about allocator scoring: {}", "more ".repeat(40)),
+                        "kind": "fact",
+                        "scope": "budget-repo",
+                        "observed_at": "2026-11-24"
+                    },
+                    {
+                        "text": format!("Recall hit three about allocator scoring: {}", "extra ".repeat(40)),
+                        "kind": "fact",
+                        "scope": "budget-repo",
+                        "observed_at": "2026-11-23"
+                    },
+                    {
+                        "text": format!("Recall hit four about allocator scoring: {}", "tail ".repeat(40)),
+                        "kind": "fact",
+                        "scope": "budget-repo",
+                        "observed_at": "2026-11-22"
+                    }
+                ]),
+                &[],
+                "cli",
+            )
+            .unwrap();
+        }
+        // Tight unified SessionStart budget (500 bytes) with Lean B rules + startup pack + VISIBLE:
+        // total must NEVER exceed 500 bytes, Lean B rules (~2315 B) are cleanly excluded, and
+        // unrendered memories are NEVER added to st.shown.
+        let settings = Settings {
+            resident: false,
+            clean_days: 0,
+            lean_rules: true,
+            turn_budget_chars: 500,
+            ..Default::default()
+        };
+        let start = handle(
+            &state,
+            &settings,
+            &json!({
+                "hook_event_name": "SessionStart",
+                "session_id": "sess-tight-budget",
+                "cwd": repo.to_string_lossy()
+            }),
+        )
+        .unwrap()
+        .expect("SessionStart output");
+        let start_ctx = start["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(
+            start_ctx.len() <= 500,
+            "SessionStart exceeded 500B budget: {} bytes:\n{start_ctx}",
+            start_ctx.len()
+        );
+        assert!(start_ctx.contains("Binding guardrail"), "{start_ctx}");
+        assert!(
+            !start_ctx.contains("Code ladder"),
+            "Lean B should not blow 500B cap"
+        );
+        let st_after_start = load_session(&session_path(
+            &state.join("memory-hook"),
+            "sess-tight-budget",
+        ));
+        assert_eq!(
+            st_after_start.shown.len(),
+            1,
+            "only the rendered binding rule may be in st.shown: {:?}",
+            st_after_start.shown
+        );
+
+        // Tight prompt budget (360 bytes): only rendered memories enter st.shown, and a
+        // subsequent PreInvocation on the exact same prompt does NOT double-count turns or inject again.
+        let prompt_settings = Settings {
+            resident: false,
+            clean_days: 0,
+            turn_budget_chars: 360,
+            ..Default::default()
+        };
+        let prompt_ev = json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "sess-tight-budget",
+            "cwd": repo.to_string_lossy(),
+            "prompt": "Explain allocator scoring"
+        });
+        let p_resp = handle(&state, &prompt_settings, &prompt_ev)
+            .unwrap()
+            .expect("UserPromptSubmit output");
+        let p_ctx = p_resp["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(
+            p_ctx.len() <= 360,
+            "UserPromptSubmit exceeded 360B budget: {} bytes:\n{p_ctx}",
+            p_ctx.len()
+        );
+        let st_after_prompt = load_session(&session_path(
+            &state.join("memory-hook"),
+            "sess-tight-budget",
+        ));
+        assert_eq!(st_after_prompt.turns, 1);
+        assert!(
+            st_after_prompt.shown.len() < 5,
+            "dropped hits must not be marked shown: {:?}",
+            st_after_prompt.shown
+        );
+
+        let pre_inv = json!({
+            "hookEventName": "PreInvocation",
+            "conversationId": "sess-tight-budget",
+            "cwd": repo.to_string_lossy(),
+            "userPrompt": "Explain allocator scoring"
+        });
+        let dup = handle(&state, &prompt_settings, &pre_inv).unwrap();
+        assert!(
+            dup.is_none(),
+            "same-turn PreInvocation must not re-inject: {dup:?}"
+        );
+        let st_after_pre = load_session(&session_path(
+            &state.join("memory-hook"),
+            "sess-tight-budget",
+        ));
+        assert_eq!(
+            st_after_pre.turns, 1,
+            "same-turn PreInvocation must not double-count turns"
+        );
+    }
+
+    #[test]
+    fn replay_154k_session_measures_budget_and_zero_repeats_deterministically() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let repo = t.path().join("replay-app");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        let db = state.join("memory.db");
+        let mut stored_ids: Vec<i64> = Vec::new();
+        {
+            let mut c = crate::app::open(&db, true).unwrap();
+            let mut batch: Vec<Value> = Vec::new();
+            // 10 global preferences (1 binding, 9 unpinned — mirrors #60's measured 154k session).
+            batch.push(json!({
+                "text": "Binding policy: keep every release change backed by a deterministic test.",
+                "kind": "preference",
+                "scope": "global",
+                "observed_at": "2026-11-22",
+                "tags": ["binding"]
+            }));
+            for i in 1..=9 {
+                batch.push(json!({
+                    "text": format!("Global style preference #{i}: prefer concise explanations and avoid redundant boilerplate across repositories."),
+                    "kind": "preference",
+                    "scope": "global",
+                    "observed_at": format!("2026-11-{:02}", 10 + i)
+                }));
+            }
+            // Project context + 8 project facts/fixes (long enough to exercise push-or-pull pointers).
+            batch.push(json!({
+                "text": "Replay-app uses SQLite WAL and deterministic hybrid search for local indexing.",
+                "kind": "fact",
+                "scope": "replay-app",
+                "observed_at": "2026-11-22",
+                "tags": ["project-context"]
+            }));
+            for (i, topic) in [
+                "sqlite wal checkpoint lock timeout recovery",
+                "sqlite wal journal busy handler retry",
+                "sqlite wal page cache sizing guideline",
+                "sqlite wal backup snapshot consistency note",
+                "daemon handshake nonce hmac verification",
+                "daemon handshake pipe sddl owner security",
+                "daemon handshake idle timeout model unload",
+                "daemon handshake client metadata propagation",
+            ]
+            .iter()
+            .enumerate()
+            {
+                batch.push(json!({
+                    "text": format!(
+                        "Project rule #{}: {topic} — {}",
+                        i + 1,
+                        "detailed implementation rationale and edge-case constraint ".repeat(4)
+                    ),
+                    "kind": if i % 2 == 0 { "fix" } else { "fact" },
+                    "scope": "replay-app",
+                    "observed_at": format!("2026-11-{:02}", 15 + i)
+                }));
+            }
+            let receipt =
+                crate::memory::remember(&mut c, &Value::Array(batch), &[], "cli").unwrap();
+            stored_ids.extend(
+                receipt["stored"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|v| v["id"].as_i64()),
+            );
+        }
+
+        // Legacy baseline (startup_pack = full + independent silos + Lean B rules):
+        let legacy_full = {
+            let conn = crate::app::open(&db, false).unwrap();
+            let (pack, _) = crate::app::startup_memory_pack(
+                &conn,
+                Some("replay-app"),
+                3000,
+                usize::MAX,
+                crate::memory::PackMode::Full,
+            )
+            .unwrap();
+            let pack_text = render(
+                &pack,
+                "What you remember about this user and project",
+                false,
+                None,
+            );
+            let lean_text = render_lean_rules("full");
+            format!("{pack_text}\n\n{VISIBLE}\n\n{lean_text}")
+        };
+        let legacy_start_bytes = legacy_full.len();
+
+        // Unified budget run (twice to verify byte-identical cache stability #242):
+        let unified_settings = Settings {
+            resident: false,
+            clean_days: 0,
+            lean_rules: true,
+            ..Default::default()
+        };
+        let run_session = |sid: &str| -> (String, String, String, Vec<i64>) {
+            let s_out = handle(
+                &state,
+                &unified_settings,
+                &json!({"hook_event_name": "SessionStart", "session_id": sid, "cwd": repo.to_string_lossy()}),
+            )
+            .unwrap()
+            .unwrap()["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let p1 = handle(
+                &state,
+                &unified_settings,
+                &json!({"hook_event_name": "UserPromptSubmit", "session_id": sid, "cwd": repo.to_string_lossy(), "prompt": "Fix sqlite wal checkpoint lock timeout"}),
+            )
+            .unwrap()
+            .unwrap()["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let p2 = handle(
+                &state,
+                &unified_settings,
+                &json!({"hook_event_name": "UserPromptSubmit", "session_id": sid, "cwd": repo.to_string_lossy(), "prompt": "Check daemon handshake nonce hmac"}),
+            )
+            .unwrap()
+            .unwrap()["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let st = load_session(&session_path(&state.join("memory-hook"), sid));
+            (s_out, p1, p2, st.shown)
+        };
+
+        let (s1, p1_a, p2_a, shown_a) = run_session("replay-a");
+        let (s2, p1_b, p2_b, shown_b) = run_session("replay-b");
+        assert_eq!(s1, s2, "SessionStart must be byte-identical (#242)");
+        assert_eq!(p1_a, p1_b, "Prompt 1 must be byte-identical (#242)");
+        assert_eq!(p2_a, p2_b, "Prompt 2 must be byte-identical (#242)");
+        assert_eq!(shown_a, shown_b);
+
+        // Strict budget caps on every turn.
+        assert!(
+            s1.len() <= SESSION_START_BUDGET_BYTES,
+            "SessionStart {}B > cap",
+            s1.len()
+        );
+        assert!(
+            p1_a.len() <= PROMPT_TURN_BUDGET_BYTES,
+            "Prompt 1 {}B > cap",
+            p1_a.len()
+        );
+        assert!(
+            p2_a.len() <= PROMPT_TURN_BUDGET_BYTES,
+            "Prompt 2 {}B > cap",
+            p2_a.len()
+        );
+        assert!(
+            s1.len() < legacy_start_bytes,
+            "unified SessionStart ({}B) should stay smaller than legacy unsiloed ({}B)",
+            s1.len(),
+            legacy_start_bytes
+        );
+        // Push-or-pull converts secondary hits (ranks 2-3) to concise pointers with `footnote_get` footer.
+        assert!(
+            p1_a.contains("footnote_get id=["),
+            "expected pointer hint in:\n{p1_a}"
+        );
+        assert!(
+            p2_a.contains("footnote_get id=["),
+            "expected pointer hint in:\n{p2_a}"
+        );
+        // Verify zero duplicate IDs across the whole session.
+        let unique: std::collections::BTreeSet<i64> = shown_a.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            shown_a.len(),
+            "no duplicate memory IDs across turns"
+        );
+        assert!(!stored_ids.is_empty());
+        eprintln!(
+            "REPLAY_METRICS: legacy_start={}B ({}tok) unified_start={}B ({}tok) p1={}B ({}tok) p2={}B ({}tok) shown_unique={}",
+            legacy_start_bytes,
+            legacy_start_bytes.div_ceil(BYTES_PER_TOKEN),
+            s1.len(),
+            s1.len().div_ceil(BYTES_PER_TOKEN),
+            p1_a.len(),
+            p1_a.len().div_ceil(BYTES_PER_TOKEN),
+            p2_a.len(),
+            p2_a.len().div_ceil(BYTES_PER_TOKEN),
+            unique.len()
         );
     }
 }
