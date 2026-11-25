@@ -4,7 +4,7 @@
     <div>
       <h1>Search your docs and notes. See the source.</h1>
       <p class="sub">Every result says where it came from.</p>
-      <p class="lead">Library indexes the Markdown, text and PDF files you allow, and the documentation of the libraries your project uses. Your agent asks it over MCP and gets back the file, the line and whether the file changed since.</p>
+      <p class="lead">Library indexes the Markdown, text, Office documents (<code>.docx</code>, <code>.pptx</code>, <code>.xlsx</code>, <code>.xls</code>, <code>.ods</code>) and PDF files you allow, plus the documentation of the libraries your project uses. Your agent asks it over MCP and gets back the file, the line and whether the file changed since.</p>
       <div class="cta"><a class="btn primary" href="#start">Index your docs</a><a class="btn" href="#quality">Read the numbers</a></div>
       <p class="hint">runs on your machine · French and English</p>
     </div>
@@ -34,9 +34,11 @@
 
   <section id="stack" class="wrap">
     <h2 class="t">The documentation of your stack</h2>
-    <p class="prose"><code>footnote docs ingest --project .</code> finds the libraries your project imports and indexes their docs, the most used first. Search works as soon as the keyword index exists; meaning-based search switches on by itself when the background embedding finishes.</p>
+    <p class="prose"><code>footnote docs ingest --project .</code> (and automatic stack prompts via <code>footnote docs auto</code>) finds the libraries your project imports and indexes their docs, the most used first. Search works as soon as the keyword index exists; meaning-based search switches on by itself when the background embedding finishes.</p>
     <ul class="facts">
       <li><b>Time to first answer.</b> 8 libraries, 507 pages, one run on CPU, 20 Nov 2026: the first search worked after 5.9 s and all eight were searchable by keyword after 44.1 s. Embedding finished at 567.5 s. The total did not get shorter than before (548 s), so we claim the early answer, not a faster ingest.</li>
+      <li><b>Global embedding cache.</b> Re-indexing docs upgrades or switching worktrees reuses prior vectors from <code>embed-cache.db</code> (<code>INF-32</code>), cutting re-embedding work by 44.2 % across Sphinx doc upgrades and up to 100 % across matching worktrees while keeping personal and encrypted stores isolated.</li>
+      <li><b>Optional Vulkan GPU add-on.</b> Discrete Vulkan GPUs can enable opt-in bulk document embedding right from the Launcher (5.95× faster on an RX 6800) without enlarging the CPU-only installer.</li>
       <li><b>Against Grounded Docs 3.4.1.</b> Crawl and index: 10.1 s against 160.6 s on the Scrapy docs, 7.6 s against 121.8 s on the pytest docs. Median query 1.15 s against 1.83 s. Two sites, 40 questions, a protocol sealed before the run. Footnote stored 200 pytest pages against 95.</li>
       <li><b>Quality against Grounded Docs: inconclusive.</b> On those 40 questions nDCG@5 was 0.768 against 0.721, inside the noise (95% interval -0.054 to +0.155). On an earlier set of 59 questions we scored lower, 0.564 against 0.635.</li>
       <li><b>Prebuilt docs bundles.</b> The command exists. None are shipped or hosted yet.</li>
@@ -45,7 +47,7 @@
 
   <section id="quality" class="wrap">
     <h2 class="t">Retrieval quality</h2>
-    <p class="prose">nDCG@10 on the official test splits, through the shipped binary over MCP, 14 Nov 2026, one machine, one run per tool. Higher is better.</p>
+    <p class="prose">nDCG@10 on the official test splits, through the shipped binary over MCP, 14 Nov 2026 baseline (one machine, one run per tool; 12 of 12 French comparisons re-verified on 25 Nov 2026). Higher is better.</p>
     <div class="tablebox" tabindex="0" role="region" aria-label="Quality per corpus">
       <table>
         <thead><tr><th>Corpus</th><th>Footnote</th><th>mem0</th><th>ICM</th><th>Cognee</th></tr></thead>
@@ -59,6 +61,7 @@
       </table>
     </div>
     <ul class="facts">
+      <li><b>French elision boost (25 Nov 2026, LIB-45).</b> Stripping 13 French elision prefixes before English stemming (<code>footnote_subword_v2</code>) raised Alloprof FR lexical nDCG@10 0.3261 to 0.3442 (+0.0181) and hybrid 0.4741 to 0.4824 (+0.0083), and mix-fr-en lexical 0.3454 to 0.3578 (+0.0124) / hybrid 0.4851 to 0.4890 (+0.0039) while keeping English and code identifiers bit-exact.</li>
       <li><b>Published reference.</b> BM25 from the BEIR paper scores 0.665 on SciFact and 0.325 on NFCorpus.</li>
       <li><b>Caveats.</b> We ran every tool ourselves. mem0 ran without LLM extraction, Cognee on its chunk index, ICM keyword-only. Cognee failed on the mixed set. Public test sets may overlap with data the models were trained on. Competitor versions are snapshots.</li>
       <li><b>Where we lose.</b> Building the index takes Footnote 280 s against 162 s for mem0 on SciFact, and 712 s against 336 s on the mixed set. ICM builds 6 to 7 times faster.</li>
@@ -68,7 +71,8 @@
   <section id="speed" class="wrap">
     <h2 class="t">Speed</h2>
     <ul class="facts">
-      <li><b>Search.</b> Median 20 ms at 5,183 chunks, 45 ms at 40,018 and 52 ms at 100,044 (95th percentile 79 ms), end to end over MCP, 300 real queries. The two larger rows use random vectors: they show speed, not precision.</li>
+      <li><b>Search &amp; AVX2 scan.</b> Median 20 ms at 5,183 chunks, 45 ms at 40,018 and 52 ms at 100,044 (95th percentile 79 ms), end to end over MCP, 300 real queries (larger rows use random vectors for speed only). Runtime AVX2 <code>dot_i8</code> speeds <code>Dense::scan</code> 2.78×–3.33× (<code>INF-26</code>), parallel scan speeds 250k vectors 2.23×–2.61× (<code>INF-30</code>), and pooled 24-corpus lookups run in 100 ms warm (<code>INF-21</code>).</li>
+      <li><b>Native PDF &amp; Office extraction (<code>LIB-44</code>, <code>LIB-46</code>).</b> Pure-Rust Office docs extract in 0.02 ms p50 (1.0000 recall vs ~74 ms Python); dynamic <code>pdfium-render</code> extracts digital PDFs in 0.529–0.707 ms p50 (212×–282× faster than Python subprocesses, zero Python spawns, automatic OCR fallback only on scans or large diagrams).</li>
       <li><b>Keyword index alone.</b> 3.0 ms against 423 ms for SQLite FTS5 at 1,000,000 synthetic documents cut from real text. Speed only; the two stores are not the same size or content.</li>
     </ul>
   </section>
@@ -76,9 +80,9 @@
   <section id="limits" class="wrap">
     <h2 class="t">Limits</h2>
     <ul class="facts">
-      <li>The English stemmer is also used on French text. It beat the alternatives we tried on a mixed index.</li>
+      <li>Lexical analysis strips 13 French elision prefixes then runs English stemming (<code>footnote_subword_v2</code>); full Snowball French stemming was tested and rejected because it over-stemmed French suffixes and hurt English recall.</li>
       <li>We have not measured precision at 100,000 chunks.</li>
-      <li>PDF text and OCR need the Python helpers.</li>
+      <li>Office documents extract purely in Rust; digital PDFs extract natively when a <code>pdfium</code> shared library is available and fall back to Python + <code>rapidocr-onnxruntime</code> only for scanned pages or large figures.</li>
       <li>Meaning-based search needs the two models (about 200 MB). Without them you still get keyword search.</li>
     </ul>
   </section>

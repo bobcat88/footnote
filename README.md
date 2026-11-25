@@ -61,7 +61,7 @@ curl --proto '=https' --tlsv1.2 -LsSf https://github.com/bobcat88/footnote/relea
 
 ### Option B: Build from source
 
-Requires **Rust 1.100+** (Python 3.11+ is optional and only used for PDF extraction/OCR).
+Requires **Rust 1.100+** (Office formats and digital PDFs extract natively; Python 3.11+ is optional and only used for scanned/diagram PDF OCR fallback).
 
 ```bash
 git clone https://github.com/bobcat88/footnote && cd footnote
@@ -92,11 +92,11 @@ footnote docs add https://flask.palletsprojects.com/en/stable/ --site flask
 
 ### Keep startup memory small
 
-Footnote starts a session with the most recent handoff, project facts and fixes tagged `project-context`, and preferences tagged `binding`. Other memories can match a later prompt. Mark an existing record with `footnote --db <memory-db> memory-tag <id> --add binding` or `--add project-context`. To restore broad startup selection, run `footnote config set memory.startup_pack full`. Use `footnote --db <memory-db> memory-pack --full` for a one-time preview.
+Footnote starts a session with the most recent handoff, project facts and fixes tagged `project-context`, and preferences tagged `binding`. All hook channels share one byte budget (`TurnAllocator`) and automatically deduplicate with MCP calls in the same session, surface branch/worktree context-switch cues and instant `< 20 ms` fix recall after failed commands, and can assemble compact deterministic handoff packets with `footnote pack`. Mark an existing record with `footnote --db <memory-db> memory-tag <id> --add binding` or `--add project-context`. To restore broad startup selection, run `footnote config set memory.startup_pack full`. Use `footnote --db <memory-db> memory-pack --full` for a one-time preview.
 
-The Memory hook can suggest a project fix when a failed test passes after an edit or a `fix:` commit lands, asks for a save after a lot of tool work even in a one-prompt session, and offers the files the session edited as code anchors. [What each agent supports](HOW-TO.md#a-footnote-memory-persistent-cross-session-agent-memory)
+The Memory hook can suggest a project fix when a failed test passes after an edit or a `fix:` commit lands, asks for a save after a lot of tool work even in a one-prompt session, offers the files the session edited as code anchors, and surfaces same-scope `possible_supersedes` hints when `footnote_remember` detects close overlap (`cosine > 0.80`). [What each agent supports](HOW-TO.md#a-footnote-memory-persistent-cross-session-agent-memory)
 
-Near-duplicate project memories can be merged into one that keeps their tags and code anchors: `footnote memory-clean --merge --dry-run` lists the proposed groups, `--merge --approve all` (or `--approve 1,3`) applies them, and `footnote memory-restore <id>` undoes a merge whole. Global and personal memories are never sent to a model or merged. [Memory cleaning](HOW-TO.md#a-footnote-memory-persistent-cross-session-agent-memory)
+Near-duplicate project memories can be merged (`footnote memory-clean --merge --dry-run` / `--approve all`), stale renamed or deleted file/symbol anchors can be reviewed and fixed safely (`footnote memory-clean --stale-anchors` with `--reanchor`, `--supersede`, or reversible `--archive`), and `footnote memory-restore <id>` undoes any merge or archive cleanly. Global and personal memories are never sent to a model or merged. [Memory cleaning](HOW-TO.md#a-footnote-memory-persistent-cross-session-agent-memory)
 
 Save personal memories with `"scope":"personal"`. Pages and prompts outside the local personal view omit these records. Open that view with `footnote memory-list --project personal`; review agent proposals with `footnote memory-review`. [Memory scope and access details](SECURITY.md#personal-scope)
 
@@ -125,10 +125,12 @@ Stacking separate MCP servers adds their tool schemas to your agent's context on
 
 | Module | What you get |
 |---|---|
-| **Library** | Hybrid search (Tantivy BM25 + local int8 ONNX embeddings) over Markdown, text, PDFs, and crawled docs (`footnote docs add`). Every hit carries file, line, SHA-256, and `current`/`stale` freshness. |
-| **Memory** | Persistent per-machine agent memory (preferences, decisions, fixes, handoffs) wired through hooks across your coding agents. No second LLM reads your chat. |
-| **Code** | Compiler-backed SCIP code graph (`rust-analyzer`, `scip-typescript`, `scip-python`) with tree-sitter fallback: definitions, callers/callees, impact radius, `code-map`, and `footnote grep`. |
-| **Lean** | Shell output compaction (`footnote run`, `footnote hook lean`) with reversible raw handles (`footnote output <id>`), Turn-1 prefix bloat audit (`footnote audit-prefix`), and local usage tracking (`footnote usage`, `footnote gain`). |
+| **Library** | Hybrid search (Tantivy BM25 + French elision `footnote_subword_v2` + local int8 ONNX or opt-in Vulkan GPU embeddings) over Markdown, text, Office docs (`.docx`/`.pptx`/`.xlsx`/`.xls`/`.ods`), native PDFium PDFs, and crawled docs (`footnote docs add`), backed by a global content-addressed embedding cache. Every hit carries file, line, SHA-256, and `current`/`stale` freshness. |
+| **Memory** | Persistent per-machine agent memory (preferences, decisions, fixes, handoffs) with 1-hop associative recall, deterministic auto-anchoring, joined cross-product lookup (`footnote_recall(all: true)`), unified hook + MCP budget & shared shown-log, branch/worktree switch cues, failed-command fix recall, stale-anchor sweeper, and `footnote pack`. No second LLM reads your chat. |
+| **Code** | Compiler-backed SCIP code graph (`rust-analyzer`, `scip-typescript`, `scip-python`, `scip-java` overlay) with tree-sitter fallback: definitions, callers/callees, graph-first reads (`footnote_code(op="read")`), `code-impact --diff`, `code-map`, on-demand Inputs & Outputs map (`footnote code-io`), and `footnote grep`. |
+| **Lean** | Shell output compaction (`footnote run`, `footnote hook lean`) with reversible raw handles (`footnote output <id>`), Antigravity `read_file`/`view_file`/`grep_search` interception + unchanged re-read guard, Turn-1 prefix bloat audit (`footnote audit-prefix`), opt-in Lean B write-less rules (`memory.lean_rules`), and local usage tracking (`footnote usage`, `footnote gain`). |
+
+The **Windows Desktop Launcher** (`footnote-launcher.exe`, tray idle RAM **11.4 MB**, **0** background WebView2 processes) bundles all four modules plus an opt-in global Quick Palette (`Ctrl+Shift+Space`), Skills review workbench with diff & provenance, side-by-side Code Inputs & Outputs map, and a Usage Lean B toggle with clickable 4-bar effort pictogram.
 
 ---
 
@@ -147,14 +149,19 @@ All numbers come from the verified scorecard in [`BENCHMARKS.md`](BENCHMARKS.md)
 | Mixed EN + FR (3,039 queries, 11,462 docs) | EN + FR | - | **0.489** |
 
 - Blending two small models beat single-model hybrid by **+0.012 to +0.019 nDCG@10** on held-out sets (95% bootstrap CIs exclude zero). Rejected experiments are recorded in [`bench/DECISION.md`](bench/DECISION.md).
-- In a single-machine head-to-head (Nov 2026) against mem0, Cognee (chunk index), and ICM, Footnote led nDCG@10 on all 5 sets (better in 24/26 paired comparisons; 2 ties with mem0 on SciFact/NFCorpus). Index builds are 1.7x to 7x slower ([full caveats & tables](BENCHMARKS.md)).
+- **French elision lexical analysis (`LIB-45`, 25 Nov 2026):** Stripping 13 French elision prefixes before English stemming (`footnote_subword_v2`) raised `Alloprof FR` lexical nDCG@10 **0.3261 → 0.3442** (`+0.0181`) and hybrid **0.4741 → 0.4824** (`+0.0083`), and `mix-fr-en` lexical **0.3454 → 0.3578** (`+0.0124`) / hybrid **0.4851 → 0.4890** (`+0.0039`), while shrinking Tantivy disk size and keeping English, code identifiers, and memory hooks bit-exact.
+- **Bilingual & associative Memory recall (`M1`, `MEM-25`, `MEM-31`):** LongMemEval-S reaches **0.978** `any@5` / **0.910** `all@5` / **0.941** `nDCG@10` (`25 Nov 2026`); 1-hop associative recall (`MEM-25`) raises multi-decision `all@4` **0.000 → 1.000** (`+1.58 ms`); on our frozen 150-query FR & FR/EN set (`MEM-31`), hybrid hits **0.9250** `any@5` / **0.8433** `nDCG@10` (`13.68 ms` p50, **0/150** scope or superseded leaks).
+- In a single-machine head-to-head (Nov 2026) against mem0, Cognee (chunk index), and ICM, Footnote led nDCG@10 on all 5 sets (better in 24/26 paired comparisons; 2 ties with mem0 on SciFact/NFCorpus, with 12/12 French comparisons re-verified on 25 Nov 2026). Index builds are 1.7x to 7x slower ([full caveats & tables](BENCHMARKS.md)).
 
 ### Speed & token compaction
 
-- **Hybrid MCP search latency:** **20 ms** p50 at 5k chunks, **45 ms** at 40k chunks (exact int8 scan), and **52 ms** p50 / **79 ms** p95 at 100k chunks (BM25 shortlist of 1,000). The 40k and 100k rows use random vectors to measure speed only.
-- **Lexical engine (Tantivy vs. SQLite FTS5):** **0.38 ms** vs. 43 ms at 100k synthetic docs; **3.0 ms** vs. 423 ms at 1M docs.
-- **Crawler HTML-to-Markdown (`html-to-markdown-rs`):** **0.9481** hybrid nDCG@5 (40/40 Hit@3) on 40 sealed Flask + Hono docs queries, 35.5% faster than our prior readability pipeline.
-- **Shell compaction (`footnote run`):** Compacts noisy `cargo test`, `cargo clippy`, `git`, `pytest`, `jest/vitest`, linters, and uniform JSON arrays while keeping every failure span, exit code, and raw handle (`footnote output <id>`). Never emits more bytes than raw output and refuses to store outputs with detected credentials. `footnote output <id> --search <text>` finds the error blocks (panic, `---- test stdout ----` section, compiler diagnostic, Python traceback) that hold the text, newest first, each once with a repeat count.
+- **Hybrid MCP search & pooled corpora (`L3`, `INF-21`, `INF-26`, `INF-30`):** **20 ms** p50 at 5k chunks, **45 ms** at 40k chunks (exact int8 scan), and **52 ms** p50 / **79 ms** p95 at 100k chunks (BM25 shortlist of 1,000; 40k/100k rows use random vectors for speed only). Runtime-dispatched AVX2 `dot_i8` speeds `Dense::scan` by **2.78x–3.33x** (`2.10 ms` at 50k × 384d), multi-threaded scan reaches **2.23x–2.61x** at 250k vectors, and pooled multi-corpus `footnote_recall(all: true)` across 24 corpora drops from **363 ms → 100 ms** (`71 KB → 4.2 KB`).
+- **Native Office & digital PDF extraction (`LIB-44`, `LIB-46`):** Pure-Rust Office extraction handles `.docx`, `.pptx`, `.xlsx`, `.xls`, and `.ods` in **0.02 ms** p50 (`1.0000` recall vs ~74 ms Python); dynamic `pdfium-render` extracts digital PDFs in **0.529–0.707 ms** p50 (**212x–282x** faster than Python subprocesses, `0` Python spawns, automatic `rapidocr-onnxruntime` fallback on scans/diagrams).
+- **Global embedding cache & optional Vulkan GPU (`INF-32`, Launcher):** Content-addressed SQLite cache (`embed-cache.db`) cuts re-embeds by **44.2%** on typical Sphinx doc upgrades and up to **100%** across matching worktrees (`0` encoder sessions on cache hits); opt-in Vulkan GPU bulk embedding runs **5.95x** faster on an AMD Radeon RX 6800.
+- **Sub-20 ms Windows hooks & unified hook + MCP budget (`INF-22`, `HOOK-BUDGET`):** Pure-Rust `.git` reader and pipelined daemon handshakes cut warm Windows hooks to **16.4–19.3 ms** p50 with **0 `git.exe` spawns**. The unified `TurnAllocator` + shared shown-log cuts `SessionStart` injection by **57.1%** (`6,267 B → 2,688 B` in deterministic replay) with **0** hook↔MCP repeat deliveries.
+- **Graph-first reads, skill routing & Launcher tray RAM (`LEAN-C1`, `LEAN-18`, `INF-29`):** Graph-first code reads (`footnote_code(op="read")`) cut pre-edit read/search tokens by **93.5%** and turns before first edit by **63.0%** across the 8-task `LEAN-C1` suite; semantic skill suggestions reach **94.4%** accuracy (`0.0%` false triggers on plain prompts); Launcher tray idle RAM dropped **96.3%** (**306.2 MB → 11.4 MB**, **0** WebView2 processes, **265 ms** reopen).
+- **Lexical engine (Tantivy vs. SQLite FTS5) & crawler (`L4`, `L6`):** **0.38 ms** vs. 43 ms at 100k synthetic docs; **3.0 ms** vs. 423 ms at 1M docs. `html-to-markdown-rs` hits **0.9481** hybrid nDCG@5 (40/40 Hit@3) on 40 sealed Flask + Hono docs queries, 35.5% faster than our prior readability pipeline.
+- **Shell compaction (`footnote run`, `T8`):** **100.0% failure-marker recall (99 of 99)** across 6 shipped command families (`22.5%` to `88.8%` bytes saved), keeping every failure span, exit code, and reversible raw handle (`footnote output <id>`), never emitting more bytes than raw output, and refusing outputs with detected credentials. `footnote output <id> --search <text>` extracts matching error blocks (`panic`, `---- test stdout ----`, compiler diagnostics, Python tracebacks). Opt-in Lean B write-less rules (`LEAN-B`) stay off by default pending multi-turn/multi-model trials.
 
 ---
 
@@ -199,8 +206,8 @@ Footnote assumes retrieved text is **untrusted data** that may contain prompt in
 - **Desktop Launcher (`apps/launcher`, Tauri 2):** ships in the Windows installer with the engine ([installer/README.md](installer/README.md)) and builds from source ([apps/launcher/README.md](apps/launcher/README.md)).
 - **macOS prebuilt releases:** not in CI yet (build from source with Cargo).
 - **Managed Windows / App Control:** unsigned local `.exe` builds can be blocked by corporate policies; use the hardened Docker image ([DOCKER.md](DOCKER.md)), MCP server and memory hooks included. In Docker, `footnote personal` (DPAPI) is not available.
-- **Encrypted memory store (`--features encryption`, Windows):** experimental SQLCipher store; agent transcripts on disk remain plain text.
-- **English stemmer default:** beats per-language stemming on mixed EN/FR corpora, though a pure French corpus may prefer a French stemmer.
+- **Encrypted memory store (`--features encryption`, Windows & Linux):** experimental pure-Rust SQLCipher v4 provider (`footnote-sqlcipher-rust`, zero OpenSSL/Perl/NASM build deps); agent transcripts on disk remain plain text.
+- **French & English lexical analysis (`footnote_subword_v2`):** strips 13 French elision prefixes before English stemming, outperforming Snowball French dual-stemming on both pure French (`Alloprof FR`) and mixed EN/FR corpora while keeping code identifiers and English bit-exact.
 
 ---
 
