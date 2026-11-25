@@ -2879,19 +2879,41 @@ mod tests {
             ),
         ];
 
-        // 2. memory-hook-prompts dataset
+        struct HookSuite {
+            _dir: tempfile::TempDir,
+            conn: rusqlite::Connection,
+            label_to_id: std::collections::HashMap<String, i64>,
+            prompts: Vec<serde_json::Value>,
+            project: String,
+        }
+
+        // 2. memory-hook-prompts dataset (optional: archived in bobcat88/footnote-lab)
         let hook_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../bench/datasets/memory-hook-prompts/dataset.json");
-        let hook_json: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&hook_path).unwrap()).unwrap();
-        let hook_mems = hook_json["memories"].as_array().unwrap();
-        let (_hook_dir, hook_c, hook_ids) = build_and_embed(hook_mems, &models);
-        let mut label_to_id = std::collections::HashMap::new();
-        for (m, &id) in hook_mems.iter().zip(hook_ids.iter()) {
-            label_to_id.insert(m["label"].as_str().unwrap().to_string(), id);
+        let hook_suite = std::fs::read_to_string(&hook_path).ok().map(|raw| {
+            let hook_json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let hook_mems = hook_json["memories"].as_array().unwrap().clone();
+            let (dir, conn, hook_ids) = build_and_embed(&hook_mems, &models);
+            let mut label_to_id = std::collections::HashMap::new();
+            for (m, &id) in hook_mems.iter().zip(hook_ids.iter()) {
+                label_to_id.insert(m["label"].as_str().unwrap().to_string(), id);
+            }
+            let prompts = hook_json["recall_prompts"].as_array().unwrap().clone();
+            let project = hook_json["project"].as_str().unwrap().to_string();
+            HookSuite {
+                _dir: dir,
+                conn,
+                label_to_id,
+                prompts,
+                project,
+            }
+        });
+        if hook_suite.is_none() {
+            eprintln!(
+                "skipping memory-hook-prompts eval: {} not present (archived in footnote-lab)",
+                hook_path.display()
+            );
         }
-        let hook_prompts = hook_json["recall_prompts"].as_array().unwrap();
-        let hook_project = hook_json["project"].as_str().unwrap();
 
         // 3. Latency DB (210 memories)
         let mut lat_items = Vec::new();
@@ -2936,31 +2958,52 @@ mod tests {
             let nq = syn_queries.len() as f64;
 
             // memory-hook-prompts eval
-            let (mut hk_any1, mut hk_any4, mut hk_mrr4, mut hk_n) = (0.0, 0.0, 0.0, 0.0);
-            for p in hook_prompts {
-                let Some(target) = p["target"].as_str() else {
-                    continue;
-                };
-                let target_id = label_to_id[target];
-                let q = p["prompt"].as_str().unwrap();
-                let res =
-                    super::recall_with_config(&hook_c, q, Some(hook_project), 4, &models, &[], cfg)
-                        .unwrap();
-                let got: Vec<i64> = res["memories"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|m| m["id"].as_i64().unwrap())
-                    .collect();
-                hk_n += 1.0;
-                if got.first() == Some(&target_id) {
-                    hk_any1 += 1.0;
+            let hook_summary = if let Some(suite) = &hook_suite {
+                let (mut hk_any1, mut hk_any4, mut hk_mrr4, mut hk_n) = (0.0, 0.0, 0.0, 0.0);
+                for p in &suite.prompts {
+                    let Some(target) = p["target"].as_str() else {
+                        continue;
+                    };
+                    let target_id = suite.label_to_id[target];
+                    let q = p["prompt"].as_str().unwrap();
+                    let res = super::recall_with_config(
+                        &suite.conn,
+                        q,
+                        Some(suite.project.as_str()),
+                        4,
+                        &models,
+                        &[],
+                        cfg,
+                    )
+                    .unwrap();
+                    let got: Vec<i64> = res["memories"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|m| m["id"].as_i64().unwrap())
+                        .collect();
+                    hk_n += 1.0;
+                    if got.first() == Some(&target_id) {
+                        hk_any1 += 1.0;
+                    }
+                    if let Some(pos) = got.iter().position(|&id| id == target_id) {
+                        hk_any4 += 1.0;
+                        hk_mrr4 += 1.0 / ((pos + 1) as f64);
+                    }
                 }
-                if let Some(pos) = got.iter().position(|&id| id == target_id) {
-                    hk_any4 += 1.0;
-                    hk_mrr4 += 1.0 / ((pos + 1) as f64);
+                if hk_n > 0.0 {
+                    format!(
+                        "hook any@1={:.3} any@4={:.3} MRR@4={:.4}",
+                        hk_any1 / hk_n,
+                        hk_any4 / hk_n,
+                        hk_mrr4 / hk_n,
+                    )
+                } else {
+                    "hook empty".to_string()
                 }
-            }
+            } else {
+                "hook skipped (dataset in footnote-lab)".to_string()
+            };
 
             // Latency benchmark (50 warmup + 200 timed)
             for _ in 0..50 {
@@ -2995,14 +3038,12 @@ mod tests {
             let p95 = times_us[(times_us.len() * 95) / 100];
 
             eprintln!(
-                "alpha={:.2} | syn all@4={:.3} rec@4={:.3} MRR@4={:.4} | hook any@1={:.3} any@4={:.3} MRR@4={:.4} | lat p50={:.3}ms p95={:.3}ms",
+                "alpha={:.2} | syn all@4={:.3} rec@4={:.3} MRR@4={:.4} | {} | lat p50={:.3}ms p95={:.3}ms",
                 alpha,
                 syn_all4 / nq,
                 syn_rec4 / nq,
                 syn_mrr4 / nq,
-                hk_any1 / hk_n,
-                hk_any4 / hk_n,
-                hk_mrr4 / hk_n,
+                hook_summary,
                 p50,
                 p95
             );
