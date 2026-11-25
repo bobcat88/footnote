@@ -391,22 +391,46 @@ fn write_atomic(path: &Path, value: &Value) -> Result<()> {
 /// Record that `session` started a turn in `project` (a session start or a prompt), which makes it the project's last
 /// session: a commit request from the window names it and only it takes the request. `agent` as for `seen`; empty keeps
 /// the agent already recorded for that session. Ignored projects are not recorded.
+#[cfg(test)]
 pub fn turn(state: &Path, project: &str, session: &str, agent: &str) -> Result<()> {
+    turn_with_model(state, project, session, agent, None)
+}
+
+/// Like [`turn`], also recording the session's model when known so skill edits in that session carry provenance (#59).
+pub fn turn_with_model(
+    state: &Path,
+    project: &str,
+    session: &str,
+    agent: &str,
+    model: Option<&str>,
+) -> Result<()> {
     if ignored(state).contains(project) {
         return Ok(());
     }
+    let prev = last_session(state, project).filter(|l| l["session"] == session);
     let agent = if agent.is_empty() {
-        last_session(state, project)
-            .filter(|l| l["session"] == session)
+        prev.as_ref()
             .and_then(|l| l["agent"].as_str().map(str::to_string))
             .unwrap_or_default()
     } else {
         agent.to_string()
     };
-    write_atomic(
-        &turn_path(state, project),
-        &json!({"session": session, "agent": agent, "at": now()}),
-    )
+    let model = model
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("unknown"))
+        .map(str::to_string)
+        .or_else(|| {
+            prev.as_ref()
+                .and_then(|l| l["model"].as_str())
+                .map(str::trim)
+                .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("unknown"))
+                .map(str::to_string)
+        });
+    let mut record = json!({"session": session, "agent": agent, "at": now()});
+    if let Some(model) = model {
+        record["model"] = json!(model);
+    }
+    write_atomic(&turn_path(state, project), &record)
 }
 
 /// The project's last session (`session`, `agent`, `at`), if one was recorded.

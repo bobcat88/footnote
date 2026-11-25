@@ -161,6 +161,37 @@ pub enum Origin {
     Agent,
 }
 
+/// Optional attribution for a skill revision (#59): proposing agent, model id, and session id when known.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Provenance {
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    pub session: Option<String>,
+}
+
+const MAX_PROVENANCE_LEN: usize = 120;
+
+impl Provenance {
+    fn clean(value: Option<&str>) -> Option<String> {
+        let trimmed = value?.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("unknown")
+            || trimmed.chars().any(char::is_control)
+        {
+            return None;
+        }
+        Some(trimmed.chars().take(MAX_PROVENANCE_LEN).collect())
+    }
+
+    pub fn normalized(&self) -> Self {
+        Self {
+            agent: Self::clean(self.agent.as_deref()),
+            model: Self::clean(self.model.as_deref()),
+            session: Self::clean(self.session.as_deref()),
+        }
+    }
+}
+
 /// SKILL.md description, as the Agent Skills format allows it.
 const MAX_DESCRIPTION: usize = 1024;
 /// SKILL.md lines, as the Agent Skills format recommends.
@@ -246,6 +277,7 @@ fn commit(
     reason: &str,
     origin: Origin,
     make_live: bool,
+    provenance: &Provenance,
 ) -> Result<u64> {
     let stem = crate::skills::file_stem(name);
     let hist = history(state, scope, &stem);
@@ -288,15 +320,23 @@ fn commit(
     let at = time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_default();
-    write_json(
-        &rev.join("meta.json"),
-        &json!({
-            "revision": n, "at": at, "reason": reason,
-            "by": if origin == Origin::Agent { "agent" } else { "user" },
-            "status": if make_live { "live" } else { "pending" },
-            "changed": changes.keys().collect::<Vec<_>>(),
-        }),
-    )?;
+    let prov = provenance.normalized();
+    let mut rev_meta = json!({
+        "revision": n, "at": at, "reason": reason,
+        "by": if origin == Origin::Agent { "agent" } else { "user" },
+        "status": if make_live { "live" } else { "pending" },
+        "changed": changes.keys().collect::<Vec<_>>(),
+    });
+    if let Some(agent) = prov.agent {
+        rev_meta["agent"] = json!(agent);
+    }
+    if let Some(model) = prov.model {
+        rev_meta["model"] = json!(model);
+    }
+    if let Some(session) = prov.session {
+        rev_meta["session"] = json!(session);
+    }
+    write_json(&rev.join("meta.json"), &rev_meta)?;
     if make_live {
         make_live_from(&files, &live(state, scope, &stem))?;
     }
@@ -402,6 +442,27 @@ pub fn change(
     reason: &str,
     origin: Origin,
 ) -> Result<Value> {
+    change_with_provenance(
+        state,
+        name,
+        scope,
+        changes,
+        reason,
+        origin,
+        &Provenance::default(),
+    )
+}
+
+/// Like [`change`], also recording optional proposing `agent`, `model`, and `session` in revision `meta.json` (#59).
+pub fn change_with_provenance(
+    state: &Path,
+    name: &str,
+    scope: &str,
+    changes: &Map<String, Value>,
+    reason: &str,
+    origin: Origin,
+    provenance: &Provenance,
+) -> Result<Value> {
     let stem = check(name, scope)?;
     ensure!(!changes.is_empty(), "no change given");
     ensure!(!reason.trim().is_empty(), "say why the skill changes");
@@ -426,6 +487,7 @@ pub fn change(
             &format!("copied from the curated skill (theme {theme})"),
             Origin::User,
             true,
+            &Provenance::default(),
         )?;
         meta["base"] = json!(format!(
             "{name}@{}",
@@ -457,6 +519,7 @@ pub fn change(
         reason,
         origin,
         goes_live,
+        provenance,
     )?;
     if goes_live {
         meta["revision"] = json!(n);
@@ -573,11 +636,17 @@ pub fn pending(state: &Path) -> Vec<Value> {
                     .join(n.to_string())
                     .join("meta.json"),
             )?;
-            Some(json!({
+            let mut item = json!({
                 "name": name, "scope": scope, "revision": n, "reason": rev["reason"], "changed": rev["changed"],
                 "at": rev["at"], "by": rev["by"], "rewrite": rev["rewrite"],
                 "files": history(state, scope, &crate::skills::file_stem(name)).join(n.to_string()).join("files"),
-            }))
+            });
+            for key in ["agent", "model", "session"] {
+                if let Some(val) = Provenance::clean(rev.get(key).and_then(Value::as_str)) {
+                    item[key] = json!(val);
+                }
+            }
+            Some(item)
         })
         .collect()
 }
@@ -755,6 +824,7 @@ fn restore_as(state: &Path, name: &str, scope: &str, n: u64, reason: &str) -> Re
         reason,
         Origin::User,
         true,
+        &Provenance::default(),
     )?;
     meta["revision"] = json!(made);
     meta["dropped"] = json!(false);
@@ -1497,5 +1567,91 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("at most"), "{err}");
+    }
+
+    #[test]
+    fn revision_provenance_is_persisted_and_exposed_with_graceful_fallback() {
+        let t = tempfile::tempdir().unwrap();
+        let s = t.path();
+        let md = skill_md("prov-skill", "Check provenance.");
+        revise(
+            s,
+            "prov-skill",
+            "atlas-api",
+            &changes(&[("SKILL.md", &md)]),
+            "initial",
+        )
+        .unwrap();
+
+        let prov = Provenance {
+            agent: Some("claude-code".into()),
+            model: Some("claude-opus-5-5".into()),
+            session: Some("8c41d07e-2a9f-4c11".into()),
+        };
+        let r = change_with_provenance(
+            s,
+            "prov-skill",
+            "atlas-api",
+            &changes(&[("scripts/check.sh", "echo ok\n")]),
+            "fix script exit code",
+            Origin::Agent,
+            &prov,
+        )
+        .unwrap();
+        assert_eq!(r["status"], "pending");
+
+        // `pending()` exposes agent, model, and session.
+        let pend = pending(s);
+        assert_eq!(pend.len(), 1);
+        assert_eq!(pend[0]["agent"], "claude-code");
+        assert_eq!(pend[0]["model"], "claude-opus-5-5");
+        assert_eq!(pend[0]["session"], "8c41d07e-2a9f-4c11");
+
+        // `revisions()` exposes them on the agent revision and omits them on the user revision.
+        let revs = revisions(s, "prov-skill", "atlas-api").unwrap();
+        let list = revs["revisions"].as_array().unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(list[0].get("agent").is_none());
+        assert!(list[0].get("model").is_none());
+        assert!(list[0].get("session").is_none());
+        assert_eq!(list[1]["agent"], "claude-code");
+        assert_eq!(list[1]["model"], "claude-opus-5-5");
+        assert_eq!(list[1]["session"], "8c41d07e-2a9f-4c11");
+
+        // Blank, control-char, or "unknown" fields are omitted cleanly.
+        let legacy_md = skill_md("legacy-skill", "Legacy without provenance.");
+        revise(
+            s,
+            "legacy-skill",
+            "global",
+            &changes(&[("SKILL.md", &legacy_md)]),
+            "initial",
+        )
+        .unwrap();
+        let noisy = Provenance {
+            agent: Some("  ".into()),
+            model: Some("unknown".into()),
+            session: Some("bad\nsession".into()),
+        };
+        change_with_provenance(
+            s,
+            "legacy-skill",
+            "global",
+            &changes(&[("scripts/run.sh", "true\n")]),
+            "no provenance available",
+            Origin::Agent,
+            &noisy,
+        )
+        .unwrap();
+        let pend2 = pending(s);
+        let legacy = pend2.iter().find(|p| p["name"] == "legacy-skill").unwrap();
+        assert!(legacy.get("agent").is_none());
+        assert!(legacy.get("model").is_none());
+        assert!(legacy.get("session").is_none());
+        let legacy_revs = revisions(s, "legacy-skill", "global").unwrap();
+        let rev2 = &legacy_revs["revisions"].as_array().unwrap()[1];
+        assert!(rev2.get("agent").is_none());
+        assert!(rev2.get("model").is_none());
+        assert!(rev2.get("session").is_none());
     }
 }
