@@ -72,8 +72,8 @@ Start a new agent session afterwards: a running session does not pick up a new s
 
 ## Verify
 
-1. The client has it: `claude mcp list` starts each server and marks `fs-readonly` connected; `codex mcp get fs-readonly`
-   shows the command above.
+1. The client has it: `claude mcp list` starts each server and marks `fs-readonly` connected. `codex mcp get fs-readonly`
+   shows the command above (Codex does not start the server for this).
 2. Its tools: in a Claude Code session, `/mcp` then `fs-readonly` lists the ten tools above and no tool that writes.
 3. One read-only call on test data: put a file `hello.txt` in a test folder shared as above, and ask the agent
    "Use fs-readonly to read hello.txt in <folder> and quote it." The answer quotes the file.
@@ -83,6 +83,17 @@ Start a new agent session afterwards: a running session does not pick up a new s
 To check without touching your own setup, use a fresh client profile: an empty folder in `CLAUDE_CONFIG_DIR` for
 Claude Code, or in `CODEX_HOME` for Codex, for the duration of the check. A fresh profile asks you to sign in before the
 agent can answer.
+
+Steps 2 to 4 without an agent session, with the MCP project's Inspector (also Node.js 24 here):
+
+```bash
+npx -y @modelcontextprotocol/inspector@2.16.0 --cli npx -y @modelcontextprotocol/server-filesystem@2.4.0 --read-only <folder> --method tools/list
+npx -y @modelcontextprotocol/inspector@2.16.0 --cli npx -y @modelcontextprotocol/server-filesystem@2.4.0 --read-only <folder> --method tools/call --tool-name read_text_file --tool-arg path=<folder>/hello.txt
+npx -y @modelcontextprotocol/inspector@2.16.0 --cli npx -y @modelcontextprotocol/server-filesystem@2.4.0 --read-only <folder> --method tools/call --tool-name write_file --tool-arg path=<folder>/new.txt --tool-arg content=x
+```
+
+The first lists the ten tools, the second returns the file's text, the third fails with
+`Tool 'write_file' not found on server.` and creates nothing.
 
 ## Remove
 
@@ -96,14 +107,16 @@ Removing the entry stops the client from starting the server. The copy `npx` cac
 
 ## Verification record
 
-| Check | Claude Code | Codex |
-|---|---|---|
-| Client version | NOT RUN | NOT RUN |
-| Connector version, Node version | NOT RUN | NOT RUN |
-| Tool list | NOT RUN | NOT RUN |
-| Read-only call on test data | NOT RUN | NOT RUN |
-| Write refused | NOT RUN | NOT RUN |
-| Removed, own configuration untouched | NOT RUN | NOT RUN |
+Checked on 2026-11-25 on Windows 11, Node.js 24.22.3, in fresh profiles (empty `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, a
+separate npm cache) on a test folder holding `hello.txt` and `notes/todo.md`.
 
-Not run yet: the steps above have not been followed in an isolated client profile for this version. Fill this table
-(versions, the tool names returned, the quoted test file) when they are.
+| Check | Claude Code 2.1.332 | Codex 0.170.0 |
+|---|---|---|
+| Enable (Windows command above) | added to the fresh profile's user config | added as a global server of the fresh profile |
+| Client sees it | `claude mcp list` and `claude mcp get`: connected | `codex mcp list` / `get`: listed, enabled (not started) |
+| Tool list (Inspector 2.16.0, `tools/list`) | the ten tools above, none that writes; 12,169 bytes of schema | same server |
+| Read-only call (`read_text_file` on `hello.txt`) | returned the file's text | same server |
+| Write refused (`write_file`) | `Tool 'write_file' not found on server.`; test folder unchanged (hashes) | same server |
+| Remove | `claude mcp remove`: no server left | `codex mcp remove`: no server left |
+| Own configuration untouched | `~/.claude.json` never named `fs-readonly` | `~/.codex/config.toml` never named it |
+| Steps 2 to 4 inside an agent session | NOT RUN: a fresh profile has no sign-in | NOT RUN: same; Codex starting `npx` on Windows is unchecked |

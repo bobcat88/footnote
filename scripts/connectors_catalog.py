@@ -110,6 +110,14 @@ def check_entry(entry: dict, catalog_dir: Path) -> tuple[list[str], list[str]]:
         errors.append(f"{where}: its last check failed")
     elif status == "not-run":
         warnings.append(f"{where}: not yet checked in a fresh client profile")
+    else:
+        # A pass names when, and which version of every listed client was checked.
+        if not (_text(verified.get("date")) and DATE_RE.match(verified["date"])):
+            errors.append(f"{where}: verified.date (YYYY-MM-DD) is required for a pass")
+        checked = verified.get("clients") if isinstance(verified.get("clients"), dict) else {}
+        for client in clients:
+            if not _text(checked.get(client)):
+                errors.append(f"{where}: verified.clients has no version for {client}")
 
     if _text(entry.get("doc")):
         page = catalog_dir / entry["doc"]

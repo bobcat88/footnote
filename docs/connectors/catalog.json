@@ -65,8 +65,16 @@
         }
       },
       "verified": {
-        "status": "not-run",
-        "note": "Not yet followed in an isolated client profile for 2.4.0."
+        "status": "passed",
+        "date": "2026-11-25",
+        "platform": "Windows 11, Node.js 24.22.3",
+        "clients": {
+          "claude-code": "2.1.332",
+          "codex": "0.170.0"
+        },
+        "tools_listed": 10,
+        "schema_bytes": 12169,
+        "note": "Fresh profiles: enable, list, remove in both clients; tool list, read_text_file and refused write_file through Inspector 2.16.0. Not run: the steps inside an agent session (a fresh profile has no sign-in), and Codex starting npx on Windows."
       }
     }
   ]

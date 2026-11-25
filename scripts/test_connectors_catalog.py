@@ -58,7 +58,7 @@ ENTRY = {
             "remove": ["client remove sample"],
         }
     },
-    "verified": {"status": "passed"},
+    "verified": {"status": "passed", "date": "2026-11-25", "clients": {"client": "1.0.0"}},
 }
 
 
@@ -159,6 +159,10 @@ class TestConnectorsCatalog(unittest.TestCase):
             self.assertEqual(cat.main(["--check", "--dir", str(self.dir)]), 0)
             self.assertEqual(cat.main(["--check", "--strict", "--dir", str(self.dir)]), 1)
         self.assert_error(self.write([self.entry(verified={"status": "failed"})]), "last check failed")
+
+    def test_a_pass_names_its_date_and_every_client_version(self) -> None:
+        self.assert_error(self.write([self.entry(verified__date=None)]), "verified.date")
+        self.assert_error(self.write([self.entry(verified__clients={})]), "no version for client")
 
     def test_a_broken_catalog_is_an_error_not_a_crash(self) -> None:
         (self.dir / "catalog.json").write_text("{not json", encoding="utf-8")

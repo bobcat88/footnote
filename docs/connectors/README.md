@@ -10,7 +10,7 @@ secret mechanism, never from this catalog.
 
 | Connector | What it gives an agent | Version | Clients | Verified |
 |---|---|---|---|---|
-| [Filesystem, read-only](filesystem.md) | Read and search files in the folders you name; no writes | `2.4.0` | Claude Code, Codex | not yet |
+| [Filesystem, read-only](filesystem.md) | Read and search files in the folders you name; no writes | `2.4.0` | Claude Code, Codex | 2026-11-25 |
 
 The same entries, for tools, are in [`catalog.json`](catalog.json). `python scripts/connectors_catalog.py --check`
 validates it.
