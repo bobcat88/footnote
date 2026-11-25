@@ -3071,7 +3071,7 @@ fn hook_decision(event: &Value, agent: &str, tool: &str) -> (HookDecision, Optio
     #[cfg(feature = "code")]
     if tool == "Read" && agent != "antigravity" {
         return (
-            outline_instead(event)
+            outline_instead(event, agent)
                 .or_else(|| crate::read_cap::cap_instead(event))
                 .map_or(Pass("not-covered"), |reason| {
                     Rewrite(json!({"hookSpecificOutput": {
@@ -3083,18 +3083,64 @@ fn hook_decision(event: &Value, agent: &str, tool: &str) -> (HookDecision, Optio
             None,
         );
     }
+    if agent == "antigravity" {
+        if is_agy_read_tool(tool) {
+            let Some(input) = tool_input_object(event) else {
+                return (Pass("not-covered"), None);
+            };
+            #[cfg(feature = "code")]
+            if let Some(reason) =
+                outline_instead(event, agent).or_else(|| crate::read_cap::cap_instead(event))
+            {
+                return (
+                    Rewrite(json!({
+                        "decision": "deny",
+                        "reason": reason,
+                    })),
+                    None,
+                );
+            }
+            if let Some(reason) = agy_reread_check_and_record(event, input) {
+                return (
+                    Rewrite(json!({
+                        "decision": "deny",
+                        "reason": reason,
+                    })),
+                    None,
+                );
+            }
+            return (Pass("not-covered"), None);
+        }
+        if is_agy_edit_tool(tool) {
+            if let Some(input) = tool_input_object(event) {
+                agy_reread_invalidate(event, input);
+            }
+            return (Pass("not-covered"), None);
+        }
+        #[cfg(feature = "code")]
+        if tool.eq_ignore_ascii_case("grep_search") {
+            if let Some(reason) = agy_grep_guidance(event) {
+                return (
+                    Rewrite(json!({
+                        "decision": "allow",
+                        "reason": reason,
+                    })),
+                    None,
+                );
+            }
+            return (Pass("not-covered"), None);
+        }
+    }
     if !SHELL_TOOLS
         .iter()
         .any(|name| tool.eq_ignore_ascii_case(name))
     {
         return (Pass("not-covered"), None);
     }
-    let Some(input) = event
-        .get("tool_input")
-        .or_else(|| event.get("toolInput"))
-        .or_else(|| event.get("toolCall").and_then(|tc| tc.get("args")))
-        .and_then(Value::as_object)
-    else {
+    if agent == "antigravity" {
+        agy_reread_note_step(event);
+    }
+    let Some(input) = tool_input_object(event) else {
         return (Error("missing-input"), None);
     };
     let (cmd_key, cmd_str) = if let Some(s) = input.get("command").and_then(Value::as_str) {
@@ -3205,31 +3251,435 @@ const OUTLINE_LINES: usize = 500;
 /// Most outline entries listed; past it the agent still has offset and limit.
 #[cfg(feature = "code")]
 const OUTLINE_MAX: usize = 150;
+/// Active step window for the Antigravity unchanged whole-file re-read guard (#569).
+const AGY_REREAD_WINDOW_STEPS: u64 = 20;
+/// Files larger than this are skipped by the re-read hash cache so the hook stays sub-millisecond.
+const AGY_REREAD_MAX_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum cached file fingerprints retained per conversation.
+const AGY_REREAD_MAX_ENTRIES: usize = 128;
+/// Maximum conversation cache files retained under `<state>/lean-read-cache/`.
+const AGY_REREAD_MAX_CONVS: usize = 64;
+/// Expire idle conversation read caches after 24 hours.
+const AGY_REREAD_TTL_SECS: u64 = 24 * 3600;
 
-/// Graph-first reads (#240): a whole-file Claude Code `Read` of a large file the code graph indexed gets the file's outline
-/// instead, so the agent reads only the part it needs. Anything else (a slice, a small or unindexed file) passes through.
-#[cfg(feature = "code")]
-fn outline_instead(event: &Value) -> Option<String> {
-    let input = event["tool_input"].as_object()?;
-    if input.contains_key("offset") || input.contains_key("limit") {
+/// Extensions handled natively as binary/media by `Read` / `read_file` (never outline-blocked or re-read-blocked).
+const EXEMPT_READ_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg", "pdf", "ipynb", "mp4", "webm", "mov",
+    "mp3", "wav", "ogg", "flac", "zip", "gz", "tar", "wasm", "exe", "dll", "so", "dylib", "db",
+    "sqlite", "sqlite3", "bin",
+];
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct AgyReadCache {
+    last_step: u64,
+    entries: BTreeMap<String, AgyReadEntry>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct AgyReadEntry {
+    step: u64,
+    size: u64,
+    mtime_ns: u64,
+    content_hash: String,
+}
+
+fn tool_input_object(event: &Value) -> Option<&serde_json::Map<String, Value>> {
+    event
+        .get("tool_input")
+        .or_else(|| event.get("toolInput"))
+        .or_else(|| event.get("toolCall").and_then(|tc| tc.get("args")))
+        .and_then(Value::as_object)
+}
+
+fn event_cwd(event: &Value) -> Option<&Path> {
+    ["cwd", "workspaceRoot"]
+        .into_iter()
+        .filter_map(|k| event[k].as_str())
+        .find(|s| !s.is_empty())
+        .or_else(|| {
+            event["workspacePaths"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .map(Path::new)
+}
+
+fn is_agy_read_tool(tool: &str) -> bool {
+    tool.eq_ignore_ascii_case("read_file") || tool.eq_ignore_ascii_case("view_file")
+}
+
+fn is_agy_edit_tool(tool: &str) -> bool {
+    matches!(
+        tool.to_ascii_lowercase().as_str(),
+        "edit_file"
+            | "write_file"
+            | "multi_edit"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+    )
+}
+
+fn has_slice_args(input: &serde_json::Map<String, Value>) -> bool {
+    [
+        "offset",
+        "limit",
+        "StartLine",
+        "EndLine",
+        "ByteOffset",
+        "start_line",
+        "end_line",
+    ]
+    .iter()
+    .any(|k| input.get(*k).is_some_and(|v| !v.is_null()))
+}
+
+fn extract_path_arg(
+    event: &Value,
+    input: &serde_json::Map<String, Value>,
+    keys: &[&str],
+) -> Option<(String, PathBuf)> {
+    let raw = keys
+        .iter()
+        .filter_map(|k| input.get(*k).and_then(Value::as_str))
+        .find(|s| !s.is_empty())?;
+    let p = Path::new(raw);
+    let resolved = if p.is_relative()
+        && let Some(cwd) = event_cwd(event)
+    {
+        cwd.join(p)
+    } else {
+        p.to_path_buf()
+    };
+    Some((raw.to_string(), resolved))
+}
+
+fn is_exempt_read_extension(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    EXEMPT_READ_EXTENSIONS.contains(&ext.as_str())
+}
+
+fn conversation_key(event: &Value) -> Option<&str> {
+    ["conversationId", "sessionId", "session_id"]
+        .iter()
+        .filter_map(|k| event[*k].as_str())
+        .find(|s| !s.is_empty())
+}
+
+fn canonical_path_hash(path: &Path) -> Option<String> {
+    let canon = fs::canonicalize(path).ok().or_else(|| {
+        let parent = fs::canonicalize(path.parent()?).ok()?;
+        Some(parent.join(path.file_name()?))
+    })?;
+    let normalized = canon.to_string_lossy().replace('\\', "/");
+    #[cfg(windows)]
+    let normalized = normalized.to_ascii_lowercase();
+    Some(footnote_core::hash(normalized.as_bytes()))
+}
+
+fn reread_cache_file(state: &Path, conv_id: &str) -> PathBuf {
+    let conv_hash = footnote_core::hash(conv_id.as_bytes());
+    state
+        .join("lean-read-cache")
+        .join(format!("{}.json", &conv_hash[..16]))
+}
+
+fn load_reread_cache(path: &Path) -> AgyReadCache {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_reread_cache(dir: &Path, path: &Path, cache: &mut AgyReadCache) {
+    if cache.entries.len() > AGY_REREAD_MAX_ENTRIES {
+        let mut by_step: Vec<(u64, String)> = cache
+            .entries
+            .iter()
+            .map(|(k, v)| (v.step, k.clone()))
+            .collect();
+        by_step.sort_by_key(|(step, _)| *step);
+        let drop_n = cache.entries.len().saturating_sub(AGY_REREAD_MAX_ENTRIES);
+        for (_, key) in by_step.into_iter().take(drop_n) {
+            cache.entries.remove(&key);
+        }
+    }
+    if crate::state::ensure_private_dir(dir).is_err() {
+        return;
+    }
+    let Ok(body) = serde_json::to_string(cache) else {
+        return;
+    };
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));
+    if fs::write(&tmp, body).is_ok() {
+        if fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        } else {
+            prune_reread_cache_dir(dir);
+        }
+    }
+}
+
+fn prune_reread_cache_dir(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let ttl = Duration::from_secs(AGY_REREAD_TTL_SECS);
+    let mut kept: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .unwrap_or(UNIX_EPOCH);
+        if now.duration_since(mtime).unwrap_or_default() > ttl {
+            let _ = fs::remove_file(&p);
+        } else {
+            kept.push((mtime, p));
+        }
+    }
+    if kept.len() > AGY_REREAD_MAX_CONVS {
+        kept.sort_by_key(|(mtime, _)| *mtime);
+        let drop_n = kept.len().saturating_sub(AGY_REREAD_MAX_CONVS);
+        for (_, p) in kept.into_iter().take(drop_n) {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+/// Unchanged whole-file re-read guard for Antigravity (#569).
+///
+/// Denies an identical full-file repeat read within `AGY_REREAD_WINDOW_STEPS` when `(canonical_path, size, mtime, sha256)`
+/// matches the last full read in the same conversation. Always fails open on slices, images/binaries, edits, file changes,
+/// expired step windows, missing metadata, or I/O errors.
+fn agy_reread_check_and_record(
+    event: &Value,
+    input: &serde_json::Map<String, Value>,
+) -> Option<String> {
+    if has_slice_args(input) {
         return None;
     }
-    let file = Path::new(input.get("file_path")?.as_str()?);
-    let lines = fs::read(file).ok()?.iter().filter(|&&b| b == b'\n').count();
+    let conv_id = conversation_key(event)?;
+    let (display_path, file) =
+        extract_path_arg(event, input, &["Path", "path", "file_path", "AbsolutePath"])?;
+    if is_exempt_read_extension(&file) {
+        return None;
+    }
+    let meta = fs::metadata(&file).ok().filter(fs::Metadata::is_file)?;
+    let size = meta.len();
+    if size > AGY_REREAD_MAX_BYTES {
+        return None;
+    }
+    let mtime_ns = u64::try_from(
+        meta.modified()
+            .ok()?
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_nanos(),
+    )
+    .ok()?;
+    let bytes = fs::read(&file).ok()?;
+    if bytes[..bytes.len().min(8192)].contains(&0) {
+        return None;
+    }
+    let content_hash = footnote_core::hash(&bytes);
+    let path_key = canonical_path_hash(&file)?;
+    let state = crate::state::state_dir().ok()?;
+    let cache_path = reread_cache_file(&state, conv_id);
+    let cache_dir = cache_path.parent()?;
+    let mut cache = load_reread_cache(&cache_path);
+    let current_step = event["stepIdx"]
+        .as_u64()
+        .unwrap_or_else(|| cache.last_step.saturating_add(1));
+
+    if let Some(prev) = cache.entries.get(&path_key)
+        && prev.size == size
+        && prev.mtime_ns == mtime_ns
+        && prev.content_hash == content_hash
+        && current_step >= prev.step
+        && current_step - prev.step <= AGY_REREAD_WINDOW_STEPS
+    {
+        let prev_step = prev.step;
+        cache.last_step = cache.last_step.max(current_step);
+        save_reread_cache(cache_dir, &cache_path, &mut cache);
+        return Some(format!(
+            "{display_path} is unchanged since step {prev_step} (same size and content hash). \
+             Reuse the earlier read from context, or pass StartLine and EndLine for a specific range."
+        ));
+    }
+
+    cache.last_step = cache.last_step.max(current_step);
+    cache.entries.insert(
+        path_key,
+        AgyReadEntry {
+            step: current_step,
+            size,
+            mtime_ns,
+            content_hash,
+        },
+    );
+    save_reread_cache(cache_dir, &cache_path, &mut cache);
+    None
+}
+
+/// Immediately invalidate a file's cached read fingerprint when Antigravity edits or writes it (#569).
+fn agy_reread_invalidate(event: &Value, input: &serde_json::Map<String, Value>) {
+    let Some(conv_id) = conversation_key(event) else {
+        return;
+    };
+    let Some((_, file)) = extract_path_arg(
+        event,
+        input,
+        &["Path", "path", "TargetFile", "file_path", "AbsolutePath"],
+    ) else {
+        return;
+    };
+    let Some(path_key) = canonical_path_hash(&file) else {
+        return;
+    };
+    let Ok(state) = crate::state::state_dir() else {
+        return;
+    };
+    let cache_path = reread_cache_file(&state, conv_id);
+    if !cache_path.exists() {
+        return;
+    }
+    let Some(cache_dir) = cache_path.parent() else {
+        return;
+    };
+    let mut cache = load_reread_cache(&cache_path);
+    let removed = cache.entries.remove(&path_key).is_some();
+    if let Some(step) = event["stepIdx"].as_u64() {
+        cache.last_step = cache.last_step.max(step);
+    }
+    if removed {
+        save_reread_cache(cache_dir, &cache_path, &mut cache);
+    }
+}
+
+/// Advance the fallback step counter on intervening Antigravity tool calls when `stepIdx` is omitted.
+fn agy_reread_note_step(event: &Value) {
+    if event["stepIdx"].as_u64().is_some() {
+        return;
+    }
+    let Some(conv_id) = conversation_key(event) else {
+        return;
+    };
+    let Ok(state) = crate::state::state_dir() else {
+        return;
+    };
+    let cache_path = reread_cache_file(&state, conv_id);
+    if !cache_path.exists() {
+        return;
+    }
+    let Some(cache_dir) = cache_path.parent() else {
+        return;
+    };
+    let mut cache = load_reread_cache(&cache_path);
+    cache.last_step = cache.last_step.saturating_add(1);
+    save_reread_cache(cache_dir, &cache_path, &mut cache);
+}
+
+#[cfg(feature = "code")]
+fn candidate_workspace_roots(event: &Value) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push = |p: &Path| {
+        if !roots.iter().any(|existing| existing == p) {
+            roots.push(p.to_path_buf());
+        }
+    };
+    for key in ["cwd", "workspaceRoot"] {
+        if let Some(s) = event[key].as_str().filter(|s| !s.is_empty()) {
+            push(Path::new(s));
+        }
+    }
+    if let Some(arr) = event["workspacePaths"].as_array() {
+        for item in arr {
+            if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
+                push(Path::new(s));
+            }
+        }
+    }
+    roots
+}
+
+#[cfg(feature = "code")]
+fn find_indexed_root_for_file(event: &Value, file: &Path) -> Option<(PathBuf, String)> {
+    let canon_file = fs::canonicalize(file).ok()?;
+    for root in candidate_workspace_roots(event) {
+        if let Ok(canon_root) = fs::canonicalize(&root)
+            && let Ok(rel) = canon_file.strip_prefix(&canon_root)
+            && let Ok(db) = crate::app::code_db(&root)
+            && db.exists()
+        {
+            return Some((db, rel.to_string_lossy().replace('\\', "/")));
+        }
+    }
+    let mut cur = canon_file.parent();
+    for _ in 0..8 {
+        let Some(dir) = cur else { break };
+        if let Ok(db) = crate::app::code_db(dir)
+            && db.exists()
+            && let Ok(rel) = canon_file.strip_prefix(dir)
+        {
+            return Some((db, rel.to_string_lossy().replace('\\', "/")));
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+#[cfg(feature = "code")]
+fn agy_grep_guidance(event: &Value) -> Option<String> {
+    let has_index = candidate_workspace_roots(event)
+        .into_iter()
+        .any(|root| crate::app::code_db(&root).is_ok_and(|db| db.exists()));
+    has_index.then(|| {
+        "Footnote Code index is available for this workspace; prefer `footnote_code` (op: \"symbol\" / \"read\") \
+         or `footnote grep` for symbol-aware matches."
+            .to_string()
+    })
+}
+
+/// Graph-first reads (#240, #65): a whole-file Claude Code `Read` or Antigravity `read_file`/`view_file` of a large file
+/// the code graph indexed gets the file's outline instead, so the agent reads only the part it needs. Anything else
+/// (a slice, a small or unindexed file) passes through.
+#[cfg(feature = "code")]
+fn outline_instead(event: &Value, agent: &str) -> Option<String> {
+    let input = tool_input_object(event)?;
+    if has_slice_args(input) {
+        return None;
+    }
+    let (_, file) = extract_path_arg(event, input, &["file_path", "Path", "path", "AbsolutePath"])?;
+    if is_exempt_read_extension(&file) {
+        return None;
+    }
+    let meta = fs::metadata(&file).ok().filter(fs::Metadata::is_file)?;
+    if meta.len() > AGY_REREAD_MAX_BYTES {
+        return None;
+    }
+    let lines = fs::read(&file)
+        .ok()?
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count();
     if lines < OUTLINE_LINES {
         return None;
     }
-    // shortcut: the graph is found from the session's cwd only, so a session started in a subfolder of the indexed root
-    // gets no outline; walk up to the indexed root if that shows up in the paired benchmark.
-    let root = Path::new(event["cwd"].as_str()?);
-    let rel = file
-        .canonicalize()
-        .ok()?
-        .strip_prefix(root.canonicalize().ok()?)
-        .ok()?
-        .to_string_lossy()
-        .replace('\\', "/");
-    let db = crate::app::code_db(root).ok().filter(|d| d.exists())?;
+    let (db, rel) = find_indexed_root_for_file(event, &file)?;
     let v = footnote_code::outline(&db, &rel).ok()?;
     let symbols = v["symbols"].as_array().filter(|s| !s.is_empty())?;
     let mut list: Vec<String> = symbols
@@ -3248,9 +3698,13 @@ fn outline_instead(event: &Value) -> Option<String> {
     if symbols.len() > OUTLINE_MAX {
         list.push(format!("... {} more", symbols.len() - OUTLINE_MAX));
     }
+    let hint = if agent == "antigravity" {
+        "Read it again with StartLine and EndLine for the part you need (e.g. StartLine: 1, EndLine: 200)."
+    } else {
+        "Read it again with offset and limit for the part you need (limit 2000 reads it whole)."
+    };
     Some(format!(
-        "{rel} has {lines} lines, so Footnote gives its outline first (lines, kind, name):\n{}\n\
-         Read it again with offset and limit for the part you need (limit 2000 reads it whole).",
+        "{rel} has {lines} lines, so Footnote gives its outline first (lines, kind, name):\n{}\n{hint}",
         list.join("\n")
     ))
 }
@@ -3345,7 +3799,14 @@ fn log_hook_decision(
     let tool = SHELL_TOOLS
         .iter()
         .copied()
-        .chain(["read"])
+        .chain([
+            "read",
+            "read_file",
+            "view_file",
+            "edit_file",
+            "write_file",
+            "grep_search",
+        ])
         .find(|known| tool.eq_ignore_ascii_case(known))
         .unwrap_or("other");
     let (decision, reason) = match decision {
