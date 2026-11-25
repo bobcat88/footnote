@@ -452,6 +452,8 @@ const corpora = { corpora: [
   { path: "C:/Users/sample/AppData/Local/footnote/docs/rust-perf-book/latest.db", exists: true },
   { path: "C:/Users/sample/AppData/Local/footnote/docs/jiff-guide/1.0.db", exists: true },
   { path: "C:/Users/sample/.t3/worktrees/footnote/wt-1/bench/work/run-1/ens/k.db", exists: false },
+  // On a drive or share that is away: the engine cannot tell, so it is shown as unreadable and kept by the clear.
+  { path: "Z:/library/specs.db", exists: null },
   { path: "E:/old/handbook.db", exists: false }] };
 
 const docsList = { docs: [

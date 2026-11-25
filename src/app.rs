@@ -1171,7 +1171,8 @@ enum CorporaAction {
     Prune {
         #[arg(long)]
         dry_run: bool,
-        /// Remove only entries whose database file is missing on disk.
+        /// Remove only entries whose database file is missing on disk. An entry that cannot be checked (no permission, its
+        /// drive or share not answering) is kept and counted as `unchecked`.
         #[arg(long)]
         missing: bool,
     },
@@ -2777,7 +2778,13 @@ pub fn run() {
     let raw_stdout = serving
         || matches!(cli.command, Action::Grep { json: false, .. })
         || matches!(&cli.command, Action::Pack { format, .. } if format == "markdown");
-    let vectors = matches!(cli.command, Action::Embed { .. }); // bulk output by design: no response cap
+    // No response cap for bulk output by design (`embed`), nor for the inventories the launcher shows whole: a Library
+    // with thousands of stale corpora must still list them, so they can be cleared (#122). `corpora prune` cuts its own
+    // list of paths.
+    let uncapped = matches!(
+        cli.command,
+        Action::Embed { .. } | Action::Status | Action::Corpora { .. }
+    );
     crate::metrics::started!(format!("cli.{}", action_name(&cli.command)));
     match crate::metrics::timed!(format!("cli.{}", action_name(&cli.command)), execute(cli)) {
         Ok(v) => {
@@ -2785,7 +2792,7 @@ pub fn run() {
                 return;
             }
             let encoded = v.to_string();
-            if encoded.len() > 256_000 && !vectors {
+            if encoded.len() > 256_000 && !uncapped {
                 println!(
                     "{}",
                     json!({"error":"response exceeds 256k byte limit; narrow search"})

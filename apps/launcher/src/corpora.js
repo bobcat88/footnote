@@ -22,10 +22,19 @@ export function classifyImportFile(path) {
   return null;
 }
 
-/** Filter out doc-site databases already shown above, and count stale/missing registrations. */
+/** Filter out doc-site databases already shown above, and count the registrations known to be gone (`exists: false`).
+ * `exists: null` means the engine could not check (no permission, a drive or share away): `prune --missing` keeps those,
+ * so they are not counted. */
 export function partitionOwnCorpora(corporaList, docsList) {
   const docPaths = new Set((docsList ?? []).map((d) => sameCorpusPath(d?.db ?? "")));
   const own = (corporaList ?? []).filter((c) => !docPaths.has(sameCorpusPath(c?.path ?? "")));
-  const missingCount = own.filter((c) => !c.exists).length;
+  const missingCount = own.filter((c) => c?.exists === false).length;
   return { own, missingCount };
+}
+
+/** A row's state: on disk, missing (known to be gone), or unreadable (could not be checked). */
+export function corpusState(c) {
+  if (c?.exists === true) return { label: "On disk", tone: "" };
+  if (c?.exists === false) return { label: "Missing", tone: "warn" };
+  return { label: "Unreadable", tone: "idle", tip: "Could not be checked: no permission, or its drive or share is away. Clearing missing corpora keeps it." };
 }

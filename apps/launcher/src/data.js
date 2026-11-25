@@ -64,13 +64,16 @@ export function footnote(...args) {
     const hit = Object.entries(set).filter(([k]) => key === k || key.startsWith(k + " ")).sort((a, b) => b[0].length - a[0].length)[0];
     if (!hit) return Promise.reject(`no sample for: footnote ${key}`);
     const val = structuredClone(hit[1]);
+    // As the engine: only rows known to be gone (`exists: false`) are removed; rows it could not check (`null`) stay.
     if (args[0] === "corpora" && args[1] === "prune" && args[2] === "--missing") {
       mockPrunedMissing = true;
-      const missing = (set.corpora?.corpora ?? []).filter((c) => !c.exists).map((c) => c.path);
-      return Promise.resolve({ removed: missing, count: missing.length });
+      const rows = set.corpora?.corpora ?? [];
+      const missing = rows.filter((c) => c.exists === false).map((c) => c.path);
+      const unchecked = rows.filter((c) => c.exists == null).length;
+      return Promise.resolve({ removed: missing, count: missing.length, unchecked });
     }
     if (args[0] === "corpora" && args.length === 1 && Array.isArray(val?.corpora)) {
-      const base = mockPrunedMissing ? val.corpora.filter((c) => c.exists) : val.corpora;
+      const base = mockPrunedMissing ? val.corpora.filter((c) => c.exists !== false) : val.corpora;
       val.corpora = [...base, ...mockLibraryState.added.filter((a) => !base.some((b) => b.path === a.path))];
     }
     if (args[0] === "docs" && args[1] === "list" && Array.isArray(val?.docs)) {
