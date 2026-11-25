@@ -685,6 +685,41 @@ fn log_lean(tool: &str) {
         .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
 }
 
+/// Privacy-safe Lean C1 telemetry for `footnote_code` reads (#46): writes byte/token counts and
+/// mode metadata to `<state>/usage/lean.jsonl` (gated by `usage.lean_log`), never source text or paths.
+#[cfg(feature = "code")]
+fn log_lean_code(stats: &footnote_code::GraphReadStats) {
+    let Ok(state) = crate::state::state_dir() else {
+        return;
+    };
+    let on = footnote_core::config::product_settings(&state, "usage")
+        .map_or(true, |v| v["lean_log"].as_bool().unwrap_or(true));
+    if !on {
+        return;
+    }
+    let dir = state.join("usage");
+    let path = dir.join("lean.jsonl");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 512 * 1024) {
+        let _ = std::fs::rename(&path, path.with_extension("jsonl.old"));
+    }
+    let row = json!({
+        "t": footnote_core::audit::now_ms(),
+        "tool": "footnote_code",
+        "op": stats.op,
+        "mode": stats.mode,
+        "before": stats.baseline_bytes,
+        "after": stats.returned_bytes,
+        "before_tokens": stats.baseline_tokens_est(),
+        "after_tokens": stats.returned_tokens_est(),
+        "outline_first": stats.outline_first,
+        "fallback": stats.fallback,
+        "symbols": stats.symbols_returned,
+        "files": stats.files_touched,
+    });
+    let _ = std::fs::create_dir_all(&dir)
+        .and_then(|()| crate::state::append_line(&path, &row.to_string()));
+}
+
 fn tool_envelope(text: String, is_error: bool) -> Value {
     json!({"content":[{"type":"text","text":text}],"isError":is_error})
 }
@@ -1070,6 +1105,7 @@ fn dispatch(
                 "op",
                 &[
                     "symbol",
+                    "read",
                     "impact",
                     "outline",
                     "unresolved",
@@ -1111,8 +1147,33 @@ fn dispatch(
                 "stack" => crate::stack::run(&root, &[], false),
                 // Readiness score and open questions; read-only (answers are given with `footnote frame --set`).
                 "frame" => crate::frame::run(&root, &[], false),
-                // A file's definitions and line ranges, to read one of them instead of the whole file (#240).
-                "outline" => footnote_code::outline(&app::code_db(&root)?, need("a file path")?),
+                // Unified graph-first read (#46): symbol body+callers+callees in one call, outline-first for large files,
+                // guarded line slices (`path:start-end`), or clean fallback to normal Read/Grep/Glob.
+                "read" => {
+                    let opts = footnote_code::ReadOptions {
+                        limit: number("limit", 100, 30)?,
+                        ..footnote_code::ReadOptions::default()
+                    };
+                    let (v, stats) = footnote_code::graph_read(
+                        &app::code_db(&root)?,
+                        &root,
+                        need("a symbol, file path, or path:start-end slice")?,
+                        opts,
+                    )?;
+                    log_lean_code(&stats);
+                    Ok(v)
+                }
+                // A file's definitions and line ranges, to read one of them instead of the whole file (#46, #240).
+                "outline" => {
+                    let (v, stats) = footnote_code::outline_bounded(
+                        &app::code_db(&root)?,
+                        &root,
+                        need("a file path")?,
+                        number("limit", 200, 150)?,
+                    )?;
+                    log_lean_code(&stats);
+                    Ok(v)
+                }
                 // Calls in a file or function the graph could not link, with candidates to grep.
                 "unresolved" => footnote_code::unresolved(
                     &app::code_db(&root)?,
@@ -1133,12 +1194,36 @@ fn dispatch(
                         (false, true) => app::CodeView::Targeted,
                         (false, false) => app::CodeView::Full,
                     };
-                    app::code_lookup(
-                        &root,
-                        need("a symbol name")?,
-                        number("limit", 100, 30)?,
-                        view,
-                    )
+                    let body_mode = match view {
+                        app::CodeView::Full => footnote_code::BodyMode::None,
+                        app::CodeView::Body => footnote_code::BodyMode::Full,
+                        app::CodeView::Targeted => footnote_code::BodyMode::Preview,
+                    };
+                    let name = need("a symbol name")?;
+                    let opts = footnote_code::ReadOptions {
+                        limit: number("limit", 100, 30)?,
+                        body: body_mode,
+                        ..footnote_code::ReadOptions::default()
+                    };
+                    let (mut v, stats) =
+                        footnote_code::lookup_with_stats(&app::code_db(&root)?, &root, name, opts)?;
+                    log_lean_code(&stats);
+                    if view == app::CodeView::Targeted {
+                        v["expand"] = json!(
+                            "Read path:lines (1-based, inclusive). Repeat without targeted for full links and related context. Re-index stale files first."
+                        );
+                        return Ok(v);
+                    }
+                    if v["symbols"].as_array().is_some_and(|s| !s.is_empty()) {
+                        let files: Vec<String> = v["symbols"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|s| s["path"].as_str().map(String::from))
+                            .collect();
+                        v["related"] = crate::find::related(name, &files, 3);
+                    }
+                    Ok(v)
                 }
             }
         }
@@ -2679,14 +2764,14 @@ fn tool_definitions() -> Value {
     if let Some(list) = tools.as_array_mut() {
         list.push(json!({
             "name": "footnote_code",
-            "description": "Read-only code graph. op: symbol (defs, callers, callees), impact (callers to depth, tests, memories), outline (a file), unresolved (unlinked calls in a file/fn), map (blocks; target: one block), stack, frame (readiness).",
+            "description": "Read-only code graph. op: read (graph-first: symbol body+callers+callees, large-file outline, or path:a-b slice), symbol (defs, callers, callees), impact, outline (file), unresolved, map (blocks), stack, frame.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "op": {"type": "string", "enum": ["symbol", "impact", "outline", "unresolved", "map", "stack", "frame"], "default": "symbol"},
-                    "target": {"type": "string", "description": "Symbol, file, fn or block."},
-                    "body": {"type": "boolean", "description": "Include def source (<=150 lines)."},
-                    "targeted": {"type": "boolean", "description": "Opt-in definition previews and cross-file links for op=symbol, with spans for an expanded read. Separate from body."},
+                    "op": {"type": "string", "enum": ["symbol", "read", "impact", "outline", "unresolved", "map", "stack", "frame"], "default": "symbol"},
+                    "target": {"type": "string", "description": "Symbol, file, path:a-b slice, or block."},
+                    "body": {"type": "boolean", "description": "Include guarded def source (<=150 lines)."},
+                    "targeted": {"type": "boolean", "description": "Definition previews and cross-file links for op=symbol. Separate from body."},
                     "depth": {"type": "integer", "description": "map 1-5, impact 1-6"},
                     "root": {"type": "string", "description": "Project folder (default cwd)."},
                     "limit": {"type": "integer", "default": 30}

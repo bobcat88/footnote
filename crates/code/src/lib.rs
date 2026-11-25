@@ -2,8 +2,17 @@
 //! (`rust-analyzer scip` for Rust); Footnote keeps the project's definitions, references and who calls whom in one SQLite file.
 //! Every edge says how it was made (`origin`: `compiler` here); the tree-sitter pass for other languages comes later.
 pub mod deep;
+pub mod read;
 pub mod scip;
 mod ts;
+pub use read::{
+    BodyMode, BoundedSlice, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_BODY_LINES,
+    DEFAULT_OUTLINE_FIRST_LINES, DEFAULT_OUTLINE_LIMIT, GraphReadStats, GuardReason, GuardedFile,
+    MAX_SOURCE_FILE_BYTES, PairedComparisonReport, PairedTaskDelta, PreEditEventKind,
+    PreEditTracker, ReadOptions, ReadTarget, TaskMetrics, compare_paired, estimate_tokens,
+    graph_read, lookup_with_stats, normalize_rel_path, outline_bounded, parse_read_target,
+    parse_symbol_query, safe_read_source, slice_guarded_text,
+};
 pub use ts::{import_counts, imports};
 
 use anyhow::{Context, Result, bail};
@@ -37,7 +46,7 @@ CREATE TABLE outside(file_id INTEGER NOT NULL REFERENCES files(id), package TEXT
 
 /// How the graph's links were made: `compiler` (a precise indexer) or `resolved` (tree-sitter, through scopes and imports).
 /// Graphs built before the grade was stored are compiler graphs.
-fn origin(c: &Connection) -> Result<String> {
+pub(crate) fn origin(c: &Connection) -> Result<String> {
     Ok(
         c.query_row("SELECT value FROM meta WHERE key='origin'", [], |r| {
             r.get(0)
@@ -892,7 +901,7 @@ fn lookup_symbols(db: &Path, name: &str, limit: usize, targeted: bool) -> Result
 }
 
 /// Guessed callers of one symbol (the `guesses` table; empty when the graph was built without guesses or before they existed).
-fn edges_rule(c: &Connection, id: i64, limit: usize) -> Vec<Value> {
+pub(crate) fn edges_rule(c: &Connection, id: i64, limit: usize) -> Vec<Value> {
     let Ok(mut q) = c.prepare(
         "SELECT coalesce(s.name, ''), f.path, g.line, g.rule FROM guesses g JOIN files f ON f.id = g.file_id
          LEFT JOIN symbols s ON s.id = g.caller_id WHERE g.symbol_id = ?1 ORDER BY f.path, g.line LIMIT ?2",
