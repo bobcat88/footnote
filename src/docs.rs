@@ -764,7 +764,7 @@ fn embed_one(
     let mut cancelled = false;
     let r = (|| {
         let mut c = crate::app::open(db, true)?;
-        footnote_search::semantic::rebuild_while(&mut c, models, &mut |d, t| {
+        footnote_search::semantic::rebuild_while_in_state(&mut c, models, state, &mut |d, t| {
             total = t as u64;
             job.progress(d as u64, Some(total));
             let want = effort(state);
@@ -797,6 +797,11 @@ fn embed_one(
     job.finish(&r);
     crate::status::note_embed_device(state);
     let mut out = json!({"db": db, "ok": r.is_ok(), "device": footnote_search::device::used()});
+    if let Ok(ref rep) = r {
+        out["embedded"] = rep["embedded"].clone();
+        out["cache_hits"] = rep["cache_hits"].clone();
+        out["cache_misses"] = rep["cache_misses"].clone();
+    }
     if paused {
         out["paused"] = json!(true);
     }

@@ -278,3 +278,296 @@ Unique text about topic number {i} and its details."
     assert_eq!(count(&c, "SELECT count(*) FROM embeddings"), chunks);
     assert_eq!(row_state(&state), "ready");
 }
+
+#[test]
+fn global_embed_cache_reuses_unchanged_chunks_across_doc_versions_with_identical_rankings() {
+    let model_dir = std::env::var_os("FOOTNOTE_TEST_MODEL")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.join("manifest.json").is_file())
+        .or_else(|| support::model("minilm").then(|| std::path::PathBuf::from(MODEL)));
+    let Some(model_dir) = model_dir else {
+        return;
+    };
+    let model = model_dir.to_str().unwrap();
+
+    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let warm_state = t.path().join("warm-state");
+    let cold_state = t.path().join("cold-state");
+    let v1_dir = t.path().join("docs-v1");
+    let v2_dir = t.path().join("docs-v2");
+    fs::create_dir_all(&v1_dir).unwrap();
+    fs::create_dir_all(&v2_dir).unwrap();
+
+    // 20 pages in v1; v2 keeps 14 unchanged (70% overlap) and modifies 6.
+    for i in 0..20 {
+        let content = format!(
+            "# Guide {i}\n\nDetailed documentation for module {i} covering configuration, retries, and SQLite WAL safety.\n"
+        );
+        fs::write(v1_dir.join(format!("p{i:02}.md")), &content).unwrap();
+        if i < 14 {
+            fs::write(v2_dir.join(format!("p{i:02}.md")), &content).unwrap();
+        } else {
+            fs::write(
+                v2_dir.join(format!("p{i:02}.md")),
+                format!(
+                    "# Guide {i} v2\n\nUpdated version 2 API for module {i} with streaming pagination and async cancellation.\n"
+                ),
+            )
+            .unwrap();
+        }
+    }
+
+    // 1. Add and embed v1 in warm_state (populates global embed cache).
+    let v1_add = run(
+        &warm_state,
+        &[
+            "docs",
+            "add",
+            "--from",
+            v1_dir.to_str().unwrap(),
+            "--site",
+            "framework",
+            "--version",
+            "1.0",
+            "--no-embed",
+        ],
+    );
+    let v1_db = v1_add["db"].as_str().unwrap().to_string();
+    let v1_embed = run(
+        &warm_state,
+        &["docs", "embed", "--db", &v1_db, "--model", model],
+    );
+    assert_eq!(v1_embed["embedded"][0]["ok"], true, "{v1_embed}");
+    assert_eq!(v1_embed["embedded"][0]["embedded"], 20, "{v1_embed}");
+    assert_eq!(v1_embed["embedded"][0]["cache_hits"], 0, "{v1_embed}");
+
+    // 2. Add and embed v2 in the SAME warm_state: 14 unchanged chunks hit global cache, only 6 encoded.
+    let v2_add = run(
+        &warm_state,
+        &[
+            "docs",
+            "add",
+            "--from",
+            v2_dir.to_str().unwrap(),
+            "--site",
+            "framework",
+            "--version",
+            "2.0",
+            "--no-embed",
+        ],
+    );
+    let v2_warm_db = v2_add["db"].as_str().unwrap().to_string();
+    let v2_embed = run(
+        &warm_state,
+        &["docs", "embed", "--db", &v2_warm_db, "--model", model],
+    );
+    assert_eq!(v2_embed["embedded"][0]["ok"], true, "{v2_embed}");
+    assert_eq!(v2_embed["embedded"][0]["cache_hits"], 14, "{v2_embed}");
+    assert_eq!(v2_embed["embedded"][0]["cache_misses"], 6, "{v2_embed}");
+    assert_eq!(v2_embed["embedded"][0]["embedded"], 6, "{v2_embed}");
+
+    // 3. Build a cold reference of v2 in an isolated state dir with zero prior cache.
+    let v2_cold_add = run(
+        &cold_state,
+        &[
+            "docs",
+            "add",
+            "--from",
+            v2_dir.to_str().unwrap(),
+            "--site",
+            "framework",
+            "--version",
+            "2.0",
+            "--no-embed",
+        ],
+    );
+    let v2_cold_db = v2_cold_add["db"].as_str().unwrap().to_string();
+    let v2_cold_embed = run(
+        &cold_state,
+        &["docs", "embed", "--db", &v2_cold_db, "--model", model],
+    );
+    assert_eq!(
+        v2_cold_embed["embedded"][0]["embedded"], 20,
+        "{v2_cold_embed}"
+    );
+    assert_eq!(
+        v2_cold_embed["embedded"][0]["cache_hits"], 0,
+        "{v2_cold_embed}"
+    );
+
+    // 4. Verify identical hybrid search rankings & scores between cold compute and warm global cache.
+    for query in [
+        "SQLite WAL safety configuration",
+        "streaming pagination async cancellation",
+        "module 05 retries",
+    ] {
+        let cold_hit = run(
+            &cold_state,
+            &[
+                "--db",
+                &v2_cold_db,
+                "search",
+                query,
+                "--mode",
+                "hybrid",
+                "--model",
+                model,
+                "--limit",
+                "10",
+            ],
+        );
+        let warm_hit = run(
+            &warm_state,
+            &[
+                "--db",
+                &v2_warm_db,
+                "search",
+                query,
+                "--mode",
+                "hybrid",
+                "--model",
+                model,
+                "--limit",
+                "10",
+            ],
+        );
+        assert_eq!(cold_hit["mode"], "hybrid_cc");
+        assert_eq!(warm_hit["mode"], "hybrid_cc");
+        let cold_arr = cold_hit["results"].as_array().unwrap();
+        let warm_arr = warm_hit["results"].as_array().unwrap();
+        assert_eq!(cold_arr.len(), warm_arr.len(), "query={query:?}");
+        for (a, b) in cold_arr.iter().zip(warm_arr.iter()) {
+            assert_eq!(a["id"], b["id"], "query={query:?} rank mismatch");
+            assert_eq!(
+                a["dense_cosine"], b["dense_cosine"],
+                "query={query:?} dense_cosine must be bit-identical"
+            );
+            let fa = a["fusion_score"].as_f64().unwrap();
+            let fb = b["fusion_score"].as_f64().unwrap();
+            assert!(
+                (fa - fb).abs() < 1e-5,
+                "query={query:?} fusion_score drift: {fa} vs {fb}"
+            );
+        }
+    }
+}
+
+#[test]
+fn global_embed_cache_reuses_seeded_vectors_across_docs_add_without_external_model() {
+    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let state = t.path().join("state");
+    let v1_dir = t.path().join("docs-v1");
+    let v2_dir = t.path().join("docs-v2");
+    fs::create_dir_all(&v1_dir).unwrap();
+    fs::create_dir_all(&v2_dir).unwrap();
+    for i in 0..8 {
+        let body = format!("# Topic {i}\n\nShared documentation body for topic {i}.\n");
+        fs::write(v1_dir.join(format!("t{i}.md")), &body).unwrap();
+        fs::write(v2_dir.join(format!("t{i}.md")), &body).unwrap();
+    }
+
+    let v1 = run(
+        &state,
+        &[
+            "docs",
+            "add",
+            "--from",
+            v1_dir.to_str().unwrap(),
+            "--site",
+            "sample",
+            "--version",
+            "1",
+            "--no-embed",
+        ],
+    );
+    let v2 = run(
+        &state,
+        &[
+            "docs",
+            "add",
+            "--from",
+            v2_dir.to_str().unwrap(),
+            "--site",
+            "sample",
+            "--version",
+            "2",
+            "--no-embed",
+        ],
+    );
+
+    // Synthetic model with valid file hashes (dummy weights: any ONNX load would fail).
+    let model = t.path().join("synthetic-model");
+    fs::create_dir_all(&model).unwrap();
+    let onnx = b"not-real-onnx-bytes";
+    let tok = b"not-real-tokenizer-bytes";
+    fs::write(model.join("model.onnx"), onnx).unwrap();
+    fs::write(model.join("tokenizer.json"), tok).unwrap();
+    let manifest = json!({
+        "runtime": "onnx",
+        "dimension": 384,
+        "pooling": "mean",
+        "query_prefix": "",
+        "passage_prefix": "",
+        "max_length": 512,
+        "files": {
+            "model.onnx": {"sha256": footnote_core::hash(onnx)},
+            "tokenizer.json": {"sha256": footnote_core::hash(tok)},
+        }
+    });
+    fs::write(model.join("manifest.json"), manifest.to_string()).unwrap();
+    let (model_id, _) = footnote_search::semantic::identity(&model).unwrap();
+
+    // Seed global cache in `state` from v1's indexed chunks.
+    let c1 = rusqlite::Connection::open(v1["db"].as_str().unwrap()).unwrap();
+    let cache = footnote_search::embed_cache::EmbedCache::open_in_state(&state).unwrap();
+    let mut rows_stmt = c1
+        .prepare("SELECT heading, text FROM chunks ORDER BY id")
+        .unwrap();
+    let chunks: Vec<(String, String)> = rows_stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(chunks.len(), 8);
+
+    let mut sigs = Vec::new();
+    let mut blobs = Vec::new();
+    for (idx, (h, body)) in chunks.iter().enumerate() {
+        let mut vec = vec![0.0f64; 384];
+        vec[idx % 384] = 1.0;
+        sigs.push(footnote_search::semantic::chunk_vector_signature(h, body));
+        blobs.push(footnote_search::semantic::quantize_vector(&vec));
+    }
+    let pairs: Vec<(&str, &[u8])> = sigs
+        .iter()
+        .zip(&blobs)
+        .map(|(s, b)| (s.as_str(), b.as_slice()))
+        .collect();
+    cache
+        .put_batch(
+            &model_id,
+            footnote_search::semantic::embedding_recipe(),
+            384,
+            &pairs,
+        )
+        .unwrap();
+
+    // Rebuilding v2 in `state` reuses all 8 vectors from the global cache with zero inference.
+    let mut c2 = rusqlite::Connection::open(v2["db"].as_str().unwrap()).unwrap();
+    let report =
+        footnote_search::semantic::rebuild_in_state(&mut c2, std::slice::from_ref(&model), &state)
+            .unwrap();
+    assert_eq!(report["embedded"], 0, "{report}");
+    assert_eq!(report["cache_hits"], 8, "{report}");
+    assert_eq!(report["cache_misses"], 0, "{report}");
+    assert_eq!(report["models"][0]["reused"], 8, "{report}");
+    assert_eq!(
+        footnote_search::semantic::loaded_sessions(&model),
+        None,
+        "100% global cache hit must not allocate any encoder session"
+    );
+    let stored: i64 = c2
+        .query_row("SELECT count(*) FROM embeddings", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stored, 8);
+}

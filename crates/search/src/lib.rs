@@ -1,5 +1,6 @@
 //! Footnote's search engine: storage, keyword index (Tantivy), embeddings and fusion, records (ADR 0001).
 pub mod device;
+pub mod embed_cache;
 pub mod encoder;
 pub mod lexical;
 #[cfg(feature = "llama")]
