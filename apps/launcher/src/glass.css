@@ -16,7 +16,7 @@
 .lglass { backdrop-filter: blur(22px) saturate(1.5); }
 .side, .top { background: transparent; backdrop-filter: none; }
 @media (prefers-reduced-transparency: reduce) {
-  .lglass, .surface, .card, .feed, .menu, .tip, .lic-pop, .ent-showcase, .rail-kpi, .chart-tip, .usage-hero, .totals-strip {
+  .lglass, .surface, .card, .feed, .menu, .tip, .lic-pop, .ent-showcase, .rail-kpi, .chart-tip, .usage-hero, .totals-strip, .lean-card {
     backdrop-filter: none !important;
     background: var(--panel) !important;
   }
@@ -545,7 +545,7 @@ button.stat.embed-stat.warn:hover:not(:disabled) .g-play { translate: 0.65px 0; 
 .nav .item[aria-current="page"]:active { background: color-mix(in srgb, var(--acc) 20%, transparent); scale: 0.98; }
 
 /* Usage keeps its layout; its panels take the glass. */
-.usage-hero, .totals-strip { background: var(--obj-bg); border: 1px solid var(--obj-border); backdrop-filter: blur(22px) saturate(1.5);
+.usage-hero, .totals-strip, .lean-card { background: var(--obj-bg); border: 1px solid var(--obj-border); backdrop-filter: blur(22px) saturate(1.5);
   box-shadow: var(--obj-shadow); }
 
 @media (max-width: 1100px) {

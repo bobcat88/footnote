@@ -310,10 +310,23 @@ const rewrite = {
   gain: "Agents may change the skills you reuse to fit your projects: they get `footnote_skill_edit`, and after a skill's script fails they are asked once whether the skill itself was wrong. Worth it when the same skills come back session after session",
   cost: "Each change request costs one more agent turn, about as much as sending a third of the session's context once as fresh input (see `BENCHMARKS.md`). Later sessions read a changed skill again, and a change that does worse is rolled back. Changes to a skill's scripts wait for your review",
 };
-const options = (o = {}, gpu = {}) => ({ options: [{ key: "memory.enabled", value: true }, { ...rewrite, ...o },
+const leanRulesOpt = {
+  key: "memory.lean_rules", default: false, value: false, locked: false, reason: null, source: "default",
+  gain: "Injects Footnote's Lean B write-less rules (code ladder, never-cut list, diff-sized edits, prose level) once at SessionStart",
+  cost: "Adds ~500 tokens to the cached session prefix; opt-in and off by default (BENCHMARKS.md)",
+};
+const leanProseOpt = {
+  key: "memory.lean_prose", default: "full", value: "full", locked: false, reason: null, source: "default",
+  choices: ["off", "lite", "full", "ultra"],
+  gain: "Reply prose level when memory.lean_rules is on (off = code rules only; lite, full or ultra for chat replies; always off for docs, commits, PR bodies and user-facing text)",
+  cost: "Stronger compression shortens chat replies only (output is a small share of billed cost); never applied to durable text",
+};
+const options = (o = {}, gpu = {}, lean = {}) => ({ options: [{ key: "memory.enabled", value: true }, { ...rewrite, ...o },
   { key: "memory.resident", value: true, locked: false }, { key: "memory.idle_seconds", value: 1800, locked: false },
   { key: "library.embed_paused", value: false, locked: false }, { key: "library.embed_effort", value: "medium", locked: false, choices: ["low", "medium", "high"] }, { key: "library.auto_docs", value: true, locked: false },
   { key: "library.embed_gpu", default: false, value: false, locked: false, reason: null, source: "default", ...gpu },
+  { ...leanRulesOpt, ...(lean.rules ?? lean) },
+  { ...leanProseOpt, ...(lean.prose ?? {}) },
   { key: "launcher.quick_palette_hotkey", default: false, value: false, locked: false, reason: null, source: "default" }] });
 const history = "C:\\Users\\maya\\AppData\\Local\\footnote\\skills\\agent\\.history";
 const review = (skills_pending) => ({ pending: skills_pending.length ? [
@@ -523,17 +536,22 @@ export const fixtures = {
   // One product switched off and one left out of the build: the switch's two other states.
   off: {
     status: { ...status, products: { ...status.products, code: { built: false }, library: { built: true, enabled: false } } },
-    projects, activity, corpora, "docs list": docsList, "config set": {},
-    // A company policy forces skill rewriting and GPU embedding off: each switch shows the policy's reason instead.
+    projects, activity, usage, corpora, "docs list": docsList, "config set": {},
+    // A company policy forces skill rewriting, GPU embedding, and Lean B off: each control shows the policy's reason instead.
     options: options(
       { locked: true, source: "policy", reason: "agents may not write instructions for other agents on managed laptops" },
       { locked: true, source: "policy", reason: "managed laptops keep the GPU free" },
+      { locked: true, source: "policy", reason: "managed laptops keep experimental Lean B rules off" },
     ),
     "memory-review": review([]),
     "find --": { query: "zebra", products: [
       { product: "memory", state: "nothing_found", results: [] },
       { product: "library", state: "off", results: [] },
       { product: "code", state: "not_built", results: [] }] },
+  },
+  lean_error: {
+    ...{ status, projects, activity, usage, corpora, "docs list": docsList, options: options() },
+    "config set": { error: "could not save memory.json (permission denied)" },
   },
   empty: {
     status: {

@@ -1,7 +1,15 @@
 import { useEffect, useState } from "react";
-import { RefreshCw, ExternalLink } from "lucide-react";
+import { ExternalLink, Info, Lock, RefreshCw } from "lucide-react";
 import { footnote, mb, num, openSupport, shortDate } from "./data.js";
-import { Tabs, Tip } from "./ui.jsx";
+import {
+  LEAN_EXCLUSION_NOTE,
+  LEAN_TIERS,
+  leanCommandsForPictoClick,
+  leanCommandsForToggle,
+  leanView,
+  nextLeanTier,
+} from "./lean.js";
+import { Switch, Tabs, Tip, toast } from "./ui.jsx";
 
 const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 2 });
 const tokens = (n) =>
@@ -152,6 +160,226 @@ function DailyChart({ byDay, byDayAgent, agents, metric }) {
   );
 }
 
+const LEAN_BARS = [
+  { x: 1, y: 12, height: 5 },
+  { x: 6.5, y: 9, height: 8 },
+  { x: 12, y: 5, height: 12 },
+  { x: 17.5, y: 1, height: 16 },
+];
+
+function LeanEffortSvg({ activeBars, pulse = 0 }) {
+  return (
+    <svg viewBox="0 0 22 18" width="22" height="18" aria-hidden="true" className="lean-effort-svg">
+      <g key={pulse} className={pulse > 0 ? "is-pop" : undefined}>
+        {LEAN_BARS.map((bar, i) => (
+          <rect
+            key={bar.x}
+            x={bar.x}
+            y={bar.y}
+            width="3.5"
+            height={bar.height}
+            rx="1.5"
+            style={{ "--i": i }}
+            className={i < activeBars ? "lean-bar on" : "lean-bar off"}
+          />
+        ))}
+      </g>
+    </svg>
+  );
+}
+
+function LeanEffortPicto({ view, busy, pulse, onCycle }) {
+  const tip = view.enabled
+    ? `${view.tier.label} (${view.activeBars}/4) — ${view.tier.summary} Click to cycle.`
+    : "Off (0/4) — Click to enable Lean B at Full (default).";
+  const label = view.enabled
+    ? `Lean B effort: ${view.tier.label} (${view.activeBars} of 4). Click to cycle effort level.`
+    : "Lean B effort: Off (0 of 4). Click to enable Lean B at Full.";
+  const onKey = (e) => {
+    if (e.key === "ArrowRight" || e.key === "ArrowUp") {
+      e.preventDefault();
+      onCycle(1);
+    } else if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
+      e.preventDefault();
+      onCycle(-1);
+    }
+  };
+  return (
+    <Tip tip={tip}>
+      <button
+        type="button"
+        className={`lean-picto${view.enabled ? " on" : " off"}`}
+        disabled={busy}
+        aria-label={label}
+        onClick={() => onCycle(1)}
+        onKeyDown={onKey}
+      >
+        <LeanEffortSvg activeBars={view.activeBars} pulse={pulse} />
+      </button>
+    </Tip>
+  );
+}
+
+function LeanBCard() {
+  const [round, setRound] = useState(0);
+  const [optState, setOptState] = useState({ loading: true });
+  const [busy, setBusy] = useState(false);
+  const [pulse, setPulse] = useState(0);
+  const [saveError, setSaveError] = useState(null);
+  const [savedMsg, setSavedMsg] = useState(null);
+
+  useEffect(() => {
+    let live = true;
+    setOptState((s) => ({ ...s, loading: true, error: null }));
+    footnote("options").then(
+      (data) => live && setOptState({ loading: false, data }),
+      (error) => live && setOptState({ loading: false, error: String(error) }),
+    );
+    return () => { live = false; };
+  }, [round]);
+
+  if (optState.error) {
+    return (
+      <section className="usage-lean" aria-labelledby="lean-b-title">
+        <div className="lean-title-row">
+          <h2 id="lean-b-title" className="section">Footnote Lean B</h2>
+          <span className="lean-badge">Experimental</span>
+        </div>
+        <div className="lean-card sq">
+          <p className="small warn" role="alert">
+            {optState.error === "ENGINE_MISSING" ? "The Footnote engine was not found." : optState.error}
+          </p>
+          <div className="actions">
+            <button type="button" className="btn" onClick={() => setRound((r) => r + 1)}>Retry</button>
+          </div>
+        </div>
+      </section>
+    );
+  }
+
+  if (optState.loading && !optState.data) {
+    return (
+      <section className="usage-lean" aria-labelledby="lean-b-title">
+        <div className="lean-title-row">
+          <h2 id="lean-b-title" className="section">Footnote Lean B</h2>
+          <span className="lean-badge">Experimental</span>
+        </div>
+        <div className="lean-card sq" aria-busy="true">
+          <span className="sr-only" role="status">Reading Lean B settings…</span>
+          <span className="skel line w30" />
+          <span className="skel prose w70" />
+        </div>
+      </section>
+    );
+  }
+
+  const view = leanView(optState.data);
+  if (!view.supported) {
+    return (
+      <section className="usage-lean" aria-labelledby="lean-b-title">
+        <div className="lean-title-row">
+          <h2 id="lean-b-title" className="section">Footnote Lean B</h2>
+          <span className="lean-badge">Experimental</span>
+        </div>
+        <div className="lean-card sq">
+          <p className="small dimmed">Update Footnote to configure Lean B from the launcher.</p>
+        </div>
+      </section>
+    );
+  }
+
+  const runCommands = async (cmds, message) => {
+    setBusy(true);
+    setSaveError(null);
+    setPulse((p) => p + 1);
+    try {
+      for (const cmd of cmds) await footnote(...cmd);
+      setSavedMsg(message);
+      setRound((r) => r + 1);
+      toast(message);
+    } catch (e) {
+      setSavedMsg(null);
+      setSaveError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const onToggle = (next) => {
+    const shortTier = view.tier.label.replace(" (default)", "");
+    runCommands(
+      leanCommandsForToggle(next),
+      next ? `Lean B enabled (${shortTier} prose)` : "Lean B turned off",
+    );
+  };
+
+  const onPictoStep = (step = 1) => {
+    if (!view.enabled) {
+      const shortTier = view.tier.label.replace(" (default)", "");
+      return runCommands(leanCommandsForPictoClick(view, step), `Lean B enabled (${shortTier} prose)`);
+    }
+    const nextTier = nextLeanTier(view.prose, step);
+    const label = LEAN_TIERS.find((t) => t.value === nextTier)?.label ?? nextTier;
+    return runCommands(leanCommandsForPictoClick(view, step), `Lean B effort set to ${label}`);
+  };
+
+  return (
+    <section className="usage-lean" aria-labelledby="lean-b-title">
+      <div className="lean-title-row">
+        <h2 id="lean-b-title" className="section">Footnote Lean B</h2>
+        <Tip tip="Adds ~500 tokens at SessionStart. Opt-in by default; docs, commits, PRs, and user text are never compressed.">
+          <span className="lean-badge" tabIndex={0}>
+            <Info size={12} strokeWidth={1.9} aria-hidden="true" />
+            <span>Experimental</span>
+          </span>
+        </Tip>
+      </div>
+      <div className="lean-card sq">
+        <div className="lean-head">
+          <div className="lean-copy">
+            <div className="lean-heading">Write-less rules at session start</div>
+            <p className="small dimmed">{LEAN_EXCLUSION_NOTE}</p>
+          </div>
+          <div className="lean-controls">
+            {view.locked ? (
+              <span className="opt-lock" title={view.policyReason ?? "Locked by company policy"}>
+                <Lock size={12} strokeWidth={2} aria-hidden="true" />
+                <LeanEffortSvg activeBars={view.activeBars} pulse={0} />
+                <span>{view.stateLabel}, set by your company</span>
+              </span>
+            ) : (
+              <>
+                <Switch
+                  checked={view.enabled}
+                  disabled={busy}
+                  onChange={onToggle}
+                  label="Footnote Lean B write-less rules"
+                />
+                <LeanEffortPicto view={view} busy={busy} pulse={pulse} onCycle={onPictoStep} />
+              </>
+            )}
+          </div>
+        </div>
+        {view.locked && view.policyReason ? (
+          <p className="small warn">Your company&apos;s policy: {view.policyReason}</p>
+        ) : saveError ? (
+          <p className="small warn" role="alert">{saveError}</p>
+        ) : busy ? (
+          <p className="small dimmed" role="status" aria-live="polite">Saving…</p>
+        ) : savedMsg ? (
+          <p className="small ok" role="status" aria-live="polite">{savedMsg}</p>
+        ) : (
+          <p className="small dimmed">
+            {view.enabled
+              ? `${view.tier.label} · ${view.tier.summary} Adds ~500 tokens to the cached session prefix.`
+              : "Off by default. Turning on keeps reply prose at Full unless you pick another tier."}
+          </p>
+        )}
+      </div>
+    </section>
+  );
+}
+
 export default function Usage() {
   const [days, setDays] = useState(7);
   const [metric, setMetric] = useState("tokens"); // "tokens" | "cost"
@@ -225,9 +453,16 @@ export default function Usage() {
       </div>
 
       {state.error ? (
-        <p className="empty warn" role="alert">{state.error}</p>
+        <>
+          <p className="empty warn" role="alert">{state.error}</p>
+          <LeanBCard />
+        </>
       ) : !data ? (
-        <span className="skel" />
+        <div className="usage-loading" aria-busy="true">
+          <span className="sr-only" role="status">Reading usage…</span>
+          <span className="skel big" />
+          <LeanBCard />
+        </div>
       ) : (
         <>
           <section className="usage-hero sq">
@@ -274,6 +509,8 @@ export default function Usage() {
               </div>
             </div>
           </section>
+
+          <LeanBCard />
 
           <section className="usage-limits">
             <h2 className="section">Rate limits</h2>

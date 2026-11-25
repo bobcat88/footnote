@@ -119,7 +119,8 @@ fn allowed(args: &[String]) -> bool {
             | "memory.resident"
             | "library.embed_paused"
             | "library.auto_docs"
-            | "launcher.quick_palette_hotkey",
+            | "launcher.quick_palette_hotkey"
+            | "memory.lean_rules",
             "true" | "false",
         ] => true,
         ["config", "get", "launcher.quick_palette_hotkey"] => true,
@@ -128,6 +129,12 @@ fn allowed(args: &[String]) -> bool {
             "set",
             "library.embed_effort",
             "low" | "medium" | "high",
+        ] => true,
+        [
+            "config",
+            "set",
+            "memory.lean_prose",
+            "off" | "lite" | "full" | "ultra",
         ] => true,
         ["docs", "pause" | "resume"] => true,
         // Keep in memory (#555): how long the models stay loaded after the last recall, in whole seconds.
@@ -1891,6 +1898,15 @@ mod tests {
                 && !ok("config set memory.resident maybe")
                 && !ok("config set code.enabled maybe")
                 && !ok("config set code.enabled")
+                && ok("config set memory.lean_rules true")
+                && ok("config set memory.lean_rules false")
+                && !ok("config set memory.lean_rules maybe")
+                && ok("config set memory.lean_prose off")
+                && ok("config set memory.lean_prose lite")
+                && ok("config set memory.lean_prose full")
+                && ok("config set memory.lean_prose ultra")
+                && !ok("config set memory.lean_prose turbo")
+                && !ok("config set memory.lean_prose ")
         );
     }
 
