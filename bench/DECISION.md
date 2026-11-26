@@ -166,6 +166,20 @@ Written 2026-11-25, before implementing or running the Office/PDF extraction ben
 7. **Binary size budget:** New extraction crates must add `<= 2.0 MB` to the stripped release binary (`footnote.exe`).
 8. **PDF verdict rule:** **Adopt** pure-Rust PDF if it passes all gates above; **Hybrid** if it passes on simple text-layer PDFs while keeping `pypdfium2` + OCR for complex/scanned PDFs; **Defer** (keep `tools/extract.py` fallback, evaluate `pdfium-render` as a separate DLL option) if pure-Rust PDF fails the fidelity, French accent, or multi-column reading-order gate.
 
+## Pure-Rust BERT GEMM and Model2Vec static lookup rules (pre-registered 2026-11-26, #52)
+
+Written 2026-11-26, before executing or recording the Model2Vec retrieval and throughput spike. **Non-goal:** do not replace `ort` or Footnote's shipped default models (`bekko-a8m` + `gte-small`) unless every adoption gate below clears cleanly.
+
+1. **Pure-Rust BERT GEMM (zero-ORT) adoption gates:**
+   - **Parity:** Cosine similarity `>= 0.9999` against shipped ONNX Runtime `1.31` on both `gte-small` (int8) and `bekko-a8m` (zero texts below `0.9999`).
+   - **Speed:** Bulk indexing throughput `>= 0.75x` ONNX Runtime at 12 threads, and 2-thread single-query median latency `<= 1.25x` ONNX Runtime.
+   - **Footprint & license:** No release binary-size regression vs statically linked ONNX Runtime, and permissive MIT/Apache-2.0 crates passing `scripts/third_party.py --check`.
+2. **Model2Vec static lookup embeddings adoption gates:**
+   - **License, footprint & RAM:** MIT or Apache-2.0 weights and tokenizer; artifact footprint `<= 150 MB` and peak working-set RAM `<= 300 MiB`.
+   - **Determinism:** Bit-identical top-20 rankings across repeated runs.
+   - **Indexing speedup:** Bulk indexing throughput `>= 10x` the shipped ONNX Runtime pair (`bekko-a8m` + `gte-small`).
+   - **Retrieval quality:** Hybrid (`Model2Vec + Tantivy BM25`, Footnote's `POOL = 100`, `ALPHA = 0.55` z-score fusion) must beat Tantivy BM25 (`footnote_subword_v2`) by `>= +0.020` `nDCG@10` with a 10,000-resample 95% paired bootstrap confidence interval excluding zero on **both** English (`SciFact`, `NFCorpus`) and French (`Syntec`, `Alloprof`), without regressing any evaluated corpus below Tantivy BM25 (`Delta nDCG@10 >= 0.000`). If quality misses on either language while clearing the speed and footprint gates, **defer** default/bundled adoption (keep ONNX Runtime + shipped pair as default; only consider an explicit opt-in sparse/static tier if needed later).
+
 ## Log of changes to this file
 
 - 2026-11-11: created.
@@ -176,3 +190,5 @@ Written 2026-11-25, before implementing or running the Office/PDF extraction ben
 - 2026-11-12: added the storage engine bake-off and the no-new-database decision.
 - 2026-11-12: lexical engine decision revised after the scale test: Tantivy replaces FTS5 for ranking, SQLite stays the system of record.
 - 2026-11-25: pre-registered native Office and PDF extraction decision rules (#370).
+- 2026-11-26: pre-registered pure-Rust BERT GEMM and Model2Vec static lookup decision rules (#52).
+- 2026-11-26: #52 results recorded (ADR 0007, INF-33): neither pure-Rust BERT GEMM (`candle`, `tract`) nor `Model2Vec` clears quality/latency/footprint gates; ONNX Runtime 1.31 and shipped neural pair stay default.
