@@ -103,6 +103,7 @@ GUI hosts do not inherit the shell `PATH`.
   - Add a model to `FOOTNOTE_MODELS`, or run `docker compose run --rm footnote-net models install <name>`.
   - Choose with `docker exec footnote footnote models use <name> ...`. Your choice is kept: `docker compose up -d` selects the models of `FOOTNOTE_MODELS` only while none is selected.
   - The daemon picks up a new selection by itself. The previous models stay in memory until `docker compose restart footnote`.
+  - A model removed with `footnote models remove` comes back on the next `up` while it is still listed in `FOOTNOTE_MODELS`. Take it out of `.env` too.
 - **Path mapping:** agents on the host send host paths (`cwd`, `footnote_code` `root`).
   - `FOOTNOTE_PATH_MAP`, derived from `FOOTNOTE_WORKSPACES`, translates them (`C:\Users\<user>\repos\app` → `/workspaces/app`).
   - It matches whole path segments only, and refuses `..`.

@@ -38,8 +38,8 @@ x-hardened: &hardened
 services:
   footnote:
     <<: *hardened
-    # The one service that builds: the others run the same image.
-    build:
+    # `up` builds the image here; footnote-models runs the same image, footnote-net builds it too when it is run first.
+    build: &build
       context: .
       dockerfile: Dockerfile
     container_name: ${FOOTNOTE_CONTAINER_NAME:-footnote}
@@ -74,8 +74,8 @@ services:
   # Runs to completion on every `up`, before the daemon starts:
   # - installs the model files of FOOTNOTE_MODELS that are missing; once they are there, nothing is downloaded;
   # - selects these models only while no model is selected, so a later `footnote models use` stays your choice;
-  # - never blocks the daemon: if a download fails, recall stays lexical and `docker compose logs footnote-models`
-  #   says why.
+  # - never blocks the daemon: if a download fails or stalls (15 minutes at most), the daemon starts with the models
+  #   already there and `docker compose logs footnote-models` says why.
   # Unset FOOTNOTE_MODELS means the default pair; an empty value skips this service.
   # Outbound network only (default bridge, no published port) and no workspace mount.
   footnote-models:
@@ -87,8 +87,9 @@ services:
       - |
         set -- $$FOOTNOTE_MODELS
         [ "$$#" -eq 0 ] && exit 0
-        if ! out="$$(footnote models install "$$@" 2>&1)"; then
-          echo "footnote-models: could not install $$*, so the daemon starts with the models already there: $$out" >&2
+        # Bounded: the downloads have no timeout of their own, and a stalled network must not hold the daemon back.
+        if ! out="$$(timeout 900 footnote models install "$$@" 2>&1)"; then
+          echo "footnote-models: could not install $$*, so the daemon starts with the models already there: $${out:-timed out after 15 minutes}" >&2
           exit 0
         fi
         if grep -qs '"models"' /state/memory.json; then
@@ -107,6 +108,7 @@ services:
   # can reach the network sees no repository.
   footnote-net:
     <<: *hardened
+    build: *build
     profiles:
       - net
     volumes:

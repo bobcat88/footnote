@@ -3,8 +3,6 @@
 /flow/** text eol=lf
 # Shell scripts run under bash on every platform (Git Bash too): a CRLF checkout breaks them.
 *.sh text eol=lf
-# Copied to .env and read by Docker Compose: a CRLF copy would end the mount path with a carriage return.
-/.env.example text eol=lf
 # Log fixtures for the handle search tests: line numbers and byte counts are asserted.
 /tests/fixtures/lean-search/** text eol=lf
 # Frozen benchmark datasets: exact byte length and SHA-256 are pinned across platforms (#81).

@@ -15,8 +15,8 @@
 
     - -Agents limits the agents to register (claude, codex, antigravity, comma-separated); `none` registers nothing.
       Every detected agent is registered when it is left out. The entry for any other MCP host is printed at the end.
-    - The container name comes from -Container, else FOOTNOTE_CONTAINER_NAME in the environment, else in the .env
-      next to compose.yaml (the file Docker Compose reads), else `footnote`.
+    - The container name comes from -Container, else from Docker Compose (`docker compose config`: FOOTNOTE_CONTAINER_NAME
+      in the environment or in the .env next to compose.yaml), else `footnote`.
 
     - An existing entry is left as it is: a Footnote memory hook already there (this script's, or the native
       `footnote hook`) is not doubled. -Force replaces it, -Remove deletes only entries that invoke Footnote through
@@ -38,7 +38,8 @@
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts\docker-agents.ps1 -Agents claude,codex
 #>
-[CmdletBinding()]
+# No positional parameters: through `-File`, `-Agents claude, codex` would otherwise bind `codex` to -Container.
+[CmdletBinding(PositionalBinding = $false)]
 param(
     [string]$Container = '',
     [string]$HomeDir = $(if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }),
@@ -55,28 +56,24 @@ $ErrorActionPreference = 'Stop'
 $Name = 'footnote-memory'
 $Database = '/state/memory.db'
 
-# KEY's value in the .env next to compose.yaml, read like Docker Compose does for this simple case: the last
-# `KEY=value` line wins, quotes are stripped, a ` #` comment after an unquoted value is dropped. '' when absent.
-function Get-DotEnvValue([string]$Key) {
-    $file = Join-Path (Split-Path -Parent $PSScriptRoot) '.env'
-    $value = ''
-    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return $value }
-    foreach ($line in [IO.File]::ReadAllLines($file)) {
-        if ($line -notmatch "^\s*(?:export\s+)?$Key\s*=(.*)$") { continue }
-        $v = $Matches[1].Trim()
-        if ($v.Length -ge 2 -and ($v[0] -eq [char]'"' -or $v[0] -eq [char]"'") -and $v[$v.Length - 1] -eq $v[0]) {
-            $v = $v.Substring(1, $v.Length - 2)
-        } else {
-            $v = ($v -replace '\s+#.*$', '').Trim()
-        }
-        $value = $v
+# The container name Docker Compose itself uses (FOOTNOTE_CONTAINER_NAME from the environment or the .env next to
+# compose.yaml), read from `docker compose config`, so .env is parsed exactly as Compose parses it. '' when Compose
+# cannot answer (no .env with FOOTNOTE_WORKSPACES yet, or no Compose v2).
+function Get-ComposeContainerName {
+    $compose = Join-Path (Split-Path -Parent $PSScriptRoot) 'compose.yaml'
+    if (-not (Test-Path -LiteralPath $compose -PathType Leaf)) { return '' }
+    if (-not (Get-Command docker -CommandType Application -ErrorAction SilentlyContinue)) { return '' }
+    $saved = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { $lines = @(& docker compose -f $compose config 2>$null) } finally { $ErrorActionPreference = $saved }
+    foreach ($line in $lines) {
+        if ($line -match '^\s+container_name:\s*"?([A-Za-z0-9][A-Za-z0-9_.-]*)"?\s*$') { return $Matches[1] }
     }
-    return $value
+    return ''
 }
 
-if (-not $Container) { $Container = $env:FOOTNOTE_CONTAINER_NAME }
-if (-not $Container) { $Container = Get-DotEnvValue 'FOOTNOTE_CONTAINER_NAME' }
-if (-not $Container) { $Container = 'footnote' }
+if (-not $Container) { $Container = Get-ComposeContainerName }
+if (-not $Container) { $Container = if ($env:FOOTNOTE_CONTAINER_NAME) { $env:FOOTNOTE_CONTAINER_NAME } else { 'footnote' } }
 
 $knownAgents = @('claude', 'codex', 'antigravity')
 $wanted = @($Agents -split '[,\s]+' | Where-Object { $_ } | ForEach-Object { $_.ToLowerInvariant() })

@@ -8,8 +8,8 @@
 # The hooks are the ones `footnote install --memory` writes on a host (same files, events and timeouts).
 # - --agents limits the agents to register (claude, codex, antigravity, comma-separated); `none` registers nothing.
 #   Every detected agent is registered when it is left out. The entry for any other MCP host is printed at the end.
-# - The container name comes from --container, else FOOTNOTE_CONTAINER_NAME in the environment, else in the .env next
-#   to compose.yaml (the file Docker Compose reads), else `footnote`.
+# - The container name comes from --container, else from Docker Compose (`docker compose config`: FOOTNOTE_CONTAINER_NAME
+#   in the environment or in the .env next to compose.yaml), else `footnote`.
 # - An existing entry is left as it is; a Footnote memory hook already there is not doubled. --force replaces it,
 #   --remove deletes only entries that invoke Footnote through Docker (native footnote entries are left alone).
 # - Claude Code's MCP server goes through `claude mcp add --scope user` (~/.claude.json is never edited here); its hooks
@@ -22,26 +22,15 @@
 # Usage: scripts/docker-agents.sh [--container NAME] [--agents LIST] [--home DIR] [--dry-run] [--force] [--remove]
 set -euo pipefail
 
-# KEY's value in the .env next to compose.yaml, read like Docker Compose does for this simple case: the last
-# `KEY=value` line wins, quotes are stripped, a ` #` comment after an unquoted value is dropped. Empty when absent.
-dotenv_value() {
-  local file key="$1" line v value=""
-  file="$(cd "$(dirname "$0")/.." && pwd)/.env"
-  [ -f "${file}" ] || return 0
-  while IFS= read -r line || [ -n "${line}" ]; do
-    line="${line%$'\r'}"
-    [[ "${line}" =~ ^[[:space:]]*(export[[:space:]]+)?${key}[[:space:]]*=(.*)$ ]] || continue
-    v="${BASH_REMATCH[2]}"
-    v="${v#"${v%%[![:space:]]*}"}"
-    v="${v%"${v##*[![:space:]]}"}"
-    if [[ "${v}" =~ ^\"(.*)\"$ ]] || [[ "${v}" =~ ^\'(.*)\'$ ]]; then
-      v="${BASH_REMATCH[1]}"
-    else
-      v="$(printf '%s' "${v}" | sed -E 's/[[:space:]]+#.*$//')"
-    fi
-    value="${v}"
-  done < "${file}"
-  printf '%s' "${value}"
+# The container name Docker Compose itself uses (FOOTNOTE_CONTAINER_NAME from the environment or the .env next to
+# compose.yaml), read from `docker compose config`, so .env is parsed exactly as Compose parses it. Empty when Compose
+# cannot answer (no .env with FOOTNOTE_WORKSPACES yet, or no Compose v2).
+compose_container_name() {
+  local compose
+  compose="$(cd "$(dirname "$0")/.." && pwd)/compose.yaml"
+  [ -f "${compose}" ] && command -v docker >/dev/null 2>&1 || return 0
+  MSYS_NO_PATHCONV=1 docker compose -f "${compose}" config 2>/dev/null |
+    sed -n -E 's/^[[:space:]]+container_name:[[:space:]]*"?([A-Za-z0-9][A-Za-z0-9_.-]*)"?[[:space:]]*$/\1/p' | head -n 1
 }
 
 CONTAINER=""
@@ -68,9 +57,8 @@ while [ $# -gt 0 ]; do
 done
 
 die() { echo "docker-agents: $*" >&2; exit 1; }
-CONTAINER="${CONTAINER:-${FOOTNOTE_CONTAINER_NAME:-}}"
-CONTAINER="${CONTAINER:-$(dotenv_value FOOTNOTE_CONTAINER_NAME)}"
-CONTAINER="${CONTAINER:-footnote}"
+CONTAINER="${CONTAINER:-$(compose_container_name || true)}"
+CONTAINER="${CONTAINER:-${FOOTNOTE_CONTAINER_NAME:-footnote}}"
 WANTED=()
 IFS=', ' read -r -a WANTED <<< "${AGENTS}"
 for a in ${WANTED[@]+"${WANTED[@]}"}; do

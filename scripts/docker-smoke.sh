@@ -338,11 +338,19 @@ echo "${home_out}" | grep -q "skipped: --home cannot guarantee" || { echo "--hom
 
 # --agents none registers nothing, never calls claude, and prints the server entry for any other MCP host.
 calls_before="$(wc -l <"${stub_bin}/claude-calls.log" | tr -d ' ')"
-configs_before="$(cat "${codex_toml}" "${agents_home}/.claude/settings.json" | cksum)"
+agent_configs() {
+  cat "${codex_toml}" "${agents_home}/.codex/hooks.json" "${agents_home}/.claude/settings.json" \
+    "${agents_home}/.gemini/config/mcp_config.json" "${agents_home}/.gemini/config/hooks.json" 2>/dev/null | cksum
+}
+configs_before="$(agent_configs)"
 none_out="$(agents --agents none)"
 [ "${calls_before}" = "$(wc -l <"${stub_bin}/claude-calls.log" | tr -d ' ')" ] || { echo "--agents none called claude mcp" >&2; exit 1; }
-[ "${configs_before}" = "$(cat "${codex_toml}" "${agents_home}/.claude/settings.json" | cksum)" ] || {
-  echo "--agents none changed an agent configuration" >&2
+[ "${configs_before}" = "$(agent_configs)" ] || { echo "--agents none changed an agent configuration" >&2; exit 1; }
+# A filter on one agent leaves the others untouched, even with --force.
+others_before="$(cat "${agents_home}/.claude/settings.json" "${agents_home}/.gemini/config/hooks.json" | cksum)"
+agents --agents codex --force >/dev/null
+[ "${others_before}" = "$(cat "${agents_home}/.claude/settings.json" "${agents_home}/.gemini/config/hooks.json" | cksum)" ] || {
+  echo "--agents codex changed another agent's configuration" >&2
   exit 1
 }
 echo "${none_out}" | grep -qF "\"args\":[\"exec\",\"-i\",\"${DAEMON_NAME}\",\"footnote\",\"--db\",\"${DB_PATH}\",\"mcp\"]" || {
