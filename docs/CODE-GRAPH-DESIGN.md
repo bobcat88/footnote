@@ -466,3 +466,19 @@ malformed or oversized (over 512 MiB) index is reported in `upgrade` and the par
 a 30-minute timeout (`FOOTNOTE_CODE_INDEXER_TIMEOUT_SECS`) and capped output, and scip-python no longer fails on the Windows Store
 `python3` stub (#332: its folder is hidden from scip-python's PATH, so it falls back to `python`). Not covered: Rust crates in
 subfolders are not checked before the run, scip-java is read through `FOOTNOTE_CODE_SCIP`.
+
+## 13. Language-native impact tools evaluation (26 November 2026, #147)
+
+**Decision: SKIP all bespoke external impact/bug-targeting adapters; KEEP Footnote's existing two-tier stack** (`tree-sitter` zero-build default + opt-in `rust-analyzer scip` / `scip-python` / `scip-typescript` + `FOOTNOTE_CODE_SCIP=<file>` overlay for `scip-java`), with **zero** new external-adapter follow-up issues filed under `#5` ([`docs/adr/0011-language-native-impact-tools.md`](adr/0011-language-native-impact-tools.md)).
+
+Measured head-to-head on 26 November 2026 against mutation-broken tests, compiler/bytecode oracles, and `11` historical commits on Windows 11 (`footnote 0.12.0` release binary, warm `code-impact` **`10.2–11.6 ms`** p50 across all 4 languages, `--diff` **`96.4–132.9 ms`** p50):
+
+| Language | Evaluated corpus & targets | Footnote `base_ts` / SCIP F1 | Language-native oracle(s) | Decision |
+|---|---|---|---|---|
+| **Rust** | `bobcat88/footnote` (`8` targets across `crates/core` & `crates/code`) | Caller `0.776` sym / `0.828` file vs RA; `5/5` inline unit test files (`ra callers+tests`) vs `0/5` (`.tests`) | `cargo check --tests` (`0.526` F1; 1-hop, stops at upstream `crates/core` error); `rg` (`0.250` F1 root); `cargo-nextest` / `cargo-mutants` / LSP surveyed | **Keep** two-tier; **Skip** `cargo check` / `nextest` / `mutants` / LSP daemon |
+| **Python** | `py-scripts` (`24` unit tests) & `py-multi` (`6` tests + dict dispatch) | `1.000` (`py-scripts`) / `0.923` (`py-multi`) in both `base_ts` and `scip-python` | `ast` import closure (`1.000` file-level); `sys.settrace` (`1.000` at **`25.6 s`** trace vs `0.19 s` suite = `136×`); `pytest-testmon` / `pyright` / `ruff` / `tach` surveyed | **Keep** `base_ts` + `scip-python` (with Windows shims); **Skip** tracing & separate linters |
+| **TS / JS** | `js-launcher` (`15` test files, `68` tests) & `ts-multi` (`3` test files, barrels) | `code-impact` `.tests`: `0.000` (`js-launcher`) / `0.727` (`ts-multi`); **DB `refs` incl. `caller_id IS NULL`: `1.000` (`base_ts` & SCIP) / `0.923` (SCIP)** | `TS 6.0.3` Compiler API `findReferences` (`1.000` / `0.833`, misses barrel `src/index.ts`); ESM closure (`1.000` / `0.933`); `vitest` / `jest` / `knip` / `ts-morph` surveyed | **Keep** `base_ts` + `scip-typescript`; **Skip** TS API / runner-specific adapters |
+| **Java** | `java-repo` (`6` targets, `4` test classes) + `C3` large-repo `javac` receipt | `0.800` test / `0.776` caller (`11.4 ms` q, zero JDK/classpath); `C3` `1.00 P / 0.70–0.85 R` | `javac 21` Tree API + CHA (`1.000`); `javap -c` CHA (`0.923`, requires `.class`); `scip-java` POSIX shell script non-runnable in Win PS; `jdtls` surveyed | **Keep** `base_ts` + `FOOTNOTE_CODE_SCIP`; **Skip** `javac` / `javap` / `jdtls` adapters |
+
+Two purely internal SQLite query-layer causes inside [`crates/code/src/lib.rs`](../crates/code/src/lib.rs) — not missing external tools — explain the largest JS/TS and Rust `.tests` misses: `impact()` and `impact_from_diff()` (`crates/code/src/lib.rs:1001,1504`) `INNER JOIN` on `r.caller_id`, dropping `654 / 2,733` (`scip-typescript`) top-level anonymous JS/TS `test()` callback refs (recovering `js-launcher` `0.000 -> 1.000`, `ts-multi` `0.727 -> 0.923`, and historical JS commits `0/3 -> 3/3`), while `is_test_caller` (`crates/code/src/lib.rs:973-979`) omits Rust `#[test]` functions inside `src/*.rs` `mod tests` whose names lack a `test_` prefix (`0/5` -> `5/5`).
+

@@ -79,7 +79,7 @@ Held-out hybrid `nDCG@10` and latency comparison across Footnote's shipped defau
 
 ---
 
-## 3. Code Graph (`C1`–`C6`, `COD-12`)
+## 3. Code Graph (`C1`–`C6`, `COD-12`, `COD-13`)
 
 | Claim | Grade | Verified measurement | Date | Caveat / Scope |
 |---|---|---|---|---|
@@ -88,6 +88,7 @@ Held-out hybrid `nDCG@10` and latency comparison across Footnote's shipped defau
 | **C3** Java precision & recall | `C` | Precision **1.00**, recall **0.70 to 0.85** (`gson`, `jsoup`, `commons-lang`), `javac` as ground truth. | 2026-11-19 | Three projects only. |
 | **C4** Rust head-to-head | `C` | One Rust repository (without tests): Footnote **0.98 precision / 0.50 recall** vs CodeGraph 1.6.3 **0.88 / 0.55** vs `codebase-memory-mcp` 0.12.1 **0.61 / 0.41**. | 2026-11-17 | **Heavy caveat:** `n = 1`, the repository the rules were tuned on. Never claim "most accurate". |
 | **C6** Analyzed precision & recall | `C` | Default tier: TypeScript precision **0.934** / recall **0.581**; Python precision **0.865** / recall **0.455**. Follow-up `field_type` rule (`COD-12`, 6 fixtures, 24 Nov 2026): Python precision `0.864 → 0.865`, recall `0.460 → 0.466` (`+54` links, `0` errors); TypeScript precision `0.938 → 0.937`, recall `0.609 → 0.622` (`+80` links, `0` conflicts). | 2026-11-19 / 2026-11-24 | Label explicitly as analyzed precision and recall, not conflict rate (`C2`). |
+| **COD-13** Language-native impact tools evaluation (#147, ADR 0011, **not adopted**) | `C` | Cross-language benchmark vs mutation, compiler/bytecode, and `11` historical git co-change commits (warm `code-impact` **10.2–11.6 ms** p50 / `--diff` **96.4–132.9 ms** p50; **0** external adapters adopted): **Rust** `base_ts` vs `rust-analyzer` caller **0.776** sym / **0.828** file F1 (`callers+tests` hits **5/5** inline unit-test files under `rust-analyzer` vs `cargo check --tests` **0.526** F1, 1-hop and halted on upstream `crates/core` break; CLI subprocess `tests/*.rs` static **0/5** across `6` commits); **Python** `base_ts` & `scip-python` both hit **1.000** (`py-scripts`, 24 tests) and **0.923** (`py-multi`) vs `sys.settrace` **1.000** at **25.6 s** cold trace (`136×` slower than `188.2 ms` suite); **TS/JS** `scip-typescript` DB `refs` (including `caller_id IS NULL`) hits **1.000** (`js-launcher`, `10/10`), **0.923** (`ts-multi`, beating `TS 6.0.3` API **0.833** through barrels), and **3/3 (100%)** historical JS commits, exposing an internal `crates/code/src/lib.rs` `INNER JOIN` dropping anonymous JS/TS `test()` refs (`0.000` in `code-impact` `.tests`); **Java** zero-build `base_ts` hits **0.800** test / **0.776** caller F1 (`11.4 ms` q, zero JDK/classpath) vs `javac 21`+CHA (**1.000**) and `javap -c` (**0.923**, requires `.class`). | 2026-11-26 | Single Windows 11 machine (`34–37%` background CPU load); compact multi-module fixtures (`py-multi`, `ts-multi`, `java-repo`) paired with real repos (`footnote`, `scripts/`, `apps/launcher/src`); Cargo fail-fast caveat on root integration mutations; full tables & surveyed non-installed tools in [`docs/adr/0011-language-native-impact-tools.md`](docs/adr/0011-language-native-impact-tools.md). |
 
 ---
 
