@@ -1,7 +1,7 @@
 // npm test
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { closure, engineLevel, filesLevel, linkNames } from "./layout.js";
+import { bridgeKindLabel, closure, engineLevel, filesLevel, langLabel, languageGroups, linkNames } from "./layout.js";
 
 const map = {
   blocks: [
@@ -101,4 +101,91 @@ test("impact goes up to what a change affects and down to what it relies on", ()
 test("link names list the top names and count the rest", () => {
   assert.equal(linkNames({ symbols: [{ name: "a" }, { name: "b" }], other_symbols: 28 }), "a, b +28");
   assert.equal(linkNames({ references: 4 }), "");
+});
+
+test("polyglot language metadata, languageGroups, and cross-language bridges map cleanly", () => {
+  const L = engineLevel({
+    blocks: [
+      {
+        name: "src-tauri",
+        files: 3,
+        symbols: 30,
+        language: "rust",
+        languages: [{ name: "rust", files: 3, symbols: 30 }],
+      },
+      {
+        name: "apps/launcher",
+        files: 5,
+        symbols: 40,
+        language: "javascript",
+        languages: [{ name: "javascript", files: 5, symbols: 40 }],
+      },
+      {
+        name: "pyapp",
+        files: 2,
+        symbols: 12,
+        language: "python",
+        languages: [{ name: "python", files: 2, symbols: 12 }],
+      },
+      {
+        name: "tests",
+        files: 1,
+        symbols: 5,
+        language: "rust",
+        languages: [{ name: "rust", files: 1, symbols: 5 }],
+      },
+    ],
+    links: [],
+    bridges: [
+      {
+        from: "apps/launcher",
+        to: "src-tauri",
+        kind: "tauri_ipc",
+        origin: "static_bridge",
+        label: "tauri: sync_now",
+        items: ["sync_now"],
+        count: 1,
+        evidence: ["apps/launcher/src/Code.jsx:12", "src-tauri/src/lib.rs:42"],
+      },
+      {
+        from: "tests",
+        to: "src-tauri",
+        kind: "http_route",
+        items: ["GET /health"],
+        count: 1,
+      },
+    ],
+    outside: [],
+  });
+
+  assert.equal(L.nodes.find((n) => n.id === "src-tauri").language, "rust");
+  assert.deepEqual(
+    L.languages.map((l) => [l.id, l.label, l.blocks, l.symbols]),
+    [
+      ["javascript", "JavaScript", 1, 40],
+      ["rust", "Rust", 1, 30],
+      ["python", "Python", 1, 12],
+    ],
+  );
+  // Bridges involving hidden test blocks are filtered out; active product bridges flow through edges and closure.
+  assert.equal(L.bridges.length, 1);
+  assert.equal(L.bridges[0].bridge, true);
+  assert.equal(L.bridges[0].bridgeKind, "tauri_ipc");
+  assert.deepEqual([...closure(L.edges, "apps/launcher", "down")], ["src-tauri"]);
+  assert.deepEqual([...closure(L.edges, "src-tauri", "up")], ["apps/launcher"]);
+
+  const groups = languageGroups(L.nodes);
+  assert.deepEqual(groups.map((g) => g.id), ["javascript", "rust", "python"]);
+  assert.equal(langLabel("typescript"), "TypeScript");
+  assert.equal(bridgeKindLabel("pyo3"), "PyO3 FFI");
+
+  const F = filesLevel(
+    {
+      blocks: [{ name: "src/app.ts", files: 1, symbols: 9, lines: 20, language: "typescript", languages: [{ name: "typescript", files: 1, symbols: 9 }] }],
+      links: [],
+      bridges: [],
+    },
+    "src",
+  );
+  assert.equal(F.nodes[0].language, "typescript");
 });

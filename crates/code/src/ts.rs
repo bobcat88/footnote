@@ -33,6 +33,18 @@ fn lang_of(path: &str) -> Option<Lang> {
     })
 }
 
+/// Canonical lowercase language id for a repo-relative source file path.
+pub(crate) fn lang_name(path: &str) -> Option<&'static str> {
+    Some(match lang_of(path)? {
+        Lang::Rust => "rust",
+        Lang::Ts | Lang::Tsx => "typescript",
+        Lang::Js => "javascript",
+        Lang::Python => "python",
+        Lang::Java => "java",
+        Lang::Go => "go",
+    })
+}
+
 fn grammar(l: Lang) -> (Language, &'static str, &'static str) {
     match l {
         Lang::Rust => (
@@ -2452,10 +2464,9 @@ fn strip_jsonc(input: &str) -> String {
     }
 
     let mut out = String::with_capacity(no_comments.len());
-    let mut chars = no_comments.char_indices().peekable();
     in_string = false;
     escaped = false;
-    while let Some((idx, ch)) = chars.next() {
+    for (idx, ch) in no_comments.char_indices() {
         if in_string {
             out.push(ch);
             if escaped {
@@ -2533,12 +2544,9 @@ fn resolve_extends_path(root: &Path, from_dir: &str, ext: &str) -> Option<String
         return None;
     }
     let norm = normalize_repo_path(from_dir, ext)?;
-    for cand in [norm.clone(), format!("{norm}.json")] {
-        if crate::read::safe_read_source(root, &cand).is_ok() {
-            return Some(cand);
-        }
-    }
-    None
+    [norm.clone(), format!("{norm}.json")]
+        .into_iter()
+        .find(|cand| crate::read::safe_read_source(root, cand).is_ok())
 }
 
 fn parse_tsconfig_file(
@@ -2671,11 +2679,7 @@ fn resolve_js_alias(
         if let Some(c) = configs.by_dir.get(d) {
             break c;
         }
-        cur = if d.is_empty() {
-            None
-        } else {
-            Some(dir_of(d))
-        };
+        cur = if d.is_empty() { None } else { Some(dir_of(d)) };
     };
 
     for rule in &cfg.paths {
@@ -3871,7 +3875,10 @@ class C {
             "src/app.ts",
             "import { add } from '@/lib/math';\nimport { fmt } from '@utils';\nimport { ping } from '@shared/core.js';\nimport { ext } from '@scope/real-pkg';\nimport { helper } from 'src/lib/helper';\nexport function run() { return fmt(add(ping(), helper())) + ext(); }\n",
         );
-        w("src/lib/helper.ts", "export function helper() { return 2; }\n");
+        w(
+            "src/lib/helper.ts",
+            "export function helper() { return 2; }\n",
+        );
 
         // Nested subproject using jsconfig.json with its own baseUrl + paths.
         w(
