@@ -37,10 +37,11 @@ Then restart each agent. The script works in two steps.
 - **Binary:** reuses a `footnote` already on the Linux `PATH`, or installs the latest Linux release with its official
   installer, into `~/.cargo/bin`. Your shell startup files are left unchanged.
 - **Wrapper:** writes `~/.local/bin/footnote-wsl-env`, the command your agents run. It starts Footnote with a Linux-only
-  `PATH`, the state folder `~/.local/state/footnote`, and the path map.
+  `PATH`, the state folder `~/.local/state/footnote`, and the path map. A wrapper that you wrote yourself is kept.
 - **Path map:** writes `~/.local/state/footnote/wsl-path-map.env` once. It maps `\\wsl.localhost\<distro>` and
   `\\wsl$\<distro>` to `/`, and each mounted drive `X:\` to `/mnt/x`, so a hook that receives a Windows path reads the
-  same folder in WSL. A map that already holds a mapping is kept: edit it freely, then restart the agents.
+  same folder in WSL. A map that already holds a mapping is kept: edit it freely, then restart the agents. Drive letters
+  match in any case; the rest of a prefix matches exactly, so keep the distribution name as `wsl -l` writes it.
 - **Models:** installs the default models when they are missing, and selects them only while no model is selected.
 
 **2. `scripts\docker-agents.ps1 -Transport wsl`, on Windows:** registers the `footnote-memory` MCP server and the memory
@@ -83,14 +84,24 @@ The script prints this entry at the end:
 
 ## Update and removal
 
-- **Update:** run the script again, or the release installer inside WSL
-  (`curl --proto '=https' --tlsv1.2 -LsSf https://github.com/bobcat88/footnote/releases/latest/download/footnote-installer.sh | sh`).
-  A running daemon exits when its binary is replaced, and the next hook starts the new one.
-- **Removal:** `scripts\wsl-agents.ps1 -Remove` removes the agent entries. The state folder, with your memories, stays in
-  WSL until you delete it.
-- **Setups from the earlier WSL scripts:** the install step disables their `footnote-memory.service`, since the memory
-  hook starts the daemon when an agent needs it. It points out `footnote-wsl-codebase` and the `# >>> footnote-wsl >>>`
-  block of `~/.profile` when they are left over; delete them when you no longer need them.
+- **Update:** run the release installer again inside WSL. It replaces `~/.cargo/bin/footnote`; a running daemon exits
+  when its binary is replaced, and the next hook starts the new one. `footnote update` is for Windows only.
+  ```bash
+  curl --proto '=https' --tlsv1.2 -LsSf https://github.com/bobcat88/footnote/releases/latest/download/footnote-installer.sh | INSTALLER_NO_MODIFY_PATH=1 sh
+  ```
+  Running `scripts\wsl-agents.ps1` again does not update: it keeps the `footnote` it finds. The last line of
+  `~/.local/bin/footnote-wsl-env` names the binary the agents run.
+- **Removal:** `scripts\wsl-agents.ps1 -Remove` removes the agent entries, even after WSL itself was uninstalled. The
+  state folder, with your memories, stays in WSL until you delete it.
+- **Setups from the earlier WSL scripts:** the install step points out what they left, and changes none of it:
+  - a `footnote-memory.service` that is still enabled: it is no longer needed, since the memory hook starts the daemon;
+  - `~/.local/bin/footnote-wsl-codebase` and its clones;
+  - the `# >>> footnote-wsl >>>` block of `~/.profile`;
+  - `~/.local/bin/claude`, `codex` or `agy` linking to Windows programs;
+  - the Git Bash shim `%USERPROFILE%\.local\bin\footnote` on Windows.
+
+  An earlier binary in `~/.local/bin/footnote` is kept and used. Delete it, then run the script again, to move to the
+  release.
 
 ## Limits
 

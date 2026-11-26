@@ -45,7 +45,7 @@ FOOTNOTE="$(command -v footnote || true)"
 if [ -n "${FOOTNOTE}" ]; then
   echo "[1/4] Using ${FOOTNOTE}"
 else
-  glibc="$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}')"
+  glibc="$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}' || true)"
   if [ -z "${glibc}" ] || [ "$(printf '%s\n2.38\n' "${glibc}" | sort -V | head -n 1)" != "2.38" ]; then
     die "the Linux release needs glibc 2.38 or newer (Ubuntu 24.04+, Debian 13+); this distribution has ${glibc:-an unknown glibc}"
   fi
@@ -59,10 +59,14 @@ fi
 "${FOOTNOTE}" --version >/dev/null 2>&1 ||
   die "${FOOTNOTE} does not start; on Debian or Ubuntu it needs: sudo apt install libgomp1 libssl3t64"
 
-# 2. The wrapper Windows agents run, and the path map it loads.
-echo "[2/4] Writing ${WRAPPER} and the path map"
+# 2. The wrapper Windows agents run, and the path map it loads. A wrapper this script (or the earlier WSL installer)
+# did not write is left as it is.
 mkdir -p "${BIN_DIR}" "${STATE_DIR}"
 chmod 700 "${STATE_DIR}"
+if [ -e "${WRAPPER}" ] && ! grep -qs -e '^# Written by scripts/wsl-install.sh' -e 'Zero-9P environment wrapper' "${WRAPPER}"; then
+  echo "[2/4] Kept ${WRAPPER}: it was not written by this script"
+else
+echo "[2/4] Writing ${WRAPPER} and the path map"
 cat >"${WRAPPER}.tmp" <<EOF
 #!/usr/bin/env bash
 # Written by scripts/wsl-install.sh: Footnote for agents that run on Windows (WSL.md).
@@ -77,8 +81,10 @@ exec "${FOOTNOTE}" "\$@"
 EOF
 chmod 755 "${WRAPPER}.tmp"
 mv -f "${WRAPPER}.tmp" "${WRAPPER}"
+fi
 
-current_map="$( (FOOTNOTE_PATH_MAP=""; [ -f "${PATH_MAP_ENV}" ] && . "${PATH_MAP_ENV}"; printf '%s' "${FOOTNOTE_PATH_MAP:-}") 2>/dev/null || true)"
+# Read the map the way the wrapper does (no `set -u`: a hand-edited map may use a variable that is unset here).
+current_map="$( (set +eu; FOOTNOTE_PATH_MAP=""; [ -f "${PATH_MAP_ENV}" ] && . "${PATH_MAP_ENV}"; printf '%s' "${FOOTNOTE_PATH_MAP:-}") 2>/dev/null || true)"
 if [ -n "${current_map}" ]; then
   echo "      Kept the existing map in ${PATH_MAP_ENV}"
 else
@@ -102,23 +108,28 @@ echo "[3/4] Models: ${MODELS[*]}"
 if "${WRAPPER}" models install "${MODELS[@]}" >/dev/null; then
   if grep -qs '"models"' "${STATE_DIR}/memory.json"; then
     echo "      Kept the model selection in ${STATE_DIR}/memory.json"
-  else
-    "${WRAPPER}" models use "${MODELS[@]}" >/dev/null
+  elif ! "${WRAPPER}" models use "${MODELS[@]}" >/dev/null; then
+    echo "      Could not select the models: recall stays lexical (footnote models use ${MODELS[*]})" >&2
   fi
 else
   echo "      Could not download the models: recall stays lexical until this script runs again" >&2
 fi
 
-# 4. Leftovers of the earlier WSL scripts.
+# 4. Leftovers of the earlier WSL scripts: pointed out, never changed (they may be part of your own setup).
 echo "[4/4] Checking for an earlier WSL setup"
 if command -v systemctl >/dev/null 2>&1 && systemctl --user is-enabled footnote-memory.service >/dev/null 2>&1; then
-  systemctl --user disable --now footnote-memory.service >/dev/null 2>&1 || true
-  echo "      Disabled footnote-memory.service: the memory hook starts the daemon when an agent needs it"
+  echo "      footnote-memory.service is enabled. It is no longer needed (the memory hook starts the daemon), and you"
+  echo "      may keep it: 'systemctl --user disable --now footnote-memory.service' turns it off"
 fi
 [ ! -e "${BIN_DIR}/footnote-wsl-codebase" ] ||
   echo "      ${BIN_DIR}/footnote-wsl-codebase is no longer used: delete it when you no longer need its clones"
 ! grep -qs '# >>> footnote-wsl >>>' "${HOME}/.profile" ||
   echo "      ~/.profile still has the '# >>> footnote-wsl >>>' block of the earlier script: delete it if you do not need it"
+for tool in claude codex agy; do
+  case "$(readlink "${BIN_DIR}/${tool}" 2>/dev/null)" in
+    /mnt/*) echo "      ${BIN_DIR}/${tool} links to a Windows program (earlier script); Footnote's PATH finds it first" ;;
+  esac
+done
 
 echo "Footnote $("${FOOTNOTE}" --version | awk '{print $NF}') is ready in WSL (${WSL_DISTRO_NAME})."
 print_paths

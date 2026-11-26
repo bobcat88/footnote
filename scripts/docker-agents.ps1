@@ -107,8 +107,10 @@ $wsl = $Transport -eq 'wsl'
 $kind = if ($wsl) { 'WSL' } else { 'Docker' }
 # Values end up in JSON, TOML and command lines: accept only what Docker and WSL accept, nothing to escape.
 if ($Container -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$') { throw "invalid container name '$Container'" }
-if (-not $Distro) { $Distro = if ($env:FOOTNOTE_WSL_DISTRO) { $env:FOOTNOTE_WSL_DISTRO } else { 'Ubuntu' } }
-if ($Distro -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$') { throw "invalid WSL distribution name '$Distro'" }
+if ($wsl) {
+    if (-not $Distro) { $Distro = if ($env:FOOTNOTE_WSL_DISTRO) { $env:FOOTNOTE_WSL_DISTRO } else { 'Ubuntu' } }
+    if ($Distro -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$') { throw "invalid WSL distribution name '$Distro'" }
+}
 if ($Force -and $Remove) { throw '-Force and -Remove cannot be combined' }
 if (-not (Test-Path -LiteralPath $HomeDir -PathType Container)) { throw "home folder not found: $HomeDir" }
 
@@ -122,7 +124,8 @@ $customHome = -not $resolvedHome.Equals($resolvedReal, [StringComparison]::Ordin
 $dockerCmd = $null
 if ($wsl) {
     $wslExe = Join-Path $env:SystemRoot 'System32\wsl.exe'
-    if (-not (Test-Path -LiteralPath $wslExe -PathType Leaf)) { throw "WSL is not installed: $wslExe not found" }
+    # -Remove needs no WSL: the entries it deletes are recognised by their command alone.
+    if (-not $Remove -and -not (Test-Path -LiteralPath $wslExe -PathType Leaf)) { throw "WSL is not installed: $wslExe not found" }
     # Forward slashes: no JSON/TOML escaping, and Git Bash leaves a C:/ path alone.
     $launcher = $wslExe -replace '\\', '/'
     # The wrapper and database paths, as scripts/wsl-install.sh writes them (it changes nothing with --print-paths).
@@ -265,11 +268,11 @@ function Test-DockerHook([string]$Command) {
     return (Test-DockerExe $dockerPart) -and ($rest -match '^[A-Za-z0-9][A-Za-z0-9_.-]* footnote$')
 }
 
-# `<path>wsl.exe -d <distro> -e|-- /…/footnote-wsl-env hook`: this script's WSL hook, or the `--` form of the earlier
-# scripts\wsl-agents.ps1.
+# `<path>wsl.exe [options] -e|-- /…/footnote-wsl-env hook`: this script's WSL hook, the `--` form of the earlier
+# scripts\wsl-agents.ps1, or one written by hand (other wsl.exe options, a quoted wrapper path).
 function Test-WslHook([string]$Command) {
     $c = $Command.Trim()
-    if ($c -notmatch '^("[^"]+"|\S+)\s+-d\s+\S+\s+(?:-e|--exec|--)\s+/*\S*/footnote-wsl-env\s+hook$') { return $false }
+    if ($c -notmatch '^("[^"]+"|\S+)(?:\s+\S+)*?\s+(?:-e|--exec|--)\s+("[^"]*/footnote-wsl-env"|/*\S*/footnote-wsl-env)\s+hook$') { return $false }
     return Test-ExeLeaf $Matches[1] 'wsl'
 }
 

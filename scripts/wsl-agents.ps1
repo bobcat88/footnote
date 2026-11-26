@@ -17,7 +17,8 @@
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts\wsl-agents.ps1 -Distro Debian -Agents claude
 #>
-[CmdletBinding()]
+# No positional parameters: through `-File`, `-Agents claude, codex` would otherwise bind `codex` to -Distro.
+[CmdletBinding(PositionalBinding = $false)]
 param(
     [string]$Distro = $(if ($env:FOOTNOTE_WSL_DISTRO) { $env:FOOTNOTE_WSL_DISTRO } else { 'Ubuntu' }),
     [string]$Agents = '',
@@ -32,9 +33,15 @@ $ErrorActionPreference = 'Stop'
 
 if ($Distro -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$') { throw "invalid WSL distribution name '$Distro'" }
 $wslExe = Join-Path $env:SystemRoot 'System32\wsl.exe'
-if (-not (Test-Path -LiteralPath $wslExe -PathType Leaf)) { throw "WSL is not installed: $wslExe not found" }
+
+# The Git Bash shim of the earlier scripts/wsl-agents.sh: no longer written or needed.
+$oldShim = Join-Path $(if ($HomeDir) { $HomeDir } else { $env:USERPROFILE }) '.local\bin\footnote'
+if ((Test-Path -LiteralPath $oldShim -PathType Leaf) -and ((Get-Content -Raw -LiteralPath $oldShim) -match 'wsl\.exe')) {
+    Write-Warning "$oldShim is the Git Bash shim of the earlier WSL scripts: delete it if you do not use it yourself"
+}
 
 if (-not $DryRun -and -not $Remove) {
+    if (-not (Test-Path -LiteralPath $wslExe -PathType Leaf)) { throw "WSL is not installed: $wslExe not found" }
     # The script by its Linux path (works for a checkout on C:\ and on \\wsl.localhost\...), run as a file so that no
     # command line goes through PowerShell 5.1's quoting.
     $saved = $ErrorActionPreference
