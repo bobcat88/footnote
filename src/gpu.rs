@@ -54,7 +54,18 @@ fn check_policy() -> Result<()> {
     Ok(())
 }
 
-fn lock_change(state: &Path) -> Result<std::fs::File> {
+#[derive(Debug)]
+struct ChangeLock(std::fs::File);
+
+impl Drop for ChangeLock {
+    fn drop(&mut self) {
+        // Explicitly unlock before closing so Linux `flock(2)` releases the shared open file
+        // description immediately even if a concurrently forked child still holds a duplicated fd.
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock_change(state: &Path) -> Result<ChangeLock> {
     crate::state::ensure_private_dir(state)?;
     let lock = std::fs::OpenOptions::new()
         .create(true)
@@ -63,7 +74,7 @@ fn lock_change(state: &Path) -> Result<std::fs::File> {
         .open(state.join("gpu-change.lock"))?;
     lock.try_lock()
         .context("another GPU add-on change is in progress")?;
-    Ok(lock)
+    Ok(ChangeLock(lock))
 }
 
 /// Enable GPU bulk embedding: check discrete GPU + Vulkan driver readiness, download `ggml-vulkan.dll` and its
@@ -662,5 +673,42 @@ mod tests {
         stop_server(&base, srv);
         assert!(err.contains("does not publish"), "{err}");
         assert!(!footnote_search::device::gpu_module_path(state).exists());
+    }
+
+    #[test]
+    fn change_lock_rejects_concurrent_acquisition_while_held() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let guard = lock_change(state).unwrap();
+        let err = lock_change(state).unwrap_err().to_string();
+        assert!(
+            err.contains("another GPU add-on change is in progress"),
+            "{err}"
+        );
+        drop(guard);
+    }
+
+    #[test]
+    fn change_lock_drop_releases_lock_for_reacquisition() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let first = lock_change(state).unwrap();
+        drop(first);
+        let second = lock_change(state).expect("lock should be acquirable after drop");
+        drop(second);
+    }
+
+    #[test]
+    fn change_lock_drop_unlocks_while_cloned_handle_stays_open() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let guard = lock_change(state).unwrap();
+        let cloned = guard.0.try_clone().unwrap();
+        drop(guard);
+        let second = lock_change(state).expect(
+            "explicit unlock on Drop must release lock even while a cloned handle stays open",
+        );
+        drop(second);
+        drop(cloned);
     }
 }
