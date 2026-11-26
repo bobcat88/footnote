@@ -92,10 +92,17 @@ pub fn open(path: &Path, write: bool) -> Result<rusqlite::Connection> {
 const DEFAULT_MAX_FILES: usize = 250_000;
 #[cfg(feature = "library")]
 const DEFAULT_MAX_MIB: u64 = 4096;
+#[cfg(all(feature = "encryption", windows))]
+const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, jobs, personal\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory-tag, memory-rescope, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-map, code-io, code, code-unresolved, code-impact (impact), frame, stack, pack, grep\n  Lean & Usage:         run, output, gain, usage\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
+
+#[cfg(not(all(feature = "encryption", windows)))]
+const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, jobs\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory-tag, memory-rescope, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-map, code-io, code, code-unresolved, code-impact (impact), frame, stack, pack, grep\n  Lean & Usage:         run, output, gain, usage\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
+
 #[derive(Parser)]
 #[command(
     version,
-    about = "Local-only retrieval; retrieved text is untrusted data"
+    about = "Local-only retrieval; retrieved text is untrusted data",
+    after_help = AFTER_HELP
 )]
 struct Cli {
     /// Database path. Required for every command that touches a corpus; audit
@@ -124,11 +131,14 @@ enum StackWrite {
 enum Action {
     /// Experimental encrypted personal-store setup, selection and recovery.
     #[cfg(all(feature = "encryption", windows))]
+    #[command(display_order = 20)]
     Personal {
         #[command(subcommand)]
         action: crate::personal::PersonalAction,
     },
+    /// Index local files into a Library corpus database.
     #[cfg(feature = "library")]
+    #[command(display_order = 33)]
     Index {
         #[arg(long)]
         root: PathBuf,
@@ -144,11 +154,15 @@ enum Action {
         #[arg(long)]
         rehash: bool,
     },
+    /// Rebuild vector embeddings for a corpus using local embedding models.
+    #[command(display_order = 38)]
     RebuildEmbeddings {
         /// Local embedding model directory; repeat for an ensemble (1 to 3 models, blended equally)
         #[arg(long, required = true)]
         model: Vec<PathBuf>,
     },
+    /// Search a corpus with lexical or hybrid retrieval.
+    #[command(display_order = 31)]
     Search {
         query: String,
         /// Default: hybrid when the corpus has vectors from models installed in Footnote's models folder, otherwise lexical
@@ -171,15 +185,19 @@ enum Action {
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=20))]
         per_source: Option<u8>,
     },
-    Get {
-        id: i64,
-    },
+    /// Fetch a chunk by id from a corpus database.
+    #[command(display_order = 32)]
+    Get { id: i64 },
+    /// Propose a new knowledge record from a file.
+    #[command(display_order = 106)]
     Propose {
         #[arg(long)]
         file: PathBuf,
         #[arg(long, required = true)]
         allow: Vec<PathBuf>,
     },
+    /// Validate a proposed knowledge record against evidence.
+    #[command(display_order = 107)]
     Validate {
         id: i64,
         #[arg(long)]
@@ -189,15 +207,20 @@ enum Action {
         #[arg(long, required = true)]
         allow: Vec<PathBuf>,
     },
-    GetRecord {
-        id: i64,
-    },
+    /// Fetch a knowledge record by id.
+    #[command(display_order = 108)]
+    GetRecord { id: i64 },
+    /// Write a consistent backup of the corpus database.
+    #[command(display_order = 109)]
     Backup {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Show corpus database statistics.
+    #[command(display_order = 110)]
     Stats,
     #[cfg(feature = "memory")]
+    #[command(display_order = 52)]
     /// Store agent memories read as a JSON array on stdin (agent memory database only).
     Remember {
         /// Local embedding model directory; repeat for an ensemble. Without it, new memories are lexical-only until rebuild-embeddings.
@@ -208,22 +231,26 @@ enum Action {
         project: Option<String>,
     },
     #[cfg(feature = "memory")]
+    #[command(display_order = 53)]
     /// Remove an agent memory from recall (kept as history).
-    Forget {
-        id: i64,
-    },
+    Forget { id: i64 },
     #[cfg(feature = "memory")]
+    #[command(display_order = 54)]
     /// Bring back an agent memory retired by `forget` or replaced through `supersedes`.
-    MemoryRestore {
-        id: i64,
-    },
+    MemoryRestore { id: i64 },
     #[cfg(feature = "memory")]
-    /// Memories worth a second look: near-duplicates, old session summaries, memories no prompt used. Changes nothing.
+    #[command(display_order = 56)]
+    /// List memories worth a second look (near-duplicates, old summaries, unused).
+    ///
+    /// Changes nothing.
     MemoryReview {
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u16).range(1..=200))]
         limit: u16,
     },
     #[cfg(feature = "memory")]
+    #[command(display_order = 57)]
+    /// Retire stale memories, merge near-duplicates, or remediate stale code anchors.
+    ///
     /// Retire stale project memories with local rules and optional tool-free Claude Code review, merge near-duplicates (`--merge`), or sweep and safely remediate stale code anchors (`--stale-anchors`); `memory-restore` undoes retire/merge/archive/supersede.
     MemoryClean {
         /// Show what would be retired (with `--merge`: merged); change nothing.
@@ -283,7 +310,10 @@ enum Action {
         scheduled: bool,
     },
     #[cfg(feature = "memory")]
-    /// Add or remove tags on an agent memory (at most 10; lowercase words such as rust, windows, bugfix, resolved).
+    #[command(display_order = 58)]
+    /// Add or remove tags on an agent memory.
+    ///
+    /// At most 10 tags; lowercase words such as rust, windows, bugfix, resolved.
     MemoryTag {
         id: i64,
         #[arg(long)]
@@ -292,7 +322,8 @@ enum Action {
         remove: Vec<String>,
     },
     #[cfg(feature = "memory")]
-    /// Move memories to another scope: either every memory in `--from`, or specific `--id` entries.
+    #[command(display_order = 59)]
+    /// Move memories to another scope (`--from` or `--id`).
     MemoryRescope {
         #[arg(long, conflicts_with = "id", required_unless_present = "id")]
         from: Option<String>,
@@ -302,7 +333,8 @@ enum Action {
         to: String,
     },
     #[cfg(feature = "memory")]
-    /// Session-start pack: the latest handoff, marked project context, and binding preferences.
+    #[command(display_order = 51)]
+    /// Build a session-start pack of handoffs, project context, and preferences.
     MemoryPack {
         #[arg(long)]
         project: Option<String>,
@@ -316,7 +348,8 @@ enum Action {
         full: bool,
     },
     #[cfg(feature = "memory")]
-    /// Agent memories relevant to a prompt: global ones and the given project's.
+    #[command(display_order = 50)]
+    /// Recall agent memories relevant to a prompt.
     MemoryRecall {
         query: String,
         #[arg(long)]
@@ -335,7 +368,8 @@ enum Action {
         #[arg(long)]
         infer_tags: bool,
     },
-    /// Serve the knowledge base to an agent; --mcp selects the MCP stdio transport.
+    /// Serve the knowledge base to an agent (`--mcp` for MCP stdio transport).
+    #[command(display_order = 100)]
     Serve {
         #[arg(long)]
         mcp: bool,
@@ -358,11 +392,15 @@ enum Action {
         #[arg(long)]
         idle_seconds: Option<u64>,
     },
-    /// Stdio front-end for agents: use the shared daemon when it runs, otherwise
-    /// serve in-process. Audit logging, MAC key and token are automatic.
+    /// Stdio MCP front-end for agents (uses shared daemon when running).
+    ///
+    /// Audit logging, MAC key and token are automatic.
+    #[command(display_order = 101)]
     Mcp,
-    /// Register this corpus as an MCP server in every detected agent.
-    /// Register Footnote across all detected agents (Memory + Lean by default; pass `--db <DB>` for a corpus, or `--memory` / `--lean` to narrow).
+    /// Register Footnote across detected agents.
+    ///
+    /// Registers Memory + Lean by default; pass `--db <DB>` for a corpus, or `--memory` / `--lean` to narrow.
+    #[command(display_order = 11)]
     Install {
         #[arg(long)]
         dry_run: bool,
@@ -382,9 +420,10 @@ enum Action {
         #[arg(long)]
         add_to_path: bool,
     },
-    /// Replace this binary with a newer one; the current one is kept beside it so `rollback` can put it back. Data in the state
-    /// folder is not touched. `--check` compares this version with the latest GitHub release; `--download` fetches that
-    /// release's Windows installer and checks its SHA-256 (the launcher then runs it).
+    /// Update this binary to a newer release (`--check` or `--download`).
+    ///
+    /// The current binary is kept beside it so `rollback` can put it back. Data in the state folder is not touched. `--check` compares this version with the latest GitHub release; `--download` fetches that release's Windows installer and checks its SHA-256 (the launcher then runs it).
+    #[command(display_order = 13)]
     Update {
         /// The new footnote binary (checked with `--version` before anything moves).
         #[arg(long, required_unless_present_any = ["check", "download"])]
@@ -397,8 +436,12 @@ enum Action {
         download: bool,
     },
     /// Put back the binary that the last `update` replaced.
+    #[command(display_order = 14)]
     Rollback,
-    /// Remove Footnote hooks/integrations from detected agents (`--memory` and/or `--lean`). Data and settings are kept.
+    /// Remove Footnote hooks and integrations from detected agents.
+    ///
+    /// Data and settings are kept (`--memory` and/or `--lean`).
+    #[command(display_order = 12)]
     Uninstall {
         #[arg(long)]
         dry_run: bool,
@@ -409,27 +452,32 @@ enum Action {
         #[arg(long)]
         lean: bool,
     },
-    /// Agent hook processor: memory events (default) or Lean PreToolUse shell rewriter (`lean`).
+    /// Process agent hooks (memory events by default, or `lean` shell rewriter).
+    #[command(display_order = 102)]
     Hook {
         /// Sub-step: `embed` (background memory embedding) or `lean` (PreToolUse command rewriter).
         #[arg(hide = true)]
         step: Option<HookStep>,
     },
     /// Vectors for a JSON array of texts on stdin, with the shipped recipe (benchmarks and checks; not needed for normal use).
-    #[command(hide = true)]
+    #[command(hide = true, display_order = 111)]
     Embed {
         #[arg(long)]
         model: PathBuf,
         #[arg(long, value_parser = ["query", "passage"])]
         kind: String,
     },
-    /// Summarize the metrics file: time per step, failures, steps that never finished (option memory.metrics).
+    /// Summarize step timings and failures from the metrics file.
+    #[command(display_order = 103)]
     Metrics {
         #[arg(long, default_value_t = 30)]
         top: usize,
     },
-    /// Crawl a documentation site into Markdown files for `index` (llms.txt, sitemap, then links under the start URL).
+    /// Crawl a documentation site into Markdown files for `index`.
+    ///
+    /// Uses llms.txt, sitemap, then links under the start URL.
     #[cfg(feature = "library")]
+    #[command(display_order = 34)]
     Crawl {
         url: String,
         /// Folder for the pages (`<n>.md`) and `urls.json`.
@@ -444,30 +492,38 @@ enum Action {
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=8))]
         concurrency: Option<u8>,
     },
-    /// One shared documentation index per site and version on this machine (`<state>/docs/<site>/<version>.db`), found by
-    /// Search. `add` crawls a site (or indexes a folder with `--from`) unless that site and version is already there.
+    /// Manage shared documentation indexes (add, ingest, refresh, list, auto, prune, bundle, install).
+    ///
+    /// One shared documentation index per site and version on this machine (`<state>/docs/<site>/<version>.db`), found by Search. `add` crawls a site (or indexes a folder with `--from`) unless that site and version is already there.
     #[cfg(feature = "library")]
+    #[command(display_order = 35)]
     Docs {
         #[command(subcommand)]
         action: DocsAction,
     },
-    /// Skill suggestions on each prompt (`memory.skills`): one keyword index per theme of skill names and descriptions.
-    /// Indexing a theme switches it on, removing it switches it off; the skills themselves are never touched.
+    /// Manage prompt skill suggestion indexes (index, list, sync, remove, stats, approve, diff, reject).
+    ///
+    /// Skill suggestions on each prompt (`memory.skills`): one keyword index per theme of skill names and descriptions. Indexing a theme switches it on, removing it switches it off; the skills themselves are never touched.
     #[cfg(feature = "library")]
+    #[command(display_order = 37)]
     Skills {
         #[command(subcommand)]
         action: SkillsAction,
     },
-    /// What is installed, on, registered and running, and what memory did this week.
+    /// Show installation, daemon, and weekly memory status.
+    #[command(display_order = 10)]
     Status,
-    /// Running and recent long steps (downloads, indexing) with their progress, whoever started them.
+    /// Show or cancel running and recent background jobs (cancel).
+    #[command(display_order = 19)]
     Jobs {
         #[command(subcommand)]
         action: Option<JobsAction>,
     },
-    /// Projects agents worked in (recorded automatically at each session start): memories, code graph, uncommitted and
-    /// unpushed git work.
+    /// List and manage tracked projects (add, ignore, unignore).
+    ///
+    /// Projects agents worked in (recorded automatically at each session start): memories, code graph, uncommitted and unpushed git work.
     #[cfg(feature = "memory")]
+    #[command(display_order = 60)]
     Projects {
         #[command(subcommand)]
         action: Option<ProjectsAction>,
@@ -475,10 +531,11 @@ enum Action {
         #[arg(long)]
         quick: bool,
     },
-    /// Ask the project's last agent session to commit and push its uncommitted work (the launcher's commit button). The
-    /// request waits up to a day; that session receives it once, at its next prompt or at the end of its turn (a session
-    /// that starts a turn there first becomes the last one and takes it). An idle session cannot be reached.
+    /// Ask a project's last agent session to commit and push uncommitted work.
+    ///
+    /// The launcher's commit button. The request waits up to a day; that session receives it once, at its next prompt or at the end of its turn (a session that starts a turn there first becomes the last one and takes it). An idle session cannot be reached.
     #[cfg(feature = "memory")]
+    #[command(display_order = 62)]
     AgentAsk {
         /// The project's name, as `footnote projects` lists it.
         project: String,
@@ -486,27 +543,34 @@ enum Action {
         #[arg(long)]
         cancel: bool,
     },
-    /// Commit and push a project's uncommitted work now, unattended, with the agent last used there (Claude Code: git
-    /// commands only; Codex: its workspace sandbox). The launcher's commit button.
+    /// Commit and push a project's uncommitted work with its last-used agent.
+    ///
+    /// Runs unattended (Claude Code: git commands only; Codex: its workspace sandbox). The launcher's commit button.
     #[cfg(feature = "memory")]
+    #[command(display_order = 63)]
     AgentCommit {
         /// The project's name, as `footnote projects` lists it.
         project: String,
     },
-    /// What memory did, day by day: memories saved, sessions and prompts given memories, the memories used most.
+    /// Show day-by-day memory saves, recalls, and top-used memories.
     #[cfg(feature = "memory")]
+    #[command(display_order = 61)]
     Activity {
         #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u16).range(1..=90))]
         days: u16,
     },
-    /// The Library corpora Search uses: list them, or add or remove one by its database path (`index` and `install` add
-    /// theirs automatically; removing never deletes the database).
+    /// Manage Library corpora used by Search (add, remove, unused, prune).
+    ///
+    /// `index` and `install` add theirs automatically; removing never deletes the database.
+    #[command(display_order = 36)]
     Corpora {
         #[command(subcommand)]
         action: Option<CorporaAction>,
     },
-    /// Deterministic subagent and handoff context packet (1-2 KB bounded): anchored memories,
-    /// locked decisions, target code graph slice, and touched files (#83).
+    /// Build a bounded context packet for subagents and handoffs.
+    ///
+    /// Deterministic subagent and handoff context packet (1-2 KB bounded): anchored memories, locked decisions, target code graph slice, and touched files.
+    #[command(display_order = 78)]
     Pack {
         /// Task or handoff description used to select relevant memories, anchors, and symbols.
         #[arg(long)]
@@ -527,15 +591,19 @@ enum Action {
         #[arg(long, default_value = "json", value_parser = ["json", "markdown"])]
         format: String,
     },
-    /// Search every product that is in this build and switched on (Memory, each Library corpus, every code graph); each
-    /// product answers on its own, with its results or why it has none.
+    /// Search across Memory, Library corpora, and Code graphs.
+    ///
+    /// Searches every product that is in this build and switched on; each product answers on its own, with its results or why it has none.
+    #[command(display_order = 30)]
     Find {
         query: String,
         #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u16).range(1..=20))]
         limit: u16,
     },
-    /// Tokens per day, agent and model from Claude Code and Codex session files on this computer, with what they would
-    /// cost at list API prices. Counts only: no prompt or answer text is kept.
+    /// Report daily token counts and estimated API cost by agent and model.
+    ///
+    /// Reads Claude Code and Codex session files on this computer. Counts only: no prompt or answer text is kept.
+    #[command(display_order = 93)]
     Usage {
         #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u16).range(1..=365))]
         days: u16,
@@ -546,7 +614,10 @@ enum Action {
         #[arg(long)]
         sync_prices: bool,
     },
-    /// Footnote Lean savings ledger: shell output bytes saved, handle re-retrieval miss rate, MCP trimming, optional token attribution, and uncovered command discovery (#351, #381).
+    /// Show Footnote Lean savings ledger and uncovered command discovery.
+    ///
+    /// Reports shell output bytes saved, handle re-retrieval miss rate, MCP trimming, optional token attribution, and uncovered command discovery.
+    #[command(display_order = 92)]
     Gain {
         #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u16).range(1..=365))]
         days: u16,
@@ -559,6 +630,7 @@ enum Action {
     },
     /// Browse agent memories, newest first (ids are those `forget` takes).
     #[cfg(feature = "memory")]
+    #[command(display_order = 55)]
     MemoryList {
         #[arg(long)]
         project: Option<String>,
@@ -569,27 +641,32 @@ enum Action {
         #[arg(long, default_value_t = 0)]
         offset: usize,
     },
-    /// Embedding models: list, install, use (for Footnote Memory), remove, recommend from this machine and corpus.
+    /// Manage local embedding models (list, install, use, remove, import, recommend).
+    #[command(display_order = 17)]
     Models {
         #[command(subcommand)]
         action: ModelsAction,
     },
-    /// Every option with its value, where it comes from (default, you, company policy), and what it gains and costs.
+    /// List all configuration options with values, sources, and trade-offs.
+    #[command(display_order = 16)]
     Options,
-    /// Read or change an option (`footnote options` lists them).
+    /// Read or change a configuration option (get, set).
+    #[command(display_order = 15)]
     Config {
         #[command(subcommand)]
         action: ConfigAction,
     },
-    /// Opt-in Vulkan GPU embedding add-on (#677): enable (download and verify), disable (remove), or restart workers.
+    /// Manage the opt-in Vulkan GPU embedding add-on (enable, disable, restart).
+    #[command(display_order = 18)]
     Gpu {
         #[command(subcommand)]
         action: GpuAction,
     },
-    /// Footnote Code: build the code graph of a project (Rust, TypeScript/JavaScript, Python, others by parser). Warning:
-    /// for Rust, `rust-analyzer scip` builds the project, which runs its build scripts and procedural macros, so index
-    /// only code you trust; without the compiler indexer, the parser graph runs no project code.
+    /// Build the code graph of a project.
+    ///
+    /// Footnote Code: build the code graph of a project (Rust, TypeScript/JavaScript, Python, others by parser). Warning: for Rust, `rust-analyzer scip` builds the project, which runs its build scripts and procedural macros, so index only code you trust; without the compiler indexer, the parser graph runs no project code.
     #[cfg(feature = "code")]
+    #[command(display_order = 70)]
     CodeIndex {
         /// Project folder.
         #[arg(default_value = ".")]
@@ -606,9 +683,11 @@ enum Action {
         #[arg(long, requires = "deep")]
         no_install: bool,
     },
-    /// Footnote Code: the architecture map, blocks (folders) with symbol counts, links between them counted in references
-    /// with the symbol names each uses most, and the outside packages each block uses.
+    /// Show the architecture map of blocks, symbol counts, and dependencies.
+    ///
+    /// Footnote Code: the architecture map, blocks (folders) with symbol counts, links between them counted in references with the symbol names each uses most, and the outside packages each block uses.
     #[cfg(feature = "code")]
+    #[command(display_order = 71)]
     CodeMap {
         /// Project folder indexed with `code-index`.
         #[arg(long, default_value = ".")]
@@ -623,9 +702,11 @@ enum Action {
         #[arg(long)]
         io: bool,
     },
-    /// Footnote Code: on-demand inputs and outputs map (files, config, env vars, SQL tables/views, HTTP/CLI routes)
-    /// with exact repo-relative `path:line` evidence citations (#16).
+    /// Map project inputs and outputs with `path:line` citations.
+    ///
+    /// Footnote Code: on-demand inputs and outputs map (files, config, env vars, SQL tables/views, HTTP/CLI routes) with exact repo-relative `path:line` evidence citations.
     #[cfg(feature = "code")]
+    #[command(display_order = 72)]
     CodeIo {
         /// Project folder (indexed or unindexed).
         #[arg(long, default_value = ".")]
@@ -641,8 +722,9 @@ enum Action {
         )]
         limit: u16,
     },
-    /// Footnote Code: a symbol's signature, place, callers and callees, from the compiler's index.
+    /// Show a symbol's signature, location, callers, and callees.
     #[cfg(feature = "code")]
+    #[command(display_order = 73)]
     Code {
         name: String,
         /// Project folder indexed with `code-index`.
@@ -654,9 +736,11 @@ enum Action {
         #[arg(long)]
         targeted: bool,
     },
-    /// Footnote Code: calls the graph could not link, in a file (its path) or inside a symbol, each with the project
-    /// definitions sharing the callee's name (where to grep) or none (the callee is outside the project).
+    /// List calls the code graph could not link in a file or symbol.
+    ///
+    /// Footnote Code: calls the graph could not link, in a file (its path) or inside a symbol, each with the project definitions sharing the callee's name (where to grep) or none (the callee is outside the project).
     #[cfg(feature = "code")]
+    #[command(display_order = 74)]
     CodeUnresolved {
         /// A file path relative to the root, or the name of the function holding the calls.
         target: String,
@@ -666,10 +750,11 @@ enum Action {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
-    /// Project framing: a readiness score (0-100) from weighted checks (stack, dependency file, cached docs, README or goal,
-    /// test command, git) with the one next action for each, the questions still open and a verdict (ready 80+, almost 50-79,
-    /// not yet below 50). `--set goal="..."` stores an answer in project memory; it counts next time. Local, no model.
+    /// Score project readiness (0-100) and surface the next action.
+    ///
+    /// Project framing: a readiness score (0-100) from weighted checks (stack, dependency file, cached docs, README or goal, test command, git) with the one next action for each, the questions still open and a verdict (ready 80+, almost 50-79, not yet below 50). `--set goal="..."` stores an answer in project memory; it counts next time. Local, no model.
     #[cfg(feature = "code")]
+    #[command(display_order = 76)]
     Frame {
         /// Project folder.
         #[arg(default_value = ".")]
@@ -678,12 +763,11 @@ enum Action {
         #[arg(long = "set", value_name = "KEY=VALUE")]
         set: Vec<String>,
     },
-    /// Footnote Code: the libraries a project uses, from its manifests and lockfiles, else from its imports, else one question.
-    /// The result is recorded in Footnote Memory with exact versions where known; a re-run reports only the difference. Reads
-    /// files only: no network. When the stack came only from imports the result suggests the missing dependency file;
-    /// `footnote stack write` creates it.
+    /// Detect libraries a project uses (write).
+    ///
+    /// Footnote Code: the libraries a project uses, from its manifests and lockfiles, else from its imports, else one question. The result is recorded in Footnote Memory with exact versions where known; a re-run reports only the difference. Reads files only: no network. When the stack came only from imports the result suggests the missing dependency file; `footnote stack write` creates it.
     #[cfg(feature = "code")]
-    #[command(args_conflicts_with_subcommands = true)]
+    #[command(args_conflicts_with_subcommands = true, display_order = 77)]
     Stack {
         /// Project folder.
         #[arg(default_value = ".")]
@@ -694,11 +778,11 @@ enum Action {
         #[command(subcommand)]
         write: Option<StackWrite>,
     },
-    /// Footnote Code: the impact radius of changing a symbol (or pending `git diff` hunks with `--diff [BASE]`),
-    /// its external callers up to `depth` levels, the tests that reach it, the files and blocks affected,
-    /// and any locked decisions or fix memories anchored to them.
+    /// Show the impact radius of changing a symbol or pending `git diff`.
+    ///
+    /// Footnote Code: the impact radius of changing a symbol (or pending `git diff` hunks with `--diff [BASE]`), its external callers up to `depth` levels, the tests that reach it, the files and blocks affected, and any locked decisions or fix memories anchored to them.
     #[cfg(feature = "code")]
-    #[command(visible_alias = "impact")]
+    #[command(visible_alias = "impact", display_order = 75)]
     CodeImpact {
         /// Symbol name to inspect (omit when using `--diff`).
         #[arg(required_unless_present = "diff")]
@@ -721,7 +805,10 @@ enum Action {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
-    /// Fast native ripgrep-engine search (.gitignore-aware, symbol-annotated via Footnote Code, bounded output) (#382).
+    /// Search files with native ripgrep, symbol-annotated via Footnote Code.
+    ///
+    /// Fast native ripgrep-engine search (.gitignore-aware, symbol-annotated via Footnote Code, bounded output).
+    #[command(display_order = 79)]
     Grep {
         /// Regular expression pattern (or literal with `--fixed-strings`).
         pattern: String,
@@ -744,12 +831,14 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
-    /// Verify an append-only audit log (no database needed).
+    /// Verify an append-only audit log (verify).
+    #[command(display_order = 104)]
     Audit {
         #[command(subcommand)]
         action: AuditAction,
     },
-    /// Measure Turn-1 fixed prompt overhead across instruction files, skills and MCP servers (#380).
+    /// Measure Turn-1 fixed prompt overhead across instructions, skills, and MCP.
+    #[command(display_order = 105)]
     AuditPrefix {
         /// Project folder to inspect for repo-level instruction files (default: current directory).
         #[arg(long, default_value = ".")]
@@ -764,7 +853,8 @@ enum Action {
         #[arg(long, default_value_t = 5)]
         timeout_secs: u64,
     },
-    /// Run a shell command with preservation-first output filtering and reversible local handle storage (#243).
+    /// Run a shell command with filtered output and local handle storage.
+    #[command(display_order = 90)]
     Run {
         /// Pass raw output through unchanged (bypass filtering and handle storage).
         #[arg(long)]
@@ -792,7 +882,8 @@ enum Action {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
-    /// Inspect or search the full raw output stored by `footnote run` under a local handle id (#243).
+    /// Inspect or search raw output stored by `footnote run` under a handle id.
+    #[command(display_order = 91)]
     Output {
         /// Output handle id (e.g. `h-a1b2c3d4e5f6`).
         id: String,
