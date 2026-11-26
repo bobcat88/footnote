@@ -3,7 +3,7 @@
 //! the same file, through the file's imports (a project module or an outside package), or to a name defined once in the
 //! project. An ambiguous call gets no link: precision over recall. Links made here are graded `resolved`, not `compiler`.
 //! The output has the same shape as a SCIP index, so the graph, lookups and the map need nothing new.
-use crate::scip::{DEFINITION, Document, GUESS, MACRO_ARG, Occurrence, Symbol, Unresolved};
+use crate::scip::{DEFINITION, Document, GUESS, MACRO_ARG, Occurrence, Symbol, TEST, Unresolved};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use streaming_iterator::StreamingIterator;
@@ -126,6 +126,8 @@ struct Def {
     ret: Option<String>,
     /// Java: how many parameters, or `None` for a varargs method; tells overloads apart by argument count.
     arity: Option<usize>,
+    /// Rust: true when the function is `#[test]` or lives inside a test module / `#[cfg(test)]` scope.
+    is_test: bool,
 }
 
 /// What a Rust method call is called on, as steps the method tables can follow: `self.store.open()?` is the impl's type,
@@ -382,6 +384,7 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
                     owner,
                     ret,
                     arity: java_arity(node, *l),
+                    is_test: *l == Lang::Rust && kind == "function" && rust_is_test_def(node, src),
                 });
             } else if node.kind() != "macro_invocation" {
                 // The JavaScript query tags `obj.f(x)` on its arguments; the call is their parent.
@@ -785,7 +788,11 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
         docs[d.file].occurrences.push(Occurrence {
             range: d.range,
             symbol: s,
-            roles: DEFINITION,
+            roles: if d.is_test {
+                DEFINITION | TEST
+            } else {
+                DEFINITION
+            },
             enclosing: Some(d.span),
             ..Default::default()
         });
@@ -1067,6 +1074,168 @@ fn java_arity(node: Node, l: Lang) -> Option<usize> {
     let kinds: Vec<&str> = params.named_children(&mut c).map(|p| p.kind()).collect();
     (!kinds.contains(&"spread_parameter"))
         .then(|| kinds.iter().filter(|k| **k == "formal_parameter").count())
+}
+
+fn is_rust_test_mod_name(name: &str) -> bool {
+    matches!(name, "test" | "tests") || name.ends_with("_test") || name.ends_with("_tests")
+}
+
+fn cfg_expr_requires_test(expr: &str) -> bool {
+    let s = expr.trim();
+    if s == "test" {
+        return true;
+    }
+    let Some(rest) = s.strip_prefix("all") else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let Some(inner) = rest.strip_prefix('(').and_then(|x| x.strip_suffix(')')) else {
+        return false;
+    };
+    let mut args = Vec::new();
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+    for (idx, ch) in inner.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                let Some(d) = depth.checked_sub(1) else {
+                    return false;
+                };
+                depth = d;
+            }
+            ',' if depth == 0 => {
+                args.push(&inner[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if in_str || depth != 0 {
+        return false;
+    }
+    args.push(&inner[start..]);
+    args.into_iter().any(cfg_expr_requires_test)
+}
+
+fn rust_attr_is_cfg_test(attr: Node, src: &[u8]) -> bool {
+    if attr.kind() != "attribute" {
+        return false;
+    }
+    let Some(path_node) = attr.named_child(0) else {
+        return false;
+    };
+    if !matches!(path_node.kind(), "identifier" | "scoped_identifier") {
+        return false;
+    }
+    let Ok(path_text) = path_node.utf8_text(src) else {
+        return false;
+    };
+    let path_text = path_text.trim();
+    if path_text != "cfg" && !path_text.ends_with("::cfg") {
+        return false;
+    }
+    let Some(args) = attr
+        .child_by_field_name("arguments")
+        .and_then(|n| n.utf8_text(src).ok())
+    else {
+        return false;
+    };
+    let Some(inner) = args
+        .trim()
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+    else {
+        return false;
+    };
+    cfg_expr_requires_test(inner)
+}
+
+fn rust_attr_is_test_fn(attr: Node, src: &[u8]) -> bool {
+    if rust_attr_is_cfg_test(attr, src) {
+        return true;
+    }
+    if attr.kind() != "attribute" || attr.child_by_field_name("value").is_some() {
+        return false;
+    }
+    let Some(path_node) = attr.named_child(0) else {
+        return false;
+    };
+    if !matches!(path_node.kind(), "identifier" | "scoped_identifier") {
+        return false;
+    }
+    let Ok(path_text) = path_node.utf8_text(src) else {
+        return false;
+    };
+    let last = path_text.split("::").last().map(str::trim).unwrap_or("");
+    matches!(last, "test" | "rstest" | "test_case" | "wasm_bindgen_test")
+}
+
+fn rust_preceding_attr_matches(node: Node, src: &[u8], pred: impl Fn(Node, &[u8]) -> bool) -> bool {
+    let mut sib = node.prev_sibling();
+    while let Some(cur) = sib {
+        match cur.kind() {
+            "attribute_item" => {
+                if cur.named_child(0).is_some_and(|attr| pred(attr, src)) {
+                    return true;
+                }
+            }
+            "line_comment" | "block_comment" => {}
+            _ => break,
+        }
+        sib = cur.prev_sibling();
+    }
+    false
+}
+
+fn rust_has_inner_cfg_test(container: Node, src: &[u8]) -> bool {
+    let mut c = container.walk();
+    container.named_children(&mut c).any(|k| {
+        k.kind() == "inner_attribute_item"
+            && k.named_child(0)
+                .is_some_and(|attr| rust_attr_is_cfg_test(attr, src))
+    })
+}
+
+fn rust_is_test_def(node: Node, src: &[u8]) -> bool {
+    if rust_preceding_attr_matches(node, src, rust_attr_is_test_fn) {
+        return true;
+    }
+    let mut p = node.parent();
+    while let Some(x) = p {
+        match x.kind() {
+            "mod_item"
+                if x.child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(src).ok())
+                    .is_some_and(is_rust_test_mod_name)
+                    || rust_preceding_attr_matches(x, src, rust_attr_is_cfg_test) =>
+            {
+                return true;
+            }
+            "impl_item" if rust_preceding_attr_matches(x, src, rust_attr_is_cfg_test) => {
+                return true;
+            }
+            "declaration_list" | "source_file" if rust_has_inner_cfg_test(x, src) => {
+                return true;
+            }
+            _ => {}
+        }
+        p = x.parent();
+    }
+    false
 }
 
 /// Whether the innermost item around a call declares the called name before the call: `let f =`, `const f`, `var f`,
@@ -3940,6 +4109,84 @@ class C {
         assert!(
             !counts.iter().any(|((_, p), _)| p.starts_with("@shared")),
             "{counts:?}"
+        );
+    }
+
+    #[test]
+    fn rust_test_definitions_mark_test_role_without_false_positives() {
+        let t = tempfile::tempdir().unwrap();
+        let w = |p: &str, s: &str| {
+            let f = t.path().join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, s).unwrap();
+        };
+        w(
+            "src/lib.rs",
+            r#"pub fn prod_top() {}
+#[cfg(not(test))]
+pub fn prod_not_test() {}
+#[cfg(any(test, feature = "bench"))]
+pub fn prod_any_test() {}
+#[cfg_attr(test, allow(dead_code))]
+pub fn prod_cfg_attr() {}
+#[cfg(feature = "test")]
+pub fn prod_feature_test() {}
+#[test]
+fn unit_top() {}
+#[tokio::test(flavor = "multi_thread")]
+async fn async_unit() {}
+#[cfg(test)]
+fn cfg_test_helper() {}
+#[cfg(test)]
+mod tests {
+    fn in_tests_mod() {}
+}
+#[cfg(all(unix, test))]
+mod custom_suite {
+    fn in_custom_suite() {}
+}
+"#,
+        );
+        w(
+            "src/inner_test.rs",
+            "#![cfg(test)]\nfn inner_attr_helper() {}\n",
+        );
+
+        let (docs, _, _) = parse(t.path(), "demo").unwrap();
+        let mut marked: Vec<(String, String, bool)> = docs
+            .iter()
+            .flat_map(|d| {
+                d.occurrences
+                    .iter()
+                    .filter(|o| o.roles & DEFINITION != 0 && o.symbol.ends_with("()."))
+                    .filter_map(|o| {
+                        let name = d
+                            .symbols
+                            .iter()
+                            .find(|s| s.symbol == o.symbol)?
+                            .display_name
+                            .clone();
+                        Some((d.path.clone(), name, o.roles & TEST != 0))
+                    })
+            })
+            .collect();
+        marked.sort();
+        assert_eq!(
+            marked,
+            [
+                ("src/inner_test.rs".into(), "inner_attr_helper".into(), true),
+                ("src/lib.rs".into(), "async_unit".into(), true),
+                ("src/lib.rs".into(), "cfg_test_helper".into(), true),
+                ("src/lib.rs".into(), "in_custom_suite".into(), true),
+                ("src/lib.rs".into(), "in_tests_mod".into(), true),
+                ("src/lib.rs".into(), "prod_any_test".into(), false),
+                ("src/lib.rs".into(), "prod_cfg_attr".into(), false),
+                ("src/lib.rs".into(), "prod_feature_test".into(), false),
+                ("src/lib.rs".into(), "prod_not_test".into(), false),
+                ("src/lib.rs".into(), "prod_top".into(), false),
+                ("src/lib.rs".into(), "unit_top".into(), true),
+            ],
+            "{marked:?}"
         );
     }
 }

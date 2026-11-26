@@ -1612,3 +1612,215 @@ export async function triggerSync() {
     let sql = find_bridge("src-tauri/src", "pyapp", "sql_table");
     assert_eq!(sql["items"], json!(["orders"]));
 }
+
+#[test]
+fn code_impact_surfaces_js_null_caller_tests_and_inline_rust_tests() {
+    let git = |cwd: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let mcp_impact = |state: &Path, args: Value| -> Value {
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "footnote_code", "arguments": args}
+        });
+        let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+            .env("FOOTNOTE_STATE_DIR", state)
+            .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
+            .env("FOOTNOTE_NO_LIVE_FETCH", "1")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .args([
+                "--db",
+                state.join("kb.db").to_str().unwrap(),
+                "serve",
+                "--mcp",
+            ])
+            .write_stdin(format!("{call}\n"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let resp: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_ne!(resp["result"]["isError"], true, "{resp}");
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+
+    // 1. JS project with anonymous `test("...", () => helper())` callbacks (`caller_id IS NULL`).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, repo) = (dir.path().join("state"), dir.path().join("js_repo"));
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(
+            repo.join("src/math.js"),
+            "export function helper(x) {\n  return x + 1;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("foo.test.js"),
+            "import { test } from 'node:test';\nimport { helper } from './src/math.js';\n\ntest('direct helper', () => {\n  helper(1);\n});\n",
+        )
+        .unwrap();
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["config", "user.name", "Test User"]);
+        git(&repo, &["config", "user.email", "test@example.com"]);
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "initial"]);
+
+        let root = repo.to_str().unwrap();
+        let idx = footnote(&state, &["code-index", root]);
+        assert_eq!(idx["origin"], "resolved", "{idx}");
+
+        let assert_js_test = |v: &Value| {
+            let tests = v["tests"].as_array().unwrap();
+            assert!(
+                tests.iter().any(|t| {
+                    t["path"] == "foo.test.js" && t["name"] == "<top-level>" && t["kind"] == "file"
+                }),
+                "{v}"
+            );
+        };
+
+        assert_js_test(&footnote(
+            &state,
+            &["code-impact", "helper", "--root", root],
+        ));
+        assert_js_test(&mcp_impact(
+            &state,
+            json!({"op": "impact", "target": "helper", "root": root}),
+        ));
+
+        fs::write(
+            repo.join("src/math.js"),
+            "export function helper(x) {\n  return x + 2;\n}\n",
+        )
+        .unwrap();
+        assert_js_test(&footnote(
+            &state,
+            &["code-impact", "--diff", "--root", root],
+        ));
+        assert_js_test(&mcp_impact(&state, json!({"op": "impact", "root": root})));
+    }
+
+    // 2. Rust crate with inline `#[cfg(test)] mod tests { #[test] fn helper_works() { ... } }`
+    //    and top-level `#[test] fn standalone_check()` (neither named `test_*`), under both
+    //    `base_ts` (`resolved`) and `rust-analyzer scip` (`compiler`).
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("rust_repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub mod foo;\npub mod bar;\n").unwrap();
+    fs::write(
+        repo.join("src/foo.rs"),
+        r#"pub fn helper() -> u32 {
+    1
+}
+
+#[test]
+fn standalone_check() {
+    let _ = helper();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helper_works() {
+        let _ = helper();
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/bar.rs"),
+        "pub fn run() -> u32 {\n    crate::foo::helper()\n}\n",
+    )
+    .unwrap();
+    let root = repo.to_str().unwrap();
+
+    let assert_rust_impact = |v: &Value| {
+        let tests: Vec<&str> = v["tests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(
+            tests.contains(&"helper_works") && tests.contains(&"standalone_check"),
+            "expected inline #[test] callers in .tests: {v}"
+        );
+        let callers: Vec<&str> = v["callers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["name"].as_str())
+            .collect();
+        assert!(
+            callers.contains(&"run"),
+            "expected bar::run in .callers: {v}"
+        );
+        assert!(
+            !callers.contains(&"helper_works") && !callers.contains(&"standalone_check"),
+            "tests must not remain in .callers: {v}"
+        );
+    };
+
+    // 2a. tree-sitter (`base_ts` / `resolved`)
+    let ts_state = dir.path().join("ts_state");
+    let ts_idx_out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+        .env("FOOTNOTE_STATE_DIR", &ts_state)
+        .env("FOOTNOTE_POLICY_FILE", ts_state.join("no-policy.json"))
+        .env("PATH", dir.path().join("empty"))
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .args(["code-index", root])
+        .output()
+        .unwrap();
+    assert!(ts_idx_out.status.success(), "{ts_idx_out:?}");
+    let ts_idx: Value = serde_json::from_slice(&ts_idx_out.stdout).unwrap();
+    assert_eq!(ts_idx["origin"], "resolved", "{ts_idx}");
+    assert_rust_impact(&footnote(
+        &ts_state,
+        &["code-impact", "helper", "--root", root],
+    ));
+    assert_rust_impact(&mcp_impact(
+        &ts_state,
+        json!({"op": "impact", "target": "helper", "root": root}),
+    ));
+
+    // 2b. rust-analyzer (`compiler`)
+    if has_rust_analyzer() {
+        let scip_state = dir.path().join("scip_state");
+        let scip_idx = footnote(&scip_state, &["code-index", root]);
+        assert_eq!(scip_idx["origin"], "compiler", "{scip_idx}");
+        assert_rust_impact(&footnote(
+            &scip_state,
+            &["code-impact", "helper", "--root", root],
+        ));
+        assert_rust_impact(&mcp_impact(
+            &scip_state,
+            json!({"op": "impact", "target": "helper", "root": root}),
+        ));
+    }
+}
