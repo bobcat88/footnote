@@ -114,6 +114,8 @@ The script prints this entry at the end:
     not map from Windows.
   - Lean (`footnote run`) is off: its commands would run on the agent's side, in Windows.
   - The launcher does not use the WSL install.
-- **The first hook after WSL starts** takes a few seconds: it starts WSL and the memory daemon. The next ones take about
-  70 ms from PowerShell, or about 150 ms through Git Bash, as Claude Code runs them.
+- **The first hook after WSL starts** takes a few seconds: it starts WSL and the memory daemon. After that, measured on
+  26 November 2026 through Git Bash (as Claude Code runs hooks) with recall over 30 memories:
+  - about 180 ms per hook with the repository on WSL's ext4;
+  - 470 to 740 ms with the repository on `C:`, read through `/mnt/c`.
 - **Tested** on one machine only: Windows 11 with Ubuntu 26.04 in WSL 2.
