@@ -3993,3 +3993,337 @@ fn concurrent_hook_and_mcp_preserve_both_deliveries_in_process_binding() {
         "SessionStart reset must clear both prior deliveries: {after_reset_str}"
     );
 }
+
+#[test]
+fn cross_event_host_turn_budget_and_session_isolation_cli() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let state = root.join("state");
+    let hooks = root.join("empty-hooks");
+    let repo = root.join("host-turn-cli");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&hooks).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        state.join("memory.json"),
+        json!({
+            "resident": false,
+            "clean_days": 0,
+            "activity": true,
+            "turn_budget_chars": 640
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .arg("-c")
+            .arg(format!("core.hooksPath={}", hooks.display()))
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    run_git(&["init", "-q", "-b", "main"]);
+    fs::write(repo.join("src/alpha.rs"), "pub fn alpha() {}\n").unwrap();
+    fs::write(repo.join("src/beta.rs"), "pub fn beta() {}\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "--no-gpg-sign", "-qm", "init"]);
+    run_git(&["checkout", "--no-guess", "-qb", "feat/turn-77"]);
+    fs::write(repo.join("src/alpha.rs"), "pub fn alpha() { /* v2 */ }\n").unwrap();
+    run_git(&["commit", "--no-gpg-sign", "-qam", "alpha update"]);
+    run_git(&["checkout", "-q", "main"]);
+
+    let db = state.join("memory.db");
+    let saved = command(&state)
+        .arg("--db")
+        .arg(&db)
+        .arg("remember")
+        .write_stdin(
+            json!([
+                {
+                    "kind": "preference",
+                    "scope": "global",
+                    "observed_at": "2026-11-26",
+                    "text": "Startup binding rule: isolate SessionStart budget from prompt turns.",
+                    "tags": ["binding"]
+                },
+                {
+                    "kind": "fix",
+                    "scope": "host-turn-cli",
+                    "observed_at": "2026-11-26",
+                    "text": "Quicksilver routing note (éàç): keep prompt budget bounded across events."
+                },
+                {
+                    "kind": "fact",
+                    "scope": "host-turn-cli",
+                    "observed_at": "2026-11-26",
+                    "text": format!("Alpha invariant (éàç): check src/alpha.rs lock safety before edits. {}", "alpha ".repeat(10)),
+                    "code": ["src/alpha.rs"]
+                },
+                {
+                    "kind": "fact",
+                    "scope": "host-turn-cli",
+                    "observed_at": "2026-11-26",
+                    "text": format!("Branch #77 guardrail: hold single host ceiling across hook events. {}", "guard ".repeat(12)),
+                    "tags": ["locked"]
+                },
+                {
+                    "kind": "fix",
+                    "scope": "host-turn-cli",
+                    "observed_at": "2026-11-26",
+                    "text": format!("When cargo test hits error[E0599]: no method named found, import the trait. {}", "trait ".repeat(12))
+                },
+                {
+                    "kind": "fact",
+                    "scope": "host-turn-cli",
+                    "observed_at": "2026-11-26",
+                    "text": "Beta invariant (éàç): check src/beta.rs after turn allowance resets cleanly.",
+                    "code": ["src/beta.rs"]
+                }
+            ])
+            .to_string(),
+        )
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let stored = serde_json::from_slice::<Value>(&saved).unwrap()["stored"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let id_branch = stored[3]["id"].as_i64().unwrap();
+    let id_e0599 = stored[4]["id"].as_i64().unwrap();
+
+    let ctx_of = |raw: &str| -> (String, usize) {
+        if raw.trim().is_empty() {
+            return (String::new(), 0);
+        }
+        let v: Value = serde_json::from_str(raw).unwrap();
+        let s = v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        let len = s.len();
+        (s, len)
+    };
+
+    // 1. Explicit turn_id on session_a: SessionStart keeps its own startup budget,
+    //    and Turn 1 across prompt + PreToolUse + PostToolUse + PostToolUseFailure stays <= 640 B.
+    let (start_a, start_a_bytes) = ctx_of(&hook(
+        &state,
+        json!({"hook_event_name": "SessionStart", "session_id": "session_a", "cwd": repo}),
+    ));
+    assert!(start_a_bytes > 0 && start_a.contains("Startup binding rule"));
+
+    let (p_a, p_a_bytes) = ctx_of(&hook(
+        &state,
+        json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "session_a",
+            "turn_id": "SECRET_TURN_1",
+            "cwd": repo,
+            "prompt": "Explain quicksilver routing"
+        }),
+    ));
+    assert!(p_a_bytes > 0 && p_a.contains("Quicksilver"), "{p_a}");
+
+    let (_pre_a, pre_a_bytes) = ctx_of(&hook(
+        &state,
+        json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "session_a",
+            "turn_id": "SECRET_TURN_1",
+            "cwd": repo,
+            "tool_name": "Edit",
+            "tool_input": {"file_path": "src/alpha.rs"}
+        }),
+    ));
+    assert!(
+        pre_a_bytes > 0,
+        "PreToolUse should use remaining turn budget"
+    );
+
+    run_git(&["checkout", "-q", "feat/turn-77"]);
+    let (_br_a, br_a_bytes) = ctx_of(&hook(
+        &state,
+        json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "session_a",
+            "turn_id": "SECRET_TURN_1",
+            "cwd": repo,
+            "tool_name": "Bash",
+            "tool_input": {"command": "git switch feat/turn-77"},
+            "tool_response": {"exit_code": 0, "stdout": "Switched"}
+        }),
+    ));
+    let (_fl_a, fl_a_bytes) = ctx_of(&hook(
+        &state,
+        json!({
+            "hook_event_name": "PostToolUseFailure",
+            "session_id": "session_a",
+            "turn_id": "SECRET_TURN_1",
+            "cwd": repo,
+            "tool_name": "Bash",
+            "tool_input": {"command": "cargo test --locked"},
+            "error": "error[E0599]: no method named `foo` found"
+        }),
+    ));
+
+    let total_a = p_a_bytes + pre_a_bytes + br_a_bytes + fl_a_bytes;
+    assert!(
+        total_a <= 640,
+        "session_a Turn 1 exceeded 640B: {total_a}B (p={p_a_bytes}, pre={pre_a_bytes}, br={br_a_bytes}, fl={fl_a_bytes})"
+    );
+
+    let sa_path = state.join("memory-hook/session_a.json");
+    let sa_raw = fs::read_to_string(&sa_path).unwrap();
+    assert!(!sa_raw.contains("SECRET_TURN_1") && !sa_raw.contains("quicksilver"));
+    let sa = read(&sa_path);
+    let turn_key = sa["turn_key"].as_str().unwrap();
+    assert_eq!(turn_key.len(), 16);
+    assert!(turn_key.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(sa["turn_emitted_bytes"].as_u64().unwrap(), total_a as u64);
+    let sa_shown: Vec<i64> = sa["shown"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_i64)
+        .collect();
+    if br_a_bytes == 0 {
+        assert!(!sa_shown.contains(&id_branch));
+    }
+    if fl_a_bytes == 0 {
+        assert!(!sa_shown.contains(&id_e0599));
+    }
+    let activity = fs::read_to_string(state.join("memory-hook/activity.jsonl")).unwrap();
+    assert!(
+        activity.contains("\"reason\":\"budget_full\""),
+        "{activity}"
+    );
+
+    // 2. Session isolation: session_b with the SAME turn_id keeps its own full 640 B budget
+    //    and leaves session_a.json untouched.
+    run_git(&["checkout", "-q", "main"]);
+    let (p_b, p_b_bytes) = ctx_of(&hook(
+        &state,
+        json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "session_b",
+            "turn_id": "SECRET_TURN_1",
+            "cwd": repo,
+            "prompt": "Explain quicksilver routing"
+        }),
+    ));
+    assert!(
+        p_b_bytes > 0 && p_b.contains("Quicksilver"),
+        "independent session_b must get full turn allowance: {p_b}"
+    );
+    assert_eq!(
+        read(&sa_path)["turn_emitted_bytes"].as_u64().unwrap(),
+        total_a as u64
+    );
+
+    // 3. Explicit turn_id change on session_a (Turn 2) restores full 640 B allowance.
+    let (t2_a, t2_a_bytes) = ctx_of(&hook(
+        &state,
+        json!({
+            "hook_event_name": "PostToolUseFailure",
+            "session_id": "session_a",
+            "turn_id": "SECRET_TURN_2",
+            "cwd": repo,
+            "tool_name": "Bash",
+            "tool_input": {"command": "cargo test --locked"},
+            "error": "error[E0599]: no method named `foo` found"
+        }),
+    ));
+    assert!(
+        t2_a_bytes > 0 && t2_a_bytes <= 640 && t2_a.contains("E0599"),
+        "Turn 2 must regain allowance and emit deferred E0599 fix: {t2_a}"
+    );
+
+    // 4. Fallback mode without turn_id: prompt + tools stay <= 640 B, Stop resets, UserPromptSubmit resets.
+    let (_fb_p, fb_p_bytes) = ctx_of(&hook(
+        &state,
+        json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "session_fallback",
+            "cwd": repo,
+            "prompt": "Explain quicksilver routing"
+        }),
+    ));
+    let (_fb_pre, fb_pre_bytes) = ctx_of(&hook(
+        &state,
+        json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "session_fallback",
+            "cwd": repo,
+            "tool_name": "Edit",
+            "tool_input": {"file_path": "src/alpha.rs"}
+        }),
+    ));
+    let (_fb_fl, fb_fl_bytes) = ctx_of(&hook(
+        &state,
+        json!({
+            "hook_event_name": "PostToolUseFailure",
+            "session_id": "session_fallback",
+            "cwd": repo,
+            "tool_name": "Bash",
+            "tool_input": {"command": "cargo test --locked"},
+            "error": "error[E0599]: no method named `foo` found"
+        }),
+    ));
+    assert!(fb_p_bytes > 0 && fb_pre_bytes > 0);
+    assert!(fb_p_bytes + fb_pre_bytes + fb_fl_bytes <= 640);
+
+    assert_eq!(
+        hook(
+            &state,
+            json!({"hook_event_name": "Stop", "session_id": "session_fallback", "cwd": repo}),
+        ),
+        ""
+    );
+    let fb_path = state.join("memory-hook/session_fallback.json");
+    let fb_after_stop = read(&fb_path);
+    assert!(
+        fb_after_stop.get("turn_emitted_bytes").is_none(),
+        "{fb_after_stop}"
+    );
+
+    let (fb_beta, fb_beta_bytes) = ctx_of(&hook(
+        &state,
+        json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "session_fallback",
+            "cwd": repo,
+            "tool_name": "Edit",
+            "tool_input": {"file_path": "src/beta.rs"}
+        }),
+    ));
+    assert!(
+        fb_beta_bytes > 0 && fb_beta.contains("Beta invariant"),
+        "post-Stop PreToolUse must regain full allowance: {fb_beta}"
+    );
+    let (_fb_next_p, fb_next_p_bytes) = ctx_of(&hook(
+        &state,
+        json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "session_fallback",
+            "cwd": repo,
+            "prompt": "zzzz_unmatched_xyzzy"
+        }),
+    ));
+    assert_eq!(fb_next_p_bytes, 0);
+    assert!(read(&fb_path).get("turn_emitted_bytes").is_none());
+}
