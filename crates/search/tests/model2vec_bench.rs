@@ -91,8 +91,8 @@ fn parse_safetensors_f32(bytes: &[u8]) -> Result<(usize, usize, Vec<f32>)> {
     );
 
     let mut weights = Vec::with_capacity(vocab_size * dim);
-    for chunk in bytes[abs_start..abs_end].chunks_exact(4) {
-        weights.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    for &chunk in bytes[abs_start..abs_end].as_chunks::<4>().0 {
+        weights.push(f32::from_le_bytes(chunk));
     }
     Ok((vocab_size, dim, weights))
 }
