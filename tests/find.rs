@@ -329,3 +329,290 @@ fn the_library_answers_with_the_best_hits_of_all_its_corpora_at_most_limit() {
     let full = answer(&ask(true));
     assert!(full["products"][1]["results"][0]["source"].is_string());
 }
+
+#[test]
+fn corpora_add_rejects_arbitrary_sqlite_non_sqlite_and_fnbundle_without_mutating() {
+    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let state = t.path().join("state");
+    let footnote = || {
+        let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+        c.env("FOOTNOTE_STATE_DIR", &state);
+        c
+    };
+
+    let text_db = t.path().join("notes.db");
+    fs::write(&text_db, b"not a sqlite file at all").unwrap();
+    let out = footnote()
+        .args(["corpora", "add"])
+        .arg(&text_db)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let msg = String::from_utf8_lossy(&out.stdout);
+    assert!(msg.contains("not a Footnote corpus database"), "{msg}");
+
+    let bundle_as_db = t.path().join("react.db");
+    fs::write(&bundle_as_db, b"FNBUNDLE1\nfakebundle").unwrap();
+    let out = footnote()
+        .args(["corpora", "add"])
+        .arg(&bundle_as_db)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let msg = String::from_utf8_lossy(&out.stdout);
+    assert!(msg.contains("footnote docs install"), "{msg}");
+
+    // Arbitrary third-party SQLite database: rejected cleanly and never modified.
+    let foreign_db = t.path().join("foreign.db");
+    {
+        let c = rusqlite::Connection::open(&foreign_db).unwrap();
+        c.execute_batch("CREATE TABLE items(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO items VALUES(1, 'hello');")
+            .unwrap();
+    }
+    let before = fs::read(&foreign_db).unwrap();
+    let out = footnote()
+        .args(["corpora", "add"])
+        .arg(&foreign_db)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let msg = String::from_utf8_lossy(&out.stdout);
+    assert!(msg.contains("not a Footnote corpus database"), "{msg}");
+    assert_eq!(fs::read(&foreign_db).unwrap(), before);
+    assert!(!t.path().join("foreign.db-wal").exists());
+
+    let listed = footnote().arg("corpora").output().unwrap();
+    assert!(listed.status.success());
+    let parsed: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert!(parsed["corpora"].as_array().unwrap().is_empty(), "{parsed}");
+}
+
+#[cfg(feature = "library")]
+#[test]
+fn corpora_index_indexes_local_folders_offline_disambiguates_and_rejects_empty() {
+    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let state = t.path().join("state");
+    let footnote = || {
+        let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+        c.env("FOOTNOTE_STATE_DIR", &state)
+            .env("FOOTNOTE_NO_LIVE_FETCH", "1");
+        c
+    };
+
+    let dir_a = t.path().join("team-a").join("docs");
+    let dir_b = t.path().join("team-b").join("docs");
+    let empty_dir = t.path().join("empty");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    fs::create_dir_all(&empty_dir).unwrap();
+    fs::write(
+        dir_a.join("runbook.md"),
+        "# Alpha\nalpha_needle_token lives in team a.\n",
+    )
+    .unwrap();
+    fs::write(
+        dir_b.join("runbook.md"),
+        "# Beta\nbeta_needle_token lives in team b.\n",
+    )
+    .unwrap();
+
+    // Empty folder fails cleanly without leaving a corpus DB or registering anything.
+    let empty_out = footnote()
+        .args(["corpora", "index"])
+        .arg(&empty_dir)
+        .arg("--no-embed")
+        .output()
+        .unwrap();
+    assert!(!empty_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&empty_out.stdout).contains("no supported documents"),
+        "{empty_out:?}"
+    );
+
+    let first: Value = serde_json::from_slice(
+        &footnote()
+            .args(["corpora", "index"])
+            .arg(&dir_a)
+            .arg("--no-embed")
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(first["name"], "docs", "{first}");
+    assert_eq!(first["indexed"], 1, "{first}");
+
+    // Second folder sharing the same basename ("docs") gets a disambiguated filename.
+    let second: Value = serde_json::from_slice(
+        &footnote()
+            .args(["corpora", "index"])
+            .arg(&dir_b)
+            .arg("--no-embed")
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_ne!(first["db"], second["db"], "{first} vs {second}");
+
+    // Re-indexing the first folder reuses the exact same DB file without duplicate registrations.
+    let repeat: Value = serde_json::from_slice(
+        &footnote()
+            .args(["corpora", "index"])
+            .arg(&dir_a)
+            .arg("--no-embed")
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(first["db"], repeat["db"]);
+
+    let corpora: Value =
+        serde_json::from_slice(&footnote().arg("corpora").output().unwrap().stdout).unwrap();
+    assert_eq!(corpora["corpora"].as_array().unwrap().len(), 2, "{corpora}");
+
+    let hit_a: Value = serde_json::from_slice(
+        &footnote()
+            .args(["find", "alpha_needle_token"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let hit_b: Value = serde_json::from_slice(
+        &footnote()
+            .args(["find", "beta_needle_token"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert!(hit_a.to_string().contains("runbook.md"), "{hit_a}");
+    assert!(hit_b.to_string().contains("runbook.md"), "{hit_b}");
+}
+
+#[cfg(feature = "library")]
+#[test]
+fn disabling_crawler_blocks_online_crawl_refresh_and_auto_yes_while_offline_works() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let state = t.path().join("state");
+    let footnote = || {
+        let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+        c.env("FOOTNOTE_STATE_DIR", &state);
+        c
+    };
+
+    // Loopback HTTP trap: must receive zero requests while `library.crawler_enabled = false`.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = hits.clone();
+    std::thread::spawn(move || {
+        for _ in listener.incoming().flatten() {
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    footnote()
+        .args(["config", "set", "library.crawler_enabled", "false"])
+        .assert()
+        .success();
+
+    let url = format!("http://127.0.0.1:{port}/docs/");
+    let crawl_out = footnote()
+        .args(["crawl", &url, "--out"])
+        .arg(t.path().join("pages"))
+        .output()
+        .unwrap();
+    assert!(!crawl_out.status.success());
+    assert!(String::from_utf8_lossy(&crawl_out.stdout).contains("crawler"));
+
+    let add_out = footnote()
+        .args(["docs", "add", &url, "--site", "blocked", "--no-embed"])
+        .output()
+        .unwrap();
+    assert!(!add_out.status.success());
+    assert!(String::from_utf8_lossy(&add_out.stdout).contains("crawler"));
+
+    let refresh_out = footnote().args(["docs", "refresh"]).output().unwrap();
+    assert!(!refresh_out.status.success());
+    assert!(String::from_utf8_lossy(&refresh_out.stdout).contains("crawler"));
+
+    #[cfg(feature = "code")]
+    {
+        let proj = t.path().join("proj");
+        fs::create_dir_all(proj.join("src")).unwrap();
+        fs::write(proj.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        fs::write(
+            proj.join("Cargo.toml"),
+            "[package]\nname = \"proj\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        let auto_out = footnote()
+            .args(["docs", "auto", "--yes"])
+            .arg(&proj)
+            .output()
+            .unwrap();
+        assert!(!auto_out.status.success());
+        assert!(String::from_utf8_lossy(&auto_out.stdout).contains("crawler"));
+    }
+
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "no HTTP request may fire when crawler is off"
+    );
+
+    // Local offline indexing paths still work with `library.crawler_enabled = false`.
+    let docs_dir = t.path().join("offline-docs");
+    fs::create_dir(&docs_dir).unwrap();
+    fs::write(
+        docs_dir.join("guide.md"),
+        "# Offline\noffline_docs_marker works without network.\n",
+    )
+    .unwrap();
+    footnote()
+        .args(["docs", "add", "--from"])
+        .arg(&docs_dir)
+        .args(["--site", "offline-site", "--no-embed"])
+        .assert()
+        .success();
+
+    let local_dir = t.path().join("notes");
+    fs::create_dir(&local_dir).unwrap();
+    fs::write(
+        local_dir.join("notes.md"),
+        "# Local\nlocal_corpus_marker indexed strictly offline.\n",
+    )
+    .unwrap();
+    footnote()
+        .args(["corpora", "index"])
+        .arg(&local_dir)
+        .arg("--no-embed")
+        .assert()
+        .success();
+
+    let f1: Value = serde_json::from_slice(
+        &footnote()
+            .args(["find", "offline_docs_marker"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let f2: Value = serde_json::from_slice(
+        &footnote()
+            .args(["find", "local_corpus_marker"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert!(f1.to_string().contains("guide.md"), "{f1}");
+    assert!(f2.to_string().contains("notes.md"), "{f2}");
+}

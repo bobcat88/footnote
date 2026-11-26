@@ -4,6 +4,7 @@ import { cancelInstall, footnote, mb, num, restartApp, shortDate } from "./data.
 import { gpuView, runningWorkers } from "./gpu.js";
 import { corpusName, partitionOwnCorpora, sameCorpusPath as samePath } from "./corpora.js";
 import { PathPill, Switch, Tip, Trash, clip, toast } from "./ui.jsx";
+import { ImportCorpus, IndexLocalFolder } from "./Folders.jsx";
 import { UNUSED, groupDocs } from "./docGroups.js";
 import { autoDocsConsentLabel, formatLibList, passiveDocJobs, pendingAutoDocs, promptTitle } from "./autoDocs.js";
 
@@ -27,6 +28,40 @@ function EmbedPicto() {
         d="M4.2 3.1c0-.7.75-1.12 1.35-.76l6.1 3.9c.58.37.58 1.15 0 1.52l-6.1 3.9c-.6.36-1.35-.06-1.35-.76V3.1Z"
       />
     </svg>
+  );
+}
+
+/** Animated globe/offline pictogram pill toggling `library.crawler_enabled` (#135). */
+function CrawlerStatPicto({ enabled, locked, busy, onToggle }) {
+  const tip = locked
+    ? `Web crawler is ${enabled ? "on" : "off"} (set by your company policy).`
+    : enabled
+      ? "Web crawler is on. Click to block outbound doc crawls and run Library strictly offline."
+      : "Offline mode: web crawling and live doc fetches are blocked. Click to re-enable web crawling.";
+  const label = enabled
+    ? "Web crawler: On (click to turn off)"
+    : "Offline mode: web crawler off (click to turn on)";
+  return (
+    <Tip side="bottom" tip={tip}>
+      <button
+        type="button"
+        className={`stat crawler-stat${enabled ? " on" : " warn"}${locked ? " locked" : ""}`}
+        aria-label={label}
+        aria-pressed={!enabled}
+        disabled={busy || locked}
+        onClick={onToggle}
+      >
+        <span className="stat-ic" aria-hidden="true">
+          <svg className="crawler-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+            <circle cx="8" cy="8" r="5.5" />
+            <ellipse cx="8" cy="8" rx="2.3" ry="5.5" />
+            <path d="M2.8 8h10.4" />
+            <path className="crawler-slash" pathLength="1" d="M2.8 13.2 13.2 2.8" />
+          </svg>
+        </span>
+        <span>{enabled ? "Web crawler: On" : "Offline (crawler off)"}</span>
+      </button>
+    </Tip>
   );
 }
 
@@ -106,6 +141,7 @@ export default function Library({ status: parentStatus, refresh }) {
   const [pruning, setPruning] = useState(false);
   const [pruneError, setPruneError] = useState(null);
   const [ctlBusy, setCtlBusy] = useState(false);
+  const [crawlerBusy, setCrawlerBusy] = useState(false);
   const sliderRef = useRef(null);
   const anchor = `--effort-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
 
@@ -126,6 +162,7 @@ export default function Library({ status: parentStatus, refresh }) {
         const pausedOpt = findOpt("library.embed_paused");
         const effortOpt = findOpt("library.embed_effort");
         const autoOpt = findOpt("library.auto_docs");
+        const crawlerOpt = findOpt("library.crawler_enabled");
         setState({
           loading: false,
           data,
@@ -136,6 +173,8 @@ export default function Library({ status: parentStatus, refresh }) {
           autoDocs: autoRes ?? { enabled: true, projects: [] },
           autoEnabled: Boolean(autoOpt?.value ?? autoRes?.enabled ?? true),
           autoLocked: Boolean(autoOpt?.locked),
+          crawlerEnabled: Boolean(crawlerOpt?.value ?? autoRes?.crawler_enabled ?? true),
+          crawlerLocked: Boolean(crawlerOpt?.locked),
           paused: Boolean(pausedOpt?.value ?? docs.paused ?? false),
           pausedLocked: Boolean(pausedOpt?.locked),
           effort: String(effortOpt?.value ?? docs.effort ?? "medium"),
@@ -146,6 +185,25 @@ export default function Library({ status: parentStatus, refresh }) {
     );
     return () => { live = false; };
   }, [round, parentStatus]);
+
+  const toggleCrawler = async () => {
+    if (crawlerBusy || state.crawlerLocked) return;
+    const next = !state.crawlerEnabled;
+    setCrawlerBusy(true);
+    setState((s) => ({ ...s, crawlerEnabled: next }));
+    try {
+      await footnote("config", "set", "library.crawler_enabled", String(next));
+      toast(next
+        ? "Web crawler enabled."
+        : "Offline mode on: outbound web doc crawling is disabled.");
+      setRound((r) => r + 1);
+    } catch (e) {
+      toast(String(e), "warn");
+      setState((s) => ({ ...s, crawlerEnabled: !next }));
+    } finally {
+      setCrawlerBusy(false);
+    }
+  };
 
   const togglePause = async () => {
     const next = !state.paused;
@@ -252,7 +310,11 @@ export default function Library({ status: parentStatus, refresh }) {
             <div>
               <div className="kicker">Library</div>
               <div className="big">{num(docs.length)} <span className="dimmed" style={{ fontSize: 18, fontWeight: 600 }}>{docs.length === 1 ? "doc site" : "doc sites"}</span></div>
-              <div className="sub">Indexed once per machine with <code>footnote docs add</code> and searched by every project.</div>
+              <div className="sub">
+                {state.crawlerEnabled
+                  ? <>Indexed once per machine with <code>footnote docs add</code> and searched by every project.</>
+                  : "Offline mode: web crawling is off. Index local folders or import Footnote corpora below."}
+              </div>
             </div>
             <div className="kpis">
               <div className="kpi"><span><Globe size={12} strokeWidth={1.9} /> Ready</span><b className={ready === docs.length ? "ok" : "warn"}>{num(ready)}<span className="dimmed"> / {num(docs.length)}</span></b></div>
@@ -260,6 +322,12 @@ export default function Library({ status: parentStatus, refresh }) {
               {own.length > 0 && <div className="kpi"><span><BookOpen size={12} strokeWidth={1.9} /> Your corpora</span><b>{num(own.length)}</b></div>}
             </div>
             <div className="stats lib-stats">
+              <CrawlerStatPicto
+                enabled={state.crawlerEnabled}
+                locked={state.crawlerLocked}
+                busy={crawlerBusy}
+                onToggle={toggleCrawler}
+              />
               <Tip side="bottom" tip={state.paused
                 ? "Resume from the last committed batch."
                 : "Pause after the current batch finishes."}>
@@ -320,15 +388,10 @@ export default function Library({ status: parentStatus, refresh }) {
             autoDocs={state.autoDocs}
             autoEnabled={state.autoEnabled}
             autoLocked={state.autoLocked}
+            crawlerEnabled={state.crawlerEnabled}
             activeJobs={activeJobs}
             onChanged={() => { setRound((r) => r + 1); refresh?.(); }}
           />
-
-          {docs.length === 0 && own.length === 0 && (
-            <p className="empty">
-              Nothing in the Library yet. Add a docs site with <code>footnote docs add</code> or index a folder with <code>footnote index</code>.
-            </p>
-          )}
 
           {groups.map((g) => {
             const rows = (
@@ -357,16 +420,26 @@ export default function Library({ status: parentStatus, refresh }) {
             );
           })}
 
-          {own.length > 0 && (
-            <section className="group sub lib-group" aria-labelledby="own-title">
-              <div className="own-head">
-                <h2 id="own-title" className="heading">Your corpora<span className="count">{own.length}</span></h2>
+          <section className="group sub lib-group" aria-labelledby="own-title">
+            <div className="own-head">
+              <h2 id="own-title" className="heading">Your corpora<span className="count">{own.length}</span></h2>
+              <div className="own-actions">
+                <IndexLocalFolder done={() => { setRound((r) => r + 1); refresh?.(); }} />
+                <ImportCorpus done={() => { setRound((r) => r + 1); refresh?.(); }} />
                 {missingCount > 0 && (
                   <ClearMissingPicto count={missingCount} busy={pruning} onClear={pruneMissing} />
                 )}
               </div>
-              <p className="dimmed small">Folders and sites you indexed yourself. Removing one unregisters it; the file stays on disk.</p>
-              {pruneError && <p className="copy warn small" role="alert">{pruneError}</p>}
+            </div>
+            <p className="dimmed small">
+              Folders you indexed locally and Footnote-created <code>.db</code> / <code>.fnbundle</code> corpora. Removing one unregisters it; the file stays on disk.
+            </p>
+            {pruneError && <p className="copy warn small" role="alert">{pruneError}</p>}
+            {own.length === 0 ? (
+              <p className="empty">
+                No local corpora yet. Use <strong>Index folder</strong> for Markdown, text, PDF or Office docs offline, or <strong>Import .db / bundle</strong> for a Footnote-indexed file (arbitrary third-party SQLite databases cannot be read).
+              </p>
+            ) : (
               <div className="corpora">
                 <div className="row-head" aria-hidden="true"><span>Corpus</span><span>Database</span><span>State</span><span /></div>
                 <ul className="rows" aria-label="Your corpora">
@@ -383,8 +456,8 @@ export default function Library({ status: parentStatus, refresh }) {
                   })}
                 </ul>
               </div>
-            </section>
-          )}
+            )}
+          </section>
         </>
       )}
     </div>
@@ -610,10 +683,10 @@ function GpuEmbedding({ status, options, jobs, onChanged }) {
 
 /** Auto-fetch library docs (#633): inline ask-once prompt per project, toggle for `library.auto_docs`,
  * per-project consent controls, and passive crawling/embedding job status. */
-function AutoDocsPanel({ autoDocs, autoEnabled, autoLocked, activeJobs, onChanged }) {
+function AutoDocsPanel({ autoDocs, autoEnabled, autoLocked, crawlerEnabled = true, activeJobs, onChanged }) {
   const [busyProject, setBusyProject] = useState(null);
   const [togglingGlobal, setTogglingGlobal] = useState(false);
-  const pending = pendingAutoDocs(autoDocs);
+  const pending = pendingAutoDocs(autoDocs, crawlerEnabled);
   const projects = autoDocs?.projects ?? [];
 
   const answer = async (projectRoot, yes) => {
@@ -662,6 +735,11 @@ function AutoDocsPanel({ autoDocs, autoEnabled, autoLocked, activeJobs, onChange
       <p className="copy">
         After <code>footnote code-index</code> detects a project's stack, Footnote asks once before contacting registries (crates.io, PyPI, npm) and caches its docs in the background.
       </p>
+      {!crawlerEnabled && (
+        <p className="policy" role="status">
+          <strong>Web crawler is off.</strong> Online doc fetching is paused while Library is in offline mode.
+        </p>
+      )}
 
       {pending.map((p) => (
         <div key={p.root} className="confirm" role="region" aria-label={promptTitle(p)}>
@@ -724,7 +802,7 @@ function AutoDocsPanel({ autoDocs, autoEnabled, autoLocked, activeJobs, onChange
                 <button
                   type="button"
                   className="btn"
-                  disabled={busyProject === p.root || !autoEnabled}
+                  disabled={busyProject === p.root || !autoEnabled || (!crawlerEnabled && p.consent !== "yes")}
                   onClick={() => answer(p.root, p.consent !== "yes")}
                 >
                   {p.consent === "yes" ? "Turn off" : "Fetch now"}

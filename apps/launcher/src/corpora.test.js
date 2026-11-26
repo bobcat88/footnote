@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { corpusName, partitionOwnCorpora } from "./corpora.js";
+import { classifyImportFile, corpusName, partitionOwnCorpora } from "./corpora.js";
 
 test("partitionOwnCorpora excludes doc DBs and counts missing entries", () => {
   const docs = [{ db: "C:\\Users\\sample\\AppData\\Local\\footnote\\docs\\react\\19.db" }];
@@ -15,4 +15,16 @@ test("partitionOwnCorpora excludes doc DBs and counts missing entries", () => {
   assert.equal(missingCount, 2);
   assert.equal(corpusName("D:/docs/atlas.db"), "atlas");
   assert.equal(corpusName("C:/docs/rust-perf-book/latest.db"), "rust-perf-book (latest)");
+});
+
+test("classifyImportFile accepts local .db and .fnbundle paths only", () => {
+  assert.equal(classifyImportFile("D:/docs/atlas.db"), "db");
+  assert.equal(classifyImportFile("D:\\docs\\ATLAS.DB"), "db");
+  assert.equal(classifyImportFile("C:/bundles/sqlite-guide-3.47.fnbundle"), "bundle");
+  assert.equal(classifyImportFile("C:/bundles/REACT.FNBUNDLE"), "bundle");
+  assert.equal(classifyImportFile("D:/docs/notes.sqlite"), null);
+  assert.equal(classifyImportFile("D:/docs/readme.txt"), null);
+  assert.equal(classifyImportFile("D:/docs/.db"), null);
+  assert.equal(classifyImportFile("https://example.com/a.fnbundle"), null);
+  assert.equal(classifyImportFile(""), null);
 });

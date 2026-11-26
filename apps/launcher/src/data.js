@@ -22,6 +22,7 @@ const getMockDelay = () => {
 const mockLeanState = { rules: null, prose: null };
 let mockPrunedMissing = false;
 const mockSkillState = { rewrite: null, skills: null, synced: false };
+const mockLibraryState = { crawler: null, added: [], installed: [] };
 
 export function footnote(...args) {
   if (inApp) return invoke("footnote", { args });
@@ -33,6 +34,32 @@ export function footnote(...args) {
   if (mockState) {
     const key = args.join(" ");
     const set = fixtures[mockState] ?? fixtures.ok;
+    if (args[0] === "corpora" && args[1] === "index" && args[2] && mockState !== "off") {
+      const folder = String(args[2]);
+      if (folder.toLowerCase().includes("empty")) {
+        return Promise.reject(`no supported documents found in ${folder}`);
+      }
+      const slug = folder.replace(/\\/g, "/").split("/").filter(Boolean).pop()?.toLowerCase() || "local-corpus";
+      const db = `C:/Users/sample/AppData/Local/footnote/corpora/${slug}.db`;
+      if (!mockLibraryState.added.some((c) => c.path === db)) mockLibraryState.added.push({ path: db, exists: true });
+      return Promise.resolve({ db, name: slug, folder, indexed: 12, unchanged: 0, chunks: 48, lexical_index: "ready", embedding: "skipped" });
+    }
+    if (args[0] === "corpora" && args[1] === "add" && args[2] && mockState !== "off") {
+      const file = String(args[2]);
+      if (file.toLowerCase().includes("third-party")) {
+        return Promise.reject(`${file} is not a Footnote corpus database (only Footnote-indexed .db files are supported; use \`footnote corpora index <folder>\` to index local documents)`);
+      }
+      if (!mockLibraryState.added.some((c) => c.path === file)) mockLibraryState.added.push({ path: file, exists: true });
+      return Promise.resolve({ corpora: [...(set.corpora?.corpora ?? []), ...mockLibraryState.added] });
+    }
+    if (args[0] === "docs" && args[1] === "install" && args[2] && mockState !== "off") {
+      const file = String(args[2]);
+      const base = file.replace(/\\/g, "/").split("/").pop()?.replace(/\.fnbundle$/i, "") || "local-bundle";
+      const entry = { site: base, version: "local", ecosystem: null, used_by: [], pages: 142, bytes: 4_800_000, modified_unix: 1764115200,
+        db: `C:/Users/sample/AppData/Local/footnote/docs/${base}/local.db`, state: "ready" };
+      if (!mockLibraryState.installed.some((d) => d.db === entry.db)) mockLibraryState.installed.push(entry);
+      return Promise.resolve({ installed: base, version: "local", pages: 142, licence: "Apache-2.0", db: entry.db });
+    }
     // The most specific sample wins (`code-map --root x --block src` before `code-map`).
     const hit = Object.entries(set).filter(([k]) => key === k || key.startsWith(k + " ")).sort((a, b) => b[0].length - a[0].length)[0];
     if (!hit) return Promise.reject(`no sample for: footnote ${key}`);
@@ -42,14 +69,19 @@ export function footnote(...args) {
       const missing = (set.corpora?.corpora ?? []).filter((c) => !c.exists).map((c) => c.path);
       return Promise.resolve({ removed: missing, count: missing.length });
     }
-    if (args[0] === "corpora" && args.length === 1 && mockPrunedMissing && Array.isArray(val?.corpora)) {
-      val.corpora = val.corpora.filter((c) => c.exists);
+    if (args[0] === "corpora" && args.length === 1 && Array.isArray(val?.corpora)) {
+      const base = mockPrunedMissing ? val.corpora.filter((c) => c.exists) : val.corpora;
+      val.corpora = [...base, ...mockLibraryState.added.filter((a) => !base.some((b) => b.path === a.path))];
+    }
+    if (args[0] === "docs" && args[1] === "list" && Array.isArray(val?.docs)) {
+      val.docs = [...val.docs, ...mockLibraryState.installed.filter((d) => !val.docs.some((b) => b.db === d.db))];
     }
     if (args[0] === "config" && args[1] === "set" && typeof val?.error !== "string" && mockState !== "off") {
       if (args[2] === "memory.lean_rules") mockLeanState.rules = args[3] === "true";
       if (args[2] === "memory.lean_prose") mockLeanState.prose = args[3];
       if (args[2] === "memory.skill_rewrite") mockSkillState.rewrite = args[3] === "true";
       if (args[2] === "memory.skills") mockSkillState.skills = args[3] === "true";
+      if (args[2] === "library.crawler_enabled") mockLibraryState.crawler = args[3] === "true";
     }
     if (args[0] === "skills" && args[1] === "sync" && typeof val?.error !== "string" && mockState !== "off") {
       mockSkillState.synced = true;
@@ -64,6 +96,7 @@ export function footnote(...args) {
         if (!o.locked && o.key === "memory.lean_prose" && mockLeanState.prose != null) o.value = mockLeanState.prose;
         if (!o.locked && o.key === "memory.skill_rewrite" && mockSkillState.rewrite != null) o.value = mockSkillState.rewrite;
         if (!o.locked && o.key === "memory.skills" && mockSkillState.skills != null) o.value = mockSkillState.skills;
+        if (!o.locked && o.key === "library.crawler_enabled" && mockLibraryState.crawler != null) o.value = mockLibraryState.crawler;
       }
     }
     const delay = typeof val?._delayMs === "number" ? val._delayMs : getMockDelay();
@@ -205,10 +238,13 @@ export function openProjectFolder(path) {
   return inApp ? invoke("open_project_folder", { path }) : Promise.resolve();
 }
 
-/** One level of the app's folder browser: `null` gives the drives and the user folder; `gguf` also lists `.gguf` files. */
-export function browseFolders(path, gguf = false) {
-  if (inApp) return invoke("browse_folders", { path, gguf });
-  return getMockState() ? Promise.resolve(mockFolders(path, gguf)) : Promise.reject("ENGINE_MISSING");
+/** One level of the app's folder browser: `null` gives drives and user folder; `opts` is `true` for `.gguf` or an extension list. */
+export function browseFolders(path, opts = false) {
+  const params = Array.isArray(opts)
+    ? { path, extensions: opts }
+    : { path, gguf: Boolean(opts) };
+  if (inApp) return invoke("browse_folders", params);
+  return getMockState() ? Promise.resolve(mockFolders(path, opts)) : Promise.reject("ENGINE_MISSING");
 }
 
 /** Open a licence's text on the web: only the licences the app knows (`mit`, `apache-2.0`, `cc-by-nc-4.0`). */

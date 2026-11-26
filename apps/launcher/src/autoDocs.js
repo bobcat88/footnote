@@ -1,8 +1,8 @@
 // Pure helpers for auto-fetching library docs (#633) and passive Library background jobs.
 
-/** Projects waiting for first-time consent when `library.auto_docs` is enabled. */
-export function pendingAutoDocs(autoData) {
-  if (!autoData || autoData.enabled === false) return [];
+/** Projects waiting for first-time consent when `library.auto_docs` and the web crawler are enabled. */
+export function pendingAutoDocs(autoData, crawlerEnabled = true) {
+  if (!crawlerEnabled || !autoData || autoData.enabled === false || autoData.crawler_enabled === false) return [];
   return (autoData.projects ?? []).filter(
     (p) => p.consent === "pending" && (p.libraries?.length ?? 0) > 0,
   );

@@ -24,6 +24,8 @@ describe("autoDocs helpers", () => {
       ["a"],
     );
     assert.deepEqual(pendingAutoDocs({ ...data, enabled: false }), []);
+    assert.deepEqual(pendingAutoDocs(data, false), []);
+    assert.deepEqual(pendingAutoDocs({ ...data, crawler_enabled: false }), []);
   });
 
   it("filters running docs.crawl and docs.embed jobs", () => {

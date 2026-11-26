@@ -193,6 +193,9 @@ fn status_str(consent: Option<bool>) -> &'static str {
 /// - On `consent == Some(false)`: returns `status: "declined"`, 0 network calls.
 /// - On `consent == Some(true)`: resolves and queues newly detected uncached libraries without re-asking.
 pub(crate) fn on_code_index(state: &Path, root: &Path) -> Result<Value> {
+    if !docs::crawler_enabled(state) {
+        return Ok(json!({"status": "disabled", "reason": "crawler_disabled"}));
+    }
     if !docs::auto_enabled(state) {
         return Ok(json!({"status": "disabled"}));
     }
@@ -264,6 +267,7 @@ pub(crate) fn on_code_index(state: &Path, root: &Path) -> Result<Value> {
 /// `footnote docs auto` CLI entrypoint.
 pub fn run(state: &Path, project: Option<&str>, yes: bool, no: bool, a: &Add) -> Result<Value> {
     let enabled = docs::auto_enabled(state);
+    let crawler_enabled = docs::crawler_enabled(state);
     let Some(project_arg) = project else {
         let store = load_store(state);
         let projects: Vec<Value> = store
@@ -281,7 +285,11 @@ pub fn run(state: &Path, project: Option<&str>, yes: bool, no: bool, a: &Add) ->
                 })
             })
             .collect();
-        return Ok(json!({"enabled": enabled, "projects": projects}));
+        return Ok(json!({
+            "enabled": enabled,
+            "crawler_enabled": crawler_enabled,
+            "projects": projects,
+        }));
     };
 
     let root = resolve_project_root(state, project_arg)?;
@@ -308,6 +316,7 @@ pub fn run(state: &Path, project: Option<&str>, yes: bool, no: bool, a: &Add) ->
         return Ok(json!({
             "status": "declined",
             "enabled": enabled,
+            "crawler_enabled": crawler_enabled,
             "project": key,
             "name": project_name(&root),
             "libraries": lib_values,
@@ -315,10 +324,17 @@ pub fn run(state: &Path, project: Option<&str>, yes: bool, no: bool, a: &Add) ->
         }));
     }
 
+    if yes && !crawler_enabled {
+        anyhow::bail!(
+            "web crawler is disabled (`library.crawler_enabled = false`); turn it on in Library to fetch online docs"
+        );
+    }
+
     if !enabled {
         return Ok(json!({
             "status": "disabled",
             "enabled": false,
+            "crawler_enabled": crawler_enabled,
             "project": key,
             "name": project_name(&root),
         }));
@@ -349,6 +365,7 @@ pub fn run(state: &Path, project: Option<&str>, yes: bool, no: bool, a: &Add) ->
     Ok(json!({
         "status": status_str(consent),
         "enabled": enabled,
+        "crawler_enabled": crawler_enabled,
         "project": key,
         "name": project_name(&root),
         "count": libs.len(),

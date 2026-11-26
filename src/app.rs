@@ -1064,6 +1064,14 @@ enum JobsAction {
 enum CorporaAction {
     /// Add a corpus database to the list.
     Add { db: PathBuf },
+    /// Index a local folder of documents into a Footnote corpus offline and register it (#135).
+    #[cfg(feature = "library")]
+    Index {
+        folder: PathBuf,
+        /// Keyword index only: skip background embedding.
+        #[arg(long)]
+        no_embed: bool,
+    },
     /// Drop a corpus database from the list (the database itself stays).
     Remove { db: PathBuf },
     /// List registered corpora that have never been searched.
@@ -1408,8 +1416,13 @@ fn execute(cli: Cli) -> Result<Value> {
             exclude,
             concurrency,
         } => {
+            let state = crate::state::state_dir()?;
+            anyhow::ensure!(
+                crate::docs::crawler_enabled(&state),
+                "web crawler is disabled (`library.crawler_enabled = false`); enable it with `footnote config set library.crawler_enabled true`"
+            );
             // Each host's last concurrency level, so a site that slowed us down starts low next time.
-            let hosts_file = crate::state::state_dir()?.join("crawl-hosts.json");
+            let hosts_file = state.join("crawl-hosts.json");
             let mut hosts: serde_json::Map<String, Value> = std::fs::read_to_string(&hosts_file)
                 .ok()
                 .and_then(|s| serde_json::from_str(&s).ok())
@@ -1425,12 +1438,7 @@ fn execute(cli: Cli) -> Result<Value> {
                 exclude: exclude.as_deref().map(regex::Regex::new).transpose()?,
                 concurrency: concurrency.map(usize::from).or(remembered).unwrap_or(2),
             };
-            let mut job = footnote_core::jobs::Job::start(
-                &crate::state::state_dir()?,
-                "library.crawl",
-                url,
-                "pages",
-            )?;
+            let mut job = footnote_core::jobs::Job::start(&state, "library.crawl", url, "pages")?;
             let done = footnote_library::crawl::crawl(out, &options, &mut |pages, _| {
                 job.progress(pages, Some(*max_pages as u64))
             });
@@ -1813,6 +1821,10 @@ fn execute(cli: Cli) -> Result<Value> {
                 None => crate::find::corpora_command(None),
                 Some(CorporaAction::Add { db }) => {
                     crate::find::corpora_command(Some(("add", db.as_path())))
+                }
+                #[cfg(feature = "library")]
+                Some(CorporaAction::Index { folder, no_embed }) => {
+                    crate::find::corpora_index(&crate::state::state_dir()?, folder, *no_embed)
                 }
                 Some(CorporaAction::Remove { db }) => {
                     crate::find::corpora_command(Some(("remove", db.as_path())))

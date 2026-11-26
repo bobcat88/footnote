@@ -148,6 +148,10 @@ pub(crate) fn ingest_targets(
     a: &Add,
     project: Option<&Path>,
 ) -> Result<Value> {
+    ensure!(
+        crawler_enabled(state),
+        "web crawler is disabled (`library.crawler_enabled = false`); enable it in Library or index local folders offline"
+    );
     let (mut dbs, mut libraries) = (Vec::new(), Vec::new());
     #[cfg(feature = "code")]
     let counts: Vec<((&str, String), usize)> = project
@@ -221,6 +225,14 @@ pub(crate) fn auto_enabled(state: &Path) -> bool {
     footnote_core::config::product_settings(state, "library")
         .ok()
         .and_then(|v| v["auto_docs"].as_bool())
+        .unwrap_or(true)
+}
+
+/// Whether web doc crawling is enabled (`library.crawler_enabled`, default `true`, #135).
+pub fn crawler_enabled(state: &Path) -> bool {
+    footnote_core::config::product_settings(state, "library")
+        .ok()
+        .and_then(|v| v["crawler_enabled"].as_bool())
         .unwrap_or(true)
 }
 
@@ -813,6 +825,12 @@ fn add_keyword(state: &Path, a: &Add) -> Result<Value> {
         a.url.is_some() != a.from.is_some(),
         "give a start URL or --from <folder>, not both"
     );
+    if a.url.is_some() {
+        ensure!(
+            crawler_enabled(state),
+            "web crawler is disabled (`library.crawler_enabled = false`); enable it in Library or index local folders offline"
+        );
+    }
     let site = match (a.site, a.url) {
         (Some(s), _) => s.to_string(),
         (None, Some(u)) => url::Url::parse(u)?

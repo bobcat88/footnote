@@ -1,10 +1,11 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { Box, ChevronRight, Folder, FolderGit2, FolderPlus, HardDrive, House, X } from "lucide-react";
-import { browseFolders, footnote, mb } from "./data.js";
+import { Box, ChevronRight, Database, Folder, FolderGit2, FolderPlus, HardDrive, House, Package, X } from "lucide-react";
+import { classifyImportFile } from "./corpora.js";
+import { browseFolders, footnote, mb, num } from "./data.js";
 import { Scroll, Tip, clip, toast } from "./ui.jsx";
 
 // The app's own folder browser instead of the Windows dialog (22 Nov 2026). One level at a time: the drives, then folders by
-// name (a git repository is marked). Add project picks the folder you are in; Load a GGUF model (#556) picks a `.gguf` file.
+// name (a git repository is marked). Add project / Index folder pick the folder you are in; Import model / corpus pick a file.
 
 export default function AddProject({ refresh }) {
   return (
@@ -14,6 +15,49 @@ export default function AddProject({ refresh }) {
         const r = await footnote("projects", "add", path);
         toast(`Added ${r?.name ?? path}.`);
         refresh?.();
+      }} />
+  );
+}
+
+/** Index a local folder offline into a Footnote corpus and register it (#135). */
+export function IndexLocalFolder({ done, disabled }) {
+  return (
+    <Browser title="Index a local folder"
+      opener={<><FolderPlus size={14} strokeWidth={2} /> Index folder</>}
+      disabled={disabled}
+      note="Indexes Markdown, text, PDF, Office and image files locally into a Footnote corpus. Works completely offline."
+      action="Index this folder" acting="Indexing…"
+      pick={async (path) => {
+        const r = await footnote("corpora", "index", path);
+        const total = Number(r?.indexed ?? 0) + Number(r?.unchanged ?? 0);
+        toast(`Indexed ${num(total)} ${total === 1 ? "file" : "files"} from ${r?.name ?? path}.`);
+        done?.(r);
+      }} />
+  );
+}
+
+/** Attach an existing Footnote `.db` corpus or install a local signed `.fnbundle` (#135). */
+export function ImportCorpus({ done, disabled }) {
+  return (
+    <Browser title="Import a Footnote corpus or bundle"
+      opener={<><Database size={14} strokeWidth={2} /> Import .db / bundle</>}
+      disabled={disabled}
+      extensions={["db", "fnbundle"]}
+      note="Only Footnote-indexed .db corpora and signed .fnbundle files are supported. Arbitrary SQLite databases cannot be read — use Index folder for raw documents."
+      action="Import file" acting="Importing…"
+      pick={async (path) => {
+        const kind = classifyImportFile(path);
+        if (kind === "bundle") {
+          const r = await footnote("docs", "install", path);
+          toast(`Installed ${r?.installed ?? path}${r?.version ? ` (${r.version})` : ""}.`);
+          done?.(r);
+        } else if (kind === "db") {
+          const r = await footnote("corpora", "add", path);
+          toast(`Added ${path.replace(/\\/g, "/").split("/").pop()} to Library.`);
+          done?.(r);
+        } else {
+          throw new Error("Select a Footnote .db corpus or a signed .fnbundle file.");
+        }
       }} />
   );
 }
@@ -33,26 +77,29 @@ export function ImportGguf({ done, disabled, opener = "Load a GGUF model…", la
   );
 }
 
-/** The browser dialog. Without `gguf`, the folder you are in is the pick; with it, the `.gguf` file you select is. */
-function Browser({ title, opener, label, openerClass = "", disabled, gguf, note, action, acting, pick }) {
+/** The browser dialog. Without `gguf` or `extensions`, the folder you are in is the pick; otherwise the selected file is. */
+function Browser({ title, opener, label, openerClass = "", disabled, gguf, extensions, note, action, acting, pick }) {
   const dialog = useRef(null);
   const id = `picker-title${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const [at, setAt] = useState(null); // the listing shown: { path, parent, drives, folders, files, git }
-  const [chosen, setChosen] = useState(null); // with `gguf`: the selected file's path
+  const [chosen, setChosen] = useState(null); // with file mode: the selected file's path
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
+
+  const browseOpts = Array.isArray(extensions) && extensions.length > 0 ? extensions : Boolean(gguf);
+  const pickingFile = Boolean(browseOpts);
 
   const go = (path) => {
     setError(null);
     setChosen(null);
-    browseFolders(path, gguf).then(setAt, (e) => setError(String(e)));
+    browseFolders(path, browseOpts).then(setAt, (e) => setError(String(e)));
   };
   const open = () => {
     dialog.current?.showModal();
-    browseFolders(null, gguf).then((root) => (root.home ? go(root.home) : setAt(root)), (e) => setError(String(e)));
+    browseFolders(null, browseOpts).then((root) => (root.home ? go(root.home) : setAt(root)), (e) => setError(String(e)));
   };
   const close = () => dialog.current?.close();
-  const target = gguf ? chosen : at?.path;
+  const target = pickingFile ? chosen : at?.path;
   const run = async () => {
     if (!target) return;
     setBusy(true);
@@ -118,7 +165,13 @@ function Browser({ title, opener, label, openerClass = "", disabled, gguf, note,
         {error && <p className="warn small" role="alert">{error}</p>}
         <Scroll compact className="picker-list">
           {!at ? <span className="skel" /> : at.folders.length + files.length === 0 ? (
-            <p className="dimmed small picker-empty">{!at.path ? "Pick a drive." : gguf ? "No folders or .gguf files inside." : "No folders inside."}</p>
+            <p className="dimmed small picker-empty">
+              {!at.path
+                ? "Pick a drive."
+                : pickingFile
+                  ? (gguf ? "No folders or .gguf files inside." : "No folders or .db / .fnbundle files inside.")
+                  : "No folders inside."}
+            </p>
           ) : (
             <ul role="list">
               {at.folders.map((f) => (
@@ -130,23 +183,27 @@ function Browser({ title, opener, label, openerClass = "", disabled, gguf, note,
                   </button>
                 </li>
               ))}
-              {files.map((f) => (
-                <li key={f.path}>
-                  <button type="button" className={`picker-row${chosen === f.path ? " on" : ""}`} aria-pressed={chosen === f.path}
-                    onClick={() => setChosen(f.path)}>
-                    <Box size={15} strokeWidth={1.9} className="git" />
-                    <span className="picker-name">{f.name}</span>
-                    <span className="dimmed small mono">{mb(f.bytes)}</span>
-                  </button>
-                </li>
-              ))}
+              {files.map((f) => {
+                const lower = f.name.toLowerCase();
+                const FileIcon = lower.endsWith(".fnbundle") ? Package : lower.endsWith(".db") ? Database : Box;
+                return (
+                  <li key={f.path}>
+                    <button type="button" className={`picker-row${chosen === f.path ? " on" : ""}`} aria-pressed={chosen === f.path}
+                      onClick={() => setChosen(f.path)}>
+                      <FileIcon size={15} strokeWidth={1.9} className="git" />
+                      <span className="picker-name">{f.name}</span>
+                      <span className="dimmed small mono">{mb(f.bytes)}</span>
+                    </button>
+                  </li>
+                );
+              })}
             </ul>
           )}
         </Scroll>
         <footer className="picker-foot">
           <span className="picker-current mono small">
-            {!gguf && at?.git && <FolderGit2 size={13} strokeWidth={1.9} className="git" />}
-            {target ? clip(target, 52) : gguf ? "Select a .gguf file" : "–"}
+            {!pickingFile && at?.git && <FolderGit2 size={13} strokeWidth={1.9} className="git" />}
+            {target ? clip(target, 52) : pickingFile ? (gguf ? "Select a .gguf file" : "Select a .db or .fnbundle file") : "–"}
           </span>
           <button type="button" className="btn" onClick={close}>Cancel</button>
           <button type="button" className="btn primary" onClick={run} disabled={!target || busy}>
