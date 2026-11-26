@@ -1000,3 +1000,191 @@ fn footnote_remember_returns_scoped_possible_supersedes_with_model_when_availabl
         "unrelated save must omit possible_supersedes: {unrelated}"
     );
 }
+
+#[cfg(all(feature = "memory", feature = "code", feature = "library"))]
+#[test]
+fn session_start_surfaces_workspace_capabilities_and_omits_unindexed() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path().join("state");
+    let empty_repo = t.path().join("unindexed-ws");
+    let ws_repo = t.path().join("indexed-ws");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&empty_repo).unwrap();
+    fs::create_dir_all(ws_repo.join("src")).unwrap();
+
+    let hook_call = |ev: Value| -> String {
+        let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+            .env("FOOTNOTE_STATE_DIR", &state)
+            .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
+            .arg("hook")
+            .write_stdin(ev.to_string())
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        assert!(
+            out.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    // Unindexed folder with no code.db and no matching docs emits nothing and creates no files in the folder.
+    let empty_out = hook_call(json!({
+        "hook_event_name": "SessionStart",
+        "session_id": "it-empty",
+        "cwd": empty_repo
+    }));
+    assert_eq!(empty_out, "");
+    assert_eq!(fs::read_dir(&empty_repo).unwrap().count(), 0);
+
+    // Indexed workspace with Cargo.toml (serde), code.db (resolved, 2 files, 2 blocks, 3 symbols),
+    // ready doc (serde), keyword-only doc (tokio), and unrelated ready doc (flask).
+    fs::write(
+        ws_repo.join("Cargo.toml"),
+        "[package]\nname = \"indexed-ws\"\n[dependencies]\nserde = \"1\"\ntokio = \"1\"\n",
+    )
+    .unwrap();
+    fs::write(ws_repo.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+    let abs_ws = std::path::absolute(&ws_repo).unwrap();
+    let key = footnote_core::hash(abs_ws.to_string_lossy().as_bytes());
+    let code_db = state.join("code").join(format!("{}.db", &key[..16]));
+    fs::create_dir_all(code_db.parent().unwrap()).unwrap();
+    {
+        let cc = rusqlite::Connection::open(&code_db).unwrap();
+        cc.execute_batch(
+            "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE files(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL);
+             CREATE TABLE symbols(id INTEGER PRIMARY KEY, scip TEXT NOT NULL UNIQUE, name TEXT NOT NULL, kind TEXT NOT NULL,
+                 signature TEXT NOT NULL, file_id INTEGER REFERENCES files(id), line INTEGER, end_line INTEGER);
+             INSERT INTO meta(key, value) VALUES ('origin', 'resolved');
+             INSERT INTO files(id, path, sha256) VALUES (1, 'src/main.rs', 'a'), (2, 'crates/app/lib.rs', 'b');
+             INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                 (1, 's1', 'main', 'function', 'fn main()', 1, 1, 1),
+                 (2, 's2', 'helper', 'function', 'fn helper()', 2, 1, 1),
+                 (3, 's3', 'Config', 'type', 'struct Config', 2, 2, 4);",
+        )
+        .unwrap();
+    }
+
+    let seed_doc = |site: &str, ver: &str, ready: bool| {
+        let p = state.join("docs").join(site).join(format!("{ver}.db"));
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let c = footnote_search::store::open(&p, true).unwrap();
+        c.execute(
+            "INSERT INTO sources(root, path, sha256, revision, status, extractor) VALUES ('r', 'p.md', 's', 1, 'indexed', 'md')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO chunks(source_id, heading, page, line, text) VALUES (1, 'H', NULL, 1, 'doc')",
+            [],
+        )
+        .unwrap();
+        if ready {
+            c.execute(
+                "INSERT INTO embedding_models(identity, manifest, helper_sha256, dimension) VALUES ('m', '{}', 'h', 2)",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO embeddings(model, kind, id, signature, vector) VALUES ('m', 'chunk', 1, 'sig', '[1.0,0.0]')",
+                [],
+            )
+            .unwrap();
+        }
+        p
+    };
+    let serde_doc = seed_doc("serde", "1.0", true);
+    let _tokio_doc = seed_doc("tokio", "1.0", false);
+    let _flask_doc = seed_doc("flask", "3.0", true);
+
+    let code_bytes = fs::read(&code_db).unwrap();
+    let serde_bytes = fs::read(&serde_doc).unwrap();
+    let ws_before: Vec<String> = fs::read_dir(&ws_repo)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+
+    let s1 = hook_call(json!({
+        "hook_event_name": "SessionStart",
+        "session_id": "it-ws-1",
+        "cwd": ws_repo
+    }));
+    let s2 = hook_call(json!({
+        "hook_event_name": "SessionStart",
+        "session_id": "it-ws-2",
+        "cwd": ws_repo
+    }));
+    assert_eq!(s1, s2, "SessionStart must be byte-identical");
+    let v1: Value = serde_json::from_str(&s1).unwrap();
+    let ctx = v1["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        ctx,
+        "Footnote workspace: Code Graph (resolved, 2 files, 2 blocks, 3 symbols; use footnote_code); cached Library docs (serde; use footnote_recall(all=true))."
+    );
+    assert!(!ctx.contains("flask") && !ctx.contains("tokio"));
+
+    // Zero writes to workspace or DBs.
+    let ws_after: Vec<String> = fs::read_dir(&ws_repo)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(ws_before, ws_after);
+    assert_eq!(fs::read(&code_db).unwrap(), code_bytes);
+    assert_eq!(fs::read(&serde_doc).unwrap(), serde_bytes);
+    for db_p in [&code_db, &serde_doc] {
+        for ext in ["-wal", "-shm", "-journal"] {
+            assert!(!std::path::PathBuf::from(format!("{}{ext}", db_p.display())).exists());
+        }
+    }
+
+    // Subagent binding mode suppresses workspace capability line.
+    assert_eq!(
+        hook_call(json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "it-ws-sub",
+            "cwd": ws_repo,
+            "subagent": true
+        })),
+        ""
+    );
+
+    // Tight 500B budget preserves binding memory without overflow.
+    let mem_db = state.join("memory.db");
+    run(
+        &mem_db,
+        &["remember"],
+        Some(json!([{
+            "text": "Binding guardrail: always keep tests deterministic.",
+            "kind": "preference",
+            "scope": "global",
+            "observed_at": "2026-11-26",
+            "tags": ["binding"]
+        }])),
+    );
+    fs::write(
+        state.join("memory.json"),
+        json!({"resident": false, "clean_days": 0, "turn_budget_chars": 500}).to_string(),
+    )
+    .unwrap();
+    let tight_raw = hook_call(json!({
+        "hook_event_name": "SessionStart",
+        "session_id": "it-ws-tight",
+        "cwd": ws_repo
+    }));
+    let tight_v: Value = serde_json::from_str(&tight_raw).unwrap();
+    let tight_ctx = tight_v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        tight_ctx.len() <= 500,
+        "SessionStart exceeded 500B ({}B):\n{tight_ctx}",
+        tight_ctx.len()
+    );
+    assert!(tight_ctx.contains("Binding guardrail"), "{tight_ctx}");
+}

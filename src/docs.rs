@@ -987,6 +987,99 @@ fn project_libs(_: &Path) -> Option<ProjectLibs> {
     None
 }
 
+const GENERIC_DOC_TOKENS: &[&str] = &[
+    "book",
+    "perf",
+    "style",
+    "google",
+    "guide",
+    "std",
+    "docs",
+    "reference",
+    "tutorial",
+];
+
+fn site_tokens(s: &str) -> Vec<String> {
+    s.to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty() && *t != "docsrs")
+        .map(|t| {
+            if t.len() > 4 {
+                t.strip_suffix("js").unwrap_or(t)
+            } else {
+                t
+            }
+            .to_string()
+        }) // nextjs ~ next
+        .collect()
+}
+
+fn lang_ecosystem(t: &str) -> Option<&'static str> {
+    match t {
+        "rust" => Some("cargo"),
+        "python" => Some("pypi"),
+        "go" | "golang" => Some("go"),
+        "node" | "javascript" | "typescript" => Some("npm"),
+        _ => None,
+    }
+}
+
+fn within(a: &[String], b: &[String]) -> bool {
+    !a.is_empty() && a.iter().all(|t| b.contains(t))
+}
+
+struct SiteMatcher {
+    site_t: Vec<String>,
+    keyword: Option<&'static str>,
+    generic_lang_doc: bool,
+}
+
+impl SiteMatcher {
+    #[must_use]
+    fn new(site: &str) -> Self {
+        let site_t = site_tokens(site);
+        let keyword = if site.starts_with("docsrs-") {
+            Some("cargo")
+        } else {
+            site_t.iter().find_map(|t| lang_ecosystem(t))
+        };
+        let generic_lang_doc = keyword.is_some()
+            && site_t
+                .iter()
+                .all(|t| lang_ecosystem(t).is_some() || GENERIC_DOC_TOKENS.contains(&t.as_str()));
+        Self {
+            site_t,
+            keyword,
+            generic_lang_doc,
+        }
+    }
+
+    #[must_use]
+    fn direct_eco<'a>(&self, libs: &'a [(String, String)]) -> Option<&'a str> {
+        libs.iter()
+            .find(|(e, n)| {
+                let lib_t = site_tokens(n);
+                self.keyword.is_none_or(|k| k == e)
+                    && (within(&lib_t, &self.site_t) || within(&self.site_t, &lib_t))
+            })
+            .map(|(e, _)| e.as_str())
+    }
+
+    #[must_use]
+    fn matches_generic(&self, libs: &[(String, String)]) -> bool {
+        self.generic_lang_doc
+            && self
+                .keyword
+                .is_some_and(|k| libs.iter().any(|(e, _)| e == k))
+    }
+
+    #[cfg(all(feature = "memory", feature = "code"))]
+    #[must_use]
+    fn matches(&self, libs: &[(String, String)]) -> bool {
+        self.direct_eco(libs).is_some() || self.matches_generic(libs)
+    }
+}
+
 /// A docs site's ecosystem (`cargo`, `npm`, `pypi`, `go`) and the projects whose manifests name it. Language docs
 /// (`rust-book`, `python`) count as used by every project in that language. shortcut: matched on name tokens, not on
 /// the site's URL; upgrade when #305 stores the URL per library.
@@ -994,69 +1087,72 @@ fn usage(
     site: &str,
     projects: &[(String, Vec<(String, String)>)],
 ) -> (Option<String>, Vec<String>) {
-    const GENERIC: &[&str] = &[
-        "book",
-        "perf",
-        "style",
-        "google",
-        "guide",
-        "std",
-        "docs",
-        "reference",
-        "tutorial",
-    ];
-    fn tokens(s: &str) -> Vec<String> {
-        s.to_lowercase()
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|t| !t.is_empty() && *t != "docsrs")
-            .map(|t| {
-                if t.len() > 4 {
-                    t.strip_suffix("js").unwrap_or(t)
-                } else {
-                    t
-                }
-                .to_string()
-            }) // nextjs ~ next
-            .collect()
-    }
-    let lang = |t: &str| match t {
-        "rust" => Some("cargo"),
-        "python" => Some("pypi"),
-        "go" | "golang" => Some("go"),
-        "node" | "javascript" | "typescript" => Some("npm"),
-        _ => None,
-    };
-    let site_t = tokens(site);
-    let keyword = if site.starts_with("docsrs-") {
-        Some("cargo")
-    } else {
-        site_t.iter().find_map(|t| lang(t))
-    };
-    let within = |a: &[String], b: &[String]| !a.is_empty() && a.iter().all(|t| b.contains(t));
-    let (mut eco, mut users) = (keyword.map(str::to_string), Vec::new());
+    let matcher = SiteMatcher::new(site);
+    let (mut eco, mut users) = (matcher.keyword.map(str::to_string), Vec::new());
     for (name, libs) in projects {
-        let hit = libs.iter().find(|(e, n)| {
-            let lib_t = tokens(n);
-            keyword.is_none_or(|k| k == e) && (within(&lib_t, &site_t) || within(&site_t, &lib_t))
-        });
-        if let Some((e, _)) = hit {
-            eco.get_or_insert_with(|| e.clone());
+        if let Some(e) = matcher.direct_eco(libs) {
+            eco.get_or_insert_with(|| e.to_string());
             users.push(name.clone());
         }
     }
-    if users.is_empty()
-        && let Some(k) = keyword
-        && site_t
-            .iter()
-            .all(|t| lang(t).is_some() || GENERIC.contains(&t.as_str()))
-    {
+    if users.is_empty() && matcher.generic_lang_doc {
         users = projects
             .iter()
-            .filter(|(_, libs)| libs.iter().any(|(e, _)| e == k))
+            .filter(|(_, libs)| matcher.matches_generic(libs))
             .map(|(n, _)| n.clone())
             .collect();
     }
     (eco, users)
+}
+
+// shortcut: probes at most 32 matching doc sites at SessionStart to stay under 15 ms; raise if a project caches >32 matching sites
+#[cfg(all(feature = "memory", feature = "code"))]
+const MAX_DOCS_READY_PROBES: usize = 32;
+
+/// Sorted, deduplicated cached doc site names that match `libs` and have at least one ready
+/// (fully embedded) corpus database on disk. Reads job/queue state at most once and opens
+/// SQLite strictly read-only only for matching sites.
+#[cfg(all(feature = "memory", feature = "code"))]
+#[must_use]
+pub(crate) fn ready_matching_sites_from(
+    state: &Path,
+    entries: &[(String, String, PathBuf)],
+    libs: &[(String, String)],
+) -> Vec<String> {
+    if entries.is_empty() || libs.is_empty() {
+        return Vec::new();
+    }
+    let mut matched: std::collections::BTreeMap<&str, Vec<&Path>> =
+        std::collections::BTreeMap::new();
+    let mut last_checked: Option<(&str, bool)> = None;
+    for (site, _version, db) in entries {
+        let is_match = match last_checked {
+            Some((prev, m)) if prev == site.as_str() => m,
+            _ => {
+                let m = SiteMatcher::new(site).matches(libs);
+                last_checked = Some((site.as_str(), m));
+                m
+            }
+        };
+        if is_match {
+            matched.entry(site.as_str()).or_default().push(db.as_path());
+        }
+    }
+    if matched.is_empty() {
+        return Vec::new();
+    }
+    let current = now(state);
+    let mut ready = Vec::new();
+    for (site, dbs) in matched.into_iter().take(MAX_DOCS_READY_PROBES) {
+        if dbs
+            .into_iter()
+            .rev()
+            .any(|db| status(db, &current).0 == "ready")
+        {
+            ready.push(site.to_string());
+        }
+    }
+    ready
 }
 
 pub fn list(state: &Path) -> Result<Value> {
@@ -1446,6 +1542,62 @@ mod tests {
         assert!(
             err.contains("1 page, no text: the site may need JavaScript"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(all(feature = "memory", feature = "code"))]
+    #[test]
+    fn ready_matching_sites_filters_by_stack_and_readiness() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let mark_ready = |db: &Path| {
+            let c = crate::app::open(db, true).unwrap();
+            c.execute(
+                "INSERT INTO embedding_models(identity, manifest, helper_sha256, dimension) VALUES('m', '{}', 'h', 2)",
+                [],
+            )
+            .unwrap();
+            c.execute_batch(
+                "INSERT INTO embeddings(model, kind, id, signature, vector)
+                 SELECT 'm', 'chunk', id, 'sig', '[1.0,0.0]' FROM chunks;",
+            )
+            .unwrap();
+        };
+
+        let serde_v1 = root(state).join("serde").join("1.0.db");
+        let serde_v2 = root(state).join("serde").join("2.0.db");
+        let tokio_db = root(state).join("docsrs-tokio").join("1.0.db");
+        let clap_db = root(state).join("clap").join("4.0.db");
+        let flask_db = root(state).join("flask").join("3.0.db");
+        let numpy_rs_db = root(state).join("docsrs-numpy").join("0.20.db");
+
+        make_corpus_with_chunks(&serde_v1, "serde serialization docs", 1);
+        mark_ready(&serde_v1);
+        // Newer version of serde is keyword-only; older ready version still keeps serde surfaceable once.
+        make_corpus_with_chunks(&serde_v2, "serde v2 serialization docs", 1);
+
+        make_corpus_with_chunks(&tokio_db, "tokio async runtime docs", 1);
+        mark_ready(&tokio_db);
+
+        // Matching dependency but keyword-only (unembedded): must be excluded.
+        make_corpus_with_chunks(&clap_db, "clap cli parser docs", 1);
+
+        // Ready but unrelated to stack or wrong ecosystem: must be excluded.
+        make_corpus_with_chunks(&flask_db, "flask python web docs", 1);
+        mark_ready(&flask_db);
+        make_corpus_with_chunks(&numpy_rs_db, "rust-numpy docs", 1);
+        mark_ready(&numpy_rs_db);
+
+        let libs = vec![
+            ("cargo".to_string(), "serde".to_string()),
+            ("cargo".to_string(), "tokio".to_string()),
+            ("cargo".to_string(), "clap".to_string()),
+            ("pypi".to_string(), "numpy".to_string()),
+        ];
+        let all = entries(state);
+        assert_eq!(
+            ready_matching_sites_from(state, &all, &libs),
+            vec!["docsrs-tokio".to_string(), "serde".to_string()]
         );
     }
 }

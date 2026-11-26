@@ -49,12 +49,13 @@ Candidates across every section carry a normalized priority/relevance score in `
 | `REVIEW` / `SKILLS_REVIEW` notices | `0.89` / `0.88` | Pending review queue notices |
 | `LEAN_B_RULES` (opt-in) | `0.86` | Competes in the same `SessionStart` budget |
 | Suggested skills (`memory.skills`) | `0.84` / `0.78` | Individual skills compete fairly against recall hits |
+| Workspace capabilities (`WorkspaceCapabilities`) | `0.74` | Single bounded line (`<= 260 B`) naming local Code Graph and ready cached Library docs; omitted when absent or in `binding` subagent mode |
 | Legacy `startup_pack: "full"` unpinned items | `0.74` (`-0.01/rank`) | Yields to higher-value decisions, notices, and rules |
 
 **Invariants:**
 1. **Exact byte verification:** Each candidate is tested against the exact rendered UTF-8 byte length (including `framed()` titles, `\n\n` joins, and `footnote_get id=[...]` footers). Total output never exceeds `budget_bytes`.
 2. **No rank inversion:** Inside ranked memory lists (`BranchCue`, `RecalledMemories`, `ToolMemories`), once a higher-ranked item cannot fit even as a 60-char pointer, lower-ranked shorter items in that section do not jump ahead of it.
-3. **Cache-stable prefix order (`#242`):** Regardless of competition order, selected items always render in a fixed deterministic section order (`StartupPack` → `BranchCue` → `RecalledMemories` → `ToolMemories` → `CodeDependents` → `Skills` → `VisibilityNote` → notices → `LeanRules`), sorted by intra-section rank with zero timestamps or filesystem-order randomness.
+3. **Cache-stable prefix order (`#242`):** Regardless of competition order, selected items always render in a fixed deterministic section order (`StartupPack` → `BranchCue` → `RecalledMemories` → `ToolMemories` → `CodeDependents` → `Skills` → `VisibilityNote` → `WorkspaceCapabilities` → notices → `LeanRules`), sorted by intra-section rank with zero timestamps or filesystem-order randomness.
 4. **No phantom `st.shown` / `st.skills_shown`:** Only memories and skills that actually won budget space are recorded in `st.shown`, `st.delivery`, `st.skills_shown`, `watch_skills`, and `activity.jsonl`.
 
 ---
