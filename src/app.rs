@@ -140,9 +140,12 @@ enum Action {
     #[cfg(feature = "library")]
     #[command(display_order = 33)]
     Index {
-        #[arg(long)]
-        root: PathBuf,
-        #[arg(long, required = true)]
+        /// Folder of documents to index into the configured or default corpora directory (without `--db`)
+        #[arg(conflicts_with = "root", required_unless_present = "root")]
+        folder: Option<PathBuf>,
+        #[arg(long, required_unless_present = "folder")]
+        root: Option<PathBuf>,
+        #[arg(long, required_unless_present = "folder")]
         allow: Vec<PathBuf>,
         /// Abort and roll back if the scan accepts more files than this
         #[arg(long, default_value_t = DEFAULT_MAX_FILES)]
@@ -153,6 +156,9 @@ enum Action {
         /// Read and hash every file instead of skipping the ones whose size and timestamps are unchanged
         #[arg(long)]
         rehash: bool,
+        /// Keyword index only when indexing without `--db`: skip background embedding
+        #[arg(long)]
+        no_embed: bool,
     },
     /// Rebuild vector embeddings for a corpus using local embedding models.
     #[command(display_order = 38)]
@@ -559,7 +565,7 @@ enum Action {
         #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u16).range(1..=90))]
         days: u16,
     },
-    /// Manage Library corpora used by Search (add, remove, unused, prune).
+    /// Manage Library corpora used by Search (add, index, remove, unused, prune).
     ///
     /// `index` and `install` add theirs automatically; removing never deletes the database.
     #[command(display_order = 36)]
@@ -2017,6 +2023,30 @@ fn execute(cli: Cli) -> Result<Value> {
             return crate::semantic::embed(model, &texts, kind);
         }
         Action::Metrics { top } => return crate::metrics::summary(*top),
+        #[cfg(feature = "library")]
+        Action::Index {
+            folder,
+            root,
+            allow,
+            max_files,
+            max_mib,
+            rehash,
+            no_embed,
+        } if cli.db.is_none() => {
+            let target_root = folder
+                .as_deref()
+                .or(root.as_deref())
+                .ok_or_else(|| anyhow::anyhow!("pass a folder or `--root <FOLDER>`"))?;
+            return crate::find::corpora_index_with(
+                &crate::state::state_dir()?,
+                target_root,
+                allow,
+                *max_files,
+                *max_mib,
+                *rehash,
+                *no_embed,
+            );
+        }
         _ => {}
     }
     #[cfg(feature = "memory")]
@@ -2032,6 +2062,10 @@ fn execute(cli: Cli) -> Result<Value> {
             _ => require_db(&cli.db)?,
         },
     };
+    #[cfg(feature = "library")]
+    if let Action::Index { .. } = &cli.command {
+        crate::find::ensure_db_in_policy_corpora_dir(&crate::state::state_dir()?, db)?;
+    }
     let mut c = open(db, writes(&cli.command))?;
     match cli.command {
         #[cfg(all(feature = "encryption", windows))]
@@ -2039,23 +2073,33 @@ fn execute(cli: Cli) -> Result<Value> {
         Action::Gpu { .. } => unreachable!("dispatched before the database is opened"),
         #[cfg(feature = "library")]
         Action::Index {
+            folder,
             root,
             allow,
             max_files,
             max_mib,
             rehash,
+            no_embed: _,
         } => {
+            let target_root = folder
+                .or(root)
+                .ok_or_else(|| anyhow::anyhow!("pass a folder or `--root <FOLDER>`"))?;
+            let effective_allow = if allow.is_empty() {
+                vec![target_root.clone()]
+            } else {
+                allow
+            };
             let mut job = footnote_core::jobs::Job::start(
                 &crate::state::state_dir()?,
                 "library.index",
-                &root.to_string_lossy(),
+                &target_root.to_string_lossy(),
                 "files",
             )?;
             let scan = if rehash { Scan::Full } else { Scan::default() };
             let indexed = index_with(
                 &mut c,
-                &root,
-                &allow,
+                &target_root,
+                &effective_allow,
                 max_files,
                 max_mib,
                 scan,

@@ -336,9 +336,19 @@ const crawlerOpt = {
   gain: "Allow Footnote to crawl documentation websites and refresh cached web docs",
   cost: "Off: blocks all outbound doc crawling, refreshes and auto-docs network fetches; local folder indexing, search and Footnote corpus/bundle imports keep working offline",
 };
-const options = (o = {}, gpu = {}, lean = {}, sk = {}, cr = {}) => ({ options: [{ key: "memory.enabled", value: true }, { ...skillsOpt, ...sk }, { ...rewrite, ...o },
+const corporaDirOpt = {
+  key: "library.corpora_dir",
+  default: "",
+  value: "",
+  locked: false,
+  reason: null,
+  source: "default",
+  gain: "Store locally indexed folder corpora in a chosen directory (empty uses <state>/corpora/)",
+  cost: "Must be an absolute directory path without .. or symlinks/reparse points; company policy can lock this folder",
+};
+const options = (o = {}, gpu = {}, lean = {}, sk = {}, cr = {}, cd = {}) => ({ options: [{ key: "memory.enabled", value: true }, { ...skillsOpt, ...sk }, { ...rewrite, ...o },
   { key: "memory.resident", value: true, locked: false }, { key: "memory.idle_seconds", value: 1800, locked: false },
-  { key: "library.embed_paused", value: false, locked: false }, { key: "library.embed_effort", value: "medium", locked: false, choices: ["low", "medium", "high"] }, { key: "library.auto_docs", value: true, locked: false }, { ...crawlerOpt, ...cr },
+  { key: "library.embed_paused", value: false, locked: false }, { key: "library.embed_effort", value: "medium", locked: false, choices: ["low", "medium", "high"] }, { key: "library.auto_docs", value: true, locked: false }, { ...crawlerOpt, ...cr }, { ...corporaDirOpt, ...cd },
   { key: "library.embed_gpu", default: false, value: false, locked: false, reason: null, source: "default", ...gpu },
   { ...leanRulesOpt, ...(lean.rules ?? lean) },
   { ...leanProseOpt, ...(lean.prose ?? {}) },
@@ -447,14 +457,19 @@ export function mockFolders(path, opts) {
     files: sampleFiles(opts, key) };
 }
 
-const corpora = { corpora: [
+const corpora = {
+  corpora_dir: "C:/Users/sample/AppData/Local/footnote/corpora",
+  corpora_dir_locked: false,
+  corpora_dir_reason: null,
+  corpora: [
   { path: "D:/docs/atlas.db", exists: true },
   { path: "C:/Users/sample/AppData/Local/footnote/docs/rust-perf-book/latest.db", exists: true },
   { path: "C:/Users/sample/AppData/Local/footnote/docs/jiff-guide/1.0.db", exists: true },
   { path: "C:/Users/sample/.t3/worktrees/footnote/wt-1/bench/work/run-1/ens/k.db", exists: false },
   // On a drive or share that is away: the engine cannot tell, so it is shown as unreadable and kept by the clear.
   { path: "Z:/library/specs.db", exists: null },
-  { path: "E:/old/handbook.db", exists: false }] };
+  { path: "E:/old/handbook.db", exists: false }],
+};
 
 const docsList = { docs: [
   ["react", "19", "npm", ["harbor-web", "docs-portal"], 412, 38],
@@ -572,14 +587,21 @@ export const fixtures = {
   // One product switched off and one left out of the build: the switch's two other states.
   off: {
     status: { ...status, products: { ...status.products, code: { built: false }, library: { built: true, enabled: false } } },
-    projects, activity, usage, corpora, "docs list": docsList, "config set": {},
-    // A company policy forces skill rewriting, GPU embedding, and Lean B off: each control shows the policy's reason instead.
+    projects, activity, usage, "docs list": docsList, "config set": {},
+    corpora: {
+      ...corpora,
+      corpora_dir: "C:/ProgramData/footnote/company-corpora",
+      corpora_dir_locked: true,
+      corpora_dir_reason: "managed laptops store local corpora on the encrypted company volume",
+    },
+    // A company policy forces skill rewriting, GPU embedding, Lean B, and corpora dir: each control shows the policy's reason instead.
     options: options(
       { locked: true, source: "policy", reason: "agents may not write instructions for other agents on managed laptops" },
       { locked: true, source: "policy", reason: "managed laptops keep the GPU free" },
       { locked: true, source: "policy", reason: "managed laptops keep experimental Lean B rules off" },
       { locked: true, source: "policy", reason: "managed laptops disable skill suggestions" },
       { value: false, locked: true, source: "policy", reason: "managed laptops run offline without web crawling" },
+      { value: "C:/ProgramData/footnote/company-corpora", locked: true, source: "policy", reason: "managed laptops store local corpora on the encrypted company volume" },
     ),
     "skills list": { themes: [], agent: [], detected: [] },
     "memory-review": review([]),

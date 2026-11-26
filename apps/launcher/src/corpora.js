@@ -38,3 +38,19 @@ export function corpusState(c) {
   if (c?.exists === false) return { label: "Missing", tone: "warn" };
   return { label: "Unreadable", tone: "idle", tip: "Could not be checked: no permission, or its drive or share is away. Clearing missing corpora keeps it." };
 }
+
+/** Running local folder indexing jobs (`library.index`) from `footnote jobs` (#123). */
+export function activeIndexJobs(jobs) {
+  return (jobs ?? []).filter((j) => j?.kind === "library.index" && j?.state === "running");
+}
+
+/** Effective local corpora directory state from `footnote options` and `footnote corpora` (#123). */
+export function corporaDirView(options, corporaData) {
+  const opt = (options ?? []).find((o) => o?.key === "library.corpora_dir");
+  const configured = String(opt?.value ?? "").trim();
+  const effective = String(corporaData?.corpora_dir ?? configured).trim();
+  const locked = Boolean(opt?.locked ?? corporaData?.corpora_dir_locked);
+  const reason = opt?.reason ?? corporaData?.corpora_dir_reason ?? null;
+  const path = locked && configured ? configured : (effective || configured || null);
+  return { path, isCustom: Boolean(configured), locked, reason };
+}

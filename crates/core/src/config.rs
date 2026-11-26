@@ -79,6 +79,14 @@ pub fn catalogue() -> Vec<OptionSpec> {
             cost: "Off: blocks all outbound doc crawling, refreshes and auto-docs network fetches; local folder indexing, search and Footnote corpus/bundle imports keep working offline",
         },
         OptionSpec {
+            key: "library.corpora_dir",
+            default: json!(""),
+            range: None,
+            choices: None,
+            gain: "Store locally indexed folder corpora in a chosen directory (empty uses <state>/corpora/)",
+            cost: "Must be an absolute directory path without .. or symlinks/reparse points; company policy can lock this folder",
+        },
+        OptionSpec {
             key: "code.enabled",
             default: json!(true),
             range: None,
@@ -365,6 +373,32 @@ fn read_user(state: &Path, product: &str) -> Result<Map<String, Value>> {
         .with_context(|| format!("{} must hold a JSON object", path.display()))
 }
 
+/// Validate a directory-path option (empty resets to the default location; non-empty must be an absolute directory
+/// without `..`, URLs, control characters, or symlinks/reparse points).
+pub fn validate_dir_option(key: &str, raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.chars().any(char::is_control) || trimmed.contains("://") {
+        bail!("`{key}` must be a local directory path");
+    }
+    let p = Path::new(trimmed);
+    if p.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        bail!("`{key}` cannot contain `..`");
+    }
+    if !p.is_absolute() {
+        bail!("`{key}` must be an absolute directory path");
+    }
+    crate::no_links(p)?;
+    if p.exists() && !std::fs::metadata(p)?.is_dir() {
+        bail!("`{key}` must point to a directory, not a file");
+    }
+    Ok(trimmed.to_string())
+}
+
 /// `footnote config set`: checks the key, the type, the range and the policy; keeps every other setting of the file.
 pub fn set(state: &Path, key: &str, raw: &str) -> Result<Value> {
     let o = spec(key)?;
@@ -380,17 +414,18 @@ pub fn set(state: &Path, key: &str, raw: &str) -> Result<Value> {
         } else {
             bail!("`{key}` takes one of: {}", choices.join(", "));
         }
+    } else if let Some((lo, hi)) = o.range {
+        match raw.parse::<u64>() {
+            Ok(n) if (lo..=hi).contains(&n) => json!(n),
+            _ => bail!("`{key}` takes a whole number from {lo} to {hi}"),
+        }
+    } else if o.default.is_string() {
+        json!(validate_dir_option(key, raw)?)
     } else {
-        match o.range {
-            None => match raw {
-                "true" | "on" => json!(true),
-                "false" | "off" => json!(false),
-                _ => bail!("`{key}` takes true or false"),
-            },
-            Some((lo, hi)) => match raw.parse::<u64>() {
-                Ok(n) if (lo..=hi).contains(&n) => json!(n),
-                _ => bail!("`{key}` takes a whole number from {lo} to {hi}"),
-            },
+        match raw {
+            "true" | "on" => json!(true),
+            "false" | "off" => json!(false),
+            _ => bail!("`{key}` takes true or false"),
         }
     };
     let (product, name) = key.split_once('.').unwrap_or(("", key));
@@ -453,5 +488,37 @@ mod tests {
 
         let off = set(dir.path(), "launcher.quick_palette_hotkey", "false").unwrap();
         assert_eq!(off["value"], false);
+    }
+
+    #[test]
+    fn corpora_dir_validates_paths_and_resets() {
+        let dir = tempfile::tempdir().unwrap();
+        let initial = get(dir.path(), Some("library.corpora_dir")).unwrap();
+        assert_eq!(initial["value"], "");
+        assert_eq!(initial["default"], "");
+
+        let corpora = dir.path().join("corpora-store");
+        let saved = set(dir.path(), "library.corpora_dir", corpora.to_str().unwrap()).unwrap();
+        assert_eq!(saved["value"], corpora.to_str().unwrap());
+
+        let reset = set(dir.path(), "library.corpora_dir", "").unwrap();
+        assert_eq!(reset["value"], "");
+
+        assert!(set(dir.path(), "library.corpora_dir", "relative/dir").is_err());
+        let traversal = format!("{}/../escape", dir.path().display());
+        assert!(set(dir.path(), "library.corpora_dir", &traversal).is_err());
+        assert!(
+            set(
+                dir.path(),
+                "library.corpora_dir",
+                "https://example.com/corpora"
+            )
+            .is_err()
+        );
+        assert!(set(dir.path(), "library.corpora_dir", "C:\\bad\ndir").is_err());
+
+        let file = dir.path().join("not-a-dir.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert!(set(dir.path(), "library.corpora_dir", file.to_str().unwrap()).is_err());
     }
 }

@@ -320,7 +320,7 @@ button.stat.embed-stat.warn:hover:not(:disabled) .g-play { translate: 0.65px 0; 
   .effort-stop, .effort-thumb { corner-shape: squircle; border-radius: 11px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .embed-svg .g-pause, .embed-svg .g-play, .embed-svg rect, .effort-stop, .effort-thumb, .clear-missing-stat .stat-ic, .sweep-svg .g-sweep, .crawler-stat .stat-ic, .crawler-svg .crawler-slash, .skills-sync-stat .stat-ic, .skills-sync-ic { transition: none !important; animation: none !important; scale: 1 !important; rotate: 0deg !important; }
+  .embed-svg .g-pause, .embed-svg .g-play, .embed-svg rect, .effort-stop, .effort-thumb, .clear-missing-stat .stat-ic, .sweep-svg .g-sweep, .crawler-stat .stat-ic, .crawler-svg .crawler-slash, .index-folder-stat .stat-ic, .index-folder-svg .g-plus, .skills-sync-stat .stat-ic, .skills-sync-ic { transition: none !important; animation: none !important; scale: 1 !important; rotate: 0deg !important; }
 }
 .stat.crawler-stat { gap: 7px; padding-right: 11px; color: var(--text); cursor: pointer;
   transition: color var(--fast) var(--ease), border-color var(--fast) var(--ease), scale 220ms var(--spring); }
@@ -339,6 +339,23 @@ button.stat.crawler-stat.warn:hover:not(:disabled) .stat-ic,
 button.stat.crawler-stat.warn:focus-visible .stat-ic { color: var(--acc-ink); background: var(--warn); scale: 1.06; }
 .own-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .own-actions { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.stat.index-folder-stat { gap: 6px; padding-right: 11px; color: var(--text); cursor: pointer;
+  transition: color var(--fast) var(--ease), border-color var(--fast) var(--ease), scale 220ms var(--spring); }
+.stat.index-folder-stat .stat-ic { transition: color var(--fast) var(--ease), background-color var(--fast) var(--ease), scale 260ms var(--spring); }
+.index-folder-svg .g-plus { transform-box: fill-box; transform-origin: center; transition: rotate 260ms var(--spring), scale 260ms var(--spring); }
+button.stat.index-folder-stat:hover:not(:disabled),
+button.stat.index-folder-stat:focus-visible { border-color: var(--acc); }
+button.stat.index-folder-stat:hover:not(:disabled) .stat-ic,
+button.stat.index-folder-stat:focus-visible .stat-ic { color: var(--acc-ink); background: var(--acc); scale: 1.06; }
+button.stat.index-folder-stat:hover:not(:disabled) .g-plus,
+button.stat.index-folder-stat:focus-visible .g-plus { rotate: 90deg; scale: 1.08; }
+button.stat.index-folder-stat:active:not(:disabled) { scale: 0.96; }
+button.stat.index-folder-stat.busy .g-plus { animation: index-pulse 900ms var(--ease) infinite; }
+@keyframes index-pulse { 0%, 100% { scale: 1; opacity: 1; } 50% { scale: 1.18; opacity: 0.55; } }
+.corpora-dir-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 2px 0 6px; }
+.btn.btn-sm { min-height: 28px; padding: 4px 10px; font-size: var(--t-s); }
+.index-jobs { margin-bottom: 6px; }
+.index-job-row { grid-template-columns: minmax(140px, 1fr) auto; }
 .stat.clear-missing-stat { gap: 6px; padding-right: 10px; cursor: pointer; font-variant-numeric: tabular-nums;
   transition: color var(--fast) var(--ease), border-color var(--fast) var(--ease), scale 220ms var(--spring); }
 .stat.clear-missing-stat .stat-ic { transition: color var(--fast) var(--ease), background-color var(--fast) var(--ease), scale 260ms var(--spring); }

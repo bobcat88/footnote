@@ -178,3 +178,94 @@ fn lean_rules_and_prose_options_validate_choices_and_policy_locks() {
             .contains("readable prose")
     );
 }
+
+#[test]
+fn corpora_dir_option_validates_paths_resets_and_enforces_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, policy) = (dir.path().join("state"), dir.path().join("policy.json"));
+    fs::create_dir_all(&state).unwrap();
+
+    let custom = dir.path().join("custom-corpora");
+    let set_custom = footnote(
+        &state,
+        &policy,
+        &[
+            "config",
+            "set",
+            "library.corpora_dir",
+            custom.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        set_custom["value"],
+        custom.to_str().unwrap(),
+        "{set_custom}"
+    );
+    assert_eq!(
+        footnote(&state, &policy, &["config", "get", "library.corpora_dir"])["value"],
+        custom.to_str().unwrap()
+    );
+
+    // Relative and traversal paths fail cleanly.
+    assert!(
+        footnote(
+            &state,
+            &policy,
+            &["config", "set", "library.corpora_dir", "relative/dir"]
+        )["error"]
+            .is_string()
+    );
+    let traversal = format!("{}/../escape", dir.path().display());
+    assert!(
+        footnote(
+            &state,
+            &policy,
+            &["config", "set", "library.corpora_dir", &traversal]
+        )["error"]
+            .is_string()
+    );
+
+    // Empty string resets to default `<state>/corpora/`.
+    let reset = footnote(
+        &state,
+        &policy,
+        &["config", "set", "library.corpora_dir", ""],
+    );
+    assert_eq!(reset["value"], "", "{reset}");
+
+    // Policy lock overrides user settings and blocks overrides.
+    let policy_dir = dir.path().join("policy-corpora");
+    fs::write(
+        &policy,
+        json!({
+            "options": {
+                "library.corpora_dir": {
+                    "value": policy_dir.to_str().unwrap(),
+                    "reason": "managed laptops store corpora in the company directory"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let locked = footnote(&state, &policy, &["config", "get", "library.corpora_dir"]);
+    assert_eq!(locked["value"], policy_dir.to_str().unwrap(), "{locked}");
+    assert_eq!(locked["locked"], true, "{locked}");
+    let refused = footnote(
+        &state,
+        &policy,
+        &[
+            "config",
+            "set",
+            "library.corpora_dir",
+            custom.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("company directory"),
+        "{refused}"
+    );
+}

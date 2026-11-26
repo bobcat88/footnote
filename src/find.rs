@@ -481,16 +481,164 @@ fn folder_slug(folder: &Path) -> String {
     }
 }
 
-/// Index a local folder offline into `<state>/corpora/` and register it in `corpora.json` (#135).
+/// Resolved storage directory for locally indexed folder corpora and its company policy state (#123).
+pub struct CorporaDir {
+    pub dir: PathBuf,
+    pub locked: bool,
+    pub policy_reason: Option<String>,
+}
+
+/// Resolve the configured/policy `library.corpora_dir` (falling back to `<state>/corpora/`) without creating folders.
+pub fn resolve_corpora_dir_readonly(state: &Path) -> Result<CorporaDir> {
+    let policy = footnote_core::config::policy()?;
+    let locked = policy.get("library.corpora_dir");
+    let policy_reason = locked
+        .and_then(|f| f["reason"].as_str())
+        .map(ToString::to_string);
+    let settings = footnote_core::config::product_settings(state, "library")?;
+    let raw = match settings.get("corpora_dir") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(s)) => s.trim(),
+        Some(_) => anyhow::bail!("`library.corpora_dir` must be a directory path string"),
+    };
+    let dir = if raw.is_empty() {
+        state.join("corpora")
+    } else {
+        PathBuf::from(footnote_core::config::validate_dir_option(
+            "library.corpora_dir",
+            raw,
+        )?)
+    };
+    Ok(CorporaDir {
+        dir,
+        locked: locked.is_some(),
+        policy_reason,
+    })
+}
+
+#[cfg(feature = "library")]
+fn clean_existing_path(p: &Path) -> Result<PathBuf> {
+    let p = std::path::absolute(p)?;
+    footnote_core::no_links(&p)?;
+    if p.exists() {
+        return clean_folder_path(&p);
+    }
+    let mut missing = Vec::new();
+    let mut cur = p.as_path();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            return Ok(p);
+        };
+        missing.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return Ok(p);
+        };
+        cur = parent;
+    }
+    let mut resolved = clean_folder_path(cur)?;
+    for seg in missing.into_iter().rev() {
+        resolved.push(seg);
+    }
+    Ok(resolved)
+}
+
+#[cfg(feature = "library")]
+fn is_within_dir(path: &Path, root: &Path) -> bool {
+    let norm = |c: std::path::Component<'_>| -> String {
+        let s = c.as_os_str().to_string_lossy();
+        if cfg!(windows) {
+            s.to_ascii_lowercase()
+        } else {
+            s.into_owned()
+        }
+    };
+    let path_parts: Vec<String> = path.components().map(norm).collect();
+    let root_parts: Vec<String> = root.components().map(norm).collect();
+    path_parts.len() >= root_parts.len() && path_parts[..root_parts.len()] == root_parts[..]
+}
+
+/// Resolve, validate, create, and canonicalize the active corpora storage directory (#123).
+#[cfg(feature = "library")]
+pub fn resolve_corpora_dir(state: &Path) -> Result<CorporaDir> {
+    let mut resolved = resolve_corpora_dir_readonly(state)?;
+    if resolved.dir == state.join("corpora") {
+        crate::state::ensure_private_dir(state)?;
+    }
+    footnote_core::no_links(&resolved.dir)?;
+    std::fs::create_dir_all(&resolved.dir)?;
+    footnote_core::no_links(&resolved.dir)?;
+    let canonical = clean_folder_path(&resolved.dir)?;
+    ensure!(
+        canonical.is_dir(),
+        "{} is not a directory",
+        canonical.display()
+    );
+    resolved.dir = canonical;
+    Ok(resolved)
+}
+
+/// When company policy locks `library.corpora_dir`, refuse explicit `--db` writes outside that directory (#123).
+#[cfg(feature = "library")]
+pub fn ensure_db_in_policy_corpora_dir(state: &Path, db: &Path) -> Result<()> {
+    let policy = footnote_core::config::policy()?;
+    if policy.get("library.corpora_dir").is_none() {
+        return Ok(());
+    }
+    if db
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        anyhow::bail!("database path cannot contain `..` while `library.corpora_dir` is locked");
+    }
+    let abs_db = std::path::absolute(db)?;
+    if abs_db
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        anyhow::bail!("database path cannot contain `..` while `library.corpora_dir` is locked");
+    }
+    footnote_core::no_links(&abs_db)?;
+    let allowed = resolve_corpora_dir(state)?;
+    let parent = abs_db.parent().unwrap_or(abs_db.as_path());
+    let resolved_parent = clean_existing_path(parent)?;
+    if !is_within_dir(&resolved_parent, &allowed.dir) {
+        let why = allowed
+            .policy_reason
+            .as_deref()
+            .unwrap_or("no reason given");
+        anyhow::bail!(
+            "`library.corpora_dir` is locked by company policy ({why}); index databases must stay inside {} (got {})",
+            allowed.dir.display(),
+            db.display()
+        );
+    }
+    Ok(())
+}
+
+/// Index a local folder offline into the configured or default corpora dir (`library.corpora_dir`) and register it in
+/// `corpora.json` (#123, #135).
 #[cfg(feature = "library")]
 pub fn corpora_index(state: &Path, folder: &Path, no_embed: bool) -> Result<Value> {
+    corpora_index_with(state, folder, &[], 100_000, 2_048, false, no_embed)
+}
+
+#[cfg(feature = "library")]
+pub fn corpora_index_with(
+    state: &Path,
+    folder: &Path,
+    allow: &[PathBuf],
+    max_files: usize,
+    max_mib: u64,
+    rehash: bool,
+    no_embed: bool,
+) -> Result<Value> {
     ensure!(folder.is_dir(), "{} is not a folder", folder.display());
     let canonical = clean_folder_path(folder)?;
-    let dir = state.join("corpora");
-    crate::state::ensure_private_dir(state)?;
-    std::fs::create_dir_all(&dir)?;
+    let resolved = resolve_corpora_dir(state)?;
+    let dir = resolved.dir;
 
     let roots_path = dir.join(".roots.json");
+    footnote_core::no_links(&roots_path)?;
     let mut roots: std::collections::BTreeMap<String, String> = std::fs::read(&roots_path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
@@ -513,6 +661,7 @@ pub fn corpora_index(state: &Path, folder: &Path, no_embed: bool) -> Result<Valu
         }
     };
     let db = dir.join(&filename);
+    footnote_core::no_links(&db)?;
     let mut job = footnote_core::jobs::Job::start(state, "library.index", &slug, "files")?;
     let existing_db = db.is_file();
     let target = if existing_db {
@@ -522,14 +671,30 @@ pub fn corpora_index(state: &Path, folder: &Path, no_embed: bool) -> Result<Valu
         let _ = std::fs::remove_file(&part);
         part
     };
+    footnote_core::no_links(&target)?;
+    ensure!(
+        db.parent() == Some(dir.as_path()) && target.parent() == Some(dir.as_path()),
+        "resolved corpus target escaped configured corpora dir"
+    );
+    let effective_allow = if allow.is_empty() {
+        vec![canonical.clone()]
+    } else {
+        allow.to_vec()
+    };
+    let scan = if rehash {
+        footnote_library::Scan::Full
+    } else {
+        footnote_library::Scan::default()
+    };
     let indexed = (|| -> Result<(Value, String)> {
         let mut c = crate::app::open(&target, true)?;
-        let report = footnote_library::index(
+        let report = footnote_library::index_with(
             &mut c,
             &canonical,
-            std::slice::from_ref(&canonical),
-            100_000,
-            2_048,
+            &effective_allow,
+            max_files,
+            max_mib,
+            scan,
             &mut |files, _| job.progress(files, None),
         )?;
         let total_docs =
@@ -562,6 +727,7 @@ pub fn corpora_index(state: &Path, folder: &Path, no_embed: bool) -> Result<Valu
 
     roots.insert(folder_key, filename);
     let roots_tmp = dir.join(format!(".roots.json.{}.tmp", std::process::id()));
+    footnote_core::no_links(&roots_tmp)?;
     if std::fs::write(&roots_tmp, serde_json::to_vec_pretty(&roots)?).is_ok() {
         let _ = std::fs::rename(&roots_tmp, &roots_path);
     }
@@ -587,6 +753,8 @@ pub fn corpora_index(state: &Path, folder: &Path, no_embed: bool) -> Result<Valu
     };
     Ok(json!({
         "db": db,
+        "corpora_dir": dir,
+        "policy_locked": resolved.locked,
         "name": slug,
         "folder": canonical,
         "indexed": report["indexed"],
@@ -622,7 +790,13 @@ pub fn corpora_command(action: Option<(&str, &Path)>) -> Result<Value> {
             (now.len() != before, now.clone())
         })?;
     }
-    Ok(json!({"corpora": listing(&list)}))
+    let dir = resolve_corpora_dir_readonly(&state)?;
+    Ok(json!({
+        "corpora": listing(&list),
+        "corpora_dir": dir.dir,
+        "corpora_dir_locked": dir.locked,
+        "corpora_dir_reason": dir.policy_reason,
+    }))
 }
 
 fn on(state: &Path, product: &str) -> bool {

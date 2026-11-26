@@ -616,3 +616,183 @@ fn disabling_crawler_blocks_online_crawl_refresh_and_auto_yes_while_offline_work
     assert!(f1.to_string().contains("guide.md"), "{f1}");
     assert!(f2.to_string().contains("notes.md"), "{f2}");
 }
+
+#[cfg(feature = "library")]
+#[test]
+fn index_without_db_uses_default_custom_and_policy_corpora_dir_and_blocks_escapes() {
+    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let state = t.path().join("state");
+    let policy = t.path().join("policy.json");
+    let footnote = || {
+        let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+        c.env("FOOTNOTE_STATE_DIR", &state)
+            .env("FOOTNOTE_POLICY_FILE", &policy);
+        c
+    };
+
+    let notes_a = t.path().join("alpha-notes");
+    fs::create_dir(&notes_a).unwrap();
+    fs::write(
+        notes_a.join("guide.md"),
+        "# Alpha\npolicy_default_needle lives here.\n",
+    )
+    .unwrap();
+
+    // Default: `footnote index <folder>` without `--db` stores in `<state>/corpora/` and records a job.
+    let res_default: Value = serde_json::from_slice(
+        &footnote()
+            .args(["index"])
+            .arg(&notes_a)
+            .arg("--no-embed")
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let db_default = std::path::PathBuf::from(res_default["db"].as_str().unwrap());
+    assert!(
+        db_default.starts_with(state.join("corpora")),
+        "{res_default}"
+    );
+    assert!(db_default.is_file(), "{res_default}");
+    assert_eq!(res_default["policy_locked"], false, "{res_default}");
+    let jobs: Value =
+        serde_json::from_slice(&footnote().arg("jobs").output().unwrap().stdout).unwrap();
+    assert!(
+        jobs["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|j| j["kind"] == "library.index"),
+        "{jobs}"
+    );
+
+    // Custom `library.corpora_dir`: routes indexing there and reports it in `corpora`.
+    let custom_dir = t.path().join("custom-corpora");
+    footnote()
+        .args(["config", "set", "library.corpora_dir"])
+        .arg(&custom_dir)
+        .assert()
+        .success();
+    let notes_b = t.path().join("beta-notes");
+    fs::create_dir(&notes_b).unwrap();
+    fs::write(
+        notes_b.join("guide.md"),
+        "# Beta\npolicy_custom_needle lives here.\n",
+    )
+    .unwrap();
+    let res_custom: Value = serde_json::from_slice(
+        &footnote()
+            .args(["index"])
+            .arg(&notes_b)
+            .arg("--no-embed")
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let db_custom = std::path::PathBuf::from(res_custom["db"].as_str().unwrap());
+    assert!(db_custom.starts_with(&custom_dir), "{res_custom}");
+    let listed: Value =
+        serde_json::from_slice(&footnote().arg("corpora").output().unwrap().stdout).unwrap();
+    assert_eq!(listed["corpora_dir_locked"], false, "{listed}");
+    assert_eq!(
+        std::path::PathBuf::from(listed["corpora_dir"].as_str().unwrap()),
+        custom_dir,
+        "{listed}"
+    );
+
+    // Policy lock: `corpora index` and `footnote index` both write to policy dir; escapes are blocked.
+    let policy_dir = t.path().join("policy-corpora");
+    fs::create_dir(&policy_dir).unwrap();
+    fs::write(
+        &policy,
+        serde_json::json!({
+            "options": {
+                "library.corpora_dir": {
+                    "value": policy_dir.to_str().unwrap(),
+                    "reason": "managed laptops lock corpora location"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let notes_c = t.path().join("gamma-notes");
+    fs::create_dir(&notes_c).unwrap();
+    fs::write(
+        notes_c.join("guide.md"),
+        "# Gamma\npolicy_locked_needle lives here.\n",
+    )
+    .unwrap();
+    let res_policy: Value = serde_json::from_slice(
+        &footnote()
+            .args(["corpora", "index"])
+            .arg(&notes_c)
+            .arg("--no-embed")
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let db_policy = std::path::PathBuf::from(res_policy["db"].as_str().unwrap());
+    assert!(db_policy.starts_with(&policy_dir), "{res_policy}");
+    assert_eq!(res_policy["policy_locked"], true, "{res_policy}");
+
+    // Explicit `--db` outside `policy_dir` or using `..` traversal is refused before creating the file.
+    let outside_db = t.path().join("outside").join("rogue.db");
+    let outside_out = footnote()
+        .arg("--db")
+        .arg(&outside_db)
+        .args(["index"])
+        .arg(&notes_c)
+        .output()
+        .unwrap();
+    assert!(!outside_out.status.success());
+    assert!(!outside_db.exists(), "rogue db must not be created");
+
+    let traversal_db = policy_dir.join("..").join("outside.db");
+    let trav_out = footnote()
+        .arg("--db")
+        .arg(&traversal_db)
+        .args(["index"])
+        .arg(&notes_c)
+        .output()
+        .unwrap();
+    assert!(!trav_out.status.success());
+    assert!(!t.path().join("outside.db").exists());
+
+    // Symlink (Unix) / directory junction (Windows) inside `policy_dir` pointing outside is blocked.
+    let link_outside = t.path().join("real-outside");
+    fs::create_dir(&link_outside).unwrap();
+    let junction = policy_dir.join("escape-link");
+    #[cfg(windows)]
+    {
+        let status = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                junction.to_str().unwrap(),
+                link_outside.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap()
+            .status;
+        assert!(status.success(), "mklink /J failed");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&link_outside, &junction).unwrap();
+
+    let link_db = junction.join("escaped.db");
+    let link_out = footnote()
+        .arg("--db")
+        .arg(&link_db)
+        .args(["index"])
+        .arg(&notes_c)
+        .output()
+        .unwrap();
+    assert!(!link_out.status.success(), "{link_out:?}");
+    assert!(!link_outside.join("escaped.db").exists());
+}

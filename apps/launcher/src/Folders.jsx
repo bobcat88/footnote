@@ -19,20 +19,69 @@ export default function AddProject({ refresh }) {
   );
 }
 
-/** Index a local folder offline into a Footnote corpus and register it (#135). */
-export function IndexLocalFolder({ done, disabled }) {
+/** Index a local folder offline into the configured or policy corpora directory (#123, #135). */
+export function IndexLocalFolder({ onStart, done, disabled, busy, corporaDir, corporaDirLocked }) {
+  const where = corporaDir ? ` into ${corporaDir}` : "";
+  const tip = busy
+    ? "Indexing local folder…"
+    : `Pick a local folder to index offline${where}${corporaDirLocked ? " (company policy)" : ""}`;
   return (
-    <Browser title="Index a local folder"
-      opener={<><FolderPlus size={14} strokeWidth={2} /> Index folder</>}
-      disabled={disabled}
-      note="Indexes Markdown, text, PDF, Office and image files locally into a Footnote corpus. Works completely offline."
-      action="Index this folder" acting="Indexing…"
+    <Browser
+      title="Index a local folder"
+      opener={
+        <>
+          <span className="stat-ic" aria-hidden="true">
+            <svg className="index-folder-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.55" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M2.2 4.3a1.2 1.2 0 0 1 1.2-1.2h3l1.3 1.4h4.9a1.2 1.2 0 0 1 1.2 1.2v6.1a1.2 1.2 0 0 1-1.2 1.2H3.4a1.2 1.2 0 0 1-1.2-1.2Z" />
+              <g className="g-plus">
+                <path d="M8 6.9v3.6M6.2 8.7h3.6" />
+              </g>
+            </svg>
+          </span>
+          <span>{busy ? "Indexing…" : "Index folder"}</span>
+        </>
+      }
+      openerVariant=""
+      openerClass={`stat index-folder-stat${busy ? " busy" : ""}`}
+      openerLabel={busy ? "Indexing local folder" : "Index a local folder"}
+      openerTip={tip}
+      disabled={disabled || busy}
+      note={`Indexes Markdown, text, PDF, Office and image files locally${where}${corporaDirLocked ? " (company policy)" : ""}. Works completely offline.`}
+      action="Index this folder"
+      acting="Starting…"
       pick={async (path) => {
+        if (onStart) {
+          onStart(path);
+          return;
+        }
         const r = await footnote("corpora", "index", path);
         const total = Number(r?.indexed ?? 0) + Number(r?.unchanged ?? 0);
         toast(`Indexed ${num(total)} ${total === 1 ? "file" : "files"} from ${r?.name ?? path}.`);
         done?.(r);
-      }} />
+      }}
+    />
+  );
+}
+
+/** Choose where newly indexed local folder corpora are stored (`library.corpora_dir`, #123). */
+export function ChooseCorporaDir({ currentDir, disabled, onChanged }) {
+  return (
+    <Browser
+      title="Choose corpora storage folder"
+      opener={<><Folder size={13} strokeWidth={1.9} /> Change folder</>}
+      openerClass="btn-sm"
+      disabled={disabled}
+      note={currentDir
+        ? `Folder databases indexed locally will be saved here (currently ${currentDir}).`
+        : "Folder databases indexed locally will be saved in this directory."}
+      action="Use this folder"
+      acting="Saving…"
+      pick={async (path) => {
+        await footnote("config", "set", "library.corpora_dir", path);
+        toast(`Local corpora storage set to ${path}.`);
+        onChanged?.(path);
+      }}
+    />
   );
 }
 
@@ -78,7 +127,7 @@ export function ImportGguf({ done, disabled, opener = "Load a GGUF model…", la
 }
 
 /** The browser dialog. Without `gguf` or `extensions`, the folder you are in is the pick; otherwise the selected file is. */
-function Browser({ title, opener, label, openerClass = "", disabled, gguf, extensions, note, action, acting, pick }) {
+function Browser({ title, opener, label, openerLabel, openerTip, openerVariant = "btn", openerClass = "", disabled, gguf, extensions, note, action, acting, pick }) {
   const dialog = useRef(null);
   const id = `picker-title${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const [at, setAt] = useState(null); // the listing shown: { path, parent, drives, folders, files, git }
@@ -129,9 +178,21 @@ function Browser({ title, opener, label, openerClass = "", disabled, gguf, exten
     : [];
   const files = at?.files ?? [];
 
+  const btn = (
+    <button
+      type="button"
+      className={openerVariant ? `${openerVariant} ${openerClass}`.trim() : openerClass}
+      onClick={open}
+      disabled={disabled}
+      aria-label={openerLabel ?? label}
+    >
+      {opener}
+    </button>
+  );
+
   return (
     <>
-      <button type="button" className={`btn ${openerClass}`.trim()} onClick={open} disabled={disabled} aria-label={label}>{opener}</button>
+      {openerTip ? <Tip tip={openerTip}>{btn}</Tip> : btn}
       <dialog ref={dialog} className="picker lglass sq" aria-labelledby={id}>
         <header className="picker-head">
           <h2 id={id}>{title}</h2>

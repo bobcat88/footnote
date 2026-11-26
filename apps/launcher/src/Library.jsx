@@ -2,9 +2,9 @@ import { useEffect, useId, useRef, useState } from "react";
 import { BookOpen, Cpu, Globe } from "lucide-react";
 import { cancelInstall, footnote, mb, num, restartApp, shortDate } from "./data.js";
 import { gpuView, runningWorkers } from "./gpu.js";
-import { corpusName, corpusState, partitionOwnCorpora, sameCorpusPath as samePath } from "./corpora.js";
+import { activeIndexJobs, corporaDirView, corpusName, corpusState, partitionOwnCorpora, sameCorpusPath as samePath } from "./corpora.js";
 import { PathPill, Switch, Tip, Trash, clip, toast } from "./ui.jsx";
-import { ImportCorpus, IndexLocalFolder } from "./Folders.jsx";
+import { ChooseCorporaDir, ImportCorpus, IndexLocalFolder } from "./Folders.jsx";
 import { UNUSED, groupDocs } from "./docGroups.js";
 import { autoDocsConsentLabel, formatLibList, passiveDocJobs, pendingAutoDocs, promptTitle } from "./autoDocs.js";
 
@@ -178,6 +178,11 @@ export default function Library({ status: parentStatus, refresh }) {
   const [pruneError, setPruneError] = useState(null);
   const [ctlBusy, setCtlBusy] = useState(false);
   const [crawlerBusy, setCrawlerBusy] = useState(false);
+  const [indexing, setIndexing] = useState(null);
+  const [indexError, setIndexError] = useState(null);
+  const [dirBusy, setDirBusy] = useState(false);
+  const [liveJobs, setLiveJobs] = useState(null);
+  const prevExternalJobs = useRef(0);
   const sliderRef = useRef(null);
   const anchor = `--effort-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
 
@@ -287,6 +292,9 @@ export default function Library({ status: parentStatus, refresh }) {
 
   // Re-read while a site crawls or embeds, so its percentage moves.
   const activeJobs = passiveDocJobs(state.jobs);
+  const corporaDir = corporaDirView(state.options, state.data);
+  const runningIndexJobs = activeIndexJobs(liveJobs ?? state.jobs);
+  const watchingIndex = indexing !== null || runningIndexJobs.length > 0;
   const embedding = activeJobs.length > 0 || (state.docs ?? []).some(
     (d) => d.state === "embedding" || d.state === "queued" || String(d.state).startsWith("embedding "),
   );
@@ -295,6 +303,70 @@ export default function Library({ status: parentStatus, refresh }) {
     const t = setTimeout(() => setRound((r) => r + 1), 5000);
     return () => clearTimeout(t);
   }, [embedding, round]);
+
+  useEffect(() => {
+    const ext = runningIndexJobs.length;
+    if (prevExternalJobs.current > 0 && ext === 0 && !indexing) {
+      setLiveJobs(null);
+      setRound((r) => r + 1);
+      refresh?.();
+    }
+    prevExternalJobs.current = ext;
+  }, [runningIndexJobs.length, indexing, refresh]);
+
+  useEffect(() => {
+    if (!watchingIndex) {
+      setLiveJobs(null);
+      return;
+    }
+    let active = true;
+    const poll = () => {
+      footnote("jobs")
+        .then((j) => active && setLiveJobs(j?.jobs ?? []))
+        .catch(() => {});
+    };
+    poll();
+    const id = setInterval(poll, 900);
+    return () => {
+      active = false;
+      clearInterval(id);
+    };
+  }, [watchingIndex]);
+
+  const startIndexFolder = (folderPath) => {
+    if (indexing) return;
+    const name = corpusName(folderPath);
+    setIndexError(null);
+    setIndexing({ folder: folderPath, name });
+    footnote("corpora", "index", folderPath)
+      .then((r) => {
+        const total = Number(r?.indexed ?? 0) + Number(r?.unchanged ?? 0);
+        toast(`Indexed ${num(total)} ${total === 1 ? "file" : "files"} from ${r?.name ?? name}.`);
+        setRound((n) => n + 1);
+        refresh?.();
+      })
+      .catch((e) => {
+        const msg = String(e);
+        setIndexError(msg);
+        toast(msg, "warn");
+      })
+      .finally(() => setIndexing(null));
+  };
+
+  const resetCorporaDir = async () => {
+    if (dirBusy || corporaDir.locked) return;
+    setDirBusy(true);
+    try {
+      await footnote("config", "set", "library.corpora_dir", "");
+      toast("Reset local corpora storage to the default folder.");
+      setRound((n) => n + 1);
+      refresh?.();
+    } catch (e) {
+      toast(String(e), "warn");
+    } finally {
+      setDirBusy(false);
+    }
+  };
 
   const remove = async (path) => {
     setBusyPath(path);
@@ -468,7 +540,13 @@ export default function Library({ status: parentStatus, refresh }) {
             <div className="own-head">
               <h2 id="own-title" className="heading">Your corpora<span className="count">{own.length}</span></h2>
               <div className="own-actions">
-                <IndexLocalFolder done={() => { setRound((r) => r + 1); refresh?.(); }} />
+                <IndexLocalFolder
+                  onStart={startIndexFolder}
+                  busy={Boolean(indexing)}
+                  disabled={dirBusy}
+                  corporaDir={corporaDir.path}
+                  corporaDirLocked={corporaDir.locked}
+                />
                 <ImportCorpus done={() => { setRound((r) => r + 1); refresh?.(); }} />
                 {missingCount > 0 && (
                   <ClearMissingPicto count={missingCount} busy={pruning} onClear={pruneMissing} />
@@ -478,6 +556,51 @@ export default function Library({ status: parentStatus, refresh }) {
             <p className="dimmed small">
               Folders you indexed locally and Footnote-created <code>.db</code> / <code>.fnbundle</code> corpora. Removing one unregisters it; the file stays on disk.
             </p>
+            {corporaDir.path && (
+              <div className="corpora-dir-bar">
+                <span className="dimmed small">Storage</span>
+                <PathPill path={corporaDir.path} keep={2} />
+                {!corporaDir.locked ? (
+                  <>
+                    <ChooseCorporaDir
+                      currentDir={corporaDir.path}
+                      disabled={Boolean(indexing) || dirBusy}
+                      onChanged={() => { setRound((r) => r + 1); refresh?.(); }}
+                    />
+                    {corporaDir.isCustom && (
+                      <button type="button" className="btn btn-sm" disabled={Boolean(indexing) || dirBusy} onClick={resetCorporaDir}>
+                        Reset
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <span className="dimmed small">Locked by policy</span>
+                )}
+              </div>
+            )}
+            {corporaDir.locked && corporaDir.reason && (
+              <p className="policy" role="status"><strong>Your company's policy:</strong> {corporaDir.reason}</p>
+            )}
+            {runningIndexJobs.length > 0 ? (
+              <ul className="rows index-jobs" aria-label="Indexing local folders">
+                {runningIndexJobs.map((j) => (
+                  <li key={j.id} className="line-row surface sq lit index-job-row">
+                    <span className="cell-name">Indexing {clip(j.label, 32)}</span>
+                    <span className="shimmer small">
+                      {j.done != null ? `${num(j.done)} ${j.unit ?? "files"}` : "Scanning…"}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            ) : indexing && (
+              <ul className="rows index-jobs" aria-label="Indexing local folders">
+                <li className="line-row surface sq lit index-job-row">
+                  <span className="cell-name">Indexing {clip(indexing.name, 32)}</span>
+                  <span className="shimmer small">Scanning…</span>
+                </li>
+              </ul>
+            )}
+            {indexError && <p className="copy warn small" role="alert">{indexError}</p>}
             {pruneError && <p className="copy warn small" role="alert">{pruneError}</p>}
             {own.length === 0 ? (
               <p className="empty">
