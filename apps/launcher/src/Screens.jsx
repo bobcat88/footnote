@@ -436,15 +436,15 @@ export function Models({ refresh, memories }) {
             : "This build loads ONNX models only. GGUF models need a build with llama.cpp; release builds include it."}
         </p>
         <p className="small dimmed">
-          Ordered by what Footnote measured: nDCG@10 on held-out queries (Mixed: French and English, French: Alloprof,
-          English: SciFact). Each number opens its report.
+          Use the MIT default pair, opt into jina-v5-nano for French or mixed corpora, or import your own GGUF model below.{" "}
+          <Receipt path="BENCHMARKS.md#embedding-model-comparison" label="Open benchmark measurements in BENCHMARKS.md">Benchmarks</Receipt>
         </p>
       </div>
-      <ul className="model-grid" aria-label="Models, best measured first">
+      <ul className="model-grid" aria-label="Embedding models">
         {cards.map((c) => {
           const m = c.model;
           const blocked = c.gguf && !llama;
-          const state = m?.installed ? (m.used_by_memory ? "active" : "installed") : c.candidate ? "import" : "install";
+          const state = m.installed ? (m.used_by_memory ? "active" : "installed") : "install";
           return (
             <li key={c.key} className={`model-card card sq lit${state === "active" ? " on" : ""}`} aria-label={`${c.name}, ${STATE[state]}`}>
               <header className="mc-head">
@@ -456,39 +456,10 @@ export function Models({ refresh, memories }) {
               <p className="mc-role">
                 <span className="chip">{c.gguf ? "GGUF" : "ONNX"}</span> {c.role}
               </p>
-              {c.facts?.tag && <p className={`mc-tag small${c.facts.best ? " ok" : " dimmed"}`}>{c.facts.tag}</p>}
-              {c.facts?.verdict ? (
-                <p className="small dimmed">
-                  {c.facts.verdict}{" "}
-                  <Receipt path={c.facts.receipt} label={`Open the measurement ${c.facts.receipt.split("/").pop()}`}>the measurement</Receipt>
-                </p>
-              ) : c.facts?.stats ? (
-                <dl className="mc-stats">
-                  {c.facts.stats.map((st) => (
-                    <div key={st.label}>
-                      <dt>{st.label}</dt>
-                      <dd>
-                        <Receipt path={st.receipt} label={`${st.label} ${st.value}, ${st.vs}: open ${st.receipt.split("/").pop()}`} mono>
-                          {st.value}
-                        </Receipt>
-                        <span className={`small${st.good ? " ok" : " dimmed"}`}>{st.vs}</span>
-                      </dd>
-                    </div>
-                  ))}
-                </dl>
-              ) : (
-                <p className="small dimmed">Not measured by Footnote.</p>
-              )}
-              {m?.imported && (
+              {c.tag && <p className={`mc-tag small${c.best ? " ok" : " dimmed"}`}>{c.tag}</p>}
+              {m.imported && (
                 <p className="small dimmed">
                   {m.family ? `Uses the ${m.family} prefixes.` : "No query or passage prefixes known."}
-                  {c.facts?.measuredOn && ` Scores are from ${c.facts.measuredOn}.`}
-                </p>
-              )}
-              {state === "import" && (
-                <p className="small dimmed">
-                  Not in the catalogue. Download the file from its model card, then import it:
-                  <span className="mono mc-repo">{c.facts.repo}</span>
                 </p>
               )}
               {blocked && <p className="warn small">Needs a build with llama.cpp.</p>}
@@ -497,15 +468,13 @@ export function Models({ refresh, memories }) {
                 {c.license ? <License license={c.license} />
                   : <span className="dimmed small">Licence unknown: check the model card before use at work.</span>}
                 <span className="mono small dimmed mc-size">
-                  {m?.installed && m.bytes ? mb(m.bytes) : m?.download_bytes ? mb(m.download_bytes) : c.facts?.bytes ? mb(c.facts.bytes) : "–"}
+                  {m.installed && m.bytes ? mb(m.bytes) : m.download_bytes ? mb(m.download_bytes) : "–"}
                 </span>
                 {state === "installed" ? (
                   <button className="btn" type="button" disabled={!!switching || blocked} onClick={() => useModels([m.name])}
                     aria-label={`Use ${m.name} for Memory`}>
                     {switching === m.name ? "Switching…" : "Use"}
                   </button>
-                ) : state === "import" ? (
-                  <ImportGguf disabled={blocked} done={imported} opener="Import…" label={`Import a GGUF file of ${c.name}`} />
                 ) : state === "install" && busy?.name === m.name ? (
                   <Download busy={busy} total={m.download_bytes} cancel={cancel} retry={() => install(m.name)} />
                 ) : state === "install" ? (
@@ -528,7 +497,7 @@ export function Models({ refresh, memories }) {
   );
 }
 
-const STATE = { active: "Active", installed: "Installed", install: "Not installed", import: "Not in the catalogue" };
+const STATE = { active: "Active", installed: "Installed", install: "Not installed" };
 
 /** A link to a measurement section in `BENCHMARKS.md`, opened on the project's site. */
 function Receipt({ path, label, mono, children }) {
