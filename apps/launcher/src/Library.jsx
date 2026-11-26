@@ -6,7 +6,17 @@ import { activeIndexJobs, corporaDirView, corpusName, corpusState, partitionOwnC
 import { PathPill, Switch, Tip, Trash, clip, toast } from "./ui.jsx";
 import { ChooseCorporaDir, ImportCorpus, IndexLocalFolder } from "./Folders.jsx";
 import { UNUSED, groupDocs } from "./docGroups.js";
-import { autoDocsConsentLabel, formatLibList, passiveDocJobs, pendingAutoDocs, promptTitle } from "./autoDocs.js";
+import {
+  autoDocsConsentLabel,
+  autoDocsOffReason,
+  canApprovePending,
+  formatLibList,
+  passiveDocJobs,
+  pendingAutoDocs,
+  promptTitle,
+  quarantinedCount,
+  quarantinedSummary,
+} from "./autoDocs.js";
 
 const EFFORTS = [
   { id: "low", label: "Low", tip: "Low: 1–2 threads. Keeps CPU load light while you work." },
@@ -137,19 +147,31 @@ const pct = (d) => (d.total ? Math.floor((100 * d.done) / d.total) : null);
 
 function DocState({ d, paused }) {
   const p = pct(d);
-  if (d.state === "ready") return <span className="state-dot">Ready</span>;
-  if (d.state === "queued") return <span className="state-dot idle">{paused ? "Paused" : "Queued"}</span>;
-  if (d.state === "embedding" || String(d.state).startsWith("embedding "))
-    return (
+  const q = quarantinedCount(d);
+  const qPages = d.quarantined_pages ?? [];
+  const qTip = qPages.length
+    ? `${num(q)} ${q === 1 ? "page" : "pages"} quarantined: ${qPages.slice(0, 3).map((x) => `${x.url} (${x.reason})`).join("; ")}${qPages.length > 3 ? ` +${qPages.length - 3} more` : ""}`
+    : `${num(q)} ${q === 1 ? "page" : "pages"} quarantined and excluded from search`;
+  const badge = q > 0 && (
+    <Tip tip={qTip}>
+      <span className="state-dot warn">{num(q)} quarantined</span>
+    </Tip>
+  );
+  let main;
+  if (d.state === "ready") main = <span className="state-dot">Ready</span>;
+  else if (d.state === "queued") main = <span className="state-dot idle">{paused ? "Paused" : "Queued"}</span>;
+  else if (d.state === "embedding" || String(d.state).startsWith("embedding "))
+    main = (
       <span className="doc-progress">
         <span className="shimmer">{p != null ? `${p} %` : "Embedding"}</span>
         {p != null && <progress value={d.done} max={d.total} aria-label={`${d.site} embedding ${p} %`} />}
       </span>
     );
-  return <span className="state-dot idle">{p != null ? `Paused at ${p} %` : "Keyword only"}</span>;
+  else main = <span className="state-dot idle">{p != null ? `Paused at ${p} %` : "Keyword only"}</span>;
+  return q > 0 ? <span className="doc-progress">{main}{badge}</span> : main;
 }
 
-function DocRow({ d, paused }) {
+function DocRow({ d, paused, busy, onRemove }) {
   const users = d.used_by ?? [];
   return (
     <li className="line-row surface sq lit">
@@ -166,6 +188,7 @@ function DocRow({ d, paused }) {
       <span className="num-r mono small dimmed">
         {d.modified_unix ? shortDate(new Date(d.modified_unix * 1000).toISOString().slice(0, 10)) : "–"}
       </span>
+      <Trash what={`${d.site} ${d.version}`} busy={busy} onConfirm={() => onRemove(d)} />
     </li>
   );
 }
@@ -174,6 +197,7 @@ export default function Library({ status: parentStatus, refresh }) {
   const [round, setRound] = useState(0);
   const [state, setState] = useState({ loading: true });
   const [busyPath, setBusyPath] = useState(null);
+  const [busyDoc, setBusyDoc] = useState(null);
   const [pruning, setPruning] = useState(false);
   const [pruneError, setPruneError] = useState(null);
   const [ctlBusy, setCtlBusy] = useState(false);
@@ -381,6 +405,21 @@ export default function Library({ status: parentStatus, refresh }) {
     }
   };
 
+  const removeDoc = async (doc) => {
+    const key = `${doc.site}@${doc.version}`;
+    setBusyDoc(key);
+    try {
+      await footnote("docs", "remove", doc.site, "--version", doc.version);
+      toast(`Removed ${doc.site} (${doc.version}).`);
+      setRound((r) => r + 1);
+      refresh?.();
+    } catch (e) {
+      toast(String(e), "warn");
+    } finally {
+      setBusyDoc(null);
+    }
+  };
+
   const pruneMissing = async () => {
     if (pruning) return;
     setPruning(true);
@@ -514,10 +553,13 @@ export default function Library({ status: parentStatus, refresh }) {
               <div className={`docs${usage ? " used" : ""}`}>
                 <div className="row-head" aria-hidden="true">
                   <span>Site</span><span>Version</span><span>State</span>{usage && <span>Used by</span>}
-                  <span className="num-r">Pages</span><span className="num-r">Size</span><span className="num-r">Updated</span>
+                  <span className="num-r">Pages</span><span className="num-r">Size</span><span className="num-r">Updated</span><span />
                 </div>
                 <ul className="rows" aria-label={g.name ?? "Doc sites"}>
-                  {g.docs.map((d) => <DocRow key={`${d.site}@${d.version}`} d={d} paused={state.paused} />)}
+                  {g.docs.map((d) => {
+                    const key = `${d.site}@${d.version}`;
+                    return <DocRow key={key} d={d} paused={state.paused} busy={busyDoc === key} onRemove={removeDoc} />;
+                  })}
                 </ul>
               </div>
             );
@@ -850,16 +892,22 @@ function GpuEmbedding({ status, options, jobs, onChanged }) {
 }
 
 /** Auto-fetch library docs (#633): inline ask-once prompt per project, toggle for `library.auto_docs`,
- * per-project consent controls, and passive crawling/embedding job status. */
+ * per-project consent controls, quarantine alerts, and passive crawling/embedding job status. */
 function AutoDocsPanel({ autoDocs, autoEnabled, autoLocked, crawlerEnabled = true, activeJobs, onChanged }) {
   const [busyProject, setBusyProject] = useState(null);
   const [togglingGlobal, setTogglingGlobal] = useState(false);
   const pending = pendingAutoDocs(autoDocs, crawlerEnabled);
   const projects = autoDocs?.projects ?? [];
+  const qSummary = quarantinedSummary(projects);
+  const approveAllowed = canApprovePending({ autoEnabled, autoLocked, crawlerEnabled });
+  const offReason = autoDocsOffReason(autoEnabled, autoLocked);
 
   const answer = async (projectRoot, yes) => {
     setBusyProject(projectRoot);
     try {
+      if (yes && !autoEnabled) {
+        await footnote("config", "set", "library.auto_docs", "true");
+      }
       await footnote("docs", "auto", yes ? "--yes" : "--no", projectRoot);
       toast(yes ? "Queued library docs." : "Skipped auto-fetching docs for this project.");
       onChanged?.();
@@ -903,9 +951,20 @@ function AutoDocsPanel({ autoDocs, autoEnabled, autoLocked, crawlerEnabled = tru
       <p className="copy">
         After <code>footnote code-index</code> detects a project's stack, Footnote asks once before contacting registries (crates.io, PyPI, npm) and caches its docs in the background.
       </p>
+      {!autoEnabled && (
+        <p className="policy" role="status">
+          <strong>Auto-fetch is off.</strong> {offReason}
+        </p>
+      )}
       {!crawlerEnabled && (
         <p className="policy" role="status">
           <strong>Web crawler is off.</strong> Online doc fetching is paused while Library is in offline mode.
+        </p>
+      )}
+      {qSummary.count > 0 && (
+        <p className="policy" role="status">
+          <strong>{num(qSummary.count)} {qSummary.count === 1 ? "page" : "pages"} quarantined during auto-fetch</strong>{" "}
+          ({qSummary.sites.join(", ")}). Flagged pages were excluded from local corpora.
         </p>
       )}
 
@@ -922,14 +981,21 @@ function AutoDocsPanel({ autoDocs, autoEnabled, autoLocked, crawlerEnabled = tru
               <strong>Hosts to contact:</strong> <span className="mono">{p.hosts.join(", ")}</span>
             </p>
           )}
+          {!autoEnabled && (
+            <p className="small dimmed">
+              {autoLocked
+                ? "Cannot enable: library.auto_docs is locked off by policy."
+                : "Approving turns on Auto-fetch and caches these docs from the hosts above."}
+            </p>
+          )}
           <div className="actions">
             <button
               type="button"
               className="btn primary"
-              disabled={busyProject === p.root}
+              disabled={busyProject === p.root || !approveAllowed}
               onClick={() => answer(p.root, true)}
             >
-              {busyProject === p.root ? "Fetching…" : "Yes, fetch docs"}
+              {busyProject === p.root ? "Fetching…" : autoEnabled ? "Yes, fetch docs" : "Enable & fetch docs"}
             </button>
             <button
               type="button"
@@ -960,23 +1026,27 @@ function AutoDocsPanel({ autoDocs, autoEnabled, autoLocked, crawlerEnabled = tru
         <ul className="rows" aria-label="Project auto-docs settings">
           {projects
             .filter((p) => p.consent !== "pending")
-            .map((p) => (
-              <li key={p.root} className="line-row surface sq lit">
-                <span className="cell-name">{p.name}</span>
-                <span className="cell-dim mono">{clip(p.root, 36)}</span>
-                <span className={`state-dot${p.consent === "yes" ? "" : " idle"}`}>
-                  {autoDocsConsentLabel(p.consent)}
-                </span>
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={busyProject === p.root || !autoEnabled || (!crawlerEnabled && p.consent !== "yes")}
-                  onClick={() => answer(p.root, p.consent !== "yes")}
-                >
-                  {p.consent === "yes" ? "Turn off" : "Fetch now"}
-                </button>
-              </li>
-            ))}
+            .map((p) => {
+              const pq = Number(p.last_run?.quarantined ?? 0);
+              return (
+                <li key={p.root} className="line-row surface sq lit">
+                  <span className="cell-name">{p.name}</span>
+                  <span className="cell-dim mono">{clip(p.root, 36)}</span>
+                  <span className={`state-dot${p.consent === "yes" ? "" : " idle"}`}>
+                    {autoDocsConsentLabel(p.consent)}
+                  </span>
+                  {pq > 0 && <span className="state-dot warn">{num(pq)} quarantined</span>}
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={busyProject === p.root || !autoEnabled || (!crawlerEnabled && p.consent !== "yes")}
+                    onClick={() => answer(p.root, p.consent !== "yes")}
+                  >
+                    {p.consent === "yes" ? "Turn off" : "Fetch now"}
+                  </button>
+                </li>
+              );
+            })}
         </ul>
       )}
     </section>

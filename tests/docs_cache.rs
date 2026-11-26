@@ -104,4 +104,17 @@ fn one_database_per_site_and_version_and_prune_keeps_the_newest() {
     assert!(state.join("docs/acme-docs/10.0.db").is_file());
     assert!(!state.join("docs/acme-docs/9.2.db").exists());
     assert_eq!(run(&["corpora"])["corpora"].as_array().unwrap().len(), 2);
+
+    // `docs remove` deletes one version (or the whole site) and unregisters it from `corpora`.
+    let removed_one = run(&["docs", "remove", "acme-docs", "--version", "10.0"]);
+    assert_eq!(removed_one["count"], 1, "{removed_one}");
+    assert!(!state.join("docs/acme-docs/10.0.db").exists());
+    assert_eq!(run(&["corpora"])["corpora"].as_array().unwrap().len(), 1);
+
+    let missing_remove = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .args(["docs", "remove", "acme-docs"])
+        .output()
+        .unwrap();
+    assert!(!missing_remove.status.success());
 }

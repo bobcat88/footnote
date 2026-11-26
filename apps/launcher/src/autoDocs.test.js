@@ -2,14 +2,18 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   autoDocsConsentLabel,
+  autoDocsOffReason,
+  canApprovePending,
   formatLibList,
   passiveDocJobs,
   pendingAutoDocs,
   promptTitle,
+  quarantinedCount,
+  quarantinedSummary,
 } from "./autoDocs.js";
 
 describe("autoDocs helpers", () => {
-  it("returns only pending projects with libraries when enabled", () => {
+  it("returns pending projects with libraries when crawler is enabled, even if auto_docs is off", () => {
     const data = {
       enabled: true,
       projects: [
@@ -23,9 +27,42 @@ describe("autoDocs helpers", () => {
       pendingAutoDocs(data).map((p) => p.name),
       ["a"],
     );
-    assert.deepEqual(pendingAutoDocs({ ...data, enabled: false }), []);
+    assert.deepEqual(
+      pendingAutoDocs({ ...data, enabled: false }).map((p) => p.name),
+      ["a"],
+    );
     assert.deepEqual(pendingAutoDocs(data, false), []);
     assert.deepEqual(pendingAutoDocs({ ...data, crawler_enabled: false }), []);
+  });
+
+  it("computes approval eligibility and off-state explanation", () => {
+    assert.equal(canApprovePending({ autoEnabled: true, autoLocked: false, crawlerEnabled: true }), true);
+    assert.equal(canApprovePending({ autoEnabled: false, autoLocked: false, crawlerEnabled: true }), true);
+    assert.equal(canApprovePending({ autoEnabled: false, autoLocked: true, crawlerEnabled: true }), false);
+    assert.equal(canApprovePending({ autoEnabled: true, autoLocked: false, crawlerEnabled: false }), false);
+    assert.equal(autoDocsOffReason(true, false), "");
+    assert.match(autoDocsOffReason(false, false), /currently off/i);
+    assert.match(autoDocsOffReason(false, true), /company policy/i);
+  });
+
+  it("summarizes quarantined counts across doc entries and project runs", () => {
+    assert.equal(quarantinedCount({ quarantined: 2 }), 2);
+    assert.equal(quarantinedCount({ quarantined_pages: [{ url: "https://x/1" }] }), 1);
+    assert.equal(quarantinedCount({}), 0);
+
+    const summary = quarantinedSummary([
+      {
+        name: "alpha",
+        last_run: {
+          quarantined: 2,
+          ingested: [{ site: "serde", library: "serde", quarantined: 2 }],
+        },
+      },
+      { name: "beta", last_run: { quarantined: 1 } },
+      { name: "gamma", last_run: { quarantined: 0, ingested: [] } },
+    ]);
+    assert.equal(summary.count, 3);
+    assert.deepEqual(summary.sites, ["serde", "beta"]);
   });
 
   it("filters running docs.crawl and docs.embed jobs", () => {

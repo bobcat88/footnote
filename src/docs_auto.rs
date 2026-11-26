@@ -424,11 +424,18 @@ fn sync_approved(state: &Path, root: &Path, libs: &[Lib], a: &Add) -> Result<Val
                 site: Some(site.as_str()),
                 version: Some(version.as_str()),
                 library: Some(name.as_str()),
+                pin_host: true,
             })
             .collect();
         docs::ingest_targets(state, &targets, a, Some(root))?
     };
 
+    let total_quarantined: u64 = ingest_report["libraries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|lib| lib["quarantined"].as_u64())
+        .sum();
     let status = if resolved.is_empty() {
         "up_to_date"
     } else {
@@ -439,6 +446,7 @@ fn sync_approved(state: &Path, root: &Path, libs: &[Lib], a: &Add) -> Result<Val
         "cached": cached,
         "skipped": skipped,
         "ingested": ingest_report["libraries"],
+        "quarantined": total_quarantined,
         "embedding": ingest_report["embedding"],
     });
 
@@ -464,32 +472,45 @@ fn sync_approved(state: &Path, root: &Path, libs: &[Lib], a: &Add) -> Result<Val
         "cached": cached,
         "skipped": skipped,
         "libraries": ingest_report["libraries"],
+        "quarantined": total_quarantined,
         "embedding": ingest_report["embedding"],
     }))
 }
 
 fn http_agent() -> ureq::Agent {
-    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-    ureq::Agent::config_builder()
-        .tls_config(
-            TlsConfig::builder()
-                .provider(TlsProvider::Rustls)
-                .root_certs(RootCerts::PlatformVerifier)
-                .build(),
-        )
-        .timeout_global(Some(Duration::from_secs(10)))
-        .max_redirects(3)
-        .user_agent("footnote/0.9 (+https://github.com/bobcat88/footnote)")
-        .http_status_as_error(false)
-        .build()
-        .into()
+    footnote_library::crawl::pinned_agent(
+        Duration::from_secs(10),
+        "footnote/0.9 (+https://github.com/bobcat88/footnote)",
+    )
 }
 
-fn get_json(agent: &ureq::Agent, url: &str) -> std::result::Result<Option<Value>, String> {
-    let mut res = agent
-        .get(url)
-        .call()
-        .map_err(|e| format!("request to {url} failed: {e}"))?;
+fn registry_allows_loopback(eco: &str, base: &Url) -> bool {
+    let env_var = match eco {
+        "cargo" => "FOOTNOTE_CRATES_IO_URL",
+        "pypi" => "FOOTNOTE_PYPI_URL",
+        "npm" => "FOOTNOTE_NPM_URL",
+        "go" => "FOOTNOTE_GO_DOCS_URL",
+        _ => return false,
+    };
+    std::env::var_os(env_var).is_some() && footnote_library::crawl::is_loopback_url(base)
+}
+
+fn get_json(
+    agent: &ureq::Agent,
+    url: &str,
+    base: &Url,
+    allow_loopback: bool,
+) -> std::result::Result<Option<Value>, String> {
+    let parsed = Url::parse(url).map_err(|e| format!("invalid registry URL {url}: {e}"))?;
+    let pinned = footnote_library::crawl::pinned_host_for(base).map(|h| vec![h]);
+    let (mut res, _) =
+        footnote_library::crawl::get_validated(agent, &parsed, allow_loopback, pinned.as_deref())
+            .map_err(|e| match e {
+            ureq::Error::StatusCode(403) => {
+                format!("refused cross-host or unsafe redirect for {url}")
+            }
+            other => format!("request to {url} failed: {other}"),
+        })?;
     let code = res.status().as_u16();
     if code == 404 {
         return Ok(None);
@@ -517,34 +538,62 @@ fn valid_http_url(raw: Option<&str>) -> Option<String> {
     matches!(u.scheme(), "http" | "https").then(|| s.to_string())
 }
 
+fn validate_resolved_docs_url(
+    raw: String,
+    allow_loopback: bool,
+) -> std::result::Result<String, String> {
+    let parsed = Url::parse(&raw).map_err(|e| format!("invalid documentation URL {raw}: {e}"))?;
+    let safe_loopback = allow_loopback && footnote_library::crawl::is_loopback_url(&parsed);
+    if !footnote_library::crawl::is_safe_url(&parsed, safe_loopback) {
+        return Err(format!("refusing unsafe documentation URL: {raw}"));
+    }
+    Ok(raw)
+}
+
 fn resolve_library_docs(agent: &ureq::Agent, lib: &Lib) -> std::result::Result<String, String> {
     let base = registry_base(&lib.eco);
-    match lib.eco.as_str() {
-        "cargo" => resolve_crates_io(agent, &base, lib),
-        "pypi" => resolve_pypi(agent, &base, lib),
-        "npm" => resolve_npm(agent, &base, lib),
-        "go" => Ok(match lib.version.as_deref() {
+    let base_url = Url::parse(&base).map_err(|e| format!("invalid registry URL {base}: {e}"))?;
+    let allow_loopback = registry_allows_loopback(&lib.eco, &base_url);
+    let resolved = match lib.eco.as_str() {
+        "cargo" => resolve_crates_io(agent, &base, &base_url, allow_loopback, lib)?,
+        "pypi" => resolve_pypi(agent, &base, &base_url, allow_loopback, lib)?,
+        "npm" => resolve_npm(agent, &base, &base_url, allow_loopback, lib)?,
+        "go" => match lib.version.as_deref() {
             Some(v) if lib.exact && !v.is_empty() => format!("{base}/{}@{v}", lib.name),
             _ => format!("{base}/{}", lib.name),
-        }),
-        other => Err(format!("unsupported ecosystem `{other}`")),
-    }
+        },
+        other => return Err(format!("unsupported ecosystem `{other}`")),
+    };
+    validate_resolved_docs_url(resolved, allow_loopback)
 }
 
 fn resolve_crates_io(
     agent: &ureq::Agent,
     base: &str,
+    base_url: &Url,
+    allow_loopback: bool,
     lib: &Lib,
 ) -> std::result::Result<String, String> {
     if lib.exact
         && let Some(v) = lib.version.as_deref().filter(|v| !v.is_empty())
-        && let Some(json) = get_json(agent, &format!("{base}/api/v1/crates/{}/{v}", lib.name))?
+        && let Some(json) = get_json(
+            agent,
+            &format!("{base}/api/v1/crates/{}/{v}", lib.name),
+            base_url,
+            allow_loopback,
+        )?
         && let Some(u) = valid_http_url(json["version"]["documentation"].as_str())
             .or_else(|| valid_http_url(json["version"]["homepage"].as_str()))
     {
         return Ok(u);
     }
-    let Some(json) = get_json(agent, &format!("{base}/api/v1/crates/{}", lib.name))? else {
+    let Some(json) = get_json(
+        agent,
+        &format!("{base}/api/v1/crates/{}", lib.name),
+        base_url,
+        allow_loopback,
+    )?
+    else {
         return Err(format!("crate `{}` not found on crates.io", lib.name));
     };
     valid_http_url(json["crate"]["documentation"].as_str())
@@ -552,16 +601,37 @@ fn resolve_crates_io(
         .ok_or_else(|| "no documentation URL in crates.io metadata".to_string())
 }
 
-fn resolve_pypi(agent: &ureq::Agent, base: &str, lib: &Lib) -> std::result::Result<String, String> {
+fn resolve_pypi(
+    agent: &ureq::Agent,
+    base: &str,
+    base_url: &Url,
+    allow_loopback: bool,
+    lib: &Lib,
+) -> std::result::Result<String, String> {
     let json = if lib.exact
         && let Some(v) = lib.version.as_deref().filter(|v| !v.is_empty())
     {
-        match get_json(agent, &format!("{base}/pypi/{}/{v}/json", lib.name))? {
+        match get_json(
+            agent,
+            &format!("{base}/pypi/{}/{v}/json", lib.name),
+            base_url,
+            allow_loopback,
+        )? {
             Some(j) => Some(j),
-            None => get_json(agent, &format!("{base}/pypi/{}/json", lib.name))?,
+            None => get_json(
+                agent,
+                &format!("{base}/pypi/{}/json", lib.name),
+                base_url,
+                allow_loopback,
+            )?,
         }
     } else {
-        get_json(agent, &format!("{base}/pypi/{}/json", lib.name))?
+        get_json(
+            agent,
+            &format!("{base}/pypi/{}/json", lib.name),
+            base_url,
+            allow_loopback,
+        )?
     };
     let Some(json) = json else {
         return Err(format!("package `{}` not found on PyPI", lib.name));
@@ -583,24 +653,45 @@ fn resolve_pypi(agent: &ureq::Agent, base: &str, lib: &Lib) -> std::result::Resu
         .ok_or_else(|| "no documentation URL in PyPI metadata".to_string())
 }
 
-fn resolve_npm(agent: &ureq::Agent, base: &str, lib: &Lib) -> std::result::Result<String, String> {
+fn resolve_npm(
+    agent: &ureq::Agent,
+    base: &str,
+    base_url: &Url,
+    allow_loopback: bool,
+    lib: &Lib,
+) -> std::result::Result<String, String> {
     let exact_version = lib
         .exact
         .then_some(lib.version.as_deref())
         .flatten()
         .filter(|v| !v.is_empty());
     if let Some(v) = exact_version
-        && let Some(json) = get_json(agent, &format!("{base}/{}/{v}", lib.name))?
+        && let Some(json) = get_json(
+            agent,
+            &format!("{base}/{}/{v}", lib.name),
+            base_url,
+            allow_loopback,
+        )?
         && let Some(u) = valid_http_url(json["homepage"].as_str())
     {
         return Ok(u);
     }
-    if let Some(json) = get_json(agent, &format!("{base}/{}/latest", lib.name))?
-        && let Some(u) = valid_http_url(json["homepage"].as_str())
+    if let Some(json) = get_json(
+        agent,
+        &format!("{base}/{}/latest", lib.name),
+        base_url,
+        allow_loopback,
+    )? && let Some(u) = valid_http_url(json["homepage"].as_str())
     {
         return Ok(u);
     }
-    let Some(json) = get_json(agent, &format!("{base}/{}", lib.name))? else {
+    let Some(json) = get_json(
+        agent,
+        &format!("{base}/{}", lib.name),
+        base_url,
+        allow_loopback,
+    )?
+    else {
         return Err(format!("package `{}` not found on npm", lib.name));
     };
     if let Some(v) = exact_version
@@ -610,4 +701,47 @@ fn resolve_npm(agent: &ureq::Agent, base: &str, lib: &Lib) -> std::result::Resul
     }
     valid_http_url(json["homepage"].as_str())
         .ok_or_else(|| "no homepage URL in npm metadata".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn get_json_refuses_cross_host_redirect_off_registry() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let mut buf = [0u8; 2048];
+                let _ = c.read(&mut buf);
+                let reply = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://localhost:{port}/other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = c.write_all(reply.as_bytes());
+            }
+        });
+        let agent = http_agent();
+        let base = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+        let err = get_json(
+            &agent,
+            &format!("http://127.0.0.1:{port}/api/v1/crates/serde"),
+            &base,
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("cross-host"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn resolve_library_docs_refuses_ssrf_private_and_metadata_urls() {
+        assert!(
+            validate_resolved_docs_url("http://169.254.169.254/latest/meta-data/".into(), true)
+                .is_err()
+        );
+        assert!(validate_resolved_docs_url("http://10.0.0.1/docs/".into(), true).is_err());
+        assert!(validate_resolved_docs_url("http://127.0.0.1:8080/docs/".into(), false).is_err());
+        assert!(validate_resolved_docs_url("https://docs.rs/serde/1.0".into(), false).is_ok());
+    }
 }

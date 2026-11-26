@@ -124,6 +124,7 @@ pub(crate) struct IngestTarget<'a> {
     pub site: Option<&'a str>,
     pub version: Option<&'a str>,
     pub library: Option<&'a str>,
+    pub pin_host: bool,
 }
 
 /// `docs ingest <url>...`: each library's keyword index in turn, then one worker embedding them, largest last. A library
@@ -136,6 +137,7 @@ pub fn ingest(state: &Path, urls: &[String], a: &Add, project: Option<&Path>) ->
             site: None,
             version: None,
             library: None,
+            pin_host: false,
         })
         .collect();
     ingest_targets(state, &targets, a, project)
@@ -178,7 +180,7 @@ pub(crate) fn ingest_targets(
             no_embed: a.no_embed,
             force: a.force,
         };
-        match add_keyword(state, &one) {
+        match add_keyword_with_pin(state, &one, t.pin_host) {
             Ok(mut v) => {
                 let db = PathBuf::from(v["db"].as_str().unwrap_or_default());
                 v["state"] = json!(status(&db, &now(state)).0);
@@ -821,6 +823,10 @@ fn embed_one(
 }
 
 fn add_keyword(state: &Path, a: &Add) -> Result<Value> {
+    add_keyword_with_pin(state, a, false)
+}
+
+fn add_keyword_with_pin(state: &Path, a: &Add, pin_host: bool) -> Result<Value> {
     ensure!(
         a.url.is_some() != a.from.is_some(),
         "give a start URL or --from <folder>, not both"
@@ -859,6 +865,8 @@ fn add_keyword(state: &Path, a: &Add) -> Result<Value> {
     let _ = std::fs::remove_dir_all(&pages_part);
     let _ = std::fs::remove_dir_all(&pages_old);
     let mut had_pages = false;
+    let mut crawl_quarantined = 0u64;
+    let mut crawl_quarantined_pages = Value::Null;
     let folder = match (a.url, a.from) {
         (Some(u), _) => {
             let hosts_file = state.join("crawl-hosts.json");
@@ -876,6 +884,8 @@ fn add_keyword(state: &Path, a: &Add) -> Result<Value> {
                 max_pages: a.max_pages,
                 exclude: None,
                 concurrency: remembered.unwrap_or(2),
+                pin_host,
+                allowed_hosts: None,
             };
             let mut job = Job::start(state, "docs.crawl", &site, "pages").ok();
             let res = crawl::crawl(&pages_part, &options, &mut |done, total| {
@@ -887,13 +897,25 @@ fn add_keyword(state: &Path, a: &Add) -> Result<Value> {
                 j.finish(&res);
             }
             let report = res?;
-            if report["pages"].as_u64().unwrap_or(0) == 0
-                && let Some(empty) = report["empty_pages"].as_u64()
-                && empty > 0
-            {
-                let _ = std::fs::remove_dir_all(&pages_part);
-                let unit = if empty == 1 { "page" } else { "pages" };
-                bail!("{empty} {unit}, no text: the site may need JavaScript");
+            crawl_quarantined = report["quarantined"].as_u64().unwrap_or(0);
+            crawl_quarantined_pages = report["quarantined_pages"].clone();
+            if report["pages"].as_u64().unwrap_or(0) == 0 {
+                if crawl_quarantined > 0 {
+                    let _ = std::fs::remove_dir_all(&pages_part);
+                    let unit = if crawl_quarantined == 1 {
+                        "page"
+                    } else {
+                        "pages"
+                    };
+                    bail!("{crawl_quarantined} {unit} quarantined; no safe pages left to index");
+                }
+                if let Some(empty) = report["empty_pages"].as_u64()
+                    && empty > 0
+                {
+                    let _ = std::fs::remove_dir_all(&pages_part);
+                    let unit = if empty == 1 { "page" } else { "pages" };
+                    bail!("{empty} {unit}, no text: the site may need JavaScript");
+                }
             }
             if let (false, Some(n)) = (host.is_empty(), report["concurrency"].as_u64()) {
                 hosts.insert(host, json!(n));
@@ -954,7 +976,18 @@ fn add_keyword(state: &Path, a: &Add) -> Result<Value> {
     }
     std::fs::rename(&part, &db)?;
     find::register(state, &db)?;
-    Ok(json!({"site": site, "version": version, "db": db, "reused": false, "index": report}))
+    let mut out = json!({
+        "site": site,
+        "version": version,
+        "db": db,
+        "reused": false,
+        "quarantined": crawl_quarantined,
+        "index": report
+    });
+    if crawl_quarantined > 0 {
+        out["quarantined_pages"] = crawl_quarantined_pages;
+    }
+    Ok(out)
 }
 
 type ProjectLibs = Vec<(String, Vec<(String, String)>)>;
@@ -1072,12 +1105,6 @@ impl SiteMatcher {
                 .keyword
                 .is_some_and(|k| libs.iter().any(|(e, _)| e == k))
     }
-
-    #[cfg(all(feature = "memory", feature = "code"))]
-    #[must_use]
-    fn matches(&self, libs: &[(String, String)]) -> bool {
-        self.direct_eco(libs).is_some() || self.matches_generic(libs)
-    }
 }
 
 /// A docs site's ecosystem (`cargo`, `npm`, `pypi`, `go`) and the projects whose manifests name it. Language docs
@@ -1105,19 +1132,17 @@ fn usage(
     (eco, users)
 }
 
-// shortcut: probes at most 32 matching doc sites at SessionStart to stay under 15 ms; raise if a project caches >32 matching sites
-#[cfg(all(feature = "memory", feature = "code"))]
+// shortcut: probes at most 32 matching doc sites at SessionStart/PreToolUse to stay under 15 ms; raise if a project caches >32 matching sites
+#[cfg(feature = "memory")]
 const MAX_DOCS_READY_PROBES: usize = 32;
 
-/// Sorted, deduplicated cached doc site names that match `libs` and have at least one ready
-/// (fully embedded) corpus database on disk. Reads job/queue state at most once and opens
-/// SQLite strictly read-only only for matching sites.
-#[cfg(all(feature = "memory", feature = "code"))]
+#[cfg(feature = "memory")]
 #[must_use]
-pub(crate) fn ready_matching_sites_from(
+fn ready_sites_from(
     state: &Path,
     entries: &[(String, String, PathBuf)],
     libs: &[(String, String)],
+    include_generic: bool,
 ) -> Vec<String> {
     if entries.is_empty() || libs.is_empty() {
         return Vec::new();
@@ -1129,7 +1154,9 @@ pub(crate) fn ready_matching_sites_from(
         let is_match = match last_checked {
             Some((prev, m)) if prev == site.as_str() => m,
             _ => {
-                let m = SiteMatcher::new(site).matches(libs);
+                let matcher = SiteMatcher::new(site);
+                let m = matcher.direct_eco(libs).is_some()
+                    || (include_generic && matcher.matches_generic(libs));
                 last_checked = Some((site.as_str(), m));
                 m
             }
@@ -1155,6 +1182,30 @@ pub(crate) fn ready_matching_sites_from(
     ready
 }
 
+/// Sorted, deduplicated cached doc site names that match `libs` (direct or language-generic) and
+/// have at least one ready corpus database on disk.
+#[cfg(all(feature = "memory", feature = "code"))]
+#[must_use]
+pub(crate) fn ready_matching_sites_from(
+    state: &Path,
+    entries: &[(String, String, PathBuf)],
+    libs: &[(String, String)],
+) -> Vec<String> {
+    ready_sites_from(state, entries, libs, true)
+}
+
+/// Sorted, deduplicated cached doc site names directly matching one of the imported libraries in
+/// `libs` (excluding generic language books) that have at least one ready corpus database on disk.
+#[cfg(feature = "memory")]
+#[must_use]
+pub(crate) fn ready_direct_sites_from(
+    state: &Path,
+    entries: &[(String, String, PathBuf)],
+    libs: &[(String, String)],
+) -> Vec<String> {
+    ready_sites_from(state, entries, libs, false)
+}
+
 pub fn list(state: &Path) -> Result<Value> {
     let now = now(state);
     let projects = project_libs(state);
@@ -1178,6 +1229,15 @@ pub fn list(state: &Path) -> Result<Value> {
                 (s, None) => s.to_string(),
             };
             let mut v = json!({"site": site, "version": version, "state": state_text, "pages": pages, "bytes": meta.map(|m| m.len()), "modified_unix": date, "db": db});
+            let quarantined_list: Vec<crawl::QuarantinedPage> =
+                std::fs::read(db.with_extension("pages").join("quarantined.json"))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+                    .unwrap_or_default();
+            v["quarantined"] = json!(quarantined_list.len());
+            if !quarantined_list.is_empty() {
+                v["quarantined_pages"] = json!(quarantined_list);
+            }
             if let Some((d, t)) = progress.1 {
                 if progress.0 == "queued" {
                     v["queue_position"] = json!(d);
@@ -1203,6 +1263,14 @@ pub fn list(state: &Path) -> Result<Value> {
     }))
 }
 
+fn remove_db_files(db: &Path) {
+    for ext in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{ext}", db.display()));
+    }
+    let _ = std::fs::remove_file(db.with_extension("licence.json"));
+    let _ = std::fs::remove_dir_all(db.with_extension("pages"));
+}
+
 /// Delete every version older than the newest of its site, and drop it from the corpora list.
 pub fn prune(state: &Path) -> Result<Value> {
     let all = entries(state);
@@ -1210,11 +1278,7 @@ pub fn prune(state: &Path) -> Result<Value> {
     let mut dropped = Vec::new();
     for (i, (site, version, db)) in all.iter().enumerate() {
         if all.get(i + 1).is_some_and(|n| &n.0 == site) {
-            for ext in ["", "-wal", "-shm"] {
-                let _ = std::fs::remove_file(format!("{}{ext}", db.display()));
-            }
-            let _ = std::fs::remove_file(db.with_extension("licence.json"));
-            let _ = std::fs::remove_dir_all(db.with_extension("pages"));
+            remove_db_files(db);
             dropped.push(db.clone());
             removed.push(json!({"site": site, "version": version}));
         }
@@ -1222,6 +1286,34 @@ pub fn prune(state: &Path) -> Result<Value> {
     // Under the corpora lock, and only when a version left: a broken list is reported, never replaced by `[]`.
     find::unregister(state, &dropped)?;
     Ok(json!({"removed": removed}))
+}
+
+/// Delete one cached doc site (all versions, or only `--version`) and unregister it from `corpora`.
+pub fn remove(state: &Path, site: &str, version: Option<&str>) -> Result<Value> {
+    let site_safe = safe("site", site)?;
+    let ver_safe = version.map(|v| safe("version", v)).transpose()?;
+    let all = entries(state);
+    let mut removed = Vec::new();
+    let mut dropped = Vec::new();
+    for (s, v, db) in all {
+        if s == site_safe && ver_safe.as_ref().is_none_or(|want| v == *want) {
+            dropped.push(db);
+            removed.push(json!({"site": s, "version": v}));
+        }
+    }
+    if dropped.is_empty() {
+        match ver_safe {
+            Some(v) => bail!("{site_safe}@{v} is not in the docs cache (see `footnote docs list`)"),
+            None => bail!("{site_safe} is not in the docs cache (see `footnote docs list`)"),
+        }
+    }
+    let _ = with_queue(state, |q| q.retain(|e| !dropped.contains(&e.1)));
+    for db in &dropped {
+        remove_db_files(db);
+    }
+    let _ = std::fs::remove_dir(root(state).join(&site_safe));
+    find::unregister(state, &dropped)?;
+    Ok(json!({"removed": removed, "count": removed.len()}))
 }
 
 #[cfg(test)]
@@ -1599,5 +1691,35 @@ mod tests {
             ready_matching_sites_from(state, &all, &libs),
             vec!["docsrs-tokio".to_string(), "serde".to_string()]
         );
+    }
+
+    #[test]
+    fn remove_deletes_one_version_or_whole_site_and_unregisters_corpora() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let v1 = root(state).join("demo").join("1.0.db");
+        let v2 = root(state).join("demo").join("2.0.db");
+        make_corpus_with_chunks(&v1, "demo v1 docs content", 1);
+        make_corpus_with_chunks(&v2, "demo v2 docs content", 1);
+        std::fs::create_dir_all(v1.with_extension("pages")).unwrap();
+        std::fs::write(v1.with_extension("pages").join("1.md"), "page").unwrap();
+        std::fs::write(v1.with_extension("licence.json"), "{}").unwrap();
+        find::register(state, &v1).unwrap();
+        find::register(state, &v2).unwrap();
+        enqueue(state, [(0, v1.clone()), (0, v2.clone())]).unwrap();
+
+        let one = remove(state, "demo", Some("1.0")).unwrap();
+        assert_eq!(one["count"], 1, "{one}");
+        assert!(!v1.exists());
+        assert!(!v1.with_extension("pages").exists());
+        assert!(!v1.with_extension("licence.json").exists());
+        assert!(v2.exists());
+        assert_eq!(ordered_queue(state), vec![v2.clone()]);
+
+        let all = remove(state, "demo", None).unwrap();
+        assert_eq!(all["count"], 1, "{all}");
+        assert!(!v2.exists());
+        assert!(ordered_queue(state).is_empty());
+        assert!(remove(state, "demo", None).is_err());
     }
 }

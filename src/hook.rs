@@ -367,6 +367,9 @@ struct Session {
     /// Skills already suggested in this context, by name; reset at SessionStart.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     skills_shown: Vec<String>,
+    /// Cached Library doc site keys already hinted in this context; reset at SessionStart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    docs_shown: Vec<String>,
     /// Suggested skills watched in the session file for reads and script runs (#443); kept across compactions.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     skill_watch: Vec<crate::skill_outcomes::Watch>,
@@ -1478,6 +1481,11 @@ impl SharedDeliverySync {
                         st.shown.push(id);
                     }
                 }
+                for site in d.shown_docs() {
+                    if !st.docs_shown.iter().any(|s| s.eq_ignore_ascii_case(site)) {
+                        st.docs_shown.push(site.to_string());
+                    }
+                }
             }
             return Self {
                 bindings,
@@ -1498,6 +1506,11 @@ impl SharedDeliverySync {
                             st.shown.push(id);
                         }
                     }
+                    for site in existing.shown_docs() {
+                        if !st.docs_shown.iter().any(|s| s.eq_ignore_ascii_case(site)) {
+                            st.docs_shown.push(site.to_string());
+                        }
+                    }
                     break;
                 }
             }
@@ -1512,6 +1525,13 @@ impl SharedDeliverySync {
     fn note(&mut self, hit: &Value, delivered: &str) {
         if let Some(d) = self.delivery.as_mut() {
             d.note(hit, delivered);
+        }
+    }
+
+    #[cfg(feature = "library")]
+    fn note_doc(&mut self, site: &str) {
+        if let Some(d) = self.delivery.as_mut() {
+            d.note_doc(site);
         }
     }
 
@@ -2065,6 +2085,8 @@ enum TurnSection {
     ToolMemories,
     CodeDependents,
     #[cfg(feature = "library")]
+    DocHints,
+    #[cfg(feature = "library")]
     Skills,
     VisibilityNote,
     #[cfg(feature = "code")]
@@ -2198,6 +2220,8 @@ struct AllocatedTurn {
     memories: Vec<(TurnSection, Value, String)>,
     #[cfg(feature = "library")]
     skills: Vec<Value>,
+    #[cfg(feature = "library")]
+    doc_hints_selected: bool,
 }
 
 /// Unified per-turn budget allocator (#60 / #242): every candidate across startup pack,
@@ -2462,6 +2486,11 @@ impl TurnAllocator {
         let text = self.render_selected(&selected);
         debug_assert!(text.len() <= self.budget_bytes);
 
+        #[cfg(feature = "library")]
+        let doc_hints_selected = selected
+            .get(&TurnSection::DocHints)
+            .is_some_and(|items| !items.is_empty());
+
         let mut memories = Vec::new();
         #[cfg(feature = "library")]
         let mut skills = Vec::new();
@@ -2484,6 +2513,8 @@ impl TurnAllocator {
             memories,
             #[cfg(feature = "library")]
             skills,
+            #[cfg(feature = "library")]
+            doc_hints_selected,
         }
     }
 }
@@ -2659,10 +2690,10 @@ const WORKSPACE_CAPABILITIES_SCORE: f64 = 0.74;
 const MAX_WORKSPACE_CAPABILITY_BYTES: usize = 260;
 #[cfg(feature = "code")]
 const MAX_WORKSPACE_DOC_SITES: usize = 6;
-#[cfg(feature = "code")]
+#[cfg(any(feature = "code", feature = "library"))]
 const MAX_WORKSPACE_DOC_SITE_CHARS: usize = 32;
 
-#[cfg(feature = "code")]
+#[cfg(any(feature = "code", feature = "library"))]
 #[must_use]
 fn product_enabled(state: &Path, product: &str) -> bool {
     footnote_core::config::product_settings(state, product)
@@ -2801,7 +2832,7 @@ fn probe_cached_docs(state: &Path, main_root: &Path) -> Vec<String> {
     crate::docs::ready_matching_sites_from(state, &entries, &libs)
 }
 
-#[cfg(feature = "code")]
+#[cfg(any(feature = "code", feature = "library"))]
 #[must_use]
 fn sanitize_doc_site(raw: &str) -> Option<String> {
     let cleaned: String = raw
@@ -3418,6 +3449,475 @@ fn note_recall_outcome(
 const TOOL_MOMENT_LIMIT: usize = 3;
 const TOOL_MOMENT_DEPENDENTS_LIMIT: usize = 6;
 const TOOL_MOMENT_MAX_CHARS: usize = 1200;
+#[cfg(feature = "library")]
+const JIT_DOCS_MAX_FILE_BYTES: u64 = 256 * 1024;
+#[cfg(feature = "library")]
+const JIT_DOCS_MAX_SITES: usize = 4;
+#[cfg(feature = "library")]
+const JIT_DOCS_MAX_CHARS: usize = 240;
+#[cfg(feature = "library")]
+const JIT_DOCS_SCORE: f64 = 0.80;
+
+#[cfg(feature = "library")]
+fn jit_pypi_name(module: &str) -> String {
+    match module {
+        "yaml" => "pyyaml",
+        "PIL" => "pillow",
+        "cv2" => "opencv-python",
+        "sklearn" => "scikit-learn",
+        "skimage" => "scikit-image",
+        "bs4" => "beautifulsoup4",
+        "dotenv" => "python-dotenv",
+        "dateutil" => "python-dateutil",
+        "jwt" => "pyjwt",
+        "git" => "gitpython",
+        "attr" => "attrs",
+        "serial" => "pyserial",
+        "OpenSSL" => "pyopenssl",
+        "Crypto" => "pycryptodome",
+        "docx" => "python-docx",
+        "magic" => "python-magic",
+        other => return other.to_ascii_lowercase().replace(['_', '.'], "-"),
+    }
+    .to_string()
+}
+
+#[cfg(feature = "library")]
+fn normalize_npm_specifier(raw: &str) -> Option<String> {
+    let spec = raw.trim();
+    if spec.is_empty()
+        || spec.starts_with('.')
+        || spec.starts_with('/')
+        || spec.starts_with("node:")
+        || spec.contains("://")
+    {
+        return None;
+    }
+    let pkg = if let Some(rest) = spec.strip_prefix('@') {
+        let mut parts = rest.splitn(3, '/');
+        let scope = parts.next().filter(|s| !s.is_empty())?;
+        let name = parts.next().filter(|s| !s.is_empty())?;
+        format!("@{scope}/{name}")
+    } else {
+        spec.split('/')
+            .next()
+            .filter(|s| !s.is_empty())?
+            .to_string()
+    };
+    const NODE_BUILTINS: &[&str] = &[
+        "assert",
+        "async_hooks",
+        "buffer",
+        "child_process",
+        "cluster",
+        "console",
+        "constants",
+        "crypto",
+        "dgram",
+        "diagnostics_channel",
+        "dns",
+        "domain",
+        "events",
+        "fs",
+        "http",
+        "http2",
+        "https",
+        "inspector",
+        "module",
+        "net",
+        "os",
+        "path",
+        "perf_hooks",
+        "process",
+        "punycode",
+        "querystring",
+        "readline",
+        "repl",
+        "stream",
+        "string_decoder",
+        "sys",
+        "test",
+        "timers",
+        "tls",
+        "trace_events",
+        "tty",
+        "url",
+        "util",
+        "v8",
+        "vm",
+        "wasi",
+        "worker_threads",
+        "zlib",
+    ];
+    (!NODE_BUILTINS.contains(&pkg.as_str())).then_some(pkg)
+}
+
+#[cfg(feature = "library")]
+fn parse_rust_imports(text: &str, out: &mut std::collections::BTreeSet<(String, String)>) {
+    static USE_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static BRACE_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static EXTERN_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+
+    let use_re = USE_RE.get_or_init(|| {
+        regex::Regex::new(
+            r"^(?:pub(?:\([^)]*\))?\s+)?use\s+(?:::\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:::|;)",
+        )
+        .expect("valid rust use regex")
+    });
+    let brace_re = BRACE_RE.get_or_init(|| {
+        regex::Regex::new(r"([A-Za-z_][A-Za-z0-9_]*)\s*::").expect("valid rust brace regex")
+    });
+    let extern_re = EXTERN_RE.get_or_init(|| {
+        regex::Regex::new(r"^(?:pub(?:\([^)]*\))?\s+)?extern\s+crate\s+([A-Za-z_][A-Za-z0-9_]*)")
+            .expect("valid rust extern regex")
+    });
+
+    const RUST_STD: &[&str] = &[
+        "std",
+        "core",
+        "alloc",
+        "proc_macro",
+        "test",
+        "crate",
+        "self",
+        "super",
+    ];
+    let mut in_use_brace = false;
+    for raw in text.lines() {
+        let line = raw.split("//").next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(c) = extern_re.captures(line) {
+            let name = c[1].to_ascii_lowercase();
+            if !RUST_STD.contains(&name.as_str()) {
+                out.insert(("cargo".into(), name));
+            }
+            continue;
+        }
+        if let Some(c) = use_re.captures(line) {
+            let name = c[1].to_ascii_lowercase();
+            if !RUST_STD.contains(&name.as_str()) {
+                out.insert(("cargo".into(), name));
+            }
+            continue;
+        }
+        if line.starts_with("use {")
+            || line.starts_with("pub use {")
+            || (line.starts_with("pub(") && line.contains("use {"))
+        {
+            in_use_brace = true;
+        }
+        if in_use_brace {
+            for c in brace_re.captures_iter(line) {
+                let name = c[1].to_ascii_lowercase();
+                if !RUST_STD.contains(&name.as_str()) {
+                    out.insert(("cargo".into(), name));
+                }
+            }
+            if line.contains(';') {
+                in_use_brace = false;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "library")]
+fn parse_python_imports(text: &str, out: &mut std::collections::BTreeSet<(String, String)>) {
+    static FROM_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let from_re = FROM_RE.get_or_init(|| {
+        regex::Regex::new(r"^from\s+([A-Za-z_][A-Za-z0-9_]*)(?:\.[A-Za-z0-9_.]*)?\s+import\b")
+            .expect("valid python from regex")
+    });
+    const PY_STD: &[&str] = &[
+        "__future__",
+        "abc",
+        "argparse",
+        "asyncio",
+        "base64",
+        "builtins",
+        "codecs",
+        "collections",
+        "concurrent",
+        "contextlib",
+        "copy",
+        "csv",
+        "dataclasses",
+        "datetime",
+        "decimal",
+        "email",
+        "enum",
+        "errno",
+        "fnmatch",
+        "fractions",
+        "functools",
+        "getpass",
+        "glob",
+        "gzip",
+        "hashlib",
+        "hmac",
+        "html",
+        "http",
+        "importlib",
+        "inspect",
+        "io",
+        "itertools",
+        "json",
+        "locale",
+        "logging",
+        "math",
+        "multiprocessing",
+        "os",
+        "pathlib",
+        "pickle",
+        "platform",
+        "queue",
+        "random",
+        "re",
+        "secrets",
+        "shutil",
+        "signal",
+        "socket",
+        "sqlite3",
+        "ssl",
+        "stat",
+        "statistics",
+        "string",
+        "struct",
+        "subprocess",
+        "sys",
+        "tarfile",
+        "tempfile",
+        "textwrap",
+        "threading",
+        "time",
+        "traceback",
+        "types",
+        "typing",
+        "unittest",
+        "urllib",
+        "uuid",
+        "warnings",
+        "weakref",
+        "xml",
+        "zipfile",
+    ];
+    let push_py = |raw_mod: &str, out: &mut std::collections::BTreeSet<(String, String)>| {
+        let top = raw_mod
+            .trim()
+            .split(|c: char| c == '.' || c.is_ascii_whitespace())
+            .next()
+            .unwrap_or("");
+        if !top.is_empty()
+            && !PY_STD.contains(&top)
+            && top.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            out.insert(("pypi".into(), jit_pypi_name(top)));
+        }
+    };
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(c) = from_re.captures(line) {
+            push_py(&c[1], out);
+        } else if let Some(rest) = line.strip_prefix("import")
+            && rest.chars().next().is_some_and(char::is_whitespace)
+        {
+            for item in rest.split(',') {
+                let first = item.split_whitespace().next().unwrap_or("");
+                push_py(first, out);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "library")]
+fn parse_js_imports(text: &str, out: &mut std::collections::BTreeSet<(String, String)>) {
+    static FROM_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static SIDE_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static CALL_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+
+    let from_re = FROM_RE.get_or_init(|| {
+        regex::Regex::new(r#"\bfrom\s+['"]([^'"]+)['"]"#).expect("valid js from regex")
+    });
+    let side_re = SIDE_RE.get_or_init(|| {
+        regex::Regex::new(r#"(?m)^\s*import\s+['"]([^'"]+)['"]"#).expect("valid js import regex")
+    });
+    let call_re = CALL_RE.get_or_init(|| {
+        regex::Regex::new(r#"\b(?:require|import)\s*\(\s*['"]([^'"]+)['"]\s*\)"#)
+            .expect("valid js call regex")
+    });
+
+    for re in [from_re, side_re, call_re] {
+        for c in re.captures_iter(text) {
+            if let Some(pkg) = normalize_npm_specifier(&c[1]) {
+                out.insert(("npm".into(), pkg));
+            }
+        }
+    }
+}
+
+#[cfg(feature = "library")]
+fn parse_go_imports(text: &str, out: &mut std::collections::BTreeSet<(String, String)>) {
+    static STR_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let str_re = STR_RE
+        .get_or_init(|| regex::Regex::new(r#"["`]([^"`]+)["`]"#).expect("valid go str regex"));
+    let push_go = |path: &str, out: &mut std::collections::BTreeSet<(String, String)>| {
+        let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        let Some(host) = segs.first() else {
+            return;
+        };
+        if !host.contains('.') {
+            return;
+        }
+        let candidate =
+            if matches!(*host, "github.com" | "gitlab.com" | "bitbucket.org") && segs.len() >= 3 {
+                segs[2]
+            } else {
+                segs.last().copied().unwrap_or("")
+            };
+        let clean = candidate
+            .split('.')
+            .next()
+            .unwrap_or(candidate)
+            .to_ascii_lowercase();
+        if !clean.is_empty() {
+            out.insert(("go".into(), clean));
+        }
+    };
+    let mut in_block = false;
+    for raw in text.lines() {
+        let line = raw.split("//").next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if in_block {
+            if line.starts_with(')') {
+                in_block = false;
+                continue;
+            }
+            if let Some(c) = str_re.captures(line) {
+                push_go(&c[1], out);
+            }
+        } else if let Some(rest) = line.strip_prefix("import")
+            && rest.chars().next().is_some_and(char::is_whitespace)
+        {
+            let rest = rest.trim();
+            if rest.starts_with('(') {
+                in_block = !rest.contains(')');
+                for c in str_re.captures_iter(rest) {
+                    push_go(&c[1], out);
+                }
+            } else if let Some(c) = str_re.captures(rest) {
+                push_go(&c[1], out);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "library")]
+fn extract_file_imports(path: &Path) -> Vec<(String, String)> {
+    use std::io::Read;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !matches!(
+        ext.as_str(),
+        "rs" | "py" | "pyi" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "go"
+    ) {
+        return Vec::new();
+    }
+    if footnote_core::no_links(path).is_err() {
+        return Vec::new();
+    }
+    let Ok(file) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Vec::new();
+    }
+    let mut bytes = Vec::new();
+    if file
+        .take(JIT_DOCS_MAX_FILE_BYTES)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let mut out = std::collections::BTreeSet::new();
+    match ext.as_str() {
+        "rs" => parse_rust_imports(&text, &mut out),
+        "py" | "pyi" => parse_python_imports(&text, &mut out),
+        "go" => parse_go_imports(&text, &mut out),
+        _ => parse_js_imports(&text, &mut out),
+    }
+    out.into_iter().take(64).collect()
+}
+
+#[cfg(feature = "library")]
+fn probe_jit_doc_hints(
+    state: &Path,
+    cwd: &Path,
+    anchor: &str,
+    already_shown: &[String],
+) -> Vec<String> {
+    if !product_enabled(state, "library") {
+        return Vec::new();
+    }
+    let entries = crate::docs::entries(state);
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let file_path = Path::new(anchor);
+    let target = if file_path.is_absolute() {
+        file_path.to_path_buf()
+    } else {
+        cwd.join(anchor)
+    };
+    let imports = extract_file_imports(&target);
+    if imports.is_empty() {
+        return Vec::new();
+    }
+    crate::docs::ready_direct_sites_from(state, &entries, &imports)
+        .into_iter()
+        .filter(|site| !already_shown.iter().any(|s| s.eq_ignore_ascii_case(site)))
+        .take(JIT_DOCS_MAX_SITES)
+        .collect()
+}
+
+#[cfg(feature = "library")]
+fn format_jit_doc_hint(anchor: &str, sites: &[String]) -> Option<(String, Vec<String>)> {
+    let prefix = format!("Cached Library docs for {anchor} imports: ");
+    let suffix = " (use footnote_recall(all=true))";
+    let max_inner = JIT_DOCS_MAX_CHARS.saturating_sub(prefix.len() + suffix.len());
+    let mut kept = Vec::new();
+    let mut inner_len = 0usize;
+    for raw in sites {
+        let Some(clean) = sanitize_doc_site(raw) else {
+            continue;
+        };
+        if kept.iter().any(|s: &String| s.eq_ignore_ascii_case(&clean)) {
+            continue;
+        }
+        let sep = if kept.is_empty() { 0 } else { 2 };
+        if inner_len + sep + clean.len() <= max_inner {
+            inner_len += sep + clean.len();
+            kept.push(clean);
+        } else {
+            break;
+        }
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    let line = format!("{prefix}{}{suffix}", kept.join(", "));
+    Some((line, kept))
+}
 
 fn hook_tool_name(event: &Value) -> &str {
     event["tool_name"]
@@ -3804,8 +4304,12 @@ fn handle_pre_tool_use(
             .unwrap_or_default();
         #[cfg(not(feature = "code"))]
         let dependents: Vec<String> = vec![];
+        #[cfg(feature = "library")]
+        let doc_hints = probe_jit_doc_hints(state, Path::new(&e.cwd), &anchor, &st.docs_shown);
+        #[cfg(not(feature = "library"))]
+        let doc_hints: Vec<String> = vec![];
 
-        if memories.is_empty() && dependents.is_empty() {
+        if memories.is_empty() && dependents.is_empty() && doc_hints.is_empty() {
             note_recall_outcome(
                 s,
                 &dir,
@@ -3865,13 +4369,29 @@ fn handle_pre_tool_use(
                 ),
             );
         }
+        #[cfg(feature = "library")]
+        let doc_hint_sites =
+            if let Some((line, emitted_sites)) = format_jit_doc_hint(&anchor, &doc_hints) {
+                alloc.push_block(TurnSection::DocHints, JIT_DOCS_SCORE, 0, line);
+                emitted_sites
+            } else {
+                Vec::new()
+            };
         let allocated = alloc.allocate();
+        #[cfg(feature = "library")]
+        let emitted_docs = if allocated.doc_hints_selected {
+            doc_hint_sites
+        } else {
+            Vec::new()
+        };
+        #[cfg(not(feature = "library"))]
+        let emitted_docs: Vec<String> = Vec::new();
         let hit_ids: Vec<Value> = allocated
             .memories
             .iter()
             .map(|(_, m, _)| m["id"].clone())
             .collect();
-        if !allocated.memories.is_empty() {
+        if !allocated.memories.is_empty() || !emitted_docs.is_empty() {
             for (_, m, delivered) in &allocated.memories {
                 if let Some(id) = m["id"].as_i64()
                     && !st.shown.contains(&id)
@@ -3879,6 +4399,13 @@ fn handle_pre_tool_use(
                     st.shown.push(id);
                 }
                 sync.note(m, delivered);
+            }
+            #[cfg(feature = "library")]
+            for site in &emitted_docs {
+                if !st.docs_shown.iter().any(|s| s.eq_ignore_ascii_case(site)) {
+                    st.docs_shown.push(site.clone());
+                }
+                sync.note_doc(site);
             }
             sync.commit(&dir, &mut st, &db);
             save_session(&dir, &path, &st)?;
@@ -4691,6 +5218,7 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
             st.idle_handoff_due = None;
             st.turn_prompt_hash = None;
             st.skills_shown.clear();
+            st.docs_shown.clear();
             st.shown.clear();
             let binding = s.subagent_context == "binding"
                 || event["subagent"] == true
@@ -8278,6 +8806,219 @@ mod tests {
             !st.shown.is_empty() && st.shown.len() <= 2,
             "st.shown must only record rendered memories: {:?}",
             st.shown
+        );
+    }
+
+    #[cfg(feature = "library")]
+    #[test]
+    fn extract_file_imports_handles_rust_python_js_go_and_256kb_cap() {
+        let t = tempfile::tempdir().unwrap();
+
+        let rs = t.path().join("lib.rs");
+        fs::write(
+            &rs,
+            "use std::fs;\nuse crate::app;\nuse serde::{Deserialize, Serialize};\npub(crate) use tokio::{\n    sync::Mutex,\n};\nextern crate anyhow;\n",
+        )
+        .unwrap();
+        assert_eq!(
+            extract_file_imports(&rs),
+            vec![
+                ("cargo".into(), "anyhow".into()),
+                ("cargo".into(), "serde".into()),
+                ("cargo".into(), "tokio".into()),
+            ]
+        );
+
+        let py = t.path().join("app.py");
+        fs::write(
+            &py,
+            "import os, yaml, json\nfrom pathlib import Path\nfrom fastapi.routing import APIRouter\nfrom .local import helper\n",
+        )
+        .unwrap();
+        assert_eq!(
+            extract_file_imports(&py),
+            vec![
+                ("pypi".into(), "fastapi".into()),
+                ("pypi".into(), "pyyaml".into()),
+            ]
+        );
+
+        let ts = t.path().join("page.tsx");
+        fs::write(
+            &ts,
+            "import fs from 'node:fs';\nimport React from 'react';\nimport { useTable } from '@tanstack/react-table/build';\nimport './local.css';\nconst req = require(\"express/lib/router\");\n",
+        )
+        .unwrap();
+        assert_eq!(
+            extract_file_imports(&ts),
+            vec![
+                ("npm".into(), "@tanstack/react-table".into()),
+                ("npm".into(), "express".into()),
+                ("npm".into(), "react".into()),
+            ]
+        );
+
+        let go = t.path().join("main.go");
+        fs::write(
+            &go,
+            "package main\nimport (\n\t\"fmt\"\n\t\"github.com/gin-gonic/gin\"\n\t\"gopkg.in/yaml.v3\"\n)\n",
+        )
+        .unwrap();
+        assert_eq!(
+            extract_file_imports(&go),
+            vec![("go".into(), "gin".into()), ("go".into(), "yaml".into()),]
+        );
+
+        // Imports past 256 KB cap are ignored cleanly.
+        let big = t.path().join("huge.rs");
+        let mut content = String::from("use serde::Serialize;\n");
+        content.push_str(&"// padding\n".repeat(30_000));
+        content.push_str("use late_crate::NeverSeen;\n");
+        fs::write(&big, content).unwrap();
+        assert_eq!(
+            extract_file_imports(&big),
+            vec![("cargo".into(), "serde".into())]
+        );
+    }
+
+    #[cfg(feature = "library")]
+    #[test]
+    fn pre_tool_use_jit_doc_hints_emit_once_per_session_and_respect_budget() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let repo = t.path().join("jit-repo");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+
+        let src_file = repo.join("src/main.rs");
+        fs::write(
+            &src_file,
+            "use serde::Serialize;\nuse clap::Parser;\nuse uncached_pkg::Foo;\nfn main() {}\n",
+        )
+        .unwrap();
+
+        // Ready doc corpus (serde) vs keyword-only corpus (clap) vs generic language doc (rust-book).
+        let write_doc = |site: &str, version: &str, ready: bool| {
+            let db = state.join("docs").join(site).join(format!("{version}.db"));
+            fs::create_dir_all(db.parent().unwrap()).unwrap();
+            let c = crate::app::open(&db, true).unwrap();
+            c.execute(
+                "INSERT INTO sources(root, path, sha256, revision, status, extractor) VALUES ('r', 'p.md', 's', 1, 'indexed', 'md')",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO chunks(source_id, heading, page, line, text) VALUES (1, 'H', NULL, 1, 'doc body')",
+                [],
+            )
+            .unwrap();
+            if ready {
+                c.execute(
+                    "INSERT INTO embedding_models(identity, manifest, helper_sha256, dimension) VALUES ('m', '{}', 'h', 2)",
+                    [],
+                )
+                .unwrap();
+                c.execute(
+                    "INSERT INTO embeddings(model, kind, id, signature, vector) VALUES ('m', 'chunk', 1, 'sig', '[1.0,0.0]')",
+                    [],
+                )
+                .unwrap();
+            }
+        };
+        write_doc("serde", "1.0", true);
+        write_doc("clap", "4.0", false);
+        write_doc("rust-book", "latest", true);
+
+        let settings = Settings {
+            resident: false,
+            clean_days: 0,
+            ..Default::default()
+        };
+        let edit_ev = |sid: &str| {
+            json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": sid,
+                "cwd": repo.to_string_lossy(),
+                "tool_name": "Edit",
+                "tool_input": {"file_path": src_file.to_string_lossy()}
+            })
+        };
+
+        // (a) First edit emits compact hint for ready cached `serde` only (skips keyword-only `clap`, uncached `uncached_pkg`, and generic `rust-book`).
+        let first = handle(&state, &settings, &edit_ev("jit-s1"))
+            .unwrap()
+            .expect("expected JIT doc hint");
+        let ctx = first["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert_eq!(ctx.lines().count(), 1, "{ctx}");
+        assert!(ctx.contains("serde"), "{ctx}");
+        assert!(!ctx.contains("clap"), "{ctx}");
+        assert!(!ctx.contains("uncached_pkg"), "{ctx}");
+        assert!(!ctx.contains("rust-book"), "{ctx}");
+
+        // (b) Second edit in the same session deduplicates the hint.
+        assert!(
+            handle(&state, &settings, &edit_ev("jit-s1"))
+                .unwrap()
+                .is_none()
+        );
+
+        // SessionStart clears docs_shown so a new compacted context surfaces it again.
+        let _ = handle(
+            &state,
+            &settings,
+            &json!({"hook_event_name": "SessionStart", "session_id": "jit-s1", "cwd": repo.to_string_lossy()}),
+        )
+        .unwrap();
+        let after_start = handle(&state, &settings, &edit_ev("jit-s1"))
+            .unwrap()
+            .expect("expected JIT doc hint after SessionStart reset");
+        assert!(
+            after_start["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap()
+                .contains("serde")
+        );
+
+        // (c) Tight budget never lets DocHints displace anchored memories and does not mark dropped hints as shown.
+        let mem_db = state.join("memory.db");
+        {
+            let mut c = crate::app::open(&mem_db, true).unwrap();
+            crate::memory::remember(
+                &mut c,
+                &json!([{
+                    "text": format!("Anchored invariant for main.rs: {}", "keep ".repeat(14)),
+                    "kind": "fact",
+                    "scope": "jit-repo",
+                    "observed_at": "2026-11-26",
+                    "code": ["src/main.rs"]
+                }]),
+                &[],
+                "cli",
+            )
+            .unwrap();
+        }
+        let tight = Settings {
+            resident: false,
+            clean_days: 0,
+            turn_budget_chars: 260,
+            ..Default::default()
+        };
+        let tight_res = handle(&state, &tight, &edit_ev("jit-tight"))
+            .unwrap()
+            .expect("anchored memory fits");
+        let tight_ctx = tight_res["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(tight_ctx.len() <= 260, "{tight_ctx}");
+        assert!(tight_ctx.contains("Anchored invariant"), "{tight_ctx}");
+        assert!(!tight_ctx.contains("Cached Library docs"), "{tight_ctx}");
+        let st = load_session(&session_path(&state.join("memory-hook"), "jit-tight"));
+        assert!(
+            st.docs_shown.is_empty(),
+            "dropped doc hint must not enter docs_shown: {:?}",
+            st.docs_shown
         );
     }
 }

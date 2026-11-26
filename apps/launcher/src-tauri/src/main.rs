@@ -73,6 +73,8 @@ fn allowed(args: &[String]) -> bool {
         | ["memory-list"] => true,
         ["docs", "auto", project] => plain(project),
         ["docs", "auto", "--yes" | "--no", project] => plain(project),
+        ["docs", "remove", site] => plain(site),
+        ["docs", "remove", site, "--version", version] => plain(site) && plain(version),
         ["code", name, "--root", _] => !name.starts_with('-'),
         ["activity" | "usage" | "gain", "--days", d] => d.parse::<u16>().is_ok(),
         ["usage", "--days", d, "--sync-prices"] => d.parse::<u16>().is_ok(),
@@ -2009,6 +2011,11 @@ mod tests {
                 && ok("config set library.embed_effort high")
                 && ok("docs pause")
                 && ok("docs resume")
+                && ok("docs remove serde")
+                && ok("docs remove serde --version 1.0")
+                && !ok("docs remove --bad")
+                && !ok("docs remove serde --version --bad")
+                && !ok("docs remove serde extra")
                 && !ok("config set library.embed_paused maybe")
                 && !ok("config set library.embed_effort turbo")
                 && !ok("config set library.embed_effort 4")
