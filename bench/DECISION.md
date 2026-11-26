@@ -180,6 +180,30 @@ Written 2026-11-26, before executing or recording the Model2Vec retrieval and th
    - **Indexing speedup:** Bulk indexing throughput `>= 10x` the shipped ONNX Runtime pair (`bekko-a8m` + `gte-small`).
    - **Retrieval quality:** Hybrid (`Model2Vec + Tantivy BM25`, Footnote's `POOL = 100`, `ALPHA = 0.55` z-score fusion) must beat Tantivy BM25 (`footnote_subword_v2`) by `>= +0.020` `nDCG@10` with a 10,000-resample 95% paired bootstrap confidence interval excluding zero on **both** English (`SciFact`, `NFCorpus`) and French (`Syntec`, `Alloprof`), without regressing any evaluated corpus below Tantivy BM25 (`Delta nDCG@10 >= 0.000`). If quality misses on either language while clearing the speed and footprint gates, **defer** default/bundled adoption (keep ONNX Runtime + shipped pair as default; only consider an explicit opt-in sparse/static tier if needed later).
 
+## Larger embedding model for documentation only (pre-registered 2026-11-26, #15)
+
+Written 2026-11-26, before scoring any candidate model. Tests whether using a larger embedding model exclusively for Footnote Library documentation (leaving Footnote Memory on the shared lightweight default) clears held-out quality gains sufficient to justify a dedicated `library.docs_models` setting or docs-only default.
+
+1. **Evaluation pools:**
+   - **Unseen held-out docs (`docs-model-heldout-v1`, 60 queries, frozen SHA-256 `6beb136b021e3b8673c088c2848d471b5b292bf8ab9be2feaecd4f0eb37e16dc`):** 20 `duckdb` 1.5, 20 `ruff` 0.17, 20 `vitest` 5.1.1 queries (`api-lookup`, `conceptual`, `comparison`, `troubleshooting`) authored blind from page catalogs against cached crawled Markdown pages before running any model.
+   - **Established docs guard (`85` queries across 4 libraries):** `pydantic` (`docs-confirm`, 20 q), `pytest` (`docs-sphinx-sealed2`, 20 q), `python` (`docs-sphinx-sealed`, 20 q), `docsrs-numpy` (`docsrs-numpy-hybrid`, 25 q).
+2. **Baseline & pipeline:** Shipped default pair (`bekko-a8m` + `gte-small`) in Footnote's hybrid search (`--mode hybrid --limit 10 --per-source 1`, `MaxP` page deduplication, identical `utf8-v3` Markdown-cleaned chunks and Tantivy BM25 index across every arm). Lexical-only BM25 is reported as context.
+3. **Candidates (run alone in hybrid mode as Q8_0 GGUF via `llama.cpp`):**
+   - `jina-v5-nano` (232.9 MB, 768d, `CC-BY-NC-4.0`, built-in recipe)
+   - `embeddinggemma-300m` (333.6 MB, 768d, Gemma Terms, `ggml-org/embeddinggemma-300M-GGUF`)
+   - `qwen3-embedding-0.6b` (639.2 MB, 1024d, `Apache-2.0`, `Qwen/Qwen3-Embedding-0.6B-GGUF`)
+   - `harrier-oss-v1-0.6b` (639.4 MB, 1024d, `MIT`, `calculatortamer/harrier-oss-v1-0.6b-Q8_0-GGUF`, configured with its published `web_search_query` instruction prefix)
+   - `jina-v5-small` (639.4 MB, 1024d, `CC-BY-NC-4.0`, `jinaai/jina-embeddings-v5-text-small-retrieval-GGUF`)
+4. **Hard adoption gates (all 4 required):**
+   - **Unseen held-out quality:** Pooled `Δ nDCG@5 >= +0.015` over shipped pair (`bekko-a8m` + `gte-small`) with 10,000-resample paired bootstrap 95% CI strictly above `0` (`ci_low > 0`), AND no individual held-out library regresses by `> 0.010` `nDCG@5`.
+   - **Established docs guard:** Pooled 4-library `Δ nDCG@5 >= 0.000` (no regression vs shipped pair).
+   - **Determinism & query cost:** Deterministic top-10 rankings across repeated runs (`0` rank diffs), warm resident single-query CPU latency `<= 2.0x` shipped pair AND CPU encoding p95 `<= 75 ms`.
+   - **Footprint:** Single model artifact `<= 800 MB` on disk.
+5. **Decision tiers:**
+   - **Default for documentation:** Ships only if a permissive (`MIT` or `Apache-2.0`) candidate clears all 4 gates.
+   - **Opt-in `library.docs_models` setting:** Ships if any candidate clears all 4 gates while permissive candidates miss.
+   - **Defer (keep shared models):** If no candidate clears all 4 gates on unseen held-out docs, do not add per-docs model configuration, record ADR 0008 + `BENCHMARKS.md` (`DOC-21`), and close `#15`.
+
 ## Log of changes to this file
 
 - 2026-11-11: created.
@@ -192,3 +216,5 @@ Written 2026-11-26, before executing or recording the Model2Vec retrieval and th
 - 2026-11-25: pre-registered native Office and PDF extraction decision rules (#370).
 - 2026-11-26: pre-registered pure-Rust BERT GEMM and Model2Vec static lookup decision rules (#52).
 - 2026-11-26: #52 results recorded (ADR 0007, INF-33): neither pure-Rust BERT GEMM (`candle`, `tract`) nor `Model2Vec` clears quality/latency/footprint gates; ONNX Runtime 1.31 and shipped neural pair stay default.
+- 2026-11-26: pre-registered larger documentation embedding model decision rules (#15).
+- 2026-11-26: #15 results recorded (ADR 0008, DOC-21): 0/5 larger GGUF models clear all held-out quality, CI, and latency/RAM gates over the shipped ONNX pair; keep shared models, defer library.docs_models, and keep the llama_decode fix for causal Qwen3 GGUFs.
