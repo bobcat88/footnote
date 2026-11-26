@@ -397,9 +397,7 @@ fn run_experimental(
         let mut batch = LlamaBatch::new(warm_tok.0.len(), 1);
         batch.add_sequence(&warm_tok.0, 0, true)?;
         ctx.clear_kv_cache();
-        if ctx.encode(&mut batch).is_err() {
-            ctx.decode(&mut batch)?;
-        }
+        ctx.decode(&mut batch)?;
         let _ = ctx.embeddings_seq_ith(0)?;
     }
     let first = t_first.elapsed().as_secs_f64();
@@ -408,9 +406,7 @@ fn run_experimental(
         let mut batch = LlamaBatch::new(tok.0.len(), 1);
         batch.add_sequence(&tok.0, 0, true)?;
         ctxs[0].clear_kv_cache();
-        if ctxs[0].encode(&mut batch).is_err() {
-            ctxs[0].decode(&mut batch)?;
-        }
+        ctxs[0].decode(&mut batch)?;
         let _ = ctxs[0].embeddings_seq_ith(0)?;
     }
 
@@ -465,9 +461,7 @@ fn run_experimental(
                     batch.add_sequence(&toks[idx].0, si as i32, true)?;
                 }
                 ctx.clear_kv_cache();
-                if ctx.encode(&mut batch).is_err() {
-                    ctx.decode(&mut batch)?;
-                }
+                ctx.decode(&mut batch)?;
                 for (si, &idx) in g.iter().enumerate() {
                     let v = ctx.embeddings_seq_ith(si as i32)?;
                     let norm = v
@@ -502,9 +496,7 @@ fn run_experimental(
                                 batch.add_sequence(&toks_ref[idx].0, si as i32, true)?;
                             }
                             ctx.clear_kv_cache();
-                            if ctx.encode(&mut batch).is_err() {
-                                ctx.decode(&mut batch)?;
-                            }
+                            ctx.decode(&mut batch)?;
                             for (si, &idx) in g.iter().enumerate() {
                                 let v = ctx.embeddings_seq_ith(si as i32)?;
                                 let norm = v
