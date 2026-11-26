@@ -5,6 +5,42 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.12.0 - 2026-11-26
+
+Brings strict offline Library mode with local folder indexing & read-only corpus import, safe corpus pruning that
+preserves unplugged drives and offline shares, product-grouped `footnote --help`, auto-synced bundled upstream model
+pricing, Skills prerequisites discovery & Antigravity transcript watching, and refreshed website/docs.
+
+### New
+
+- **Offline Library toggle, local folder indexing & read-only corpus import** (#135, PR #137): adds
+  `library.crawler_enabled = false` and Launcher's **Offline (crawler off)** pill to block all outbound doc crawls
+  and live-fetch-on-miss calls; adds `footnote corpora index <folder>` (`--no-embed`) plus Launcher **Index local folder**
+  and read-only `.db`/`.fnbundle` import actions.
+- **Grouped CLI `--help` output** (#138, PR #139): organizes `footnote --help` into product groups (`Setup & Status`,
+  `Library`, `Memory`, `Code`, `Lean & Usage`, `Advanced / Internal`) with clearer parent-command summaries.
+- **Bundled LiteLLM pricing snapshot & release sync** (#127, PR #128; PR #125): embeds upstream model pricing inside
+  the binary (`src/litellm_bundled.json`, auto-refreshed by `next-version.py --sync-prices` and refreshable via
+  `footnote usage --sync-prices`) and prices Antigravity Gemini orchestrator and worker aliases
+  (`gemini-pro-orchestrator`, `gemini-pro-orchestrator-neon`, `gemini-flash-worker-agy`).
+- **Library missing-corpora sweep & scratch DB filter** (#122, PR #129): adds `footnote corpora prune --missing
+  [--dry-run]` and Launcher's sweep broom pill beside My Libraries while skipping transient temp, bench, and worktree
+  databases during auto-discovery.
+- **Skills prerequisites UI, folder sync & Antigravity watcher** (#126, PR #130): adds `footnote skills sync`, surfaces
+  `memory.skills` and detected local skill folders in Launcher Skills, and extends skill-read/script-run outcome
+  tracking to Antigravity (`agy`) `transcript.jsonl` files.
+- **Website benchmark visuals & `v0.12.0` docs sync** (#136, PR #131, PR #140): refreshes
+  `footnote-alpha.johanproust.workers.dev` with comparison charts, timelines, and platform install switchers, and
+  syncs `README.md`, `HOW-TO.md`, and `docs/OPERATIONS.md` (Rust 1.100+, native PDFium digital PDF extraction, pure-Rust
+  SQLCipher v4).
+
+### Fixed
+
+- **Safe corpus list locking & unreachable volume protection** (PR #134): probes drive/share presence before pruning so
+  unplugged drives and offline shares report `Unreadable` (`exists: null`) and stay untouched, locks `corpora.json`
+  read-modify-write so broken lists are never overwritten, validates corpus files read-only before registration, and adds
+  2-click confirmation on Launcher **Clear missing**.
+
 ## 0.11.0 - 2026-11-25
 
 Upgrades Footnote's Antigravity CLI lean mode with Code Graph read/search interception, unchanged-file re-read guards,
