@@ -87,8 +87,8 @@ services:
       - |
         set -- $$FOOTNOTE_MODELS
         [ "$$#" -eq 0 ] && exit 0
-        if ! footnote models install "$$@" >/dev/null; then
-          echo "footnote-models: could not install $$*; recall stays lexical until the next 'docker compose up -d'" >&2
+        if ! out="$$(footnote models install "$$@" 2>&1)"; then
+          echo "footnote-models: could not install $$*, so the daemon starts with the models already there: $$out" >&2
           exit 0
         fi
         if grep -qs '"models"' /state/memory.json; then
