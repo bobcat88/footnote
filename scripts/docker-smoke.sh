@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end smoke verification for the official Footnote Docker image (#392).
+# End-to-end smoke verification for the official Footnote Docker image.
 # Runs completely isolated with a temporary named Docker volume and cleans up on exit.
 # Linux, macOS, and Git Bash on Windows; python3 is optional.
 set -euo pipefail
@@ -106,7 +106,7 @@ size=$(($(printf '%s' "${tools_reply}" | LC_ALL=C wc -c | tr -d ' ') - ${#envelo
 echo "MCP tools/list OK: ${tools} tools, ${size} B <= 5000 B"
 
 echo "[5/10] Verify cross-container memory persistence (remember -> recall)"
-printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"footnote_remember","arguments":{"memories":[{"kind":"fact","scope":"footnote","text":"Docker smoke persistence marker %s","observed_at":"%s"}]}}}\n' "${MARKER}" "${TODAY}" \
+printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"footnote_remember","arguments":{"memories":[{"kind":"fact","scope":"footnote","tags":["project-context"],"text":"Docker smoke persistence marker %s","observed_at":"%s"}]}}}\n' "${MARKER}" "${TODAY}" \
   | docker run --rm -i "${HARDENED_ARGS[@]}" \
       -v "${STATE_VOL}:${STATE_DIR}" \
       "${IMAGE}" --db "${DB_PATH}" serve --mcp >/dev/null
@@ -236,7 +236,7 @@ echo "${exec_out}" | grep -q "${MARKER}" || {
   exit 1
 }
 
-echo "[9/10] Verify scripts/docker-agents.sh (MCP, hooks, legacy Gemini cleanup, JSONC, --home isolation, Docker-only --remove)"
+echo "[9/10] Verify scripts/docker-agents.sh (MCP, hooks, JSONC, --home isolation, --agents filter, Docker-only --remove)"
 agents_home="${SCRATCH}/home"
 other_home="${SCRATCH}/other-home"
 stub_bin="${SCRATCH}/bin"
@@ -275,7 +275,7 @@ EOF
 chmod +x "${stub_bin}/claude"
 # A glob in a string (Claude Code permissions) is not a JSON comment: hooks must still be added, permissions kept.
 printf '%s\n' '{"permissions": {"allow": ["Read(src/**)"]}}' >"${agents_home}/.claude/settings.json"
-# Gemini CLI settings file.
+# A ~/.gemini/settings.json that is not Antigravity's configuration: it must stay untouched.
 printf '{}\n' >"${agents_home}/.gemini/settings.json"
 # A JSONC file with comments must be skipped and left byte-for-byte unchanged.
 jsonc_file="${agents_home}/.t3/userdata/providers/antigravity/smoke-jsonc/config/mcp_config.json"
@@ -336,23 +336,30 @@ calls_after="$(wc -l <"${stub_bin}/claude-calls.log" | tr -d ' ')"
 [ "${calls_before}" = "${calls_after}" ] || { echo "--home invoked claude mcp unexpectedly" >&2; exit 1; }
 echo "${home_out}" | grep -q "skipped: --home cannot guarantee" || { echo "--home did not explain claude mcp skip: ${home_out}" >&2; exit 1; }
 
-# --remove also takes out settings left by older Gemini CLI registrations.
-if have_python; then
-  python3 - "${agents_home}/.gemini/settings.json" "${registered_docker}" "${DAEMON_NAME}" "${hook_command}" <<'PY'
-import json, sys
-path, docker, container, hook = sys.argv[1:]
-with open(path, "w", encoding="utf-8") as f:
-    json.dump({
-        "mcpServers": {"footnote-memory": {"command": docker, "args": ["exec", "-i", container, "footnote", "--db", "/state/memory.db", "mcp"]}},
-        "hooks": {"BeforeAgent": [{"matcher": "*", "hooks": [{"type": "command", "command": hook, "timeout": 10000}]}]},
-    }, f)
-PY
-fi
-agents --remove >/dev/null
-if have_python && grep -q 'footnote-memory' "${agents_home}/.gemini/settings.json"; then
-  echo "--remove left the Gemini CLI Docker MCP entry" >&2
+# --agents none registers nothing, never calls claude, and prints the server entry for any other MCP host.
+calls_before="$(wc -l <"${stub_bin}/claude-calls.log" | tr -d ' ')"
+agent_configs() {
+  cat "${codex_toml}" "${agents_home}/.codex/hooks.json" "${agents_home}/.claude/settings.json" \
+    "${agents_home}/.gemini/config/mcp_config.json" "${agents_home}/.gemini/config/hooks.json" 2>/dev/null | cksum
+}
+configs_before="$(agent_configs)"
+none_out="$(agents --agents none)"
+[ "${calls_before}" = "$(wc -l <"${stub_bin}/claude-calls.log" | tr -d ' ')" ] || { echo "--agents none called claude mcp" >&2; exit 1; }
+[ "${configs_before}" = "$(agent_configs)" ] || { echo "--agents none changed an agent configuration" >&2; exit 1; }
+# A filter on one agent leaves the others untouched, even with --force.
+others_before="$(cat "${agents_home}/.claude/settings.json" "${agents_home}/.gemini/config/hooks.json" | cksum)"
+agents --agents codex --force >/dev/null
+[ "${others_before}" = "$(cat "${agents_home}/.claude/settings.json" "${agents_home}/.gemini/config/hooks.json" | cksum)" ] || {
+  echo "--agents codex changed another agent's configuration" >&2
   exit 1
-fi
+}
+echo "${none_out}" | grep -qF "\"args\":[\"exec\",\"-i\",\"${DAEMON_NAME}\",\"footnote\",\"--db\",\"${DB_PATH}\",\"mcp\"]" || {
+  echo "--agents none did not print the entry for other MCP hosts: ${none_out}" >&2
+  exit 1
+}
+if agents --agents unknown-agent >/dev/null 2>&1; then echo "--agents accepted an unknown agent" >&2; exit 1; fi
+
+agents --remove >/dev/null
 [ ! -f "${stub_bin}/claude-entry.txt" ] || { echo "--remove left the Claude Code Docker MCP entry" >&2; exit 1; }
 if grep -q 'footnote-memory' "${codex_toml}"; then echo "--remove left the Codex entry" >&2; exit 1; fi
 if have_python && grep -q 'footnote hook' "${agents_home}/.claude/settings.json" "${agents_home}/.codex/hooks.json" \
@@ -377,8 +384,6 @@ EOF
 if have_python; then
   printf '%s\n' '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/usr/local/bin/footnote hook","timeout":15}]}]}}' \
     >"${agents_home}/.claude/settings.json"
-  printf '%s\n' '{"mcpServers":{"footnote-memory":{"command":"/usr/local/bin/footnote","args":["--db","/state/memory.db","mcp"]}},"hooks":{"SessionStart":[{"matcher":"*","hooks":[{"type":"command","command":"/usr/local/bin/footnote hook","timeout":15000}]}]}}' \
-    >"${agents_home}/.gemini/settings.json"
   printf '%s\n' '{"mcpServers":{"footnote-memory":{"command":"/usr/local/bin/footnote","args":["--db","/state/memory.db","mcp"]}}}' \
     >"${agents_home}/.gemini/config/mcp_config.json"
   printf '%s\n' '{"footnote-memory":{"SessionStart":[{"type":"command","command":"/usr/local/bin/footnote hook","timeout":15}]}}' \
@@ -393,8 +398,6 @@ echo "${native_out}" | grep -q "left alone (not a Docker entry)" || {
 grep -q '^\[mcp_servers.footnote-memory\]$' "${codex_toml}" || { echo "--remove deleted a native Codex MCP entry" >&2; exit 1; }
 if have_python; then
   grep -q '/usr/local/bin/footnote hook' "${agents_home}/.claude/settings.json" || { echo "--remove deleted a native Claude hook" >&2; exit 1; }
-  grep -q '"/usr/local/bin/footnote"' "${agents_home}/.gemini/settings.json" || { echo "--remove deleted a native Gemini MCP entry" >&2; exit 1; }
-  grep -q '/usr/local/bin/footnote hook' "${agents_home}/.gemini/settings.json" || { echo "--remove deleted a native Gemini hook" >&2; exit 1; }
   grep -q '"/usr/local/bin/footnote"' "${agents_home}/.gemini/config/mcp_config.json" || { echo "--remove deleted a native Antigravity MCP entry" >&2; exit 1; }
   grep -q '/usr/local/bin/footnote hook' "${agents_home}/.gemini/config/hooks.json" || { echo "--remove deleted a native Antigravity hook" >&2; exit 1; }
 fi

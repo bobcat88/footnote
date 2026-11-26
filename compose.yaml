@@ -1,38 +1,21 @@
-# Footnote: one long-lived hardened daemon for one person's agents, plus a helper profile for network commands (#392).
+# Footnote: one long-lived hardened daemon for one person's agents (DOCKER.md).
 #
-# Daily use: warm ONNX models for every agent of this user (Claude Code, Codex, Gemini CLI, Antigravity, parallel
-# sessions), the way one memory.db already serves them on a host.
-#   docker compose up -d
-#   MCP command for each agent: docker exec -i footnote footnote --db /state/memory.db mcp
-#   Memory hook for each agent: docker exec -i footnote footnote hook
-#   Register both with every detected agent in one go:
+#   copy .env.example .env      then set FOOTNOTE_WORKSPACES in .env (cp on Linux / macOS)
+#   docker compose up -d        builds the image the first time and installs the models of FOOTNOTE_MODELS
+#   Register the agents:
 #     Windows: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\docker-agents.ps1
 #     Linux / macOS: bash scripts/docker-agents.sh
 #
-# Network commands only (models install, docs add, crawl). This service mounts no workspace:
-#   docker compose --profile net run --rm footnote-net models install bekko-a8m gte-small
-#   docker compose --profile net run --rm footnote-net models use bekko-a8m gte-small
+#   MCP server for any MCP host: docker exec -i footnote footnote --db /state/memory.db mcp
+#   Memory hook command:         docker exec -i footnote footnote hook
+#   Documentation sites:         docker compose run --rm footnote-net docs add <url>
 #
-# Required: FOOTNOTE_WORKSPACES, the host folder of repositories to mount read-only at /workspaces, as an environment
-# variable or in a `.env` file next to this one. FOOTNOTE_PATH_MAP is derived from it unless you set it yourself, so
-# host paths translate to container paths (for example a Windows host):
-#     FOOTNOTE_WORKSPACES=C:\Users\<user>\repos
+# Every setting lives in .env (.env.example lists them with their defaults).
 #
 # One person per container: anyone who can use this Docker engine (`docker exec`) can read, change and delete every
 # memory in the state volume (SECURITY.md, "One person per container").
-#
-# Optional settings (single user):
-# - FOOTNOTE_CONTAINER_NAME (default footnote): run a second container next to the usual one for a while (for example
-#   to try a newly built image before switching to it).
-# - FOOTNOTE_IMAGE (default footnote:local): test another locally built tag without overwriting footnote:local.
-# - FOOTNOTE_STATE_VOLUME (default footnote-state): attach an existing named Docker volume that has another name.
-# - FOOTNOTE_PATH_MAP: explicit host-to-container prefix map override.
-# - FOOTNOTE_PIDS_LIMIT (default 512), FOOTNOTE_MEM_LIMIT (default 4g): tune resource caps for this machine.
 
 x-hardened: &hardened
-  build:
-    context: .
-    dockerfile: Dockerfile
   image: ${FOOTNOTE_IMAGE:-footnote:local}
   init: true
   user: "10001:10001"
@@ -55,9 +38,16 @@ x-hardened: &hardened
 services:
   footnote:
     <<: *hardened
+    # `up` builds the image here; footnote-models runs the same image, footnote-net builds it too when it is run first.
+    build: &build
+      context: .
+      dockerfile: Dockerfile
     container_name: ${FOOTNOTE_CONTAINER_NAME:-footnote}
     restart: unless-stopped
     network_mode: none
+    depends_on:
+      footnote-models:
+        condition: service_completed_successfully
     environment:
       # Offline daemon: turns off live fetch-on-miss (footnote find, footnote_recall all=true) and scheduled
       # memory-clean (which requires a host agent CLI and outbound network).
@@ -71,7 +61,7 @@ services:
       - --daemon
     volumes:
       - footnote-state:/state
-      - ${FOOTNOTE_WORKSPACES:?set FOOTNOTE_WORKSPACES to the host folder of repositories to mount read-only}:/workspaces:ro
+      - ${FOOTNOTE_WORKSPACES:?set FOOTNOTE_WORKSPACES in .env to the host folder of repositories to mount read-only}:/workspaces:ro
     # Cheap 5 s check (no binary spawn): tests for the socket file only, so after a hard crash a stale socket in /state
     # can briefly report healthy until the restarted daemon binds it.
     healthcheck:
@@ -81,10 +71,44 @@ services:
       retries: 3
       start_period: 2s
 
+  # Runs to completion on every `up`, before the daemon starts:
+  # - installs the model files of FOOTNOTE_MODELS that are missing; once they are there, nothing is downloaded;
+  # - selects these models only while no model is selected, so a later `footnote models use` stays your choice;
+  # - never blocks the daemon: if a download fails or stalls (15 minutes at most), the daemon starts with the models
+  #   already there and `docker compose logs footnote-models` says why.
+  # Unset FOOTNOTE_MODELS means the default pair; an empty value skips this service.
+  # Outbound network only (default bridge, no published port) and no workspace mount.
+  footnote-models:
+    <<: *hardened
+    entrypoint: ["/bin/sh", "-c"]
+    environment:
+      FOOTNOTE_MODELS: ${FOOTNOTE_MODELS-bekko-a8m gte-small}
+    command:
+      - |
+        set -- $$FOOTNOTE_MODELS
+        [ "$$#" -eq 0 ] && exit 0
+        # Bounded: the downloads have no timeout of their own, and a stalled network must not hold the daemon back.
+        if ! out="$$(timeout 900 footnote models install "$$@" 2>&1)"; then
+          echo "footnote-models: could not install $$*, so the daemon starts with the models already there: $${out:-timed out after 15 minutes}" >&2
+          exit 0
+        fi
+        if grep -qs '"models"' /state/memory.json; then
+          echo "footnote-models: $$* installed; the model selection in memory.json is kept"
+        elif footnote models use "$$@" >/dev/null; then
+          echo "footnote-models: $$* installed and selected"
+        else
+          echo "footnote-models: $$* installed but not selected (footnote models use takes one to three models)" >&2
+        fi
+        exit 0
+    volumes:
+      - footnote-state:/state
+
+  # Network commands such as `docs add` and `crawl`: docker compose run --rm footnote-net <command>.
   # Default bridge network: outbound only, no published port, never `host`. No workspace mount: the one container that
   # can reach the network sees no repository.
   footnote-net:
     <<: *hardened
+    build: *build
     profiles:
       - net
     volumes:
@@ -92,5 +116,4 @@ services:
 
 volumes:
   footnote-state:
-    # One name for the Compose daemon and the one-shot `docker run -v footnote-state:/state` commands of DOCKER.md.
     name: ${FOOTNOTE_STATE_VOLUME:-footnote-state}

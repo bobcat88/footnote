@@ -88,10 +88,12 @@ footnote update --from .\target\release\footnote.exe
 
 ### Docker (when Windows blocks local builds)
 
-Windows **Smart App Control** or a managed **WDAC / AppLocker** policy stops `cargo build` at the first build script (`os error 4551`). Run Footnote in a hardened Linux container instead (Docker Desktop, WSL 2 backend); one daemon serves all your agents, MCP server and memory hooks. Everything is in **[DOCKER.md](DOCKER.md)**: build, one-shot commands, the Compose daemon, agent registration (`scripts/docker-agents.ps1` / `.sh`), host path mapping, backup and migration, the compatibility matrix and the limits.
+Windows **Smart App Control** or a managed **WDAC / AppLocker** policy stops `cargo build` at the first build script (`os error 4551`). Run Footnote in a hardened Linux container instead (Docker Desktop, WSL 2 backend); one daemon serves all your agents, MCP server and memory hooks. Everything is in **[DOCKER.md](DOCKER.md)**: install, agent registration, any other MCP host, daily use, update, backup and restore, and the limits.
 
 ```bash
-docker build -t footnote:local .
+cp .env.example .env              # then set FOOTNOTE_WORKSPACES (Windows: copy .env.example .env)
+docker compose up -d              # builds the image, installs the models, starts the daemon
+bash scripts/docker-agents.sh     # Windows: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\docker-agents.ps1
 ```
 
 Or build and run it as a Linux program inside WSL 2, with your repositories copied onto WSL's own disk: **[WSL.md](WSL.md)**.
