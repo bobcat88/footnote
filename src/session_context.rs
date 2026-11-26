@@ -565,20 +565,25 @@ pub(crate) fn lock_file_shared_if_exists(lock_path: &Path) -> Option<FileLock> {
 }
 
 /// Atomically persist a temporary file onto `path`, retrying transient Windows sharing denials.
+#[cfg(windows)]
 pub(crate) fn persist_temp(mut temp: tempfile::NamedTempFile, path: &Path) -> Result<()> {
-    #[cfg(windows)]
-    {
-        for delay_ms in [5u64, 10, 15, 20] {
-            match temp.persist(path) {
-                Ok(_) => return Ok(()),
-                Err(err) if err.error.kind() == std::io::ErrorKind::PermissionDenied => {
-                    temp = err.file;
-                    std::thread::sleep(Duration::from_millis(delay_ms));
-                }
-                Err(err) => return Err(err.into()),
+    for delay_ms in [5u64, 10, 15, 20] {
+        match temp.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(err) if err.error.kind() == std::io::ErrorKind::PermissionDenied => {
+                temp = err.file;
+                std::thread::sleep(Duration::from_millis(delay_ms));
             }
+            Err(err) => return Err(err.into()),
         }
     }
+    temp.persist(path)?;
+    Ok(())
+}
+
+/// Atomically persist a temporary file onto `path`.
+#[cfg(not(windows))]
+pub(crate) fn persist_temp(temp: tempfile::NamedTempFile, path: &Path) -> Result<()> {
     temp.persist(path)?;
     Ok(())
 }
