@@ -14,24 +14,26 @@ export function linkNames(l) {
 const last = (p) => p.split("/").pop();
 const edge = (l) => ({ from: l.from, to: l.to, refs: l.references, label: `${l.references}`, names: linkNames(l) });
 
-/** Level 1: the project's blocks that link to another block (the rest are listed, not drawn), what calls in, and what they
- *  call out to, grouped by kind. */
+/** Level 1: all non-test blocks with symbols (even when they have zero intra-language symbol links), what calls in, and
+ *  what they call out to, grouped by kind. Test, benchmark, example, and fixture blocks are listed in `hidden` when product blocks exist. */
 export function engineLevel(map) {
-  // Tests, benchmarks and examples call the product, nothing calls them: listed, not drawn, as in the approved mockup.
+  // Tests, benchmarks and examples call the product, nothing calls them: listed in `hidden`, not drawn on the main canvas.
   const aside = (n) => /^(tests?|benches|bench|examples?|e2e|fixtures)(\/|$)/.test(n);
-  const linked = new Set(map.links.flatMap((l) => (l.from === l.to || aside(l.from) || aside(l.to) ? [] : [l.from, l.to])));
-  const real = map.blocks.filter((b) => b.symbols > 0);
-  const shown = linked.size ? real.filter((b) => linked.has(b.name)) : real;
+  const links = map.links ?? [];
+  const outside = map.outside ?? [];
+  const real = (map.blocks ?? []).filter((b) => b.symbols > 0);
+  const product = real.filter((b) => !aside(b.name));
+  const shown = product.length ? product : real;
   const ids = new Set(shown.map((b) => b.name));
-  const pkgs = (b) => map.outside.filter((o) => o.used_by.includes(b) && o.class && !INBOUND[o.class] && o.class !== "standard library")
+  const pkgs = (b) => outside.filter((o) => o.used_by.includes(b) && o.class && !INBOUND[o.class] && o.class !== "standard library")
     .slice(0, 3).map((o) => o.package);
   const nodes = shown.map((b) => ({
     id: b.name, kind: "block", title: last(b.name), path: b.name, desc: b.description ?? null, descSource: b.described_in ?? null,
     stats: { files: b.files, symbols: b.symbols }, badges: pkgs(b.name), memories: b.memories?.recent ?? [],
     memoryCount: b.memories?.count ?? 0, drill: b.files > 1 && b.name !== "." ? `files:${b.name}` : null,
   }));
-  const edges = map.links.filter((l) => l.from !== l.to && ids.has(l.from) && ids.has(l.to)).map(edge);
-  for (const o of map.outside.filter((x) => INBOUND[x.class])) {
+  const edges = links.filter((l) => l.from !== l.to && ids.has(l.from) && ids.has(l.to)).map(edge);
+  for (const o of outside.filter((x) => INBOUND[x.class])) {
     const users = o.used_by.filter((u) => ids.has(u));
     if (!users.length) continue;
     const id = `in:${o.package}`;
@@ -40,7 +42,7 @@ export function engineLevel(map) {
   }
   for (const [cls, title] of Object.entries(KINDS)) {
     // One row per package, even when two versions of it are in the lock file.
-    const pk = map.outside.filter((o, i, all) => o.class === cls && o.used_by.some((u) => ids.has(u))
+    const pk = outside.filter((o, i, all) => o.class === cls && o.used_by.some((u) => ids.has(u))
       && all.findIndex((x) => x.package === o.package && x.class === cls) === i);
     if (!pk.length) continue;
     const id = `out:${cls}`;
