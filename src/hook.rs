@@ -391,6 +391,10 @@ struct Session {
     /// Short SHA-256 prefix of the last seen git worktree/branch/base state (#88). Hash only, never branch names or paths.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     branch_hash: Option<String>,
+    /// Monotonic counter incremented on `SessionStart` resets so stale pre-reset hooks
+    /// cannot resurrect cleared `shown`/`docs_shown` entries in `<session>.json` (#165).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    reset_epoch: u64,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -1436,7 +1440,10 @@ fn record_mcp_shown_in(dir: &Path, db: &Path, binding: &Binding, items: &[(i64, 
     let mut delivery = match st.delivery.take() {
         Some(d) if d.matches(binding, db) => d,
         _ => match Delivery::new_for_session(binding, db, session) {
-            Some(d) => d,
+            Some(mut d) => {
+                d.set_reset_epoch(st.reset_epoch);
+                d
+            }
             None => return,
         },
     };
@@ -1575,55 +1582,85 @@ impl SharedDeliverySync {
 
     fn commit_and_save(self, dir: &Path, path: &Path, st: &mut Session, db: &Path) -> Result<()> {
         let Some((primary, observed_epoch)) = self.bindings.first() else {
-            if self.clear_delivery {
-                let _lock = crate::session_context::lock_file_exclusive(&session_lock_path(path))?;
+            let _lock = crate::session_context::lock_file_exclusive(&session_lock_path(path))?;
+            let disk = path.exists().then(|| load_session_unlocked(path));
+            if self.reset {
+                st.reset_epoch = disk.as_ref().map_or(1, |d| d.reset_epoch.saturating_add(1));
                 st.delivery = None;
-                return write_session_unlocked(dir, path, st);
+            } else if let Some(disk) = disk {
+                if st.reset_epoch < disk.reset_epoch {
+                    st.shown = disk.shown;
+                    st.docs_shown = disk.docs_shown;
+                    st.reset_epoch = disk.reset_epoch;
+                } else {
+                    merge_session_shown_lists(st, &disk.shown, &disk.docs_shown);
+                    st.reset_epoch = st.reset_epoch.max(disk.reset_epoch);
+                }
+                st.delivery = if self.clear_delivery {
+                    None
+                } else {
+                    disk.delivery
+                };
+            } else if self.clear_delivery {
+                st.delivery = None;
             }
-            return save_session_preserving_delivery(dir, path, st);
+            return write_session_unlocked(dir, path, st);
         };
         if !primary.is_process() {
             let _lock = crate::session_context::lock_file_exclusive(&session_lock_path(path))?;
             let mut disk = path.exists().then(|| load_session_unlocked(path));
             if self.reset {
-                let next_epoch = disk
-                    .as_ref()
-                    .and_then(|s| s.delivery.as_ref())
-                    .filter(|d| d.matches(primary, db))
-                    .map_or(1, |d| d.reset_epoch().saturating_add(1));
+                let prev_epoch = disk.as_ref().map_or(0, |s| {
+                    s.reset_epoch.max(
+                        s.delivery
+                            .as_ref()
+                            .filter(|d| d.matches(primary, db))
+                            .map_or(0, Delivery::reset_epoch),
+                    )
+                });
+                let next_epoch = prev_epoch.saturating_add(1);
+                st.reset_epoch = next_epoch;
                 st.delivery = self.delta.map(|mut d| {
                     d.set_reset_epoch(next_epoch);
                     d
                 });
             } else {
+                let disk_epoch = disk.as_ref().map_or(0, |s| s.reset_epoch);
                 let disk_delivery = disk
                     .as_mut()
                     .and_then(|s| s.delivery.take().filter(|d| d.matches(primary, db)));
-                match disk_delivery {
-                    Some(mut current) => {
-                        if *observed_epoch < current.reset_epoch() {
-                            if let Some(disk_st) = disk {
-                                st.shown = disk_st.shown;
-                                st.docs_shown = disk_st.docs_shown;
-                            }
-                            st.delivery = Some(current);
-                        } else {
+                let current_epoch =
+                    disk_epoch.max(disk_delivery.as_ref().map_or(0, Delivery::reset_epoch));
+                let observed_session_epoch = st.reset_epoch.max(*observed_epoch);
+                if disk.is_some() && observed_session_epoch < current_epoch {
+                    if let Some(disk_st) = disk {
+                        st.shown = disk_st.shown;
+                        st.docs_shown = disk_st.docs_shown;
+                    }
+                    st.reset_epoch = current_epoch;
+                    st.delivery = disk_delivery;
+                } else {
+                    st.reset_epoch = current_epoch;
+                    let merged_delivery = match disk_delivery {
+                        Some(mut current) => {
                             if let Some(delta) = &self.delta {
                                 current.merge_from(delta);
                             }
-                            if let Some(disk_st) = disk {
-                                merge_session_shown_lists(st, &disk_st.shown, &disk_st.docs_shown);
-                            }
-                            merge_delivery_into_session(st, &current);
-                            st.delivery = Some(current);
+                            current.set_reset_epoch(current_epoch);
+                            Some(current)
                         }
+                        None => self.delta.map(|mut d| {
+                            d.set_reset_epoch(current_epoch);
+                            d
+                        }),
+                    };
+                    if let Some(disk_st) = disk {
+                        merge_session_shown_lists(st, &disk_st.shown, &disk_st.docs_shown);
                     }
-                    None => {
-                        if let Some(disk_st) = disk {
-                            merge_session_shown_lists(st, &disk_st.shown, &disk_st.docs_shown);
-                        }
-                        st.delivery = self.delta;
+                    if let Some(ref delivery) = merged_delivery {
+                        merge_delivery_into_session(st, delivery);
                     }
+                    st.delivery = merged_delivery;
                 }
             }
             return write_session_unlocked(dir, path, st);
@@ -1645,9 +1682,19 @@ impl SharedDeliverySync {
         }
 
         let _lock = crate::session_context::lock_file_exclusive(&session_lock_path(path))?;
-        if !self.reset && path.exists() {
-            let disk = load_session_unlocked(path);
-            merge_session_shown_lists(st, &disk.shown, &disk.docs_shown);
+        let disk = path.exists().then(|| load_session_unlocked(path));
+        if self.reset {
+            st.reset_epoch = disk.as_ref().map_or(1, |d| d.reset_epoch.saturating_add(1));
+        } else if let Some(disk) = disk {
+            if st.reset_epoch < disk.reset_epoch {
+                st.shown = disk.shown;
+                st.docs_shown = disk.docs_shown;
+                st.delivery = disk.delivery;
+                st.reset_epoch = disk.reset_epoch;
+            } else {
+                merge_session_shown_lists(st, &disk.shown, &disk.docs_shown);
+                st.reset_epoch = st.reset_epoch.max(disk.reset_epoch);
+            }
         }
         write_session_unlocked(dir, path, st)
     }
@@ -4108,6 +4155,7 @@ fn save_session_preserving_delivery(dir: &Path, path: &Path, st: &mut Session) -
         st.delivery = disk.delivery;
         st.shown = disk.shown;
         st.docs_shown = disk.docs_shown;
+        st.reset_epoch = disk.reset_epoch;
     }
     write_session_unlocked(dir, path, st)
 }
@@ -9269,11 +9317,13 @@ mod tests {
             &json!({"id": 104, "scope": "repo-conc", "text": "Stale memory 104"}),
             "Stale memory 104",
         );
+        stale_proc_st.shown.push(104);
         stale_proc_sync
             .commit_and_save(&dir, &proc_session_path, &mut stale_proc_st, &db)
             .unwrap();
         let post_reset = load_shared_delivery_in(&dir, &db, &proc_bind, Some("repo-conc")).unwrap();
         assert_eq!(post_reset.shown_ids().collect::<Vec<_>>(), vec![103]);
+        assert_eq!(load_session(&proc_session_path).shown, vec![103]);
 
         // 2. SessionFile mode: concurrent SharedDeliverySync + record_mcp_shown_in preserve both IDs,
         //    and SessionStart reset blocks stale pre-reset writers.
@@ -9399,5 +9449,148 @@ mod tests {
         let sf_post = load_shared_delivery_in(&dir, &db, &file_bind, Some("repo-conc")).unwrap();
         assert_eq!(sf_post.shown_ids().collect::<Vec<_>>(), vec![203]);
         assert_eq!(load_session(&sess_json_path).shown, vec![203]);
+    }
+
+    #[test]
+    fn empty_bindings_commit_preserves_new_shown_and_docs_and_respects_reset_epoch() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let dir = root.join("memory-hook");
+        let cwd = root.join("repo-empty-bind");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&cwd).unwrap();
+        let db = root.join("memory.db");
+        fs::write(&db, "").unwrap();
+
+        let sess_id = "019a9d4e-918b-7000-a027-38fe53eec555";
+        let file_bind = serde_json::from_value::<Binding>(json!({
+            "kind": "session_file",
+            "session": sess_id,
+            "project": "repo-empty-bind",
+            "cwd": cwd
+        }))
+        .unwrap()
+        .validate()
+        .unwrap();
+        let mut seed_delivery = Delivery::new_for_session(&file_bind, &db, sess_id).unwrap();
+        assert!(seed_delivery.note_verified(10, "repo-empty-bind", "Existing seeded delivery"));
+        seed_delivery.set_reset_epoch(1);
+
+        let path = session_path(&dir, sess_id);
+        let seed_st = Session {
+            shown: vec![10],
+            docs_shown: vec!["serde".to_string()],
+            delivery: Some(seed_delivery),
+            reset_epoch: 1,
+            ..Default::default()
+        };
+        write_session_unlocked(&dir, &path, &seed_st).unwrap();
+
+        // Concurrent hooks with empty bindings must preserve newly added shown/docs_shown from
+        // both writers as well as on-disk entries and preserved delivery.
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            let ta = s.spawn(|| {
+                let mut st = load_session(&path);
+                let sync = SharedDeliverySync::open_with_bindings(
+                    &dir,
+                    &mut st,
+                    Vec::new(),
+                    sess_id,
+                    &db,
+                    false,
+                );
+                barrier.wait();
+                st.shown.push(11);
+                st.docs_shown.push("tokio".to_string());
+                sync.commit_and_save(&dir, &path, &mut st, &db).unwrap();
+            });
+            let tb = s.spawn(|| {
+                let mut st = load_session(&path);
+                let sync = SharedDeliverySync::open_with_bindings(
+                    &dir,
+                    &mut st,
+                    Vec::new(),
+                    sess_id,
+                    &db,
+                    false,
+                );
+                barrier.wait();
+                st.shown.push(12);
+                st.docs_shown.push("clap".to_string());
+                sync.commit_and_save(&dir, &path, &mut st, &db).unwrap();
+            });
+            ta.join().unwrap();
+            tb.join().unwrap();
+        });
+
+        let after_concurrent = load_session(&path);
+        for id in [10, 11, 12] {
+            assert!(
+                after_concurrent.shown.contains(&id),
+                "missing id {id} in {:?}",
+                after_concurrent.shown
+            );
+        }
+        for site in ["serde", "tokio", "clap"] {
+            assert!(
+                after_concurrent
+                    .docs_shown
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(site)),
+                "missing doc {site} in {:?}",
+                after_concurrent.docs_shown
+            );
+        }
+        assert!(
+            after_concurrent
+                .delivery
+                .as_ref()
+                .is_some_and(|d| d.shown_ids().collect::<Vec<_>>() == vec![10]),
+            "existing delivery must be preserved across empty-binding saves"
+        );
+
+        // A stale pre-reset empty-bindings writer and save_session_preserving_delivery must not
+        // resurrect cleared entries or downgrade reset_epoch after SessionStart reset.
+        let mut stale_st = load_session(&path);
+        let stale_sync = SharedDeliverySync::open_with_bindings(
+            &dir,
+            &mut stale_st,
+            Vec::new(),
+            sess_id,
+            &db,
+            false,
+        );
+        let mut stale_preserving_st = load_session(&path);
+        stale_st.shown.push(13);
+        stale_st.docs_shown.push("stale_doc".to_string());
+
+        let mut reset_st = load_session(&path);
+        let reset_sync = SharedDeliverySync::open_with_bindings(
+            &dir,
+            &mut reset_st,
+            Vec::new(),
+            sess_id,
+            &db,
+            true,
+        );
+        reset_st.shown.clear();
+        reset_st.docs_shown.clear();
+        reset_st.shown.push(20);
+        reset_st.docs_shown.push("fresh_doc".to_string());
+        reset_sync
+            .commit_and_save(&dir, &path, &mut reset_st, &db)
+            .unwrap();
+
+        stale_sync
+            .commit_and_save(&dir, &path, &mut stale_st, &db)
+            .unwrap();
+        save_session_preserving_delivery(&dir, &path, &mut stale_preserving_st).unwrap();
+
+        let post_reset = load_session(&path);
+        assert_eq!(post_reset.shown, vec![20]);
+        assert_eq!(post_reset.docs_shown, vec!["fresh_doc".to_string()]);
+        assert!(post_reset.delivery.is_none());
+        assert_eq!(post_reset.reset_epoch, 2);
     }
 }

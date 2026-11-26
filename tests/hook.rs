@@ -1057,6 +1057,11 @@ fn pack_recall_save_and_stop_loop_match_the_existing_contract() {
             "{branch_hash}"
         );
     }
+    // Monotonic SessionStart reset counter (#165): integer only, never text.
+    assert_eq!(
+        st.as_object_mut().unwrap().remove("reset_epoch"),
+        Some(json!(1))
+    );
     assert_eq!(
         st,
         json!({"turns":3,"asked_at":3,"embed":false,"handoff_asked":false})
