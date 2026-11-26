@@ -6,6 +6,7 @@ from __future__ import annotations
 import io
 import json
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -114,32 +115,154 @@ class TestCheckRepoHygiene(unittest.TestCase):
     def test_cli_exit_codes_report_vs_strict_and_json(self) -> None:
         dirty = CLEAN_SAMPLE + ["docs/roadmap/BACKLOG.md"]
 
-        with mock.patch.object(hygiene, "git_ls_files", return_value=dirty):
-            buf = io.StringIO()
-            with redirect_stdout(buf):
-                rc_report = hygiene.main(["--report"])
-            self.assertEqual(rc_report, 0)
-            self.assertIn("Target cleanup delta", buf.getvalue())
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            (tmp / "BENCHMARKS.md").write_text("# Benchmarks\n", encoding="utf-8")
+            (tmp / "docs" / "security").mkdir(parents=True)
+            (tmp / "docs" / "ARCHITECTURE.md").write_text(
+                "# Arch\n\nSee [Benchmarks](../BENCHMARKS.md).\n",
+                encoding="utf-8",
+            )
+            (tmp / "docs" / "security" / "AUDIT-2026-11-18.md").write_text(
+                "# Audit\n", encoding="utf-8"
+            )
 
-            buf_strict = io.StringIO()
-            with redirect_stdout(buf_strict):
-                rc_strict = hygiene.main(["--strict"])
-            self.assertEqual(rc_strict, 1)
+            with mock.patch.object(hygiene, "ROOT", tmp):
+                with mock.patch.object(hygiene, "git_ls_files", return_value=dirty):
+                    buf = io.StringIO()
+                    with redirect_stdout(buf):
+                        rc_report = hygiene.main(["--report"])
+                    self.assertEqual(rc_report, 0)
+                    self.assertIn("Target cleanup delta", buf.getvalue())
 
-            buf_json = io.StringIO()
-            with redirect_stdout(buf_json):
-                rc_json = hygiene.main(["--report", "--json"])
-            self.assertEqual(rc_json, 0)
-            payload = json.loads(buf_json.getvalue())
-            self.assertTrue(payload["has_violations"])
-            self.assertEqual(payload["violation_counts"]["internal_docs_files"], 1)
+                    buf_strict = io.StringIO()
+                    with redirect_stdout(buf_strict):
+                        rc_strict = hygiene.main(["--strict"])
+                    self.assertEqual(rc_strict, 1)
 
-        with mock.patch.object(hygiene, "git_ls_files", return_value=CLEAN_SAMPLE):
-            buf_clean = io.StringIO()
-            with redirect_stdout(buf_clean):
-                rc_clean = hygiene.main(["--strict"])
-            self.assertEqual(rc_clean, 0)
-            self.assertIn("Status: CLEAN", buf_clean.getvalue())
+                    buf_json = io.StringIO()
+                    with redirect_stdout(buf_json):
+                        rc_json = hygiene.main(["--report", "--json"])
+                    self.assertEqual(rc_json, 0)
+                    payload = json.loads(buf_json.getvalue())
+                    self.assertTrue(payload["has_violations"])
+                    self.assertEqual(payload["violation_counts"]["internal_docs_files"], 1)
+
+                with mock.patch.object(hygiene, "git_ls_files", return_value=CLEAN_SAMPLE):
+                    buf_clean = io.StringIO()
+                    with redirect_stdout(buf_clean):
+                        rc_clean = hygiene.main(["--strict"])
+                    self.assertEqual(rc_clean, 0)
+                    self.assertIn("Status: CLEAN", buf_clean.getvalue())
+
+    def test_valid_doc_links_and_ignored_constructs_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            (tmp / "BENCHMARKS.md").write_text("# Benchmarks\n", encoding="utf-8")
+            (tmp / "PRODUCT.md").write_text("# Product\n", encoding="utf-8")
+            (tmp / "docs" / "adr").mkdir(parents=True)
+            (tmp / "docs" / "adr" / "0001.md").write_text("# ADR 0001\n", encoding="utf-8")
+            (tmp / "skills" / "demo").mkdir(parents=True)
+            (tmp / "skills" / "demo" / "SKILL.md").write_text("# Demo\n", encoding="utf-8")
+            (tmp / "docs" / "GUIDE.md").write_text(
+                "\n".join(
+                    [
+                        "# Guide",
+                        "",
+                        "See [Benchmarks](../BENCHMARKS.md) and [Product](../PRODUCT.md#1-product-family).",
+                        "Query: [Benchmarks](../BENCHMARKS.md?raw=1) and [`ADR 0001`](adr/0001.md).",
+                        "Multi-code label: [`fn()` (`x`)](adr/0001.md#L1-L5).",
+                        "Directories: [ADRs](adr/) and [Skills](../skills/).",
+                        "External: [HTTPS](https://example.com), [HTTP](http://example.com), [Mail](mailto:test@example.com), [Anchor](#local-section).",
+                        "Inline code skipped: `[fake](missing.md)` and `` `[also-fake](nope.md)` ``.",
+                        "",
+                        "```markdown",
+                        "[fenced-backtick](does-not-exist.md)",
+                        "```",
+                        "",
+                        "~~~markdown",
+                        "[fenced-tilde](still-does-not-exist.md)",
+                        "~~~",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            files = [
+                "BENCHMARKS.md",
+                "PRODUCT.md",
+                "docs/GUIDE.md",
+                "docs/adr/0001.md",
+                "skills/demo/SKILL.md",
+            ]
+
+            report = hygiene.analyze_files(files, bench_budget=15, root=tmp)
+            self.assertEqual(report.broken_doc_links, [])
+            self.assertFalse(report.has_violations)
+
+            with (
+                mock.patch.object(hygiene, "ROOT", tmp),
+                mock.patch.object(hygiene, "git_ls_files", return_value=files),
+            ):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = hygiene.main(["--strict"])
+                self.assertEqual(rc, 0)
+                self.assertIn("Status: CLEAN", buf.getvalue())
+
+    def test_broken_doc_links_fail_strict_and_report_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            (tmp / "BENCHMARKS.md").write_text("# Benchmarks\n", encoding="utf-8")
+            (tmp / "docs").mkdir(parents=True)
+            (tmp / "docs" / "UNTRACKED.md").write_text("# Untracked\n", encoding="utf-8")
+            (tmp / "docs" / "GUIDE.md").write_text(
+                "\n".join(
+                    [
+                        "# Guide",
+                        "",
+                        "1. [hybrid](HYBRID.md)",
+                        "2. [study](research/CODE-GRAPH-STUDY.md)",
+                        "3. [escape](../../outside.md)",
+                        "4. [notdir](../BENCHMARKS.md/)",
+                        "5. [untracked](UNTRACKED.md)",
+                        "6. [ref][missing-ref]",
+                        "",
+                        "[missing-ref]: missing/ref.md",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            files = ["BENCHMARKS.md", "docs/GUIDE.md"]
+
+            report = hygiene.analyze_files(files, bench_budget=15, root=tmp)
+            self.assertEqual(len(report.broken_doc_links), 6)
+            self.assertTrue(report.has_violations)
+            self.assertEqual(report.target_cleanup_delta, 0)
+
+            with (
+                mock.patch.object(hygiene, "ROOT", tmp),
+                mock.patch.object(hygiene, "git_ls_files", return_value=files),
+            ):
+                buf_strict = io.StringIO()
+                with redirect_stdout(buf_strict):
+                    rc_strict = hygiene.main(["--strict"])
+                self.assertEqual(rc_strict, 1)
+
+                buf_report = io.StringIO()
+                with redirect_stdout(buf_report):
+                    rc_report = hygiene.main(["--report"])
+                self.assertEqual(rc_report, 0)
+                self.assertIn("Broken doc links to repair", buf_report.getvalue())
+
+                buf_json = io.StringIO()
+                with redirect_stdout(buf_json):
+                    rc_json = hygiene.main(["--report", "--json"])
+                self.assertEqual(rc_json, 0)
+                payload = json.loads(buf_json.getvalue())
+                self.assertTrue(payload["has_violations"])
+                self.assertEqual(payload["violation_counts"]["broken_doc_links"], 6)
+                self.assertEqual(len(payload["violations"]["broken_doc_links"]), 6)
 
 
 if __name__ == "__main__":

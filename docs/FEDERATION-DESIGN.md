@@ -123,7 +123,7 @@ Nothing else is built until the test in section 6 has run.
 
 ## 10. Rights from company single sign-on (decided 16 November 2026, not built)
 
-Commercial edition only ([roadmap/EDITIONS.md](roadmap/EDITIONS.md)); the free edition never shows a sign-in.
+Footnote Enterprise only (see [`PRODUCT.md`](../PRODUCT.md) for the Footnote One vs. Footnote Enterprise scope boundary); the free Apache-2.0 edition never shows a sign-in.
 
 A company deploying SSO already signs people in through its identity provider, and developers give agents scoped access
 via session tokens. Footnote follows the same model; what it adds is how those rights live inside

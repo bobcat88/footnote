@@ -174,8 +174,8 @@ How impact is measured: three answer keys, from strictest to broadest.
 
 ## 10. Stage 1 built: the precise pass for Rust (16 November 2026)
 
-Built first: the part every later stage needs, and the answer key the hands-on comparison
-([CODE-GRAPH-STUDY.md](research/CODE-GRAPH-STUDY.md), part 2) needs anyway.
+Built first: the part every later stage needs, and the answer key for the hands-on code-graph comparisons
+(public results in [`BENCHMARKS.md`](../BENCHMARKS.md) section 3 and [`ADR 0011`](adr/0011-language-native-impact-tools.md); the earlier working study note was archived during the repository split).
 
 - `footnote code-index [root]` runs `rust-analyzer scip` (shipped with the Rust toolchain), reads the SCIP index with a small
   hand-written protobuf reader (`crates/code/src/scip.rs`, no new dependency) and writes one SQLite graph per project in the
