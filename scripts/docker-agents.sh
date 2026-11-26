@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
-# Register the Footnote Docker daemon with every agent found for this user: MCP server and memory hooks (#392).
+# Register the Footnote Docker daemon with the agents of this user: MCP server and memory hooks.
 #
 # Detects Claude Code, Codex and Antigravity (also its T3 Code provider folders and $GEMINI_HOME), and points
 # each of them at the long-lived Compose daemon of this user:
 #     MCP server:   <absolute path of docker> exec -i <container> footnote --db /state/memory.db mcp
 #     memory hooks: <absolute path of docker> exec -i <container> footnote hook
 # The hooks are the ones `footnote install --memory` writes on a host (same files, events and timeouts).
+# - --agents limits the agents to register (claude, codex, antigravity, comma-separated); `none` registers nothing.
+#   Every detected agent is registered when it is left out. The entry for any other MCP host is printed at the end.
+# - The container name comes from --container, else FOOTNOTE_CONTAINER_NAME in the environment, else in the .env next
+#   to compose.yaml (the file Docker Compose reads), else `footnote`.
 # - An existing entry is left as it is; a Footnote memory hook already there is not doubled. --force replaces it,
 #   --remove deletes only entries that invoke Footnote through Docker (native footnote entries are left alone).
 # - Claude Code's MCP server goes through `claude mcp add --scope user` (~/.claude.json is never edited here); its hooks
@@ -15,10 +19,33 @@
 # - Nothing goes over the network. --dry-run shows what would change and writes nothing.
 # - Anyone who can use this Docker engine can read every memory in the container: see SECURITY.md.
 #
-# Usage: scripts/docker-agents.sh [--container NAME] [--home DIR] [--dry-run] [--force] [--remove]
+# Usage: scripts/docker-agents.sh [--container NAME] [--agents LIST] [--home DIR] [--dry-run] [--force] [--remove]
 set -euo pipefail
 
-CONTAINER="${FOOTNOTE_CONTAINER_NAME:-footnote}"
+# KEY's value in the .env next to compose.yaml, read like Docker Compose does for this simple case: the last
+# `KEY=value` line wins, quotes are stripped, a ` #` comment after an unquoted value is dropped. Empty when absent.
+dotenv_value() {
+  local file key="$1" line v value=""
+  file="$(cd "$(dirname "$0")/.." && pwd)/.env"
+  [ -f "${file}" ] || return 0
+  while IFS= read -r line || [ -n "${line}" ]; do
+    line="${line%$'\r'}"
+    [[ "${line}" =~ ^[[:space:]]*(export[[:space:]]+)?${key}[[:space:]]*=(.*)$ ]] || continue
+    v="${BASH_REMATCH[2]}"
+    v="${v#"${v%%[![:space:]]*}"}"
+    v="${v%"${v##*[![:space:]]}"}"
+    if [[ "${v}" =~ ^\"(.*)\"$ ]] || [[ "${v}" =~ ^\'(.*)\'$ ]]; then
+      v="${BASH_REMATCH[1]}"
+    else
+      v="$(printf '%s' "${v}" | sed -E 's/[[:space:]]+#.*$//')"
+    fi
+    value="${v}"
+  done < "${file}"
+  printf '%s' "${value}"
+}
+
+CONTAINER=""
+AGENTS=""
 DB=/state/memory.db
 NAME=footnote-memory
 HOME_DIR="${HOME:-}"
@@ -26,10 +53,11 @@ DRY_RUN=0
 FORCE=0
 REMOVE=0
 
-usage() { sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --container) CONTAINER="${2:?--container needs a value}"; shift 2 ;;
+    --agents) AGENTS="${2:?--agents needs a value}"; shift 2 ;;
     --home) HOME_DIR="${2:?--home needs a value}"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     --force) FORCE=1; shift ;;
@@ -40,8 +68,19 @@ while [ $# -gt 0 ]; do
 done
 
 die() { echo "docker-agents: $*" >&2; exit 1; }
+CONTAINER="${CONTAINER:-${FOOTNOTE_CONTAINER_NAME:-}}"
+CONTAINER="${CONTAINER:-$(dotenv_value FOOTNOTE_CONTAINER_NAME)}"
+CONTAINER="${CONTAINER:-footnote}"
+WANTED=()
+IFS=', ' read -r -a WANTED <<< "${AGENTS}"
+for a in ${WANTED[@]+"${WANTED[@]}"}; do
+  case "${a}" in claude | codex | antigravity | none) ;; *) die "unknown agent '${a}' in --agents (use claude, codex, antigravity or none)" ;; esac
+done
+case " ${WANTED[*]:-} " in *" none "*) [ "${#WANTED[@]}" = 1 ] || die "--agents none cannot be combined with other agents" ;; esac
+# True when --agents was left out (every detected agent) or names this agent.
+wanted() { [ "${#WANTED[@]}" = 0 ] || case " ${WANTED[*]} " in *" $1 "*) true ;; *) false ;; esac; }
 # Values end up in JSON, TOML and command lines: accept only what Docker accepts, nothing to escape.
-[[ "${CONTAINER}" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || die "invalid --container '${CONTAINER}'"
+[[ "${CONTAINER}" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || die "invalid container name '${CONTAINER}'"
 [ "${FORCE}${REMOVE}" != "11" ] || die "--force and --remove cannot be combined"
 [ -d "${HOME_DIR}" ] || die "home folder not found: '${HOME_DIR}'"
 
@@ -98,7 +137,7 @@ replace_file() { # path tmp stamp
   mv -f -- "${tmp}" "${path}"
 }
 
-# One JSON edit (python3): mode `mcp` (mcpServers.<NAME>), `hooks` (Claude-format or Gemini event hooks) or `agy`
+# One JSON edit (python3): mode `mcp` (mcpServers.<NAME>), `hooks` (Claude-format event hooks) or `agy`
 # (Antigravity's named entry). Prints the status.
 json_edit() { # agent path mode [format]
   local agent="$1" path="$2" mode="$3" format="${4:-claude}" status label="${3}"
@@ -120,7 +159,6 @@ docker, hook = env["FOOTNOTE_AGENTS_DOCKER"], env["FOOTNOTE_AGENTS_HOOK"]
 dry, force, remove = (env[k] == "1" for k in ("FOOTNOTE_AGENTS_DRY", "FOOTNOTE_AGENTS_FORCE", "FOOTNOTE_AGENTS_REMOVE"))
 mcp_args = sys.argv[1:]
 CLAUDE_EVENTS = {"SessionStart": 15, "UserPromptSubmit": 10, "Stop": 5}
-GEMINI_EVENTS = {"SessionStart": 15000, "BeforeAgent": 10000, "AfterAgent": 5000}
 CONTAINER_FOOTNOTE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]* footnote$")
 
 def stamp():
@@ -281,7 +319,7 @@ if mode == "agy":
     done(("replaced" if current is not None else "registered") + " (hooks: SessionStart, PreInvocation, Stop)", root)
 
 # mode == "hooks"
-events = GEMINI_EVENTS if fmt == "gemini" else CLAUDE_EVENTS
+events = CLAUDE_EVENTS
 hooks = root.get("hooks")
 if hooks is not None and not isinstance(hooks, dict):
     sys.exit(f"{path}: hooks is not an object")
@@ -535,37 +573,48 @@ else
   CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-${HOME_DIR}/.claude}"
   CODEX_DIR="${CODEX_HOME:-${HOME_DIR}/.codex}"
 fi
-GEMINI_SETTINGS="${HOME_DIR}/.gemini/settings.json"
 found=0
-if command -v claude >/dev/null 2>&1 || [ -e "${CLAUDE_DIR}" ]; then
+if wanted claude && { command -v claude >/dev/null 2>&1 || [ -e "${CLAUDE_DIR}" ]; }; then
   found=1
   claude_server
   json_edit claude-code "${CLAUDE_DIR}/settings.json" hooks claude
 fi
-if command -v codex >/dev/null 2>&1 || [ -e "${CODEX_DIR}" ]; then
+if wanted codex && { command -v codex >/dev/null 2>&1 || [ -e "${CODEX_DIR}" ]; }; then
   found=1
   codex_server "${CODEX_DIR}/config.toml"
   json_edit codex "${CODEX_DIR}/hooks.json" hooks claude
 fi
-# Keep --remove for old Docker registrations for one release after retiring Gemini CLI (#563).
-if [ "${REMOVE}" = 1 ] && [ -f "${GEMINI_SETTINGS}" ]; then
-  found=1
-  json_edit gemini-cli "${GEMINI_SETTINGS}" mcp
-  json_edit gemini-cli "${GEMINI_SETTINGS}" hooks gemini
+if wanted antigravity; then
+  while IFS='|' read -r label cfg; do
+    [ -n "${cfg}" ] || continue
+    found=1
+    json_edit "${label}" "${cfg}/mcp_config.json" mcp
+    json_edit "${label}" "${cfg}/hooks.json" agy
+  done < <(antigravity_dirs)
 fi
-while IFS='|' read -r label cfg; do
-  [ -n "${cfg}" ] || continue
-  found=1
-  json_edit "${label}" "${cfg}/mcp_config.json" mcp
-  json_edit "${label}" "${cfg}/hooks.json" agy
-done < <(antigravity_dirs)
-[ "${found}" = 1 ] || echo "docker-agents: no agent found (Claude Code, Codex, Antigravity): nothing to do" >&2
+if [ "${found}" = 0 ]; then
+  case " ${WANTED[*]:-} " in
+    *" none "*) ;;
+    *) echo "docker-agents: no agent found (Claude Code, Codex, Antigravity): nothing registered" >&2 ;;
+  esac
+fi
 
 if [ "${#RESULTS[@]}" -gt 0 ]; then
   # One line per entry, the status before the path: a long path (T3 Code folders) must not hide the status.
   printf '%s\n' "${RESULTS[@]}" | awk -F'|' '
     { a[NR] = $1; t[NR] = $2; s[NR] = $3; if (length($1) > w) w = length($1) }
     END { f = "%-" w "s %s [%s]\n"; for (i = 1; i <= NR; i++) printf f, a[i], s[i], t[i] }'
+fi
+
+if [ "${REMOVE}" = 0 ]; then
+  # Any other MCP host: the same server, in the `mcpServers` form most hosts read.
+  entry_args=""
+  for a in "${MCP_ARGS[@]}"; do entry_args="${entry_args}${entry_args:+,}\"${a}\""; done
+  echo
+  echo 'Any other MCP host: add this server as "footnote-memory":'
+  echo "  {\"command\":\"${DOCKER}\",\"args\":[${entry_args}]}"
+  echo "  Memory hook command, for a host with Claude Code-style command hooks: ${HOOK_COMMAND}"
+  echo "  Without such hooks, memory still works through the MCP tools (footnote_wake_up, footnote_recall, footnote_remember)."
 fi
 
 if [ "${REMOVE}" = 0 ] && [ -n "$(command -v docker || true)" ]; then

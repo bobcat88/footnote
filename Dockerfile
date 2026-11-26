@@ -1,13 +1,13 @@
 # syntax=docker/dockerfile:1.7
 
 # Footnote in a hardened Linux container, for hosts that cannot run local builds
-# (Windows Smart App Control / WDAC blocks Cargo build scripts: os error 4551), for one person's agents (#392).
+# (Windows Smart App Control / WDAC blocks Cargo build scripts: os error 4551), for one person's agents.
 #
-#   docker build -t footnote:local .
+# Built and run by compose.yaml (`docker compose up -d`, DOCKER.md). One-shot use, as in scripts/docker-smoke.sh:
 #   docker run --rm --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m --cap-drop=ALL \
 #     --security-opt=no-new-privileges:true -v footnote-state:/state -v "$PWD:/workspace:ro" footnote:local status
 #
-# Long-lived daemon for one person's agents: compose.yaml. Base images are pinned by digest (Dependabot refreshes them).
+# Base images are pinned by digest (Dependabot refreshes them).
 
 # trixie (glibc 2.41, GCC 14): the static ONNX Runtime that ort-sys downloads
 # fails to link on bookworm (undefined __isoc23_strtoll).

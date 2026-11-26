@@ -1,7 +1,7 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-    Register the Footnote Docker daemon with every agent found for this user: MCP server and memory hooks (#392).
+    Register the Footnote Docker daemon with the agents of this user: MCP server and memory hooks.
 
 .DESCRIPTION
     Detects Claude Code, Codex and Antigravity (also its T3 Code provider folders and $GEMINI_HOME), and
@@ -12,6 +12,11 @@
 
     The hooks are the ones `footnote install --memory` writes on a host (same files, events and timeouts): the memory
     pack at session start, recall on each prompt, and the save request at stop.
+
+    - -Agents limits the agents to register (claude, codex, antigravity, comma-separated); `none` registers nothing.
+      Every detected agent is registered when it is left out. The entry for any other MCP host is printed at the end.
+    - The container name comes from -Container, else FOOTNOTE_CONTAINER_NAME in the environment, else in the .env
+      next to compose.yaml (the file Docker Compose reads), else `footnote`.
 
     - An existing entry is left as it is: a Footnote memory hook already there (this script's, or the native
       `footnote hook`) is not doubled. -Force replaces it, -Remove deletes only entries that invoke Footnote through
@@ -29,11 +34,16 @@
 
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts\docker-agents.ps1
+
+.EXAMPLE
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\docker-agents.ps1 -Agents claude,codex
 #>
 [CmdletBinding()]
 param(
-    [string]$Container = $(if ($env:FOOTNOTE_CONTAINER_NAME) { $env:FOOTNOTE_CONTAINER_NAME } else { 'footnote' }),
+    [string]$Container = '',
     [string]$HomeDir = $(if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }),
+    # A string, not an array: `powershell -File` passes `claude,codex` as one argument.
+    [string]$Agents = '',
     [switch]$DryRun,
     [switch]$Force,
     [switch]$Remove
@@ -45,8 +55,40 @@ $ErrorActionPreference = 'Stop'
 $Name = 'footnote-memory'
 $Database = '/state/memory.db'
 
+# KEY's value in the .env next to compose.yaml, read like Docker Compose does for this simple case: the last
+# `KEY=value` line wins, quotes are stripped, a ` #` comment after an unquoted value is dropped. '' when absent.
+function Get-DotEnvValue([string]$Key) {
+    $file = Join-Path (Split-Path -Parent $PSScriptRoot) '.env'
+    $value = ''
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return $value }
+    foreach ($line in [IO.File]::ReadAllLines($file)) {
+        if ($line -notmatch "^\s*(?:export\s+)?$Key\s*=(.*)$") { continue }
+        $v = $Matches[1].Trim()
+        if ($v.Length -ge 2 -and ($v[0] -eq [char]'"' -or $v[0] -eq [char]"'") -and $v[$v.Length - 1] -eq $v[0]) {
+            $v = $v.Substring(1, $v.Length - 2)
+        } else {
+            $v = ($v -replace '\s+#.*$', '').Trim()
+        }
+        $value = $v
+    }
+    return $value
+}
+
+if (-not $Container) { $Container = $env:FOOTNOTE_CONTAINER_NAME }
+if (-not $Container) { $Container = Get-DotEnvValue 'FOOTNOTE_CONTAINER_NAME' }
+if (-not $Container) { $Container = 'footnote' }
+
+$knownAgents = @('claude', 'codex', 'antigravity')
+$wanted = @($Agents -split '[,\s]+' | Where-Object { $_ } | ForEach-Object { $_.ToLowerInvariant() })
+foreach ($a in $wanted) {
+    if (($knownAgents + 'none') -notcontains $a) { throw "unknown agent '$a' in -Agents (use $($knownAgents -join ', ') or none)" }
+}
+if ($wanted -contains 'none' -and $wanted.Count -gt 1) { throw "-Agents none cannot be combined with other agents" }
+# True when -Agents was left out (every detected agent) or names this agent.
+function Test-Wanted([string]$Agent) { return ($wanted.Count -eq 0) -or ($wanted -contains $Agent) }
+
 # Values end up in JSON, TOML and command lines: accept only what Docker accepts, nothing to escape.
-if ($Container -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$') { throw "invalid -Container '$Container'" }
+if ($Container -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$') { throw "invalid container name '$Container'" }
 if ($Force -and $Remove) { throw '-Force and -Remove cannot be combined' }
 if (-not (Test-Path -LiteralPath $HomeDir -PathType Container)) { throw "home folder not found: $HomeDir" }
 
@@ -238,7 +280,7 @@ function Get-EventGroups([object]$Hooks, [string]$Event, [string]$Path) {
     return ,$val
 }
 
-# `mcpServers.<Name>` in a JSON settings file (Gemini CLI, Antigravity).
+# `mcpServers.<Name>` in a JSON settings file (Antigravity).
 function Set-JsonServer([string]$Agent, [string]$Path) {
     $stamp = Get-FileStamp $Path
     $root = Read-JsonObject $Agent $Path "`"$Name`" entry under mcpServers"
@@ -270,8 +312,7 @@ function Set-JsonServer([string]$Agent, [string]$Path) {
     Add-Result $Agent $Path "$status (mcp)"
 }
 
-# The memory hook in each listed event of a Claude-format `hooks` object (Claude Code, Codex) or of Gemini CLI's
-# settings (`matcher: "*"`, millisecond timeouts).
+# The memory hook in each listed event of a Claude-format `hooks` object (Claude Code, Codex).
 function Set-EventHooks([string]$Agent, [string]$Path, [System.Collections.IDictionary]$Events) {
     $stamp = Get-FileStamp $Path
     $root = Read-JsonObject $Agent $Path 'memory hooks'
@@ -481,7 +522,8 @@ function Set-ClaudeServer {
         Add-Result 'claude-code' $target "skipped: -HomeDir cannot guarantee 'claude mcp' stays inside $HomeDir; run against the real home or by hand (DOCKER.md)"
         return
     }
-    $claude = Get-Command claude -ErrorAction SilentlyContinue | Select-Object -First 1
+    # An executable only: through npm's claude.ps1 shim, PowerShell would drop the `--` of `claude mcp add`.
+    $claude = Get-Command claude.exe, claude.cmd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $claude) {
         Add-Result 'claude-code' $target "skipped: the claude command is not on PATH; run: claude mcp add $Name --scope user -- `"$docker`" $($mcpArgs -join ' ')"
         return
@@ -554,35 +596,42 @@ if ($customHome) {
     $claudeDir = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $HomeDir '.claude' }
     $codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HomeDir '.codex' }
 }
-$geminiSettings = Join-Path (Join-Path $HomeDir '.gemini') 'settings.json'
 $found = $false
 
-if ((Get-Command claude -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $claudeDir)) {
+if ((Test-Wanted 'claude') -and ((Get-Command claude -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $claudeDir))) {
     $found = $true
     Set-ClaudeServer
     Set-EventHooks 'claude-code' (Join-Path $claudeDir 'settings.json') $claudeEvents
 }
-if ((Get-Command codex -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $codexHome)) {
+if ((Test-Wanted 'codex') -and ((Get-Command codex -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $codexHome))) {
     $found = $true
     Set-CodexServer (Join-Path $codexHome 'config.toml')
     Set-EventHooks 'codex' (Join-Path $codexHome 'hooks.json') $claudeEvents
 }
-# Keep -Remove for old Docker registrations for one release after retiring Gemini CLI (#563).
-if ($Remove -and (Test-Path -LiteralPath $geminiSettings -PathType Leaf)) {
-    $found = $true
-    Set-JsonServer 'gemini-cli' $geminiSettings
-    Set-EventHooks 'gemini-cli' $geminiSettings ([ordered]@{ SessionStart = 15000; BeforeAgent = 10000; AfterAgent = 5000 })
+if (Test-Wanted 'antigravity') {
+    foreach ($agy in (Get-AntigravityConfigDirs)) {
+        $found = $true
+        Set-JsonServer $agy.Agent (Join-Path $agy.Path 'mcp_config.json')
+        Set-AgyHooks $agy.Agent (Join-Path $agy.Path 'hooks.json')
+    }
 }
-foreach ($agy in (Get-AntigravityConfigDirs)) {
-    $found = $true
-    Set-JsonServer $agy.Agent (Join-Path $agy.Path 'mcp_config.json')
-    Set-AgyHooks $agy.Agent (Join-Path $agy.Path 'hooks.json')
+if (-not $found -and $wanted -notcontains 'none') {
+    Write-Warning 'no agent found (Claude Code, Codex, Antigravity): nothing registered'
 }
-if (-not $found) { Write-Warning 'no agent found (Claude Code, Codex, Antigravity): nothing to do' }
 
 # One line per entry, the status before the path: a long path (T3 Code folders) must not squeeze the status.
 $agentWidth = [Math]::Max(5, (@($results | ForEach-Object { $_.Agent.Length }) + 0 | Measure-Object -Maximum).Maximum)
 foreach ($r in $results) { Write-Host ("{0} {1} {2}" -f $r.Agent.PadRight($agentWidth), $r.Status, "[$($r.Target)]") }
+
+if (-not $Remove) {
+    # Any other MCP host: the same server, in the `mcpServers` form most hosts read.
+    $entry = [pscustomobject][ordered]@{ command = $docker; args = $mcpArgs }
+    Write-Host ''
+    Write-Host 'Any other MCP host: add this server as "footnote-memory":'
+    Write-Host "  $(ConvertTo-Json -InputObject $entry -Compress)"
+    Write-Host "  Memory hook command, for a host with Claude Code-style command hooks: $hookCommand"
+    Write-Host '  Without such hooks, memory still works through the MCP tools (footnote_wake_up, footnote_recall, footnote_remember).'
+}
 
 if (-not $Remove -and $dockerCmd) {
     $running = (Invoke-Native { & $dockerCmd.Source inspect -f '{{.State.Running}}' $Container 2>$null }) -eq 'true'
