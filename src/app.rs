@@ -1041,6 +1041,12 @@ enum DocsAction {
     },
     /// Delete every version older than the newest of its site.
     Prune,
+    /// Remove a cached doc site (all versions, or one `--version`) and unregister it from corpora.
+    Remove {
+        site: String,
+        #[arg(long)]
+        version: Option<String>,
+    },
     /// Record the source licence of a cached library; `bundle` needs it.
     Licence {
         library: String,
@@ -1803,6 +1809,9 @@ fn execute(cli: Cli) -> Result<Value> {
                 DocsAction::Pause => crate::docs::pause(&state),
                 DocsAction::Resume { model } => crate::docs::resume(&state, model),
                 DocsAction::Prune => crate::docs::prune(&state),
+                DocsAction::Remove { site, version } => {
+                    crate::docs::remove(&state, site, version.as_deref())
+                }
                 DocsAction::Licence {
                     library,
                     version,

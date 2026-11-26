@@ -31,6 +31,8 @@ use std::{
 
 /// Maximum entries kept in one session's shown-log (bounded disk footprint).
 const MAX_SHOWN_ENTRIES: usize = 512;
+/// Maximum cached doc site keys kept in one session's shown-log.
+const MAX_SHOWN_DOCS: usize = 128;
 /// Maximum size accepted when reading a binding file.
 const MAX_BINDING_BYTES: usize = 8192;
 /// Age after which orphaned `proc-*.json` files are pruned (best-effort, bounded).
@@ -312,6 +314,9 @@ pub(crate) struct Delivery {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     session: String,
     shown: BTreeMap<i64, [u8; 32]>,
+    /// Cached Library doc site keys already hinted in this session.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    shown_docs: std::collections::BTreeSet<String>,
 }
 
 impl Delivery {
@@ -330,6 +335,7 @@ impl Delivery {
             project: binding.project.clone(),
             session: session.to_string(),
             shown: BTreeMap::new(),
+            shown_docs: std::collections::BTreeSet::new(),
         })
     }
 
@@ -353,6 +359,31 @@ impl Delivery {
 
     pub(crate) fn shown_ids(&self) -> impl Iterator<Item = i64> + '_ {
         self.shown.keys().copied()
+    }
+
+    pub(crate) fn shown_docs(&self) -> impl Iterator<Item = &str> + '_ {
+        self.shown_docs.iter().map(String::as_str)
+    }
+
+    #[cfg_attr(not(feature = "library"), allow(dead_code))]
+    pub(crate) fn note_doc(&mut self, site: &str) -> bool {
+        let key = site.trim().to_ascii_lowercase();
+        if key.is_empty()
+            || key.chars().count() > 128
+            || key.chars().any(char::is_control)
+            || self.shown_docs.contains(&key)
+            || self.shown_docs.len() >= MAX_SHOWN_DOCS
+        {
+            return false;
+        }
+        self.shown_docs.insert(key)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn has_shown_doc(&self, site: &str) -> bool {
+        let key = site.trim().to_ascii_lowercase();
+        self.shown_docs.contains(&key)
     }
 
     /// Record a hook-rendered memory if and only if it belongs to this project scope
@@ -404,6 +435,12 @@ impl Delivery {
             if self.shown.contains_key(&id) || self.shown.len() < MAX_SHOWN_ENTRIES {
                 self.shown.insert(id, digest);
             }
+        }
+        for site in &other.shown_docs {
+            if self.shown_docs.len() >= MAX_SHOWN_DOCS {
+                break;
+            }
+            self.shown_docs.insert(site.clone());
         }
     }
 
@@ -902,5 +939,20 @@ mod tests {
                 "binding {other:?} must not read bind_a's shown-log"
             );
         }
+
+        // Shared doc-hint deduplication tracks normalized site keys and isolates across bindings.
+        let mut doc_delivery = Delivery::new_for_session(&bind_a, &db, "sess-1").unwrap();
+        assert!(doc_delivery.note_doc("Serde"));
+        assert!(!doc_delivery.note_doc("serde"));
+        assert!(!doc_delivery.note_doc(""));
+        assert!(!doc_delivery.note_doc("bad\nsite"));
+        assert!(doc_delivery.has_shown_doc("SERDE"));
+        let mut merged = Delivery::new_for_session(&bind_a, &db, "sess-1").unwrap();
+        merged.merge_from(&doc_delivery);
+        assert!(merged.has_shown_doc("serde"));
+        save_process_delivery(&state_dir, &bind_a, &db, &merged).unwrap();
+        let reloaded = load_process_delivery(&state_dir, &bind_a, &db).unwrap();
+        assert!(reloaded.has_shown_doc("serde"));
+        assert_eq!(reloaded.shown_docs().collect::<Vec<_>>(), vec!["serde"]);
     }
 }
