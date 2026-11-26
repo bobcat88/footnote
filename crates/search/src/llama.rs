@@ -395,12 +395,13 @@ impl Gguf {
                 .map_err(|e| anyhow!("{e}"))?;
         }
         self.ctx.clear_kv_cache();
-        // encoder-only models (Jina v5 nano) take encode(); decoder models (Qwen3, Gemma) take decode()
-        if self.ctx.encode(&mut batch).is_err() {
-            self.ctx
-                .decode(&mut batch)
-                .map_err(|e| anyhow!("llama.cpp decode: {e}"))?;
-        }
+        // `llama_context::decode` delegates to `encode` automatically for non-causal models
+        // without KV memory (EuroBERT / Jina v5 nano, EmbeddingGemma), whereas calling `encode`
+        // directly on causal decoder models (Qwen3, Harrier, Jina v5 small) crashes inside
+        // llama.cpp with a null memory context.
+        self.ctx
+            .decode(&mut batch)
+            .map_err(|e| anyhow!("llama.cpp decode: {e}"))?;
         for (i, (_, cut)) in group.iter().enumerate() {
             let v = self
                 .ctx
