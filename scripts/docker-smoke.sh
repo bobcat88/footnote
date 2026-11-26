@@ -106,7 +106,7 @@ size=$(($(printf '%s' "${tools_reply}" | LC_ALL=C wc -c | tr -d ' ') - ${#envelo
 echo "MCP tools/list OK: ${tools} tools, ${size} B <= 5000 B"
 
 echo "[5/10] Verify cross-container memory persistence (remember -> recall)"
-printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"footnote_remember","arguments":{"memories":[{"kind":"fact","scope":"footnote","text":"Docker smoke persistence marker %s","observed_at":"%s"}]}}}\n' "${MARKER}" "${TODAY}" \
+printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"footnote_remember","arguments":{"memories":[{"kind":"fact","scope":"footnote","tags":["project-context"],"text":"Docker smoke persistence marker %s","observed_at":"%s"}]}}}\n' "${MARKER}" "${TODAY}" \
   | docker run --rm -i "${HARDENED_ARGS[@]}" \
       -v "${STATE_VOL}:${STATE_DIR}" \
       "${IMAGE}" --db "${DB_PATH}" serve --mcp >/dev/null
