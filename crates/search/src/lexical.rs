@@ -29,6 +29,7 @@ use tantivy::{
 };
 
 const ANALYZER: &str = "footnote_subword_v2";
+const SCHEMA_VERSION: u64 = 2;
 const META: &str = "footnote.json";
 const WRITER_HEAP: usize = 256_000_000;
 
@@ -40,6 +41,7 @@ struct Open {
     reader: IndexReader,
     id: Field,
     body: Field,
+    url: Field,
 }
 /// Indexes kept open at once. Memory and every corpus a `find` visits stay open side by side, so alternating between them
 /// (a hook recall, then a docs search, then the next corpus) never re-opens an index from disk (#670).
@@ -265,7 +267,7 @@ fn analyzer() -> TextAnalyzer {
         .filter(Stemmer::new(Language::English))
         .build()
 }
-fn schema() -> (Schema, Field, Field) {
+fn schema() -> (Schema, Field, Field, Field) {
     let mut b = Schema::builder();
     let id = b.add_u64_field("id", STORED | FAST);
     let body = b.add_text_field(
@@ -276,7 +278,15 @@ fn schema() -> (Schema, Field, Field) {
                 .set_index_option(IndexRecordOption::WithFreqs),
         ),
     );
-    (b.build(), id, body)
+    let url = b.add_text_field(
+        "url",
+        TextOptions::default().set_indexing_options(
+            TextFieldIndexing::default()
+                .set_tokenizer(ANALYZER)
+                .set_index_option(IndexRecordOption::Basic),
+        ),
+    );
+    (b.build(), id, body, url)
 }
 /// Folder of the derived index: `<database file>.tantivy`. None for in-memory databases.
 fn dir_of(c: &Connection) -> Option<PathBuf> {
@@ -345,7 +355,7 @@ fn read_built(dir: &Path) -> Result<MetaState> {
             dir.display()
         )
     })?;
-    if v["analyzer"] != ANALYZER {
+    if v["analyzer"] != ANALYZER || v["schema"].as_u64() != Some(SCHEMA_VERSION) {
         return Ok(MetaState::Stale);
     }
     Ok(MetaState::Ready(seq))
@@ -353,22 +363,89 @@ fn read_built(dir: &Path) -> Result<MetaState> {
 fn write_built(dir: &Path, seq: i64) -> Result<()> {
     fs::write(
         dir.join(META),
-        serde_json::json!({"built_seq":seq,"analyzer":ANALYZER,"tantivy":"0.27"}).to_string(),
+        serde_json::json!({
+            "built_seq": seq,
+            "analyzer": ANALYZER,
+            "schema": SCHEMA_VERSION,
+            "tantivy": "0.27"
+        })
+        .to_string(),
     )?;
     Ok(())
+}
+/// Path tokens of a crawled URL (`scheme://host/a/b-c/page.html?x#y` -> `"a b c page"`), empty when absent.
+fn url_slug(url: &str) -> String {
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let path = rest.split_once('/').map_or("", |(_, p)| p);
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let mut s = path.trim_matches('/');
+    for ext in [".html", ".htm", ".md", ".txt"] {
+        if let Some(stripped) = s.strip_suffix(ext) {
+            s = stripped;
+            break;
+        }
+    }
+    if let Some(stripped) = s.strip_suffix("/index") {
+        s = stripped;
+    } else if s == "index" {
+        s = "";
+    }
+    s.chars()
+        .map(|c| if matches!(c, '/' | '-' | '.') { ' ' } else { c })
+        .collect()
 }
 fn add_chunks(
     c: &Connection,
     writer: &mut IndexWriter,
     id: Field,
     body: Field,
+    url: Field,
     after: i64,
 ) -> Result<()> {
-    let mut s = c.prepare("SELECT id,heading,text FROM chunks WHERE id>?1 ORDER BY id")?;
-    let mut rows = s.query([after])?;
-    while let Some(r) = rows.next()? {
-        let (cid, heading, text): (i64, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
-        writer.add_document(doc!(id => cid as u64, body => format!("{heading}\n{text}")))?;
+    let has_sources: bool = c
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    let mut urls = crate::store::Urls::new();
+    if has_sources {
+        let mut s = c.prepare(
+            "SELECT c.id, c.heading, c.text, COALESCE(s.path, '') \
+             FROM chunks c LEFT JOIN sources s ON s.id = c.source_id \
+             WHERE c.id > ?1 ORDER BY c.id",
+        )?;
+        let mut rows = s.query([after])?;
+        while let Some(r) = rows.next()? {
+            let (cid, heading, text, path): (i64, String, String, String) =
+                (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+            let slug = if path.is_empty() {
+                String::new()
+            } else {
+                crate::store::source_url(&path, &mut urls)
+                    .map(|u| url_slug(&u))
+                    .unwrap_or_default()
+            };
+            writer.add_document(doc!(
+                id => cid as u64,
+                body => format!("{heading}\n{text}"),
+                url => slug
+            ))?;
+        }
+    } else {
+        let mut s = c.prepare("SELECT id,heading,text FROM chunks WHERE id>?1 ORDER BY id")?;
+        let mut rows = s.query([after])?;
+        while let Some(r) = rows.next()? {
+            let (cid, heading, text): (i64, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+            writer.add_document(
+                doc!(id => cid as u64, body => format!("{heading}\n{text}"), url => ""),
+            )?;
+        }
     }
     Ok(())
 }
@@ -383,7 +460,7 @@ fn open(c: &Connection) -> Result<Option<Open>> {
     }
     OPENED.with(|n| n.set(n.get() + 1));
     let seq = sequence(c)?;
-    let (schema, id, body) = schema();
+    let (schema, id, body, url) = schema();
     let built = if cipher_salt.is_some() {
         None
     } else {
@@ -418,7 +495,7 @@ fn open(c: &Connection) -> Result<Option<Open>> {
         let mut writer: IndexWriter = index
             .writer(WRITER_HEAP)
             .context("lexical index is locked")?;
-        add_chunks(c, &mut writer, id, body, built_seq)?;
+        add_chunks(c, &mut writer, id, body, url, built_seq)?;
         writer.commit()?;
         if cipher_salt.is_none() {
             write_built(&dir, seq)?;
@@ -433,6 +510,7 @@ fn open(c: &Connection) -> Result<Option<Open>> {
         reader,
         id,
         body,
+        url,
     }))
 }
 /// Build or extend the derived index now, so the first query does not pay for it (at one million chunks that is about 35 s).
@@ -496,18 +574,24 @@ pub(crate) fn filtered_hits(
     if terms.is_empty() {
         return Ok(Some(vec![]));
     }
-    let clauses: Vec<(Occur, Box<dyn Query>)> = terms
-        .iter()
-        .map(|t| {
-            (
-                Occur::Should,
-                Box::new(TermQuery::new(
-                    Term::from_field_text(o.body, t),
-                    IndexRecordOption::WithFreqs,
-                )) as Box<dyn Query>,
-            )
-        })
-        .collect();
+    let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(terms.len() * 2);
+    for t in &terms {
+        clauses.push((
+            Occur::Should,
+            Box::new(TermQuery::new(
+                Term::from_field_text(o.body, t),
+                IndexRecordOption::WithFreqs,
+            )) as Box<dyn Query>,
+        ));
+        // Unweighted URL-slug signal (#48): matches crawled documentation URL segments without affecting repos or memory.
+        clauses.push((
+            Occur::Should,
+            Box::new(TermQuery::new(
+                Term::from_field_text(o.url, t),
+                IndexRecordOption::Basic,
+            )) as Box<dyn Query>,
+        ));
+    }
     let searcher = o.reader.searcher();
     let query = BooleanQuery::new(clauses);
     let top = TopDocs::with_limit(n.max(1)).order_by_score();
@@ -859,6 +943,84 @@ mod tests {
         assert!(
             search_err.contains("corrupt derived lexical index"),
             "{search_err}"
+        );
+    }
+    #[test]
+    fn url_slug_strips_scheme_host_extension_and_separators() {
+        assert_eq!(
+            url_slug("https://pydantic.dev/docs/validation/latest/concepts/config/"),
+            "docs validation latest concepts config"
+        );
+        assert_eq!(
+            url_slug("https://docs.python.org/3/library/concurrent.futures.html#executor-objects"),
+            "3 library concurrent futures"
+        );
+        assert_eq!(url_slug("https://example.com/docs/index.html?q=1"), "docs");
+        assert_eq!(url_slug("https://example.com/index.html"), "");
+    }
+    #[test]
+    fn url_slug_boost_ranks_matching_page_first_when_urls_json_present() {
+        let t = tempfile::tempdir().unwrap();
+        let pages = t.path().join("pages");
+        fs::create_dir_all(&pages).unwrap();
+        fs::write(
+            pages.join("urls.json"),
+            r#"{"1.md":"https://example.com/docs/errors/validation/","2.md":"https://example.com/docs/concepts/config/"}"#,
+        )
+        .unwrap();
+        let c = crate::store::open(&t.path().join("docs.db"), true).unwrap();
+        for (i, md) in [(1, "1.md"), (2, "2.md")] {
+            c.execute(
+                "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES(?1,?2,?3,1,'indexed','utf8-v3')",
+                rusqlite::params![pages.to_str().unwrap(), pages.join(md).to_str().unwrap(), format!("h{i}")],
+            )
+            .unwrap();
+        }
+        // Chunk 1 mentions the target term in prose; chunk 2 has the term in its URL slug.
+        c.execute(
+            "INSERT INTO chunks(source_id,heading,line,text) VALUES(1,'Errors','1','Forbid extra attributes triggers validation error config forbid extra')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO chunks(source_id,heading,line,text) VALUES(2,'Configuration','1','Settings can control extra attribute validation behavior')",
+            [],
+        )
+        .unwrap();
+        let hits = top_ids(&c, "config", 5).unwrap().unwrap();
+        assert_eq!(
+            hits[0], 2,
+            "URL slug match should elevate chunk 2 to rank 1, got {hits:?}"
+        );
+    }
+    #[test]
+    fn an_index_without_schema_version_is_rebuilt() {
+        let t = tempfile::tempdir().unwrap();
+        let c = crate::store::open(&t.path().join("v1.db"), true).unwrap();
+        c.execute(
+            "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('','a.md','h',1,'indexed','md')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO chunks(source_id,heading,line,text) VALUES(1,'H','1','alpha beta')",
+            [],
+        )
+        .unwrap();
+        sync(&c).unwrap();
+        let dir = dir_of(&c).unwrap();
+        fs::write(
+            dir.join(META),
+            format!(r#"{{"built_seq":1,"analyzer":"{ANALYZER}","tantivy":"0.27"}}"#),
+        )
+        .unwrap();
+        fs::write(dir.join("stale-marker"), b"").unwrap();
+        assert_eq!(top_ids(&c, "alpha", 5).unwrap().unwrap(), vec![1]);
+        assert!(!dir.join("stale-marker").exists());
+        assert!(
+            fs::read_to_string(dir.join(META))
+                .unwrap()
+                .contains("\"schema\":2")
         );
     }
 }

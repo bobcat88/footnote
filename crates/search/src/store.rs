@@ -439,9 +439,9 @@ pub(crate) fn cached_hit(
     }
     Ok(v)
 }
-type Urls = HashMap<PathBuf, Option<serde_json::Map<String, Value>>>;
+pub(crate) type Urls = HashMap<PathBuf, Option<serde_json::Map<String, Value>>>;
 /// The page a crawled file came from, so an agent can cite it: `footnote crawl` writes `urls.json` beside its `<n>.md` (#277).
-fn source_url(path: &str, cache: &mut Urls) -> Option<String> {
+pub(crate) fn source_url(path: &str, cache: &mut Urls) -> Option<String> {
     let p = Path::new(path);
     let (dir, name) = (p.parent()?, p.file_name()?.to_str()?);
     if path.starts_with(MEMORY_PREFIX) || dir.as_os_str().is_empty() {
