@@ -12,7 +12,7 @@ Search and get return content with explicit `untrusted_*` labels. Prompt injecti
 
 - Source file: 16 MiB; text source/extracted document: approximately 1 million characters/UTF-8 text byte bound as enforced at each boundary.
 - Scan: at most 250,000 accepted files and 4,096 MiB of accepted source bytes per `index` run by default (`--max-files`, `--max-mib` raise or lower them); exceeding a bound aborts and rolls back the corpus transaction.
-- Binary extraction: `.docx`, `.pptx`, `.xlsx`, `.xls`, and `.ods` are extracted natively in pure Rust (zero Python subprocesses, 100-sheet/slide cap, 16 MiB XML entry cap, 1 million character cap). `.pdf` and raster images (`.png`, `.jpg`, `.jpeg`, `.webp`, `.tiff`, `.bmp`) use the optional Python helper (`tools/extract.py`) with at most 100 pages and 20 million pixels per raster/image; 120-second helper timeout; 8 MB protocol output cap, additional Rust page/text validation.
+- Binary extraction: `.docx`, `.pptx`, `.xlsx`, `.xls`, and `.ods` are extracted natively in pure Rust (zero Python subprocesses, 100-sheet/slide cap, 16 MiB XML entry cap, 1 million character cap). Digital `.pdf` pages extract natively in Rust via `pdfium-render`; scanned/diagram PDF pages (`< 80` chars or `>= 25%` image area) and raster images (`.png`, `.jpg`, `.jpeg`, `.webp`, `.tiff`, `.bmp`) fall back to the optional Python helper (`tools/extract.py` with RapidOCR) under a 100-page / 20-million-pixel cap, 120-second timeout, 8 MB protocol output cap, and Rust page/text validation.
 - Search: nonempty query up to 512 bytes; literal whitespace-delimited AND terms, not caller-supplied FTS operators. Limit 1–20 across text and records. Excerpts 500 characters; full chunks at most 2,000 characters.
 - Hybrid: explicit local model directory; no entry cap (exact scan up to 50,000 stored entries, a BM25 shortlist of 1,000 beyond; see `BENCHMARKS.md`); request 64 MB, helper output 128 MB, 600-second direct-child kill/reap timeout, followed by the shared 256,000-byte CLI response cap. Python/native inference is not sandboxed or given a process memory limit. Model files are hashed locally for each invocation; manifest/helper/identity mismatches fail closed. A rebuild holds a write transaction throughout inference, so it can block other writers. No network download occurs in the inference helper.
 - JSON responses: at most 256,000 bytes or a JSON error asking for a narrower query.
@@ -20,7 +20,7 @@ Search and get return content with explicit `untrusted_*` labels. Prompt injecti
 
 Statuses `empty`, `failed`, and `unsupported_or_failed` are not successful searchable extraction. The index response reports counts and up to 20 failure path/status details; `stats` reports processing-status totals. Empty images do not become successful empty documents. An empty page in an otherwise extractable PDF is recorded in the extractor coverage string; OCR transcription may contain errors, duplicates on mixed pages and imperfect reading order. Table/diagram semantics are not guaranteed.
 
-A removed original yields `deleted` after a successful rescan; a changed original yields `stale` at retrieval before reindex. Missing/inaccessible sources report `missing_or_unreadable`. The last indexed text is not silently relabeled current. A selected chunk replaced by reindex is no longer retrievable under its old ID, rather than returning different text under the same ID.
+A removed original yields `deleted` after a successful rescan; a changed original yields `stale` at retrieval before reindex. Missing/inaccessible sources report `missing_or_unreadable`. The last indexed text is not silently relabeled current. A selected chunk replaced by reindex is no longer retrievable under its old ID, rather than returning different text under the same ID. For corpus management (`corpora.json`), automatic registration skips transient temp/scratch databases, `corpora add` validates Footnote corpus tables read-only without overwriting on read errors, and `corpora prune --missing` unregisters only databases confirmed missing while their drive/share responds — leaving unreachable volumes (`Unreadable`, `exists: null`) and underlying `.db` files intact.
 
 ## Backup and restore
 
@@ -36,7 +36,7 @@ The ordinary binary ingestion path reads `.md`, `.txt`, and Office files (`.docx
 
 ## Distribution and unresolved operational choices
 
-The project is licensed Apache-2.0 and the shipped extraction path is permissive (pure-Rust `zip`/`quick-xml`/`calamine` for Office formats; optional PDFium via `pypdfium2` and RapidOCR for PDFs/images). Dependency versions are pinned in `Cargo.lock` and `requirements-extract.lock`. Keep the binary and its source/helper repository together or rebuild after relocation when PDF/image extraction is needed.
+The project is licensed Apache-2.0 and the shipped extraction path is permissive (pure-Rust `zip`/`quick-xml`/`calamine` for Office formats; dynamic `pdfium-render` bindings for digital PDFs; optional `pypdfium2` and RapidOCR via Python for scanned/diagram PDFs and raster images). Dependency versions are pinned in `Cargo.lock` and `requirements-extract.lock`. Keep the binary and its source/helper repository together or rebuild after relocation when scanned-PDF/image OCR fallback is needed.
 
 ## Metrics (opt-in)
 

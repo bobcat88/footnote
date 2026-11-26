@@ -74,8 +74,8 @@
       </article>
       <article class="tile">
         <div class="tile-top"><span class="picto" aria-hidden="true"><svg class="mk"><use href="#ic-merge"/></svg></span><span class="tag on">Launcher</span></div>
-        <h3>Weekly merge &amp; visual timeline</h3>
-        <p>Once a week your own Claude Code or Codex proposes retiring stale records and merging duplicates (<code>footnote memory-clean --merge</code>). Inspect daily activity and skill diffs in the Launcher.</p>
+        <h3>Skills sync, outcomes &amp; visual timeline</h3>
+        <p>Auto-discover local agent skills with <code>footnote skills sync</code> (or Launcher Skills prerequisites), track read/script outcomes across Claude Code, Codex and Antigravity <code>transcript.jsonl</code>, and review weekly memory merges.</p>
       </article>
     </div>
   </section>
@@ -196,7 +196,7 @@
       <article class="tile">
         <div class="tile-top"><span class="picto" aria-hidden="true"><svg class="mk"><use href="#ic-pulse"/></svg></span><span class="tag">offline</span></div>
         <h3>Zero background network calls</h3>
-        <p>Only three user commands touch the network: <code>footnote models install</code>, <code>footnote docs add</code> and <code>footnote crawl</code>. Hook recall and MCP search open no outbound connection.</p>
+        <p>Hook recall, MCP search, and <code>usage</code> (bundled LiteLLM pricing) open no outbound connection. Only explicit <code>models install</code>, <code>usage --sync-prices</code>, and <code>docs</code>/<code>crawl</code> touch the network — or set <code>library.crawler_enabled = false</code> for offline mode.</p>
       </article>
       <article class="tile">
         <div class="tile-top"><span class="picto" aria-hidden="true"><svg class="mk"><use href="#ic-lock"/></svg></span><span class="tag">experimental</span></div>

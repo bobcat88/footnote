@@ -49,8 +49,8 @@
   </section>
 
   <section id="stack" class="wrap">
-    <h2 class="t">The documentation of your stack</h2>
-    <p class="prose"><code>footnote docs ingest --project .</code> (and automatic stack prompts via <code>footnote docs auto</code>) finds the libraries your project imports and indexes their docs, most-used first. Keyword search goes live in seconds while background embeddings build and content-addressed vector caching reuses prior work.</p>
+    <h2 class="t">Local folders, bundles &amp; stack docs</h2>
+    <p class="prose">Index any local folder offline with <code>footnote corpora index ./docs</code> (or use the Launcher to index folders and import read-only <code>.db</code> / <code>.fnbundle</code> corpora). Want dependency docs? <code>footnote docs ingest --project .</code> (and automatic stack prompts via <code>footnote docs auto</code>) indexes your project's libraries, most-used first — or switch on strict offline mode with <code>library.crawler_enabled = false</code> to block every outbound crawl and live fetch. Safe cleanup via <code>footnote corpora prune --missing</code> drops only confirmed-gone registrations while keeping unplugged drives (<code>Unreadable</code>) untouched.</p>
 
     <div class="timeline" role="img" aria-label="Streaming docs ingest timeline on 8 libraries (507 pages, CPU, 20 Nov 2026): first search usable at 5.9 s, all 8 libraries keyword-searchable at 44.1 s, background embedding finished at 567.5 s">
       <div class="tl-head">
@@ -276,7 +276,7 @@
     <h2 class="blocks"><span>Index your docs.</span></h2>
     <p class="note">You need Footnote installed first: see <a href="/#install">install</a>.</p>
     <div class="install two">
-      <div class="step"><h3>Your folders</h3><p>Index a folder you allow.</p><div class="cmd"><code tabindex="0">footnote --db kb.db index --root ./docs --allow ./docs</code><button class="copy" type="button" aria-label="Copy the folder index command">Copy</button></div></div>
+      <div class="step"><h3>Your folders</h3><p>Index a local folder offline and register it cleanly.</p><div class="cmd"><code tabindex="0">footnote corpora index ./docs</code><button class="copy" type="button" aria-label="Copy the folder index command">Copy</button></div></div>
       <div class="step"><h3>Your stack</h3><p>Index the docs of the libraries this project imports.</p><div class="cmd"><code tabindex="0">footnote docs ingest --project .</code><button class="copy" type="button" aria-label="Copy the docs ingest command">Copy</button></div></div>
     </div>
   </section>
