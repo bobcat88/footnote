@@ -723,35 +723,151 @@ fn corpus_language(db: &Path) -> Result<Value> {
     )
 }
 
-/// Recommendation from Footnote's own measured results only; where nothing was measured, it says so.
-pub fn recommend(db: Option<&Path>) -> Result<Value> {
+/// Static model selection matrix (`licence × hardware × language`, `BENCHMARKS.md` + `docs/MODELS.md`).
+fn selection_matrix() -> Value {
+    json!([
+        {
+            "name": "bekko-a8m",
+            "license": "MIT",
+            "commercial_ok": true,
+            "runtime": "onnx",
+            "download_mb": 164.5,
+            "languages": ["en", "fr", "mixed"],
+            "status": "default",
+            "setup": "footnote models install bekko-a8m gte-small && footnote models use bekko-a8m gte-small"
+        },
+        {
+            "name": "gte-small",
+            "license": "MIT",
+            "commercial_ok": true,
+            "runtime": "onnx",
+            "download_mb": 34.7,
+            "languages": ["en", "mixed"],
+            "status": "default",
+            "setup": "footnote models install bekko-a8m gte-small && footnote models use bekko-a8m gte-small"
+        },
+        {
+            "name": "jina-v5-nano",
+            "license": "CC-BY-NC-4.0 (no commercial use)",
+            "commercial_ok": false,
+            "runtime": "llama.cpp",
+            "download_mb": 232.9,
+            "languages": ["fr", "mixed"],
+            "status": "recommended_non_commercial",
+            "setup": "footnote models install jina-v5-nano && footnote models use jina-v5-nano"
+        },
+        {
+            "name": "jina-v5-small",
+            "license": "CC-BY-NC-4.0 (no commercial use)",
+            "commercial_ok": false,
+            "runtime": "llama.cpp (import)",
+            "download_mb": 639.0,
+            "languages": ["fr", "mixed"],
+            "status": "candidate_import",
+            "setup": "footnote models import <v5-small-retrieval-Q8_0.gguf>"
+        },
+        {
+            "name": "embeddinggemma-300m",
+            "license": "Gemma Terms (check licence before commercial use)",
+            "commercial_ok": false,
+            "runtime": "llama.cpp (import)",
+            "download_mb": 334.0,
+            "languages": ["en", "mixed"],
+            "status": "candidate_import",
+            "setup": "footnote models import <embeddinggemma-300M-Q8_0.gguf>"
+        },
+        {
+            "name": "e5-small",
+            "license": "MIT",
+            "commercial_ok": true,
+            "runtime": "onnx",
+            "download_mb": 135.4,
+            "languages": ["en", "fr", "mixed"],
+            "status": "evaluated_below_default",
+            "setup": "footnote models install e5-small"
+        },
+        {
+            "name": "minilm",
+            "license": "Apache-2.0",
+            "commercial_ok": true,
+            "runtime": "onnx",
+            "download_mb": 135.4,
+            "languages": ["en", "fr", "mixed"],
+            "status": "evaluated_below_default",
+            "setup": "footnote models install minilm"
+        }
+    ])
+}
+
+/// Recommendation from Footnote's own measured results only; where nothing was measured, it says so (#31).
+pub fn recommend(
+    db: Option<&Path>,
+    commercial_only: bool,
+    language_override: Option<&str>,
+) -> Result<Value> {
     let hardware = crate::hardware::detect();
     let language = db.map(corpus_language).transpose()?;
-    let french = language.as_ref().is_some_and(|l| {
-        matches!(
-            l["estimate"].as_str(),
-            Some("French" | "mixed French and English")
-        )
-    });
+    let language_profile = match language_override {
+        Some(l) => l,
+        None => match language.as_ref().and_then(|l| l["estimate"].as_str()) {
+            Some("French") => "fr",
+            Some("mixed French and English") => "mixed",
+            Some("English") => "en",
+            _ => "unknown",
+        },
+    };
+    let french = matches!(language_profile, "fr" | "mixed");
+    let english = language_profile == "en";
+
+    let mut consider: Vec<&str> = Vec::new();
     let mut reasons = vec![json!(
-        "The default pair (bekko-a8m + gte-small) is the shipped default, chosen with benchmark protocol v1 (BENCHMARKS.md)."
+        "The default pair (bekko-a8m + gte-small, MIT) is the shipped default across English, French, and mixed workloads, chosen with benchmark protocol v1 (BENCHMARKS.md)."
     )];
     if french {
+        if commercial_only {
+            reasons.push(json!(
+                "Commercial licence filter active: keeping the MIT default pair (bekko-a8m + gte-small) paired with footnote_subword_v2 French elision stripping (+0.0181 Alloprof lexical / +0.0083 hybrid nDCG@10, ADR 0005). Optional jina-v5-nano/small models carry CC-BY-NC-4.0 (no commercial use) and are excluded."
+            ));
+        } else {
+            consider.push("jina-v5-nano");
+            reasons.push(json!(
+                "French or mixed corpus: jina-v5-nano (Q8_0 GGUF, requires --features llama or release build) scored +0.083 mixed (0.572 vs 0.489) and +0.103 French (0.578 vs 0.473 Alloprof) nDCG@10 at 69 ms search p95 (vs 42 ms for the pair) in BENCHMARKS.md. Licence CC-BY-NC-4.0: no commercial use. Install with `footnote models install jina-v5-nano`."
+            ));
+        }
+    } else if english && !commercial_only {
+        consider.push("embeddinggemma-300m");
         reasons.push(json!(
-            "French or mixed corpus: Jina v5 nano scored +0.08 to +0.10 nDCG@10 over the pair on held-out Alloprof and mix-fr-en (BENCHMARKS.md). On an idle machine it adds about 6 ms at p50 and 26 ms at p95 per search; the database is about 2.5 times larger. Licence CC-BY-NC-4.0: no commercial use. Install with `footnote models install jina-v5-nano` (builds that include llama.cpp)."
+            "English corpus: external Q8_0 GGUF import `embeddinggemma-300m` reached 0.786 SciFact (+0.040 vs default pair) and 0.560 mixed at 61 ms encoding p95 (BENCHMARKS.md); review Gemma Terms before commercial use and import with `footnote models import <file.gguf>`."
         ));
     }
-    if hardware["gpus"].as_array().is_some_and(|g| !g.is_empty()) {
+
+    if hardware["discrete_gpu"].is_string()
+        || hardware["gpus"].as_array().is_some_and(|g| !g.is_empty())
+    {
+        let vulkan = hardware["vulkan_driver"].as_bool().unwrap_or(false);
+        reasons.push(json!(format!(
+            "GPU detected: interactive search queries stay on CPU (single-query DirectML was 10x to 34x slower than CPU on Radeon RX 6800, BENCHMARKS.md). For bulk GGUF Library embedding (`INF-31`: 83.8–85.0 chunks/s at 166 MiB VRAM on jina-v5-nano), enable Vulkan with `footnote gpu enable`{}",
+            if vulkan { "." } else { " after installing your GPU vendor's Vulkan driver (vulkan-1.dll)." }
+        )));
+    }
+    if hardware["ram_bytes"]
+        .as_u64()
+        .is_some_and(|b| b > 0 && b < 8 * 1024 * 1024 * 1024)
+    {
         reasons.push(json!(
-            "GPU found but not used for search: on the Radeon RX 6800, single queries through DirectML were 10 to 34 times slower than the CPU; only batch indexing with fp32 bekko-a8m gained (3.2 times) (BENCHMARKS.md)."
+            "Constrained RAM (< 8 GiB): use `footnote config set memory.resident false` (drops daemon footprint from ~137 MB warm to ~26 MB unloaded, INF-21) or rely on lexical-only Tantivy retrieval (0 MB model RAM, 3.79 ms p50)."
         ));
     }
     Ok(json!({
         "hardware": hardware,
         "corpus_language": language,
+        "language": language_profile,
+        "commercial_only": commercial_only,
         "recommended": DEFAULT_PAIR,
-        "consider": if french { json!(["jina-v5-nano"]) } else { json!([]) },
+        "consider": consider,
         "reasons": reasons,
+        "playbook": "docs/MODELS.md",
+        "matrix": selection_matrix(),
     }))
 }
 
@@ -1014,6 +1130,38 @@ mod tests {
         assert_eq!(
             super::manifest_text(r, &files),
             expected.replace("\r\n", "\n")
+        );
+    }
+
+    #[test]
+    fn recommend_filters_non_commercial_models_and_includes_matrix() {
+        let fr = super::recommend(None, false, Some("fr")).unwrap();
+        assert_eq!(fr["language"], "fr");
+        assert_eq!(fr["commercial_only"], false);
+        assert_eq!(fr["consider"], serde_json::json!(["jina-v5-nano"]));
+        assert_eq!(fr["playbook"], "docs/MODELS.md");
+
+        let fr_comm = super::recommend(None, true, Some("fr")).unwrap();
+        assert_eq!(fr_comm["commercial_only"], true);
+        assert_eq!(
+            fr_comm["recommended"],
+            serde_json::json!(["bekko-a8m", "gte-small"])
+        );
+        assert_eq!(fr_comm["consider"], serde_json::json!([]));
+
+        let en = super::recommend(None, false, Some("en")).unwrap();
+        assert_eq!(en["language"], "en");
+        assert_eq!(en["consider"], serde_json::json!(["embeddinggemma-300m"]));
+        let matrix = en["matrix"].as_array().unwrap();
+        assert!(
+            matrix
+                .iter()
+                .any(|m| m["name"] == "bekko-a8m" && m["commercial_ok"] == true)
+        );
+        assert!(
+            matrix
+                .iter()
+                .any(|m| m["name"] == "jina-v5-nano" && m["commercial_ok"] == false)
         );
     }
 }

@@ -75,6 +75,8 @@ export PATH="$PWD/target/release:$PATH"
 # 1. One-time SHA-256 verified download of the two local embedding models (~200 MB, no Python needed)
 footnote models install bekko-a8m gte-small
 footnote models use bekko-a8m gte-small
+# Optional: filter model recommendations by licence, language & machine (`docs/MODELS.md`)
+# footnote models recommend --language fr --commercial
 
 # 2. Wire Memory + Lean hooks and MCP config across every detected agent (preview with --dry-run)
 footnote install

@@ -106,11 +106,12 @@ Hybrid retrieval blends Tantivy BM25 with two small local CPU models (~200 MB to
 footnote models list
 footnote models install bekko-a8m gte-small
 footnote models use bekko-a8m gte-small
-footnote models recommend
+footnote models recommend --language fr --commercial   # filter by licence & language (see docs/MODELS.md)
 ```
 
 - `models install` is one of the only explicit network commands in Footnote.
 - Lexical-only search works without downloading any models.
+- Full `licence × hardware × language` matrix and offline/BYO GGUF setups: [`docs/MODELS.md`](docs/MODELS.md).
 
 ---
 
