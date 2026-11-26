@@ -249,7 +249,7 @@ button.stat.ignore:hover:not(:disabled) .stat-ic { color: var(--warn); }
 .cell-name { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cell-dim { color: var(--mute); font-size: var(--t-s); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cell-end { justify-self: end; display: inline-flex; align-items: center; gap: 8px; }
-/* Models (#556): one card per model, the measured numbers in the middle, licence, size and action at the foot. */
+/* Models (#556): one card per model with runtime, recommendation tag, licence, size and action at the foot. */
 .model-grid { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; }
 .model-card { display: flex; flex-direction: column; gap: 8px; padding: 16px; }
 .model-card.on { border-color: color-mix(in srgb, var(--ok) 35%, var(--line)); }
@@ -260,12 +260,6 @@ button.stat.ignore:hover:not(:disabled) .stat-ic { color: var(--warn); }
 .mc-role .chip { margin-right: 4px; font-family: var(--f-mono); }
 .mc-tag { font-weight: 500; }
 .models-legend { display: grid; gap: 4px; }
-.mc-repo { display: block; margin-top: 2px; overflow-wrap: anywhere; }
-.mc-stats { display: grid; gap: 8px; margin: 4px 0; }
-.mc-stats > div { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; gap: 10px; }
-.mc-stats dt { color: var(--dim); font-size: var(--t-s); }
-.mc-stats dd { margin: 0; display: inline-flex; align-items: baseline; gap: 8px; justify-self: end; }
-.mc-stats .receipt { font-size: var(--t-m); font-variant-numeric: tabular-nums; }
 .mc-foot { display: flex; align-items: center; gap: 12px; margin-top: auto; padding-top: 4px; flex-wrap: wrap; }
 .mc-size { margin-left: auto; }
 .picker-note { padding: 0 18px; }
