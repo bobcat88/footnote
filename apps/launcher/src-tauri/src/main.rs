@@ -142,6 +142,8 @@ fn allowed(args: &[String]) -> bool {
             | "memory.lean_rules",
             "true" | "false",
         ] => true,
+        // User-configured directory for locally indexed folder corpora (#123); empty resets to `<state>/corpora/`.
+        ["config", "set", "library.corpora_dir", dir] => dir.is_empty() || local_path(dir),
         ["config", "get", "launcher.quick_palette_hotkey"] => true,
         [
             "config",
@@ -1979,6 +1981,23 @@ mod tests {
             ok("config set library.crawler_enabled true")
                 && ok("config set library.crawler_enabled false")
                 && !ok("config set library.crawler_enabled maybe")
+        );
+        assert!(
+            ok("config set library.corpora_dir D:/corpora")
+                && allowed(&[
+                    "config".into(),
+                    "set".into(),
+                    "library.corpora_dir".into(),
+                    "".into()
+                ])
+                && !ok("config set library.corpora_dir https://example.com/c")
+                && !ok("config set library.corpora_dir --bad")
+                && !allowed(&[
+                    "config".into(),
+                    "set".into(),
+                    "library.corpora_dir".into(),
+                    "D:/bad\ndir".into()
+                ])
         );
         assert!(
             ok("config set memory.resident false")

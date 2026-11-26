@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { classifyImportFile, corpusName, corpusState, partitionOwnCorpora } from "./corpora.js";
+import {
+  activeIndexJobs,
+  classifyImportFile,
+  corporaDirView,
+  corpusName,
+  corpusState,
+  partitionOwnCorpora,
+} from "./corpora.js";
 
 test("partitionOwnCorpora excludes doc DBs and counts missing entries", () => {
   const docs = [{ db: "C:\\Users\\sample\\AppData\\Local\\footnote\\docs\\react\\19.db" }];
@@ -39,4 +46,27 @@ test("a corpus that could not be checked is shown as unreadable and not counted 
   assert.equal(missingCount, 1);
   assert.deepEqual(own.map((c) => corpusState(c).label), ["On disk", "Missing", "Unreadable"]);
   assert.match(corpusState({ exists: null }).tip, /keeps it/);
+});
+
+test("corporaDirView resolves default, custom, and policy-locked folders and activeIndexJobs filters running indexers", () => {
+  const def = corporaDirView([{ key: "library.corpora_dir", value: "", locked: false }], { corpora_dir: "C:/state/corpora" });
+  assert.deepEqual(def, { path: "C:/state/corpora", isCustom: false, locked: false, reason: null });
+
+  const custom = corporaDirView([{ key: "library.corpora_dir", value: "D:/TeamCorpora", locked: false }], { corpora_dir: "D:/TeamCorpora" });
+  assert.deepEqual(custom, { path: "D:/TeamCorpora", isCustom: true, locked: false, reason: null });
+
+  const locked = corporaDirView(
+    [{ key: "library.corpora_dir", value: "E:/PolicyCorpora", locked: true, reason: "managed laptops" }],
+    { corpora_dir: "E:/PolicyCorpora", corpora_dir_locked: true, corpora_dir_reason: "managed laptops" },
+  );
+  assert.deepEqual(locked, { path: "E:/PolicyCorpora", isCustom: true, locked: true, reason: "managed laptops" });
+
+  assert.deepEqual(
+    activeIndexJobs([
+      { id: "1", kind: "library.index", state: "running", label: "notes" },
+      { id: "2", kind: "library.index", state: "done", label: "old" },
+      { id: "3", kind: "docs.embed", state: "running", label: "react" },
+    ]).map((j) => j.id),
+    ["1"],
+  );
 });
