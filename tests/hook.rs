@@ -3728,3 +3728,263 @@ fn unified_turn_budget_and_cache_stability_cli() {
         pctx.len()
     );
 }
+
+#[test]
+fn concurrent_hook_and_mcp_preserve_both_deliveries_in_process_binding() {
+    let t = tempfile::tempdir().unwrap();
+    let canon = t.path().canonicalize().unwrap();
+    let root = {
+        let s = canon.to_string_lossy();
+        std::path::PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s))
+    };
+    let state = root.join("state");
+    let repo_a = root.join("conc-alpha");
+    let repo_b = root.join("conc-beta");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&repo_a).unwrap();
+    fs::create_dir_all(&repo_b).unwrap();
+    fs::write(
+        state.join("memory.json"),
+        r#"{"resident":false,"clean_days":0}"#,
+    )
+    .unwrap();
+
+    let db = state.join("memory.db");
+    let saved = command(&state)
+        .arg("--db")
+        .arg(&db)
+        .arg("remember")
+        .write_stdin(
+            json!([
+                {
+                    "kind": "fact",
+                    "scope": "conc-alpha",
+                    "observed_at": "2026-11-26",
+                    "text": "Startup coral rule for conc-alpha.",
+                    "tags": ["project-context"]
+                },
+                {
+                    "kind": "fix",
+                    "scope": "conc-alpha",
+                    "observed_at": "2026-11-26",
+                    "text": "Unique zirconia hook recall fix."
+                },
+                {
+                    "kind": "fact",
+                    "scope": "conc-alpha",
+                    "observed_at": "2026-11-26",
+                    "text": "Unique aquamarine MCP delivery fact."
+                }
+            ])
+            .to_string(),
+        )
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let stored = serde_json::from_slice::<Value>(&saved).unwrap()["stored"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let id_start = stored[0]["id"].as_i64().unwrap();
+    let id_hook = stored[1]["id"].as_i64().unwrap();
+    let id_mcp = stored[2]["id"].as_i64().unwrap();
+
+    let bin = assert_cmd::cargo::cargo_bin!("footnote");
+
+    // Seed SessionStart from this parent process (process binding joins hook + MCP).
+    Command::new(bin)
+        .current_dir(&repo_a)
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .env("FOOTNOTE_NO_LIVE_FETCH", "1")
+        .env_remove("FOOTNOTE_CONTEXT_SESSION_FILE")
+        .arg("hook")
+        .write_stdin(
+            json!({"hook_event_name": "SessionStart", "session_id": "conc-s1", "cwd": repo_a})
+                .to_string(),
+        )
+        .assert()
+        .success();
+
+    // Run a hook delivery (`UserPromptSubmit` -> id_hook) and an MCP delivery (`footnote_get` -> id_mcp)
+    // concurrently under the exact same parent PID binding.
+    let barrier = std::sync::Barrier::new(2);
+    let (hook_out, mcp_out) = std::thread::scope(|s| {
+        let t_hook = s.spawn(|| {
+            barrier.wait();
+            Command::new(bin)
+                .current_dir(&repo_a)
+                .env("FOOTNOTE_STATE_DIR", &state)
+                .env("FOOTNOTE_NO_LIVE_FETCH", "1")
+                .env_remove("FOOTNOTE_CONTEXT_SESSION_FILE")
+                .arg("hook")
+                .write_stdin(
+                    json!({
+                        "hook_event_name": "UserPromptSubmit",
+                        "session_id": "conc-s1",
+                        "cwd": repo_a,
+                        "prompt": "zirconia fix"
+                    })
+                    .to_string(),
+                )
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone()
+        });
+        let t_mcp = s.spawn(|| {
+            barrier.wait();
+            Command::new(bin)
+                .current_dir(&repo_a)
+                .env("FOOTNOTE_STATE_DIR", &state)
+                .env("FOOTNOTE_NO_LIVE_FETCH", "1")
+                .env_remove("FOOTNOTE_CONTEXT_SESSION_FILE")
+                .arg("--db")
+                .arg(&db)
+                .args(["serve", "--mcp"])
+                .write_stdin(format!(
+                    "{}\n",
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": "footnote_get", "arguments": {"id": id_mcp, "verbose": true}}
+                    })
+                ))
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone()
+        });
+        (t_hook.join().unwrap(), t_mcp.join().unwrap())
+    });
+
+    let hook_str = String::from_utf8(hook_out).unwrap();
+    assert!(
+        hook_str.contains("Unique zirconia hook recall fix"),
+        "expected hook to deliver id_hook: {hook_str}"
+    );
+    let mcp_str = String::from_utf8(mcp_out).unwrap();
+    assert!(
+        mcp_str.contains("Unique aquamarine MCP delivery fact"),
+        "expected MCP to deliver id_mcp: {mcp_str}"
+    );
+
+    // Follow-up MCP batch read in the same binding must see BOTH deliveries marked already_shown.
+    let check_out = Command::new(bin)
+        .current_dir(&repo_a)
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .env("FOOTNOTE_NO_LIVE_FETCH", "1")
+        .env_remove("FOOTNOTE_CONTEXT_SESSION_FILE")
+        .arg("--db")
+        .arg(&db)
+        .args(["serve", "--mcp"])
+        .write_stdin(format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "footnote_get", "arguments": {"id": [id_start, id_hook, id_mcp], "verbose": true}}
+            })
+        ))
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let check_line = String::from_utf8(check_out)
+        .unwrap()
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap()
+        .to_string();
+    let env: Value = serde_json::from_str(&check_line).unwrap();
+    let batch: Vec<Value> =
+        serde_json::from_str(env["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        batch,
+        vec![
+            json!({"id": id_start, "already_shown": true}),
+            json!({"id": id_hook, "already_shown": true}),
+            json!({"id": id_mcp, "already_shown": true}),
+        ],
+        "both concurrent deliveries must be preserved: {batch:?}"
+    );
+
+    // Project/cwd isolation holds under the same parent PID.
+    let other_out = Command::new(bin)
+        .current_dir(&repo_b)
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .env("FOOTNOTE_NO_LIVE_FETCH", "1")
+        .env_remove("FOOTNOTE_CONTEXT_SESSION_FILE")
+        .arg("--db")
+        .arg(&db)
+        .args(["serve", "--mcp"])
+        .write_stdin(format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "footnote_get", "arguments": {"id": id_hook, "verbose": true}}
+            })
+        ))
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert!(
+        String::from_utf8(other_out)
+            .unwrap()
+            .contains("Unique zirconia hook recall fix"),
+        "other project/cwd must remain isolated"
+    );
+
+    // SessionStart resets the shared shown-log for both hook and MCP deliveries.
+    Command::new(bin)
+        .current_dir(&repo_a)
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .env("FOOTNOTE_NO_LIVE_FETCH", "1")
+        .env_remove("FOOTNOTE_CONTEXT_SESSION_FILE")
+        .arg("hook")
+        .write_stdin(
+            json!({"hook_event_name": "SessionStart", "session_id": "conc-s1", "cwd": repo_a, "subagent": true})
+                .to_string(),
+        )
+        .assert()
+        .success();
+
+    let after_reset_out = Command::new(bin)
+        .current_dir(&repo_a)
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .env("FOOTNOTE_NO_LIVE_FETCH", "1")
+        .env_remove("FOOTNOTE_CONTEXT_SESSION_FILE")
+        .arg("--db")
+        .arg(&db)
+        .args(["serve", "--mcp"])
+        .write_stdin(format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "footnote_get", "arguments": {"id": [id_hook, id_mcp], "verbose": true}}
+            })
+        ))
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let after_reset_str = String::from_utf8(after_reset_out).unwrap();
+    assert!(
+        after_reset_str.contains("Unique zirconia hook recall fix")
+            && after_reset_str.contains("Unique aquamarine MCP delivery fact"),
+        "SessionStart reset must clear both prior deliveries: {after_reset_str}"
+    );
+}

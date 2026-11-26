@@ -35,9 +35,9 @@ const MAX_SHOWN_ENTRIES: usize = 512;
 const MAX_SHOWN_DOCS: usize = 128;
 /// Maximum size accepted when reading a binding file.
 const MAX_BINDING_BYTES: usize = 8192;
-/// Age after which orphaned `proc-*.json` files are pruned (best-effort, bounded).
+/// Age after which orphaned `proc-*.json` and `proc-*.lock` files are pruned (best-effort, bounded).
 const PROCESS_FILE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
-const MAX_PRUNE_SCAN: usize = 16;
+const MAX_PRUNE_SCAN: usize = 32;
 
 /// Kernel-verified identity of an ancestor process: PID plus immutable creation timestamp
 /// so PID reuse after exit can never collide with an earlier session.
@@ -278,9 +278,9 @@ impl Binding {
         Some(hash.finalize().into())
     }
 
-    /// Deterministic private state filename for process-bound shown-logs.
+    /// Deterministic private state stem, JSON filename, and lock filename for process-bound shown-logs.
     #[must_use]
-    pub(crate) fn process_filename(&self, db: &Path) -> Option<String> {
+    fn process_filenames(&self, db: &Path) -> Option<(String, String, String)> {
         if !self.is_process() {
             return None;
         }
@@ -290,7 +290,10 @@ impl Binding {
             use std::fmt::Write as _;
             let _ = write!(&mut hex, "{b:02x}");
         }
-        Some(format!("proc-{hex}.json"))
+        let stem = format!("proc-{hex}");
+        let json_name = format!("{stem}.json");
+        let lock_name = format!("{stem}.lock");
+        Some((stem, json_name, lock_name))
     }
 }
 
@@ -305,6 +308,10 @@ fn valid_session(session: &str) -> bool {
         })
 }
 
+fn is_zero_epoch(n: &u64) -> bool {
+    *n == 0
+}
+
 /// Complete, project-scoped memories already delivered in this bound session.
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Delivery {
@@ -313,6 +320,10 @@ pub(crate) struct Delivery {
     /// Hook session ID that owns this delivery record (empty if initialized by MCP first).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     session: String,
+    /// Monotonic counter incremented by `SessionStart` resets so a stale pre-reset writer
+    /// cannot resurrect cleared entries or pollute a fresh post-reset session (#165).
+    #[serde(default, skip_serializing_if = "is_zero_epoch")]
+    reset_epoch: u64,
     shown: BTreeMap<i64, [u8; 32]>,
     /// Cached Library doc site keys already hinted in this session.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
@@ -334,6 +345,7 @@ impl Delivery {
             key: binding.key(db)?,
             project: binding.project.clone(),
             session: session.to_string(),
+            reset_epoch: 0,
             shown: BTreeMap::new(),
             shown_docs: std::collections::BTreeSet::new(),
         })
@@ -355,6 +367,15 @@ impl Delivery {
 
     pub(crate) fn set_session(&mut self, session: &str) {
         self.session = session.to_string();
+    }
+
+    #[must_use]
+    pub(crate) fn reset_epoch(&self) -> u64 {
+        self.reset_epoch
+    }
+
+    pub(crate) fn set_reset_epoch(&mut self, epoch: u64) {
+        self.reset_epoch = epoch;
     }
 
     pub(crate) fn shown_ids(&self) -> impl Iterator<Item = i64> + '_ {
@@ -427,21 +448,27 @@ impl Delivery {
     }
 
     /// Merge shown entries from another matching `Delivery` (preserving bounded capacity).
-    pub(crate) fn merge_from(&mut self, other: &Self) {
+    pub(crate) fn merge_from(&mut self, other: &Self) -> bool {
         if self.project != other.project {
-            return;
+            return false;
         }
+        let mut changed = false;
         for (&id, &digest) in &other.shown {
+            if self.shown.get(&id) == Some(&digest) {
+                continue;
+            }
             if self.shown.contains_key(&id) || self.shown.len() < MAX_SHOWN_ENTRIES {
                 self.shown.insert(id, digest);
+                changed = true;
             }
         }
         for site in &other.shown_docs {
             if self.shown_docs.len() >= MAX_SHOWN_DOCS {
                 break;
             }
-            self.shown_docs.insert(site.clone());
+            changed |= self.shown_docs.insert(site.clone());
         }
+        changed
     }
 
     /// Replace `hit` with `{"id": id, "already_shown": true}` when this exact memory
@@ -465,27 +492,133 @@ impl Delivery {
     }
 }
 
-/// Read a process-bound delivery record from `<state>/memory-hook/proc-<hash>.json`.
-#[must_use]
-pub(crate) fn load_process_delivery(dir: &Path, binding: &Binding, db: &Path) -> Option<Delivery> {
-    let filename = binding.process_filename(db)?;
-    let path = dir.join(filename);
-    if footnote_core::no_links(&path).is_err() {
+/// Advisory lock guard for a binding lock file.
+/// Explicitly unlocks on `Drop` so Linux `flock` locks never leak across `fork()`.
+pub(crate) struct FileLock {
+    file: fs::File,
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn open_lock_file(lock_path: &Path) -> Result<FileLock> {
+    footnote_core::no_links(lock_path)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    file.lock()?;
+    Ok(FileLock { file })
+}
+
+/// Acquire an exclusive blocking lock on `lock_path` (rejecting symlinks and refreshing mtime).
+#[cfg(unix)]
+pub(crate) fn lock_file_exclusive(lock_path: &Path) -> Result<FileLock> {
+    use std::os::unix::fs::MetadataExt;
+    loop {
+        let guard = open_lock_file(lock_path)?;
+        footnote_core::no_links(lock_path)?;
+        let Ok(path_meta) = fs::symlink_metadata(lock_path) else {
+            continue;
+        };
+        if !path_meta.is_file() {
+            anyhow::bail!("lock path must be a regular file");
+        }
+        let fd_meta = guard.file.metadata()?;
+        if path_meta.dev() == fd_meta.dev() && path_meta.ino() == fd_meta.ino() {
+            let _ = guard.file.set_modified(SystemTime::now());
+            return Ok(guard);
+        }
+    }
+}
+
+/// Acquire an exclusive blocking lock on `lock_path` (rejecting symlinks and refreshing mtime).
+#[cfg(not(unix))]
+pub(crate) fn lock_file_exclusive(lock_path: &Path) -> Result<FileLock> {
+    let guard = open_lock_file(lock_path)?;
+    let path_meta = fs::symlink_metadata(lock_path)?;
+    if !path_meta.is_file() {
+        anyhow::bail!("lock path must be a regular file");
+    }
+    let _ = guard.file.set_modified(SystemTime::now());
+    Ok(guard)
+}
+
+/// Acquire a shared blocking lock on `lock_path` when the lock file already exists.
+/// Prevents readers on Windows from racing with atomic `persist` replacements without creating
+/// orphan lock files on read-only lookups.
+pub(crate) fn lock_file_shared_if_exists(lock_path: &Path) -> Option<FileLock> {
+    if footnote_core::no_links(lock_path).is_err() {
         return None;
     }
-    let bytes = footnote_core::bounded_read(&path).ok()?;
+    let file = fs::OpenOptions::new().read(true).open(lock_path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    file.lock_shared().ok()?;
+    Some(FileLock { file })
+}
+
+/// Atomically persist a temporary file onto `path`, retrying transient Windows sharing denials.
+pub(crate) fn persist_temp(mut temp: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        for delay_ms in [5u64, 10, 15, 20] {
+            match temp.persist(path) {
+                Ok(_) => return Ok(()),
+                Err(err) if err.error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    temp = err.file;
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+    temp.persist(path)?;
+    Ok(())
+}
+
+fn read_process_delivery_unlocked(path: &Path, binding: &Binding, db: &Path) -> Option<Delivery> {
+    if footnote_core::no_links(path).is_err() {
+        return None;
+    }
+    let bytes = footnote_core::bounded_read(path).ok()?;
     let delivery: Delivery = serde_json::from_slice(&bytes).ok()?;
     delivery.matches(binding, db).then_some(delivery)
 }
 
-/// Atomically persist a process-bound delivery record in private `<state>/memory-hook/`.
+fn write_process_delivery_unlocked(dir: &Path, path: &Path, delivery: &Delivery) -> Result<()> {
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(&mut temp, delivery)?;
+    persist_temp(temp, path)
+}
+
+/// Read a process-bound delivery record from `<state>/memory-hook/proc-<hash>.json`.
+#[must_use]
+pub(crate) fn load_process_delivery(dir: &Path, binding: &Binding, db: &Path) -> Option<Delivery> {
+    let (_, filename, lock_filename) = binding.process_filenames(db)?;
+    let path = dir.join(filename);
+    if !path.exists() {
+        return None;
+    }
+    let _lock = lock_file_shared_if_exists(&dir.join(lock_filename));
+    read_process_delivery_unlocked(&path, binding, db)
+}
+
+/// Atomically persist a process-bound delivery record in private `<state>/memory-hook/`,
+/// serializing concurrent read-merge-write cycles per binding while respecting session resets.
 pub(crate) fn save_process_delivery(
     dir: &Path,
     binding: &Binding,
     db: &Path,
     delivery: &Delivery,
 ) -> Result<()> {
-    let Some(filename) = binding.process_filename(db) else {
+    let Some((stem, filename, lock_filename)) = binding.process_filenames(db) else {
         return Ok(());
     };
     if !delivery.matches(binding, db) {
@@ -493,14 +626,158 @@ pub(crate) fn save_process_delivery(
     }
     crate::state::ensure_private_dir(dir)?;
     let path = dir.join(&filename);
-    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer(&mut temp, delivery)?;
-    temp.persist(&path)?;
-    prune_stale_process_files(dir, &filename);
+    let lock_path = dir.join(&lock_filename);
+    let wrote = {
+        let _lock = lock_file_exclusive(&lock_path)?;
+        let to_write = match read_process_delivery_unlocked(&path, binding, db) {
+            None => Some(delivery.clone()),
+            Some(mut current) => {
+                if delivery.reset_epoch < current.reset_epoch {
+                    None
+                } else if !delivery.session.is_empty()
+                    && !current.belongs_to_hook_session(&delivery.session)
+                {
+                    let mut replacement = delivery.clone();
+                    replacement.reset_epoch = current.reset_epoch.saturating_add(1);
+                    Some(replacement)
+                } else {
+                    let mut changed = current.merge_from(delivery);
+                    if current.session.is_empty() && !delivery.session.is_empty() {
+                        current.set_session(&delivery.session);
+                        changed = true;
+                    }
+                    if delivery.reset_epoch > current.reset_epoch {
+                        current.reset_epoch = delivery.reset_epoch;
+                        changed = true;
+                    }
+                    changed.then_some(current)
+                }
+            }
+        };
+        if let Some(updated) = to_write {
+            write_process_delivery_unlocked(dir, &path, &updated)?;
+            true
+        } else {
+            false
+        }
+    };
+    if wrote {
+        prune_stale_process_files(dir, &stem);
+    }
     Ok(())
 }
 
-fn prune_stale_process_files(dir: &Path, keep_name: &str) {
+/// Reset a process-bound delivery record at `SessionStart`, bumping its monotonic reset epoch so
+/// concurrent stale pre-reset writers cannot resurrect cleared entries (#165).
+pub(crate) fn reset_process_delivery(
+    dir: &Path,
+    binding: &Binding,
+    db: &Path,
+    delivery: &Delivery,
+) -> Result<()> {
+    let Some((stem, filename, lock_filename)) = binding.process_filenames(db) else {
+        return Ok(());
+    };
+    if !delivery.matches(binding, db) {
+        return Ok(());
+    }
+    crate::state::ensure_private_dir(dir)?;
+    let path = dir.join(&filename);
+    let lock_path = dir.join(&lock_filename);
+    {
+        let _lock = lock_file_exclusive(&lock_path)?;
+        let next_epoch = read_process_delivery_unlocked(&path, binding, db)
+            .map_or(1, |existing| existing.reset_epoch.saturating_add(1));
+        let mut fresh = delivery.clone();
+        fresh.reset_epoch = next_epoch;
+        write_process_delivery_unlocked(dir, &path, &fresh)?;
+    }
+    prune_stale_process_files(dir, &stem);
+    Ok(())
+}
+
+/// Mutate the latest on-disk process-bound delivery record under an exclusive per-binding lock.
+pub(crate) fn update_process_delivery(
+    dir: &Path,
+    binding: &Binding,
+    db: &Path,
+    f: impl FnOnce(&mut Delivery) -> bool,
+) -> Result<()> {
+    let Some((stem, filename, lock_filename)) = binding.process_filenames(db) else {
+        return Ok(());
+    };
+    crate::state::ensure_private_dir(dir)?;
+    let path = dir.join(&filename);
+    let lock_path = dir.join(&lock_filename);
+    let wrote = {
+        let _lock = lock_file_exclusive(&lock_path)?;
+        let Some(mut delivery) = read_process_delivery_unlocked(&path, binding, db)
+            .or_else(|| Delivery::new(binding, db))
+        else {
+            return Ok(());
+        };
+        if f(&mut delivery) {
+            write_process_delivery_unlocked(dir, &path, &delivery)?;
+            true
+        } else {
+            false
+        }
+    };
+    if wrote {
+        prune_stale_process_files(dir, &stem);
+    }
+    Ok(())
+}
+
+fn is_stale_regular_file(path: &Path, now: SystemTime) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| {
+        meta.is_file()
+            && meta
+                .modified()
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age > PROCESS_FILE_TTL)
+    })
+}
+
+fn try_lock_existing(lock_path: &Path) -> Option<FileLock> {
+    let meta = fs::symlink_metadata(lock_path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .ok()?;
+    file.try_lock().ok()?;
+    Some(FileLock { file })
+}
+
+fn remove_stale_pair(json_path: &Path, lock_path: &Path, remove_json: bool) {
+    if fs::symlink_metadata(lock_path).is_ok() {
+        let Some(guard) = try_lock_existing(lock_path) else {
+            return;
+        };
+        if remove_json {
+            let _ = fs::remove_file(json_path);
+        }
+        #[cfg(unix)]
+        {
+            let _ = fs::remove_file(lock_path);
+            drop(guard);
+        }
+        #[cfg(not(unix))]
+        {
+            drop(guard);
+            let _ = fs::remove_file(lock_path);
+        }
+    } else if remove_json {
+        let _ = fs::remove_file(json_path);
+    }
+}
+
+fn prune_stale_process_files(dir: &Path, keep_stem: &str) {
     let now = SystemTime::now();
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -514,19 +791,31 @@ fn prune_stale_process_files(dir: &Path, keep_name: &str) {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !name_str.starts_with("proc-") || !name_str.ends_with(".json") || name_str == keep_name {
+        if !name_str.starts_with("proc-") {
             continue;
         }
-        checked += 1;
         let path = entry.path();
-        if let Ok(meta) = fs::symlink_metadata(&path)
-            && meta.is_file()
-            && let Ok(modified) = meta.modified()
-            && now
-                .duration_since(modified)
-                .is_ok_and(|age| age > PROCESS_FILE_TTL)
-        {
-            let _ = fs::remove_file(path);
+        if let Some(stem) = name_str.strip_suffix(".json") {
+            if stem == keep_stem {
+                continue;
+            }
+            checked += 1;
+            if is_stale_regular_file(&path, now) {
+                remove_stale_pair(&path, &dir.join(format!("{stem}.lock")), true);
+            }
+        } else if let Some(stem) = name_str.strip_suffix(".lock") {
+            if stem == keep_stem {
+                continue;
+            }
+            checked += 1;
+            if is_stale_regular_file(&path, now) {
+                let json_path = dir.join(format!("{stem}.json"));
+                if fs::symlink_metadata(&json_path).is_err() {
+                    remove_stale_pair(&json_path, &path, false);
+                } else if is_stale_regular_file(&json_path, now) {
+                    remove_stale_pair(&json_path, &path, true);
+                }
+            }
         }
     }
 }
@@ -954,5 +1243,248 @@ mod tests {
         let reloaded = load_process_delivery(&state_dir, &bind_a, &db).unwrap();
         assert!(reloaded.has_shown_doc("serde"));
         assert_eq!(reloaded.shown_docs().collect::<Vec<_>>(), vec!["serde"]);
+    }
+
+    #[test]
+    fn concurrent_process_delivery_writers_preserve_both_deliveries() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("memory-hook");
+        let cwd = root.path().join("repo-a");
+        fs::create_dir_all(&cwd).unwrap();
+        let db = root.path().join("memory.db");
+        fs::write(&db, "").unwrap();
+
+        let bind = Binding::from_process(
+            ProcessIdentity {
+                pid: 4300,
+                start_time: 10_000_001,
+            },
+            "alpha",
+            &cwd,
+        )
+        .unwrap();
+
+        let mut seed = Delivery::new_for_session(&bind, &db, "sess-1").unwrap();
+        assert!(seed.note_verified(1, "alpha", "Seed fact one."));
+        save_process_delivery(&state_dir, &bind, &db, &seed).unwrap();
+
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            let t1 = s.spawn(|| {
+                let mut d1 = load_process_delivery(&state_dir, &bind, &db).unwrap();
+                barrier.wait();
+                assert!(d1.note_verified(2, "alpha", "Hook delivery two."));
+                assert!(d1.note_doc("serde"));
+                save_process_delivery(&state_dir, &bind, &db, &d1).unwrap();
+            });
+            let t2 = s.spawn(|| {
+                let mut d2 = load_process_delivery(&state_dir, &bind, &db).unwrap();
+                barrier.wait();
+                assert!(d2.note_verified(3, "alpha", "MCP delivery three."));
+                assert!(d2.note_doc("tokio"));
+                save_process_delivery(&state_dir, &bind, &db, &d2).unwrap();
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+        });
+
+        let final_d = load_process_delivery(&state_dir, &bind, &db).unwrap();
+        for (id, text) in [
+            (1, "Seed fact one."),
+            (2, "Hook delivery two."),
+            (3, "MCP delivery three."),
+        ] {
+            let mut hit = json!({"id": id, "text": text, "path": format!("memory:{id}")});
+            assert!(
+                final_d.mark(&mut hit),
+                "expected memory {id} to be preserved after concurrent commits"
+            );
+            assert_eq!(hit, json!({"id": id, "already_shown": true}));
+        }
+        assert!(
+            final_d.has_shown_doc("serde"),
+            "expected doc hint 'serde' to be preserved"
+        );
+        assert!(
+            final_d.has_shown_doc("tokio"),
+            "expected doc hint 'tokio' to be preserved"
+        );
+    }
+
+    #[test]
+    fn session_start_reset_blocks_stale_pre_reset_writer_and_preserves_bounds_and_isolation() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("memory-hook");
+        let cwd_a = root.path().join("repo-a");
+        let cwd_b = root.path().join("repo-b");
+        fs::create_dir_all(&cwd_a).unwrap();
+        fs::create_dir_all(&cwd_b).unwrap();
+        let db = root.path().join("memory.db");
+        fs::write(&db, "").unwrap();
+
+        let proc_id = ProcessIdentity {
+            pid: 4301,
+            start_time: 10_000_002,
+        };
+        let bind_a = Binding::from_process(proc_id, "alpha", &cwd_a).unwrap();
+        let bind_b = Binding::from_process(proc_id, "beta", &cwd_b).unwrap();
+
+        let mut pre_reset = Delivery::new_for_session(&bind_a, &db, "sess-1").unwrap();
+        assert!(pre_reset.note_verified(10, "alpha", "Pre-reset memory ten."));
+        assert!(pre_reset.note_doc("pre_reset_doc"));
+        save_process_delivery(&state_dir, &bind_a, &db, &pre_reset).unwrap();
+
+        // A concurrent pre-reset writer loads before SessionStart reset.
+        let mut stale_writer = load_process_delivery(&state_dir, &bind_a, &db).unwrap();
+        assert!(stale_writer.note_verified(11, "alpha", "Stale pre-reset memory eleven."));
+
+        // SessionStart resets the shown-log and bumps reset_epoch.
+        let mut fresh = Delivery::new_for_session(&bind_a, &db, "sess-1").unwrap();
+        assert!(fresh.note_verified(20, "alpha", "Post-reset pack twenty."));
+        reset_process_delivery(&state_dir, &bind_a, &db, &fresh).unwrap();
+
+        // The stale pre-reset writer commits afterward; its older reset_epoch must be ignored.
+        save_process_delivery(&state_dir, &bind_a, &db, &stale_writer).unwrap();
+        let after_stale = load_process_delivery(&state_dir, &bind_a, &db).unwrap();
+        assert_eq!(after_stale.reset_epoch(), 1);
+        assert_eq!(after_stale.shown_ids().collect::<Vec<_>>(), vec![20]);
+        assert!(!after_stale.has_shown_doc("pre_reset_doc"));
+
+        // Two post-reset concurrent writers (save + update) preserve both deliveries.
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            let t1 = s.spawn(|| {
+                let mut hook_d = load_process_delivery(&state_dir, &bind_a, &db).unwrap();
+                barrier.wait();
+                assert!(hook_d.note_verified(21, "alpha", "Post-reset hook twenty-one."));
+                assert!(hook_d.note_doc("post_doc_a"));
+                save_process_delivery(&state_dir, &bind_a, &db, &hook_d).unwrap();
+            });
+            let t2 = s.spawn(|| {
+                barrier.wait();
+                update_process_delivery(&state_dir, &bind_a, &db, |mcp_d| {
+                    let a = mcp_d.note_verified(22, "alpha", "Post-reset mcp twenty-two.");
+                    let b = mcp_d.note_doc("post_doc_b");
+                    a || b
+                })
+                .unwrap();
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+        });
+
+        let post = load_process_delivery(&state_dir, &bind_a, &db).unwrap();
+        assert_eq!(post.shown_ids().collect::<Vec<_>>(), vec![20, 21, 22]);
+        assert!(post.has_shown_doc("post_doc_a"));
+        assert!(post.has_shown_doc("post_doc_b"));
+
+        // Bounds MAX_SHOWN_ENTRIES and MAX_SHOWN_DOCS remain strictly capped under merges.
+        let mut overflow = Delivery::new_for_session(&bind_a, &db, "sess-1").unwrap();
+        overflow.set_reset_epoch(post.reset_epoch());
+        for i in 1000..2000i64 {
+            let _ = overflow.note_verified(i, "alpha", &format!("Bounded entry {i}"));
+        }
+        for i in 0..300 {
+            let _ = overflow.note_doc(&format!("crate_{i}"));
+        }
+        save_process_delivery(&state_dir, &bind_a, &db, &overflow).unwrap();
+        let bounded = load_process_delivery(&state_dir, &bind_a, &db).unwrap();
+        assert_eq!(bounded.shown_ids().count(), MAX_SHOWN_ENTRIES);
+        assert_eq!(bounded.shown_docs().count(), MAX_SHOWN_DOCS);
+
+        // Distinct project/cwd binding remains completely isolated.
+        assert!(load_process_delivery(&state_dir, &bind_b, &db).is_none());
+    }
+
+    #[test]
+    fn prune_stale_process_files_removes_stale_locks_and_preserves_active() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("memory-hook");
+        let cwd = root.path().join("repo-a");
+        fs::create_dir_all(&cwd).unwrap();
+        let db = root.path().join("memory.db");
+        fs::write(&db, "").unwrap();
+        crate::state::ensure_private_dir(&state_dir).unwrap();
+
+        let stale_time = SystemTime::now() - Duration::from_secs(25 * 60 * 60);
+
+        // 1. Stale json + lock pair (>24h) -> both pruned.
+        let stale_json = state_dir.join("proc-00000000000000000000000000000001.json");
+        let stale_lock = state_dir.join("proc-00000000000000000000000000000001.lock");
+        fs::write(&stale_json, "{}").unwrap();
+        fs::write(&stale_lock, "").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&stale_json)
+            .unwrap()
+            .set_modified(stale_time)
+            .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&stale_lock)
+            .unwrap()
+            .set_modified(stale_time)
+            .unwrap();
+
+        // 2. Orphaned stale lock (>24h, no .json) -> pruned.
+        let orphan_stale_lock = state_dir.join("proc-00000000000000000000000000000002.lock");
+        fs::write(&orphan_stale_lock, "").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&orphan_stale_lock)
+            .unwrap()
+            .set_modified(stale_time)
+            .unwrap();
+
+        // 3. Fresh orphaned lock -> NOT pruned.
+        let fresh_lock = state_dir.join("proc-00000000000000000000000000000003.lock");
+        fs::write(&fresh_lock, "").unwrap();
+
+        // 4. Stale-mtime lock currently held by an exclusive FileLock -> NOT pruned while locked.
+        let held_lock_path = state_dir.join("proc-00000000000000000000000000000004.lock");
+        let held_guard = lock_file_exclusive(&held_lock_path).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&held_lock_path)
+            .unwrap()
+            .set_modified(stale_time)
+            .unwrap();
+
+        // Save an active binding (triggers prune_stale_process_files).
+        let active = Binding::from_process(
+            ProcessIdentity {
+                pid: 4302,
+                start_time: 10_000_003,
+            },
+            "alpha",
+            &cwd,
+        )
+        .unwrap();
+        let mut active_d = Delivery::new_for_session(&active, &db, "sess-active").unwrap();
+        assert!(active_d.note_verified(1, "alpha", "Active memory."));
+        save_process_delivery(&state_dir, &active, &db, &active_d).unwrap();
+
+        let (active_stem, active_json, active_lock) = active.process_filenames(&db).unwrap();
+        assert!(state_dir.join(&active_json).exists());
+        assert!(state_dir.join(&active_lock).exists());
+        assert!(!stale_json.exists(), "stale proc json should be pruned");
+        assert!(!stale_lock.exists(), "stale proc lock should be pruned");
+        assert!(
+            !orphan_stale_lock.exists(),
+            "orphaned stale lock should be pruned"
+        );
+        assert!(fresh_lock.exists(), "fresh lock must not be pruned");
+        assert!(
+            held_lock_path.exists(),
+            "held lock must not be pruned even with old mtime"
+        );
+
+        // Once released, a subsequent prune cleans up the stale-mtime lock cleanly.
+        drop(held_guard);
+        prune_stale_process_files(&state_dir, &active_stem);
+        assert!(
+            !held_lock_path.exists(),
+            "released stale lock should be pruned"
+        );
     }
 }

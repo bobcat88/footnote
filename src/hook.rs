@@ -1367,7 +1367,21 @@ fn session_path(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("{}.json", safe_session_id(id)))
 }
 
+fn session_lock_path(path: &Path) -> PathBuf {
+    path.with_extension("lock")
+}
+
 pub(crate) fn load_shared_delivery(
+    db: &Path,
+    binding: &Binding,
+    project: Option<&str>,
+) -> Option<Delivery> {
+    let dir = crate::state::state_dir().ok()?.join("memory-hook");
+    load_shared_delivery_in(&dir, db, binding, project)
+}
+
+fn load_shared_delivery_in(
+    dir: &Path,
     db: &Path,
     binding: &Binding,
     project: Option<&str>,
@@ -1375,12 +1389,12 @@ pub(crate) fn load_shared_delivery(
     if project.is_some_and(|p| !binding.for_project(p)) {
         return None;
     }
-    let dir = crate::state::state_dir().ok()?.join("memory-hook");
     if binding.is_process() {
-        return crate::session_context::load_process_delivery(&dir, binding, db);
+        return crate::session_context::load_process_delivery(dir, binding, db);
     }
     let session = binding.session()?;
-    let path = session_path(&dir, session);
+    let path = session_path(dir, session);
+    let _lock = crate::session_context::lock_file_shared_if_exists(&session_lock_path(&path));
     let state: Session = serde_json::from_slice(&footnote_core::bounded_read(&path).ok()?).ok()?;
     state.delivery.filter(|d| d.matches(binding, db))
 }
@@ -1394,29 +1408,31 @@ pub(crate) fn record_mcp_shown(db: &Path, binding: &Binding, items: &[(i64, Stri
     let Ok(dir) = crate::state::state_dir().map(|s| s.join("memory-hook")) else {
         return;
     };
-    if crate::state::ensure_private_dir(&dir).is_err() {
+    record_mcp_shown_in(&dir, db, binding, items);
+}
+
+fn record_mcp_shown_in(dir: &Path, db: &Path, binding: &Binding, items: &[(i64, String, String)]) {
+    if items.is_empty() || crate::state::ensure_private_dir(dir).is_err() {
         return;
     }
     if binding.is_process() {
-        let Some(mut delivery) = crate::session_context::load_process_delivery(&dir, binding, db)
-            .or_else(|| Delivery::new(binding, db))
-        else {
-            return;
-        };
-        let mut changed = false;
-        for (id, scope, text) in items {
-            changed |= delivery.note_verified(*id, scope, text);
-        }
-        if changed {
-            let _ = crate::session_context::save_process_delivery(&dir, binding, db, &delivery);
-        }
+        let _ = crate::session_context::update_process_delivery(dir, binding, db, |delivery| {
+            let mut changed = false;
+            for (id, scope, text) in items {
+                changed |= delivery.note_verified(*id, scope, text);
+            }
+            changed
+        });
         return;
     }
     let Some(session) = binding.session() else {
         return;
     };
-    let path = session_path(&dir, session);
-    let mut st = load_session(&path);
+    let path = session_path(dir, session);
+    let Ok(_lock) = crate::session_context::lock_file_exclusive(&session_lock_path(&path)) else {
+        return;
+    };
+    let mut st = load_session_unlocked(&path);
     let mut delivery = match st.delivery.take() {
         Some(d) if d.matches(binding, db) => d,
         _ => match Delivery::new_for_session(binding, db, session) {
@@ -1435,16 +1451,18 @@ pub(crate) fn record_mcp_shown(db: &Path, binding: &Binding, items: &[(i64, Stri
     }
     st.delivery = Some(delivery);
     if changed {
-        let _ = save_session(&dir, &path, &st);
+        let _ = write_session_unlocked(dir, &path, &st);
     }
 }
 
 /// Synchronizes hook shown state with the shared session-context delivery store (either
 /// explicit `FOOTNOTE_CONTEXT_SESSION_FILE` or automatic parent-process join key).
 struct SharedDeliverySync {
-    bindings: Vec<Binding>,
-    delivery: Option<Delivery>,
+    bindings: Vec<(Binding, u64)>,
+    delta: Option<Delivery>,
     session: String,
+    reset: bool,
+    clear_delivery: bool,
 }
 
 impl SharedDeliverySync {
@@ -1457,25 +1475,36 @@ impl SharedDeliverySync {
         reset: bool,
     ) -> Self {
         let bindings = Binding::for_hook(&e.session, project, Path::new(&e.cwd));
-        let Some(primary) = bindings.first() else {
-            if reset || Binding::has_explicit_env() {
+        Self::open_with_bindings(dir, st, bindings, &e.session, db, reset)
+    }
+
+    fn open_with_bindings(
+        dir: &Path,
+        st: &mut Session,
+        raw_bindings: Vec<Binding>,
+        session: &str,
+        db: &Path,
+        reset: bool,
+    ) -> Self {
+        let Some(primary) = raw_bindings.first() else {
+            let clear_delivery = reset || Binding::has_explicit_env();
+            if clear_delivery {
                 st.delivery = None;
             }
             return Self {
-                bindings,
-                delivery: None,
-                session: e.session.clone(),
+                bindings: Vec::new(),
+                delta: None,
+                session: session.to_string(),
+                reset,
+                clear_delivery,
             };
         };
         if !primary.is_process() {
-            let delivery = if reset {
-                Delivery::new_for_session(primary, db, &e.session)
-            } else if st.delivery.as_ref().is_some_and(|d| d.matches(primary, db)) {
-                st.delivery.take()
-            } else {
-                Delivery::new_for_session(primary, db, &e.session)
-            };
-            if let Some(d) = &delivery {
+            let mut observed_epoch = 0;
+            if reset {
+                st.delivery = None;
+            } else if let Some(d) = st.delivery.as_ref().filter(|d| d.matches(primary, db)) {
+                observed_epoch = d.reset_epoch();
                 for id in d.shown_ids() {
                     if !st.shown.contains(&id) {
                         st.shown.push(id);
@@ -1487,71 +1516,165 @@ impl SharedDeliverySync {
                     }
                 }
             }
+            let delta = Delivery::new_for_session(primary, db, session);
             return Self {
-                bindings,
-                delivery,
-                session: e.session.clone(),
+                bindings: raw_bindings
+                    .into_iter()
+                    .map(|b| (b, observed_epoch))
+                    .collect(),
+                delta,
+                session: session.to_string(),
+                reset,
+                clear_delivery: false,
             };
         }
         // Process-bound fallback: merge any MCP/hook deliveries for this hook session.
-        let mut delivery = Delivery::new_for_session(primary, db, &e.session);
-        if !reset && let Some(active) = delivery.as_mut() {
-            for b in &bindings {
-                if let Some(existing) = crate::session_context::load_process_delivery(dir, b, db)
-                    && existing.belongs_to_hook_session(&e.session)
-                {
-                    active.merge_from(&existing);
-                    for id in existing.shown_ids() {
-                        if !st.shown.contains(&id) {
-                            st.shown.push(id);
-                        }
+        let mut bindings = Vec::with_capacity(raw_bindings.len());
+        for b in raw_bindings {
+            let existing = crate::session_context::load_process_delivery(dir, &b, db);
+            let observed_epoch = existing.as_ref().map_or(0, Delivery::reset_epoch);
+            if !reset
+                && let Some(existing) = existing
+                && existing.belongs_to_hook_session(session)
+            {
+                for id in existing.shown_ids() {
+                    if !st.shown.contains(&id) {
+                        st.shown.push(id);
                     }
-                    for site in existing.shown_docs() {
-                        if !st.docs_shown.iter().any(|s| s.eq_ignore_ascii_case(site)) {
-                            st.docs_shown.push(site.to_string());
-                        }
+                }
+                for site in existing.shown_docs() {
+                    if !st.docs_shown.iter().any(|s| s.eq_ignore_ascii_case(site)) {
+                        st.docs_shown.push(site.to_string());
                     }
-                    break;
                 }
             }
+            bindings.push((b, observed_epoch));
         }
+        let delta = Delivery::new_for_session(&bindings[0].0, db, session);
         Self {
             bindings,
-            delivery,
-            session: e.session.clone(),
+            delta,
+            session: session.to_string(),
+            reset,
+            clear_delivery: false,
         }
     }
 
     fn note(&mut self, hit: &Value, delivered: &str) {
-        if let Some(d) = self.delivery.as_mut() {
+        if let Some(d) = self.delta.as_mut() {
             d.note(hit, delivered);
         }
     }
 
     #[cfg(feature = "library")]
     fn note_doc(&mut self, site: &str) {
-        if let Some(d) = self.delivery.as_mut() {
+        if let Some(d) = self.delta.as_mut() {
             d.note_doc(site);
         }
     }
 
-    fn commit(self, dir: &Path, st: &mut Session, db: &Path) {
-        let Some(primary) = self.bindings.first() else {
-            return;
+    fn commit_and_save(self, dir: &Path, path: &Path, st: &mut Session, db: &Path) -> Result<()> {
+        let Some((primary, observed_epoch)) = self.bindings.first() else {
+            if self.clear_delivery {
+                let _lock = crate::session_context::lock_file_exclusive(&session_lock_path(path))?;
+                st.delivery = None;
+                return write_session_unlocked(dir, path, st);
+            }
+            return save_session_preserving_delivery(dir, path, st);
         };
         if !primary.is_process() {
-            st.delivery = self.delivery;
-            return;
-        }
-        let Some(master) = self.delivery else {
-            return;
-        };
-        for b in &self.bindings {
-            if let Some(mut copy) = Delivery::new_for_session(b, db, &self.session) {
-                copy.merge_from(&master);
-                copy.set_session(&self.session);
-                let _ = crate::session_context::save_process_delivery(dir, b, db, &copy);
+            let _lock = crate::session_context::lock_file_exclusive(&session_lock_path(path))?;
+            let mut disk = path.exists().then(|| load_session_unlocked(path));
+            if self.reset {
+                let next_epoch = disk
+                    .as_ref()
+                    .and_then(|s| s.delivery.as_ref())
+                    .filter(|d| d.matches(primary, db))
+                    .map_or(1, |d| d.reset_epoch().saturating_add(1));
+                st.delivery = self.delta.map(|mut d| {
+                    d.set_reset_epoch(next_epoch);
+                    d
+                });
+            } else {
+                let disk_delivery = disk
+                    .as_mut()
+                    .and_then(|s| s.delivery.take().filter(|d| d.matches(primary, db)));
+                match disk_delivery {
+                    Some(mut current) => {
+                        if *observed_epoch < current.reset_epoch() {
+                            if let Some(disk_st) = disk {
+                                st.shown = disk_st.shown;
+                                st.docs_shown = disk_st.docs_shown;
+                            }
+                            st.delivery = Some(current);
+                        } else {
+                            if let Some(delta) = &self.delta {
+                                current.merge_from(delta);
+                            }
+                            if let Some(disk_st) = disk {
+                                merge_session_shown_lists(st, &disk_st.shown, &disk_st.docs_shown);
+                            }
+                            merge_delivery_into_session(st, &current);
+                            st.delivery = Some(current);
+                        }
+                    }
+                    None => {
+                        if let Some(disk_st) = disk {
+                            merge_session_shown_lists(st, &disk_st.shown, &disk_st.docs_shown);
+                        }
+                        st.delivery = self.delta;
+                    }
+                }
             }
+            return write_session_unlocked(dir, path, st);
+        }
+
+        if let Some(delta) = &self.delta {
+            for (b, observed_epoch) in &self.bindings {
+                if let Some(mut copy) = Delivery::new_for_session(b, db, &self.session) {
+                    copy.merge_from(delta);
+                    copy.set_session(&self.session);
+                    if self.reset {
+                        let _ = crate::session_context::reset_process_delivery(dir, b, db, &copy);
+                    } else {
+                        copy.set_reset_epoch(*observed_epoch);
+                        let _ = crate::session_context::save_process_delivery(dir, b, db, &copy);
+                    }
+                }
+            }
+        }
+
+        let _lock = crate::session_context::lock_file_exclusive(&session_lock_path(path))?;
+        if !self.reset && path.exists() {
+            let disk = load_session_unlocked(path);
+            merge_session_shown_lists(st, &disk.shown, &disk.docs_shown);
+        }
+        write_session_unlocked(dir, path, st)
+    }
+}
+
+fn merge_session_shown_lists(st: &mut Session, shown: &[i64], docs_shown: &[String]) {
+    for &id in shown {
+        if !st.shown.contains(&id) {
+            st.shown.push(id);
+        }
+    }
+    for site in docs_shown {
+        if !st.docs_shown.iter().any(|s| s.eq_ignore_ascii_case(site)) {
+            st.docs_shown.push(site.clone());
+        }
+    }
+}
+
+fn merge_delivery_into_session(st: &mut Session, delivery: &Delivery) {
+    for id in delivery.shown_ids() {
+        if !st.shown.contains(&id) {
+            st.shown.push(id);
+        }
+    }
+    for site in delivery.shown_docs() {
+        if !st.docs_shown.iter().any(|s| s.eq_ignore_ascii_case(site)) {
+            st.docs_shown.push(site.to_string());
         }
     }
 }
@@ -3972,18 +4095,33 @@ fn is_non_personal_in_scope(m: &Value, project: &str) -> bool {
     scope != "personal" && (scope == "global" || scope == project_norm)
 }
 
-fn save_session(dir: &Path, path: &Path, st: &Session) -> Result<()> {
+fn write_session_unlocked(dir: &Path, path: &Path, st: &Session) -> Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
     serde_json::to_writer(&mut temp, st)?;
-    temp.persist(path)?;
-    Ok(())
+    crate::session_context::persist_temp(temp, path)
 }
 
-fn load_session(path: &Path) -> Session {
+fn save_session_preserving_delivery(dir: &Path, path: &Path, st: &mut Session) -> Result<()> {
+    let _lock = crate::session_context::lock_file_exclusive(&session_lock_path(path))?;
+    if path.exists() {
+        let disk = load_session_unlocked(path);
+        st.delivery = disk.delivery;
+        st.shown = disk.shown;
+        st.docs_shown = disk.docs_shown;
+    }
+    write_session_unlocked(dir, path, st)
+}
+
+fn load_session_unlocked(path: &Path) -> Session {
     fs::read(path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
+}
+
+fn load_session(path: &Path) -> Session {
+    let _lock = crate::session_context::lock_file_shared_if_exists(&session_lock_path(path));
+    load_session_unlocked(path)
 }
 
 fn merge_tool_context(e: &Event, lean_out: Option<Value>, text: String) -> Option<Value> {
@@ -4407,8 +4545,7 @@ fn handle_pre_tool_use(
                 }
                 sync.note_doc(site);
             }
-            sync.commit(&dir, &mut st, &db);
-            save_session(&dir, &path, &st)?;
+            sync.commit_and_save(&dir, &path, &mut st, &db)?;
         }
         note_recall_outcome(
             s,
@@ -4532,8 +4669,7 @@ fn handle_pre_tool_use(
             }
             sync.note(m, delivered);
         }
-        sync.commit(&dir, &mut st, &db);
-        save_session(&dir, &path, &st)?;
+        sync.commit_and_save(&dir, &path, &mut st, &db)?;
         note_recall_outcome(
             s,
             &dir,
@@ -4885,7 +5021,7 @@ fn handle_post_tool_branch_switch(
     if !switched {
         if st.branch_hash.is_none() {
             st.branch_hash = Some(current_hash);
-            save_session(&dir, &path, &st)?;
+            save_session_preserving_delivery(&dir, &path, &mut st)?;
         }
         return Ok(None);
     }
@@ -4903,7 +5039,7 @@ fn handle_post_tool_branch_switch(
         &st.shown,
     )?
     else {
-        save_session(&dir, &path, &st)?;
+        sync.commit_and_save(&dir, &path, &mut st, &db)?;
         return Ok(None);
     };
     let cue_budget = if s.turn_budget_chars > 0 {
@@ -4947,7 +5083,7 @@ fn handle_post_tool_branch_switch(
             Some("budget_full"),
             0,
         );
-        save_session(&dir, &path, &st)?;
+        sync.commit_and_save(&dir, &path, &mut st, &db)?;
         return Ok(None);
     }
     let hit_vals: Vec<Value> = allocated
@@ -4963,7 +5099,7 @@ fn handle_post_tool_branch_switch(
         }
         sync.note(m, delivered);
     }
-    sync.commit(&dir, &mut st, &db);
+    sync.commit_and_save(&dir, &path, &mut st, &db)?;
     note_recall_outcome(
         s,
         &dir,
@@ -4974,7 +5110,6 @@ fn handle_post_tool_branch_switch(
         Some("branch_switch"),
         hit_vals.len(),
     );
-    save_session(&dir, &path, &st)?;
     Ok(context(e, allocated.text))
 }
 
@@ -5129,8 +5264,7 @@ fn handle_post_tool_failure(
         }
         sync.note(m, delivered);
     }
-    sync.commit(&dir, &mut st, &db);
-    save_session(&dir, &path, &st)?;
+    sync.commit_and_save(&dir, &path, &mut st, &db)?;
     note_recall_outcome(
         s,
         &dir,
@@ -6007,12 +6141,10 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
         };
     }
     if let Some(sync) = sync {
-        sync.commit(&dir, &mut st, &db);
+        sync.commit_and_save(&dir, &path, &mut st, &db)?;
+    } else {
+        save_session_preserving_delivery(&dir, &path, &mut st)?;
     }
-    // The atomic replacement lets MCP read a complete snapshot while a hook runs.
-    let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
-    serde_json::to_writer(&mut temp, &st)?;
-    temp.persist(&path)?;
     Ok(out)
 }
 
@@ -9020,5 +9152,252 @@ mod tests {
             "dropped doc hint must not enter docs_shown: {:?}",
             st.docs_shown
         );
+    }
+
+    #[test]
+    fn concurrent_hook_and_mcp_delivery_commits_preserve_both_ids_and_respect_reset() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let dir = root.join("memory-hook");
+        let cwd = root.join("repo-conc");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&cwd).unwrap();
+        let db = root.join("memory.db");
+        fs::write(&db, "").unwrap();
+
+        // 1. Process-bound mode: concurrent SharedDeliverySync + record_mcp_shown_in preserve both IDs,
+        //    and SessionStart reset blocks stale pre-reset commits.
+        let proc_bind = Binding::from_process(
+            crate::session_context::ProcessIdentity {
+                pid: 4400,
+                start_time: 10_000_010,
+            },
+            "repo-conc",
+            &cwd,
+        )
+        .unwrap();
+        let proc_session = "proc-conc-unit";
+        let proc_session_path = session_path(&dir, proc_session);
+
+        let mut seed_st = Session::default();
+        let mut seed_sync = SharedDeliverySync::open_with_bindings(
+            &dir,
+            &mut seed_st,
+            vec![proc_bind.clone()],
+            proc_session,
+            &db,
+            true,
+        );
+        seed_sync.note(
+            &json!({"id": 100, "scope": "repo-conc", "text": "Seed memory 100"}),
+            "Seed memory 100",
+        );
+        seed_st.shown.push(100);
+        seed_sync
+            .commit_and_save(&dir, &proc_session_path, &mut seed_st, &db)
+            .unwrap();
+
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            let t_hook = s.spawn(|| {
+                let mut st = load_session(&proc_session_path);
+                let mut sync = SharedDeliverySync::open_with_bindings(
+                    &dir,
+                    &mut st,
+                    vec![proc_bind.clone()],
+                    proc_session,
+                    &db,
+                    false,
+                );
+                barrier.wait();
+                sync.note(
+                    &json!({"id": 101, "scope": "repo-conc", "text": "Hook memory 101"}),
+                    "Hook memory 101",
+                );
+                st.shown.push(101);
+                sync.commit_and_save(&dir, &proc_session_path, &mut st, &db)
+                    .unwrap();
+            });
+            let t_mcp = s.spawn(|| {
+                let _ = load_shared_delivery_in(&dir, &db, &proc_bind, Some("repo-conc")).unwrap();
+                barrier.wait();
+                record_mcp_shown_in(
+                    &dir,
+                    &db,
+                    &proc_bind,
+                    &[(102, "repo-conc".to_string(), "MCP memory 102".to_string())],
+                );
+            });
+            t_hook.join().unwrap();
+            t_mcp.join().unwrap();
+        });
+
+        let merged = load_shared_delivery_in(&dir, &db, &proc_bind, Some("repo-conc")).unwrap();
+        assert_eq!(merged.shown_ids().collect::<Vec<_>>(), vec![100, 101, 102]);
+
+        // Pre-reset writer opens before SessionStart, resets happen, then stale writer commits.
+        let mut stale_proc_st = load_session(&proc_session_path);
+        let mut stale_proc_sync = SharedDeliverySync::open_with_bindings(
+            &dir,
+            &mut stale_proc_st,
+            vec![proc_bind.clone()],
+            proc_session,
+            &db,
+            false,
+        );
+        let mut reset_proc_st = load_session(&proc_session_path);
+        let mut reset_proc_sync = SharedDeliverySync::open_with_bindings(
+            &dir,
+            &mut reset_proc_st,
+            vec![proc_bind.clone()],
+            proc_session,
+            &db,
+            true,
+        );
+        reset_proc_st.shown.clear();
+        reset_proc_st.docs_shown.clear();
+        reset_proc_sync.note(
+            &json!({"id": 103, "scope": "repo-conc", "text": "Reset pack 103"}),
+            "Reset pack 103",
+        );
+        reset_proc_st.shown.push(103);
+        reset_proc_sync
+            .commit_and_save(&dir, &proc_session_path, &mut reset_proc_st, &db)
+            .unwrap();
+
+        stale_proc_sync.note(
+            &json!({"id": 104, "scope": "repo-conc", "text": "Stale memory 104"}),
+            "Stale memory 104",
+        );
+        stale_proc_sync
+            .commit_and_save(&dir, &proc_session_path, &mut stale_proc_st, &db)
+            .unwrap();
+        let post_reset = load_shared_delivery_in(&dir, &db, &proc_bind, Some("repo-conc")).unwrap();
+        assert_eq!(post_reset.shown_ids().collect::<Vec<_>>(), vec![103]);
+
+        // 2. SessionFile mode: concurrent SharedDeliverySync + record_mcp_shown_in preserve both IDs,
+        //    and SessionStart reset blocks stale pre-reset writers.
+        let sess_id = "019a9d4e-918b-7000-a027-38fe53eec999";
+        let file_path = root.join("session-binding.json");
+        fs::write(
+            &file_path,
+            json!({"session": sess_id, "project": "repo-conc", "cwd": cwd}).to_string(),
+        )
+        .unwrap();
+        let file_bind = serde_json::from_value::<Binding>(json!({
+            "kind": "session_file",
+            "session": sess_id,
+            "project": "repo-conc",
+            "cwd": cwd
+        }))
+        .unwrap()
+        .validate()
+        .unwrap();
+        let sess_json_path = session_path(&dir, sess_id);
+
+        let mut sf_seed_st = Session::default();
+        let mut sf_seed_sync = SharedDeliverySync::open_with_bindings(
+            &dir,
+            &mut sf_seed_st,
+            vec![file_bind.clone()],
+            sess_id,
+            &db,
+            true,
+        );
+        sf_seed_sync.note(
+            &json!({"id": 200, "scope": "repo-conc", "text": "SF Seed 200"}),
+            "SF Seed 200",
+        );
+        sf_seed_st.shown.push(200);
+        sf_seed_sync
+            .commit_and_save(&dir, &sess_json_path, &mut sf_seed_st, &db)
+            .unwrap();
+
+        let sf_barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            let t_hook = s.spawn(|| {
+                let mut st = load_session(&sess_json_path);
+                let mut sync = SharedDeliverySync::open_with_bindings(
+                    &dir,
+                    &mut st,
+                    vec![file_bind.clone()],
+                    sess_id,
+                    &db,
+                    false,
+                );
+                sf_barrier.wait();
+                sync.note(
+                    &json!({"id": 201, "scope": "repo-conc", "text": "SF Hook 201"}),
+                    "SF Hook 201",
+                );
+                st.shown.push(201);
+                sync.commit_and_save(&dir, &sess_json_path, &mut st, &db)
+                    .unwrap();
+            });
+            let t_mcp = s.spawn(|| {
+                let _ = load_shared_delivery_in(&dir, &db, &file_bind, Some("repo-conc")).unwrap();
+                sf_barrier.wait();
+                record_mcp_shown_in(
+                    &dir,
+                    &db,
+                    &file_bind,
+                    &[(202, "repo-conc".to_string(), "SF MCP 202".to_string())],
+                );
+            });
+            t_hook.join().unwrap();
+            t_mcp.join().unwrap();
+        });
+
+        let sf_merged = load_shared_delivery_in(&dir, &db, &file_bind, Some("repo-conc")).unwrap();
+        assert_eq!(
+            sf_merged.shown_ids().collect::<Vec<_>>(),
+            vec![200, 201, 202]
+        );
+        let sf_state = load_session(&sess_json_path);
+        assert!(sf_state.shown.contains(&200));
+        assert!(sf_state.shown.contains(&201));
+        assert!(sf_state.shown.contains(&202));
+
+        // Stale SessionFile pre-reset writer cannot resurrect cleared entries after SessionStart.
+        let mut sf_stale_st = load_session(&sess_json_path);
+        let mut sf_stale_sync = SharedDeliverySync::open_with_bindings(
+            &dir,
+            &mut sf_stale_st,
+            vec![file_bind.clone()],
+            sess_id,
+            &db,
+            false,
+        );
+        let mut sf_reset_st = load_session(&sess_json_path);
+        let mut sf_reset_sync = SharedDeliverySync::open_with_bindings(
+            &dir,
+            &mut sf_reset_st,
+            vec![file_bind.clone()],
+            sess_id,
+            &db,
+            true,
+        );
+        sf_reset_st.shown.clear();
+        sf_reset_st.docs_shown.clear();
+        sf_reset_sync.note(
+            &json!({"id": 203, "scope": "repo-conc", "text": "SF Reset 203"}),
+            "SF Reset 203",
+        );
+        sf_reset_st.shown.push(203);
+        sf_reset_sync
+            .commit_and_save(&dir, &sess_json_path, &mut sf_reset_st, &db)
+            .unwrap();
+
+        sf_stale_sync.note(
+            &json!({"id": 204, "scope": "repo-conc", "text": "SF Stale 204"}),
+            "SF Stale 204",
+        );
+        sf_stale_sync
+            .commit_and_save(&dir, &sess_json_path, &mut sf_stale_st, &db)
+            .unwrap();
+
+        let sf_post = load_shared_delivery_in(&dir, &db, &file_bind, Some("repo-conc")).unwrap();
+        assert_eq!(sf_post.shown_ids().collect::<Vec<_>>(), vec![203]);
+        assert_eq!(load_session(&sess_json_path).shown, vec![203]);
     }
 }
