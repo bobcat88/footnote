@@ -96,7 +96,7 @@ docker compose up -d              # builds the image, installs the models, start
 bash scripts/docker-agents.sh     # Windows: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\docker-agents.ps1
 ```
 
-Or build and run it as a Linux program inside WSL 2, with your repositories copied onto WSL's own disk: **[WSL.md](WSL.md)**.
+Or run it as a Linux program inside WSL 2 for your agents on Windows, one command from PowerShell (`scripts\wsl-agents.ps1`), fastest when your repositories live on WSL's own disk: **[WSL.md](WSL.md)**.
 
 ---
 
