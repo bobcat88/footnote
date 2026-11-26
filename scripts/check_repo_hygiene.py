@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import posixpath
 import re
 import subprocess
 import sys
+import urllib.parse
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -46,6 +48,10 @@ DEFAULT_BENCH_BUDGET = 15
 RAW_DATA_RE = re.compile(r"\.(?:jsonl|gz)$", re.IGNORECASE)
 DATED_EXPERIMENT_LOG_RE = re.compile(r".+-202[0-9]-\d{2}-\d{2}(?:-[A-Za-z0-9]+)?\.md$")
 ONE_OFF_SCRIPT_RE = re.compile(r".+_(?:trial|replay)\.py$")
+FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
+INLINE_LINK_RE = re.compile(r"!?\[[^\[\]]*\]\(([^)\r\n]+)\)")
+REF_DEF_RE = re.compile(r"^[ \t]{0,3}\[[^\]]+\]:[ \t]*(.+)$")
+URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 
 
 @dataclass
@@ -60,6 +66,7 @@ class HygieneReport:
     dated_experiment_logs: list[str] = field(default_factory=list)
     one_off_scripts: list[str] = field(default_factory=list)
     internal_docs_files: list[str] = field(default_factory=list)
+    broken_doc_links: list[str] = field(default_factory=list)
 
     @property
     def violation_files(self) -> set[str]:
@@ -80,6 +87,7 @@ class HygieneReport:
             or self.dated_experiment_logs
             or self.one_off_scripts
             or self.internal_docs_files
+            or self.broken_doc_links
         )
 
     @property
@@ -107,6 +115,7 @@ class HygieneReport:
                 "dated_experiment_logs": self.dated_experiment_logs,
                 "one_off_scripts": self.one_off_scripts,
                 "internal_docs_files": self.internal_docs_files,
+                "broken_doc_links": self.broken_doc_links,
             },
             "violation_counts": {
                 "disallowed_top_level": len(self.disallowed_top_level),
@@ -115,6 +124,7 @@ class HygieneReport:
                 "dated_experiment_logs": len(self.dated_experiment_logs),
                 "one_off_scripts": len(self.one_off_scripts),
                 "internal_docs_files": len(self.internal_docs_files),
+                "broken_doc_links": len(self.broken_doc_links),
             },
             "target_cleanup_delta": self.target_cleanup_delta,
             "has_violations": self.has_violations,
@@ -132,10 +142,141 @@ def git_ls_files(root: Path = ROOT) -> list[str]:
     return [line.strip().replace("\\", "/") for line in proc.stdout.splitlines() if line.strip()]
 
 
+def _strip_inline_code(line: str) -> str:
+    """Remove CommonMark inline code spans while keeping unmatched backticks."""
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        if line[i] != "`":
+            out.append(line[i])
+            i += 1
+            continue
+        tick_len = 0
+        while i + tick_len < n and line[i + tick_len] == "`":
+            tick_len += 1
+        j = i + tick_len
+        matched_end = -1
+        while j < n:
+            if line[j] != "`":
+                j += 1
+                continue
+            close_len = 0
+            while j + close_len < n and line[j + close_len] == "`":
+                close_len += 1
+            if close_len == tick_len:
+                matched_end = j + close_len
+                break
+            j += close_len
+        if matched_end != -1:
+            i = matched_end
+        else:
+            out.append(line[i : i + tick_len])
+            i += tick_len
+    return "".join(out)
+
+
+def _parse_link_destination(raw: str) -> str:
+    """Extract the link destination from an inline target or reference definition."""
+    s = raw.strip()
+    if not s:
+        return ""
+    if s.startswith("<"):
+        end = s.find(">")
+        if end != -1:
+            return s[1:end].strip()
+    return s.split(None, 1)[0]
+
+
+def _iter_markdown_links(text: str) -> list[tuple[int, str]]:
+    """Return (line_number, destination) for non-code Markdown links."""
+    links: list[tuple[int, str]] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if in_fence:
+            if re.match(rf"^[ \t]*{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line):
+                in_fence = False
+            continue
+
+        fm = FENCE_RE.match(line)
+        if fm:
+            fence = fm.group(1)
+            if fence[0] == "~" or "`" not in line[fm.end() :]:
+                in_fence = True
+                fence_char = fence[0]
+                fence_len = len(fence)
+                continue
+
+        cleaned = _strip_inline_code(line)
+        for m in INLINE_LINK_RE.finditer(cleaned):
+            dest = _parse_link_destination(m.group(1))
+            if dest:
+                links.append((lineno, dest))
+        rm = REF_DEF_RE.match(cleaned)
+        if rm:
+            dest = _parse_link_destination(rm.group(1))
+            if dest:
+                links.append((lineno, dest))
+
+    return links
+
+
+def find_broken_doc_links(files: list[str], root: Path = ROOT) -> list[str]:
+    """Validate that relative Markdown links in tracked docs/**/*.md resolve to tracked paths."""
+    tracked_files = {f.replace("\\", "/") for f in files}
+    tracked_dirs: set[str] = set()
+    if tracked_files:
+        tracked_dirs.add(".")
+    for path in tracked_files:
+        parts = path.split("/")
+        for idx in range(1, len(parts)):
+            tracked_dirs.add("/".join(parts[:idx]))
+
+    broken: list[str] = []
+    doc_files = sorted(f for f in tracked_files if f.startswith("docs/") and f.endswith(".md"))
+    for doc_path in doc_files:
+        full_path = root / doc_path
+        if not full_path.is_file():
+            continue
+        text = full_path.read_text(encoding="utf-8")
+        doc_dir = posixpath.dirname(doc_path)
+        for lineno, raw_target in _iter_markdown_links(text):
+            if (
+                not raw_target
+                or raw_target.startswith("#")
+                or raw_target.startswith("//")
+                or URL_SCHEME_RE.match(raw_target)
+            ):
+                continue
+            target_no_frag = raw_target.split("#", 1)[0].split("?", 1)[0]
+            target_path = urllib.parse.unquote(target_no_frag)
+            if not target_path:
+                continue
+            is_dir_link = target_path.endswith("/")
+            if target_path.startswith("/"):
+                resolved = posixpath.normpath(target_path.lstrip("/"))
+            else:
+                resolved = posixpath.normpath(posixpath.join(doc_dir, target_path))
+            if resolved == ".." or resolved.startswith("../"):
+                broken.append(f"{doc_path}:{lineno} -> {raw_target} (resolved: {resolved})")
+                continue
+            if is_dir_link:
+                valid = resolved in tracked_dirs
+            else:
+                valid = resolved in tracked_files or resolved in tracked_dirs
+            if not valid:
+                broken.append(f"{doc_path}:{lineno} -> {raw_target} (resolved: {resolved})")
+    return broken
+
+
 def analyze_files(
     files: list[str],
     bench_budget: int = DEFAULT_BENCH_BUDGET,
     allowed_top_level: frozenset[str] = ALLOWED_TOP_LEVEL_DIRS,
+    root: Path | None = None,
 ) -> HygieneReport:
     counts: Counter[str] = Counter()
     disallowed_top_level: list[str] = []
@@ -171,6 +312,7 @@ def analyze_files(
 
     bench_count = counts.get("bench", 0)
     bench_over_budget = max(0, bench_count - bench_budget)
+    broken_doc_links = find_broken_doc_links(files, root=root) if root is not None else []
 
     ordered_counts = dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
 
@@ -185,6 +327,7 @@ def analyze_files(
         dated_experiment_logs=dated_experiment_logs,
         one_off_scripts=one_off_scripts,
         internal_docs_files=internal_docs_files,
+        broken_doc_links=broken_doc_links,
     )
 
 
@@ -222,6 +365,9 @@ def format_report(report: HygieneReport, max_samples: int = 10) -> str:
     lines.append(
         f"  - Internal docs/research|roadmap: {len(report.internal_docs_files)}"
     )
+    lines.append(
+        f"  - Broken relative docs links   : {len(report.broken_doc_links)}"
+    )
 
     def _emit_section(title: str, items: list[str]) -> None:
         if not items:
@@ -238,13 +384,19 @@ def format_report(report: HygieneReport, max_samples: int = 10) -> str:
     _emit_section("Dated experiment logs (*-202x-*.md in bench/ or docs/)", report.dated_experiment_logs)
     _emit_section("One-off scripts (*_trial.py / *_replay.py in bench/ or docs/)", report.one_off_scripts)
     _emit_section("Internal docs (docs/research/ and docs/roadmap/)", report.internal_docs_files)
+    _emit_section("Broken relative links in docs/**/*.md", report.broken_doc_links)
 
     lines.append("")
     if report.has_violations:
-        lines.append(
-            f"Target cleanup delta to pass --strict: {report.target_cleanup_delta} files "
-            f"(projected tracked total: {report.total_files - report.target_cleanup_delta})"
-        )
+        if report.target_cleanup_delta > 0:
+            lines.append(
+                f"Target cleanup delta to pass --strict: {report.target_cleanup_delta} files "
+                f"(projected tracked total: {report.total_files - report.target_cleanup_delta})"
+            )
+        if report.broken_doc_links:
+            lines.append(
+                f"Broken doc links to repair to pass --strict: {len(report.broken_doc_links)}"
+            )
     else:
         lines.append("Status: CLEAN (0 violations; passes --strict).")
 
@@ -295,7 +447,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--bench-budget must be >= 0")
 
     files = git_ls_files(ROOT)
-    report = analyze_files(files, bench_budget=args.bench_budget)
+    report = analyze_files(files, bench_budget=args.bench_budget, root=ROOT)
 
     if args.as_json:
         print(json.dumps(report.to_dict(), indent=2))
