@@ -268,18 +268,22 @@ pub fn install(state: &Path, source: &str, trust: &[String]) -> Result<Value> {
     r
 }
 
-/// The existing HTTP client settings (system roots, as in models.rs), with a size cap on the body.
-fn fetch(url: &str, to: &Path) -> Result<()> {
+/// HTTP client settings for bundle downloads (rustls with OS roots, as in models.rs).
+fn fetch_config() -> ureq::config::Config {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    ureq::Agent::config_builder()
         .tls_config(
             TlsConfig::builder()
-                .provider(TlsProvider::NativeTls)
+                .provider(TlsProvider::Rustls)
                 .root_certs(RootCerts::PlatformVerifier)
                 .build(),
         )
         .build()
-        .into();
+}
+
+/// The existing HTTP client settings (rustls with system roots, as in models.rs), with a size cap on the body.
+fn fetch(url: &str, to: &Path) -> Result<()> {
+    let agent: ureq::Agent = fetch_config().into();
     let mut body = agent
         .get(url)
         .call()
@@ -448,5 +452,16 @@ mod tests {
         assert!(!models_differ("a,b", &[m("b"), m("a")]));
         assert!(models_differ("a,b", &[m("a")]));
         assert!(models_differ("a", &[]));
+    }
+
+    #[test]
+    fn bundle_http_client_uses_rustls_with_platform_verifier() {
+        let cfg = fetch_config();
+        assert_eq!(cfg.tls_config().provider(), ureq::tls::TlsProvider::Rustls);
+        assert!(matches!(
+            cfg.tls_config().root_certs(),
+            ureq::tls::RootCerts::PlatformVerifier
+        ));
+        let _agent: ureq::Agent = cfg.into();
     }
 }

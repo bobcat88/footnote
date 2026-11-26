@@ -238,17 +238,20 @@ pub fn list(state: &Path) -> Result<Value> {
     )
 }
 
-pub(crate) fn agent() -> ureq::Agent {
+fn agent_config() -> ureq::config::Config {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
     ureq::Agent::config_builder()
         .tls_config(
             TlsConfig::builder()
-                .provider(TlsProvider::NativeTls)
-                .root_certs(RootCerts::PlatformVerifier) // system roots, so company TLS proxies work (as in crawl.rs)
+                .provider(TlsProvider::Rustls)
+                .root_certs(RootCerts::PlatformVerifier) // OS roots via rustls-platform-verifier, so company TLS proxies work (as in crawl.rs)
                 .build(),
         )
         .build()
-        .into()
+}
+
+pub(crate) fn agent() -> ureq::Agent {
+    agent_config().into()
 }
 
 /// Stream `url` into `to`, reporting bytes against the size the server announces.
@@ -1162,5 +1165,16 @@ mod tests {
                 .iter()
                 .any(|m| m["name"] == "jina-v5-nano" && m["commercial_ok"] == false)
         );
+    }
+
+    #[test]
+    fn model_http_client_uses_rustls_with_platform_verifier() {
+        let cfg = super::agent_config();
+        assert_eq!(cfg.tls_config().provider(), ureq::tls::TlsProvider::Rustls);
+        assert!(matches!(
+            cfg.tls_config().root_certs(),
+            ureq::tls::RootCerts::PlatformVerifier
+        ));
+        let _agent = super::agent();
     }
 }
