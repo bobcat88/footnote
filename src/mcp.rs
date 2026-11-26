@@ -1167,6 +1167,10 @@ fn dispatch(
                 "symbol",
             )?;
             let target = optional_text(args, "target", 300)?;
+            let base = base_ref_arg(args)?;
+            if op != "impact" && base.is_some() {
+                bail!("`base` is only supported for op=impact");
+            }
             let need = |what: &str| {
                 target
                     .as_deref()
@@ -1217,12 +1221,21 @@ fn dispatch(
                         limit: number("limit", 100, 30)?,
                         ..footnote_code::ReadOptions::default()
                     };
-                    let (v, stats) = footnote_code::graph_read(
+                    let (mut v, mut stats) = footnote_code::graph_read(
                         &app::code_db(&root)?,
                         &root,
                         need("a symbol, file path, or path:start-end slice")?,
                         opts,
                     )?;
+                    if let Some((query, files)) = read_related_target(&v) {
+                        let related = crate::find::related(&query, &files, 3);
+                        attach_bounded_related(&mut v, related, MAX_RESPONSE);
+                        if v.get("related").is_some()
+                            && let Ok(bytes) = serde_json::to_vec(&v)
+                        {
+                            stats.returned_bytes = bytes.len();
+                        }
+                    }
                     log_lean_code(&stats);
                     Ok(v)
                 }
@@ -1244,12 +1257,23 @@ fn dispatch(
                     50,
                 ),
                 // The callers up to `depth` levels, the tests reached and the anchored memories, before a change.
-                "impact" => app::code_impact(
-                    &root,
-                    need("a symbol name")?,
-                    number("depth", 6, 3)?,
-                    number("limit", 100, 30)?,
-                ),
+                // When `target` is omitted or `"diff"`, analyze the git diff against `base` (or working tree vs HEAD).
+                "impact" => {
+                    let depth = number("depth", 6, 3)?;
+                    let limit = number("limit", 100, 30)?;
+                    match target.as_deref() {
+                        None | Some("diff") => {
+                            app::code_impact_diff(&root, base.as_deref(), depth, limit)
+                        }
+                        Some(sym) => {
+                            ensure!(
+                                base.is_none(),
+                                "`base` applies only to diff impact (omit `target` or set `target=\"diff\"`)"
+                            );
+                            app::code_impact(&root, sym, depth, limit)
+                        }
+                    }
+                }
                 _ => {
                     let view = match (args["body"] == true, args["targeted"] == true) {
                         (true, true) => bail!("use only one of `body` and `targeted`"),
@@ -1343,6 +1367,137 @@ fn known_project(state: &std::path::Path, root: &std::path::Path) -> bool {
         abs.ancestors()
             .any(|dir| app::code_db(dir).is_ok_and(|db| db.is_file()))
     })
+}
+
+/// Parse and validate an optional git base ref/range for `footnote_code(op="impact")`.
+/// Control characters are checked on the raw input before trimming, and leading `-` flags are refused.
+#[cfg(feature = "code")]
+fn base_ref_arg(args: &Value) -> Result<Option<String>> {
+    match args.get("base") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            if raw.chars().any(char::is_control) {
+                bail!("invalid git diff base ref {raw:?}");
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            if trimmed.chars().count() > MAX_FILTER {
+                bail!("`base` exceeds {MAX_FILTER} characters");
+            }
+            if trimmed.starts_with('-') {
+                bail!("invalid git diff base ref {trimmed:?}");
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+        Some(_) => bail!("`base` must be a string"),
+    }
+}
+
+#[cfg(feature = "code")]
+fn file_stem_or_path(path: &str) -> String {
+    Path::new(path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(path)
+        .to_string()
+}
+
+/// Derive `(query_name, anchor_files)` for `crate::find::related` from a `footnote_code(op="read")` payload.
+/// Returns `None` for fallback or unresolvable responses so empty/noisy context is never attached.
+#[cfg(feature = "code")]
+fn read_related_target(v: &Value) -> Option<(String, Vec<String>)> {
+    match v["mode"].as_str()? {
+        "symbol" => {
+            let symbols = v["symbols"].as_array()?;
+            let query_name = symbols
+                .iter()
+                .filter_map(|s| s["name"].as_str().map(str::trim))
+                .find(|s| !s.is_empty())?;
+            let mut files = Vec::new();
+            for s in symbols {
+                if let Some(p) = s["path"].as_str().map(str::trim).filter(|p| !p.is_empty())
+                    && !files.iter().any(|existing| existing == p)
+                {
+                    files.push(p.to_string());
+                }
+            }
+            Some((query_name.to_string(), files))
+        }
+        "slice" => {
+            let path = v["path"]
+                .as_str()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())?;
+            let mut enclosing_names = Vec::new();
+            for s in v["enclosing_symbols"].as_array().into_iter().flatten() {
+                if let Some(n) = s["name"].as_str().map(str::trim).filter(|n| !n.is_empty())
+                    && !enclosing_names.iter().any(|existing| existing == n)
+                {
+                    enclosing_names.push(n.to_string());
+                }
+            }
+            let mut files = vec![path.to_string()];
+            let query_name = if let Some(first) = enclosing_names.first() {
+                for extra in enclosing_names.iter().skip(1).take(4) {
+                    if !files.iter().any(|existing| existing == extra) {
+                        files.push(extra.clone());
+                    }
+                }
+                first.clone()
+            } else {
+                file_stem_or_path(path)
+            };
+            Some((query_name, files))
+        }
+        "outline_first" | "file_slice" => {
+            let path = v["path"]
+                .as_str()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())?;
+            Some((file_stem_or_path(path), vec![path.to_string()]))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(feature = "code")]
+fn related_has_hits(related: &Value) -> bool {
+    related["memory"].as_array().is_some_and(|a| !a.is_empty())
+        || related["library"].as_array().is_some_and(|a| !a.is_empty())
+}
+
+/// Attach non-empty `related` context to `v` while trimming `library` then `memory` hits if needed
+/// so the serialized response stays within `max_bytes` (`MAX_RESPONSE`).
+#[cfg(feature = "code")]
+fn attach_bounded_related(v: &mut Value, mut related: Value, max_bytes: usize) {
+    if !related.is_object() || !related_has_hits(&related) {
+        return;
+    }
+    let Some(obj) = v.as_object_mut() else {
+        return;
+    };
+    loop {
+        obj.insert("related".into(), related.clone());
+        if serde_json::to_vec(obj).is_ok_and(|b| b.len() <= max_bytes) {
+            return;
+        }
+        let popped = related["library"]
+            .as_array_mut()
+            .and_then(Vec::pop)
+            .is_some()
+            || related["memory"]
+                .as_array_mut()
+                .and_then(Vec::pop)
+                .is_some();
+        if !popped || !related_has_hits(&related) {
+            obj.remove("related");
+            return;
+        }
+    }
 }
 
 /// Whether `db` points at the configured per-user memory database (even before first write).
@@ -3085,12 +3240,13 @@ fn tool_definitions() -> Value {
     if let Some(list) = tools.as_array_mut() {
         list.push(json!({
             "name": "footnote_code",
-            "description": "Read-only code graph. op: read (symbol body+callers+callees, large-file outline, or path:a-b), symbol, impact, outline, unresolved, map (blocks), io (files/config/env/tables/routes), stack, frame.",
+            "description": "Read-only code graph. op: read (symbol body+callers+callees+related, large-file outline, or path:a-b), symbol, impact (symbol or git diff when target omitted/\"diff\"), outline, unresolved, map (blocks), io (files/config/env/tables/routes), stack, frame.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "op": {"type": "string", "enum": ["symbol", "read", "impact", "outline", "unresolved", "map", "io", "stack", "frame"], "default": "symbol"},
-                    "target": {"type": "string", "description": "Symbol, file, path:a-b slice, or block."},
+                    "target": {"type": "string", "description": "Symbol, file, path:a-b slice, block, or \"diff\" for op=impact."},
+                    "base": {"type": "string", "description": "Git base ref/range for op=impact diff (default working tree vs HEAD)."},
                     "body": {"type": "boolean", "description": "Include guarded def source (<=150 lines)."},
                     "targeted": {"type": "boolean", "description": "Definition previews and cross-file links for op=symbol. Separate from body."},
                     "depth": {"type": "integer", "description": "map 1-5, impact 1-6"},
@@ -3382,5 +3538,138 @@ mod tests {
         assert_eq!(links["blocks"], json!(["crates/code", "."]));
         assert_eq!(links["issues"], json!(["#61"]));
         assert_eq!(links["symbols"], json!(["extract_text_anchors"]));
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn base_ref_arg_validates_refs_and_rejects_flags_or_control_chars() {
+        assert_eq!(base_ref_arg(&json!({})).unwrap(), None);
+        assert_eq!(base_ref_arg(&json!({"base": null})).unwrap(), None);
+        assert_eq!(base_ref_arg(&json!({"base": ""})).unwrap(), None);
+        assert_eq!(base_ref_arg(&json!({"base": "   "})).unwrap(), None);
+        assert_eq!(
+            base_ref_arg(&json!({"base": "  HEAD~1  "})).unwrap(),
+            Some("HEAD~1".to_string())
+        );
+        assert_eq!(
+            base_ref_arg(&json!({"base": "main..HEAD"})).unwrap(),
+            Some("main..HEAD".to_string())
+        );
+        for bad in [
+            json!({"base": "--stat"}),
+            json!({"base": " -u"}),
+            json!({"base": "HEAD\n"}),
+            json!({"base": "\n"}),
+            json!({"base": "HEAD\0"}),
+            json!({"base": "\x1b"}),
+            json!({"base": "a".repeat(MAX_FILTER + 1)}),
+            json!({"base": 123}),
+        ] {
+            assert!(base_ref_arg(&bad).is_err(), "expected error for {bad}");
+        }
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn read_related_target_derives_query_for_symbol_slice_file_and_skips_fallback() {
+        let sym = json!({
+            "mode": "symbol",
+            "symbols": [
+                {"name": "validate", "path": "src/billing.rs"},
+                {"name": "validate", "path": "src/billing.rs"}
+            ]
+        });
+        assert_eq!(
+            read_related_target(&sym),
+            Some(("validate".to_string(), vec!["src/billing.rs".to_string()]))
+        );
+
+        let slice_with_syms = json!({
+            "mode": "slice",
+            "path": "src/billing.rs",
+            "enclosing_symbols": [
+                {"name": "compute_fee"},
+                {"name": "round_cents"},
+                {"name": "compute_fee"}
+            ]
+        });
+        assert_eq!(
+            read_related_target(&slice_with_syms),
+            Some((
+                "compute_fee".to_string(),
+                vec!["src/billing.rs".to_string(), "round_cents".to_string()]
+            ))
+        );
+
+        let slice_no_syms = json!({
+            "mode": "slice",
+            "path": "src/billing.rs",
+            "enclosing_symbols": []
+        });
+        assert_eq!(
+            read_related_target(&slice_no_syms),
+            Some(("billing".to_string(), vec!["src/billing.rs".to_string()]))
+        );
+
+        let outline = json!({"mode": "outline_first", "path": "src/billing.rs"});
+        assert_eq!(
+            read_related_target(&outline),
+            Some(("billing".to_string(), vec!["src/billing.rs".to_string()]))
+        );
+
+        let small = json!({"mode": "file_slice", "path": "src/tiny.rs"});
+        assert_eq!(
+            read_related_target(&small),
+            Some(("tiny".to_string(), vec!["src/tiny.rs".to_string()]))
+        );
+
+        let fallback = json!({"mode": "fallback", "indexed": false, "path": "missing.rs"});
+        assert_eq!(read_related_target(&fallback), None);
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn attach_bounded_related_omits_empty_and_trims_to_budget() {
+        let mut base = json!({"mode": "symbol", "symbols": [{"name": "f"}]});
+        attach_bounded_related(
+            &mut base,
+            json!({"memory": [], "library": []}),
+            MAX_RESPONSE,
+        );
+        assert!(base.get("related").is_none());
+
+        let rich = json!({
+            "memory": [
+                {"id": 1, "text": "first memory", "match": "anchor"},
+                {"id": 2, "text": "second memory", "match": "text"}
+            ],
+            "library": [
+                {"path": "docs/a.md", "line": 1, "heading": "A", "text": "doc hit one"},
+                {"path": "docs/b.md", "line": 2, "heading": "B", "text": "doc hit two"}
+            ]
+        });
+        let mut fits = base.clone();
+        attach_bounded_related(&mut fits, rich.clone(), MAX_RESPONSE);
+        assert_eq!(fits["related"], rich);
+
+        // Tight budget drops library hits first before dropping memory hits.
+        let one_mem = json!({
+            "mode": "symbol",
+            "symbols": [{"name": "f"}],
+            "related": {"memory": [{"id": 1, "text": "first memory", "match": "anchor"}], "library": []}
+        });
+        let tight_budget = serde_json::to_vec(&one_mem).unwrap().len();
+        let mut tight = base.clone();
+        attach_bounded_related(&mut tight, rich.clone(), tight_budget);
+        assert_eq!(tight["related"]["memory"].as_array().unwrap().len(), 1);
+        assert_eq!(tight["related"]["library"].as_array().unwrap().len(), 0);
+        assert!(serde_json::to_vec(&tight).unwrap().len() <= tight_budget);
+
+        // If even one entry exceeds budget, `"related"` is omitted rather than busting the cap.
+        let tiny_budget = serde_json::to_vec(&base).unwrap().len() + 5;
+        let mut tiny = base.clone();
+        attach_bounded_related(&mut tiny, rich, tiny_budget);
+        assert!(tiny.get("related").is_none());
+        assert!(serde_json::to_vec(&tiny).unwrap().len() <= tiny_budget);
     }
 }

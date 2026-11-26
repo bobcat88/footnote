@@ -825,6 +825,9 @@ pub fn find(query: &str, limit: usize) -> Result<Value> {
 /// and a lookup must stay fast (no model load).
 #[cfg(feature = "code")]
 pub fn related(name: &str, files: &[String], limit: usize) -> Value {
+    if limit == 0 {
+        return json!({"memory": [], "library": []});
+    }
     let Ok(state) = crate::state::state_dir() else {
         return json!(null);
     };
@@ -833,7 +836,12 @@ pub fn related(name: &str, files: &[String], limit: usize) -> Value {
     let words = |db: &Path| -> Result<Vec<Value>> {
         let c = crate::app::open(db, false)?;
         // The word search splits `search_db` into "search" and "db"; keep only passages that name the symbol itself.
-        let hits = crate::app::search(&c, name, limit * 10, &crate::records::Filters::default())?;
+        let hits = crate::app::search(
+            &c,
+            name,
+            limit.saturating_mul(10).clamp(1, 20),
+            &crate::records::Filters::default(),
+        )?;
         Ok(hits["results"]
             .as_array()
             .into_iter()

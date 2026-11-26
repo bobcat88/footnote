@@ -517,6 +517,541 @@ fn mcp_graph_first_read_symbol_outline_slice_fallback_and_telemetry() {
     );
 }
 
+fn mcp_call_isolated(state: &Path, db: &Path, tool: &str, arguments: Value) -> Value {
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": tool,
+            "arguments": arguments,
+        }
+    });
+    let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+        .env("FOOTNOTE_STATE_DIR", state)
+        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
+        .env("FOOTNOTE_NO_LIVE_FETCH", "1")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .arg("--db")
+        .arg(db)
+        .args(["serve", "--mcp"])
+        .write_stdin(format!("{req}\n"))
+        .output()
+        .expect("spawn footnote serve --mcp");
+    assert!(
+        out.status.success(),
+        "mcp failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).expect("utf-8 stdout");
+    let line = stdout.lines().next().expect("json-rpc response line");
+    let resp: Value = serde_json::from_str(line).expect("json-rpc response");
+    assert!(resp.get("error").is_none(), "protocol error: {resp}");
+    resp["result"].clone()
+}
+
+#[test]
+fn mcp_impact_diff_working_tree_base_ref_memories_and_validation() {
+    let git = |cwd: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let repo = dir.path().join("diffproj");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+
+    fs::write(
+        repo.join("core.py"),
+        "def helper(x):\n    return x + 1\n\ndef internal_wrap(x):\n    return helper(x)\n\ndef untouched_sibling(x):\n    return helper(x)\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("api.py"),
+        "from core import internal_wrap\n\ndef endpoint(x):\n    return internal_wrap(x)\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_api.py"),
+        "from api import endpoint\n\ndef test_endpoint():\n    return endpoint(1)\n",
+    )
+    .unwrap();
+
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.name", "Test User"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "initial"]);
+
+    let root = repo.to_str().unwrap();
+    run_footnote(&state, &["code-index", root]);
+    let mem_db = state.join("memory.db");
+
+    #[cfg(feature = "memory")]
+    {
+        let memories = json!([
+            {
+                "text": "Locked rule: core.py helper must stay pure and deterministic.",
+                "kind": "preference",
+                "scope": "diffproj",
+                "observed_at": "2026-11-24",
+                "tags": ["locked"],
+                "code": ["core.py"]
+            },
+            {
+                "text": "Past fix: helper overflowed on negative inputs before clamping.",
+                "kind": "fix",
+                "scope": "global",
+                "observed_at": "2026-11-23",
+                "tags": ["bugfix"],
+                "code": ["helper"]
+            },
+            {
+                "text": "Foreign project locked rule that must not leak into diffproj.",
+                "kind": "preference",
+                "scope": "otherproj",
+                "observed_at": "2026-11-25",
+                "tags": ["locked"],
+                "code": ["core.py", "helper"]
+            },
+            {
+                "text": "Private personal note anchored to core.py that must NEVER leak.",
+                "kind": "fix",
+                "scope": "personal",
+                "observed_at": "2026-11-25",
+                "tags": ["locked"],
+                "code": ["core.py", "helper"]
+            }
+        ]);
+        let rem = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+            .env("FOOTNOTE_STATE_DIR", &state)
+            .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
+            .args(["--db", mem_db.to_str().unwrap(), "remember"])
+            .write_stdin(memories.to_string())
+            .output()
+            .unwrap();
+        assert!(
+            rem.status.success(),
+            "remember failed: {}{}",
+            String::from_utf8_lossy(&rem.stdout),
+            String::from_utf8_lossy(&rem.stderr)
+        );
+    }
+
+    // 1. Clean tree: both omitted `target` and `target: "diff"` return empty diff impact.
+    for args in [
+        json!({"op": "impact", "root": root}),
+        json!({"op": "impact", "target": "diff", "root": root}),
+    ] {
+        let clean = mcp_json(&mcp_call_isolated(&state, &mem_db, "footnote_code", args));
+        assert_eq!(clean["mode"], "diff", "{clean}");
+        assert_eq!(clean["changed_files"], json!([]), "{clean}");
+        assert_eq!(clean["changed_symbols"], json!([]), "{clean}");
+        assert_eq!(clean["callers"], json!([]), "{clean}");
+        assert_eq!(clean["tests"], json!([]), "{clean}");
+    }
+
+    // 2. Modified working tree + untracked file (without re-indexing).
+    fs::write(
+        repo.join("core.py"),
+        "def helper(x):\n    y = x + 1\n    z = y + 1\n    return z\n\ndef internal_wrap(x):\n    return helper(x) + 2\n\ndef untouched_sibling(x):\n    return helper(x)\n",
+    )
+    .unwrap();
+    fs::write(repo.join("scratch.py"), "def tmp():\n    pass\n").unwrap();
+
+    let wt = mcp_json(&mcp_call_isolated(
+        &state,
+        &mem_db,
+        "footnote_code",
+        json!({"op": "impact", "root": root}),
+    ));
+    assert_eq!(wt["mode"], "diff", "{wt}");
+    assert!(wt["base"].is_null(), "{wt}");
+    assert_eq!(wt["untracked_files"], json!(["scratch.py"]), "{wt}");
+    assert_eq!(wt["stale"], json!(["core.py"]), "{wt}");
+    let syms: Vec<&str> = wt["changed_symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(syms, vec!["helper", "internal_wrap"], "{wt}");
+    let callers: Vec<(&str, u64)> = wt["callers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["name"].as_str().unwrap(), c["level"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(
+        callers,
+        vec![("endpoint", 1), ("untouched_sibling", 1)],
+        "{wt}"
+    );
+    let tests: Vec<(&str, u64)> = wt["tests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["name"].as_str().unwrap(), c["level"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(tests, vec![("test_endpoint", 2)], "{wt}");
+
+    #[cfg(feature = "memory")]
+    {
+        assert_eq!(wt["locked_decisions"].as_array().unwrap().len(), 1, "{wt}");
+        assert_eq!(wt["fixes"].as_array().unwrap().len(), 1, "{wt}");
+        assert_eq!(wt["memories"].as_array().unwrap().len(), 2, "{wt}");
+        let dumped = wt.to_string();
+        assert!(!dumped.contains("NEVER leak"), "{wt}");
+        assert!(!dumped.contains("Foreign project"), "{wt}");
+    }
+
+    // Single-symbol `op="impact"` behavior stays unchanged when `target` is a symbol name.
+    let single = mcp_json(&mcp_call_isolated(
+        &state,
+        &mem_db,
+        "footnote_code",
+        json!({"op": "impact", "target": "helper", "root": root}),
+    ));
+    assert!(single.get("mode").is_none(), "{single}");
+    assert!(
+        single["callers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "internal_wrap"),
+        "{single}"
+    );
+
+    // 3. Commit changes, re-index, and compare against `HEAD~1` and `HEAD~1..HEAD`.
+    fs::remove_file(repo.join("scratch.py")).unwrap();
+    git(&repo, &["add", "core.py"]);
+    git(&repo, &["commit", "-m", "update helper and internal_wrap"]);
+    run_footnote(&state, &["code-index", root]);
+
+    for args in [
+        json!({"op": "impact", "base": "HEAD~1", "root": root}),
+        json!({"op": "impact", "target": "diff", "base": "HEAD~1..HEAD", "root": root}),
+    ] {
+        let rev = mcp_json(&mcp_call_isolated(&state, &mem_db, "footnote_code", args));
+        assert_eq!(rev["mode"], "diff", "{rev}");
+        assert_eq!(rev["stale"], json!([]), "{rev}");
+        let rev_syms: Vec<&str> = rev["changed_symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(rev_syms, vec!["helper", "internal_wrap"], "{rev}");
+        let rev_callers: Vec<&str> = rev["callers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(rev_callers, vec!["endpoint", "untouched_sibling"], "{rev}");
+        let rev_tests: Vec<&str> = rev["tests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(rev_tests, vec!["test_endpoint"], "{rev}");
+        #[cfg(feature = "memory")]
+        {
+            assert_eq!(rev["counts"]["locked_decisions"], 1, "{rev}");
+            assert_eq!(rev["counts"]["fixes"], 1, "{rev}");
+            assert!(!rev.to_string().contains("NEVER leak"), "{rev}");
+        }
+    }
+
+    // 4. Reject invalid base refs, control characters, and invalid parameter combinations.
+    for bad_args in [
+        json!({"op": "impact", "base": "--stat", "root": root}),
+        json!({"op": "impact", "base": "HEAD\n--stat", "root": root}),
+        json!({"op": "impact", "base": "\n", "root": root}),
+        json!({"op": "impact", "base": "nonexistent-ref-999", "root": root}),
+        json!({"op": "impact", "target": "helper", "base": "HEAD~1", "root": root}),
+        json!({"op": "read", "target": "helper", "base": "HEAD~1", "root": root}),
+    ] {
+        let res = mcp_call_isolated(&state, &mem_db, "footnote_code", bad_args.clone());
+        assert_eq!(
+            res["isError"], true,
+            "expected tool error for {bad_args}: {res}"
+        );
+    }
+}
+
+#[test]
+fn mcp_read_attaches_bounded_related_memories_and_library_hits() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&state).unwrap();
+    build_fixture_repo(&repo);
+
+    let root_str = repo.to_string_lossy().into_owned();
+    run_footnote(&state, &["code-index", &root_str]);
+    let mem_db = state.join("memory.db");
+
+    #[cfg(feature = "memory")]
+    {
+        let memories = json!([
+            {
+                "text": "Fix 1: compute_fee rounds half-up after clamping rate.",
+                "kind": "fix",
+                "scope": "repo",
+                "observed_at": "2026-11-20",
+                "code": ["compute_fee"]
+            },
+            {
+                "text": "Fix 2: compute_fee returns zero when validate fails.",
+                "kind": "fix",
+                "scope": "global",
+                "observed_at": "2026-11-21",
+                "code": ["compute_fee"]
+            },
+            {
+                "text": "Fact 3: compute_fee multiplies amount by rate_bps.",
+                "kind": "fact",
+                "scope": "repo",
+                "observed_at": "2026-11-22",
+                "code": ["compute_fee"]
+            },
+            {
+                "text": "Fact 4: compute_fee expects positive amounts.",
+                "kind": "fact",
+                "scope": "repo",
+                "observed_at": "2026-11-23",
+                "code": ["compute_fee"]
+            },
+            {
+                "text": "Billing module invariant anchored to src/billing.rs for fee math.",
+                "kind": "fact",
+                "scope": "repo",
+                "observed_at": "2026-11-24",
+                "code": ["src/billing.rs"]
+            },
+            {
+                "text": "PERSONAL_READ_SECRET: private note on compute_fee that must never appear.",
+                "kind": "fix",
+                "scope": "personal",
+                "observed_at": "2026-11-25",
+                "code": ["compute_fee"]
+            }
+        ]);
+        let rem = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+            .env("FOOTNOTE_STATE_DIR", &state)
+            .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
+            .args(["--db", mem_db.to_str().unwrap(), "remember"])
+            .write_stdin(memories.to_string())
+            .output()
+            .unwrap();
+        assert!(
+            rem.status.success(),
+            "remember failed: {}{}",
+            String::from_utf8_lossy(&rem.stdout),
+            String::from_utf8_lossy(&rem.stderr)
+        );
+    }
+
+    #[cfg(feature = "library")]
+    {
+        let docs_dir = dir.path().join("docs");
+        fs::create_dir_all(&docs_dir).unwrap();
+        fs::write(
+            docs_dir.join("fee_one.md"),
+            "# Fee Calculation\nAlways call `compute_fee` after validating amount.\n",
+        )
+        .unwrap();
+        fs::write(
+            docs_dir.join("fee_two.md"),
+            "# Fee Rounding\nNote that `compute_fee` delegates rounding to `round_cents`.\n",
+        )
+        .unwrap();
+        fs::write(
+            docs_dir.join("fee_three.md"),
+            "# Rate Caps\nBefore changing `compute_fee`, inspect all checkout callers.\n",
+        )
+        .unwrap();
+        fs::write(
+            docs_dir.join("fee_four.md"),
+            "# Audit Trail\nEvery call to `compute_fee` enforces positive amount validation.\n",
+        )
+        .unwrap();
+        fs::write(
+            docs_dir.join("billing_overview.md"),
+            "# Billing Overview\nCore ledger math lives in `billing` module helpers.\n",
+        )
+        .unwrap();
+        let docs_db = dir.path().join("docs.db");
+        let docs_db_str = docs_db.to_str().unwrap();
+        let docs_dir_str = docs_dir.to_str().unwrap();
+        run_footnote(
+            &state,
+            &[
+                "--db",
+                docs_db_str,
+                "index",
+                "--root",
+                docs_dir_str,
+                "--allow",
+                docs_dir_str,
+            ],
+        );
+        run_footnote(&state, &["corpora", "add", docs_db_str]);
+    }
+
+    // 1. Symbol mode (`compute_fee`): bounded related memories + library hits, no personal leak, under 256k.
+    let sym_res = mcp_call_isolated(
+        &state,
+        &mem_db,
+        "footnote_code",
+        json!({"op": "read", "target": "compute_fee", "root": root_str}),
+    );
+    let sym_raw = sym_res["content"][0]["text"].as_str().unwrap();
+    assert!(
+        sym_raw.len() <= 256_000,
+        "response exceeded MAX_RESPONSE: {} bytes",
+        sym_raw.len()
+    );
+    assert!(!sym_raw.contains("PERSONAL_READ_SECRET"), "{sym_raw}");
+    let sym = mcp_json(&sym_res);
+    assert_eq!(sym["mode"], "symbol", "{sym}");
+    #[cfg(any(feature = "memory", feature = "library"))]
+    assert!(
+        sym["related"].is_object(),
+        "expected related context on op=read symbol: {sym}"
+    );
+    #[cfg(feature = "memory")]
+    {
+        let mem = sym["related"]["memory"].as_array().unwrap();
+        assert!(!mem.is_empty() && mem.len() <= 3, "{sym}");
+        assert!(
+            mem.iter()
+                .any(|m| m["text"].as_str().unwrap_or("").contains("compute_fee")),
+            "{sym}"
+        );
+    }
+    #[cfg(feature = "library")]
+    {
+        let lib = sym["related"]["library"].as_array().unwrap();
+        assert!(!lib.is_empty() && lib.len() <= 3, "{sym}");
+        assert!(
+            lib.iter()
+                .any(|d| d["text"].as_str().unwrap_or("").contains("compute_fee")),
+            "{sym}"
+        );
+    }
+
+    // 2. Qualified symbol (`billing::validate`): resolves file `src/billing.rs` for anchored memories.
+    let qualified = mcp_json(&mcp_call_isolated(
+        &state,
+        &mem_db,
+        "footnote_code",
+        json!({"op": "read", "target": "billing::validate", "root": root_str}),
+    ));
+    assert_eq!(qualified["mode"], "symbol", "{qualified}");
+    #[cfg(feature = "memory")]
+    {
+        let mem = qualified["related"]["memory"].as_array().unwrap();
+        assert!(
+            mem.iter()
+                .any(|m| m["text"].as_str().unwrap_or("").contains("src/billing.rs")),
+            "{qualified}"
+        );
+    }
+
+    // 3. Large file (`outline_first`): attaches related memories on file path and doc hits on file stem.
+    let large = mcp_json(&mcp_call_isolated(
+        &state,
+        &mem_db,
+        "footnote_code",
+        json!({"op": "read", "target": "src/billing.rs", "root": root_str}),
+    ));
+    assert_eq!(large["mode"], "outline_first", "{large}");
+    #[cfg(feature = "memory")]
+    {
+        let mem = large["related"]["memory"].as_array().unwrap();
+        assert!(
+            mem.iter()
+                .any(|m| m["text"].as_str().unwrap_or("").contains("src/billing.rs")),
+            "{large}"
+        );
+    }
+    #[cfg(feature = "library")]
+    {
+        let lib = large["related"]["library"].as_array().unwrap();
+        assert!(
+            lib.iter()
+                .any(|d| d["text"].as_str().unwrap_or("").contains("billing")),
+            "{large}"
+        );
+    }
+
+    // 4. Explicit slice (`path:start-end`): attaches bounded related hits for enclosing symbols/file.
+    let hit = &sym["symbols"][0];
+    let start_line = hit["lines"][0].as_u64().unwrap();
+    let end_line = hit["lines"][1].as_u64().unwrap();
+    let slice = mcp_json(&mcp_call_isolated(
+        &state,
+        &mem_db,
+        "footnote_code",
+        json!({"op": "read", "target": format!("src/billing.rs:{start_line}-{end_line}"), "root": root_str}),
+    ));
+    assert_eq!(slice["mode"], "slice", "{slice}");
+    #[cfg(feature = "memory")]
+    {
+        let mem = slice["related"]["memory"].as_array().unwrap();
+        assert!(!mem.is_empty() && mem.len() <= 3, "{slice}");
+    }
+    #[cfg(feature = "library")]
+    {
+        let lib = slice["related"]["library"].as_array().unwrap();
+        assert!(!lib.is_empty() && lib.len() <= 3, "{slice}");
+    }
+
+    // 5. Small file (`src/tiny.rs`) and fallback (`definitely_missing_sym`) with no matches omit `related`.
+    let small = mcp_json(&mcp_call_isolated(
+        &state,
+        &mem_db,
+        "footnote_code",
+        json!({"op": "read", "target": "src/tiny.rs", "root": root_str}),
+    ));
+    assert_eq!(small["mode"], "file_slice", "{small}");
+    assert!(
+        small.get("related").is_none(),
+        "empty related should be omitted: {small}"
+    );
+
+    let missing = mcp_json(&mcp_call_isolated(
+        &state,
+        &mem_db,
+        "footnote_code",
+        json!({"op": "read", "target": "definitely_missing_sym", "root": root_str}),
+    ));
+    assert_eq!(missing["mode"], "fallback", "{missing}");
+    assert!(
+        missing.get("related").is_none(),
+        "fallback should omit related: {missing}"
+    );
+}
+
 #[test]
 fn body_slice_caps_enforced_for_long_functions() {
     let dir = tempfile::tempdir().unwrap();

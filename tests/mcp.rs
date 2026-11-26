@@ -230,6 +230,11 @@ fn tools_list_returns_compact_tools_with_valid_input_schemas_and_within_budget()
         by_name("footnote_recall")["inputSchema"]["properties"]["mode"]["enum"],
         json!(["lexical", "hybrid"])
     );
+    #[cfg(feature = "code")]
+    assert_eq!(
+        by_name("footnote_code")["inputSchema"]["properties"]["base"]["type"],
+        "string"
+    );
 }
 
 #[test]
