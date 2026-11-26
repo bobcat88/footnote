@@ -90,7 +90,14 @@ GUI hosts do not inherit the shell `PATH`.
 
 - A host with Claude Code-style command hooks can also run `/ABSOLUTE/PATH/TO/docker exec -i footnote footnote hook` on its session-start, prompt and stop events. Quote the path when it has a space.
 - Without such hooks, memory still works through the MCP tools (`footnote_wake_up`, `footnote_recall`, `footnote_remember`).
-- A hook round trip takes about 210 ms per prompt (Windows 11, Docker Desktop, warm daemon, through Git Bash). About 100 ms of that is `docker exec` itself.
+- Hook round trip, measured on 26 November 2026 (Windows 11, Docker Desktop, warm daemon, through Git Bash as Claude
+  Code runs hooks, a repository on `C:`, 30 memories; p50 of 20):
+  - about 400 ms per prompt (`UserPromptSubmit`, with recall);
+  - 400 ms at `Stop`;
+  - 650 ms at `SessionStart`.
+
+  Most of it is reading the repository through Docker Desktop's mount: the same hooks through WSL with the repository
+  on WSL's own disk take about 180 ms ([WSL.md](WSL.md)).
 
 ## 3. Daily Use
 
