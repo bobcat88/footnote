@@ -1,210 +1,124 @@
 #!/usr/bin/env bash
-# Footnote native WSL 2 installer: builds on ext4, sets up a clean Linux PATH wrapper,
-# migrates or installs embedding models, starts the resident daemon, and wires agents.
+# Footnote in WSL 2 for agents that run on Windows (WSL.md). Runs inside WSL; scripts\wsl-agents.ps1 calls it from
+# Windows, then registers the Windows agents.
 #
-# Usage:
-#   bash scripts/wsl-install.sh [options]
+# - Reuses a `footnote` already on the Linux PATH. Otherwise installs the latest Linux release with its official
+#   installer (into ~/.cargo/bin; shell startup files are left unchanged).
+# - Writes ~/.local/bin/footnote-wsl-env, the command Windows agents run through wsl.exe: a Linux-only PATH, the
+#   state folder and the Windows-to-WSL path map.
+# - Writes the path map once: \\wsl.localhost\<distro> and \\wsl$\<distro> to /, each mounted drive X:\ to /mnt/x.
+#   A map that already holds a mapping is kept as it is.
+# - Installs the default models when they are missing, and selects them only while no model is selected.
 #
-# Options:
-#   --skip-build              Use an already-built binary in $CARGO_TARGET_DIR or ~/.local/bin/footnote
-#   --target-dir <dir>        Cargo target directory on ext4 (default: ~/.cache/footnote-target)
-#   --state-dir <dir>         Footnote state directory on ext4 (default: ~/.local/state/footnote)
-#   --from-db <file>          Seed memory.db from an existing backup file if state has no memory.db
-#   --from-models <dir>       Copy pre-downloaded ONNX models from <dir> into <state-dir>/models
-#   --install-models          Download default models (bekko-a8m, gte-small) via `footnote models install`
-#   --sync-win-configs        Copy agent settings (.claude, .codex, .gemini/config) from the Windows home where WSL has none; never credentials
-#   --import-repo <path>      Import a codebase from Windows (/mnt/c/...) to ~/workspaces/<repo> on ext4
-#   --dry-run                 Preview agent registrations without modifying agent config files
+# Usage: bash scripts/wsl-install.sh [--print-paths]
+#   --print-paths  print the wrapper and database paths only, change nothing
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+PRINT_ONLY=0
+case "${1:-}" in
+  "") ;;
+  --print-paths) PRINT_ONLY=1 ;;
+  -h | --help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  *) echo "wsl-install.sh: unknown option: $1" >&2; exit 2 ;;
+esac
 
-TARGET_DIR="${FOOTNOTE_WSL_TARGET_DIR:-$HOME/.cache/footnote-target}"
-STATE_DIR="${FOOTNOTE_STATE_DIR:-$HOME/.local/state/footnote}"
-BIN_DIR="$HOME/.local/bin"
-SKIP_BUILD=0
-FROM_DB=""
-FROM_MODELS=""
-INSTALL_MODELS=0
-SYNC_WIN_CONFIGS=0
-DRY_RUN=0
-IMPORT_REPOS=()
+die() { echo "wsl-install.sh: $*" >&2; exit 1; }
+[ -n "${HOME:-}" ] || die "HOME is not set"
+[ -n "${WSL_DISTRO_NAME:-}" ] || die "run this inside WSL 2 (WSL_DISTRO_NAME is not set)"
 
-while [ $# -gt 0 ]; do
-    case "$1" in
-        --skip-build) SKIP_BUILD=1; shift ;;
-        --target-dir) TARGET_DIR="$2"; shift 2 ;;
-        --state-dir) STATE_DIR="$2"; shift 2 ;;
-        --from-db) FROM_DB="$2"; shift 2 ;;
-        --from-models) FROM_MODELS="$2"; shift 2 ;;
-        --install-models) INSTALL_MODELS=1; shift ;;
-        --sync-win-configs) SYNC_WIN_CONFIGS=1; shift ;;
-        --import-repo) IMPORT_REPOS+=("$2"); shift 2 ;;
-        --dry-run) DRY_RUN=1; shift ;;
-        -h|--help)
-            sed -n '2,18p' "${BASH_SOURCE[0]}"
-            exit 0
-            ;;
-        *)
-            echo "wsl-install.sh: unknown option: $1" >&2
-            exit 2
-            ;;
-    esac
-done
+# Never a Windows program (curl.exe, footnote.exe) from the Windows PATH that WSL appends.
+export PATH="${HOME}/.local/bin:${HOME}/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+BIN_DIR="${HOME}/.local/bin"
+WRAPPER="${BIN_DIR}/footnote-wsl-env"
+STATE_DIR="${FOOTNOTE_STATE_DIR:-${XDG_STATE_HOME:-${HOME}/.local/state}/footnote}"
+PATH_MAP_ENV="${STATE_DIR}/wsl-path-map.env"
+MODELS=(bekko-a8m gte-small)
 
-export PATH="$BIN_DIR:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+print_paths() {
+  echo "FOOTNOTE_WSL_ENV=${WRAPPER}"
+  echo "FOOTNOTE_WSL_DB=${STATE_DIR}/memory.db"
+}
+if [ "${PRINT_ONLY}" = 1 ]; then print_paths; exit 0; fi
 
-mkdir -p "$BIN_DIR" "$STATE_DIR"
-chmod 700 "$STATE_DIR"
-
-# 1. Build on native ext4 so Cargo never writes intermediate artifacts over /mnt/c (9P).
-if [ "$SKIP_BUILD" -eq 0 ]; then
-    if ! command -v cargo >/dev/null 2>&1; then
-        echo "wsl-install.sh: cargo not found in WSL. Install Rust with: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh" >&2
-        exit 1
-    fi
-    mkdir -p "$TARGET_DIR"
-    echo "[1/5] Building footnote release binary on ext4 (CARGO_TARGET_DIR=$TARGET_DIR)..."
-    (
-        cd "$REPO_ROOT"
-        CARGO_TARGET_DIR="$TARGET_DIR" cargo build --locked --release --bin footnote
-    )
-    cp "$TARGET_DIR/release/footnote" "$BIN_DIR/footnote.new"
-    chmod 755 "$BIN_DIR/footnote.new"
-    mv -f "$BIN_DIR/footnote.new" "$BIN_DIR/footnote"
+# 1. The binary.
+FOOTNOTE="$(command -v footnote || true)"
+if [ -n "${FOOTNOTE}" ]; then
+  echo "[1/4] Using ${FOOTNOTE}"
 else
-    if [ -x "$TARGET_DIR/release/footnote" ] && [ ! -x "$BIN_DIR/footnote" ]; then
-        cp "$TARGET_DIR/release/footnote" "$BIN_DIR/footnote"
-        chmod 755 "$BIN_DIR/footnote"
-    fi
-    if [ ! -x "$BIN_DIR/footnote" ]; then
-        echo "wsl-install.sh: --skip-build specified, but $BIN_DIR/footnote does not exist" >&2
-        exit 1
-    fi
-    echo "[1/5] Using existing binary: $BIN_DIR/footnote ($("$BIN_DIR/footnote" --version))"
+  glibc="$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}')"
+  if [ -z "${glibc}" ] || [ "$(printf '%s\n2.38\n' "${glibc}" | sort -V | head -n 1)" != "2.38" ]; then
+    die "the Linux release needs glibc 2.38 or newer (Ubuntu 24.04+, Debian 13+); this distribution has ${glibc:-an unknown glibc}"
+  fi
+  command -v curl >/dev/null 2>&1 || die "curl is needed to download Footnote: sudo apt install curl"
+  echo "[1/4] Installing the latest Footnote release into ~/.cargo/bin..."
+  curl --proto '=https' --tlsv1.2 -LsSf https://github.com/bobcat88/footnote/releases/latest/download/footnote-installer.sh |
+    INSTALLER_NO_MODIFY_PATH=1 FOOTNOTE_NO_MODIFY_PATH=1 sh
+  FOOTNOTE="$(command -v footnote || true)"
+  [ -n "${FOOTNOTE}" ] || die "the installer did not put footnote on ~/.cargo/bin"
 fi
+"${FOOTNOTE}" --version >/dev/null 2>&1 ||
+  die "${FOOTNOTE} does not start; on Debian or Ubuntu it needs: sudo apt install libgomp1 libssl3t64"
 
-# 2. Install helper scripts (`footnote-wsl-env` and `footnote-wsl-codebase`).
-echo "[2/5] Installing WSL wrapper and codebase importer to $BIN_DIR..."
-cp "$SCRIPT_DIR/wsl-codebase.sh" "$BIN_DIR/footnote-wsl-codebase"
-chmod 755 "$BIN_DIR/footnote-wsl-codebase"
-
-PATH_MAP_ENV="$STATE_DIR/wsl-path-map.env"
-if [ ! -f "$PATH_MAP_ENV" ]; then
-    cat > "$PATH_MAP_ENV" << 'EOF'
-# Automatically managed by footnote-wsl-codebase.
-# Maps Windows (C:\...) and DrvFs (/mnt/c/...) workspace paths to native ext4 clones (~/workspaces/<repo>).
-FOOTNOTE_PATH_MAP=
-EOF
-    chmod 600 "$PATH_MAP_ENV"
-fi
-
-cat > "$BIN_DIR/footnote-wsl-env" << EOF
+# 2. The wrapper Windows agents run, and the path map it loads.
+echo "[2/4] Writing ${WRAPPER} and the path map"
+mkdir -p "${BIN_DIR}" "${STATE_DIR}"
+chmod 700 "${STATE_DIR}"
+cat >"${WRAPPER}.tmp" <<EOF
 #!/usr/bin/env bash
-# Zero-9P environment wrapper for Footnote in WSL 2:
-# - Strips Windows /mnt/c entries from PATH so process probes stay on ext4.
-# - Loads FOOTNOTE_PATH_MAP from $PATH_MAP_ENV when present.
-export PATH="$BIN_DIR:$HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# Written by scripts/wsl-install.sh: Footnote for agents that run on Windows (WSL.md).
+export PATH="${PATH}"
 export FOOTNOTE_STATE_DIR="${STATE_DIR}"
 if [ -f "${PATH_MAP_ENV}" ]; then
-    # shellcheck disable=SC1090
-    . "${PATH_MAP_ENV}"
-    export FOOTNOTE_PATH_MAP
+  # shellcheck disable=SC1091
+  . "${PATH_MAP_ENV}"
+  export FOOTNOTE_PATH_MAP
 fi
-exec "$BIN_DIR/footnote" "\$@"
+exec "${FOOTNOTE}" "\$@"
 EOF
-chmod 755 "$BIN_DIR/footnote-wsl-env"
+chmod 755 "${WRAPPER}.tmp"
+mv -f "${WRAPPER}.tmp" "${WRAPPER}"
 
-# 3. Seed or configure state (memory.db and embedding models).
-echo "[3/5] Configuring Footnote state in $STATE_DIR..."
-export FOOTNOTE_STATE_DIR="$STATE_DIR"
-
-if [ -n "$FROM_DB" ] && [ -f "$FROM_DB" ] && [ ! -f "$STATE_DIR/memory.db" ]; then
-    cp "$FROM_DB" "$STATE_DIR/memory.db"
-    chmod 600 "$STATE_DIR/memory.db"
-    echo "      Imported memory.db from $FROM_DB"
-fi
-
-if [ -n "$FROM_MODELS" ] && [ -d "$FROM_MODELS" ]; then
-    mkdir -p "$STATE_DIR/models"
-    cp -rn "$FROM_MODELS/"* "$STATE_DIR/models/" 2>/dev/null || cp -r "$FROM_MODELS/"* "$STATE_DIR/models/"
-    echo "      Copied models from $FROM_MODELS into $STATE_DIR/models"
-fi
-
-if [ "$INSTALL_MODELS" -eq 1 ]; then
-    "$BIN_DIR/footnote-wsl-env" models install bekko-a8m gte-small
-    "$BIN_DIR/footnote-wsl-env" models use bekko-a8m gte-small
-elif [ -d "$STATE_DIR/models/bekko-a8m" ] && [ -d "$STATE_DIR/models/gte-small" ]; then
-    "$BIN_DIR/footnote-wsl-env" models use bekko-a8m gte-small >/dev/null 2>&1 || \
-    cat > "$STATE_DIR/memory.json" << EOF
-{
-  "models": [
-    "$STATE_DIR/models/bekko-a8m",
-    "$STATE_DIR/models/gte-small"
-  ]
-}
-EOF
-fi
-
-# 4. Configure the resident Footnote memory daemon in WSL.
-# Note: `footnote hook` automatically spawns the resident daemon on demand with detached stdio (`resident: true` by default).
-# We only enable a systemd user unit when `systemctl --user status` is genuinely active in this WSL instance.
-echo "[4/5] Configuring resident Footnote memory daemon in WSL..."
-if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
-    SYSTEMD_DIR="$HOME/.config/systemd/user"
-    mkdir -p "$SYSTEMD_DIR"
-    cat > "$SYSTEMD_DIR/footnote-memory.service" << EOF
-[Unit]
-Description=Footnote Resident Memory & MCP Daemon (WSL 2 ext4)
-After=network.target
-
-[Service]
-Type=simple
-Environment="PATH=$BIN_DIR:$HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-Environment="FOOTNOTE_STATE_DIR=$STATE_DIR"
-EnvironmentFile=-$PATH_MAP_ENV
-ExecStart=$BIN_DIR/footnote --db $STATE_DIR/memory.db serve --mcp --daemon
-Restart=on-failure
-RestartSec=2
-
-[Install]
-WantedBy=default.target
-EOF
-    systemctl --user daemon-reload
-    systemctl --user enable --now footnote-memory.service
-    echo "      Enabled and started systemd user service: footnote-memory.service"
+current_map="$( (FOOTNOTE_PATH_MAP=""; [ -f "${PATH_MAP_ENV}" ] && . "${PATH_MAP_ENV}"; printf '%s' "${FOOTNOTE_PATH_MAP:-}") 2>/dev/null || true)"
+if [ -n "${current_map}" ]; then
+  echo "      Kept the existing map in ${PATH_MAP_ENV}"
 else
-    echo "      On-demand resident daemon enabled via footnote hook (resident: true)"
+  map="\\\\wsl.localhost\\${WSL_DISTRO_NAME}=/;\\\\wsl\$\\${WSL_DISTRO_NAME}=/"
+  for drive in /mnt/[a-z]; do
+    [ -d "${drive}" ] || continue
+    letter="${drive#/mnt/}"
+    map="${map};$(printf '%s' "${letter}" | tr '[:lower:]' '[:upper:]'):\\=${drive}"
+  done
+  {
+    echo "# Written by scripts/wsl-install.sh: Windows path prefixes and the WSL paths they stand for, \`;\`-separated."
+    echo "# Edit it freely; the script keeps it once it holds a mapping. Restart the agents after a change."
+    printf "FOOTNOTE_PATH_MAP='%s'\n" "${map}"
+  } >"${PATH_MAP_ENV}"
+  chmod 600 "${PATH_MAP_ENV}"
+  echo "      ${map}"
 fi
 
-# Ensure ~/.profile puts ~/.local/bin on PATH and exports FOOTNOTE_STATE_DIR (never spawn background processes in .profile).
-PROFILE_MARKER="# >>> footnote-wsl >>>"
-if [ -f "$HOME/.profile" ] && ! grep -q "$PROFILE_MARKER" "$HOME/.profile"; then
-    cat >> "$HOME/.profile" << EOF
-
-$PROFILE_MARKER
-export PATH="\$HOME/.local/bin:\$PATH"
-export FOOTNOTE_STATE_DIR="$STATE_DIR"
-# <<< footnote-wsl <<<
-EOF
+# 3. Models: install the missing files (nothing is downloaded once they are there); select them only while no model is.
+echo "[3/4] Models: ${MODELS[*]}"
+if "${WRAPPER}" models install "${MODELS[@]}" >/dev/null; then
+  if grep -qs '"models"' "${STATE_DIR}/memory.json"; then
+    echo "      Kept the model selection in ${STATE_DIR}/memory.json"
+  else
+    "${WRAPPER}" models use "${MODELS[@]}" >/dev/null
+  fi
+else
+  echo "      Could not download the models: recall stays lexical until this script runs again" >&2
 fi
 
-# 5. Import requested codebases to ext4 and register agents.
-for repo_path in "${IMPORT_REPOS[@]}"; do
-    "$BIN_DIR/footnote-wsl-codebase" import "$repo_path"
-done
-
-echo "[5/5] Linking and registering coding agents in WSL..."
-AGENT_ARGS=()
-if [ "$SYNC_WIN_CONFIGS" -eq 1 ]; then
-    AGENT_ARGS+=("--sync-win-configs")
+# 4. Leftovers of the earlier WSL scripts.
+echo "[4/4] Checking for an earlier WSL setup"
+if command -v systemctl >/dev/null 2>&1 && systemctl --user is-enabled footnote-memory.service >/dev/null 2>&1; then
+  systemctl --user disable --now footnote-memory.service >/dev/null 2>&1 || true
+  echo "      Disabled footnote-memory.service: the memory hook starts the daemon when an agent needs it"
 fi
-if [ "$DRY_RUN" -eq 1 ]; then
-    AGENT_ARGS+=("--dry-run")
-fi
-bash "$SCRIPT_DIR/wsl-agents.sh" "${AGENT_ARGS[@]}"
+[ ! -e "${BIN_DIR}/footnote-wsl-codebase" ] ||
+  echo "      ${BIN_DIR}/footnote-wsl-codebase is no longer used: delete it when you no longer need its clones"
+! grep -qs '# >>> footnote-wsl >>>' "${HOME}/.profile" ||
+  echo "      ~/.profile still has the '# >>> footnote-wsl >>>' block of the earlier script: delete it if you do not need it"
 
-echo ""
-echo "Footnote WSL 2 installation complete."
-"$BIN_DIR/footnote-wsl-env" status
+echo "Footnote $("${FOOTNOTE}" --version | awk '{print $NF}') is ready in WSL (${WSL_DISTRO_NAME})."
+print_paths

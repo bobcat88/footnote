@@ -1,97 +1,108 @@
-# Footnote natively in WSL 2
+# Footnote in WSL 2 for agents on Windows
 
-For one person on Windows whose machine blocks local builds (Smart App Control or a WDAC policy: `os error 4551`), WSL 2
-is the other way to run Footnote besides [Docker](DOCKER.md): Footnote is built and runs as a Linux program inside WSL,
-and the repositories it reads can live on WSL's own disk (ext4) instead of the Windows one.
+For one person on Windows: Footnote runs as a Linux program inside WSL 2, and your agents on Windows (Claude Code, Codex,
+Antigravity, or any other MCP host) reach it through `wsl.exe`. It is the other way, besides [Docker](DOCKER.md), when
+Windows blocks local builds (Smart App Control or a WDAC policy: `os error 4551`), and the fastest one when your
+repositories live on WSL's own disk (ext4) and you open them from Windows (`\\wsl.localhost\<distro>\...`).
 
-## What it changes, measured
+## When it pays off
 
-Windows 11, WSL 2 Ubuntu, 23 November 2026, quiet machine (Windows CPU 3 to 5 %). From PowerShell, 30 runs each (10 for
-`git status`), alternating, warm-ups left out. WSL runs a binary built from `main` (0.6.1); Docker runs the `footnote:local`
-image (0.3.0) in a throwaway container started as `compose.yaml` does (read-only bind mount of the repository).
+Windows 11, WSL 2 Ubuntu, 23 November 2026, quiet machine. From PowerShell, 30 runs each (10 for `git status`), p50 (p95):
 
-| From Windows, p50 (p95) | `docker exec` | `wsl.exe`, repository on `/mnt/c` | `wsl.exe`, repository on ext4 |
+| From Windows | `docker exec` | `wsl.exe`, repository on `/mnt/c` | `wsl.exe`, repository on ext4 |
 |---|---:|---:|---:|
 | `footnote --version` | 72 ms (76) | 68 ms (80) | 68 ms (80) |
 | memory hook, `UserPromptSubmit` | 73 ms (82) | 67 ms (77) | 69 ms (76) |
 | `git status` of this repository, as the `Stop` hook runs it | 1,755 ms (2,040) | 2,265 ms (2,933) | 97 ms (113) |
 
-- Starting Footnote costs about the same through `wsl.exe` as through `docker exec`: per prompt, WSL is not faster.
-- Where the repository lives is what differs. A Windows folder read from Linux is slow either way (Docker's bind mount or
-  WSL's `/mnt/c`); a copy on WSL's ext4 is read twenty times faster. That is what `footnote-wsl-codebase` below is for, and
-  it matters to everything that reads the repository: the `Stop` hook's `git status` (4-second budget), `footnote grep`,
-  `footnote code-index`.
-- Inside WSL, without the `wsl.exe` start, the same hook takes 7.5 ms with the repository on ext4 and 27 ms on `/mnt/c`.
-
-The scripts used are in the pull request that added this guide.
+- **Per prompt, WSL is not faster:** starting Footnote costs about the same through `wsl.exe` as through `docker exec`.
+- **Where the repository lives is what matters.** A Windows folder read from Linux is slow either way, through Docker's bind mount or WSL's `/mnt/c`. A repository on WSL's ext4 is read twenty times faster.
+  - It speeds up everything that reads the repository: the `Stop` hook's `git status` (4-second budget), `footnote grep` and `footnote code-index`.
+  - Keep your repositories in WSL (for example `~/workspaces`) and open them from Windows through `\\wsl.localhost\<distro>\...`.
 
 ## Install
 
-Inside WSL (Ubuntu 24.04 or Debian 13 or later: the ONNX Runtime Footnote links needs glibc 2.38), with Rust installed
-there, from a checkout of this repository:
-
-```bash
-bash scripts/wsl-install.sh --install-models
-```
-
-It builds `footnote` with its target folder on ext4 (`~/.cache/footnote-target`), installs it in `~/.local/bin`, and adds:
-
-- `~/.local/bin/footnote-wsl-env`: starts Footnote with a Linux-only `PATH` (WSL appends the Windows folders, and every
-  program lookup then crosses to Windows) and with `FOOTNOTE_PATH_MAP` from `~/.local/state/footnote/wsl-path-map.env`.
-- `~/.local/bin/footnote-wsl-codebase`: copies repositories onto ext4 (next section).
-- a systemd user service, `footnote-memory.service`, that keeps the memory daemon's models loaded, when systemd runs in
-  this distribution (`[boot] systemd=true` in `/etc/wsl.conf`). Without it, the first hook starts the daemon.
-
-Options: `--skip-build` (use the installed binary), `--from-db <file>` (start from a copy of an existing `memory.db`, only
-when the state folder has none), `--from-models <dir>` (copy downloaded models), `--import-repo <path>`,
-`--sync-win-configs` and `--dry-run` (passed to `wsl-agents.sh`), `--state-dir`, `--target-dir`.
-
-## Repositories on ext4
-
-```bash
-footnote-wsl-codebase import /mnt/c/Users/<user>/repos/project   # or C:\Users\<user>\repos\project
-footnote-wsl-codebase import-all /mnt/c/Users/<user>/repos        # every git repository directly inside
-footnote-wsl-codebase list
-footnote-wsl-codebase sync --all                                  # fetch from the Windows checkout, fast-forward
-```
-
-`import` clones the repository into `~/workspaces/<name>`, keeps its `origin` URL (so memories keep the same project
-name) and adds a remote `windows` pointing at the Windows checkout. It records the Windows path and the `/mnt/c` path as
-`FOOTNOTE_PATH_MAP` entries pointing at the clone, so a hook that receives `C:\...` from an agent reads the ext4 copy, then
-runs `footnote projects add` and `footnote code-index`. It refuses a target folder that exists and is not a clone.
-`--with-untracked` also copies uncommitted files (rsync, build folders left out); `--no-index` skips the code index.
-
-The clone is a second working copy: commit in one, then `git fetch windows` (or `sync`) in the other.
-
-## Agents
-
-**Inside WSL** (Claude Code, Codex and Antigravity started in a WSL shell, in `~/workspaces/<repo>`):
-
-```bash
-bash scripts/wsl-agents.sh --dry-run
-bash scripts/wsl-agents.sh
-```
-
-It runs `footnote install --memory --lean` with the WSL binary, links `claude`, `codex` and `agy` into `~/.local/bin` when
-they are only installed elsewhere, and installs a `footnote` shim for Cygwin and Git Bash that runs the WSL binary (it never
-replaces a `footnote` that is not this shim). `--sync-win-configs` copies agent settings (`.claude/settings.json`,
-`.codex/config.toml`, `.codex/hooks.json`, `.gemini/config/*.json`) from the Windows home where WSL has none. Credentials are
-never copied: sign in to each agent inside WSL. Copied settings keep their other Windows-specific entries; check them.
-`--remove` runs `footnote uninstall --memory --lean`.
-
-**Antigravity on Windows** using the WSL install:
+Requirements: WSL 2 with Ubuntu 24.04 or Debian 13 or later. The Linux release needs glibc 2.38 or newer, plus `curl`,
+`libgomp1` and `libssl3t64` (most installs have them). From PowerShell, in a checkout of this repository (on `C:` or in
+WSL):
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\wsl-agents.ps1 -DryRun
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\wsl-agents.ps1
 ```
 
-It writes the `footnote-memory` MCP server and hooks into `~/.gemini/config`, as `wsl.exe -d <distro> -- <wrapper> ...`.
-An existing entry is kept unless `-Force`; `-Remove` deletes only an entry that starts Footnote through `wsl.exe`.
+Then restart each agent. The script works in two steps.
+
+**1. `scripts/wsl-install.sh`, inside WSL:**
+
+- **Binary:** reuses a `footnote` already on the Linux `PATH`, or installs the latest Linux release with its official
+  installer, into `~/.cargo/bin`. Your shell startup files are left unchanged.
+- **Wrapper:** writes `~/.local/bin/footnote-wsl-env`, the command your agents run. It starts Footnote with a Linux-only
+  `PATH`, the state folder `~/.local/state/footnote`, and the path map.
+- **Path map:** writes `~/.local/state/footnote/wsl-path-map.env` once. It maps `\\wsl.localhost\<distro>` and
+  `\\wsl$\<distro>` to `/`, and each mounted drive `X:\` to `/mnt/x`, so a hook that receives a Windows path reads the
+  same folder in WSL. A map that already holds a mapping is kept: edit it freely, then restart the agents.
+- **Models:** installs the default models when they are missing, and selects them only while no model is selected.
+
+**2. `scripts\docker-agents.ps1 -Transport wsl`, on Windows:** registers the `footnote-memory` MCP server and the memory
+hooks with Claude Code, Codex and Antigravity (the same files, events and timeouts as [DOCKER.md](DOCKER.md#2-agents)):
+
+```text
+MCP server:   C:/Windows/System32/wsl.exe -d <distro> -e /home/<user>/.local/bin/footnote-wsl-env --db /home/<user>/.local/state/footnote/memory.db mcp
+memory hooks: C:/Windows/System32/wsl.exe -d <distro> -e //home/<user>/.local/bin/footnote-wsl-env hook
+```
+
+The hook path starts with `//` on purpose. Claude Code runs hooks through Git Bash, which would rewrite a path starting
+with a single `/` into a Windows path; it passes `//home/...` on as `/home/...`.
+
+Options:
+- `-Distro <name>`: the WSL distribution (default `Ubuntu`, or `FOOTNOTE_WSL_DISTRO`).
+- `-Agents claude,codex,antigravity`, or `none` to register nothing.
+- `-DryRun`: shows what would change; installs and writes nothing.
+- `-Force`: replaces existing entries. Run it once after the earlier WSL scripts, whose entries used `--`.
+- `-Remove`: deletes only the entries that start Footnote through `wsl.exe`.
+
+### Any other MCP host
+
+The script prints this entry at the end:
+
+```json
+{
+  "mcpServers": {
+    "footnote-memory": {
+      "command": "C:/Windows/System32/wsl.exe",
+      "args": ["-d", "Ubuntu", "-e", "/home/<user>/.local/bin/footnote-wsl-env", "--db", "/home/<user>/.local/state/footnote/memory.db", "mcp"]
+    }
+  }
+}
+```
+
+- A host with Claude Code-style command hooks can also run the hook command above.
+- Without such hooks, memory still works through the MCP tools (`footnote_wake_up`, `footnote_recall`, `footnote_remember`).
+- An agent that runs **inside** WSL needs none of this: run `footnote install` there. For another MCP host inside WSL,
+  use the absolute path of `footnote` (`command -v footnote`) with `--db ~/.local/state/footnote/memory.db mcp`.
+
+## Update and removal
+
+- **Update:** run the script again, or the release installer inside WSL
+  (`curl --proto '=https' --tlsv1.2 -LsSf https://github.com/bobcat88/footnote/releases/latest/download/footnote-installer.sh | sh`).
+  A running daemon exits when its binary is replaced, and the next hook starts the new one.
+- **Removal:** `scripts\wsl-agents.ps1 -Remove` removes the agent entries. The state folder, with your memories, stays in
+  WSL until you delete it.
+- **Setups from the earlier WSL scripts:** the install step disables their `footnote-memory.service`, since the memory
+  hook starts the daemon when an agent needs it. It points out `footnote-wsl-codebase` and the `# >>> footnote-wsl >>>`
+  block of `~/.profile` when they are left over; delete them when you no longer need them.
 
 ## Limits
 
-- One person, as with Docker: anyone who can run commands in this WSL distribution can read every memory.
-- Footnote in WSL and Footnote on Windows or in Docker keep separate state folders. Use one of them, or move the memories
-  with a backup (`--from-db`).
-- Checked on one machine only: Windows 11 with Ubuntu 26.04 in WSL 2.
+- **One person, as with Docker:** anyone who can run commands in this WSL distribution can read every memory.
+- **Choose one mode:** Footnote in WSL, natively on Windows and in Docker each keep their own state folder and their own
+  hooks. Remove one mode's entries (`-Remove`) before you register another.
+- **What stays off for agents on Windows:**
+  - Footnote reads only WSL's own agent session files, so `usage` and `gain` count what runs inside WSL.
+  - The session handoff and the test or fix-commit requests are off: they read the session transcript, which Footnote does
+    not map from Windows.
+  - Lean (`footnote run`) is off: its commands would run on the agent's side, in Windows.
+  - The launcher does not use the WSL install.
+- **The first hook after WSL starts** takes a few seconds: it starts WSL and the memory daemon. The next ones take about
+  70 ms from PowerShell, or about 150 ms through Git Bash, as Claude Code runs them.
+- **Tested** on one machine only: Windows 11 with Ubuntu 26.04 in WSL 2.

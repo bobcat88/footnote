@@ -208,7 +208,7 @@ Footnote assumes retrieved text is **untrusted data** that may contain prompt in
 **Work in progress / known limits:**
 - **Desktop Launcher (`apps/launcher`, Tauri 2):** ships in the Windows installer with the engine ([installer/README.md](installer/README.md)) and builds from source ([apps/launcher/README.md](apps/launcher/README.md)).
 - **macOS prebuilt releases:** not in CI yet (build from source with Cargo).
-- **Managed Windows / App Control:** unsigned local `.exe` builds can be blocked by corporate policies; use the hardened Docker image ([DOCKER.md](DOCKER.md)), MCP server and memory hooks included. In Docker, `footnote personal` (DPAPI) is not available.
+- **Managed Windows / App Control:** unsigned local `.exe` builds can be blocked by corporate policies; use the hardened Docker image ([DOCKER.md](DOCKER.md)), MCP server and memory hooks included, or Footnote inside WSL 2 for your Windows agents ([WSL.md](WSL.md)). In Docker and WSL, `footnote personal` (DPAPI) is not available.
 - **Encrypted memory store (`--features encryption`, Windows & Linux):** experimental pure-Rust SQLCipher v4 provider (`footnote-sqlcipher-rust`, zero OpenSSL/Perl/NASM build deps); agent transcripts on disk remain plain text.
 - **French & English lexical analysis (`footnote_subword_v2`):** strips 13 French elision prefixes before English stemming, outperforming Snowball French dual-stemming on both pure French (`Alloprof FR`) and mixed EN/FR corpora while keeping code identifiers and English bit-exact.
 
