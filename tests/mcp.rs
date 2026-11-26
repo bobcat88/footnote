@@ -2474,3 +2474,131 @@ fn joined_recall_shares_shown_log_across_corpus_db_and_filters_tags() {
         "anchored hit with mismatched topic tag must be filtered out: {tagged}"
     );
 }
+
+#[cfg(feature = "memory")]
+#[test]
+fn concurrent_mcp_writers_preserve_both_deliveries_with_session_file() {
+    let t = tmp();
+    let root = t.path().canonicalize().unwrap();
+    let state = root.join("state");
+    let cwd = root.join("conc-mcp");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+    let db = state.join("memory.db");
+
+    let saved = cmd(&db)
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .arg("remember")
+        .write_stdin(
+            json!([
+                {
+                    "kind": "fact",
+                    "scope": "conc-mcp",
+                    "observed_at": "2026-11-26",
+                    "text": "Concurrent MCP session-file delivery alpha."
+                },
+                {
+                    "kind": "fact",
+                    "scope": "conc-mcp",
+                    "observed_at": "2026-11-26",
+                    "text": "Concurrent MCP session-file delivery beta."
+                }
+            ])
+            .to_string(),
+        )
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let stored = serde_json::from_slice::<Value>(&saved).unwrap()["stored"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let id_a = stored[0]["id"].as_i64().unwrap();
+    let id_b = stored[1]["id"].as_i64().unwrap();
+
+    let binding = root.join("binding.json");
+    fs::write(
+        &binding,
+        json!({
+            "session": "019a9d4e-918b-7000-a027-38fe53eec777",
+            "project": "conc-mcp",
+            "cwd": cwd,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let call_get = |id: i64| -> Value {
+        let out = cmd(&db)
+            .env("FOOTNOTE_STATE_DIR", &state)
+            .env("FOOTNOTE_CONTEXT_SESSION_FILE", &binding)
+            .args(["serve", "--mcp"])
+            .write_stdin(format!(
+                "{}\n",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "footnote_get", "arguments": {"id": id, "verbose": true}}
+                })
+            ))
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        responses(&String::from_utf8(out).unwrap()).remove(0)["result"].clone()
+    };
+
+    let barrier = std::sync::Barrier::new(2);
+    let (res_a, res_b) = std::thread::scope(|s| {
+        let ta = s.spawn(|| {
+            barrier.wait();
+            call_get(id_a)
+        });
+        let tb = s.spawn(|| {
+            barrier.wait();
+            call_get(id_b)
+        });
+        (ta.join().unwrap(), tb.join().unwrap())
+    });
+    assert!(
+        text(&res_a).contains("Concurrent MCP session-file delivery alpha"),
+        "{res_a}"
+    );
+    assert!(
+        text(&res_b).contains("Concurrent MCP session-file delivery beta"),
+        "{res_b}"
+    );
+
+    let check_out = cmd(&db)
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .env("FOOTNOTE_CONTEXT_SESSION_FILE", &binding)
+        .args(["serve", "--mcp"])
+        .write_stdin(format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "footnote_get", "arguments": {"id": [id_a, id_b], "verbose": true}}
+            })
+        ))
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let check_res = responses(&String::from_utf8(check_out).unwrap()).remove(0)["result"].clone();
+    let batch: Vec<Value> = serde_json::from_str(&text(&check_res)).unwrap();
+    assert_eq!(
+        batch,
+        vec![
+            json!({"id": id_a, "already_shown": true}),
+            json!({"id": id_b, "already_shown": true}),
+        ],
+        "both concurrent MCP session-file deliveries must be preserved: {batch:?}"
+    );
+}
