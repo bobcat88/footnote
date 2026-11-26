@@ -12,8 +12,9 @@ read-only reference server, `@modelcontextprotocol/server-filesystem` 2.4.0 with
 ### Per-turn cost
 
 A client that loads every MCP tool upfront sends each tool's name, description and input schema to the model on every
-turn. Bytes below are the UTF-8 length of the compact JSON of `tools/list` (MCP Inspector 2.16.0 CLI), about 4 bytes
-per token, as in [`bench/MCP-TOOLS.md`](../../bench/MCP-TOOLS.md):
+turn. Bytes below are the UTF-8 length of the compact JSON of `tools/list`, about 4 bytes per token. Footnote's row was
+measured from `footnote serve --mcp` ([`bench/MCP-TOOLS.md`](../../bench/MCP-TOOLS.md)), the filesystem server's
+with the MCP Inspector 2.16.0 CLI:
 
 | Server | Tools | Model-facing bytes (`name`, `description`, `inputSchema`) | ~tokens per turn | Whole `tools/list` |
 |---|---|---|---|---|
@@ -32,11 +33,11 @@ Clients that defer MCP tool schemas, such as Claude Code with tool search on (it
 ### What a version pin covers
 
 Pinning the server's exact version pins one package. Its five direct dependencies are declared with caret ranges, and
-`npx -y @modelcontextprotocol/server-filesystem@2.4.0` installed 12 packages, each the newest release in its range that
-day. A fresh `npx` install therefore runs whatever those ranges resolve to on the day, while an existing install stays
+`npx -y @modelcontextprotocol/server-filesystem@2.4.0` installed 12 packages, the server included, every dependency the
+newest release in its range that day. A fresh `npx` install therefore runs whatever those ranges resolve to on the day, while an existing install stays
 frozen in npm's `_npx/<hash>` cache folder, with or without later fixes, until that folder is deleted
 (`npm cache clean --force` does not delete it). Only a lockfile install (`npm ci --ignore-scripts`) into a folder that
-someone owns and updates runs the reviewed tree. The package also needs Node.js 24 or later, a runtime Footnote does not
+someone owns and updates runs a known, fixed tree. The package also needs Node.js 24 or later, a runtime Footnote does not
 ship, and a client that supports MCP Roots can replace the folders named on the command line unless the server is
 started with `--confine-roots`.
 
@@ -73,10 +74,9 @@ costs per turn depends on the client's tool loading, so it is the user's to weig
 
 ## Consequences
 
-- The repository ships no external MCP catalog, catalog validator or connector installer. #73 and its PR #132 are
-  closed as not planned.
-- `footnote install` keeps writing and removing only Footnote's own entries in agent clients (`add_server`,
-  `remove_mcp_entry` in `src/install.rs`), and Footnote's own tool surface keeps its 5,000-byte `tools/list` cap.
+- The repository ships no external MCP catalog, catalog validator or connector installer. Issue #73 is closed as not
+  planned, and its PR #132 is closed unmerged.
+- `footnote install` adds only Footnote's own MCP server to agent clients (`add_server` in `src/install.rs`).
 - This ADR covers external MCP servers only. Skill curation keeps its own policy
   ([`docs/SKILLS-CURATION.md`](../SKILLS-CURATION.md)).
 - Reversing the decision takes a new ADR that supersedes this one. The measurements above date from 25 November 2026
