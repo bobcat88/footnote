@@ -763,7 +763,7 @@ fn selection_matrix() -> Value {
             "runtime": "llama.cpp (import)",
             "download_mb": 639.0,
             "languages": ["fr", "mixed"],
-            "status": "candidate_import",
+            "status": "evaluated_not_adopted",
             "setup": "footnote models import <v5-small-retrieval-Q8_0.gguf>"
         },
         {
@@ -773,7 +773,7 @@ fn selection_matrix() -> Value {
             "runtime": "llama.cpp (import)",
             "download_mb": 334.0,
             "languages": ["en", "mixed"],
-            "status": "candidate_import",
+            "status": "evaluated_not_adopted",
             "setup": "footnote models import <embeddinggemma-300M-Q8_0.gguf>"
         },
         {
@@ -834,10 +834,9 @@ pub fn recommend(
                 "French or mixed corpus: jina-v5-nano (Q8_0 GGUF, requires --features llama or release build) scored +0.083 mixed (0.572 vs 0.489) and +0.103 French (0.578 vs 0.473 Alloprof) nDCG@10 at 69 ms search p95 (vs 42 ms for the pair) in BENCHMARKS.md. Licence CC-BY-NC-4.0: no commercial use. Install with `footnote models install jina-v5-nano`."
             ));
         }
-    } else if english && !commercial_only {
-        consider.push("embeddinggemma-300m");
+    } else if english {
         reasons.push(json!(
-            "English corpus: external Q8_0 GGUF import `embeddinggemma-300m` reached 0.786 SciFact (+0.040 vs default pair) and 0.560 mixed at 61 ms encoding p95 (BENCHMARKS.md); review Gemma Terms before commercial use and import with `footnote models import <file.gguf>`."
+            "English corpus: keep the MIT default pair (bekko-a8m + gte-small). Larger GGUF models evaluated in ADR 0008 (DOC-21, including embeddinggemma-300m and 0.6B models) did not clear unseen held-out quality, speed, and RAM gates. Custom GGUF models can still be loaded with `footnote models import <file.gguf>`."
         ));
     }
 
@@ -1151,7 +1150,7 @@ mod tests {
 
         let en = super::recommend(None, false, Some("en")).unwrap();
         assert_eq!(en["language"], "en");
-        assert_eq!(en["consider"], serde_json::json!(["embeddinggemma-300m"]));
+        assert_eq!(en["consider"], serde_json::json!([]));
         let matrix = en["matrix"].as_array().unwrap();
         assert!(
             matrix
