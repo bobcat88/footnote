@@ -136,6 +136,37 @@ fn merge_macro_calls(docs: &mut [scip::Document], parsed: &[scip::Document]) {
     }
 }
 
+/// Propagate `scip::TEST` from parsed tree-sitter definitions onto matching SCIP compiler definitions.
+fn merge_test_roles(docs: &mut [scip::Document], parsed: &[scip::Document]) {
+    let norm = |p: &str| p.replace('\\', "/");
+    let test_defs: HashSet<(String, i32, String)> = parsed
+        .iter()
+        .flat_map(|p| p.occurrences.iter())
+        .filter(|o| o.roles & scip::DEFINITION != 0 && o.roles & scip::TEST != 0)
+        .filter_map(|o| treesitter_target(&o.symbol))
+        .collect();
+    if test_defs.is_empty() {
+        return;
+    }
+    for d in docs {
+        let path = norm(&d.path);
+        let file_members: HashSet<String> = members(d).into_iter().map(str::to_string).collect();
+        let file_refs: HashSet<&str> = file_members.iter().map(String::as_str).collect();
+        for o in &mut d.occurrences {
+            if o.roles & scip::DEFINITION != 0
+                && !o.symbol.starts_with("local ")
+                && test_defs.contains(&(
+                    path.clone(),
+                    o.range[0],
+                    short_name(&o.symbol, &file_refs),
+                ))
+            {
+                o.roles |= scip::TEST;
+            }
+        }
+    }
+}
+
 /// `treesitter local <project> . <path>/<name>:<line><suffix>` -> (path, line, name).
 fn treesitter_target(s: &str) -> Option<(String, i32, String)> {
     let (path, tail) = s.split_once(" . ")?.1.rsplit_once('/')?;
@@ -342,6 +373,7 @@ pub fn index(root: &Path, db: &Path) -> Result<Value> {
             let (inside, outside): (Vec<_>, Vec<_>) =
                 extra.into_iter().partition(|d| covered.contains(&d.path));
             merge_macro_calls(&mut docs, &inside);
+            merge_test_roles(&mut docs, &inside);
             docs.extend(outside);
         }
     }
@@ -577,10 +609,15 @@ fn write(
             } else {
                 display.to_string()
             };
+            let sym_kind = if o.roles & scip::TEST != 0 {
+                "test"
+            } else {
+                kind(&o.symbol)
+            };
             let end = o.enclosing.unwrap_or(o.range)[2];
             tx.execute(
                 "INSERT INTO symbols(scip, name, kind, signature, file_id, line, end_line) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                params![scip, name, kind(&o.symbol), signature, file, o.range[0] + 1, end + 1],
+                params![scip, name, sym_kind, signature, file, o.range[0] + 1, end + 1],
             )?;
             let id = tx.last_insert_rowid();
             ids.entry(&o.symbol).or_insert(id);
@@ -970,17 +1007,214 @@ pub fn unresolved(db: &Path, target: &str, limit: usize) -> Result<Value> {
     )
 }
 
-fn is_test_caller(file: &str, name: &str) -> bool {
-    file.split('/')
-        .any(|p| p == "tests" || p == "test" || p == "__tests__")
+fn is_test_mod_segment(seg: &str) -> bool {
+    matches!(seg, "test" | "tests") || seg.ends_with("_test") || seg.ends_with("_tests")
+}
+
+fn scip_has_test_module(scip: &str) -> bool {
+    if scip.starts_with("treesitter ") {
+        return false;
+    }
+    let Some(desc) = scip.splitn(5, ' ').nth(4) else {
+        return false;
+    };
+    let desc = desc.split(" @").next().unwrap_or(desc);
+    // Strip signature/method parens first so Java parameter types like `(Lcom/example/test/Config;)` do not match.
+    let head = desc.split('(').next().unwrap_or(desc);
+    let Some((prefix, _)) = head.rsplit_once('/') else {
+        return false;
+    };
+    prefix
+        .split('/')
+        .map(|s| s.trim_matches('`'))
+        .any(is_test_mod_segment)
+}
+
+fn is_test_caller(file: &str, name: &str, kind: &str, scip: Option<&str>) -> bool {
+    kind == "test"
+        || file
+            .split('/')
+            .any(|p| p == "tests" || p == "test" || p == "__tests__")
         || file.contains(".test.")
         || file.contains("_test.")
+        || file.contains("_tests.")
         || name.starts_with("test_")
+        || scip.is_some_and(scip_has_test_module)
+}
+
+struct ImpactCaller {
+    level: usize,
+    name: String,
+    kind: String,
+    path: String,
+    line: i64,
+    call_line: i64,
+    origin: String,
+    is_test: bool,
+}
+
+impl ImpactCaller {
+    fn to_json(&self) -> Value {
+        json!({
+            "level": self.level,
+            "name": self.name,
+            "kind": self.kind,
+            "path": self.path,
+            "line": self.line,
+            "call_line": self.call_line,
+            "origin": self.origin,
+        })
+    }
+}
+
+/// Walk `refs` outward from `seeds` up to `depth` hops, including file-scoped (`caller_id IS NULL`) references.
+fn walk_impact_callers(
+    c: &Connection,
+    seeds: &[i64],
+    depth: usize,
+    limit: usize,
+) -> Result<(Vec<ImpactCaller>, (usize, usize))> {
+    let mut q = c.prepare(
+        "SELECT r.caller_id, cs.name, cs.kind, cf.path, cs.line, min(r.line), r.origin,
+                COALESCE(cs.file_id, r.file_id), cs.scip
+         FROM refs r
+         LEFT JOIN symbols cs ON cs.id = r.caller_id
+         JOIN files cf ON cf.id = COALESCE(cs.file_id, r.file_id)
+         WHERE r.symbol_id = ?1 AND (r.caller_id IS NULL OR r.caller_id != ?1)
+         GROUP BY r.caller_id, COALESCE(cs.file_id, r.file_id), r.origin
+         ORDER BY cf.path, COALESCE(cs.line, min(r.line)), COALESCE(cs.name, '<top-level>'), r.origin, COALESCE(r.caller_id, -1)",
+    )?;
+    let mut mod_q = c.prepare(
+        "SELECT name, line, end_line FROM symbols WHERE file_id = ?1 AND kind = 'module'",
+    )?;
+    let mut rust_test_mod_spans: HashMap<i64, Vec<(i64, i64)>> = HashMap::new();
+    let mut seen_syms: HashSet<i64> = HashSet::new();
+    let mut frontier: Vec<i64> = Vec::new();
+    for &id in seeds {
+        if seen_syms.insert(id) {
+            frontier.push(id);
+        }
+    }
+    let mut seen_file_refs: HashSet<(i64, String)> = HashSet::new();
+    let mut callers = Vec::new();
+    let mut graded = (0usize, 0usize);
+    let max_walk = limit.max(1) * 4;
+    for level in 1..=depth.max(1) {
+        let mut next = Vec::new();
+        for id in &frontier {
+            let rows = q.query_map([id], |r| {
+                Ok((
+                    r.get::<_, Option<i64>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                ))
+            })?;
+            for row in rows {
+                let (
+                    caller_id,
+                    cs_name,
+                    cs_kind,
+                    path,
+                    cs_line,
+                    call_line,
+                    edge_origin,
+                    file_id,
+                    cs_scip,
+                ) = row?;
+                let file = path.replace('\\', "/");
+                let (cname, ckind, line, is_test) =
+                    if let (Some(cid), Some(cname), Some(ckind)) = (caller_id, cs_name, cs_kind) {
+                        if !seen_syms.insert(cid) {
+                            continue;
+                        }
+                        let line = cs_line.unwrap_or(call_line);
+                        let mut test = is_test_caller(&file, &cname, &ckind, cs_scip.as_deref());
+                        if !test && file.ends_with(".rs") {
+                            let spans = match rust_test_mod_spans.entry(file_id) {
+                                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                                std::collections::hash_map::Entry::Vacant(e) => {
+                                    let loaded = mod_q
+                                        .query_map([file_id], |r| {
+                                            Ok((
+                                                r.get::<_, String>(0)?,
+                                                r.get::<_, Option<i64>>(1)?,
+                                                r.get::<_, Option<i64>>(2)?,
+                                            ))
+                                        })?
+                                        .filter_map(|row| match row {
+                                            Ok((name, Some(start), Some(end)))
+                                                if is_test_mod_segment(&name) && start <= end =>
+                                            {
+                                                Some((start, end))
+                                            }
+                                            _ => None,
+                                        })
+                                        .collect::<Vec<_>>();
+                                    e.insert(loaded)
+                                }
+                            };
+                            test = spans
+                                .iter()
+                                .any(|&(start, end)| start <= line && line <= end);
+                        }
+                        next.push(cid);
+                        (cname, ckind, line, test)
+                    } else {
+                        if !seen_file_refs.insert((file_id, edge_origin.clone())) {
+                            continue;
+                        }
+                        let test = is_test_caller(&file, "<top-level>", "file", None);
+                        (
+                            "<top-level>".to_string(),
+                            "file".to_string(),
+                            call_line,
+                            test,
+                        )
+                    };
+                if edge_origin == "compiler" {
+                    graded.0 += 1;
+                } else {
+                    graded.1 += 1;
+                }
+                callers.push(ImpactCaller {
+                    level,
+                    name: cname,
+                    kind: ckind,
+                    path: file,
+                    line,
+                    call_line,
+                    origin: edge_origin,
+                    is_test,
+                });
+            }
+        }
+        if next.is_empty() || callers.len() >= max_walk {
+            break;
+        }
+        frontier = next;
+    }
+    callers.sort_by(|a, b| {
+        a.level
+            .cmp(&b.level)
+            .then(a.path.cmp(&b.path))
+            .then(a.line.cmp(&b.line))
+            .then(a.name.cmp(&b.name))
+            .then(a.call_line.cmp(&b.call_line))
+            .then(a.origin.cmp(&b.origin))
+    });
+    Ok((callers, graded))
 }
 
 /// The impact radius of changing `name`: everything that calls it, then what calls those, up to `depth` levels, with the
-/// call's line and how the link was made (`compiler` or `resolved`). Tests on the way (a caller in a test file or named
-/// `test_*`) are listed apart, and the affected files and blocks are counted, so an agent sees what to re-check first.
+/// call's line and how the link was made (`compiler` or `resolved`). Tests on the way (a caller in a test file, named
+/// `test_*`, or marked as a test definition) are listed apart, and the affected files and blocks are counted, so an agent
+/// sees what to re-check first.
 pub fn impact(db: &Path, name: &str, depth: usize, limit: usize) -> Result<Value> {
     let c = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| {
@@ -996,60 +1230,17 @@ pub fn impact(db: &Path, name: &str, depth: usize, limit: usize) -> Result<Value
         )?
         .query_map([name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    let mut q = c.prepare(
-        "SELECT r.caller_id, cs.name, cs.kind, cf.path, cs.line, min(r.line), r.origin FROM refs r
-         JOIN symbols cs ON cs.id = r.caller_id JOIN files cf ON cf.id = cs.file_id
-         WHERE r.symbol_id = ?1 AND r.caller_id != ?1 GROUP BY r.caller_id",
-    )?;
-    let mut seen: std::collections::HashSet<i64> = start.iter().map(|s| s.0).collect();
-    let mut frontier: Vec<i64> = seen.iter().copied().collect();
-    let mut callers = Vec::new();
-    let mut graded = (0, 0);
-    for level in 1..=depth.max(1) {
-        let mut next = Vec::new();
-        for id in &frontier {
-            let rows = q.query_map([id], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, String>(6)?,
-                ))
-            })?;
-            for row in rows {
-                let (caller, cname, kind, path, line, call_line, origin) = row?;
-                if !seen.insert(caller) {
-                    continue;
-                }
-                if origin == "compiler" {
-                    graded.0 += 1
-                } else {
-                    graded.1 += 1
-                }
-                let file = path.replace('\\', "/");
-                let test = is_test_caller(&file, &cname);
-                callers.push((level, cname, kind, file, line, call_line, origin, test));
-                next.push(caller);
-            }
-        }
-        if next.is_empty() || callers.len() >= limit * 4 {
-            break;
-        }
-        frontier = next;
-    }
-    let files: std::collections::BTreeSet<&str> = callers.iter().map(|c| c.3.as_str()).collect();
+    let seeds: Vec<i64> = start.iter().map(|s| s.0).collect();
+    let (callers, graded) = walk_impact_callers(&c, &seeds, depth, limit)?;
+    let files: std::collections::BTreeSet<&str> = callers.iter().map(|c| c.path.as_str()).collect();
     let blocks: std::collections::BTreeSet<String> = files.iter().map(|f| block(f, 2)).collect();
-    let row = |c: &(usize, String, String, String, i64, i64, String, bool)| json!({"level": c.0, "name": c.1, "kind": c.2, "path": c.3, "line": c.4, "call_line": c.5, "origin": c.6});
     Ok(json!({
         "symbol": name,
         "found": start.iter().map(|s| json!({"kind": s.1, "path": s.2.replace('\\', "/")})).collect::<Vec<_>>(),
         "depth": depth.max(1),
-        "callers": callers.iter().filter(|c| !c.7).take(limit).map(row).collect::<Vec<_>>(),
-        "tests": callers.iter().filter(|c| c.7).take(limit).map(row).collect::<Vec<_>>(),
-        "counts": {"callers": callers.iter().filter(|c| !c.7).count(), "tests": callers.iter().filter(|c| c.7).count(),
+        "callers": callers.iter().filter(|c| !c.is_test).take(limit).map(ImpactCaller::to_json).collect::<Vec<_>>(),
+        "tests": callers.iter().filter(|c| c.is_test).take(limit).map(ImpactCaller::to_json).collect::<Vec<_>>(),
+        "counts": {"callers": callers.iter().filter(|c| !c.is_test).count(), "tests": callers.iter().filter(|c| c.is_test).count(),
                    "files": files.len(), "compiler_links": graded.0, "resolved_links": graded.1},
         "files": files,
         "blocks": blocks,
@@ -1496,92 +1687,25 @@ pub fn impact_from_diff(
     });
 
     // Seed BFS with every symbol in the diff so diff-internal callers are excluded from external blast radius.
-    let mut seen: HashSet<i64> = changed_syms.iter().map(|s| s.id).collect();
-    let mut frontier: Vec<i64> = changed_syms.iter().map(|s| s.id).collect();
-    let mut q = c.prepare(
-        "SELECT r.caller_id, cs.name, cs.kind, cf.path, cs.line, min(r.line), r.origin
-         FROM refs r
-         JOIN symbols cs ON cs.id = r.caller_id
-         JOIN files cf ON cf.id = cs.file_id
-         WHERE r.symbol_id = ?1 AND r.caller_id != ?1
-         GROUP BY r.caller_id
-         ORDER BY cf.path, cs.line, cs.name, r.caller_id",
-    )?;
+    let seeds: Vec<i64> = changed_syms.iter().map(|s| s.id).collect();
+    let (callers, graded) = walk_impact_callers(&c, &seeds, depth, limit)?;
 
-    let mut callers = Vec::new();
-    let mut graded = (0usize, 0usize);
-    let max_walk = limit.max(1) * 4;
-    for level in 1..=depth.max(1) {
-        let mut next = Vec::new();
-        for id in &frontier {
-            let rows = q.query_map([id], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, String>(6)?,
-                ))
-            })?;
-            for row in rows {
-                let (caller, cname, kind, path, line, call_line, edge_origin) = row?;
-                if !seen.insert(caller) {
-                    continue;
-                }
-                if edge_origin == "compiler" {
-                    graded.0 += 1;
-                } else {
-                    graded.1 += 1;
-                }
-                let file = path.replace('\\', "/");
-                let test = is_test_caller(&file, &cname);
-                callers.push((level, cname, kind, file, line, call_line, edge_origin, test));
-                next.push(caller);
-            }
-        }
-        if next.is_empty() || callers.len() >= max_walk {
-            break;
-        }
-        frontier = next;
-    }
-
-    callers.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then(a.3.cmp(&b.3))
-            .then(a.4.cmp(&b.4))
-            .then(a.1.cmp(&b.1))
-            .then(a.5.cmp(&b.5))
-    });
-
-    let files: std::collections::BTreeSet<&str> = callers.iter().map(|c| c.3.as_str()).collect();
+    let files: std::collections::BTreeSet<&str> = callers.iter().map(|c| c.path.as_str()).collect();
     let blocks: std::collections::BTreeSet<String> = files.iter().map(|f| block(f, 2)).collect();
-    let row = |c: &(usize, String, String, String, i64, i64, String, bool)| {
-        json!({
-            "level": c.0,
-            "name": c.1,
-            "kind": c.2,
-            "path": c.3,
-            "line": c.4,
-            "call_line": c.5,
-            "origin": c.6,
-        })
-    };
     let ext_callers: Vec<Value> = callers
         .iter()
-        .filter(|c| !c.7)
+        .filter(|c| !c.is_test)
         .take(limit)
-        .map(row)
+        .map(ImpactCaller::to_json)
         .collect();
     let ext_tests: Vec<Value> = callers
         .iter()
-        .filter(|c| c.7)
+        .filter(|c| c.is_test)
         .take(limit)
-        .map(row)
+        .map(ImpactCaller::to_json)
         .collect();
-    let caller_count = callers.iter().filter(|c| !c.7).count();
-    let test_count = callers.iter().filter(|c| c.7).count();
+    let caller_count = callers.iter().filter(|c| !c.is_test).count();
+    let test_count = callers.iter().filter(|c| c.is_test).count();
 
     Ok(json!({
         "mode": "diff",
@@ -2491,5 +2615,285 @@ diff --git a/src/core.rs b/src/core.rs
             .collect();
         // Line 10 is inside `Engine` (1..=30) between methods, not inside `helper` (3..=10).
         assert_eq!(boundary_syms, vec!["Engine"]);
+    }
+
+    #[test]
+    fn impact_and_impact_from_diff_include_null_caller_js_test_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("js_proj");
+        let db = dir.path().join("code.db");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(
+            repo.join("src/math.js"),
+            "export function helper(x) { return x + 1; }\nexport function wrap(x) { return helper(x) * 2; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("src/app.js"),
+            "import { helper } from './math.js';\nconsole.log(helper(1));\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("foo.test.js"),
+            "import { helper, wrap } from './src/math.js';\ntest('direct', () => {\n  helper(1);\n  helper(2);\n});\ntest('wrapped', () => wrap(3));\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("bar.test.js"),
+            "import { helper } from './src/math.js';\ntest('other', () => helper(4));\n",
+        )
+        .unwrap();
+
+        let built = index(&repo, &db).unwrap();
+        assert_eq!(built["origin"], "resolved", "{built}");
+
+        let assert_expected = |out: &Value| {
+            let tests: Vec<(&str, &str, &str, u64, u64, u64)> = out["tests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| {
+                    (
+                        c["path"].as_str().unwrap(),
+                        c["name"].as_str().unwrap(),
+                        c["kind"].as_str().unwrap(),
+                        c["level"].as_u64().unwrap(),
+                        c["line"].as_u64().unwrap(),
+                        c["call_line"].as_u64().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                tests,
+                vec![
+                    ("bar.test.js", "<top-level>", "file", 1, 2, 2),
+                    ("foo.test.js", "<top-level>", "file", 1, 3, 3),
+                ],
+                "{out}"
+            );
+
+            let callers: Vec<(&str, &str, &str, u64)> = out["callers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| {
+                    (
+                        c["path"].as_str().unwrap(),
+                        c["name"].as_str().unwrap(),
+                        c["kind"].as_str().unwrap(),
+                        c["level"].as_u64().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                callers,
+                vec![
+                    ("src/app.js", "<top-level>", "file", 1),
+                    ("src/math.js", "wrap", "function", 1),
+                ],
+                "{out}"
+            );
+
+            assert_eq!(out["counts"]["tests"], 2, "{out}");
+            assert_eq!(out["counts"]["callers"], 2, "{out}");
+            assert_eq!(
+                out["files"],
+                json!(["bar.test.js", "foo.test.js", "src/app.js", "src/math.js"]),
+                "{out}"
+            );
+        };
+
+        let sym_out = impact(&db, "helper", 3, 50).unwrap();
+        assert_expected(&sym_out);
+
+        let diff = parse_unified_diff(
+            "\
+diff --git a/src/math.js b/src/math.js
+--- a/src/math.js
++++ b/src/math.js
+@@ -1,1 +1,1 @@
+-export function helper(x) { return x + 1; }
++export function helper(x) { return x + 2; }
+",
+        );
+        let diff_out = impact_from_diff(&db, None, &diff, None, &[], 3, 50).unwrap();
+        assert_expected(&diff_out);
+    }
+
+    #[test]
+    fn impact_classifies_inline_rust_tests_without_misclassifying_prod_callers() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("rust_inline");
+        let db = dir.path().join("code.db");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(
+            repo.join("src/foo.rs"),
+            r#"pub fn helper() -> u32 { 1 }
+pub fn prod_helper() -> u32 { helper() }
+#[cfg(not(test))]
+pub fn prod_only() -> u32 { helper() }
+#[test]
+fn top_level_check() { let _ = helper(); }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn local_fixture() -> u32 { helper() }
+    #[test]
+    fn helper_works() { let _ = helper(); let _ = local_fixture(); }
+    #[tokio::test]
+    async fn async_helper_works() { let _ = helper(); }
+}
+#[cfg(test)]
+mod custom_unit {
+    use super::*;
+    #[test]
+    fn custom_behaves() { let _ = helper(); }
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("src/bar.rs"),
+            "use crate::foo::helper;\npub fn run() -> u32 { helper() }\n",
+        )
+        .unwrap();
+
+        let built = index(&repo, &db).unwrap();
+        assert_eq!(built["origin"], "resolved", "{built}");
+
+        let assert_expected = |out: &Value| {
+            let mut tests: Vec<&str> = out["tests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c["name"].as_str().unwrap())
+                .collect();
+            tests.sort();
+            assert_eq!(
+                tests,
+                vec![
+                    "async_helper_works",
+                    "custom_behaves",
+                    "helper_works",
+                    "local_fixture",
+                    "top_level_check",
+                ],
+                "{out}"
+            );
+
+            let mut callers: Vec<(&str, &str)> = out["callers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| (c["path"].as_str().unwrap(), c["name"].as_str().unwrap()))
+                .collect();
+            callers.sort();
+            assert_eq!(
+                callers,
+                vec![
+                    ("src/bar.rs", "run"),
+                    ("src/foo.rs", "prod_helper"),
+                    ("src/foo.rs", "prod_only"),
+                ],
+                "{out}"
+            );
+        };
+
+        let sym_out = impact(&db, "helper", 3, 50).unwrap();
+        assert_expected(&sym_out);
+
+        let diff = parse_unified_diff(
+            "\
+diff --git a/src/foo.rs b/src/foo.rs
+--- a/src/foo.rs
++++ b/src/foo.rs
+@@ -1,1 +1,1 @@
+-pub fn helper() -> u32 { 1 }
++pub fn helper() -> u32 { 2 }
+",
+        );
+        let diff_out = impact_from_diff(&db, None, &diff, None, &[], 3, 50).unwrap();
+        assert_expected(&diff_out);
+    }
+
+    #[test]
+    fn impact_preserves_legacy_cached_db_compat_for_inline_rust_tests() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.db");
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        c.execute(
+            "INSERT INTO meta(key, value) VALUES ('root', 'repo'), ('origin', 'compiler')",
+            [],
+        )
+        .unwrap();
+        c.execute_batch(
+            "INSERT INTO files(id, path, sha256) VALUES
+                (1, 'src/foo.rs', 'h1'),
+                (2, 'src/main/java/com/example/App.java', 'h2');
+             INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 'rust-analyzer cargo demo 0.1.0 foo/helper().', 'helper', 'function', 'pub fn helper()', 1, 1, 3),
+                (2, 'rust-analyzer cargo demo 0.1.0 foo/tests/helper_works().', 'helper_works', 'function', 'fn helper_works()', 1, 12, 15),
+                (3, 'treesitter local demo . src/foo.rs/tests:10/', 'tests', 'module', 'mod tests', 1, 10, 20),
+                (4, 'treesitter local demo . src/foo.rs/ts_inline_check:16().', 'ts_inline_check', 'function', 'fn ts_inline_check()', 1, 16, 19),
+                (5, 'semanticdb maven com.example/app 1.0.0 com/example/App#run(Lcom/example/test/Config;).', 'run', 'function', 'void run(Config c)', 2, 1, 5),
+                (6, 'rust-analyzer cargo demo 0.1.0 foo/prod_caller().', 'prod_caller', 'function', 'pub fn prod_caller()', 1, 4, 8);
+             INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES
+                (1, 1, 13, 2, 'compiler'),
+                (1, 1, 17, 4, 'resolved'),
+                (1, 2, 3, 5, 'compiler'),
+                (1, 1, 5, 6, 'compiler');",
+        )
+        .unwrap();
+
+        let mut stmt = c
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT r.caller_id, cs.name, cs.kind, cf.path, cs.line, min(r.line), r.origin,
+                        COALESCE(cs.file_id, r.file_id), cs.scip
+                 FROM refs r
+                 LEFT JOIN symbols cs ON cs.id = r.caller_id
+                 JOIN files cf ON cf.id = COALESCE(cs.file_id, r.file_id)
+                 WHERE r.symbol_id = 1 AND (r.caller_id IS NULL OR r.caller_id != 1)
+                 GROUP BY r.caller_id, COALESCE(cs.file_id, r.file_id), r.origin",
+            )
+            .unwrap();
+        let plan_lines: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let joined = plan_lines.join("\n");
+        assert!(
+            plan_lines.iter().any(|l| l.contains("refs_symbol")),
+            "expected refs_symbol index in plan:\n{joined}"
+        );
+        for scan in ["SCAN refs", "SCAN symbols", "SCAN files"] {
+            assert!(
+                !plan_lines.iter().any(|l| l.contains(scan)),
+                "unexpected {scan} in plan:\n{joined}"
+            );
+        }
+        drop(stmt);
+        drop(c);
+
+        let out = impact(&db, "helper", 3, 50).unwrap();
+        let mut tests: Vec<&str> = out["tests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        tests.sort();
+        assert_eq!(tests, vec!["helper_works", "ts_inline_check"], "{out}");
+
+        let mut callers: Vec<&str> = out["callers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        callers.sort();
+        assert_eq!(callers, vec!["prod_caller", "run"], "{out}");
     }
 }

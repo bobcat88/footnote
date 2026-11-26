@@ -44,6 +44,8 @@ pub const DEFINITION: i32 = 1;
 pub const MACRO_ARG: i32 = 1 << 30;
 /// Footnote's own flag: a lower-tier guess (CODE-GRAPH-DESIGN.md, confidence tiers). Stored apart from `refs`, never read by default.
 pub const GUESS: i32 = 1 << 29;
+/// Footnote's own flag: a test definition (e.g., Rust `#[test]` / `#[cfg(test)]` function), stored as `kind = 'test'`.
+pub const TEST: i32 = 1 << 28;
 
 enum Value<'a> {
     Int(u64),
