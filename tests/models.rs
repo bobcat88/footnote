@@ -115,6 +115,35 @@ fn use_and_remove_protect_the_models_memory_relies_on() {
         "{rec}"
     );
     assert_eq!(rec["recommended"][0], "bekko-a8m");
+
+    let rec_fr = models(state, &["recommend", "--language", "fr"]);
+    assert_eq!(rec_fr["language"], "fr", "{rec_fr}");
+    assert_eq!(rec_fr["commercial_only"], false, "{rec_fr}");
+    assert!(
+        rec_fr["consider"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "jina-v5-nano"),
+        "{rec_fr}"
+    );
+
+    let rec_comm = models(state, &["recommend", "--language", "fr", "--commercial"]);
+    assert_eq!(rec_comm["commercial_only"], true, "{rec_comm}");
+    assert!(
+        rec_comm["consider"].as_array().unwrap().is_empty(),
+        "{rec_comm}"
+    );
+    assert_eq!(rec_comm["recommended"][0], "bekko-a8m");
+    assert_eq!(rec_comm["playbook"], "docs/MODELS.md");
+    assert!(
+        rec_comm["matrix"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["name"] == "minilm" && m["commercial_ok"] == true),
+        "{rec_comm}"
+    );
 }
 
 /// #657: `models list` and `status` say which device embeds documents, and the probe never starts a GPU the setting forbids.

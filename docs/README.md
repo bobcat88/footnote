@@ -15,6 +15,7 @@ The product README is [../README.md](../README.md) and the cross-platform Linux/
 | [`ISSUE-RULES.md`](ISSUE-RULES.md) | Issue structure, label taxonomy, Epic nesting, and AI ownership tracking |
 | [`RUST-RULES.md`](RUST-RULES.md) | Rust API, error handling, store discipline, and performance rules |
 | [`SKILLS-CURATION.md`](SKILLS-CURATION.md) | Curated Agent Skills entry rules, security review checklist, catalog index, and install paths |
+| [`MODELS.md`](MODELS.md) | Model selection matrix (`licence × hardware × language`) and setup playbook |
 | [`security/AUDIT-2026-11-18.md`](security/AUDIT-2026-11-18.md) | Internal security audit findings and fixes |
 
 ## Design & Architecture

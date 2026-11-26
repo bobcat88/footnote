@@ -935,8 +935,15 @@ enum ModelsAction {
     Remove { name: String },
     /// Copy a GGUF embedding model into the models folder so `models use` can pick it (builds with llama.cpp).
     Import { file: PathBuf },
-    /// Recommend models from this machine (CPU, RAM, GPU) and, with --db, the corpus language.
-    Recommend,
+    /// Recommend models from this machine (CPU, RAM, GPU), licence constraint, and language (or `--db`).
+    Recommend {
+        /// Restrict recommendations to permissive commercial-safe models (MIT / Apache-2.0).
+        #[arg(long)]
+        commercial: bool,
+        /// Target corpus language (`en`, `fr`, or `mixed`); overrides `--db` language sampling.
+        #[arg(long, value_parser = ["en", "fr", "mixed"])]
+        language: Option<String>,
+    },
 }
 #[cfg(feature = "library")]
 #[derive(Subcommand)]
@@ -1955,7 +1962,10 @@ fn execute(cli: Cli) -> Result<Value> {
                 ModelsAction::Use { names } => crate::models::use_models(&state, names),
                 ModelsAction::Remove { name } => crate::models::remove(&state, name),
                 ModelsAction::Import { file } => crate::models::import(&state, file),
-                ModelsAction::Recommend => crate::models::recommend(cli.db.as_deref()),
+                ModelsAction::Recommend {
+                    commercial,
+                    language,
+                } => crate::models::recommend(cli.db.as_deref(), *commercial, language.as_deref()),
             };
         }
         Action::Uninstall {
