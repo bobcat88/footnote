@@ -7,6 +7,7 @@ import {
   FileCode2,
   FileText,
   KeyRound,
+  Layers,
   RefreshCw,
   Route,
   Search,
@@ -23,7 +24,7 @@ import {
   nextCategoryId,
   nodeIdForEvidence,
 } from "./ioMap.js";
-import { closure, engineLevel, filesLevel } from "./layout.js";
+import { bridgeKindLabel, closure, engineLevel, filesLevel, langLabel, languageGroups } from "./layout.js";
 
 // The architecture map by zoom level (#360; the mockup of 22 Nov 2026 approved in chat): the project's blocks, then the
 // files of one block. ELK lays it out left to right (callers left of what they call) with orthogonal routes. Selecting a
@@ -47,6 +48,12 @@ const el = (tag, attrs, parent) => {
 function cardHTML(n, maxLines) {
   const mem = n.memoryCount ? `<span class="mem" title="${n.memoryCount} memories anchored here">${n.memoryCount}</span>`
     : n.drill ? `<span class="c-open">open ↗</span>` : "";
+  const langs = n.languages?.length ? n.languages : (n.language ? [{ name: n.language }] : []);
+  const langShown = langs.slice(0, 2);
+  const langExtra = langs.length - langShown.length;
+  const langHTML = langShown.length
+    ? `<div class="c-langs">${langShown.map((l) => `<span class="c-lang" data-lang="${esc(l.name)}"><i aria-hidden="true"></i>${esc(langLabel(l.name))}</span>`).join("")}${langExtra > 0 ? `<span class="c-lang more">+${langExtra}</span>` : ""}</div>`
+    : "";
   return `<div xmlns="http://www.w3.org/1999/xhtml" class="card k-${n.kind}" data-id="${esc(n.id)}" tabindex="0" role="button"
       aria-pressed="false" aria-label="${esc(n.title)}${n.drill ? ", can open" : ""}">
     <div class="c-top"><span class="eyebrow">${KIND[n.kind]}</span>${mem}</div>
@@ -56,11 +63,13 @@ function cardHTML(n, maxLines) {
       : n.desc ? `<p class="c-desc">${esc(n.desc)}</p>` : n.kind === "file" ? `<p class="c-desc none">No module doc yet</p>` : ""}
     ${n.stats ? `<div class="c-meta">${statsText(n.stats)}</div>` : ""}
     ${n.stats?.lines ? `<div class="c-bar"><i style="width:${Math.max(4, Math.round((100 * n.stats.lines) / maxLines))}%"></i></div>` : ""}
+    ${langHTML}
     ${n.badges?.length ? `<div class="c-badges">${n.badges.map((b) => `<span>${esc(b)}</span>`).join("")}</div>` : ""}
   </div>`;
 }
 
 const zoneOf = (engine, n) => (!engine ? null : n.kind === "actor" ? "in" : n.kind === "outside" ? "out" : "code");
+const clipLabel = (s, max = 28) => (!s || s.length <= max ? s : `${s.slice(0, max - 1)}…`);
 
 const canvas = typeof document !== "undefined" ? document.createElement("canvas").getContext("2d") : null;
 function textWidth(t) {
@@ -69,7 +78,7 @@ function textWidth(t) {
   return Math.ceil(canvas.measureText(t).width);
 }
 
-async function layout(L, engine, measure) {
+async function layout(L, engine, measure, groupByLang = false) {
   const maxLines = Math.max(1, ...L.nodes.map((n) => n.stats?.lines ?? 0));
   measure.innerHTML = L.nodes.map((n) => `<div style="width:${WIDTH[n.kind]}px">${cardHTML(n, maxLines)}</div>`).join("");
   const size = {};
@@ -84,40 +93,84 @@ async function layout(L, engine, measure) {
     "elk.layered.considerModelOrder.strategy": "NODES_AND_EDGES", "elk.padding": "[top=24,left=24,bottom=24,right=24]",
     // Files inside a block are dense: bundle parallel links into shared trunks.
     ...(engine ? {} : { "elk.layered.mergeEdges": "true", "elk.spacing.nodeNode": "20" }) } };
-  const parent = {}, holder = { root };
-  for (const n of L.nodes) {
-    const z = zoneOf(engine, n), child = { id: n.id, width: size[n.id].w, height: size[n.id].h };
-    if (!z) { root.children.push(child); parent[n.id] = "root"; continue; }
+  const parent = {}, holder = { root }, containerParent = { root: null }, groupMeta = {};
+  const ensureZone = (z) => {
     const gid = `g:${z}`;
     if (!holder[gid]) {
       holder[gid] = { id: gid, children: [], edges: [], layoutOptions: { "elk.padding": "[top=40,left=17,bottom=17,right=17]" } };
       root.children.push(holder[gid]);
+      containerParent[gid] = "root";
     }
+    return gid;
+  };
+
+  const swimlanes = engine && groupByLang && (L.languages?.length ?? 0) > 1;
+  if (swimlanes) {
+    const codeGid = ensureZone("code");
+    for (const grp of languageGroups(L.nodes)) {
+      const lgid = `g:lang:${grp.id}`;
+      holder[lgid] = {
+        id: lgid,
+        children: [],
+        edges: [],
+        layoutOptions: { "elk.padding": "[top=36,left=14,bottom=14,right=14]" },
+      };
+      groupMeta[lgid] = { kind: "lang", lang: grp.id, label: grp.label, blockCount: grp.blocks.length };
+      holder[codeGid].children.push(holder[lgid]);
+      containerParent[lgid] = codeGid;
+    }
+  }
+
+  for (const n of L.nodes) {
+    const z = zoneOf(engine, n), child = { id: n.id, width: size[n.id].w, height: size[n.id].h };
+    if (!z) { root.children.push(child); parent[n.id] = "root"; continue; }
+    if (z === "code" && swimlanes) {
+      const lgid = `g:lang:${n.language || "other"}`;
+      holder[lgid].children.push(child);
+      parent[n.id] = lgid;
+      continue;
+    }
+    const gid = ensureZone(z);
     holder[gid].children.push(child);
     parent[n.id] = gid;
   }
+
+  const lca = (a, b) => {
+    const seen = new Set();
+    for (let cur = a; cur; cur = containerParent[cur]) seen.add(cur);
+    for (let cur = b; cur; cur = containerParent[cur]) if (seen.has(cur)) return cur;
+    return "root";
+  };
+
   // One line joins the code zone to "Calls out"; which block uses which package shows on selection.
   if (holder["g:out"] && holder["g:code"]) root.edges.push({ id: "ez", sources: ["g:code"], targets: ["g:out"] });
   const place = {};
   L.edges.forEach((e, i) => {
     if (engine && e.outside) return;
-    const c = parent[e.from] === parent[e.to] ? parent[e.from] : "root";
+    const c = lca(parent[e.from], parent[e.to]);
+    const showLabel = (engine && !e.outside) || e.bridge;
+    const lblText = showLabel ? clipLabel(e.label, 28) : "";
     holder[c].edges.push({ id: `e${i}`, sources: [e.from], targets: [e.to],
-      labels: engine && !e.outside ? [{ text: e.label, width: textWidth(e.label) + 14, height: 19 }] : [] });
+      labels: lblText ? [{ text: lblText, width: textWidth(lblText) + 14, height: 19 }] : [] });
     place[i] = c;
   });
   layoutEngine ??= import("elkjs/lib/elk.bundled.js").then(({ default: ELK }) => new ELK());
   const out = await (await layoutEngine).layout(root);
-  const at = { root: { x: 0, y: 0 } }, groups = [], boxes = {};
-  for (const c of out.children) {
-    if (c.children) {
-      at[c.id] = { x: c.x, y: c.y };
-      groups.push(c);
-      for (const k of c.children) boxes[k.id] = { x: c.x + k.x, y: c.y + k.y, w: k.width, h: k.height };
-    } else boxes[c.id] = { x: c.x, y: c.y, w: c.width, h: c.height };
-  }
-  const edgeOut = {};
-  for (const h of [out, ...out.children]) for (const e of h.edges ?? []) edgeOut[e.id] = e;
+  const at = { root: { x: 0, y: 0 } }, groups = [], boxes = {}, edgeOut = {};
+  const collect = (node, ox, oy) => {
+    for (const e of node.edges ?? []) edgeOut[e.id] = e;
+    for (const c of node.children ?? []) {
+      const ax = ox + c.x, ay = oy + c.y;
+      if (c.children) {
+        at[c.id] = { x: ax, y: ay };
+        groups.push({ ...c, x: ax, y: ay, meta: groupMeta[c.id] ?? null });
+        collect(c, ax, ay);
+      } else {
+        boxes[c.id] = { x: ax, y: ay, w: c.width, h: c.height };
+      }
+    }
+  };
+  collect(out, 0, 0);
   return { boxes, groups, edgeOut, at, place, width: out.width, height: out.height, maxLines };
 }
 
@@ -139,6 +192,13 @@ function render(vp, L, G, engine, zoneTitle) {
   const gGroups = el("g", {}, vp), gEdges = el("g", {}, vp), gFlow = el("g", {}, vp), gLabels = el("g", {}, vp), gNodes = el("g", {}, vp);
   const ZONES = { in: ["Calls in", true], code: [zoneTitle, false], out: ["Calls out", true] };
   for (const g of G.groups) {
+    if (g.meta?.kind === "lang") {
+      const grp = el("g", { class: "grp lang-lane", "data-lang": g.meta.lang }, gGroups);
+      el("rect", { x: g.x, y: g.y, width: g.width, height: g.height, rx: 12 }, grp);
+      el("text", { x: g.x + 14, y: g.y + 22 }, grp).textContent =
+        `${g.meta.label} · ${g.meta.blockCount} ${g.meta.blockCount === 1 ? "block" : "blocks"}`;
+      continue;
+    }
     const [title, dashed] = ZONES[g.id.slice(2)];
     const grp = el("g", { class: `grp${dashed ? " dashed" : ""}` }, gGroups);
     el("rect", { x: g.x, y: g.y, width: g.width, height: g.height, rx: 16 }, grp);
@@ -149,18 +209,22 @@ function render(vp, L, G, engine, zoneTitle) {
     const o = G.edgeOut[`e${i}`], off = G.at[G.place[i]], sec = o?.sections?.[0];
     if (!sec || !off) return null;
     const pts = [sec.startPoint, ...(sec.bendPoints ?? []), sec.endPoint].map((p) => ({ x: p.x + off.x, y: p.y + off.y }));
-    const kind = e.boundary ? "boundary" : e.outside ? "outside" : "base";
+    const kind = e.bridge ? "bridge" : e.boundary ? "boundary" : e.outside ? "outside" : "base";
     const d = roundPath(pts);
-    const path = el("path", { d, class: `edge ${kind === "base" ? "" : kind}`, "stroke-width": e.refs ? (1.2 + 3.2 * Math.sqrt(e.refs / maxRefs)).toFixed(2) : 1.5,
+    const width = e.bridge ? (1.8 + Math.min(1.8, 0.4 * Math.sqrt(e.count ?? 1))).toFixed(2)
+      : e.refs ? (1.2 + 3.2 * Math.sqrt(e.refs / maxRefs)).toFixed(2) : 1.5;
+    const path = el("path", { d, class: `edge ${kind === "base" ? "" : kind}`, "stroke-width": width,
       "marker-end": `url(#cm-${kind})` }, gEdges);
-    el("title", {}, path).textContent = `${e.from} → ${e.to}${e.refs ? `: ${num(e.refs)} references` : ""}${e.names ? ` (${e.names})` : ""}`;
+    el("title", {}, path).textContent = e.bridge
+      ? `${e.from} ⇄ ${e.to}: ${bridgeKindLabel(e.bridgeKind)}${e.items?.length ? ` (${e.items.join(", ")})` : ""}`
+      : `${e.from} → ${e.to}${e.refs ? `: ${num(e.refs)} references` : ""}${e.names ? ` (${e.names})` : ""}`;
     let label = null;
     const lo = o.labels?.[0];
     if (lo) {
       label = el("g", { class: `lbl ${kind}` }, gLabels);
       const x = lo.x + off.x, y = lo.y + off.y;
       el("rect", { x, y, width: lo.width, height: lo.height, rx: 9.5 }, label);
-      el("text", { x: x + lo.width / 2, y: y + 13, "text-anchor": "middle" }, label).textContent = e.label;
+      el("text", { x: x + lo.width / 2, y: y + 13, "text-anchor": "middle" }, label).textContent = lo.text || e.label;
     }
     return { e, kind, d, path, label };
   }).filter(Boolean);
@@ -193,8 +257,10 @@ export default function CodeMap({ root, project, ioRequested = false, onIoChange
   const ioSearchId = useId();
   const [trail, setTrail] = useState(["engine"]);
   const [blocks, setBlocks] = useState(null); // level 1's block count, kept for the level switch on level 2
+  const [raw, setRaw] = useState({ loading: true });
   const [level, setLevel] = useState({ loading: true });
   const [sel, setSel] = useState(null);
+  const [groupByLang, setGroupByLang] = useState(false);
   const [ioOpen, setIoOpen] = useState(Boolean(ioRequested));
   const [ioState, setIoState] = useState({ status: "idle" });
   const [ioReloadSeq, setIoReloadSeq] = useState(0);
@@ -261,9 +327,10 @@ export default function CodeMap({ root, project, ioRequested = false, onIoChange
     apply();
   };
 
-  // Read the level, lay it out, draw it.
+  // Read the level data on root/navigation changes.
   useEffect(() => {
     let live = true;
+    setRaw({ loading: true });
     setLevel((l) => ({ ...l, loading: true }));
     setSel(null);
     const args = engine ? ["code-map", "--root", root] : ["code-map", "--root", root, "--block", at.slice(6)];
@@ -271,15 +338,32 @@ export default function CodeMap({ root, project, ioRequested = false, onIoChange
       .then(async (data) => {
         const L = engine ? engineLevel(data) : filesLevel(data, at.slice(6));
         await document.fonts?.ready;
-        const G = await layout(L, engine, measure.current);
         if (!live) return;
-        drawn.current = render(vp.current, L, G, engine, project);
-        setLevel({ L, G, data });
-        if (engine) setBlocks(L.nodes.filter((n) => n.kind === "block").length);
+        setRaw({ data, L });
+      })
+      .catch((err) => live && setRaw({ error: String(err) }));
+    return () => { live = false; };
+  }, [root, at]);
+
+  // Lay out and draw whenever level data or language swimlane grouping changes.
+  useEffect(() => {
+    if (raw.loading) return;
+    if (raw.error) {
+      setLevel({ error: raw.error });
+      return;
+    }
+    let live = true;
+    setLevel((l) => ({ ...l, loading: true }));
+    layout(raw.L, engine, measure.current, groupByLang)
+      .then((G) => {
+        if (!live) return;
+        drawn.current = render(vp.current, raw.L, G, engine, project);
+        setLevel({ L: raw.L, G, data: raw.data });
+        if (engine) setBlocks(raw.L.nodes.filter((n) => n.kind === "block").length);
       })
       .catch((err) => live && setLevel({ error: String(err) }));
     return () => { live = false; };
-  }, [root, at]);
+  }, [raw, groupByLang, project, engine]);
 
   useEffect(() => { if (level.G) fit(); }, [level.G]);
   useEffect(() => {
@@ -371,8 +455,9 @@ export default function CodeMap({ root, project, ioRequested = false, onIoChange
     [ioState.data, ioCat, ioDir, ioQuery, activeScopeId, engine],
   );
   const focusCitation = (ev) => {
-    const cite = ev.cite || `${ev.path}:${ev.line}`;
-    const targetId = nodeIdForEvidence(ev.path, L?.nodes, engine);
+    const cite = typeof ev === "string" ? ev : (ev.cite || `${ev.path}:${ev.line}`);
+    const evPath = typeof ev === "string" ? ev.replace(/:\d+$/, "") : ev.path;
+    const targetId = nodeIdForEvidence(evPath, L?.nodes, engine);
     if (targetId) {
       setSel(targetId);
       drawn.current?.cards[targetId]?.focus({ preventScroll: true });
@@ -382,6 +467,7 @@ export default function CodeMap({ root, project, ioRequested = false, onIoChange
     }
     navigator?.clipboard?.writeText?.(cite).catch(() => {});
   };
+  const nodeBridges = sel ? (L?.bridges ?? []).filter((b) => b.from === sel || b.to === sel) : [];
   const edgeTo = (id) => edges.find((x) => (x.from === sel && x.to === id) || (x.to === sel && x.from === id));
   const rows = (ids, color) =>
     ids.length === 0 ? <p className="hint">None.</p> : (
@@ -396,13 +482,42 @@ export default function CodeMap({ root, project, ioRequested = false, onIoChange
                   {n?.path || n?.title || id}
                   {e?.names && <small>{e.names}</small>}
                 </span>
-                <span className="v">{e ? (e.refs ? `${num(e.refs)} ref${e.refs === 1 ? "" : "s"}` : "direct") : "via"}</span>
+                <span className="v">{e ? (e.bridge ? bridgeKindLabel(e.bridgeKind) : e.refs ? `${num(e.refs)} ref${e.refs === 1 ? "" : "s"}` : "direct") : "via"}</span>
               </button>
             </li>
           );
         })}
       </ul>
     );
+  const renderBridges = (list) => (
+    <ul className="bridge-list">
+      {list.map((b, idx) => (
+        <li key={`${b.bridgeKind}:${b.from}:${b.to}:${idx}`} className="bridge-item">
+          <div className="bridge-top">
+            <span className="bridge-route mono">{b.from} → {b.to}</span>
+            <span className="bridge-kind">{bridgeKindLabel(b.bridgeKind)}</span>
+          </div>
+          {b.items?.length > 0 && <div className="bridge-items mono">{b.items.join(", ")}</div>}
+          {b.evidence?.length > 0 && (
+            <div className="io-cites">
+              {b.evidence.map((cite) => (
+                <button
+                  key={cite}
+                  type="button"
+                  className="io-cite mono"
+                  onClick={() => focusCitation(cite)}
+                  aria-label={`Locate ${cite} on map and copy citation`}
+                  title={`Highlight on map & copy ${cite}`}
+                >
+                  {cite}
+                </button>
+              ))}
+            </div>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
   return (
     <div className="cmap">
       <div className="cmap-bar">
@@ -429,6 +544,17 @@ export default function CodeMap({ root, project, ioRequested = false, onIoChange
             <FileCode2 size={13} strokeWidth={1.9} />{!engine && L && num(L.nodes.length)}
           </span>
         </div>
+        {engine && (L?.languages?.length ?? 0) > 1 && (
+          <button
+            type="button"
+            className={`cmap-lang-toggle${groupByLang ? " on" : ""}`}
+            aria-pressed={groupByLang}
+            onClick={() => setGroupByLang((v) => !v)}
+          >
+            <Layers size={13} strokeWidth={1.9} aria-hidden="true" />
+            <span>Group by language</span>
+          </button>
+        )}
         <button
           type="button"
           className={`cmap-io-toggle${ioOpen ? " on" : ""}`}
@@ -468,7 +594,7 @@ export default function CodeMap({ root, project, ioRequested = false, onIoChange
           }}>
           <svg xmlns={NS}>
             <defs>
-              {["base", "boundary", "outside", "up", "down"].map((id) => (
+              {["base", "boundary", "outside", "bridge", "up", "down"].map((id) => (
                 <marker key={id} id={`cm-${id}`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
                   <path d="M0,1 L9,5 L0,9 z" className={`mk-${id}`} />
                 </marker>
@@ -485,6 +611,7 @@ export default function CodeMap({ root, project, ioRequested = false, onIoChange
             <span><i className="ln" />code reference, width = count</span>
             {engine && <span><i className="ln b" />serves a protocol</span>}
             {engine && <span><i className="ln o" />calls out</span>}
+            {L?.bridges?.length > 0 && <span><i className="ln br" />cross-language bridge</span>}
             <span><i className="dot up" />affected if it changes</span>
             <span><i className="dot down" />it relies on</span>
           </div>
@@ -529,8 +656,24 @@ export default function CodeMap({ root, project, ioRequested = false, onIoChange
               {engine ? (
                 <>
                   <p>{L.nodes.filter((n) => n.kind === "block").length} blocks of code and what they call out to.</p>
+                  {L.languages?.length > 0 && (
+                    <div className="c-langs panel-langs">
+                      {L.languages.map((lg) => (
+                        <span key={lg.id} className="c-lang" data-lang={lg.id}>
+                          <i aria-hidden="true" />
+                          {lg.label} · {num(lg.blocks)}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                   {L.hidden.length > 0 && (
-                    <p className="hint">{L.hidden.length} more blocks link to nothing here and are left out: {L.hidden.slice(0, 12).map((h) => <span key={h} className="chip">{h}</span>)}{L.hidden.length > 12 ? " …" : ""}</p>
+                    <p className="hint">{L.hidden.length} test or example block{L.hidden.length === 1 ? "" : "s"} left off the main map: {L.hidden.slice(0, 12).map((h) => <span key={h} className="chip">{h}</span>)}{L.hidden.length > 12 ? " …" : ""}</p>
+                  )}
+                  {L.bridges?.length > 0 && (
+                    <>
+                      <h3>Cross-language bridges · {L.bridges.length}</h3>
+                      {renderBridges(L.bridges)}
+                    </>
                   )}
                 </>
               ) : (
@@ -544,6 +687,22 @@ export default function CodeMap({ root, project, ioRequested = false, onIoChange
               <span className="eyebrow">{KIND[node.kind]}</span>
               <h2>{node.title}</h2>
               {node.path && node.path !== node.title && <div className="path">{node.path}</div>}
+              {node.languages?.length > 0 && (
+                <div className="c-langs panel-langs">
+                  {node.languages.map((lg) => (
+                    <span
+                      key={lg.name}
+                      className="c-lang"
+                      data-lang={lg.name}
+                      title={`${langLabel(lg.name)}: ${num(lg.files)} files, ${num(lg.symbols)} symbols`}
+                    >
+                      <i aria-hidden="true" />
+                      {langLabel(lg.name)}
+                      {lg.symbols ? ` · ${num(lg.symbols)}` : ""}
+                    </span>
+                  ))}
+                </div>
+              )}
               {node.desc ? (
                 <>
                   <p>{node.desc}</p>
@@ -572,6 +731,12 @@ export default function CodeMap({ root, project, ioRequested = false, onIoChange
                       <li key={k.name}><span className="pk"><span className="n">{k.name} <span className="v">{k.version}</span></span><span className="v">{num(k.refs)} refs</span></span></li>
                     ))}
                   </ul>
+                </>
+              )}
+              {nodeBridges.length > 0 && (
+                <>
+                  <h3>Cross-language bridges · {nodeBridges.length}</h3>
+                  {renderBridges(nodeBridges)}
                 </>
               )}
               <h3>Affected if it changes · {up.size}</h3>

@@ -207,6 +207,43 @@ impl Collector {
     }
 }
 
+pub(crate) struct FileIoRef {
+    pub name: String,
+    pub detail: String,
+    pub line: usize,
+    pub is_input: bool,
+    pub is_output: bool,
+}
+
+pub(crate) struct FileBridgeIo {
+    pub routes: Vec<FileIoRef>,
+    pub tables: Vec<FileIoRef>,
+}
+
+/// Extract static route and SQL table I/O references from a single file for bridge matching.
+pub(crate) fn extract_file_bridge_io(text: &str, path: &str) -> FileBridgeIo {
+    let mut collector = Collector::default();
+    analyze_source_file(text, path, None, &mut collector);
+    let convert = |map: BTreeMap<String, IoAccumulator>| -> Vec<FileIoRef> {
+        map.into_iter()
+            .flat_map(|(name, acc)| {
+                let detail = acc.details.iter().next().cloned().unwrap_or_default();
+                acc.evidence.into_iter().map(move |ev| FileIoRef {
+                    name: name.clone(),
+                    detail: detail.clone(),
+                    line: ev.line,
+                    is_input: matches!(ev.direction, Direction::Input | Direction::Both),
+                    is_output: matches!(ev.direction, Direction::Output | Direction::Both),
+                })
+            })
+            .collect()
+    };
+    FileBridgeIo {
+        routes: convert(collector.routes),
+        tables: convert(collector.tables),
+    }
+}
+
 /// Resolved target filter restricting which files and line ranges are scanned.
 #[derive(Debug, Clone)]
 enum TargetScope {
@@ -1969,6 +2006,18 @@ fn looks_like_route_path(s: &str) -> bool {
     t.starts_with('/')
 }
 
+fn looks_like_route_or_url(s: &str, dir: Direction) -> bool {
+    if looks_like_route_path(s) {
+        return true;
+    }
+    let t = s.trim();
+    dir == Direction::Output
+        && !t.is_empty()
+        && t.len() <= 160
+        && !t.contains(char::is_whitespace)
+        && (t.starts_with("http://") || t.starts_with("https://"))
+}
+
 fn record_http_route(
     method: Option<&str>,
     route_path: &str,
@@ -1977,7 +2026,7 @@ fn record_http_route(
     line_no: usize,
     collector: &mut Collector,
 ) {
-    if !looks_like_route_path(route_path) {
+    if !looks_like_route_or_url(route_path, dir) {
         return;
     }
     let (name, detail) = match method {

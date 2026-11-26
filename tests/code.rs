@@ -1469,3 +1469,146 @@ fn impact_diff_maps_working_tree_and_base_ref_with_anchored_memory_isolation() {
     let bad_ref = run_raw(&["impact", "--diff", "nonexistent-ref-999", "--root", root]);
     assert!(!bad_ref.status.success(), "bad base ref must fail");
 }
+
+#[test]
+fn polyglot_code_map_emits_language_breakdown_and_cross_language_bridges() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let repo = dir.path().join("polyglot");
+    let write = |rel: &str, body: &str| {
+        let p = repo.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, body).unwrap();
+    };
+
+    write(
+        "crates/pyext/Cargo.toml",
+        "[package]\nname = \"pyext\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        "crates/pyext/src/lib.rs",
+        r#"
+#[pyfunction]
+#[pyo3(name = "fast_score")]
+fn fast_score_impl(x: i32) -> i32 { x * 2 }
+
+#[pymodule]
+fn pyext(_m: &Bound<'_, PyModule>) -> PyResult<()> {
+    Ok(())
+}
+"#,
+    );
+    write(
+        "src-tauri/Cargo.toml",
+        "[package]\nname = \"desktop\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        "src-tauri/src/lib.rs",
+        r#"
+#[tauri::command]
+pub async fn sync_orders() -> Result<(), String> {
+    let _q = "INSERT INTO orders (id) VALUES (1)";
+    let _r = router.route("/v1/orders", post(sync_orders));
+    Ok(())
+}
+"#,
+    );
+    write(
+        "pyapp/worker.py",
+        r#"
+from pyext import fast_score
+
+def process():
+    q = "SELECT id FROM orders"
+    return fast_score(1)
+
+def summarize():
+    return 0
+"#,
+    );
+    write(
+        "pyapp/helper.ts",
+        "export function helper_note(): string { return 'mixed'; }\n",
+    );
+    write(
+        "frontend/app.ts",
+        r#"
+export async function triggerSync() {
+  await invoke<void>("sync_orders");
+  await fetch("/v1/orders");
+}
+"#,
+    );
+
+    let run = |args: &[&str]| -> Value {
+        let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+            .env("FOOTNOTE_STATE_DIR", &state)
+            .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
+            .env("PATH", dir.path().join("empty"))
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .args(args)
+            .timeout(Duration::from_secs(120))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "footnote failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let root = repo.to_str().unwrap();
+    let idx = run(&["code-index", root]);
+    assert_eq!(idx["origin"], "resolved", "{idx}");
+
+    let map = run(&["code-map", "--root", root]);
+    assert_eq!(map, run(&["code-map", "--root", root]));
+
+    let blocks = map["blocks"].as_array().unwrap();
+    let block = |name: &str| {
+        blocks
+            .iter()
+            .find(|b| b["name"] == name)
+            .unwrap_or_else(|| panic!("missing block {name}: {map}"))
+    };
+    assert_eq!(block("crates/pyext")["language"], "rust");
+    assert_eq!(block("src-tauri/src")["language"], "rust");
+    assert_eq!(block("frontend")["language"], "typescript");
+    let pyapp_langs = block("pyapp")["languages"].as_array().unwrap();
+    assert_eq!(pyapp_langs.len(), 2, "{pyapp_langs:?}");
+    assert_eq!(block("pyapp")["language"], "python");
+
+    // Cross-language bridges stay separate from intra-language `links`.
+    assert_eq!(map["links"], json!([]), "{map}");
+    let bridges = map["bridges"].as_array().unwrap();
+    let find_bridge = |from: &str, to: &str, kind: &str| {
+        bridges
+            .iter()
+            .find(|b| b["from"] == from && b["to"] == to && b["kind"] == kind)
+            .unwrap_or_else(|| panic!("missing bridge {from} -> {to} ({kind}): {map}"))
+    };
+
+    let pyo3 = find_bridge("pyapp", "crates/pyext", "pyo3");
+    assert_eq!(pyo3["origin"], "static_bridge");
+    assert_eq!(pyo3["items"], json!(["pyext.fast_score"]));
+    assert!(
+        pyo3["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e.as_str().unwrap().starts_with("pyapp/worker.py:")),
+        "{pyo3}"
+    );
+
+    let tauri = find_bridge("frontend", "src-tauri/src", "tauri_ipc");
+    assert_eq!(tauri["items"], json!(["sync_orders"]));
+
+    let http = find_bridge("frontend", "src-tauri/src", "http_route");
+    assert_eq!(http["items"], json!(["POST /v1/orders"]));
+
+    let sql = find_bridge("src-tauri/src", "pyapp", "sql_table");
+    assert_eq!(sql["items"], json!(["orders"]));
+}

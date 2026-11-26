@@ -1,7 +1,7 @@
 // npm test
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { closure, engineLevel, filesLevel, linkNames } from "./layout.js";
+import { bridgeKindLabel, closure, engineLevel, filesLevel, langLabel, languageGroups, linkNames } from "./layout.js";
 
 const map = {
   blocks: [
@@ -22,10 +22,10 @@ const map = {
   ],
 };
 
-test("level 1 draws linked blocks, lists the rest, and adds calls in and calls out", () => {
+test("level 1 keeps unlinked non-test blocks visible, hides test blocks, and adds calls in and calls out", () => {
   const L = engineLevel(map);
-  assert.deepEqual(L.nodes.map((n) => n.id), ["in:axum", "src", "crates/core", "out:database"]);
-  assert.deepEqual(L.hidden, ["scripts", "tests"]);
+  assert.deepEqual(L.nodes.map((n) => n.id), ["in:axum", "src", "crates/core", "scripts", "out:database"]);
+  assert.deepEqual(L.hidden, ["tests"]);
   assert.deepEqual(L.nodes.at(-1).packages.map((p) => p.name), ["rusqlite"]);
   const src = L.nodes.find((n) => n.id === "src");
   assert.equal(src.desc, "The CLI");
@@ -34,6 +34,51 @@ test("level 1 draws linked blocks, lists the rest, and adds calls in and calls o
     ["src", "crates/core", "12"], ["in:axum", "src", "HTTP"], ["crates/core", "out:database", "rusqlite"],
   ]);
   assert.equal(L.edges[0].names, "state_dir +3");
+});
+
+test("polyglot non-test blocks with zero intra-language links stay visible while test/fixture blocks hide", () => {
+  const L = engineLevel({
+    blocks: [
+      { name: "src", files: 4, symbols: 20 },
+      { name: "crates/core", files: 3, symbols: 15 },
+      { name: "apps/launcher", files: 5, symbols: 30 },
+      { name: "crates/pyext", files: 2, symbols: 10 },
+      { name: "docs", files: 2, symbols: 0 },
+      { name: "tests", files: 2, symbols: 8 },
+      { name: "benches/perf", files: 1, symbols: 4 },
+      { name: "examples/demo", files: 1, symbols: 3 },
+      { name: "e2e", files: 1, symbols: 2 },
+      { name: "fixtures/sample", files: 1, symbols: 2 },
+    ],
+    links: [{ from: "src", to: "crates/core", references: 5 }],
+    outside: [],
+  });
+  assert.deepEqual(L.nodes.map((n) => n.id), ["src", "crates/core", "apps/launcher", "crates/pyext"]);
+  assert.deepEqual(L.hidden, ["tests", "benches/perf", "examples/demo", "e2e", "fixtures/sample"]);
+});
+
+test("when all product blocks lack links alongside tests, product blocks stay shown and tests hide", () => {
+  const L = engineLevel({
+    blocks: [
+      { name: "apps/web", files: 4, symbols: 12 },
+      { name: "py/worker", files: 2, symbols: 8 },
+      { name: "tests", files: 3, symbols: 14 },
+    ],
+    links: [],
+    outside: [],
+  });
+  assert.deepEqual(L.nodes.map((n) => n.id), ["apps/web", "py/worker"]);
+  assert.deepEqual(L.hidden, ["tests"]);
+});
+
+test("a repo with only test or aside blocks still draws them", () => {
+  const L = engineLevel({
+    blocks: [{ name: "tests", files: 2, symbols: 9 }, { name: "examples/a", files: 1, symbols: 2 }],
+    links: [],
+    outside: [],
+  });
+  assert.deepEqual(L.nodes.map((n) => n.id), ["tests", "examples/a"]);
+  assert.deepEqual(L.hidden, []);
 });
 
 test("a project with one block still draws it", () => {
@@ -56,4 +101,91 @@ test("impact goes up to what a change affects and down to what it relies on", ()
 test("link names list the top names and count the rest", () => {
   assert.equal(linkNames({ symbols: [{ name: "a" }, { name: "b" }], other_symbols: 28 }), "a, b +28");
   assert.equal(linkNames({ references: 4 }), "");
+});
+
+test("polyglot language metadata, languageGroups, and cross-language bridges map cleanly", () => {
+  const L = engineLevel({
+    blocks: [
+      {
+        name: "src-tauri",
+        files: 3,
+        symbols: 30,
+        language: "rust",
+        languages: [{ name: "rust", files: 3, symbols: 30 }],
+      },
+      {
+        name: "apps/launcher",
+        files: 5,
+        symbols: 40,
+        language: "javascript",
+        languages: [{ name: "javascript", files: 5, symbols: 40 }],
+      },
+      {
+        name: "pyapp",
+        files: 2,
+        symbols: 12,
+        language: "python",
+        languages: [{ name: "python", files: 2, symbols: 12 }],
+      },
+      {
+        name: "tests",
+        files: 1,
+        symbols: 5,
+        language: "rust",
+        languages: [{ name: "rust", files: 1, symbols: 5 }],
+      },
+    ],
+    links: [],
+    bridges: [
+      {
+        from: "apps/launcher",
+        to: "src-tauri",
+        kind: "tauri_ipc",
+        origin: "static_bridge",
+        label: "tauri: sync_now",
+        items: ["sync_now"],
+        count: 1,
+        evidence: ["apps/launcher/src/Code.jsx:12", "src-tauri/src/lib.rs:42"],
+      },
+      {
+        from: "tests",
+        to: "src-tauri",
+        kind: "http_route",
+        items: ["GET /health"],
+        count: 1,
+      },
+    ],
+    outside: [],
+  });
+
+  assert.equal(L.nodes.find((n) => n.id === "src-tauri").language, "rust");
+  assert.deepEqual(
+    L.languages.map((l) => [l.id, l.label, l.blocks, l.symbols]),
+    [
+      ["javascript", "JavaScript", 1, 40],
+      ["rust", "Rust", 1, 30],
+      ["python", "Python", 1, 12],
+    ],
+  );
+  // Bridges involving hidden test blocks are filtered out; active product bridges flow through edges and closure.
+  assert.equal(L.bridges.length, 1);
+  assert.equal(L.bridges[0].bridge, true);
+  assert.equal(L.bridges[0].bridgeKind, "tauri_ipc");
+  assert.deepEqual([...closure(L.edges, "apps/launcher", "down")], ["src-tauri"]);
+  assert.deepEqual([...closure(L.edges, "src-tauri", "up")], ["apps/launcher"]);
+
+  const groups = languageGroups(L.nodes);
+  assert.deepEqual(groups.map((g) => g.id), ["javascript", "rust", "python"]);
+  assert.equal(langLabel("typescript"), "TypeScript");
+  assert.equal(bridgeKindLabel("pyo3"), "PyO3 FFI");
+
+  const F = filesLevel(
+    {
+      blocks: [{ name: "src/app.ts", files: 1, symbols: 9, lines: 20, language: "typescript", languages: [{ name: "typescript", files: 1, symbols: 9 }] }],
+      links: [],
+      bridges: [],
+    },
+    "src",
+  );
+  assert.equal(F.nodes[0].language, "typescript");
 });

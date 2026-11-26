@@ -33,6 +33,18 @@ fn lang_of(path: &str) -> Option<Lang> {
     })
 }
 
+/// Canonical lowercase language id for a repo-relative source file path.
+pub(crate) fn lang_name(path: &str) -> Option<&'static str> {
+    Some(match lang_of(path)? {
+        Lang::Rust => "rust",
+        Lang::Ts | Lang::Tsx => "typescript",
+        Lang::Js => "javascript",
+        Lang::Python => "python",
+        Lang::Java => "java",
+        Lang::Go => "go",
+    })
+}
+
 fn grammar(l: Lang) -> (Language, &'static str, &'static str) {
     match l {
         Lang::Rust => (
@@ -216,6 +228,7 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
     let guesses = std::env::var_os("FOOTNOTE_CODE_GUESSES").is_some_and(|v| v == "1");
     let mut files: Vec<(String, Lang, Vec<u8>)> = Vec::new();
     let all = candidates(root);
+    let tsconfigs = load_tsconfigs(root, &all);
     // Rust workspace crates by the name code uses (`footnote_core`) -> their folder (`crates/core/`).
     let crates: HashMap<String, String> = all
         .iter()
@@ -229,6 +242,7 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
             Some((name, p.trim_end_matches("Cargo.toml").to_string()))
         })
         .collect();
+    let mut js_stems: HashSet<String> = HashSet::new();
     for rel in all {
         if files.len() >= MAX_FILES {
             break;
@@ -239,6 +253,9 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
             continue;
         }
         if let Ok(b) = std::fs::read(&path) {
+            if matches!(l, Lang::Ts | Lang::Tsx | Lang::Js) {
+                js_stems.insert(strip_js_ext(&rel).to_string());
+            }
             files.push((rel, l, b));
         }
     }
@@ -537,6 +554,11 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
                 .skip(1)
                 .take(2)
                 .any(|d| java_dirs.contains(d));
+        }
+        if matches!(files[file].1, Lang::Ts | Lang::Tsx | Lang::Js)
+            && resolve_js_alias(&tsconfigs, &files[file].0, m, &js_stems).is_some()
+        {
+            return true;
         }
         m.starts_with('.')
             || m.starts_with('/')
@@ -894,18 +916,24 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
                         inside
                     }
                 }
-                // A relative JavaScript or TypeScript import names one file: `./websocket` beside the importer, as a file
-                // or a folder's index; `adapter/bun/` must not reach `helper/websocket/` (hono, 18 Nov 2026).
-                None if module.starts_with('.')
-                    && matches!(files[c.file].1, Lang::Ts | Lang::Tsx | Lang::Js) =>
+                // A relative or tsconfig/jsconfig-aliased JavaScript/TypeScript import names one file: `./websocket` or
+                // `@/lib/ws`, as a file or a folder's index; `adapter/bun/` must not reach `helper/websocket/` (hono, 18 Nov 2026).
+                None if matches!(files[c.file].1, Lang::Ts | Lang::Tsx | Lang::Js)
+                    && (module.starts_with('.')
+                        || resolve_js_alias(&tsconfigs, &files[c.file].0, module, &js_stems)
+                            .is_some()) =>
                 {
-                    let base = relative(&files[c.file].0, module);
+                    let base = if module.starts_with('.') {
+                        relative(&files[c.file].0, module)
+                    } else {
+                        resolve_js_alias(&tsconfigs, &files[c.file].0, module, &js_stems)
+                    };
                     cands
                         .iter()
                         .copied()
                         .filter(|&x| {
                             let p = &files[defs[x].file].0;
-                            let stem = p.rsplit_once('.').map_or(p.as_str(), |s| s.0);
+                            let stem = strip_js_ext(p);
                             base.as_deref()
                                 .is_some_and(|b| stem == b || stem == format!("{b}/index"))
                         })
@@ -2332,10 +2360,7 @@ pub(crate) fn walk_candidates(root: &Path) -> Vec<String> {
 fn relative(from: &str, module: &str) -> Option<String> {
     let mut parts: Vec<&str> = from.split('/').collect();
     parts.pop(); // the importing file itself
-    let module = ["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"]
-        .iter()
-        .find_map(|e| module.strip_suffix(&format!(".{e}")))
-        .unwrap_or(module);
+    let module = strip_js_ext(module);
     for seg in module.split('/') {
         match seg {
             "." | "" => {}
@@ -2346,6 +2371,357 @@ fn relative(from: &str, module: &str) -> Option<String> {
         }
     }
     Some(parts.join("/"))
+}
+
+const JS_EXTENSIONS: &[&str] = &["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"];
+const MAX_TSCONFIG_BYTES: usize = 256 * 1024;
+const MAX_TSCONFIG_EXTENDS_DEPTH: usize = 8;
+
+fn strip_js_ext(path: &str) -> &str {
+    JS_EXTENSIONS
+        .iter()
+        .find_map(|e| path.strip_suffix(&format!(".{e}")))
+        .unwrap_or(path)
+}
+
+fn dir_of(rel: &str) -> &str {
+    rel.rsplit_once('/').map_or("", |(d, _)| d)
+}
+
+fn normalize_repo_path(base_dir: &str, rel: &str) -> Option<String> {
+    let rel = rel.trim().replace('\\', "/");
+    if rel.starts_with('/') {
+        return None;
+    }
+    let b = rel.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return None;
+    }
+    let mut parts: Vec<&str> = if base_dir.is_empty() {
+        Vec::new()
+    } else {
+        base_dir.split('/').filter(|s| !s.is_empty()).collect()
+    };
+    for seg in rel.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            s => parts.push(s),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// Strip `//` line comments, `/* */` block comments, and trailing commas outside JSON strings.
+fn strip_jsonc(input: &str) -> String {
+    let input = input.trim_start_matches('\u{feff}');
+    let mut no_comments = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    let mut in_string = false;
+    let mut escaped = false;
+    while let Some(ch) = chars.next() {
+        if in_string {
+            no_comments.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            no_comments.push(ch);
+        } else if ch == '/' {
+            match chars.peek().copied() {
+                Some('/') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if c == '\n' {
+                            no_comments.push('\n');
+                            break;
+                        }
+                    }
+                }
+                Some('*') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '*' && chars.peek() == Some(&'/') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => no_comments.push(ch),
+            }
+        } else {
+            no_comments.push(ch);
+        }
+    }
+
+    let mut out = String::with_capacity(no_comments.len());
+    in_string = false;
+    escaped = false;
+    for (idx, ch) in no_comments.char_indices() {
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            out.push(ch);
+        } else if ch == ',' {
+            let next_non_ws = no_comments[idx + ch.len_utf8()..]
+                .chars()
+                .find(|c| !c.is_whitespace());
+            if !matches!(next_non_ws, Some('}' | ']')) {
+                out.push(ch);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, Default)]
+struct PathRule {
+    prefix: String,
+    suffix: String,
+    wildcard: bool,
+    paths_base: String,
+    targets: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct TsConfig {
+    base_url: Option<String>,
+    paths: Vec<PathRule>,
+}
+
+#[derive(Default)]
+struct TsConfigMap {
+    by_dir: HashMap<String, TsConfig>,
+}
+
+fn load_tsconfigs(root: &Path, all: &[String]) -> TsConfigMap {
+    let mut files_by_dir: HashMap<String, &str> = HashMap::new();
+    for rel in all {
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        if name == "tsconfig.json" {
+            files_by_dir.insert(dir_of(rel).to_string(), rel.as_str());
+        } else if name == "jsconfig.json" {
+            files_by_dir
+                .entry(dir_of(rel).to_string())
+                .or_insert(rel.as_str());
+        }
+    }
+    let mut by_dir = HashMap::new();
+    for (dir, rel) in files_by_dir {
+        let mut visited = HashSet::new();
+        if let Some(cfg) = parse_tsconfig_file(root, rel, 0, &mut visited)
+            && (cfg.base_url.is_some() || !cfg.paths.is_empty())
+        {
+            by_dir.insert(dir, cfg);
+        }
+    }
+    TsConfigMap { by_dir }
+}
+
+fn resolve_extends_path(root: &Path, from_dir: &str, ext: &str) -> Option<String> {
+    if !ext.starts_with('.') {
+        return None;
+    }
+    let norm = normalize_repo_path(from_dir, ext)?;
+    [norm.clone(), format!("{norm}.json")]
+        .into_iter()
+        .find(|cand| crate::read::safe_read_source(root, cand).is_ok())
+}
+
+fn parse_tsconfig_file(
+    root: &Path,
+    rel: &str,
+    depth: usize,
+    visited: &mut HashSet<String>,
+) -> Option<TsConfig> {
+    if depth >= MAX_TSCONFIG_EXTENDS_DEPTH || !visited.insert(rel.to_string()) {
+        return None;
+    }
+    let guarded = crate::read::safe_read_source(root, rel).ok()?;
+    if guarded.bytes > MAX_TSCONFIG_BYTES {
+        return None;
+    }
+    let cleaned = strip_jsonc(&guarded.text);
+    let val: serde_json::Value = serde_json::from_str(&cleaned).ok()?;
+    let obj = val.as_object()?;
+    let cfg_dir = dir_of(rel);
+
+    let mut cfg = TsConfig::default();
+    if let Some(ext) = obj.get("extends") {
+        let parents: Vec<&str> = match ext {
+            serde_json::Value::String(s) => vec![s.as_str()],
+            serde_json::Value::Array(arr) => arr.iter().filter_map(|v| v.as_str()).collect(),
+            _ => Vec::new(),
+        };
+        for p in parents {
+            if let Some(parent_rel) = resolve_extends_path(root, cfg_dir, p)
+                && let Some(parent_cfg) = parse_tsconfig_file(root, &parent_rel, depth + 1, visited)
+            {
+                if parent_cfg.base_url.is_some() {
+                    cfg.base_url = parent_cfg.base_url;
+                }
+                if !parent_cfg.paths.is_empty() {
+                    cfg.paths = parent_cfg.paths;
+                }
+            }
+        }
+    }
+
+    if let Some(opts) = obj.get("compilerOptions").and_then(|v| v.as_object()) {
+        let mut local_base = None;
+        if let Some(b) = opts.get("baseUrl").and_then(|v| v.as_str())
+            && let Some(norm) = normalize_repo_path(cfg_dir, b)
+        {
+            local_base = Some(norm.clone());
+            cfg.base_url = Some(norm);
+        }
+        if let Some(paths_obj) = opts.get("paths").and_then(|v| v.as_object()) {
+            let paths_base = local_base.unwrap_or_else(|| cfg_dir.to_string());
+            let mut rules = Vec::new();
+            for (pattern, targets_val) in paths_obj {
+                let Some(arr) = targets_val.as_array() else {
+                    continue;
+                };
+                let targets: Vec<String> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(|s| s.trim().replace('\\', "/"))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if targets.is_empty() {
+                    continue;
+                }
+                let pat = pattern.trim().replace('\\', "/");
+                if let Some((pre, suf)) = pat.split_once('*') {
+                    // Only single-wildcard TS patterns are valid in tsconfig.json.
+                    if suf.contains('*') {
+                        continue;
+                    }
+                    rules.push(PathRule {
+                        prefix: pre.to_string(),
+                        suffix: suf.to_string(),
+                        wildcard: true,
+                        paths_base: paths_base.clone(),
+                        targets,
+                    });
+                } else {
+                    rules.push(PathRule {
+                        prefix: pat,
+                        suffix: String::new(),
+                        wildcard: false,
+                        paths_base: paths_base.clone(),
+                        targets,
+                    });
+                }
+            }
+            rules.sort_by(|a, b| {
+                a.wildcard
+                    .cmp(&b.wildcard)
+                    .then(b.prefix.len().cmp(&a.prefix.len()))
+                    .then(b.suffix.len().cmp(&a.suffix.len()))
+                    .then(a.prefix.cmp(&b.prefix))
+                    .then(a.suffix.cmp(&b.suffix))
+            });
+            cfg.paths = rules;
+        }
+    }
+    Some(cfg)
+}
+
+fn match_js_stem(cand: String, js_stems: &HashSet<String>) -> Option<String> {
+    let stripped = strip_js_ext(&cand).to_string();
+    if js_stems.contains(&stripped) {
+        return Some(stripped);
+    }
+    let idx = if stripped.is_empty() {
+        "index".to_string()
+    } else {
+        format!("{stripped}/index")
+    };
+    js_stems.contains(&idx).then_some(idx)
+}
+
+fn resolve_js_alias(
+    configs: &TsConfigMap,
+    from_file: &str,
+    module: &str,
+    js_stems: &HashSet<String>,
+) -> Option<String> {
+    if module.is_empty() || module.starts_with('.') || configs.by_dir.is_empty() {
+        return None;
+    }
+    let module = module.trim().replace('\\', "/");
+    let start_dir = dir_of(from_file);
+    let mut cur: Option<&str> = Some(start_dir);
+    let cfg = loop {
+        let d = cur?;
+        if let Some(c) = configs.by_dir.get(d) {
+            break c;
+        }
+        cur = if d.is_empty() { None } else { Some(dir_of(d)) };
+    };
+
+    for rule in &cfg.paths {
+        let matched = if !rule.wildcard {
+            if module == rule.prefix || strip_js_ext(&module) == rule.prefix {
+                ""
+            } else {
+                continue;
+            }
+        } else if module.len() >= rule.prefix.len() + rule.suffix.len()
+            && module.starts_with(&rule.prefix)
+            && module.ends_with(&rule.suffix)
+        {
+            &module[rule.prefix.len()..module.len() - rule.suffix.len()]
+        } else {
+            continue;
+        };
+        for target in &rule.targets {
+            let expanded = if rule.wildcard {
+                if let Some((t_pre, t_suf)) = target.split_once('*') {
+                    format!("{t_pre}{matched}{t_suf}")
+                } else {
+                    target.clone()
+                }
+            } else {
+                target.clone()
+            };
+            if let Some(norm) = normalize_repo_path(&rule.paths_base, &expanded)
+                && let Some(hit) = match_js_stem(norm, js_stems)
+            {
+                return Some(hit);
+            }
+        }
+    }
+
+    if let Some(base) = &cfg.base_url
+        && let Some(norm) = normalize_repo_path(base, &module)
+        && let Some(hit) = match_js_stem(norm, js_stems)
+    {
+        return Some(hit);
+    }
+    None
 }
 
 fn first(m: &str) -> &str {
@@ -2534,7 +2910,9 @@ pub fn imports(root: &Path) -> Vec<(&'static str, String)> {
 /// `imports` with how many import statements name each package (one per statement, not per file), so callers can rank libraries.
 pub fn import_counts(root: &Path) -> Vec<((&'static str, String), usize)> {
     let all = candidates(root);
-    let mut files: Vec<(Lang, Vec<u8>)> = Vec::new();
+    let tsconfigs = load_tsconfigs(root, &all);
+    let mut files: Vec<(String, Lang, Vec<u8>)> = Vec::new();
+    let mut js_stems: HashSet<String> = HashSet::new();
     for rel in &all {
         let Some(l) = lang_of(rel).filter(|l| *l != Lang::Java) else {
             continue;
@@ -2544,7 +2922,10 @@ pub fn import_counts(root: &Path) -> Vec<((&'static str, String), usize)> {
             && std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX_FILE)
             && let Ok(b) = std::fs::read(&path)
         {
-            files.push((l, b));
+            if matches!(l, Lang::Ts | Lang::Tsx | Lang::Js) {
+                js_stems.insert(strip_js_ext(rel).to_string());
+            }
+            files.push((rel.clone(), l, b));
         }
     }
     let stems: HashSet<String> = all
@@ -2580,7 +2961,7 @@ pub fn import_counts(root: &Path) -> Vec<((&'static str, String), usize)> {
     .ok();
     let mut found: std::collections::BTreeMap<(&'static str, String), usize> = Default::default();
     let mut parser = Parser::new();
-    for (l, src) in &files {
+    for (rel, l, src) in &files {
         let (lang, _, imp) = grammar(*l);
         let Ok(q) = Query::new(&lang, imp) else {
             continue;
@@ -2623,9 +3004,12 @@ pub fn import_counts(root: &Path) -> Vec<((&'static str, String), usize)> {
         }
         for m in modules {
             let head = first(&m);
+            let aliased_local = matches!(*l, Lang::Ts | Lang::Tsx | Lang::Js)
+                && resolve_js_alias(&tsconfigs, rel, &m, &js_stems).is_some();
             let outside = !m.is_empty()
                 && !m.starts_with(['.', '/', '~', '#'])
                 && !m.starts_with("@/")
+                && !aliased_local
                 && !stems.contains(&head.replace('-', "_"));
             let (name, outside) = match l {
                 Lang::Rust => (
@@ -3446,5 +3830,116 @@ class C {
 
         let files = walk_candidates(t.path());
         assert_eq!(files, vec![".gitignore", "src/a.rs", "src/b.rs"]);
+    }
+
+    #[test]
+    fn strip_jsonc_removes_comments_and_trailing_commas_safely() {
+        let raw = "\u{feff}{\n  // line comment with \"quotes\"\n  \"url\": \"https://example.com/a//b/*c*/\", /* block\n  comment */\n  \"arr\": [1, 2, ],\n  \"escaped\": \"a\\\"b, }\",\n  \"compilerOptions\": {\n    \"baseUrl\": \".\",\n    \"paths\": { \"@/*\": [\"src/*\", ], },\n  },\n}\n";
+        let cleaned = strip_jsonc(raw);
+        let v: serde_json::Value = serde_json::from_str(&cleaned).expect(&cleaned);
+        assert_eq!(v["url"], "https://example.com/a//b/*c*/");
+        assert_eq!(v["arr"], serde_json::json!([1, 2]));
+        assert_eq!(v["escaped"], "a\"b, }");
+        assert_eq!(v["compilerOptions"]["paths"]["@/*"][0], "src/*");
+    }
+
+    #[test]
+    fn tsconfig_and_jsconfig_path_aliases_resolve_local_imports() {
+        let t = tempfile::tempdir().unwrap();
+        let w = |p: &str, s: &str| {
+            let f = t.path().join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, s).unwrap();
+        };
+        w(
+            "tsconfig.base.json",
+            "// shared base\n{\n  \"compilerOptions\": {\n    \"baseUrl\": \".\",\n    \"paths\": {\n      \"@shared/*\": [\"shared/*\", ],\n      \"@utils\": [\"src/utils/index.ts\"],\n    },\n  },\n}\n",
+        );
+        w(
+            "tsconfig.json",
+            "{\n  \"extends\": \"./tsconfig.base.json\",\n  \"compilerOptions\": {\n    /* local aliases */\n    \"baseUrl\": \".\",\n    \"paths\": {\n      \"@/*\": [\"src/*\"],\n      \"@shared/*\": [\"shared/*\"],\n      \"@utils\": [\"src/utils/index.ts\"],\n    },\n  },\n}\n",
+        );
+        w(
+            "src/lib/math.ts",
+            "export function add(a: number, b: number): number { return a + b; }\n",
+        );
+        w(
+            "src/utils/index.ts",
+            "export function fmt(n: number): string { return String(n); }\n",
+        );
+        w(
+            "shared/core.ts",
+            "export function ping(): number { return 1; }\n",
+        );
+        w(
+            "src/app.ts",
+            "import { add } from '@/lib/math';\nimport { fmt } from '@utils';\nimport { ping } from '@shared/core.js';\nimport { ext } from '@scope/real-pkg';\nimport { helper } from 'src/lib/helper';\nexport function run() { return fmt(add(ping(), helper())) + ext(); }\n",
+        );
+        w(
+            "src/lib/helper.ts",
+            "export function helper() { return 2; }\n",
+        );
+
+        // Nested subproject using jsconfig.json with its own baseUrl + paths.
+        w(
+            "apps/web/jsconfig.json",
+            "{ \"compilerOptions\": { \"baseUrl\": \".\", \"paths\": { \"~/*\": [\"lib/*\"] } } }",
+        );
+        w(
+            "apps/web/lib/greet.js",
+            "export function greet() { return 'hi'; }\n",
+        );
+        w(
+            "apps/web/pages/home.js",
+            "import { greet } from '~/greet';\nexport function page() { return greet(); }\n",
+        );
+
+        // Nested subproject inheriting paths via `extends`.
+        w(
+            "apps/inherited/tsconfig.json",
+            "{ \"extends\": \"../../tsconfig.base.json\" }\n",
+        );
+        w(
+            "apps/inherited/index.ts",
+            "import { ping } from '@shared/core';\nexport function runInherited() { return ping(); }\n",
+        );
+
+        let (docs, _, rules) = parse(t.path(), "demo").unwrap();
+        let mut got: Vec<&str> = rules.iter().map(String::as_str).collect();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                "apps/inherited/index.ts\t2\tping\tshared/core.ts\timport",
+                "apps/web/pages/home.js\t2\tgreet\tapps/web/lib/greet.js\timport",
+                "src/app.ts\t6\tadd\tsrc/lib/math.ts\timport",
+                "src/app.ts\t6\tfmt\tsrc/utils/index.ts\timport",
+                "src/app.ts\t6\thelper\tsrc/lib/helper.ts\timport",
+                "src/app.ts\t6\tping\tshared/core.ts\timport",
+            ],
+            "{rules:?}"
+        );
+
+        // External scoped npm package stays in outside occurrences, while resolved aliases do not.
+        let app_doc = docs.iter().find(|d| d.path == "src/app.ts").unwrap();
+        let outside_syms: Vec<&str> = app_doc
+            .occurrences
+            .iter()
+            .filter(|o| o.symbol.starts_with("treesitter pkg "))
+            .map(|o| o.symbol.as_str())
+            .collect();
+        assert_eq!(outside_syms, ["treesitter pkg @scope/real-pkg . ext."]);
+
+        let counts = import_counts(t.path());
+        assert!(
+            counts
+                .iter()
+                .any(|((l, p), _)| *l == "javascript" && p == "@scope/real-pkg"),
+            "{counts:?}"
+        );
+        assert!(
+            !counts.iter().any(|((_, p), _)| p.starts_with("@shared")),
+            "{counts:?}"
+        );
     }
 }

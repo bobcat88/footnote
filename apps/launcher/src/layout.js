@@ -5,6 +5,51 @@ const KINDS = { database: "Databases", model: "Model runtimes", network: "Networ
 // `server` and `mcp` packages mean the project is called in, so they sit on the "calls in" side.
 const INBOUND = { server: ["Serves HTTP", "HTTP"], mcp: ["Serves MCP", "MCP"] };
 
+const LANG_LABELS = {
+  rust: "Rust",
+  typescript: "TypeScript",
+  javascript: "JavaScript",
+  python: "Python",
+  java: "Java",
+  go: "Go",
+};
+
+const BRIDGE_KINDS = {
+  pyo3: "PyO3 FFI",
+  tauri_ipc: "Tauri IPC",
+  http_route: "HTTP route",
+  sql_table: "SQL table",
+};
+
+/** Human-readable display label for a language identifier emitted by `code-map`. */
+export function langLabel(id) {
+  return LANG_LABELS[id] ?? id ?? "Other";
+}
+
+/** Human-readable display label for a static cross-language bridge kind. */
+export function bridgeKindLabel(kind) {
+  return BRIDGE_KINDS[kind] ?? kind ?? "Bridge";
+}
+
+/** Group block nodes by their primary language, ordered by total symbol weight. */
+export function languageGroups(nodes) {
+  const byLang = new Map();
+  for (const n of nodes) {
+    if (n.kind !== "block") continue;
+    const id = n.language || "other";
+    let g = byLang.get(id);
+    if (!g) {
+      g = { id, label: langLabel(id), blocks: [], symbols: 0 };
+      byLang.set(id, g);
+    }
+    g.blocks.push(n);
+    g.symbols += n.stats?.symbols ?? 0;
+  }
+  return [...byLang.values()].sort(
+    (a, b) => b.symbols - a.symbols || b.blocks.length - a.blocks.length || a.id.localeCompare(b.id),
+  );
+}
+
 /** The names a link uses most, as one line: `state_dir, product_settings, ensure_private_dir +28`. */
 export function linkNames(l) {
   const s = (l.symbols ?? []).map((x) => x.name).join(", ");
@@ -13,25 +58,53 @@ export function linkNames(l) {
 
 const last = (p) => p.split("/").pop();
 const edge = (l) => ({ from: l.from, to: l.to, refs: l.references, label: `${l.references}`, names: linkNames(l) });
+const bridgeEdge = (b) => {
+  const items = Array.isArray(b.items) ? b.items : [];
+  const count = b.count ?? (items.length || 1);
+  const head = items.slice(0, 3).join(", ");
+  const extra = items.length > 3 ? ` +${items.length - 3}` : "";
+  return {
+    from: b.from,
+    to: b.to,
+    bridge: true,
+    bridgeKind: b.kind,
+    origin: b.origin ?? "static_bridge",
+    count,
+    label: b.label || bridgeKindLabel(b.kind),
+    items,
+    evidence: Array.isArray(b.evidence) ? b.evidence : [],
+    names: head ? `${head}${extra}` : "",
+  };
+};
 
-/** Level 1: the project's blocks that link to another block (the rest are listed, not drawn), what calls in, and what they
- *  call out to, grouped by kind. */
+/** Level 1: all non-test blocks with symbols (even when they have zero intra-language symbol links), what calls in, and
+ *  what they call out to, grouped by kind. Test, benchmark, example, and fixture blocks are listed in `hidden` when product blocks exist. */
 export function engineLevel(map) {
-  // Tests, benchmarks and examples call the product, nothing calls them: listed, not drawn, as in the approved mockup.
+  // Tests, benchmarks and examples call the product, nothing calls them: listed in `hidden`, not drawn on the main canvas.
   const aside = (n) => /^(tests?|benches|bench|examples?|e2e|fixtures)(\/|$)/.test(n);
-  const linked = new Set(map.links.flatMap((l) => (l.from === l.to || aside(l.from) || aside(l.to) ? [] : [l.from, l.to])));
-  const real = map.blocks.filter((b) => b.symbols > 0);
-  const shown = linked.size ? real.filter((b) => linked.has(b.name)) : real;
+  const links = map.links ?? [];
+  const outside = map.outside ?? [];
+  const real = (map.blocks ?? []).filter((b) => b.symbols > 0);
+  const product = real.filter((b) => !aside(b.name));
+  const shown = product.length ? product : real;
   const ids = new Set(shown.map((b) => b.name));
-  const pkgs = (b) => map.outside.filter((o) => o.used_by.includes(b) && o.class && !INBOUND[o.class] && o.class !== "standard library")
+  const pkgs = (b) => outside.filter((o) => o.used_by.includes(b) && o.class && !INBOUND[o.class] && o.class !== "standard library")
     .slice(0, 3).map((o) => o.package);
   const nodes = shown.map((b) => ({
     id: b.name, kind: "block", title: last(b.name), path: b.name, desc: b.description ?? null, descSource: b.described_in ?? null,
     stats: { files: b.files, symbols: b.symbols }, badges: pkgs(b.name), memories: b.memories?.recent ?? [],
     memoryCount: b.memories?.count ?? 0, drill: b.files > 1 && b.name !== "." ? `files:${b.name}` : null,
+    language: b.language ?? b.languages?.[0]?.name ?? null,
+    languages: Array.isArray(b.languages) ? b.languages : [],
   }));
-  const edges = map.links.filter((l) => l.from !== l.to && ids.has(l.from) && ids.has(l.to)).map(edge);
-  for (const o of map.outside.filter((x) => INBOUND[x.class])) {
+  const bridges = (map.bridges ?? [])
+    .filter((b) => b.from !== b.to && ids.has(b.from) && ids.has(b.to))
+    .map(bridgeEdge);
+  const edges = [
+    ...links.filter((l) => l.from !== l.to && ids.has(l.from) && ids.has(l.to)).map(edge),
+    ...bridges,
+  ];
+  for (const o of outside.filter((x) => INBOUND[x.class])) {
     const users = o.used_by.filter((u) => ids.has(u));
     if (!users.length) continue;
     const id = `in:${o.package}`;
@@ -40,7 +113,7 @@ export function engineLevel(map) {
   }
   for (const [cls, title] of Object.entries(KINDS)) {
     // One row per package, even when two versions of it are in the lock file.
-    const pk = map.outside.filter((o, i, all) => o.class === cls && o.used_by.some((u) => ids.has(u))
+    const pk = outside.filter((o, i, all) => o.class === cls && o.used_by.some((u) => ids.has(u))
       && all.findIndex((x) => x.package === o.package && x.class === cls) === i);
     if (!pk.length) continue;
     const id = `out:${cls}`;
@@ -49,17 +122,31 @@ export function engineLevel(map) {
       edges.push({ from: u, to: id, outside: true, label: pk.filter((o) => o.used_by.includes(u)).map((o) => o.package).join(", ") });
     }
   }
-  return { nodes, edges, hidden: real.filter((b) => !ids.has(b.name)).map((b) => b.name) };
+  const languages = languageGroups(nodes.filter((n) => n.kind === "block" && n.language))
+    .map((g) => ({ id: g.id, label: g.label, blocks: g.blocks.length, symbols: g.symbols }));
+  return { nodes, edges, bridges, languages, hidden: real.filter((b) => !ids.has(b.name)).map((b) => b.name) };
 }
 
 /** Level 2: the files of one block (`code-map --block`), each with its leading doc and size. */
 export function filesLevel(map, block) {
-  const nodes = map.blocks.map((b) => ({
+  const nodes = (map.blocks ?? []).map((b) => ({
     id: b.name, kind: "file", title: b.name.startsWith(block + "/") ? b.name.slice(block.length + 1) : b.name, path: b.name,
     desc: b.description ?? null, descSource: b.description ? "its leading module doc" : null, stats: { lines: b.lines ?? 0 },
     memories: b.memories?.recent ?? [], memoryCount: b.memories?.count ?? 0,
+    language: b.language ?? b.languages?.[0]?.name ?? null,
+    languages: Array.isArray(b.languages) ? b.languages : [],
   }));
-  return { nodes, edges: map.links.filter((l) => l.from !== l.to).map(edge), hidden: [] };
+  const fileIds = new Set(nodes.map((n) => n.id));
+  const bridges = (map.bridges ?? [])
+    .filter((b) => b.from !== b.to && fileIds.has(b.from) && fileIds.has(b.to))
+    .map(bridgeEdge);
+  return {
+    nodes,
+    edges: [...(map.links ?? []).filter((l) => l.from !== l.to).map(edge), ...bridges],
+    bridges,
+    languages: [],
+    hidden: [],
+  };
 }
 
 /** Everything `id` reaches going down links ("down": what it relies on) or up them ("up": what a change to it affects),

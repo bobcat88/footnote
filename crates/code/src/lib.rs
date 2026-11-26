@@ -1,6 +1,7 @@
 //! Footnote Code, stage 1: the precise pass of docs/CODE-GRAPH-DESIGN.md (section 5). A compiler-grade indexer writes SCIP
 //! (`rust-analyzer scip` for Rust); Footnote keeps the project's definitions, references and who calls whom in one SQLite file.
 //! Every edge says how it was made (`origin`: `compiler` here); the tree-sitter pass for other languages comes later.
+mod bridges;
 pub mod deep;
 pub mod io_map;
 pub mod read;
@@ -1837,18 +1838,27 @@ pub fn map(db: &Path, depth: usize, inside: Option<&str>) -> Result<Value> {
     let root: String = c.query_row("SELECT value FROM meta WHERE key='root'", [], |r| r.get(0))?;
     let inside = inside.map(|b| format!("{}/", b.replace('\\', "/").trim_matches('/')));
     let mut blocks: HashMap<i64, String> = HashMap::new();
+    let mut file_paths: HashMap<i64, String> = HashMap::new();
+    let mut file_to_block: HashMap<String, String> = HashMap::new();
     let mut q = c.prepare("SELECT id, path FROM files")?;
     for r in q.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
         let (id, p) = r?;
+        let norm = p.replace('\\', "/");
         match &inside {
-            None => blocks.insert(id, block(&p, depth)),
-            Some(pre) => {
-                let p = p.replace('\\', "/");
-                p.starts_with(pre.as_str())
-                    .then(|| blocks.insert(id, p))
-                    .flatten()
+            None => {
+                let blk = block(&norm, depth);
+                file_to_block.insert(norm.clone(), blk.clone());
+                file_paths.insert(id, norm);
+                blocks.insert(id, blk);
             }
-        };
+            Some(pre) => {
+                if norm.starts_with(pre.as_str()) {
+                    file_to_block.insert(norm.clone(), norm.clone());
+                    file_paths.insert(id, norm.clone());
+                    blocks.insert(id, norm);
+                }
+            }
+        }
     }
     if let Some(pre) = &inside
         && blocks.is_empty()
@@ -1861,14 +1871,21 @@ pub fn map(db: &Path, depth: usize, inside: Option<&str>) -> Result<Value> {
             .collect::<rusqlite::Result<_>>()?)
     };
     let mut sizes: HashMap<&str, (i64, i64)> = HashMap::new(); // block -> (files, symbols)
-    for b in blocks.values() {
+    let mut block_langs: HashMap<&str, HashMap<&'static str, (i64, i64)>> = HashMap::new(); // block -> lang -> (files, symbols)
+    for (file_id, b) in &blocks {
         sizes.entry(b).or_default().0 += 1;
+        if let Some(lang) = file_paths.get(file_id).and_then(|p| ts::lang_name(p)) {
+            block_langs.entry(b).or_default().entry(lang).or_default().0 += 1;
+        }
     }
     for (file, n, _) in
         rows("SELECT file_id, count(*), 0 FROM symbols WHERE kind != 'module' GROUP BY file_id")?
     {
         if let Some(b) = blocks.get(&file) {
             sizes.entry(b).or_default().1 += n;
+            if let Some(lang) = file_paths.get(&file).and_then(|p| ts::lang_name(p)) {
+                block_langs.entry(b).or_default().entry(lang).or_default().1 += n;
+            }
         }
     }
     type Names = HashMap<String, i64>; // symbol name -> references
@@ -1920,12 +1937,26 @@ pub fn map(db: &Path, depth: usize, inside: Option<&str>) -> Result<Value> {
     links.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(&b.0)));
     let mut outside: Vec<_> = outside.into_iter().collect();
     outside.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(&b.0)));
+    let bridges = bridges::detect(Path::new(&root), &file_to_block);
     Ok(json!({
         "root": root, "origin": origin(&c)?, "depth": depth, "block": inside.as_deref().map(|b| b.trim_end_matches('/')),
         // An entry block is one no other block references: where a run, a request or a test starts.
         // What each box says it is, from the project's own words: a manifest `description`, or a file's leading doc.
         "blocks": blocks.iter().map(|(b, (f, s))| {
-            let mut v = json!({"name": b, "files": f, "symbols": s, "entry": !links.iter().any(|((_, to), _)| to == b)});
+            let mut langs: Vec<_> = block_langs
+                .get(*b)
+                .map(|m| m.iter().map(|(l, (lf, ls))| (*l, *lf, *ls)).collect::<Vec<_>>())
+                .unwrap_or_default();
+            langs.sort_by(|x, y| y.2.cmp(&x.2).then(y.1.cmp(&x.1)).then(x.0.cmp(y.0)));
+            let primary_lang = langs.first().map(|x| x.0);
+            let mut v = json!({
+                "name": b,
+                "files": f,
+                "symbols": s,
+                "entry": !links.iter().any(|((_, to), _)| to == b),
+                "language": primary_lang,
+                "languages": langs.iter().map(|(l, lf, ls)| json!({"name": l, "files": lf, "symbols": ls})).collect::<Vec<_>>(),
+            });
             if inside.is_some() {
                 let (doc, lines) = file_doc(&Path::new(&root).join(b));
                 v["lines"] = json!(lines);
@@ -1944,6 +1975,7 @@ pub fn map(db: &Path, depth: usize, inside: Option<&str>) -> Result<Value> {
                 "symbols": names.iter().take(TOP_SYMBOLS).map(|(s, n)| json!({"name": s, "references": n})).collect::<Vec<_>>(),
                 "other_symbols": names.len().saturating_sub(TOP_SYMBOLS)})
         }).collect::<Vec<_>>(),
+        "bridges": bridges,
         "outside": outside.iter().map(|((p, v), (n, used))| json!({"package": p, "version": v, "references": n,
             "class": class(p), "used_by": used})).collect::<Vec<_>>(),
     }))
