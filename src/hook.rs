@@ -2067,6 +2067,8 @@ enum TurnSection {
     #[cfg(feature = "library")]
     Skills,
     VisibilityNote,
+    #[cfg(feature = "code")]
+    WorkspaceCapabilities,
     IdleNotice,
     KeywordOnlyNotice,
     ReviewNotice,
@@ -2649,6 +2651,273 @@ fn render_lean_rules(level: &str) -> String {
             body.trim()
         )
     }
+}
+
+#[cfg(feature = "code")]
+const WORKSPACE_CAPABILITIES_SCORE: f64 = 0.74;
+#[cfg(feature = "code")]
+const MAX_WORKSPACE_CAPABILITY_BYTES: usize = 260;
+#[cfg(feature = "code")]
+const MAX_WORKSPACE_DOC_SITES: usize = 6;
+#[cfg(feature = "code")]
+const MAX_WORKSPACE_DOC_SITE_CHARS: usize = 32;
+
+#[cfg(feature = "code")]
+#[must_use]
+fn product_enabled(state: &Path, product: &str) -> bool {
+    footnote_core::config::product_settings(state, product)
+        .ok()
+        .and_then(|v| v["enabled"].as_bool())
+        .unwrap_or(true)
+}
+
+#[cfg(feature = "code")]
+struct CodeGraphSummary {
+    origin: String,
+    files: usize,
+    blocks: usize,
+    symbols: usize,
+}
+
+#[cfg(feature = "code")]
+#[must_use]
+fn code_block_depth2(path: &str) -> String {
+    let parts: Vec<&str> = path.split(['/', '\\']).collect();
+    let dirs = &parts[..parts.len().saturating_sub(1)];
+    if dirs.is_empty() {
+        ".".to_string()
+    } else {
+        dirs[..2.min(dirs.len())].join("/")
+    }
+}
+
+#[cfg(feature = "code")]
+#[must_use]
+fn noun_count(n: usize, singular: &str, plural: &str) -> String {
+    if n == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{n} {plural}")
+    }
+}
+
+#[cfg(feature = "code")]
+#[must_use]
+fn probe_code_graph(state: &Path, main_root: &Path, cwd: &Path) -> Option<CodeGraphSummary> {
+    if !product_enabled(state, "code") {
+        return None;
+    }
+    let mut roots: Vec<&Path> = Vec::with_capacity(2);
+    if !main_root.as_os_str().is_empty() && main_root.is_dir() {
+        roots.push(main_root);
+    }
+    if cwd != main_root && !cwd.as_os_str().is_empty() && cwd.is_dir() {
+        roots.push(cwd);
+    }
+    for root in roots {
+        let Ok(db_path) = crate::app::code_db_in(state, root) else {
+            continue;
+        };
+        if !db_path.is_file() || footnote_core::no_links(&db_path).is_err() {
+            continue;
+        }
+        let Ok(conn) = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) else {
+            continue;
+        };
+        let _ = conn.busy_timeout(Duration::from_millis(50));
+        let Ok(mut stmt) = conn.prepare("SELECT path FROM files") else {
+            continue;
+        };
+        let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
+            continue;
+        };
+        let mut files = 0usize;
+        let mut blocks = std::collections::BTreeSet::new();
+        let mut failed = false;
+        for row in rows {
+            match row {
+                Ok(path) => {
+                    files += 1;
+                    blocks.insert(code_block_depth2(&path));
+                }
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        if failed || files == 0 {
+            continue;
+        }
+        let Ok(sym_count) = conn.query_row(
+            "SELECT count(*) FROM symbols WHERE kind != 'module'",
+            [],
+            |r| r.get::<_, i64>(0),
+        ) else {
+            continue;
+        };
+        let symbols = usize::try_from(sym_count).unwrap_or(0);
+        let origin = conn
+            .query_row("SELECT value FROM meta WHERE key = 'origin'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 24
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            })
+            .unwrap_or_else(|| "compiler".to_string());
+        return Some(CodeGraphSummary {
+            origin,
+            files,
+            blocks: blocks.len(),
+            symbols,
+        });
+    }
+    None
+}
+
+#[cfg(all(feature = "code", feature = "library"))]
+#[must_use]
+fn probe_cached_docs(state: &Path, main_root: &Path) -> Vec<String> {
+    if !product_enabled(state, "library") || main_root.as_os_str().is_empty() || !main_root.is_dir()
+    {
+        return Vec::new();
+    }
+    let entries = crate::docs::entries(state);
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let libs = crate::stack::manifest_libs(main_root);
+    if libs.is_empty() {
+        return Vec::new();
+    }
+    crate::docs::ready_matching_sites_from(state, &entries, &libs)
+}
+
+#[cfg(feature = "code")]
+#[must_use]
+fn sanitize_doc_site(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, ';' | '(' | ')'))
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() > MAX_WORKSPACE_DOC_SITE_CHARS {
+        let mut s: String = trimmed
+            .chars()
+            .take(MAX_WORKSPACE_DOC_SITE_CHARS.saturating_sub(1))
+            .collect();
+        s.push('…');
+        Some(s)
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+#[cfg(feature = "code")]
+#[must_use]
+fn format_workspace_capabilities(
+    code: Option<&CodeGraphSummary>,
+    docs_sites: &[String],
+) -> Option<String> {
+    let code_part = code.map(|cg| {
+        format!(
+            "Code Graph ({}, {}, {}, {}; use footnote_code)",
+            cg.origin,
+            noun_count(cg.files, "file", "files"),
+            noun_count(cg.blocks, "block", "blocks"),
+            noun_count(cg.symbols, "symbol", "symbols"),
+        )
+    });
+
+    let unique_sites: Vec<String> = docs_sites
+        .iter()
+        .filter_map(|s| sanitize_doc_site(s))
+        .collect::<std::collections::BTreeSet<String>>()
+        .into_iter()
+        .collect();
+
+    let prefix = "Footnote workspace: ";
+    let suffix = ".";
+    let code_overhead = code_part.as_ref().map_or(0, |c| c.len() + 2);
+    let docs_wrapper_len = "cached Library docs (; use footnote_recall(all=true))".len();
+    let max_inner_bytes = MAX_WORKSPACE_CAPABILITY_BYTES
+        .saturating_sub(prefix.len() + code_overhead + docs_wrapper_len + suffix.len());
+
+    let docs_part = if unique_sites.is_empty() {
+        None
+    } else {
+        let total = unique_sites.len();
+        let mut shown: Vec<&str> = Vec::new();
+        let mut cur_len = 0usize;
+        for (idx, site) in unique_sites
+            .iter()
+            .take(MAX_WORKSPACE_DOC_SITES)
+            .enumerate()
+        {
+            let omitted_after = total - (idx + 1);
+            let tail_len = if omitted_after > 0 {
+                format!(" +{omitted_after} more").len()
+            } else {
+                0
+            };
+            let sep_len = if shown.is_empty() { 0 } else { 2 };
+            if cur_len + sep_len + site.len() + tail_len <= max_inner_bytes {
+                cur_len += sep_len + site.len();
+                shown.push(site.as_str());
+            } else {
+                break;
+            }
+        }
+        let inner = if shown.is_empty() {
+            let summary = format!("{total} sites");
+            (summary.len() <= max_inner_bytes).then_some(summary)
+        } else if shown.len() < total {
+            let omitted = total - shown.len();
+            Some(format!("{} +{omitted} more", shown.join(", ")))
+        } else {
+            Some(shown.join(", "))
+        };
+        inner.map(|list| format!("cached Library docs ({list}; use footnote_recall(all=true))"))
+    };
+
+    let mut parts: Vec<String> = Vec::with_capacity(2);
+    if let Some(c) = code_part {
+        parts.push(c);
+    }
+    if let Some(d) = docs_part {
+        parts.push(d);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let line = format!("{prefix}{}{suffix}", parts.join("; "));
+    if line.len() > MAX_WORKSPACE_CAPABILITY_BYTES {
+        return None;
+    }
+    debug_assert!(!line.contains('\n') && !line.contains('\r'));
+    Some(line)
+}
+
+#[cfg(feature = "code")]
+#[must_use]
+fn probe_workspace_capabilities(state: &Path, main_root: &Path, cwd: &Path) -> Option<String> {
+    let code = probe_code_graph(state, main_root, cwd);
+    #[cfg(feature = "library")]
+    let docs = probe_cached_docs(state, main_root);
+    #[cfg(not(feature = "library"))]
+    let docs: Vec<String> = Vec::new();
+    format_workspace_capabilities(code.as_ref(), &docs)
 }
 
 fn context(event: &Event, text: String) -> Option<Value> {
@@ -4564,6 +4833,18 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
                     0.86,
                     0,
                     render_lean_rules(&s.lean_prose),
+                );
+            }
+            #[cfg(feature = "code")]
+            if !binding
+                && let Some(cap_line) =
+                    probe_workspace_capabilities(state, Path::new(&main_root), Path::new(&e.cwd))
+            {
+                alloc.push_block(
+                    TurnSection::WorkspaceCapabilities,
+                    WORKSPACE_CAPABILITIES_SCORE,
+                    0,
+                    cap_line,
                 );
             }
             let allocated = alloc.allocate();
@@ -7620,5 +7901,383 @@ mod tests {
             assert_eq!(rendered, render_lean_rules(level));
             assert!(off.len() < rendered.len());
         }
+    }
+
+    #[cfg(feature = "code")]
+    fn write_test_code_db(
+        state: &Path,
+        repo: &Path,
+        origin: Option<&str>,
+        files: &[&str],
+        symbols: usize,
+    ) -> PathBuf {
+        let code_db = crate::app::code_db_in(state, repo).unwrap();
+        fs::create_dir_all(code_db.parent().unwrap()).unwrap();
+        let cc = rusqlite::Connection::open(&code_db).unwrap();
+        cc.execute_batch(
+            "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE files(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL);
+             CREATE TABLE symbols(id INTEGER PRIMARY KEY, scip TEXT NOT NULL UNIQUE, name TEXT NOT NULL, kind TEXT NOT NULL,
+                 signature TEXT NOT NULL, file_id INTEGER REFERENCES files(id), line INTEGER, end_line INTEGER);",
+        )
+        .unwrap();
+        if let Some(orig) = origin {
+            cc.execute("INSERT INTO meta(key, value) VALUES ('origin', ?1)", [orig])
+                .unwrap();
+        }
+        for (i, path) in files.iter().enumerate() {
+            cc.execute(
+                "INSERT INTO files(id, path, sha256) VALUES (?1, ?2, ?3)",
+                rusqlite::params![(i + 1) as i64, path, format!("sha{i}")],
+            )
+            .unwrap();
+        }
+        for i in 0..symbols {
+            let file_id = ((i % files.len().max(1)) + 1) as i64;
+            cc.execute(
+                "INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES (?1, ?2, ?3, 'function', 'fn f()', ?4, 1, 2)",
+                rusqlite::params![(i + 1) as i64, format!("scip{i}"), format!("sym{i}"), file_id],
+            )
+            .unwrap();
+        }
+        // Module row must not inflate the non-module symbol count.
+        if !files.is_empty() {
+            cc.execute(
+                "INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES (?1, 'mod0', 'crate', 'module', '', 1, 1, 1)",
+                rusqlite::params![(symbols + 1) as i64],
+            )
+            .unwrap();
+        }
+        code_db
+    }
+
+    #[cfg(all(feature = "code", feature = "library"))]
+    fn write_test_doc_db(state: &Path, site: &str, version: &str, ready: bool) -> PathBuf {
+        let db = state.join("docs").join(site).join(format!("{version}.db"));
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let c = crate::app::open(&db, true).unwrap();
+        c.execute(
+            "INSERT INTO sources(root, path, sha256, revision, status, extractor) VALUES ('r', 'p.md', 's', 1, 'indexed', 'md')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO chunks(source_id, heading, page, line, text) VALUES (1, 'H', NULL, 1, 'doc body')",
+            [],
+        )
+        .unwrap();
+        if ready {
+            c.execute(
+                "INSERT INTO embedding_models(identity, manifest, helper_sha256, dimension) VALUES ('m', '{}', 'h', 2)",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO embeddings(model, kind, id, signature, vector) VALUES ('m', 'chunk', 1, 'sig', '[1.0,0.0]')",
+                [],
+            )
+            .unwrap();
+        }
+        db
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn session_start_surfaces_workspace_code_graph_and_cached_docs_without_writes() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let repo = t.path().join("demo-ws");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(
+            repo.join("Cargo.toml"),
+            "[package]\nname = \"demo-ws\"\n[dependencies]\nserde = \"1\"\ntokio = \"1\"\nclap = \"4\"\n",
+        )
+        .unwrap();
+        fs::write(repo.join("src/lib.rs"), "pub fn run() {}\n").unwrap();
+
+        let code_db = write_test_code_db(
+            &state,
+            &repo,
+            Some("compiler"),
+            &["src/lib.rs", "src/main.rs", "crates/core/lib.rs"],
+            5,
+        );
+        #[cfg(feature = "library")]
+        let (serde_db, tokio_db) = {
+            let s = write_test_doc_db(&state, "serde", "1.0", true);
+            let tk = write_test_doc_db(&state, "tokio", "1.45", true);
+            write_test_doc_db(&state, "clap", "4.0", false);
+            write_test_doc_db(&state, "flask", "3.0", true);
+            (s, tk)
+        };
+
+        let code_bytes_before = fs::read(&code_db).unwrap();
+        #[cfg(feature = "library")]
+        let (serde_bytes_before, tokio_bytes_before) =
+            (fs::read(&serde_db).unwrap(), fs::read(&tokio_db).unwrap());
+        let repo_entries_before: Vec<String> = fs::read_dir(&repo)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+
+        let settings = Settings {
+            resident: false,
+            clean_days: 0,
+            ..Default::default()
+        };
+        let run_start = |sid: &str, extra: Value| {
+            let mut ev = json!({
+                "hook_event_name": "SessionStart",
+                "session_id": sid,
+                "cwd": repo.to_string_lossy(),
+            });
+            if let Some(obj) = extra.as_object() {
+                for (k, v) in obj {
+                    ev[k] = v.clone();
+                }
+            }
+            handle(&state, &settings, &ev).unwrap()
+        };
+
+        let r1 = run_start("ws-s1", json!({})).expect("SessionStart capabilities");
+        let r2 = run_start("ws-s2", json!({})).expect("SessionStart capabilities");
+        assert_eq!(r1, r2, "SessionStart output must be byte-identical");
+
+        let ctx = r1["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert_eq!(ctx.lines().count(), 1, "must be one compact line:\n{ctx}");
+        assert!(
+            ctx.contains("Code Graph (compiler, 3 files, 2 blocks, 5 symbols; use footnote_code)"),
+            "{ctx}"
+        );
+        #[cfg(feature = "library")]
+        {
+            assert!(
+                ctx.contains("cached Library docs (serde, tokio; use footnote_recall(all=true))"),
+                "{ctx}"
+            );
+            assert!(!ctx.contains("clap"), "keyword-only docs excluded: {ctx}");
+            assert!(!ctx.contains("flask"), "unrelated docs excluded: {ctx}");
+        }
+
+        // Zero writes to repo, code.db, or docs/*.db (and no journal/WAL sidecars).
+        let repo_entries_after: Vec<String> = fs::read_dir(&repo)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(repo_entries_before, repo_entries_after);
+        assert_eq!(fs::read(&code_db).unwrap(), code_bytes_before);
+        for ext in ["-wal", "-shm", "-journal"] {
+            assert!(!PathBuf::from(format!("{}{ext}", code_db.display())).exists());
+        }
+        #[cfg(feature = "library")]
+        {
+            assert_eq!(fs::read(&serde_db).unwrap(), serde_bytes_before);
+            assert_eq!(fs::read(&tokio_db).unwrap(), tokio_bytes_before);
+            for db_p in [&serde_db, &tokio_db] {
+                for ext in ["-wal", "-shm", "-journal"] {
+                    assert!(!PathBuf::from(format!("{}{ext}", db_p.display())).exists());
+                }
+            }
+        }
+
+        // Subagent binding suppression (both event flag and setting).
+        assert!(run_start("ws-sub1", json!({"subagent": true})).is_none());
+        let binding_settings = Settings {
+            resident: false,
+            clean_days: 0,
+            subagent_context: "binding".into(),
+            ..Default::default()
+        };
+        assert!(
+            handle(
+                &state,
+                &binding_settings,
+                &json!({"hook_event_name": "SessionStart", "session_id": "ws-sub2", "cwd": repo.to_string_lossy()}),
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Product toggles: code.enabled=false and library.enabled=false.
+        #[cfg(feature = "library")]
+        {
+            fs::write(state.join("code.json"), r#"{"enabled":false}"#).unwrap();
+            let docs_only = run_start("ws-no-code", json!({})).expect("docs only");
+            let docs_ctx = docs_only["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap();
+            assert!(!docs_ctx.contains("Code Graph"), "{docs_ctx}");
+            assert!(
+                docs_ctx.contains("cached Library docs (serde, tokio"),
+                "{docs_ctx}"
+            );
+
+            fs::remove_file(state.join("code.json")).unwrap();
+            fs::write(state.join("library.json"), r#"{"enabled":false}"#).unwrap();
+            let code_only = run_start("ws-no-lib", json!({})).expect("code only");
+            let code_ctx = code_only["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap();
+            assert!(code_ctx.contains("Code Graph (compiler"), "{code_ctx}");
+            assert!(!code_ctx.contains("cached Library docs"), "{code_ctx}");
+
+            fs::write(state.join("code.json"), r#"{"enabled":false}"#).unwrap();
+            assert!(run_start("ws-neither", json!({})).is_none());
+            fs::remove_file(state.join("code.json")).unwrap();
+            fs::remove_file(state.join("library.json")).unwrap();
+        }
+
+        // Corrupt code.db fails closed cleanly without breaking SessionStart.
+        fs::write(&code_db, b"not a sqlite file").unwrap();
+        let after_corrupt = run_start("ws-corrupt", json!({}));
+        #[cfg(feature = "library")]
+        {
+            let corrupt_ctx = after_corrupt.expect("docs survive corrupt code.db")
+                ["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert!(!corrupt_ctx.contains("Code Graph"), "{corrupt_ctx}");
+            assert!(corrupt_ctx.contains("cached Library docs"), "{corrupt_ctx}");
+        }
+        #[cfg(not(feature = "library"))]
+        assert!(after_corrupt.is_none());
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn session_start_omits_workspace_capabilities_on_unindexed_folder_and_respects_tight_budget() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let empty_repo = t.path().join("unindexed-folder");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&empty_repo).unwrap();
+
+        let settings = Settings {
+            resident: false,
+            clean_days: 0,
+            ..Default::default()
+        };
+        assert!(
+            handle(
+                &state,
+                &settings,
+                &json!({
+                    "hook_event_name": "SessionStart",
+                    "session_id": "empty-s1",
+                    "cwd": empty_repo.to_string_lossy()
+                }),
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Many ready matching docs + Code Graph must remain bounded <= MAX_WORKSPACE_CAPABILITY_BYTES.
+        let busy_repo = t.path().join("busy-repo");
+        fs::create_dir_all(&busy_repo).unwrap();
+        write_test_code_db(
+            &state,
+            &busy_repo,
+            Some("resolved"),
+            &["src/main.rs", "src/lib.rs"],
+            4,
+        );
+        #[cfg(feature = "library")]
+        {
+            let mut deps = String::from("[package]\nname = \"busy\"\n[dependencies]\n");
+            for i in 1..=12 {
+                let name = format!("crate{i:02}");
+                deps.push_str(&format!("{name} = \"1\"\n"));
+                write_test_doc_db(&state, &name, "1.0", true);
+            }
+            fs::write(busy_repo.join("Cargo.toml"), deps).unwrap();
+            let bounded = handle(
+                &state,
+                &settings,
+                &json!({
+                    "hook_event_name": "SessionStart",
+                    "session_id": "busy-s1",
+                    "cwd": busy_repo.to_string_lossy()
+                }),
+            )
+            .unwrap()
+            .expect("capabilities");
+            let cap_ctx = bounded["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap();
+            assert_eq!(cap_ctx.lines().count(), 1, "{cap_ctx}");
+            assert!(
+                cap_ctx.len() <= MAX_WORKSPACE_CAPABILITY_BYTES,
+                "capability line {}B > cap:\n{cap_ctx}",
+                cap_ctx.len()
+            );
+            assert!(
+                cap_ctx.contains("+6 more;"),
+                "expected overflow summary: {cap_ctx}"
+            );
+        }
+
+        // Tight 500-byte SessionStart budget: binding guardrail + project-context must not be displaced.
+        let db = state.join("memory.db");
+        {
+            let mut c = crate::app::open(&db, true).unwrap();
+            crate::memory::remember(
+                &mut c,
+                &json!([
+                    {
+                        "text": "Binding guardrail: always run full verification before merging.",
+                        "kind": "preference",
+                        "scope": "global",
+                        "observed_at": "2026-11-26",
+                        "tags": ["binding"]
+                    },
+                    {
+                        "text": format!("Project context note: {}", "context ".repeat(28)),
+                        "kind": "fact",
+                        "scope": "busy-repo",
+                        "observed_at": "2026-11-26",
+                        "tags": ["project-context"]
+                    }
+                ]),
+                &[],
+                "cli",
+            )
+            .unwrap();
+        }
+        let tight = Settings {
+            resident: false,
+            clean_days: 0,
+            turn_budget_chars: 500,
+            ..Default::default()
+        };
+        let tight_out = handle(
+            &state,
+            &tight,
+            &json!({
+                "hook_event_name": "SessionStart",
+                "session_id": "tight-ws",
+                "cwd": busy_repo.to_string_lossy()
+            }),
+        )
+        .unwrap()
+        .expect("tight output");
+        let tight_ctx = tight_out["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(
+            tight_ctx.len() <= 500,
+            "exceeded 500B budget ({}B):\n{tight_ctx}",
+            tight_ctx.len()
+        );
+        assert!(tight_ctx.contains("Binding guardrail"), "{tight_ctx}");
+        let st = load_session(&session_path(&state.join("memory-hook"), "tight-ws"));
+        assert!(
+            !st.shown.is_empty() && st.shown.len() <= 2,
+            "st.shown must only record rendered memories: {:?}",
+            st.shown
+        );
     }
 }

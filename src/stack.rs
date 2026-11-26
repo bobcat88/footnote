@@ -363,8 +363,20 @@ fn read(path: &Path) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LockMode {
+    WithVersions,
+    #[cfg(all(feature = "library", feature = "memory"))]
+    NamesOnly,
+}
+
 /// Every library the manifests and lockfiles under `root` declare (depth 5; dependency and build folders skipped).
 fn from_manifests(root: &Path) -> Libs {
+    from_manifests_with(root, LockMode::WithVersions)
+}
+
+fn from_manifests_with(root: &Path, mode: LockMode) -> Libs {
+    let read_locks = mode == LockMode::WithVersions;
     let walk = walkdir::WalkDir::new(root)
         .max_depth(5)
         .into_iter()
@@ -378,25 +390,23 @@ fn from_manifests(root: &Path) -> Libs {
     let mut manifests = Vec::new();
     for e in walk.flatten().filter(|e| e.file_type().is_file()) {
         let name = e.file_name().to_string_lossy().to_string();
-        let Some(text) = ["Cargo.lock", "poetry.lock", "uv.lock", "package-lock.json"]
-            .contains(&name.as_str())
-            .then(|| read(e.path()))
-            .flatten()
-        else {
-            if ["Cargo.toml", "package.json", "pyproject.toml", "go.mod"].contains(&name.as_str())
-                || (name.starts_with("requirements") && name.ends_with(".txt"))
-            {
-                manifests.push((name, e.path().to_path_buf()));
+        if ["Cargo.lock", "poetry.lock", "uv.lock", "package-lock.json"].contains(&name.as_str()) {
+            if read_locks && let Some(text) = read(e.path()) {
+                match name.as_str() {
+                    "Cargo.lock" => toml_lock(&text, &mut cargo_lock, false),
+                    "package-lock.json" if npm_lock.is_none() => {
+                        npm_lock = serde_json::from_str(&text).ok()
+                    }
+                    "package-lock.json" => {}
+                    _ => toml_lock(&text, &mut py_lock, true),
+                }
             }
             continue;
-        };
-        match name.as_str() {
-            "Cargo.lock" => toml_lock(&text, &mut cargo_lock, false),
-            "package-lock.json" if npm_lock.is_none() => {
-                npm_lock = serde_json::from_str(&text).ok()
-            }
-            "package-lock.json" => {}
-            _ => toml_lock(&text, &mut py_lock, true),
+        }
+        if ["Cargo.toml", "package.json", "pyproject.toml", "go.mod"].contains(&name.as_str())
+            || (name.starts_with("requirements") && name.ends_with(".txt"))
+        {
+            manifests.push((name, e.path().to_path_buf()));
         }
     }
     let mut libs = Libs::new();
@@ -743,10 +753,12 @@ pub(crate) fn detected_libs(root: &Path) -> Result<Vec<Lib>> {
     Ok(detect(root, &[])?.into_values().collect())
 }
 
-/// Each `(ecosystem, name)` the project's manifests and lockfiles name; never reads source, so it stays cheap.
+/// Each `(ecosystem, name)` the project's manifests name; skips lockfiles and source files, so it stays cheap.
 #[cfg(all(feature = "library", feature = "memory"))]
 pub(crate) fn manifest_libs(root: &Path) -> Vec<(String, String)> {
-    from_manifests(root).into_keys().collect()
+    from_manifests_with(root, LockMode::NamesOnly)
+        .into_keys()
+        .collect()
 }
 
 /// `footnote stack`. `record`: write the result to Footnote Memory (the CLI); the MCP tool only reads.
@@ -896,5 +908,51 @@ mod tests {
     fn recorded_lines_parse_back() {
         let l = Lib::new("npm", "@scope/pkg", Some("1.2.3".into()), true, "manifest");
         assert_eq!(parse_line(&describe(&l)), Some(l));
+    }
+
+    #[cfg(all(feature = "library", feature = "memory"))]
+    #[test]
+    fn manifest_libs_names_only_matches_full_manifest_scan() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\n[dependencies]\nserde = \"1\"\ntokio = { version = \"1\", features = [\"full\"] }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Cargo.lock"),
+            "[[package]]\nname = \"serde\"\nversion = \"1.0.229\"\n[[package]]\nname = \"tokio\"\nversion = \"1.45.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"dependencies":{"next":"^15.0.0"},"devDependencies":{"vitest":"^3.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("package-lock.json"),
+            r#"{"packages":{"node_modules/next":{"version":"15.0.2"},"node_modules/vitest":{"version":"3.0.1"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("pyproject.toml"),
+            "[project]\ndependencies = [\"httpx>=0.27\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("uv.lock"),
+            "[[package]]\nname = \"httpx\"\nversion = \"0.28.1\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("requirements.txt"), "flask==3.0.0\n").unwrap();
+        std::fs::write(
+            root.join("go.mod"),
+            "module example.com/demo\nrequire github.com/gin-gonic/gin v1.9.1\n",
+        )
+        .unwrap();
+
+        let full_keys: Vec<(String, String)> = from_manifests(root).into_keys().collect();
+        assert_eq!(manifest_libs(root), full_keys);
     }
 }
