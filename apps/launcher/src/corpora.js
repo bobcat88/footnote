@@ -11,6 +11,17 @@ export function corpusName(path) {
     : file.replace(/\.db$/, "");
 }
 
+/** Classify an imported corpus or bundle path by extension (`"db"`, `"bundle"`, or `null`). */
+export function classifyImportFile(path) {
+  const clean = String(path ?? "").trim();
+  if (!clean || clean.includes("://")) return null;
+  const base = clean.replace(/\\/g, "/").split("/").pop() ?? "";
+  const lower = base.toLowerCase();
+  if (lower.endsWith(".db") && lower.length > 3) return "db";
+  if (lower.endsWith(".fnbundle") && lower.length > 9) return "bundle";
+  return null;
+}
+
 /** Filter out doc-site databases already shown above, and count stale/missing registrations. */
 export function partitionOwnCorpora(corporaList, docsList) {
   const docPaths = new Set((docsList ?? []).map((d) => sameCorpusPath(d?.db ?? "")));

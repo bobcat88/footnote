@@ -320,9 +320,25 @@ button.stat.embed-stat.warn:hover:not(:disabled) .g-play { translate: 0.65px 0; 
   .effort-stop, .effort-thumb { corner-shape: squircle; border-radius: 11px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .embed-svg .g-pause, .embed-svg .g-play, .embed-svg rect, .effort-stop, .effort-thumb, .clear-missing-stat .stat-ic, .sweep-svg .g-sweep, .skills-sync-stat .stat-ic, .skills-sync-ic { transition: none !important; animation: none !important; scale: 1 !important; rotate: 0deg !important; }
+  .embed-svg .g-pause, .embed-svg .g-play, .embed-svg rect, .effort-stop, .effort-thumb, .clear-missing-stat .stat-ic, .sweep-svg .g-sweep, .crawler-stat .stat-ic, .crawler-svg .crawler-slash, .skills-sync-stat .stat-ic, .skills-sync-ic { transition: none !important; animation: none !important; scale: 1 !important; rotate: 0deg !important; }
 }
-.own-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.stat.crawler-stat { gap: 7px; padding-right: 11px; color: var(--text); cursor: pointer;
+  transition: color var(--fast) var(--ease), border-color var(--fast) var(--ease), scale 220ms var(--spring); }
+.stat.crawler-stat .stat-ic { transition: color var(--fast) var(--ease), background-color var(--fast) var(--ease), scale 260ms var(--spring); }
+.crawler-svg .crawler-slash { stroke-dasharray: 1; stroke-dashoffset: 1; opacity: 0;
+  transition: stroke-dashoffset 260ms var(--spring), opacity 160ms var(--ease-out); }
+.stat.crawler-stat.warn { color: var(--warn); }
+.stat.crawler-stat.warn .crawler-svg .crawler-slash { stroke-dashoffset: 0; opacity: 1; }
+button.stat.crawler-stat.on:hover:not(:disabled),
+button.stat.crawler-stat.on:focus-visible { border-color: var(--acc); }
+button.stat.crawler-stat.on:hover:not(:disabled) .stat-ic,
+button.stat.crawler-stat.on:focus-visible .stat-ic { color: var(--acc-ink); background: var(--acc); scale: 1.06; }
+button.stat.crawler-stat.warn:hover:not(:disabled),
+button.stat.crawler-stat.warn:focus-visible { border-color: var(--warn); }
+button.stat.crawler-stat.warn:hover:not(:disabled) .stat-ic,
+button.stat.crawler-stat.warn:focus-visible .stat-ic { color: var(--acc-ink); background: var(--warn); scale: 1.06; }
+.own-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.own-actions { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .stat.clear-missing-stat { gap: 6px; padding-right: 10px; cursor: pointer; font-variant-numeric: tabular-nums;
   transition: color var(--fast) var(--ease), border-color var(--fast) var(--ease), scale 220ms var(--spring); }
 .stat.clear-missing-stat .stat-ic { transition: color var(--fast) var(--ease), background-color var(--fast) var(--ease), scale 260ms var(--spring); }

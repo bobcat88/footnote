@@ -160,31 +160,248 @@ pub fn write(state: &Path, list: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
+fn has_columns(c: &rusqlite::Connection, table: &str, required: &[&str]) -> Result<bool> {
+    let mut stmt = c.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(required.iter().all(|req| cols.iter().any(|col| col == req)))
+}
+
+fn validate_corpus_file(state: &Path, db: &Path) -> Result<()> {
+    ensure!(db.is_file(), "{} does not exist", db.display());
+    #[cfg(feature = "memory")]
+    ensure!(
+        db != std::path::absolute(crate::status::memory_db(state)?)?,
+        "that is the agent memory database, not a corpus"
+    );
+    #[cfg(not(feature = "memory"))]
+    let _ = state;
+
+    let mut header = [0u8; 16];
+    let n = std::fs::File::open(db).and_then(|mut f| std::io::Read::read(&mut f, &mut header))?;
+    if header[..n].starts_with(b"FNBUNDLE1\n") {
+        anyhow::bail!(
+            "{} is a Footnote docs bundle (.fnbundle), not a .db corpus; import it with `footnote docs install`",
+            db.display()
+        );
+    }
+    ensure!(
+        n == 16 && &header == b"SQLite format 3\0",
+        "{} is not a Footnote corpus database (only Footnote-indexed .db files are supported; use `footnote corpora index <folder>` to index local documents)",
+        db.display()
+    );
+
+    // Inspect schema strictly read-only so arbitrary third-party SQLite databases are never mutated or migrated (#135).
+    let raw = rusqlite::Connection::open_with_flags(
+        db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let ok = has_columns(&raw, "sources", &["path", "status"])?
+        && has_columns(&raw, "chunks", &["source_id", "text"])?;
+    ensure!(
+        ok,
+        "{} is not a Footnote corpus database (only Footnote-indexed .db files are supported; use `footnote corpora index <folder>` to index local documents, or `footnote docs install` for `.fnbundle` bundles)",
+        db.display()
+    );
+    let has_memory: bool = raw.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sources WHERE path LIKE 'memory:%')",
+        [],
+        |r| r.get(0),
+    )?;
+    let files: i64 = raw.query_row(
+        "SELECT count(*) FROM sources WHERE path NOT LIKE 'memory:%'",
+        [],
+        |r| r.get(0),
+    )?;
+    ensure!(
+        !has_memory || files > 0,
+        "that is an agent memory database, not a corpus"
+    );
+    drop(raw);
+
+    let c = crate::app::open(db, false)?;
+    let indexed: i64 = c.query_row(
+        "SELECT count(*) FROM sources WHERE path NOT LIKE 'memory:%'",
+        [],
+        |r| r.get(0),
+    )?;
+    ensure!(
+        indexed > 0,
+        "{} holds no indexed files; index a folder into it first",
+        db.display()
+    );
+    Ok(())
+}
+
+#[cfg(feature = "library")]
+fn clean_folder_path(folder: &Path) -> Result<PathBuf> {
+    let p = std::fs::canonicalize(folder)?;
+    #[cfg(windows)]
+    {
+        let s = p.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return Ok(PathBuf::from(format!(r"\\{rest}")));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return Ok(PathBuf::from(rest));
+        }
+    }
+    Ok(p)
+}
+
+#[cfg(feature = "library")]
+fn folder_slug(folder: &Path) -> String {
+    let raw = folder
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("local-corpus")
+        .trim()
+        .to_ascii_lowercase();
+    let s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let s = s.trim_matches('.').trim_matches('-');
+    if s.is_empty() {
+        "local-corpus".to_string()
+    } else {
+        s.chars().take(48).collect()
+    }
+}
+
+/// Index a local folder offline into `<state>/corpora/` and register it in `corpora.json` (#135).
+#[cfg(feature = "library")]
+pub fn corpora_index(state: &Path, folder: &Path, no_embed: bool) -> Result<Value> {
+    ensure!(folder.is_dir(), "{} is not a folder", folder.display());
+    let canonical = clean_folder_path(folder)?;
+    let dir = state.join("corpora");
+    crate::state::ensure_private_dir(state)?;
+    std::fs::create_dir_all(&dir)?;
+
+    let roots_path = dir.join(".roots.json");
+    let mut roots: std::collections::BTreeMap<String, String> = std::fs::read(&roots_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let folder_key = searched_key(&canonical);
+    let slug = folder_slug(&canonical);
+    let plain_file =
+        |f: &str| f.ends_with(".db") && !f.starts_with('.') && !f.contains(['/', '\\']);
+    let filename = match roots.get(&folder_key).filter(|f| plain_file(f)) {
+        Some(existing) => existing.clone(),
+        None => {
+            let candidate = format!("{slug}.db");
+            let taken = roots.values().any(|v| v == &candidate) || dir.join(&candidate).exists();
+            if !taken {
+                candidate
+            } else {
+                let digest = footnote_core::hash(folder_key.as_bytes());
+                format!("{slug}-{}.db", &digest[..6])
+            }
+        }
+    };
+    let db = dir.join(&filename);
+    let mut job = footnote_core::jobs::Job::start(state, "library.index", &slug, "files")?;
+    let existing_db = db.is_file();
+    let target = if existing_db {
+        db.clone()
+    } else {
+        let part = dir.join(format!(".{filename}.{}.part", std::process::id()));
+        let _ = std::fs::remove_file(&part);
+        part
+    };
+    let indexed = (|| -> Result<(Value, String)> {
+        let mut c = crate::app::open(&target, true)?;
+        let report = footnote_library::index(
+            &mut c,
+            &canonical,
+            std::slice::from_ref(&canonical),
+            100_000,
+            2_048,
+            &mut |files, _| job.progress(files, None),
+        )?;
+        let total_docs =
+            report["indexed"].as_u64().unwrap_or(0) + report["unchanged"].as_u64().unwrap_or(0);
+        ensure!(
+            total_docs > 0,
+            "no supported documents found in {}",
+            canonical.display()
+        );
+        let lexical_state = match crate::lexical::sync(&c) {
+            Ok(Some(_)) => "ready".to_string(),
+            Ok(None) => "not_applicable".to_string(),
+            Err(e) => format!("unavailable: {e:#}"),
+        };
+        Ok((report, lexical_state))
+    })();
+    job.finish(&indexed);
+    let (report, lexical_state) = match indexed {
+        Ok(ok) => ok,
+        Err(e) => {
+            if !existing_db {
+                let _ = std::fs::remove_file(&target);
+            }
+            return Err(e);
+        }
+    };
+    if !existing_db {
+        std::fs::rename(&target, &db)?;
+    }
+
+    roots.insert(folder_key, filename);
+    let roots_tmp = dir.join(format!(".roots.json.{}.tmp", std::process::id()));
+    if std::fs::write(&roots_tmp, serde_json::to_vec_pretty(&roots)?).is_ok() {
+        let _ = std::fs::rename(&roots_tmp, &roots_path);
+    }
+
+    register(state, &db)?;
+    let embedding = if no_embed {
+        json!("skipped")
+    } else {
+        crate::docs::embed_missing(
+            state,
+            std::slice::from_ref(&db),
+            &crate::docs::Add {
+                url: None,
+                from: None,
+                site: None,
+                version: None,
+                max_pages: 0,
+                models: &[],
+                no_embed: false,
+                force: false,
+            },
+        )?
+    };
+    Ok(json!({
+        "db": db,
+        "name": slug,
+        "folder": canonical,
+        "indexed": report["indexed"],
+        "unchanged": report["unchanged"],
+        "chunks": report["chunks"],
+        "lexical_index": lexical_state,
+        "embedding": embedding,
+    }))
+}
+
 /// `footnote corpora [add|remove <db>]`: the corpus list Search uses. Adding checks the file is a Footnote corpus (not the
-/// memory database); removing only drops it from the list, the database stays. An explicit add is kept even in a temp folder.
+/// memory database or an arbitrary third-party SQLite file); removing only drops it from the list, the database stays. An
+/// explicit add is kept even in a temp folder.
 pub fn corpora_command(action: Option<(&str, &Path)>) -> Result<Value> {
     let state = crate::state::state_dir()?;
     let mut list = corpora(&state);
     if let Some((verb, db)) = action {
         let db = std::path::absolute(db).unwrap_or_else(|_| db.to_path_buf());
         if verb == "add" {
-            ensure!(db.is_file(), "{} does not exist", db.display());
-            #[cfg(feature = "memory")]
-            ensure!(
-                db != std::path::absolute(crate::status::memory_db(&state)?)?,
-                "that is the agent memory database, not a corpus"
-            );
-            let c = crate::app::open(&db, false)?;
-            let files: i64 = c.query_row(
-                "SELECT count(*) FROM sources WHERE path NOT LIKE 'memory:%'",
-                [],
-                |r| r.get(0),
-            )?;
-            ensure!(
-                files > 0,
-                "{} holds no indexed files; index a folder into it first",
-                db.display()
-            );
+            validate_corpus_file(&state, &db)?;
             if !list.contains(&db) {
                 list.push(db);
             }
@@ -516,8 +733,9 @@ fn library(state: &Path, query: &str, limit: usize) -> Value {
             .filter_map(|(_, r)| r.as_ref().ok())
             .map(Vec::len)
             .sum();
-        // FOOTNOTE_NO_LIVE_FETCH=1 keeps the search offline.
+        // FOOTNOTE_NO_LIVE_FETCH=1 or `library.crawler_enabled = false` keeps search strictly offline.
         if std::env::var_os("FOOTNOTE_NO_LIVE_FETCH").is_none()
+            && crate::docs::crawler_enabled(state)
             && may_rescue(list.len(), hits, limit)
             && found
                 .iter()

@@ -45,6 +45,15 @@ fn model_name(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
 }
 
+/// A local file or folder path as an argument: bounded, no option prefix, no control characters, never a URL scheme.
+fn local_path(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 1024
+        && !s.starts_with('-')
+        && !s.chars().any(char::is_control)
+        && !s.contains("://")
+}
+
 /// The engine commands the window may run: read-only ones and a few reversible writes: a product's on/off switch, the
 /// skill-rewriting switch (a company policy still wins, enforced by the engine), approving or refusing an agent's
 /// pending skill change, switching installed models, browsing/forgetting memories, and managing corpora.
@@ -109,6 +118,12 @@ fn allowed(args: &[String]) -> bool {
         ["corpora", "remove", p] => {
             !p.is_empty() && !p.starts_with('-') && !p.chars().any(char::is_control)
         }
+        // Index a local folder offline and register its corpus, attach a Footnote `.db`, or install a local `.fnbundle` (#135).
+        ["corpora", "index", folder] => local_path(folder),
+        ["corpora", "add", file] => local_path(file) && file.to_ascii_lowercase().ends_with(".db"),
+        ["docs", "install", file] => {
+            local_path(file) && file.to_ascii_lowercase().ends_with(".fnbundle")
+        }
         // Unregister every missing corpus path from `corpora.json` (never touches files on disk, #122).
         ["corpora", "prune", "--missing"] => true,
         [
@@ -122,6 +137,7 @@ fn allowed(args: &[String]) -> bool {
             | "memory.resident"
             | "library.embed_paused"
             | "library.auto_docs"
+            | "library.crawler_enabled"
             | "launcher.quick_palette_hotkey"
             | "memory.lean_rules",
             "true" | "false",
@@ -498,11 +514,35 @@ fn restart_app(app: tauri::AppHandle) -> Result<Value, String> {
     Ok(got)
 }
 
+/// File extensions the in-app picker may surface (#556, #135).
+fn allowed_browse_file(
+    path: &std::path::Path,
+    gguf: Option<bool>,
+    extensions: Option<&[String]>,
+) -> bool {
+    let Some(ext) = path.extension().and_then(|x| x.to_str()) else {
+        return false;
+    };
+    let lower = ext.to_ascii_lowercase();
+    if let Some(exts) = extensions {
+        exts.iter()
+            .map(|e| e.trim_start_matches('.'))
+            .filter(|e| matches!(e.to_ascii_lowercase().as_str(), "gguf" | "db" | "fnbundle"))
+            .any(|e| lower == e.to_ascii_lowercase())
+    } else {
+        gguf == Some(true) && lower == "gguf"
+    }
+}
+
 /// One level of the app's folder browser (22 Nov 2026): the drives, or a folder's subfolders by name with whether each is
-/// a git repository, plus its `.gguf` files when `gguf` is set (Load a GGUF model, #556). Names and sizes only, nothing is
-/// read inside them; hidden and system entries are left out.
+/// a git repository, plus matching `.gguf`, `.db` or `.fnbundle` files when requested (#556, #135). Names and sizes only,
+/// nothing is read inside them; hidden and system entries are left out.
 #[tauri::command(async)]
-fn browse_folders(path: Option<String>, gguf: Option<bool>) -> Result<Value, String> {
+fn browse_folders(
+    path: Option<String>,
+    gguf: Option<bool>,
+    extensions: Option<Vec<String>>,
+) -> Result<Value, String> {
     let drives: Vec<String> = if cfg!(windows) {
         (b'A'..=b'Z')
             .map(|c| format!("{}:/", c as char))
@@ -528,15 +568,12 @@ fn browse_folders(path: Option<String>, gguf: Option<bool>) -> Result<Value, Str
             !name.starts_with('.') && !name.starts_with('$') && !hidden(e)
         })
         .collect();
+    let show_files = gguf == Some(true) || extensions.as_ref().is_some_and(|e| !e.is_empty());
     let mut files: Vec<Value> = entries
         .iter()
-        .filter(|_| gguf == Some(true))
+        .filter(|_| show_files)
         .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .filter(|e| {
-            e.path()
-                .extension()
-                .is_some_and(|x| x.eq_ignore_ascii_case("gguf"))
-        })
+        .filter(|e| allowed_browse_file(&e.path(), gguf, extensions.as_deref()))
         .take(2000)
         .map(|e| {
             serde_json::json!({
@@ -1609,10 +1646,10 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        BoxRect, allowed, build_remember_payload, dock_position, hotkey_error_message,
-        main_route_init_script, palette_position, receipt_url, resolve_reopen_route,
-        sanitize_route, should_dismiss_palette_on_blur, should_prevent_exit, tray_only,
-        utc_date_from_secs,
+        BoxRect, allowed, allowed_browse_file, build_remember_payload, dock_position,
+        hotkey_error_message, main_route_init_script, palette_position, receipt_url,
+        resolve_reopen_route, sanitize_route, should_dismiss_palette_on_blur, should_prevent_exit,
+        tray_only, utc_date_from_secs,
     };
     use std::time::{Duration, Instant};
 
@@ -1885,10 +1922,63 @@ mod tests {
         assert!(
             ok("corpora")
                 && ok("corpora remove D:/old/k.db")
+                && ok("corpora index D:/notes")
+                && !ok("corpora index --flag")
+                && !ok("corpora index https://example.com/docs")
+                && !ok("corpora index D:/notes --extra")
+                && ok("corpora add D:/docs/atlas.db")
+                && !ok("corpora add D:/docs/notes.txt")
+                && !ok("corpora add https://example.com/a.db")
+                && ok("docs install D:/bundles/react.fnbundle")
+                && !ok("docs install https://example.com/react.fnbundle")
+                && !ok("docs install D:/docs/atlas.db")
                 && ok("corpora prune --missing")
                 && !ok("corpora prune")
                 && !ok("corpora prune --missing --dry-run")
                 && !ok("corpora prune --missing extra")
+        );
+        assert!(allowed(&[
+            "docs".into(),
+            "install".into(),
+            "D:/bundles/react.fnbundle".into()
+        ]));
+        assert!(!allowed(&[
+            "docs".into(),
+            "install".into(),
+            "D:/bundles/react.fnbundle".into(),
+            "--trust-key".into(),
+            "deadbeef".into()
+        ]));
+        let exts = vec!["db".to_string(), "fnbundle".to_string()];
+        assert!(allowed_browse_file(
+            std::path::Path::new("D:/docs/atlas.DB"),
+            None,
+            Some(&exts)
+        ));
+        assert!(allowed_browse_file(
+            std::path::Path::new("D:/docs/react.fnbundle"),
+            None,
+            Some(&exts)
+        ));
+        assert!(!allowed_browse_file(
+            std::path::Path::new("D:/docs/readme.txt"),
+            None,
+            Some(&exts)
+        ));
+        assert!(!allowed_browse_file(
+            std::path::Path::new("D:/docs/run.exe"),
+            None,
+            Some(&["exe".to_string()])
+        ));
+        assert!(allowed_browse_file(
+            std::path::Path::new("D:/models/embed.gguf"),
+            Some(true),
+            None
+        ));
+        assert!(
+            ok("config set library.crawler_enabled true")
+                && ok("config set library.crawler_enabled false")
+                && !ok("config set library.crawler_enabled maybe")
         );
         assert!(
             ok("config set memory.resident false")

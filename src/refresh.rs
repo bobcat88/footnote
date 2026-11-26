@@ -14,7 +14,7 @@
 //! a pair of texts and never writes index content. It is not wired to any API key or flag, and `model_calls` in the report is 0.
 //! Entries made before this existed, from a folder (`--from`) or installed from a bundle have no page data and are skipped.
 use crate::docs::{self, Add};
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use footnote_library::crawl::{self, Client, Recheck, Validators};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -215,6 +215,10 @@ pub fn run(
     a: &Add,
     max_pages: Option<usize>,
 ) -> Result<Value> {
+    ensure!(
+        docs::crawler_enabled(state),
+        "web crawler is disabled (`library.crawler_enabled = false`); enable it with `footnote config set library.crawler_enabled true`"
+    );
     let site = library.map(|l| docs::safe("library", l)).transpose()?;
     let wanted: Vec<_> = docs::entries(state)
         .into_iter()

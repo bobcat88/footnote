@@ -71,6 +71,14 @@ pub fn catalogue() -> Vec<OptionSpec> {
             cost: "Off: never offers or fetches library docs automatically after code-index; existing cached docs stay",
         },
         OptionSpec {
+            key: "library.crawler_enabled",
+            default: json!(true),
+            range: None,
+            choices: None,
+            gain: "Allow Footnote to crawl documentation websites and refresh cached web docs",
+            cost: "Off: blocks all outbound doc crawling, refreshes and auto-docs network fetches; local folder indexing, search and Footnote corpus/bundle imports keep working offline",
+        },
+        OptionSpec {
             key: "code.enabled",
             default: json!(true),
             range: None,

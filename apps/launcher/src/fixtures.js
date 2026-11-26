@@ -326,9 +326,19 @@ const skillsOpt = {
   gain: "Each prompt may get up to 2 skills from the themes you indexed (`footnote skills index`), extracting the task sentence (skipping pasted logs and code) and matching by meaning (`dense_cosine >= 0.65` when resident models are loaded) or 40% topic-word coverage otherwise",
   cost: "Held-out at 100 skills: 88.9% right lexical / 94.4% right hybrid, 2.8% wrong, 0% on plain prompts (BENCHMARKS.md); a few ms per theme per prompt",
 };
-const options = (o = {}, gpu = {}, lean = {}, sk = {}) => ({ options: [{ key: "memory.enabled", value: true }, { ...skillsOpt, ...sk }, { ...rewrite, ...o },
+const crawlerOpt = {
+  key: "library.crawler_enabled",
+  default: true,
+  value: true,
+  locked: false,
+  reason: null,
+  source: "default",
+  gain: "Allow Footnote to crawl documentation websites and refresh cached web docs",
+  cost: "Off: blocks all outbound doc crawling, refreshes and auto-docs network fetches; local folder indexing, search and Footnote corpus/bundle imports keep working offline",
+};
+const options = (o = {}, gpu = {}, lean = {}, sk = {}, cr = {}) => ({ options: [{ key: "memory.enabled", value: true }, { ...skillsOpt, ...sk }, { ...rewrite, ...o },
   { key: "memory.resident", value: true, locked: false }, { key: "memory.idle_seconds", value: 1800, locked: false },
-  { key: "library.embed_paused", value: false, locked: false }, { key: "library.embed_effort", value: "medium", locked: false, choices: ["low", "medium", "high"] }, { key: "library.auto_docs", value: true, locked: false },
+  { key: "library.embed_paused", value: false, locked: false }, { key: "library.embed_effort", value: "medium", locked: false, choices: ["low", "medium", "high"] }, { key: "library.auto_docs", value: true, locked: false }, { ...crawlerOpt, ...cr },
   { key: "library.embed_gpu", default: false, value: false, locked: false, reason: null, source: "default", ...gpu },
   { ...leanRulesOpt, ...(lean.rules ?? lean) },
   { ...leanProseOpt, ...(lean.prose ?? {}) },
@@ -410,7 +420,23 @@ const tree = {
   "C:/Users/sample/source": ["playground", "tools"],
 };
 const repos = new Set(["atlas-api", "harbor-web", "ledger-sync", "shop-api", "playground"]);
-export function mockFolders(path, gguf) {
+const sampleFiles = (opts, key) => {
+  const exts = Array.isArray(opts) ? opts.map((x) => x.toLowerCase()) : opts ? ["gguf"] : [];
+  if (!exts.length) return [];
+  const all = {
+    "C:/Users/sample": [
+      { name: "embeddinggemma-300m-Q8_0.gguf", path: "C:/Users/sample/embeddinggemma-300m-Q8_0.gguf", bytes: 328_576_000 },
+      { name: "team-handbook.db", path: "C:/Users/sample/team-handbook.db", bytes: 6_400_000 },
+      { name: "sqlite-guide-3.47.fnbundle", path: "C:/Users/sample/sqlite-guide-3.47.fnbundle", bytes: 4_800_000 },
+      { name: "third-party-app.db", path: "C:/Users/sample/third-party-app.db", bytes: 920_000 },
+    ],
+    "D:/docs": [
+      { name: "team-handbook.db", path: "D:/docs/team-handbook.db", bytes: 6_400_000 },
+    ],
+  }[key] ?? [];
+  return all.filter((f) => exts.some((e) => f.name.toLowerCase().endsWith(`.${e}`)));
+};
+export function mockFolders(path, opts) {
   const drives = ["C:/", "D:/"];
   if (!path) return { path: null, parent: null, drives, home: "C:/Users/sample", folders: [] };
   const key = path.replace(/\/+$/, "") || path;
@@ -418,7 +444,7 @@ export function mockFolders(path, gguf) {
   const base = key.endsWith(":") ? `${key}/` : `${key}/`;
   return { path: key, parent: key.includes("/") ? key.slice(0, key.lastIndexOf("/")) || null : null, git: repos.has(key.split("/").pop()),
     drives, folders: names.map((name) => ({ name, path: `${base}${name}`.replace("//", "/"), git: repos.has(name) })),
-    files: gguf && key === "C:/Users/sample" ? [{ name: "embeddinggemma-300m-Q8_0.gguf", path: "C:/Users/sample/embeddinggemma-300m-Q8_0.gguf", bytes: 328_576_000 }] : [] };
+    files: sampleFiles(opts, key) };
 }
 
 const corpora = { corpora: [
@@ -551,6 +577,7 @@ export const fixtures = {
       { locked: true, source: "policy", reason: "managed laptops keep the GPU free" },
       { locked: true, source: "policy", reason: "managed laptops keep experimental Lean B rules off" },
       { locked: true, source: "policy", reason: "managed laptops disable skill suggestions" },
+      { value: false, locked: true, source: "policy", reason: "managed laptops run offline without web crawling" },
     ),
     "skills list": { themes: [], agent: [], detected: [] },
     "memory-review": review([]),
