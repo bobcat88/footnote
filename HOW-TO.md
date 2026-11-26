@@ -20,13 +20,13 @@ If you are an LLM setting up or testing Footnote on a user's machine:
 
 | Requirement | Linux | Windows | Needed for |
 |---|---|---|---|
-| **Rust 1.92+** (`rustup`) | `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \| sh` | `winget install Rustlang.Rustup` | Building `footnote` from source |
+| **Rust 1.100+** (`rustup`) | `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \| sh` | `winget install Rustlang.Rustup` | Building `footnote` from source |
 | **C toolchain / linker** | `sudo apt install build-essential` (or distro equivalent) | Visual Studio Build Tools (Desktop C++ workload) | Linking Rust + SQLite / tree-sitter |
 | **Git** | `sudo apt install git` | `winget install Git.Git` | Cloning the repo and `git` integration tests |
 | **Node.js + npm** *(optional)* | `sudo apt install nodejs npm` | `winget install OpenJS.NodeJS.LTS` | Compiler-grade Code graphs for TS/JS (`scip-typescript`) and Python (`scip-python`) |
-| **Python 3.11+** *(optional)* | `python3 --version` | `python --version` | PDF text extraction & OCR only (`requirements-extract.lock`, Pillow 13.0+) — **not** needed to build, install models, or run Memory, Code, or Lean |
+| **Python 3.11+** *(optional)* | `python3 --version` | `python --version` | Scanned/diagram PDF & raster image OCR fallback only (`requirements-extract.lock`, Pillow 13.0+) — **not** needed to build, install models, extract digital PDFs or Office docs natively, or run Memory, Code, or Lean |
 
-> **Note on optional encryption builds:** default builds need no OpenSSL or Perl. Building with `--features encryption` (Windows DPAPI + SQLCipher) additionally requires Perl (e.g. Strawberry Perl) to compile vendored OpenSSL.
+> **Note on optional encryption builds:** default builds need no OpenSSL or Perl. Building with `--features encryption` adds pure-Rust SQLCipher v4 (`aes`/`cbc` page encryption) plus Windows DPAPI with no OpenSSL or Perl required.
 
 ---
 
@@ -128,7 +128,7 @@ Always preview first with `--dry-run`, then apply without `--dry-run`.
 
 **Files the session edited.** Save, handoff and idle-handoff requests offer the files the session edited (repo-relative, inside the checkout, no hidden paths, at most 12) beside the working tree's changed files, so they can go in each memory's `code` field after the work is committed and `git status` is empty. The paths are kept in private hook state; file contents and command output are not.
 
-**What each agent can do.** Claude Code and Codex run every signal above: Stop reads their transcripts. Antigravity runs the periodic save, the handoffs and the work count, but its transcript is not scanned, so it has no test-recovery request, no fix-commit request and no session-edited files (the working tree's `git status` still applies). Grok and DeepSeek Harness register the same hooks through their Claude Code bridge, but their transcripts are not verified here, so assume the periodic save only. Not seen by any agent: a session that never reaches Stop, tool calls made by a subagent inside the session, Codex MCP and web-search calls (not counted as work), and files changed by shell commands (counted as work, not listed as edited).
+**What each agent can do.** Claude Code and Codex run every signal above: Stop reads their transcripts. Antigravity runs the periodic save, handoffs (via `PLANNER_RESPONSE` tokens/timestamps), the work count, and `transcript.jsonl` scanning for skill reads, script runs, `footnote_skill_edit` requests, and unread-skill muting; its `Stop` hook still skips `fix_capture` (`test-recovery` / `fix-commit` / session-edited files, though the working tree's `git status` still applies). Grok and DeepSeek Harness register the same hooks through their Claude Code bridge, but their transcripts are not verified here, so assume the periodic save only. Not seen by any agent: a session that never reaches Stop, tool calls made by a subagent inside the session, Codex MCP and web-search calls (not counted as work), and files changed by shell commands (counted as work, not listed as edited).
 
 
 Registers `footnote-memory` MCP server, session/prompt hooks (`footnote hook`), and `/remember` across detected agents (Claude Code, Codex CLI, Antigravity `agy`, Grok, DeepSeek Harness). Claude Code profiles kept with `CLAUDE_CONFIG_DIR` get the same setup in their own `settings.json` and `.claude.json`: the variable's folder, and any other `~/.claude*` folder holding both `projects/` and `.claude.json`, so a profile is found even when the installer runs without the variable. `footnote status` lists each one as `claude-code (<folder>)`. On each prompt, recall also checks code-anchored memories for any file paths or symbols named in the prompt (prioritizing past `fix` records), and logs recall hits, misses, and skips in `memory-hook/activity.jsonl` (ids and reasons only, never prompt text) while `memory.activity` is on.
@@ -145,13 +145,16 @@ To repair one agent, use `footnote install --memory --agent codex`. Use the agen
 Optional skill suggestions (off by default): index the skills of one theme (at most 100), then switch the option on. On each prompt the hook extracts the task sentence (skipping pasted logs and code) and adds at most 2 skills (name, path, one line) when the top match passes the meaning gate (`dense_cosine >= 0.65` with resident models) or holds 40% of the prompt's topic words (held-out at 100 skills: 88.9% right lexical, 94.4% right hybrid, 2.8% wrong, 0% on plain prompts; `BENCHMARKS.md`).
 
 ```bash
+footnote skills sync            # discover local Claude/Codex/Agents/Antigravity/T3 Code skill folders
 footnote skills index web ~/.claude/skills/transitions-dev ~/.claude/skills/impeccable
 footnote config set memory.skills true
 footnote skills list            # themes switched on; `footnote skills remove web` switches one off
 footnote skills stats           # per skill: times suggested, read by the agent, script runs and failures
 ```
 
-While `memory.activity` is on (the default), the hook records what the agent did with each suggested skill: whether it read the `SKILL.md`, and how the skill's scripts ran. It reads only the agent's session file, and only the part written since its last check. The log at `memory-hook/skill-outcomes.jsonl` holds skill names, themes, projects and counts, never a prompt, path or command. It costs no tokens. Session files are read for Claude Code and Codex (its rollout file, which Codex names in the hook payload). Other agents log only the suggestion.
+In the Windows Launcher (**Skills** tab), a Prerequisites strip shows `memory.skills` and any detected local skill themes not yet indexed, with one-click **Enable** / **Sync**.
+
+While `memory.activity` is on (the default), the hook records what the agent did with each suggested skill: whether it read the `SKILL.md`, and how the skill's scripts ran. It reads only the agent's session file, and only the part written since its last check. The log at `memory-hook/skill-outcomes.jsonl` holds skill names, themes, projects and counts, never a prompt, path or command. It costs no tokens. Session files are read for Claude Code, Codex (its rollout file, which Codex names in the hook payload), and Antigravity (`transcript.jsonl` `PLANNER_RESPONSE` / `GENERIC` steps). Other agents log only the suggestion.
 
 A skill suggested 10 times without ever being read is muted: it is no longer suggested, and the theme's next match can take its place. This costs no tokens either. Only suggestions in sessions whose file Footnote can read count toward the 10, so agents whose files it cannot read never mute a skill. `footnote skills stats` lists muted skills. `footnote skills unmute <name>` brings one back, and only unread suggestions after that count toward a new mute.
 
@@ -233,6 +236,15 @@ footnote output h-a1b2c3d4e5f6 --search "timeout" --skip 12    # next page
 
 Experimental write-less rules (`rules/lean/LEAN-B.md`, off by default until benchmarked): `footnote config set memory.lean_rules true` injects the code ladder, never-cut list, and reply prose rules once at `SessionStart`; `footnote config set memory.lean_prose off|lite|full|ultra` picks the reply prose level (`off` injects code rules only, and durable text such as docs, commits, and PR bodies always stays in complete prose).
 
+Local usage and savings accounting work offline out of the box across Claude Code, Codex, Antigravity, and DeepSeek Harness:
+
+```bash
+footnote --help                 # commands grouped by Setup & Status, Library, Memory, Code, Lean & Usage
+footnote usage --days 7         # prices tokens locally using the bundled LiteLLM snapshot
+footnote usage --sync-prices    # optional: refresh local litellm_prices.json from LiteLLM
+footnote gain --missed          # Lean rewrite savings + uncovered shell command candidates
+```
+
 ### C. Footnote Library (Local Notes, PDFs & Shared Docs Cache)
 
 Index a local folder of Markdown, text, or PDF files:
@@ -259,12 +271,24 @@ footnote --db $DB install
 
 Re-running `index` skips files whose size and timestamps match the last run and re-hashes about 1 in 16 of them each time. After files were rewritten with their old modification time restored (some sync tools, `touch -r`), or for a verified full pass, add `--rehash` to read and hash every file: `footnote --db "$DB" index --root "$HOME/notes" --allow "$HOME/notes" --rehash`. The report's `hashed` then equals the number of files scanned.
 
-Add shared library documentation once per machine (searchable from every project via `footnote find`):
+Index any local folder directly into `<state>/corpora/` offline (or use the Launcher Library **Index local folder** / read-only **Import** buttons for existing `.db` or `.fnbundle` corpora), add shared crawled docs once per machine, and keep stale entries tidy:
 
 ```bash
+footnote corpora index ./docs                       # index a local folder offline and register it
+footnote corpora index ./docs --no-embed            # keyword index only, skip background embeddings
 footnote docs add https://docs.rs/rusqlite/latest/rusqlite/ --site rusqlite
 footnote docs list
+footnote corpora prune --missing --dry-run          # preview gone registrations (keeps Unreadable drives)
+footnote corpora prune --missing                    # unregister confirmed-missing paths; .db files stay on disk
 ```
+
+To keep Library strictly offline (blocking `docs add`, `docs refresh`, `docs auto`, `crawl`, and live-fetch-on-miss), toggle **Offline (crawler off)** in Launcher Library or run:
+
+```bash
+footnote config set library.crawler_enabled false
+```
+
+The Launcher Library's 2-click **Clear missing** broom pill matches `corpora prune --missing`: unplugged drives and offline network shares render as `Unreadable` and are never unregistered, and scratch/temp databases are automatically skipped from corpus registration.
 
 ### D. Footnote Code (Compiler-Grade / Tree-Sitter Code Graph & Native Grep)
 
@@ -442,7 +466,7 @@ To also remove all local data, indexes, and downloaded models, delete the state 
 | `sccache` fails with `os error 206` on Windows | Long worktree paths exceed Windows `MAX_PATH` under `sccache` | Run `$env:RUSTC_WRAPPER = ''` before `cargo` commands |
 | Linux state dir permission warning | Private state folder expects owner-only mode (`0700`) | `chmod 700 ~/.local/state/footnote` |
 | `footnote code-index` slow on first Rust run | `rust-analyzer scip` builds the workspace on first index | Expected for compiler-grade Rust graphs; tree-sitter runs in milliseconds on non-Rust projects |
-| Need strictly offline testing | `footnote find` may live-fetch up to 3 cached doc pages on a weak match | Set `FOOTNOTE_NO_LIVE_FETCH=1` |
+| Need strictly offline testing | `footnote find` or `docs` commands may reach cached doc origins | Set `FOOTNOTE_NO_LIVE_FETCH=1` or run `footnote config set library.crawler_enabled false` |
 | `scip-python` regex crash on Windows | Upstream `scip-python` path-separator bug | Footnote automatically applies an in-memory Node compatibility shim without editing the installed npm package |
 
 ---
