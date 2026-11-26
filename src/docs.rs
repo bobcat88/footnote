@@ -1111,7 +1111,7 @@ pub fn list(state: &Path) -> Result<Value> {
 pub fn prune(state: &Path) -> Result<Value> {
     let all = entries(state);
     let mut removed = Vec::new();
-    let mut list = find::corpora(state);
+    let mut dropped = Vec::new();
     for (i, (site, version, db)) in all.iter().enumerate() {
         if all.get(i + 1).is_some_and(|n| &n.0 == site) {
             for ext in ["", "-wal", "-shm"] {
@@ -1119,11 +1119,12 @@ pub fn prune(state: &Path) -> Result<Value> {
             }
             let _ = std::fs::remove_file(db.with_extension("licence.json"));
             let _ = std::fs::remove_dir_all(db.with_extension("pages"));
-            list.retain(|p| p != db);
+            dropped.push(db.clone());
             removed.push(json!({"site": site, "version": version}));
         }
     }
-    find::write(state, &list)?;
+    // Under the corpora lock, and only when a version left: a broken list is reported, never replaced by `[]`.
+    find::unregister(state, &dropped)?;
     Ok(json!({"removed": removed}))
 }
 

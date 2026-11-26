@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { classifyImportFile, corpusName, partitionOwnCorpora } from "./corpora.js";
+import { classifyImportFile, corpusName, corpusState, partitionOwnCorpora } from "./corpora.js";
 
 test("partitionOwnCorpora excludes doc DBs and counts missing entries", () => {
   const docs = [{ db: "C:\\Users\\sample\\AppData\\Local\\footnote\\docs\\react\\19.db" }];
@@ -27,4 +27,16 @@ test("classifyImportFile accepts local .db and .fnbundle paths only", () => {
   assert.equal(classifyImportFile("D:/docs/.db"), null);
   assert.equal(classifyImportFile("https://example.com/a.fnbundle"), null);
   assert.equal(classifyImportFile(""), null);
+});
+
+test("a corpus that could not be checked is shown as unreadable and not counted as missing", () => {
+  const corpora = [
+    { path: "D:/docs/atlas.db", exists: true },
+    { path: "E:/old/handbook.db", exists: false },
+    { path: "Z:/library/specs.db", exists: null },
+  ];
+  const { own, missingCount } = partitionOwnCorpora(corpora, []);
+  assert.equal(missingCount, 1);
+  assert.deepEqual(own.map((c) => corpusState(c).label), ["On disk", "Missing", "Unreadable"]);
+  assert.match(corpusState({ exists: null }).tip, /keeps it/);
 });

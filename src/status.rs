@@ -13,7 +13,7 @@ pub fn status() -> Result<Value> {
         "policy_file": policy.as_ref().filter(|p| p.exists()),
         "products": {
             "library": {"built": cfg!(feature = "library"), "enabled": enabled(&state, "library"),
-                        "corpora": crate::find::corpora(&state).iter().map(|p| json!({"path": p, "exists": p.exists()})).collect::<Vec<_>>()},
+                        "corpora": crate::find::listing(&crate::find::corpora(&state))},
             "memory": memory(&state)?,
             "code": code(&state),
         },

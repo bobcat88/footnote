@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 const LIST: &str = "corpora.json";
 const SEARCHED: &str = "corpora-searched.json";
+/// Held while `corpora.json` is read, changed and written back.
+const LOCK: &str = ".corpora.json.lock";
 
 fn searched_map(state: &Path) -> std::collections::BTreeMap<String, u64> {
     std::fs::read(state.join(SEARCHED))
@@ -49,44 +51,212 @@ fn record_searched(state: &Path, dbs: &[&PathBuf]) {
 /// Corpora in `corpora.json` that have never returned a search hit (`footnote corpora unused`).
 pub fn corpora_unused(state: &Path) -> Result<Value> {
     let searched = searched_map(state);
+    let mut probe = Presence::default();
     let unused: Vec<Value> = corpora(state)
         .into_iter()
         .filter(|p| !searched.contains_key(&searched_key(p)))
-        .map(|p| json!({"path": p, "exists": p.exists()}))
+        .map(|p| json!({"path": p, "exists": probe.of(&p)}))
         .collect();
     Ok(json!({"unused": unused, "count": unused.len()}))
 }
 
+/// Whether corpus databases are on disk: `Some(true)`, `Some(false)` when known to be gone, `None` when that cannot be
+/// told. Known to be gone means the file is absent while its drive or share answers: an unplugged drive, an offline share
+/// or an unreachable WSL distro reports "not found" for every path on it, which says nothing about the file. On Unix the
+/// same holds under a removable mount folder (`/mnt/e`, `/media/<user>/<label>`, `/Volumes/<label>`) that is no longer
+/// mounted. A relative path depends on the caller's folder and is never judged. Each drive or share is probed once per
+/// list, before its files, so an offline share costs one timeout rather than one per corpus. The listing, `status`,
+/// `find` and `prune --missing` all read presence through it, so none counts as missing what another keeps.
+#[derive(Default)]
+struct Presence {
+    roots: std::collections::HashMap<PathBuf, bool>,
+    mounts: std::collections::HashMap<PathBuf, bool>,
+}
+
+impl Presence {
+    fn of(&mut self, p: &Path) -> Option<bool> {
+        if !p.is_absolute() {
+            return None;
+        }
+        let root = volume_root(p)?;
+        if !*self
+            .roots
+            .entry(root)
+            .or_insert_with_key(|r| r.try_exists().unwrap_or(false))
+        {
+            return None;
+        }
+        match p.try_exists() {
+            Ok(true) => Some(true),
+            Ok(false) => {
+                let away = mount_dir(p).is_some_and(|dir| {
+                    *self.mounts.entry(dir).or_insert_with_key(|d| mount_away(d))
+                });
+                (!away).then_some(false)
+            }
+            Err(_) => None,
+        }
+    }
+}
+
+/// The drive or share a path lives on (`E:\`, `\\server\share\`, `/`), or `None` for a relative path.
+fn volume_root(p: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let root: PathBuf = p
+        .components()
+        .take_while(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+        .collect();
+    (!root.as_os_str().is_empty()).then_some(root)
+}
+
+/// The folder a removable or Windows drive is mounted on: `/mnt/<x>` (WSL's drives), `/media/<user>/<label>`,
+/// `/run/media/<user>/<label>`, `/Volumes/<label>`; `None` elsewhere, or for that folder itself.
+#[cfg(unix)]
+fn mount_dir(p: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let parts: Vec<Component> = p.components().collect();
+    let name = |i: usize| parts.get(i).and_then(|c| c.as_os_str().to_str());
+    if parts.first() != Some(&Component::RootDir) {
+        return None;
+    }
+    let depth = match (name(1), name(2)) {
+        (Some("mnt" | "Volumes"), _) => 3,
+        (Some("media"), _) => 4,
+        (Some("run"), Some("media")) => 5,
+        _ => return None,
+    };
+    (parts.len() > depth).then(|| parts[..depth].iter().collect())
+}
+
+#[cfg(not(unix))]
+fn mount_dir(_: &Path) -> Option<PathBuf> {
+    None
+}
+
+/// Whether a removable mount folder has no medium: gone, unreadable, or no longer a mount point (same device as its
+/// parent).
+#[cfg(unix)]
+fn mount_away(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let parent = dir.parent().map(std::fs::metadata);
+    match (std::fs::metadata(dir), parent) {
+        (Ok(m), Some(Ok(up))) => m.dev() == up.dev(),
+        _ => true,
+    }
+}
+
+#[cfg(not(unix))]
+fn mount_away(_: &Path) -> bool {
+    false
+}
+
+/// A JSON state file as written, or an error when it exists but cannot be read or parsed. A command that rewrites or
+/// prunes from it must not mistake a broken file for an empty one (`corpora` reads a broken list as empty, for search).
+fn read_strict<T: serde::de::DeserializeOwned + Default>(state: &Path, name: &str) -> Result<T> {
+    let path = state.join(name);
+    match std::fs::read(&path) {
+        Ok(b) => serde_json::from_slice(&b).map_err(|e| {
+            anyhow::anyhow!(
+                "{} cannot be read as Footnote wrote it: {e}",
+                path.display()
+            )
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(anyhow::anyhow!("cannot read {}: {e}", path.display())),
+    }
+}
+
+/// Whether two corpus paths name the same file: absolute, and without case on Windows.
+fn same_path(a: &Path, b: &Path) -> bool {
+    a == b || searched_key(a) == searched_key(b)
+}
+
+/// Read-modify-write `corpora.json` under a lock file, so two writers (an `index`, a `docs add`, a launcher click) never
+/// lose each other's change. The list is read strictly: a broken file is an error and is left as it is. `f` returns
+/// whether it changed the list and a value to hand back; the file is rewritten only when it changed.
+fn update_list<T>(state: &Path, f: impl FnOnce(&mut Vec<PathBuf>) -> (bool, T)) -> Result<T> {
+    crate::state::ensure_private_dir(state)?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(state.join(LOCK))?;
+    lock.lock()?; // released when `lock` drops
+    let mut list: Vec<PathBuf> = read_strict(state, LIST)?;
+    let (changed, out) = f(&mut list);
+    if changed {
+        write(state, &list)?;
+    }
+    Ok(out)
+}
+
+/// Most removed paths a prune names in its answer; the count is always exact.
+const SHOWN: usize = 200;
+
+/// Prune `corpora.json` without touching any database file. `decide` says whether a corpus goes (`Some(true)`), stays
+/// (`Some(false)`) or cannot be judged now (`None`: it stays and is counted as `unchecked`). Judging can be slow (an
+/// unreachable share), so the removal is applied under the lock to the list as it is then; `came_back` keeps a removed
+/// path that reappeared meanwhile. A list that cannot be read is an error, never "nothing to prune".
 fn prune_where(
     state: &Path,
     dry_run: bool,
-    mut should_remove: impl FnMut(&PathBuf) -> bool,
+    mut decide: impl FnMut(&Path) -> Option<bool>,
+    came_back: impl Fn(&Path) -> bool,
 ) -> Result<Value> {
-    let mut list = corpora(state);
+    let list: Vec<PathBuf> = read_strict(state, LIST)?;
     let mut removed = Vec::new();
-    list.retain(|p| {
-        let drop_it = should_remove(p);
-        if drop_it {
-            removed.push(p.clone());
+    let mut unchecked = 0usize;
+    for p in &list {
+        match decide(p) {
+            Some(true) => removed.push(p.clone()),
+            Some(false) => {}
+            None => unchecked += 1,
         }
-        !drop_it
-    });
-    if dry_run {
-        return Ok(json!({"dry_run": true, "would_remove": removed, "count": removed.len()}));
     }
-    write(state, &list)?;
-    Ok(json!({"removed": removed, "count": removed.len()}))
+    if !dry_run && !removed.is_empty() {
+        removed = update_list(state, |now| {
+            let gone: Vec<PathBuf> = removed.into_iter().filter(|p| !came_back(p)).collect();
+            let before = now.len();
+            now.retain(|p| !gone.iter().any(|g| same_path(g, p)));
+            (now.len() != before, gone)
+        })?;
+    }
+    let count = removed.len();
+    removed.truncate(SHOWN);
+    let mut v = json!({"count": count, "unchecked": unchecked});
+    v[if dry_run { "would_remove" } else { "removed" }] = json!(removed);
+    if dry_run {
+        v["dry_run"] = json!(true);
+    }
+    if count > SHOWN {
+        v["truncated"] = json!(true);
+    }
+    Ok(v)
 }
 
-/// Remove never-searched corpora from `corpora.json` without deleting database files on disk.
+/// Remove never-searched corpora from `corpora.json` without deleting database files on disk. A search log that cannot be
+/// read would make every corpus look never searched, so it is an error.
 pub fn corpora_prune(state: &Path, dry_run: bool) -> Result<Value> {
-    let searched = searched_map(state);
-    prune_where(state, dry_run, |p| !searched.contains_key(&searched_key(p)))
+    let searched: std::collections::BTreeMap<String, u64> = read_strict(state, SEARCHED)?;
+    prune_where(
+        state,
+        dry_run,
+        |p| Some(!searched.contains_key(&searched_key(p))),
+        |_| false,
+    )
 }
 
-/// Remove missing corpora (`!path.exists()`) from `corpora.json` without touching files on disk.
+/// Remove corpora whose database file is known to be gone ([`Presence`]) from `corpora.json` without touching files on
+/// disk. One that cannot be checked (no permission, its drive or share not answering) stays and is counted as
+/// `unchecked`.
 pub fn corpora_prune_missing(state: &Path, dry_run: bool) -> Result<Value> {
-    prune_where(state, dry_run, |p| !p.exists())
+    let mut probe = Presence::default();
+    prune_where(
+        state,
+        dry_run,
+        |p| probe.of(p).map(|on_disk| !on_disk),
+        |p| matches!(p.try_exists(), Ok(true)),
+    )
 }
 
 fn is_transient_corpus_path(path: &Path) -> bool {
@@ -133,31 +303,66 @@ pub fn record_corpus(db: &Path) {
     if is_transient_corpus_path(&db) {
         return;
     }
-    let mut list = corpora(&state);
-    if !list.contains(&db) {
-        list.push(db);
-        let _ = write(&state, &list);
-    }
+    // A list that cannot be read is left as it is (the error is not this command's to report).
+    let _ = update_list(&state, |list| {
+        if list.iter().any(|p| same_path(p, &db)) {
+            (false, ())
+        } else {
+            list.push(db);
+            (true, ())
+        }
+    });
 }
 
 /// Register a database wherever it lives (`record_corpus` skips the temp folder; the docs cache is explicit).
 #[cfg(feature = "library")]
 pub fn register(state: &Path, db: &Path) -> Result<()> {
     let db = std::path::absolute(db)?;
-    let mut list = corpora(state);
-    if !list.contains(&db) {
-        list.push(db);
-        write(state, &list)?;
-    }
-    Ok(())
+    update_list(state, |list| {
+        if list.iter().any(|p| same_path(p, &db)) {
+            (false, ())
+        } else {
+            list.push(db);
+            (true, ())
+        }
+    })
 }
 
-pub fn write(state: &Path, list: &[PathBuf]) -> Result<()> {
-    let tmp = state.join(format!(".{LIST}.{}.tmp", std::process::id()));
+/// Drop databases from the Search list (their files are the caller's business). Writes only when one was listed.
+#[cfg(feature = "library")]
+pub fn unregister(state: &Path, dbs: &[PathBuf]) -> Result<()> {
+    if dbs.is_empty() {
+        return Ok(());
+    }
+    update_list(state, |list| {
+        let before = list.len();
+        list.retain(|p| !dbs.iter().any(|d| same_path(p, d)));
+        (list.len() != before, ())
+    })
+}
+
+/// Replace `corpora.json` through a temp file named per process and per call, removed again if the replace fails.
+/// Callers hold the lock ([`update_list`]).
+fn write(state: &Path, list: &[PathBuf]) -> Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = state.join(format!(".{LIST}.{}.{n}.tmp", std::process::id()));
     crate::state::ensure_private_dir(state)?;
-    std::fs::write(&tmp, serde_json::to_vec_pretty(list)?)?;
-    std::fs::rename(&tmp, state.join(LIST))?;
-    Ok(())
+    let done = std::fs::write(&tmp, serde_json::to_vec_pretty(list)?)
+        .and_then(|()| std::fs::rename(&tmp, state.join(LIST)));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(done?)
+}
+
+/// The corpus list as the launcher and `status` show it: `exists` is `true`, `false` (known to be gone) or `null` (cannot
+/// be checked), the same reading `prune --missing` acts on.
+pub fn listing(list: &[PathBuf]) -> Vec<Value> {
+    let mut probe = Presence::default();
+    list.iter()
+        .map(|p| json!({"path": p, "exists": probe.of(p)}))
+        .collect()
 }
 
 fn has_columns(c: &rusqlite::Connection, table: &str, required: &[&str]) -> Result<bool> {
@@ -397,22 +602,27 @@ pub fn corpora_index(state: &Path, folder: &Path, no_embed: bool) -> Result<Valu
 /// explicit add is kept even in a temp folder.
 pub fn corpora_command(action: Option<(&str, &Path)>) -> Result<Value> {
     let state = crate::state::state_dir()?;
-    let mut list = corpora(&state);
+    // Read strictly: a broken list is shown as an error, not as an empty Library.
+    let mut list: Vec<PathBuf> = read_strict(&state, LIST)?;
     if let Some((verb, db)) = action {
         let db = std::path::absolute(db).unwrap_or_else(|_| db.to_path_buf());
-        if verb == "add" {
+        let add = verb == "add";
+        if add {
             validate_corpus_file(&state, &db)?;
-            if !list.contains(&db) {
-                list.push(db);
-            }
-        } else {
-            list.retain(|p| p != &db);
         }
-        write(&state, &list)?;
+        list = update_list(&state, |now| {
+            let before = now.len();
+            if add {
+                if !now.iter().any(|p| same_path(p, &db)) {
+                    now.push(db);
+                }
+            } else {
+                now.retain(|p| !same_path(p, &db));
+            }
+            (now.len() != before, now.clone())
+        })?;
     }
-    Ok(
-        json!({"corpora": list.iter().map(|p| json!({"path": p, "exists": p.exists()})).collect::<Vec<_>>()}),
-    )
+    Ok(json!({"corpora": listing(&list)}))
 }
 
 fn on(state: &Path, product: &str) -> bool {
@@ -714,8 +924,12 @@ fn library(state: &Path, query: &str, limit: usize) -> Value {
     }
     answer("library", || {
         // A corpus deleted since it was indexed is skipped and counted, not reported as an error.
-        let (list, missing): (Vec<PathBuf>, Vec<PathBuf>) =
-            corpora(state).into_iter().partition(|p| p.exists());
+        // Gone or out of reach now (drive or share away): skipped and counted as `missing`, with the same reading as the
+        // listing and `prune --missing`.
+        let mut probe = Presence::default();
+        let (list, missing): (Vec<PathBuf>, Vec<PathBuf>) = corpora(state)
+            .into_iter()
+            .partition(|p| probe.of(p) == Some(true));
         if list.is_empty() {
             return Ok(json!({"state": "empty", "results": [], "missing": missing.len()}));
         }
@@ -1027,5 +1241,163 @@ mod tests {
         assert!(!super::is_transient_corpus_path(Path::new(
             "C:/Users/johan/AppData/Local/footnote/docs/react/19.db"
         )));
+    }
+
+    /// A list that cannot be read is an error for every command that rewrites it, and it stays as it was: before,
+    /// `prune` read it as empty and wrote `[]`, losing every registration.
+    #[test]
+    fn a_broken_list_is_never_replaced() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join(super::LIST), "not json").unwrap();
+        assert!(super::corpora_prune_missing(t.path(), false).is_err());
+        assert!(super::corpora_prune(t.path(), false).is_err());
+        #[cfg(feature = "library")]
+        {
+            assert!(super::register(t.path(), &t.path().join("k.db")).is_err());
+            assert!(super::unregister(t.path(), &[t.path().join("k.db")]).is_err());
+        }
+        assert_eq!(
+            std::fs::read_to_string(t.path().join(super::LIST)).unwrap(),
+            "not json"
+        );
+        // A broken search log would make every corpus look never searched: refused too.
+        super::write(t.path(), &[t.path().join("a.db")]).unwrap();
+        std::fs::write(t.path().join(super::SEARCHED), "not json").unwrap();
+        assert!(super::corpora_prune(t.path(), false).is_err());
+        assert_eq!(super::corpora(t.path()).len(), 1);
+    }
+
+    /// Nothing to remove, nothing written; the same file under another case is one entry on Windows.
+    #[cfg(feature = "library")]
+    #[test]
+    fn writers_change_the_list_only_when_needed() {
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("k.db");
+        super::unregister(t.path(), std::slice::from_ref(&db)).unwrap();
+        assert!(!t.path().join(super::LIST).exists());
+        super::register(t.path(), &db).unwrap();
+        super::register(t.path(), &db).unwrap();
+        assert_eq!(super::corpora(t.path()), vec![db.clone()]);
+        #[cfg(windows)]
+        {
+            let upper = std::path::PathBuf::from(db.to_string_lossy().to_uppercase());
+            super::register(t.path(), &upper).unwrap();
+            assert_eq!(super::corpora(t.path()).len(), 1, "same file, other case");
+        }
+        assert!(
+            std::fs::read_dir(t.path())
+                .unwrap()
+                .flatten()
+                .all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")),
+            "no temp file left behind"
+        );
+    }
+
+    /// Present, gone, or unknown: a relative path, a drive or share that does not answer, a removable mount folder with no
+    /// medium. Only "gone" is pruned.
+    #[test]
+    fn presence_tells_gone_from_unknown() {
+        use std::path::Path;
+        let t = tempfile::tempdir().unwrap();
+        let here = t.path().join("here.db");
+        std::fs::write(&here, b"db").unwrap();
+        let mut probe = super::Presence::default();
+        assert_eq!(probe.of(&here), Some(true));
+        assert_eq!(probe.of(&t.path().join("run/gone.db")), Some(false));
+        assert_eq!(probe.of(Path::new("relative/gone.db")), None);
+        #[cfg(unix)]
+        {
+            let mount = |p: &str| super::mount_dir(Path::new(p));
+            assert_eq!(mount("/mnt/e/books/k.db").unwrap(), Path::new("/mnt/e"));
+            assert_eq!(
+                mount("/media/me/USB/k.db").unwrap(),
+                Path::new("/media/me/USB")
+            );
+            assert_eq!(
+                mount("/run/media/me/USB/x/k.db").unwrap(),
+                Path::new("/run/media/me/USB")
+            );
+            assert_eq!(
+                mount("/Volumes/Disk/k.db").unwrap(),
+                Path::new("/Volumes/Disk")
+            );
+            assert_eq!((mount("/mnt/e"), mount("/home/me/k.db")), (None, None));
+            assert_eq!(
+                probe.of(Path::new("/mnt/footnote-test-no-such-drive/books/k.db")),
+                None
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                super::volume_root(Path::new(r"E:\old\k.db")).unwrap(),
+                Path::new(r"E:\")
+            );
+            assert_eq!(
+                super::volume_root(Path::new(r"\\nas\share\corpora\k.db")).unwrap(),
+                Path::new(r"\\nas\share\")
+            );
+            let free = (b'D'..=b'Z')
+                .map(|l| format!("{}:\\", l as char))
+                .find(|d| !Path::new(d).exists());
+            if let Some(d) = free {
+                assert_eq!(
+                    probe.of(&Path::new(&d).join("old").join("k.db")),
+                    None,
+                    "{d}"
+                );
+            }
+        }
+        let listed = super::listing(&[here, t.path().join("gone.db"), "relative.db".into()]);
+        let states: Vec<serde_json::Value> = listed.iter().map(|c| c["exists"].clone()).collect();
+        assert_eq!(
+            states,
+            vec![
+                serde_json::json!(true),
+                serde_json::json!(false),
+                serde_json::Value::Null
+            ]
+        );
+    }
+
+    /// A corpus whose folder cannot be read is not known to be gone: kept, and counted as unchecked.
+    #[cfg(unix)]
+    #[test]
+    fn prune_missing_keeps_a_corpus_it_cannot_check() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let locked = t.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let db = locked.join("k.db");
+        std::fs::write(&db, b"db").unwrap();
+        super::write(t.path(), std::slice::from_ref(&db)).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Unchecked for a normal user (stat fails), on disk for root (permissions do not apply): kept either way.
+        let blocked = std::fs::metadata(&db).is_err();
+        let pruned = super::corpora_prune_missing(t.path(), false);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let pruned = pruned.unwrap();
+        assert_eq!(pruned["count"], 0);
+        assert_eq!(pruned["unchecked"], u64::from(blocked), "{pruned}");
+        assert_eq!(super::corpora(t.path()), vec![db]);
+    }
+
+    /// Thousands of stale entries: the count is exact and the named paths are cut, so the answer stays small.
+    #[test]
+    fn a_long_prune_names_only_the_first_paths() {
+        let t = tempfile::tempdir().unwrap();
+        let n = super::SHOWN + 5;
+        let gone: Vec<_> = (0..n)
+            .map(|i| t.path().join(format!("run-{i}/k.db")))
+            .collect();
+        super::write(t.path(), &gone).unwrap();
+        for dry_run in [true, false] {
+            let v = super::corpora_prune_missing(t.path(), dry_run).unwrap();
+            let named = if dry_run { "would_remove" } else { "removed" };
+            assert_eq!(v["count"], n);
+            assert_eq!(v[named].as_array().unwrap().len(), super::SHOWN);
+            assert_eq!(v["truncated"], true);
+        }
+        assert!(super::corpora(t.path()).is_empty());
     }
 }

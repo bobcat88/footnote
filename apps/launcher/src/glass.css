@@ -367,6 +367,12 @@ button.stat.skills-sync-stat:focus-visible .skills-sync-ic { rotate: 180deg; }
 button.stat.skills-sync-stat:active:not(:disabled) { scale: 0.96; }
 button.stat.skills-sync-stat.busy .skills-sync-ic { animation: spin 750ms linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+/* Armed: the next click unregisters every missing corpus, so the pill takes the row Trash's danger fill and nudges once. */
+button.stat.clear-missing-stat.armed, button.stat.clear-missing-stat.armed:hover:not(:disabled) { color: #fff;
+  background: var(--bad); border-color: var(--bad); animation: clear-nudge 380ms var(--ease); }
+button.stat.clear-missing-stat.armed .stat-ic, button.stat.clear-missing-stat.armed:hover:not(:disabled) .stat-ic,
+button.stat.clear-missing-stat.armed:focus-visible .stat-ic { color: var(--bad); background: #fff; }
+@keyframes clear-nudge { 20% { translate: -3px 0; } 45% { translate: 2px 0; } 70% { translate: -1px 0; } 100% { translate: 0 0; } }
 .docs.used { --cols: minmax(150px, 1.4fr) 90px minmax(130px, 1fr) 90px 70px 80px 70px; }
 /* Library: compact rows capped to a readable width, grouped by language. */
 .library .lib-group { max-width: 1100px; }

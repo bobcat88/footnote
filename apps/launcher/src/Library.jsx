@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { BookOpen, Cpu, Globe } from "lucide-react";
 import { cancelInstall, footnote, mb, num, restartApp, shortDate } from "./data.js";
 import { gpuView, runningWorkers } from "./gpu.js";
-import { corpusName, partitionOwnCorpora, sameCorpusPath as samePath } from "./corpora.js";
+import { corpusName, corpusState, partitionOwnCorpora, sameCorpusPath as samePath } from "./corpora.js";
 import { PathPill, Switch, Tip, Trash, clip, toast } from "./ui.jsx";
 import { ImportCorpus, IndexLocalFolder } from "./Folders.jsx";
 import { UNUSED, groupDocs } from "./docGroups.js";
@@ -65,22 +65,58 @@ function CrawlerStatPicto({ enabled, locked, busy, onToggle }) {
   );
 }
 
-/** Compact animated broom pictogram pill to clear every missing corpus registration in one click (#122). */
+/** A confirming click this soon after arming is the second half of a double-click, not a confirmation. */
+const CONFIRM_AFTER_MS = 400;
+
+/** Compact animated broom pictogram pill to clear every missing corpus registration (#122). Like the row Trash, a first
+ * click arms it and a second clears, since one click unregisters many entries at once; a double-click or a held Enter
+ * (key auto-repeat) only arms it, and it disarms after a few seconds, on Escape, on blur or when the count changes. */
 function ClearMissingPicto({ count, busy, onClear }) {
+  const [armed, setArmed] = useState(false);
+  const armedAt = useRef(0);
+  const repeating = useRef(false);
+  useEffect(() => {
+    if (!armed) return;
+    const t = setTimeout(() => setArmed(false), 4000);
+    return () => clearTimeout(t);
+  }, [armed]);
+  useEffect(() => setArmed(false), [count]);
+  const what = `${num(count)} missing ${count === 1 ? "corpus" : "corpora"}`;
   const tip = busy
     ? `Clearing ${num(count)} missing…`
-    : `Clear ${num(count)} missing ${count === 1 ? "corpus" : "corpora"} (unregisters entries; files stay on disk)`;
+    : armed
+      ? `Click again to unregister ${what}; files stay on disk`
+      : `Clear ${what} (unregisters entries; files stay on disk)`;
   const label = busy
     ? `Clearing ${num(count)} missing corpora`
-    : `Clear ${num(count)} missing ${count === 1 ? "corpus" : "corpora"}`;
+    : armed
+      ? `Click again to clear ${what}`
+      : `Clear ${what}`;
   return (
     <Tip tip={tip}>
       <button
         type="button"
-        className={`stat clear-missing-stat warn${busy ? " busy" : ""}`}
+        className={`stat clear-missing-stat warn${armed ? " armed" : ""}${busy ? " busy" : ""}`}
         aria-label={label}
         disabled={busy}
-        onClick={onClear}
+        onBlur={() => setArmed(false)}
+        onKeyDown={(e) => {
+          if (e.repeat) repeating.current = true;
+          if (e.key === "Escape") setArmed(false);
+        }}
+        onKeyUp={() => {
+          repeating.current = false;
+        }}
+        onClick={(e) => {
+          if (busy || repeating.current) return;
+          if (!armed) {
+            armedAt.current = e.timeStamp;
+            setArmed(true);
+          } else if (e.detail <= 1 && e.timeStamp - armedAt.current >= CONFIRM_AFTER_MS) {
+            setArmed(false);
+            onClear();
+          }
+        }}
       >
         <span className="stat-ic" aria-hidden="true">
           <svg className="sweep-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
@@ -280,7 +316,15 @@ export default function Library({ status: parentStatus, refresh }) {
     try {
       const res = await footnote("corpora", "prune", "--missing");
       const n = Number(res?.count ?? 0);
-      toast(n > 0 ? `Cleared ${num(n)} missing ${n === 1 ? "corpus" : "corpora"}.` : "No missing corpora to clear.");
+      const unchecked = Number(res?.unchecked ?? 0);
+      const kept = unchecked > 0
+        ? ` ${num(unchecked)} could not be checked (no permission, or the drive or share is away) and ${unchecked === 1 ? "stays" : "stay"} listed.`
+        : "";
+      toast(
+        (n > 0 ? `Cleared ${num(n)} missing ${n === 1 ? "corpus" : "corpora"}.` : "No missing corpora to clear.") + kept,
+        n === 0 && unchecked > 0 ? "warn" : "ok",
+        { sticky: unchecked > 0 },
+      );
       setRound((r) => r + 1);
       refresh?.();
     } catch (e) {
@@ -445,11 +489,12 @@ export default function Library({ status: parentStatus, refresh }) {
                 <ul className="rows" aria-label="Your corpora">
                   {own.map((c) => {
                     const name = corpusName(c.path);
+                    const st = corpusState(c);
                     return (
                       <li key={c.path} className="line-row surface sq lit">
                         <Tip tip={name.length > 32 ? name : null}><span className="cell-name">{clip(name, 32)}</span></Tip>
-                        <span><PathPill path={c.path} keep={2} missing={!c.exists} /></span>
-                        <span className={`state-dot${c.exists ? "" : " warn"}`}>{c.exists ? "On disk" : "Missing"}</span>
+                        <span><PathPill path={c.path} keep={2} missing={c.exists === false} /></span>
+                        <Tip tip={st.tip}><span className={`state-dot${st.tone ? ` ${st.tone}` : ""}`}>{st.label}</span></Tip>
                         <Trash what={name} busy={busyPath === c.path} onConfirm={() => remove(c.path)} />
                       </li>
                     );
