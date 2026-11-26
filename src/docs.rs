@@ -124,6 +124,7 @@ pub(crate) struct IngestTarget<'a> {
     pub site: Option<&'a str>,
     pub version: Option<&'a str>,
     pub library: Option<&'a str>,
+    pub pin_host: bool,
 }
 
 /// `docs ingest <url>...`: each library's keyword index in turn, then one worker embedding them, largest last. A library
@@ -136,6 +137,7 @@ pub fn ingest(state: &Path, urls: &[String], a: &Add, project: Option<&Path>) ->
             site: None,
             version: None,
             library: None,
+            pin_host: false,
         })
         .collect();
     ingest_targets(state, &targets, a, project)
@@ -178,7 +180,7 @@ pub(crate) fn ingest_targets(
             no_embed: a.no_embed,
             force: a.force,
         };
-        match add_keyword(state, &one) {
+        match add_keyword_with_pin(state, &one, t.pin_host) {
             Ok(mut v) => {
                 let db = PathBuf::from(v["db"].as_str().unwrap_or_default());
                 v["state"] = json!(status(&db, &now(state)).0);
@@ -821,6 +823,10 @@ fn embed_one(
 }
 
 fn add_keyword(state: &Path, a: &Add) -> Result<Value> {
+    add_keyword_with_pin(state, a, false)
+}
+
+fn add_keyword_with_pin(state: &Path, a: &Add, pin_host: bool) -> Result<Value> {
     ensure!(
         a.url.is_some() != a.from.is_some(),
         "give a start URL or --from <folder>, not both"
@@ -859,6 +865,8 @@ fn add_keyword(state: &Path, a: &Add) -> Result<Value> {
     let _ = std::fs::remove_dir_all(&pages_part);
     let _ = std::fs::remove_dir_all(&pages_old);
     let mut had_pages = false;
+    let mut crawl_quarantined = 0u64;
+    let mut crawl_quarantined_pages = Value::Null;
     let folder = match (a.url, a.from) {
         (Some(u), _) => {
             let hosts_file = state.join("crawl-hosts.json");
@@ -876,6 +884,8 @@ fn add_keyword(state: &Path, a: &Add) -> Result<Value> {
                 max_pages: a.max_pages,
                 exclude: None,
                 concurrency: remembered.unwrap_or(2),
+                pin_host,
+                allowed_hosts: None,
             };
             let mut job = Job::start(state, "docs.crawl", &site, "pages").ok();
             let res = crawl::crawl(&pages_part, &options, &mut |done, total| {
@@ -887,13 +897,25 @@ fn add_keyword(state: &Path, a: &Add) -> Result<Value> {
                 j.finish(&res);
             }
             let report = res?;
-            if report["pages"].as_u64().unwrap_or(0) == 0
-                && let Some(empty) = report["empty_pages"].as_u64()
-                && empty > 0
-            {
-                let _ = std::fs::remove_dir_all(&pages_part);
-                let unit = if empty == 1 { "page" } else { "pages" };
-                bail!("{empty} {unit}, no text: the site may need JavaScript");
+            crawl_quarantined = report["quarantined"].as_u64().unwrap_or(0);
+            crawl_quarantined_pages = report["quarantined_pages"].clone();
+            if report["pages"].as_u64().unwrap_or(0) == 0 {
+                if crawl_quarantined > 0 {
+                    let _ = std::fs::remove_dir_all(&pages_part);
+                    let unit = if crawl_quarantined == 1 {
+                        "page"
+                    } else {
+                        "pages"
+                    };
+                    bail!("{crawl_quarantined} {unit} quarantined; no safe pages left to index");
+                }
+                if let Some(empty) = report["empty_pages"].as_u64()
+                    && empty > 0
+                {
+                    let _ = std::fs::remove_dir_all(&pages_part);
+                    let unit = if empty == 1 { "page" } else { "pages" };
+                    bail!("{empty} {unit}, no text: the site may need JavaScript");
+                }
             }
             if let (false, Some(n)) = (host.is_empty(), report["concurrency"].as_u64()) {
                 hosts.insert(host, json!(n));
@@ -954,7 +976,18 @@ fn add_keyword(state: &Path, a: &Add) -> Result<Value> {
     }
     std::fs::rename(&part, &db)?;
     find::register(state, &db)?;
-    Ok(json!({"site": site, "version": version, "db": db, "reused": false, "index": report}))
+    let mut out = json!({
+        "site": site,
+        "version": version,
+        "db": db,
+        "reused": false,
+        "quarantined": crawl_quarantined,
+        "index": report
+    });
+    if crawl_quarantined > 0 {
+        out["quarantined_pages"] = crawl_quarantined_pages;
+    }
+    Ok(out)
 }
 
 type ProjectLibs = Vec<(String, Vec<(String, String)>)>;
@@ -1178,6 +1211,15 @@ pub fn list(state: &Path) -> Result<Value> {
                 (s, None) => s.to_string(),
             };
             let mut v = json!({"site": site, "version": version, "state": state_text, "pages": pages, "bytes": meta.map(|m| m.len()), "modified_unix": date, "db": db});
+            let quarantined_list: Vec<crawl::QuarantinedPage> =
+                std::fs::read(db.with_extension("pages").join("quarantined.json"))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+                    .unwrap_or_default();
+            v["quarantined"] = json!(quarantined_list.len());
+            if !quarantined_list.is_empty() {
+                v["quarantined_pages"] = json!(quarantined_list);
+            }
             if let Some((d, t)) = progress.1 {
                 if progress.0 == "queued" {
                     v["queue_position"] = json!(d);

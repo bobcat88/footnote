@@ -1542,6 +1542,8 @@ fn execute(cli: Cli) -> Result<Value> {
                 max_pages: *max_pages,
                 exclude: exclude.as_deref().map(regex::Regex::new).transpose()?,
                 concurrency: concurrency.map(usize::from).or(remembered).unwrap_or(2),
+                pin_host: false,
+                allowed_hosts: None,
             };
             let mut job = footnote_core::jobs::Job::start(&state, "library.crawl", url, "pages")?;
             let done = footnote_library::crawl::crawl(out, &options, &mut |pages, _| {
