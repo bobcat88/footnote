@@ -535,30 +535,39 @@ fn write_built(dir: &Path, seq: i64) -> Result<()> {
     tmp.flush()?;
     tmp.as_file().sync_all()?;
     let target = dir.join(META);
-    let mut temp_path = tmp.into_temp_path();
-    #[cfg_attr(not(windows), allow(unused_mut, unused_variables))]
-    let mut attempt = 0_u8;
-    loop {
-        match temp_path.persist(&target) {
-            Ok(()) => break,
-            #[cfg(windows)]
-            Err(e) if e.error.kind() == std::io::ErrorKind::PermissionDenied && attempt < 50 => {
-                attempt += 1;
-                temp_path = e.path;
-                if attempt <= 5 {
-                    std::thread::yield_now();
-                } else {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+    #[cfg(windows)]
+    {
+        let mut temp_path = tmp.into_temp_path();
+        let mut attempt = 0_u8;
+        loop {
+            match temp_path.persist(&target) {
+                Ok(()) => break,
+                Err(e)
+                    if e.error.kind() == std::io::ErrorKind::PermissionDenied && attempt < 50 =>
+                {
+                    attempt += 1;
+                    temp_path = e.path;
+                    if attempt <= 5 {
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
                 }
-            }
-            Err(e) => {
-                return Err(e.error).with_context(|| format!("persist {}", target.display()));
+                Err(e) => {
+                    return Err(e.error).with_context(|| format!("persist {}", target.display()));
+                }
             }
         }
     }
     #[cfg(not(windows))]
-    if let Ok(d) = fs::File::open(dir) {
-        let _ = d.sync_all();
+    {
+        tmp.into_temp_path()
+            .persist(&target)
+            .map_err(|e| e.error)
+            .with_context(|| format!("persist {}", target.display()))?;
+        if let Ok(d) = fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
     }
     cleanup_stale_meta_temps(dir);
     Ok(())
