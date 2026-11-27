@@ -462,30 +462,18 @@ fn normalize_rel_file(abs_root: &Path, input: &Path) -> Option<String> {
 fn git_touched_files(abs_root: &Path) -> Vec<String> {
     // Only inspect git status when `abs_root` itself is a git checkout/worktree,
     // so temporary directories inside a parent repo never leak outer repo files.
-    if !abs_root.join(".git").exists() {
+    let git_dir = abs_root.join(".git");
+    if !git_dir.exists() || footnote_core::no_links(&git_dir).is_err() {
         return Vec::new();
     }
-    let Ok(mut cmd) = footnote_core::git_command(abs_root) else {
+    let Some(status) = crate::hook::checkout_git_status(abs_root) else {
         return Vec::new();
     };
-    let out = cmd
-        .args(["status", "--porcelain"])
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .output();
-    let Ok(out) = out else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
-    }
     let mut files = BTreeSet::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        if line.len() < 4 {
+    for line in status.lines() {
+        let Some(path_part) = line.get(3..).map(str::trim) else {
             continue;
-        }
-        let path_part = line[3..].trim();
+        };
         let candidate = path_part
             .rsplit_once(" -> ")
             .map_or(path_part, |(_, dst)| dst)
@@ -573,7 +561,7 @@ fn collect_target_files(
         }
     }
 
-    if explicit.is_empty() && out.len() < MAX_FILES {
+    if allow_fs && explicit.is_empty() && out.len() < MAX_FILES {
         for rel in git_touched_files(abs_root) {
             if out.len() >= MAX_FILES {
                 break;
@@ -1632,6 +1620,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn git_fallback_requires_filesystem_permission_and_a_filter_free_checkout() {
+        let repo = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        run(&["init", "-q"]);
+        std::fs::write(repo.path().join("untracked.txt"), "fixture").unwrap();
+
+        assert_eq!(git_touched_files(repo.path()), vec!["untracked.txt"]);
+        let args = json!({"task": "Inspect changes", "root": repo.path()});
+        let opts =
+            parse_mcp_options(&repo.path().join("unused.db"), &args, None, |_| false).unwrap();
+        assert_eq!(build(&opts).unwrap()["files"], json!([]));
+
+        run(&["config", "--local", "filter.fixture.required", "true"]);
+        assert!(git_touched_files(repo.path()).is_empty());
+
+        run(&["config", "--local", "--unset", "filter.fixture.required"]);
+        run(&["config", "--local", "include.path", "pack-config"]);
+        std::fs::write(
+            repo.path().join(".git/pack-config"),
+            "[filter \"fixture\"]\n\trequired = true\n",
+        )
+        .unwrap();
+        assert!(git_touched_files(repo.path()).is_empty());
     }
 
     #[test]

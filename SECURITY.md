@@ -21,6 +21,13 @@ Include what you did, what you expected, what happened, and the version (`footno
 - Any way for `footnote_skill_edit` to write outside the agent skill layer, change a curated skill, or make a change to a skill's scripts served without the user's approval.
 - In the official Docker setup (`Dockerfile`, `compose.yaml`): any path-traversal bypass in `FOOTNOTE_PATH_MAP`, privilege escalation out of the non-root container (`UID 10001`, `--network none`, `--read-only`, read-only workspace mounts), or a mounted repository (its files or its `.git/config`) that makes Footnote start a program inside the container.
 
+## Context packs
+
+An MCP context pack only asks Git for touched files when it can read the
+checkout. Footnote checks the checkout's Git configuration before running
+status and skips repositories with local filter drivers or an unverifiable
+configuration.
+
 ## Agent skill edits
 
 With `memory.skill_rewrite` on (off by default), agents get `footnote_skill_edit`. Skills are instructions that every later agent follows, and some carry scripts that agents run. An agent that read hostile text could try to turn one injected instruction into a standing one, or into code. The defences:

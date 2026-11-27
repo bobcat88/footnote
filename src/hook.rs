@@ -1713,9 +1713,21 @@ fn git_run(cwd: &str, args: &[&str], timeout: Duration) -> Option<(Option<i32>, 
 
 /// Exit code and untrimmed UTF-8 stdout of one bounded, hardened git query (preserves leading spaces and NUL delimiters).
 fn git_run_raw(cwd: &str, args: &[&str], timeout: Duration) -> Option<(Option<i32>, String)> {
+    run_git_command(
+        footnote_core::git_command(Path::new(cwd)).ok()?,
+        args,
+        timeout,
+    )
+}
+
+fn run_git_command(
+    mut command: Command,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<(Option<i32>, String)> {
     (|| -> Result<Option<(Option<i32>, String)>> {
         let mut child = hidden(
-            footnote_core::git_command(Path::new(cwd))?
+            command
                 .args(args)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null()),
@@ -1775,18 +1787,19 @@ pub(crate) fn git_has_untrusted_filter(cwd: &str) -> bool {
     git_has_untrusted_filter_with(cwd, GIT_TIMEOUT)
 }
 
+const GIT_FILTER_KEYS: [&str; 5] = [
+    "config",
+    "--show-scope",
+    "--name-only",
+    "--get-regexp",
+    r"^filter\.",
+];
+
 fn git_has_untrusted_filter_with(cwd: &str, timeout: Duration) -> bool {
-    let scopes = git_run(
-        cwd,
-        &[
-            "config",
-            "--show-scope",
-            "--name-only",
-            "--get-regexp",
-            r"^filter\.",
-        ],
-        timeout,
-    );
+    repo_has_untrusted_filter(git_run(cwd, &GIT_FILTER_KEYS, timeout))
+}
+
+fn repo_has_untrusted_filter(scopes: Option<(Option<i32>, String)>) -> bool {
     match scopes {
         // Exit code 1: no `filter.*` key in any scope.
         Some((Some(1), _)) => false,
@@ -1795,6 +1808,38 @@ fn git_has_untrusted_filter_with(cwd: &str, timeout: Duration) -> bool {
             .all(|l| matches!(l.split('\t').next(), Some("global" | "system"))),
         _ => true,
     }
+}
+
+/// Status for a pack's exact checkout root, with the same Git context for both commands.
+pub(crate) fn checkout_git_status(root: &Path) -> Option<String> {
+    let run = |args: &[&str]| {
+        let mut command = footnote_core::git_command(root).ok()?;
+        command.args(["--git-dir=.git", "--work-tree=."]);
+        for key in [
+            "GIT_DIR",
+            "GIT_COMMON_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_CONFIG",
+        ] {
+            command.env_remove(key);
+        }
+        run_git_command(command, args, GIT_TIMEOUT)
+    };
+    match check_repo(root.to_str()?) {
+        RepoCheck::Absent
+        | RepoCheck::Trusted {
+            has_repo_filter: true,
+        } => return None,
+        RepoCheck::AskGit if repo_has_untrusted_filter(run(&GIT_FILTER_KEYS)) => return None,
+        RepoCheck::AskGit
+        | RepoCheck::Trusted {
+            has_repo_filter: false,
+        } => {}
+    }
+    run(&["status", "--porcelain", "--ignore-submodules=all"])
+        .filter(|(code, _)| *code == Some(0))
+        .map(|(_, out)| out)
 }
 
 #[cfg(all(test, unix))]
