@@ -303,7 +303,7 @@ impl Settings {
     }
 
     #[must_use]
-    fn prompt_turn_budget(&self) -> usize {
+    fn host_turn_budget(&self) -> usize {
         if self.turn_budget_chars > 0 {
             self.turn_budget_chars
         } else if self.pointer_packing && self.recall_max_chars > 0 {
@@ -312,19 +312,6 @@ impl Settings {
                 .min(PROMPT_TURN_BUDGET_BYTES)
         } else {
             PROMPT_TURN_BUDGET_BYTES
-        }
-    }
-
-    #[must_use]
-    fn tool_moment_budget(&self) -> usize {
-        if self.turn_budget_chars > 0 {
-            self.turn_budget_chars
-        } else if self.pointer_packing && self.recall_max_chars > 0 {
-            self.recall_max_chars
-                .saturating_add(180)
-                .min(TOOL_MOMENT_MAX_CHARS)
-        } else {
-            TOOL_MOMENT_MAX_CHARS
         }
     }
 }
@@ -395,6 +382,17 @@ struct Session {
     /// cannot resurrect cleared `shown`/`docs_shown` entries in `<session>.json` (#165).
     #[serde(default, skip_serializing_if = "is_zero")]
     reset_epoch: u64,
+    /// Short SHA-256 prefix of the active host turn identifier (`turn_id` / `turnId`), when supplied (#164).
+    /// Hash only, never raw host or prompt text; cleared on `SessionStart` and turn-ending `Stop`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_key: Option<String>,
+    /// Cumulative UTF-8 bytes emitted across prompt and tool hooks in the active host turn (#164).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    turn_emitted_bytes: u64,
+    /// Monotonic counter incremented whenever a non-empty host turn resets or switches, so stale concurrent
+    /// hooks cannot add bytes back into a newer turn (#164).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    turn_epoch: u64,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -590,11 +588,36 @@ fn prompt_hash(prompt: &str) -> String {
     hex[..16].to_string()
 }
 
+fn turn_id_hash(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let hex = footnote_core::hash(format!("turn\0{trimmed}").as_bytes());
+    hex[..16].to_string()
+}
+
+fn extract_turn_key(v: &Value) -> Option<String> {
+    for key in ["turn_id", "turnId"] {
+        let raw = match &v[key] {
+            Value::String(s) => s.trim().to_string(),
+            Value::Number(n) => n.to_string(),
+            _ => continue,
+        };
+        if !raw.is_empty() {
+            return Some(turn_id_hash(&raw));
+        }
+    }
+    None
+}
+
 struct Event {
     name: String,
     session: String,
     cwd: String,
     prompt: String,
+    /// Short SHA-256 prefix of explicit host turn ID (`turn_id` / `turnId`), when supplied (#164).
+    turn_key: Option<String>,
     /// Local transcript used for token counts and opt-in follow-up recall.
     transcript: String,
     stop_active: bool,
@@ -645,6 +668,7 @@ impl Event {
             session: text(&["session_id", "sessionId", "conversationId"], "unknown"),
             cwd,
             prompt: text(&["prompt", "userPrompt", "lastUserInput"], ""),
+            turn_key: extract_turn_key(v),
             transcript: text(&["transcript_path", "transcriptPath"], ""),
             stop_active: v["stop_hook_active"] == true
                 || v["stopHookActive"] == true
@@ -1573,13 +1597,6 @@ impl SharedDeliverySync {
         }
     }
 
-    #[cfg(feature = "library")]
-    fn note_doc(&mut self, site: &str) {
-        if let Some(d) = self.delta.as_mut() {
-            d.note_doc(site);
-        }
-    }
-
     fn commit_and_save(self, dir: &Path, path: &Path, st: &mut Session, db: &Path) -> Result<()> {
         let Some((primary, observed_epoch)) = self.bindings.first() else {
             let _lock = crate::session_context::lock_file_exclusive(&session_lock_path(path))?;
@@ -1587,14 +1604,25 @@ impl SharedDeliverySync {
             if self.reset {
                 st.reset_epoch = disk.as_ref().map_or(1, |d| d.reset_epoch.saturating_add(1));
                 st.delivery = None;
+                st.turn_key = None;
+                st.turn_emitted_bytes = 0;
+                st.turn_epoch = 0;
             } else if let Some(disk) = disk {
                 if st.reset_epoch < disk.reset_epoch {
                     st.shown = disk.shown;
                     st.docs_shown = disk.docs_shown;
                     st.reset_epoch = disk.reset_epoch;
+                    st.turn_key = disk.turn_key;
+                    st.turn_emitted_bytes = disk.turn_emitted_bytes;
+                    st.turn_epoch = disk.turn_epoch;
                 } else {
                     merge_session_shown_lists(st, &disk.shown, &disk.docs_shown);
                     st.reset_epoch = st.reset_epoch.max(disk.reset_epoch);
+                    if disk.turn_epoch > st.turn_epoch || disk.turns > st.turns {
+                        st.turn_key = disk.turn_key;
+                        st.turn_emitted_bytes = disk.turn_emitted_bytes;
+                        st.turn_epoch = disk.turn_epoch;
+                    }
                 }
                 st.delivery = if self.clear_delivery {
                     None
@@ -1620,6 +1648,9 @@ impl SharedDeliverySync {
                 });
                 let next_epoch = prev_epoch.saturating_add(1);
                 st.reset_epoch = next_epoch;
+                st.turn_key = None;
+                st.turn_emitted_bytes = 0;
+                st.turn_epoch = 0;
                 st.delivery = self.delta.map(|mut d| {
                     d.set_reset_epoch(next_epoch);
                     d
@@ -1636,6 +1667,9 @@ impl SharedDeliverySync {
                     if let Some(disk_st) = disk {
                         st.shown = disk_st.shown;
                         st.docs_shown = disk_st.docs_shown;
+                        st.turn_key = disk_st.turn_key;
+                        st.turn_emitted_bytes = disk_st.turn_emitted_bytes;
+                        st.turn_epoch = disk_st.turn_epoch;
                     }
                     st.reset_epoch = current_epoch;
                     st.delivery = disk_delivery;
@@ -1656,6 +1690,11 @@ impl SharedDeliverySync {
                     };
                     if let Some(disk_st) = disk {
                         merge_session_shown_lists(st, &disk_st.shown, &disk_st.docs_shown);
+                        if disk_st.turn_epoch > st.turn_epoch || disk_st.turns > st.turns {
+                            st.turn_key = disk_st.turn_key;
+                            st.turn_emitted_bytes = disk_st.turn_emitted_bytes;
+                            st.turn_epoch = disk_st.turn_epoch;
+                        }
                     }
                     if let Some(ref delivery) = merged_delivery {
                         merge_delivery_into_session(st, delivery);
@@ -1685,18 +1724,325 @@ impl SharedDeliverySync {
         let disk = path.exists().then(|| load_session_unlocked(path));
         if self.reset {
             st.reset_epoch = disk.as_ref().map_or(1, |d| d.reset_epoch.saturating_add(1));
+            st.turn_key = None;
+            st.turn_emitted_bytes = 0;
+            st.turn_epoch = 0;
         } else if let Some(disk) = disk {
             if st.reset_epoch < disk.reset_epoch {
                 st.shown = disk.shown;
                 st.docs_shown = disk.docs_shown;
                 st.delivery = disk.delivery;
                 st.reset_epoch = disk.reset_epoch;
+                st.turn_key = disk.turn_key;
+                st.turn_emitted_bytes = disk.turn_emitted_bytes;
+                st.turn_epoch = disk.turn_epoch;
             } else {
                 merge_session_shown_lists(st, &disk.shown, &disk.docs_shown);
                 st.reset_epoch = st.reset_epoch.max(disk.reset_epoch);
+                if disk.turn_epoch > st.turn_epoch || disk.turns > st.turns {
+                    st.turn_key = disk.turn_key;
+                    st.turn_emitted_bytes = disk.turn_emitted_bytes;
+                    st.turn_epoch = disk.turn_epoch;
+                }
             }
         }
         write_session_unlocked(dir, path, st)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(feature = "library"), allow(unused_variables))]
+    fn allocate_and_commit(
+        mut self,
+        dir: &Path,
+        path: &Path,
+        st: &mut Session,
+        db: &Path,
+        intent: &TurnIntent,
+        turn_ceiling: usize,
+        event_cap: usize,
+        alloc: TurnAllocator,
+        doc_hint_sites: &[String],
+        save_on_empty: bool,
+        on_allocated: impl FnOnce(&mut Session, &AllocatedTurn),
+    ) -> Result<AllocatedTurn> {
+        let primary = self.bindings.first().map(|(b, obs)| (b, *obs));
+        let is_process = primary.is_some_and(|(b, _)| b.is_process());
+        let allocated = {
+            let _lock = crate::session_context::lock_file_exclusive(&session_lock_path(path))?;
+            let mut disk = path.exists().then(|| load_session_unlocked(path));
+            let resolved = resolve_turn_state(disk.as_ref(), intent, turn_ceiling, event_cap);
+            let disk_epoch = disk.as_ref().map_or(0, |s| s.reset_epoch);
+            let disk_file_delivery = if let Some((b, _)) = primary.filter(|(b, _)| !b.is_process())
+            {
+                disk.as_mut()
+                    .and_then(|s| s.delivery.take().filter(|d| d.matches(b, db)))
+            } else {
+                None
+            };
+            let current_reset_epoch =
+                disk_epoch.max(disk_file_delivery.as_ref().map_or(0, Delivery::reset_epoch));
+            let observed_reset_epoch = match primary {
+                Some((b, obs)) if !b.is_process() => st.reset_epoch.max(obs),
+                _ => st.reset_epoch,
+            };
+            let reset_stale = disk.is_some() && observed_reset_epoch < current_reset_epoch;
+            if resolved.stale || reset_stale {
+                return Ok(AllocatedTurn::empty());
+            }
+
+            let mut exclude_ids: Vec<i64> = st.shown.clone();
+            if let Some(d) = disk.as_ref() {
+                for &id in &d.shown {
+                    if !exclude_ids.contains(&id) {
+                        exclude_ids.push(id);
+                    }
+                }
+            }
+            if let Some(d) = disk_file_delivery.as_ref() {
+                for id in d.shown_ids() {
+                    if !exclude_ids.contains(&id) {
+                        exclude_ids.push(id);
+                    }
+                }
+            }
+
+            #[cfg(feature = "library")]
+            let skip_doc_hints = !doc_hint_sites.is_empty()
+                && doc_hint_sites.iter().all(|site| {
+                    st.docs_shown.iter().any(|s| s.eq_ignore_ascii_case(site))
+                        || disk.as_ref().is_some_and(|d| {
+                            d.docs_shown.iter().any(|s| s.eq_ignore_ascii_case(site))
+                        })
+                        || disk_file_delivery
+                            .as_ref()
+                            .is_some_and(|d| d.shown_docs().any(|s| s.eq_ignore_ascii_case(site)))
+                });
+            #[cfg(not(feature = "library"))]
+            let skip_doc_hints = false;
+
+            let allocated = alloc.allocate_with_budget_excluding(
+                resolved.effective_budget,
+                &exclude_ids,
+                skip_doc_hints,
+            );
+            if allocated.text.is_empty() && !save_on_empty {
+                return Ok(allocated);
+            }
+
+            for (_, m, delivered) in &allocated.memories {
+                if let Some(id) = m["id"].as_i64()
+                    && !st.shown.contains(&id)
+                {
+                    st.shown.push(id);
+                }
+                if let Some(d) = self.delta.as_mut() {
+                    d.note(m, delivered);
+                }
+            }
+            #[cfg(feature = "library")]
+            if allocated.doc_hints_selected {
+                for site in doc_hint_sites {
+                    if !st.docs_shown.iter().any(|s| s.eq_ignore_ascii_case(site)) {
+                        st.docs_shown.push(site.clone());
+                    }
+                    if let Some(d) = self.delta.as_mut() {
+                        d.note_doc(site);
+                    }
+                }
+            }
+            on_allocated(st, &allocated);
+
+            st.turn_key = resolved.next_key;
+            st.turn_epoch = resolved.next_turn_epoch;
+            st.turn_emitted_bytes = resolved
+                .already_emitted
+                .saturating_add(allocated.text.len() as u64);
+
+            if let Some(ref disk_st) = disk {
+                merge_session_shown_lists(st, &disk_st.shown, &disk_st.docs_shown);
+                for skill in &disk_st.skills_shown {
+                    if !st.skills_shown.contains(skill) {
+                        st.skills_shown.push(skill.clone());
+                    }
+                }
+                st.turns = st.turns.max(disk_st.turns);
+                st.steps = st.steps.max(disk_st.steps);
+                st.reset_epoch = st.reset_epoch.max(current_reset_epoch);
+                if st.branch_hash.is_none() {
+                    st.branch_hash = disk_st.branch_hash.clone();
+                }
+            } else {
+                st.reset_epoch = st.reset_epoch.max(current_reset_epoch);
+            }
+
+            match primary {
+                None => {
+                    st.delivery = if self.clear_delivery {
+                        None
+                    } else {
+                        disk.and_then(|d| d.delivery)
+                    };
+                }
+                Some((b, _)) if !b.is_process() => {
+                    let merged_delivery = match disk_file_delivery {
+                        Some(mut current) => {
+                            if let Some(delta) = &self.delta {
+                                current.merge_from(delta);
+                            }
+                            current.set_reset_epoch(current_reset_epoch);
+                            Some(current)
+                        }
+                        None => self.delta.take().map(|mut d| {
+                            d.set_reset_epoch(current_reset_epoch);
+                            d
+                        }),
+                    };
+                    if let Some(ref delivery) = merged_delivery {
+                        merge_delivery_into_session(st, delivery);
+                    }
+                    st.delivery = merged_delivery;
+                }
+                Some(_) => {
+                    st.delivery = disk.and_then(|d| d.delivery);
+                }
+            }
+            write_session_unlocked(dir, path, st)?;
+            allocated
+        };
+
+        #[cfg(feature = "library")]
+        let doc_hints_selected = allocated.doc_hints_selected;
+        #[cfg(not(feature = "library"))]
+        let doc_hints_selected = false;
+
+        if is_process
+            && (!allocated.memories.is_empty() || doc_hints_selected)
+            && let Some(delta) = &self.delta
+        {
+            for (b, observed_epoch) in &self.bindings {
+                if let Some(mut copy) = Delivery::new_for_session(b, db, &self.session) {
+                    copy.merge_from(delta);
+                    copy.set_session(&self.session);
+                    copy.set_reset_epoch(*observed_epoch);
+                    let _ = crate::session_context::save_process_delivery(dir, b, db, &copy);
+                }
+            }
+        }
+        Ok(allocated)
+    }
+}
+
+#[derive(Clone, Debug)]
+enum TurnIntent {
+    /// New prompt turn (`UserPromptSubmit`, or new-turn `PreInvocation`).
+    PromptStart {
+        key: Option<String>,
+        observed_reset_epoch: u64,
+        observed_turns: u64,
+    },
+    /// In-turn event (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`, or same-turn `PreInvocation`).
+    TurnEvent {
+        key: Option<String>,
+        observed_reset_epoch: u64,
+        observed_turn_epoch: u64,
+        observed_turns: u64,
+    },
+}
+
+impl TurnIntent {
+    fn from_tool_event(e: &Event, st: &Session) -> Self {
+        Self::TurnEvent {
+            key: e.turn_key.clone(),
+            observed_reset_epoch: st.reset_epoch,
+            observed_turn_epoch: st.turn_epoch,
+            observed_turns: st.turns,
+        }
+    }
+}
+
+struct ResolvedTurn {
+    stale: bool,
+    effective_budget: usize,
+    already_emitted: u64,
+    next_key: Option<String>,
+    next_turn_epoch: u64,
+}
+
+fn resolve_turn_state(
+    disk: Option<&Session>,
+    intent: &TurnIntent,
+    ceiling: usize,
+    event_cap: usize,
+) -> ResolvedTurn {
+    let (d_reset, d_epoch, d_turns, d_key, d_emitted) = match disk {
+        Some(d) => (
+            d.reset_epoch,
+            d.turn_epoch,
+            d.turns,
+            d.turn_key.clone(),
+            d.turn_emitted_bytes,
+        ),
+        None => (0, 0, 0, None, 0),
+    };
+    let (stale, already_emitted, next_key, next_turn_epoch) = match intent {
+        TurnIntent::PromptStart {
+            key,
+            observed_reset_epoch,
+            observed_turns,
+        } => {
+            if disk.is_some() && *observed_reset_epoch < d_reset {
+                (true, 0, None, d_epoch)
+            } else if key.is_some() && d_key.as_deref() == key.as_deref() {
+                (false, d_emitted, d_key, d_epoch)
+            } else if disk.is_some() && *observed_turns < d_turns {
+                (true, 0, None, d_epoch)
+            } else {
+                let next_epoch = if d_emitted > 0 || d_key.is_some() {
+                    d_epoch.saturating_add(1)
+                } else {
+                    d_epoch
+                };
+                (false, 0, key.clone(), next_epoch)
+            }
+        }
+        TurnIntent::TurnEvent {
+            key,
+            observed_reset_epoch,
+            observed_turn_epoch,
+            observed_turns,
+        } => {
+            if disk.is_some() && *observed_reset_epoch < d_reset {
+                (true, 0, None, d_epoch)
+            } else if key.is_some() && d_key.as_deref() == key.as_deref() {
+                (false, d_emitted, d_key, d_epoch)
+            } else if disk.is_some()
+                && (*observed_turns < d_turns || *observed_turn_epoch < d_epoch)
+            {
+                (true, 0, None, d_epoch)
+            } else {
+                match (key, d_key) {
+                    (Some(k), Some(_prev)) => {
+                        (false, 0, Some(k.clone()), d_epoch.saturating_add(1))
+                    }
+                    (Some(k), None) => (false, d_emitted, Some(k.clone()), d_epoch),
+                    (None, existing) => (false, d_emitted, existing, d_epoch),
+                }
+            }
+        }
+    };
+    let effective_budget = if stale {
+        0
+    } else {
+        let remaining =
+            ceiling.saturating_sub(usize::try_from(already_emitted).unwrap_or(usize::MAX));
+        event_cap.min(remaining)
+    };
+    ResolvedTurn {
+        stale,
+        effective_budget,
+        already_emitted,
+        next_key,
+        next_turn_epoch,
     }
 }
 
@@ -2394,6 +2740,20 @@ struct AllocatedTurn {
     doc_hints_selected: bool,
 }
 
+impl AllocatedTurn {
+    #[must_use]
+    fn empty() -> Self {
+        Self {
+            text: String::new(),
+            memories: Vec::new(),
+            #[cfg(feature = "library")]
+            skills: Vec::new(),
+            #[cfg(feature = "library")]
+            doc_hints_selected: false,
+        }
+    }
+}
+
 /// Unified per-turn budget allocator (#60 / #242): every candidate across startup pack,
 /// branch cue, prompt recall, tool moments, skills, advisory notices, and Lean rules competes
 /// on normalized relevance/priority score under one strict UTF-8 byte ceiling, then renders
@@ -2540,7 +2900,23 @@ impl TurnAllocator {
     }
 
     #[must_use]
-    fn allocate(mut self) -> AllocatedTurn {
+    fn allocate(self) -> AllocatedTurn {
+        let budget = self.budget_bytes;
+        self.allocate_with_budget_excluding(budget, &[], false)
+    }
+
+    #[cfg_attr(not(feature = "library"), allow(unused_variables))]
+    #[must_use]
+    fn allocate_with_budget_excluding(
+        mut self,
+        budget_bytes: usize,
+        exclude_memory_ids: &[i64],
+        skip_doc_hints: bool,
+    ) -> AllocatedTurn {
+        if budget_bytes == 0 {
+            return AllocatedTurn::empty();
+        }
+        self.budget_bytes = budget_bytes;
         self.candidates.sort_by(|a, b| {
             b.score
                 .total_cmp(&a.score)
@@ -2551,11 +2927,15 @@ impl TurnAllocator {
         let mut selected: std::collections::BTreeMap<TurnSection, Vec<SelectedItem>> =
             std::collections::BTreeMap::new();
         let mut seen_memory_ids: std::collections::BTreeSet<i64> =
-            std::collections::BTreeSet::new();
+            exclude_memory_ids.iter().copied().collect();
         let mut capped_sections: std::collections::BTreeSet<TurnSection> =
             std::collections::BTreeSet::new();
 
         for cand in &self.candidates {
+            #[cfg(feature = "library")]
+            if skip_doc_hints && cand.section == TurnSection::DocHints {
+                continue;
+            }
             match &cand.payload {
                 CandidatePayload::Memory {
                     value,
@@ -3618,7 +3998,6 @@ fn note_recall_outcome(
 
 const TOOL_MOMENT_LIMIT: usize = 3;
 const TOOL_MOMENT_DEPENDENTS_LIMIT: usize = 6;
-const TOOL_MOMENT_MAX_CHARS: usize = 1200;
 #[cfg(feature = "library")]
 const JIT_DOCS_MAX_FILE_BYTES: u64 = 256 * 1024;
 #[cfg(feature = "library")]
@@ -4156,6 +4535,51 @@ fn save_session_preserving_delivery(dir: &Path, path: &Path, st: &mut Session) -
         st.shown = disk.shown;
         st.docs_shown = disk.docs_shown;
         st.reset_epoch = disk.reset_epoch;
+        st.turn_key = disk.turn_key;
+        st.turn_emitted_bytes = disk.turn_emitted_bytes;
+        st.turn_epoch = disk.turn_epoch;
+    }
+    write_session_unlocked(dir, path, st)
+}
+
+fn save_session_ending_turn(
+    dir: &Path,
+    path: &Path,
+    st: &mut Session,
+    observed_reset_epoch: u64,
+    observed_turn_epoch: u64,
+    observed_turns: u64,
+) -> Result<()> {
+    let _lock = crate::session_context::lock_file_exclusive(&session_lock_path(path))?;
+    if path.exists() {
+        let disk = load_session_unlocked(path);
+        st.delivery = disk.delivery;
+        st.shown = disk.shown;
+        st.docs_shown = disk.docs_shown;
+        st.reset_epoch = disk.reset_epoch;
+        if observed_reset_epoch < disk.reset_epoch
+            || observed_turns < disk.turns
+            || observed_turn_epoch < disk.turn_epoch
+        {
+            st.turns = st.turns.max(disk.turns);
+            st.steps = st.steps.max(disk.steps);
+            st.turn_prompt_hash = disk.turn_prompt_hash;
+            st.turn_key = disk.turn_key;
+            st.turn_emitted_bytes = disk.turn_emitted_bytes;
+            st.turn_epoch = disk.turn_epoch;
+        } else {
+            let had_turn = disk.turn_emitted_bytes > 0 || disk.turn_key.is_some();
+            st.turn_key = None;
+            st.turn_emitted_bytes = 0;
+            st.turn_epoch = if had_turn {
+                disk.turn_epoch.saturating_add(1)
+            } else {
+                disk.turn_epoch
+            };
+        }
+    } else {
+        st.turn_key = None;
+        st.turn_emitted_bytes = 0;
     }
     write_session_unlocked(dir, path, st)
 }
@@ -4462,7 +4886,22 @@ fn handle_pre_tool_use(
         };
         crate::state::ensure_private_dir(&dir)?;
         let mut st = load_session(&path);
-        let mut sync = SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false);
+        let ceiling = s.host_turn_budget();
+        let intent = TurnIntent::from_tool_event(e, &st);
+        if resolve_turn_state(Some(&st), &intent, ceiling, ceiling).effective_budget == 0 {
+            note_recall_outcome(
+                s,
+                &dir,
+                "tool_moment_skip",
+                &project,
+                &session_id,
+                &[],
+                Some("budget_full"),
+                0,
+            );
+            return Ok(lean_out);
+        }
+        let sync = SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false);
         let mut raw_count = 0usize;
         let memories: Vec<Value> = if db.exists() {
             let conn = crate::app::open(&db, false)?;
@@ -4513,7 +4952,7 @@ fn handle_pre_tool_use(
             return Ok(lean_out);
         }
 
-        let mut alloc = TurnAllocator::new(s.tool_moment_budget());
+        let mut alloc = TurnAllocator::new(ceiling);
         alloc.set_compact_join();
         alloc.set_title(
             TurnSection::ToolMemories,
@@ -4563,38 +5002,39 @@ fn handle_pre_tool_use(
             } else {
                 Vec::new()
             };
-        let allocated = alloc.allocate();
-        #[cfg(feature = "library")]
-        let emitted_docs = if allocated.doc_hints_selected {
-            doc_hint_sites
-        } else {
-            Vec::new()
-        };
         #[cfg(not(feature = "library"))]
-        let emitted_docs: Vec<String> = Vec::new();
+        let doc_hint_sites: Vec<String> = Vec::new();
+        let allocated = sync.allocate_and_commit(
+            &dir,
+            &path,
+            &mut st,
+            &db,
+            &intent,
+            ceiling,
+            ceiling,
+            alloc,
+            &doc_hint_sites,
+            false,
+            |_, _| {},
+        )?;
+        if allocated.text.is_empty() {
+            note_recall_outcome(
+                s,
+                &dir,
+                "tool_moment_skip",
+                &project,
+                &session_id,
+                &[],
+                Some("budget_full"),
+                0,
+            );
+            return Ok(lean_out);
+        }
         let hit_ids: Vec<Value> = allocated
             .memories
             .iter()
             .map(|(_, m, _)| m["id"].clone())
             .collect();
-        if !allocated.memories.is_empty() || !emitted_docs.is_empty() {
-            for (_, m, delivered) in &allocated.memories {
-                if let Some(id) = m["id"].as_i64()
-                    && !st.shown.contains(&id)
-                {
-                    st.shown.push(id);
-                }
-                sync.note(m, delivered);
-            }
-            #[cfg(feature = "library")]
-            for site in &emitted_docs {
-                if !st.docs_shown.iter().any(|s| s.eq_ignore_ascii_case(site)) {
-                    st.docs_shown.push(site.clone());
-                }
-                sync.note_doc(site);
-            }
-            sync.commit_and_save(&dir, &path, &mut st, &db)?;
-        }
         note_recall_outcome(
             s,
             &dir,
@@ -4626,7 +5066,22 @@ fn handle_pre_tool_use(
         }
         crate::state::ensure_private_dir(&dir)?;
         let mut st = load_session(&path);
-        let mut sync = SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false);
+        let ceiling = s.host_turn_budget();
+        let intent = TurnIntent::from_tool_event(e, &st);
+        if resolve_turn_state(Some(&st), &intent, ceiling, ceiling).effective_budget == 0 {
+            note_recall_outcome(
+                s,
+                &dir,
+                "tool_moment_skip",
+                &project,
+                &session_id,
+                &[],
+                Some("budget_full"),
+                0,
+            );
+            return Ok(lean_out);
+        }
+        let sync = SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false);
         let signals = extract_task_signals(&query, &e.cwd);
         let recall_q = build_recall_query(&query, &signals);
         let mut hits = recall(s, &db, &project, &recall_q, &signals.anchors, 12)?;
@@ -4660,7 +5115,7 @@ fn handle_pre_tool_use(
             );
             return Ok(lean_out);
         }
-        let mut alloc = TurnAllocator::new(s.tool_moment_budget());
+        let mut alloc = TurnAllocator::new(ceiling);
         alloc.set_title(
             TurnSection::ToolMemories,
             "Relevant decisions and memories for issue",
@@ -4685,7 +5140,19 @@ fn handle_pre_tool_use(
                 fit,
             );
         }
-        let allocated = alloc.allocate();
+        let allocated = sync.allocate_and_commit(
+            &dir,
+            &path,
+            &mut st,
+            &db,
+            &intent,
+            ceiling,
+            ceiling,
+            alloc,
+            &[],
+            false,
+            |_, _| {},
+        )?;
         if allocated.memories.is_empty() {
             note_recall_outcome(
                 s,
@@ -4709,15 +5176,6 @@ fn handle_pre_tool_use(
             .iter()
             .filter(|(_, m, _)| m["match"] == "anchor")
             .count();
-        for (_, m, delivered) in &allocated.memories {
-            if let Some(id) = m["id"].as_i64()
-                && !st.shown.contains(&id)
-            {
-                st.shown.push(id);
-            }
-            sync.note(m, delivered);
-        }
-        sync.commit_and_save(&dir, &path, &mut st, &db)?;
         note_recall_outcome(
             s,
             &dir,
@@ -5074,7 +5532,31 @@ fn handle_post_tool_branch_switch(
         return Ok(None);
     }
     st.branch_hash = Some(current_hash);
-    let mut sync = SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false);
+    let ceiling = s.host_turn_budget();
+    let cue_budget = if s.turn_budget_chars > 0 {
+        s.turn_budget_chars
+    } else if s.pointer_packing && s.recall_max_chars > 0 {
+        s.recall_max_chars.min(BRANCH_CUE_MAX_CHARS)
+    } else {
+        BRANCH_CUE_MAX_CHARS
+    }
+    .min(ceiling);
+    let intent = TurnIntent::from_tool_event(e, &st);
+    if resolve_turn_state(Some(&st), &intent, ceiling, cue_budget).effective_budget == 0 {
+        save_session_preserving_delivery(&dir, &path, &mut st)?;
+        note_recall_outcome(
+            s,
+            &dir,
+            "branch_cue_skip",
+            &project,
+            &session_id,
+            &[],
+            Some("budget_full"),
+            0,
+        );
+        return Ok(None);
+    }
+    let sync = SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false);
     let Some((title, hits)) = collect_branch_cue_candidates(
         state,
         &dir,
@@ -5087,15 +5569,8 @@ fn handle_post_tool_branch_switch(
         &st.shown,
     )?
     else {
-        sync.commit_and_save(&dir, &path, &mut st, &db)?;
+        save_session_preserving_delivery(&dir, &path, &mut st)?;
         return Ok(None);
-    };
-    let cue_budget = if s.turn_budget_chars > 0 {
-        s.turn_budget_chars
-    } else if s.pointer_packing && s.recall_max_chars > 0 {
-        s.recall_max_chars.min(BRANCH_CUE_MAX_CHARS)
-    } else {
-        BRANCH_CUE_MAX_CHARS
     };
     let mut alloc = TurnAllocator::new(cue_budget);
     alloc.set_title(TurnSection::BranchCue, title);
@@ -5119,7 +5594,19 @@ fn handle_post_tool_branch_switch(
             fit,
         );
     }
-    let allocated = alloc.allocate();
+    let allocated = sync.allocate_and_commit(
+        &dir,
+        &path,
+        &mut st,
+        &db,
+        &intent,
+        ceiling,
+        cue_budget,
+        alloc,
+        &[],
+        true,
+        |_, _| {},
+    )?;
     if allocated.memories.is_empty() {
         note_recall_outcome(
             s,
@@ -5131,7 +5618,6 @@ fn handle_post_tool_branch_switch(
             Some("budget_full"),
             0,
         );
-        sync.commit_and_save(&dir, &path, &mut st, &db)?;
         return Ok(None);
     }
     let hit_vals: Vec<Value> = allocated
@@ -5139,15 +5625,6 @@ fn handle_post_tool_branch_switch(
         .iter()
         .map(|(_, m, _)| m["id"].clone())
         .collect();
-    for (_, m, delivered) in &allocated.memories {
-        if let Some(id) = m["id"].as_i64()
-            && !st.shown.contains(&id)
-        {
-            st.shown.push(id);
-        }
-        sync.note(m, delivered);
-    }
-    sync.commit_and_save(&dir, &path, &mut st, &db)?;
     note_recall_outcome(
         s,
         &dir,
@@ -5208,7 +5685,22 @@ fn handle_post_tool_failure(
         return Ok(None);
     }
     let mut st = load_session(&path);
-    let mut sync = SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false);
+    let ceiling = s.host_turn_budget();
+    let intent = TurnIntent::from_tool_event(e, &st);
+    if resolve_turn_state(Some(&st), &intent, ceiling, ceiling).effective_budget == 0 {
+        note_recall_outcome(
+            s,
+            &dir,
+            "tool_moment_skip",
+            &project,
+            &session_id,
+            &[],
+            Some("budget_full"),
+            0,
+        );
+        return Ok(None);
+    }
+    let sync = SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false);
     let signals = extract_task_signals(&combined, &e.cwd);
     let mut list = timed(
         state,
@@ -5250,7 +5742,7 @@ fn handle_post_tool_failure(
         );
         return Ok(None);
     }
-    let mut alloc = TurnAllocator::new(s.tool_moment_budget());
+    let mut alloc = TurnAllocator::new(ceiling);
     alloc.set_title(
         TurnSection::ToolMemories,
         "Matching fixes for failed command",
@@ -5280,7 +5772,19 @@ fn handle_post_tool_failure(
             fit,
         );
     }
-    let allocated = alloc.allocate();
+    let allocated = sync.allocate_and_commit(
+        &dir,
+        &path,
+        &mut st,
+        &db,
+        &intent,
+        ceiling,
+        ceiling,
+        alloc,
+        &[],
+        false,
+        |_, _| {},
+    )?;
     if allocated.memories.is_empty() {
         note_recall_outcome(
             s,
@@ -5304,15 +5808,6 @@ fn handle_post_tool_failure(
         .iter()
         .filter(|(_, m, _)| matches!(m["match"].as_str(), Some("anchor" | "error_signature")))
         .count();
-    for (_, m, delivered) in &allocated.memories {
-        if let Some(id) = m["id"].as_i64()
-            && !st.shown.contains(&id)
-        {
-            st.shown.push(id);
-        }
-        sync.note(m, delivered);
-    }
-    sync.commit_and_save(&dir, &path, &mut st, &db)?;
     note_recall_outcome(
         s,
         &dir,
@@ -5358,6 +5853,9 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
             None
         };
     let mut st = load_session(&path);
+    let (observed_reset_epoch, observed_turn_epoch, observed_turns) =
+        (st.reset_epoch, st.turn_epoch, st.turns);
+    let mut session_saved = false;
     if st.started_at == 0 {
         st.started_at = time::OffsetDateTime::now_utc()
             .unix_timestamp()
@@ -5399,6 +5897,9 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
             st.handoff_asked = false; // after a compaction the context is small again
             st.idle_handoff_due = None;
             st.turn_prompt_hash = None;
+            st.turn_key = None;
+            st.turn_emitted_bytes = 0;
+            st.turn_epoch = 0;
             st.skills_shown.clear();
             st.docs_shown.clear();
             st.shown.clear();
@@ -5626,7 +6127,18 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
             let trimmed_prompt = e.prompt.trim();
             let h = prompt_hash(&e.prompt);
             let same_turn = if e.name == "PreInvocation" {
-                if h.is_empty() || st.turn_prompt_hash.as_deref() == Some(h.as_str()) {
+                if let Some(ref k) = e.turn_key {
+                    if st.turn_key.as_deref() == Some(k.as_str())
+                        || (st.turn_key.is_none()
+                            && !h.is_empty()
+                            && st.turn_prompt_hash.as_deref() == Some(h.as_str()))
+                    {
+                        true
+                    } else {
+                        st.turn_prompt_hash = (!h.is_empty()).then_some(h);
+                        false
+                    }
+                } else if h.is_empty() || st.turn_prompt_hash.as_deref() == Some(h.as_str()) {
                     true
                 } else {
                     st.turn_prompt_hash = Some(h);
@@ -5640,7 +6152,22 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
                 }
                 false
             };
-            let mut alloc = TurnAllocator::new(s.prompt_turn_budget());
+            let ceiling = s.host_turn_budget();
+            let intent = if !same_turn {
+                TurnIntent::PromptStart {
+                    key: e.turn_key.clone(),
+                    observed_reset_epoch,
+                    observed_turns,
+                }
+            } else {
+                TurnIntent::TurnEvent {
+                    key: e.turn_key.clone(),
+                    observed_reset_epoch,
+                    observed_turn_epoch,
+                    observed_turns,
+                }
+            };
+            let mut alloc = TurnAllocator::new(ceiling);
             let mut had_branch_candidates = false;
             let mut branch_candidate_ids: Vec<i64> = Vec::new();
             if db.exists()
@@ -5890,19 +6417,43 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
                     }
                 }
             }
-            let allocated = alloc.allocate();
+            #[cfg(feature = "library")]
+            let skills_on_alloc = |st: &mut Session, allocated: &AllocatedTurn| {
+                if !allocated.skills.is_empty() {
+                    st.skills_shown.extend(
+                        allocated
+                            .skills
+                            .iter()
+                            .filter_map(|v| v["name"].as_str().map(String::from)),
+                    );
+                    if s.activity {
+                        watch_skills(state, st, &e, &project, &allocated.skills);
+                    }
+                }
+            };
+            #[cfg(not(feature = "library"))]
+            let skills_on_alloc = |_st: &mut Session, _allocated: &AllocatedTurn| {};
+            let allocated = sync
+                .take()
+                .expect("sync opened for prompt event")
+                .allocate_and_commit(
+                    &dir,
+                    &path,
+                    &mut st,
+                    &db,
+                    &intent,
+                    ceiling,
+                    ceiling,
+                    alloc,
+                    &[],
+                    true,
+                    skills_on_alloc,
+                )?;
+            session_saved = true;
             let mut recalled_ids: Vec<Value> = Vec::new();
             let mut recalled_anchor_hits = 0usize;
             let mut branch_ids: Vec<Value> = Vec::new();
-            for (section, m, delivered) in &allocated.memories {
-                if let Some(id) = m["id"].as_i64()
-                    && !st.shown.contains(&id)
-                {
-                    st.shown.push(id);
-                }
-                if let Some(sync) = sync.as_mut() {
-                    sync.note(m, delivered);
-                }
+            for (section, m, _) in &allocated.memories {
                 match section {
                     TurnSection::RecalledMemories => {
                         if m["match"] == "anchor" {
@@ -5961,18 +6512,6 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
                     Some("budget_full"),
                     0,
                 );
-            }
-            #[cfg(feature = "library")]
-            if !allocated.skills.is_empty() {
-                st.skills_shown.extend(
-                    allocated
-                        .skills
-                        .iter()
-                        .filter_map(|v| v["name"].as_str().map(String::from)),
-                );
-                if s.activity {
-                    watch_skills(state, &mut st, &e, &project, &allocated.skills);
-                }
             }
             out = context(&e, allocated.text);
         }
@@ -6188,10 +6727,21 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
             with_context(&e, out, text)
         };
     }
-    if let Some(sync) = sync {
-        sync.commit_and_save(&dir, &path, &mut st, &db)?;
-    } else {
-        save_session_preserving_delivery(&dir, &path, &mut st)?;
+    if !session_saved {
+        if let Some(sync) = sync {
+            sync.commit_and_save(&dir, &path, &mut st, &db)?;
+        } else if e.name == "Stop" && !e.stop_active && out.is_none() {
+            save_session_ending_turn(
+                &dir,
+                &path,
+                &mut st,
+                observed_reset_epoch,
+                observed_turn_epoch,
+                observed_turns,
+            )?;
+        } else {
+            save_session_preserving_delivery(&dir, &path, &mut st)?;
+        }
     }
     Ok(out)
 }
@@ -7575,6 +8125,7 @@ mod tests {
         let py_ev = json!({
             "hook_event_name": "PostToolUseFailure",
             "session_id": "sess-fp-1",
+            "turn_id": "fp-py",
             "cwd": repo.to_string_lossy(),
             "tool_name": "Bash",
             "tool_input": {"command": "pytest -q tests/test_cfg.py"},
@@ -7597,6 +8148,7 @@ mod tests {
         let js_ev = json!({
             "hook_event_name": "PostToolUse",
             "session_id": "sess-fp-1",
+            "turn_id": "fp-js",
             "cwd": repo.to_string_lossy(),
             "tool_name": "Bash",
             "tool_input": {"command": "npm test"},
@@ -7615,6 +8167,7 @@ mod tests {
         let cmd_ev = json!({
             "hook_event_name": "PostToolUse",
             "session_id": "sess-fp-1",
+            "turn_id": "fp-cmd",
             "cwd": repo.to_string_lossy(),
             "tool_name": "run_command",
             "tool_input": {"CommandLine": "cargo build --features vulkan"},
@@ -7630,6 +8183,7 @@ mod tests {
         let rs_ev = json!({
             "hook_event_name": "PostToolUse",
             "session_id": "sess-fp-1",
+            "turn_id": "fp-rs",
             "cwd": repo.to_string_lossy(),
             "tool_name": "Bash",
             "tool_input": {"command": "cargo check"},
@@ -7662,6 +8216,7 @@ mod tests {
         let noise_ev = json!({
             "hook_event_name": "PostToolUse",
             "session_id": "sess-fp-1",
+            "turn_id": "fp-noise",
             "cwd": repo.to_string_lossy(),
             "tool_name": "Bash",
             "tool_input": {"command": "echo nope"},
@@ -8585,6 +9140,329 @@ mod tests {
             p2_a.len(),
             p2_a.len().div_ceil(BYTES_PER_TOKEN),
             unique.len()
+        );
+
+        // Multi-event host-turn replay (#164): one prompt + multiple eligible tool hooks under 700 B.
+        let multi_t = tempfile::tempdir().unwrap();
+        let multi_root = strip_verbatim(fs::canonicalize(multi_t.path()).unwrap());
+        let multi_state = multi_root.join("state");
+        let multi_hooks = multi_root.join("empty-hooks");
+        let multi_repo = multi_root.join("replay-multi");
+        fs::create_dir_all(&multi_state).unwrap();
+        fs::create_dir_all(&multi_hooks).unwrap();
+        fs::create_dir_all(multi_repo.join("src")).unwrap();
+        let run_multi_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Replay",
+                    "-c",
+                    "user.email=replay@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .arg("-c")
+                .arg(format!("core.hooksPath={}", multi_hooks.display()))
+                .args(args)
+                .current_dir(&multi_repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        run_multi_git(&["init", "-q", "-b", "main"]);
+        fs::write(multi_repo.join("src/wal.rs"), "pub fn wal() {}\n").unwrap();
+        run_multi_git(&["add", "."]);
+        run_multi_git(&["commit", "--no-gpg-sign", "-qm", "init"]);
+        run_multi_git(&["checkout", "--no-guess", "-qb", "feat/replay-99"]);
+        fs::write(multi_repo.join("src/wal.rs"), "pub fn wal() { /* v2 */ }\n").unwrap();
+        run_multi_git(&["commit", "--no-gpg-sign", "-qam", "wal v2"]);
+        run_multi_git(&["checkout", "-q", "main"]);
+
+        let multi_db = multi_state.join("memory.db");
+        let multi_ids: Vec<i64>;
+        {
+            let mut c = crate::app::open(&multi_db, true).unwrap();
+            let rec = crate::memory::remember(
+                &mut c,
+                &json!([
+                    {
+                        "text": "Zebra checkpointing rule #1 (éàç): flush frames cleanly before compacting segments.",
+                        "kind": "fix",
+                        "scope": "replay-multi",
+                        "observed_at": "2026-11-26"
+                    },
+                    {
+                        "text": "Storage anchor invariant (éàç): acquire exclusive lock before editing src/wal.rs.",
+                        "kind": "fact",
+                        "scope": "replay-multi",
+                        "observed_at": "2026-11-26",
+                        "code": ["src/wal.rs"]
+                    },
+                    {
+                        "text": format!("Branch #99 guardrail: verify single host ceiling across hook invocations. {}", "cap ".repeat(8)),
+                        "kind": "fact",
+                        "scope": "replay-multi",
+                        "observed_at": "2026-11-26",
+                        "tags": ["locked"]
+                    },
+                    {
+                        "text": format!("When cargo test reports error[E0308]: mismatched types, pass &Path via as_path(). {}", "type ".repeat(14)),
+                        "kind": "fix",
+                        "scope": "replay-multi",
+                        "observed_at": "2026-11-26"
+                    }
+                ]),
+                &[],
+                "cli",
+            )
+            .unwrap();
+            multi_ids = rec["stored"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v["id"].as_i64())
+                .collect();
+        }
+        let multi_settings = Settings {
+            resident: false,
+            clean_days: 0,
+            turn_budget_chars: 700,
+            ..Default::default()
+        };
+        let multi_ctx_len = |resp: &Option<Value>| -> (String, usize) {
+            let Some(v) = resp else {
+                return (String::new(), 0);
+            };
+            let s = v["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            let len = s.len();
+            (s, len)
+        };
+
+        // Measure per-event uncapped baseline (each event in its own fresh session with 700 B).
+        let (_, base_p) = multi_ctx_len(
+            &handle(
+                &multi_state,
+                &multi_settings,
+                &json!({
+                    "hook_event_name": "UserPromptSubmit",
+                    "session_id": "base-prompt",
+                    "cwd": multi_repo.to_string_lossy(),
+                    "prompt": "Explain zebra checkpointing rule"
+                }),
+            )
+            .unwrap(),
+        );
+        let (_, base_pre) = multi_ctx_len(
+            &handle(
+                &multi_state,
+                &multi_settings,
+                &json!({
+                    "hook_event_name": "PreToolUse",
+                    "session_id": "base-pre",
+                    "cwd": multi_repo.to_string_lossy(),
+                    "tool_name": "Edit",
+                    "tool_input": {"file_path": "src/wal.rs"}
+                }),
+            )
+            .unwrap(),
+        );
+        let _ = handle(
+            &multi_state,
+            &multi_settings,
+            &json!({"hook_event_name": "SessionStart", "session_id": "base-branch", "cwd": multi_repo.to_string_lossy()}),
+        )
+        .unwrap();
+        run_multi_git(&["checkout", "-q", "feat/replay-99"]);
+        let (_, base_branch) = multi_ctx_len(
+            &handle(
+                &multi_state,
+                &multi_settings,
+                &json!({
+                    "hook_event_name": "PostToolUse",
+                    "session_id": "base-branch",
+                    "cwd": multi_repo.to_string_lossy(),
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "git switch feat/replay-99"},
+                    "tool_response": {"exit_code": 0, "stdout": "Switched"}
+                }),
+            )
+            .unwrap(),
+        );
+        run_multi_git(&["checkout", "-q", "main"]);
+        let (_, base_fail) = multi_ctx_len(
+            &handle(
+                &multi_state,
+                &multi_settings,
+                &json!({
+                    "hook_event_name": "PostToolUseFailure",
+                    "session_id": "base-fail",
+                    "cwd": multi_repo.to_string_lossy(),
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "cargo test --locked"},
+                    "error": "error[E0308]: mismatched types"
+                }),
+            )
+            .unwrap(),
+        );
+        let uncapped_sum = base_p + base_pre + base_branch + base_fail;
+        assert!(
+            uncapped_sum > 700,
+            "baseline independent-event sum ({uncapped_sum}B) must exceed 700B cap"
+        );
+
+        let run_multi_session = |sid: &str| -> (Vec<String>, Vec<usize>, usize, Vec<i64>) {
+            run_multi_git(&["checkout", "-q", "main"]);
+            let _ = handle(
+                &multi_state,
+                &multi_settings,
+                &json!({
+                    "hook_event_name": "SessionStart",
+                    "session_id": sid,
+                    "cwd": multi_repo.to_string_lossy()
+                }),
+            )
+            .unwrap();
+            let (p_s, p_b) = multi_ctx_len(
+                &handle(
+                    &multi_state,
+                    &multi_settings,
+                    &json!({
+                        "hook_event_name": "UserPromptSubmit",
+                        "session_id": sid,
+                        "turn_id": "replay-turn-1",
+                        "cwd": multi_repo.to_string_lossy(),
+                        "prompt": "Explain zebra checkpointing rule"
+                    }),
+                )
+                .unwrap(),
+            );
+            let (pre_s, pre_b) = multi_ctx_len(
+                &handle(
+                    &multi_state,
+                    &multi_settings,
+                    &json!({
+                        "hook_event_name": "PreToolUse",
+                        "session_id": sid,
+                        "turn_id": "replay-turn-1",
+                        "cwd": multi_repo.to_string_lossy(),
+                        "tool_name": "Edit",
+                        "tool_input": {"file_path": "src/wal.rs"}
+                    }),
+                )
+                .unwrap(),
+            );
+            run_multi_git(&["checkout", "-q", "feat/replay-99"]);
+            let (br_s, br_b) = multi_ctx_len(
+                &handle(
+                    &multi_state,
+                    &multi_settings,
+                    &json!({
+                        "hook_event_name": "PostToolUse",
+                        "session_id": sid,
+                        "turn_id": "replay-turn-1",
+                        "cwd": multi_repo.to_string_lossy(),
+                        "tool_name": "Bash",
+                        "tool_input": {"command": "git switch feat/replay-99"},
+                        "tool_response": {"exit_code": 0, "stdout": "Switched"}
+                    }),
+                )
+                .unwrap(),
+            );
+            let (fl_s, fl_b) = multi_ctx_len(
+                &handle(
+                    &multi_state,
+                    &multi_settings,
+                    &json!({
+                        "hook_event_name": "PostToolUseFailure",
+                        "session_id": sid,
+                        "turn_id": "replay-turn-1",
+                        "cwd": multi_repo.to_string_lossy(),
+                        "tool_name": "Bash",
+                        "tool_input": {"command": "cargo test --locked"},
+                        "error": "error[E0308]: mismatched types"
+                    }),
+                )
+                .unwrap(),
+            );
+            let t1_st = load_session(&session_path(&multi_state.join("memory-hook"), sid));
+            assert_eq!(t1_st.turn_emitted_bytes as usize, p_b + pre_b + br_b + fl_b);
+            assert!(
+                !t1_st.shown.contains(&multi_ids[3]),
+                "budget-exhausted E0308 fix must not enter st.shown: {:?}",
+                t1_st.shown
+            );
+
+            // Turn 2 regains full 700 B allowance and delivers the deferred E0308 fix.
+            let (t2_s, t2_b) = multi_ctx_len(
+                &handle(
+                    &multi_state,
+                    &multi_settings,
+                    &json!({
+                        "hook_event_name": "PostToolUseFailure",
+                        "session_id": sid,
+                        "turn_id": "replay-turn-2",
+                        "cwd": multi_repo.to_string_lossy(),
+                        "tool_name": "Bash",
+                        "tool_input": {"command": "cargo test --locked"},
+                        "error": "error[E0308]: mismatched types"
+                    }),
+                )
+                .unwrap(),
+            );
+            let end_st = load_session(&session_path(&multi_state.join("memory-hook"), sid));
+            (
+                vec![p_s, pre_s, br_s, fl_s, t2_s],
+                vec![p_b, pre_b, br_b, fl_b],
+                t2_b,
+                end_st.shown,
+            )
+        };
+
+        let (ma_txt, ma_bytes, ma_t2, ma_shown) = run_multi_session("multi-a");
+        let (mb_txt, mb_bytes, mb_t2, mb_shown) = run_multi_session("multi-b");
+        assert_eq!(
+            ma_txt, mb_txt,
+            "multi-event turn outputs must be deterministic"
+        );
+        assert_eq!(ma_bytes, mb_bytes);
+        assert_eq!(ma_shown, mb_shown);
+        let turn1_total: usize = ma_bytes.iter().sum();
+        assert!(
+            ma_bytes[0] > 0 && ma_bytes[1] > 0,
+            "prompt ({}) and pre_tool ({}) must both fit inside 700B: {:?}",
+            ma_bytes[0],
+            ma_bytes[1],
+            ma_bytes
+        );
+        assert!(
+            turn1_total <= 700,
+            "multi-event Turn 1 total {}B exceeded 700B cap: {:?}",
+            turn1_total,
+            ma_bytes
+        );
+        assert!(
+            ma_t2 > 0 && ma_t2 <= 700 && ma_txt[4].contains("E0308"),
+            "Turn 2 must regain allowance and emit deferred E0308 fix: {} ({}B)",
+            ma_txt[4],
+            ma_t2
+        );
+        assert_eq!(mb_t2, ma_t2);
+        eprintln!(
+            "REPLAY_MULTI_EVENT_TURN: cap=700B ({} est_tok) uncapped_sum={}B ({} est_tok) turn1_total={}B ({} est_tok) [prompt={}B pre_tool={}B post_branch={}B post_fail={}B] turn2_regained={}B ({} est_tok)",
+            700usize.div_ceil(BYTES_PER_TOKEN),
+            uncapped_sum,
+            uncapped_sum.div_ceil(BYTES_PER_TOKEN),
+            turn1_total,
+            turn1_total.div_ceil(BYTES_PER_TOKEN),
+            ma_bytes[0],
+            ma_bytes[1],
+            ma_bytes[2],
+            ma_bytes[3],
+            ma_t2,
+            ma_t2.div_ceil(BYTES_PER_TOKEN),
         );
     }
 
@@ -9592,5 +10470,683 @@ mod tests {
         assert_eq!(post_reset.docs_shown, vec!["fresh_doc".to_string()]);
         assert!(post_reset.delivery.is_none());
         assert_eq!(post_reset.reset_epoch, 2);
+    }
+
+    #[test]
+    fn cross_event_host_turn_budget_enforces_sum_across_prompt_and_tools_and_resets_next_turn() {
+        let t = tempfile::tempdir().unwrap();
+        let root = strip_verbatim(fs::canonicalize(t.path()).unwrap());
+        let state = root.join("state");
+        let hooks = root.join("empty-hooks");
+        let repo = root.join("turn-budget-repo");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&hooks).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .arg("-c")
+                .arg(format!("core.hooksPath={}", hooks.display()))
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+
+        run_git(&["init", "-q", "-b", "main"]);
+        fs::write(repo.join("src/engine.rs"), "pub fn engine() {}\n").unwrap();
+        fs::write(repo.join("src/next.rs"), "pub fn next() {}\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "--no-gpg-sign", "-qm", "init"]);
+        run_git(&["checkout", "--no-guess", "-qb", "feat/budget-164"]);
+        fs::write(repo.join("src/engine.rs"), "pub fn engine() { /* v2 */ }\n").unwrap();
+        run_git(&["commit", "--no-gpg-sign", "-qam", "feat branch commit"]);
+        run_git(&["checkout", "-q", "main"]);
+
+        let db = state.join("memory.db");
+        let id_prompt_1;
+        let id_engine;
+        let id_branch;
+        let id_e0425;
+        let id_next;
+        {
+            let mut c = crate::app::open(&db, true).unwrap();
+            let receipt = crate::memory::remember(
+                &mut c,
+                &json!([
+                    {
+                        "text": "Startup guardrail: verify cross-event host turn ceiling.",
+                        "kind": "preference",
+                        "scope": "global",
+                        "observed_at": "2026-11-26",
+                        "tags": ["binding"]
+                    },
+                    {
+                        "text": "Zebra routing rule alpha (éàç): keep zebra routing concise and bounded cleanly.",
+                        "kind": "fix",
+                        "scope": "turn-budget-repo",
+                        "observed_at": "2026-11-26"
+                    },
+                    {
+                        "text": format!("Engine invariant (éàç): lock state before saving src/engine.rs edits. {}", "safety ".repeat(8)),
+                        "kind": "fact",
+                        "scope": "turn-budget-repo",
+                        "observed_at": "2026-11-26",
+                        "code": ["src/engine.rs"]
+                    },
+                    {
+                        "text": format!("Branch #164 decision: enforce single host ceiling across hook invocations. {}", "rule ".repeat(12)),
+                        "kind": "fact",
+                        "scope": "turn-budget-repo",
+                        "observed_at": "2026-11-26",
+                        "tags": ["locked"]
+                    },
+                    {
+                        "text": format!("When cargo test reports error[E0425]: cannot find value, check module exports. {}", "export ".repeat(12)),
+                        "kind": "fix",
+                        "scope": "turn-budget-repo",
+                        "observed_at": "2026-11-26"
+                    },
+                    {
+                        "text": "Next file note (éàç): validate src/next.rs after turn resets cleanly.",
+                        "kind": "fact",
+                        "scope": "turn-budget-repo",
+                        "observed_at": "2026-11-26",
+                        "code": ["src/next.rs"]
+                    }
+                ]),
+                &[],
+                "cli",
+            )
+            .unwrap();
+            let stored = receipt["stored"].as_array().unwrap();
+            id_prompt_1 = stored[1]["id"].as_i64().unwrap();
+            id_engine = stored[2]["id"].as_i64().unwrap();
+            id_branch = stored[3]["id"].as_i64().unwrap();
+            id_e0425 = stored[4]["id"].as_i64().unwrap();
+            id_next = stored[5]["id"].as_i64().unwrap();
+        }
+
+        let settings = Settings {
+            resident: false,
+            clean_days: 0,
+            turn_budget_chars: 600,
+            ..Default::default()
+        };
+        let extract_ctx = |resp: &Option<Value>| -> (String, usize) {
+            let Some(v) = resp else {
+                return (String::new(), 0);
+            };
+            let s = v["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .or_else(|| v["injectSteps"][0]["systemMessage"]["systemMessage"].as_str())
+                .unwrap_or("")
+                .to_string();
+            let len = s.len();
+            (s, len)
+        };
+
+        // Subtest A: Explicit turn_id across SessionStart + UserPromptSubmit + PreToolUse + PostToolUse + PostToolUseFailure.
+        let s_start = handle(
+            &state,
+            &settings,
+            &json!({
+                "hook_event_name": "SessionStart",
+                "session_id": "s-explicit",
+                "cwd": repo.to_string_lossy()
+            }),
+        )
+        .unwrap();
+        let (start_ctx, _) = extract_ctx(&s_start);
+        assert!(start_ctx.contains("Startup guardrail"), "{start_ctx}");
+
+        let p_resp = handle(
+            &state,
+            &settings,
+            &json!({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "s-explicit",
+                "turn_id": "SECRET_TURN_ALPHA",
+                "cwd": repo.to_string_lossy(),
+                "prompt": "Explain zebra routing"
+            }),
+        )
+        .unwrap();
+        let (p_ctx, p_bytes) = extract_ctx(&p_resp);
+        assert!(p_bytes > 0, "expected prompt injection: {p_ctx}");
+
+        let pre_resp = handle(
+            &state,
+            &settings,
+            &json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": "s-explicit",
+                "turn_id": "SECRET_TURN_ALPHA",
+                "cwd": repo.to_string_lossy(),
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "src/engine.rs"}
+            }),
+        )
+        .unwrap();
+        let (_pre_ctx, pre_bytes) = extract_ctx(&pre_resp);
+
+        run_git(&["checkout", "-q", "feat/budget-164"]);
+        let branch_resp = handle(
+            &state,
+            &settings,
+            &json!({
+                "hook_event_name": "PostToolUse",
+                "session_id": "s-explicit",
+                "turn_id": "SECRET_TURN_ALPHA",
+                "cwd": repo.to_string_lossy(),
+                "tool_name": "Bash",
+                "tool_input": {"command": "git switch feat/budget-164"},
+                "tool_response": {"exit_code": 0, "stdout": "Switched to branch 'feat/budget-164'"}
+            }),
+        )
+        .unwrap();
+        let (_branch_ctx, branch_bytes) = extract_ctx(&branch_resp);
+
+        let fail_ev = |turn_id: &str| {
+            json!({
+                "hook_event_name": "PostToolUseFailure",
+                "session_id": "s-explicit",
+                "turn_id": turn_id,
+                "cwd": repo.to_string_lossy(),
+                "tool_name": "Bash",
+                "tool_input": {"command": "cargo test --locked"},
+                "error": "error[E0425]: cannot find value `x` in this scope"
+            })
+        };
+        let fail_resp = handle(&state, &settings, &fail_ev("SECRET_TURN_ALPHA")).unwrap();
+        let (_fail_ctx, fail_bytes) = extract_ctx(&fail_resp);
+
+        let turn1_sum = p_bytes + pre_bytes + branch_bytes + fail_bytes;
+        assert!(
+            p_bytes > 0 && pre_bytes > 0,
+            "both prompt ({p_bytes}B) and pre_tool ({pre_bytes}B) should emit within 600B"
+        );
+        assert!(
+            turn1_sum <= 600,
+            "Turn 1 multi-event sum {turn1_sum}B exceeded 600B ceiling (prompt={p_bytes}B, pre={pre_bytes}B, branch={branch_bytes}B, fail={fail_bytes}B)"
+        );
+
+        let s_explicit_path = session_path(&state.join("memory-hook"), "s-explicit");
+        let s_explicit_raw = fs::read_to_string(&s_explicit_path).unwrap();
+        assert!(
+            !s_explicit_raw.contains("SECRET_TURN_ALPHA") && !s_explicit_raw.contains("zebra"),
+            "session file must remain privacy-safe: {s_explicit_raw}"
+        );
+        let st_explicit = load_session(&s_explicit_path);
+        assert_eq!(st_explicit.turn_emitted_bytes, turn1_sum as u64);
+        assert!(st_explicit.shown.contains(&id_prompt_1));
+        assert!(st_explicit.shown.contains(&id_engine));
+        // Zero phantom tracking: dropped memories must not enter st.shown.
+        if branch_bytes == 0 {
+            assert!(!st_explicit.shown.contains(&id_branch));
+        }
+        if fail_bytes == 0 {
+            assert!(!st_explicit.shown.contains(&id_e0425));
+        }
+
+        // Turn 2 with new explicit turn_id regains the full 600B allowance.
+        let t2_fail = handle(&state, &settings, &fail_ev("SECRET_TURN_BETA")).unwrap();
+        let (t2_fail_ctx, t2_fail_bytes) = extract_ctx(&t2_fail);
+        assert!(
+            t2_fail_bytes > 0 && t2_fail_ctx.contains("E0425"),
+            "Turn 2 must regain budget and emit deferred E0425 fix: {t2_fail_ctx}"
+        );
+        let t2_next = handle(
+            &state,
+            &settings,
+            &json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": "s-explicit",
+                "turn_id": "SECRET_TURN_BETA",
+                "cwd": repo.to_string_lossy(),
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "src/next.rs"}
+            }),
+        )
+        .unwrap();
+        let (_t2_next_ctx, t2_next_bytes) = extract_ctx(&t2_next);
+        assert!(t2_fail_bytes + t2_next_bytes <= 600);
+        if t2_next_bytes == 0 {
+            assert!(!load_session(&s_explicit_path).shown.contains(&id_next));
+        }
+
+        // Subtest B: Fallback mode without turn_id + Stop reset.
+        run_git(&["checkout", "-q", "main"]);
+        let (fb_p_ctx, fb_p_bytes) = extract_ctx(
+            &handle(
+                &state,
+                &settings,
+                &json!({
+                    "hook_event_name": "UserPromptSubmit",
+                    "session_id": "s-fallback",
+                    "cwd": repo.to_string_lossy(),
+                    "prompt": "Explain zebra routing"
+                }),
+            )
+            .unwrap(),
+        );
+        assert!(fb_p_bytes > 0, "{fb_p_ctx}");
+        let (_fb_pre_ctx, fb_pre_bytes) = extract_ctx(
+            &handle(
+                &state,
+                &settings,
+                &json!({
+                    "hook_event_name": "PreToolUse",
+                    "session_id": "s-fallback",
+                    "cwd": repo.to_string_lossy(),
+                    "tool_name": "Edit",
+                    "tool_input": {"file_path": "src/engine.rs"}
+                }),
+            )
+            .unwrap(),
+        );
+        let (_fb_fail_ctx, fb_fail_bytes) = extract_ctx(
+            &handle(
+                &state,
+                &settings,
+                &json!({
+                    "hook_event_name": "PostToolUseFailure",
+                    "session_id": "s-fallback",
+                    "cwd": repo.to_string_lossy(),
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "cargo test --locked"},
+                    "error": "error[E0425]: cannot find value `x` in this scope"
+                }),
+            )
+            .unwrap(),
+        );
+        let fb_sum = fb_p_bytes + fb_pre_bytes + fb_fail_bytes;
+        assert!(
+            fb_sum <= 600,
+            "Fallback Turn 1 sum {fb_sum}B exceeded 600B (p={fb_p_bytes}, pre={fb_pre_bytes}, fail={fb_fail_bytes})"
+        );
+        let stop_out = handle(
+            &state,
+            &settings,
+            &json!({
+                "hook_event_name": "Stop",
+                "session_id": "s-fallback",
+                "cwd": repo.to_string_lossy()
+            }),
+        )
+        .unwrap();
+        assert!(stop_out.is_none());
+        let fb_path = session_path(&state.join("memory-hook"), "s-fallback");
+        assert_eq!(load_session(&fb_path).turn_emitted_bytes, 0);
+        let fb_json: Value = serde_json::from_str(&fs::read_to_string(&fb_path).unwrap()).unwrap();
+        assert_eq!(
+            fb_json
+                .get("turn_emitted_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            0,
+            "Stop must reset turn_emitted_bytes: {fb_json}"
+        );
+        let (after_stop_ctx, after_stop_bytes) = extract_ctx(
+            &handle(
+                &state,
+                &settings,
+                &json!({
+                    "hook_event_name": "PreToolUse",
+                    "session_id": "s-fallback",
+                    "cwd": repo.to_string_lossy(),
+                    "tool_name": "Edit",
+                    "tool_input": {"file_path": "src/next.rs"}
+                }),
+            )
+            .unwrap(),
+        );
+        assert!(
+            after_stop_bytes > 0 && after_stop_ctx.contains("next.rs"),
+            "Post-Stop turn must regain full allowance: {after_stop_ctx}"
+        );
+
+        // Subtest C: Antigravity PreInvocation same-turn vs new-turn.
+        let (agy_p_ctx, agy_p_bytes) = extract_ctx(
+            &handle(
+                &state,
+                &settings,
+                &json!({
+                    "hookEventName": "PreInvocation",
+                    "conversationId": "s-agy",
+                    "cwd": repo.to_string_lossy(),
+                    "lastUserInput": "Explain zebra routing"
+                }),
+            )
+            .unwrap(),
+        );
+        assert!(agy_p_bytes > 0, "{agy_p_ctx}");
+        let (_agy_pre_ctx, agy_pre_bytes) = extract_ctx(
+            &handle(
+                &state,
+                &settings,
+                &json!({
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "s-agy",
+                    "cwd": repo.to_string_lossy(),
+                    "toolName": "Edit",
+                    "toolInput": {"file_path": "src/engine.rs"}
+                }),
+            )
+            .unwrap(),
+        );
+        assert!(agy_p_bytes + agy_pre_bytes <= 600);
+        let agy_path = session_path(&state.join("memory-hook"), "s-agy");
+        let bytes_before_same = load_session(&agy_path).turn_emitted_bytes;
+        assert_eq!(bytes_before_same, (agy_p_bytes + agy_pre_bytes) as u64);
+
+        let same_pre = handle(
+            &state,
+            &settings,
+            &json!({
+                "hookEventName": "PreInvocation",
+                "conversationId": "s-agy",
+                "cwd": repo.to_string_lossy(),
+                "lastUserInput": "Explain zebra routing"
+            }),
+        )
+        .unwrap();
+        assert!(same_pre.is_none());
+        let st_after_same = load_session(&agy_path);
+        assert_eq!(st_after_same.turns, 1);
+        assert_eq!(
+            st_after_same.turn_emitted_bytes, bytes_before_same,
+            "same-turn PreInvocation must preserve turn_emitted_bytes"
+        );
+
+        let (new_agy_ctx, new_agy_bytes) = extract_ctx(
+            &handle(
+                &state,
+                &settings,
+                &json!({
+                    "hookEventName": "PreInvocation",
+                    "conversationId": "s-agy",
+                    "cwd": repo.to_string_lossy(),
+                    "lastUserInput": "Check error E0425 module exports"
+                }),
+            )
+            .unwrap(),
+        );
+        assert_eq!(load_session(&agy_path).turns, 2);
+        let (_agy_next_ctx, agy_next_bytes) = extract_ctx(
+            &handle(
+                &state,
+                &settings,
+                &json!({
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "s-agy",
+                    "cwd": repo.to_string_lossy(),
+                    "toolName": "Edit",
+                    "toolInput": {"file_path": "src/next.rs"}
+                }),
+            )
+            .unwrap(),
+        );
+        assert!(
+            agy_next_bytes > 0 || new_agy_bytes > 0,
+            "new PreInvocation prompt must restore allowance: {new_agy_ctx}"
+        );
+    }
+
+    #[test]
+    fn concurrent_tool_hooks_in_same_turn_accumulate_bytes_atomically_and_block_stale_writes() {
+        let t = tempfile::tempdir().unwrap();
+        let root = strip_verbatim(fs::canonicalize(t.path()).unwrap());
+        let state = root.join("state");
+        let dir = state.join("memory-hook");
+        let repo = root.join("conc-turn-repo");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("src/a.rs"), "pub fn a() {}\n").unwrap();
+        fs::write(repo.join("src/b.rs"), "pub fn b() {}\n").unwrap();
+
+        let db = state.join("memory.db");
+        let id_a;
+        let id_b;
+        let id_c;
+        {
+            let mut c = crate::app::open(&db, true).unwrap();
+            let rec = crate::memory::remember(
+                &mut c,
+                &json!([
+                    {
+                        "text": format!("Anchor A invariant for src/a.rs concurrent hook test: {}", "alpha ".repeat(22)),
+                        "kind": "fact",
+                        "scope": "conc-turn-repo",
+                        "observed_at": "2026-11-26",
+                        "code": ["src/a.rs"]
+                    },
+                    {
+                        "text": format!("Anchor B invariant for src/b.rs concurrent hook test: {}", "beta ".repeat(22)),
+                        "kind": "fact",
+                        "scope": "conc-turn-repo",
+                        "observed_at": "2026-11-26",
+                        "code": ["src/b.rs"]
+                    },
+                    {
+                        "text": "Anchor C invariant for Turn 2 after stale writer test.",
+                        "kind": "fact",
+                        "scope": "conc-turn-repo",
+                        "observed_at": "2026-11-26",
+                        "code": ["src/c.rs"]
+                    }
+                ]),
+                &[],
+                "cli",
+            )
+            .unwrap();
+            let stored = rec["stored"].as_array().unwrap();
+            id_a = stored[0]["id"].as_i64().unwrap();
+            id_b = stored[1]["id"].as_i64().unwrap();
+            id_c = stored[2]["id"].as_i64().unwrap();
+        }
+
+        let settings = Settings {
+            resident: false,
+            clean_days: 0,
+            turn_budget_chars: 420,
+            ..Default::default()
+        };
+        let barrier = std::sync::Barrier::new(2);
+        let (bytes_a, bytes_b) = std::thread::scope(|s| {
+            let ta = s.spawn(|| {
+                barrier.wait();
+                let resp = handle(
+                    &state,
+                    &settings,
+                    &json!({
+                        "hook_event_name": "PreToolUse",
+                        "session_id": "conc-turn-sess",
+                        "turn_id": "conc-turn-1",
+                        "cwd": repo.to_string_lossy(),
+                        "tool_name": "Edit",
+                        "tool_input": {"file_path": "src/a.rs"}
+                    }),
+                )
+                .unwrap();
+                resp.map_or(0usize, |v| {
+                    v["hookSpecificOutput"]["additionalContext"]
+                        .as_str()
+                        .unwrap()
+                        .len()
+                })
+            });
+            let tb = s.spawn(|| {
+                barrier.wait();
+                let resp = handle(
+                    &state,
+                    &settings,
+                    &json!({
+                        "hook_event_name": "PreToolUse",
+                        "session_id": "conc-turn-sess",
+                        "turn_id": "conc-turn-1",
+                        "cwd": repo.to_string_lossy(),
+                        "tool_name": "Edit",
+                        "tool_input": {"file_path": "src/b.rs"}
+                    }),
+                )
+                .unwrap();
+                resp.map_or(0usize, |v| {
+                    v["hookSpecificOutput"]["additionalContext"]
+                        .as_str()
+                        .unwrap()
+                        .len()
+                })
+            });
+            (ta.join().unwrap(), tb.join().unwrap())
+        });
+
+        let sess_path = session_path(&dir, "conc-turn-sess");
+        let st_after = load_session(&sess_path);
+        assert!(
+            bytes_a + bytes_b > 0 && bytes_a + bytes_b <= 420,
+            "concurrent tools exceeded 420B cap: a={bytes_a}B, b={bytes_b}B"
+        );
+        assert_eq!(st_after.turn_emitted_bytes, (bytes_a + bytes_b) as u64);
+        if bytes_a == 0 {
+            assert!(!st_after.shown.contains(&id_a));
+        }
+        if bytes_b == 0 {
+            assert!(!st_after.shown.contains(&id_b));
+        }
+
+        // Stale pre-turn-switch writer opened in Turn 1 cannot add bytes or resurrect entries in Turn 2.
+        let mut stale_st = load_session(&sess_path);
+        let stale_intent = TurnIntent::TurnEvent {
+            key: Some(turn_id_hash("conc-turn-1")),
+            observed_reset_epoch: stale_st.reset_epoch,
+            observed_turn_epoch: stale_st.turn_epoch,
+            observed_turns: stale_st.turns,
+        };
+        let stale_sync = SharedDeliverySync::open(
+            &dir,
+            &mut stale_st,
+            &Event::normalize(
+                &json!({"session_id": "conc-turn-sess", "cwd": repo.to_string_lossy()}),
+            ),
+            "conc-turn-repo",
+            &db,
+            false,
+        );
+        let mut stale_alloc = TurnAllocator::new(420);
+        stale_alloc.push_memory(
+            TurnSection::ToolMemories,
+            0.95,
+            0,
+            json!({"id": 999, "scope": "conc-turn-repo", "kind": "fact", "observed_at": "2026-11-26", "text": "Stale Turn 1 payload"}),
+            MemoryLineStyle::ShortRecall,
+            MemoryFitPolicy::FullOrPointer,
+        );
+
+        let t2_resp = handle(
+            &state,
+            &settings,
+            &json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": "conc-turn-sess",
+                "turn_id": "conc-turn-2",
+                "cwd": repo.to_string_lossy(),
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "src/c.rs"}
+            }),
+        )
+        .unwrap()
+        .expect("Turn 2 must emit Anchor C");
+        let t2_bytes = t2_resp["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .len();
+        assert_eq!(load_session(&sess_path).turn_emitted_bytes, t2_bytes as u64);
+
+        let stale_out = stale_sync
+            .allocate_and_commit(
+                &dir,
+                &sess_path,
+                &mut stale_st,
+                &db,
+                &stale_intent,
+                420,
+                420,
+                stale_alloc,
+                &[],
+                false,
+                |_, _| {},
+            )
+            .unwrap();
+        assert!(
+            stale_out.text.is_empty(),
+            "stale Turn 1 writer must be rejected"
+        );
+        let st_post_stale = load_session(&sess_path);
+        assert_eq!(st_post_stale.turn_emitted_bytes, t2_bytes as u64);
+        assert!(!st_post_stale.shown.contains(&999));
+        assert!(st_post_stale.shown.contains(&id_c));
+
+        // Stale writer opened before SessionStart reset is also blocked.
+        let mut pre_reset_st = load_session(&sess_path);
+        let pre_reset_intent = TurnIntent::TurnEvent {
+            key: Some(turn_id_hash("conc-turn-2")),
+            observed_reset_epoch: pre_reset_st.reset_epoch,
+            observed_turn_epoch: pre_reset_st.turn_epoch,
+            observed_turns: pre_reset_st.turns,
+        };
+        let pre_reset_sync = SharedDeliverySync::open(
+            &dir,
+            &mut pre_reset_st,
+            &Event::normalize(
+                &json!({"session_id": "conc-turn-sess", "cwd": repo.to_string_lossy()}),
+            ),
+            "conc-turn-repo",
+            &db,
+            false,
+        );
+        let mut pre_reset_alloc = TurnAllocator::new(420);
+        pre_reset_alloc.push_memory(
+            TurnSection::ToolMemories,
+            0.95,
+            0,
+            json!({"id": 998, "scope": "conc-turn-repo", "kind": "fact", "observed_at": "2026-11-26", "text": "Stale pre-reset payload"}),
+            MemoryLineStyle::ShortRecall,
+            MemoryFitPolicy::FullOrPointer,
+        );
+        let _ = handle(
+            &state,
+            &settings,
+            &json!({"hook_event_name": "SessionStart", "session_id": "conc-turn-sess", "cwd": repo.to_string_lossy()}),
+        )
+        .unwrap();
+        let post_reset_out = pre_reset_sync
+            .allocate_and_commit(
+                &dir,
+                &sess_path,
+                &mut pre_reset_st,
+                &db,
+                &pre_reset_intent,
+                420,
+                420,
+                pre_reset_alloc,
+                &[],
+                false,
+                |_, _| {},
+            )
+            .unwrap();
+        assert!(post_reset_out.text.is_empty());
+        let final_st = load_session(&sess_path);
+        assert_eq!(final_st.turn_emitted_bytes, 0);
+        assert!(!final_st.shown.contains(&998));
     }
 }

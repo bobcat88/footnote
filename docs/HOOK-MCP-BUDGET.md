@@ -23,14 +23,13 @@ Before `#60`, every Footnote hook channel injected into the agent context under 
 
 ## 2. One Shared Per-Turn Budget Allocator (`src/hook.rs`)
 
-All hook injections (`SessionStart`, `UserPromptSubmit`, `PreInvocation`, `PreToolUse`, `PostToolUse`) now pass through one `TurnAllocator` enforcing a single hard UTF-8 byte ceiling (inclusive of headers, section separators, and `footnote_get` footers; `estimated_tokens = bytes.div_ceil(4)`):
+All hook injections (`SessionStart`, `UserPromptSubmit`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`) pass through `TurnAllocator` enforcing hard UTF-8 byte ceilings (inclusive of headers, section separators, and `footnote_get` footers; `estimated_tokens = bytes.div_ceil(4)`). Prompt and eligible tool events belonging to the same host turn share one cumulative ceiling (`1,200 B` / `300` est. tokens by default, or `turn_budget_chars`), while `SessionStart` keeps its own startup budget and resets turn tracking (`PostToolUse` branch cues also stay within their `900 B` section cap inside the remaining turn allowance):
 
 | Event | Default budget (UTF-8 bytes) | Est. tokens (`bytes / 4`) | Override (`memory.json`) |
 |---|---:|---:|---|
 | `SessionStart` (normal) | `3,400 B` | `850 tok` | `turn_budget_chars` (`128..=32768`) |
 | `SessionStart` (`binding` subagent) | `900 B` | `225 tok` | `turn_budget_chars` |
-| `UserPromptSubmit` / `PreInvocation` | `1,200 B` | `300 tok` | `turn_budget_chars` (or `recall_max_chars + 180` when `pointer_packing: true`) |
-| `PreToolUse` / `PostToolUse` | `1,200 B` | `300 tok` | `turn_budget_chars` (or `recall_max_chars + 180` when `pointer_packing: true`) |
+| Host turn (`UserPromptSubmit` / `PreInvocation` + `PreToolUse` / `PostToolUse` / `PostToolUseFailure` sum) | `1,200 B` | `300 tok` | `turn_budget_chars` (or `recall_max_chars + 180` when `pointer_packing: true`) |
 
 ### Unified Score Competition & Cache-Stable Rendering
 
@@ -57,6 +56,13 @@ Candidates across every section carry a normalized priority/relevance score in `
 2. **No rank inversion:** Inside ranked memory lists (`BranchCue`, `RecalledMemories`, `ToolMemories`), once a higher-ranked item cannot fit even as a 60-char pointer, lower-ranked shorter items in that section do not jump ahead of it.
 3. **Cache-stable prefix order (`#242`):** Regardless of competition order, selected items always render in a fixed deterministic section order (`StartupPack` → `BranchCue` → `RecalledMemories` → `ToolMemories` → `CodeDependents` → `Skills` → `VisibilityNote` → `WorkspaceCapabilities` → notices → `LeanRules`), sorted by intra-section rank with zero timestamps or filesystem-order randomness.
 4. **No phantom `st.shown` / `st.skills_shown`:** Only memories and skills that actually won budget space are recorded in `st.shown`, `st.delivery`, `st.skills_shown`, `watch_skills`, and `activity.jsonl`.
+
+### Cross-Event Host-Turn Accounting, Fallback & Isolation (`#164`, `#165`)
+
+- **Explicit host turn ID + privacy:** When a host provides `turn_id` or `turnId` (such as Codex `turn_id`), `Event::normalize` hashes it to a 16-hex SHA-256 prefix (`turn_key`) so raw turn identifiers or prompt text never reach `<session>.json`. Switching to a new `turn_key` resets `turn_emitted_bytes` to `0` and restores the full turn allowance.
+- **Deterministic fallback:** For hosts without a reliable turn identifier, `Session` tracks `turn_emitted_bytes` across prompt (`UserPromptSubmit` / `PreInvocation`) and eligible tool (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`) events, resetting on a new `UserPromptSubmit`, on `PreInvocation` when `turn_prompt_hash` changes, on non-`stop_active` turn-ending `Stop`, or on `SessionStart`. Same-turn `PreInvocation` steps preserve `turn_emitted_bytes` without double-counting.
+- **Lock-safe atomic accumulation & no phantom tracking:** `SharedDeliverySync::allocate_and_commit` holds `<session>.lock` exclusively while reading disk turn state, computing remaining `budget = turn_ceiling.saturating_sub(already_emitted)`, allocating inside the remaining allowance, and persisting updated `turn_emitted_bytes` together with `st.shown`, `st.docs_shown`, and `st.delivery`. Monotonic `turn_epoch` and `reset_epoch` reject stale concurrent writers so pre-reset hooks never resurrect cleared turn bytes or entries, and exhausted events (`effective_budget == 0` or empty allocation) log `"budget_full"` with zero phantom tracking.
+- **Session isolation:** Each session owns its own `<session>.json` and `<session>.lock`; independent sessions never share or drain another session's host-turn budget.
 
 ---
 
@@ -130,11 +136,13 @@ Reproducible fixture modeled on `#60` (10 global preferences — 1 `binding`, 9 
 cargo test --locked --bin footnote replay_154k_session_measures_budget_and_zero_repeats_deterministically -- --nocapture
 ```
 
-| Metric | Before (independent silos, no automatic MCP shown-log) | After (`TurnAllocator` + push-or-pull + shared shown-log) | Delta |
+| Metric | Before (independent silos / uncapped per-event allocators) | After (`TurnAllocator` + cross-event host-turn cap + shared shown-log) | Delta |
 |---|---:|---:|---:|
 | `SessionStart` injected bytes (est. tokens) | `6,267 B` (`1,567 tok`) | `2,688 B` (`672 tok`, cap `3,400 B`) | **−57.1%** (`−895 tok`) |
 | `UserPromptSubmit` Turn 1 bytes (est. tokens) | Uncapped silos (`> 1,160 B` recall + branch + skills) | `982 B` (`246 tok`, cap `1,200 B`, pointers on ranks 2–3) | Strictly `<= 300 tok` |
 | `UserPromptSubmit` Turn 2 bytes (est. tokens) | Uncapped silos | `734 B` (`184 tok`, cap `1,200 B`, pointers on ranks 2–3) | Strictly `<= 300 tok` |
+| Multi-event host Turn 1 total (`700 B` / `175` est. tok cap; prompt + `PreToolUse` + `PostToolUse` + `PostToolUseFailure`) | `1,030 B` (`258` est. tok; `+330 B` / `+47.1%` over `700 B` cap) | `636 B` (`159` est. tok: `199 B` + `204 B` + `233 B` + `0 B budget_full`) | **−38.3%**, strictly `<= 700 B` |
+| Multi-event host Turn 2 regained allowance (est. tokens) | N/A | `271 B` (`68` est. tok; delivers deferred `PostToolUseFailure` fix) | Full allowance restored |
 | Hook ↔ MCP duplicate full deliveries | Repeated on every Claude Code / Antigravity / daemon MCP call | **`0`** (`already_shown` in MCP; MCP-fetched skipped in hooks) | **−100% repeats** |
-| Cache stability across identical sessions (`#242`) | Non-deterministic `joined_code` dir order | **Byte-identical** (`s1 == s2`, `p1_a == p1_b`, `p2_a == p2_b`) | Verified |
+| Cache stability across identical sessions (`#242`) | Non-deterministic `joined_code` dir order | **Byte-identical** (`s1 == s2`, `p1_a == p1_b`, `p2_a == p2_b`, `multi-a == multi-b`) | Verified |
 | `tools/list` serialized schema size | `<= 5,000 B` | **`<= 5,000 B`** (unchanged; zero schema bloat) | Compliant |
