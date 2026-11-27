@@ -11,6 +11,8 @@ pub const OFFICE_EXTRACTOR: &str = "native-office-v1";
 const MAX_CHARS: usize = 1_000_000;
 const MAX_PAGES: usize = 100;
 const MAX_XML_BYTES: u64 = 16_000_000;
+const MAX_ZIP_ENTRIES: usize = 1_000;
+const MAX_ZIP_TOTAL_BYTES: u64 = 64_000_000;
 
 pub fn is_office_ext(ext: &str) -> bool {
     matches!(
@@ -84,19 +86,62 @@ fn attr_value(e: &quick_xml::events::BytesStart<'_>, target: &str) -> Option<Str
     None
 }
 
-fn push_general_ref(out: &mut String, e: &quick_xml::events::BytesRef<'_>) {
+fn resolve_general_ref(e: &quick_xml::events::BytesRef<'_>) -> Option<char> {
     if let Ok(Some(ch)) = e.resolve_char_ref() {
-        out.push(ch);
+        Some(ch)
     } else {
         match e.as_ref() {
-            "amp" => out.push('&'),
-            "lt" => out.push('<'),
-            "gt" => out.push('>'),
-            "quot" => out.push('"'),
-            "apos" => out.push('\''),
-            _ => {}
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => None,
         }
     }
+}
+
+fn ensure_text_budget(
+    out: &str,
+    row_chars: usize,
+    cell_buf: &str,
+    para_buf: &str,
+    extra: usize,
+) -> Result<()> {
+    let total = out
+        .len()
+        .saturating_add(row_chars)
+        .saturating_add(cell_buf.len())
+        .saturating_add(para_buf.len())
+        .saturating_add(extra);
+    if total > MAX_CHARS {
+        bail!("extracted text limit exceeded");
+    }
+    Ok(())
+}
+
+fn push_para_str(
+    out: &str,
+    row_chars: usize,
+    cell_buf: &str,
+    para_buf: &mut String,
+    text: &str,
+) -> Result<()> {
+    ensure_text_budget(out, row_chars, cell_buf, para_buf, text.len())?;
+    para_buf.push_str(text);
+    Ok(())
+}
+
+fn push_para_char(
+    out: &str,
+    row_chars: usize,
+    cell_buf: &str,
+    para_buf: &mut String,
+    ch: char,
+) -> Result<()> {
+    ensure_text_budget(out, row_chars, cell_buf, para_buf, ch.len_utf8())?;
+    para_buf.push(ch);
+    Ok(())
 }
 
 fn extract_docx(bytes: &[u8]) -> Result<Vec<Page>> {
@@ -122,6 +167,7 @@ fn parse_docx_xml(xml: &str) -> Result<String> {
     let mut heading_lvl: Option<usize> = None;
     let mut cell_buf = String::new();
     let mut row_cells: Vec<String> = Vec::new();
+    let mut row_chars: usize = 0;
 
     loop {
         match reader.read_event() {
@@ -130,6 +176,7 @@ fn parse_docx_xml(xml: &str) -> Result<String> {
                 "tr" if in_table == 1 => {
                     in_row = true;
                     row_cells.clear();
+                    row_chars = 0;
                 }
                 "tc" if in_table == 1 && in_row => {
                     in_cell = true;
@@ -146,8 +193,12 @@ fn parse_docx_xml(xml: &str) -> Result<String> {
                     }
                 }
                 "t" if in_para => in_text = true,
-                "tab" if in_para => para_buf.push('\t'),
-                "br" | "cr" if in_para => para_buf.push('\n'),
+                "tab" if in_para => {
+                    push_para_char(&out, row_chars, &cell_buf, &mut para_buf, '\t')?;
+                }
+                "br" | "cr" if in_para => {
+                    push_para_char(&out, row_chars, &cell_buf, &mut para_buf, '\n')?;
+                }
                 _ => {}
             },
             Ok(Event::Empty(e)) => match e.local_name().as_ref() {
@@ -156,54 +207,70 @@ fn parse_docx_xml(xml: &str) -> Result<String> {
                         heading_lvl = heading_level_from_style(&val);
                     }
                 }
-                "tab" if in_para => para_buf.push('\t'),
-                "br" | "cr" if in_para => para_buf.push('\n'),
+                "tab" if in_para => {
+                    push_para_char(&out, row_chars, &cell_buf, &mut para_buf, '\t')?;
+                }
+                "br" | "cr" if in_para => {
+                    push_para_char(&out, row_chars, &cell_buf, &mut para_buf, '\n')?;
+                }
                 _ => {}
             },
             Ok(Event::Text(e)) if in_text => {
-                para_buf.push_str(e.as_ref());
+                push_para_str(&out, row_chars, &cell_buf, &mut para_buf, e.as_ref())?;
             }
-            Ok(Event::GeneralRef(e)) if in_text => push_general_ref(&mut para_buf, &e),
+            Ok(Event::GeneralRef(e)) if in_text => {
+                if let Some(ch) = resolve_general_ref(&e) {
+                    push_para_char(&out, row_chars, &cell_buf, &mut para_buf, ch)?;
+                }
+            }
             Ok(Event::End(e)) => match e.local_name().as_ref() {
                 "t" => in_text = false,
                 "p" if in_para => {
                     in_para = false;
-                    let trimmed = para_buf.trim();
-                    if !trimmed.is_empty() {
-                        if in_cell {
-                            if !cell_buf.is_empty() {
-                                cell_buf.push(' ');
+                    {
+                        let trimmed = para_buf.trim();
+                        if !trimmed.is_empty() {
+                            if in_cell {
+                                if !cell_buf.is_empty() {
+                                    cell_buf.push(' ');
+                                }
+                                cell_buf.push_str(trimmed);
+                            } else if let Some(lvl) = heading_lvl {
+                                for _ in 0..lvl {
+                                    out.push('#');
+                                }
+                                out.push(' ');
+                                out.push_str(trimmed);
+                                out.push('\n');
+                            } else {
+                                out.push_str(trimmed);
+                                out.push('\n');
                             }
-                            cell_buf.push_str(trimmed);
-                        } else if let Some(lvl) = heading_lvl {
-                            for _ in 0..lvl {
-                                out.push('#');
-                            }
-                            out.push(' ');
-                            out.push_str(trimmed);
-                            out.push('\n');
-                        } else {
-                            out.push_str(trimmed);
-                            out.push('\n');
                         }
                     }
-                    if out.len() > MAX_CHARS {
-                        bail!("extracted text limit exceeded");
-                    }
+                    para_buf.clear();
+                    ensure_text_budget(&out, row_chars, &cell_buf, &para_buf, 0)?;
                 }
                 "tc" if in_table == 1 && in_cell => {
                     in_cell = false;
-                    row_cells.push(cell_buf.trim().to_string());
+                    let cell = cell_buf.trim().to_string();
+                    cell_buf.clear();
+                    if !row_cells.is_empty() {
+                        row_chars = row_chars.saturating_add(3);
+                    }
+                    row_chars = row_chars.saturating_add(cell.len());
+                    row_cells.push(cell);
+                    ensure_text_budget(&out, row_chars, &cell_buf, &para_buf, 0)?;
                 }
                 "tr" if in_table == 1 && in_row => {
                     in_row = false;
                     if row_cells.iter().any(|c| !c.is_empty()) {
                         out.push_str(&row_cells.join(" | "));
                         out.push('\n');
-                        if out.len() > MAX_CHARS {
-                            bail!("extracted text limit exceeded");
-                        }
                     }
+                    row_cells.clear();
+                    row_chars = 0;
+                    ensure_text_budget(&out, row_chars, &cell_buf, &para_buf, 0)?;
                 }
                 "tbl" => in_table = in_table.saturating_sub(1),
                 _ => {}
@@ -281,6 +348,7 @@ fn parse_pptx_xml(xml: &str, emit_headings: bool) -> Result<String> {
     let mut para_buf = String::new();
     let mut cell_buf = String::new();
     let mut row_cells: Vec<String> = Vec::new();
+    let mut row_chars: usize = 0;
 
     loop {
         match reader.read_event() {
@@ -303,6 +371,7 @@ fn parse_pptx_xml(xml: &str, emit_headings: bool) -> Result<String> {
                 "tr" if in_table == 1 => {
                     in_row = true;
                     row_cells.clear();
+                    row_chars = 0;
                 }
                 "tc" if in_table == 1 && in_row => {
                     in_cell = true;
@@ -313,7 +382,9 @@ fn parse_pptx_xml(xml: &str, emit_headings: bool) -> Result<String> {
                     para_buf.clear();
                 }
                 "t" if in_para => in_text = true,
-                "br" if in_para => para_buf.push('\n'),
+                "br" if in_para => {
+                    push_para_char(&out, row_chars, &cell_buf, &mut para_buf, '\n')?;
+                }
                 _ => {}
             },
             Ok(Event::Empty(e)) => match e.local_name().as_ref() {
@@ -326,54 +397,68 @@ fn parse_pptx_xml(xml: &str, emit_headings: bool) -> Result<String> {
                         };
                     }
                 }
-                "br" if in_para => para_buf.push('\n'),
+                "br" if in_para => {
+                    push_para_char(&out, row_chars, &cell_buf, &mut para_buf, '\n')?;
+                }
                 _ => {}
             },
             Ok(Event::Text(e)) if in_text => {
-                para_buf.push_str(e.as_ref());
+                push_para_str(&out, row_chars, &cell_buf, &mut para_buf, e.as_ref())?;
             }
-            Ok(Event::GeneralRef(e)) if in_text => push_general_ref(&mut para_buf, &e),
+            Ok(Event::GeneralRef(e)) if in_text => {
+                if let Some(ch) = resolve_general_ref(&e) {
+                    push_para_char(&out, row_chars, &cell_buf, &mut para_buf, ch)?;
+                }
+            }
             Ok(Event::End(e)) => match e.local_name().as_ref() {
                 "t" => in_text = false,
                 "p" if in_para => {
                     in_para = false;
-                    let trimmed = para_buf.trim();
-                    if !trimmed.is_empty() {
-                        if in_cell {
-                            if !cell_buf.is_empty() {
-                                cell_buf.push(' ');
+                    {
+                        let trimmed = para_buf.trim();
+                        if !trimmed.is_empty() {
+                            if in_cell {
+                                if !cell_buf.is_empty() {
+                                    cell_buf.push(' ');
+                                }
+                                cell_buf.push_str(trimmed);
+                            } else if !shape_emitted_heading && let Some(lvl) = shape_heading_lvl {
+                                shape_emitted_heading = true;
+                                for _ in 0..lvl {
+                                    out.push('#');
+                                }
+                                out.push(' ');
+                                out.push_str(trimmed);
+                                out.push('\n');
+                            } else {
+                                out.push_str(trimmed);
+                                out.push('\n');
                             }
-                            cell_buf.push_str(trimmed);
-                        } else if !shape_emitted_heading && let Some(lvl) = shape_heading_lvl {
-                            shape_emitted_heading = true;
-                            for _ in 0..lvl {
-                                out.push('#');
-                            }
-                            out.push(' ');
-                            out.push_str(trimmed);
-                            out.push('\n');
-                        } else {
-                            out.push_str(trimmed);
-                            out.push('\n');
                         }
                     }
-                    if out.len() > MAX_CHARS {
-                        bail!("extracted text limit exceeded");
-                    }
+                    para_buf.clear();
+                    ensure_text_budget(&out, row_chars, &cell_buf, &para_buf, 0)?;
                 }
                 "tc" if in_table == 1 && in_cell => {
                     in_cell = false;
-                    row_cells.push(cell_buf.trim().to_string());
+                    let cell = cell_buf.trim().to_string();
+                    cell_buf.clear();
+                    if !row_cells.is_empty() {
+                        row_chars = row_chars.saturating_add(3);
+                    }
+                    row_chars = row_chars.saturating_add(cell.len());
+                    row_cells.push(cell);
+                    ensure_text_budget(&out, row_chars, &cell_buf, &para_buf, 0)?;
                 }
                 "tr" if in_table == 1 && in_row => {
                     in_row = false;
                     if row_cells.iter().any(|c| !c.is_empty()) {
                         out.push_str(&row_cells.join(" | "));
                         out.push('\n');
-                        if out.len() > MAX_CHARS {
-                            bail!("extracted text limit exceeded");
-                        }
                     }
+                    row_cells.clear();
+                    row_chars = 0;
+                    ensure_text_budget(&out, row_chars, &cell_buf, &para_buf, 0)?;
                 }
                 "tbl" => in_table = in_table.saturating_sub(1),
                 "sp" => {
@@ -409,7 +494,80 @@ fn format_cell(cell: &Data) -> String {
     }
 }
 
+fn is_zip_magic(bytes: &[u8]) -> bool {
+    matches!(
+        bytes.get(..4),
+        Some(b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08")
+    )
+}
+
+fn validate_spreadsheet_zip(bytes: &[u8]) -> Result<()> {
+    let mut archive = if is_zip_magic(bytes) {
+        ZipArchive::new(Cursor::new(bytes)).context("opening spreadsheet zip")?
+    } else if let Ok(archive) = ZipArchive::new(Cursor::new(bytes)) {
+        archive
+    } else {
+        return Ok(());
+    };
+    validate_zip_bounds(&mut archive)
+}
+
+fn validate_zip_bounds(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<()> {
+    let entry_count = archive.len();
+    if entry_count > MAX_ZIP_ENTRIES {
+        bail!("spreadsheet zip exceeds {MAX_ZIP_ENTRIES} entries");
+    }
+
+    // Pass 1: fail closed on declared header sizes before decompressing any bytes.
+    let mut declared_total: u64 = 0;
+    for i in 0..entry_count {
+        let entry = archive
+            .by_index(i)
+            .with_context(|| format!("inspecting spreadsheet zip entry #{i}"))?;
+        let label = entry
+            .name()
+            .map(std::borrow::Cow::into_owned)
+            .unwrap_or_else(|_| format!("#{i}"));
+        let declared = entry.size();
+        if declared > MAX_XML_BYTES {
+            bail!("spreadsheet zip entry {label} exceeds size limit");
+        }
+        declared_total = declared_total.saturating_add(declared);
+        if declared_total > MAX_ZIP_TOTAL_BYTES {
+            bail!("spreadsheet zip total decompressed size exceeds limit");
+        }
+    }
+
+    // Pass 2: verify actual decompressed stream lengths via bounded sink copy so
+    // forged ZIP headers cannot bypass the per-entry or cumulative limits.
+    let mut actual_total: u64 = 0;
+    for i in 0..entry_count {
+        let entry = archive
+            .by_index(i)
+            .with_context(|| format!("reading spreadsheet zip entry #{i}"))?;
+        let label = entry
+            .name()
+            .map(std::borrow::Cow::into_owned)
+            .unwrap_or_else(|_| format!("#{i}"));
+        let remaining_total = MAX_ZIP_TOTAL_BYTES - actual_total;
+        let entry_limit = MAX_XML_BYTES.min(remaining_total);
+        let mut limited = entry.take(entry_limit.saturating_add(1));
+        let written = std::io::copy(&mut limited, &mut std::io::sink())
+            .with_context(|| format!("decompressing spreadsheet zip entry {label}"))?;
+        if written > MAX_XML_BYTES {
+            bail!("spreadsheet zip entry {label} exceeded decompressed size limit");
+        }
+        actual_total = actual_total.saturating_add(written);
+        if actual_total > MAX_ZIP_TOTAL_BYTES {
+            bail!("spreadsheet zip total decompressed size exceeded limit");
+        }
+    }
+
+    Ok(())
+}
+
 fn extract_spreadsheet(bytes: &[u8]) -> Result<Vec<Page>> {
+    validate_spreadsheet_zip(bytes)?;
     let mut workbook =
         open_workbook_auto_from_rs(Cursor::new(bytes)).context("opening spreadsheet workbook")?;
     let names = workbook.sheet_names();
@@ -552,7 +710,7 @@ mod tests {
         ])
     }
 
-    pub(crate) fn sample_xlsx_bytes() -> Vec<u8> {
+    fn sample_xlsx_entries() -> Vec<(&'static str, &'static str)> {
         let content_types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
@@ -599,7 +757,7 @@ mod tests {
     <row r="1"><c r="A1" t="s"><v>3</v></c><c r="B1"><v>42</v></c></row>
   </sheetData>
 </worksheet>"#;
-        build_zip(&[
+        vec![
             ("[Content_Types].xml", content_types),
             ("_rels/.rels", root_rels),
             ("xl/_rels/workbook.xml.rels", wb_rels),
@@ -607,7 +765,11 @@ mod tests {
             ("xl/sharedStrings.xml", shared),
             ("xl/worksheets/sheet1.xml", sheet1),
             ("xl/worksheets/sheet2.xml", sheet2),
-        ])
+        ]
+    }
+
+    pub(crate) fn sample_xlsx_bytes() -> Vec<u8> {
+        build_zip(&sample_xlsx_entries())
     }
 
     #[test]
@@ -730,5 +892,320 @@ mod tests {
         assert!(is_office_ext("Xlsx"));
         let ex = crate::extract::extract(&sample_docx_bytes(), "DOCX").unwrap();
         assert_eq!(ex.status, "indexed");
+    }
+
+    fn write_spaces(writer: &mut impl Write, count: usize) {
+        let chunk = [b' '; 64_000];
+        let mut remaining = count;
+        while remaining > 0 {
+            let n = remaining.min(chunk.len());
+            writer.write_all(&chunk[..n]).unwrap();
+            remaining -= n;
+        }
+    }
+
+    fn build_xlsx_with_extra_entries(
+        replace_sheet1_comment: usize,
+        extra_space_entries: &[(&str, usize)],
+    ) -> Vec<u8> {
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            let opts =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            for (name, content) in sample_xlsx_entries() {
+                zw.start_file(name, opts).unwrap();
+                if name == "xl/worksheets/sheet1.xml" && replace_sheet1_comment > 0 {
+                    zw.write_all(
+                        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <!--"#,
+                    )
+                    .unwrap();
+                    write_spaces(&mut zw, replace_sheet1_comment);
+                    zw.write_all(
+                        br#"-->
+  <sheetData>
+    <row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>
+    <row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>0.995</v></c></row>
+  </sheetData>
+</worksheet>"#,
+                    )
+                    .unwrap();
+                } else {
+                    zw.write_all(content.as_bytes()).unwrap();
+                }
+            }
+            for (name, spaces) in extra_space_entries {
+                zw.start_file(*name, opts).unwrap();
+                write_spaces(&mut zw, *spaces);
+            }
+            zw.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    fn sample_ods_bytes(extra_comment_bytes: usize) -> Vec<u8> {
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            let stored =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("mimetype", stored).unwrap();
+            zw.write_all(b"application/vnd.oasis.opendocument.spreadsheet")
+                .unwrap();
+
+            let deflated =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            let manifest = r#"<?xml version="1.0" encoding="UTF-8"?>
+<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0">
+  <manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.spreadsheet"/>
+  <manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>
+</manifest:manifest>"#;
+            zw.start_file("META-INF/manifest.xml", deflated).unwrap();
+            zw.write_all(manifest.as_bytes()).unwrap();
+
+            zw.start_file("content.xml", deflated).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+  <office:body><office:spreadsheet>
+    <table:table table:name="Feuille1">
+      <table:table-row><table:table-cell office:value-type="string"><text:p>ok</text:p></table:table-cell></table:table-row>
+    </table:table>"#,
+            )
+            .unwrap();
+            if extra_comment_bytes > 0 {
+                zw.write_all(b"<!--").unwrap();
+                write_spaces(&mut zw, extra_comment_bytes);
+                zw.write_all(b"-->").unwrap();
+            }
+            zw.write_all(b"</office:spreadsheet></office:body></office:document-content>")
+                .unwrap();
+            zw.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    fn forge_zip_entry_uncompressed_size(
+        zip_bytes: &mut [u8],
+        target_name: &[u8],
+        forged_size: u32,
+    ) {
+        let forged = forged_size.to_le_bytes();
+        let mut lfh_patched = 0usize;
+        let mut cdh_patched = 0usize;
+        let mut i = 0usize;
+        while i + 4 <= zip_bytes.len() {
+            if &zip_bytes[i..i + 4] == b"PK\x03\x04" && i + 30 <= zip_bytes.len() {
+                let name_len = u16::from_le_bytes([zip_bytes[i + 26], zip_bytes[i + 27]]) as usize;
+                if i + 30 + name_len <= zip_bytes.len()
+                    && &zip_bytes[i + 30..i + 30 + name_len] == target_name
+                {
+                    zip_bytes[i + 22..i + 26].copy_from_slice(&forged);
+                    lfh_patched += 1;
+                }
+            } else if &zip_bytes[i..i + 4] == b"PK\x01\x02" && i + 46 <= zip_bytes.len() {
+                let name_len = u16::from_le_bytes([zip_bytes[i + 28], zip_bytes[i + 29]]) as usize;
+                if i + 46 + name_len <= zip_bytes.len()
+                    && &zip_bytes[i + 46..i + 46 + name_len] == target_name
+                {
+                    zip_bytes[i + 24..i + 28].copy_from_slice(&forged);
+                    cdh_patched += 1;
+                }
+            }
+            i += 1;
+        }
+        assert_eq!(lfh_patched, 1, "expected exactly 1 LFH for entry");
+        assert_eq!(cdh_patched, 1, "expected exactly 1 CDH for entry");
+    }
+
+    #[test]
+    fn xlsx_zip_bomb_entry_exceeding_limit_is_rejected() {
+        let bytes = build_xlsx_with_extra_entries(MAX_XML_BYTES as usize + 64_000, &[]);
+        let err = extract_spreadsheet(&bytes).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("size limit"),
+            "expected size limit error, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn ods_zip_bomb_entry_exceeding_limit_is_rejected() {
+        let bytes = sample_ods_bytes(MAX_XML_BYTES as usize + 64_000);
+        let err = extract_spreadsheet(&bytes).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("size limit"),
+            "expected size limit error, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn xlsx_zip_bomb_total_decompressed_size_is_rejected() {
+        let extras = [
+            ("xl/pad0.xml", 14_000_000usize),
+            ("xl/pad1.xml", 14_000_000usize),
+            ("xl/pad2.xml", 14_000_000usize),
+            ("xl/pad3.xml", 14_000_000usize),
+            ("xl/pad4.xml", 14_000_000usize),
+        ];
+        let bytes = build_xlsx_with_extra_entries(0, &extras);
+        let err = extract_spreadsheet(&bytes).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("total decompressed size"),
+            "expected total decompressed size error, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn xlsx_zip_exceeding_entry_count_is_rejected() {
+        let names: Vec<String> = (0..1_001).map(|i| format!("xl/extra/e{i}")).collect();
+        let extras: Vec<(&str, usize)> = names.iter().map(|s| (s.as_str(), 0)).collect();
+        let bytes = build_xlsx_with_extra_entries(0, &extras);
+        let err = extract_spreadsheet(&bytes).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("entries"),
+            "expected entry count error, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn xlsx_zip_bomb_forged_header_size_is_rejected() {
+        let mut bytes =
+            build_xlsx_with_extra_entries(0, &[("xl/pad.xml", MAX_XML_BYTES as usize + 64_000)]);
+        forge_zip_entry_uncompressed_size(&mut bytes, b"xl/pad.xml", 16);
+        assert_eq!(
+            ZipArchive::new(Cursor::new(&bytes))
+                .unwrap()
+                .by_name("xl/pad.xml")
+                .unwrap()
+                .size(),
+            16
+        );
+        let err = extract_spreadsheet(&bytes).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("exceeded decompressed size limit")
+                || msg.contains("File is larger than its declared uncompressed size"),
+            "expected decompressed size mismatch or cap error, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn xlsx_zip_bomb_with_prepended_bytes_is_rejected() {
+        let bomb = build_xlsx_with_extra_entries(MAX_XML_BYTES as usize + 64_000, &[]);
+        let mut bytes = b"JUNK".to_vec();
+        bytes.extend_from_slice(&bomb);
+        let err = extract_spreadsheet(&bytes).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("size limit"),
+            "expected size limit error, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn docx_oversized_single_paragraph_fails_before_end_tag() {
+        let text = "a".repeat(MAX_CHARS + 1);
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{text}</w:t></w:r>"#
+        );
+        let err = parse_docx_xml(&xml).unwrap_err();
+        assert!(
+            err.to_string().contains("extracted text limit exceeded"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn docx_oversized_paragraph_via_entities_and_breaks_fails_before_end_tag() {
+        let text = "a".repeat(MAX_CHARS - 1);
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{text}&amp;</w:t></w:r><w:tab/>"#
+        );
+        let err = parse_docx_xml(&xml).unwrap_err();
+        assert!(
+            err.to_string().contains("extracted text limit exceeded"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn docx_oversized_table_cell_fails_before_cell_end() {
+        let p1 = "a".repeat(600_000);
+        let p2 = "b".repeat(500_000);
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl><w:tr><w:tc><w:p><w:r><w:t>{p1}</w:t></w:r></w:p><w:p><w:r><w:t>{p2}</w:t></w:r>"#
+        );
+        let err = parse_docx_xml(&xml).unwrap_err();
+        assert!(
+            err.to_string().contains("extracted text limit exceeded"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn pptx_oversized_single_paragraph_fails_before_end_tag() {
+        let text = "a".repeat(MAX_CHARS + 1);
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>{text}</a:t></a:r>"#
+        );
+        let err = parse_pptx_xml(&xml, true).unwrap_err();
+        assert!(
+            err.to_string().contains("extracted text limit exceeded"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn pptx_oversized_table_cell_fails_before_cell_end() {
+        let p1 = "a".repeat(600_000);
+        let p2 = "b".repeat(500_000);
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:graphicFrame><a:graphic><a:graphicData><a:tbl><a:tr><a:tc><a:txBody><a:p><a:r><a:t>{p1}</a:t></a:r></a:p><a:p><a:r><a:t>{p2}</a:t></a:r>"#
+        );
+        let err = parse_pptx_xml(&xml, true).unwrap_err();
+        assert!(
+            err.to_string().contains("extracted text limit exceeded"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_spreadsheet_zip_ignores_non_zip_legacy_xls_bytes() {
+        validate_spreadsheet_zip(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1legacy-xls-stub").unwrap();
+        let err = extract_spreadsheet(b"not a spreadsheet").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("opening spreadsheet workbook"),
+            "unexpected error: {err:#}"
+        );
+        let ods_pages = extract_spreadsheet(&sample_ods_bytes(0)).unwrap();
+        assert_eq!(ods_pages.len(), 1);
+        assert!(ods_pages[0].text.contains("# Feuille1"));
+        assert!(ods_pages[0].text.contains("ok"));
+    }
+
+    #[test]
+    fn docx_and_pptx_do_not_double_count_cleared_buffers() {
+        let cell_text = "c".repeat(400_000);
+        let para_text = "p".repeat(400_000);
+
+        let docx_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl><w:tr><w:tc><w:p><w:r><w:t>{cell_text}</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:r><w:t>{para_text}</w:t></w:r></w:p></w:body></w:document>"#
+        );
+        let docx_out = parse_docx_xml(&docx_xml).unwrap();
+        assert!(docx_out.contains(&cell_text));
+        assert!(docx_out.contains(&para_text));
+
+        let pptx_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:graphicFrame><a:graphic><a:graphicData><a:tbl><a:tr><a:tc><a:txBody><a:p><a:r><a:t>{cell_text}</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame><p:sp><p:txBody><a:p><a:r><a:t>{para_text}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+        );
+        let pptx_out = parse_pptx_xml(&pptx_xml, true).unwrap();
+        assert!(pptx_out.contains(&cell_text));
+        assert!(pptx_out.contains(&para_text));
     }
 }
