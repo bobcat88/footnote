@@ -497,6 +497,10 @@ fn enqueue(state: &Path, dbs: impl IntoIterator<Item = (usize, PathBuf)>) -> Res
     })
 }
 
+fn read_queue(state: &Path) -> Vec<(usize, PathBuf)> {
+    with_queue(state, |q| q.clone()).unwrap_or_default()
+}
+
 /// The next library to embed: most-imported first, then the fewest chunks.
 fn pick(q: &[(usize, PathBuf)], size: impl Fn(&Path) -> i64) -> Option<PathBuf> {
     q.iter()
@@ -504,30 +508,40 @@ fn pick(q: &[(usize, PathBuf)], size: impl Fn(&Path) -> i64) -> Option<PathBuf> 
         .map(|e| e.1.clone())
 }
 
-/// The embedding queue in the exact order `pick` will drain it.
-fn ordered_queue(state: &Path) -> Vec<PathBuf> {
-    let mut items = with_queue(state, |q| {
-        q.iter()
-            .map(|(rank, db)| (*rank, chunk_count(db), db.clone()))
-            .collect::<Vec<_>>()
-    })
-    .unwrap_or_default();
+/// Open `db` once to read both total chunks (for queue sort) and remaining unembedded chunks (for ETA).
+fn queue_counts(db: &Path) -> (i64, u64) {
+    let Ok(c) = crate::app::open(db, false) else {
+        return (0, 0);
+    };
+    c.query_row(
+        "SELECT \
+            (SELECT count(*) FROM chunks), \
+            (SELECT count(*) FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed'), \
+            (SELECT coalesce(max(n),0) FROM (SELECT count(*) n FROM embeddings WHERE kind='chunk' GROUP BY model))",
+        [],
+        |r| {
+            let total: i64 = r.get(0)?;
+            let indexed: i64 = r.get(1)?;
+            let embedded: i64 = r.get(2)?;
+            Ok((total, (indexed - embedded).max(0) as u64))
+        },
+    )
+    .unwrap_or((0, 0))
+}
+
+fn ordered_queue_with(state: &Path, size: impl Fn(&Path) -> i64) -> Vec<PathBuf> {
+    let q = read_queue(state);
+    let mut items: Vec<(usize, i64, PathBuf)> = q
+        .into_iter()
+        .map(|(rank, db)| (rank, size(&db), db))
+        .collect();
     items.sort_by_key(|(rank, chunks, _)| (std::cmp::Reverse(*rank), *chunks));
     items.into_iter().map(|(_, _, db)| db).collect()
 }
 
-fn unembedded_chunks(db: &Path) -> u64 {
-    let Ok(c) = crate::app::open(db, false) else {
-        return 0;
-    };
-    let n = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
-    let chunks = n(
-        "SELECT count(*) FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed'",
-    );
-    let embedded = n(
-        "SELECT coalesce(max(n),0) FROM (SELECT count(*) n FROM embeddings WHERE kind='chunk' GROUP BY model)",
-    );
-    (chunks - embedded).max(0) as u64
+/// The embedding queue in the exact order `pick` will drain it, releasing the queue lock before SQLite opens.
+fn ordered_queue(state: &Path) -> Vec<PathBuf> {
+    ordered_queue_with(state, chunk_count)
 }
 
 fn format_eta(secs: u64) -> String {
@@ -589,6 +603,14 @@ fn measured_rate(jobs: &[Value]) -> Option<f64> {
 
 /// Add measured `chunks_per_sec`, ETA, and `embed_queue` positions/ETAs to `footnote jobs` output.
 pub fn attach_embed_queue(state: &Path, jobs_out: &mut Value) {
+    attach_embed_queue_with(state, jobs_out, queue_counts);
+}
+
+fn attach_embed_queue_with(
+    state: &Path,
+    jobs_out: &mut Value,
+    counts: impl Fn(&Path) -> (i64, u64),
+) {
     let rate = jobs_out["jobs"].as_array().and_then(|j| measured_rate(j));
     let mut running_dbs = Vec::new();
     let mut running_remaining = 0u64;
@@ -614,18 +636,22 @@ pub fn attach_embed_queue(state: &Path, jobs_out: &mut Value) {
             }
         }
     }
-    let waiting: Vec<PathBuf> = ordered_queue(state)
+    let mut waiting: Vec<(usize, i64, u64, PathBuf)> = read_queue(state)
         .into_iter()
-        .filter(|db| !running_dbs.iter().any(|r| r == db))
+        .filter(|(_, db)| !running_dbs.iter().any(|r| r == db))
+        .map(|(rank, db)| {
+            let (total, unembedded) = counts(&db);
+            (rank, total, unembedded, db)
+        })
         .collect();
+    waiting.sort_by_key(|(rank, total, _, _)| (std::cmp::Reverse(*rank), *total));
     let queue_total = waiting.len();
     let mut cum_chunks = running_remaining;
     let queue_rows: Vec<Value> = waiting
         .into_iter()
         .enumerate()
-        .map(|(i, db)| {
+        .map(|(i, (_, _, chunks, db))| {
             let pos = i + 1;
-            let chunks = unembedded_chunks(&db);
             cum_chunks += chunks;
             let (site, version) = site_version(state, &db);
             let mut row = json!({
@@ -737,7 +763,7 @@ pub fn embed(state: &Path, dbs: &[PathBuf], models: &[PathBuf]) -> Result<Value>
             Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
         }
         let mut paused = false;
-        while let Some(db) = with_queue(state, |q| pick(q, chunk_count))? {
+        while let Some(db) = pick(&read_queue(state), chunk_count) {
             if is_paused(state) {
                 paused = true;
                 break;
@@ -1721,5 +1747,88 @@ mod tests {
         assert!(!v2.exists());
         assert!(ordered_queue(state).is_empty());
         assert!(remove(state, "demo", None).is_err());
+    }
+
+    #[test]
+    fn ordered_queue_releases_lock_before_db_inspect_and_attach_opens_each_waiting_db_once() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let alpha = root(state).join("alpha").join("latest.db");
+        let beta = root(state).join("beta").join("latest.db");
+        let gamma = root(state).join("gamma").join("latest.db");
+        make_corpus_with_chunks(&alpha, "alpha docs", 5);
+        make_corpus_with_chunks(&beta, "beta docs", 20);
+        make_corpus_with_chunks(&gamma, "gamma docs", 40);
+        enqueue(
+            state,
+            [(0, beta.clone()), (0, alpha.clone()), (0, gamma.clone())],
+        )
+        .unwrap();
+
+        let assert_queue_unlocked = || {
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(root(state).join("embed-queue"))
+                .unwrap();
+            assert!(
+                f.try_lock().is_ok(),
+                "embed-queue file lock must be released before inspecting SQLite DBs"
+            );
+        };
+
+        let ordered = ordered_queue_with(state, |db| {
+            assert_queue_unlocked();
+            chunk_count(db)
+        });
+        assert_eq!(ordered, vec![alpha.clone(), beta.clone(), gamma.clone()]);
+
+        let jobs_dir = state.join("jobs");
+        std::fs::create_dir_all(&jobs_dir).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        std::fs::write(
+            jobs_dir.join("run.json"),
+            json!({
+                "id": "job-gamma",
+                "kind": "docs.embed",
+                "label": gamma.to_string_lossy(),
+                "unit": "chunks",
+                "pid": std::process::id(),
+                "state": "running",
+                "done": 20,
+                "total": 40,
+                "started": now - 2000,
+                "updated": now,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let opens: std::cell::RefCell<std::collections::HashMap<PathBuf, usize>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+        let mut out = jobs::list(state).unwrap();
+        attach_embed_queue_with(state, &mut out, |db| {
+            assert_queue_unlocked();
+            *opens.borrow_mut().entry(db.to_path_buf()).or_insert(0) += 1;
+            queue_counts(db)
+        });
+
+        let counts_by_db = opens.into_inner();
+        assert_eq!(counts_by_db.get(&alpha).copied(), Some(1));
+        assert_eq!(counts_by_db.get(&beta).copied(), Some(1));
+        assert_eq!(
+            counts_by_db.get(&gamma),
+            None,
+            "actively running DB should not be opened at all"
+        );
+        let q = out["embed_queue"].as_array().unwrap();
+        assert_eq!(q.len(), 2);
+        assert_eq!(q[0]["site"], "alpha");
+        assert_eq!(q[0]["chunks"], 5);
+        assert_eq!(q[1]["site"], "beta");
+        assert_eq!(q[1]["chunks"], 20);
     }
 }

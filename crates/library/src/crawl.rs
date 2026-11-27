@@ -640,6 +640,14 @@ fn strip_html_comments_and_templates(html: &str) -> (String, Vec<String>) {
     let mut i = 0usize;
     let bytes = html.as_bytes();
     while i < bytes.len() {
+        let Some(lt_rel) = html[i..].find('<') else {
+            out.push_str(&html[i..]);
+            break;
+        };
+        if lt_rel > 0 {
+            out.push_str(&html[i..i + lt_rel]);
+            i += lt_rel;
+        }
         if html[i..].starts_with("<!--") {
             let body_start = i + 4;
             if let Some(end_rel) = html[body_start..].find("-->") {
@@ -657,10 +665,9 @@ fn strip_html_comments_and_templates(html: &str) -> (String, Vec<String>) {
             }
             continue;
         }
-        if bytes[i] == b'<'
-            && bytes
-                .get(i + 1..i + 9)
-                .is_some_and(|s| s.eq_ignore_ascii_case(b"template"))
+        if bytes
+            .get(i + 1..i + 9)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"template"))
             && bytes
                 .get(i + 9)
                 .is_none_or(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
@@ -705,9 +712,9 @@ fn strip_html_comments_and_templates(html: &str) -> (String, Vec<String>) {
             }
             continue;
         }
-        let ch = html[i..].chars().next().expect("valid utf-8 boundary");
-        out.push(ch);
-        i += ch.len_utf8();
+        let next_lt = html[i + 1..].find('<').map_or(bytes.len(), |r| i + 1 + r);
+        out.push_str(&html[i..next_lt]);
+        i = next_lt;
     }
     (out, hidden)
 }
@@ -811,8 +818,9 @@ fn is_hidden_inline_style(style: &str) -> bool {
     false
 }
 
-/// Remove HTML comments, `<template>`, `[hidden]`, `[aria-hidden="true"]`, and CSS-hidden elements before
-/// Markdown conversion, returning `(clean_html, extracted_hidden_segments)`.
+/// Remove HTML comments, `<template>`, `[hidden]`, `[aria-hidden="true"]`, and CSS-hidden elements, and
+/// isolate the page's main landmark (`main, [role=main]`) in one DOM parse, returning
+/// `(selected_clean_html, extracted_hidden_segments)`.
 fn strip_hidden_html(html: &str) -> (String, Vec<String>) {
     let (pre_cleaned, mut hidden) = strip_html_comments_and_templates(html);
     let doc = dom_query::Document::from(pre_cleaned.as_str());
@@ -850,7 +858,18 @@ fn strip_hidden_html(html: &str) -> (String, Vec<String>) {
             node.remove_from_parent();
         }
     }
-    (doc.html().to_string(), hidden)
+    let land = doc.select("main, [role=main]").first();
+    let source = if land.exists() {
+        let h = land.html().to_string();
+        if h.len() > 100 {
+            h
+        } else {
+            doc.html().to_string()
+        }
+    } else {
+        doc.html().to_string()
+    };
+    (source, hidden)
 }
 
 /// Strip HTML comments outside fenced code blocks in raw Markdown or `llms.txt`.
@@ -998,16 +1017,8 @@ fn quarantine_reason(visible: &str, hidden: &[String]) -> Option<&'static str> {
 /// `<pre>` code fences, and compact GFM tables). Not `article`: on Tailwind's pages the first one is a demo card.
 fn markdown_with_hidden(html: &str, _url: &Url) -> (String, Vec<String>) {
     let mut hidden = extract_unicode_tags(html);
-    let (clean_html, mut html_hidden) = strip_hidden_html(html);
+    let (source, mut html_hidden) = strip_hidden_html(html);
     hidden.append(&mut html_hidden);
-    let doc = dom_query::Document::from(clean_html.as_str());
-    let land = doc.select("main, [role=main]").first();
-    let source = if land.exists() {
-        let h = land.html().to_string();
-        if h.len() > 100 { h } else { clean_html }
-    } else {
-        clean_html
-    };
     let opts = html_to_markdown_rs::options::ConversionOptions {
         heading_style: html_to_markdown_rs::options::HeadingStyle::Atx,
         code_block_style: html_to_markdown_rs::options::CodeBlockStyle::Backticks,
@@ -1196,6 +1207,37 @@ pub fn crawl(out: &Path, o: &Options, progress: &mut dyn FnMut(u64, u64)) -> Res
                 .collect()
         });
         let mut wait = None;
+        struct PendingPage {
+            last: Url,
+            validators: Validators,
+            body: String,
+            kind: String,
+        }
+        struct ProcessedPage {
+            last: Url,
+            validators: Validators,
+            text: String,
+            discovered_links: Vec<Url>,
+            quarantine: Option<&'static str>,
+        }
+        let process_page = |p: PendingPage| -> ProcessedPage {
+            let (text, hidden, discovered_links) = if p.kind.contains("html") {
+                let (md, hidden) = markdown_with_hidden(&p.body, &p.last);
+                (md, hidden, links(&p.body, &p.last))
+            } else {
+                let (md, hidden) = sanitize_raw_markdown(&p.body);
+                (md, hidden, Vec::new())
+            };
+            let quarantine = quarantine_reason(&text, &hidden);
+            ProcessedPage {
+                last: p.last,
+                validators: p.validators,
+                text,
+                discovered_links,
+                quarantine,
+            }
+        };
+        let mut to_process = Vec::new();
         for (u, f) in batch.into_iter().zip(fetched) {
             let (body, last, kind, validators) = match f {
                 Fetch::Page(body, last, kind, v) => (body, last, kind, v),
@@ -1211,34 +1253,50 @@ pub fn crawl(out: &Path, o: &Options, progress: &mut dyn FnMut(u64, u64)) -> Res
                     continue;
                 }
             };
-            if pages >= o.max_pages {
-                break;
-            }
             let last = normalize(last);
             if last != u && (!in_scope(&last, &start, &o.exclude) || !seen.insert(last.to_string()))
             {
                 continue; // a redirect out of scope or to a page already taken
             }
-            let (text, hidden, discovered_links) = if kind.contains("html") {
-                let (md, hidden) = markdown_with_hidden(&body, &last);
-                (md, hidden, links(&body, &last))
-            } else if kind.contains("markdown") || kind.contains("text/plain") {
-                let (md, hidden) = sanitize_raw_markdown(&body);
-                (md, hidden, Vec::new())
-            } else {
+            if !kind.contains("html") && !kind.contains("markdown") && !kind.contains("text/plain")
+            {
                 continue;
-            };
-            if let Some(reason) = quarantine_reason(&text, &hidden) {
+            }
+            to_process.push(PendingPage {
+                last,
+                validators,
+                body,
+                kind,
+            });
+        }
+        let processed: Vec<ProcessedPage> = if to_process.len() <= 1 {
+            to_process.into_iter().map(process_page).collect()
+        } else {
+            thread::scope(|s| {
+                let jobs: Vec<_> = to_process
+                    .into_iter()
+                    .map(|p| s.spawn(move || process_page(p)))
+                    .collect();
+                jobs.into_iter()
+                    .map(|j| j.join().expect("crawl page processor panicked"))
+                    .collect()
+            })
+        };
+        for item in processed {
+            if pages >= o.max_pages {
+                break;
+            }
+            if let Some(reason) = item.quarantine {
                 quarantined.push(QuarantinedPage {
-                    url: last.as_str().to_string(),
-                    sha256: validators.hash.clone(),
-                    fetched_at: validators.fetched_at,
+                    url: item.last.as_str().to_string(),
+                    sha256: item.validators.hash.clone(),
+                    fetched_at: item.validators.fetched_at,
                     reason: reason.to_string(),
                 });
                 skipped += 1;
                 continue;
             }
-            for l in discovered_links {
+            for l in item.discovered_links {
                 // a link to a page the sitemap lists is queued again, so it is fetched early
                 if in_scope(&l, &start, &o.exclude)
                     && !taken.contains(l.as_str())
@@ -1248,28 +1306,28 @@ pub fn crawl(out: &Path, o: &Options, progress: &mut dyn FnMut(u64, u64)) -> Res
                     linked.push_back(l);
                 }
             }
-            if text.trim().len() < 50 {
+            if item.text.trim().len() < 50 {
                 skipped += 1; // empty main content: probably rendered by JavaScript
                 empty_pages += 1;
                 continue;
             }
-            if !written.insert(page_key(&last)) {
+            if !written.insert(page_key(&item.last)) {
                 continue; // the same page in another form (Markdown and HTML both listed)
             }
             pages += 1;
-            bytes += text.len() as u64;
+            bytes += item.text.len() as u64;
             let file = format!("{pages}.md");
-            fs::write(out.join(&file), &text)?;
+            fs::write(out.join(&file), &item.text)?;
             meta.insert(
                 file.clone(),
                 json!({
-                    "url": last.as_str(),
-                    "sha256": validators.hash,
-                    "fetched_at": validators.fetched_at,
-                    "validators": validators,
+                    "url": item.last.as_str(),
+                    "sha256": item.validators.hash,
+                    "fetched_at": item.validators.fetched_at,
+                    "validators": item.validators,
                 }),
             );
-            urls.insert(file, json!(page_url(&last)));
+            urls.insert(file, json!(page_url(&item.last)));
             progress(pages as u64, bytes);
         }
         if let Some(w) = wait {
@@ -2537,5 +2595,79 @@ mod tests {
         assert!(abort_res.is_empty());
         assert_eq!(always_hits.load(Ordering::SeqCst), 3);
         assert!(t_abort.elapsed() >= Duration::from_millis(2500));
+    }
+
+    #[test]
+    fn strip_comments_templates_slices_utf8_and_parallel_batch_crawl_is_deterministic() {
+        let html = "<h1>Héllo < 2</h1><!-- hidden-1 --><p>Café</p><template data-x=\"1\">outer<template>inner</template>tail</template><span>done</span><!-- unclosed";
+        let (stripped, hidden) = strip_html_comments_and_templates(html);
+        assert_eq!(stripped, "<h1>Héllo < 2</h1><p>Café</p><span>done</span>");
+        assert_eq!(
+            hidden,
+            vec![
+                "hidden-1",
+                "outer<template>inner</template>tail",
+                "unclosed"
+            ]
+        );
+
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let filler =
+            "Documentation prose explaining deterministic parallel batch conversion. ".repeat(3);
+        thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let mut buf = [0u8; 2048];
+                let n = c.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let reply = match path.as_str() {
+                    "/docs/" => {
+                        let body = format!(
+                            "<html><body><main><h1>Home</h1><p>{filler}</p>\
+                             <a href=\"/docs/a\">a</a> <a href=\"/docs/b\">b</a> \
+                             <a href=\"/docs/c\">c</a> <a href=\"/docs/d\">d</a></main></body></html>"
+                        );
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    "/docs/a" | "/docs/b" | "/docs/c" | "/docs/d" => {
+                        let body = format!(
+                            "<html><body><main><h1>Page {path}</h1><p>{filler}</p></main><footer>footer ignored</footer></body></html>"
+                        );
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string(),
+                };
+                let _ = c.write_all(reply.as_bytes());
+            }
+        });
+
+        let out = std::env::temp_dir().join(format!("footnote-crawl-par-{port}"));
+        let start = format!("http://127.0.0.1:{port}/docs/");
+        let o = Options {
+            start: &start,
+            max_pages: 4,
+            exclude: None,
+            concurrency: 4,
+            pin_host: true,
+            allowed_hosts: None,
+        };
+        let res = crawl(&out, &o, &mut |_, _| {}).unwrap();
+        assert_eq!(res["pages"], 4, "{res}");
+        let urls: Value =
+            serde_json::from_slice(&fs::read(out.join("urls.json")).unwrap()).unwrap();
+        assert_eq!(urls["1.md"], start);
+        assert_eq!(urls["2.md"], format!("http://127.0.0.1:{port}/docs/a"));
+        assert_eq!(urls["3.md"], format!("http://127.0.0.1:{port}/docs/b"));
+        assert_eq!(urls["4.md"], format!("http://127.0.0.1:{port}/docs/c"));
+        let _ = fs::remove_dir_all(&out);
     }
 }
