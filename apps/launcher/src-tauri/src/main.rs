@@ -75,14 +75,14 @@ fn allowed(args: &[String]) -> bool {
         ["docs", "auto", "--yes" | "--no", project] => plain(project),
         ["docs", "remove", site] => plain(site),
         ["docs", "remove", site, "--version", version] => plain(site) && plain(version),
-        ["code", name, "--root", _] => !name.starts_with('-'),
+        ["code", name, "--root", root] => !name.starts_with('-') && local_path(root),
         ["activity" | "usage" | "gain", "--days", d] => d.parse::<u16>().is_ok(),
         ["usage", "--days", d, "--sync-prices"] => d.parse::<u16>().is_ok(),
-        ["code-map", "--root", _] => true,
+        ["code-map", "--root", root] => local_path(root),
         // Parser graph of one project (no `--deep`, so no project code runs). The engine refuses a missing folder.
         ["code-index", root] => plain(root),
         // The impact radius before a change: a read, like `code`.
-        ["code-impact", name, "--root", _] => !name.starts_with('-'),
+        ["code-impact", name, "--root", root] => !name.starts_with('-') && local_path(root),
         // The query follows `--`, so text starting with a dash is never read as an option.
         ["find", "--", q] => !q.trim().is_empty() && q.chars().count() <= 500,
         // One model by its catalogue name; the engine refuses names it does not know.
@@ -174,10 +174,11 @@ fn allowed(args: &[String]) -> bool {
             "--project",
             project,
         ] => plain(name) && plain(project),
-        ["code-map", "--root", _, "--depth", d] => d.parse::<u8>().is_ok(),
+        ["code-map", "--root", root, "--depth", d] => local_path(root) && d.parse::<u8>().is_ok(),
         // One block's files (#504): a folder path from the map, nothing else.
-        ["code-map", "--root", _, "--block", b] => {
-            plain(b)
+        ["code-map", "--root", root, "--block", b] => {
+            local_path(root)
+                && plain(b)
                 && b.chars()
                     .all(|c| c.is_alphanumeric() || "/\\._- ".contains(c))
         }
@@ -486,21 +487,127 @@ fn install_update(app: tauri::AppHandle) -> Result<Value, String> {
     Ok(got)
 }
 
+#[cfg(any(windows, test))]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(any(windows, test))]
+const INSTALLER_PATH_ENV: &str = "FOOTNOTE_INSTALLER_PATH";
+#[cfg(any(windows, test))]
+const LAUNCHER_PATH_ENV: &str = "FOOTNOTE_LAUNCHER_PATH";
+#[cfg(any(windows, test))]
+const INSTALLER_SCRIPT: &str = "Start-Process -FilePath $env:FOOTNOTE_INSTALLER_PATH -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait; Start-Process -FilePath $env:FOOTNOTE_LAUNCHER_PATH";
+#[cfg(any(windows, test))]
+const INSTALLER_ARGS: [&str; 6] = [
+    "-NoProfile",
+    "-NonInteractive",
+    "-WindowStyle",
+    "Hidden",
+    "-Command",
+    INSTALLER_SCRIPT,
+];
+
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+struct InstallerCommandSpec {
+    program: &'static str,
+    args: [&'static str; 6],
+    env: [(&'static str, PathBuf); 2],
+    creation_flags: u32,
+}
+
+#[cfg(any(windows, test))]
+fn is_link(p: &std::path::Path) -> bool {
+    let Ok(m) = std::fs::symlink_metadata(p) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        m.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        m.file_type().is_symlink()
+    }
+}
+
+#[cfg(any(windows, test))]
+fn validate_executable_path_syntax(path: &std::path::Path, label: &str) -> Result<(), String> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| format!("{label} path must be valid UTF-8"))?;
+    if raw.is_empty() || raw.chars().any(char::is_control) {
+        return Err(format!(
+            "{label} path is empty or contains control characters"
+        ));
+    }
+    if !path.is_absolute() {
+        return Err(format!("{label} path must be absolute"));
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!("{label} path cannot contain `..`"));
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn validate_executable_path(path: &std::path::Path, label: &str) -> Result<(), String> {
+    validate_executable_path_syntax(path, label)?;
+    let abs = std::path::absolute(path).map_err(|e| format!("{label} path invalid: {e}"))?;
+    if path.ancestors().any(is_link) || abs.ancestors().any(is_link) {
+        return Err(format!(
+            "{label} path cannot traverse a symlink or reparse point"
+        ));
+    }
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("{label} path is not accessible: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{label} path must point to a regular file"));
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn build_installer_command_spec(
+    installer: &std::path::Path,
+    launcher: &std::path::Path,
+) -> Result<InstallerCommandSpec, String> {
+    validate_executable_path_syntax(installer, "installer")?;
+    validate_executable_path_syntax(launcher, "launcher")?;
+    Ok(InstallerCommandSpec {
+        program: "powershell.exe",
+        args: INSTALLER_ARGS,
+        env: [
+            (INSTALLER_PATH_ENV, installer.to_path_buf()),
+            (LAUNCHER_PATH_ENV, launcher.to_path_buf()),
+        ],
+        creation_flags: CREATE_NO_WINDOW,
+    })
+}
+
+#[cfg(any(windows, test))]
+fn prepare_installer_command_spec(
+    installer: &std::path::Path,
+    launcher: &std::path::Path,
+) -> Result<InstallerCommandSpec, String> {
+    validate_executable_path(installer, "installer")?;
+    validate_executable_path(launcher, "launcher")?;
+    build_installer_command_spec(installer, launcher)
+}
+
 #[cfg(windows)]
 fn run_installer(installer: &std::path::Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
-    Command::new("cmd.exe")
-        .raw_arg(format!(
-            "/C start \"\" /wait \"{}\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART & start \"\" \"{}\"",
-            installer.display(),
-            me.display()
-        ))
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map(drop)
-        .map_err(|e| e.to_string())
+    let spec = prepare_installer_command_spec(installer, &me)?;
+    let mut cmd = Command::new(spec.program);
+    cmd.args(spec.args).creation_flags(spec.creation_flags);
+    for (key, value) in &spec.env {
+        cmd.env(key, value);
+    }
+    cmd.spawn().map(drop).map_err(|e| e.to_string())
 }
 
 #[cfg(not(windows))]
@@ -1650,10 +1757,11 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        BoxRect, allowed, allowed_browse_file, build_remember_payload, dock_position,
-        hotkey_error_message, main_route_init_script, palette_position, receipt_url,
-        resolve_reopen_route, sanitize_route, should_dismiss_palette_on_blur, should_prevent_exit,
-        tray_only, utc_date_from_secs,
+        BoxRect, CREATE_NO_WINDOW, INSTALLER_ARGS, INSTALLER_PATH_ENV, LAUNCHER_PATH_ENV, allowed,
+        allowed_browse_file, build_installer_command_spec, build_remember_payload, dock_position,
+        hotkey_error_message, main_route_init_script, palette_position,
+        prepare_installer_command_spec, receipt_url, resolve_reopen_route, sanitize_route,
+        should_dismiss_palette_on_blur, should_prevent_exit, tray_only, utc_date_from_secs,
     };
     use std::time::{Duration, Instant};
 
@@ -2139,5 +2247,240 @@ mod tests {
             build_remember_payload("hi", "global", "fact", &["bad\ntag".into()], "2026-11-25")
                 .is_err()
         );
+    }
+
+    struct TempTestDir(std::path::PathBuf);
+
+    impl TempTestDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "footnote-launcher-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create test temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn code_commands_validate_root_with_local_path() {
+        let arms = |root: &str| -> [Vec<String>; 5] {
+            [
+                vec!["code".into(), "lookup".into(), "--root".into(), root.into()],
+                vec!["code-map".into(), "--root".into(), root.into()],
+                vec![
+                    "code-impact".into(),
+                    "lookup".into(),
+                    "--root".into(),
+                    root.into(),
+                ],
+                vec![
+                    "code-map".into(),
+                    "--root".into(),
+                    root.into(),
+                    "--depth".into(),
+                    "2".into(),
+                ],
+                vec![
+                    "code-map".into(),
+                    "--root".into(),
+                    root.into(),
+                    "--block".into(),
+                    "src".into(),
+                ],
+            ]
+        };
+
+        for valid in [
+            "D:/p",
+            r"C:\Users\Alice\My Project",
+            "/home/alice/repo",
+            ".",
+        ] {
+            for args in arms(valid) {
+                assert!(
+                    allowed(&args),
+                    "expected valid --root `{valid}` in {args:?}"
+                );
+            }
+        }
+
+        let too_long = "a".repeat(1025);
+        for invalid in [
+            "",
+            "-x",
+            "--help",
+            "D:/p\0evil",
+            "D:/p\nevil",
+            "D:/p\revil",
+            "D:/p\tevil",
+            "http://evil.example/repo",
+            "https://evil.example/repo",
+            "file:///etc/passwd",
+            too_long.as_str(),
+        ] {
+            for args in arms(invalid) {
+                assert!(
+                    !allowed(&args),
+                    "expected invalid --root `{invalid:?}` to be rejected in {args:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn installer_command_spec_uses_env_vars_for_tricky_paths() {
+        let base = std::env::temp_dir().join("footnote-spec-test");
+        let tricky_cases = [
+            ("%TEMP%", "dir-%TEMP%"),
+            ("a&b", "dir-a&b"),
+            ("a^b", "dir-a^b"),
+            ("a!b", "dir-a!b"),
+            ("a'b", "dir-a'b"),
+            ("a\"b", "dir-a\"b"),
+            ("dir with spaces", "other with spaces"),
+            (
+                "%TEMP% a&b a^b a!b a'b a\"b spaces",
+                "%LOCALAPPDATA% & ^ ! ' \" spaces",
+            ),
+        ];
+
+        for (installer_seg, launcher_seg) in tricky_cases {
+            let installer = base
+                .join(installer_seg)
+                .join("Footnote-Setup-1.0.0-x64.exe");
+            let launcher = base.join(launcher_seg).join("footnote-launcher.exe");
+            let spec = build_installer_command_spec(&installer, &launcher)
+                .expect("tricky absolute paths should build command spec");
+
+            assert_eq!(spec.program, "powershell.exe");
+            assert_eq!(
+                spec.args.iter().map(AsRef::as_ref).collect::<Vec<&str>>(),
+                INSTALLER_ARGS
+            );
+            assert_eq!(spec.creation_flags, CREATE_NO_WINDOW);
+            assert_eq!(
+                spec.env.as_slice(),
+                &[
+                    (INSTALLER_PATH_ENV, installer.clone()),
+                    (LAUNCHER_PATH_ENV, launcher.clone()),
+                ]
+            );
+            let installer_str = installer.to_str().unwrap();
+            let launcher_str = launcher.to_str().unwrap();
+            for arg in &spec.args {
+                assert!(!arg.contains(installer_str));
+                assert!(!arg.contains(launcher_str));
+                assert!(!arg.contains(installer_seg));
+                assert!(!arg.contains(launcher_seg));
+            }
+        }
+
+        let valid_abs = base.join("Footnote-Setup-1.0.0-x64.exe");
+        let bad_paths = [
+            std::path::PathBuf::from(""),
+            std::path::PathBuf::from("relative/Footnote-Setup.exe"),
+            base.join("..").join("Footnote-Setup.exe"),
+            std::path::PathBuf::from(format!("{}/bad\0.exe", base.display())),
+            std::path::PathBuf::from(format!("{}/bad\n.exe", base.display())),
+            std::path::PathBuf::from(format!("{}/bad\r.exe", base.display())),
+        ];
+        for bad in &bad_paths {
+            assert!(
+                build_installer_command_spec(bad, &valid_abs).is_err(),
+                "expected bad installer path `{}` to fail",
+                bad.display()
+            );
+            assert!(
+                build_installer_command_spec(&valid_abs, bad).is_err(),
+                "expected bad launcher path `{}` to fail",
+                bad.display()
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_installer_command_spec_validates_real_files_and_rejects_links() {
+        let root = TempTestDir::new("installer");
+        let tricky_dir = root.0.join("%TEMP% a&b a^b a!b a'b spaces");
+        std::fs::create_dir_all(&tricky_dir).expect("create tricky dir");
+
+        let installer = tricky_dir.join("Footnote-Setup-1.0.0-x64.exe");
+        let launcher = tricky_dir.join("footnote-launcher.exe");
+        std::fs::write(&installer, b"installer").expect("write installer");
+        std::fs::write(&launcher, b"launcher").expect("write launcher");
+
+        let spec = prepare_installer_command_spec(&installer, &launcher)
+            .expect("real regular files in tricky dir should succeed");
+        assert_eq!(spec.program, "powershell.exe");
+        assert_eq!(
+            spec.env.as_slice(),
+            &[
+                (INSTALLER_PATH_ENV, installer.clone()),
+                (LAUNCHER_PATH_ENV, launcher.clone()),
+            ]
+        );
+
+        let missing = tricky_dir.join("missing.exe");
+        assert!(prepare_installer_command_spec(&missing, &launcher).is_err());
+        assert!(prepare_installer_command_spec(&installer, &missing).is_err());
+        assert!(prepare_installer_command_spec(&tricky_dir, &launcher).is_err());
+        assert!(prepare_installer_command_spec(&installer, &tricky_dir).is_err());
+        assert!(
+            prepare_installer_command_spec(
+                std::path::Path::new("Footnote-Setup-1.0.0-x64.exe"),
+                &launcher
+            )
+            .is_err()
+        );
+        let nul_path = std::path::PathBuf::from(format!("{}/bad\0.exe", tricky_dir.display()));
+        assert!(prepare_installer_command_spec(&nul_path, &launcher).is_err());
+
+        #[cfg(unix)]
+        {
+            let file_link = root.0.join("installer-link.exe");
+            std::os::unix::fs::symlink(&installer, &file_link).expect("create file symlink");
+            assert!(prepare_installer_command_spec(&file_link, &launcher).is_err());
+            assert!(prepare_installer_command_spec(&installer, &file_link).is_err());
+
+            let dir_link = root.0.join("dir-link");
+            std::os::unix::fs::symlink(&tricky_dir, &dir_link).expect("create dir symlink");
+            let linked_installer = dir_link.join("Footnote-Setup-1.0.0-x64.exe");
+            let linked_launcher = dir_link.join("footnote-launcher.exe");
+            assert!(prepare_installer_command_spec(&linked_installer, &launcher).is_err());
+            assert!(prepare_installer_command_spec(&installer, &linked_launcher).is_err());
+        }
+
+        #[cfg(windows)]
+        {
+            let junction_dir = root.0.join("junction-dir");
+            let status = std::process::Command::new("cmd.exe")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junction_dir)
+                .arg(&tricky_dir)
+                .status()
+                .expect("run mklink /J");
+            assert!(status.success(), "mklink /J failed");
+            let junction_installer = junction_dir.join("Footnote-Setup-1.0.0-x64.exe");
+            let junction_launcher = junction_dir.join("footnote-launcher.exe");
+            assert!(prepare_installer_command_spec(&junction_installer, &launcher).is_err());
+            assert!(prepare_installer_command_spec(&installer, &junction_launcher).is_err());
+            let _ = std::fs::remove_dir(&junction_dir);
+
+            let file_link = root.0.join("installer-link.exe");
+            if std::os::windows::fs::symlink_file(&installer, &file_link).is_ok() {
+                assert!(prepare_installer_command_spec(&file_link, &launcher).is_err());
+                assert!(prepare_installer_command_spec(&installer, &file_link).is_err());
+            }
+        }
     }
 }
