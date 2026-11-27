@@ -48,6 +48,41 @@ fn load_litellm_cache() -> Option<LiteLlmCache> {
     serde_json::from_slice(&bytes).ok()
 }
 
+fn write_json_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    footnote_core::state::ensure_private_dir(dir)?;
+    footnote_core::no_links(path)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(bytes)?;
+    tmp.flush()?;
+    #[cfg(windows)]
+    {
+        for delay_ms in [5u64, 10, 20, 40, 80, 120, 150, 200] {
+            match tmp.persist(path) {
+                Ok(_) => return Ok(()),
+                Err(err)
+                    if err.error.kind() == std::io::ErrorKind::PermissionDenied
+                        || err.error.raw_os_error() == Some(32) =>
+                {
+                    tmp = err.file;
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+    tmp.persist(path)?;
+    Ok(())
+}
+
+fn write_litellm_cache(path: &Path, cache: &LiteLlmCache) -> Result<()> {
+    write_json_atomic(path, &serde_json::to_vec(cache)?)
+}
+
 /// Download LiteLLM's public model price catalog and store a compact local cache for `footnote usage`.
 pub fn sync_prices() -> Result<Value> {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
@@ -116,12 +151,7 @@ pub fn sync_prices() -> Result<Value> {
         models,
     };
     let path = litellm_cache_path()?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serde_json::to_vec(&cache)?)?;
-    std::fs::rename(&tmp, &path)?;
+    write_litellm_cache(&path, &cache)?;
     Ok(json!({
         "source": "LiteLLM",
         "url": LITELLM_SITE,
@@ -814,12 +844,7 @@ pub fn usage(days: u16) -> Result<Value> {
     }
     // shortcut: a deleted session file drops out of the totals; keep its counts instead if people prune transcripts.
     index.files.retain(|k, _| live.contains(k));
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serde_json::to_vec(&index)?)?;
-    std::fs::rename(&tmp, &path)?;
+    write_json_atomic(&path, &serde_json::to_vec(&index)?)?;
 
     let first = (time::OffsetDateTime::now_utc().date()
         - time::Duration::days(i64::from(days) - 1))
@@ -1988,5 +2013,38 @@ mod tests {
         );
         assert_eq!(argon.unpriced_requests, 0);
         assert!((argon.cost_input - 0.40).abs() < 1e-9);
+    }
+
+    #[test]
+    fn write_litellm_cache_handles_concurrent_writes_without_leaking_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let usage_dir = dir.path().join("usage");
+        let path = usage_dir.join("litellm_prices.json");
+        let workers: Vec<_> = (0..8)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let mut models = HashMap::new();
+                    models.insert(format!("model-{i}"), p(1.0 + i as f64, 1.0, 1.0, 0.1, 2.0));
+                    let cache = LiteLlmCache {
+                        synced_at: "2026-11-27".into(),
+                        models,
+                    };
+                    write_litellm_cache(&path, &cache).unwrap();
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+        let parsed: LiteLlmCache = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(parsed.synced_at, "2026-11-27");
+        assert_eq!(parsed.models.len(), 1);
+        let entries: Vec<_> = std::fs::read_dir(&usage_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["litellm_prices.json".to_string()]);
     }
 }

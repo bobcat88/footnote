@@ -147,6 +147,51 @@ fn restrict_to_current_user(dir: &Path, rights: &str) -> Result<()> {
     Ok(())
 }
 
+/// Write `bytes` to a newly created unique temp file in `dir` (`create_new(true)`, 0600 on Unix).
+/// Cleans up the temp file if writing or syncing fails.
+pub(crate) fn write_unique_temp(
+    dir: &Path,
+    prefix: &str,
+    bytes: &[u8],
+    sync: bool,
+) -> Result<PathBuf> {
+    use std::io::Write;
+    crate::no_links(dir)?;
+    for _ in 0..16 {
+        let temp = dir.join(format!("{prefix}.{}", random_hex(8)?));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&temp) {
+            Ok(mut file) => {
+                let write_res = (|| -> std::io::Result<()> {
+                    file.write_all(bytes)?;
+                    if sync {
+                        file.sync_all()?;
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = write_res {
+                    drop(file);
+                    let _ = std::fs::remove_file(&temp);
+                    return Err(e).with_context(|| format!("write {}", temp.display()));
+                }
+                return Ok(temp);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("create {}", temp.display())),
+        }
+    }
+    bail!(
+        "could not create unique temporary file in {}",
+        dir.display()
+    )
+}
+
 /// Create `path` with `bytes` unless it already exists, and never expose a partial
 /// file: the content is written to a private temp file, then hard-linked into
 /// place (the link fails if the target exists, so two first runs cannot overwrite
@@ -154,23 +199,18 @@ fn restrict_to_current_user(dir: &Path, rights: &str) -> Result<()> {
 /// per-user state directory carries a user-only ACL. Returns true when this call
 /// created it.
 fn write_private(path: &Path, bytes: &[u8]) -> Result<bool> {
+    crate::no_links(path)?;
     ensure_parent(path)?;
-    let temp = path.with_extension(format!("tmp{}", std::process::id()));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    {
-        use std::io::Write;
-        let mut file = options
-            .open(&temp)
-            .with_context(|| format!("create {}", temp.display()))?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-    }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("state");
+    let temp = write_unique_temp(parent, &format!(".{name}.tmp"), bytes, true)?;
     let linked = std::fs::hard_link(&temp, path);
     let _ = std::fs::remove_file(&temp);
     match linked {
@@ -344,5 +384,81 @@ mod append_tests {
             text.lines()
                 .all(|l| serde_json::from_str::<serde_json::Value>(l).is_ok())
         );
+    }
+}
+
+#[cfg(test)]
+mod write_private_tests {
+    use super::*;
+
+    #[test]
+    fn write_private_concurrent_writers_never_collide_or_leak_temp_files() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        ensure_private_dir(&state).unwrap();
+        let shared_target = state.join("daemon.token");
+        let workers: Vec<_> = (0..12)
+            .map(|i| {
+                let shared_target = shared_target.clone();
+                let per_thread = state.join(format!("key-{i}.secret"));
+                std::thread::spawn(move || {
+                    let payload = format!("secret-{i:02}-{}", "x".repeat(32));
+                    write_private(&shared_target, payload.as_bytes()).unwrap();
+                    assert!(write_private(&per_thread, payload.as_bytes()).unwrap());
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+        let shared = std::fs::read_to_string(&shared_target).unwrap();
+        assert!(shared.starts_with("secret-"), "{shared}");
+        let entries: Vec<_> = std::fs::read_dir(&state)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !entries.iter().any(|n| n.contains(".tmp")),
+            "leftover temp files: {entries:?}"
+        );
+    }
+
+    #[test]
+    fn write_private_rejects_links_and_cleans_up_temp_on_hard_link_error() {
+        let t = tempfile::tempdir().unwrap();
+        let real_dir = t.path().join("real");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let link_dir = t.path().join("linked");
+        let linked = {
+            #[cfg(windows)]
+            {
+                std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&link_dir)
+                    .arg(&real_dir)
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&real_dir, &link_dir).is_ok()
+            }
+        };
+        assert!(linked, "creating directory link failed");
+        assert!(write_private(&link_dir.join("daemon.token"), b"abc").is_err());
+        assert!(!real_dir.join("daemon.token").exists());
+
+        // When `hard_link` fails (`AlreadyExists`), the temp file is still cleaned up.
+        let existing = real_dir.join("existing.secret");
+        assert!(write_private(&existing, b"first").unwrap());
+        assert!(!write_private(&existing, b"second").unwrap());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"first");
+        let leftovers: Vec<_> = std::fs::read_dir(&real_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(leftovers, vec!["existing.secret".to_string()]);
     }
 }

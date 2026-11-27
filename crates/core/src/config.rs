@@ -284,6 +284,58 @@ fn settings_file(state: &Path, product: &str) -> PathBuf {
     state.join(format!("{product}.json"))
 }
 
+#[cfg(windows)]
+fn windows_program_data() -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{
+        FOLDERID_ProgramData, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+    };
+    use windows_sys::core::PWSTR;
+
+    let mut raw: PWSTR = std::ptr::null_mut();
+    // SAFETY: `FOLDERID_ProgramData` is a valid static GUID and `raw` is a valid out-pointer;
+    // any non-null buffer returned by `SHGetKnownFolderPath` is freed with `CoTaskMemFree`.
+    let hr = unsafe {
+        SHGetKnownFolderPath(
+            &FOLDERID_ProgramData,
+            KF_FLAG_DEFAULT as u32,
+            std::ptr::null_mut(),
+            &raw mut raw,
+        )
+    };
+    let path = if hr >= 0 && !raw.is_null() {
+        let mut len = 0usize;
+        // SAFETY: `SHGetKnownFolderPath` succeeded and promises a NUL-terminated UTF-16 string.
+        while unsafe { *raw.add(len) } != 0 {
+            len += 1;
+        }
+        // SAFETY: `raw` points to `len` initialized `u16` units within the allocated buffer.
+        let slice = unsafe { std::slice::from_raw_parts(raw, len) };
+        let os = OsString::from_wide(slice);
+        (!os.is_empty()).then(|| PathBuf::from(os))
+    } else {
+        None
+    };
+    if !raw.is_null() {
+        // SAFETY: `raw` was allocated by Shell/COM per the `SHGetKnownFolderPath` contract.
+        unsafe { CoTaskMemFree(raw.cast()) };
+    }
+    path
+}
+
+fn default_policy_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        windows_program_data().map(|d| d.join("footnote/policy.json"))
+    }
+    #[cfg(not(windows))]
+    {
+        Some(PathBuf::from("/etc/footnote/policy.json"))
+    }
+}
+
 #[must_use]
 pub fn policy_path() -> Option<PathBuf> {
     // Tests point elsewhere; an installed (release) build never lets the user move the company policy away.
@@ -291,19 +343,20 @@ pub fn policy_path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("FOOTNOTE_POLICY_FILE") {
         return Some(PathBuf::from(p));
     }
-    if cfg!(windows) {
-        std::env::var_os("ProgramData").map(|d| PathBuf::from(d).join("footnote/policy.json"))
-    } else {
-        Some(PathBuf::from("/etc/footnote/policy.json"))
-    }
+    default_policy_path()
 }
 
-/// Options forced by the company: key -> {value, reason}. No file: nothing forced. An unreadable file is an error, so a broken
-/// policy never silently unlocks everything.
+/// Options forced by the company: key -> {value, reason}. No file: nothing forced. An unreadable or unresolvable policy
+/// path is an error, so a broken policy never silently unlocks everything.
 pub fn policy() -> Result<Map<String, Value>> {
-    let Some(path) = policy_path().filter(|p| p.exists()) else {
+    policy_at(policy_path())
+}
+
+fn policy_at(path: Option<PathBuf>) -> Result<Map<String, Value>> {
+    let path = path.context("cannot determine system company policy path")?;
+    if !path.exists() {
         return Ok(Map::new());
-    };
+    }
     let v: Value = serde_json::from_slice(&crate::bounded_read(&path)?)
         .with_context(|| format!("company policy {}", path.display()))?;
     Ok(v["options"].as_object().cloned().unwrap_or_default())
@@ -443,14 +496,43 @@ pub fn set_value(state: &Path, product: &str, name: &str, value: Value) -> Resul
             f["reason"].as_str().unwrap_or("no reason given")
         );
     }
+    let dest = settings_file(state, product);
+    crate::no_links(&dest)?;
     let mut user = read_user(state, product)?;
     user.insert(name.to_string(), value);
     crate::state::ensure_private_dir(state)?;
     // Write beside, then rename over: a crash never leaves a half-written settings file for the hook to read.
-    let tmp = state.join(format!(".{product}.json.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_string_pretty(&user)?)?;
-    std::fs::rename(&tmp, settings_file(state, product))?;
+    let payload = serde_json::to_string_pretty(&user)?;
+    let tmp = crate::state::write_unique_temp(
+        state,
+        &format!(".{product}.json"),
+        payload.as_bytes(),
+        false,
+    )?;
+    if let Err(e) = rename_replace(&tmp, &dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("write {}", dest.display()));
+    }
     Ok(())
+}
+
+#[cfg(windows)]
+fn rename_replace(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    for delay_ms in [5u64, 10, 15, 20] {
+        match std::fs::rename(tmp, dest) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    std::fs::rename(tmp, dest)
+}
+
+#[cfg(not(windows))]
+fn rename_replace(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    std::fs::rename(tmp, dest)
 }
 
 /// `footnote config get`: one option's effective value, or every option.
@@ -520,5 +602,126 @@ mod tests {
         let file = dir.path().join("not-a-dir.txt");
         std::fs::write(&file, "x").unwrap();
         assert!(set(dir.path(), "library.corpora_dir", file.to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn policy_fails_closed_when_policy_path_is_none() {
+        assert!(super::policy_at(None).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_policy_path_ignores_program_data_env_var() {
+        let expected = super::windows_program_data()
+            .expect("SHGetKnownFolderPath(FOLDERID_ProgramData) must resolve on Windows")
+            .join("footnote/policy.json");
+        assert_eq!(super::default_policy_path().as_ref(), Some(&expected));
+
+        let bogus = tempfile::tempdir().unwrap();
+        let prev = std::env::var_os("ProgramData");
+        // SAFETY: `footnote-core` unit tests use pure-Rust dependencies with no concurrent `ProgramData` readers.
+        unsafe { std::env::set_var("ProgramData", bogus.path()) };
+        let with_bogus = super::default_policy_path();
+        // SAFETY: see above.
+        unsafe { std::env::remove_var("ProgramData") };
+        let with_unset = super::default_policy_path();
+        match prev {
+            // SAFETY: restoring previous process env var.
+            Some(v) => unsafe { std::env::set_var("ProgramData", v) },
+            // SAFETY: restoring previous process env var.
+            None => unsafe { std::env::remove_var("ProgramData") },
+        }
+
+        assert_eq!(with_bogus.as_ref(), Some(&expected));
+        assert_eq!(with_unset.as_ref(), Some(&expected));
+        assert!(
+            !expected.starts_with(bogus.path()),
+            "policy path must not resolve from ProgramData env var"
+        );
+    }
+
+    #[test]
+    fn set_value_concurrent_writers_never_collide_or_leak_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().to_path_buf();
+
+        let workers: Vec<_> = (0..8)
+            .map(|i| {
+                let state = state.clone();
+                std::thread::spawn(move || {
+                    for iter in 0..8 {
+                        super::set_value(
+                            &state,
+                            "memory",
+                            "every_turns",
+                            serde_json::json!(i * 10 + iter + 1),
+                        )
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(state.join("memory.json")).unwrap()).unwrap();
+        assert!(saved["every_turns"].as_u64().is_some(), "{saved}");
+        let entries: Vec<_> = std::fs::read_dir(&state)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["memory.json".to_string()]);
+    }
+
+    #[test]
+    fn set_value_rejects_links_and_cleans_up_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_state = dir.path().join("real-state");
+        std::fs::create_dir_all(&real_state).unwrap();
+        let linked_state = dir.path().join("linked-state");
+        let linked = {
+            #[cfg(windows)]
+            {
+                std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&linked_state)
+                    .arg(&real_state)
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&real_state, &linked_state).is_ok()
+            }
+        };
+        assert!(linked, "creating directory link failed");
+        assert!(
+            super::set_value(&linked_state, "memory", "enabled", serde_json::json!(false)).is_err()
+        );
+        assert!(!real_state.join("memory.json").exists());
+
+        #[cfg(windows)]
+        {
+            let ro_state = dir.path().join("ro-state");
+            std::fs::create_dir_all(&ro_state).unwrap();
+            let dest = ro_state.join("ro.json");
+            std::fs::write(&dest, "{}").unwrap();
+            let mut perms = std::fs::metadata(&dest).unwrap().permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(&dest, perms).unwrap();
+            assert!(super::set_value(&ro_state, "ro", "k", serde_json::json!(1)).is_err());
+            let mut perms = std::fs::metadata(&dest).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(&dest, perms);
+            let leftovers: Vec<_> = std::fs::read_dir(&ro_state)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(leftovers, vec!["ro.json".to_string()]);
+        }
     }
 }

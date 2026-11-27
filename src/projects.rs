@@ -62,14 +62,10 @@ pub fn seen(state: &Path, project: &str, root: &str, agent: &str) -> Result<()> 
     } else {
         agent.to_string()
     };
-    let tmp = path.with_extension("json.tmp");
-    fs::write(
-        &tmp,
-        json!({"name": project, "path": kept_root, "first_seen": first, "last_seen": today(), "agent": agent})
-            .to_string(),
-    )?;
-    fs::rename(&tmp, &path)?;
-    Ok(())
+    write_atomic(
+        &path,
+        &json!({"name": project, "path": kept_root, "first_seen": first, "last_seen": today(), "agent": agent}),
+    )
 }
 
 /// Every recorded project, most recently used first, and the names the user chose to ignore. `quick` gives names and folders
@@ -183,11 +179,7 @@ pub fn ignore(state: &Path, project: &str, on: bool) -> Result<Value> {
     } else {
         names.remove(project);
     }
-    footnote_core::state::ensure_private_dir(state)?;
-    let path = ignored_path(state);
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, json!({"names": names}).to_string())?;
-    fs::rename(&tmp, &path)?;
+    write_atomic(&ignored_path(state), &json!({"names": names}))?;
     Ok(json!({"project": project, "ignored": on, "names": names}))
 }
 
@@ -276,13 +268,17 @@ fn codex_command(out_file: &std::path::Path) -> std::process::Command {
     c
 }
 
+fn create_codex_out_file() -> Result<tempfile::TempPath> {
+    Ok(tempfile::Builder::new()
+        .prefix("footnote-commit-")
+        .suffix(".txt")
+        .tempfile()?
+        .into_temp_path())
+}
+
 fn run_agent(agent: &str, root: &str, prompt: &str) -> Result<String> {
-    use anyhow::Context;
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    use wait_timeout::ChildExt;
-    let out_file = std::env::temp_dir().join(format!("footnote-commit-{}.txt", std::process::id()));
-    let mut cmd = if agent == "claude" {
+    use std::process::Command;
+    let (mut cmd, out_file) = if agent == "claude" {
         let mut c = Command::new("claude");
         c.args([
             "-p",
@@ -303,13 +299,27 @@ fn run_agent(agent: &str, root: &str, prompt: &str) -> Result<String> {
             "Bash(git branch:*)",
             "Bash(git remote:*)",
         ]);
-        c
+        (c, None)
     } else {
-        codex_command(&out_file)
+        let out_file = create_codex_out_file()?;
+        let c = codex_command(&out_file);
+        (c, Some(out_file))
     };
-    cmd.current_dir(root)
-        .env("FOOTNOTE_HOOK_OFF", "1")
-        .stdin(Stdio::piped())
+    cmd.current_dir(root).env("FOOTNOTE_HOOK_OFF", "1");
+    run_agent_command(cmd, agent, prompt, out_file)
+}
+
+fn run_agent_command(
+    mut cmd: std::process::Command,
+    agent: &str,
+    prompt: &str,
+    out_file: Option<tempfile::TempPath>,
+) -> Result<String> {
+    use anyhow::Context;
+    use std::io::Write;
+    use std::process::Stdio;
+    use wait_timeout::ChildExt;
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let mut child = cmd.spawn()?;
@@ -343,8 +353,10 @@ fn run_agent(agent: &str, root: &str, prompt: &str) -> Result<String> {
         );
         return Ok(v["result"].as_str().unwrap_or_default().to_string());
     }
-    let said = fs::read_to_string(&out_file).unwrap_or(out);
-    let _ = fs::remove_file(&out_file);
+    let said = out_file
+        .as_deref()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .unwrap_or(out);
     Ok(said)
 }
 
@@ -375,17 +387,41 @@ fn turn_path(state: &Path, project: &str) -> std::path::PathBuf {
         .join(format!("{}.json", file_name(project)))
 }
 
-/// Write `value` whole: a temporary file of this process, then a rename, so a reader or another writer never sees half.
+/// Write `value` whole: a unique temporary file in the same directory, then an atomic persist,
+/// so concurrent writers never collide and a reader or another writer never sees half.
 fn write_atomic(path: &Path, value: &Value) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        footnote_core::state::ensure_private_dir(dir)?;
+    use std::io::Write;
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    footnote_core::state::ensure_private_dir(dir)?;
+    footnote_core::no_links(path)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(value.to_string().as_bytes())?;
+    tmp.flush()?;
+    #[cfg(windows)]
+    {
+        for delay_ms in [5u64, 10, 20, 40, 80, 120, 150, 200] {
+            match tmp.persist(path) {
+                Ok(_) => return Ok(()),
+                Err(err)
+                    if err.error.kind() == std::io::ErrorKind::PermissionDenied
+                        || err.error.raw_os_error() == Some(32) =>
+                {
+                    tmp = err.file;
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        tmp.persist(path)?;
+        Ok(())
     }
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    fs::write(&tmp, value.to_string())?;
-    fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = fs::remove_file(&tmp);
-    })?;
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        crate::session_context::persist_temp(tmp, path)
+    }
 }
 
 /// Record that `session` started a turn in `project` (a session start or a prompt), which makes it the project's last
@@ -777,5 +813,92 @@ mod tests {
         let state = super::git_state(repo.to_str().unwrap());
         assert!(state["uncommitted"].is_null(), "{state}");
         assert!(!marker.exists(), "the repository's filter driver ran");
+    }
+
+    #[test]
+    fn seen_and_ignore_handle_concurrent_writes_without_leaking_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let root_str = root.to_string_lossy().into_owned();
+
+        let seen_workers: Vec<_> = (0..8)
+            .map(|i| {
+                let state = state.clone();
+                let root_str = root_str.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..5 {
+                        super::seen(
+                            &state,
+                            "concurrent-proj",
+                            &root_str,
+                            if i % 2 == 0 { "claude" } else { "codex" },
+                        )
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in seen_workers {
+            w.join().unwrap();
+        }
+        let proj_bytes = std::fs::read(state.join("projects/concurrent-proj.json")).unwrap();
+        let proj_json: serde_json::Value = serde_json::from_slice(&proj_bytes).unwrap();
+        assert_eq!(proj_json["name"], "concurrent-proj");
+        assert!(!state.join("projects/concurrent-proj.json.tmp").exists());
+
+        let ignore_workers: Vec<_> = (0..8)
+            .map(|i| {
+                let state = state.clone();
+                std::thread::spawn(move || {
+                    super::ignore(&state, &format!("proj-{i}"), i % 2 == 0).unwrap();
+                })
+            })
+            .collect();
+        for w in ignore_workers {
+            w.join().unwrap();
+        }
+        let ign_bytes = std::fs::read(state.join("projects-ignored.json")).unwrap();
+        let ign_json: serde_json::Value = serde_json::from_slice(&ign_bytes).unwrap();
+        assert!(ign_json["names"].is_array());
+        assert!(!state.join("projects-ignored.json.tmp").exists());
+        let state_entries: Vec<_> = std::fs::read_dir(&state)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !state_entries.iter().any(|n| n.contains(".tmp")),
+            "leftover temp files in state: {state_entries:?}"
+        );
+    }
+
+    #[test]
+    fn codex_temp_output_file_is_unique_and_cleaned_up_on_error() {
+        let a = super::create_codex_out_file().unwrap();
+        let b = super::create_codex_out_file().unwrap();
+        assert_ne!(a.as_os_str(), b.as_os_str());
+        let predictable =
+            std::env::temp_dir().join(format!("footnote-commit-{}.txt", std::process::id()));
+        assert_ne!(a.to_path_buf(), predictable);
+
+        let path = a.to_path_buf();
+        assert!(path.exists());
+
+        let failing_cmd = if cfg!(windows) {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C", "exit", "1"]);
+            c
+        } else {
+            std::process::Command::new("false")
+        };
+        let res = super::run_agent_command(failing_cmd, "codex", "prompt", Some(a));
+        assert!(res.is_err());
+        assert!(
+            !path.exists(),
+            "codex temp output file leaked on error: {}",
+            path.display()
+        );
     }
 }

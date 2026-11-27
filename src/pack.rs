@@ -465,9 +465,7 @@ fn git_touched_files(abs_root: &Path) -> Vec<String> {
     if !abs_root.join(".git").exists() {
         return Vec::new();
     }
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(abs_root)
+    let out = footnote_core::git_command(abs_root)
         .args(["status", "--porcelain"])
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
@@ -502,9 +500,15 @@ fn inspect_file(abs_root: &Path, rel: String, source: &'static str, allow_fs: bo
     let mut bytes = None;
     if allow_fs {
         let full = abs_root.join(&rel);
-        if full.is_file()
+        if footnote_core::no_links(&full).is_ok()
+            && let Ok(meta) = std::fs::symlink_metadata(&full)
+            && meta.is_file()
             && !footnote_core::is_link(&full)
-            && let Ok(meta) = std::fs::metadata(&full)
+            && let (Ok(canon_root), Ok(canon_full)) = (
+                std::fs::canonicalize(abs_root),
+                std::fs::canonicalize(&full),
+            )
+            && canon_full.starts_with(&canon_root)
         {
             exists = true;
             bytes = Some(meta.len());
@@ -1625,5 +1629,78 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn git_touched_files_ignores_core_fsmonitor_hook() {
+        use std::process::{Command, Stdio};
+
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let run = |args: &[&str]| {
+            let ok = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .current_dir(&repo)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        run(&["init", "-q"]);
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["commit", "-qm", "init"]);
+
+        let marker = t.path().join("fsmonitor-ran");
+        let program = format!("touch '{}' #", marker.to_string_lossy().replace('\\', "/"));
+        run(&["config", "core.fsmonitor", &program]);
+        std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+
+        let touched = git_touched_files(&repo);
+        assert_eq!(touched, vec!["a.txt".to_string()]);
+        assert!(!marker.exists(), "repo core.fsmonitor must never execute");
+    }
+
+    #[test]
+    fn inspect_file_rejects_intermediate_dir_symlink_or_junction() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("repo");
+        let outside = t.path().join("outside");
+        std::fs::create_dir_all(repo.join("real")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(repo.join("real/ok.txt"), "line1\nline2\n").unwrap();
+        std::fs::write(outside.join("secret.txt"), "top-secret\n").unwrap();
+
+        let linked_dir = repo.join("linked_dir");
+        let linked = {
+            #[cfg(windows)]
+            {
+                std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&linked_dir)
+                    .arg(&outside)
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&outside, &linked_dir).is_ok()
+            }
+        };
+        assert!(linked, "creating intermediate directory link failed");
+
+        let ok = inspect_file(&repo, "real/ok.txt".into(), "explicit", true);
+        assert!(ok.exists);
+        assert_eq!(ok.lines, Some(2));
+        assert!(ok.bytes.is_some());
+
+        let blocked = inspect_file(&repo, "linked_dir/secret.txt".into(), "explicit", true);
+        assert!(!blocked.exists);
+        assert_eq!(blocked.lines, None);
+        assert_eq!(blocked.bytes, None);
     }
 }
