@@ -5,6 +5,53 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.13.0 - 2026-11-27
+
+**v0.13.0** · 36 PRs since v0.12.0
+
+- **Faster search, indexing & hooks.** Fast-field Tantivy, SIMD scan, SQLite WAL, parallel doc crawls, and cached MCP cut latency across search and hooks.
+- **Snappier Launcher & smaller bundle.** Code-split views, stale-while-revalidate caching, fewer polls, trimmed fonts, and faster Tauri startup.
+- **Smarter hooks, Code Graph & auto-docs.** Turn-wide hook budgets, SessionStart Code Graph and doc hints, MCP diff impact, and polyglot code maps.
+- **Single-step WSL & Docker setups.** Run Windows agents via WSL (breaking) or Docker from one .env, with rustls TLS across all HTTP clients.
+- **Hardened security & storage.** Blocks SSRF, symlink escapes, and oversized Office payloads; auto-recovers bricked Tantivy indexes and checks model SHA-256.
+- **Cleaner memory & Windows upgrades.** Fixes memory scope leaks, frame IDs, and handoff TTLs; fixes Windows folder open and puts the installer first.
+
+### Plus 45 bug fixes and performance improvements.
+
+<details>
+<summary>Full changelog</summary>
+
+### Breaking changes
+
+- **WSL agent bridge rewritten around the Linux release** (#170): `scripts/wsl-agents.ps1` now installs Footnote in WSL and registers Claude Code, Codex, and Antigravity on Windows in one step; removes `scripts/wsl-codebase.sh`, `scripts/wsl-agents.sh`, the systemd unit, and the `~/.profile` block (keep repos in WSL and open them through `\\wsl.localhost`).
+
+### New
+
+- **Single-`.env` Docker setup** (#169): install from one `.env`, fetch models on `up`, and filter target agents.
+- **Turn-wide hook context budget** (#181): enforces context budgets consistently across host-turn hook events.
+- **SessionStart Code Graph & Library hints, JIT auto-docs, and MCP diff impact** (#156, #158, #162): surfaces Code Graph and Library doc cues at `SessionStart`, hardens auto-docs ingest with JIT doc hints, and exposes diff impact plus related read context over MCP.
+- **Polyglot Code Graph & language-native impact benchmark** (#157, #163): groups symbols by language with cross-language bridges and records language-native impact tool benchmarks (ADR 0011).
+- **Library `corpora_dir` policy, async folder indexing & URL slug search** (#142, #155): adds managed `corpora_dir` policy, non-blocking folder indexing, and documentation URL slug indexing.
+- **Models screen refresh, Qwen3 GGUF & embedding evaluations** (#143, #144, #152, #153): simplifies Launcher's Models screen and recommendations, adds a model matrix playbook, supports causal Qwen3 GGUFs, and evaluates pure-Rust BERT and Model2Vec.
+- **Pure-Rust TLS & release tooling** (#133, #161, #237, #238): switches all HTTP clients to `rustls`, documents the ADR against an external MCP catalog, adds idempotent Windows-installer-first release note formatting (`scripts/format_release_notes.py`), adds bug-first backlog ranking (`scripts/backlog_rank.py`), and teaches Launcher release notes to skip `<details>` blocks.
+
+### Performance
+
+- **Search & storage** (#205–#208, #226, #227, PR #239): fast-field Tantivy lookups, SIMD-friendly dot-product scan, streaming GGUF SHA-256 hashing, SQLite WAL tuning, and leaner lexical/semantic paths.
+- **Core, Code & daemon** (#209–#211, #213, #215, #228, #229, PR #240): cached MCP dispatch and schema paths, pipelined hook execution, faster daemon discovery, and reduced Code Graph overhead.
+- **Library & docs** (#212, #230, #231, PR #241): parallel local folder indexing and doc crawling, plus fast corpus status checks.
+- **Launcher** (#214, #216–#220, #224, #225, #232, PR #242): route-level code splitting, stale-while-revalidate caching, lower GPU/status polling overhead, trimmed web fonts (32 to 14 `.woff2`), and faster Tauri startup.
+
+### Fixed
+
+- **Core & security** (#182–#188, #190, #195, #199, PR #233): hardened policy checks, atomic file writes, safe `pack` git handling, daemon idle shutdown, `0.0.0.0/8` SSRF & loopback enforcement, PDFium cwd-venv isolation, bounded Office ZIP/paragraph buffers, safe UTF-8 audit tails, `docs_auto` URL validation, and Windows updater/`--root` allowlist.
+- **Memory** (#177, #191, #192, #198, #202, #221–#223, PR #234): fixed scope leaks, frame IDs, handoff TTL expiry, `memory-clean`, and concurrent hook/MCP shown-log merges.
+- **Search & GPU** (#175, #189, PR #235): hardened Tantivy lexical index against bricking and duplicates, and explicitly unlocked `gpu-change.lock` on Drop.
+- **Code** (#176, #193, #194, #196, #197, PR #236): hardened symlink escapes, SCIP ingestion, bundle fetching, crawl limits, and null-caller/inline-test impact analysis.
+- **Installer, Launcher & docs** (#174, #200, #201, #203, #204, PR #237, PR #238): fixed encrypted MCP setup, model SHA-256 verification, bundled DLL upgrades in Inno Setup, Windows folder opening, and broken split-doc links.
+
+</details>
+
 ## 0.12.0 - 2026-11-26
 
 Brings strict offline Library mode with local folder indexing & read-only corpus import, safe corpus pruning that
