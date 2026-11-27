@@ -22,8 +22,89 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn unique_temp_path(db: &Path, ext: &str) -> Result<PathBuf> {
+    let parent = db.parent().context("database path")?;
+    let stem = db
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("code");
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = format!(".{stem}.{}.{seq}.{ext}", std::process::id());
+    Ok(if parent.as_os_str().is_empty() {
+        PathBuf::from(name)
+    } else {
+        parent.join(name)
+    })
+}
+
+fn validate_scip_doc(root: &Path, raw: &str) -> Option<(String, String)> {
+    let norm = normalize_rel_path(raw).ok()?;
+    let mut cur = root.to_path_buf();
+    let mut exists = true;
+    let mut last_meta = None;
+    for seg in norm.split('/') {
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || footnote_core::is_link(&cur) {
+                    return None;
+                }
+                last_meta = Some(meta);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                exists = false;
+                break;
+            }
+            Err(_) => return None,
+        }
+    }
+    if !exists {
+        return Some((norm, String::new()));
+    }
+    let meta = last_meta?;
+    if !meta.is_file() {
+        return None;
+    }
+    let canon_root = std::fs::canonicalize(root).ok()?;
+    let canon_file = std::fs::canonicalize(&cur).ok()?;
+    if !canon_file.starts_with(&canon_root) {
+        return None;
+    }
+    let sha = std::fs::read(&cur)
+        .map(|b| footnote_core::hash(&b))
+        .unwrap_or_default();
+    Some((norm, sha))
+}
 
 const SCHEMA: &str = "
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -87,7 +168,7 @@ fn kind(symbol: &str) -> &'static str {
 /// Calls inside macro arguments, which rust-analyzer's index leaves out (#197): the parser's link, moved onto the compiler's
 /// own definition (same file, line and name) and kept graded `resolved` through `scip::MACRO_ARG`.
 fn merge_macro_calls(docs: &mut [scip::Document], parsed: &[scip::Document]) {
-    let norm = |p: &str| p.replace('\\', "/");
+    let norm = |p: &str| normalize_rel_path(p).unwrap_or_else(|_| p.replace('\\', "/"));
     let mut defs: HashMap<(String, i32, String), String> = HashMap::new();
     for d in docs.iter() {
         let file = members(d);
@@ -138,7 +219,7 @@ fn merge_macro_calls(docs: &mut [scip::Document], parsed: &[scip::Document]) {
 
 /// Propagate `scip::TEST` from parsed tree-sitter definitions onto matching SCIP compiler definitions.
 fn merge_test_roles(docs: &mut [scip::Document], parsed: &[scip::Document]) {
-    let norm = |p: &str| p.replace('\\', "/");
+    let norm = |p: &str| normalize_rel_path(p).unwrap_or_else(|_| p.replace('\\', "/"));
     let test_defs: HashSet<(String, i32, String)> = parsed
         .iter()
         .flat_map(|p| p.occurrences.iter())
@@ -333,8 +414,11 @@ fn indexer(root: &Path, out: &Path) -> Result<Indexer> {
 pub fn index(root: &Path, db: &Path) -> Result<Value> {
     let started = Instant::now();
     let parent = db.parent().context("database path")?;
-    std::fs::create_dir_all(parent)?;
-    let scip_file = std::path::absolute(db.with_extension("scip"))?;
+    if !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let scip_file = std::path::absolute(unique_temp_path(db, "scip")?)?;
+    let _scip_guard = TempFileGuard::new(scip_file.clone());
     let project = root.file_name().map_or_else(
         || "project".into(),
         |n| n.to_string_lossy().replace(' ', "_"),
@@ -367,8 +451,10 @@ pub fn index(root: &Path, db: &Path) -> Result<Value> {
     // A mixed project: the precise indexer reads one language; the parser adds every other file, its links graded `resolved`.
     let split = docs.len();
     if origin == "compiler" {
-        let covered: std::collections::HashSet<String> =
-            docs.iter().map(|d| d.path.replace('\\', "/")).collect();
+        let covered: std::collections::HashSet<String> = docs
+            .iter()
+            .filter_map(|d| normalize_rel_path(&d.path).ok())
+            .collect();
         if let Ok((extra, _)) = ts::index(root, &project) {
             let (inside, outside): (Vec<_>, Vec<_>) =
                 extra.into_iter().partition(|d| covered.contains(&d.path));
@@ -379,10 +465,11 @@ pub fn index(root: &Path, db: &Path) -> Result<Value> {
     }
     let also_parsed = docs.len() - split;
     let indexer_ms = started.elapsed().as_millis();
-    let building = db.with_extension("building");
-    let _ = std::fs::remove_file(&building);
+    let building = unique_temp_path(db, "building")?;
+    let mut building_guard = TempFileGuard::new(building.clone());
     let counts = write(&building, root, &docs, origin, split)?;
     std::fs::rename(&building, db)?;
+    building_guard.disarm();
     let mut out = json!({"root": root, "db": db, "indexer": name, "origin": origin, "also_parsed": also_parsed, "files": counts.0, "symbols": counts.1,
         "references": counts.2, "indexer_ms": indexer_ms, "total_ms": started.elapsed().as_millis()});
     if let Some(u) = upgrade {
@@ -466,11 +553,14 @@ fn precise(root: &Path, scip_file: &Path) -> Result<(String, Vec<scip::Document>
                 if !names.contains(&name) {
                     names.push(name);
                 }
-                docs.extend(found.into_iter().map(|mut d| {
-                    if !sub.is_empty() {
-                        d.path = format!("{sub}/{}", d.path.replace('\\', "/"));
-                    }
-                    d
+                docs.extend(found.into_iter().filter_map(|mut d| {
+                    let norm = normalize_rel_path(&d.path).ok()?;
+                    d.path = if sub.is_empty() {
+                        norm
+                    } else {
+                        format!("{sub}/{norm}")
+                    };
+                    Some(d)
                 }));
             }
             Err(e) => {
@@ -510,6 +600,7 @@ fn without_python_stub() -> Option<std::ffi::OsString> {
 
 /// One compiler indexer run in `root`, its SCIP output read back.
 fn precise_at(root: &Path, scip_file: &Path) -> Result<(&'static str, Vec<scip::Document>)> {
+    let _scip_cleanup = TempFileGuard::new(scip_file.to_path_buf());
     let ix = indexer(root, scip_file)?;
     let mut cmd = std::process::Command::new(ix.program);
     cmd.args(&ix.args).current_dir(root);
@@ -540,7 +631,6 @@ fn precise_at(root: &Path, scip_file: &Path) -> Result<(&'static str, Vec<scip::
     // The index is data from another program: refuse a huge one, and a bad one is an error the caller reports (never a panic).
     let size = std::fs::metadata(scip_file)?.len();
     if size > deep::MAX_INDEX_BYTES {
-        let _ = std::fs::remove_file(scip_file);
         bail!(
             "{} wrote an index of {size} bytes, over the {} byte limit",
             ix.name,
@@ -548,7 +638,6 @@ fn precise_at(root: &Path, scip_file: &Path) -> Result<(&'static str, Vec<scip::
         );
     }
     let bytes = std::fs::read(scip_file)?;
-    let _ = std::fs::remove_file(scip_file);
     Ok((ix.name, scip::read(&bytes)?))
 }
 fn write(
@@ -567,21 +656,26 @@ fn write(
     )?;
     tx.execute("INSERT INTO meta VALUES('origin', ?1)", [origin])?;
     let mut names: HashMap<&str, (&str, &str)> = HashMap::new();
-    for d in docs {
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    let mut valid_docs: Vec<(bool, &scip::Document, String, String)> = Vec::new();
+    for (di, d) in docs.iter().enumerate() {
+        let Some((rel, sha)) = validate_scip_doc(root, &d.path) else {
+            continue;
+        };
+        if !seen_paths.insert(rel.clone()) {
+            continue;
+        }
         for s in &d.symbols {
             names.insert(&s.symbol, (&s.display_name, &s.signature));
         }
+        valid_docs.push((di < split, d, rel, sha));
     }
     let (mut ids, mut file_ids) = (HashMap::<&str, i64>::new(), Vec::new());
     // Each file in `tests/` is its own crate, and rust-analyzer names its items without the file (`demo 0.1.0 run().`), so
     // two test files with a `fn run` define the same symbol (#197). Each definition is kept, per file, and a reference goes to
     // the one in its own file first.
     let mut own = HashMap::<(usize, &str), i64>::new();
-    for (di, d) in docs.iter().enumerate() {
-        let rel = d.path.replace('\\', "/");
-        let sha = std::fs::read(root.join(&d.path))
-            .map(|b| footnote_core::hash(&b))
-            .unwrap_or_default();
+    for (di, (_, d, rel, sha)) in valid_docs.iter().enumerate() {
         tx.execute(
             "INSERT INTO files(path, sha256) VALUES(?1, ?2)",
             params![rel, sha],
@@ -599,7 +693,7 @@ fn write(
             }
             // Already defined in another file: stored again under a name that carries this file.
             let scip = if ids.contains_key(o.symbol.as_str()) {
-                format!("{} @{}", o.symbol, d.path)
+                format!("{} @{}", o.symbol, rel)
             } else {
                 o.symbol.clone()
             };
@@ -632,8 +726,8 @@ fn write(
         let mut add = tx.prepare("INSERT INTO refs VALUES(?1, ?2, ?3, ?4, ?5)")?;
         let mut guess = tx.prepare("INSERT INTO guesses VALUES(?1, ?2, ?3, ?4, ?5)")?;
         let mut miss = tx.prepare("INSERT INTO unresolved VALUES(?1, ?2, ?3, ?4, ?5)")?;
-        for (i, (d, &file)) in docs.iter().zip(&file_ids).enumerate() {
-            let origin = if i < split { origin } else { "resolved" };
+        for (i, ((from_base, d, _, _), &file)) in valid_docs.iter().zip(&file_ids).enumerate() {
+            let origin = if *from_base { origin } else { "resolved" };
             // Items of this file that can hold a reference (not the module itself), innermost found by the smallest span.
             let items: Vec<(&str, [i32; 4])> = d
                 .occurrences
@@ -706,7 +800,7 @@ fn write(
         )?;
     }
     tx.commit()?;
-    Ok((docs.len(), ids.len(), refs))
+    Ok((valid_docs.len(), ids.len(), refs))
 }
 
 /// A symbol's 1-based inclusive line span inside a file, used to annotate search matches (#382).
@@ -2895,5 +2989,139 @@ diff --git a/src/foo.rs b/src/foo.rs
             .collect();
         callers.sort();
         assert_eq!(callers, vec!["prod_caller", "run"], "{out}");
+    }
+
+    #[test]
+    fn write_validates_scip_paths_rejects_traversal_and_symlinks_and_deduplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(outside.join("secret.rs"), "pub fn secret() {}\n").unwrap();
+        std::fs::write(repo.join("src/good.rs"), "pub fn good_fn() {}\n").unwrap();
+
+        let linked_dir = repo.join("src").join("linked");
+        let linked_ok = {
+            #[cfg(windows)]
+            {
+                std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&linked_dir)
+                    .arg(&outside)
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&outside, &linked_dir).is_ok()
+            }
+        };
+        assert!(linked_ok);
+
+        let sym_good = "rust-analyzer cargo demo 0.1.0 good/good_fn().";
+        let sym_bad = "rust-analyzer cargo demo 0.1.0 secret/secret().";
+        let make_doc = |path: &str, sym: &str, name: &str| scip::Document {
+            path: path.into(),
+            symbols: vec![scip::Symbol {
+                symbol: sym.into(),
+                display_name: name.into(),
+                signature: format!("pub fn {name}()"),
+            }],
+            occurrences: vec![scip::Occurrence {
+                range: [0, 7, 0, 14],
+                symbol: sym.into(),
+                roles: scip::DEFINITION,
+                enclosing: Some([0, 0, 0, 20]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let docs = vec![
+            make_doc("../outside/secret.rs", sym_bad, "secret"),
+            make_doc("/etc/passwd", sym_bad, "secret"),
+            make_doc("C:\\Windows\\secret.rs", sym_bad, "secret"),
+            make_doc("src/linked/secret.rs", sym_bad, "secret"),
+            make_doc("src/good.rs", sym_good, "good_fn"),
+            make_doc("./src\\good.rs", sym_good, "good_fn"),
+        ];
+
+        let db = dir.path().join("out.db");
+        let (files, syms, _) = write(&db, &repo, &docs, "compiler", docs.len()).unwrap();
+        assert_eq!(files, 1);
+        assert_eq!(syms, 1);
+
+        let c = Connection::open(&db).unwrap();
+        let stored_paths: Vec<String> = c
+            .prepare("SELECT path FROM files ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(stored_paths, vec!["src/good.rs"]);
+        let stored_syms: Vec<String> = c
+            .prepare("SELECT name FROM symbols ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(stored_syms, vec!["good_fn"]);
+
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(&linked_dir);
+    }
+
+    #[test]
+    fn unique_temp_paths_and_concurrent_index_leave_no_temp_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let db = dir.path().join("graph/code.db");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(
+            repo.join("src/lib.js"),
+            "export function alpha() { return 1; }\nexport function beta() { return alpha(); }\n",
+        )
+        .unwrap();
+
+        let p1 = unique_temp_path(&db, "building").unwrap();
+        let p2 = unique_temp_path(&db, "building").unwrap();
+        assert_ne!(p1, p2);
+
+        // Concurrent indexing into the same `db` path must never race on shared temp files.
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| s.spawn(|| index(&repo, &db).unwrap()))
+                .collect();
+            for h in handles {
+                let res = h.join().unwrap();
+                assert_eq!(res["files"], 1);
+            }
+        });
+
+        let entries: Vec<String> = std::fs::read_dir(db.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["code.db"], "leftover temp files: {entries:?}");
+
+        // Guard cleans up temp file when a build fails before rename.
+        let fail_db = dir.path().join("fail_target");
+        std::fs::create_dir_all(&fail_db).unwrap();
+        assert!(index(&repo, &fail_db).is_err());
+        let root_entries: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !root_entries
+                .iter()
+                .any(|n| n.contains(".building") || n.contains(".scip")),
+            "leftover temp files on error: {root_entries:?}"
+        );
     }
 }

@@ -237,26 +237,40 @@ fn host_matches(url: &Url, allowed: &str) -> bool {
     url_host == allow || url_host.trim_matches(|c| c == '[' || c == ']') == allow
 }
 
-/// Issue an HTTP GET while validating every redirect hop (max `MAX_REDIRECTS`) against SSRF rules and optional host
-/// pinning before connecting.
-fn call_validated(
+fn validate_hop_url(
+    url: &Url,
+    allow_loopback: bool,
+    allowed_hosts: Option<&[String]>,
+    https_only: bool,
+) -> std::result::Result<(), ureq::Error> {
+    if https_only && url.scheme() != "https" {
+        return Err(ureq::Error::StatusCode(403));
+    }
+    if !validate_target(url, allow_loopback) {
+        return Err(ureq::Error::StatusCode(403));
+    }
+    if let Some(hosts) = allowed_hosts
+        && !hosts.iter().any(|h| host_matches(url, h))
+    {
+        return Err(ureq::Error::StatusCode(403));
+    }
+    Ok(())
+}
+
+/// Issue an HTTP GET while validating every redirect hop (max `MAX_REDIRECTS`) against SSRF rules, optional host
+/// pinning, and optional HTTPS-only enforcement before connecting.
+fn call_validated_inner(
     agent: &ureq::Agent,
     url: &Url,
     allow_loopback: bool,
     allowed_hosts: Option<&[String]>,
+    https_only: bool,
     etag: Option<&str>,
     last_modified: Option<&str>,
 ) -> std::result::Result<(ureq::http::Response<ureq::Body>, Url), ureq::Error> {
     let mut cur = url.clone();
     for hop in 0..=MAX_REDIRECTS {
-        if !validate_target(&cur, allow_loopback) {
-            return Err(ureq::Error::StatusCode(403));
-        }
-        if let Some(hosts) = allowed_hosts
-            && !hosts.iter().any(|h| host_matches(&cur, h))
-        {
-            return Err(ureq::Error::StatusCode(403));
-        }
+        validate_hop_url(&cur, allow_loopback, allowed_hosts, https_only)?;
         let mut req = agent.get(cur.as_str());
         if hop == 0 {
             if let Some(e) = etag {
@@ -283,6 +297,25 @@ fn call_validated(
     Err(ureq::Error::TooManyRedirects)
 }
 
+fn call_validated(
+    agent: &ureq::Agent,
+    url: &Url,
+    allow_loopback: bool,
+    allowed_hosts: Option<&[String]>,
+    etag: Option<&str>,
+    last_modified: Option<&str>,
+) -> std::result::Result<(ureq::http::Response<ureq::Body>, Url), ureq::Error> {
+    call_validated_inner(
+        agent,
+        url,
+        allow_loopback,
+        allowed_hosts,
+        false,
+        etag,
+        last_modified,
+    )
+}
+
 /// Issue a validated HTTP GET (no conditional headers) enforcing SSRF rules and optional `allowed_hosts` pinning.
 pub fn get_validated(
     agent: &ureq::Agent,
@@ -290,7 +323,18 @@ pub fn get_validated(
     allow_loopback: bool,
     allowed_hosts: Option<&[String]>,
 ) -> std::result::Result<(ureq::http::Response<ureq::Body>, Url), ureq::Error> {
-    call_validated(agent, url, allow_loopback, allowed_hosts, None, None)
+    call_validated_inner(agent, url, allow_loopback, allowed_hosts, false, None, None)
+}
+
+/// Issue a validated HTTPS-only HTTP GET enforcing SSRF rules, blocking HTTPS->HTTP redirect downgrades, and
+/// enforcing optional `allowed_hosts` pinning.
+pub fn get_validated_https(
+    agent: &ureq::Agent,
+    url: &Url,
+    allow_loopback: bool,
+    allowed_hosts: Option<&[String]>,
+) -> std::result::Result<(ureq::http::Response<ureq::Body>, Url), ureq::Error> {
+    call_validated_inner(agent, url, allow_loopback, allowed_hosts, true, None, None)
 }
 
 /// What a page looked like when it was fetched: the cheap change check of `docs refresh` compares against it.
@@ -1334,22 +1378,31 @@ impl Client {
     }
 
     /// One conditional GET (`If-None-Match`, `If-Modified-Since`); a 200 whose body hashes the same is also `Same`.
+    /// Cross-host redirects are refused (`Recheck::Unreachable`) so cached pages cannot be overwritten by another domain.
     #[must_use]
     pub fn recheck(&self, url: &str, v: &Validators) -> Recheck {
         let Ok(u) = Url::parse(url) else {
             return Recheck::Unreachable;
         };
+        let Some(host) = pinned_host_for(&u) else {
+            return Recheck::Unreachable;
+        };
         let allow_loopback = is_loopback_host(&u);
+        let pinned = [host];
         let Ok((mut r, last)) = call_validated(
             self.agent(allow_loopback),
             &u,
             allow_loopback,
-            None,
+            Some(&pinned),
             v.etag.as_deref(),
             v.last_modified.as_deref(),
         ) else {
             return Recheck::Unreachable;
         };
+        if last.host_str().map(str::to_ascii_lowercase) != u.host_str().map(str::to_ascii_lowercase)
+        {
+            return Recheck::Unreachable;
+        }
         match r.status().as_u16() {
             304 => Recheck::Same(v.clone()),
             404 | 410 => Recheck::Gone,
@@ -1427,22 +1480,75 @@ impl Client {
         expand: bool,
         allow_loopback: bool,
     ) -> (Vec<Found>, Vec<String>) {
+        const REQUEST_MULTIPLIER: usize = 4;
+        const MAX_CONSECUTIVE_SLOWDOWNS: usize = 3;
+        const MAX_SLOWDOWNS: usize = 6;
+        if room == 0 {
+            return (Vec::new(), Vec::new());
+        }
         let agent = self.agent(allow_loopback);
         let robots = robots(agent, scope, allow_loopback, None);
+        let delay = robots
+            .as_ref()
+            .and_then(|r| r.delay)
+            .map(|d| Duration::from_secs_f32(d.clamp(0.0, 60.0)))
+            .filter(|d| !d.is_zero());
+        let pinned = pinned_host_for(scope).map(|h| vec![h]);
+        let max_requests = room.saturating_mul(REQUEST_MULTIPLIER);
         let mut seen: HashSet<String> = known.clone();
         let (mut out, mut empty) = (Vec::new(), Vec::new());
+        let mut requests = 0usize;
+        let mut slowed = 0usize;
+        let mut consecutive_slowdowns = 0usize;
+        let mut last_req_done: Option<std::time::Instant> = None;
         while out.len() < room
+            && requests < max_requests
             && let Some(u) = queue.pop_front()
         {
             let u = normalize(u);
+            let key = page_key(&u);
             if !in_scope(&u, scope, &None)
-                || !seen.insert(page_key(&u))
+                || !seen.insert(key.clone())
                 || robots.as_ref().is_some_and(|r| !r.allowed(u.as_str()))
             {
                 continue;
             }
-            let Some((body, last, kind)) = get(agent, &u, allow_loopback, None) else {
-                continue;
+            if let (Some(d), Some(prev)) = (delay, last_req_done) {
+                let rem = d.saturating_sub(prev.elapsed());
+                if !rem.is_zero() {
+                    thread::sleep(rem);
+                }
+            }
+            requests += 1;
+            let fetched = fetch(agent, &u, allow_loopback, pinned.as_deref());
+            last_req_done = Some(std::time::Instant::now());
+            let (body, last, kind) = match fetched {
+                Fetch::Page(body, last, kind, _) => {
+                    consecutive_slowdowns = 0;
+                    (body, last, kind)
+                }
+                Fetch::SlowDown(w) => {
+                    slowed += 1;
+                    consecutive_slowdowns += 1;
+                    if consecutive_slowdowns >= MAX_CONSECUTIVE_SLOWDOWNS
+                        || slowed >= MAX_SLOWDOWNS
+                        || requests >= max_requests
+                    {
+                        break;
+                    }
+                    let backoff = w
+                        .saturating_mul(1u32 << (consecutive_slowdowns - 1).min(4))
+                        .min(Duration::from_secs(60))
+                        .max(delay.unwrap_or(Duration::ZERO));
+                    thread::sleep(backoff);
+                    seen.remove(&key);
+                    queue.push_front(u);
+                    continue;
+                }
+                Fetch::Failed => {
+                    consecutive_slowdowns = 0;
+                    continue;
+                }
             };
             let last = normalize(last);
             if !in_scope(&last, scope, &None) || (last != u && !seen.insert(page_key(&last))) {
@@ -1463,7 +1569,7 @@ impl Client {
                     },
                 });
             } else {
-                empty.push(page_key(&u));
+                empty.push(key);
             }
         }
         (out, empty)
@@ -2183,5 +2289,253 @@ mod tests {
         assert!(saved.contains("Safe Home"), "{saved}");
         assert!(!out.join("2.md").exists());
         let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn get_validated_https_blocks_http_and_downgrade_redirects() {
+        use std::io::{Read, Write};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&hits);
+        thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                seen.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = c.read(&mut buf);
+                let _ = c.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        });
+
+        let agent = pinned_agent_with_loopback(Duration::from_secs(2), AGENT, true);
+        let http_url = Url::parse(&format!("http://127.0.0.1:{port}/bundle.fnbundle")).unwrap();
+        let err = get_validated_https(&agent, &http_url, true, None).unwrap_err();
+        assert!(matches!(err, ureq::Error::StatusCode(403)), "got {err:?}");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // Downgrade redirect from https:// to http:// must be blocked before connecting.
+        let downgraded = Url::parse("https://example.com/bundle.fnbundle")
+            .unwrap()
+            .join("http://example.com/bundle.fnbundle")
+            .unwrap();
+        let hop_err = validate_hop_url(&downgraded, false, None, true).unwrap_err();
+        assert!(matches!(hop_err, ureq::Error::StatusCode(403)));
+        assert!(
+            validate_hop_url(
+                &Url::parse("https://169.254.169.254/x").unwrap(),
+                false,
+                None,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            validate_hop_url(
+                &Url::parse("https://127.0.0.1/x").unwrap(),
+                false,
+                None,
+                true
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn recheck_refuses_cross_host_redirect() {
+        use std::io::{Read, Write};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let evil = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let evil_port = evil.local_addr().unwrap().port();
+        let evil_hits = Arc::new(AtomicUsize::new(0));
+        let evil_seen = Arc::clone(&evil_hits);
+        thread::spawn(move || {
+            for mut c in evil.incoming().flatten() {
+                evil_seen.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = c.read(&mut buf);
+                let body = "<html><body><main><p>Cross host attacker replacement page with plenty of text.</p></main></body></html>";
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = c.write_all(reply.as_bytes());
+            }
+        });
+
+        let origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for mut c in origin.incoming().flatten() {
+                let mut buf = [0u8; 1024];
+                let _ = c.read(&mut buf);
+                let reply = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{evil_port}/hijacked\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = c.write_all(reply.as_bytes());
+            }
+        });
+
+        let client = Client::default();
+        let res = client.recheck(
+            &format!("http://localhost:{origin_port}/docs/page"),
+            &Validators::default(),
+        );
+        assert!(matches!(res, Recheck::Unreachable));
+        assert_eq!(evil_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn fetch_new_honors_crawl_delay_429_backoff_and_request_cap() {
+        use std::io::{Read, Write};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let page_body = |title: &str| {
+            format!(
+                "<html><body><main><h1>{title}</h1><p>{}</p></main></body></html>",
+                "Detailed documentation content that exceeds the fifty character minimum. "
+                    .repeat(3)
+            )
+        };
+        let resp = |status: &str, extra: &str, ct: &str, body: String| {
+            format!(
+                "HTTP/1.1 {status}\r\n{extra}Content-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+
+        // 1. Crawl-delay honored + request cap enforced on 404 storm.
+        let l1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let p1 = l1.local_addr().unwrap().port();
+        let page_hits = Arc::new(AtomicUsize::new(0));
+        let seen1 = Arc::clone(&page_hits);
+        thread::spawn(move || {
+            for mut c in l1.incoming().flatten() {
+                let mut buf = [0u8; 2048];
+                let n = c.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let reply = match path.as_str() {
+                    "/robots.txt" => resp(
+                        "200 OK",
+                        "",
+                        "text/plain",
+                        "User-agent: *\nCrawl-delay: 0.15\n".into(),
+                    ),
+                    "/docs/a" | "/docs/b" | "/docs/c" => {
+                        seen1.fetch_add(1, Ordering::SeqCst);
+                        resp("200 OK", "", "text/html", page_body(&path))
+                    }
+                    _ => {
+                        if path.starts_with("/docs/miss-") {
+                            seen1.fetch_add(1, Ordering::SeqCst);
+                        }
+                        resp("404 Not Found", "", "text/plain", String::new())
+                    }
+                };
+                let _ = c.write_all(reply.as_bytes());
+            }
+        });
+
+        let client = Client::default();
+        let scope1 = Url::parse(&format!("http://127.0.0.1:{p1}/docs/")).unwrap();
+        let seeds_delay: VecDeque<Url> = ["a", "b", "c"]
+            .into_iter()
+            .map(|s| scope1.join(s).unwrap())
+            .collect();
+        let started = std::time::Instant::now();
+        let (found, _) = client.fetch_new(&scope1, &HashSet::new(), seeds_delay, 3, false, true);
+        let elapsed = started.elapsed();
+        assert_eq!(found.len(), 3);
+        assert!(
+            elapsed >= Duration::from_millis(250),
+            "expected Crawl-delay spacing, elapsed {elapsed:?}"
+        );
+
+        page_hits.store(0, Ordering::SeqCst);
+        let seeds_cap: VecDeque<Url> = (0..30)
+            .map(|i| scope1.join(&format!("miss-{i}")).unwrap())
+            .collect();
+        let (found_miss, _) = client.fetch_new(&scope1, &HashSet::new(), seeds_cap, 2, false, true);
+        assert!(found_miss.is_empty());
+        assert_eq!(page_hits.load(Ordering::SeqCst), 8);
+
+        // 2. HTTP 429 Retry-After retries once and succeeds, and aborts after repeated 429s.
+        let l2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let p2 = l2.local_addr().unwrap().port();
+        let retry_hits = Arc::new(AtomicUsize::new(0));
+        let always_hits = Arc::new(AtomicUsize::new(0));
+        let retry_seen = Arc::clone(&retry_hits);
+        let always_seen = Arc::clone(&always_hits);
+        thread::spawn(move || {
+            for mut c in l2.incoming().flatten() {
+                let mut buf = [0u8; 2048];
+                let n = c.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let reply = match path.as_str() {
+                    "/docs/retry" => {
+                        if retry_seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                            resp(
+                                "429 Too Many Requests",
+                                "Retry-After: 1\r\n",
+                                "text/plain",
+                                String::new(),
+                            )
+                        } else {
+                            resp("200 OK", "", "text/html", page_body("Recovered"))
+                        }
+                    }
+                    "/docs/always429" => {
+                        always_seen.fetch_add(1, Ordering::SeqCst);
+                        resp(
+                            "429 Too Many Requests",
+                            "Retry-After: 1\r\n",
+                            "text/plain",
+                            String::new(),
+                        )
+                    }
+                    _ => resp("404 Not Found", "", "text/plain", String::new()),
+                };
+                let _ = c.write_all(reply.as_bytes());
+            }
+        });
+
+        let scope2 = Url::parse(&format!("http://127.0.0.1:{p2}/docs/")).unwrap();
+        let t_retry = std::time::Instant::now();
+        let (ok_retry, _) = client.fetch_new(
+            &scope2,
+            &HashSet::new(),
+            VecDeque::from([scope2.join("retry").unwrap()]),
+            1,
+            false,
+            true,
+        );
+        assert_eq!(ok_retry.len(), 1);
+        assert_eq!(retry_hits.load(Ordering::SeqCst), 2);
+        assert!(t_retry.elapsed() >= Duration::from_millis(900));
+
+        let t_abort = std::time::Instant::now();
+        let (abort_res, _) = client.fetch_new(
+            &scope2,
+            &HashSet::new(),
+            VecDeque::from([scope2.join("always429").unwrap()]),
+            5,
+            false,
+            true,
+        );
+        assert!(abort_res.is_empty());
+        assert_eq!(always_hits.load(Ordering::SeqCst), 3);
+        assert!(t_abort.elapsed() >= Duration::from_millis(2500));
     }
 }

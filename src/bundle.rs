@@ -268,35 +268,51 @@ pub fn install(state: &Path, source: &str, trust: &[String]) -> Result<Value> {
     r
 }
 
-/// HTTP client settings for bundle downloads (rustls with OS roots, as in models.rs).
-fn fetch_config() -> ureq::config::Config {
-    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-    ureq::Agent::config_builder()
-        .tls_config(
-            TlsConfig::builder()
-                .provider(TlsProvider::Rustls)
-                .root_certs(RootCerts::PlatformVerifier)
-                .build(),
-        )
-        .build()
+/// Bounded global timeout for downloading a bundle (shortcut: fixed 5-minute ceiling for up to 1 GiB bundles).
+const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+const FETCH_USER_AGENT: &str = "FootnoteDocs/0.1 (+https://github.com/bobcat88/footnote)";
+
+/// Pinned HTTP client for bundle downloads: rustls + OS roots, no proxy, no auto-redirects, global timeout, SSRF blocking.
+fn fetch_agent() -> ureq::Agent {
+    footnote_library::crawl::pinned_agent(FETCH_TIMEOUT, FETCH_USER_AGENT)
 }
 
-/// The existing HTTP client settings (rustls with system roots, as in models.rs), with a size cap on the body.
-fn fetch(url: &str, to: &Path) -> Result<()> {
-    let agent: ureq::Agent = fetch_config().into();
-    let mut body = agent
-        .get(url)
-        .call()
-        .with_context(|| format!("download {url}"))?
-        .into_body();
+fn fetch_with(agent: &ureq::Agent, url: &str, to: &Path, allow_loopback: bool) -> Result<()> {
+    let parsed = url::Url::parse(url).with_context(|| format!("invalid bundle URL {url}"))?;
+    ensure!(parsed.scheme() == "https", "only https URLs are allowed");
+    let (resp, _final_url) =
+        footnote_library::crawl::get_validated_https(agent, &parsed, allow_loopback, None)
+            .map_err(|e| match e {
+                ureq::Error::StatusCode(403) => {
+                    anyhow::anyhow!("download {url}: refused unsafe or non-https redirect")
+                }
+                other => anyhow::anyhow!("download {url}: {other}"),
+            })?;
+    let status = resp.status().as_u16();
+    ensure!(resp.status().is_success(), "download {url}: HTTP {status}");
+    let mut body = resp.into_body();
     let mut f = std::fs::File::create(to)?;
     // One byte past the cap tells "exactly at the cap" from "too big".
-    let n = std::io::copy(&mut body.as_reader().take(MAX_DOWNLOAD + 1), &mut f)?;
-    ensure!(
-        n <= MAX_DOWNLOAD,
-        "bundle is larger than {MAX_DOWNLOAD} bytes: refused"
-    );
+    let copied = std::io::copy(&mut body.as_reader().take(MAX_DOWNLOAD + 1), &mut f);
+    drop(f);
+    let n = match copied {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = std::fs::remove_file(to);
+            return Err(e).with_context(|| format!("download {url}"));
+        }
+    };
+    if n > MAX_DOWNLOAD {
+        let _ = std::fs::remove_file(to);
+        anyhow::bail!("bundle is larger than {MAX_DOWNLOAD} bytes: refused");
+    }
     Ok(())
+}
+
+/// Download a signed bundle from an https URL with SSRF, redirect-downgrade, timeout, and size guards.
+fn fetch(url: &str, to: &Path) -> Result<()> {
+    let agent = fetch_agent();
+    fetch_with(&agent, url, to, false)
 }
 
 fn install_file(state: &Path, file: &Path, trust: &[String]) -> Result<Value> {
@@ -456,12 +472,68 @@ mod tests {
 
     #[test]
     fn bundle_http_client_uses_rustls_with_platform_verifier() {
-        let cfg = fetch_config();
+        let agent = fetch_agent();
+        let cfg = agent.config();
         assert_eq!(cfg.tls_config().provider(), ureq::tls::TlsProvider::Rustls);
         assert!(matches!(
             cfg.tls_config().root_certs(),
             ureq::tls::RootCerts::PlatformVerifier
         ));
-        let _agent: ureq::Agent = cfg.into();
+        assert_eq!(cfg.max_redirects(), 0);
+        assert!(cfg.proxy().is_none());
+        assert_eq!(cfg.timeouts().global, Some(FETCH_TIMEOUT));
+    }
+
+    #[test]
+    fn bundle_fetch_blocks_http_ssrf_and_stalled_servers() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("bundle.part");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                seen.fetch_add(1, Ordering::SeqCst);
+                // Hold the socket open silently to simulate a stalled server.
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                drop(stream);
+            }
+        });
+
+        for bad in [
+            format!("http://127.0.0.1:{port}/a.fnbundle"),
+            format!("https://127.0.0.1:{port}/a.fnbundle"),
+            format!("https://localhost:{port}/a.fnbundle"),
+            "https://169.254.169.254/latest/a.fnbundle".to_string(),
+            "https://10.0.0.1/a.fnbundle".to_string(),
+        ] {
+            assert!(
+                fetch(&bad, &out).is_err(),
+                "expected SSRF/scheme block for {bad}"
+            );
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // Stalled server must fail fast under bounded timeout instead of hanging.
+        let fast_agent = footnote_library::crawl::pinned_agent_with_loopback(
+            std::time::Duration::from_millis(150),
+            FETCH_USER_AGENT,
+            true,
+        );
+        let started = std::time::Instant::now();
+        let stalled = fetch_with(
+            &fast_agent,
+            &format!("https://127.0.0.1:{port}/stalled.fnbundle"),
+            &out,
+            true,
+        );
+        assert!(stalled.is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 }

@@ -231,12 +231,23 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
     let mut files: Vec<(String, Lang, Vec<u8>)> = Vec::new();
     let all = candidates(root);
     let tsconfigs = load_tsconfigs(root, &all);
+    let canon_root = std::fs::canonicalize(root).ok();
+    let mut clean_dirs = HashSet::new();
+    let mut bad_dirs = HashSet::new();
     // Rust workspace crates by the name code uses (`footnote_core`) -> their folder (`crates/core/`).
     let crates: HashMap<String, String> = all
         .iter()
         .filter(|p| p.ends_with("Cargo.toml"))
         .filter_map(|p| {
-            let text = std::fs::read_to_string(root.join(p)).ok()?;
+            let bytes = safe_read_repo_bytes(
+                root,
+                canon_root.as_deref(),
+                p,
+                MAX_FILE,
+                &mut clean_dirs,
+                &mut bad_dirs,
+            )?;
+            let text = String::from_utf8(bytes).ok()?;
             let name = text.split("[package]").nth(1)?.lines().find_map(|l| {
                 let (k, v) = l.split_once('=')?;
                 (k.trim() == "name").then(|| v.trim().trim_matches('"').replace('-', "_"))
@@ -250,11 +261,14 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
             break;
         }
         let Some(l) = lang_of(&rel) else { continue };
-        let path = root.join(&rel);
-        if std::fs::metadata(&path).map_or(true, |m| !m.is_file() || m.len() > MAX_FILE) {
-            continue;
-        }
-        if let Ok(b) = std::fs::read(&path) {
+        if let Some(b) = safe_read_repo_bytes(
+            root,
+            canon_root.as_deref(),
+            &rel,
+            MAX_FILE,
+            &mut clean_dirs,
+            &mut bad_dirs,
+        ) {
             if matches!(l, Lang::Ts | Lang::Tsx | Lang::Js) {
                 js_stems.insert(strip_js_ext(&rel).to_string());
             }
@@ -2430,6 +2444,73 @@ pub(crate) fn candidates(root: &Path) -> Vec<String> {
 /// A project's own list of paths to leave off the code map, in `.gitignore` syntax.
 pub const IGNORE_FILE: &str = ".footnoteignore";
 
+fn safe_repo_file_meta(
+    root: &Path,
+    rel: &str,
+    clean_dirs: &mut HashSet<String>,
+    bad_dirs: &mut HashSet<String>,
+) -> Option<(String, std::fs::Metadata)> {
+    let norm = crate::read::normalize_rel_path(rel).ok()?;
+    let parts: Vec<&str> = norm.split('/').collect();
+    let mut cur = root.to_path_buf();
+    let mut prefix = String::new();
+    for &dir in &parts[..parts.len() - 1] {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(dir);
+        cur.push(dir);
+        if bad_dirs.contains(&prefix) {
+            return None;
+        }
+        if clean_dirs.contains(&prefix) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+            return None;
+        };
+        if meta.file_type().is_symlink() || footnote_core::is_link(&cur) || !meta.is_dir() {
+            bad_dirs.insert(prefix);
+            return None;
+        }
+        clean_dirs.insert(prefix.clone());
+    }
+    cur.push(parts[parts.len() - 1]);
+    let meta = std::fs::symlink_metadata(&cur).ok()?;
+    if meta.file_type().is_symlink() || footnote_core::is_link(&cur) || !meta.is_file() {
+        return None;
+    }
+    Some((norm, meta))
+}
+
+fn safe_read_repo_bytes(
+    root: &Path,
+    canon_root: Option<&Path>,
+    rel: &str,
+    max_bytes: u64,
+    clean_dirs: &mut HashSet<String>,
+    bad_dirs: &mut HashSet<String>,
+) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let (norm, meta) = safe_repo_file_meta(root, rel, clean_dirs, bad_dirs)?;
+    if meta.len() > max_bytes {
+        return None;
+    }
+    let canon_root = canon_root?;
+    let path = root.join(&norm);
+    let canon_file = std::fs::canonicalize(&path).ok()?;
+    if !canon_file.starts_with(canon_root) {
+        return None;
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+    std::fs::File::open(&path)
+        .ok()?
+        .take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    (buf.len() as u64 <= max_bytes).then_some(buf)
+}
+
 fn listed(root: &Path) -> Vec<String> {
     let git = footnote_core::git_command(root)
         .args(["ls-files", "-co", "--exclude-standard", "-z"])
@@ -2439,11 +2520,17 @@ fn listed(root: &Path) -> Vec<String> {
         .ok()
         .filter(|o| o.status.success() && !o.stdout.is_empty())
     {
+        let mut clean_dirs = HashSet::new();
+        let mut bad_dirs = HashSet::new();
         return out
             .stdout
             .split(|&b| b == 0)
             .filter(|p| !p.is_empty())
-            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .filter_map(|p| {
+                let rel = String::from_utf8_lossy(p);
+                safe_repo_file_meta(root, &rel, &mut clean_dirs, &mut bad_dirs)
+                    .map(|(norm, _)| norm)
+            })
             .collect();
     }
     walk_candidates(root)
@@ -3080,16 +3167,24 @@ pub fn imports(root: &Path) -> Vec<(&'static str, String)> {
 pub fn import_counts(root: &Path) -> Vec<((&'static str, String), usize)> {
     let all = candidates(root);
     let tsconfigs = load_tsconfigs(root, &all);
+    let canon_root = std::fs::canonicalize(root).ok();
+    let mut clean_dirs = HashSet::new();
+    let mut bad_dirs = HashSet::new();
     let mut files: Vec<(String, Lang, Vec<u8>)> = Vec::new();
     let mut js_stems: HashSet<String> = HashSet::new();
     for rel in &all {
         let Some(l) = lang_of(rel).filter(|l| *l != Lang::Java) else {
             continue;
         };
-        let path = root.join(rel);
         if files.len() < MAX_FILES
-            && std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX_FILE)
-            && let Ok(b) = std::fs::read(&path)
+            && let Some(b) = safe_read_repo_bytes(
+                root,
+                canon_root.as_deref(),
+                rel,
+                MAX_FILE,
+                &mut clean_dirs,
+                &mut bad_dirs,
+            )
         {
             if matches!(l, Lang::Ts | Lang::Tsx | Lang::Js) {
                 js_stems.insert(strip_js_ext(rel).to_string());
@@ -3108,7 +3203,17 @@ pub fn import_counts(root: &Path) -> Vec<((&'static str, String), usize)> {
     let own: HashSet<String> = all
         .iter()
         .filter(|p| p.ends_with("Cargo.toml") || p.ends_with("go.mod"))
-        .filter_map(|p| std::fs::read_to_string(root.join(p)).ok())
+        .filter_map(|p| {
+            safe_read_repo_bytes(
+                root,
+                canon_root.as_deref(),
+                p,
+                MAX_FILE,
+                &mut clean_dirs,
+                &mut bad_dirs,
+            )
+            .and_then(|b| String::from_utf8(b).ok())
+        })
         .flat_map(|t| {
             t.lines()
                 .filter_map(|l| {
@@ -4188,5 +4293,90 @@ mod custom_suite {
             ],
             "{marked:?}"
         );
+    }
+
+    #[test]
+    fn git_listed_and_parse_reject_symlinks_and_reparse_points() {
+        let t = tempfile::tempdir().unwrap();
+        let outside = t.path().join("outside");
+        let repo = t.path().join("repo");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(
+            outside.join("secret.rs"),
+            "use leaked_dep::Client;\npub fn leaked_outside_secret() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("src/ok.rs"),
+            "use safe_dep::Thing;\npub fn safe_local_fn() {}\n",
+        )
+        .unwrap();
+
+        let init = footnote_core::git_command(&repo).arg("init").output();
+        assert!(init.is_ok_and(|o| o.status.success()), "git init failed");
+        let _ = footnote_core::git_command(&repo)
+            .args(["add", "src/ok.rs"])
+            .output();
+
+        // Directory junction (works unprivileged on Windows) or directory symlink (Unix)
+        // plus file symlink when supported by the host OS.
+        let linked_dir = repo.join("src").join("linked_dir");
+        let linked_dir_ok = {
+            #[cfg(windows)]
+            {
+                std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&linked_dir)
+                    .arg(&outside)
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&outside, &linked_dir).is_ok()
+            }
+        };
+        assert!(linked_dir_ok, "creating linked directory failed");
+
+        let linked_file = repo.join("src").join("leak.rs");
+        let file_linked = {
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_file(outside.join("secret.rs"), &linked_file).is_ok()
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(outside.join("secret.rs"), &linked_file).is_ok()
+            }
+        };
+        if file_linked {
+            let _ = footnote_core::git_command(&repo)
+                .args(["add", "src/leak.rs"])
+                .output();
+        }
+
+        let found = listed(&repo);
+        assert_eq!(found, vec!["src/ok.rs"], "listed leaked links: {found:?}");
+
+        let (docs, _, _) = parse(&repo, "demo").unwrap();
+        let doc_paths: Vec<&str> = docs.iter().map(|d| d.path.as_str()).collect();
+        assert_eq!(doc_paths, vec!["src/ok.rs"]);
+        assert!(
+            !docs
+                .iter()
+                .flat_map(|d| d.symbols.iter())
+                .any(|s| s.display_name == "leaked_outside_secret")
+        );
+
+        let pkgs: Vec<String> = import_counts(&repo)
+            .into_iter()
+            .map(|((_, p), _)| p)
+            .collect();
+        assert!(pkgs.contains(&"safe_dep".to_string()), "{pkgs:?}");
+        assert!(!pkgs.contains(&"leaked_dep".to_string()), "{pkgs:?}");
+
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(&linked_dir);
     }
 }
