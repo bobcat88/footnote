@@ -142,7 +142,7 @@ begin
   end;
 end;
 
-{ Enumerate and set aside every DLL in {app} (VC++ runtime plus llama.dll, ggml.dll, ggml-base.dll, and ggml-cpu-*.dll)
+{ Enumerate and set aside every DLL in the install dir (VC++ runtime plus llama.dll, ggml.dll, ggml-base.dll, and ggml-cpu-*.dll)
   before Inno Setup replaces files, so a running footnote.exe with loaded models does not block upgrades. }
 procedure SetAsideDlls;
 var
