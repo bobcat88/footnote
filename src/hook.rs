@@ -1,14 +1,16 @@
 //! Agent memory event orchestration. The agent itself writes memories through MCP.
-use crate::git_query::{GIT_TIMEOUT, has_untrusted_filter, hidden, run_git_command};
+use crate::git_query::{GIT_TIMEOUT, has_untrusted_filter, run_git_command};
 use crate::session_context::{Binding, Delivery};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+#[cfg(any(not(windows), test))]
+use std::process::Stdio;
 use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -1680,8 +1682,6 @@ fn primary_root_from_git(cwd: &str) -> String {
     }
     top
 }
-
-/// Default per-call bound for read-only git queries (`footnote projects` runs them in parallel with no hook deadline).
 
 /// Shared time budget across the config check and `git status` during a `Stop` hook, so both together stay inside the
 /// agent's 5-second Stop timeout (leaving headroom for `docker exec` and hook I/O).

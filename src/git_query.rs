@@ -4,9 +4,10 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 use wait_timeout::ChildExt;
 
+/// Default per-call bound for read-only git queries.
 pub(crate) const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(crate) fn hidden(command: &mut Command) -> &mut Command {
+fn hidden(command: &mut Command) -> &mut Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
