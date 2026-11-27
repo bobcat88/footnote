@@ -41,7 +41,7 @@ tantivy = "0.27"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-rustls", "api-31"] }
 tokenizers = { version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
 llama-cpp-2 = { version = "=0.1.161", default-features = false, features = ["openmp"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_ErrorReporting", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_ErrorReporting", "Win32_Storage_FileSystem"] }
 # Model downloads (src/models.rs), docs bundles (src/bundle.rs), and the documentation crawler (crates/library/src/crawl.rs): single TLS stack (rustls + OS root store); already in the tree through ort.
 ureq = { version = "3.5", default-features = false, features = ["rustls", "platform-verifier", "gzip"] }
 # Bundle signatures (src/bundle.rs): ed25519 verify and sign; already in the tree through rustls, same locked version.

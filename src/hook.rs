@@ -1810,8 +1810,19 @@ fn stop_git_status(cwd: &str) -> Option<String> {
 fn git_status_with(cwd: &str, budget: Option<Duration>) -> Option<String> {
     let deadline = budget.map(|b| Instant::now() + b);
     let first_timeout = budget.unwrap_or(GIT_TIMEOUT);
-    if git_has_untrusted_filter_with(cwd, first_timeout) {
-        return None;
+    match check_repo(cwd) {
+        RepoCheck::Absent
+        | RepoCheck::Trusted {
+            has_repo_filter: true,
+        } => return None,
+        RepoCheck::Trusted {
+            has_repo_filter: false,
+        } => {}
+        RepoCheck::AskGit => {
+            if git_has_untrusted_filter_with(cwd, first_timeout) {
+                return None;
+            }
+        }
     }
     let second_timeout = match deadline {
         Some(d) => {
@@ -12205,5 +12216,51 @@ mod tests {
             crate::agent_skills::session_is_untrusted(&state, Some("tr-s5"), "proj").as_deref(),
             Some("shell:curl")
         );
+    }
+
+    #[test]
+    fn git_status_with_uses_check_repo_fast_path_across_platforms() {
+        let t = tempfile::tempdir().unwrap();
+        let outside = t.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        assert_eq!(
+            super::git_status_with(outside.to_str().unwrap(), None),
+            None
+        );
+
+        let repo = t.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        let run = |args: &[&str]| {
+            let ok = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .current_dir(&repo)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        run(&["init", "-q"]);
+        fs::write(repo.join("a.txt"), "one\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["commit", "-qm", "init"]);
+
+        let cwd = repo.to_str().unwrap();
+        assert_eq!(super::git_status_with(cwd, None).as_deref(), Some(""));
+        fs::write(repo.join("a.txt"), "two\n").unwrap();
+        let dirty = super::git_status_with(cwd, None).unwrap();
+        assert!(dirty.contains("a.txt"), "{dirty}");
+
+        // Repo-local filter skips status without running filter driver (`Trusted { has_repo_filter: true }`).
+        let cfg = repo.join(".git/config");
+        let base = fs::read_to_string(&cfg).unwrap();
+        fs::write(&cfg, format!("{base}[filter \"evil\"]\n\tclean = false\n")).unwrap();
+        assert_eq!(super::git_status_with(cwd, None), None);
+
+        // No-space quote form triggers `AskGit` fallback and still refuses status safely.
+        fs::write(&cfg, format!("{base}[filter\"evil\"]\n\tclean = false\n")).unwrap();
+        assert_eq!(super::git_status_with(cwd, None), None);
     }
 }
