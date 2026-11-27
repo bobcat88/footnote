@@ -1,24 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Bot, Brain, ChevronLeft, ChevronRight, Coins, GitCommitHorizontal, Library as LibraryIcon, Maximize2, X } from "lucide-react";
-import { AGENTS, footnote, inApp, num, showMain, showMini } from "./data.js";
+import { AGENTS, footnote, inApp, num, pollVisible, reportReady, switchTo } from "./data.js";
+
+export { switchTo };
 
 // Mini window (DESIGN.md section 11, reworked 22 Nov 2026): the tray's quick look. One squircle widget, no OS frame; a
 // slider of single-KPI cards (Memory, today's usage, work to commit, agents, Library and Code), docked to the taskbar
 // work area as a non-movable info bubble with open-full and close controls. Anything to act on opens the full window.
-
-/** Swap between the full window and mini mode. Outside the app (screenshots), the page just changes route. */
-export async function switchTo(target, route = null) {
-  if (!inApp) {
-    const q = location.hash.includes("?") ? "?" + location.hash.split("?")[1] : "";
-    location.hash = `/${target === "mini" ? "mini" : (route ?? "overview")}${q}`;
-    return;
-  }
-  if (target === "mini") {
-    await showMini();
-    return;
-  }
-  await showMain(route);
-}
 
 const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 2 });
 const tokens = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(2)}B` : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : num(n));
@@ -33,16 +21,26 @@ function useEngine(args, every) {
   const key = args.join(" ");
   useEffect(() => {
     let live = true;
-    const read = () => footnote(...args).then((data) => live && setV({ data }), (error) => live && setV({ error: String(error) }));
-    read();
-    const t = setInterval(read, every);
-    return () => { live = false; clearInterval(t); };
+    const stop = pollVisible(
+      () => footnote(...args).then((data) => live && setV({ data }), (error) => live && setV({ error: String(error) })),
+      every,
+      { immediate: true },
+    );
+    return () => {
+      live = false;
+      stop();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, every]);
   return v;
 }
 
 export default function Mini() {
+  useEffect(() => {
+    if (!inApp) return;
+    const id = requestAnimationFrame(() => { reportReady().catch(() => {}); });
+    return () => cancelAnimationFrame(id);
+  }, []);
   const status = useEngine(["status"], 30_000);
   const usage = useEngine(["usage", "--days", "1"], 60_000);
   const projects = useEngine(["projects"], 60_000);

@@ -577,7 +577,7 @@ code.cmd { font-family: var(--f-mono); font-size: var(--t-s); color: var(--text)
 .chart-cursor { stroke: var(--mute); stroke-width: 1; stroke-dasharray: 3 3; opacity: 0.6; }
 .chart-tip { position: absolute; top: 8px; transform: translateX(12px); pointer-events: none; z-index: 2;
   display: grid; gap: 4px; min-width: 170px; padding: 8px 10px; font-size: var(--t-s);
-  background: color-mix(in srgb, var(--panel) 88%, transparent); backdrop-filter: blur(12px);
+  background: color-mix(in srgb, var(--panel) 88%, transparent); backdrop-filter: blur(8px);
   border: 1px solid var(--line); border-radius: var(--r-ctl); box-shadow: 0 6px 20px rgba(0,0,0,.35); }
 .chart-tip.left { transform: translateX(calc(-100% - 12px)); }
 .chart-tip > span { display: flex; align-items: center; gap: 6px; }

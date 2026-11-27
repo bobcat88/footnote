@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { Suspense, lazy, useEffect, useState } from "react";
 import { compactNum, footnote, num } from "./data.js";
-import CodeMap from "./CodeMap.jsx";
 import { Select, Tabs, Tip } from "./ui.jsx";
 import { Boxes, ChevronLeft, ChevronRight, FileCode2, FolderGit2, GitFork, Waypoints } from "lucide-react";
+
+const CodeMap = lazy(() => import("./CodeMap.jsx"));
 
 // Code, by zoom level (DESIGN.md section 11): the architecture map of a project and its blocks' files (CodeMap.jsx), then
 // one symbol's callers and callees.
@@ -42,15 +43,17 @@ export default function Code({ projects, view, go }) {
       ) : view === "layers" ? (
         <Layers root={project.path} key={project.path} />
       ) : (
-        <CodeMap
-          root={project.path}
-          project={project.name}
-          key={project.path}
-          ioRequested={view === "io"}
-          onIoChange={(open) => {
-            if (!open && view === "io") go("map");
-          }}
-        />
+        <Suspense fallback={<span className="skel big" />}>
+          <CodeMap
+            root={project.path}
+            project={project.name}
+            key={project.path}
+            ioRequested={view === "io"}
+            onIoChange={(open) => {
+              if (!open && view === "io") go("map");
+            }}
+          />
+        </Suspense>
       )}
     </div>
   );

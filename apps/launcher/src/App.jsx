@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Activity as ActivityIcon,
@@ -32,21 +32,26 @@ import {
   Webhook,
   X,
 } from "lucide-react";
-import Code from "./Code.jsx";
-import Enterprise from "./Enterprise.jsx";
-import Library from "./Library.jsx";
-import Memory from "./Memory.jsx";
-import Search from "./Search.jsx";
-import Skills from "./Skills.jsx";
-import Usage from "./Usage.jsx";
-import { switchTo } from "./Mini.jsx";
 import { GRID_W, ROW_H, SLOT, buildActivityGrid, hh } from "./activityGrid.js";
 import { buildRailKpis, nextRailKpiId } from "./railKpi.js";
-import { Activity as ActivityScreen, Models, ProjectCard, Projects as ProjectsScreen } from "./Screens.jsx";
-import { AGENTS, footnote, getQuickPaletteHotkey, inApp, installUpdate, load, mb, num, openCodex, openSupport, reportReady, setLastRoute, setQuickPaletteHotkey, shortDate, showPalette } from "./data.js";
+import { AGENTS, footnote, getQuickPaletteHotkey, inApp, installUpdate, load, mb, num, openCodex, openSupport, pollVisible, reportReady, setLastRoute, setQuickPaletteHotkey, shortDate, showPalette, switchTo } from "./data.js";
 import { formatRoute, loadLastRoute, parseRoute, resolveInitialRoute, saveLastRoute } from "./route.js";
 import { PALETTES, Scroll, Switch, Tip, Toasts, clip, toast, usePalette, useSpotlight } from "./ui.jsx";
 import { whatsNew } from "./whatsNew.js";
+
+const Code = lazy(() => import("./Code.jsx"));
+const Enterprise = lazy(() => import("./Enterprise.jsx"));
+const Library = lazy(() => import("./Library.jsx"));
+const Memory = lazy(() => import("./Memory.jsx"));
+const Search = lazy(() => import("./Search.jsx"));
+const Skills = lazy(() => import("./Skills.jsx"));
+const Usage = lazy(() => import("./Usage.jsx"));
+const ProjectsScreen = lazy(() => import("./Screens.jsx").then((m) => ({ default: m.Projects })));
+const Models = lazy(() => import("./Screens.jsx").then((m) => ({ default: m.Models })));
+const ActivityScreen = lazy(() => import("./Screens.jsx").then((m) => ({ default: m.Activity })));
+const ProjectCard = lazy(() => import("./Screens.jsx").then((m) => ({ default: m.ProjectCard })));
+
+const ALL_SCOPES = ["status", "projects", "activity"];
 
 const SCREENS = {
   overview: { title: "Overview", note: "this week" },
@@ -120,13 +125,27 @@ export default function App() {
     });
   }, []);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (scopes = ALL_SCOPES, { force = true } = {}) => {
+    const list = Array.isArray(scopes) && scopes.length ? scopes : ALL_SCOPES;
+    const indices = list.map((s) => ALL_SCOPES.indexOf(s)).filter((i) => i >= 0);
+    const targetIndices = indices.length ? indices : [0, 1, 2];
+    const reads = targetIndices.map((i) => [ALL_SCOPES[i]]);
     setState((s) => ({ ...s, loading: true }));
-    const r = await load([["status"], ["projects"], ["activity"]]);
-    setState({ loading: false, ...r });
+    const r = await load(reads, { force });
+    if (r.error) {
+      setState((s) => ({ ...s, loading: false, error: r.error }));
+      return;
+    }
+    setState((s) => {
+      const nextData = Array.isArray(s.data) ? [...s.data] : [undefined, undefined, undefined];
+      targetIndices.forEach((slotIdx, k) => {
+        nextData[slotIdx] = r.data[k];
+      });
+      return { loading: false, data: nextData };
+    });
   }, []);
   useEffect(() => {
-    refresh();
+    refresh(ALL_SCOPES, { force: false });
   }, [refresh]);
   useEffect(() => {
     const on = () => setScreen(route());
@@ -216,7 +235,7 @@ export default function App() {
             </button>
           </Tip>
           <Tip tip={state.loading ? "Reading…" : "Refresh"} side="bottom">
-            <button type="button" className="ic-btn top-ctl" onClick={refresh} disabled={state.loading} aria-label="Refresh data">
+            <button type="button" className="ic-btn top-ctl" onClick={() => refresh()} disabled={state.loading} aria-label="Refresh data">
               <RefreshCw size={15} strokeWidth={1.75} className={state.loading ? "spin" : ""} />
             </button>
           </Tip>
@@ -227,10 +246,11 @@ export default function App() {
         <Sidebar status={status} projects={projects} screen={screen} go={go} collapsed={collapsed} />
         <main className="viewport">
           <Scroll label={meta.title} key={screen}>
+          <Suspense fallback={<div className="body"><span className="skel big" /><span className="skel" /></div>}>
           {screen === "enterprise" ? (
             <Enterprise />
           ) : state.error ? (
-            <Problem error={state.error} retry={refresh} />
+            <Problem error={state.error} retry={() => refresh()} />
           ) : screen === "projects" ? (
             <ProjectsScreen projects={projects} refresh={refresh} />
           ) : screen === "models" ? (
@@ -246,12 +266,13 @@ export default function App() {
           ) : screen === "usage" ? (
             <Usage />
           ) : screen === "skills" ? (
-            <Skills />
+            <Skills onChange={() => refresh(["status"])} />
           ) : screen === "code" ? (
             <Code projects={projects} view={["symbol", "layers"].includes(view) ? view : "map"} go={(v) => go(`code/${v}`)} />
           ) : (
             <Overview status={status} projects={projects} activity={activity} refresh={refresh} go={go} />
           )}
+          </Suspense>
           </Scroll>
         </main>
       </div>
@@ -392,13 +413,20 @@ function Updater({ version }) {
   }, [check]);
   useEffect(() => {
     if (u.state !== "downloading") return;
-    const t = setInterval(() => {
-      footnote("jobs").then((j) => {
-        const job = (j.jobs ?? []).find((x) => x.kind === "update.download" && x.state === "running");
-        if (job?.total) setU((x) => (x.state === "downloading" ? { ...x, pct: Math.min(99, Math.round((100 * job.done) / job.total)) } : x));
-      }, () => {});
-    }, 400);
-    return () => clearInterval(t);
+    let active = true;
+    const stop = pollVisible(
+      () =>
+        footnote("jobs").then((j) => {
+          if (!active) return;
+          const job = (j.jobs ?? []).find((x) => x.kind === "update.download" && x.state === "running");
+          if (job?.total) setU((x) => (x.state === "downloading" ? { ...x, pct: Math.min(99, Math.round((100 * job.done) / job.total)) } : x));
+        }, () => {}),
+      400,
+    );
+    return () => {
+      active = false;
+      stop();
+    };
   }, [u.state]);
   const download = () => {
     setU((x) => ({ ...x, state: "downloading", pct: 0 }));
@@ -700,7 +728,9 @@ function Overview({ status, projects, activity, refresh, go }) {
           <p className="empty">No project yet. A project appears here when an agent starts a session in it.</p>
         ) : (
           <div className="mini-projects">
-            {recent.map((x) => <ProjectCard key={x.path} p={x} refresh={refresh} />)}
+            <Suspense fallback={<span className="skel" />}>
+              {recent.map((x) => <ProjectCard key={x.path} p={x} refresh={refresh} />)}
+            </Suspense>
           </div>
         )}
         <h2 className="section">Agents</h2>
@@ -722,7 +752,7 @@ function Card({ product, title, built, enabled, refresh, big, sub }) {
     setError(null);
     try {
       await footnote("config", "set", `${product}.enabled`, String(!enabled));
-      await refresh();
+      await refresh(["status"]);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -765,7 +795,7 @@ function Agents({ list, loading, refresh }) {
     try {
       await footnote("install", "--memory", "--agent", agent);
       toast(`Reconnected ${name}. Restart it to load the hooks.`);
-      await refresh?.();
+      await refresh?.(["status"]);
     } catch (e) {
       toast(String(e), "warn");
     } finally {

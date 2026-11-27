@@ -14,19 +14,34 @@ export function Tip({ tip, children, side = "top", className = "" }) {
   const anchor = useAnchor("tip");
   const id = useId();
   const ref = useRef(null);
+  const wantOpen = useRef(false);
+  const [mounted, setMounted] = useState(false);
+  useLayoutEffect(() => {
+    if (mounted && wantOpen.current && tip) {
+      try { ref.current?.showPopover(); } catch { /* already open, or detached */ }
+    }
+  }, [mounted, tip]);
   if (!tip) return children;
   const show = () => {
+    wantOpen.current = true;
+    if (!mounted) {
+      setMounted(true);
+      return;
+    }
     try { ref.current?.showPopover(); } catch { /* already open, or detached */ }
   };
   const hide = () => {
+    wantOpen.current = false;
     try { ref.current?.hidePopover(); } catch { /* already closed */ }
   };
-  const child = isValidElement(children) ? cloneElement(children, { "aria-describedby": id }) : children;
+  const child = mounted && isValidElement(children) ? cloneElement(children, { "aria-describedby": id }) : children;
   return (
-    <span className={`tip-host ${className}`} style={{ "--anchor": anchor }} onPointerEnter={show} onPointerLeave={hide}
+    <span className={`tip-host ${className}`} style={mounted ? { "--anchor": anchor } : undefined} onPointerEnter={show} onPointerLeave={hide}
       onFocus={show} onBlur={hide} onKeyDown={(e) => e.key === "Escape" && hide()}>
       {child}
-      <span ref={ref} id={id} role="tooltip" popover="manual" className={`tip tip-${side}`} style={{ "--anchor": anchor }}>{tip}</span>
+      {mounted && (
+        <span ref={ref} id={id} role="tooltip" popover="manual" className={`tip tip-${side}`} style={{ "--anchor": anchor }}>{tip}</span>
+      )}
     </span>
   );
 }
@@ -243,6 +258,7 @@ export const clip = (text, max) => {
  * more ticks; the ticks in view are lit. Clicking or dragging the rail scrolls. Wheel, keys and touch scroll natively. */
 export function Scroll({ children, className = "", label, compact = false }) {
   const box = useRef(null);
+  const content = useRef(null);
   const [m, setM] = useState({ ticks: 0, from: 0, to: 0, here: 0 });
   const [near, setNear] = useState(null); // the tick under the pointer, for the magnifier
   const measure = useCallback(() => {
@@ -261,18 +277,25 @@ export function Scroll({ children, className = "", label, compact = false }) {
   }, [compact]);
   useLayoutEffect(() => {
     const el = box.current;
+    const inner = content.current;
     if (!el) return;
+    let raf = 0;
+    const schedule = () => {
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        measure();
+      });
+    };
     measure();
-    const ro = new ResizeObserver(measure);
+    const ro = new ResizeObserver(schedule);
     ro.observe(el);
-    const mo = new MutationObserver(measure);
-    mo.observe(el, { childList: true, subtree: true });
-    [...el.children].forEach((c) => ro.observe(c));
-    el.addEventListener("scroll", measure, { passive: true });
+    if (inner) ro.observe(inner);
+    el.addEventListener("scroll", schedule, { passive: true });
     return () => {
+      if (raf) cancelAnimationFrame(raf);
       ro.disconnect();
-      mo.disconnect();
-      el.removeEventListener("scroll", measure);
+      el.removeEventListener("scroll", schedule);
     };
   }, [measure]);
   // The end of the scroll answers a push past it: a small bump and a faint accent glow at that edge. Pushing again within
@@ -314,7 +337,21 @@ export function Scroll({ children, className = "", label, compact = false }) {
   };
   return (
     <div className={`scroll-wrap ${className}${m.ticks > 0 ? " has-rail" : ""}${compact ? " compact" : ""}`}>
-      <div ref={box} className="scroll" role={compact ? undefined : "region"} aria-label={compact ? undefined : label}>{children}</div>
+      <div
+        ref={box}
+        className="scroll"
+        role={compact ? undefined : "region"}
+        aria-label={compact ? undefined : label}
+        style={compact ? undefined : { display: "flex", flexDirection: "column" }}
+      >
+        <div
+          ref={content}
+          className="scroll-content"
+          style={compact ? undefined : { flex: "1 0 auto", display: "flex", flexDirection: "column", minWidth: 0 }}
+        >
+          {children}
+        </div>
+      </div>
       <i ref={glow} className="edge-glow" aria-hidden="true" />
       {m.ticks > 0 && (
         <div className="rail" aria-hidden="true"
@@ -338,22 +375,39 @@ export function useSpotlight() {
   useEffect(() => {
     if (!matchMedia("(pointer: fine)").matches) return;
     const still = matchMedia("(prefers-reduced-motion: reduce)");
+    const lit = new Set();
     let frame = 0;
     let x = -9999;
     let y = -9999;
     const paint = () => {
       frame = 0;
       if (still.matches) return;
-      for (const el of document.querySelectorAll(".lit")) {
-        const r = el.getBoundingClientRect();
-        const near = x > r.left - 240 && x < r.right + 240 && y > r.top - 240 && y < r.bottom + 240;
-        if (near) {
+      if (x === -9999 && y === -9999) {
+        for (const el of lit) {
+          if (el.isConnected) el.style.setProperty("--x", "-9999px");
+        }
+        lit.clear();
+        return;
+      }
+      const nodes = document.querySelectorAll(".lit");
+      const rects = Array.from(nodes, (el) => el.getBoundingClientRect());
+      const nextLit = new Set();
+      for (let i = 0; i < nodes.length; i += 1) {
+        const el = nodes[i];
+        const r = rects[i];
+        if (x > r.left - 240 && x < r.right + 240 && y > r.top - 240 && y < r.bottom + 240) {
           el.style.setProperty("--x", `${x - r.left}px`);
           el.style.setProperty("--y", `${y - r.top}px`);
-        } else if (el.style.getPropertyValue("--x") !== "-9999px") {
+          nextLit.add(el);
+        }
+      }
+      for (const el of lit) {
+        if (!nextLit.has(el) && el.isConnected) {
           el.style.setProperty("--x", "-9999px");
         }
       }
+      lit.clear();
+      for (const el of nextLit) lit.add(el);
     };
     const move = (e) => {
       x = e.clientX;
@@ -370,6 +424,7 @@ export function useSpotlight() {
       removeEventListener("pointermove", move);
       document.documentElement.removeEventListener("pointerleave", leave);
       cancelAnimationFrame(frame);
+      lit.clear();
     };
   }, []);
 }

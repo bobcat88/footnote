@@ -150,6 +150,7 @@ export default function Enterprise() {
   const [reducedMotion, setReducedMotion] = useState(() =>
     typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches,
   );
+  const [hidden, setHidden] = useState(() => (typeof document !== "undefined" ? Boolean(document.hidden) : false));
   const tabRefs = useRef([]);
 
   useEffect(() => {
@@ -160,8 +161,19 @@ export default function Enterprise() {
     return () => mq.removeEventListener("change", onChange);
   }, []);
 
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onVisibility = () => {
+      const isHidden = Boolean(document.hidden);
+      setHidden(isHidden);
+      if (!isHidden) setCycleKey((k) => k + 1);
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, []);
+
   const current = ENTERPRISE_PRODUCTS[index];
-  const cycling = !reducedMotion && !pinned;
+  const cycling = !reducedMotion && !pinned && !hidden;
 
   const select = (i) => {
     if (i === index && pinned && !reducedMotion) {

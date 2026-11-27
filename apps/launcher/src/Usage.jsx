@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ExternalLink, Info, Lock, RefreshCw } from "lucide-react";
 import { footnote, mb, num, openSupport, shortDate } from "./data.js";
 import {
@@ -48,33 +48,59 @@ function smoothPath(pts) {
 
 function DailyChart({ byDay, byDayAgent, agents, metric }) {
   const [hover, setHover] = useState(null);
-  const dates = byDay.map((d) => d.date);
-  if (dates.length === 0) return <p className="dimmed small">No daily activity in this period.</p>;
-
   const W = 640, H = 196, padL = 48, padR = 14, padT = 14, padB = 26;
   const cw = W - padL - padR;
   const ch = H - padT - padB;
-  const val = (row) => (metric === "cost" ? row.api_price_usd ?? 0 : totalTokens(row));
 
-  // Build one series per agent (falling back to overall total if by_day_agent isn't present).
-  const series =
-    byDayAgent?.length > 0 && agents.length > 0
-      ? agents.map((a) => ({
-          id: a.agent,
-          color: agentInfo(a.agent).color,
-          values: dates.map((dt) => {
-            const hit = byDayAgent.find((r) => r.date === dt && r.agent === a.agent);
-            return hit ? val(hit) : 0;
-          }),
-        }))
-      : [{ id: "all", color: "var(--c1)", values: byDay.map(val) }];
+  const { dates, series, maxV, xs, paths, labelIdx } = useMemo(() => {
+    const dates = byDay.map((d) => d.date);
+    if (dates.length === 0) {
+      return { dates, series: [], maxV: 1e-6, xs: [], paths: [], labelIdx: [] };
+    }
+    const val = (row) => (metric === "cost" ? row.api_price_usd ?? 0 : totalTokens(row));
 
-  const maxV = Math.max(1e-6, ...series.flatMap((s) => s.values));
-  const y = (v) => padT + ch - (v / maxV) * ch;
-  const x = (i) => (dates.length === 1 ? padL + cw / 2 : padL + (i / (dates.length - 1)) * cw);
+    // Build one series per agent (falling back to overall total if by_day_agent isn't present).
+    let series;
+    if (byDayAgent?.length > 0 && agents.length > 0) {
+      const byKey = new Map();
+      for (const r of byDayAgent) {
+        const key = `${r.date}|${r.agent}`;
+        if (!byKey.has(key)) byKey.set(key, r);
+      }
+      series = agents.map((a) => ({
+        id: a.agent,
+        color: agentInfo(a.agent).color,
+        values: dates.map((dt) => {
+          const hit = byKey.get(`${dt}|${a.agent}`);
+          return hit ? val(hit) : 0;
+        }),
+      }));
+    } else {
+      series = [{ id: "all", color: "var(--c1)", values: byDay.map(val) }];
+    }
+
+    let maxV = 1e-6;
+    for (const s of series) {
+      for (const v of s.values) {
+        if (v > maxV) maxV = v;
+      }
+    }
+    const y = (v) => padT + ch - (v / maxV) * ch;
+    const xs = dates.map((_, i) => (dates.length === 1 ? padL + cw / 2 : padL + (i / (dates.length - 1)) * cw));
+    const paths = series.map((s) => {
+      const pts = s.values.map((v, i) => [xs[i], y(v)]);
+      const line = smoothPath(pts);
+      const area = `${line} L${pts[pts.length - 1][0].toFixed(1)},${(padT + ch).toFixed(1)} L${pts[0][0].toFixed(1)},${(padT + ch).toFixed(1)} Z`;
+      return { id: s.id, color: s.color, pts, line, area };
+    });
+    const labelIdx = dates.length <= 4 ? dates.map((_, i) => i) : [0, Math.floor((dates.length - 1) / 2), dates.length - 1];
+    return { dates, series, maxV, xs, paths, labelIdx };
+  }, [byDay, byDayAgent, agents, metric, cw, ch]);
+
+  if (dates.length === 0) return <p className="dimmed small">No daily activity in this period.</p>;
+
   const ticks = [0, 0.5, 1];
   const fmtTick = (v) => (metric === "cost" ? usd.format(v) : tokens(Math.round(v)));
-  const labelIdx = dates.length <= 4 ? dates.map((_, i) => i) : [0, Math.floor((dates.length - 1) / 2), dates.length - 1];
   const hi = hover != null && hover < dates.length ? hover : null;
   const pick = (e) => {
     const r = e.currentTarget.getBoundingClientRect();
@@ -113,29 +139,24 @@ function DailyChart({ byDay, byDayAgent, agents, metric }) {
             </g>
           );
         })}
-        {series.map((s) => {
-          const pts = s.values.map((v, i) => [x(i), y(v)]);
-          const line = smoothPath(pts);
-          const area = `${line} L${pts[pts.length - 1][0].toFixed(1)},${(padT + ch).toFixed(1)} L${pts[0][0].toFixed(1)},${(padT + ch).toFixed(1)} Z`;
-          return (
-            <g key={s.id}>
-              {pts.length > 1 && <path d={area} fill={`url(#ug-${s.id})`} />}
-              <path d={line} fill="none" style={{ stroke: s.color }} strokeWidth="1.8" />
-              {pts.map(([px, py], i) => (
-                <circle key={dates[i]} cx={px} cy={py} r={i === hi ? 4 : 2.5} style={{ fill: s.color }} opacity={i === hi ? 1 : pts.length <= 14 ? 0.85 : 0} />
-              ))}
-            </g>
-          );
-        })}
-        {hi != null && <line x1={x(hi)} x2={x(hi)} y1={padT} y2={padT + ch} className="chart-cursor" />}
+        {paths.map((p) => (
+          <g key={p.id}>
+            {p.pts.length > 1 && <path d={p.area} fill={`url(#ug-${p.id})`} />}
+            <path d={p.line} fill="none" style={{ stroke: p.color }} strokeWidth="1.8" />
+            {p.pts.map(([px, py], i) => (
+              <circle key={dates[i]} cx={px} cy={py} r={i === hi ? 4 : 2.5} style={{ fill: p.color }} opacity={i === hi ? 1 : p.pts.length <= 14 ? 0.85 : 0} />
+            ))}
+          </g>
+        ))}
+        {hi != null && <line x1={xs[hi]} x2={xs[hi]} y1={padT} y2={padT + ch} className="chart-cursor" />}
         {labelIdx.map((i) => (
-          <text key={dates[i]} x={x(i)} y={H - 6} textAnchor={i === 0 ? "start" : i === dates.length - 1 ? "end" : "middle"} className="chart-axis">
+          <text key={dates[i]} x={xs[i]} y={H - 6} textAnchor={i === 0 ? "start" : i === dates.length - 1 ? "end" : "middle"} className="chart-axis">
             {shortDate(dates[i]).toUpperCase()}
           </text>
         ))}
       </svg>
       {hi != null && (
-        <div className={`chart-tip${x(hi) > W * 0.6 ? " left" : ""}`} style={{ left: `${(100 * x(hi)) / W}%` }} aria-live="polite">
+        <div className={`chart-tip${xs[hi] > W * 0.6 ? " left" : ""}`} style={{ left: `${(100 * xs[hi]) / W}%` }} aria-live="polite">
           <b>{shortDate(dates[hi])}</b>
           {series
             .map((s) => ({ s, v: s.values[hi] }))
@@ -412,9 +433,16 @@ export default function Usage() {
   const data = state.data;
   const t = data?.totals;
   const allTok = t ? totalTokens(t) : 0;
-  const agents = (data?.by_agent ?? []).slice().sort((a, b) => (metric === "cost" ? b.api_price_usd - a.api_price_usd : totalTokens(b) - totalTokens(a)));
-  const models = (data?.by_model ?? []).slice().sort((a, b) => (metric === "cost" ? b.api_price_usd - a.api_price_usd : totalTokens(b) - totalTokens(a)));
-  const daysDesc = (data?.by_day ?? []).slice().reverse();
+  const agents = useMemo(
+    () => (data?.by_agent ?? []).slice().sort((a, b) => (metric === "cost" ? b.api_price_usd - a.api_price_usd : totalTokens(b) - totalTokens(a))),
+    [data?.by_agent, metric],
+  );
+  const models = useMemo(
+    () => (data?.by_model ?? []).slice().sort((a, b) => (metric === "cost" ? b.api_price_usd - a.api_price_usd : totalTokens(b) - totalTokens(a))),
+    [data?.by_model, metric],
+  );
+  const byDay = useMemo(() => data?.by_day ?? [], [data?.by_day]);
+  const daysDesc = useMemo(() => byDay.slice().reverse(), [byDay]);
 
   const lean = data?.measured_savings;
   const leanTok = lean?.total_saved_tokens_estimate ?? ((lean?.shell?.saved_tokens_estimate ?? 0) + (lean?.footnote?.saved_tokens_estimate ?? 0));
@@ -492,7 +520,7 @@ export default function Usage() {
                 })}
               </ul>
             </div>
-            <DailyChart byDay={data.by_day ?? []} byDayAgent={data.by_day_agent} agents={agents} metric={metric} />
+            <DailyChart byDay={byDay} byDayAgent={data.by_day_agent} agents={agents} metric={metric} />
           </section>
 
           <section className="usage-totals">

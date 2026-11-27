@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   ArrowLeftRight,
   Boxes,
@@ -304,23 +304,23 @@ export default function CodeMap({ root, project, ioRequested = false, onIoChange
     });
   };
 
-  const apply = () => {
+  const apply = useCallback(() => {
     const { x, y, k } = view.current;
     vp.current?.setAttribute("transform", `translate(${x},${y}) scale(${k})`);
     if (stage.current) {
       stage.current.style.backgroundSize = `${24 * k}px ${24 * k}px`;
       stage.current.style.backgroundPosition = `${x}px ${y}px`;
     }
-  };
+  }, []);
   // The whole level, centred below the caption and above the legend.
-  const fit = () => {
+  const fit = useCallback(() => {
     const G = level.G, s = stage.current;
     if (!G || !s) return;
     const r = s.getBoundingClientRect(), top = 76, bottom = 64;
     const k = Math.min((r.width - 48) / G.width, (r.height - top - bottom) / G.height, 1.1);
     view.current = { k, x: (r.width - G.width * k) / 2, y: top + (r.height - top - bottom - G.height * k) / 2 };
     apply();
-  };
+  }, [level.G, apply]);
   const zoomAt = (f, px, py) => {
     const v = view.current, k = Math.min(2.5, Math.max(0.25, v.k * f)), r = k / v.k;
     view.current = { k, x: px - (px - v.x) * r, y: py - (py - v.y) * r };
@@ -365,25 +365,25 @@ export default function CodeMap({ root, project, ioRequested = false, onIoChange
     return () => { live = false; };
   }, [raw, groupByLang, project, engine]);
 
-  useEffect(() => { if (level.G) fit(); }, [level.G]);
+  useEffect(() => { if (level.G) fit(); }, [level.G, fit]);
   useEffect(() => {
     if (!level.G) return;
     const raf = requestAnimationFrame(() => fit());
     return () => cancelAnimationFrame(raf);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ioOpen]);
+  }, [ioOpen, level.G, fit]);
   useEffect(() => {
-    const on = () => level.G && fit();
+    if (!level.G) return;
+    const on = () => fit();
     addEventListener("resize", on);
     return () => removeEventListener("resize", on);
-  });
+  }, [level.G, fit]);
 
   // Selection: everything that reaches the box (affected if it changes) and everything it reaches (it relies on). Files
   // inside a block form cycles through hub files, so there it stops at direct neighbours.
   const hops = engine ? Infinity : 1;
-  const edges = level.L?.edges ?? [];
-  const up = sel ? closure(edges, sel, "up", hops) : new Set();
-  const down = sel ? closure(edges, sel, "down", hops) : new Set();
+  const edges = useMemo(() => level.L?.edges ?? [], [level.L]);
+  const up = useMemo(() => (sel ? closure(edges, sel, "up", hops) : new Set()), [edges, sel, hops]);
+  const down = useMemo(() => (sel ? closure(edges, sel, "down", hops) : new Set()), [edges, sel, hops]);
   useEffect(() => {
     const D = drawn.current;
     if (!D || !level.G) return;
@@ -408,10 +408,10 @@ export default function CodeMap({ root, project, ioRequested = false, onIoChange
         el("path", { d: x.d, class: "flow" }, D.flow);
       } else x.path.setAttribute("marker-end", `url(#cm-${x.kind})`);
     }
-  });
+  }, [level.G, sel, up, down, engine, hops]);
 
   const go = (to) => setTrail((t) => [...t, to]);
-  const upLevel = () => setTrail((t) => (t.length > 1 ? t.slice(0, -1) : t));
+  const upLevel = useCallback(() => setTrail((t) => (t.length > 1 ? t.slice(0, -1) : t)), []);
   useEffect(() => {
     const key = (e) => {
       if (e.key !== "Escape" || e.target.closest?.("input, select, textarea, [role='listbox']")) return;
@@ -419,7 +419,7 @@ export default function CodeMap({ root, project, ioRequested = false, onIoChange
     };
     addEventListener("keydown", key);
     return () => removeEventListener("keydown", key);
-  });
+  }, [sel, upLevel]);
 
   // Input: click selects, double-click or Open goes down, drag pans, the wheel zooms.
   const drag = useRef(null);

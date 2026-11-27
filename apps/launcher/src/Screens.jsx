@@ -17,7 +17,7 @@ import {
   Send,
   Sparkle,
 } from "lucide-react";
-import { cancelInstall, footnote, mb, num, openLicense, openProjectFolder, openReceipt, seen, shortDate } from "./data.js";
+import { cancelInstall, footnote, mb, num, openLicense, openProjectFolder, openReceipt, pollVisible, seen, shortDate } from "./data.js";
 import { sessionName, takenLine, waitingTip } from "./asks.js";
 import AddProject, { ImportGguf } from "./Folders.jsx";
 import { KindIcon } from "./Memory.jsx";
@@ -63,9 +63,9 @@ export function ProjectCard({ p, busy, onIndex, refresh }) {
     setIgnoring(true);
     try {
       await footnote("projects", "ignore", p.name);
-      await refresh?.();
+      await refresh?.(["projects", "status"]);
       toast(`Ignoring ${p.name}: it leaves the list and new sessions there are not recorded.`, "ok", {
-        action: { label: "Undo", run: () => footnote("projects", "unignore", p.name).then(() => refresh?.(), (e) => toast(String(e), "warn")) },
+        action: { label: "Undo", run: () => footnote("projects", "unignore", p.name).then(() => refresh?.(["projects", "status"]), (e) => toast(String(e), "warn")) },
       });
     } catch (e) {
       toast(String(e), "warn");
@@ -90,7 +90,7 @@ export function ProjectCard({ p, busy, onIndex, refresh }) {
       try {
         await footnote("agent-ask", p.name, "--cancel");
         toast(`Withdrew the commit request for ${p.name}.`);
-        await refresh?.();
+        await refresh?.(["projects"]);
       } catch (e) {
         toast(String(e), "warn");
       } finally {
@@ -117,7 +117,7 @@ export function ProjectCard({ p, busy, onIndex, refresh }) {
     } finally {
       running.delete(p.name);
       announce();
-      refresh?.();
+      refresh?.(["projects"]);
     }
   };
   const name = clip(p.name, NAME_MAX);
@@ -235,7 +235,7 @@ export function Projects({ projects, refresh }) {
     }
     setBusy(null);
     setStep(null);
-    refresh?.();
+    refresh?.(["projects", "status"]);
   };
   if (!list) return <div className="body"><span className="skel" /></div>;
   // A project whose folder is gone is noise: it is not shown (its memories stay; a new session there lists it again).
@@ -289,7 +289,7 @@ function Ignored({ names, refresh }) {
   if (names.length === 0) return null;
   const restore = (name) =>
     footnote("projects", "unignore", name).then(
-      () => { toast(`${name} is listed again from its next session.`); refresh?.(); },
+      () => { toast(`${name} is listed again from its next session.`); refresh?.(["projects", "status"]); },
       (e) => toast(String(e), "warn"),
     );
   return (
@@ -357,19 +357,26 @@ export function Models({ refresh, memories }) {
   // While a download runs, read its progress from the engine's job list (the install itself answers only at the end).
   useEffect(() => {
     if (!busy?.name || busy.error || busy.cancelled) return;
-    const timer = setInterval(() => {
-      footnote("jobs").then((j) => {
-        const job = j.jobs.find((x) => x.kind === "models.install" && x.state === "running" && x.label.startsWith(busy.name + " "));
-        if (job) setBusy((b) => b && b.name === busy.name && { ...b, progress: { done: job.done, total: job.total, file: job.label } });
-      }, () => {});
-    }, 500);
-    return () => clearInterval(timer);
+    let active = true;
+    const stop = pollVisible(
+      () =>
+        footnote("jobs").then((j) => {
+          if (!active) return;
+          const job = j.jobs.find((x) => x.kind === "models.install" && x.state === "running" && x.label.startsWith(busy.name + " "));
+          if (job) setBusy((b) => b && b.name === busy.name && { ...b, progress: { done: job.done, total: job.total, file: job.label } });
+        }, () => {}),
+      500,
+    );
+    return () => {
+      active = false;
+      stop();
+    };
   }, [busy?.name, busy?.error, busy?.cancelled]);
   const install = (name) => {
     setBusy({ name });
     setSwitchNote(null);
     footnote("models", "install", name).then(
-      () => { setBusy(null); setRound((r) => r + 1); refresh?.(); },
+      () => { setBusy(null); setRound((r) => r + 1); refresh?.(["status"]); },
       (e) => setBusy((b) => (b?.cancelled ? b : { name, error: String(e) })),
     );
   };
@@ -381,7 +388,7 @@ export function Models({ refresh, memories }) {
         setSwitching(null);
         setSwitchNote(res?.note ?? "Active model updated.");
         setRound((r) => r + 1);
-        refresh?.();
+        refresh?.(["status"]);
       },
       (e) => {
         setSwitching(null);
@@ -393,7 +400,7 @@ export function Models({ refresh, memories }) {
     setBusy((b) => b && { ...b, cancelled: true });
     cancelInstall();
   };
-  const imported = () => { setSwitchNote(null); setRound((n) => n + 1); refresh?.(); };
+  const imported = () => { setSwitchNote(null); setRound((n) => n + 1); refresh?.(["status"]); };
   if (error) return <div className="body"><Failed error={error} /></div>;
   if (!data) return <div className="body"><span className="skel big" /><span className="skel" /></div>;
   const active = data.models.filter((m) => m.installed && m.used_by_memory);
