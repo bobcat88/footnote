@@ -116,8 +116,8 @@ const bridgeEdge = (b) => {
 /** Level 1: all non-test blocks with symbols (even when they have zero intra-language symbol links), what calls in, and
  *  what they call out to, grouped by kind. Test, benchmark, example, and fixture blocks are listed in `hidden` when product blocks exist. */
 export function engineLevel(map) {
-  // Tests, benchmarks and examples call the product, nothing calls them: listed in `hidden`, not drawn on the main canvas.
-  const aside = (n) => /^(tests?|benches|bench|examples?|e2e|fixtures)(\/|$)/.test(n);
+  // Tests, benchmarks, examples, and auxiliary skills call the product or sit outside runtime architecture: listed in `hidden` when product blocks exist.
+  const aside = (n) => /^(tests?|benches|bench|examples?|e2e|fixtures|skills|agent-skills)(\/|$)/.test(n);
   const links = map.links ?? [];
   const outside = map.outside ?? [];
   const real = (map.blocks ?? []).filter((b) => b.symbols > 0);

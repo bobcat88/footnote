@@ -2419,6 +2419,25 @@ fn rebinds(t: &str, name: &str) -> bool {
     })
 }
 
+/// Load `.footnoteignore` rules from `<root>/.footnoteignore` when present.
+pub(crate) fn load_footnote_ignore(root: &Path) -> ignore::gitignore::Gitignore {
+    let mut ig = ignore::gitignore::GitignoreBuilder::new(root);
+    let ignore_path = root.join(IGNORE_FILE);
+    if ignore_path.is_file() {
+        ig.add(ignore_path);
+    }
+    ig.build()
+        .unwrap_or_else(|_| ignore::gitignore::Gitignore::empty())
+}
+
+/// Whether a repo-relative `/` path lives under a dot/skipped folder or matches `.footnoteignore`.
+pub(crate) fn is_ignored_rel(ig: &ignore::gitignore::Gitignore, rel: &str) -> bool {
+    let mut dirs: Vec<&str> = rel.split('/').collect();
+    dirs.pop();
+    dirs.iter().any(|d| d.starts_with('.') || SKIP.contains(d))
+        || ig.matched_path_or_any_parents(rel, false).is_ignore()
+}
+
 /// The project's files, relative with `/`: what git tracks or would track (so `.gitignore` is honoured), or, outside a git
 /// repository or without git, ripgrep's parallel `ignore` walker honoring `.gitignore`, dot-folder / `SKIP` pruning,
 /// symlink rejection, and deterministic sorted output (#355). Git runs hardened (`footnote_core::git_command`): the
@@ -2427,17 +2446,8 @@ pub(crate) fn candidates(root: &Path) -> Vec<String> {
     let mut files = listed(root);
     // The same folder rules in and outside git: git lists untracked dot folders like `.claude/worktrees` (copies of the
     // project), and `.footnoteignore` (gitignore syntax) lets a project keep scripts or skills off its code map.
-    let mut ig = ignore::gitignore::GitignoreBuilder::new(root);
-    ig.add(root.join(IGNORE_FILE));
-    let ig = ig
-        .build()
-        .unwrap_or_else(|_| ignore::gitignore::Gitignore::empty());
-    files.retain(|f| {
-        let mut dirs: Vec<&str> = f.split('/').collect();
-        dirs.pop();
-        !dirs.iter().any(|d| d.starts_with('.') || SKIP.contains(d))
-            && !ig.matched_path_or_any_parents(f, false).is_ignore()
-    });
+    let ig = load_footnote_ignore(root);
+    files.retain(|f| !is_ignored_rel(&ig, f));
     files
 }
 

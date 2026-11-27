@@ -232,3 +232,22 @@ test("language layout defaults to split, persists unified/split, and gates swiml
   assert.equal(shouldShowSwimlanes(true, "split", 1), false);
   assert.equal(shouldShowSwimlanes(false, "split", 3), false);
 });
+
+test("skills and agent-skills blocks hide into hidden when product blocks exist", () => {
+  const L = engineLevel({
+    blocks: [
+      { name: "src", files: 5, symbols: 40, language: "rust" },
+      { name: "crates/core", files: 3, symbols: 25, language: "rust" },
+      { name: "skills/review-code", files: 2, symbols: 8, language: "javascript" },
+      { name: "skills/launch-website", files: 2, symbols: 6, language: "javascript" },
+      { name: "agent-skills/custom", files: 1, symbols: 4, language: "python" },
+    ],
+    links: [
+      { from: "src", to: "crates/core", references: 5 },
+      { from: "skills/review-code", to: "skills/launch-website", references: 2 },
+    ],
+    outside: [],
+  });
+  assert.deepEqual(L.nodes.map((n) => n.id), ["src", "crates/core"]);
+  assert.deepEqual(L.hidden, ["skills/review-code", "skills/launch-website", "agent-skills/custom"]);
+});

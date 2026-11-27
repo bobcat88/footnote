@@ -546,6 +546,8 @@ pub fn index(root: &Path, db: &Path) -> Result<Value> {
             )
         }
     };
+    let ig = ts::load_footnote_ignore(root);
+    docs.retain(|d| normalize_rel_path(&d.path).is_ok_and(|p| !ts::is_ignored_rel(&ig, &p)));
     // A mixed project: the precise indexer reads one language; the parser adds every other file, its links graded `resolved`.
     let split = docs.len();
     if origin == "compiler" {
@@ -2200,6 +2202,7 @@ pub fn map(db: &Path, depth: usize, inside: Option<&str>) -> Result<Value> {
         );
     }
     let root: String = c.query_row("SELECT value FROM meta WHERE key='root'", [], |r| r.get(0))?;
+    let ig = ts::load_footnote_ignore(Path::new(&root));
     let inside = inside.map(|b| format!("{}/", b.replace('\\', "/").trim_matches('/')));
     let mut blocks: HashMap<i64, String> = HashMap::new();
     let mut file_paths: HashMap<i64, String> = HashMap::new();
@@ -2208,6 +2211,9 @@ pub fn map(db: &Path, depth: usize, inside: Option<&str>) -> Result<Value> {
     for r in q.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
         let (id, p) = r?;
         let norm = p.replace('\\', "/");
+        if ts::is_ignored_rel(&ig, &norm) {
+            continue;
+        }
         match &inside {
             None => {
                 let blk = block(&norm, depth);
@@ -3407,5 +3413,97 @@ diff --git a/src/foo.rs b/src/foo.rs
         assert!(s_arr[0].get("callers").is_none());
         assert!(s_arr[0].get("callees").is_none());
         assert!(s_arr[0].get("guessed_callers").is_none());
+    }
+
+    #[test]
+    fn map_enforces_footnoteignore_on_existing_db_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let db = dir.path().join("code.db");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join("skills/demo")).unwrap();
+        std::fs::create_dir_all(repo.join("bench")).unwrap();
+        std::fs::write(repo.join("src/app.js"), "export function main() {}\n").unwrap();
+        std::fs::write(
+            repo.join("skills/demo/run.js"),
+            "export function skillRun() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("bench/eval.js"),
+            "export function evalBench() {}\n",
+        )
+        .unwrap();
+
+        // Build DB first before `.footnoteignore` exists (or via stale DB state) so skills & bench are indexed.
+        index(&repo, &db).unwrap();
+        let before = map(&db, 2, None).unwrap();
+        let before_names: Vec<&str> = before["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|b| b["name"].as_str())
+            .collect();
+        assert!(before_names.contains(&"skills/demo"), "{before_names:?}");
+        assert!(before_names.contains(&"bench"), "{before_names:?}");
+
+        // Adding `.footnoteignore` must immediately filter ignored blocks out of `map()`, even on the existing DB.
+        std::fs::write(repo.join(ts::IGNORE_FILE), "skills/\nbench/\n").unwrap();
+        let after = map(&db, 2, None).unwrap();
+        let after_names: Vec<&str> = after["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|b| b["name"].as_str())
+            .collect();
+        assert_eq!(after_names, vec!["src"], "{after_names:?}");
+    }
+
+    #[test]
+    fn scip_index_drops_footnoteignore_and_dot_folders_before_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let db = dir.path().join("code.db");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join("skills/helper")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "pub fn prod() {}\n").unwrap();
+        std::fs::write(repo.join("skills/helper/tool.rs"), "pub fn skill() {}\n").unwrap();
+        std::fs::write(repo.join(ts::IGNORE_FILE), "skills/\n").unwrap();
+
+        let make_doc = |rel: &str, sym: &str| scip::Document {
+            path: rel.into(),
+            symbols: vec![scip::Symbol {
+                symbol: format!("rust-analyzer cargo repo 0.1.0 {sym}()."),
+                display_name: sym.into(),
+                signature: format!("fn {sym}()"),
+            }],
+            occurrences: vec![scip::Occurrence {
+                range: [0, 0, 0, 1],
+                symbol: format!("rust-analyzer cargo repo 0.1.0 {sym}()."),
+                roles: scip::DEFINITION,
+                enclosing: Some([0, 0, 1, 0]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        // Mirror `index()` compiler filtering on SCIP documents containing ignored paths.
+        let mut docs = vec![
+            make_doc("src/lib.rs", "prod"),
+            make_doc("skills/helper/tool.rs", "skill"),
+            make_doc(".venv/site/mod.rs", "hidden"),
+        ];
+        let ig = ts::load_footnote_ignore(&repo);
+        docs.retain(|d| normalize_rel_path(&d.path).is_ok_and(|p| !ts::is_ignored_rel(&ig, &p)));
+        write(&db, &repo, &docs, "compiler", docs.len()).unwrap();
+
+        let m = map(&db, 2, None).unwrap();
+        let names: Vec<&str> = m["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|b| b["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["src"], "{names:?}");
     }
 }
