@@ -2436,7 +2436,7 @@ fn filter_git_log(raw: &str) -> String {
                  date: &mut String,
                  subject: &mut String| {
         if !sha.is_empty() {
-            let short = &sha[..sha.len().min(8)];
+            let short = &sha[..sha.floor_char_boundary(8)];
             let a = author.split('<').next().unwrap_or(author).trim();
             out.push(format!("{short} {date} [{a}] {subject}"));
             sha.clear();
@@ -3827,6 +3827,13 @@ fn log_hook_decision(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_log_compaction_keeps_utf8_commit_tokens_whole() {
+        let output = super::filter_git_log("commit ééé€\n\n    Example subject\n");
+        assert!(output.starts_with("ééé "), "{output}");
+        assert!(output.contains("Example subject"), "{output}");
+    }
 
     /// #679: a node test file that fails on load keeps the error that says why, not only `'test failed'`.
     #[test]
