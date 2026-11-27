@@ -1,7 +1,21 @@
 // npm test
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { bridgeKindLabel, closure, engineLevel, filesLevel, langLabel, languageGroups, linkNames } from "./layout.js";
+import {
+  LANG_LAYOUT_KEY,
+  LANG_LAYOUT_MODES,
+  bridgeKindLabel,
+  closure,
+  engineLevel,
+  filesLevel,
+  langLabel,
+  languageGroups,
+  linkNames,
+  loadLangLayout,
+  normalizeLangLayout,
+  saveLangLayout,
+  shouldShowSwimlanes,
+} from "./layout.js";
 
 const map = {
   blocks: [
@@ -188,4 +202,33 @@ test("polyglot language metadata, languageGroups, and cross-language bridges map
     "src",
   );
   assert.equal(F.nodes[0].language, "typescript");
+});
+
+test("language layout defaults to split, persists unified/split, and gates swimlanes properly", () => {
+  assert.deepEqual(LANG_LAYOUT_MODES.map((m) => m.id), ["split", "unified"]);
+  assert.equal(normalizeLangLayout(undefined), "split");
+  assert.equal(normalizeLangLayout("split"), "split");
+  assert.equal(normalizeLangLayout("bogus"), "split");
+  assert.equal(normalizeLangLayout("unified"), "unified");
+
+  const mem = new Map();
+  const store = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, v),
+  };
+  assert.equal(loadLangLayout(store), "split");
+  assert.equal(saveLangLayout("unified", store), "unified");
+  assert.equal(mem.get(LANG_LAYOUT_KEY), "unified");
+  assert.equal(loadLangLayout(store), "unified");
+  assert.equal(saveLangLayout("split", store), "split");
+  assert.equal(loadLangLayout(store), "split");
+
+  const broken = { getItem: () => { throw new Error("denied"); }, setItem: () => { throw new Error("denied"); } };
+  assert.equal(loadLangLayout(broken), "split");
+  assert.equal(saveLangLayout("unified", broken), "unified");
+
+  assert.equal(shouldShowSwimlanes(true, "split", 3), true);
+  assert.equal(shouldShowSwimlanes(true, "unified", 3), false);
+  assert.equal(shouldShowSwimlanes(true, "split", 1), false);
+  assert.equal(shouldShowSwimlanes(false, "split", 3), false);
 });

@@ -14,6 +14,42 @@ const LANG_LABELS = {
   go: "Go",
 };
 
+export const LANG_LAYOUT_KEY = "footnote.codemap.langLayout";
+export const LANG_LAYOUT_MODES = [
+  { id: "split", label: "Split languages" },
+  { id: "unified", label: "Unified" },
+];
+
+/** Normalize stored or incoming Code Map language layout preference (`"split"` default for polyglot repos). */
+export function normalizeLangLayout(raw) {
+  return raw === "unified" ? "unified" : "split";
+}
+
+/** Read persisted Code Map language layout preference safely, defaulting to `"split"`. */
+export function loadLangLayout(storage = typeof localStorage !== "undefined" ? localStorage : null) {
+  try {
+    return normalizeLangLayout(storage?.getItem?.(LANG_LAYOUT_KEY));
+  } catch {
+    return "split";
+  }
+}
+
+/** Persist normalized Code Map language layout preference and return the saved mode. */
+export function saveLangLayout(mode, storage = typeof localStorage !== "undefined" ? localStorage : null) {
+  const normalized = normalizeLangLayout(mode);
+  try {
+    storage?.setItem?.(LANG_LAYOUT_KEY, normalized);
+  } catch {
+    /* ignore storage write errors */
+  }
+  return normalized;
+}
+
+/** Whether the Code Map should group blocks into per-language swimlanes. */
+export function shouldShowSwimlanes(engine, langLayout, languageCount) {
+  return Boolean(engine && normalizeLangLayout(langLayout) === "split" && (languageCount ?? 0) > 1);
+}
+
 const BRIDGE_KINDS = {
   pyo3: "PyO3 FFI",
   tauri_ipc: "Tauri IPC",
