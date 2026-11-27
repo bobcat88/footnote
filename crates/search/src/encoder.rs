@@ -89,6 +89,41 @@ pub fn files(runtime: &str) -> &'static [&'static str] {
     }
 }
 
+/// Verify a file's SHA-256 against `expected` using a fixed 64 KiB read buffer and symlink checks (#226).
+pub(crate) fn verify_file_hash(path: &Path, expected: &str, name: &str) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
+
+    footnote_core::no_links(path)?;
+    let mut file = std::fs::File::open(path).with_context(|| format!("read {name}"))?;
+    let mut digest = Sha256::new();
+    let mut buf = [0_u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("read {name}"))?;
+        if n == 0 {
+            break;
+        }
+        digest.update(&buf[..n]);
+    }
+    if footnote_core::hex_lower(&digest.finalize()) != expected {
+        bail!("model artifact hash mismatch: {name}");
+    }
+    Ok(())
+}
+
+/// Verify one model file against the manifest by streaming without allocating the entire file into RAM (#226).
+#[cfg(any(feature = "llama", test))]
+fn verify_file_streaming(model: &Path, m: &Manifest, name: &str) -> Result<()> {
+    let expected = &m
+        .files
+        .get(name)
+        .context("manifest lists no hash for a model file")?
+        .sha256;
+    verify_file_hash(&model.join(name), expected, name)
+}
+
 /// One model file, hashed against the manifest; the bytes that were hashed.
 fn verified_file(model: &Path, m: &Manifest, name: &str) -> Result<Vec<u8>> {
     let path = model.join(name);
@@ -258,7 +293,7 @@ impl Encoder {
 
     #[cfg(feature = "llama")]
     fn load_gguf(model: &Path, m: Manifest, manifest_bytes: &[u8]) -> Result<Self> {
-        drop(verified_file(model, &m, "model.gguf")?);
+        verify_file_streaming(model, &m, "model.gguf")?;
         // shortcut: llama.cpp reads the file again after the hash check (it takes a path, not bytes), so a file swapped in that
         // window is not caught; the model directory is the user's own. Upgrade by loading from a verified copy if that changes.
         let file = model.join("model.gguf");
@@ -477,5 +512,99 @@ mod tests {
         let p_cold = cold.encode(&["cold passage".into()], "passage").unwrap();
         assert_eq!(p_cold.vectors.len(), 1);
         assert_eq!(cold.loaded_sessions(), (false, true));
+    }
+
+    #[test]
+    fn streaming_hash_verifies_multi_buffer_file_and_rejects_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        // Exceed 64 KiB so the streaming loop exercises multiple reads + partial tail.
+        let payload: Vec<u8> = (0..(150 * 1024 + 37)).map(|i| (i % 251) as u8).collect();
+        let file_path = dir.path().join("model.gguf");
+        std::fs::write(&file_path, &payload).unwrap();
+
+        let digest = footnote_core::hash(&payload);
+        let manifest: Manifest = serde_json::from_value(serde_json::json!({
+            "files": { "model.gguf": { "sha256": digest } },
+            "pooling": "mean",
+            "query_prefix": "",
+            "passage_prefix": "",
+            "max_length": 512,
+            "dimension": DIM,
+            "runtime": "llama.cpp"
+        }))
+        .unwrap();
+
+        verify_file_streaming(dir.path(), &manifest, "model.gguf").unwrap();
+
+        let bad_manifest: Manifest = serde_json::from_value(serde_json::json!({
+            "files": { "model.gguf": { "sha256": "0".repeat(64) } },
+            "pooling": "mean",
+            "query_prefix": "",
+            "passage_prefix": "",
+            "max_length": 512,
+            "dimension": DIM,
+            "runtime": "llama.cpp"
+        }))
+        .unwrap();
+        let err = verify_file_streaming(dir.path(), &bad_manifest, "model.gguf")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("hash mismatch"), "{err}");
+    }
+
+    #[test]
+    fn streaming_hash_rejects_symlinks_and_reparse_points() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = dir.path().join("real");
+        std::fs::create_dir(&real_dir).unwrap();
+        let payload = b"gguf-bytes";
+        std::fs::write(real_dir.join("model.gguf"), payload).unwrap();
+        let manifest: Manifest = serde_json::from_value(serde_json::json!({
+            "files": { "model.gguf": { "sha256": footnote_core::hash(payload) } },
+            "pooling": "mean",
+            "query_prefix": "",
+            "passage_prefix": "",
+            "max_length": 512,
+            "dimension": DIM,
+            "runtime": "llama.cpp"
+        }))
+        .unwrap();
+
+        // Directory junction (unprivileged on Windows) / directory symlink (Unix).
+        let linked_dir = dir.path().join("linked");
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                linked_dir.to_str().unwrap(),
+                real_dir.to_str().unwrap(),
+            ])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&real_dir, &linked_dir).is_ok();
+        assert!(linked, "expected directory link creation to succeed");
+
+        let err = verify_file_streaming(&linked_dir, &manifest, "model.gguf")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("symlinks/reparse points"), "{err}");
+
+        // Direct file symlink when host OS privileges permit creating one.
+        let sym_file = real_dir.join("link.gguf");
+        #[cfg(windows)]
+        let file_linked =
+            std::os::windows::fs::symlink_file(real_dir.join("model.gguf"), &sym_file).is_ok();
+        #[cfg(unix)]
+        let file_linked =
+            std::os::unix::fs::symlink(real_dir.join("model.gguf"), &sym_file).is_ok();
+        if file_linked {
+            let file_err = verify_file_hash(&sym_file, &footnote_core::hash(payload), "link.gguf")
+                .unwrap_err()
+                .to_string();
+            assert!(file_err.contains("symlinks/reparse points"), "{file_err}");
+        }
     }
 }

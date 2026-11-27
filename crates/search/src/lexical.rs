@@ -15,13 +15,11 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 use tantivy::{
-    Index, IndexReader, IndexWriter, TantivyDocument, Term,
+    Index, IndexReader, IndexWriter, Term,
     collector::TopDocs,
     doc,
     query::{BooleanQuery, Occur, Query, TermQuery},
-    schema::{
-        FAST, Field, IndexRecordOption, STORED, Schema, TextFieldIndexing, TextOptions, Value,
-    },
+    schema::{FAST, Field, IndexRecordOption, STORED, Schema, TextFieldIndexing, TextOptions},
     tokenizer::{
         AsciiFoldingFilter, Language, LowerCaser, RemoveLongFilter, Stemmer, TextAnalyzer, Token,
         TokenStream, Tokenizer,
@@ -39,7 +37,6 @@ struct Open {
     cipher_salt: Option<String>,
     index: Index,
     reader: IndexReader,
-    id: Field,
     body: Field,
     url: Field,
 }
@@ -849,7 +846,6 @@ fn open_locked(c: &Connection, dir: PathBuf, cipher_salt: Option<String>) -> Res
             cipher_salt,
             index,
             reader,
-            id,
             body,
             url,
         }));
@@ -938,7 +934,6 @@ fn open_locked(c: &Connection, dir: PathBuf, cipher_salt: Option<String>) -> Res
         cipher_salt,
         index,
         reader,
-        id,
         body,
         url,
     }))
@@ -1097,10 +1092,21 @@ pub(crate) fn filtered_hits(
     } else {
         searcher.search(&query, &top)?
     };
+    let mut id_cols = vec![None; searcher.segment_readers().len()];
     let mut ids = Vec::with_capacity(hits.len());
     for (score, addr) in hits {
-        let d: TantivyDocument = searcher.doc(addr)?;
-        if let Some(v) = d.get_first(o.id).and_then(|v| v.as_u64()) {
+        // Read `id` straight from the `FAST` columnar field instead of decompressing the stored document (#205).
+        let col = match &id_cols[addr.segment_ord as usize] {
+            Some(col) => col,
+            None => {
+                let col = searcher
+                    .segment_reader(addr.segment_ord)
+                    .fast_fields()
+                    .u64("id")?;
+                id_cols[addr.segment_ord as usize].insert(col)
+            }
+        };
+        if let Some(v) = col.values_for_doc(addr.doc_id).next() {
             ids.push((v as i64, score));
         }
     }
@@ -1828,5 +1834,30 @@ mod tests {
         let raw_index = Index::open_in_dir(&dir).unwrap();
         let raw_reader = raw_index.reader().unwrap();
         assert_eq!(raw_reader.searcher().num_docs(), 10);
+    }
+
+    #[test]
+    fn fast_field_id_lookup_matches_filtered_and_unfiltered_multi_segment_hits() {
+        let t = tempfile::tempdir().unwrap();
+        let c = db(t.path());
+        for i in 1..=6 {
+            c.execute(
+                "INSERT INTO chunks(heading,text) VALUES(?1,?2)",
+                [format!("H{i}"), format!("fastfield shared keyword doc {i}")],
+            )
+            .unwrap();
+            // Separate sync per chunk creates multiple Tantivy segments.
+            sync(&c).unwrap();
+        }
+        let all = top_hits(&c, "fastfield", 10).unwrap().unwrap();
+        let all_ids: BTreeSet<i64> = all.iter().map(|(id, _)| *id).collect();
+        assert_eq!(all_ids, BTreeSet::from([1, 2, 3, 4, 5, 6]));
+
+        let only: std::collections::HashSet<i64> = [2, 4, 6].into_iter().collect();
+        let filtered = filtered_hits(&c, "fastfield", 10, Some(&only))
+            .unwrap()
+            .unwrap();
+        let filtered_ids: BTreeSet<i64> = filtered.iter().map(|(id, _)| *id).collect();
+        assert_eq!(filtered_ids, BTreeSet::from([2, 4, 6]));
     }
 }

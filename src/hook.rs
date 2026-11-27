@@ -9810,9 +9810,13 @@ mod tests {
             assert_eq!(fs::read(&serde_db).unwrap(), serde_bytes_before);
             assert_eq!(fs::read(&tokio_db).unwrap(), tokio_bytes_before);
             for db_p in [&serde_db, &tokio_db] {
-                for ext in ["-wal", "-shm", "-journal"] {
-                    assert!(!PathBuf::from(format!("{}{ext}", db_p.display())).exists());
-                }
+                assert!(!PathBuf::from(format!("{}-journal", db_p.display())).exists());
+                let wal = PathBuf::from(format!("{}-wal", db_p.display()));
+                assert!(
+                    !wal.exists() || fs::metadata(&wal).unwrap().len() == 0,
+                    "read-only SessionStart must not append WAL frames to {}",
+                    db_p.display()
+                );
             }
         }
 

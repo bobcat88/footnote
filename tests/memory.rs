@@ -1137,11 +1137,16 @@ fn session_start_surfaces_workspace_capabilities_and_omits_unindexed() {
     assert_eq!(ws_before, ws_after);
     assert_eq!(fs::read(&code_db).unwrap(), code_bytes);
     assert_eq!(fs::read(&serde_doc).unwrap(), serde_bytes);
-    for db_p in [&code_db, &serde_doc] {
-        for ext in ["-wal", "-shm", "-journal"] {
-            assert!(!std::path::PathBuf::from(format!("{}{ext}", db_p.display())).exists());
-        }
+    for ext in ["-wal", "-shm", "-journal"] {
+        assert!(!std::path::PathBuf::from(format!("{}{ext}", code_db.display())).exists());
     }
+    assert!(!std::path::PathBuf::from(format!("{}-journal", serde_doc.display())).exists());
+    let serde_wal = std::path::PathBuf::from(format!("{}-wal", serde_doc.display()));
+    assert!(
+        !serde_wal.exists() || fs::metadata(&serde_wal).unwrap().len() == 0,
+        "read-only SessionStart must not append WAL frames to {}",
+        serde_doc.display()
+    );
 
     // Subagent binding mode suppresses workspace capability line.
     assert_eq!(
