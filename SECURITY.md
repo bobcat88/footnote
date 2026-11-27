@@ -28,6 +28,11 @@ checkout. Footnote checks the checkout's Git configuration before running
 status and skips repositories with local filter drivers or an unverifiable
 configuration.
 
+## Usage reports
+
+Compressed session transcripts are capped at 128 MiB of decoded data and a
+128 MiB decoder window. Usage scans skip files outside those limits.
+
 ## Agent skill edits
 
 With `memory.skill_rewrite` on (off by default), agents get `footnote_skill_edit`. Skills are instructions that every later agent follows, and some carry scripts that agents run. An agent that read hostile text could try to turn one injected instruction into a standing one, or into code. The defences:

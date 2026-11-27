@@ -641,6 +641,21 @@ fn file_mtime(meta: &std::fs::Metadata) -> Option<(i64, u32)> {
     }
 }
 
+const ZSTD_SESSION_WINDOW_LOG: u32 = 27;
+const MAX_ZSTD_SESSION_BYTES: u64 = 1 << ZSTD_SESSION_WINDOW_LOG;
+
+fn read_zstd_session(input: impl Read, limit: u64) -> Result<Vec<u8>> {
+    let mut decoder = zstd::stream::read::Decoder::new(input)?;
+    decoder.window_log_max(ZSTD_SESSION_WINDOW_LOG)?;
+    let mut decoded = Vec::new();
+    (&mut decoder).take(limit).read_to_end(&mut decoded)?;
+    anyhow::ensure!(
+        decoder.read(&mut [0])? == 0,
+        "Zstandard session exceeds the {limit}-byte decoded size limit"
+    );
+    Ok(decoded)
+}
+
 /// Read what is new in one file. Returns `(bytes_read, state_changed)`, skipping `File::open`
 /// and `head_hash` when `len == st.offset` and `mtime` matches the cached stamp.
 fn read_file_delta(
@@ -668,9 +683,9 @@ fn read_file_delta(
             }
             return Ok((0, changed));
         }
-        *st = FileState::default();
         f.seek(SeekFrom::Start(0))?;
-        let data = zstd::decode_all((&mut f).take(len))?;
+        let data = read_zstd_session((&mut f).take(len), MAX_ZSTD_SESSION_BYTES)?;
+        *st = FileState::default();
         for line in data.split(|&b| b == b'\n') {
             if let Some((date, model, t)) = parse(line, st) {
                 st.rows
@@ -1485,7 +1500,7 @@ fn scan_missed_file(
         let Ok(f) = std::fs::File::open(path) else {
             return;
         };
-        let Ok(d) = zstd::decode_all(f) else {
+        let Ok(d) = read_zstd_session(f, MAX_ZSTD_SESSION_BYTES) else {
             return;
         };
         d
@@ -1902,6 +1917,39 @@ fn lean_ledger_from_lines(lines: &[String], first: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compressed_sessions_respect_the_decoded_size_limit() {
+        let input = b"one synthetic session record";
+        let compressed = zstd::encode_all(input.as_slice(), 0).unwrap();
+        let len = input.len() as u64;
+        assert!(read_zstd_session(compressed.as_slice(), len - 1).is_err());
+        assert_eq!(
+            read_zstd_session(compressed.as_slice(), len).unwrap(),
+            input
+        );
+    }
+
+    #[test]
+    fn compressed_sessions_count_the_same_records_as_plain_sessions() {
+        let input = concat!(
+            r#"{"type":"assistant/message","time":1792964444792,"data":{"message":{"source":{"model":"deepseek-flash"}},"usage":{"inputTokens":15,"outputTokens":4}}}"#,
+            "\n"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("session.jsonl");
+        let compressed = dir.path().join("session.jsonl.zstd");
+        std::fs::write(&plain, input).unwrap();
+        std::fs::write(&compressed, zstd::encode_all(input.as_bytes(), 0).unwrap()).unwrap();
+
+        let summarize = |path: &Path| {
+            let mut state = FileState::default();
+            read_file(path, "deepseek-harness", dsh_line, &mut state).unwrap();
+            assert_eq!(state.rows.len(), 1);
+            serde_json::to_value(state.rows).unwrap()
+        };
+        assert_eq!(summarize(&compressed), summarize(&plain));
+    }
 
     #[test]
     fn deepseek_harness_replies_are_counted_with_their_cache_reads_apart() {
