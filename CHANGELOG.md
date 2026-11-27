@@ -5,6 +5,42 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.14.0 - 2026-11-27
+
+**v0.14.0** · 11 PRs since v0.13.0
+
+- **Reliable Quick Palette & shortcut.** Tray clicks and the global/in-app shortcut open Quick Palette immediately without focus-loss dismissal (#250, PR #252).
+- **Cleaner polyglot Code Map.** Honors `.footnoteignore`, hides `skills/*` folders, and adds a Split/Unified language swimlane toggle (#248, #251, PRs #249, #253).
+- **IHM-organized Launcher & Review Inbox.** Groups views around Project & Map, unified Review Inbox, Telemetry & ROI, and compact Setup (#150, PR #244).
+- **Atomic code refactors & skill holds.** Adds `code-refactor` rename/move/dissolve with rollback, plus diffed holds on tainted skill edits (#53, #58, PRs #246, #247).
+- **Faster Windows IPC & slimmer deps.** Cuts `icacls`, Stop `git config`, and eager audit waits; adds pipe retry and drops 6 crates (#151, #254–#257, PRs #266–#269).
+
+### Plus faster Windows IPC, hardened daemon sessions, and 6 fewer third-party crates.
+
+<details>
+<summary>Full changelog</summary>
+
+### New
+
+- **IHM Launcher navigation & unified Review Inbox** (#150, PR #244): reorganizes the desktop navigation around **Project & Map**, a unified **Review Inbox** (`#/inbox`) combining memory and skill reviews, **Telemetry & ROI**, and **Setup**.
+- **Polyglot Code Architecture Map Split/Unified toggle** (#248, PR #249): adds a persistent **Split languages | Unified** toggle in `CodeMap` defaulting to per-language swimlanes on polyglot repositories.
+- **Atomic Code refactor planner & CLI executor** (#53, PR #246): adds `footnote code-refactor` (`rename`, `move`, `dissolve` with SHA-256 preconditions and rollback) in `crates/code` plus read-only `footnote_code(op="refactor")` planning over MCP.
+
+### Performance
+
+- **Native Win32 state ACLs & `write_private` fast-path** (#254, PR #266): replaces `icacls.exe` spawns in `SessionStart`/`fix_private_dir` with native Win32 Security/SDDL APIs (`CreateDirectoryW`, `GetNamedSecurityInfoW`, `SetNamedSecurityInfoW`) and skips temp-file `sync_all`/`hard_link` when secret files already exist.
+- **Lazy proxy `Audit::open` & cached append handle** (#255, PR #267): defers `Audit::verify` until in-process fallback in `Action::Mcp` and reuses an open append handle with RAII file unlock and cached `(seq, prev, known_len)` in `crates/core/src/audit.rs`.
+- **In-process Stop git filter check, handshake timeout & pipe busy retry** (#256, PR #268): uses `hook::check_repo` upfront in `git_status_with` to skip `git config --show-scope` spawns, bounds pre-auth daemon handshake reads to 1 s (`PeekNamedPipe`/`set_recv_timeout`), and retries Windows `ERROR_PIPE_BUSY` with `WaitNamedPipeW`.
+- **In-tree RFC 9309 `robots.txt` parser & dependency audit** (#151, #257, PR #245, PR #269): records measured Windows IPC/storage benchmarks in ADR 0012 and replaces `texting_robots` with a zero-backtracking in-tree parser, removing 6 crates and 3 duplicate version splits (`bstr`, `regex-automata`, `thiserror`).
+
+### Fixed
+
+- **Quick Palette reveal from tray and shortcut** (#250, PR #252): switches tray/global-shortcut palette reveal to synchronous `finish_palette_show` with foreground focus activation, guards zero-size DWM rounding, extends the blur-dismiss grace period (`500 ms`), and wires in-app `Ctrl+Shift+Space`.
+- **Code Map `.footnoteignore` enforcement & hidden `skills/*`** (#251, PR #253): applies `.footnoteignore` consistently across `footnote_code::map()` and SCIP `index()`, and marks `skills`/`agent-skills` directories as quiet aside areas in Launcher `CodeMap`.
+- **Untrusted-content skill-edit review holds** (#58, PR #247): tracks session taint across web, downloader, and external MCP tool usage and holds any subsequent skill edits as pending with unified diffs in `Review Inbox`.
+
+</details>
+
 ## 0.13.0 - 2026-11-27
 
 **v0.13.0** · 36 PRs since v0.12.0
