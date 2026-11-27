@@ -46,6 +46,7 @@ import { Activity as ActivityScreen, Models, ProjectCard, Projects as ProjectsSc
 import { AGENTS, footnote, getQuickPaletteHotkey, inApp, installUpdate, load, mb, num, openCodex, openSupport, reportReady, setLastRoute, setQuickPaletteHotkey, shortDate, showPalette } from "./data.js";
 import { formatRoute, loadLastRoute, parseRoute, resolveInitialRoute, saveLastRoute } from "./route.js";
 import { PALETTES, Scroll, Switch, Tip, Toasts, clip, toast, usePalette, useSpotlight } from "./ui.jsx";
+import { whatsNew } from "./whatsNew.js";
 
 const SCREENS = {
   overview: { title: "Overview", note: "this week" },
@@ -369,29 +370,7 @@ const ago = (iso) => {
   return m < 60 ? `${m}m ago` : m < 1440 ? `${Math.round(m / 60)}h ago` : `${Math.round(m / 1440)}d ago`;
 };
 
-/** The release's bullet points (its Markdown body), with **bold** kept, for the "what's new" card. */
-function whatsNew(md) {
-  // Top-level bullets only, each with its wrapped continuation lines; nested bullets are details for the release page.
-  const items = [];
-  let open = false;
-  for (const line of String(md ?? "").split(/\r?\n/)) {
-    if (/^[-*] /.test(line)) {
-      items.push(line.slice(2).trim());
-      open = true;
-    } else if (open && /^\s+\S/.test(line) && !/^\s+[-*] /.test(line)) {
-      items[items.length - 1] += ` ${line.trim()}`;
-    } else {
-      open = false;
-    }
-  }
-  const tidy = (t) => {
-    const s = clip(t.replace(/\s*\([^()]*#\d+[^()]*\)/g, "").replace(/`/g, ""), 170).replace(/:$/, "");
-    // A cut can leave one `**` without its pair: drop that one only.
-    return (s.match(/\*\*/g) ?? []).length % 2 ? s.replace(/\*\*(?!.*\*\*)/, "") : s;
-  };
-  const bold = (t) => tidy(t).split(/\*\*(.+?)\*\*/g).map((part, i) => (i % 2 ? <b key={i}>{part}</b> : part));
-  return { shown: items.slice(0, 6).map(bold), more: Math.max(0, items.length - 6) };
-}
+const bold = (t) => t.split(/\*\*(.+?)\*\*/g).map((part, i) => (i % 2 ? <b key={i}>{part}</b> : part));
 
 /** The update button (T3 Code's flow): a sync mark that checks GitHub's latest release, a download mark with "what's new"
  * on hover when one is newer, a ring while it downloads and verifies, then "restart to update", which installs without
@@ -440,7 +419,7 @@ function Updater({ version }) {
     <span className="upd-card">
       <b className="upd-title">{title}</b>
       <span className="dimmed mono small">{u.latest}{u.published_at ? ` · ${ago(u.published_at)}` : ""}</span>
-      {notes.shown.length > 0 && <ul>{notes.shown.map((n, i) => <li key={i}>{n}</li>)}</ul>}
+      {notes.shown.length > 0 && <ul>{notes.shown.map((n, i) => <li key={i}>{bold(n)}</li>)}</ul>}
       {notes.more > 0 && <span className="small"><b>Plus {notes.more} more changes.</b></span>}
     </span>
   );
