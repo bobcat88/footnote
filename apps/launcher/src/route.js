@@ -1,17 +1,18 @@
 export const LAST_ROUTE_KEY = "footnote.lastRoute";
 
-/** Parse `#/code/symbol?mock=1` into `[screen, view]` if `screen` is in `validScreens`, else `null`. */
-export function parseExplicitRoute(hash, validScreens) {
+/** Parse `#/code/symbol?mock=1` into `[screen, view]` if `screen` is in `validScreens` (applying `aliases`), else `null`. */
+export function parseExplicitRoute(hash, validScreens, aliases = {}) {
   const raw = String(hash ?? "").replace(/^#\/?/, "").split("?")[0].trim();
   if (!raw) return null;
-  const [name, view] = raw.split("/");
+  const [rawName, view] = raw.split("/");
+  const name = aliases[rawName] ?? rawName;
   if (!(name in validScreens)) return null;
   return view ? [name, view] : [name];
 }
 
 /** Parse a hash route, falling back to `["overview"]` when missing or unknown. */
-export function parseRoute(hash, validScreens) {
-  return parseExplicitRoute(hash, validScreens) ?? ["overview"];
+export function parseRoute(hash, validScreens, aliases = {}) {
+  return parseExplicitRoute(hash, validScreens, aliases) ?? ["overview"];
 }
 
 /** Format `[screen, view]` as `"screen"` or `"screen/view"`. */
@@ -20,11 +21,11 @@ export function formatRoute(screen, view) {
 }
 
 /** Resolve the initial `[screen, view]` on window mount: explicit URL hash wins, then saved route, then overview. */
-export function resolveInitialRoute(hash, savedRoute, validScreens) {
-  const explicit = parseExplicitRoute(hash, validScreens);
+export function resolveInitialRoute(hash, savedRoute, validScreens, aliases = {}) {
+  const explicit = parseExplicitRoute(hash, validScreens, aliases);
   if (explicit) return explicit;
   if (savedRoute) {
-    const saved = parseExplicitRoute(savedRoute, validScreens);
+    const saved = parseExplicitRoute(savedRoute, validScreens, aliases);
     if (saved) return saved;
   }
   return ["overview"];

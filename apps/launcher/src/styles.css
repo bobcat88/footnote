@@ -667,3 +667,39 @@ code.cmd { font-family: var(--f-mono); font-size: var(--t-s); color: var(--text)
   .usage-hero { grid-template-columns: 1fr; }
   .lean-controls { margin-left: 0; }
 }
+
+/* Review Inbox (#150) */
+.inbox-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.inbox-head h1 { margin: 0; }
+.inbox-head .sub { margin-top: 4px; color: var(--mute); font-size: var(--t-s); max-width: 66ch; }
+.inbox-quick { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.inbox-quick .btn, .inbox-actions .btn { display: inline-flex; align-items: center; gap: 6px; }
+.inbox-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin: 14px 0 18px; }
+.inbox-skels { display: flex; flex-direction: column; gap: 10px; }
+.inbox-clear { display: flex; align-items: center; gap: 14px; padding: 18px 20px; }
+.inbox-ok-ic { color: var(--ok); flex: none; }
+.inbox-sec { display: flex; flex-direction: column; gap: 10px; margin-bottom: 22px; }
+.inbox-sec-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.inbox-sec-head h2, .inbox-sec-head h3 {
+  display: inline-flex; align-items: center; gap: 8px; margin: 0; font-size: var(--t-m); font-weight: 600;
+}
+.inbox-sec-links { display: inline-flex; align-items: center; gap: 12px; }
+.link-btn {
+  background: none; border: 0; padding: 2px 4px; color: var(--acc); font: inherit; font-size: var(--t-s);
+  cursor: pointer; border-radius: var(--r-ctl);
+}
+.link-btn:hover { text-decoration: underline; }
+.link-btn:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
+.inbox-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
+.inbox-health-card { display: flex; flex-direction: column; gap: 8px; }
+.inbox-health-list { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.inbox-health-row {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding-top: 8px; border-top: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+}
+.inbox-health-row:first-child { padding-top: 0; border-top: 0; }
+.inbox-row-name { font-weight: 500; min-width: 120px; }
+.inbox-health-row .btn, .inbox-health-row .trash { margin-left: auto; }
+.chip.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
+.chip.acc { color: var(--acc); border-color: color-mix(in srgb, var(--acc) 45%, transparent); }
+.chip.muted { color: var(--dim); }
