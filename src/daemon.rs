@@ -27,10 +27,116 @@ use std::{
 
 /// Sessions served at once. A handful of agents is normal; this only stops floods.
 const MAX_SESSIONS: usize = 64;
+/// Maximum time a newly accepted client gets to send its initial authentication line (#256).
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(1);
+#[cfg(windows)]
+const CONNECT_BUSY_WAIT: Duration = Duration::from_millis(250);
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 /// When the last session ended, in seconds since `STARTED` (idle exit).
 static LAST_END: AtomicU64 = AtomicU64::new(0);
 static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// Bounds the initial pre-authentication handshake read so a silent client cannot stall an active session thread (#256).
+/// Once a newline-terminated line arrives, reads pass straight through without extra timeout or polling overhead.
+struct HandshakeTimeoutReader<'a> {
+    stream: &'a Stream,
+    deadline: Instant,
+    handshake_done: bool,
+}
+
+impl<'a> HandshakeTimeoutReader<'a> {
+    fn new(stream: &'a Stream, timeout: Duration) -> Self {
+        Self {
+            stream,
+            deadline: Instant::now() + timeout,
+            handshake_done: false,
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn read_handshake(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let Some(remaining) = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "daemon authentication timed out",
+            ));
+        };
+        self.stream.set_recv_timeout(Some(remaining))?;
+        let n = self.stream.read(buf)?;
+        if n > 0 && buf[..n].contains(&b'\n') {
+            self.handshake_done = true;
+            let _ = self.stream.set_recv_timeout(None);
+        }
+        Ok(n)
+    }
+
+    #[cfg(windows)]
+    fn read_handshake(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::os::windows::io::{AsHandle, AsRawHandle};
+        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+        const ERROR_BROKEN_PIPE: i32 = 109;
+        const ERROR_PIPE_NOT_CONNECTED: i32 = 233;
+
+        let Stream::NamedPipe(pipe) = self.stream;
+        let handle = pipe.as_handle().as_raw_handle();
+        loop {
+            let mut avail: u32 = 0;
+            // SAFETY: `handle` borrows this stream's live pipe handle for `PeekNamedPipe` and `avail` is stack-allocated.
+            let ok = unsafe {
+                PeekNamedPipe(
+                    handle,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut avail,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok != 0 {
+                if avail > 0 {
+                    let n = self.stream.read(buf)?;
+                    if n > 0 && buf[..n].contains(&b'\n') {
+                        self.handshake_done = true;
+                    }
+                    return Ok(n);
+                }
+                let Some(remaining) = self
+                    .deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|d| !d.is_zero())
+                else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "daemon authentication timed out",
+                    ));
+                };
+                std::thread::sleep(Duration::from_millis(2).min(remaining));
+            } else {
+                let err = std::io::Error::last_os_error();
+                if matches!(
+                    err.raw_os_error(),
+                    Some(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED)
+                ) {
+                    return Ok(0);
+                }
+                return Err(err);
+            }
+        }
+    }
+}
+
+impl Read for HandshakeTimeoutReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.handshake_done {
+            return self.stream.read(buf);
+        }
+        self.read_handshake(buf)
+    }
+}
 
 /// Endpoint name derived from the corpus path, so separate databases never share
 /// a daemon and a moved corpus gets its own.
@@ -148,7 +254,8 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
         }
         let shared = Arc::clone(&shared);
         std::thread::spawn(move || {
-            let mut reader = BufReader::new(&stream);
+            let mut reader =
+                BufReader::new(HandshakeTimeoutReader::new(&stream, HANDSHAKE_TIMEOUT));
             let mut out = &stream;
             if let Err(e) = session_loop(&mut reader, &mut out, &shared, true) {
                 // A rejected handshake or a dropped agent is routine, not fatal.
@@ -179,14 +286,60 @@ fn replaced(exe: &Path, built: (u64, std::time::SystemTime)) -> bool {
     binary_stamp(exe).is_some_and(|now| now != built)
 }
 
+#[cfg(windows)]
+fn connect_endpoint(endpoint: &str) -> Result<Stream> {
+    use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const ERROR_SEM_TIMEOUT: i32 = 121;
+    const ERROR_PIPE_BUSY: i32 = 231;
+
+    let deadline = Instant::now() + CONNECT_BUSY_WAIT;
+    loop {
+        match Stream::connect(name_of(endpoint)?) {
+            Ok(stream) => return Ok(stream),
+            Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                let Some(remaining) = deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|d| !d.is_zero())
+                else {
+                    return Err(err.into());
+                };
+                let wait_ms = u32::try_from(remaining.as_millis())
+                    .unwrap_or(u32::MAX)
+                    .max(1);
+                let pipe_name = widestring::U16CString::from_str(format!(r"\\.\pipe\{endpoint}"))?;
+                // SAFETY: `pipe_name` is a NUL-terminated UTF-16 named pipe path valid for this call.
+                let ok = unsafe { WaitNamedPipeW(pipe_name.as_ptr(), wait_ms) };
+                if ok == 0 {
+                    let wait_err = std::io::Error::last_os_error();
+                    match wait_err.raw_os_error() {
+                        Some(ERROR_FILE_NOT_FOUND) => return Err(wait_err.into()),
+                        Some(ERROR_SEM_TIMEOUT) => {
+                            if Instant::now() >= deadline {
+                                return Err(err.into());
+                            }
+                        }
+                        _ => return Err(wait_err.into()),
+                    }
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn connect_endpoint(endpoint: &str) -> Result<Stream> {
+    Ok(Stream::connect(name_of(endpoint)?)?)
+}
+
 /// Connect to this corpus's daemon. Never spawns a child process: a daemon
 /// started by an agent would inherit the agent's stdout pipe on Windows and
 /// keep it open after this process exits, hanging the agent. `install` registers
 /// the daemon at logon instead; when it is absent, the caller serves stdio
 /// in-process.
 pub fn connect(db: &Path) -> Result<Stream> {
-    let endpoint = endpoint_of(db);
-    Ok(Stream::connect(name_of(&endpoint)?)?)
+    connect_endpoint(&endpoint_of(db))
 }
 
 /// One tool call on the running daemon (`memory-recall --resident`, `footnote find`). Fails when no daemon runs: the caller falls back.
@@ -688,5 +841,123 @@ mod tests {
         assert_eq!(results[0].as_ref().unwrap()["call"], 2);
         assert_eq!(results[1].as_ref().unwrap()["call"], 3);
         assert!(results[2].is_err());
+    }
+
+    #[test]
+    fn silent_client_times_out_during_handshake() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("corpus.db");
+        crate::app::open(&db, true).unwrap();
+        let token = "a".repeat(64);
+        let shared = Shared::new(&db, None, Some(token));
+        let endpoint = format!("footnote-timeout-test-{}", std::process::id());
+        let listener = ListenerOptions::new()
+            .name(name_of(&endpoint).unwrap())
+            .create_sync()
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let stream = listener.accept().unwrap();
+            let mut reader = BufReader::new(HandshakeTimeoutReader::new(
+                &stream,
+                Duration::from_millis(150),
+            ));
+            let mut out = &stream;
+            let res = session_loop(&mut reader, &mut out, &shared, true);
+            let _ = tx.send(res);
+        });
+
+        let started = Instant::now();
+        let _silent_client = Stream::connect(name_of(&endpoint).unwrap()).unwrap();
+        let res = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("server must not hang on silent client");
+        let elapsed = started.elapsed();
+        assert!(res.is_err(), "expected handshake timeout error");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "handshake timeout took too long: {elapsed:?}"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn burst_connect_endpoint_handles_concurrent_clients() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("corpus.db");
+        crate::app::open(&db, true).unwrap();
+        let token = "a".repeat(64);
+        let shared = Arc::new(Shared::new(&db, None, Some(token.clone())));
+        let endpoint = format!("footnote-burst-test-{}", std::process::id());
+        let listener = ListenerOptions::new()
+            .name(name_of(&endpoint).unwrap())
+            .create_sync()
+            .unwrap();
+        let server = std::thread::spawn(move || {
+            let mut workers = Vec::with_capacity(12);
+            for _ in 0..12 {
+                let stream = listener.accept().unwrap();
+                let shared = Arc::clone(&shared);
+                workers.push(std::thread::spawn(move || {
+                    let mut reader =
+                        BufReader::new(HandshakeTimeoutReader::new(&stream, HANDSHAKE_TIMEOUT));
+                    let mut out = &stream;
+                    let _ = session_loop(&mut reader, &mut out, &shared, true);
+                }));
+            }
+            for w in workers {
+                w.join().unwrap();
+            }
+        });
+
+        let mut clients = Vec::with_capacity(12);
+        for _ in 0..12 {
+            let ep = endpoint.clone();
+            let tok = token.clone();
+            clients.push(std::thread::spawn(move || {
+                let stream = connect_endpoint(&ep).unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut writer = &stream;
+                let res = call_over_rw(
+                    &mut reader,
+                    &mut writer,
+                    &tok,
+                    CN,
+                    "footnote_info",
+                    &serde_json::json!({"op": "health"}),
+                )
+                .unwrap();
+                assert_eq!(res["access"], "read_only");
+            }));
+        }
+        for c in clients {
+            c.join().unwrap();
+        }
+        server.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn duplicate_listener_on_same_endpoint_fails_closed() {
+        use interprocess::os::windows::{
+            local_socket::ListenerOptionsExt, security_descriptor::SecurityDescriptor,
+        };
+
+        let endpoint = format!("footnote-dup-listener-test-{}", std::process::id());
+        let sddl = widestring::U16CString::from_str("D:P(A;;GA;;;SY)(A;;GA;;;OW)").unwrap();
+        let first = ListenerOptions::new()
+            .name(name_of(&endpoint).unwrap())
+            .security_descriptor(SecurityDescriptor::deserialize(&sddl).unwrap())
+            .create_sync()
+            .expect("first listener should succeed");
+        let second = ListenerOptions::new()
+            .name(name_of(&endpoint).unwrap())
+            .security_descriptor(SecurityDescriptor::deserialize(&sddl).unwrap())
+            .create_sync();
+        assert!(
+            second.is_err(),
+            "duplicate listener on same pipe must fail closed"
+        );
+        drop(first);
     }
 }
