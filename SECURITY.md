@@ -32,6 +32,13 @@ With `memory.skill_rewrite` on (off by default), agents get `footnote_skill_edit
 - **Rewrites stay bounded even in clean sessions.** Even when no untrusted external tool was detected, the edit request names the script that failed, restricts edits to the failing step, and holds large rewrites as pending.
 - **What remains:** a small Markdown change from a clean session (one with no detected web/MCP/downloader fetch) goes live without review, so an instruction read from an already-local untrusted file could still reach later sessions through prose. It stays confined to `skills/agent/`, audited in revision history, graded by a 5-use trial, and reversible. Keep `memory.skill_rewrite` off unless needed, and review pending diffs before approving.
 
+## PDF extraction
+
+On Windows, native extraction loads PDFium through the explicit override or
+the configured discovery paths. If PDFium is missing, extraction uses the
+existing helper fallback. The default Windows DLL search is disabled for
+PDFium discovery.
+
 ## Personal scope
 
 Agent-facing packs, lexical and hybrid recall, code anchors, chunk IDs and MCP summary counts exclude memories whose scope is `personal`. A `project=personal` argument cannot grant access. Repository-derived project names reserve `personal` and `global`; a repository with either name resolves to `repo:personal` or `repo:global`.
