@@ -255,8 +255,42 @@ pub fn copy_encrypted(source: &Path, output: &Path, key: &[u8; 32]) -> Result<()
     Ok(())
 }
 
+fn is_encrypted_conn(c: &Connection) -> bool {
+    #[cfg(feature = "encryption")]
+    {
+        c.pragma_query_value(None, "cipher_status", |r| r.get::<_, String>(0))
+            .map(|s| s != "0")
+            .unwrap_or(true)
+    }
+    #[cfg(not(feature = "encryption"))]
+    {
+        let _ = c;
+        false
+    }
+}
+
 fn finish_open(mut c: Connection, write: bool) -> Result<Connection> {
     c.busy_timeout(Duration::from_secs(5))?;
+    let encrypted = is_encrypted_conn(&c);
+    let writable = !c.is_readonly(rusqlite::MAIN_DB)?;
+    if writable && !encrypted {
+        let mode: String = c
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap_or_default();
+        if !mode.eq_ignore_ascii_case("wal") {
+            // Gracefully fall back if the filesystem/VFS does not support WAL.
+            let _ = c.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0));
+        }
+        let _ = c.pragma_update(None, "synchronous", "NORMAL");
+    }
+    c.pragma_update(None, "temp_store", "MEMORY")?;
+    c.pragma_update(None, "cache_size", -16_384_i64)?;
+    if encrypted {
+        // Keep mmap disabled on encrypted SQLCipher connections (#227).
+        c.pragma_update(None, "mmap_size", 0_i64)?;
+    } else {
+        let _ = c.pragma_update(None, "mmap_size", 67_108_864_i64);
+    }
     c.pragma_update(None, "foreign_keys", true)?;
     let version: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version > SCHEMA {
@@ -792,5 +826,112 @@ mod chunk_tests {
         assert_eq!(rows[1].1.matches("```").count(), 2);
         assert!(rows[2].1.contains("### D"));
         assert!(heading_of("#hashtag").is_none() && heading_of("#!/bin/sh").is_none());
+    }
+
+    #[test]
+    fn open_configures_wal_pragmas_and_readonly_falls_back_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pragmas.db");
+        let c = open(&path, true).unwrap();
+        let mode: String = c
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode.to_lowercase(), "wal");
+        assert_eq!(
+            c.pragma_query_value(None, "synchronous", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1 // NORMAL
+        );
+        assert_eq!(
+            c.pragma_query_value(None, "temp_store", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2 // MEMORY
+        );
+        assert_eq!(
+            c.pragma_query_value(None, "cache_size", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            -16_384
+        );
+        let mmap: i64 = c
+            .pragma_query_value(None, "mmap_size", |r| r.get(0))
+            .unwrap();
+        assert!((0..=67_108_864).contains(&mmap));
+        c.execute(
+            "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('','a.md','h1',1,'indexed','md')",
+            [],
+        )
+        .unwrap();
+
+        // Concurrent reader sees committed data while writer connection stays open under WAL.
+        let ro = open(&path, false).unwrap();
+        assert_eq!(
+            ro.pragma_query_value(None, "temp_store", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            ro.pragma_query_value(None, "cache_size", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            -16_384
+        );
+        assert_eq!(
+            ro.query_row("SELECT count(*) FROM sources", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        drop(ro);
+        drop(c);
+
+        // Read-only file opens cleanly without attempting WAL conversion.
+        let orig = fs::metadata(&path).unwrap().permissions();
+        let mut readonly = orig.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&path, readonly).unwrap();
+        let ro_file = open(&path, false);
+        fs::set_permissions(&path, orig).unwrap();
+        let ro_file = ro_file.unwrap();
+        assert_eq!(
+            ro_file
+                .query_row("SELECT count(*) FROM sources", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn encrypted_open_keeps_mmap_disabled_and_configures_cache_pragmas() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("enc_pragmas.db");
+        let key = [0x61; 32];
+        let c = open_encrypted(&path, true, &key).unwrap();
+        assert_eq!(
+            c.pragma_query_value(None, "temp_store", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            c.pragma_query_value(None, "cache_size", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            -16_384
+        );
+        assert_eq!(
+            c.pragma_query_value(None, "mmap_size", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        drop(c);
+
+        let ro = open_encrypted(&path, false, &key).unwrap();
+        assert_eq!(
+            ro.pragma_query_value(None, "mmap_size", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            ro.pragma_query_value(None, "cache_size", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            -16_384
+        );
     }
 }

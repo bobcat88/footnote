@@ -87,6 +87,9 @@ pub fn unload() -> usize {
     if let Some(mut cache) = VERIFIED.get().and_then(|c| c.lock().ok()) {
         cache.clear();
     }
+    if let Some(mut cache) = NEEDS_REBUILD_CLEAN.get().and_then(|c| c.lock().ok()) {
+        cache.clear();
+    }
     if let Some(mut cache) = QUERY_VECTORS.get().and_then(|c| c.lock().ok()) {
         cache.clear();
     }
@@ -142,15 +145,19 @@ fn encode_batch(model: &Path, expected: &str, texts: &[String], kind: &str) -> R
         dimension: encoder.dimension(),
     })
 }
-fn encode(model: &Path, texts: &[String], kind: &str) -> Result<Encoded> {
+fn encode_with_identity(
+    model: &Path,
+    expected: &str,
+    texts: &[String],
+    kind: &str,
+) -> Result<Encoded> {
     if texts.is_empty() {
         bail!("embedding batch must not be empty");
     }
-    let (expected, _) = crate::metrics::timed!("model.identity", identity(model))?;
     let mut merged: Option<Encoded> = None;
     for part in texts.chunks(BATCH) {
-        let mut e = encode_batch(model, &expected, part, kind)?;
-        check_identity(&expected, &e)?;
+        let mut e = encode_batch(model, expected, part, kind)?;
+        check_identity(expected, &e)?;
         if e.vectors.len() != part.len()
             || e.vectors.iter().any(|v| {
                 v.len() != e.dimension
@@ -169,6 +176,13 @@ fn encode(model: &Path, texts: &[String], kind: &str) -> Result<Encoded> {
         }
     }
     Ok(merged.expect("texts is not empty"))
+}
+fn encode(model: &Path, texts: &[String], kind: &str) -> Result<Encoded> {
+    if texts.is_empty() {
+        bail!("embedding batch must not be empty");
+    }
+    let (expected, _) = crate::metrics::timed!("model.identity", identity(model))?;
+    encode_with_identity(model, &expected, texts, kind)
 }
 
 /// The `embed` command: the full-precision vectors the index would store, before int8 quantization.
@@ -194,6 +208,14 @@ fn quantize(v: &[f64]) -> Vec<u8> {
     );
     out
 }
+/// Reinterpret the quantized `i8` components (`blob[4..]`) without copying (#207).
+#[inline]
+fn blob_i8(blob: &[u8]) -> &[i8] {
+    let bytes = &blob[4..];
+    // SAFETY: `i8` and `u8` have size 1 and alignment 1; `bytes` is valid for `bytes.len()` reads.
+    unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<i8>(), bytes.len()) }
+}
+
 /// The scale of a stored vector, or `Err` when it is not a plausible unit vector (wrong length, non-finite or zero scale, norm far
 /// from 1): derived data that was damaged is refused, never ranked.
 fn check_blob(blob: &[u8]) -> Result<f32> {
@@ -201,13 +223,18 @@ fn check_blob(blob: &[u8]) -> Result<f32> {
         bail!("corrupt derived vector; rebuild embeddings");
     }
     let scale = f32::from_le_bytes(blob[..4].try_into()?);
-    let norm = blob[4..]
-        .iter()
-        .map(|b| ((*b as i8) as f64).powi(2))
-        .sum::<f64>()
-        .sqrt()
-        * scale as f64;
-    if !scale.is_finite() || scale <= 0.0 || (norm - 1.0).abs() > 0.05 {
+    if !scale.is_finite() || scale <= 0.0 {
+        bail!("corrupt derived vector; rebuild embeddings");
+    }
+    let v = blob_i8(blob);
+    let sum_sq: i64 = if v.len() <= 65_536 {
+        dot_i8(v, v) as i64
+    } else {
+        v.iter().map(|&x| (x as i64) * (x as i64)).sum()
+    };
+    let s = scale as f64;
+    let norm_sq = (sum_sq as f64) * s * s;
+    if !(0.95 * 0.95..=1.05 * 1.05).contains(&norm_sq) {
         bail!("corrupt derived vector; rebuild embeddings");
     }
     Ok(scale)
@@ -397,28 +424,73 @@ struct Matrix {
     scale: Vec<f32>,
     q: Vec<i8>,
 }
+type ConnStateKey = (u32, i64, u64);
+const MAX_CONN_CHECKS: usize = 8;
+static NEXT_CONN_TOKEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+/// Per-connection token (`PRAGMA analysis_limit`), `PRAGMA data_version`, and `total_changes()` so
+/// unchanged connections skip aggregate table scans while multi-connection and same-connection writes invalidate cleanly (#208).
+fn conn_state_key(c: &Connection) -> Result<ConnStateKey> {
+    let mut token: i64 = c.pragma_query_value(None, "analysis_limit", |r| r.get(0))?;
+    if token <= 0 {
+        let next =
+            (NEXT_CONN_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 0x7fff_fffe) + 1;
+        c.pragma_update(None, "analysis_limit", next)?;
+        token = next as i64;
+    }
+    let dv: i64 = c.pragma_query_value(None, "data_version", |r| r.get(0))?;
+    Ok((token as u32, dv, c.total_changes()))
+}
+
+fn record_conn_check(checks: &mut Vec<ConnStateKey>, check: ConnStateKey) {
+    checks.retain(|c| c.0 != check.0);
+    checks.push(check);
+    if checks.len() > MAX_CONN_CHECKS {
+        checks.remove(0);
+    }
+}
+
+struct MatrixEntry {
+    fingerprint: (i64, i64),
+    conn_checks: Vec<ConnStateKey>,
+    matrix: Arc<Matrix>,
+}
 type MatrixKey = (String, String);
-type MatrixEntry = ((i64, i64), Arc<Matrix>);
 static MATRICES: OnceLock<Mutex<HashMap<MatrixKey, MatrixEntry>>> = OnceLock::new();
 
-/// The vectors of `identity`, from the cache when its fingerprint (row count, highest rowid) still matches. Every rebuild that adds,
-/// replaces or removes a vector changes one of the two; damaged vectors are refused while loading, never ranked.
+/// The vectors of `identity`, from the cache when its connection state or fingerprint (row count, highest rowid) still matches.
+/// Every rebuild that adds, replaces or removes a vector changes one of the two; damaged vectors are refused while loading, never ranked.
 fn matrix(c: &Connection, identity: &str) -> Result<Arc<Matrix>> {
+    let key = (c.path().unwrap_or("").to_string(), identity.to_string());
+    let cache = MATRICES.get_or_init(|| Mutex::new(HashMap::new()));
+    let conn_check = if key.0.is_empty() {
+        None
+    } else {
+        let check = conn_state_key(c)?;
+        if let Some(entry) = cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("vector cache poisoned"))?
+            .get(&key)
+            && entry.conn_checks.contains(&check)
+        {
+            return Ok(entry.matrix.clone());
+        }
+        Some(check)
+    };
     let fingerprint: (i64, i64) = c.query_row(
         "SELECT count(*),COALESCE(max(rowid),0) FROM embeddings WHERE model=?1",
         [identity],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let key = (c.path().unwrap_or("").to_string(), identity.to_string());
-    let cache = MATRICES.get_or_init(|| Mutex::new(HashMap::new()));
-    if !key.0.is_empty()
-        && let Some((fp, m)) = cache
+    if let Some(check) = conn_check
+        && let Some(entry) = cache
             .lock()
             .map_err(|_| anyhow::anyhow!("vector cache poisoned"))?
-            .get(&key)
-        && *fp == fingerprint
+            .get_mut(&key)
+        && entry.fingerprint == fingerprint
     {
-        return Ok(m.clone());
+        record_conn_check(&mut entry.conn_checks, check);
+        return Ok(entry.matrix.clone());
     }
     let mut m = Matrix {
         dim: 0,
@@ -447,10 +519,18 @@ fn matrix(c: &Connection, identity: &str) -> Result<Arc<Matrix>> {
     }
     let m = Arc::new(m);
     if !key.0.is_empty() {
+        let check = conn_state_key(c)?;
         cache
             .lock()
             .map_err(|_| anyhow::anyhow!("vector cache poisoned"))?
-            .insert(key, (fingerprint, m.clone()));
+            .insert(
+                key,
+                MatrixEntry {
+                    fingerprint,
+                    conn_checks: vec![check],
+                    matrix: m.clone(),
+                },
+            );
     }
     Ok(m)
 }
@@ -470,9 +550,9 @@ struct Verified {
 /// Everything `Verified` depends on besides the vectors: chunk count and last id, source count and revisions, record count and
 /// revisions, private memories. Every change to a chunk, a source, a record or a memory's scope moves one of them (sources and
 /// records bump `revision`, chunks are re-created with new ids), so the cached check is dropped exactly when it could be wrong.
-type CorpusState = (i64, i64, i64, i64, i64, i64, i64);
+type CorpusState = (i64, i64, i64, i64, i64, i64, i64, i64);
 fn corpus_state(c: &Connection) -> Result<CorpusState> {
-    Ok(c.query_row(
+    let base: (i64, i64, i64, i64, i64, i64, i64) = c.query_row(
         &format!(
             "SELECT (SELECT count(*) FROM chunks),COALESCE((SELECT seq FROM sqlite_sequence WHERE name='chunks'),0),(SELECT count(*) FROM sources),(SELECT COALESCE(sum(revision),0) FROM sources),(SELECT count(*) FROM records),(SELECT COALESCE(sum(revision),0) FROM records),(SELECT count(*) FROM memories m WHERE NOT ({}))",
             crate::store::PUBLIC_MEMORY
@@ -489,9 +569,25 @@ fn corpus_state(c: &Connection) -> Result<CorpusState> {
                 r.get(6)?,
             ))
         },
-    )?)
+    )?;
+    let dirty: i64 = if has_embedding_state_table(c) {
+        c.query_row(
+            "SELECT COALESCE(max(dirty),0) FROM embedding_state",
+            [],
+            |r| r.get(0),
+        )?
+    } else {
+        0
+    };
+    Ok((
+        base.0, base.1, base.2, base.3, base.4, base.5, base.6, dirty,
+    ))
 }
-type VerifiedEntry = (((i64, i64), CorpusState), Arc<Verified>);
+struct VerifiedEntry {
+    state: ((i64, i64), CorpusState),
+    conn_checks: Vec<ConnStateKey>,
+    verified: Arc<Verified>,
+}
 static VERIFIED: OnceLock<Mutex<HashMap<MatrixKey, VerifiedEntry>>> = OnceLock::new();
 
 fn verify(c: &Connection, m: &Matrix) -> Result<Verified> {
@@ -526,8 +622,24 @@ fn verify(c: &Connection, m: &Matrix) -> Result<Verified> {
     }
     Ok(v)
 }
-/// The check of `m` for the current state of `c`: cached while the vectors and the corpus are unchanged.
+/// The check of `m` for the current state of `c`: cached while the connection state or vectors/corpus are unchanged.
 fn verified(c: &Connection, identity: &str, m: &Matrix) -> Result<Arc<Verified>> {
+    let key = (c.path().unwrap_or("").to_string(), identity.to_string());
+    let cache = VERIFIED.get_or_init(Default::default);
+    let conn_check = if key.0.is_empty() {
+        None
+    } else {
+        let check = conn_state_key(c)?;
+        if let Some(entry) = cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("vector cache poisoned"))?
+            .get(&key)
+            && entry.conn_checks.contains(&check)
+        {
+            return Ok(entry.verified.clone());
+        }
+        Some(check)
+    };
     let state = (
         c.query_row(
             "SELECT count(*),COALESCE(max(rowid),0) FROM embeddings WHERE model=?1",
@@ -536,23 +648,30 @@ fn verified(c: &Connection, identity: &str, m: &Matrix) -> Result<Arc<Verified>>
         )?,
         corpus_state(c)?,
     );
-    let key = (c.path().unwrap_or("").to_string(), identity.to_string());
-    let cache = VERIFIED.get_or_init(Default::default);
-    if !key.0.is_empty()
-        && let Some((at, v)) = cache
+    if let Some(check) = conn_check
+        && let Some(entry) = cache
             .lock()
             .map_err(|_| anyhow::anyhow!("vector cache poisoned"))?
-            .get(&key)
-        && *at == state
+            .get_mut(&key)
+        && entry.state == state
     {
-        return Ok(v.clone());
+        record_conn_check(&mut entry.conn_checks, check);
+        return Ok(entry.verified.clone());
     }
     let v = Arc::new(crate::metrics::timed!("search.verify", verify(c, m))?);
     if !key.0.is_empty() {
+        let check = conn_state_key(c)?;
         cache
             .lock()
             .map_err(|_| anyhow::anyhow!("vector cache poisoned"))?
-            .insert(key, (state, v.clone()));
+            .insert(
+                key,
+                VerifiedEntry {
+                    state,
+                    conn_checks: vec![check],
+                    verified: v.clone(),
+                },
+            );
     }
     Ok(v)
 }
@@ -578,8 +697,7 @@ fn query_vector(model: &Path, identity: &str, q: &str) -> Result<Arc<Vec<f64>>> 
             return Ok(v);
         }
     }
-    let e = encode(model, &[q.to_string()], "query")?;
-    check_identity(identity, &e)?;
+    let e = encode_with_identity(model, identity, &[q.to_string()], "query")?;
     let v = Arc::new(e.vectors[0].clone());
     let mut kept = cache
         .lock()
@@ -589,6 +707,69 @@ fn query_vector(model: &Path, identity: &str, q: &str) -> Result<Arc<Vec<f64>>> 
         kept.remove(0);
     }
     Ok(v)
+}
+
+/// Encode query vectors for all `recipes`, using `QUERY_VECTORS` cache first and running multiple cache misses in parallel (#206).
+fn query_vectors(recipes: &[(PathBuf, String, String)], q: &str) -> Result<Vec<Vec<f64>>> {
+    let cache = QUERY_VECTORS.get_or_init(Default::default);
+    let mut out: Vec<Option<Vec<f64>>> = vec![None; recipes.len()];
+    {
+        let mut kept = cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("query vector cache poisoned"))?;
+        for (idx, (_, identity, _)) in recipes.iter().enumerate() {
+            if let Some(pos) = kept
+                .iter()
+                .position(|((id, text), _)| id == identity && text == q)
+            {
+                let hit = kept.remove(pos);
+                out[idx] = Some(hit.1.to_vec());
+                kept.push(hit);
+            }
+        }
+    }
+    let missing: Vec<usize> = out
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| v.is_none().then_some(i))
+        .collect();
+    if missing.len() == 1 {
+        let idx = missing[0];
+        let (m, identity, _) = &recipes[idx];
+        let v = crate::metrics::timed!("search.query_vector", query_vector(m, identity, q))?;
+        out[idx] = Some(v.to_vec());
+    } else if missing.len() > 1 {
+        let encoded: Vec<Result<(usize, Vec<f64>)>> = std::thread::scope(|s| {
+            let handles: Vec<_> = missing
+                .iter()
+                .map(|&idx| {
+                    let (m, identity, _) = &recipes[idx];
+                    s.spawn(move || {
+                        let v = crate::metrics::timed!(
+                            "search.query_vector",
+                            query_vector(m, identity, q)
+                        )?;
+                        Ok((idx, v.to_vec()))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .map_err(|_| anyhow::anyhow!("query encoding thread panicked"))?
+                })
+                .collect()
+        });
+        for item in encoded {
+            let (idx, vec) = item?;
+            out[idx] = Some(vec);
+        }
+    }
+    Ok(out
+        .into_iter()
+        .map(|v| v.expect("every recipe resolved"))
+        .collect())
 }
 
 // ------------------------------------------------------------------ entries
@@ -633,6 +814,225 @@ fn record_text(payload: &str) -> Result<String> {
     .join("\n"))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RebuildFingerprint {
+    live_chunks: i64,
+    max_chunk_id: i64,
+    chunk_seq: i64,
+    source_count: i64,
+    source_rev: i64,
+    record_count: i64,
+    max_record_id: i64,
+    record_rev: i64,
+    emb_chunks: i64,
+    max_emb_chunk_id: i64,
+    emb_records: i64,
+    max_emb_record_id: i64,
+}
+
+static NEEDS_REBUILD_CLEAN: OnceLock<Mutex<HashMap<MatrixKey, Vec<ConnStateKey>>>> =
+    OnceLock::new();
+
+const EMBEDDING_STATE_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS embedding_state(
+    model TEXT PRIMARY KEY,
+    helper_sha256 TEXT NOT NULL,
+    live_chunks INTEGER NOT NULL,
+    max_chunk_id INTEGER NOT NULL,
+    chunk_seq INTEGER NOT NULL,
+    source_count INTEGER NOT NULL,
+    source_rev INTEGER NOT NULL,
+    record_count INTEGER NOT NULL,
+    max_record_id INTEGER NOT NULL,
+    record_rev INTEGER NOT NULL,
+    emb_chunks INTEGER NOT NULL,
+    max_emb_chunk_id INTEGER NOT NULL,
+    emb_records INTEGER NOT NULL,
+    max_emb_record_id INTEGER NOT NULL,
+    dirty INTEGER NOT NULL DEFAULT 0
+);
+CREATE TRIGGER IF NOT EXISTS embedding_state_dirty_chunks_u
+AFTER UPDATE OF heading,text,source_id ON chunks
+BEGIN
+    UPDATE embedding_state SET dirty=dirty+1;
+END;
+CREATE TRIGGER IF NOT EXISTS embedding_state_dirty_chunks_d
+AFTER DELETE ON chunks
+BEGIN
+    UPDATE embedding_state SET dirty=dirty+1;
+END;
+CREATE TRIGGER IF NOT EXISTS embedding_state_dirty_sources_u
+AFTER UPDATE OF status,sha256,revision ON sources
+BEGIN
+    UPDATE embedding_state SET dirty=dirty+1;
+END;
+CREATE TRIGGER IF NOT EXISTS embedding_state_dirty_records_u
+AFTER UPDATE OF payload_sha256,revision,payload ON records
+BEGIN
+    UPDATE embedding_state SET dirty=dirty+1;
+END;
+CREATE TRIGGER IF NOT EXISTS embedding_state_dirty_records_d
+AFTER DELETE ON records
+BEGIN
+    UPDATE embedding_state SET dirty=dirty+1;
+END;
+CREATE TRIGGER IF NOT EXISTS embedding_state_dirty_embeddings_u
+AFTER UPDATE OF signature,vector ON embeddings
+BEGIN
+    UPDATE embedding_state SET dirty=dirty+1 WHERE model=NEW.model;
+END;
+CREATE TRIGGER IF NOT EXISTS embedding_state_dirty_embeddings_d
+AFTER DELETE ON embeddings
+BEGIN
+    UPDATE embedding_state SET dirty=dirty+1 WHERE model=OLD.model;
+END;
+";
+
+fn rebuild_fingerprint(c: &Connection, identity: &str) -> Result<RebuildFingerprint> {
+    Ok(c.query_row(
+        "SELECT \
+            (SELECT count(*) FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed'), \
+            COALESCE((SELECT max(c.id) FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed'),0), \
+            COALESCE((SELECT seq FROM sqlite_sequence WHERE name='chunks'),0), \
+            (SELECT count(*) FROM sources), \
+            COALESCE((SELECT sum(revision) FROM sources),0), \
+            (SELECT count(*) FROM records), \
+            COALESCE((SELECT max(id) FROM records),0), \
+            COALESCE((SELECT sum(revision) FROM records),0), \
+            (SELECT count(*) FROM embeddings WHERE model=?1 AND kind='chunk'), \
+            COALESCE((SELECT max(id) FROM embeddings WHERE model=?1 AND kind='chunk'),0), \
+            (SELECT count(*) FROM embeddings WHERE model=?1 AND kind='record'), \
+            COALESCE((SELECT max(id) FROM embeddings WHERE model=?1 AND kind='record'),0)",
+        [identity],
+        |r| {
+            Ok(RebuildFingerprint {
+                live_chunks: r.get(0)?,
+                max_chunk_id: r.get(1)?,
+                chunk_seq: r.get(2)?,
+                source_count: r.get(3)?,
+                source_rev: r.get(4)?,
+                record_count: r.get(5)?,
+                max_record_id: r.get(6)?,
+                record_rev: r.get(7)?,
+                emb_chunks: r.get(8)?,
+                max_emb_chunk_id: r.get(9)?,
+                emb_records: r.get(10)?,
+                max_emb_record_id: r.get(11)?,
+            })
+        },
+    )?)
+}
+
+fn has_embedding_state_table(c: &Connection) -> bool {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='embedding_state')",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap_or(false)
+}
+
+fn is_embedding_state_clean(
+    c: &Connection,
+    identity: &str,
+    helper: &str,
+    fp: &RebuildFingerprint,
+) -> bool {
+    if !has_embedding_state_table(c) {
+        return false;
+    }
+    let row: Option<(String, RebuildFingerprint, i64)> = c
+        .query_row(
+            "SELECT helper_sha256, live_chunks, max_chunk_id, chunk_seq, source_count, source_rev, record_count, max_record_id, record_rev, emb_chunks, max_emb_chunk_id, emb_records, max_emb_record_id, dirty FROM embedding_state WHERE model=?1",
+            [identity],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    RebuildFingerprint {
+                        live_chunks: r.get(1)?,
+                        max_chunk_id: r.get(2)?,
+                        chunk_seq: r.get(3)?,
+                        source_count: r.get(4)?,
+                        source_rev: r.get(5)?,
+                        record_count: r.get(6)?,
+                        max_record_id: r.get(7)?,
+                        record_rev: r.get(8)?,
+                        emb_chunks: r.get(9)?,
+                        max_emb_chunk_id: r.get(10)?,
+                        emb_records: r.get(11)?,
+                        max_emb_record_id: r.get(12)?,
+                    },
+                    r.get(13)?,
+                ))
+            },
+        )
+        .optional()
+        .unwrap_or(None);
+    matches!(row, Some((h, stored_fp, 0)) if h == helper && stored_fp == *fp)
+}
+
+fn save_clean_embedding_state(tx: &Connection, identity: &str, helper: &str) -> Result<()> {
+    tx.execute_batch(EMBEDDING_STATE_SCHEMA)?;
+    let fp = rebuild_fingerprint(tx, identity)?;
+    tx.execute(
+        "INSERT OR REPLACE INTO embedding_state VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,0)",
+        params![
+            identity,
+            helper,
+            fp.live_chunks,
+            fp.max_chunk_id,
+            fp.chunk_seq,
+            fp.source_count,
+            fp.source_rev,
+            fp.record_count,
+            fp.max_record_id,
+            fp.record_rev,
+            fp.emb_chunks,
+            fp.max_emb_chunk_id,
+            fp.emb_records,
+            fp.max_emb_record_id,
+        ],
+    )?;
+    Ok(())
+}
+
+fn mark_dirty_embedding_state(c: &Connection, identity: &str) {
+    if has_embedding_state_table(c) {
+        let _ = write_tx(c, |tx| {
+            tx.execute(
+                "UPDATE embedding_state SET dirty=dirty+1 WHERE model=?1",
+                [identity],
+            )?;
+            Ok(())
+        });
+    }
+}
+
+fn record_needs_rebuild_clean(c: &Connection, db_path: &str, identity: &str) {
+    if db_path.is_empty() {
+        return;
+    }
+    if let Ok(check) = conn_state_key(c)
+        && let Ok(mut map) = NEEDS_REBUILD_CLEAN.get_or_init(Default::default).lock()
+    {
+        let entry = map
+            .entry((db_path.to_string(), identity.to_string()))
+            .or_default();
+        record_conn_check(entry, check);
+    }
+}
+
+fn invalidate_needs_rebuild_clean(db_path: &str, identity: &str) {
+    if db_path.is_empty() {
+        return;
+    }
+    if let Some(map) = NEEDS_REBUILD_CLEAN.get()
+        && let Ok(mut map) = map.lock()
+    {
+        map.remove(&(db_path.to_string(), identity.to_string()));
+    }
+}
+
 /// Fast read-only check whether `rebuild` would do any work (embedding, migration, removal, or model verification).
 /// Inspects `manifest.json` and artifact metadata without hashing/loading model weights, and queries SQLite with zero write locks.
 pub fn needs_rebuild(c: &Connection, models: &[PathBuf]) -> Result<bool> {
@@ -640,6 +1040,7 @@ pub fn needs_rebuild(c: &Connection, models: &[PathBuf]) -> Result<bool> {
         bail!("give 1 to {MAX_MODELS} --model directories");
     }
     let helper = helper_hash()?;
+    let db_path = c.path().unwrap_or("");
     for model in models {
         let (identity, manifest) = match identity(model) {
             Ok(pair) => pair,
@@ -683,6 +1084,34 @@ pub fn needs_rebuild(c: &Connection, models: &[PathBuf]) -> Result<bool> {
             .optional()?;
         if stored.as_deref() != Some(helper.as_str()) {
             return Ok(true);
+        }
+
+        // O(1) per-connection fast path when the DB has not changed on this or another connection (#210).
+        if !db_path.is_empty()
+            && let Ok(check) = conn_state_key(c)
+            && let Some(map) = NEEDS_REBUILD_CLEAN.get()
+            && map
+                .lock()
+                .map_err(|_| anyhow::anyhow!("needs_rebuild cache poisoned"))?
+                .get(&(db_path.to_string(), identity.clone()))
+                .is_some_and(|checks| checks.contains(&check))
+        {
+            continue;
+        }
+
+        // O(1) SQLite pre-check for fresh/read-only connections: detects added/deleted chunks or records without reading chunk text,
+        // and short-circuits when persistent `embedding_state` confirms zero un-rebuilt updates (#210).
+        let fp = rebuild_fingerprint(c, &identity)?;
+        if fp.emb_chunks != fp.live_chunks
+            || fp.max_emb_chunk_id != fp.max_chunk_id
+            || fp.emb_records != fp.record_count
+            || fp.max_emb_record_id != fp.max_record_id
+        {
+            return Ok(true);
+        }
+        if is_embedding_state_clean(c, &identity, &helper, &fp) {
+            record_needs_rebuild_clean(c, db_path, &identity);
+            continue;
         }
 
         let mut have_chunks: HashMap<i64, String> = HashMap::new();
@@ -745,6 +1174,7 @@ pub fn needs_rebuild(c: &Connection, models: &[PathBuf]) -> Result<bool> {
         if have_records.len() != live_records {
             return Ok(true);
         }
+        record_needs_rebuild_clean(c, db_path, &identity);
     }
     Ok(false)
 }
@@ -884,15 +1314,11 @@ fn verify_model_files(model: &Path, manifest_json: &str) -> Result<()> {
     }
     for name in crate::encoder::files(runtime) {
         let path = model.join(name);
-        footnote_core::no_links(&path)?;
         let expected = parsed["files"][name]["sha256"]
             .as_str()
             .filter(|s| !s.is_empty())
             .context("manifest lists no hash for a model file")?;
-        let bytes = std::fs::read(&path).with_context(|| format!("read {name}"))?;
-        if footnote_core::hash(&bytes) != expected {
-            bail!("model artifact hash mismatch: {name}");
-        }
+        crate::encoder::verify_file_hash(&path, expected, name)?;
     }
     Ok(())
 }
@@ -960,6 +1386,33 @@ fn rebuild_batches(
 
 type EncodeFn<'a> = &'a mut dyn FnMut(&Path, &[String], &str) -> Result<Encoded>;
 
+fn fetch_chunk_vectors_by_ids(
+    c: &Connection,
+    identity: &str,
+    ids: &[i64],
+) -> Result<HashMap<i64, Vec<u8>>> {
+    let mut out = HashMap::with_capacity(ids.len());
+    for batch in ids.chunks(250) {
+        let placeholders = std::iter::repeat_n("?", batch.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT id,vector FROM embeddings WHERE model=?1 AND kind='chunk' AND id IN ({placeholders})"
+        );
+        let mut s = c.prepare(&sql)?;
+        let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + batch.len());
+        params_vec.push(&identity);
+        for id in batch {
+            params_vec.push(id);
+        }
+        let mut rows = s.query(rusqlite::params_from_iter(params_vec))?;
+        while let Some(r) = rows.next()? {
+            out.insert(r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?);
+        }
+    }
+    Ok(out)
+}
+
 fn rebuild_batches_with_encoder(
     c: &mut Connection,
     models: &[PathBuf],
@@ -972,6 +1425,7 @@ fn rebuild_batches_with_encoder(
         bail!("give 1 to {MAX_MODELS} --model directories");
     }
     let helper = helper_hash()?;
+    let db_path = c.path().unwrap_or("").to_string();
     let db_encrypted = is_encrypted_db(c);
     let personal_ids = personal_chunk_set(c)?;
     let mut owned_cache: Option<Option<crate::embed_cache::EmbedCache>> = None;
@@ -996,27 +1450,18 @@ fn rebuild_batches_with_encoder(
             )
             .optional()?;
         let need_model_reset = stored.as_deref() != Some(helper.as_str());
-        let mut have: HashMap<(String, i64), String> = HashMap::new();
-        // Chunk vectors by text signature, to copy one to a chunk with the same text under a new id (a re-indexed or new version).
-        let mut by_text: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut have: HashMap<(String, i64), Arc<str>> = HashMap::new();
+        // Map text signature -> donor chunk id without reading every vector blob into RAM up front (#208).
+        let mut sig_to_id: HashMap<Arc<str>, i64> = HashMap::new();
         if !need_model_reset {
-            {
-                let mut s = c.prepare("SELECT kind,id,signature FROM embeddings WHERE model=?1")?;
-                for row in s.query_map([&identity], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
-                    let (kind, id, signature): (String, i64, String) = row?;
-                    have.insert((kind, id), signature);
+            let mut s = c.prepare("SELECT kind,id,signature FROM embeddings WHERE model=?1")?;
+            for row in s.query_map([&identity], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
+                let (kind, id, signature): (String, i64, String) = row?;
+                let sig: Arc<str> = Arc::from(signature);
+                if kind == "chunk" {
+                    sig_to_id.entry(Arc::clone(&sig)).or_insert(id);
                 }
-            }
-            {
-                let mut s = c.prepare(
-                    "SELECT signature,vector FROM embeddings WHERE model=?1 AND kind='chunk'",
-                )?;
-                for row in s.query_map([&identity], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-                })? {
-                    let (signature, vector) = row?;
-                    by_text.entry(signature).or_insert(vector);
-                }
+                have.insert((kind, id), sig);
             }
         }
         let total = c.query_row::<i64, _, _>(
@@ -1028,6 +1473,7 @@ fn rebuild_batches_with_encoder(
         let (mut embedded, mut reused, mut truncated) = (0usize, 0usize, 0usize);
         let (mut cache_hits, mut cache_misses) = (0usize, 0usize);
         let mut sig_updates: Vec<(i64, String)> = Vec::new();
+        let mut reused_donors: Vec<(i64, String, i64)> = Vec::new();
         let mut reused_copies: Vec<(i64, String, Vec<u8>)> = Vec::new();
         let mut unmatched_chunks: Vec<(i64, String, String, bool)> = Vec::new();
         {
@@ -1039,18 +1485,32 @@ fn rebuild_batches_with_encoder(
                 let text = chunk_text(&heading, &text);
                 let signature = chunk_signature(&text);
                 live.insert(("chunk".into(), id));
-                let current = have.get(&("chunk".to_string(), id));
-                if current == Some(&signature) {
+                let current = have.get(&("chunk".to_string(), id)).map(|s| s.as_ref());
+                if current == Some(signature.as_str()) {
                     reused += 1;
-                } else if current == Some(&old_chunk_signature(&sha, revision, &text)) {
+                } else if current == Some(old_chunk_signature(&sha, revision, &text).as_str()) {
                     sig_updates.push((id, signature));
                     reused += 1;
-                } else if let Some(vector) = by_text.get(&signature) {
-                    reused_copies.push((id, signature, vector.clone()));
+                } else if let Some(&donor_id) = sig_to_id.get(signature.as_str()) {
+                    reused_donors.push((id, signature, donor_id));
                     reused += 1;
                 } else {
                     let cacheable = !db_encrypted && !personal_ids.contains(&id);
                     unmatched_chunks.push((id, signature, text, cacheable));
+                }
+            }
+        }
+        drop(sig_to_id);
+        if !reused_donors.is_empty() {
+            let mut donor_ids: Vec<i64> = reused_donors.iter().map(|(_, _, d)| *d).collect();
+            donor_ids.sort_unstable();
+            donor_ids.dedup();
+            let vectors = fetch_chunk_vectors_by_ids(c, &identity, &donor_ids)?;
+            for (id, signature, donor_id) in reused_donors {
+                if let Some(vector) = vectors.get(&donor_id) {
+                    reused_copies.push((id, signature, vector.clone()));
+                } else {
+                    anyhow::bail!("missing reused embedding vector for chunk {donor_id}");
                 }
             }
         }
@@ -1115,7 +1575,9 @@ fn rebuild_batches_with_encoder(
                     (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
                 let signature = format!("{sha}:{revision}");
                 live.insert(("record".into(), id));
-                if have.get(&("record".to_string(), id)) == Some(&signature) {
+                if have.get(&("record".to_string(), id)).map(|s| s.as_ref())
+                    == Some(signature.as_str())
+                {
                     reused += 1;
                 } else {
                     pending.push(PendingEntry {
@@ -1146,7 +1608,12 @@ fn rebuild_batches_with_encoder(
                 // against the manifest without allocating an encoder session or running inference (#77).
                 verify_model_files(model, &manifest)?;
             }
-            if !header_written || !removals.is_empty() {
+            let fp = rebuild_fingerprint(c, &identity)?;
+            let state_clean = is_embedding_state_clean(c, &identity, &helper, &fp);
+            let query_only: bool = c
+                .pragma_query_value(None, "query_only", |r| r.get(0))
+                .unwrap_or(false);
+            if !header_written || !removals.is_empty() || (!state_clean && !query_only) {
                 write_tx(c, |tx| {
                     if !header_written {
                         apply_model_writes(
@@ -1161,9 +1628,12 @@ fn rebuild_batches_with_encoder(
                         )?;
                     }
                     apply_removals(tx, &identity, &removals)?;
+                    save_clean_embedding_state(tx, &identity, &helper)?;
                     Ok(())
                 })?;
+                invalidate_needs_rebuild_clean(&db_path, &identity);
             }
+            record_needs_rebuild_clean(c, &db_path, &identity);
             if cache_hits > 0 {
                 let _ = keep_going(total, total);
             }
@@ -1192,6 +1662,8 @@ fn rebuild_batches_with_encoder(
                     )
                 })?;
             }
+            mark_dirty_embedding_state(c, &identity);
+            invalidate_needs_rebuild_clean(&db_path, &identity);
             cache_hits_total += cache_hits;
             cache_misses_total += cache_misses;
             return Ok(
@@ -1200,6 +1672,8 @@ fn rebuild_batches_with_encoder(
         }
         for (n, batch) in pending.chunks(BATCH).enumerate() {
             if batches >= max_batches {
+                mark_dirty_embedding_state(c, &identity);
+                invalidate_needs_rebuild_clean(&db_path, &identity);
                 bail!("stopped after {batches} batches");
             }
             let texts: Vec<String> = batch.iter().map(|b| b.text.clone()).collect();
@@ -1244,6 +1718,8 @@ fn rebuild_batches_with_encoder(
             batches += 1;
             let done = first + n * BATCH + batch.len();
             if !keep_going(done, total) && done < total {
+                mark_dirty_embedding_state(c, &identity);
+                invalidate_needs_rebuild_clean(&db_path, &identity);
                 embedded_total += embedded;
                 cache_hits_total += cache_hits;
                 cache_misses_total += cache_misses;
@@ -1253,9 +1729,12 @@ fn rebuild_batches_with_encoder(
                 );
             }
         }
-        if !removals.is_empty() {
-            write_tx(c, |tx| apply_removals(tx, &identity, &removals))?;
-        }
+        write_tx(c, |tx| {
+            apply_removals(tx, &identity, &removals)?;
+            save_clean_embedding_state(tx, &identity, &helper)?;
+            Ok(())
+        })?;
+        record_needs_rebuild_clean(c, &db_path, &identity);
         embedded_total += embedded;
         cache_hits_total += cache_hits;
         cache_misses_total += cache_misses;
@@ -1398,7 +1877,13 @@ impl Dense {
         for (mi, (m, qv)) in mats.iter().zip(qvecs).enumerate() {
             let (qi, q_scale) = quantize_query(qv);
             let mut v = vec![f32::NAN; n];
+            // Sorted unique keys fast-path: O(1) cursor on aligned/shifted layouts, galloping fallback for gaps,
+            // and binary_search fallback if an out-of-order synthetic matrix is passed in tests (#206).
+            let cursor_mode = mi > 0
+                && m0.keys.windows(2).all(|w| w[0] < w[1])
+                && m.keys.windows(2).all(|w| w[0] < w[1]);
             let score_range = |start: usize, v_chunk: &mut [f32], valid_chunk: &mut [bool]| {
+                let mut cursor: Option<usize> = None;
                 for (offset, (out, ok)) in
                     v_chunk.iter_mut().zip(valid_chunk.iter_mut()).enumerate()
                 {
@@ -1408,6 +1893,32 @@ impl Dense {
                     let i = start + offset;
                     let j = if mi == 0 {
                         Some(i)
+                    } else if cursor_mode {
+                        let key = m0.keys[i];
+                        let pos = match cursor {
+                            Some(c) if m.keys.get(c) == Some(&key) => c,
+                            _ if m.keys.get(i) == Some(&key) => i,
+                            Some(mut c) => {
+                                let mut steps = 0usize;
+                                while c < m.keys.len() && m.keys[c] < key && steps < 8 {
+                                    c += 1;
+                                    steps += 1;
+                                }
+                                if c < m.keys.len() && m.keys[c] < key {
+                                    c + m.keys[c..].partition_point(|k| *k < key)
+                                } else {
+                                    c
+                                }
+                            }
+                            None => m.keys.partition_point(|k| *k < key),
+                        };
+                        if m.keys.get(pos) == Some(&key) {
+                            cursor = Some(pos + 1);
+                            Some(pos)
+                        } else {
+                            cursor = Some(pos);
+                            None
+                        }
                     } else {
                         m.keys.binary_search(&m0.keys[i]).ok()
                     };
@@ -1451,48 +1962,91 @@ impl Dense {
         }
         Dense::blend(DenseMeta::Matrix(Arc::clone(m0)), cos)
     }
-    /// Large corpora: only the lexical shortlist is scored, from vectors fetched by id.
+    /// Large corpora: only the lexical shortlist is scored, from vectors fetched in batched `IN (...)` queries (#207).
     fn shortlist(
         c: &Connection,
         recipes: &[(PathBuf, String, String)],
         qvecs: &[Vec<f64>],
         lex: &HashMap<(u8, i64), f64>,
     ) -> Result<Dense> {
+        const SHORTLIST_BATCH: usize = 250;
         let mut keys: Vec<(u8, i64)> = lex.keys().cloned().collect();
         keys.sort();
-        let mut s = c.prepare(
-            "SELECT signature,vector FROM embeddings WHERE model=?1 AND kind=?2 AND id=?3",
-        )?;
         let mut sigs: Vec<Arc<str>> = vec![Arc::from(""); keys.len()];
         let mut cos: Vec<Vec<f32>> = vec![vec![f32::NAN; keys.len()]; recipes.len()];
         let mut ok = vec![true; keys.len()];
+        let chunk_end = keys.partition_point(|&(k, _)| k == 0);
+        let mut full_stmt: Option<rusqlite::Statement<'_>> = None;
         for (mi, ((_, identity, _), qv)) in recipes.iter().zip(qvecs).enumerate() {
             let (qi, q_scale) = quantize_query(qv);
-            for (i, (kind, id)) in keys.iter().enumerate() {
-                if !ok[i] {
-                    continue;
-                }
-                let name = if *kind == 1 { "record" } else { "chunk" };
-                let row: Option<(String, Vec<u8>)> = s
-                    .query_row(params![identity, name, id], |r| Ok((r.get(0)?, r.get(1)?)))
-                    .optional()?;
-                match row {
-                    Some((sig, blob)) if mi == 0 || *sigs[i] == *sig => {
-                        if mi == 0 {
-                            sigs[i] = Arc::from(sig);
+            for (kind_name, range) in [("chunk", 0..chunk_end), ("record", chunk_end..keys.len())] {
+                let active: Vec<usize> = range.filter(|&i| ok[i]).collect();
+                for batch in active.chunks(SHORTLIST_BATCH) {
+                    let mut matched = vec![false; batch.len()];
+                    let mut process_row = |id: i64, sig: String, blob: Vec<u8>| -> Result<()> {
+                        let Ok(pos) = batch.binary_search_by_key(&id, |&idx| keys[idx].1) else {
+                            return Ok(());
+                        };
+                        let i = batch[pos];
+                        if mi != 0 && *sigs[i] != *sig {
+                            ok[i] = false;
+                            return Ok(());
                         }
                         let scale = check_blob(&blob)?;
                         if blob.len() != 4 + qi.len() {
                             bail!("query vector has the wrong dimension");
                         }
-                        let dot: i32 = blob[4..]
-                            .iter()
-                            .zip(&qi)
-                            .map(|(&b, &q)| (b as i8 as i32) * (q as i32))
-                            .sum();
+                        if mi == 0 {
+                            sigs[i] = Arc::from(sig);
+                        }
+                        matched[pos] = true;
+                        let dot = dot_i8(blob_i8(&blob), &qi);
                         cos[mi][i] = (dot as f32) * (scale * q_scale);
+                        Ok(())
+                    };
+                    let mut query_batch = |stmt: &mut rusqlite::Statement<'_>| -> Result<()> {
+                        let mut params_vec: Vec<&dyn rusqlite::ToSql> =
+                            Vec::with_capacity(2 + batch.len());
+                        params_vec.push(identity);
+                        params_vec.push(&kind_name);
+                        for &idx in batch {
+                            params_vec.push(&keys[idx].1);
+                        }
+                        let mut rows = stmt.query(rusqlite::params_from_iter(params_vec))?;
+                        while let Some(r) = rows.next()? {
+                            process_row(r.get(0)?, r.get(1)?, r.get(2)?)?;
+                        }
+                        Ok(())
+                    };
+                    if batch.len() == SHORTLIST_BATCH {
+                        let stmt = match full_stmt.as_mut() {
+                            Some(s) => s,
+                            None => {
+                                let placeholders = std::iter::repeat_n("?", SHORTLIST_BATCH)
+                                    .collect::<Vec<_>>()
+                                    .join(",");
+                                let sql = format!(
+                                    "SELECT id,signature,vector FROM embeddings WHERE model=?1 AND kind=?2 AND id IN ({placeholders})"
+                                );
+                                full_stmt.insert(c.prepare(&sql)?)
+                            }
+                        };
+                        query_batch(stmt)?;
+                    } else {
+                        let placeholders = std::iter::repeat_n("?", batch.len())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let sql = format!(
+                            "SELECT id,signature,vector FROM embeddings WHERE model=?1 AND kind=?2 AND id IN ({placeholders})"
+                        );
+                        let mut stmt = c.prepare(&sql)?;
+                        query_batch(&mut stmt)?;
                     }
-                    _ => ok[i] = false,
+                    for (pos, &idx) in batch.iter().enumerate() {
+                        if !matched[pos] {
+                            ok[idx] = false;
+                        }
+                    }
                 }
             }
         }
@@ -1698,12 +2252,8 @@ pub fn search(
     for (id, s) in &record_lex {
         lex.insert((1, *id), *s);
     }
-    // 2. query vectors, one per model (resident helpers)
-    let mut qvecs = Vec::new();
-    for (m, identity, _) in &recipes {
-        let v = crate::metrics::timed!("search.query_vector", query_vector(m, identity, q))?;
-        qvecs.push(v.to_vec());
-    }
+    // 2. query vectors, one per model (resident helpers; multiple cache misses encode in parallel)
+    let qvecs = query_vectors(&recipes, q)?;
     // 3. dense scores from the stored int8 vectors. Up to SCAN_LIMIT entries every vector is scored (exact, finds paraphrases and
     //    other-language matches that share no word with the query); beyond that only the lexical shortlist is re-scored.
     let stored: i64 = c.query_row(
@@ -4388,5 +4938,570 @@ mod embed_cache_tests {
             assert_eq!(r_v2["embedded"], n - overlap);
             assert_eq!(calls.load(Ordering::SeqCst), n - overlap);
         }
+    }
+
+    #[test]
+    fn scan_cursor_matches_binary_search_for_shifted_omitted_and_sparse_keys() {
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut unit = |dim: usize| -> Vec<f64> {
+            let mut v = Vec::with_capacity(dim);
+            for _ in 0..dim {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                v.push(((rng >> 11) as f64 / ((1u64 << 53) as f64)) * 2.0 - 1.0);
+            }
+            let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-12);
+            v.iter_mut().for_each(|x| *x /= norm);
+            v
+        };
+        let dim = 64usize;
+        let q1 = unit(dim);
+        let q2 = unit(dim);
+
+        let mut m0 = Matrix {
+            dim,
+            keys: Vec::new(),
+            sigs: Vec::new(),
+            scale: Vec::new(),
+            q: Vec::new(),
+        };
+        let mut m1 = Matrix {
+            dim,
+            keys: Vec::new(),
+            sigs: Vec::new(),
+            scale: Vec::new(),
+            q: Vec::new(),
+        };
+
+        // Main keys in m0; m1 gets shifted leading rows, sparse gaps, omitted keys, and mismatched sigs.
+        let mut m1_rows = Vec::new();
+        for extra in 1..=5i64 {
+            m1_rows.push(((0, extra), Arc::from("extra"), quantize(&unit(dim))));
+        }
+        for i in 0..160i64 {
+            let kind = u8::from(i >= 130);
+            let id = 100 + i * 3;
+            let sig: Arc<str> = Arc::from(format!("sig-{kind}-{id}"));
+            let b0 = quantize(&unit(dim));
+            m0.keys.push((kind, id));
+            m0.sigs.push(Arc::clone(&sig));
+            m0.scale
+                .push(f32::from_le_bytes(b0[..4].try_into().unwrap()));
+            m0.q.extend(b0[4..].iter().map(|&x| x as i8));
+
+            if i == 40 {
+                for g in 1..=25 {
+                    m1_rows.push(((kind, id + g), Arc::from("gap"), quantize(&unit(dim))));
+                }
+            }
+            if i % 9 != 0 {
+                m1_rows.push((
+                    (kind, id),
+                    if i % 15 == 0 {
+                        Arc::from("mismatch")
+                    } else {
+                        sig
+                    },
+                    quantize(&unit(dim)),
+                ));
+            }
+        }
+        m1_rows.sort_by_key(|(k, _, _)| *k);
+        m1_rows.dedup_by_key(|(k, _, _)| *k);
+        for (k, sig, blob) in m1_rows {
+            m1.keys.push(k);
+            m1.sigs.push(sig);
+            m1.scale
+                .push(f32::from_le_bytes(blob[..4].try_into().unwrap()));
+            m1.q.extend(blob[4..].iter().map(|&x| x as i8));
+        }
+
+        // Reference via binary_search.
+        let mut valid: Vec<bool> = m0
+            .keys
+            .iter()
+            .map(|&(k, id)| k == 1 || !(130..=170).contains(&id))
+            .collect();
+        let (qi0, qs0) = quantize_query(&q1);
+        let (qi1, qs1) = quantize_query(&q2);
+        let mut c0 = vec![f32::NAN; m0.keys.len()];
+        let mut c1 = vec![f32::NAN; m0.keys.len()];
+        for (i, &key) in m0.keys.iter().enumerate() {
+            if !valid[i] {
+                continue;
+            }
+            let Some(j) = m1.keys.binary_search(&key).ok() else {
+                valid[i] = false;
+                continue;
+            };
+            if m1.sigs[j] != m0.sigs[i] {
+                valid[i] = false;
+                continue;
+            }
+            let r0 = &m0.q[i * dim..(i + 1) * dim];
+            c0[i] = (dot_i8(r0, &qi0) as f32) * (m0.scale[i] * qs0);
+            let r1 = &m1.q[j * dim..(j + 1) * dim];
+            c1[i] = (dot_i8(r1, &qi1) as f32) * (m1.scale[j] * qs1);
+        }
+        for i in 0..m0.keys.len() {
+            if !valid[i] {
+                c0[i] = f32::NAN;
+                c1[i] = f32::NAN;
+            }
+        }
+        let m0 = Arc::new(m0);
+        let m1 = Arc::new(m1);
+        let expected = Dense::blend(DenseMeta::Matrix(Arc::clone(&m0)), vec![c0, c1]);
+        let mats = [m0, m1];
+        let qvecs = [q1, q2];
+        let keep = |kind: &str, id: i64| kind == "record" || !(130..=170).contains(&id);
+
+        for (threshold, threads) in [(usize::MAX, 1), (0, 4)] {
+            let got =
+                Dense::scan_with_options(&mats, &qvecs, None, keep, dot_i8, threshold, threads);
+            assert_eq!(got.top(50), expected.top(50));
+            for i in 0..expected.z.len() {
+                if expected.z[i].is_nan() {
+                    assert!(got.z[i].is_nan());
+                    assert!(got.cos[i].is_nan());
+                } else {
+                    assert_eq!(got.z[i].to_bits(), expected.z[i].to_bits());
+                    assert_eq!(got.cos[i].to_bits(), expected.cos[i].to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn check_blob_integer_dot_validates_norm_bounds() {
+        let unit: Vec<f64> = (0..DIM).map(|i| if i == 0 { 1.0 } else { 0.1 }).collect();
+        let norm = unit.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let unit: Vec<f64> = unit.into_iter().map(|x| x / norm).collect();
+        let valid_blob = quantize(&unit);
+        assert!(check_blob(&valid_blob).is_ok());
+
+        let orig_scale = f32::from_le_bytes(valid_blob[..4].try_into().unwrap());
+        let with_scale = |factor: f32| {
+            let mut b = valid_blob.clone();
+            b[..4].copy_from_slice(&(orig_scale * factor).to_le_bytes());
+            b
+        };
+        assert!(check_blob(&with_scale(0.97)).is_ok());
+        assert!(check_blob(&with_scale(1.03)).is_ok());
+        assert!(check_blob(&with_scale(0.90)).is_err());
+        assert!(check_blob(&with_scale(1.10)).is_err());
+        assert!(check_blob(&with_scale(-1.0)).is_err());
+        assert!(check_blob(&with_scale(0.0)).is_err());
+        let mut nan_blob = valid_blob.clone();
+        nan_blob[..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(check_blob(&nan_blob).is_err());
+    }
+
+    #[test]
+    fn batched_shortlist_spans_multiple_in_batches_and_matches_scan() {
+        let t = tempfile::tempdir().unwrap();
+        let c = crate::store::open(&t.path().join("batch_shortlist.db"), true).unwrap();
+        for m in ["m1", "m2"] {
+            c.execute("INSERT INTO embedding_models VALUES(?1,'{}','h',384)", [m])
+                .unwrap();
+        }
+        let mut lex: HashMap<(u8, i64), f64> = HashMap::new();
+        // 610 chunks + 20 records exercises multiple 250-id IN batches.
+        let tx = c.unchecked_transaction().unwrap();
+        for i in 1..=630i64 {
+            let kind_u8 = u8::from(i > 610);
+            let kname = if kind_u8 == 1 { "record" } else { "chunk" };
+            let id = if kind_u8 == 1 { i - 610 } else { i };
+            let v1 = deterministic_vec("m1", &format!("v1-{i}"), DIM);
+            let v2 = deterministic_vec("m2", &format!("v2-{i}"), DIM);
+            let sig1 = format!("sig-{i}");
+            let sig2 = if i % 41 == 0 {
+                format!("stale-{i}")
+            } else {
+                sig1.clone()
+            };
+            tx.execute(
+                "INSERT INTO embeddings VALUES('m1',?1,?2,?3,?4)",
+                params![kname, id, sig1, quantize(&v1)],
+            )
+            .unwrap();
+            if i % 53 != 0 {
+                tx.execute(
+                    "INSERT INTO embeddings VALUES('m2',?1,?2,?3,?4)",
+                    params![kname, id, sig2, quantize(&v2)],
+                )
+                .unwrap();
+            }
+            lex.insert((kind_u8, id), (i as f64) * 0.5);
+        }
+        tx.commit().unwrap();
+
+        let qvecs = vec![
+            deterministic_vec("m1", "query-1", DIM),
+            deterministic_vec("m2", "query-2", DIM),
+        ];
+        let mats = vec![matrix(&c, "m1").unwrap(), matrix(&c, "m2").unwrap()];
+        let recipes = vec![
+            (PathBuf::from("m1"), "m1".to_string(), "{}".to_string()),
+            (PathBuf::from("m2"), "m2".to_string(), "{}".to_string()),
+        ];
+
+        let scan_dense = Dense::scan(&mats, &qvecs, None, |_, _| true);
+        let short_dense = Dense::shortlist(&c, &recipes, &qvecs, &lex).unwrap();
+
+        assert_eq!(scan_dense.top(50), short_dense.top(50));
+        for &(k, id) in lex.keys() {
+            let s = scan_dense.get(&(k, id));
+            let h = short_dense.get(&(k, id));
+            assert_eq!(s.is_some(), h.is_some(), "presence mismatch on ({k},{id})");
+            if let (Some((zs, cs, sigs)), Some((zh, ch, sigh))) = (s, h) {
+                assert_eq!(sigs, sigh);
+                assert!((zs - zh).abs() < 1e-6 && (cs - ch).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn query_vectors_encodes_multiple_models_in_parallel_and_uses_cache() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/models");
+        let models = [root.join("minilm"), root.join("e5-small")];
+        if models.iter().any(|m| !m.join("manifest.json").is_file()) {
+            return;
+        }
+        unload();
+        let recipes: Vec<(PathBuf, String, String)> = models
+            .iter()
+            .map(|m| {
+                let (id, man) = identity(m).unwrap();
+                (m.clone(), id, man)
+            })
+            .collect();
+        let q = "parallel multi model query encoding";
+        let par = query_vectors(&recipes, q).unwrap();
+        assert_eq!(par.len(), 2);
+
+        // Warm cache hit matches exact bit-for-bit values.
+        let cached = query_vectors(&recipes, q).unwrap();
+        assert_eq!(par, cached);
+
+        unload();
+        let seq0 = query_vector(&recipes[0].0, &recipes[0].1, q).unwrap();
+        let seq1 = query_vector(&recipes[1].0, &recipes[1].1, q).unwrap();
+        assert_eq!(par[0], *seq0);
+        assert_eq!(par[1], *seq1);
+    }
+
+    #[test]
+    fn rebuild_reuses_donor_vectors_without_loading_unrelated_blobs() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let model = make_synthetic_model(t.path(), "m1", DIM);
+        let cache =
+            EmbedCache::open(&t.path().join(CACHE_FILENAME), CacheConfig::default()).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut fake = make_fake_encoder(Arc::clone(&calls));
+
+        let mut c = seed_doc_chunks(
+            &t.path().join("donor.db"),
+            &[
+                ("H0", "Reusable chunk body text."),
+                ("H1", "To be deleted chunk."),
+                ("H2", "Unchanged third chunk."),
+            ],
+        );
+        let r1 = rebuild_batches_with_encoder(
+            &mut c,
+            std::slice::from_ref(&model),
+            CacheTarget::Explicit(&cache),
+            &mut |_, _| true,
+            usize::MAX,
+            &mut fake,
+        )
+        .unwrap();
+        assert_eq!(r1["embedded"], 3);
+        assert!(!needs_rebuild(&c, std::slice::from_ref(&model)).unwrap());
+
+        // Add one duplicate-text chunk (reuses chunk 1's donor blob), one brand-new chunk, and delete chunk 2.
+        calls.store(0, Ordering::SeqCst);
+        c.execute(
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(4,'docs','docs/p4.md','s4',1,'indexed','utf8-v3')",
+            [],
+        )
+        .unwrap();
+        crate::store::add_chunk(&c, 4, "H0", None, 1, "Reusable chunk body text.", "H0").unwrap();
+        c.execute(
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(5,'docs','docs/p5.md','s5',1,'indexed','utf8-v3')",
+            [],
+        )
+        .unwrap();
+        crate::store::add_chunk(&c, 5, "H5", None, 1, "Brand new unique chunk text.", "H5")
+            .unwrap();
+        c.execute(
+            "UPDATE sources SET status='deleted',revision=2 WHERE id=2",
+            [],
+        )
+        .unwrap();
+
+        let r2 = rebuild_batches_with_encoder(
+            &mut c,
+            std::slice::from_ref(&model),
+            CacheTarget::Explicit(&cache),
+            &mut |_, _| true,
+            usize::MAX,
+            &mut fake,
+        )
+        .unwrap();
+        assert_eq!(r2["embedded"], 1, "only brand-new chunk should embed: {r2}");
+        assert_eq!(r2["models"][0]["reused"], 3);
+        assert_eq!(r2["models"][0]["removed"], 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!needs_rebuild(&c, std::slice::from_ref(&model)).unwrap());
+
+        let v1: Vec<u8> = c
+            .query_row(
+                "SELECT vector FROM embeddings WHERE kind='chunk' AND id=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let v4: Vec<u8> = c
+            .query_row(
+                "SELECT vector FROM embeddings WHERE kind='chunk' AND id=4",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(v1, v4);
+    }
+
+    #[test]
+    fn matrix_and_verified_invalidate_on_same_conn_other_conn_new_conn_and_in_memory() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let db_path = t.path().join("dv.db");
+        let model = make_synthetic_model(t.path(), "m1", DIM);
+        let (model_id, _) = identity(&model).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut fake = make_fake_encoder(Arc::clone(&calls));
+        let cache =
+            EmbedCache::open(&t.path().join(CACHE_FILENAME), CacheConfig::default()).unwrap();
+
+        let mut c1 = seed_doc_chunks(&db_path, &[("H1", "First chunk text.")]);
+        rebuild_batches_with_encoder(
+            &mut c1,
+            std::slice::from_ref(&model),
+            CacheTarget::Explicit(&cache),
+            &mut |_, _| true,
+            usize::MAX,
+            &mut fake,
+        )
+        .unwrap();
+        unload();
+
+        // Warm same-connection calls skip re-verifying chunk signatures.
+        let m1 = matrix(&c1, &model_id).unwrap();
+        let v1 = verified(&c1, &model_id, &m1).unwrap();
+        let after_first = signatures();
+        for _ in 0..4 {
+            assert!(Arc::ptr_eq(&m1, &matrix(&c1, &model_id).unwrap()));
+            assert!(Arc::ptr_eq(&v1, &verified(&c1, &model_id, &m1).unwrap()));
+        }
+        assert_eq!(signatures(), after_first);
+
+        // Another connection writes while `c1` is open -> `c1` sees `data_version` change and invalidates.
+        let mut c2 = crate::store::open(&db_path, true).unwrap();
+        c2.execute(
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(2,'docs','docs/p2.md','s2',1,'indexed','utf8-v3')",
+            [],
+        )
+        .unwrap();
+        crate::store::add_chunk(&c2, 2, "H2", None, 1, "Second chunk text.", "H2").unwrap();
+        rebuild_batches_with_encoder(
+            &mut c2,
+            std::slice::from_ref(&model),
+            CacheTarget::Explicit(&cache),
+            &mut |_, _| true,
+            usize::MAX,
+            &mut fake,
+        )
+        .unwrap();
+
+        let m2 = matrix(&c1, &model_id).unwrap();
+        assert!(!Arc::ptr_eq(&m1, &m2));
+        assert_eq!(m2.keys.len(), 2);
+        let v2 = verified(&c1, &model_id, &m2).unwrap();
+        assert!(!Arc::ptr_eq(&v1, &v2));
+        assert_eq!(v2.chunks.len(), 2);
+
+        // Same-connection write (`total_changes()`) invalidates too, and a brand-new connection sees the change.
+        c1.execute("UPDATE chunks SET text='Mutated text' WHERE id=1", [])
+            .unwrap();
+        let v3 = verified(&c1, &model_id, &m2).unwrap();
+        assert!(!v3.current[0]);
+        drop(c1);
+        drop(c2);
+
+        let c3 = crate::store::open(&db_path, false).unwrap();
+        let m3 = matrix(&c3, &model_id).unwrap();
+        let v3_ro = verified(&c3, &model_id, &m3).unwrap();
+        assert!(!v3_ro.current[0]);
+        assert!(v3_ro.current[1]);
+
+        // Two separate in-memory DBs must never share cached matrices/verified state.
+        let mem_a = Connection::open_in_memory().unwrap();
+        mem_a.execute_batch(MIGRATION).unwrap();
+        mem_a
+            .execute("INSERT INTO embedding_models VALUES('m','{}','h',384)", [])
+            .unwrap();
+        mem_a
+            .execute(
+                "INSERT INTO embeddings VALUES('m','chunk',1,'s',?1)",
+                [quantize(&deterministic_vec("m", "a", DIM))],
+            )
+            .unwrap();
+        let mem_b = Connection::open_in_memory().unwrap();
+        mem_b.execute_batch(MIGRATION).unwrap();
+        assert_eq!(matrix(&mem_a, "m").unwrap().keys.len(), 1);
+        assert_eq!(matrix(&mem_b, "m").unwrap().keys.len(), 0);
+    }
+
+    #[test]
+    fn needs_rebuild_fast_path_and_mutation_detection() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let model = make_synthetic_model(t.path(), "m1", DIM);
+        let model_alt = make_synthetic_model(t.path(), "m2", DIM);
+        let cache =
+            EmbedCache::open(&t.path().join(CACHE_FILENAME), CacheConfig::default()).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut fake = make_fake_encoder(Arc::clone(&calls));
+
+        let db_path = t.path().join("fast_nr.db");
+        let mut c = seed_doc_chunks(
+            &db_path,
+            &[
+                ("H1", "First chunk text."),
+                ("H2", "Second chunk text."),
+                ("H3", "Third chunk text."),
+            ],
+        );
+        assert!(needs_rebuild(&c, std::slice::from_ref(&model)).unwrap());
+
+        rebuild_batches_with_encoder(
+            &mut c,
+            std::slice::from_ref(&model),
+            CacheTarget::Explicit(&cache),
+            &mut |_, _| true,
+            usize::MAX,
+            &mut fake,
+        )
+        .unwrap();
+
+        // 1. Unchanged fast-path computes ZERO chunk SHA-256 hashes on both warm & fresh read-only connections.
+        unload();
+        let ro = crate::store::open(&db_path, false).unwrap();
+        let sigs_before = signatures();
+        assert!(!needs_rebuild(&c, std::slice::from_ref(&model)).unwrap());
+        assert!(!needs_rebuild(&ro, std::slice::from_ref(&model)).unwrap());
+        ro.execute_batch("PRAGMA query_only = ON").unwrap();
+        assert!(!needs_rebuild(&ro, std::slice::from_ref(&model)).unwrap());
+        ro.execute_batch("PRAGMA query_only = OFF").unwrap();
+        assert_eq!(
+            signatures(),
+            sigs_before,
+            "unchanged fast-path must not SHA-256 hash chunk text"
+        );
+
+        // 2. Updated chunk text in place (direct SQL UPDATE without bumping counts/max_id) -> returns true.
+        c.execute(
+            "UPDATE chunks SET text='Updated first chunk' WHERE id=1",
+            [],
+        )
+        .unwrap();
+        unload();
+        assert!(needs_rebuild(&ro, std::slice::from_ref(&model)).unwrap());
+        rebuild_batches_with_encoder(
+            &mut c,
+            std::slice::from_ref(&model),
+            CacheTarget::Explicit(&cache),
+            &mut |_, _| true,
+            usize::MAX,
+            &mut fake,
+        )
+        .unwrap();
+        assert!(!needs_rebuild(&ro, std::slice::from_ref(&model)).unwrap());
+
+        // 3. Updated chunk heading -> returns true.
+        c.execute("UPDATE chunks SET heading='Changed heading' WHERE id=2", [])
+            .unwrap();
+        assert!(needs_rebuild(&ro, std::slice::from_ref(&model)).unwrap());
+        rebuild_batches_with_encoder(
+            &mut c,
+            std::slice::from_ref(&model),
+            CacheTarget::Explicit(&cache),
+            &mut |_, _| true,
+            usize::MAX,
+            &mut fake,
+        )
+        .unwrap();
+        assert!(!needs_rebuild(&ro, std::slice::from_ref(&model)).unwrap());
+
+        // 4. New chunk added -> returns true without hashing all existing chunks.
+        c.execute(
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(4,'docs','docs/p4.md','s4',1,'indexed','utf8-v3')",
+            [],
+        )
+        .unwrap();
+        crate::store::add_chunk(&c, 4, "H4", None, 1, "Fourth chunk.", "H4").unwrap();
+        let before_new = signatures();
+        assert!(needs_rebuild(&ro, std::slice::from_ref(&model)).unwrap());
+        assert_eq!(signatures(), before_new);
+        rebuild_batches_with_encoder(
+            &mut c,
+            std::slice::from_ref(&model),
+            CacheTarget::Explicit(&cache),
+            &mut |_, _| true,
+            usize::MAX,
+            &mut fake,
+        )
+        .unwrap();
+        assert!(!needs_rebuild(&ro, std::slice::from_ref(&model)).unwrap());
+
+        // 5. Deleted chunk / source retired -> returns true.
+        c.execute(
+            "UPDATE sources SET status='deleted',revision=2 WHERE id=3",
+            [],
+        )
+        .unwrap();
+        assert!(needs_rebuild(&ro, std::slice::from_ref(&model)).unwrap());
+        rebuild_batches_with_encoder(
+            &mut c,
+            std::slice::from_ref(&model),
+            CacheTarget::Explicit(&cache),
+            &mut |_, _| true,
+            usize::MAX,
+            &mut fake,
+        )
+        .unwrap();
+        assert!(!needs_rebuild(&ro, std::slice::from_ref(&model)).unwrap());
+
+        // 6. Direct DELETE FROM chunks -> returns true.
+        c.execute("DELETE FROM chunks WHERE id=4", []).unwrap();
+        assert!(needs_rebuild(&ro, std::slice::from_ref(&model)).unwrap());
+        rebuild_batches_with_encoder(
+            &mut c,
+            std::slice::from_ref(&model),
+            CacheTarget::Explicit(&cache),
+            &mut |_, _| true,
+            usize::MAX,
+            &mut fake,
+        )
+        .unwrap();
+        assert!(!needs_rebuild(&ro, std::slice::from_ref(&model)).unwrap());
+
+        // 7. Model change -> returns true.
+        assert!(needs_rebuild(&ro, &[model, model_alt]).unwrap());
     }
 }
