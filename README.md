@@ -102,6 +102,13 @@ Near-duplicate project memories can be merged (`footnote memory-clean --merge --
 
 Save personal memories with `"scope":"personal"`. Pages and prompts outside the local personal view omit these records. Open that view with `footnote memory-list --project personal`; review agent proposals with `footnote memory-review`. [Memory scope and access details](SECURITY.md#personal-scope)
 
+### Agent skill layer
+
+Footnote tracks suggested skill reads and script runs passively at `Stop` (zero tokens, across Claude Code, Codex CLI, and Antigravity transcripts; inspect with `footnote skills stats`) and stops suggesting a skill after 10 checked suggestions without a read (`footnote skills unmute` resets it). When you opt in to `memory.skill_rewrite` (off by default — `footnote options` prints its warning; in [BENCHMARKS.md](BENCHMARKS.md) one follow-up fix turn added 3 model calls: ~3× context in cache reads, ~2k cache-write tokens, and ~1k output tokens), agents gain `footnote_skill_edit` to adapt copies under `<state>/skills/agent/` with full revision history while leaving curated skills untouched:
+
+- **Trials and rollback:** each live or approved edit starts a 5-use trial (`memory.skill_trial_uses`) and rolls back automatically as a new revision if script failures rise or reads fall below half.
+- **Review holds and untrusted-content guard:** script edits, broad `SKILL.md` rewrites, and **all edits (including Markdown) from sessions that read untrusted external content** (web fetch/search, external non-Footnote MCP tools, `curl`/`wget`) are held as `pending` with line-by-line diffs shown in `footnote memory-review` and `footnote skills diff` until approved (`footnote skills approve`) or rejected (`footnote skills reject`). [Agent skill edit security](SECURITY.md#agent-skill-edits)
+
 ### Connect your agent
 
 `footnote install` auto-detects Claude Code, Codex CLI, Antigravity CLI (`agy`, `~/.gemini/config` and T3 Code isolated providers), Grok, and DeepSeek Harness. It never overwrites existing entries and backs up every file it touches.

@@ -23,19 +23,23 @@ fn overlap(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
     if union == 0.0 { 0.0 } else { inter / union }
 }
 
-const SKILLS_HOW: &str = "A pending skill change shows its files in `files`: read them, then `footnote skills approve <name> [--project P]` serves it, `footnote skills reject <name> [--project P]` refuses it.";
+const SKILLS_HOW: &str = "A pending skill change shows its line diff in `diff`, its hold cause in `review_reason` (`scripts`, `rewrite`, or `untrusted_content`), and its files in `files`: inspect the diff, then `footnote skills approve <name> [--project P]` serves it or `footnote skills reject <name> [--project P]` refuses it.";
 
 pub fn review(limit: usize) -> Result<Value> {
     let state = crate::state::state_dir()?;
-    // Agents' changes to skill scripts, held back until the user reviews them (#445).
+    review_in(&state, limit)
+}
+
+fn review_in(state: &std::path::Path, limit: usize) -> Result<Value> {
+    // Agents' pending skill changes (scripts, large rewrites, or edits after untrusted content), held back until the user reviews them (#58, #445).
     #[cfg(feature = "library")]
-    let skills_pending = crate::agent_skills::pending(&state);
+    let skills_pending = crate::agent_skills::pending(state);
     #[cfg(not(feature = "library"))]
     let skills_pending: Vec<Value> = vec![];
-    let db = crate::status::memory_db(&state)?;
+    let db = crate::status::memory_db(state)?;
     if !db.exists() {
         return Ok(
-            json!({"pending": [], "skills_pending": skills_pending, "duplicates": [], "old_sessions": [], "unused": [], "counts": {}, "note": "no memories yet", "how": SKILLS_HOW}),
+            json!({"pending": [], "skills_pending": skills_pending, "duplicates": [], "old_sessions": [], "unused": [], "counts": {"skills_pending": skills_pending.len()}, "note": "no memories yet", "how": SKILLS_HOW}),
         );
     }
     let c = crate::app::open(&db, false)?;
@@ -110,7 +114,7 @@ pub fn review(limit: usize) -> Result<Value> {
     };
 
     let pending = crate::memory::pending(&c)?;
-    let counts = json!({"pending": pending.len(), "memories": live.len(), "duplicates": duplicates.len(), "old_sessions": old_sessions.len(), "unused": unused.len()});
+    let counts = json!({"pending": pending.len(), "skills_pending": skills_pending.len(), "memories": live.len(), "duplicates": duplicates.len(), "old_sessions": old_sessions.len(), "unused": unused.len()});
     let take = |v: Vec<Value>| v.into_iter().take(limit).collect::<Vec<_>>();
     Ok(json!({
         "pending": take(pending), "skills_pending": skills_pending, "duplicates": take(duplicates), "old_sessions": take(old_sessions), "unused": take(unused), "counts": counts,
@@ -128,5 +132,54 @@ mod tests {
         let b = words("Prune branches after their PR is merged locally and on GitHub");
         let c = words("The daemon falls back to serving in-process when the relay loses it.");
         assert!(overlap(&a, &b) >= SAME && overlap(&a, &c) < 0.2);
+    }
+
+    #[cfg(feature = "library")]
+    #[test]
+    fn review_surfaces_pending_untrusted_skill_diff_and_review_reason() {
+        let t = tempfile::tempdir().unwrap();
+        let s = t.path();
+        let md_v1 =
+            "---\nname: demo-skill\ndescription: Demo skill.\n---\n# Demo\n\n1. Step one.\n";
+        let md_v2 = "---\nname: demo-skill\ndescription: Demo skill.\n---\n# Demo\n\n1. Step one updated.\n";
+        let mut c1 = serde_json::Map::new();
+        c1.insert("SKILL.md".into(), json!(md_v1));
+        crate::agent_skills::revise(s, "demo-skill", "alpha", &c1, "init").unwrap();
+
+        crate::agent_skills::mark_session_untrusted(s, "sess-web-1", "alpha", "WebFetch").unwrap();
+        let mut c2 = serde_json::Map::new();
+        c2.insert("SKILL.md".into(), json!(md_v2));
+        let prov = crate::agent_skills::Provenance {
+            agent: Some("claude-code".into()),
+            model: None,
+            session: Some("sess-web-1".into()),
+        };
+        crate::agent_skills::change_with_provenance(
+            s,
+            "demo-skill",
+            "alpha",
+            &c2,
+            "update step",
+            crate::agent_skills::Origin::Agent,
+            &prov,
+        )
+        .unwrap();
+
+        let out = review_in(s, 20).unwrap();
+        assert_eq!(out["counts"]["skills_pending"], 1, "{out}");
+        let pending = out["skills_pending"].as_array().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["review_reason"], "untrusted_content");
+        assert_eq!(pending[0]["untrusted_content"], true);
+        assert_eq!(pending[0]["untrusted_source"], "WebFetch");
+        assert!(
+            pending[0]["diff"]["files"][0]["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|l| l["op"] == "+" && l["text"] == "1. Step one updated."),
+            "{}",
+            pending[0]["diff"]
+        );
     }
 }

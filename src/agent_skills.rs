@@ -13,13 +13,201 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value, json};
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The reserved theme the agent layer is indexed under.
 pub const THEME: &str = "agent";
 /// Caps on one skill: a skill is instructions and small scripts, not a project.
 const MAX_FILES: usize = 200;
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
+const TAINT_FILE: &str = ".tainted-sessions.json";
+const TAINT_LOCK: &str = ".tainted-sessions.lock";
+const TAINT_TTL_SECS: u64 = 7 * 86_400;
+const MAX_TAINTED_SESSIONS: usize = 200;
+const MAX_SOURCE_LEN: usize = 120;
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn persist_bytes_atomic(dir: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(bytes)?;
+    tmp.flush()?;
+    #[cfg(windows)]
+    for delay_ms in [5u64, 10, 15, 20] {
+        match tmp.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(err) if err.error.kind() == std::io::ErrorKind::PermissionDenied => {
+                tmp = err.file;
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    tmp.persist(path)?;
+    Ok(())
+}
+
+fn clean_taint_source(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_SOURCE_LEN)
+        .collect();
+    if cleaned.is_empty() {
+        "external_tool".into()
+    } else {
+        cleaned
+    }
+}
+
+fn merge_taint_sources(existing: Option<&str>, new_source: &str) -> String {
+    let Some(prev) = existing.map(str::trim).filter(|s| !s.is_empty()) else {
+        return new_source.to_string();
+    };
+    let mut parts: Vec<&str> = prev
+        .split(", ")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.iter().any(|p| p.eq_ignore_ascii_case(new_source)) {
+        return prev.chars().take(MAX_SOURCE_LEN).collect();
+    }
+    parts.push(new_source);
+    let mut out = String::new();
+    for p in parts {
+        let sep = if out.is_empty() { "" } else { ", " };
+        if out.chars().count() + sep.len() + p.chars().count() <= MAX_SOURCE_LEN {
+            out.push_str(sep);
+            out.push_str(p);
+        } else {
+            break;
+        }
+    }
+    if out.is_empty() {
+        new_source.to_string()
+    } else {
+        out
+    }
+}
+
+/// Record that `session_id` read untrusted external content (for example web fetch/search, an external MCP tool, or a
+/// shell download command), so later agent skill edits from that session wait for review (#58).
+pub fn mark_session_untrusted(
+    state: &Path,
+    session_id: &str,
+    scope: &str,
+    source: &str,
+) -> Result<()> {
+    mark_session_untrusted_at(state, session_id, scope, source, now_unix_secs())
+}
+
+fn mark_session_untrusted_at(
+    state: &Path,
+    session_id: &str,
+    scope: &str,
+    source: &str,
+    now_secs: u64,
+) -> Result<()> {
+    let Some(sid) = Provenance::clean(Some(session_id)) else {
+        return Ok(());
+    };
+    let dir = root(state);
+    fs::create_dir_all(&dir)?;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(TAINT_LOCK))?;
+    lock.lock()?;
+    let path = dir.join(TAINT_FILE);
+    let mut sessions: Map<String, Value> = read_json(&path)
+        .and_then(|v| v.get("sessions").and_then(Value::as_object).cloned())
+        .unwrap_or_default();
+    sessions.retain(|_, v| {
+        v["at_unix"]
+            .as_u64()
+            .is_some_and(|at| now_secs.saturating_sub(at) <= TAINT_TTL_SECS)
+    });
+    let clean_src = clean_taint_source(source);
+    let merged = merge_taint_sources(
+        sessions.get(&sid).and_then(|v| v["source"].as_str()),
+        &clean_src,
+    );
+    let scope_val = Provenance::clean(Some(scope)).unwrap_or_else(|| "global".into());
+    let next_seq = sessions
+        .values()
+        .filter_map(|v| v["seq"].as_u64())
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    sessions.insert(
+        sid,
+        json!({
+            "source": merged,
+            "scope": scope_val,
+            "at_unix": now_secs,
+            "seq": next_seq,
+        }),
+    );
+    if sessions.len() > MAX_TAINTED_SESSIONS {
+        let mut by_age: Vec<(u64, u64, String)> = sessions
+            .iter()
+            .map(|(k, v)| {
+                (
+                    v["at_unix"].as_u64().unwrap_or(0),
+                    v["seq"].as_u64().unwrap_or(0),
+                    k.clone(),
+                )
+            })
+            .collect();
+        by_age.sort();
+        let drop_n = sessions.len() - MAX_TAINTED_SESSIONS;
+        for (_, _, k) in by_age.into_iter().take(drop_n) {
+            sessions.remove(&k);
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(&json!({"sessions": sessions}))?;
+    persist_bytes_atomic(&dir, &path, &bytes)
+}
+
+/// Return the recorded untrusted content source when `session_id` has been tainted within the TTL window (#58).
+/// Taint is tracked per session across scopes so a tainted session cannot bypass review by targeting `scope: "global"`.
+pub fn session_is_untrusted(state: &Path, session_id: Option<&str>, scope: &str) -> Option<String> {
+    session_is_untrusted_at(state, session_id, scope, now_unix_secs())
+}
+
+fn session_is_untrusted_at(
+    state: &Path,
+    session_id: Option<&str>,
+    _scope: &str,
+    now_secs: u64,
+) -> Option<String> {
+    let sid = Provenance::clean(session_id)?;
+    let dir = root(state);
+    let path = dir.join(TAINT_FILE);
+    if !path.is_file() {
+        return None;
+    }
+    let _lock = fs::OpenOptions::new()
+        .read(true)
+        .open(dir.join(TAINT_LOCK))
+        .ok()
+        .and_then(|f| f.lock_shared().ok().map(|_| f));
+    let entry = read_json(&path)?.get("sessions")?.get(&sid)?.clone();
+    let at = entry["at_unix"].as_u64()?;
+    if now_secs.saturating_sub(at) > TAINT_TTL_SECS {
+        return None;
+    }
+    Some(clean_taint_source(entry["source"].as_str()?))
+}
 
 fn root(state: &Path) -> PathBuf {
     crate::skills::dir(state).join(THEME)
@@ -471,7 +659,7 @@ pub fn change_with_provenance(
         .unwrap_or_else(|| json!({"name": name, "scope": scope, "dropped": true}));
     ensure!(
         origin == Origin::User || meta["pending"].is_null(),
-        "a change to `{name}` that touches its scripts is waiting for the user's review; tell the user that `footnote skills approve {name}` or `reject` settles it"
+        "a change to `{name}` is already waiting for the user's review; tell the user that `footnote skills approve {name}` or `reject` settles it"
     );
     let target = live(state, scope, &stem);
     let from = if meta["dropped"] == false && target.is_dir() {
@@ -499,11 +687,26 @@ pub fn change_with_provenance(
     } else {
         None
     };
-    // An agent's prose change that rewrites more than the step it was asked to fix waits for review, like a script (#470).
+    // Hold an agent change when it touches non-Markdown scripts, rewrites more than `rewrite_limit` (#470),
+    // or comes from a session that read untrusted external content (#58).
+    let taint = (origin == Origin::Agent)
+        .then(|| session_is_untrusted(state, provenance.session.as_deref(), scope))
+        .flatten();
     let held = (origin == Origin::Agent)
         .then(|| rewrite(from.as_deref(), changes))
         .flatten();
-    let goes_live = origin == Origin::User || (prose_only(changes) && held.is_none());
+    let review_reason = if origin == Origin::User {
+        None
+    } else if !prose_only(changes) {
+        Some("scripts")
+    } else if held.is_some() {
+        Some("rewrite")
+    } else if taint.is_some() {
+        Some("untrusted_content")
+    } else {
+        None
+    };
+    let goes_live = review_reason.is_none();
     let live_before = if meta["dropped"] == false {
         meta["revision"].clone()
     } else {
@@ -532,14 +735,21 @@ pub fn change_with_provenance(
             Value::Null
         };
         meta["pending"] = json!({"revision": n, "base_revision": base});
-        if let Some(held) = &held {
-            let rev_meta = history(state, scope, &stem)
-                .join(n.to_string())
-                .join("meta.json");
-            if let Some(mut m) = read_json(&rev_meta) {
-                m["rewrite"] = held.clone();
-                write_json(&rev_meta, &m)?;
+        let rev_meta = history(state, scope, &stem)
+            .join(n.to_string())
+            .join("meta.json");
+        if let Some(mut m) = read_json(&rev_meta) {
+            if let Some(rr) = review_reason {
+                m["review_reason"] = json!(rr);
             }
+            if let Some(held) = &held {
+                m["rewrite"] = held.clone();
+            }
+            if let Some(src) = &taint {
+                m["untrusted_content"] = json!(true);
+                m["untrusted_source"] = json!(src);
+            }
+            write_json(&rev_meta, &m)?;
         }
     }
     write_json(&meta_file, &meta)?;
@@ -549,8 +759,15 @@ pub fn change_with_provenance(
         "status": if goes_live { "live" } else { "pending" },
         "path": target.join("SKILL.md")
     });
+    if let Some(rr) = review_reason {
+        out["review_reason"] = json!(rr);
+    }
     if let Some(held) = held {
         out["rewrite"] = held;
+    }
+    if let Some(src) = taint {
+        out["untrusted_content"] = json!(true);
+        out["untrusted_source"] = json!(src);
     }
     Ok(out)
 }
@@ -623,7 +840,7 @@ pub fn reject(state: &Path, name: &str, scope: &str) -> Result<Value> {
     Ok(json!({"name": name, "scope": scope, "revision": n, "status": "rejected"}))
 }
 
-/// Agent changes waiting for the user's review, with what they change and why.
+/// Agent changes waiting for the user's review, with what they change, the line diff, and why.
 pub fn pending(state: &Path) -> Vec<Value> {
     all(state)
         .into_iter()
@@ -635,11 +852,29 @@ pub fn pending(state: &Path) -> Vec<Value> {
                     .join(n.to_string())
                     .join("meta.json"),
             )?;
+            let review_reason = rev["review_reason"].as_str().unwrap_or_else(|| {
+                if rev["untrusted_content"] == true {
+                    "untrusted_content"
+                } else if !rev["rewrite"].is_null() {
+                    "rewrite"
+                } else {
+                    "scripts"
+                }
+            });
+            let diff_val = diff(state, name, scope).unwrap_or(Value::Null);
             let mut item = json!({
                 "name": name, "scope": scope, "revision": n, "reason": rev["reason"], "changed": rev["changed"],
                 "at": rev["at"], "by": rev["by"], "rewrite": rev["rewrite"],
+                "review_reason": review_reason,
+                "diff": diff_val,
                 "files": history(state, scope, &crate::skills::file_stem(name)).join(n.to_string()).join("files"),
             });
+            if rev["untrusted_content"] == true {
+                item["untrusted_content"] = json!(true);
+                if let Some(src) = rev["untrusted_source"].as_str().filter(|s| !s.is_empty()) {
+                    item["untrusted_source"] = json!(src);
+                }
+            }
             for key in ["agent", "model", "session"] {
                 if let Some(val) = Provenance::clean(rev.get(key).and_then(Value::as_str)) {
                     item[key] = json!(val);
@@ -1652,5 +1887,197 @@ mod tests {
         assert!(rev2.get("agent").is_none());
         assert!(rev2.get("model").is_none());
         assert!(rev2.get("session").is_none());
+    }
+
+    #[test]
+    fn clean_vs_untrusted_session_controls_markdown_edit_hold_with_diff_and_approve_reject() {
+        let t = tempfile::tempdir().unwrap();
+        let s = t.path();
+        let base = format!(
+            "{}1. Run `cargo test`.\n2. Keep output short.\n",
+            skill_md("guarded", "Check untrusted holds.")
+        );
+        revise(
+            s,
+            "guarded",
+            "alpha",
+            &changes(&[("SKILL.md", &base)]),
+            "initial",
+        )
+        .unwrap();
+
+        // (a) Clean session + small `.md` edit goes live immediately.
+        let clean_md = base.replace("cargo test", "cargo test --locked");
+        let clean_prov = Provenance {
+            agent: Some("claude-code".into()),
+            model: None,
+            session: Some("clean-sess-1".into()),
+        };
+        let live_res = change_with_provenance(
+            s,
+            "guarded",
+            "alpha",
+            &changes(&[("SKILL.md", &clean_md)]),
+            "add --locked flag",
+            Origin::Agent,
+            &clean_prov,
+        )
+        .unwrap();
+        assert_eq!(live_res["status"], "live", "{live_res}");
+        assert!(pending(s).is_empty());
+
+        // (b) Tainted session + small `.md` edit is held as pending (even across scopes, e.g. targeting `global` after taint in `alpha`).
+        mark_session_untrusted(s, "tainted-sess-2", "alpha", "WebFetch").unwrap();
+        assert_eq!(
+            session_is_untrusted(s, Some("tainted-sess-2"), "alpha").as_deref(),
+            Some("WebFetch")
+        );
+        assert_eq!(
+            session_is_untrusted(s, Some("tainted-sess-2"), "global").as_deref(),
+            Some("WebFetch")
+        );
+        assert!(session_is_untrusted(s, Some("clean-sess-1"), "alpha").is_none());
+
+        let tainted_md = clean_md.replace("Keep output short.", "Keep output concise.");
+        let tainted_prov = Provenance {
+            agent: Some("claude-code".into()),
+            model: Some("opus".into()),
+            session: Some("tainted-sess-2".into()),
+        };
+        let held_res = change_with_provenance(
+            s,
+            "guarded",
+            "alpha",
+            &changes(&[("SKILL.md", &tainted_md)]),
+            "tighten wording",
+            Origin::Agent,
+            &tainted_prov,
+        )
+        .unwrap();
+        assert_eq!(held_res["status"], "pending", "{held_res}");
+        assert_eq!(held_res["review_reason"], "untrusted_content");
+        assert_eq!(held_res["untrusted_content"], true);
+        assert_eq!(held_res["untrusted_source"], "WebFetch");
+        // Live SKILL.md stays at the clean revision until approved.
+        let served = live(s, "alpha", "guarded").join("SKILL.md");
+        assert_eq!(fs::read_to_string(&served).unwrap(), clean_md);
+
+        // `pending()` exposes diff + untrusted flags + review_reason.
+        let pend = pending(s);
+        assert_eq!(pend.len(), 1);
+        assert_eq!(pend[0]["review_reason"], "untrusted_content");
+        assert_eq!(pend[0]["untrusted_content"], true);
+        assert_eq!(pend[0]["untrusted_source"], "WebFetch");
+        let diff_files = pend[0]["diff"]["files"].as_array().unwrap();
+        assert_eq!(diff_files.len(), 1);
+        assert_eq!(diff_files[0]["file"], "SKILL.md");
+        assert!(
+            diff_files[0]["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|l| l["op"] == "+" && l["text"] == "2. Keep output concise.")
+        );
+
+        // (c) Approving promotes the held untrusted-content edit cleanly.
+        let approved = approve(s, "guarded", "alpha").unwrap();
+        assert_eq!(approved["status"], "approved");
+        assert_eq!(fs::read_to_string(&served).unwrap(), tainted_md);
+        assert!(pending(s).is_empty());
+
+        // (d) Another edit from the tainted session can be rejected cleanly without changing live content.
+        let second_md = tainted_md.replace("concise", "brief");
+        let second = change_with_provenance(
+            s,
+            "guarded",
+            "alpha",
+            &changes(&[("SKILL.md", &second_md)]),
+            "second attempt",
+            Origin::Agent,
+            &tainted_prov,
+        )
+        .unwrap();
+        assert_eq!(second["status"], "pending");
+        let rejected = reject(s, "guarded", "alpha").unwrap();
+        assert_eq!(rejected["status"], "rejected");
+        assert_eq!(fs::read_to_string(&served).unwrap(), tainted_md);
+        assert!(pending(s).is_empty());
+    }
+
+    #[test]
+    fn tainted_session_store_is_atomic_bounded_and_ttl_pruned() {
+        let t = tempfile::tempdir().unwrap();
+        let s = t.path();
+
+        // Expired entry is pruned when a newer entry is written and rejected on read.
+        mark_session_untrusted_at(s, "old-sess", "alpha", "WebSearch", 1_000).unwrap();
+        assert!(
+            session_is_untrusted_at(s, Some("old-sess"), "alpha", 1_000 + TAINT_TTL_SECS + 1)
+                .is_none()
+        );
+        mark_session_untrusted_at(s, "fresh-sess", "alpha", "curl", 1_000 + TAINT_TTL_SECS + 5)
+            .unwrap();
+        assert!(
+            session_is_untrusted_at(s, Some("old-sess"), "alpha", 1_000 + TAINT_TTL_SECS + 5)
+                .is_none()
+        );
+        assert_eq!(
+            session_is_untrusted_at(s, Some("fresh-sess"), "alpha", 1_000 + TAINT_TTL_SECS + 5)
+                .as_deref(),
+            Some("curl")
+        );
+
+        // Bounding keeps at most MAX_TAINTED_SESSIONS newest entries and merges sources per session.
+        for i in 0..=MAX_TAINTED_SESSIONS + 5 {
+            mark_session_untrusted_at(
+                s,
+                &format!("s-{i}"),
+                "alpha",
+                "fetch",
+                10_000_000 + i as u64,
+            )
+            .unwrap();
+        }
+        mark_session_untrusted_at(
+            s,
+            &format!("s-{}", MAX_TAINTED_SESSIONS + 5),
+            "alpha",
+            "WebFetch",
+            10_000_999,
+        )
+        .unwrap();
+        let raw = read_json(&root(s).join(TAINT_FILE)).unwrap();
+        let map = raw["sessions"].as_object().unwrap();
+        assert_eq!(map.len(), MAX_TAINTED_SESSIONS);
+        assert!(
+            map[&format!("s-{}", MAX_TAINTED_SESSIONS + 5)]["source"]
+                .as_str()
+                .unwrap()
+                .contains("WebFetch")
+        );
+
+        // Concurrent marks never corrupt `.tainted-sessions.json` or leave temp files behind.
+        let shared = std::sync::Arc::new(s.to_path_buf());
+        let mut handles = Vec::new();
+        for tid in 0..4 {
+            let p = std::sync::Arc::clone(&shared);
+            handles.push(std::thread::spawn(move || {
+                for j in 0..5 {
+                    mark_session_untrusted(&p, &format!("conc-{tid}-{j}"), "alpha", "search_web")
+                        .unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_json = read_json(&root(s).join(TAINT_FILE)).unwrap();
+        assert!(final_json["sessions"].is_object());
+        let leftovers: Vec<_> = fs::read_dir(root(s))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
     }
 }

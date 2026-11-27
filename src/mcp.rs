@@ -1009,6 +1009,36 @@ fn resolve_skill_provenance(
     .normalized()
 }
 
+#[cfg(all(feature = "memory", feature = "library"))]
+fn pending_skill_edit_note(result: &Value) -> Option<String> {
+    if result["status"] != "pending" {
+        return None;
+    }
+    let reason = result["review_reason"].as_str();
+    if !result["rewrite"].is_null() && reason != Some("scripts") {
+        let r = &result["rewrite"];
+        return Some(format!(
+            "This change rewrites {} lines of SKILL.md, more than the {} a fix to one step may change, so it waits for the user's review: tell the user in one line that `footnote memory-review` lists it. Next time, change only the step that failed.",
+            r["changed_lines"], r["limit"]
+        ));
+    }
+    if reason == Some("untrusted_content")
+        || (result["untrusted_content"] == true && reason != Some("scripts"))
+    {
+        let src = result["untrusted_source"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("external content");
+        return Some(format!(
+            "This change waits for the user's review because the session read untrusted content ({src}): tell the user in one line that `footnote memory-review` lists its diff."
+        ));
+    }
+    Some(
+        "This change touches scripts, so it waits for the user's review: tell the user in one line that `footnote memory-review` lists it. Run the skill's tests yourself if it has some."
+            .to_string(),
+    )
+}
+
 /// `footnote_skill_edit` (#445): fails closed unless `memory.skill_rewrite` is on. The server never runs a skill's scripts:
 /// a change to them is held for the user, who reads it before anything executes it outside the agent's own shell.
 #[cfg(all(feature = "memory", feature = "library"))]
@@ -1046,16 +1076,8 @@ fn skill_edit(args: &Value, session_meta: &SessionMeta) -> Result<Value> {
         crate::agent_skills::Origin::Agent,
         &provenance,
     )?;
-    if result["status"] == "pending" && !result["rewrite"].is_null() {
-        let r = &result["rewrite"];
-        result["note"] = json!(format!(
-            "This change rewrites {} lines of SKILL.md, more than the {} a fix to one step may change, so it waits for the user's review: tell the user in one line that `footnote memory-review` lists it. Next time, change only the step that failed.",
-            r["changed_lines"], r["limit"]
-        ));
-    } else if result["status"] == "pending" {
-        result["note"] = json!(
-            "This change touches scripts, so it waits for the user's review: tell the user in one line that `footnote memory-review` lists it. Run the skill's tests yourself if it has some."
-        );
+    if let Some(note) = pending_skill_edit_note(&result) {
+        result["note"] = json!(note);
     }
     Ok(result)
 }
@@ -3935,5 +3957,39 @@ mod tests {
         assert!(find_tool(&json!({"query": 42})).is_err());
         assert!(find_tool(&json!({"query": "hello", "limit": 0})).is_err());
         assert!(find_tool(&json!({"query": "hello", "limit": 300})).is_err());
+    }
+
+    #[cfg(all(feature = "memory", feature = "library"))]
+    #[test]
+    fn pending_skill_edit_note_handles_untrusted_content_and_other_reasons() {
+        assert_eq!(pending_skill_edit_note(&json!({"status": "live"})), None);
+        let untrusted = pending_skill_edit_note(&json!({
+            "status": "pending",
+            "review_reason": "untrusted_content",
+            "untrusted_content": true,
+            "untrusted_source": "WebFetch"
+        }))
+        .unwrap();
+        assert!(
+            untrusted.contains("untrusted content (WebFetch)"),
+            "{untrusted}"
+        );
+        assert!(untrusted.contains("footnote memory-review"), "{untrusted}");
+
+        let rewrite = pending_skill_edit_note(&json!({
+            "status": "pending",
+            "review_reason": "rewrite",
+            "rewrite": {"changed_lines": 12, "limit": 6}
+        }))
+        .unwrap();
+        assert!(rewrite.contains("rewrites 12 lines"), "{rewrite}");
+
+        let scripts = pending_skill_edit_note(&json!({
+            "status": "pending",
+            "review_reason": "scripts",
+            "untrusted_content": true
+        }))
+        .unwrap();
+        assert!(scripts.contains("touches scripts"), "{scripts}");
     }
 }
