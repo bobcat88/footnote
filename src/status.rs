@@ -2,7 +2,11 @@
 //! visibility principle: the user sees that memory is used).
 use anyhow::Result;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn status() -> Result<Value> {
     let state = crate::state::state_dir()?;
@@ -101,6 +105,345 @@ fn failing(state: &Path) -> Value {
     json!({"summary": summary, "steps": steps})
 }
 
+const PROBE_CACHE_FILE: &str = "code-indexers-cache.json";
+const PROBE_CACHE_TTL_SECS: u64 = 300;
+const INDEXER_TOOLS: [(&str, &str); 3] = [
+    ("rust_analyzer", "rust-analyzer"),
+    ("scip_typescript", "scip-typescript"),
+    ("scip_python", "scip-python"),
+];
+
+#[derive(Clone, PartialEq, Eq)]
+struct ProbeFingerprint {
+    path: String,
+    len: u64,
+    mtime_ns: u128,
+}
+
+#[derive(Clone)]
+struct CachedProbe {
+    fp: ProbeFingerprint,
+    ok: bool,
+    probed_at: u64,
+}
+
+#[derive(Clone)]
+struct ProbeCache {
+    path_key: String,
+    entries: HashMap<String, CachedProbe>,
+}
+
+static MEMORY_PROBE_CACHE: OnceLock<Mutex<Option<ProbeCache>>> = OnceLock::new();
+
+#[cfg(windows)]
+fn candidates_in_dir(dir: &Path, bin: &str, pathext_env: Option<&OsStr>) -> Vec<PathBuf> {
+    if Path::new(bin).extension().is_some() {
+        return vec![dir.join(bin)];
+    }
+    let raw = pathext_env
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let exts: Vec<&str> = raw
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let exts = if exts.is_empty() {
+        vec![".COM", ".EXE", ".BAT", ".CMD"]
+    } else {
+        exts
+    };
+    exts.into_iter()
+        .map(|ext| dir.join(format!("{bin}{ext}")))
+        .collect()
+}
+
+#[cfg(not(windows))]
+fn candidates_in_dir(dir: &Path, bin: &str, _pathext_env: Option<&OsStr>) -> Vec<PathBuf> {
+    vec![dir.join(bin)]
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
+}
+
+fn resolve_on_path(bin: &str, path_env: &OsStr, pathext_env: Option<&OsStr>) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path_env) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for candidate in candidates_in_dir(&dir, bin, pathext_env) {
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn fingerprint(path: &Path) -> Option<ProbeFingerprint> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Some(ProbeFingerprint {
+        path: path.to_string_lossy().into_owned(),
+        len: meta.len(),
+        mtime_ns,
+    })
+}
+
+fn cache_from_json(v: &Value) -> Option<ProbeCache> {
+    let path_key = v["path_key"].as_str()?.to_string();
+    let obj = v["entries"].as_object()?;
+    let mut entries = HashMap::new();
+    for (tool, entry) in obj {
+        let Some(path) = entry["path"].as_str() else {
+            continue;
+        };
+        let Some(len) = entry["len"].as_u64() else {
+            continue;
+        };
+        let Some(mtime_str) = entry["mtime_ns"].as_str() else {
+            continue;
+        };
+        let Ok(mtime_ns) = mtime_str.parse::<u128>() else {
+            continue;
+        };
+        let Some(ok) = entry["ok"].as_bool() else {
+            continue;
+        };
+        let Some(probed_at) = entry["probed_at"].as_u64() else {
+            continue;
+        };
+        entries.insert(
+            tool.clone(),
+            CachedProbe {
+                fp: ProbeFingerprint {
+                    path: path.to_string(),
+                    len,
+                    mtime_ns,
+                },
+                ok,
+                probed_at,
+            },
+        );
+    }
+    Some(ProbeCache { path_key, entries })
+}
+
+fn cache_to_json(cache: &ProbeCache) -> Value {
+    let entries: serde_json::Map<String, Value> = cache
+        .entries
+        .iter()
+        .map(|(tool, e)| {
+            (
+                tool.clone(),
+                json!({
+                    "path": e.fp.path,
+                    "len": e.fp.len,
+                    "mtime_ns": e.fp.mtime_ns.to_string(),
+                    "ok": e.ok,
+                    "probed_at": e.probed_at,
+                }),
+            )
+        })
+        .collect();
+    json!({
+        "path_key": cache.path_key,
+        "entries": entries,
+    })
+}
+
+fn write_cache_file(state: &Path, cache: &ProbeCache) {
+    if !state.is_dir() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec(&cache_to_json(cache)) else {
+        return;
+    };
+    let Ok(mut tmp) = tempfile::NamedTempFile::new_in(state) else {
+        return;
+    };
+    if std::io::Write::write_all(&mut tmp, &bytes).is_err()
+        || std::io::Write::flush(&mut tmp).is_err()
+    {
+        return;
+    }
+    let target = state.join(PROBE_CACHE_FILE);
+    #[cfg(windows)]
+    for delay_ms in [5u64, 10, 15] {
+        match tmp.persist(&target) {
+            Ok(_) => return,
+            Err(err) if err.error.kind() == std::io::ErrorKind::PermissionDenied => {
+                tmp = err.file;
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            Err(_) => return,
+        }
+    }
+    let _ = tmp.persist(&target);
+}
+
+fn read_cache_file(state: &Path) -> Option<ProbeCache> {
+    let bytes = std::fs::read(state.join(PROBE_CACHE_FILE)).ok()?;
+    let v: Value = serde_json::from_slice(&bytes).ok()?;
+    cache_from_json(&v)
+}
+
+fn probe_command(resolved: &Path) -> bool {
+    let mut cmd = std::process::Command::new(resolved);
+    cmd.arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.status().is_ok_and(|s| s.success())
+}
+
+fn path_cache_key(path_env: &OsStr, pathext_env: Option<&OsStr>) -> String {
+    let ext = pathext_env.map(|s| s.to_string_lossy()).unwrap_or_default();
+    format!("{}\0{ext}", path_env.to_string_lossy())
+}
+
+fn probe_indexers_with<F>(
+    state: &Path,
+    path_env: &OsStr,
+    pathext_env: Option<&OsStr>,
+    use_mem_cache: bool,
+    now_secs: u64,
+    probe_fn: F,
+) -> [bool; 3]
+where
+    F: Fn(&Path) -> bool + Sync,
+{
+    let path_key = path_cache_key(path_env, pathext_env);
+    let resolved: [Option<(PathBuf, ProbeFingerprint)>; 3] = std::array::from_fn(|i| {
+        let bin = INDEXER_TOOLS[i].1;
+        let path = resolve_on_path(bin, path_env, pathext_env)?;
+        let fp = fingerprint(&path)?;
+        Some((path, fp))
+    });
+
+    let mut cache = if use_mem_cache {
+        MEMORY_PROBE_CACHE
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    } else {
+        None
+    }
+    .filter(|c| c.path_key == path_key)
+    .or_else(|| read_cache_file(state).filter(|c| c.path_key == path_key))
+    .unwrap_or_else(|| ProbeCache {
+        path_key: path_key.clone(),
+        entries: HashMap::new(),
+    });
+
+    let mut results = [None; 3];
+    let mut to_probe: Vec<(usize, &Path)> = Vec::new();
+    for (i, (key, _)) in INDEXER_TOOLS.iter().enumerate() {
+        match &resolved[i] {
+            None => {
+                results[i] = Some(false);
+            }
+            Some((path, fp)) => {
+                if let Some(hit) = cache.entries.get(*key)
+                    && hit.fp == *fp
+                    && now_secs.saturating_sub(hit.probed_at) < PROBE_CACHE_TTL_SECS
+                {
+                    results[i] = Some(hit.ok);
+                } else {
+                    to_probe.push((i, path.as_path()));
+                }
+            }
+        }
+    }
+
+    let mut dirty = false;
+    if !to_probe.is_empty() {
+        let probed: Vec<(usize, bool)> = std::thread::scope(|s| {
+            let handles: Vec<_> = to_probe
+                .into_iter()
+                .map(|(i, path)| {
+                    let pfn = &probe_fn;
+                    s.spawn(move || (i, pfn(path)))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or((usize::MAX, false)))
+                .collect()
+        });
+        for (i, ok) in probed {
+            if let Some(Some((_, fp))) = resolved.get(i) {
+                results[i] = Some(ok);
+                cache.entries.insert(
+                    INDEXER_TOOLS[i].0.to_string(),
+                    CachedProbe {
+                        fp: fp.clone(),
+                        ok,
+                        probed_at: now_secs,
+                    },
+                );
+                dirty = true;
+            }
+        }
+    }
+
+    for (i, (key, _)) in INDEXER_TOOLS.iter().enumerate() {
+        if resolved[i].is_none() && cache.entries.remove(*key).is_some() {
+            dirty = true;
+        }
+    }
+
+    if dirty {
+        if use_mem_cache {
+            *MEMORY_PROBE_CACHE
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(cache.clone());
+        }
+        write_cache_file(state, &cache);
+    }
+
+    [
+        results[0].unwrap_or(false),
+        results[1].unwrap_or(false),
+        results[2].unwrap_or(false),
+    ]
+}
+
+fn probe_indexers(state: &Path) -> [bool; 3] {
+    let path_env = std::env::var_os("PATH").unwrap_or_default();
+    let pathext_env = std::env::var_os("PATHEXT");
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    probe_indexers_with(
+        state,
+        &path_env,
+        pathext_env.as_deref(),
+        true,
+        now_secs,
+        probe_command,
+    )
+}
+
 /// Footnote Code: built in or not, how many project graphs exist, and which precise indexers are on PATH (#345).
 fn code(state: &Path) -> Value {
     if !cfg!(feature = "code") {
@@ -112,17 +455,7 @@ fn code(state: &Path) -> Value {
             .filter(|e| e.path().extension().is_some_and(|x| x == "db"))
             .count()
     });
-    let probe = |bin: &str| {
-        std::process::Command::new(bin)
-            .arg("--version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    };
-    let rust = probe("rust-analyzer");
-    let ts = probe("scip-typescript");
-    let py = probe("scip-python");
+    let [rust, ts, py] = probe_indexers(state);
     json!({
         "built": true,
         "enabled": enabled,
@@ -213,4 +546,147 @@ fn recalls_last_week(state: &Path) -> Value {
         .filter(|v| v["event"] == "recall" && v["t"].as_u64().is_some_and(|t| t >= since))
         .count();
     json!(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn create_dummy_exec(dir: &Path, base: &str, bytes: &[u8]) -> PathBuf {
+        #[cfg(windows)]
+        let path = dir.join(format!("{base}.cmd"));
+        #[cfg(not(windows))]
+        let path = dir.join(base);
+        std::fs::write(&path, bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn path_resolution_skips_missing_and_probes_found_indexers_in_parallel() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let bin = t.path().join("bin");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+
+        create_dummy_exec(&bin, "rust-analyzer", b"@echo off\n");
+        create_dummy_exec(&bin, "scip-typescript", b"@echo off\n");
+        // Leave `scip-python` absent from PATH so it is never probed.
+
+        let path_env: OsString = std::env::join_paths([&bin]).unwrap();
+        let pathext = OsStr::new(".CMD;.EXE");
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let calls = AtomicUsize::new(0);
+
+        let res = probe_indexers_with(&state, &path_env, Some(pathext), false, 1_000, |p| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(cur, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            active.fetch_sub(1, Ordering::SeqCst);
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("rust-analyzer"))
+        });
+
+        assert_eq!(res, [true, false, false]);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert!(
+            peak.load(Ordering::SeqCst) >= 2,
+            "expected concurrent probes, got peak={}",
+            peak.load(Ordering::SeqCst)
+        );
+    }
+
+    #[test]
+    fn indexer_probe_cache_hits_on_unchanged_path_and_invalidates_on_mtime_change_or_ttl() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let bin = t.path().join("bin");
+        let alt_bin = t.path().join("alt-bin");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&alt_bin).unwrap();
+
+        let ra = create_dummy_exec(&bin, "rust-analyzer", b"@echo v1\n");
+        let path_env: OsString = std::env::join_paths([&bin]).unwrap();
+        let pathext = OsStr::new(".CMD;.EXE");
+
+        let calls = AtomicUsize::new(0);
+        let first = probe_indexers_with(&state, &path_env, Some(pathext), false, 1_000, |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            true
+        });
+        assert_eq!(first, [true, false, false]);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(state.join(PROBE_CACHE_FILE).is_file());
+
+        // Second call within TTL reuses disk cache with zero subprocess probes.
+        let second = probe_indexers_with(&state, &path_env, Some(pathext), false, 1_050, |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            true
+        });
+        assert_eq!(second, [true, false, false]);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Changing executable bytes/mtime invalidates cache immediately even within TTL.
+        std::fs::write(&ra, b"@echo upgraded-binary-content\n").unwrap();
+        let third = probe_indexers_with(&state, &path_env, Some(pathext), false, 1_055, |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            false
+        });
+        assert_eq!(third, [false, false, false]);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // Exceeding TTL forces a fresh probe.
+        let fourth = probe_indexers_with(
+            &state,
+            &path_env,
+            Some(pathext),
+            false,
+            1_055 + PROBE_CACHE_TTL_SECS,
+            |_| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                true
+            },
+        );
+        assert_eq!(fourth, [true, false, false]);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+
+        // Changing PATH key invalidates cache immediately.
+        let other_env: OsString = std::env::join_paths([&alt_bin]).unwrap();
+        let fifth = probe_indexers_with(&state, &other_env, Some(pathext), false, 1_060, |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            true
+        });
+        assert_eq!(fifth, [false, false, false]);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn code_status_preserves_json_schema() {
+        let t = tempfile::tempdir().unwrap();
+        let v = code(t.path());
+        if cfg!(feature = "code") {
+            assert_eq!(v["built"], true);
+            assert!(v["enabled"].is_boolean());
+            assert_eq!(v["graphs"], 0);
+            assert!(v["rust_indexer"].is_boolean());
+            assert!(v["indexers"]["rust_analyzer"].is_boolean());
+            assert!(v["indexers"]["scip_typescript"].is_boolean());
+            assert!(v["indexers"]["scip_python"].is_boolean());
+        } else {
+            assert_eq!(v["built"], false);
+        }
+    }
 }

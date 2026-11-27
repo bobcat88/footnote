@@ -8,6 +8,7 @@ use std::{
     fs,
     num::NonZeroU32,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 use walkdir::WalkDir;
 
@@ -160,6 +161,100 @@ pub fn index(
     )
 }
 
+fn is_current_extractor(ext: &str, ex: &str) -> bool {
+    if ["md", "txt"].contains(&ext) {
+        ex == UTF8_EXTRACTOR
+    } else if office::is_office_ext(ext) {
+        ex.contains(office::OFFICE_EXTRACTOR) && ex.contains("chunker-v2")
+    } else if pdf::is_pdf_ext(ext) {
+        ex.contains("chunker-v2")
+            && (ex.contains(pdf::PDF_EXTRACTOR) || ex.contains(extract::helper_hash()))
+    } else {
+        ex.contains(extract::helper_hash()) && ex.contains("chunker-v2")
+    }
+}
+
+struct WorkItem {
+    path: String,
+    fs_path: PathBuf,
+    ext: String,
+    stamp: Option<Stamp>,
+    old: Option<Known>,
+}
+
+enum WorkKind {
+    HashMatched {
+        source_id: i64,
+    },
+    Extracted {
+        sha: String,
+        extraction: crate::extract::Extraction,
+    },
+}
+
+struct WorkResult {
+    path: String,
+    stamp: Option<Stamp>,
+    bytes_len: u64,
+    kind: WorkKind,
+}
+
+fn process_work_item(item: &WorkItem) -> Result<WorkResult> {
+    let bytes = bounded_read(&item.fs_path)?;
+    let bytes_len = bytes.len() as u64;
+    let sha = hash(&bytes);
+    if let Some(k) = &item.old
+        && k.sha256 == sha
+        && is_current_extractor(&item.ext, &k.extractor)
+    {
+        return Ok(WorkResult {
+            path: item.path.clone(),
+            stamp: item.stamp,
+            bytes_len,
+            kind: WorkKind::HashMatched { source_id: k.id },
+        });
+    }
+    let extraction = if ["md", "txt"].contains(&item.ext.as_str()) {
+        match String::from_utf8(bytes) {
+            Ok(text) if text.len() <= 1_000_000 => crate::extract::Extraction {
+                status: if text.trim().is_empty() {
+                    "empty"
+                } else {
+                    "indexed"
+                }
+                .into(),
+                extractor: UTF8_EXTRACTOR.into(),
+                pages: vec![crate::extract::Page {
+                    page: 0,
+                    text: if item.ext == "md" {
+                        clean::search_markdown(&text)
+                    } else {
+                        text
+                    },
+                }],
+            },
+            _ => crate::extract::Extraction {
+                status: "failed".into(),
+                extractor: UTF8_EXTRACTOR.into(),
+                pages: vec![],
+            },
+        }
+    } else {
+        crate::metrics::timed!("index.extract", crate::extract::extract(&bytes, &item.ext))
+            .unwrap_or_else(|_| crate::extract::Extraction {
+                status: "unsupported_or_failed".into(),
+                extractor: "local-extractor-unavailable".into(),
+                pages: vec![],
+            })
+    };
+    Ok(WorkResult {
+        path: item.path.clone(),
+        stamp: item.stamp,
+        bytes_len,
+        kind: WorkKind::Extracted { sha, extraction },
+    })
+}
+
 pub fn index_with(
     c: &mut Connection,
     root: &Path,
@@ -188,21 +283,84 @@ pub fn index_with(
         bail!("this is an agent memory database; index documents into a separate corpus database");
     }
     let root_s = root.to_string_lossy().to_string();
-    let mut seen = std::collections::HashSet::new();
-    let mut indexed = 0;
-    let mut unchanged = 0;
-    let mut failed = 0;
-    let mut failures = Vec::new();
-    let mut total_bytes = 0_u64;
-    let mut hashed = 0_u64;
+    let max_bytes = max_mib.saturating_mul(1024 * 1024);
     let scan_start = epoch_ns(std::time::SystemTime::now()).unwrap_or(i64::MIN);
-    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    tx.execute_batch(STAT_TABLES)?;
-    let run: i64 = tx.query_row(
-        "INSERT INTO index_runs(root,runs) VALUES(?1,1) ON CONFLICT(root) DO UPDATE SET runs=runs+1 RETURNING runs",
-        [&root_s],
-        |r| r.get(0),
-    )?;
+
+    // Phase 1: Read-only directory walk + precheck without holding a SQLite write lock.
+    let has_table = |name: &str| -> Result<bool> {
+        Ok(c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [name],
+            |r| r.get::<_, i64>(0),
+        )? != 0)
+    };
+    let next_run: i64 = if has_table("index_runs")? {
+        c.query_row(
+            "SELECT runs FROM index_runs WHERE root=?1",
+            [&root_s],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .unwrap_or(0)
+            + 1
+    } else {
+        1
+    };
+    let mut known: std::collections::HashMap<String, Known> = std::collections::HashMap::new();
+    if has_table("source_stats")? {
+        let mut s = c.prepare(
+            "SELECT s.id,s.path,s.sha256,s.extractor,t.size,t.mtime_ns,t.aux_ns,t.hashed_at_ns FROM sources s LEFT JOIN source_stats t ON t.source_id=s.id WHERE s.status='indexed'",
+        )?;
+        let rows = s.query_map([], |r| {
+            let recorded = match (r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?) {
+                (Some(size), Some(mtime_ns), Some(aux_ns), Some(at)) => Some((
+                    Stamp {
+                        size,
+                        mtime_ns,
+                        aux_ns,
+                    },
+                    at,
+                )),
+                _ => None,
+            };
+            Ok((
+                r.get::<_, String>(1)?,
+                Known {
+                    id: r.get(0)?,
+                    sha256: r.get(2)?,
+                    extractor: r.get(3)?,
+                    recorded,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (p, k) = row?;
+            known.insert(p, k);
+        }
+    } else {
+        let mut s =
+            c.prepare("SELECT id,path,sha256,extractor FROM sources WHERE status='indexed'")?;
+        let rows = s.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(1)?,
+                Known {
+                    id: r.get(0)?,
+                    sha256: r.get(2)?,
+                    extractor: r.get(3)?,
+                    recorded: None,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (p, k) = row?;
+            known.insert(p, k);
+        }
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut unchanged = 0;
+    let mut total_bytes = 0_u64;
+    let mut work_items = Vec::new();
     // Sorted: the same files get the same ids on every platform (NTFS lists by name, Linux file systems do not).
     for entry in WalkDir::new(&root)
         .sort_by_file_name()
@@ -240,140 +398,156 @@ pub fn index_with(
         // Taken before the read: if the file changes after this, the next run sees a newer stamp and hashes it again.
         let meta = fs::symlink_metadata(e.path())?;
         let now = stamp(&meta);
-        let old: Option<Known> = tx
-            .prepare_cached(
-                "SELECT s.id,s.sha256,s.extractor,t.size,t.mtime_ns,t.aux_ns,t.hashed_at_ns FROM sources s LEFT JOIN source_stats t ON t.source_id=s.id WHERE s.path=?1 AND s.status='indexed'",
-            )?
-            .query_row([&path], |r| {
-                let recorded = match (r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?) {
-                    (Some(size), Some(mtime_ns), Some(aux_ns), Some(at)) => Some((
-                        Stamp {
-                            size,
-                            mtime_ns,
-                            aux_ns,
-                        },
-                        at,
-                    )),
-                    _ => None,
-                };
-                Ok(Known {
-                    id: r.get(0)?,
-                    sha256: r.get(1)?,
-                    extractor: r.get(2)?,
-                    recorded,
-                })
-            })
-            .optional()?;
-        let current = |ex: &str| {
-            if ["md", "txt"].contains(&ext.as_str()) {
-                ex == UTF8_EXTRACTOR
-            } else if office::is_office_ext(&ext) {
-                ex.contains(office::OFFICE_EXTRACTOR) && ex.contains("chunker-v2")
-            } else if pdf::is_pdf_ext(&ext) {
-                ex.contains("chunker-v2")
-                    && (ex.contains(pdf::PDF_EXTRACTOR) || ex.contains(extract::helper_hash()))
-            } else {
-                ex.contains(extract::helper_hash()) && ex.contains("chunker-v2")
-            }
-        };
+        let old = known.remove(&path);
         if let Some(k) = &old
-            && current(&k.extractor)
-            && stat_trusted(scan, now, k.recorded, k.id, run)
+            && is_current_extractor(&ext, &k.extractor)
+            && stat_trusted(scan, now, k.recorded, k.id, next_run)
         {
             total_bytes += meta.len();
             progress(seen.len() as u64, total_bytes);
-            if total_bytes > max_mib * 1024 * 1024 {
+            if total_bytes > max_bytes {
                 bail!("index scan byte limit exceeded ({max_mib} MiB); raise it with --max-mib");
             }
             unchanged += 1;
             continue;
         }
-        let bytes = bounded_read(e.path())?;
-        total_bytes += bytes.len() as u64;
-        progress(seen.len() as u64, total_bytes);
-        if total_bytes > max_mib * 1024 * 1024 {
+        work_items.push(WorkItem {
+            path,
+            fs_path: e.path().to_path_buf(),
+            ext,
+            stamp: now,
+            old,
+        });
+    }
+
+    // Phase 2: Read, hash, and extract files in parallel outside any SQLite transaction.
+    let mut results: Vec<Option<Result<WorkResult>>> =
+        (0..work_items.len()).map(|_| None).collect();
+    if work_items.len() <= 1 {
+        if let Some(item) = work_items.first() {
+            results[0] = Some(process_work_item(item));
+        }
+    } else {
+        let workers = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .clamp(1, 8)
+            .min(work_items.len());
+        let next_idx = AtomicUsize::new(0);
+        let worker_batches: Vec<Vec<(usize, Result<WorkResult>)>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut local = Vec::new();
+                        loop {
+                            let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                            if i >= work_items.len() {
+                                break;
+                            }
+                            let res = process_work_item(&work_items[i]);
+                            local.push((i, res));
+                        }
+                        local
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("library worker thread panicked"))
+                .collect()
+        });
+        for batch in worker_batches {
+            for (i, res) in batch {
+                results[i] = Some(res);
+            }
+        }
+    }
+
+    let mut ready = Vec::with_capacity(work_items.len());
+    let mut hashed = 0_u64;
+    for (idx, res) in results.into_iter().enumerate() {
+        let item = res.expect("every work item processed")?;
+        total_bytes += item.bytes_len;
+        let seen_so_far = unchanged + idx + 1;
+        progress(seen_so_far as u64, total_bytes);
+        if total_bytes > max_bytes {
             bail!("index scan byte limit exceeded ({max_mib} MiB); raise it with --max-mib");
         }
-        let sha = hash(&bytes);
         hashed += 1;
-        let record = |id: i64| -> Result<()> {
-            if let Some(s) = now {
-                tx.prepare_cached("INSERT INTO source_stats(source_id,size,mtime_ns,aux_ns,hashed_at_ns) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(source_id) DO UPDATE SET size=excluded.size,mtime_ns=excluded.mtime_ns,aux_ns=excluded.aux_ns,hashed_at_ns=excluded.hashed_at_ns")?
-                    .execute(params![id, s.size, s.mtime_ns, s.aux_ns, scan_start])?;
+        ready.push(item);
+    }
+
+    // Phase 3: Apply all database updates in one short BEGIN IMMEDIATE transaction in deterministic order.
+    let mut indexed = 0;
+    let mut failed = 0;
+    let mut failures = Vec::new();
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch(STAT_TABLES)?;
+    let _run: i64 = tx.query_row(
+        "INSERT INTO index_runs(root,runs) VALUES(?1,1) ON CONFLICT(root) DO UPDATE SET runs=runs+1 RETURNING runs",
+        [&root_s],
+        |r| r.get(0),
+    )?;
+    {
+        let mut upsert_stat = tx.prepare_cached(
+            "INSERT INTO source_stats(source_id,size,mtime_ns,aux_ns,hashed_at_ns) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(source_id) DO UPDATE SET size=excluded.size,mtime_ns=excluded.mtime_ns,aux_ns=excluded.aux_ns,hashed_at_ns=excluded.hashed_at_ns",
+        )?;
+        let mut delete_stat = tx.prepare_cached("DELETE FROM source_stats WHERE source_id=?1")?;
+        let mut upsert_source = tx.prepare_cached(
+            "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES(?1,?2,?3,1,?4,?5) ON CONFLICT(path) DO UPDATE SET root=excluded.root,sha256=excluded.sha256,revision=sources.revision+1,status=excluded.status,extractor=excluded.extractor RETURNING id",
+        )?;
+        let mut delete_fts = tx.prepare_cached(
+            "DELETE FROM search_fts WHERE rowid IN (SELECT id FROM chunks WHERE source_id=?1)",
+        )?;
+        let mut delete_chunks = tx.prepare_cached("DELETE FROM chunks WHERE source_id=?1")?;
+        let mut record_stat = |id: i64, st: Option<Stamp>| -> Result<()> {
+            if let Some(s) = st {
+                upsert_stat.execute(params![id, s.size, s.mtime_ns, s.aux_ns, scan_start])?;
             } else {
                 // No usable stamp: forget the old one, so it can never vouch for this content.
-                tx.prepare_cached("DELETE FROM source_stats WHERE source_id=?1")?
-                    .execute([id])?;
+                delete_stat.execute([id])?;
             }
             Ok(())
         };
-        if let Some(k) = &old
-            && k.sha256 == sha
-            && current(&k.extractor)
-        {
-            record(k.id)?;
-            unchanged += 1;
-            continue;
-        }
-        let extraction = if ["md", "txt"].contains(&ext.as_str()) {
-            match String::from_utf8(bytes) {
-                Ok(text) if text.len() <= 1_000_000 => crate::extract::Extraction {
-                    status: if text.trim().is_empty() {
-                        "empty"
-                    } else {
-                        "indexed"
+
+        for item in ready {
+            match item.kind {
+                WorkKind::HashMatched { source_id } => {
+                    record_stat(source_id, item.stamp)?;
+                    unchanged += 1;
+                }
+                WorkKind::Extracted { sha, extraction } => {
+                    if extraction.status != "indexed" {
+                        failed += 1;
+                        if failures.len() < 20 {
+                            failures.push(json!({"path": item.path, "status": extraction.status}));
+                        }
                     }
-                    .into(),
-                    extractor: UTF8_EXTRACTOR.into(),
-                    pages: vec![crate::extract::Page {
-                        page: 0,
-                        text: if ext == "md" {
-                            clean::search_markdown(&text)
-                        } else {
-                            text
-                        },
-                    }],
-                },
-                _ => crate::extract::Extraction {
-                    status: "failed".into(),
-                    extractor: UTF8_EXTRACTOR.into(),
-                    pages: vec![],
-                },
+                    let id: i64 = upsert_source.query_row(
+                        params![
+                            root_s,
+                            item.path,
+                            sha,
+                            extraction.status,
+                            extraction.extractor
+                        ],
+                        |r| r.get(0),
+                    )?;
+                    record_stat(id, item.stamp)?;
+                    delete_fts.execute([id])?;
+                    delete_chunks.execute([id])?;
+                    if extraction.status == "indexed" {
+                        for p in extraction.pages {
+                            text_chunks(
+                                &tx,
+                                id,
+                                &p.text,
+                                if p.page == 0 { None } else { Some(p.page) },
+                            )?;
+                        }
+                        indexed += 1;
+                    }
+                }
             }
-        } else {
-            crate::metrics::timed!("index.extract", crate::extract::extract(&bytes, &ext))
-                .unwrap_or_else(|_| crate::extract::Extraction {
-                    status: "unsupported_or_failed".into(),
-                    extractor: "local-extractor-unavailable".into(),
-                    pages: vec![],
-                })
-        };
-        if extraction.status != "indexed" {
-            failed += 1;
-            if failures.len() < 20 {
-                failures.push(json!({"path":path,"status":extraction.status}));
-            }
-        }
-        tx.execute("INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES(?1,?2,?3,1,?4,?5) ON CONFLICT(path) DO UPDATE SET root=excluded.root,sha256=excluded.sha256,revision=sources.revision+1,status=excluded.status,extractor=excluded.extractor",params![root_s,path,sha,extraction.status,extraction.extractor])?;
-        let id: i64 = tx.query_row("SELECT id FROM sources WHERE path=?1", [&path], |r| {
-            r.get(0)
-        })?;
-        record(id)?;
-        tx.execute(
-            "DELETE FROM search_fts WHERE rowid IN (SELECT id FROM chunks WHERE source_id=?1)",
-            [id],
-        )?;
-        tx.execute("DELETE FROM chunks WHERE source_id=?1", [id])?;
-        if extraction.status == "indexed" {
-            for p in extraction.pages {
-                text_chunks(
-                    &tx,
-                    id,
-                    &p.text,
-                    if p.page == 0 { None } else { Some(p.page) },
-                )?;
-            }
-            indexed += 1;
         }
     }
     let paths: Vec<(i64, String)> = {
@@ -400,4 +574,103 @@ pub fn index_with(
     Ok(
         json!({"indexed":indexed,"unchanged":unchanged,"deleted":deleted,"failed":failed,"failures":failures,"hashed":hashed}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn parallel_index_with_preserves_determinism_and_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        let root = dir.path().join("corpus");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(root.join("secrets")).unwrap();
+        fs::write(outside.join("leak.md"), "# Secret\nnever index\n").unwrap();
+        fs::write(root.join("secrets/key.md"), "# Key\nnever index\n").unwrap();
+
+        let old = SystemTime::now() - Duration::from_secs(86_400);
+        for i in 0..14 {
+            let p = root.join(format!("doc_{i:02}.md"));
+            fs::write(
+                &p,
+                format!("# Doc {i}\nRead [guide](https://example.com/{i}) for details.\n"),
+            )
+            .unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        let empty = root.join("empty.txt");
+        fs::write(&empty, "   \n").unwrap();
+
+        let link_dir = root.join("linked_out");
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link_dir)
+            .arg(&outside)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &link_dir).is_ok();
+        assert!(linked);
+
+        let db = dir.path().join("lib.db");
+        let mut c = footnote_search::store::open(&db, true).unwrap();
+        let mut progress_calls = 0usize;
+        let first = index_with(
+            &mut c,
+            &root,
+            std::slice::from_ref(&root),
+            1_000,
+            128,
+            Scan::Precheck { verify_every: None },
+            &mut |_, _| progress_calls += 1,
+        )
+        .unwrap();
+        assert_eq!(first["indexed"], 14);
+        assert_eq!(first["failed"], 1);
+        assert_eq!(first["hashed"], 15);
+        assert_eq!(progress_calls, 15);
+
+        let paths: Vec<String> = c
+            .prepare("SELECT path FROM sources ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(paths.len(), 15);
+        assert!(
+            !paths
+                .iter()
+                .any(|p| p.contains("leak.md") || p.contains("key.md"))
+        );
+        assert!(paths[0].ends_with("doc_00.md"));
+        assert!(paths[13].ends_with("doc_13.md"));
+        assert!(paths[14].ends_with("empty.txt"));
+
+        // Second run with settled stamps skips reads/hashes for all 14 indexed docs.
+        let second = index_with(
+            &mut c,
+            &root,
+            std::slice::from_ref(&root),
+            1_000,
+            128,
+            Scan::Precheck { verify_every: None },
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(second["unchanged"], 14);
+        assert_eq!(second["hashed"], 1); // empty.txt has status='empty', so re-checked
+
+        #[cfg(windows)]
+        let _ = fs::remove_dir(&link_dir);
+    }
 }
