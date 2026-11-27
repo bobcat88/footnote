@@ -18,6 +18,7 @@ pub mod extract;
 pub mod miss;
 pub mod office;
 pub mod pdf;
+pub mod robots;
 /// Extractor of `.md` and `.txt` files; v3 cleans Markdown for search (#634), so v2 sources re-index once.
 pub const UTF8_EXTRACTOR: &str = "utf8-v3";
 #[cfg(test)]
