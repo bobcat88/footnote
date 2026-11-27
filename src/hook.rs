@@ -1715,7 +1715,7 @@ fn git_run(cwd: &str, args: &[&str], timeout: Duration) -> Option<(Option<i32>, 
 fn git_run_raw(cwd: &str, args: &[&str], timeout: Duration) -> Option<(Option<i32>, String)> {
     (|| -> Result<Option<(Option<i32>, String)>> {
         let mut child = hidden(
-            footnote_core::git_command(Path::new(cwd))
+            footnote_core::git_command(Path::new(cwd))?
                 .args(args)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null()),
@@ -7716,6 +7716,7 @@ mod tests {
 
         let git = |args: &[&str]| {
             let output = footnote_core::git_command(&primary)
+                .unwrap()
                 .args([
                     "-c",
                     "user.name=test",

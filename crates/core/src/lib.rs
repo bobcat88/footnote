@@ -59,15 +59,27 @@ pub fn helper_env(cmd: &mut std::process::Command) {
 /// `.git/config` can still name a program git runs while answering them: `core.fsmonitor` runs on every index
 /// read. The container image trusts every mounted repository for ownership (`safe.directory`), and there the
 /// state volume holds every project's memories and the audit key. So the query turns fsmonitor off on the
-/// command line, which outranks the repository's config. `--no-optional-locks` keeps `status` from rewriting
+/// command line, which outranks the repository's config. On Windows, only absolute PATH entries
+/// outside the process and checkout working directories can supply Git. `--no-optional-locks` keeps `status` from rewriting
 /// the index (a read-only mount, or the user's own git running at the same moment). Filter drivers (`git status`)
 /// are handled by the memory hook, which skips `status` for a repository that defines its own.
 ///
 /// Stat checks compare only mtime, size and mode (`core.checkStat=minimal`, `core.trustctime=false`). A
 /// repository mounted into a container keeps the host's index, whose inode, device and ctime never match. A full
 /// check made `status` re-hash every file, and with a Windows checkout's CRLF it listed every file as changed.
-#[must_use]
-pub fn git_command(cwd: &Path) -> std::process::Command {
+pub fn git_command(cwd: &Path) -> std::io::Result<std::process::Command> {
+    #[cfg(windows)]
+    let mut cmd = {
+        let here = std::env::current_dir()?.canonicalize()?;
+        let checkout = cwd.canonicalize()?;
+        let git = std::env::var_os("PATH")
+            .and_then(|path| git_on_windows_path(&path, &here, &checkout))
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "git.exe not found on PATH")
+            })?;
+        std::process::Command::new(git)
+    };
+    #[cfg(not(windows))]
     let mut cmd = std::process::Command::new("git");
     cmd.args([
         "--no-optional-locks",
@@ -80,7 +92,28 @@ pub fn git_command(cwd: &Path) -> std::process::Command {
     ])
     .current_dir(cwd)
     .stdin(std::process::Stdio::null());
-    cmd
+    Ok(cmd)
+}
+
+#[cfg(windows)]
+fn git_on_windows_path(
+    path: &std::ffi::OsStr,
+    here: &Path,
+    checkout: &Path,
+) -> Option<std::path::PathBuf> {
+    // An absolute executable bypasses the implicit Windows search of both working dirs.
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .filter_map(|dir| {
+            let exe = dir.join("git.exe").canonicalize().ok()?;
+            let dir = dir.canonicalize().ok()?;
+            (dir != here && dir != checkout).then_some(exe)
+        })
+        .find(|exe| {
+            exe.parent()
+                .is_some_and(|dir| dir != here && dir != checkout)
+                && exe.is_file()
+        })
 }
 #[must_use]
 pub fn is_link(p: &Path) -> bool {
@@ -145,6 +178,37 @@ pub fn bounded_read(p: &Path) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod helper_env_tests {
+    #[cfg(windows)]
+    #[test]
+    fn git_command_uses_an_absolute_executable() {
+        let checkout = tempfile::tempdir().unwrap();
+        let cmd = crate::git_command(checkout.path()).unwrap();
+        assert!(std::path::Path::new(cmd.get_program()).is_absolute());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn git_path_lookup_skips_relative_and_working_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let here = temp.path().join("here");
+        let checkout = temp.path().join("checkout");
+        let bin = temp.path().join("bin");
+        for dir in [&here, &checkout, &bin] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(dir.join("git.exe"), b"").unwrap();
+        }
+        let path =
+            std::env::join_paths([std::path::Path::new("."), &here, &checkout, &bin]).unwrap();
+        assert_eq!(
+            crate::git_on_windows_path(
+                &path,
+                &here.canonicalize().unwrap(),
+                &checkout.canonicalize().unwrap()
+            ),
+            Some(bin.join("git.exe").canonicalize().unwrap())
+        );
+    }
+
     /// The scrubbed helper environment must drop everything the agent host
     /// injected (credentials, Cargo/CI variables) while keeping the handful of
     /// system variables a Python/ONNX helper needs to start.

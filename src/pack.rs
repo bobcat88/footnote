@@ -465,7 +465,10 @@ fn git_touched_files(abs_root: &Path) -> Vec<String> {
     if !abs_root.join(".git").exists() {
         return Vec::new();
     }
-    let out = footnote_core::git_command(abs_root)
+    let Ok(mut cmd) = footnote_core::git_command(abs_root) else {
+        return Vec::new();
+    };
+    let out = cmd
         .args(["status", "--porcelain"])
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")

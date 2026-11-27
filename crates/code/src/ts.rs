@@ -2522,10 +2522,11 @@ fn safe_read_repo_bytes(
 }
 
 fn listed(root: &Path) -> Vec<String> {
-    let git = footnote_core::git_command(root)
-        .args(["ls-files", "-co", "--exclude-standard", "-z"])
-        .stderr(std::process::Stdio::null())
-        .output();
+    let git = footnote_core::git_command(root).and_then(|mut cmd| {
+        cmd.args(["ls-files", "-co", "--exclude-standard", "-z"])
+            .stderr(std::process::Stdio::null())
+            .output()
+    });
     if let Some(out) = git
         .ok()
         .filter(|o| o.status.success() && !o.stdout.is_empty())
@@ -4323,9 +4324,13 @@ mod custom_suite {
         )
         .unwrap();
 
-        let init = footnote_core::git_command(&repo).arg("init").output();
+        let init = footnote_core::git_command(&repo)
+            .unwrap()
+            .arg("init")
+            .output();
         assert!(init.is_ok_and(|o| o.status.success()), "git init failed");
         let _ = footnote_core::git_command(&repo)
+            .unwrap()
             .args(["add", "src/ok.rs"])
             .output();
 
@@ -4362,6 +4367,7 @@ mod custom_suite {
         };
         if file_linked {
             let _ = footnote_core::git_command(&repo)
+                .unwrap()
                 .args(["add", "src/leak.rs"])
                 .output();
         }
