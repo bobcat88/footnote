@@ -9,11 +9,11 @@
     radial-gradient(760px 520px at 18% 112%, color-mix(in srgb, var(--acc2) 11%, transparent), transparent 60%),
     radial-gradient(520px 380px at 50% 40%, color-mix(in srgb, var(--acc) 4%, transparent), transparent 70%); }
 
-/* Materials. `.lglass` blurs what is behind it (chrome, menus, heroes); `.surface` is the same look without the blur, for
-   long lists where many blurred layers would cost frames. */
+/* Materials. `.lglass` blurs what is behind floating chrome and heroes with lighter GPU cost; `.surface` and `.card`
+   use the same look without full-card backdrop blurs so scrolling and large cards stay power-efficient. */
 .lglass, .surface { background: var(--obj-bg); border: 1px solid var(--obj-border);
   box-shadow: var(--obj-shadow); }
-.lglass { backdrop-filter: blur(22px) saturate(1.5); }
+.lglass { backdrop-filter: blur(12px) saturate(1.25); }
 .side, .top { background: transparent; backdrop-filter: none; }
 @media (prefers-reduced-transparency: reduce) {
   .lglass, .surface, .card, .feed, .menu, .tip, .lic-pop, .ent-showcase, .rail-kpi, .chart-tip, .usage-hero, .totals-strip, .lean-card {
@@ -37,7 +37,7 @@
   background: radial-gradient(300px circle at var(--x) var(--y), color-mix(in srgb, var(--acc) 9%, transparent), transparent 60%); }
 
 /* Cards */
-.card { background: var(--obj-bg); border: 1px solid var(--obj-border); backdrop-filter: blur(22px) saturate(1.5);
+.card { background: var(--obj-bg); border: 1px solid var(--obj-border);
   box-shadow: var(--obj-shadow); padding: 14px 16px; }
 .row { gap: 12px; }
 
@@ -139,7 +139,7 @@ main > .scroll-wrap { flex: 1; }
 .tip-host { display: inline-flex; anchor-name: var(--anchor); max-width: 100%; min-width: 0; }
 .tip { position-anchor: var(--anchor); inset: auto; margin: 8px; padding: 7px 11px; max-width: 340px; border-radius: 12px;
   border: 1px solid var(--line2); color: var(--text); font: 400 var(--t-s) / 1.45 var(--f-ui); pointer-events: none;
-  background: color-mix(in srgb, var(--raise) 88%, transparent); backdrop-filter: blur(16px) saturate(1.4);
+  background: color-mix(in srgb, var(--raise) 90%, transparent); backdrop-filter: blur(10px) saturate(1.2);
   box-shadow: inset 0 1px 0 var(--hi), 0 12px 30px -10px var(--shade); overflow-wrap: anywhere;
   opacity: 1; translate: 0 0;
   transition: opacity 160ms var(--ease-out), translate 160ms var(--ease-out), display 160ms allow-discrete, overlay 160ms allow-discrete; }
@@ -406,9 +406,9 @@ button.stat.clear-missing-stat.armed:focus-visible .stat-ic { color: var(--bad);
 .state-dot.idle { color: var(--dim); }
 .state-dot.idle::before { box-shadow: none; }
 /* Work in progress: a slow theme-accent sheen across the text (design-bank css.html, "Texte scintillant"). */
-.shimmer { color: transparent; background: linear-gradient(90deg, var(--dim) 35%, var(--acc) 47%, var(--acc2) 53%, var(--dim) 65%) 0 0 / 300% 100%; -webkit-background-clip: text; background-clip: text; animation: shimmer 4s linear infinite; }
-@keyframes shimmer { from { background-position: 100% 0; } to { background-position: 0 0; } }
-@media (prefers-reduced-motion: reduce) { .shimmer { animation: none; color: var(--dim); background: none; } }
+.shimmer { color: var(--acc); will-change: opacity; animation: shimmer 2.2s var(--ease) infinite; }
+@keyframes shimmer { 0%, 100% { opacity: 0.48; } 50% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .shimmer { animation: none; opacity: 1; color: var(--dim); } }
 .lic { display: inline-flex; align-items: center; gap: 5px; padding: 2px 9px; border-radius: 7px; font-size: var(--t-xs);
   color: var(--mute); border: 1px solid var(--line2); max-width: 100%; anchor-name: var(--anchor);
   transition: color var(--fast) var(--ease), border-color var(--fast) var(--ease); }
@@ -561,7 +561,7 @@ button.stat.clear-missing-stat.armed:focus-visible .stat-ic { color: var(--bad);
   font: var(--t-xs) var(--f-mono); color: var(--dim); font-variant-numeric: tabular-nums; }
 .act-foot b { color: var(--text); font-weight: 500; }
 .act-tip { position: absolute; left: 0; top: 0; pointer-events: none;
-  background: color-mix(in srgb, var(--raise) 88%, transparent); backdrop-filter: blur(16px) saturate(1.4);
+  background: color-mix(in srgb, var(--raise) 90%, transparent); backdrop-filter: blur(10px) saturate(1.2);
   border: 1px solid var(--line2); border-radius: 12px; padding: 6px 10px;
   font: var(--t-xs) / 1.45 var(--f-mono); color: var(--text); white-space: nowrap;
   opacity: 0; scale: 0.94; translate: var(--tx, 0px) calc(var(--ty, 0px) + 4px); transform-origin: top center;
@@ -606,8 +606,8 @@ button.stat.clear-missing-stat.armed:focus-visible .stat-ic { color: var(--bad);
 .nav button.item:active { background: color-mix(in srgb, var(--acc) 18%, transparent); color: var(--text); scale: 0.98; }
 .nav .item[aria-current="page"]:active { background: color-mix(in srgb, var(--acc) 20%, transparent); scale: 0.98; }
 
-/* Usage keeps its layout; its panels take the glass. */
-.usage-hero, .totals-strip, .lean-card { background: var(--obj-bg); border: 1px solid var(--obj-border); backdrop-filter: blur(22px) saturate(1.5);
+/* Usage keeps its layout; its panels use `.surface` translucency without continuous large-surface backdrop blur. */
+.usage-hero, .totals-strip, .lean-card { background: var(--obj-bg); border: 1px solid var(--obj-border);
   box-shadow: var(--obj-shadow); }
 
 @media (max-width: 1100px) {
@@ -625,7 +625,7 @@ button.stat.clear-missing-stat.armed:focus-visible .stat-ic { color: var(--bad);
 
 /* Verdict: approve is a green check, reject a red cross. Hover tints and redraws the mark; the chosen one pulses. */
 .verdict { display: inline-flex; align-items: center; gap: 6px; }
-.vd { width: 30px; height: 30px; display: inline-grid; place-items: center; border-radius: 10px; border: 1px solid var(--line2);
+.vd { position: relative; width: 30px; height: 30px; display: inline-grid; place-items: center; border-radius: 10px; border: 1px solid var(--line2);
   background: color-mix(in srgb, var(--panel) 50%, transparent); box-shadow: inset 0 1px 0 var(--hi);
   transition: color 200ms var(--ease), background-color 200ms var(--ease), border-color 200ms var(--ease), scale 300ms var(--spring); }
 .vd.yes { color: var(--ok); }
@@ -640,11 +640,14 @@ button.stat.clear-missing-stat.armed:focus-visible .stat-ic { color: var(--bad);
 .vd.no:hover:not(:disabled) svg { rotate: 90deg; transition: rotate 360ms var(--spring); }
 .vd:active:not(:disabled) { scale: 0.9; }
 .vd:disabled { cursor: progress; opacity: 0.45; }
-.vd.chosen:disabled { opacity: 1; animation: verdict-pulse 900ms var(--ease) infinite; }
+.vd.chosen:disabled { opacity: 1; }
+.vd.chosen:disabled::after { content: ""; position: absolute; inset: -1px; border-radius: inherit; border: 2px solid var(--pulse); pointer-events: none;
+  animation: verdict-pulse 900ms var(--ease) infinite; }
 .vd.yes.chosen { --pulse: var(--ok); }
 .vd.no.chosen { --pulse: var(--bad); }
 @keyframes draw { from { stroke-dashoffset: 1; } }
-@keyframes verdict-pulse { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--pulse) 55%, transparent); } 100% { box-shadow: 0 0 0 8px transparent; } }
+@keyframes verdict-pulse { 0% { transform: scale(1); opacity: 0.65; } 100% { transform: scale(1.48); opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .vd.chosen:disabled::after { animation: none; opacity: 0.45; } }
 .vd svg { transition: rotate 360ms var(--spring); }
 
 /* A commit request on its way to the agent: accent, and the send mark drifts until a turn takes it. */

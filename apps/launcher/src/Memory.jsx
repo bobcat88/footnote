@@ -61,7 +61,7 @@ export default function Memory({ refresh }) {
     try {
       await footnote(cmd, String(id));
       setRound((r) => r + 1);
-      refresh?.();
+      refresh?.(["status", "activity"]);
     } catch (e) {
       setState((s) => ({ ...s, error: String(e) }));
     } finally {

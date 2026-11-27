@@ -1,11 +1,22 @@
 // Reads from the engine. In the app, through the Tauri `footnote` command (read-only allowlist in src-tauri/src/main.rs).
 // In a plain browser, only with `?mock=1&state=ok|empty|missing|loading`: invented sample data for the QLoop screenshots.
-import { invoke } from "@tauri-apps/api/core";
-import { fixtures, mockFolders } from "./fixtures.js";
 import { compactNum, num } from "./format.js";
 export { compactNum, num };
 
 export const inApp = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+let tauriInvokePromise = null;
+function invokeTauri(command, payload) {
+  tauriInvokePromise ??= import("@tauri-apps/api/core").then((m) => m.invoke);
+  return tauriInvokePromise.then((fn) => fn(command, payload));
+}
+
+let fixturesPromise = null;
+function loadFixtures() {
+  fixturesPromise ??= import("./fixtures.js");
+  return fixturesPromise;
+}
+
 const mockParams = () =>
   typeof location !== "undefined"
     ? new URLSearchParams(location.search || location.hash.split("?")[1] || "")
@@ -24,14 +35,172 @@ let mockPrunedMissing = false;
 const mockSkillState = { rewrite: null, skills: null, synced: false };
 const mockLibraryState = { crawler: null, added: [], installed: [] };
 
-export function footnote(...args) {
-  if (inApp) return invoke("footnote", { args });
+export const DEFAULT_FRESH_MS = 1_500;
+export const DEFAULT_STALE_MS = 30_000;
+
+/** Classify a `footnote` CLI invocation for SWR read caching vs domain invalidation. */
+export function classifyCommand(rawArgs) {
+  const args = rawArgs.map(String);
+  const cmd = args[0] ?? "";
+  const sub = args[1] ?? "";
+  if (cmd === "status") return { kind: "read", domain: "status" };
+  if (cmd === "projects") {
+    return args.length === 1 || sub.startsWith("-")
+      ? { kind: "read", domain: "projects" }
+      : { kind: "mutation", domains: ["projects", "status", "code-map"] };
+  }
+  if (cmd === "activity") return { kind: "read", domain: "activity" };
+  if (cmd === "options") return { kind: "read", domain: "options" };
+  if (cmd === "models") {
+    return sub === "list"
+      ? { kind: "read", domain: "models" }
+      : { kind: "mutation", domains: ["models", "status", "options"] };
+  }
+  if (cmd === "corpora") {
+    return args.length === 1 || sub.startsWith("-")
+      ? { kind: "read", domain: "corpora" }
+      : { kind: "mutation", domains: ["corpora", "status", "docs"] };
+  }
+  if (cmd === "docs") {
+    const isReadAuto = sub === "auto" && !args.slice(2).some((a) => a === "--yes" || a === "--no");
+    return sub === "list" || isReadAuto
+      ? { kind: "read", domain: "docs" }
+      : { kind: "mutation", domains: ["docs", "corpora", "status"] };
+  }
+  if (cmd === "skills") {
+    if (sub === "list") return { kind: "read", domain: "skills" };
+    if (sub === "diff") return { kind: "uncached" };
+    return { kind: "mutation", domains: ["skills", "memory", "status"] };
+  }
+  if (cmd === "usage") {
+    return args.includes("--sync-prices")
+      ? { kind: "mutation", domains: ["usage"] }
+      : { kind: "read", domain: "usage" };
+  }
+  if (cmd === "code-map") return { kind: "read", domain: "code-map" };
+  if (cmd === "memory-list" || cmd === "memory-review") return { kind: "read", domain: "memory" };
+  if (cmd === "config" && sub === "set") return { kind: "mutation", domains: ["options", "status", "docs"] };
+  if (cmd === "forget" || cmd === "memory-restore" || cmd === "remember") {
+    return { kind: "mutation", domains: ["memory", "status", "activity", "projects"] };
+  }
+  if (cmd === "gpu") return { kind: "mutation", domains: ["status", "options"] };
+  if (cmd === "code-index") return { kind: "mutation", domains: ["projects", "status", "code-map"] };
+  if (cmd === "agent-ask" || cmd === "agent-commit") return { kind: "mutation", domains: ["projects", "activity"] };
+  if (cmd === "install" || cmd === "uninstall") return { kind: "mutation", domains: ["status", "options"] };
+  return { kind: "uncached" };
+}
+
+/** Pure configurable SWR cache + in-flight dedup + domain invalidation wrapper around `exec(args)`. */
+export function createFootnoteClient({
+  exec,
+  now = () => Date.now(),
+  freshMs = DEFAULT_FRESH_MS,
+  staleMs = DEFAULT_STALE_MS,
+  keyPrefix = () => "",
+  shouldBypass = () => false,
+} = {}) {
+  const cache = new Map(); // key -> { value, fetchedAt, domain }
+  const inFlight = new Map(); // key -> { promise, domain, gen }
+  const domainGen = new Map(); // domain -> number
+  const stats = { hits: 0, swrHits: 0, dedupHits: 0, misses: 0, invalidations: 0 };
+
+  const genOf = (domain) => domainGen.get(domain) ?? 0;
+  const cacheKey = (args) => `${keyPrefix()}\0${JSON.stringify(args.map(String))}`;
+
+  const invalidate = (domains) => {
+    const list = Array.isArray(domains) ? domains : [domains];
+    const target = new Set(list.filter(Boolean));
+    if (target.size === 0) return;
+    stats.invalidations++;
+    for (const d of target) domainGen.set(d, genOf(d) + 1);
+    for (const [k, entry] of cache) {
+      if (target.has(entry.domain)) cache.delete(k);
+    }
+    for (const [k, req] of inFlight) {
+      if (target.has(req.domain)) inFlight.delete(k);
+    }
+  };
+
+  const clear = () => {
+    cache.clear();
+    inFlight.clear();
+    domainGen.clear();
+  };
+
+  const startFetch = (key, domain, args) => {
+    const existing = inFlight.get(key);
+    const currentGen = genOf(domain);
+    if (existing && existing.gen === currentGen) {
+      return existing.promise;
+    }
+    const promise = new Promise((resolve) => resolve(exec(args)))
+      .then((value) => {
+        if (genOf(domain) === currentGen) {
+          cache.set(key, { value, fetchedAt: now(), domain });
+        }
+        return value;
+      })
+      .finally(() => {
+        const cur = inFlight.get(key);
+        if (cur && cur.promise === promise) inFlight.delete(key);
+      });
+    inFlight.set(key, { promise, domain, gen: currentGen });
+    return promise;
+  };
+
+  const run = (args, { force = false } = {}) => {
+    const spec = classifyCommand(args);
+    if (shouldBypass(args) || spec.kind === "uncached") {
+      return new Promise((resolve) => resolve(exec(args)));
+    }
+    if (spec.kind === "mutation") {
+      return new Promise((resolve) => resolve(exec(args))).then((res) => {
+        invalidate(spec.domains);
+        return res;
+      });
+    }
+    const key = cacheKey(args);
+    if (!force && cache.has(key)) {
+      const entry = cache.get(key);
+      const age = now() - entry.fetchedAt;
+      if (age < freshMs) {
+        stats.hits++;
+        return Promise.resolve(entry.value);
+      }
+      if (age < staleMs) {
+        stats.swrHits++;
+        // Revalidate in background while returning stale data immediately; ignore background failures.
+        startFetch(key, spec.domain, args).catch(() => {});
+        return Promise.resolve(entry.value);
+      }
+      cache.delete(key);
+    } else if (force) {
+      cache.delete(key);
+      const existing = inFlight.get(key);
+      if (existing) inFlight.delete(key);
+      domainGen.set(spec.domain, genOf(spec.domain) + 1);
+    }
+    const existing = inFlight.get(key);
+    if (existing && existing.gen === genOf(spec.domain)) {
+      stats.dedupHits++;
+      return existing.promise;
+    }
+    stats.misses++;
+    return startFetch(key, spec.domain, args);
+  };
+
+  return { run, invalidate, clear, stats, cache, inFlight };
+}
+
+async function execEngine(args) {
+  if (inApp) return invokeTauri("footnote", { args });
   const mockState = getMockState();
   if (mockState === "loading") return new Promise(() => {});
   if (mockState === "missing") return Promise.reject("ENGINE_MISSING");
   if (mockState === "installing" && args[0] === "models" && args[1] === "install") return new Promise(() => {});
   if (mockState === "gpu_downloading" && args[0] === "gpu" && args[1] === "enable") return new Promise(() => {});
   if (mockState) {
+    const { fixtures } = await loadFixtures();
     const key = args.join(" ");
     const set = fixtures[mockState] ?? fixtures.ok;
     if (args[0] === "corpora" && args[1] === "index" && args[2] && mockState !== "off") {
@@ -110,24 +279,116 @@ export function footnote(...args) {
   return Promise.reject("ENGINE_MISSING");
 }
 
+const defaultClient = createFootnoteClient({
+  exec: execEngine,
+  keyPrefix: () => (inApp ? "app" : getMockState() || "none"),
+  shouldBypass: () => !inApp && (getMockState() === "loading" || getMockState() === "missing"),
+});
+
+export function footnote(...args) {
+  return defaultClient.run(args);
+}
+
+export function footnoteFresh(...args) {
+  return defaultClient.run(args, { force: true });
+}
+
+export function invalidateCache(domains) {
+  defaultClient.invalidate(domains);
+}
+
+/** Run an async poller on `ms` cadence while visible, pausing on `document.hidden` with an in-flight guard. */
+export function pollVisible(
+  fn,
+  ms,
+  { immediate = false, tickOnResume = true, doc = typeof document !== "undefined" ? document : null } = {},
+) {
+  let stopped = false;
+  let inFlight = false;
+  let timer = null;
+  const isHidden = () => Boolean(doc?.hidden);
+  const clear = () => {
+    if (timer !== null) {
+      clearInterval(timer);
+      timer = null;
+    }
+  };
+  const tick = () => {
+    if (stopped || inFlight || isHidden()) return;
+    inFlight = true;
+    let res;
+    try {
+      res = fn();
+    } catch {
+      inFlight = false;
+      return;
+    }
+    if (res && typeof res.then === "function") {
+      Promise.resolve(res).then(
+        () => { inFlight = false; },
+        () => { inFlight = false; },
+      );
+    } else {
+      inFlight = false;
+    }
+  };
+  const start = () => {
+    if (stopped || timer !== null || isHidden()) return;
+    timer = setInterval(tick, ms);
+  };
+  const onVis = () => {
+    if (stopped) return;
+    if (isHidden()) {
+      clear();
+    } else {
+      if (tickOnResume) tick();
+      start();
+    }
+  };
+  if (!isHidden()) {
+    if (immediate) tick();
+    start();
+  }
+  doc?.addEventListener?.("visibilitychange", onVis);
+  return () => {
+    stopped = true;
+    clear();
+    doc?.removeEventListener?.("visibilitychange", onVis);
+  };
+}
+
 /** Open Codex in its own terminal window, where it asks the user to review the hooks it has not trusted yet (#573). */
 export function openCodex() {
-  return inApp ? invoke("open_codex") : Promise.resolve();
+  return inApp ? invokeTauri("open_codex") : Promise.resolve();
 }
 
 /** Dock the non-movable mini info bubble to the taskbar work area and show it, destroying the full window. */
 export function showMini() {
-  return inApp ? invoke("show_mini") : Promise.resolve();
+  return inApp ? invokeTauri("show_mini") : Promise.resolve();
 }
 
 /** Open the full window (creating it on demand) at `route`, or at the last active view when omitted, destroying mini. */
 export function showMain(route = null) {
-  return inApp ? invoke("show_main", { route }) : Promise.resolve();
+  return inApp ? invokeTauri("show_main", { route }) : Promise.resolve();
+}
+
+/** Swap between the full window and mini mode. Outside the app (screenshots), the page just changes route. */
+export async function switchTo(target, route = null) {
+  if (!inApp) {
+    const q = location.hash.includes("?") ? "?" + location.hash.split("?")[1] : "";
+    location.hash = `/${target === "mini" ? "mini" : (route ?? "overview")}${q}`;
+    return;
+  }
+  if (target === "mini") {
+    await showMini();
+    return;
+  }
+  await showMain(route);
 }
 
 /** Open the compact Quick Palette window (centered on the active monitor). Outside the app, navigates to `#/palette`. */
 export function showPalette() {
-  if (inApp) return invoke("show_palette");
+  if (inApp) return invokeTauri("show_palette");
   const q = location.hash.includes("?") ? "?" + location.hash.split("?")[1] : location.search || "";
   location.hash = `/palette${q}`;
   return Promise.resolve();
@@ -135,7 +396,7 @@ export function showPalette() {
 
 /** Close and destroy the Quick Palette window so WebView2 releases back to tray RAM. */
 export function closePalette() {
-  if (inApp) return invoke("close_palette");
+  if (inApp) return invokeTauri("close_palette");
   const q = location.hash.includes("?") ? "?" + location.hash.split("?")[1] : location.search || "";
   location.hash = `/overview${q}`;
   return Promise.resolve();
@@ -146,7 +407,7 @@ let mockMemorySeq = 319;
 
 /** Read the opt-in global Ctrl+Shift+Space hotkey status (always off by default). */
 export function getQuickPaletteHotkey() {
-  if (inApp) return invoke("get_quick_palette_hotkey");
+  if (inApp) return invokeTauri("get_quick_palette_hotkey");
   const mockState = getMockState();
   if (mockState === "off") {
     return Promise.resolve({
@@ -172,7 +433,7 @@ export function getQuickPaletteHotkey() {
 
 /** Toggle the opt-in global Ctrl+Shift+Space hotkey, registering or unregistering cleanly with the OS. */
 export function setQuickPaletteHotkey(enabled) {
-  if (inApp) return invoke("set_quick_palette_hotkey", { enabled: Boolean(enabled) });
+  if (inApp) return invokeTauri("set_quick_palette_hotkey", { enabled: Boolean(enabled) });
   const mockState = getMockState();
   if (mockState === "off") {
     return Promise.reject("`launcher.quick_palette_hotkey` is set by your company policy: global hotkeys are disabled on managed laptops");
@@ -191,90 +452,100 @@ export function setQuickPaletteHotkey(enabled) {
 
 /** Save one quick-captured memory through the Footnote engine without blocking the UI. */
 export function rememberMemory({ text, scope = "global", kind = "fact", tags = [] }) {
-  if (inApp) return invoke("remember_memory", { text, scope, kind, tags });
-  const mockState = getMockState();
-  if (mockState === "loading") return new Promise(() => {});
-  if (mockState === "missing") return Promise.reject("ENGINE_MISSING");
-  if (mockState) {
-    const clean = String(text ?? "").trim();
-    if (!clean) return Promise.reject("memory text cannot be empty");
-    const delay = getMockDelay();
-    const id = mockMemorySeq++;
-    const today = new Date().toISOString().slice(0, 10);
-    const result = {
-      stored: [{ id, kind, scope, text: clean, observed_at: today, tags }],
-      duplicates: 0,
-    };
-    return delay > 0 ? new Promise((resolve) => setTimeout(() => resolve(result), delay)) : Promise.resolve(result);
-  }
-  return Promise.reject("ENGINE_MISSING");
+  const run = inApp
+    ? invokeTauri("remember_memory", { text, scope, kind, tags })
+    : (() => {
+        const mockState = getMockState();
+        if (mockState === "loading") return new Promise(() => {});
+        if (mockState === "missing") return Promise.reject("ENGINE_MISSING");
+        if (mockState) {
+          const clean = String(text ?? "").trim();
+          if (!clean) return Promise.reject("memory text cannot be empty");
+          const delay = getMockDelay();
+          const id = mockMemorySeq++;
+          const today = new Date().toISOString().slice(0, 10);
+          const result = {
+            stored: [{ id, kind, scope, text: clean, observed_at: today, tags }],
+            duplicates: 0,
+          };
+          return delay > 0 ? new Promise((resolve) => setTimeout(() => resolve(result), delay)) : Promise.resolve(result);
+        }
+        return Promise.reject("ENGINE_MISSING");
+      })();
+  return run.then((res) => {
+    invalidateCache(["memory", "status", "activity", "projects"]);
+    return res;
+  });
 }
 
 /** Remember the active screen in Rust state so reopening from the tray restores it. */
 export function setLastRoute(route) {
-  return inApp ? invoke("set_last_route", { route }) : Promise.resolve();
+  return inApp ? invokeTauri("set_last_route", { route }) : Promise.resolve();
 }
 
 /** Signal first paint to the Rust host for reopen latency instrumentation. */
 export function reportReady() {
-  return inApp ? invoke("report_ready") : Promise.resolve();
+  return inApp ? invokeTauri("report_ready") : Promise.resolve();
 }
 
 /** Open the support page ("issues") or mail ("email") outside the window. */
 export function openSupport(to) {
-  return inApp ? invoke("open_support", { to }) : Promise.resolve();
+  return inApp ? invokeTauri("open_support", { to }) : Promise.resolve();
 }
 
 /** Open the folder of an agent's pending skill change in the file manager. The app asks the engine for the folder; the
  * page only names the skill. */
 export function openSkillFolder(name, scope) {
-  return inApp ? invoke("open_skill_folder", { name, project: scope === "global" ? null : scope }) : Promise.resolve();
+  return inApp ? invokeTauri("open_skill_folder", { name, project: scope === "global" ? null : scope }) : Promise.resolve();
 }
 
 /** Open a measurement section (`BENCHMARKS.md` or `BENCHMARKS.md#<anchor>`) on the project's site; the app checks the path. */
 export function openReceipt(path) {
-  return inApp ? invoke("open_receipt", { path }) : Promise.resolve();
+  return inApp ? invokeTauri("open_receipt", { path }) : Promise.resolve();
 }
 
 /** Open a project's folder in the file manager. The app opens it only when the engine's project list names it. */
 export function openProjectFolder(path) {
-  return inApp ? invoke("open_project_folder", { path }) : Promise.resolve();
+  return inApp ? invokeTauri("open_project_folder", { path }) : Promise.resolve();
 }
 
 /** One level of the app's folder browser: `null` gives drives and user folder; `opts` is `true` for `.gguf` or an extension list. */
-export function browseFolders(path, opts = false) {
+export async function browseFolders(path, opts = false) {
   const params = Array.isArray(opts)
     ? { path, extensions: opts }
     : { path, gguf: Boolean(opts) };
-  if (inApp) return invoke("browse_folders", params);
-  return getMockState() ? Promise.resolve(mockFolders(path, opts)) : Promise.reject("ENGINE_MISSING");
+  if (inApp) return invokeTauri("browse_folders", params);
+  if (!getMockState()) return Promise.reject("ENGINE_MISSING");
+  const { mockFolders } = await loadFixtures();
+  return mockFolders(path, opts);
 }
 
 /** Open a licence's text on the web: only the licences the app knows (`mit`, `apache-2.0`, `cc-by-nc-4.0`). */
 export function openLicense(id) {
-  return inApp ? invoke("open_support", { to: `license:${id}` }) : Promise.resolve();
+  return inApp ? invokeTauri("open_support", { to: `license:${id}` }) : Promise.resolve();
 }
 
 /** Download the latest release's installer (checked against its SHA-256), run it, and close: the app does the work and
  * the page never names a file. Resolves `{ up_to_date: true }` when there is nothing newer. */
 export function installUpdate() {
-  return inApp ? invoke("install_update") : Promise.resolve({ up_to_date: true });
+  return inApp ? invokeTauri("install_update") : Promise.resolve({ up_to_date: true });
 }
 
 /** Stop any running Footnote daemon/embedding worker and restart the launcher cleanly (#677). */
 export function restartApp() {
-  return inApp ? invoke("restart_app") : Promise.resolve({ restarted: true });
+  return inApp ? invokeTauri("restart_app") : Promise.resolve({ restarted: true });
 }
 
 /** Stop the model download in progress (the window keeps at most one). */
 export function cancelInstall() {
-  return inApp ? invoke("cancel_install") : Promise.resolve(true);
+  return inApp ? invokeTauri("cancel_install") : Promise.resolve(true);
 }
 
-/** Run several engine reads at once; resolves to { data } or { error }. */
-export async function load(reads) {
+/** Run several engine reads at once; resolves to { data } or { error }. Pass `{ force: true }` to bypass cache. */
+export async function load(reads, { force = false } = {}) {
   try {
-    const values = await Promise.all(reads.map((r) => footnote(...r)));
+    const fn = force ? footnoteFresh : footnote;
+    const values = await Promise.all(reads.map((r) => fn(...r)));
     return { data: values };
   } catch (e) {
     return { error: String(e) };

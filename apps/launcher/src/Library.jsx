@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { BookOpen, Cpu, Globe } from "lucide-react";
-import { cancelInstall, footnote, mb, num, restartApp, shortDate } from "./data.js";
+import { cancelInstall, footnote, footnoteFresh, invalidateCache, mb, num, pollVisible, restartApp, shortDate } from "./data.js";
 import { gpuView, runningWorkers } from "./gpu.js";
 import { activeIndexJobs, corporaDirView, corpusName, corpusState, partitionOwnCorpora, sameCorpusPath as samePath } from "./corpora.js";
 import { PathPill, Switch, Tip, Trash, clip, toast } from "./ui.jsx";
@@ -207,17 +207,25 @@ export default function Library({ status: parentStatus, refresh }) {
   const [dirBusy, setDirBusy] = useState(false);
   const [liveJobs, setLiveJobs] = useState(null);
   const prevExternalJobs = useRef(0);
+  const parentStatusRef = useRef(parentStatus);
+  parentStatusRef.current = parentStatus;
   const sliderRef = useRef(null);
   const anchor = `--effort-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
 
   useEffect(() => {
+    if (!parentStatus) return;
+    setState((s) => (s.status === parentStatus ? s : { ...s, status: parentStatus }));
+  }, [parentStatus]);
+
+  useEffect(() => {
     let live = true;
     setState((s) => ({ ...s, loading: true, error: null }));
+    const knownStatus = parentStatusRef.current;
     Promise.all([
       footnote("corpora"),
       footnote("docs", "list").catch(() => ({ docs: [] })),
       footnote("options").catch(() => ({ options: [] })),
-      footnote("status").catch(() => parentStatus ?? null),
+      knownStatus ? Promise.resolve(knownStatus) : footnote("status").catch(() => null),
       footnote("jobs").catch(() => ({ jobs: [] })),
       footnote("docs", "auto").catch(() => ({ enabled: true, projects: [] })),
     ]).then(
@@ -233,7 +241,7 @@ export default function Library({ status: parentStatus, refresh }) {
           data,
           docs: docs.docs ?? [],
           options: opts.options ?? [],
-          status: st ?? parentStatus ?? null,
+          status: parentStatusRef.current ?? st ?? null,
           jobs: jobsRes?.jobs ?? [],
           autoDocs: autoRes ?? { enabled: true, projects: [] },
           autoEnabled: Boolean(autoOpt?.value ?? autoRes?.enabled ?? true),
@@ -249,7 +257,7 @@ export default function Library({ status: parentStatus, refresh }) {
       (error) => live && setState({ loading: false, error: String(error) }),
     );
     return () => { live = false; };
-  }, [round, parentStatus]);
+  }, [round]);
 
   const toggleCrawler = async () => {
     if (crawlerBusy || state.crawlerLocked) return;
@@ -324,16 +332,18 @@ export default function Library({ status: parentStatus, refresh }) {
   );
   useEffect(() => {
     if (!embedding) return;
-    const t = setTimeout(() => setRound((r) => r + 1), 5000);
-    return () => clearTimeout(t);
-  }, [embedding, round]);
+    return pollVisible(() => {
+      invalidateCache(["corpora", "docs"]);
+      setRound((r) => r + 1);
+    }, 5000);
+  }, [embedding]);
 
   useEffect(() => {
     const ext = runningIndexJobs.length;
     if (prevExternalJobs.current > 0 && ext === 0 && !indexing) {
       setLiveJobs(null);
       setRound((r) => r + 1);
-      refresh?.();
+      refresh?.(["status"]);
     }
     prevExternalJobs.current = ext;
   }, [runningIndexJobs.length, indexing, refresh]);
@@ -344,16 +354,14 @@ export default function Library({ status: parentStatus, refresh }) {
       return;
     }
     let active = true;
-    const poll = () => {
-      footnote("jobs")
-        .then((j) => active && setLiveJobs(j?.jobs ?? []))
-        .catch(() => {});
-    };
-    poll();
-    const id = setInterval(poll, 900);
+    const stop = pollVisible(
+      () => footnote("jobs").then((j) => active && setLiveJobs(j?.jobs ?? []), () => {}),
+      900,
+      { immediate: true },
+    );
     return () => {
       active = false;
-      clearInterval(id);
+      stop();
     };
   }, [watchingIndex]);
 
@@ -367,7 +375,7 @@ export default function Library({ status: parentStatus, refresh }) {
         const total = Number(r?.indexed ?? 0) + Number(r?.unchanged ?? 0);
         toast(`Indexed ${num(total)} ${total === 1 ? "file" : "files"} from ${r?.name ?? name}.`);
         setRound((n) => n + 1);
-        refresh?.();
+        refresh?.(["status"]);
       })
       .catch((e) => {
         const msg = String(e);
@@ -384,7 +392,7 @@ export default function Library({ status: parentStatus, refresh }) {
       await footnote("config", "set", "library.corpora_dir", "");
       toast("Reset local corpora storage to the default folder.");
       setRound((n) => n + 1);
-      refresh?.();
+      refresh?.(["status"]);
     } catch (e) {
       toast(String(e), "warn");
     } finally {
@@ -397,7 +405,7 @@ export default function Library({ status: parentStatus, refresh }) {
     try {
       await footnote("corpora", "remove", path);
       setRound((r) => r + 1);
-      refresh?.();
+      refresh?.(["status"]);
     } catch (e) {
       setState((s) => ({ ...s, error: String(e) }));
     } finally {
@@ -412,7 +420,7 @@ export default function Library({ status: parentStatus, refresh }) {
       await footnote("docs", "remove", doc.site, "--version", doc.version);
       toast(`Removed ${doc.site} (${doc.version}).`);
       setRound((r) => r + 1);
-      refresh?.();
+      refresh?.(["status"]);
     } catch (e) {
       toast(String(e), "warn");
     } finally {
@@ -437,7 +445,7 @@ export default function Library({ status: parentStatus, refresh }) {
         { sticky: unchecked > 0 },
       );
       setRound((r) => r + 1);
-      refresh?.();
+      refresh?.(["status"]);
     } catch (e) {
       setPruneError(String(e));
     } finally {
@@ -536,7 +544,7 @@ export default function Library({ status: parentStatus, refresh }) {
             status={state.status}
             options={state.options}
             jobs={state.jobs}
-            onChanged={() => { setRound((r) => r + 1); refresh?.(); }}
+            onChanged={() => { setRound((r) => r + 1); refresh?.(["status"]); }}
           />
 
           <AutoDocsPanel
@@ -545,7 +553,7 @@ export default function Library({ status: parentStatus, refresh }) {
             autoLocked={state.autoLocked}
             crawlerEnabled={state.crawlerEnabled}
             activeJobs={activeJobs}
-            onChanged={() => { setRound((r) => r + 1); refresh?.(); }}
+            onChanged={() => { setRound((r) => r + 1); refresh?.(["status"]); }}
           />
 
           {groups.map((g) => {
@@ -589,7 +597,7 @@ export default function Library({ status: parentStatus, refresh }) {
                   corporaDir={corporaDir.path}
                   corporaDirLocked={corporaDir.locked}
                 />
-                <ImportCorpus done={() => { setRound((r) => r + 1); refresh?.(); }} />
+                <ImportCorpus done={() => { setRound((r) => r + 1); refresh?.(["status"]); }} />
                 {missingCount > 0 && (
                   <ClearMissingPicto count={missingCount} busy={pruning} onClear={pruneMissing} />
                 )}
@@ -607,7 +615,7 @@ export default function Library({ status: parentStatus, refresh }) {
                     <ChooseCorporaDir
                       currentDir={corporaDir.path}
                       disabled={Boolean(indexing) || dirBusy}
-                      onChanged={() => { setRound((r) => r + 1); refresh?.(); }}
+                      onChanged={() => { setRound((r) => r + 1); refresh?.(["status"]); }}
                     />
                     {corporaDir.isCustom && (
                       <button type="button" className="btn btn-sm" disabled={Boolean(indexing) || dirBusy} onClick={resetCorporaDir}>
@@ -695,22 +703,26 @@ function GpuEmbedding({ status, options, jobs, onChanged }) {
   useEffect(() => {
     if (!downloading) return;
     let active = true;
-    const poll = () => {
-      footnote("jobs").then((j) => {
-        if (!active) return;
-        const job = (j?.jobs ?? []).find((x) => x.kind === "gpu.download" && x.state === "running");
-        if (job) setProgress({ done: job.done, total: job.total });
-      }, () => {});
+    const stop = pollVisible(
+      () =>
+        footnote("jobs").then((j) => {
+          if (!active) return;
+          const job = (j?.jobs ?? []).find((x) => x.kind === "gpu.download" && x.state === "running");
+          if (job) setProgress({ done: job.done, total: job.total });
+        }, () => {}),
+      400,
+    );
+    return () => {
+      active = false;
+      stop();
     };
-    const timer = setInterval(poll, 400);
-    return () => { active = false; clearInterval(timer); };
   }, [downloading]);
 
   if (!view.discrete) return null;
 
   const finishRestart = async (next) => {
     const [latestStatus, latestJobs] = await Promise.all([
-      footnote("status").catch(() => status),
+      footnoteFresh("status").catch(() => status),
       footnote("jobs").catch(() => ({ jobs })),
     ]);
     const workers = runningWorkers(latestStatus, latestJobs?.jobs ?? jobs);

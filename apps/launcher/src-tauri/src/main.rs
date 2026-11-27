@@ -4,10 +4,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use serde_json::Value;
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The model download in progress, so `cancel_install` can stop it.
@@ -21,11 +22,23 @@ static REOPEN_START: Mutex<Option<Instant>> = Mutex::new(None);
 static LAST_REOPEN_MS: Mutex<Option<u64>> = Mutex::new(None);
 /// Timestamp when the Quick Palette window was shown, to avoid spurious focus-loss during WebView2 startup.
 static PALETTE_SHOWN_AT: Mutex<Option<Instant>> = Mutex::new(None);
+/// Cached non-override path to the `footnote` engine binary (#232).
+static ENGINE_PATH: OnceLock<PathBuf> = OnceLock::new();
+/// Monotonic generation tokens for windows built hidden until `report_ready` (#220).
+static NEXT_WINDOW_TOKEN: AtomicU64 = AtomicU64::new(1);
+static PENDING_REVEALS: Mutex<Option<HashMap<String, PendingReveal>>> = Mutex::new(None);
 
 const QUICK_PALETTE_SHORTCUT: &str = "Ctrl+Shift+Space";
 const PALETTE_WIDTH: f64 = 640.0;
 const PALETTE_HEIGHT: f64 = 460.0;
 const PALETTE_BLUR_GRACE: Duration = Duration::from_millis(350);
+const READY_FALLBACK_TIMEOUT: Duration = Duration::from_millis(280);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingReveal {
+    token: u64,
+    size_before: Option<(u32, u32)>,
+}
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -217,26 +230,41 @@ fn allowed(args: &[String]) -> bool {
     }
 }
 
+fn resolve_engine_path(
+    exe: &str,
+    beside: Option<PathBuf>,
+    local_app_data: Option<PathBuf>,
+    is_windows: bool,
+) -> PathBuf {
+    let installed = local_app_data
+        .filter(|_| is_windows)
+        .map(|l| l.join("Programs").join("footnote").join(exe));
+    [beside, installed]
+        .into_iter()
+        .flatten()
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from(exe))
+}
+
 /// Where the engine is: `FOOTNOTE_BIN`, beside this app, the per-user install folder on Windows, then PATH.
 fn engine() -> PathBuf {
     if let Some(p) = std::env::var_os("FOOTNOTE_BIN") {
         return p.into();
     }
-    let exe = if cfg!(windows) {
-        "footnote.exe"
-    } else {
-        "footnote"
-    };
-    let beside = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join(exe)));
-    let installed = std::env::var_os("LOCALAPPDATA")
-        .map(|l| PathBuf::from(l).join("Programs").join("footnote").join(exe));
-    [beside, installed.filter(|_| cfg!(windows))]
-        .into_iter()
-        .flatten()
-        .find(|p| p.is_file())
-        .unwrap_or_else(|| exe.into())
+    ENGINE_PATH
+        .get_or_init(|| {
+            let exe = if cfg!(windows) {
+                "footnote.exe"
+            } else {
+                "footnote"
+            };
+            let beside = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join(exe)));
+            let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+            resolve_engine_path(exe, beside, local, cfg!(windows))
+        })
+        .clone()
 }
 
 /// Run one allowed engine command and return its JSON. Errors are the engine's own message, or `ENGINE_MISSING`.
@@ -874,38 +902,191 @@ fn build_remember_payload(
     Ok((json, project_arg))
 }
 
-/// Save one memory captured from the Quick Palette (#87). Resolves the memory database path from `footnote status` so the
-/// frontend never names a file path, then pipes the validated JSON payload to `footnote --db <db> remember`.
-#[tauri::command(async)]
-fn remember_memory(
-    text: String,
-    scope: Option<String>,
-    kind: Option<String>,
-    tags: Option<Vec<String>>,
-) -> Result<Value, String> {
-    let scope = scope.unwrap_or_else(|| "global".into());
-    let kind = kind.unwrap_or_else(|| "fact".into());
-    let tags = tags.unwrap_or_default();
-    let (payload, project_arg) =
-        build_remember_payload(&text, &scope, &kind, &tags, &today_utc_date())?;
-
-    let status = footnote(vec!["status".into()])?;
-    let mem = &status["products"]["memory"];
-    if mem["built"] == false {
-        return Err("Footnote Memory is not in this build.".into());
+fn launcher_state_dir() -> Result<PathBuf, String> {
+    if let Some(dir) = std::env::var_os("FOOTNOTE_STATE_DIR").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(dir));
     }
-    if mem["enabled"] == false {
+    let base = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    } else {
+        std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+    };
+    base.map(|b| b.join("footnote"))
+        .ok_or_else(|| "cannot determine per-user state directory".to_string())
+}
+
+#[cfg(windows)]
+fn windows_program_data() -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    // FOLDERID_ProgramData = {62AB5D82-FDC1-4DC3-A9DD-070D1D495D97}
+    const FOLDERID_PROGRAM_DATA: Guid = Guid {
+        data1: 0x62AB_5D82,
+        data2: 0xFDC1,
+        data3: 0x4DC3,
+        data4: [0xA9, 0xDD, 0x07, 0x0D, 0x1D, 0x49, 0x5D, 0x97],
+    };
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHGetKnownFolderPath(
+            rfid: *const Guid,
+            flags: u32,
+            token: *mut core::ffi::c_void,
+            out_path: *mut *mut u16,
+        ) -> i32;
+    }
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoTaskMemFree(pv: *mut core::ffi::c_void);
+    }
+
+    let mut raw: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `FOLDERID_PROGRAM_DATA` is a valid GUID and `raw` is a stack out-pointer;
+    // any buffer allocated by `SHGetKnownFolderPath` is freed via `CoTaskMemFree`.
+    let hr = unsafe {
+        SHGetKnownFolderPath(
+            &FOLDERID_PROGRAM_DATA,
+            0,
+            std::ptr::null_mut(),
+            &raw mut raw,
+        )
+    };
+    let path = if hr >= 0 && !raw.is_null() {
+        let mut len = 0usize;
+        // SAFETY: `SHGetKnownFolderPath` succeeded with a NUL-terminated UTF-16 buffer.
+        while unsafe { *raw.add(len) } != 0 {
+            len += 1;
+        }
+        // SAFETY: `raw` points to `len` valid `u16` elements.
+        let slice = unsafe { std::slice::from_raw_parts(raw, len) };
+        let os = OsString::from_wide(slice);
+        (!os.is_empty()).then(|| PathBuf::from(os))
+    } else {
+        None
+    };
+    if !raw.is_null() {
+        // SAFETY: `raw` was returned by `SHGetKnownFolderPath`.
+        unsafe { CoTaskMemFree(raw.cast()) };
+    }
+    path
+}
+
+fn launcher_policy_path() -> Option<PathBuf> {
+    #[cfg(debug_assertions)]
+    if let Some(p) = std::env::var_os("FOOTNOTE_POLICY_FILE").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    #[cfg(windows)]
+    {
+        windows_program_data().map(|d| d.join("footnote").join("policy.json"))
+    }
+    #[cfg(not(windows))]
+    {
+        Some(PathBuf::from("/etc/footnote/policy.json"))
+    }
+}
+
+fn ensure_no_symlinks(path: &Path) -> Result<(), String> {
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "{} must not traverse a symlink or junction",
+                    path.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{}: {e}", ancestor.display())),
+        }
+    }
+    Ok(())
+}
+
+fn read_json_object_bounded(path: &Path) -> Result<Option<serde_json::Map<String, Value>>, String> {
+    const MAX_SETTINGS_BYTES: usize = 4 * 1024 * 1024;
+    ensure_no_symlinks(path)?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{} must be a regular file", path.display()));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() > MAX_SETTINGS_BYTES {
+        return Err(format!("{} exceeds size limit", path.display()));
+    }
+    let v: Value =
+        serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    let obj = v
+        .as_object()
+        .cloned()
+        .ok_or_else(|| format!("{} must hold a JSON object", path.display()))?;
+    Ok(Some(obj))
+}
+
+fn resolve_memory_settings_from(
+    state: &Path,
+    policy_path: Option<&Path>,
+) -> Result<(bool, PathBuf), String> {
+    let policy_path =
+        policy_path.ok_or_else(|| "cannot determine system company policy path".to_string())?;
+    let mut settings = read_json_object_bounded(&state.join("memory.json"))?.unwrap_or_default();
+    if let Some(policy) = read_json_object_bounded(policy_path)?
+        && let Some(options) = policy.get("options").and_then(Value::as_object)
+    {
+        for (key, forced) in options {
+            if let Some(name) = key.strip_prefix("memory.") {
+                settings.insert(name.to_string(), forced["value"].clone());
+            }
+        }
+    }
+    let enabled = settings
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let db = settings
+        .get("db")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.join("memory.db"));
+    Ok((enabled, db))
+}
+
+fn remember_memory_with(
+    payload: &str,
+    project_arg: Option<&str>,
+    engine_bin: &Path,
+    state: &Path,
+    policy_path: Option<&Path>,
+) -> Result<Value, String> {
+    let (enabled, db) = resolve_memory_settings_from(state, policy_path)?;
+    if !enabled {
         return Err("Footnote Memory is switched off. Turn it on from Overview.".into());
     }
-    let db = mem["db"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .ok_or("the engine reported no memory database path")?;
 
-    let mut cmd = Command::new(engine());
-    cmd.args(["--db", db, "remember"]);
+    let mut cmd = Command::new(engine_bin);
+    cmd.arg("--db").arg(&db).arg("remember");
     if let Some(project) = project_arg {
-        cmd.args(["--project", &project]);
+        cmd.args(["--project", project]);
     }
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -935,6 +1116,31 @@ fn remember_memory(
         }
         None => Ok(json),
     }
+}
+
+/// Save one memory captured from the Quick Palette (#87, #220). Resolves `memory.enabled` and the database path locally
+/// without spawning `footnote status`, then pipes the validated JSON payload directly to `footnote --db <db> remember`.
+#[tauri::command(async)]
+fn remember_memory(
+    text: String,
+    scope: Option<String>,
+    kind: Option<String>,
+    tags: Option<Vec<String>>,
+) -> Result<Value, String> {
+    let scope = scope.unwrap_or_else(|| "global".into());
+    let kind = kind.unwrap_or_else(|| "fact".into());
+    let tags = tags.unwrap_or_default();
+    let (payload, project_arg) =
+        build_remember_payload(&text, &scope, &kind, &tags, &today_utc_date())?;
+    let state = launcher_state_dir()?;
+    let policy_path = launcher_policy_path();
+    remember_memory_with(
+        &payload,
+        project_arg.as_deref(),
+        &engine(),
+        &state,
+        policy_path.as_deref(),
+    )
 }
 
 /// Format a Win32 `RegisterHotKey` error code into an actionable user message.
@@ -1425,7 +1631,47 @@ fn main_route_init_script(route: &str) -> String {
     format!("window.location.hash = {hash};")
 }
 
+fn register_pending_reveal_in(
+    map: &mut HashMap<String, PendingReveal>,
+    label: &str,
+    token: u64,
+    size_before: Option<(u32, u32)>,
+) {
+    map.insert(label.to_string(), PendingReveal { token, size_before });
+}
+
+fn take_pending_reveal_in(
+    map: &mut HashMap<String, PendingReveal>,
+    label: &str,
+    expected_token: Option<u64>,
+) -> Option<PendingReveal> {
+    let entry = map.get(label).copied()?;
+    if expected_token.is_some_and(|t| entry.token != t) {
+        return None;
+    }
+    map.remove(label)
+}
+
+fn should_redock_after_show(before: Option<(u32, u32)>, after: Option<(u32, u32)>) -> bool {
+    after.is_some() && before != after
+}
+
+fn mini_outer_size(window: &tauri::WebviewWindow) -> Option<(u32, u32)> {
+    window
+        .outer_size()
+        .ok()
+        .filter(|s| s.width > 0 && s.height > 0)
+        .map(|s| (s.width, s.height))
+}
+
 fn destroy_window(app: &tauri::AppHandle, label: &str) {
+    if let Some(map) = PENDING_REVEALS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_mut()
+    {
+        map.remove(label);
+    }
     if let Some(w) = app.get_webview_window(label) {
         let _ = w.destroy();
     }
@@ -1437,8 +1683,7 @@ fn set_last_route(route: String) {
     *LAST_ROUTE.lock().unwrap_or_else(|p| p.into_inner()) = Some(clean);
 }
 
-#[tauri::command]
-fn report_ready() -> Option<u64> {
+fn record_reopen_ready() -> Option<u64> {
     let start = REOPEN_START
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -1456,6 +1701,57 @@ fn report_ready() -> Option<u64> {
         }
     }
     Some(ms)
+}
+
+fn reveal_pending_window(app: &tauri::AppHandle, label: &str, expected_token: Option<u64>) -> bool {
+    let pending = {
+        let mut guard = PENDING_REVEALS.lock().unwrap_or_else(|p| p.into_inner());
+        let map = guard.get_or_insert_with(HashMap::new);
+        take_pending_reveal_in(map, label, expected_token)
+    };
+    let Some(pending) = pending else {
+        return false;
+    };
+    let Some(w) = app.get_webview_window(label) else {
+        return false;
+    };
+    if label == "palette" {
+        *PALETTE_SHOWN_AT.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+    }
+    let _ = w.show();
+    let _ = w.set_focus();
+    if label == "mini" && should_redock_after_show(pending.size_before, mini_outer_size(&w)) {
+        #[cfg(windows)]
+        if let (Ok(size), Ok(scale)) = (w.outer_size(), w.scale_factor()) {
+            round_mini(&w.as_ref().window(), size, scale);
+        }
+        dock_mini(&w, None);
+    }
+    true
+}
+
+fn schedule_reveal_fallback(app: &tauri::AppHandle, label: &str, size_before: Option<(u32, u32)>) {
+    let token = NEXT_WINDOW_TOKEN.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut guard = PENDING_REVEALS.lock().unwrap_or_else(|p| p.into_inner());
+        let map = guard.get_or_insert_with(HashMap::new);
+        register_pending_reveal_in(map, label, token, size_before);
+    }
+    let app_handle = app.clone();
+    let label_owned = label.to_string();
+    std::thread::spawn(move || {
+        std::thread::sleep(READY_FALLBACK_TIMEOUT);
+        let app_inner = app_handle.clone();
+        let _ = app_handle.run_on_main_thread(move || {
+            reveal_pending_window(&app_inner, &label_owned, Some(token));
+        });
+    });
+}
+
+#[tauri::command]
+fn report_ready(window: tauri::WebviewWindow) -> Option<u64> {
+    reveal_pending_window(window.app_handle(), window.label(), None);
+    record_reopen_ready()
 }
 
 fn show_main_at(app: &tauri::AppHandle, route: Option<&str>) {
@@ -1477,7 +1773,7 @@ fn show_main_at(app: &tauri::AppHandle, route: Option<&str>) {
         return;
     }
     *REOPEN_START.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
-    if let Ok(w) = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+    if WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .initialization_script(main_route_init_script(&target_route))
         .title("Footnote")
         .inner_size(1440.0, 900.0)
@@ -1485,9 +1781,9 @@ fn show_main_at(app: &tauri::AppHandle, route: Option<&str>) {
         .decorations(false)
         .visible(false)
         .build()
+        .is_ok()
     {
-        let _ = w.show();
-        let _ = w.set_focus();
+        schedule_reveal_fallback(app, "main", None);
         destroy_window(app, "mini");
         destroy_window(app, "palette");
     }
@@ -1497,8 +1793,11 @@ fn show_mini_at(app: &tauri::AppHandle, anchor: Option<(i32, i32)>) {
     if let Some(w) = app.get_webview_window("mini") {
         let _ = w.unminimize();
         dock_mini(&w, anchor);
+        let size_before = mini_outer_size(&w);
         let _ = w.show();
-        dock_mini(&w, anchor);
+        if should_redock_after_show(size_before, mini_outer_size(&w)) {
+            dock_mini(&w, None);
+        }
         let _ = w.set_focus();
         destroy_window(app, "main");
         destroy_window(app, "palette");
@@ -1520,9 +1819,8 @@ fn show_mini_at(app: &tauri::AppHandle, anchor: Option<(i32, i32)>) {
             round_mini(&w.as_ref().window(), size, scale);
         }
         dock_mini(&w, anchor);
-        let _ = w.show();
-        dock_mini(&w, anchor);
-        let _ = w.set_focus();
+        let size_before = mini_outer_size(&w);
+        schedule_reveal_fallback(app, "mini", size_before);
         destroy_window(app, "main");
         destroy_window(app, "palette");
     }
@@ -1556,9 +1854,7 @@ fn show_palette_at(app: &tauri::AppHandle) {
             round_mini(&w.as_ref().window(), size, scale);
         }
         position_palette(&w);
-        *PALETTE_SHOWN_AT.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
-        let _ = w.show();
-        let _ = w.set_focus();
+        schedule_reveal_fallback(app, "palette", None);
         destroy_window(app, "mini");
     }
 }
@@ -1812,12 +2108,15 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        BoxRect, CREATE_NO_WINDOW, INSTALLER_ARGS, INSTALLER_PATH_ENV, LAUNCHER_PATH_ENV, allowed,
-        allowed_browse_file, build_installer_command_spec, build_remember_payload, dock_position,
-        hotkey_error_message, main_route_init_script, normalize_windows_outside_target,
-        palette_position, prepare_installer_command_spec, receipt_url, resolve_reopen_route,
-        resolve_windows_folder_target, sanitize_route, should_dismiss_palette_on_blur,
-        should_prevent_exit, tray_only, utc_date_from_secs,
+        BoxRect, CREATE_NO_WINDOW, INSTALLER_ARGS, INSTALLER_PATH_ENV, LAUNCHER_PATH_ENV,
+        READY_FALLBACK_TIMEOUT, allowed, allowed_browse_file, build_installer_command_spec,
+        build_remember_payload, dock_position, engine, hotkey_error_message,
+        main_route_init_script, normalize_windows_outside_target, palette_position,
+        prepare_installer_command_spec, receipt_url, register_pending_reveal_in,
+        remember_memory_with, resolve_engine_path, resolve_memory_settings_from,
+        resolve_reopen_route, resolve_windows_folder_target, sanitize_route,
+        should_dismiss_palette_on_blur, should_prevent_exit, should_redock_after_show,
+        take_pending_reveal_in, tray_only, utc_date_from_secs,
     };
     use std::time::{Duration, Instant};
 
@@ -2587,5 +2886,239 @@ mod tests {
         );
         assert!(resolved_str.contains('\\'), "expected '\\': {resolved_str}");
         assert!(std::path::Path::new(resolved_str).is_dir());
+    }
+
+    #[test]
+    fn engine_path_resolution_caches_oncelock_and_honors_footnote_bin_override() {
+        let root = TempTestDir::new("engine-path");
+        let beside_dir = root.0.join("app");
+        let local_app_data = root.0.join("local");
+        let installed_dir = local_app_data.join("Programs").join("footnote");
+        std::fs::create_dir_all(&beside_dir).unwrap();
+        std::fs::create_dir_all(&installed_dir).unwrap();
+
+        let installed_bin = installed_dir.join("footnote.exe");
+        std::fs::write(&installed_bin, b"installed").unwrap();
+        assert_eq!(
+            resolve_engine_path(
+                "footnote.exe",
+                Some(beside_dir.join("footnote.exe")),
+                Some(local_app_data.clone()),
+                true,
+            ),
+            installed_bin
+        );
+
+        let beside_bin = beside_dir.join("footnote.exe");
+        std::fs::write(&beside_bin, b"beside").unwrap();
+        assert_eq!(
+            resolve_engine_path(
+                "footnote.exe",
+                Some(beside_bin.clone()),
+                Some(local_app_data.clone()),
+                true,
+            ),
+            beside_bin
+        );
+
+        // Missing everywhere falls back to plain binary name on PATH.
+        assert_eq!(
+            resolve_engine_path(
+                "footnote",
+                Some(root.0.join("none").join("footnote")),
+                Some(local_app_data),
+                false,
+            ),
+            std::path::PathBuf::from("footnote")
+        );
+
+        // `engine()` honors `FOOTNOTE_BIN` dynamically while caching default resolution in `ENGINE_PATH`.
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap();
+        let prev = std::env::var_os("FOOTNOTE_BIN");
+        unsafe { std::env::remove_var("FOOTNOTE_BIN") };
+        let cached_first = engine();
+        let cached_second = engine();
+        assert_eq!(cached_first, cached_second);
+
+        let custom = root.0.join("custom-footnote.exe");
+        unsafe { std::env::set_var("FOOTNOTE_BIN", &custom) };
+        assert_eq!(engine(), custom);
+
+        match prev {
+            Some(v) => unsafe { std::env::set_var("FOOTNOTE_BIN", v) },
+            None => unsafe { std::env::remove_var("FOOTNOTE_BIN") },
+        }
+    }
+
+    #[test]
+    fn resolve_memory_settings_reads_config_and_enforces_policy_without_status_spawn() {
+        let root = TempTestDir::new("mem-settings");
+        let state = root.0.join("state");
+        let policy = root.0.join("policy.json");
+        std::fs::create_dir_all(&state).unwrap();
+
+        // Default: enabled = true, db = <state>/memory.db.
+        assert_eq!(
+            resolve_memory_settings_from(&state, Some(&policy)).unwrap(),
+            (true, state.join("memory.db"))
+        );
+
+        // Configured personal/encrypted DB path in memory.json.
+        let personal_db = root.0.join("personal").join("memory.db");
+        std::fs::write(
+            state.join("memory.json"),
+            serde_json::json!({"enabled": true, "db": personal_db.to_string_lossy()}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_memory_settings_from(&state, Some(&policy)).unwrap(),
+            (true, personal_db.clone())
+        );
+
+        // Policy disabling memory.enabled wins over user memory.json.
+        std::fs::write(
+            &policy,
+            serde_json::json!({
+                "options": {
+                    "memory.enabled": {"value": false, "reason": "policy"}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_memory_settings_from(&state, Some(&policy)).unwrap(),
+            (false, personal_db)
+        );
+
+        // Disabled memory stops remember_memory_with before spawning the engine.
+        let (payload, project) =
+            build_remember_payload("Fact to save", "alpha", "fact", &[], "2026-11-27").unwrap();
+        let err = remember_memory_with(
+            &payload,
+            project.as_deref(),
+            std::path::Path::new("nonexistent-footnote-bin"),
+            &state,
+            Some(&policy),
+        )
+        .unwrap_err();
+        assert!(err.contains("switched off"), "{err}");
+    }
+
+    #[test]
+    fn remember_memory_invokes_engine_directly_without_spawning_status() {
+        let root = TempTestDir::new("remember-direct");
+        let state = root.0.join("state");
+        let policy = root.0.join("policy.json");
+        let args_log = root.0.join("args.log");
+        let stdin_log = root.0.join("stdin.log");
+        let custom_db = root.0.join("encrypted").join("memory.db");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            state.join("memory.json"),
+            serde_json::json!({"enabled": true, "db": custom_db.to_string_lossy()}).to_string(),
+        )
+        .unwrap();
+
+        #[cfg(windows)]
+        let stub = {
+            let p = root.0.join("stub-footnote.cmd");
+            let body = format!(
+                "@echo off\r\nif \"%1\"==\"status\" exit /b 99\r\necho %* > \"{}\"\r\nfindstr \".*\" > \"{}\"\r\necho {{\"stored\":[{{\"id\":7}}]}}\r\n",
+                args_log.display(),
+                stdin_log.display(),
+            );
+            std::fs::write(&p, body).unwrap();
+            p
+        };
+        #[cfg(not(windows))]
+        let stub = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = root.0.join("stub-footnote.sh");
+            let body = format!(
+                "#!/bin/sh\nif [ \"$1\" = \"status\" ]; then exit 99; fi\nprintf '%s\n' \"$*\" > '{}'\ncat > '{}'\nprintf '{{\"stored\":[{{\"id\":7}}]}}\\n'\n",
+                args_log.display(),
+                stdin_log.display(),
+            );
+            std::fs::write(&p, body).unwrap();
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+            p
+        };
+
+        let (payload, project) = build_remember_payload(
+            "Direct remember skips status probes",
+            "alpha",
+            "fact",
+            &["perf".into()],
+            "2026-11-27",
+        )
+        .unwrap();
+        let out = remember_memory_with(&payload, project.as_deref(), &stub, &state, Some(&policy))
+            .unwrap();
+        assert_eq!(out["stored"][0]["id"], 7);
+
+        let recorded_args = std::fs::read_to_string(&args_log).unwrap();
+        assert!(!recorded_args.contains("status"), "{recorded_args}");
+        assert!(recorded_args.contains("--db"), "{recorded_args}");
+        assert!(
+            recorded_args.contains(&*custom_db.to_string_lossy()),
+            "{recorded_args}"
+        );
+        assert!(recorded_args.contains("remember"), "{recorded_args}");
+        assert!(recorded_args.contains("--project alpha"), "{recorded_args}");
+
+        let recorded_stdin = std::fs::read_to_string(&stdin_log).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(recorded_stdin.trim()).unwrap();
+        assert_eq!(parsed[0]["scope"], "alpha");
+        assert_eq!(parsed[0]["text"], "Direct remember skips status probes");
+    }
+
+    #[test]
+    fn pending_reveal_tokens_and_redock_dedup_rules_prevent_flashes_and_stale_timers() {
+        assert!(
+            (250..=300).contains(&READY_FALLBACK_TIMEOUT.as_millis()),
+            "fallback timer should be ~250-300ms: {:?}",
+            READY_FALLBACK_TIMEOUT
+        );
+
+        let mut pending = std::collections::HashMap::new();
+        register_pending_reveal_in(&mut pending, "palette", 10, None);
+        // Stale timer from an older window generation must not reveal the newer window.
+        assert_eq!(
+            take_pending_reveal_in(&mut pending, "palette", Some(9)),
+            None
+        );
+        assert!(pending.contains_key("palette"));
+
+        // Explicit `report_ready` consumes the entry regardless of token; later fallback timer is a no-op.
+        let taken = take_pending_reveal_in(&mut pending, "palette", None).unwrap();
+        assert_eq!(taken.token, 10);
+        assert_eq!(
+            take_pending_reveal_in(&mut pending, "palette", Some(10)),
+            None
+        );
+
+        // `dock_mini` dedup: unchanged size skips redundant re-docking; changed or newly measured size re-docks.
+        assert!(!should_redock_after_show(
+            Some((380, 248)),
+            Some((380, 248))
+        ));
+        assert!(should_redock_after_show(Some((380, 248)), Some((475, 310))));
+        assert!(should_redock_after_show(None, Some((380, 248))));
+        assert!(!should_redock_after_show(Some((380, 248)), None));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_program_data_resolves_to_existing_directory() {
+        let dir = super::windows_program_data().expect("ProgramData path");
+        assert!(
+            dir.is_dir(),
+            "{} must be an existing directory",
+            dir.display()
+        );
     }
 }
