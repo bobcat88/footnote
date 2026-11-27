@@ -1824,3 +1824,187 @@ mod tests {
         ));
     }
 }
+
+#[test]
+fn code_refactor_cli_plans_validates_preconditions_rolls_back_and_applies_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let repo = dir.path().join("crate_demo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"cli_refactor_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    let orig_util = "pub fn helper() -> u32 { 21 }\n";
+    let orig_extra = "pub fn extra_val() -> u32 { 21 }\n";
+    let orig_lib = concat!(
+        "pub mod util;\n",
+        "pub mod extra;\n",
+        "use crate::util::helper;\n",
+        "pub fn run() -> u32 { helper() + crate::extra::extra_val() }\n",
+    );
+    let orig_main = "fn main() { println!(\"{}\", cli_refactor_demo::run()); }\n";
+    fs::write(repo.join("src/util.rs"), orig_util).unwrap();
+    fs::write(repo.join("src/extra.rs"), orig_extra).unwrap();
+    fs::write(repo.join("src/lib.rs"), orig_lib).unwrap();
+    fs::write(repo.join("src/main.rs"), orig_main).unwrap();
+
+    let root = repo.to_str().unwrap();
+    let idx = footnote(&state, &["code-index", root]);
+    assert_eq!(idx["files"], 4, "{idx}");
+
+    // 1. Dry-run `--out` writes plan JSON cleanly without altering workspace files.
+    let plan_file = dir.path().join("rename_plan.json");
+    let dry = footnote(
+        &state,
+        &[
+            "code-refactor",
+            "--rename",
+            "helper",
+            "--to",
+            "compute_half",
+            "--root",
+            root,
+            "--dry-run",
+            "--out",
+            plan_file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(dry["safe"], true, "{dry}");
+    assert!(plan_file.is_file());
+    assert_eq!(
+        fs::read_to_string(repo.join("src/util.rs")).unwrap(),
+        orig_util
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("src/lib.rs")).unwrap(),
+        orig_lib
+    );
+
+    // 2. Stale SHA-256 causes `--plan ... --apply` to fail with zero disk changes.
+    let mut stale_json: Value =
+        serde_json::from_str(&fs::read_to_string(&plan_file).unwrap()).unwrap();
+    stale_json["files"][0]["sha256"] = json!("0".repeat(64));
+    let stale_plan = dir.path().join("stale_plan.json");
+    fs::write(
+        &stale_plan,
+        serde_json::to_string_pretty(&stale_json).unwrap(),
+    )
+    .unwrap();
+    let stale_out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .args([
+            "code-refactor",
+            "--plan",
+            stale_plan.to_str().unwrap(),
+            "--apply",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !stale_out.status.success(),
+        "stale plan apply must fail: {}",
+        String::from_utf8_lossy(&stale_out.stdout)
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("src/util.rs")).unwrap(),
+        orig_util
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("src/lib.rs")).unwrap(),
+        orig_lib
+    );
+
+    // 3. Apply valid saved plan via stdin `--plan - --apply`, then verify DB update + `cargo check`.
+    let plan_bytes = fs::read(&plan_file).unwrap();
+    let applied_out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .args(["code-refactor", "--plan", "-", "--apply"])
+        .write_stdin(plan_bytes)
+        .output()
+        .unwrap();
+    assert!(
+        applied_out.status.success(),
+        "apply failed: {}",
+        String::from_utf8_lossy(&applied_out.stderr)
+    );
+    let applied: Value = serde_json::from_slice(&applied_out.stdout).unwrap();
+    assert_eq!(applied["ok"], true);
+    assert_eq!(applied["reindexed"], true);
+
+    let lookup_new = footnote(&state, &["code", "compute_half", "--root", root]);
+    assert!(
+        !lookup_new["symbols"].as_array().unwrap().is_empty(),
+        "re-indexed graph should find compute_half: {lookup_new}"
+    );
+
+    let check_rename = Command::new("cargo")
+        .args(["check", "--offline"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        check_rename.status.success(),
+        "cargo check failed after CLI rename:\n{}",
+        String::from_utf8_lossy(&check_rename.stderr)
+    );
+
+    // 4. Direct CLI `--move` + `--apply`, followed by `--dissolve` + `--apply`, both green in `cargo check`.
+    let moved = footnote(
+        &state,
+        &[
+            "code-refactor",
+            "--move",
+            "src/util.rs",
+            "--to",
+            "src/math/calc.rs",
+            "--root",
+            root,
+            "--apply",
+        ],
+    );
+    assert_eq!(moved["ok"], true, "{moved}");
+    assert!(!repo.join("src/util.rs").exists());
+    assert!(repo.join("src/math/calc.rs").is_file());
+    assert!(repo.join("src/math/mod.rs").is_file());
+
+    let check_move = Command::new("cargo")
+        .args(["check", "--offline"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        check_move.status.success(),
+        "cargo check failed after CLI move:\n{}",
+        String::from_utf8_lossy(&check_move.stderr)
+    );
+
+    let dissolved = footnote(
+        &state,
+        &[
+            "code-refactor",
+            "--dissolve",
+            "src/extra.rs",
+            "--to",
+            "src/lib.rs",
+            "--root",
+            root,
+            "--apply",
+        ],
+    );
+    assert_eq!(dissolved["ok"], true, "{dissolved}");
+    assert!(!repo.join("src/extra.rs").exists());
+
+    let check_dissolve = Command::new("cargo")
+        .args(["check", "--offline"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        check_dissolve.status.success(),
+        "cargo check failed after CLI dissolve:\n{}",
+        String::from_utf8_lossy(&check_dissolve.stderr)
+    );
+}

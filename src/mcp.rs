@@ -1353,13 +1353,19 @@ fn dispatch(
                     "io",
                     "stack",
                     "frame",
+                    "refactor",
                 ],
                 "symbol",
             )?;
             let target = optional_text(args, "target", 300)?;
+            let to = optional_text(args, "to", 300)?;
+            let kind_arg = optional_text(args, "kind", 32)?;
             let base = base_ref_arg(args)?;
             if op != "impact" && base.is_some() {
                 bail!("`base` is only supported for op=impact");
+            }
+            if op != "refactor" && (to.is_some() || kind_arg.is_some()) {
+                bail!("`to` and `kind` are only supported for op=refactor");
             }
             let need = |what: &str| {
                 target
@@ -1464,6 +1470,24 @@ fn dispatch(
                         }
                     }
                 }
+                // Read-only atomic refactor planner (#53): returns deterministic plan + conflicts; never writes files.
+                "refactor" => {
+                    let raw_target = need("a target symbol or repo-relative source path")?;
+                    let new_target = to
+                        .as_deref()
+                        .context("op=refactor needs `to` (new symbol name or destination path)")?;
+                    let (refactor_kind, clean_target) =
+                        parse_mcp_refactor_kind(kind_arg.as_deref(), raw_target)?;
+                    let db = app::code_db(&root).ok().filter(|p| p.is_file());
+                    let plan = footnote_code::plan_refactor(
+                        db.as_deref(),
+                        &root,
+                        refactor_kind,
+                        clean_target,
+                        new_target,
+                    )?;
+                    Ok(plan.to_json())
+                }
                 _ => {
                     let view = match (args["body"] == true, args["targeted"] == true) {
                         (true, true) => bail!("use only one of `body` and `targeted`"),
@@ -1554,6 +1578,34 @@ fn find_tool(args: &Value) -> Result<Value> {
         }
     };
     crate::find::find_local(query, limit)
+}
+
+/// Resolve refactor kind and strip optional `rename:` / `move:` / `dissolve:` prefix on `target` (#53).
+#[cfg(feature = "code")]
+fn parse_mcp_refactor_kind<'a>(
+    kind_arg: Option<&str>,
+    raw_target: &'a str,
+) -> Result<(footnote_code::RefactorKind, &'a str)> {
+    use footnote_code::RefactorKind;
+    let (prefix_kind, stripped) = if let Some(rest) = raw_target.strip_prefix("move:") {
+        (Some(RefactorKind::Move), rest.trim())
+    } else if let Some(rest) = raw_target.strip_prefix("dissolve:") {
+        (Some(RefactorKind::Dissolve), rest.trim())
+    } else if let Some(rest) = raw_target.strip_prefix("rename:") {
+        (Some(RefactorKind::Rename), rest.trim())
+    } else {
+        (None, raw_target)
+    };
+    let explicit_kind = kind_arg.map(RefactorKind::parse).transpose()?;
+    match (explicit_kind, prefix_kind) {
+        (Some(e), Some(p)) if e != p => bail!(
+            "`kind={}` disagrees with prefix in target `{raw_target}`",
+            e.as_str()
+        ),
+        (Some(e), _) => Ok((e, stripped)),
+        (None, Some(p)) => Ok((p, stripped)),
+        (None, None) => Ok((RefactorKind::Rename, stripped)),
+    }
 }
 
 /// Whether `root` is a project recorded by the memory hook (`<state>/projects/*.json`), has an indexed code graph
@@ -3452,17 +3504,19 @@ fn tool_definitions() -> Value {
     if let Some(list) = tools.as_array_mut() {
         list.push(json!({
             "name": "footnote_code",
-            "description": "Read-only code graph. op: read (symbol body+callers+callees+related, large-file outline, or path:a-b), symbol, impact (symbol or git diff when target omitted/\"diff\"), outline, unresolved, map (blocks), io (files/config/env/tables/routes), stack, frame.",
+            "description": "Read-only code graph. op: read, symbol, impact, outline, unresolved, map, io, stack, frame, refactor (read-only plan only; needs target+to).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "op": {"type": "string", "enum": ["symbol", "read", "impact", "outline", "unresolved", "map", "io", "stack", "frame"], "default": "symbol"},
-                    "target": {"type": "string", "description": "Symbol, file, path:a-b slice, block, or \"diff\" for op=impact."},
-                    "base": {"type": "string", "description": "Git base ref/range for op=impact diff (default working tree vs HEAD)."},
-                    "body": {"type": "boolean", "description": "Include guarded def source (<=150 lines)."},
-                    "targeted": {"type": "boolean", "description": "Definition previews and cross-file links for op=symbol. Separate from body."},
+                    "op": {"type": "string", "enum": ["symbol", "read", "impact", "outline", "unresolved", "map", "io", "stack", "frame", "refactor"], "default": "symbol"},
+                    "target": {"type": "string", "description": "Symbol, path[:a-b], \"diff\", or refactor source (move:/dissolve: prefix ok)."},
+                    "to": {"type": "string", "description": "New name or path (op=refactor)."},
+                    "kind": {"type": "string", "enum": ["rename", "move", "dissolve"]},
+                    "base": {"type": "string", "description": "Git base ref/range (op=impact)."},
+                    "body": {"type": "boolean", "description": "Include def source (<=150 lines)."},
+                    "targeted": {"type": "boolean", "description": "Def previews for op=symbol."},
                     "depth": {"type": "integer", "description": "map 1-5, impact 1-6"},
-                    "root": {"type": "string", "description": "Project folder (default cwd)."},
+                    "root": {"type": "string", "description": "Project folder."},
                     "limit": {"type": "integer", "default": 30}
                 }
             }

@@ -5,6 +5,7 @@ mod bridges;
 pub mod deep;
 pub mod io_map;
 pub mod read;
+pub mod refactor;
 pub mod scip;
 mod ts;
 pub use io_map::{DEFAULT_IO_LIMIT, IoMapOptions, MAX_IO_FILES, MAX_IO_LIMIT, io_map};
@@ -15,6 +16,10 @@ pub use read::{
     PreEditTracker, ReadOptions, ReadTarget, TaskMetrics, compare_paired, estimate_tokens,
     graph_read, lookup_with_stats, normalize_rel_path, outline_bounded, parse_read_target,
     parse_symbol_query, safe_read_source, slice_guarded_text,
+};
+pub use refactor::{
+    ApplyReport, FileAction, FilePlan, REFACTOR_PLAN_VERSION, RefactorConflict, RefactorKind,
+    RefactorPlan, TextEdit, apply_plan, plan_refactor,
 };
 pub use ts::{import_counts, imports};
 
