@@ -598,18 +598,64 @@ pub fn take(state: &Path, project: &str, session: &str, via: &str) -> Option<Str
     })
 }
 
+fn parse_porcelain_v2(output: &str) -> (usize, Option<u64>) {
+    let mut uncommitted = 0usize;
+    let mut unpushed = None;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("# ") {
+            if let Some(ab) = rest.strip_prefix("branch.ab ") {
+                for tok in ab.split_whitespace() {
+                    if let Some(ahead) = tok.strip_prefix('+') {
+                        unpushed = ahead.parse::<u64>().ok();
+                    }
+                }
+            }
+        } else {
+            uncommitted += 1;
+        }
+    }
+    (uncommitted, unpushed)
+}
+
 /// Files changed but not committed (null when `status` is skipped: the repository defines its own filter driver), and commits
 /// not pushed (null without an upstream branch); null outside a repository.
 fn git_state(root: &str) -> Value {
-    let top = crate::hook::git(root, &["rev-parse", "--show-toplevel"]);
-    if top.is_empty() {
-        return Value::Null;
+    let has_filter = match crate::hook::check_repo(root) {
+        crate::hook::RepoCheck::Absent => return Value::Null,
+        crate::hook::RepoCheck::Trusted { has_repo_filter } => has_repo_filter,
+        crate::hook::RepoCheck::AskGit => {
+            if crate::hook::git(root, &["rev-parse", "--show-toplevel"]).is_empty() {
+                return Value::Null;
+            }
+            crate::hook::git_has_untrusted_filter(root)
+        }
+    };
+    if has_filter {
+        let unpushed = crate::hook::git(root, &["rev-list", "--count", "@{u}..HEAD"])
+            .parse::<u64>()
+            .ok();
+        return json!({"uncommitted": Value::Null, "unpushed": unpushed});
     }
-    let uncommitted =
-        crate::hook::git_status(root).map(|s| s.lines().filter(|l| !l.trim().is_empty()).count());
-    let unpushed = crate::hook::git(root, &["rev-list", "--count", "@{u}..HEAD"])
-        .parse::<u64>()
-        .ok();
+    let status_out = crate::hook::git(
+        root,
+        &[
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--ignore-submodules=all",
+        ],
+    );
+    if status_out.is_empty() {
+        let unpushed = crate::hook::git(root, &["rev-list", "--count", "@{u}..HEAD"])
+            .parse::<u64>()
+            .ok();
+        return json!({"uncommitted": Value::Null, "unpushed": unpushed});
+    }
+    let (uncommitted, unpushed) = parse_porcelain_v2(&status_out);
     json!({"uncommitted": uncommitted, "unpushed": unpushed})
 }
 
@@ -900,5 +946,95 @@ mod tests {
             "codex temp output file leaked on error: {}",
             path.display()
         );
+    }
+
+    #[test]
+    fn parse_porcelain_v2_counts_dirty_entries_and_ahead_commits() {
+        let with_upstream = "# branch.oid 0123456789abcdef0123456789abcdef01234567\n\
+# branch.head main\n\
+# branch.upstream origin/main\n\
+# branch.ab +3 -1\n\
+1 .M N... 100644 100644 100644 aaa bbb src/lib.rs\n\
+? untracked.txt\n";
+        assert_eq!(super::parse_porcelain_v2(with_upstream), (2, Some(3)));
+
+        let clean_no_upstream = "# branch.oid (initial)\n# branch.head main\n";
+        assert_eq!(super::parse_porcelain_v2(clean_no_upstream), (0, None));
+
+        let with_crlf = "# branch.head main\r\n# branch.ab +0 -2\r\n? x.txt\r\n";
+        assert_eq!(super::parse_porcelain_v2(with_crlf), (1, Some(0)));
+    }
+
+    #[test]
+    fn git_state_uses_single_status_for_uncommitted_and_unpushed_and_respects_filter_drivers() {
+        use std::process::{Command, Stdio};
+
+        let t = tempfile::tempdir().unwrap();
+        assert!(super::git_state(t.path().to_str().unwrap()).is_null());
+
+        let bare = t.path().join("remote.git");
+        let repo = t.path().join("repo");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let run_in = |dir: &std::path::Path, args: &[&str]| {
+            let ok = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .current_dir(dir)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        run_in(&bare, &["init", "--bare", "-q"]);
+        run_in(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        run_in(&repo, &["add", "a.txt"]);
+        run_in(&repo, &["commit", "-qm", "init"]);
+        let root_str = repo.to_str().unwrap();
+
+        // Clean repo with no upstream yet: uncommitted=0, unpushed=null.
+        let s0 = super::git_state(root_str);
+        assert_eq!(s0["uncommitted"], 0, "{s0}");
+        assert!(s0["unpushed"].is_null(), "{s0}");
+
+        // Push initial commit so upstream exists, then add an unpushed commit and an untracked file.
+        run_in(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        run_in(&repo, &["push", "-qu", "origin", "HEAD"]);
+        std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+        run_in(&repo, &["commit", "-qam", "second"]);
+        std::fs::write(repo.join("dirty.txt"), "dirty\n").unwrap();
+        let s1 = super::git_state(root_str);
+        assert_eq!(s1["uncommitted"], 1, "{s1}");
+        assert_eq!(s1["unpushed"], 1, "{s1}");
+
+        // Repo-local `[filter ...]` blocks `git status` without spawning `git config` while preserving `unpushed`.
+        let cfg_path = repo.join(".git/config");
+        let base_cfg = std::fs::read_to_string(&cfg_path).unwrap();
+        std::fs::write(
+            &cfg_path,
+            format!("{base_cfg}[filter \"evil\"]\n\tclean = cat\n"),
+        )
+        .unwrap();
+        let s2 = super::git_state(root_str);
+        assert!(s2["uncommitted"].is_null(), "{s2}");
+        assert_eq!(s2["unpushed"], 1, "{s2}");
+
+        // Included config (`[include]`) forces `AskGit`, where `git_has_untrusted_filter` catches hidden filters too.
+        std::fs::write(
+            repo.join(".git/extra.cfg"),
+            "[filter \"inc\"]\n\tclean = cat\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &cfg_path,
+            format!("{base_cfg}[include]\n\tpath = extra.cfg\n"),
+        )
+        .unwrap();
+        let s3 = super::git_state(root_str);
+        assert!(s3["uncommitted"].is_null(), "{s3}");
+        assert_eq!(s3["unpushed"], 1, "{s3}");
     }
 }

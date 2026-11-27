@@ -370,6 +370,11 @@ struct FileState {
     /// Bytes read so far (whole lines only), and a hash of the first bytes to notice a rewritten file.
     offset: u64,
     head: String,
+    /// Last observed file modification timestamp (split into seconds and sub-second nanoseconds for JSON).
+    #[serde(default)]
+    mtime_secs: Option<i64>,
+    #[serde(default)]
+    mtime_ns: Option<u32>,
     /// Codex: the model of the current turn. Claude Code: the last request ids, as one request is written several times.
     model: String,
     recent: VecDeque<String>,
@@ -618,14 +623,50 @@ fn codex_limits(line: &[u8], st: &mut FileState) -> Option<()> {
 
 type Parse = fn(&[u8], &mut FileState) -> Option<(String, String, Tokens)>;
 
-/// Read what is new in one file. Returns the bytes read.
-fn read_file(path: &Path, agent: &str, parse: Parse, st: &mut FileState) -> Result<u64> {
+fn file_mtime(meta: &std::fs::Metadata) -> Option<(i64, u32)> {
+    let t = meta.modified().ok()?;
+    match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs())
+            .ok()
+            .map(|s| (s, d.subsec_nanos())),
+        Err(e) => {
+            let d = e.duration();
+            let secs = i64::try_from(d.as_secs()).ok()?;
+            if d.subsec_nanos() == 0 {
+                Some((-secs, 0))
+            } else {
+                Some((-secs - 1, 1_000_000_000 - d.subsec_nanos()))
+            }
+        }
+    }
+}
+
+/// Read what is new in one file. Returns `(bytes_read, state_changed)`, skipping `File::open`
+/// and `head_hash` when `len == st.offset` and `mtime` matches the cached stamp.
+fn read_file_delta(
+    path: &Path,
+    agent: &str,
+    parse: Parse,
+    st: &mut FileState,
+) -> Result<(u64, bool)> {
+    let meta = std::fs::metadata(path)?;
+    let len = meta.len();
+    let mtime = file_mtime(&meta);
+    let stored_mtime = st.mtime_secs.zip(st.mtime_ns);
+    if len == st.offset && mtime.is_some() && mtime == stored_mtime {
+        return Ok((0, false));
+    }
     let mut f = std::fs::File::open(path)?;
-    let len = f.metadata()?.len();
+    let mut changed = false;
     if path.extension().is_some_and(|x| x == "zstd") {
         // Compressed sessions cannot be read from where the last run stopped: a changed file is counted again in full.
         if len == st.offset && st.offset > 0 && head_hash(&mut f, st.offset)? == st.head {
-            return Ok(0);
+            if stored_mtime != mtime {
+                st.mtime_secs = mtime.map(|m| m.0);
+                st.mtime_ns = mtime.map(|m| m.1);
+                changed = true;
+            }
+            return Ok((0, changed));
         }
         *st = FileState::default();
         f.seek(SeekFrom::Start(0))?;
@@ -640,13 +681,21 @@ fn read_file(path: &Path, agent: &str, parse: Parse, st: &mut FileState) -> Resu
         }
         st.offset = len;
         st.head = head_hash(&mut f, len)?;
-        return Ok(len);
+        st.mtime_secs = mtime.map(|m| m.0);
+        st.mtime_ns = mtime.map(|m| m.1);
+        return Ok((len, true));
     }
     if len < st.offset || (st.offset > 0 && head_hash(&mut f, st.offset)? != st.head) {
         *st = FileState::default(); // rewritten or cut: start over
+        changed = true;
     }
     if len == st.offset {
-        return Ok(0);
+        if stored_mtime != mtime {
+            st.mtime_secs = mtime.map(|m| m.0);
+            st.mtime_ns = mtime.map(|m| m.1);
+            changed = true;
+        }
+        return Ok((0, changed));
     }
     f.seek(SeekFrom::Start(st.offset))?;
     let mut buf = Vec::with_capacity((len - st.offset) as usize);
@@ -664,7 +713,13 @@ fn read_file(path: &Path, agent: &str, parse: Parse, st: &mut FileState) -> Resu
     if st.offset > 0 {
         st.head = head_hash(&mut f, st.offset)?; // over the same first bytes the next run compares
     }
-    Ok(whole as u64)
+    st.mtime_secs = mtime.map(|m| m.0);
+    st.mtime_ns = mtime.map(|m| m.1);
+    Ok((whole as u64, true))
+}
+
+fn read_file(path: &Path, agent: &str, parse: Parse, st: &mut FileState) -> Result<u64> {
+    read_file_delta(path, agent, parse, st).map(|(bytes, _)| bytes)
 }
 
 /// Price one session file (#223), Claude Code, Codex, DeepSeek Harness, or Antigravity, found by which reader recognises it:
@@ -803,6 +858,15 @@ fn sources() -> Vec<(&'static str, PathBuf, Parse)> {
 }
 
 pub fn usage(days: u16) -> Result<Value> {
+    let state = crate::state::state_dir()?;
+    usage_with_sources(&state, &sources(), days).map(|(v, _)| v)
+}
+
+fn usage_with_sources(
+    state: &Path,
+    source_list: &[(&'static str, PathBuf, Parse)],
+    days: u16,
+) -> Result<(Value, bool)> {
     let started = std::time::Instant::now();
     let litellm = load_litellm_cache();
     let litellm_synced_at = litellm.as_ref().map(|c| c.synced_at.clone());
@@ -816,11 +880,12 @@ pub fn usage(days: u16) -> Result<Value> {
         (None, Some(b)) => format!("{PRICES}+bundled:{b}"),
         (None, None) => PRICES.to_string(),
     };
-    let path = crate::state::state_dir()?.join("usage").join("index.json");
+    let path = state.join("usage").join("index.json");
     let mut index: Index = std::fs::read(&path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
+    let rebuilt = !path.exists() || index.prices != price_version || index.format != FORMAT;
     if index.prices != price_version || index.format != FORMAT {
         index = Index {
             prices: price_version,
@@ -828,23 +893,90 @@ pub fn usage(days: u16) -> Result<Value> {
             ..Default::default()
         };
     }
-    let (mut files, mut new_bytes) = (0, 0);
-    let mut live = std::collections::BTreeSet::new();
-    for (agent, dir, parse) in sources() {
-        for file in sessions(agent, &dir) {
+
+    let mut seen_keys = std::collections::BTreeSet::new();
+    let mut work: Vec<(String, &'static str, PathBuf, Parse, Option<FileState>)> = Vec::new();
+    for &(agent, ref dir, parse) in source_list {
+        for file in sessions(agent, dir) {
             let key = file.to_string_lossy().into_owned();
-            let st = index.files.entry(key.clone()).or_default();
-            match read_file(&file, agent, parse, st) {
-                Ok(n) => new_bytes += n,
-                Err(_) => continue, // unreadable now (locked, permissions): keep what was counted, try next run
+            if seen_keys.insert(key.clone()) {
+                let existing = index.files.remove(&key);
+                work.push((key, agent, file, parse, existing));
             }
-            files += 1;
-            live.insert(key);
         }
     }
-    // shortcut: a deleted session file drops out of the totals; keep its counts instead if people prune transcripts.
-    index.files.retain(|k, _| live.contains(k));
-    write_json_atomic(&path, &serde_json::to_vec(&index)?)?;
+    // Any entry left in `index.files` was removed on disk.
+    let mut removed = index.files.len();
+    index.files.clear();
+
+    let (mut files, mut new_bytes, mut any_state_changed) = (0usize, 0u64, false);
+    if !work.is_empty() {
+        let workers = std::thread::available_parallelism()
+            .map_or(4, |n| n.get().clamp(2, 8))
+            .min(work.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        type UsageSlot =
+            std::sync::Mutex<Option<std::result::Result<(String, FileState, u64, bool), bool>>>;
+        let slots: Vec<UsageSlot> = (0..work.len())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    loop {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= work.len() {
+                            break;
+                        }
+                        let (ref key, agent, ref file, parse, ref existing) = work[idx];
+                        let is_new = existing.is_none();
+                        let mut st = existing
+                            .as_ref()
+                            .map(|prev| FileState {
+                                offset: prev.offset,
+                                head: prev.head.clone(),
+                                mtime_secs: prev.mtime_secs,
+                                mtime_ns: prev.mtime_ns,
+                                model: prev.model.clone(),
+                                recent: prev.recent.clone(),
+                                rows: prev.rows.clone(),
+                                limits: prev.limits.clone(),
+                            })
+                            .unwrap_or_default();
+                        let outcome = match read_file_delta(file, agent, parse, &mut st) {
+                            Ok((bytes, changed)) => Ok((key.clone(), st, bytes, changed || is_new)),
+                            Err(_) => Err(!is_new),
+                        };
+                        if let Ok(mut slot) = slots[idx].lock() {
+                            *slot = Some(outcome);
+                        }
+                    }
+                });
+            }
+        });
+        for slot in slots {
+            match slot.into_inner().ok().flatten() {
+                Some(Ok((key, st, bytes, changed))) => {
+                    new_bytes += bytes;
+                    any_state_changed |= changed;
+                    files += 1;
+                    index.files.insert(key, st);
+                }
+                Some(Err(had_prior)) => {
+                    // unreadable now (locked, permissions): drop from live set
+                    if had_prior {
+                        removed += 1;
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    let dirty = rebuilt || new_bytes > 0 || any_state_changed || removed > 0;
+    if dirty {
+        write_json_atomic(&path, &serde_json::to_vec(&index)?)?;
+    }
 
     let first = (time::OffsetDateTime::now_utc().date()
         - time::Duration::days(i64::from(days) - 1))
@@ -904,7 +1036,7 @@ pub fn usage(days: u16) -> Result<Value> {
         .filter(|(_, t)| t.unpriced_requests > 0)
         .map(|((_, _, m), _)| m.as_str())
         .collect();
-    Ok(json!({
+    let payload = json!({
         "days": days,
         "agents_not_measured": [
             "grok: keeps no token counts on this computer (only a general log)"
@@ -925,9 +1057,10 @@ pub fn usage(days: u16) -> Result<Value> {
         "by_model": list(&by[2], "model"),
         "unpriced_models": unpriced,
         "limits": limits(&index, time::OffsetDateTime::now_utc().unix_timestamp()),
-        "measured_savings": measured_savings(&first),
+        "measured_savings": measured_savings_in(state, &first),
         "read": {"files": files, "new_bytes": new_bytes, "ms": started.elapsed().as_millis()},
-    }))
+    });
+    Ok((payload, dirty))
 }
 
 /// The newest limit per agent and window across all files, for windows that have not reset yet (a past reset means the
@@ -953,15 +1086,11 @@ fn limits(index: &Index, now: i64) -> Value {
            "note": "from the agents' session files only: Codex writes the share used on every turn; Claude Code writes a limit only when one is hit (100 %), so it shows here only until that limit resets; times in Unix seconds"})
 }
 
-/// Savings measured directly where Footnote filtered shell output (`footnote run`) or trimmed MCP search results,
-/// read from `<state>/usage/lean.jsonl` (+ `.old`). Never shells out to external tools (#351).
-fn measured_savings(first: &str) -> Value {
+fn measured_savings_in(state: &Path, first: &str) -> Value {
     let not_measured = json!([
         "behaviour skills: a saving exists only against a benchmark without them, so it is an estimate, not shown here"
     ]);
-    let ledger = crate::state::state_dir()
-        .map(|s| lean_ledger(&s, first))
-        .unwrap_or_else(|_| lean_ledger_from_lines(&[], first));
+    let ledger = lean_ledger(state, first);
     json!({
         "source": "Footnote Lean (usage/lean.jsonl: shell output filters and trimmed search results)",
         "note": "bytes measured directly before and after filtering; tokens estimated as bytes / 4; not priced, because trimmed output would also have been re-read at cache rates on later turns",
@@ -2046,5 +2175,97 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["litellm_prices.json".to_string()]);
+    }
+
+    #[test]
+    fn read_file_skips_head_hash_when_mtime_and_size_match_and_detects_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("session.jsonl");
+        let line1 = "{\"type\":\"assistant/message\",\"time\":1792964444792,\"data\":{\"message\":{\"source\":{\"model\":\"deepseek-flash\"}},\"usage\":{\"cacheReadTokens\":0,\"cacheWriteTokens\":0,\"inputTokens\":10,\"outputTokens\":5,\"totalTokens\":15}}}\n";
+        std::fs::write(&file, line1).unwrap();
+
+        let mut st = FileState::default();
+        let (bytes1, changed1) =
+            read_file_delta(&file, "deepseek-harness", dsh_line, &mut st).unwrap();
+        assert_eq!(bytes1, line1.len() as u64);
+        assert!(changed1);
+        assert!(st.mtime_secs.is_some());
+
+        // Mutate `st.head` without changing the file's mtime/len: if `head_hash` ran, it would detect
+        // a mismatch, reset `st`, and re-read `line1`. Because mtime+len match, `read_file_delta` skips opening.
+        let saved_head = st.head.clone();
+        st.head = "deadbeef".into();
+        let (bytes2, changed2) =
+            read_file_delta(&file, "deepseek-harness", dsh_line, &mut st).unwrap();
+        assert_eq!((bytes2, changed2), (0, false));
+        assert_eq!(st.rows.values().map(|t| t.input).sum::<u64>(), 10);
+
+        // Appending a line changes `len` -> falls back to `head_hash` and reads only the delta.
+        st.head = saved_head;
+        let line2 = "{\"type\":\"assistant/message\",\"time\":1792964445792,\"data\":{\"message\":{\"source\":{\"model\":\"deepseek-flash\"}},\"usage\":{\"cacheReadTokens\":0,\"cacheWriteTokens\":0,\"inputTokens\":20,\"outputTokens\":5,\"totalTokens\":25}}}\n";
+        let mut combined = String::from(line1);
+        combined.push_str(line2);
+        std::fs::write(&file, &combined).unwrap();
+        let (bytes3, changed3) =
+            read_file_delta(&file, "deepseek-harness", dsh_line, &mut st).unwrap();
+        assert_eq!(bytes3, line2.len() as u64);
+        assert!(changed3);
+        assert_eq!(st.rows.values().map(|t| t.input).sum::<u64>(), 30);
+
+        // Rewriting the file header (with changed mtime/len or forced stale mtime) triggers `head_hash` reset.
+        st.mtime_secs = Some(0);
+        let rewritten = "{\"type\":\"assistant/message\",\"time\":1792964446792,\"data\":{\"message\":{\"source\":{\"model\":\"deepseek-flash\"}},\"usage\":{\"cacheReadTokens\":0,\"cacheWriteTokens\":0,\"inputTokens\":40,\"outputTokens\":5,\"totalTokens\":45}}}\n";
+        std::fs::write(&file, rewritten).unwrap();
+        let (bytes4, changed4) =
+            read_file_delta(&file, "deepseek-harness", dsh_line, &mut st).unwrap();
+        assert_eq!(bytes4, rewritten.len() as u64);
+        assert!(changed4);
+        assert_eq!(st.rows.values().map(|t| t.input).sum::<u64>(), 40);
+    }
+
+    #[test]
+    fn usage_with_sources_parallelizes_delta_reads_and_skips_rewriting_unchanged_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let sessions_dir = dir.path().join("dsh_sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+
+        let today = time::OffsetDateTime::now_utc().date().to_string();
+        let ts_ms = time::OffsetDateTime::now_utc().unix_timestamp() * 1000;
+        let line = format!(
+            "{{\"type\":\"assistant/message\",\"time\":{ts_ms},\"data\":{{\"message\":{{\"source\":{{\"model\":\"deepseek-flash\"}}}},\"usage\":{{\"cacheReadTokens\":0,\"cacheWriteTokens\":0,\"inputTokens\":100,\"outputTokens\":10,\"totalTokens\":110}}}}}}\n"
+        );
+        for i in 0..6 {
+            std::fs::write(sessions_dir.join(format!("s{i}.jsonl")), &line).unwrap();
+        }
+        let srcs = vec![("deepseek-harness", sessions_dir.clone(), dsh_line as Parse)];
+
+        // Cold run: reads all 6 files in parallel and writes `index.json`.
+        let (first, wrote1) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(wrote1);
+        assert_eq!(first["read"]["files"], 6);
+        assert_eq!(first["totals"]["input"], 600);
+        let index_path = state.join("usage/index.json");
+        assert!(index_path.is_file());
+        let first_bytes = std::fs::read(&index_path).unwrap();
+
+        // Warm no-op run: unchanged mtime+len skips opening files and `!dirty` skips rewriting `index.json`.
+        let (second, wrote2) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(
+            !wrote2,
+            "unchanged usage scan must skip rewriting index.json"
+        );
+        assert_eq!(second["read"]["files"], 6);
+        assert_eq!(second["read"]["new_bytes"], 0);
+        assert_eq!(second["totals"]["input"], 600);
+        assert_eq!(second["by_day"][0]["date"], today);
+        assert_eq!(std::fs::read(&index_path).unwrap(), first_bytes);
+
+        // Removing one session file sets `dirty` (`removed > 0`) and rewrites `index.json`.
+        std::fs::remove_file(sessions_dir.join("s5.jsonl")).unwrap();
+        let (third, wrote3) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(wrote3);
+        assert_eq!(third["read"]["files"], 5);
+        assert_eq!(third["totals"]["input"], 500);
     }
 }

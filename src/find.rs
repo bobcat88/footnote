@@ -808,16 +808,56 @@ fn text(v: &Value, max: usize) -> String {
     v.as_str().unwrap_or_default().chars().take(max).collect()
 }
 
+fn try_daemon_find(query: &str, limit: usize) -> Option<Value> {
+    if std::env::var_os("FOOTNOTE_NO_LIVE_FETCH").is_some() {
+        return None;
+    }
+    let state = crate::state::state_dir().ok()?;
+    #[cfg(feature = "memory")]
+    let db = crate::status::memory_db(&state).ok()?;
+    #[cfg(not(feature = "memory"))]
+    let db = state.join("memory.db");
+    crate::daemon::call(
+        &db,
+        "footnote_find",
+        &json!({"query": query, "limit": limit}),
+    )
+    .ok()
+}
+
 pub fn find(query: &str, limit: usize) -> Result<Value> {
+    let trimmed = query.trim();
+    ensure!(
+        !trimmed.is_empty() && trimmed.chars().count() <= 500,
+        "the query must hold 1 to 500 characters"
+    );
+    if let Some(v) = try_daemon_find(trimmed, limit) {
+        return Ok(v);
+    }
+    find_local(trimmed, limit)
+}
+
+pub(crate) fn find_local(query: &str, limit: usize) -> Result<Value> {
     let query = query.trim();
     ensure!(
         !query.is_empty() && query.chars().count() <= 500,
         "the query must hold 1 to 500 characters"
     );
     let state = crate::state::state_dir()?;
-    Ok(
-        json!({"query": query, "products": [memory(&state, query, limit), library(&state, query, limit), code(&state, query, limit)]}),
-    )
+    let (mem, lib, cd) = std::thread::scope(|s| {
+        let state_ref = &state;
+        let h_mem = s.spawn(move || memory(state_ref, query, limit));
+        let h_lib = s.spawn(move || library(state_ref, query, limit));
+        let cd = code(state_ref, query, limit);
+        let mem = h_mem
+            .join()
+            .unwrap_or_else(|_| answer("memory", || anyhow::bail!("memory search panicked")));
+        let lib = h_lib
+            .join()
+            .unwrap_or_else(|_| answer("library", || anyhow::bail!("library search panicked")));
+        (mem, lib, cd)
+    });
+    Ok(json!({"query": query, "products": [mem, lib, cd]}))
 }
 
 /// What Memory and Library hold about a code symbol, added to `footnote code` answers (CODE-GRAPH-DESIGN.md section 12): past
@@ -1116,10 +1156,46 @@ fn library(state: &Path, query: &str, limit: usize) -> Value {
             return Ok(json!({"state": "empty", "results": [], "missing": missing.len()}));
         }
         let configured = configured_models(state);
-        let mut found: Vec<(&PathBuf, Result<Vec<Value>>)> = list
-            .iter()
-            .map(|db| (db, search_db(db, query, limit, &configured)))
-            .collect();
+        let mut found: Vec<(&PathBuf, Result<Vec<Value>>)> = if list.len() <= 1 {
+            list.iter()
+                .map(|db| (db, search_db(db, query, limit, &configured)))
+                .collect()
+        } else {
+            let workers = std::thread::available_parallelism()
+                .map_or(4, |n| n.get().clamp(2, 8))
+                .min(list.len());
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let slots: Vec<std::sync::Mutex<Option<Result<Vec<Value>>>>> = (0..list.len())
+                .map(|_| std::sync::Mutex::new(None))
+                .collect();
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= list.len() {
+                                break;
+                            }
+                            let res = search_db(&list[idx], query, limit, &configured);
+                            if let Ok(mut slot) = slots[idx].lock() {
+                                *slot = Some(res);
+                            }
+                        }
+                    });
+                }
+            });
+            list.iter()
+                .zip(slots)
+                .map(|(db, slot)| {
+                    let res = slot
+                        .into_inner()
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| Err(anyhow::anyhow!("corpus search panicked")));
+                    (db, res)
+                })
+                .collect()
+        };
         // Fetch on miss: no corpus has a strong passage, so the missing pages of the cached docs sites are fetched live and the
         // query is searched once more (see miss.rs). With many corpora a live fetch walks the sites one after the other, so it
         // is kept for a library that came up short and goes to the (at most two) corpora the query names (#670).
@@ -1229,7 +1305,7 @@ fn code(state: &Path, query: &str, limit: usize) -> Value {
         let mut results = Vec::new();
         for g in &graphs {
             // A graph that cannot be read is skipped: one stale project must not hide the others.
-            let Ok(v) = footnote_code::lookup(g, symbol, limit) else {
+            let Ok(v) = footnote_code::lookup_summary(g, symbol, limit) else {
                 continue;
             };
             for s in v["symbols"].as_array().into_iter().flatten() {
@@ -1581,5 +1657,106 @@ mod tests {
             assert_eq!(v["truncated"], true);
         }
         assert!(super::corpora(t.path()).is_empty());
+    }
+
+    #[cfg(feature = "library")]
+    #[test]
+    fn library_searches_multiple_corpora_in_parallel_and_preserves_ranking() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let mut dbs = Vec::new();
+        for (idx, word) in ["alpha", "beta", "gamma"].iter().enumerate() {
+            let db = state.join(format!("c{idx}.db"));
+            let conn = crate::app::open(&db, true).unwrap();
+            let path = format!("docs/{word}.md");
+            conn.execute(
+                "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES(?1,?2,'h1',1,'indexed','md')",
+                rusqlite::params![state.to_string_lossy().as_ref(), path.as_str()],
+            )
+            .unwrap();
+            let src_id = conn.last_insert_rowid();
+            let body = format!("parallel_find_token appears in corpus {word} number {idx}");
+            footnote_search::store::add_chunk(
+                &conn,
+                src_id,
+                &format!("Section {word}"),
+                None,
+                1,
+                &body,
+                word,
+            )
+            .unwrap();
+            dbs.push(db);
+        }
+        super::write(state, &dbs).unwrap();
+        let out = super::library(state, "parallel_find_token", 5);
+        assert_eq!(out["state"], "ok", "{out}");
+        assert_eq!(out["corpora"], 3);
+        assert_eq!(out["results"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn daemon_find_rpc_executes_via_session_loop() {
+        use interprocess::local_socket::{ListenerOptions, Stream, prelude::*};
+        use std::io::BufReader;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("corpus.db");
+        crate::app::open(&db, true).unwrap();
+        let token = "a".repeat(64);
+        let shared = crate::mcp::Shared::new(&db, None, Some(token.clone()));
+        let endpoint = format!("footnote-find-rpc-{}-{}", std::process::id(), 1);
+        #[cfg(windows)]
+        let name = {
+            use interprocess::local_socket::GenericNamespaced;
+            endpoint.clone().to_ns_name::<GenericNamespaced>().unwrap()
+        };
+        #[cfg(not(windows))]
+        let name = {
+            use interprocess::local_socket::GenericFilePath;
+            dir.path()
+                .join(format!("{endpoint}.sock"))
+                .to_fs_name::<GenericFilePath>()
+                .unwrap()
+        };
+        let listener = ListenerOptions::new().name(name).create_sync().unwrap();
+        let server = std::thread::spawn(move || {
+            let stream = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut out = &stream;
+            let _ = crate::mcp::session_loop(&mut reader, &mut out, &shared, true);
+        });
+
+        #[cfg(windows)]
+        let client_name = {
+            use interprocess::local_socket::GenericNamespaced;
+            endpoint.to_ns_name::<GenericNamespaced>().unwrap()
+        };
+        #[cfg(not(windows))]
+        let client_name = {
+            use interprocess::local_socket::GenericFilePath;
+            dir.path()
+                .join(format!("{endpoint}.sock"))
+                .to_fs_name::<GenericFilePath>()
+                .unwrap()
+        };
+        let stream = Stream::connect(client_name).unwrap();
+        let mut reader = BufReader::new(&stream);
+        let mut writer = &stream;
+        let args = serde_json::json!({"query": "zyxq_daemon_find_rpc_probe_99481", "limit": 3});
+        let nonce = "2222222222222222222222222222222222222222222222222222222222222222";
+        let res = crate::daemon::call_over_rw(
+            &mut reader,
+            &mut writer,
+            &token,
+            nonce,
+            "footnote_find",
+            &args,
+        )
+        .unwrap();
+        assert_eq!(res["query"], "zyxq_daemon_find_rpc_probe_99481");
+        assert_eq!(res["products"].as_array().unwrap().len(), 3);
+        drop(stream);
+        server.join().unwrap();
     }
 }

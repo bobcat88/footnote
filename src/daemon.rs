@@ -189,13 +189,11 @@ pub fn connect(db: &Path) -> Result<Stream> {
     Ok(Stream::connect(name_of(&endpoint)?)?)
 }
 
-#[cfg(feature = "memory")]
-/// One tool call on the running daemon (`memory-recall --resident`). Fails when no daemon runs: the caller falls back.
+/// One tool call on the running daemon (`memory-recall --resident`, `footnote find`). Fails when no daemon runs: the caller falls back.
 pub fn call(db: &Path, tool: &str, arguments: &serde_json::Value) -> Result<serde_json::Value> {
     call_over(&connect(db).context("no resident daemon")?, tool, arguments)
 }
 
-#[cfg(feature = "memory")]
 /// One tool call over a connection already open to the daemon, for a caller that must tell "no daemon" (`connect`
 /// failed) from "the daemon has not answered yet" (the memory hook's recall).
 pub fn call_over(
@@ -203,27 +201,59 @@ pub fn call_over(
     tool: &str,
     arguments: &serde_json::Value,
 ) -> Result<serde_json::Value> {
+    call_many_over(stream, &[(tool, arguments)])?
+        .into_iter()
+        .next()
+        .context("missing daemon reply")?
+}
+
+/// Pipeline multiple `tools/call` requests over one authenticated daemon connection.
+/// Each tool result is returned independently in the order of `calls`, so one tool failure
+/// never fails its siblings.
+pub fn call_many_over(
+    stream: &Stream,
+    calls: &[(&str, &serde_json::Value)],
+) -> Result<Vec<Result<serde_json::Value>>> {
+    if calls.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut reader = BufReader::new(stream);
     let mut writer = stream;
-    call_over_rw(
+    call_many_over_rw(
         &mut reader,
         &mut writer,
         &crate::state::load_or_create_token()?,
         &crate::state::random_hex(32)?,
-        tool,
-        arguments,
+        calls,
     )
 }
 
-#[cfg(any(test, feature = "memory"))]
-fn call_over_rw<R: BufRead, W: Write>(
+fn parse_tool_reply(reply: &serde_json::Value) -> Result<serde_json::Value> {
+    let result = &reply["result"];
+    let text = result["content"][0]["text"].as_str().unwrap_or_default();
+    if result["isError"] == true || !reply["error"].is_null() {
+        anyhow::bail!(
+            "daemon: {}",
+            if text.is_empty() {
+                reply["error"].to_string()
+            } else {
+                text.to_string()
+            }
+        );
+    }
+    serde_json::from_str(text).context("daemon result: not JSON")
+}
+
+pub(crate) fn call_many_over_rw<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
     token: &str,
     client_nonce: &str,
-    tool: &str,
-    arguments: &serde_json::Value,
-) -> Result<serde_json::Value> {
+    calls: &[(&str, &serde_json::Value)],
+) -> Result<Vec<Result<serde_json::Value>>> {
+    if calls.is_empty() {
+        return Ok(Vec::new());
+    }
     crate::mcp::client_handshake(reader, writer, token, client_nonce)?;
     let init = serde_json::json!({
         "jsonrpc": "2.0",
@@ -239,43 +269,70 @@ fn call_over_rw<R: BufRead, W: Write>(
         "jsonrpc": "2.0",
         "method": "notifications/initialized"
     });
-    let request = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/call",
-        "params": {"name": tool, "arguments": arguments}
-    });
-    let payload = format!("{init}\n{initialized}\n{request}\n");
+    let mut payload = format!("{init}\n{initialized}\n");
+    for (idx, (tool, arguments)) in calls.iter().enumerate() {
+        let req_id = idx + 2;
+        let request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments}
+        });
+        payload.push_str(&request.to_string());
+        payload.push('\n');
+    }
     writer.write_all(payload.as_bytes())?;
     writer.flush()?;
+
+    let mut results: Vec<Option<Result<serde_json::Value>>> =
+        (0..calls.len()).map(|_| None).collect();
+    let mut remaining = calls.len();
     let mut line = String::new();
-    loop {
+    while remaining > 0 {
         line.clear();
         if reader.read_line(&mut line)? == 0 {
             anyhow::bail!("daemon closed the connection");
         }
         let reply: serde_json::Value =
             serde_json::from_str(&line).context("daemon reply: not JSON")?;
-        if reply["id"] == 1 && !reply["error"].is_null() {
-            anyhow::bail!("daemon initialize: {}", reply["error"]);
+        let Some(id_num) = reply["id"].as_u64() else {
+            continue; // notification
+        };
+        if id_num == 1 {
+            if !reply["error"].is_null() {
+                anyhow::bail!("daemon initialize: {}", reply["error"]);
+            }
+            continue;
         }
-        if reply["id"] != 2 {
-            continue; // initialize response or notification
+        if let Some(slot_idx) = usize::try_from(id_num)
+            .ok()
+            .and_then(|n| n.checked_sub(2))
+            .filter(|&i| i < results.len())
+            && results[slot_idx].is_none()
+        {
+            results[slot_idx] = Some(parse_tool_reply(&reply));
+            remaining -= 1;
         }
-        let result = &reply["result"];
-        let text = result["content"][0]["text"].as_str().unwrap_or_default();
-        if result["isError"] == true || !reply["error"].is_null() {
-            anyhow::bail!(
-                "daemon: {}",
-                if text.is_empty() {
-                    reply["error"].to_string()
-                } else {
-                    text.to_string()
-                }
-            );
-        }
-        return serde_json::from_str(text).context("daemon result: not JSON");
     }
+    Ok(results
+        .into_iter()
+        .map(|slot| slot.unwrap_or_else(|| Err(anyhow::anyhow!("missing daemon reply"))))
+        .collect())
+}
+
+#[cfg(test)]
+pub(crate) fn call_over_rw<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    token: &str,
+    client_nonce: &str,
+    tool: &str,
+    arguments: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    call_many_over_rw(reader, writer, token, client_nonce, &[(tool, arguments)])?
+        .into_iter()
+        .next()
+        .context("missing daemon reply")?
 }
 
 /// Stdio front-end for agents: use the shared daemon when it is running,
@@ -553,5 +610,83 @@ mod tests {
         assert!(!idle_elapsed(100, 0, 101, Duration::from_secs(1)));
         assert!(!idle_elapsed(160, 1, 100, Duration::from_secs(60)));
         assert!(idle_elapsed(160, 0, 100, Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn pipelined_call_many_over_completes_multiple_calls_and_isolates_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("corpus.db");
+        crate::app::open(&db, true).unwrap();
+        let token = "a".repeat(64);
+        let shared = Shared::new(&db, None, Some(token.clone()));
+        let endpoint = format!("footnote-pipe-many-{}-{}", std::process::id(), 1);
+        let listener = ListenerOptions::new()
+            .name(name_of(&endpoint).unwrap())
+            .create_sync()
+            .unwrap();
+        let server = std::thread::spawn(move || {
+            let stream = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut out = &stream;
+            let _ = session_loop(&mut reader, &mut out, &shared, true);
+        });
+
+        let client = Stream::connect(name_of(&endpoint).unwrap()).unwrap();
+        let mut reader = BufReader::new(&client);
+        let mut writer = &client;
+        let health_args = serde_json::json!({"op": "health"});
+        let bad_args = serde_json::json!({});
+        let stats_args = serde_json::json!({"op": "stats"});
+        let results = call_many_over_rw(
+            &mut reader,
+            &mut writer,
+            &token,
+            CN,
+            &[
+                ("footnote_info", &health_args),
+                ("footnote_no_such_tool", &bad_args),
+                ("footnote_info", &stats_args),
+            ],
+        )
+        .unwrap();
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].as_ref().unwrap()["access"], "read_only");
+        assert!(results[1].is_err(), "expected failing sibling tool error");
+        assert!(results[2].as_ref().unwrap()["chunks"].is_number());
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn call_many_over_rw_orders_out_of_order_replies_and_ignores_notifications() {
+        let token = "a".repeat(64);
+        let hello = format!("{{\"footnote\":{{\"hello\":{{\"nonce\":\"{SN}\"}}}}}}\n");
+        let ready = format!(
+            "{{\"footnote\":{{\"ready\":{{\"proof\":\"{}\"}}}}}}\n",
+            proof(&token, "s", SN, CN)
+        );
+        let init_ok = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n";
+        let notif = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n";
+        let r3 = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"call\\\":3}\"}],\"isError\":false}}\n";
+        let r4 = "{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32602,\"message\":\"bad\"}}\n";
+        let r2 = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"call\\\":2}\"}],\"isError\":false}}\n";
+        let input = format!("{hello}{ready}{init_ok}{notif}{r3}{r4}{r2}");
+        let mut reader = BufReader::new(input.as_bytes());
+        let mut out: Vec<u8> = Vec::new();
+        let a = serde_json::json!({"idx": 1});
+        let b = serde_json::json!({"idx": 2});
+        let c = serde_json::json!({"idx": 3});
+        let results = call_many_over_rw(
+            &mut reader,
+            &mut out,
+            &token,
+            CN,
+            &[("t1", &a), ("t2", &b), ("t3", &c)],
+        )
+        .unwrap();
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].as_ref().unwrap()["call"], 2);
+        assert_eq!(results[1].as_ref().unwrap()["call"], 3);
+        assert!(results[2].is_err());
     }
 }
