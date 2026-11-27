@@ -66,7 +66,194 @@ impl Lib {
     }
 }
 
+fn is_valid_npm_part(part: &str) -> bool {
+    !part.is_empty()
+        && !part.starts_with('.')
+        && !part.ends_with('.')
+        && !part.contains("..")
+        && part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+}
+
+pub(crate) fn validate_package_name(eco: &str, name: &str) -> std::result::Result<(), String> {
+    if name.is_empty() {
+        return Err(format!("empty {eco} package name"));
+    }
+    if name
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '\\' | '%'))
+    {
+        return Err(format!("invalid character in {eco} package name `{name}`"));
+    }
+    match eco {
+        "cargo" => {
+            if name.len() <= 256
+                && name
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_alphanumeric())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            {
+                Ok(())
+            } else {
+                Err(format!("invalid cargo package name `{name}`"))
+            }
+        }
+        "pypi" => {
+            if name.len() <= 256
+                && !name.contains("..")
+                && name
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_alphanumeric())
+                && name
+                    .bytes()
+                    .last()
+                    .is_some_and(|b| b.is_ascii_alphanumeric())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            {
+                Ok(())
+            } else {
+                Err(format!("invalid pypi package name `{name}`"))
+            }
+        }
+        "npm" => {
+            let valid = if name.len() > 214 {
+                false
+            } else if let Some(rest) = name.strip_prefix('@') {
+                rest.split_once('/').is_some_and(|(scope, pkg)| {
+                    !pkg.contains('/') && is_valid_npm_part(scope) && is_valid_npm_part(pkg)
+                })
+            } else {
+                !name.contains('/') && is_valid_npm_part(name)
+            };
+            if valid {
+                Ok(())
+            } else {
+                Err(format!("invalid npm package name `{name}`"))
+            }
+        }
+        "go" => {
+            let valid = name.len() <= 512
+                && !name.starts_with('/')
+                && !name.ends_with('/')
+                && name.split('/').all(|seg| {
+                    !seg.is_empty()
+                        && !seg.starts_with('.')
+                        && !seg.ends_with('.')
+                        && !seg.starts_with('-')
+                        && !seg.contains("..")
+                        && seg.bytes().all(|b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-')
+                        })
+                });
+            if valid {
+                Ok(())
+            } else {
+                Err(format!("invalid go module path `{name}`"))
+            }
+        }
+        other => Err(format!("unsupported ecosystem `{other}`")),
+    }
+}
+
+pub(crate) fn validate_exact_version(eco: &str, version: &str) -> std::result::Result<(), String> {
+    if version.is_empty() || version.len() > 128 {
+        return Err(format!("invalid {eco} version `{version}`"));
+    }
+    if version.chars().any(|c| {
+        c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '?' | '#' | '%' | '@')
+    }) || version.starts_with('.')
+        || version.ends_with('.')
+        || version.contains("..")
+        || !version
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+    {
+        return Err(format!("invalid {eco} version `{version}`"));
+    }
+    let valid = match eco {
+        "pypi" => version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-' | b'!')),
+        "cargo" | "npm" | "go" => version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-')),
+        other => return Err(format!("unsupported ecosystem `{other}`")),
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(format!("invalid {eco} version `{version}`"))
+    }
+}
+
+fn validate_declared_version(eco: &str, version: &str) -> std::result::Result<(), String> {
+    if version.is_empty() || version.len() > 128 {
+        return Err(format!("invalid {eco} version requirement `{version}`"));
+    }
+    if version.chars().any(|c| {
+        c.is_control()
+            || (c.is_whitespace() && c != ' ')
+            || matches!(c, '/' | '\\' | '?' | '#' | '%' | '@')
+    }) || version.contains("..")
+    {
+        return Err(format!("invalid {eco} version requirement `{version}`"));
+    }
+    match eco {
+        "go" => validate_exact_version("go", version),
+        "cargo" | "pypi" | "npm" => {
+            let valid = version.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(
+                        b,
+                        b'.' | b'_'
+                            | b'+'
+                            | b'-'
+                            | b'^'
+                            | b'~'
+                            | b'<'
+                            | b'>'
+                            | b'='
+                            | b'!'
+                            | b'*'
+                            | b','
+                            | b'|'
+                            | b' '
+                    )
+            });
+            if valid {
+                Ok(())
+            } else {
+                Err(format!("invalid {eco} version requirement `{version}`"))
+            }
+        }
+        other => Err(format!("unsupported ecosystem `{other}`")),
+    }
+}
+
+pub(crate) fn validate_lib(lib: &Lib) -> std::result::Result<(), String> {
+    validate_package_name(&lib.eco, &lib.name)?;
+    if let Some(v) = lib.version.as_deref() {
+        if lib.exact {
+            validate_exact_version(&lib.eco, v)?;
+        } else if !v.is_empty() {
+            validate_declared_version(&lib.eco, v)?;
+        }
+    }
+    Ok(())
+}
+
 fn add(libs: &mut Libs, l: Lib) {
+    if validate_lib(&l).is_err() {
+        return;
+    }
     use std::collections::btree_map::Entry;
     match libs.entry((l.eco.clone(), l.name.clone())) {
         Entry::Vacant(e) => {
@@ -181,7 +368,14 @@ fn cargo_manifest(text: &str, lock: &HashMap<String, Vec<String>>, libs: &mut Li
         let Some((key, v)) = line.split_once('=') else {
             continue;
         };
-        let name = key.trim().split('.').next().unwrap_or("").trim_matches('"');
+        let raw_key = key.trim();
+        let name = if raw_key.starts_with('"') && raw_key.ends_with('"') && raw_key.len() >= 2 {
+            &raw_key[1..raw_key.len() - 1]
+        } else if let Some((inner, _)) = raw_key.strip_prefix('"').and_then(|s| s.split_once('"')) {
+            inner
+        } else {
+            raw_key.split('.').next().unwrap_or("")
+        };
         if name.is_empty() {
             continue;
         }
@@ -218,17 +412,26 @@ fn py_requirement(line: &str, lock: &HashMap<String, Vec<String>>, libs: &mut Li
     let end = line
         .find(|c: char| !(c.is_ascii_alphanumeric() || "_.-".contains(c)))
         .unwrap_or(line.len());
-    let (name, rest) = line.split_at(end);
-    if name.is_empty() || line.contains("://") || line.contains(" @ ") {
+    let (raw_name, rest) = line.split_at(end);
+    if raw_name.is_empty() || line.contains("://") || line.contains(" @ ") {
         return; // a URL or VCS requirement: no registry name to document
     }
-    let rest = rest.trim_start();
-    let rest = rest
-        .strip_prefix('[')
-        .and_then(|r| r.split_once(']'))
-        .map_or(rest, |x| x.1);
-    let name = py_name(name);
-    let (version, exact) = pin(lock, &name, Some(rest.trim()));
+    if validate_package_name("pypi", raw_name).is_err() {
+        return;
+    }
+    let mut rest = rest.trim_start();
+    if let Some(after_open) = rest.strip_prefix('[') {
+        let Some((_, after_close)) = after_open.split_once(']') else {
+            return;
+        };
+        rest = after_close.trim_start();
+    }
+    let rest = rest.trim();
+    if !rest.is_empty() && !rest.starts_with(['=', '!', '<', '>', '~']) {
+        return;
+    }
+    let name = py_name(raw_name);
+    let (version, exact) = pin(lock, &name, Some(rest));
     add(libs, Lib::new("pypi", &name, version, exact, "manifest"));
 }
 
@@ -262,7 +465,11 @@ fn pyproject(text: &str, lock: &HashMap<String, Vec<String>>, libs: &mut Libs) {
             && let Some((k, v)) = line.split_once('=')
             && k.trim() != "python"
         {
-            let name = py_name(k.trim().trim_matches('"'));
+            let raw_name = k.trim().trim_matches('"');
+            if validate_package_name("pypi", raw_name).is_err() {
+                continue;
+            }
+            let name = py_name(raw_name);
             let spec = if v.trim_start().starts_with('{') {
                 version_re.captures(v).map(|c| c[1].to_string())
             } else {
@@ -293,7 +500,7 @@ fn go_mod(text: &str, libs: &mut Libs) {
         } else {
             continue;
         };
-        if spec.contains("// indirect") {
+        if spec.is_empty() || spec.starts_with("//") || spec.contains("// indirect") {
             continue;
         }
         let mut w = spec.split_whitespace();
@@ -464,10 +671,11 @@ fn detect(root: &Path, user: &[String]) -> Result<Libs> {
             None => (rest, None),
         };
         let exact = version.is_some();
-        libs.insert(
-            (eco.into(), name.into()),
-            Lib::new(eco, name, version, exact, "user"),
-        );
+        let lib = Lib::new(eco, name, version, exact, "user");
+        if let Err(reason) = validate_lib(&lib) {
+            bail!("invalid --library {u:?}: {reason}");
+        }
+        libs.insert((eco.into(), name.into()), lib);
     }
     Ok(libs)
 }
@@ -954,5 +1162,185 @@ mod tests {
 
         let full_keys: Vec<(String, String)> = from_manifests(root).into_keys().collect();
         assert_eq!(manifest_libs(root), full_keys);
+    }
+
+    #[test]
+    fn rejects_crafted_manifest_names_and_versions_while_keeping_valid_entries() {
+        // Cargo.toml + Cargo.lock
+        let mut cargo_lock = HashMap::new();
+        toml_lock(
+            "[[package]]\nname = \"serde\"\nversion = \"1.0.210\"\n\n[[package]]\nname = \"locked_bad\"\nversion = \"1.0.0/../evil\"\n",
+            &mut cargo_lock,
+            false,
+        );
+        let mut cargo_libs = Libs::new();
+        let cargo_toml = concat!(
+            "[dependencies]\n",
+            "serde = \"1\"\n",
+            "\"../evil\" = \"1.0.0\"\n",
+            "\"serde..evil\" = \"1.0.0\"\n",
+            "\"foo/bar\" = \"1.0.0\"\n",
+            "\"bad?q=1\" = \"1.0.0\"\n",
+            "\"bad#frag\" = \"1.0.0\"\n",
+            "\"bad%2f\" = \"1.0.0\"\n",
+            "\"bad\\\\x\" = \"1.0.0\"\n",
+            "\"bad name\" = \"1.0.0\"\n",
+            "\"bad\u{0007}\" = \"1.0.0\"\n",
+            "alias = { package = \"../evil\", version = \"1.0.0\" }\n",
+            "badver = { version = \"=1.0.0/../../admin?x=1\" }\n",
+            "baddecl = { version = \"1.0.0?x=1\" }\n",
+            "locked_bad = \"1.0\"\n",
+            "[dependencies.\"foo/bar\"]\n",
+            "version = \"1.0.0\"\n",
+            "[dependencies.okcrate]\n",
+            "package = \"../evil\"\n",
+            "version = \"1.0.0\"\n",
+        );
+        cargo_manifest(cargo_toml, &cargo_lock, &mut cargo_libs);
+        let cargo_keys: Vec<String> = cargo_libs.keys().map(|(_, n)| n.clone()).collect();
+        assert_eq!(cargo_keys, vec!["serde"], "{cargo_libs:?}");
+
+        // package.json + package-lock.json
+        let npm_lock: Value = serde_json::json!({
+            "packages": {
+                "node_modules/@types/node": {"version": "20.11.0"},
+                "node_modules/locked-bad": {"version": "1.0.0/../../admin#frag"}
+            }
+        });
+        let pkg_json = serde_json::json!({
+            "dependencies": {
+                "express": "^4.19.2",
+                "@types/node": "^20.0.0",
+                "@cloudflare/workers-types": "^4.0.0",
+                "lodash.debounce": "^4.0.8",
+                "../evil": "1.0.0",
+                "foo/bar": "1.0.0",
+                "@/pkg": "1.0.0",
+                "@scope/": "1.0.0",
+                "@scope/pkg/extra": "1.0.0",
+                "@../pkg": "1.0.0",
+                "@scope/..": "1.0.0",
+                "pkg?q=1": "1.0.0",
+                "pkg#frag": "1.0.0",
+                "pkg%2f": "1.0.0",
+                "pkg\\x": "1.0.0",
+                "pkg name": "1.0.0",
+                "pkg\u{0007}": "1.0.0",
+                "badver": "^1.0.0?x=1",
+                "locked-bad": "^1.0.0"
+            }
+        })
+        .to_string();
+        let mut npm_libs = Libs::new();
+        package_json(&pkg_json, Some(&npm_lock), &mut npm_libs);
+        let mut npm_keys: Vec<String> = npm_libs.keys().map(|(_, n)| n.clone()).collect();
+        npm_keys.sort();
+        assert_eq!(
+            npm_keys,
+            vec![
+                "@cloudflare/workers-types",
+                "@types/node",
+                "express",
+                "lodash.debounce"
+            ],
+            "{npm_libs:?}"
+        );
+
+        // pyproject.toml + py_requirement
+        let none = HashMap::new();
+        let mut py_libs = Libs::new();
+        for line in [
+            "requests==2.31.0",
+            "zope.interface==6.0",
+            "../evil==1.0.0",
+            "evilpkg/../../evil",
+            "evilpkg?x=1",
+            "evilpkg#frag",
+            "evilpkg\\evil",
+            "evilpkg%2f..",
+            "badreq1==2.31.0/../evil",
+            "badreq2==2.31.0?x=1",
+            "badreq3==2.31.0#frag",
+            "badreq4==2.31.0\u{0007}",
+            "badreq5>=2.0/../evil",
+        ] {
+            py_requirement(line, &none, &mut py_libs);
+        }
+        pyproject(
+            concat!(
+                "[project]\n",
+                "dependencies = [\n",
+                "  \"httpx>=0.27\",\n",
+                "  \"../evil==1.0\",\n",
+                "]\n",
+                "[tool.poetry.dependencies]\n",
+                "python = \"^3.11\"\n",
+                "\"../evil\" = \"1.0\"\n",
+                "\"foo..bar\" = \"1.0\"\n",
+                "badpoetry = \"=1.0?x=1\"\n",
+            ),
+            &none,
+            &mut py_libs,
+        );
+        let mut py_keys: Vec<String> = py_libs.keys().map(|(_, n)| n.clone()).collect();
+        py_keys.sort();
+        assert_eq!(
+            py_keys,
+            vec!["httpx", "requests", "zope-interface"],
+            "{py_libs:?}"
+        );
+
+        // go.mod
+        let mut go_libs = Libs::new();
+        go_mod(
+            concat!(
+                "module example.com/app\n",
+                "require (\n",
+                "\t// just a comment\n",
+                "\tgithub.com/gin-gonic/gin v1.9.1\n",
+                "\tgopkg.in/yaml.v3 v3.0.1\n",
+                "\tgithub.com/../evil v1.0.0\n",
+                "\tgithub.com/./evil v1.0.0\n",
+                "\tgithub.com//evil v1.0.0\n",
+                "\t/github.com/a/b v1.0.0\n",
+                "\tgithub.com/a/b?x=1 v1.0.0\n",
+                "\tgithub.com/a/b#frag v1.0.0\n",
+                "\tgithub.com/a/b%2f v1.0.0\n",
+                "\tgithub.com/a\\b v1.0.0\n",
+                "\tgithub.com/c/d1 v1.0.0/../evil\n",
+                "\tgithub.com/c/d2 v1.0.0?x=1\n",
+                "\tgithub.com/c/d3 v1.0.0#frag\n",
+                "\tgithub.com/c/d4 v1.0.0%20\n",
+                "\tgithub.com/c/d5 v1.0.0\u{0007}\n",
+                ")\n",
+            ),
+            &mut go_libs,
+        );
+        let mut go_keys: Vec<String> = go_libs.keys().map(|(_, n)| n.clone()).collect();
+        go_keys.sort();
+        assert_eq!(
+            go_keys,
+            vec!["github.com/gin-gonic/gin", "gopkg.in/yaml.v3"],
+            "{go_libs:?}"
+        );
+
+        // detect --library user inputs
+        let tmp = tempfile::tempdir().unwrap();
+        for bad in [
+            "cargo:../evil",
+            "npm:@scope/",
+            "npm:../evil",
+            "pypi:requests@1.0?x=1",
+            "go:github.com/../evil@v1.0.0",
+        ] {
+            assert!(
+                detect(tmp.path(), &[bad.to_string()]).is_err(),
+                "expected invalid --library {bad:?} to fail"
+            );
+        }
+        let ok = detect(tmp.path(), &["npm:@types/node@20.11.0".into()]).unwrap();
+        let node = &ok[&("npm".into(), "@types/node".into())];
+        assert_eq!(node.version.as_deref(), Some("20.11.0"));
+        assert!(node.exact);
     }
 }
