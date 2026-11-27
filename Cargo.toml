@@ -52,7 +52,6 @@ url = "2"
 regex = "1"
 dom_query = "0.30"
 html-to-markdown-rs = { version = "3.22.2", default-features = false }
-texting_robots = "0.2"
 # Pure-Rust Office (.docx, .pptx, .xlsx/.xls/.ods) extraction (#370; all MIT).
 zip = { version = "9.8", default-features = false, features = ["deflate-flate2"] }
 quick-xml = { version = "0.42", default-features = false }

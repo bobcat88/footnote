@@ -610,12 +610,12 @@ fn robots(
     site: &Url,
     allow_loopback: bool,
     allowed_hosts: Option<&[String]>,
-) -> Option<texting_robots::Robot> {
+) -> Option<crate::robots::Robot> {
     site.join("/robots.txt")
         .ok()
         .and_then(|u| get(agent, &u, allow_loopback, allowed_hosts))
         .filter(|(_, _, kind)| !kind.contains("html")) // some sites answer a missing robots.txt with an HTML page
-        .and_then(|(txt, _, _)| texting_robots::Robot::new("FootnoteDocs", txt.as_bytes()).ok())
+        .map(|(txt, _, _)| crate::robots::Robot::parse("FootnoteDocs", &txt))
 }
 
 fn find_ascii_ci(haystack: &str, needle_lower: &[u8], from: usize) -> Option<usize> {
