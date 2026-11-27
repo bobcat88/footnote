@@ -2702,6 +2702,7 @@ mod tests {
     }
     #[test]
     fn a_model_takes_its_width_from_its_vectors_and_mixed_widths_are_refused() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
         let t = tempfile::tempdir().unwrap();
         let c = Connection::open(t.path().join("k.db")).unwrap();
         c.execute_batch(MIGRATION).unwrap();
@@ -2737,6 +2738,7 @@ mod tests {
     /// identical mismatch exclusions, and identical fused rankings + tie-breaks on the same candidate set.
     #[test]
     fn fast_path_equivalence_scan_and_shortlist_match_on_shared_candidates() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
         let t = tempfile::tempdir().unwrap();
         let c = Connection::open(t.path().join("equiv.db")).unwrap();
         c.execute_batch(MIGRATION).unwrap();
@@ -2896,6 +2898,7 @@ mod tests {
     /// deterministically without NaNs and preserves the exact relative order of shared hits.
     #[test]
     fn fast_path_shortlist_degrades_deterministically_when_pure_dense_hit_excluded() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
         let t = tempfile::tempdir().unwrap();
         let c = Connection::open(t.path().join("boundary.db")).unwrap();
         c.execute_batch(MIGRATION).unwrap();
@@ -5100,6 +5103,7 @@ mod embed_cache_tests {
 
     #[test]
     fn batched_shortlist_spans_multiple_in_batches_and_matches_scan() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
         let t = tempfile::tempdir().unwrap();
         let c = crate::store::open(&t.path().join("batch_shortlist.db"), true).unwrap();
         for m in ["m1", "m2"] {
