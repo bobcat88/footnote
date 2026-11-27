@@ -1,6 +1,6 @@
 """Commit message rule (Conventional Commits): `type(scope)!: subject`, the first line at most 72 characters.
 
-    python scripts/check-commits.py <base>          every non-merge commit in <base>..HEAD
+    python scripts/check-commits.py <base> [head]   every non-merge commit in <base>..<head> (default HEAD)
     python scripts/check-commits.py --message FILE  one message (a commit-msg hook can call this)
 
 Types: feat fix perf refactor docs test build ci chore style revert (git-cliff reads them for CHANGELOG.md and the next
@@ -16,12 +16,14 @@ SINCE = 1794808800  # 2026-11-16T07:00:00+01:00
 # Dependabot writes its own subjects ("chore(deps): bump <package> from <a> to <b> in <folder>"): no prefix keeps a long
 # package name in a deep folder under 72 characters, so only the type format applies to them.
 BOT_BUMP = re.compile(rf"^({TYPES})\(deps\): bump \S+ from \S+ to \S+")
+SQUASH_SUFFIX = re.compile(r" \(#\d+\)$")
 
 
-def problem(subject: str) -> str | None:
+def problem(subject: str, *, allow_pr_suffix: bool = False) -> str | None:
     if not RULE.match(subject):
         return f"not `type(scope): subject` with type in {TYPES.replace('|', ', ')}"
-    if len(subject) > 72 and not BOT_BUMP.match(subject):
+    checked = SQUASH_SUFFIX.sub("", subject) if allow_pr_suffix else subject
+    if len(checked) > 72 and not BOT_BUMP.match(subject):
         return f"{len(subject)} characters (at most 72; details go in the body)"
     return None
 
@@ -34,14 +36,15 @@ def main() -> int:
             print(f"commit message: {bad}\n  {subject}")
         return 1 if bad else 0
     base = sys.argv[1]
-    log = subprocess.run(["git", "log", "--no-merges", "--format=%h%x09%at%x09%s", f"{base}..HEAD"],
+    head = sys.argv[2] if len(sys.argv) > 2 else "HEAD"
+    log = subprocess.run(["git", "log", "--no-merges", "--format=%h%x09%at%x09%s", f"{base}..{head}"],
                          capture_output=True, text=True, check=True).stdout
     failures = 0
     for line in log.splitlines():
         sha, when, subject = line.split("\t", 2)
         if int(when) < SINCE:
             continue
-        bad = problem(subject)
+        bad = problem(subject, allow_pr_suffix=True)
         if bad:
             failures += 1
             print(f"{sha}: {bad}\n  {subject}")
