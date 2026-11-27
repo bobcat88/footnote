@@ -77,12 +77,10 @@ fn load_pdfium() -> Option<Pdfium> {
     // 2 & 3. Ordered local discovery: <state>/modules/pdfium/ -> .venv/.../pypdfium2_raw/.
     let state = footnote_core::state::state_dir().ok();
     let exe = std::env::current_exe().ok();
-    let cwd = std::env::current_dir().ok();
     let python = std::env::var_os("FOOTNOTE_PYTHON").map(PathBuf::from);
     let candidates = discovery_candidates(
         state.as_deref(),
         exe.as_deref(),
-        cwd.as_deref(),
         python.as_deref(),
         lib_name_str,
     );
@@ -97,34 +95,38 @@ fn load_pdfium() -> Option<Pdfium> {
 }
 
 fn resolve_override_path(raw: &Path, lib_name: &OsStr) -> PathBuf {
-    if raw.is_dir() {
+    if !footnote_core::is_link(raw) && raw.is_dir() {
         raw.join(lib_name)
     } else {
         raw.to_path_buf()
     }
 }
 
+fn is_safe_library_path(path: &Path) -> bool {
+    footnote_core::no_links(path).is_ok() && path.is_file()
+}
+
 fn try_bind_path(path: &Path) -> Option<Pdfium> {
-    if !path.is_file() || footnote_core::is_link(path) {
+    if !is_safe_library_path(path) {
         return None;
     }
     Pdfium::bind_to_library(path).ok().map(Pdfium::new)
 }
 
-/// Build the ordered list of local PDFium shared-library candidate paths:
+/// Build the ordered list of local PDFium shared-library candidate paths from trusted roots only:
 /// `<state>/modules/pdfium/` first, then `.venv/.../pypdfium2_raw/` derived from
-/// `FOOTNOTE_PYTHON`, the running binary's location / cargo target checkout root,
-/// and the current working directory's enclosing repository root.
+/// `FOOTNOTE_PYTHON` and the running binary's location / cargo target checkout root.
+/// Arbitrary working directories (`cwd` and `cwd.ancestors()`) are never searched, and paths
+/// containing symlinked or reparse-point segments are skipped.
 fn discovery_candidates(
     state_dir: Option<&Path>,
     exe_path: Option<&Path>,
-    cwd: Option<&Path>,
     footnote_python: Option<&Path>,
     lib_name: &OsStr,
 ) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut push_unique = |p: PathBuf| {
-        if !out.contains(&p) {
+        if footnote_core::no_links(&p).is_ok() && !out.contains(&p) {
             out.push(p);
         }
     };
@@ -138,34 +140,27 @@ fn discovery_candidates(
     let mut venv_roots: Vec<PathBuf> = Vec::new();
     if let Some(py) = footnote_python {
         // <venv>/Scripts/python.exe or <venv>/bin/python -> <venv>
-        if let Some(venv_dir) = py.parent().and_then(Path::parent) {
+        if let Some(venv_dir) = py
+            .parent()
+            .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
             venv_roots.push(venv_dir.to_path_buf());
         }
     }
 
     let mut project_roots: Vec<PathBuf> = Vec::new();
     if let Some(exe) = exe_path
-        && let Some(bin) = exe.parent()
+        && let Some(bin) = exe.parent().filter(|p| !p.as_os_str().is_empty())
     {
         project_roots.push(bin.to_path_buf());
         // Cargo binaries live at <checkout>/target/<profile>/footnote or .../deps/<test>.
         for ancestor in bin.ancestors() {
             if ancestor.file_name() == Some(OsStr::new("target"))
-                && let Some(repo) = ancestor.parent()
+                && let Some(repo) = ancestor.parent().filter(|p| !p.as_os_str().is_empty())
             {
                 project_roots.push(repo.to_path_buf());
                 break;
-            }
-        }
-    }
-    if let Some(dir) = cwd {
-        project_roots.push(dir.to_path_buf());
-        for ancestor in dir.ancestors().skip(1) {
-            if ancestor.join(".venv").is_dir() || ancestor.join(".git").exists() {
-                project_roots.push(ancestor.to_path_buf());
-                if ancestor.join(".git").exists() {
-                    break;
-                }
             }
         }
     }
@@ -175,6 +170,9 @@ fn discovery_candidates(
     }
 
     for venv in venv_roots {
+        if footnote_core::no_links(&venv).is_err() {
+            continue;
+        }
         // Windows venv layout: <venv>/Lib/site-packages/pypdfium2_raw/<libname>
         push_unique(
             venv.join("Lib")
@@ -184,7 +182,9 @@ fn discovery_candidates(
         );
         // Unix venv layout: <venv>/lib/python3.X/site-packages/pypdfium2_raw/<libname>
         let lib_dir = venv.join("lib");
-        if let Ok(entries) = fs::read_dir(&lib_dir) {
+        if footnote_core::no_links(&lib_dir).is_ok()
+            && let Ok(entries) = fs::read_dir(&lib_dir)
+        {
             let mut py_dirs: Vec<PathBuf> = entries
                 .flatten()
                 .map(|e| e.path())
@@ -192,6 +192,7 @@ fn discovery_candidates(
                     p.file_name()
                         .and_then(OsStr::to_str)
                         .is_some_and(|name| name.starts_with("python"))
+                        && footnote_core::no_links(p).is_ok()
                 })
                 .collect();
             py_dirs.sort();
@@ -615,20 +616,67 @@ mod tests {
         assert!(page_needs_ocr(prose, true, 0.42, true));
     }
 
+    fn clean_tempdir() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = if cfg!(target_os = "macos") {
+            fs::canonicalize(dir.path()).unwrap()
+        } else {
+            dir.path().to_path_buf()
+        };
+        (dir, path)
+    }
+
+    fn create_dir_link(target: &Path, link: &Path) {
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .expect("create windows directory junction");
+            assert!(
+                out.status.success(),
+                "mklink /J failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).expect("create unix symlink");
+        }
+    }
+
+    fn try_create_file_link(target: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link).is_ok()
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+    }
+
     #[test]
     fn discovery_candidates_respect_priority_order_and_venv_layouts() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("state");
-        let repo = dir.path().join("repo");
-        let py_unix = repo.join(".venv/lib/python3.12/site-packages/pypdfium2_raw");
+        let (_dir, base) = clean_tempdir();
+        let state = base.join("state");
+        let repo = base.join("repo");
+        let py_unix = repo
+            .join(".venv")
+            .join("lib")
+            .join("python3.12")
+            .join("site-packages")
+            .join("pypdfium2_raw");
         fs::create_dir_all(&py_unix).unwrap();
-        let exe = repo.join("target/release/footnote");
+        let exe = repo.join("target").join("release").join("footnote");
         let lib = OsStr::new("libpdfium.so");
 
-        let candidates = discovery_candidates(Some(&state), Some(&exe), Some(&repo), None, lib);
+        let candidates = discovery_candidates(Some(&state), Some(&exe), None, lib);
         assert_eq!(
             candidates[0],
-            state.join("modules/pdfium/libpdfium.so"),
+            state.join("modules").join("pdfium").join("libpdfium.so"),
             "state/modules/pdfium must come before .venv"
         );
         assert!(
@@ -636,9 +684,266 @@ mod tests {
             "must discover Unix .venv/lib/python3.X/site-packages/pypdfium2_raw"
         );
         assert!(
-            candidates.contains(&repo.join(".venv/Lib/site-packages/pypdfium2_raw/libpdfium.so")),
+            candidates.contains(
+                &repo
+                    .join(".venv")
+                    .join("Lib")
+                    .join("site-packages")
+                    .join("pypdfium2_raw")
+                    .join("libpdfium.so")
+            ),
             "must include Windows .venv/Lib/site-packages/pypdfium2_raw layout"
         );
+    }
+
+    #[test]
+    fn discovery_candidates_excludes_cwd_and_ancestor_venvs() {
+        let (_dir, base) = clean_tempdir();
+        let state = base.join("state");
+        let install_dir = base.join("install");
+        let exe = install_dir.join("footnote");
+        let untrusted_repo = base.join("untrusted_repo");
+        fs::create_dir_all(untrusted_repo.join(".git")).unwrap();
+
+        let nested_cwd = untrusted_repo.join("sub").join("work");
+        for root in [&untrusted_repo, &nested_cwd] {
+            let win_raw = root
+                .join(".venv")
+                .join("Lib")
+                .join("site-packages")
+                .join("pypdfium2_raw");
+            let unix_raw = root
+                .join(".venv")
+                .join("lib")
+                .join("python3.12")
+                .join("site-packages")
+                .join("pypdfium2_raw");
+            fs::create_dir_all(&win_raw).unwrap();
+            fs::create_dir_all(&unix_raw).unwrap();
+            for lib_name in ["pdfium.dll", "libpdfium.so"] {
+                fs::write(win_raw.join(lib_name), b"untrusted").unwrap();
+                fs::write(unix_raw.join(lib_name), b"untrusted").unwrap();
+            }
+        }
+
+        let cwd = std::env::current_dir().unwrap();
+        let cwd_repo = cwd.ancestors().find(|a| a.join(".git").exists());
+
+        for lib_name in ["pdfium.dll", "libpdfium.so"] {
+            let lib = OsStr::new(lib_name);
+            let candidates = discovery_candidates(Some(&state), Some(&exe), None, lib);
+            assert!(
+                candidates
+                    .iter()
+                    .all(|p| p.starts_with(&state) || p.starts_with(&install_dir)),
+                "unexpected candidate outside trusted state/exe dirs for {lib_name}: {candidates:?}"
+            );
+            assert!(
+                candidates.iter().all(|p| !p.starts_with(&untrusted_repo)),
+                "untrusted cwd/ancestor candidates must not be returned for {lib_name}: {candidates:?}"
+            );
+            assert!(
+                candidates.iter().all(|p| !p.starts_with(&cwd)),
+                "process cwd must never appear in candidates for {lib_name}: {candidates:?}"
+            );
+            if let Some(repo_root) = cwd_repo {
+                assert!(
+                    candidates.iter().all(|p| !p.starts_with(repo_root)),
+                    "process cwd repo ancestor must never appear in candidates: {candidates:?}"
+                );
+            }
+            assert!(
+                discovery_candidates(None, None, Some(Path::new("bin/python")), lib).is_empty(),
+                "relative 2-component bin/python must not produce cwd-relative candidates"
+            );
+            assert!(
+                discovery_candidates(None, None, Some(Path::new("Scripts/python.exe")), lib)
+                    .is_empty(),
+                "relative 2-component Scripts/python.exe must not produce cwd-relative candidates"
+            );
+        }
+    }
+
+    #[test]
+    fn discovery_candidates_rejects_symlinked_intermediate_dirs_and_keeps_trusted_roots() {
+        let (_dir, base) = clean_tempdir();
+        let lib = OsStr::new("libpdfium.so");
+
+        let outside = base.join("outside");
+        let outside_win_raw = outside
+            .join("Lib")
+            .join("site-packages")
+            .join("pypdfium2_raw");
+        let outside_unix_raw = outside
+            .join("lib")
+            .join("python3.12")
+            .join("site-packages")
+            .join("pypdfium2_raw");
+        fs::create_dir_all(&outside_win_raw).unwrap();
+        fs::create_dir_all(&outside_unix_raw).unwrap();
+        fs::write(outside_win_raw.join(lib), b"outside").unwrap();
+        fs::write(outside_unix_raw.join(lib), b"outside").unwrap();
+        fs::write(outside.join(lib), b"outside").unwrap();
+
+        // Case A: symlinked .venv directory under exe's checkout root.
+        let repo_a = base.join("repo_symlink_venv");
+        fs::create_dir_all(repo_a.join("target").join("release")).unwrap();
+        create_dir_link(&outside, &repo_a.join(".venv"));
+        let exe_a = repo_a.join("target").join("release").join("footnote");
+        let candidates_a = discovery_candidates(None, Some(&exe_a), None, lib);
+        assert!(
+            !candidates_a
+                .iter()
+                .any(|p| p.starts_with(repo_a.join(".venv"))),
+            "symlinked .venv must be rejected: {candidates_a:?}"
+        );
+
+        // Case B: symlinked pypdfium2_raw directory inside real .venv.
+        let repo_b = base.join("repo_symlink_raw");
+        let site_b = repo_b.join(".venv").join("Lib").join("site-packages");
+        fs::create_dir_all(&site_b).unwrap();
+        create_dir_link(&outside_win_raw, &site_b.join("pypdfium2_raw"));
+        let exe_b = repo_b.join("footnote");
+        let candidates_b = discovery_candidates(None, Some(&exe_b), None, lib);
+        assert!(
+            !candidates_b
+                .iter()
+                .any(|p| p.starts_with(site_b.join("pypdfium2_raw"))),
+            "symlinked pypdfium2_raw must be rejected: {candidates_b:?}"
+        );
+
+        // Case C: symlinked <state>/modules/pdfium directory.
+        let bad_state = base.join("bad_state");
+        fs::create_dir_all(bad_state.join("modules")).unwrap();
+        create_dir_link(&outside, &bad_state.join("modules").join("pdfium"));
+        let candidates_c = discovery_candidates(Some(&bad_state), None, None, lib);
+        assert!(
+            candidates_c.is_empty(),
+            "symlinked state/modules/pdfium must be rejected: {candidates_c:?}"
+        );
+
+        // Case D: real trusted roots keep expected priority order (including Unix-style symlinked bin/python).
+        let good_state = base.join("good_state");
+        fs::create_dir_all(good_state.join("modules").join("pdfium")).unwrap();
+
+        let py_venv = base.join("py_venv");
+        let py_raw = py_venv
+            .join("lib")
+            .join("python3.12")
+            .join("site-packages")
+            .join("pypdfium2_raw");
+        fs::create_dir_all(&py_raw).unwrap();
+        let py_exe = if cfg!(windows) {
+            py_venv.join("Scripts").join("python.exe")
+        } else {
+            py_venv.join("bin").join("python")
+        };
+        if let Some(py_bin_dir) = py_exe.parent() {
+            fs::create_dir_all(py_bin_dir).unwrap();
+            let real_py = base.join("system_python");
+            fs::write(&real_py, b"").unwrap();
+            let _ = try_create_file_link(&real_py, &py_exe);
+        }
+
+        let good_repo = base.join("good_repo");
+        let deps_dir = good_repo.join("target").join("debug").join("deps");
+        fs::create_dir_all(&deps_dir).unwrap();
+        let exe_d = deps_dir.join("footnote-test");
+        let exe_dir_raw = deps_dir
+            .join(".venv")
+            .join("lib")
+            .join("python3.12")
+            .join("site-packages")
+            .join("pypdfium2_raw");
+        fs::create_dir_all(&exe_dir_raw).unwrap();
+        let repo_raw = good_repo
+            .join(".venv")
+            .join("lib")
+            .join("python3.12")
+            .join("site-packages")
+            .join("pypdfium2_raw");
+        fs::create_dir_all(&repo_raw).unwrap();
+
+        let candidates_d =
+            discovery_candidates(Some(&good_state), Some(&exe_d), Some(&py_exe), lib);
+        let expected_state = good_state.join("modules").join("pdfium").join(lib);
+        let expected_py = py_raw.join(lib);
+        let expected_exe_dir = exe_dir_raw.join(lib);
+        let expected_repo = repo_raw.join(lib);
+
+        let pos = |target: &Path| {
+            candidates_d
+                .iter()
+                .position(|p| p == target)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing trusted candidate {}: {candidates_d:?}",
+                        target.display()
+                    )
+                })
+        };
+        let state_idx = pos(&expected_state);
+        let py_idx = pos(&expected_py);
+        let exe_dir_idx = pos(&expected_exe_dir);
+        let repo_idx = pos(&expected_repo);
+        assert!(state_idx < py_idx);
+        assert!(py_idx < exe_dir_idx);
+        assert!(exe_dir_idx < repo_idx);
+    }
+
+    #[test]
+    fn is_safe_library_path_rejects_symlinked_segments_and_accepts_trusted_files() {
+        let (_dir, base) = clean_tempdir();
+        let lib_name = OsStr::new("pdfium.dll");
+
+        let trusted_dir = base.join("trusted");
+        fs::create_dir_all(&trusted_dir).unwrap();
+        let real_file = trusted_dir.join(lib_name);
+        fs::write(&real_file, b"trusted").unwrap();
+        assert!(is_safe_library_path(&real_file));
+        assert!(is_safe_library_path(&resolve_override_path(
+            &trusted_dir,
+            lib_name
+        )));
+
+        let outside = base.join("outside");
+        let outside_raw = outside.join("pypdfium2_raw");
+        fs::create_dir_all(&outside_raw).unwrap();
+        fs::write(outside_raw.join(lib_name), b"outside").unwrap();
+
+        // Symlinked pypdfium2_raw directory.
+        let venv_site = base.join("venv1").join("Lib").join("site-packages");
+        fs::create_dir_all(&venv_site).unwrap();
+        create_dir_link(&outside_raw, &venv_site.join("pypdfium2_raw"));
+        assert!(!is_safe_library_path(
+            &venv_site.join("pypdfium2_raw").join(lib_name)
+        ));
+
+        // Symlinked .venv directory.
+        let repo2 = base.join("repo2");
+        fs::create_dir_all(&repo2).unwrap();
+        create_dir_link(&outside, &repo2.join(".venv"));
+        assert!(!is_safe_library_path(
+            &repo2.join(".venv").join("pypdfium2_raw").join(lib_name)
+        ));
+
+        // Symlinked directory passed as FOOTNOTE_PDFIUM_PATH override.
+        let override_link = base.join("override_link");
+        create_dir_link(&outside_raw, &override_link);
+        let resolved = resolve_override_path(&override_link, lib_name);
+        assert!(!is_safe_library_path(&resolved));
+
+        // Symlinked leaf file (always tested on Unix; tested on Windows when permitted).
+        let leaf_link = trusted_dir.join("linked_pdfium.dll");
+        if try_create_file_link(&real_file, &leaf_link) {
+            assert!(!is_safe_library_path(&leaf_link));
+        }
+
+        // Directory and missing paths must not pass.
+        assert!(!is_safe_library_path(&trusted_dir));
+        assert!(!is_safe_library_path(
+            &base.join("missing").join("pdfium.dll")
+        ));
     }
 
     #[test]
