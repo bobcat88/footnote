@@ -675,6 +675,7 @@ fn worktree_handoff_is_saved_under_the_primary_scope_and_read_there() {
     }
     let git = |args: &[&str]| {
         let out = footnote_core::git_command(&primary)
+            .unwrap()
             .args([
                 "-c",
                 "user.name=Fixture",

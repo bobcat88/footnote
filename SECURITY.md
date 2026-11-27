@@ -51,6 +51,10 @@ Every `memory.clean_days` (7 by default; 0 turns it off), the next session start
 
 ## Container security boundary (`Dockerfile`, `compose.yaml`)
 
+On Windows, read-only Git queries resolve `git.exe` from absolute `PATH` entries
+and skip both the process and checkout working directories.
+State directory permissions use native Windows ACL APIs.
+
 When running Footnote inside Docker (for example on Windows hosts where Application Control blocks local unsigned builds), the container preserves the same local-only, read-only threat model:
 
 - Runs as dedicated non-root user `footnote` (`10001:10001`) with `ENTRYPOINT ["footnote"]`, `cap_drop: [ALL]`, `no-new-privileges`, and `--read-only` rootfs (writable `/tmp` tmpfs only, `noexec`).

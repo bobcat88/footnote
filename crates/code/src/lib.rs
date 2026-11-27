@@ -1721,6 +1721,7 @@ fn git_diff(root: &Path, base: Option<&str>) -> Result<(String, Vec<String>)> {
         bail!("{}: project folder does not exist", root.display());
     }
     let inside = footnote_core::git_command(root)
+        .context("failed to locate git; ensure git is installed and on PATH")?
         .args(["rev-parse", "--is-inside-work-tree"])
         .output()
         .context("failed to run git; ensure git is installed and on PATH")?;
@@ -1736,7 +1737,7 @@ fn git_diff(root: &Path, base: Option<&str>) -> Result<(String, Vec<String>)> {
     {
         bail!("invalid git diff base ref {b:?}");
     }
-    let mut cmd = footnote_core::git_command(root);
+    let mut cmd = footnote_core::git_command(root)?;
     cmd.args([
         "-c",
         "core.quotepath=false",
@@ -1754,8 +1755,10 @@ fn git_diff(root: &Path, base: Option<&str>) -> Result<(String, Vec<String>)> {
         cmd.args([b, "--"]);
     } else {
         let has_head = footnote_core::git_command(root)
-            .args(["rev-parse", "--verify", "--quiet", "HEAD"])
-            .output()
+            .and_then(|mut cmd| {
+                cmd.args(["rev-parse", "--verify", "--quiet", "HEAD"])
+                    .output()
+            })
             .is_ok_and(|o| o.status.success());
         if has_head {
             cmd.args(["HEAD", "--"]);
@@ -1771,8 +1774,8 @@ fn git_diff(root: &Path, base: Option<&str>) -> Result<(String, Vec<String>)> {
     }
     let mut untracked = Vec::new();
     if base.is_none()
-        && let Ok(u) = footnote_core::git_command(root)
-            .args([
+        && let Ok(u) = footnote_core::git_command(root).and_then(|mut cmd| {
+            cmd.args([
                 "-c",
                 "core.quotepath=false",
                 "ls-files",
@@ -1780,6 +1783,7 @@ fn git_diff(root: &Path, base: Option<&str>) -> Result<(String, Vec<String>)> {
                 "--exclude-standard",
             ])
             .output()
+        })
         && u.status.success()
     {
         for line in String::from_utf8_lossy(&u.stdout).lines() {
