@@ -6,7 +6,7 @@
 //!   1. `FOOTNOTE_PDFIUM_PATH` (explicit file or directory override; empty string disables)
 //!   2. `<state>/modules/pdfium/`
 //!   3. `.venv/.../pypdfium2_raw/` (near `FOOTNOTE_PYTHON`, executable, or checkout root)
-//!   4. System library search path
+//!   4. System library search path (non-Windows hosts)
 //!
 //! When dynamic PDFium is unavailable or any page triggers OCR escalation (scans,
 //! low-text watermarked scans, or raster images covering >= 25% of page area), the caller
@@ -90,8 +90,21 @@ fn load_pdfium() -> Option<Pdfium> {
         }
     }
 
-    // 4. System library search path.
-    Pdfium::bind_to_system_library().ok().map(Pdfium::new)
+    try_system_pdfium(|| Pdfium::bind_to_system_library().ok().map(Pdfium::new))
+}
+
+fn try_system_pdfium(bind: impl FnOnce() -> Option<Pdfium>) -> Option<Pdfium> {
+    // The default Windows DLL search includes the process working directory.
+    if cfg!(windows) {
+        return None;
+    }
+    bind()
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_skips_the_unscoped_pdfium_fallback() {
+    assert!(try_system_pdfium(|| panic!("unscoped PDFium lookup")).is_none());
 }
 
 fn resolve_override_path(raw: &Path, lib_name: &OsStr) -> PathBuf {
@@ -110,7 +123,8 @@ fn try_bind_path(path: &Path) -> Option<Pdfium> {
     if !is_safe_library_path(path) {
         return None;
     }
-    Pdfium::bind_to_library(path).ok().map(Pdfium::new)
+    let absolute = std::path::absolute(path).ok()?;
+    Pdfium::bind_to_library(absolute).ok().map(Pdfium::new)
 }
 
 /// Build the ordered list of local PDFium shared-library candidate paths from trusted roots only:
