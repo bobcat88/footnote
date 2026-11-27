@@ -28,9 +28,10 @@ jobs:
       - name: Commit messages (Conventional Commits, 72 characters)
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
           TITLE: ${{ github.event.pull_request.title }}
         run: |
-          python3 scripts/check-commits.py "$BASE"
+          python3 scripts/check-commits.py "$BASE" "$HEAD"
           printf '%s\n' "$TITLE" > pr-title.txt
           python3 scripts/check-commits.py --message pr-title.txt
       - name: Version rule (docs/VERSIONING.md)
