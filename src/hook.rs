@@ -1,16 +1,18 @@
 //! Agent memory event orchestration. The agent itself writes memories through MCP.
+use crate::git_query::{GIT_TIMEOUT, has_untrusted_filter, run_git_command};
 use crate::session_context::{Binding, Delivery};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+#[cfg(any(not(windows), test))]
+use std::process::Stdio;
 use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use wait_timeout::ChildExt;
 
 const SAVE: &str = r#"Footnote memory: before you stop, save what is worth remembering from the recent conversation with the footnote_remember tool (MCP server footnote-memory). Keep each memory concise (<= 450 characters, since recall clips past 500): one self-contained sentence that makes sense alone in a year, with absolute dates (today is {today}).
 - kind: "preference" (how the user likes to work or be answered), "fact" (a decision, convention, constraint, release or date), or "fix" (a problem, its cause and what fixed it, in one sentence). Avoid "session" recaps here unless explicitly handing off unfinished multi-session work.
@@ -988,15 +990,6 @@ impl Event {
     }
 }
 
-fn hidden(command: &mut Command) -> &mut Command {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
-    command
-}
-
 /// The files changed in the working tree (from `git status --porcelain`), offered as `code` anchors for the memories being
 /// saved, so a code lookup later finds them (CODE-GRAPH-DESIGN.md section 12). Paths only; nothing is read from the files.
 ///
@@ -1690,9 +1683,6 @@ fn primary_root_from_git(cwd: &str) -> String {
     top
 }
 
-/// Default per-call bound for read-only git queries (`footnote projects` runs them in parallel with no hook deadline).
-const GIT_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// Shared time budget across the config check and `git status` during a `Stop` hook, so both together stay inside the
 /// agent's 5-second Stop timeout (leaving headroom for `docker exec` and hook I/O).
 const STOP_GIT_STATUS_BUDGET: Duration = Duration::from_secs(4);
@@ -1713,32 +1703,11 @@ fn git_run(cwd: &str, args: &[&str], timeout: Duration) -> Option<(Option<i32>, 
 
 /// Exit code and untrimmed UTF-8 stdout of one bounded, hardened git query (preserves leading spaces and NUL delimiters).
 fn git_run_raw(cwd: &str, args: &[&str], timeout: Duration) -> Option<(Option<i32>, String)> {
-    (|| -> Result<Option<(Option<i32>, String)>> {
-        let mut child = hidden(
-            footnote_core::git_command(Path::new(cwd))?
-                .args(args)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null()),
-        )
-        .spawn()?;
-        // Read while git runs: output past the pipe's buffer (about 4 KB on Windows, a `git status` of a few hundred changed
-        // files) would otherwise block git until the timeout, and the answer would be empty.
-        let mut stdout = child.stdout.take().context("git's output")?;
-        let reader = std::thread::spawn(move || {
-            let mut out = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut stdout, &mut out);
-            out
-        });
-        let Some(status) = child.wait_timeout(timeout)? else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Ok(None);
-        };
-        let out = reader.join().unwrap_or_default();
-        Ok(Some((status.code(), String::from_utf8(out)?)))
-    })()
-    .ok()
-    .flatten()
+    run_git_command(
+        footnote_core::git_command(Path::new(cwd)).ok()?,
+        args,
+        timeout,
+    )
 }
 
 /// `git status --porcelain`, or `None` when it fails or is skipped. It is skipped when the repository defines a filter driver
@@ -1776,25 +1745,7 @@ pub(crate) fn git_has_untrusted_filter(cwd: &str) -> bool {
 }
 
 fn git_has_untrusted_filter_with(cwd: &str, timeout: Duration) -> bool {
-    let scopes = git_run(
-        cwd,
-        &[
-            "config",
-            "--show-scope",
-            "--name-only",
-            "--get-regexp",
-            r"^filter\.",
-        ],
-        timeout,
-    );
-    match scopes {
-        // Exit code 1: no `filter.*` key in any scope.
-        Some((Some(1), _)) => false,
-        Some((Some(0), keys)) => !keys
-            .lines()
-            .all(|l| matches!(l.split('\t').next(), Some("global" | "system"))),
-        _ => true,
-    }
+    has_untrusted_filter(|args| git_run_raw(cwd, args, timeout))
 }
 
 #[cfg(all(test, unix))]
