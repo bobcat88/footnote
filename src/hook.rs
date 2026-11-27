@@ -1146,10 +1146,15 @@ fn config_in_repo(config: &str) -> Option<(Option<String>, bool)> {
             if !after.is_empty() && !after.starts_with(['#', ';']) {
                 return None;
             }
-            let (name, subsection) = header
-                .trim()
-                .split_once(char::is_whitespace)
-                .unwrap_or((header.trim(), ""));
+            let header = header.trim();
+            let (name, subsection) = if let Some((n, s)) = header.split_once(char::is_whitespace) {
+                (n, s)
+            } else if header.contains('"') {
+                // Valid git config allows `[filter"evil"]` with no whitespace before the subsection quote.
+                return None;
+            } else {
+                (header, "")
+            };
             let lower = name.to_ascii_lowercase();
             if lower == "filter" {
                 has_repo_filter = true;
@@ -1441,6 +1446,54 @@ fn git_run_raw(cwd: &str, args: &[&str], timeout: Duration) -> Option<(Option<i3
 ///
 /// Uses `GIT_TIMEOUT` (5 s) per git call for callers without a hook deadline (`footnote projects`, which queries repositories
 /// in parallel). The `Stop` hook calls `stop_git_status` so both git calls share one 4-second budget inside its 5 s timeout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RepoCheck {
+    Absent,
+    Trusted { has_repo_filter: bool },
+    AskGit,
+}
+
+/// Inspect a repository's git root and local filter config in process without spawning `git` (#215).
+pub(crate) fn check_repo(cwd: &str) -> RepoCheck {
+    if std::env::var_os("GIT_CONFIG").is_some() {
+        return RepoCheck::AskGit;
+    }
+    match read_repo(cwd) {
+        Repo::Absent => RepoCheck::Absent,
+        Repo::Read(facts) => RepoCheck::Trusted {
+            has_repo_filter: facts.has_repo_filter,
+        },
+        Repo::AskGit => RepoCheck::AskGit,
+    }
+}
+
+pub(crate) fn git_has_untrusted_filter(cwd: &str) -> bool {
+    git_has_untrusted_filter_with(cwd, GIT_TIMEOUT)
+}
+
+fn git_has_untrusted_filter_with(cwd: &str, timeout: Duration) -> bool {
+    let scopes = git_run(
+        cwd,
+        &[
+            "config",
+            "--show-scope",
+            "--name-only",
+            "--get-regexp",
+            r"^filter\.",
+        ],
+        timeout,
+    );
+    match scopes {
+        // Exit code 1: no `filter.*` key in any scope.
+        Some((Some(1), _)) => false,
+        Some((Some(0), keys)) => !keys
+            .lines()
+            .all(|l| matches!(l.split('\t').next(), Some("global" | "system"))),
+        _ => true,
+    }
+}
+
+#[cfg(all(test, unix))]
 pub(crate) fn git_status(cwd: &str) -> Option<String> {
     git_status_with(cwd, None)
 }
@@ -1453,26 +1506,7 @@ fn stop_git_status(cwd: &str) -> Option<String> {
 fn git_status_with(cwd: &str, budget: Option<Duration>) -> Option<String> {
     let deadline = budget.map(|b| Instant::now() + b);
     let first_timeout = budget.unwrap_or(GIT_TIMEOUT);
-    let scopes = git_run(
-        cwd,
-        &[
-            "config",
-            "--show-scope",
-            "--name-only",
-            "--get-regexp",
-            r"^filter\.",
-        ],
-        first_timeout,
-    );
-    let trusted = match scopes {
-        // Exit code 1: no `filter.*` key in any scope.
-        Some((Some(1), _)) => true,
-        Some((Some(0), keys)) => keys
-            .lines()
-            .all(|l| matches!(l.split('\t').next(), Some("global" | "system"))),
-        _ => false,
-    };
-    if !trusted {
+    if git_has_untrusted_filter_with(cwd, first_timeout) {
         return None;
     }
     let second_timeout = match deadline {
@@ -3766,6 +3800,55 @@ fn embed_in_background(s: &Settings, db: &Path) -> Result<()> {
     Ok(())
 }
 
+fn recall_args(
+    s: &Settings,
+    project: &str,
+    query: &str,
+    anchors: &[String],
+    limit: usize,
+) -> Value {
+    json!({
+        "query": query,
+        "project": project,
+        "limit": limit,
+        "model": s.models,
+        "infer_tags": s.infer_tags,
+        "anchors": anchors,
+    })
+}
+
+fn recall_local(
+    db: &Path,
+    s: &Settings,
+    project: &str,
+    query: &str,
+    anchors: &[String],
+    limit: usize,
+) -> Result<Value> {
+    let c = crate::app::open(db, false)?;
+    let tags = if s.infer_tags {
+        crate::memory::prompt_tags(&c, query)?
+    } else {
+        vec![]
+    };
+    let mut v = crate::memory::recall(&c, query, Some(project), limit, &[], &tags)?;
+    if !anchors.is_empty() {
+        let anchored = crate::memory::anchored_in_scope(&c, anchors, Some(project), limit)?;
+        crate::mcp::merge_anchored(&mut v, anchored);
+    }
+    Ok(v)
+}
+
+fn spawn_resident_daemon(s: &Settings, db: &Path) -> Result<()> {
+    spawn_background(
+        Command::new(std::env::current_exe()?)
+            .arg("--db")
+            .arg(db)
+            .args(["serve", "--mcp", "--daemon", "--idle-seconds"])
+            .arg(s.idle_seconds.to_string()),
+    )
+}
+
 /// Suggest skills for a prompt: when `memory.resident` is on with configured models, ask the running
 /// daemon (`footnote_skills_suggest`) for hybrid + meaning-gated hits (`dense_cosine >= 0.65`),
 /// falling back immediately on timeout or missing daemon to local lexical ranking + `COVERAGE` gate (#469).
@@ -3804,6 +3887,93 @@ fn suggest_skills(
     crate::skills::suggest(state, prompt, project, seen)
 }
 
+#[cfg(feature = "library")]
+fn decode_pipelined_prompt_replies(
+    replies: Vec<Result<Value>>,
+) -> (Option<Value>, Option<Vec<Value>>) {
+    let mut iter = replies.into_iter();
+    let recall_val = iter.next().and_then(Result::ok);
+    let skills_val = iter
+        .next()
+        .and_then(Result::ok)
+        .and_then(|v| v["skills"].as_array().cloned());
+    (recall_val, skills_val)
+}
+
+#[cfg(all(test, feature = "library"))]
+fn pipeline_recall_and_skills_rw<R: std::io::BufRead, W: std::io::Write>(
+    reader: &mut R,
+    writer: &mut W,
+    token: &str,
+    nonce: &str,
+    recall_args: &Value,
+    skills_args: &Value,
+) -> Result<(Option<Value>, Option<Vec<Value>>)> {
+    let replies = crate::daemon::call_many_over_rw(
+        reader,
+        writer,
+        token,
+        nonce,
+        &[
+            ("footnote_memory_recall", recall_args),
+            ("footnote_skills_suggest", skills_args),
+        ],
+    )?;
+    Ok(decode_pipelined_prompt_replies(replies))
+}
+
+#[cfg(feature = "library")]
+#[allow(clippy::too_many_arguments)]
+fn recall_and_skills_pipelined(
+    state: &Path,
+    db: &Path,
+    s: &Settings,
+    project: &str,
+    recall_query: &str,
+    anchors: &[String],
+    recall_limit: usize,
+    prompt: &str,
+    seen: &[String],
+) -> Result<(Value, Vec<Value>)> {
+    let (send, recv) = std::sync::mpsc::channel();
+    let resident_db = db.to_path_buf();
+    let r_args = recall_args(s, project, recall_query, anchors, recall_limit);
+    let s_args = json!({
+        "query": prompt,
+        "project": project,
+        "seen": seen,
+        "model": s.models,
+    });
+    std::thread::spawn(move || {
+        let _ = send.send(crate::daemon::connect(&resident_db).ok().map(|stream| {
+            crate::daemon::call_many_over(
+                &stream,
+                &[
+                    ("footnote_memory_recall", &r_args),
+                    ("footnote_skills_suggest", &s_args),
+                ],
+            )
+        }));
+    });
+    let (daemon_recall, daemon_skills) = match recv.recv_timeout(Duration::from_secs(2)) {
+        Ok(Some(Ok(replies))) => decode_pipelined_prompt_replies(replies),
+        Ok(None) => {
+            spawn_resident_daemon(s, db)?;
+            (None, None)
+        }
+        Ok(Some(Err(_))) | Err(_) => (None, None),
+    };
+    let hits = match daemon_recall {
+        Some(v) => v,
+        None => recall_local(db, s, project, recall_query, anchors, recall_limit)?,
+    };
+    let skills = match daemon_skills {
+        Some(list) => list,
+        None => crate::skills::suggest(state, prompt, project, seen),
+    };
+    Ok((hits, skills))
+}
+
 fn recall(
     s: &Settings,
     db: &Path,
@@ -3816,7 +3986,7 @@ fn recall(
         let (send, recv) = std::sync::mpsc::channel();
         let (resident_db, args) = (
             db.to_path_buf(),
-            json!({"query": query, "project": project, "limit": limit, "model": s.models, "infer_tags": s.infer_tags, "anchors": anchors}),
+            recall_args(s, project, query, anchors, limit),
         );
         // `None`: no daemon accepted the connection. Connecting happens in the worker too, so nothing can hold up the prompt.
         std::thread::spawn(move || {
@@ -3829,31 +3999,14 @@ fn recall(
         match recv.recv_timeout(Duration::from_secs(2)) {
             Ok(Some(Ok(value))) => return Ok(value),
             // No daemon: start one for the next prompts; this one is answered by keyword.
-            Ok(None) => spawn_background(
-                Command::new(std::env::current_exe()?)
-                    .arg("--db")
-                    .arg(db)
-                    .args(["serve", "--mcp", "--daemon", "--idle-seconds"])
-                    .arg(s.idle_seconds.to_string()),
-            )?,
+            Ok(None) => spawn_resident_daemon(s, db)?,
             // A daemon is there but late (still loading its models after a start, or busy) or it failed this call: answer
             // by keyword and leave it alone. Another daemon would take its socket over (on Unix the new listener replaces
             // the socket file) and leave this one holding its models with no new connection.
             Ok(Some(Err(_))) | Err(_) => {}
         }
     }
-    let c = crate::app::open(db, false)?;
-    let tags = if s.infer_tags {
-        crate::memory::prompt_tags(&c, query)?
-    } else {
-        vec![]
-    };
-    let mut v = crate::memory::recall(&c, query, Some(project), limit, &[], &tags)?;
-    if !anchors.is_empty() {
-        let anchored = crate::memory::anchored_in_scope(&c, anchors, Some(project), limit)?;
-        crate::mcp::merge_anchored(&mut v, anchored);
-    }
-    Ok(v)
+    recall_local(db, s, project, query, anchors, limit)
 }
 
 fn follow_up_topic(e: &Event, project: &str) -> Option<String> {
@@ -6390,6 +6543,8 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
                         ),
                     );
                 }
+                #[cfg(feature = "library")]
+                let mut prefetched_skills: Option<Vec<Value>> = None;
                 if !db.exists() {
                     note_recall_outcome(
                         s,
@@ -6426,16 +6581,26 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
                 } else {
                     let signals = extract_task_signals(&e.prompt, &e.cwd);
                     let query = build_recall_query(&e.prompt, &signals);
+                    let recall_limit = (s.recall_limit * 2).min(20);
                     // Twice the limit, so memories already shown in this session do not leave the prompt short.
                     let mut hits = timed(state, s.metrics, "hook.recall", SpanStart::Skip, || {
-                        recall(
-                            s,
-                            &db,
-                            &project,
-                            &query,
-                            &signals.anchors,
-                            (s.recall_limit * 2).min(20),
-                        )
+                        #[cfg(feature = "library")]
+                        if s.skills && s.resident && !s.models.is_empty() {
+                            let (hits, skills) = recall_and_skills_pipelined(
+                                state,
+                                &db,
+                                s,
+                                &project,
+                                &query,
+                                &signals.anchors,
+                                recall_limit,
+                                &e.prompt,
+                                &st.skills_shown,
+                            )?;
+                            prefetched_skills = Some(skills);
+                            return Ok(hits);
+                        }
+                        recall(s, &db, &project, &query, &signals.anchors, recall_limit)
                     })?;
                     let (mut raw_total, mut after_floors) = (0usize, 0usize);
                     if let Some(list) = hits["memories"].as_array_mut() {
@@ -6548,8 +6713,12 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
                 }
                 #[cfg(feature = "library")]
                 if s.skills && !trimmed_prompt.is_empty() && !trimmed_prompt.starts_with('/') {
-                    let picked =
-                        suggest_skills(state, &db, s, &e.prompt, &project, &st.skills_shown);
+                    let picked = match prefetched_skills.take() {
+                        Some(list) => list,
+                        None => {
+                            suggest_skills(state, &db, s, &e.prompt, &project, &st.skills_shown)
+                        }
+                    };
                     alloc.set_title(
                         TurnSection::Skills,
                         "Skills that may fit this prompt (load one only if it does):",
@@ -11474,5 +11643,150 @@ mod tests {
             standalone_stop.is_none(),
             "subagent Stop with parentSessionId must emit nothing: {standalone_stop:?}"
         );
+    }
+
+    #[test]
+    fn check_repo_detects_filter_sections_including_no_space_quote_form() {
+        let t = tempfile::tempdir().unwrap();
+        let outside = t.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        assert_eq!(
+            super::check_repo(outside.to_str().unwrap()),
+            super::RepoCheck::Absent
+        );
+
+        let repo = t.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        let run = |args: &[&str]| {
+            let ok = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .current_dir(&repo)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        run(&["init", "-q"]);
+        let cwd = repo.to_str().unwrap();
+        assert_eq!(
+            super::check_repo(cwd),
+            super::RepoCheck::Trusted {
+                has_repo_filter: false
+            }
+        );
+
+        let cfg = repo.join(".git/config");
+        let base = fs::read_to_string(&cfg).unwrap();
+        fs::write(&cfg, format!("{base}[filter \"cleanme\"]\n\tclean = cat\n")).unwrap();
+        assert_eq!(
+            super::check_repo(cwd),
+            super::RepoCheck::Trusted {
+                has_repo_filter: true
+            }
+        );
+
+        fs::write(&cfg, format!("{base}[filter\"evil\"]\n\tclean = cat\n")).unwrap();
+        assert_eq!(super::check_repo(cwd), super::RepoCheck::AskGit);
+        assert!(super::git_has_untrusted_filter(cwd));
+    }
+
+    #[cfg(feature = "library")]
+    #[test]
+    fn user_prompt_pipelines_recall_and_skills_over_one_daemon_connection() {
+        use interprocess::local_socket::{ListenerOptions, Stream, prelude::*};
+        use std::io::BufReader;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("memory.db");
+        crate::app::open(&db, true).unwrap();
+        let token = "b".repeat(64);
+        let shared = crate::mcp::Shared::new(&db, None, Some(token.clone()));
+        let endpoint = format!("footnote-hook-pipe-{}-{}", std::process::id(), 1);
+        #[cfg(windows)]
+        let name = {
+            use interprocess::local_socket::GenericNamespaced;
+            endpoint.clone().to_ns_name::<GenericNamespaced>().unwrap()
+        };
+        #[cfg(not(windows))]
+        let name = {
+            use interprocess::local_socket::GenericFilePath;
+            dir.path()
+                .join(format!("{endpoint}.sock"))
+                .to_fs_name::<GenericFilePath>()
+                .unwrap()
+        };
+        let listener = ListenerOptions::new().name(name).create_sync().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let server = std::thread::spawn(move || {
+            let stream = listener.accept().unwrap();
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let mut reader = BufReader::new(&stream);
+            let mut out = &stream;
+            let _ = crate::mcp::session_loop(&mut reader, &mut out, &shared, true);
+        });
+
+        #[cfg(windows)]
+        let client_name = {
+            use interprocess::local_socket::GenericNamespaced;
+            endpoint.to_ns_name::<GenericNamespaced>().unwrap()
+        };
+        #[cfg(not(windows))]
+        let client_name = {
+            use interprocess::local_socket::GenericFilePath;
+            dir.path()
+                .join(format!("{endpoint}.sock"))
+                .to_fs_name::<GenericFilePath>()
+                .unwrap()
+        };
+        let stream = Stream::connect(client_name).unwrap();
+        let mut reader = BufReader::new(&stream);
+        let mut writer = &stream;
+        let nonce = "3333333333333333333333333333333333333333333333333333333333333333";
+        let r_args = json!({
+            "query": "zz_pipeline_probe_91823",
+            "project": "proj",
+            "limit": 4,
+            "model": null,
+            "infer_tags": false,
+            "anchors": []
+        });
+        let s_args = json!({
+            "query": "zz_pipeline_probe_91823",
+            "project": "proj",
+            "seen": [],
+            "model": null
+        });
+        let (recall_val, skills_val) = super::pipeline_recall_and_skills_rw(
+            &mut reader,
+            &mut writer,
+            &token,
+            nonce,
+            &r_args,
+            &s_args,
+        )
+        .unwrap();
+        assert!(
+            recall_val.is_some(),
+            "expected recall response on single pipe"
+        );
+        assert!(skills_val.is_some(), "expected skills array on single pipe");
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+        drop(stream);
+        server.join().unwrap();
+
+        let (r_ok, s_err) = super::decode_pipelined_prompt_replies(vec![
+            Ok(json!({"memories": []})),
+            Err(anyhow::anyhow!("skills error")),
+        ]);
+        assert!(r_ok.is_some());
+        assert!(s_err.is_none());
     }
 }

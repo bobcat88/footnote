@@ -377,7 +377,6 @@ fn server_handshake_meta<R: BufRead, W: Write>(
 
 /// Client side: answer the daemon's hello, then insist that the daemon proves it
 /// holds the token before anything is forwarded to it.
-#[cfg(any(test, feature = "memory"))]
 pub fn client_handshake<R: BufRead, W: Write>(
     reader: &mut R,
     out: &mut W,
@@ -564,19 +563,8 @@ fn handle(
         }
         "ping" => rpc_ok(id, json!({})),
         "tools/list" => {
-            let mut tools = tool_definitions();
-            #[cfg(all(feature = "memory", feature = "library"))]
-            if skill_rewrite_on()
-                && let Some(list) = tools.as_array_mut()
-            {
-                list.push(skill_edit_definition());
-            }
-            if let Some(list) = tools.as_array_mut() {
-                list.retain(|t| {
-                    switched_on(product_of(&shared.db, t["name"].as_str().unwrap_or("")))
-                });
-            }
-            rpc_ok(id, json!({"tools": tools}))
+            let state = crate::state::state_dir().ok();
+            rpc_ok(id, tools_list(&shared.db, state.as_deref()))
         }
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
@@ -731,9 +719,160 @@ fn tool_envelope(text: String, is_error: bool) -> Value {
     json!({"content":[{"type":"text","text":text}],"isError":is_error})
 }
 
+#[cfg(feature = "memory")]
+const MAX_HAS_FILES_CACHE: usize = 64;
+
+#[cfg(feature = "memory")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    exists: bool,
+    is_file: bool,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_ns: i128,
+    #[cfg(windows)]
+    creation_time: u64,
+}
+
+#[cfg(feature = "memory")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DbStamp {
+    db: FileStamp,
+    wal: FileStamp,
+    change_counter: Option<u32>,
+}
+
+#[cfg(feature = "memory")]
+fn db_change_counter(db: &Path) -> Option<u32> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(db).ok()?;
+    f.seek(SeekFrom::Start(24)).ok()?;
+    let mut buf = [0u8; 4];
+    f.read_exact(&mut buf).ok()?;
+    Some(u32::from_be_bytes(buf))
+}
+
+#[cfg(feature = "memory")]
+fn stat_stamp(path: &Path) -> Option<FileStamp> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            #[cfg(unix)]
+            use std::os::unix::fs::MetadataExt;
+            #[cfg(windows)]
+            use std::os::windows::fs::MetadataExt;
+            Some(FileStamp {
+                exists: true,
+                is_file: meta.is_file(),
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                #[cfg(unix)]
+                ino: meta.ino(),
+                #[cfg(unix)]
+                ctime_ns: i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
+                #[cfg(windows)]
+                creation_time: meta.creation_time(),
+            })
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(FileStamp {
+            exists: false,
+            is_file: false,
+            len: 0,
+            modified: None,
+            #[cfg(unix)]
+            ino: 0,
+            #[cfg(unix)]
+            ctime_ns: 0,
+            #[cfg(windows)]
+            creation_time: 0,
+        }),
+        Err(_) => None,
+    }
+}
+
+#[cfg(feature = "memory")]
+fn db_stamp(db: &Path) -> Option<DbStamp> {
+    let wal_path = PathBuf::from(format!("{}-wal", db.display()));
+    let db_meta = stat_stamp(db)?;
+    let change_counter = db_meta.is_file.then(|| db_change_counter(db)).flatten();
+    Some(DbStamp {
+        db: db_meta,
+        wal: stat_stamp(&wal_path)?,
+        change_counter,
+    })
+}
+
+#[cfg(feature = "memory")]
+type HasFilesCacheMap = std::collections::HashMap<PathBuf, (DbStamp, bool)>;
+
+#[cfg(feature = "memory")]
+fn has_files_cache() -> &'static std::sync::Mutex<HasFilesCacheMap> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HasFilesCacheMap>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn db_has_files(db: &Path) -> bool {
+    #[cfg(feature = "memory")]
+    {
+        if !db.exists() {
+            if let Ok(mut g) = has_files_cache().lock() {
+                g.remove(db);
+            }
+            return false;
+        }
+        let stamp = db_stamp(db);
+        if let Some(ref st) = stamp
+            && st.db.modified.is_some()
+            && (!st.wal.exists || st.wal.modified.is_some())
+            && let Ok(g) = has_files_cache().lock()
+            && let Some((cached_stamp, has)) = g.get(db)
+            && *cached_stamp == *st
+        {
+            return *has;
+        }
+        let has = read_db(db)
+            .and_then(|c| crate::memory::has_files(&c))
+            .unwrap_or(false);
+        if let Some(st) = stamp
+            && st.db.modified.is_some()
+            && (!st.wal.exists || st.wal.modified.is_some())
+            && let Ok(mut g) = has_files_cache().lock()
+        {
+            if g.len() >= MAX_HAS_FILES_CACHE && !g.contains_key(db) {
+                g.clear();
+            }
+            g.insert(db.to_path_buf(), (st, has));
+        }
+        has
+    }
+    #[cfg(not(feature = "memory"))]
+    {
+        let _ = db;
+        false
+    }
+}
+
 /// The product a tool belongs to, for its switch (`footnote config set <product>.enabled`): Code's lookup, Memory's write
 /// tools, and the read tools by the kind of database this server serves (a document corpus is Library).
 #[cfg_attr(not(feature = "memory"), allow(unused_variables))]
+fn product_of_known(db_is_corpus: bool, name: &str) -> &'static str {
+    match name {
+        "footnote_code" => "code",
+        "footnote_remember"
+        | "footnote_forget"
+        | "footnote_tag"
+        | "footnote_memory_recall"
+        | "footnote_skill_edit"
+        | "footnote_skills_suggest" => "memory",
+        #[cfg(feature = "memory")]
+        _ if !db_is_corpus => "memory",
+        _ => "library",
+    }
+}
+
 fn product_of(db: &Path, name: &str) -> &'static str {
     match name {
         "footnote_code" => "code",
@@ -744,23 +883,31 @@ fn product_of(db: &Path, name: &str) -> &'static str {
         | "footnote_skill_edit"
         | "footnote_skills_suggest" => "memory",
         #[cfg(feature = "memory")]
-        _ if !(db.exists()
-            && read_db(db)
-                .and_then(|c| crate::memory::has_files(&c))
-                .unwrap_or(false)) =>
-        {
-            "memory"
+        _ => {
+            if db_has_files(db) {
+                "library"
+            } else {
+                "memory"
+            }
         }
-        _ => "library",
+        #[cfg(not(feature = "memory"))]
+        _ => {
+            let _ = db;
+            "library"
+        }
     }
+}
+
+fn switched_on_in(state: Option<&Path>, product: &str) -> bool {
+    state
+        .and_then(|s| footnote_core::config::product_settings(s, product).ok())
+        .is_none_or(|v| v["enabled"].as_bool().unwrap_or(true))
 }
 
 /// A product's switch, read on every call so turning it off needs no agent restart. An unreadable settings file leaves the
 /// product on: the hook and `footnote config` report that file's error themselves.
 fn switched_on(product: &str) -> bool {
-    crate::state::state_dir()
-        .and_then(|state| footnote_core::config::product_settings(&state, product))
-        .map_or(true, |v| v["enabled"].as_bool().unwrap_or(true))
+    switched_on_in(crate::state::state_dir().ok().as_deref(), product)
 }
 
 /// `memory.skill_rewrite` (#445, #446): agents may change skills. Off by default and when the settings cannot be read.
@@ -769,6 +916,48 @@ fn skill_rewrite_on() -> bool {
     crate::state::state_dir()
         .and_then(|state| footnote_core::config::product_settings(&state, "memory"))
         .is_ok_and(|v| v["skill_rewrite"] == true)
+}
+
+#[cfg(all(feature = "memory", feature = "library"))]
+fn cached_skill_edit_definition() -> &'static Value {
+    static DEF: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    DEF.get_or_init(skill_edit_definition)
+}
+
+fn cached_tool_definitions() -> &'static [Value] {
+    static DEFS: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
+    DEFS.get_or_init(|| tool_definitions().as_array().cloned().unwrap_or_default())
+}
+
+fn tools_list(db: &Path, state: Option<&Path>) -> Value {
+    let mem_settings =
+        state.and_then(|s| footnote_core::config::product_settings(s, "memory").ok());
+    let mem_on = mem_settings
+        .as_ref()
+        .is_none_or(|v| v["enabled"].as_bool().unwrap_or(true));
+    let lib_on = switched_on_in(state, "library");
+    let code_on = switched_on_in(state, "code");
+    let db_is_corpus = db_has_files(db);
+    #[cfg(not(feature = "memory"))]
+    let _ = db_is_corpus;
+
+    let mut tools = cached_tool_definitions().to_vec();
+    #[cfg(all(feature = "memory", feature = "library"))]
+    if mem_settings
+        .as_ref()
+        .is_some_and(|v| v["skill_rewrite"] == true)
+    {
+        tools.push(cached_skill_edit_definition().clone());
+    }
+    tools.retain(
+        |t| match product_of_known(db_is_corpus, t["name"].as_str().unwrap_or("")) {
+            "memory" => mem_on,
+            "library" => lib_on,
+            "code" => code_on,
+            _ => true,
+        },
+    );
+    json!({"tools": tools})
 }
 
 #[cfg(all(feature = "memory", feature = "library"))]
@@ -876,16 +1065,13 @@ fn skill_edit(args: &Value, session_meta: &SessionMeta) -> Result<Value> {
 /// a misspelt option fails instead of being ignored. Unlisted tools (backward-compatible aliases, the hook's recall) keep
 /// only their own checks.
 fn known_args(name: &str, args: &Value) -> Result<()> {
-    #[allow(unused_mut)]
-    let mut tools = tool_definitions();
+    let tool = cached_tool_definitions().iter().find(|t| t["name"] == name);
     #[cfg(all(feature = "memory", feature = "library"))]
-    if let Some(list) = tools.as_array_mut() {
-        list.push(skill_edit_definition());
-    }
-    let Some(tool) = tools
-        .as_array()
-        .and_then(|list| list.iter().find(|t| t["name"] == name))
-    else {
+    let tool = tool.or_else(|| {
+        let skill_edit = cached_skill_edit_definition();
+        (skill_edit["name"] == name).then_some(skill_edit)
+    });
+    let Some(tool) = tool else {
         return Ok(());
     };
     fn check(schema: &Value, value: &Value, at: &str) -> Result<()> {
@@ -930,6 +1116,10 @@ fn dispatch(
     // Lightweight read-only context packet helper (#83); omitted from tools/list to keep schema overhead flat.
     if name == "footnote_pack" {
         return pack_tool(db, args, session_project);
+    }
+    // Resident daemon fast-path for `footnote find` (#209); each product enforces its own switch inside `find_local`.
+    if name == "footnote_find" {
+        return find_tool(args);
     }
     let product = product_of(db, name);
     ensure!(
@@ -1342,6 +1532,28 @@ fn pack_tool(db: &Path, args: &Value, session_project: Option<&str>) -> Result<V
         ));
     }
     Ok(out)
+}
+
+/// Resident daemon search handler for `footnote find` (#209): keeps warm models and caches loaded across queries.
+fn find_tool(args: &Value) -> Result<Value> {
+    let query = match args.get("query") {
+        Some(Value::String(s)) => s.as_str(),
+        Some(_) => bail!("`query` must be a string"),
+        None => bail!("`query` is required"),
+    };
+    let limit = match args.get("limit") {
+        None | Some(Value::Null) => 5,
+        _ => {
+            let n = int_arg(args, "limit")?;
+            ensure!(
+                (1..=i64::from(u8::MAX)).contains(&n),
+                "`limit` must be 1..{}",
+                u8::MAX
+            );
+            n as usize
+        }
+    };
+    crate::find::find_local(query, limit)
 }
 
 /// Whether `root` is a project recorded by the memory hook (`<state>/projects/*.json`), has an indexed code graph
@@ -2442,7 +2654,7 @@ fn joined_find(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Jo
             .map(str::to_string)
     });
 
-    let mut base = crate::find::find(query, limit)?;
+    let mut base = crate::find::find_local(query, limit)?;
     let state = crate::state::state_dir()?;
 
     #[cfg(feature = "memory")]
@@ -3671,5 +3883,57 @@ mod tests {
         attach_bounded_related(&mut tiny, rich, tiny_budget);
         assert!(tiny.get("related").is_none());
         assert!(serde_json::to_vec(&tiny).unwrap().len() <= tiny_budget);
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn db_has_files_and_tools_list_reflect_db_and_config_edits() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let db = t.path().join("footnote.db");
+
+        assert!(!db_has_files(&db));
+
+        let conn = crate::app::open(&db, true).unwrap();
+        assert!(!db_has_files(&db));
+        let has_tool = |list: &Value, tool: &str| {
+            list["tools"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|t| t["name"] == tool))
+        };
+
+        let initial = tools_list(&db, Some(&state));
+        assert!(has_tool(&initial, "footnote_remember"));
+        assert!(has_tool(&initial, "footnote_recall"));
+
+        // Turning memory off immediately hides memory tools on a memory DB without restart.
+        footnote_core::config::set_value(&state, "memory", "enabled", json!(false)).unwrap();
+        let mem_off = tools_list(&db, Some(&state));
+        assert!(!has_tool(&mem_off, "footnote_remember"));
+        assert!(!has_tool(&mem_off, "footnote_recall"));
+
+        // Inserting a non-memory source turns the DB into a corpus, invalidating the cached stamp.
+        conn.execute(
+            "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('root','docs/guide.md','h1',1,'indexed','md')",
+            [],
+        )
+        .unwrap();
+        assert!(db_has_files(&db));
+        drop(conn);
+        assert!(db_has_files(&db));
+
+        // Now `footnote_recall` is governed by `library.enabled`, while `footnote_remember` remains off.
+        let corpus_tools = tools_list(&db, Some(&state));
+        assert!(!has_tool(&corpus_tools, "footnote_remember"));
+        assert!(has_tool(&corpus_tools, "footnote_recall"));
+    }
+
+    #[test]
+    fn find_tool_validates_arguments() {
+        assert!(find_tool(&json!({})).is_err());
+        assert!(find_tool(&json!({"query": 42})).is_err());
+        assert!(find_tool(&json!({"query": "hello", "limit": 0})).is_err());
+        assert!(find_tool(&json!({"query": "hello", "limit": 300})).is_err());
     }
 }

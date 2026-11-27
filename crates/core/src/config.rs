@@ -5,7 +5,9 @@
 //! Policy shape: `{"options": {"memory.resident": {"value": false, "reason": "no resident processes on managed laptops"}}}`.
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 #[non_exhaustive]
 pub struct OptionSpec {
@@ -346,6 +348,79 @@ pub fn policy_path() -> Option<PathBuf> {
     default_policy_path()
 }
 
+const MAX_CONFIG_CACHE: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    exists: bool,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_ns: i128,
+    #[cfg(windows)]
+    creation_time: u64,
+}
+
+fn file_stamp(path: &Path) -> Result<FileStamp> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if crate::is_link(path) {
+                bail!("symlinks/reparse points are not allowed");
+            }
+            #[cfg(unix)]
+            use std::os::unix::fs::MetadataExt;
+            #[cfg(windows)]
+            use std::os::windows::fs::MetadataExt;
+            Ok(FileStamp {
+                exists: true,
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                #[cfg(unix)]
+                ino: meta.ino(),
+                #[cfg(unix)]
+                ctime_ns: i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
+                #[cfg(windows)]
+                creation_time: meta.creation_time(),
+            })
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(FileStamp {
+            exists: false,
+            len: 0,
+            modified: None,
+            #[cfg(unix)]
+            ino: 0,
+            #[cfg(unix)]
+            ctime_ns: 0,
+            #[cfg(windows)]
+            creation_time: 0,
+        }),
+        Err(e) => Err(e.into()),
+    }
+}
+
+type PolicyCacheEntry = (PathBuf, FileStamp, Map<String, Value>);
+static POLICY_CACHE: OnceLock<Mutex<Option<PolicyCacheEntry>>> = OnceLock::new();
+type UserCacheMap = HashMap<PathBuf, (FileStamp, Map<String, Value>)>;
+static USER_CACHE: OnceLock<Mutex<UserCacheMap>> = OnceLock::new();
+
+fn policy_cache() -> &'static Mutex<Option<PolicyCacheEntry>> {
+    POLICY_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn user_cache() -> &'static Mutex<UserCacheMap> {
+    USER_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn invalidate_user_cache(path: &Path) {
+    let mut guard = match user_cache().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    guard.remove(path);
+}
+
 /// Options forced by the company: key -> {value, reason}. No file: nothing forced. An unreadable or unresolvable policy
 /// path is an error, so a broken policy never silently unlocks everything.
 pub fn policy() -> Result<Map<String, Value>> {
@@ -354,32 +429,45 @@ pub fn policy() -> Result<Map<String, Value>> {
 
 fn policy_at(path: Option<PathBuf>) -> Result<Map<String, Value>> {
     let path = path.context("cannot determine system company policy path")?;
-    if !path.exists() {
-        return Ok(Map::new());
+    let stamp = file_stamp(&path)?;
+    if stamp.exists {
+        crate::no_links(&path)?;
     }
-    let v: Value = serde_json::from_slice(&crate::bounded_read(&path)?)
-        .with_context(|| format!("company policy {}", path.display()))?;
-    Ok(v["options"].as_object().cloned().unwrap_or_default())
+    if (!stamp.exists || stamp.modified.is_some())
+        && let Ok(guard) = policy_cache().lock()
+        && let Some((cached_path, cached_stamp, cached_map)) = guard.as_ref()
+        && *cached_path == path
+        && *cached_stamp == stamp
+    {
+        return Ok(cached_map.clone());
+    }
+    let map = if !stamp.exists {
+        Map::new()
+    } else {
+        let v: Value = serde_json::from_slice(&crate::bounded_read(&path)?)
+            .with_context(|| format!("company policy {}", path.display()))?;
+        v["options"].as_object().cloned().unwrap_or_default()
+    };
+    if !stamp.exists || stamp.modified.is_some() {
+        let mut guard = match policy_cache().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *guard = Some((path, stamp, map.clone()));
+    }
+    Ok(map)
 }
 
 /// A product's settings as its code sees them: the user's file, then the policy on top.
 pub fn product_settings(state: &Path, product: &str) -> Result<Value> {
-    let path = settings_file(state, product);
-    let mut v: Value = if path.exists() {
-        serde_json::from_slice(&crate::bounded_read(&path)?)?
-    } else {
-        json!({})
-    };
-    let Some(obj) = v.as_object_mut() else {
-        bail!("{} must hold a JSON object", path.display());
-    };
+    let mut obj = read_user(state, product)?;
     let prefix = format!("{product}.");
     for (key, forced) in policy()? {
         if let Some(name) = key.strip_prefix(&prefix) {
             obj.insert(name.to_string(), forced["value"].clone());
         }
     }
-    Ok(v)
+    Ok(Value::Object(obj))
 }
 
 /// `footnote options`: every option with its value, where the value comes from, gain and cost.
@@ -417,13 +505,35 @@ pub fn options(state: &Path) -> Result<Value> {
 
 fn read_user(state: &Path, product: &str) -> Result<Map<String, Value>> {
     let path = settings_file(state, product);
-    if !path.exists() {
+    let stamp = file_stamp(&path)?;
+    if !stamp.exists {
+        invalidate_user_cache(&path);
         return Ok(Map::new());
     }
+    crate::no_links(&path)?;
+    if stamp.modified.is_some()
+        && let Ok(guard) = user_cache().lock()
+        && let Some((cached_stamp, cached_map)) = guard.get(&path)
+        && *cached_stamp == stamp
+    {
+        return Ok(cached_map.clone());
+    }
     let v: Value = serde_json::from_slice(&crate::bounded_read(&path)?)?;
-    v.as_object()
+    let map = v
+        .as_object()
         .cloned()
-        .with_context(|| format!("{} must hold a JSON object", path.display()))
+        .with_context(|| format!("{} must hold a JSON object", path.display()))?;
+    if stamp.modified.is_some() {
+        let mut guard = match user_cache().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if guard.len() >= MAX_CONFIG_CACHE && !guard.contains_key(&path) {
+            guard.clear();
+        }
+        guard.insert(path, (stamp, map.clone()));
+    }
+    Ok(map)
 }
 
 /// Validate a directory-path option (empty resets to the default location; non-empty must be an absolute directory
@@ -513,6 +623,7 @@ pub fn set_value(state: &Path, product: &str, name: &str, value: Value) -> Resul
         let _ = std::fs::remove_file(&tmp);
         return Err(e).with_context(|| format!("write {}", dest.display()));
     }
+    invalidate_user_cache(&dest);
     Ok(())
 }
 
@@ -723,5 +834,67 @@ mod tests {
                 .collect();
             assert_eq!(leftovers, vec!["ro.json".to_string()]);
         }
+    }
+
+    #[test]
+    fn product_settings_cache_reflects_user_and_policy_edits_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+
+        // Missing file -> empty settings.
+        let initial = super::product_settings(state, "memory").unwrap();
+        assert_eq!(initial, serde_json::json!({}));
+
+        // User write via `set_value` invalidates cache immediately.
+        super::set_value(state, "memory", "every_turns", serde_json::json!(7)).unwrap();
+        let after_set = super::product_settings(state, "memory").unwrap();
+        assert_eq!(after_set["every_turns"], 7);
+
+        // External file edit with changed contents/size invalidates the mtime+len cache.
+        std::fs::write(
+            state.join("memory.json"),
+            r#"{"every_turns": 12, "infer_tags": true}"#,
+        )
+        .unwrap();
+        let after_external = super::product_settings(state, "memory").unwrap();
+        assert_eq!(after_external["every_turns"], 12);
+        assert_eq!(after_external["infer_tags"], true);
+
+        // Removing the user file resets back to empty.
+        std::fs::remove_file(state.join("memory.json")).unwrap();
+        assert_eq!(
+            super::product_settings(state, "memory").unwrap(),
+            serde_json::json!({})
+        );
+
+        // Corrupt JSON is never masked by a previously cached read.
+        std::fs::write(state.join("memory.json"), "{broken").unwrap();
+        assert!(super::product_settings(state, "memory").is_err());
+
+        // Policy cache reflects creation, edits, and removal immediately.
+        let policy_path = state.join("test-policy.json");
+        assert!(
+            super::policy_at(Some(policy_path.clone()))
+                .unwrap()
+                .is_empty()
+        );
+        std::fs::write(
+            &policy_path,
+            r#"{"options":{"memory.resident":{"value":false,"reason":"managed"}}}"#,
+        )
+        .unwrap();
+        let p1 = super::policy_at(Some(policy_path.clone())).unwrap();
+        assert_eq!(p1["memory.resident"]["value"], false);
+
+        std::fs::write(
+            &policy_path,
+            r#"{"options":{"memory.resident":{"value":true,"reason":"allowed now"}}}"#,
+        )
+        .unwrap();
+        let p2 = super::policy_at(Some(policy_path.clone())).unwrap();
+        assert_eq!(p2["memory.resident"]["value"], true);
+
+        std::fs::remove_file(&policy_path).unwrap();
+        assert!(super::policy_at(Some(policy_path)).unwrap().is_empty());
     }
 }

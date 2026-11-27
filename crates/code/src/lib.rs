@@ -308,6 +308,99 @@ fn contains(outer: [i32; 4], at: [i32; 4]) -> bool {
     (outer[0], outer[1]) <= (at[0], at[1]) && (at[2], at[3]) <= (outer[2], outer[3])
 }
 
+#[derive(Clone, Copy)]
+struct DefSpan<'a> {
+    sym: &'a str,
+    span: [i32; 4],
+    orig_idx: usize,
+}
+
+/// Pre-sorted definition spans of one file for `O((n + m) log m)` enclosing-caller lookups.
+struct SpanIndex<'a> {
+    by_start: Vec<DefSpan<'a>>,
+}
+
+impl<'a> SpanIndex<'a> {
+    fn new(items: &[(&'a str, [i32; 4])]) -> Self {
+        let mut by_start: Vec<DefSpan<'a>> = items
+            .iter()
+            .enumerate()
+            .map(|(orig_idx, &(sym, span))| DefSpan {
+                sym,
+                span,
+                orig_idx,
+            })
+            .collect();
+        by_start.sort_by(|a, b| {
+            (a.span[0], a.span[1], a.orig_idx).cmp(&(b.span[0], b.span[1], b.orig_idx))
+        });
+        Self { by_start }
+    }
+
+    fn sweep<Q, K>(
+        &self,
+        queries: Vec<(usize, Q)>,
+        mut start_of: impl FnMut(&Q) -> (i32, i32),
+        mut active_end_ok: impl FnMut([i32; 4], &Q) -> bool,
+        mut contains_q: impl FnMut([i32; 4], &Q) -> bool,
+        mut score_key: impl FnMut([i32; 4], usize) -> K,
+    ) -> Vec<Option<&'a str>>
+    where
+        K: Ord,
+    {
+        let mut out = vec![None; queries.len()];
+        if self.by_start.is_empty() || queries.is_empty() {
+            return out;
+        }
+        let mut ordered = queries;
+        ordered.sort_by_key(|(idx, q)| (start_of(q), *idx));
+        let mut cursor = 0usize;
+        let mut active: Vec<DefSpan<'a>> = Vec::new();
+        for (q_idx, q) in ordered {
+            let q_start = start_of(&q);
+            while cursor < self.by_start.len() {
+                let d = self.by_start[cursor];
+                if (d.span[0], d.span[1]) > q_start {
+                    break;
+                }
+                if active_end_ok(d.span, &q) {
+                    active.push(d);
+                }
+                cursor += 1;
+            }
+            active.retain(|d| active_end_ok(d.span, &q));
+            out[q_idx] = active
+                .iter()
+                .filter(|d| contains_q(d.span, &q))
+                .min_by_key(|d| score_key(d.span, d.orig_idx))
+                .map(|d| d.sym);
+        }
+        out
+    }
+
+    fn resolve_ranges(&self, ranges: &[[i32; 4]]) -> Vec<Option<&'a str>> {
+        let queries: Vec<(usize, [i32; 4])> = ranges.iter().copied().enumerate().collect();
+        self.sweep(
+            queries,
+            |r| (r[0], r[1]),
+            |span, r| (span[2], span[3]) >= (r[0], r[1]),
+            |span, r| contains(span, *r),
+            |span, orig| (span[2] - span[0], span[3] - span[1], orig),
+        )
+    }
+
+    fn resolve_lines(&self, lines: &[i32]) -> Vec<Option<&'a str>> {
+        let queries: Vec<(usize, i32)> = lines.iter().copied().enumerate().collect();
+        self.sweep(
+            queries,
+            |&at| (at, i32::MAX),
+            |span, &at| span[2] >= at,
+            |span, &at| span[0] <= at && at <= span[2],
+            |span, orig| (span[2] - span[0], 0, orig),
+        )
+    }
+}
+
 /// What to tell someone without the Rust indexer.
 pub const INSTALL_INDEXER: &str = "Footnote Code needs rust-analyzer to read Rust projects: install it with `rustup component add rust-analyzer`";
 const INSTALL_TS: &str = "Footnote Code needs scip-typescript to read TypeScript projects: install it with `npm install -g @sourcegraph/scip-typescript`";
@@ -648,7 +741,16 @@ fn write(
     split: usize, // documents from here on come from the parser: their links are graded `resolved`
 ) -> Result<(usize, usize, usize)> {
     let mut c = Connection::open(db)?;
-    c.execute_batch(SCHEMA)?;
+    // `.building` is disposable and atomically renamed into `db` only after commit, so skip journal/fsync overhead.
+    c.execute_batch(
+        "PRAGMA synchronous = OFF; PRAGMA journal_mode = OFF; PRAGMA temp_store = MEMORY;",
+    )?;
+    let (tables_sql, indexes_sql): (Vec<&str>, Vec<&str>) = SCHEMA
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .partition(|s| !s.starts_with("CREATE INDEX"));
+    c.execute_batch(&tables_sql.join(";"))?;
     let tx = c.transaction()?;
     tx.execute(
         "INSERT INTO meta VALUES('root', ?1)",
@@ -675,47 +777,56 @@ fn write(
     // two test files with a `fn run` define the same symbol (#197). Each definition is kept, per file, and a reference goes to
     // the one in its own file first.
     let mut own = HashMap::<(usize, &str), i64>::new();
-    for (di, (_, d, rel, sha)) in valid_docs.iter().enumerate() {
-        tx.execute(
-            "INSERT INTO files(path, sha256) VALUES(?1, ?2)",
-            params![rel, sha],
+    {
+        let mut add_file = tx.prepare("INSERT INTO files(path, sha256) VALUES(?1, ?2)")?;
+        let mut add_sym = tx.prepare(
+            "INSERT INTO symbols(scip, name, kind, signature, file_id, line, end_line) VALUES(?1,?2,?3,?4,?5,?6,?7)",
         )?;
-        let file = tx.last_insert_rowid();
-        file_ids.push(file);
-        let file_members = members(d);
-        for o in d
-            .occurrences
-            .iter()
-            .filter(|o| o.roles & scip::DEFINITION != 0 && !o.symbol.starts_with("local "))
-        {
-            if own.contains_key(&(di, o.symbol.as_str())) {
-                continue;
+        for (di, (_, d, rel, sha)) in valid_docs.iter().enumerate() {
+            add_file.execute(params![rel, sha])?;
+            let file = tx.last_insert_rowid();
+            file_ids.push(file);
+            let file_members = members(d);
+            for o in d
+                .occurrences
+                .iter()
+                .filter(|o| o.roles & scip::DEFINITION != 0 && !o.symbol.starts_with("local "))
+            {
+                if own.contains_key(&(di, o.symbol.as_str())) {
+                    continue;
+                }
+                // Already defined in another file: stored again under a name that carries this file.
+                let scip = if ids.contains_key(o.symbol.as_str()) {
+                    format!("{} @{}", o.symbol, rel)
+                } else {
+                    o.symbol.clone()
+                };
+                let (display, signature) =
+                    names.get(o.symbol.as_str()).copied().unwrap_or(("", ""));
+                let name = if display.is_empty() {
+                    short_name(&o.symbol, &file_members)
+                } else {
+                    display.to_string()
+                };
+                let sym_kind = if o.roles & scip::TEST != 0 {
+                    "test"
+                } else {
+                    kind(&o.symbol)
+                };
+                let end = o.enclosing.unwrap_or(o.range)[2];
+                add_sym.execute(params![
+                    scip,
+                    name,
+                    sym_kind,
+                    signature,
+                    file,
+                    o.range[0] + 1,
+                    end + 1
+                ])?;
+                let id = tx.last_insert_rowid();
+                ids.entry(&o.symbol).or_insert(id);
+                own.insert((di, &o.symbol), id);
             }
-            // Already defined in another file: stored again under a name that carries this file.
-            let scip = if ids.contains_key(o.symbol.as_str()) {
-                format!("{} @{}", o.symbol, rel)
-            } else {
-                o.symbol.clone()
-            };
-            let (display, signature) = names.get(o.symbol.as_str()).copied().unwrap_or(("", ""));
-            let name = if display.is_empty() {
-                short_name(&o.symbol, &file_members)
-            } else {
-                display.to_string()
-            };
-            let sym_kind = if o.roles & scip::TEST != 0 {
-                "test"
-            } else {
-                kind(&o.symbol)
-            };
-            let end = o.enclosing.unwrap_or(o.range)[2];
-            tx.execute(
-                "INSERT INTO symbols(scip, name, kind, signature, file_id, line, end_line) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                params![scip, name, sym_kind, signature, file, o.range[0] + 1, end + 1],
-            )?;
-            let id = tx.last_insert_rowid();
-            ids.entry(&o.symbol).or_insert(id);
-            own.insert((di, &o.symbol), id);
         }
     }
     let mut refs = 0;
@@ -739,6 +850,9 @@ fn write(
                 })
                 .filter_map(|o| o.enclosing.map(|e| (o.symbol.as_str(), e)))
                 .collect();
+            let span_index = SpanIndex::new(&items);
+            let mut ref_occs = Vec::new();
+            let mut ref_ranges = Vec::new();
             for o in d
                 .occurrences
                 .iter()
@@ -756,11 +870,13 @@ fn write(
                     }
                     continue;
                 };
-                let caller = items
-                    .iter()
-                    .filter(|(_, e)| contains(*e, o.range))
-                    .min_by_key(|(_, e)| (e[2] - e[0], e[3] - e[1]))
-                    .and_then(|(s, _)| own.get(&(i, *s)).or_else(|| ids.get(s)).copied());
+                ref_occs.push((o, target));
+                ref_ranges.push(o.range);
+            }
+            let ref_callers = span_index.resolve_ranges(&ref_ranges);
+            for ((o, target), caller_sym) in ref_occs.into_iter().zip(ref_callers) {
+                let caller =
+                    caller_sym.and_then(|s| own.get(&(i, s)).or_else(|| ids.get(s)).copied());
                 // A lower-tier guess: stored apart, so every default query is unchanged by it.
                 if o.roles & scip::GUESS != 0 {
                     guess.execute(params![target, file, o.range[0] + 1, caller, o.rule])?;
@@ -776,13 +892,11 @@ fn write(
                 refs += 1;
             }
             // Calls the parser could not resolve, each with the item that holds it (by line) and same-named project definitions.
-            for u in &d.unresolved {
-                let at = u.line - 1;
-                let caller = items
-                    .iter()
-                    .filter(|(_, e)| e[0] <= at && at <= e[2])
-                    .min_by_key(|(_, e)| e[2] - e[0])
-                    .and_then(|(s, _)| own.get(&(i, *s)).or_else(|| ids.get(s)).copied());
+            let unres_lines: Vec<i32> = d.unresolved.iter().map(|u| u.line - 1).collect();
+            let unres_callers = span_index.resolve_lines(&unres_lines);
+            for (u, caller_sym) in d.unresolved.iter().zip(unres_callers) {
+                let caller =
+                    caller_sym.and_then(|s| own.get(&(i, s)).or_else(|| ids.get(s)).copied());
                 miss.execute(params![
                     file,
                     u.line,
@@ -793,11 +907,14 @@ fn write(
             }
         }
     }
-    for ((file, pkg, ver), n) in outside {
-        tx.execute(
-            "INSERT INTO outside VALUES(?1, ?2, ?3, ?4)",
-            params![file, pkg, ver, n],
-        )?;
+    {
+        let mut add_out = tx.prepare("INSERT INTO outside VALUES(?1, ?2, ?3, ?4)")?;
+        for ((file, pkg, ver), n) in outside {
+            add_out.execute(params![file, pkg, ver, n])?;
+        }
+    }
+    if !indexes_sql.is_empty() {
+        tx.execute_batch(&indexes_sql.join(";"))?;
     }
     tx.commit()?;
     Ok((valid_docs.len(), ids.len(), refs))
@@ -908,17 +1025,30 @@ pub fn file_dependents(db: &Path, path: &str, limit: usize) -> Result<Vec<String
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LookupMode {
+    Full,
+    Targeted,
+    Summary,
+}
+
 /// Definitions named `name`, each with signature, place, callers and callees. `stale` lists answer files changed since indexing.
 pub fn lookup(db: &Path, name: &str, limit: usize) -> Result<Value> {
-    lookup_symbols(db, name, limit, false)
+    lookup_symbols(db, name, limit, LookupMode::Full)
 }
 
 /// The same candidates as a normal lookup, with qualified names and bounded edge previews.
 pub fn lookup_targeted(db: &Path, name: &str, limit: usize) -> Result<Value> {
-    lookup_symbols(db, name, limit, true)
+    lookup_symbols(db, name, limit, LookupMode::Targeted)
 }
 
-fn lookup_symbols(db: &Path, name: &str, limit: usize, targeted: bool) -> Result<Value> {
+/// Lightweight definition summary (`kind`, `name`, `path`, `lines`, `signature`, `references`) without
+/// querying `callers`, `callees`, `guesses`, or hashing source files on disk for `stale` (#209).
+pub fn lookup_summary(db: &Path, name: &str, limit: usize) -> Result<Value> {
+    lookup_symbols(db, name, limit, LookupMode::Summary)
+}
+
+fn lookup_symbols(db: &Path, name: &str, limit: usize, mode: LookupMode) -> Result<Value> {
     let c = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| {
             format!(
@@ -931,6 +1061,7 @@ fn lookup_symbols(db: &Path, name: &str, limit: usize, targeted: bool) -> Result
         "SELECT s.id, s.name, s.kind, s.signature, f.path, s.line, s.end_line, s.scip FROM symbols s JOIN files f ON f.id = s.file_id
          WHERE s.name = ?1 AND s.kind != 'module' ORDER BY f.path, s.line LIMIT 10",
     )?;
+    let mut ref_count = c.prepare("SELECT count(*) FROM refs WHERE symbol_id = ?1")?;
     let edges = |sql: &str, id: i64| -> Result<Vec<Value>> {
         let mut q = c.prepare(sql)?;
         let rows = q.query_map(params![id, limit as i64], |r| {
@@ -955,6 +1086,18 @@ fn lookup_symbols(db: &Path, name: &str, limit: usize, targeted: bool) -> Result
     })?;
     for row in rows {
         let (id, name, kind, signature, path, line, end, scip) = row?;
+        if mode == LookupMode::Summary {
+            let references: i64 = ref_count.query_row([id], |r| r.get(0))?;
+            found.push(json!({
+                "name": name,
+                "kind": kind,
+                "signature": signature,
+                "path": path,
+                "lines": [line, end],
+                "references": references,
+            }));
+            continue;
+        }
         // Callers: items whose body holds a reference to this one; the lines are the call sites.
         let callers = edges(
             "SELECT s.name, s.kind, f.path, group_concat(r.line) FROM refs r JOIN symbols s ON s.id = r.caller_id
@@ -975,7 +1118,7 @@ fn lookup_symbols(db: &Path, name: &str, limit: usize, targeted: bool) -> Result
                 .iter()
                 .filter_map(|v| v["path"].as_str().map(str::to_string)),
         );
-        if targeted {
+        if mode == LookupMode::Targeted {
             let qualified = scip.splitn(5, ' ').nth(4).unwrap_or(&scip);
             let preview_edges = |edges: &[Value], line_key: &str| {
                 edges
@@ -1001,11 +1144,7 @@ fn lookup_symbols(db: &Path, name: &str, limit: usize, targeted: bool) -> Result
             found.push(hit);
             continue;
         }
-        let references: i64 = c.query_row(
-            "SELECT count(*) FROM refs WHERE symbol_id = ?1",
-            [id],
-            |r| r.get(0),
-        )?;
+        let references: i64 = ref_count.query_row([id], |r| r.get(0))?;
         // Lower-tier guesses (graphs built with FOOTNOTE_CODE_GUESSES=1 only): listed apart, each with its rule.
         let guessed = edges_rule(&c, id, limit);
         let mut one = json!({"name": name, "kind": kind, "signature": signature, "path": path, "lines": [line, end],
@@ -1015,20 +1154,22 @@ fn lookup_symbols(db: &Path, name: &str, limit: usize, targeted: bool) -> Result
         }
         found.push(one);
     }
-    paths.sort();
-    paths.dedup();
     let mut stale = Vec::new();
-    for p in paths {
-        let indexed: Option<String> = c
-            .query_row("SELECT sha256 FROM files WHERE path = ?1", [&p], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        let now = std::fs::read(Path::new(&root).join(&p))
-            .map(|b| footnote_core::hash(&b))
-            .ok();
-        if indexed != now {
-            stale.push(p);
+    if mode != LookupMode::Summary {
+        paths.sort();
+        paths.dedup();
+        for p in paths {
+            let indexed: Option<String> = c
+                .query_row("SELECT sha256 FROM files WHERE path = ?1", [&p], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            let now = std::fs::read(Path::new(&root).join(&p))
+                .map(|b| footnote_core::hash(&b))
+                .ok();
+            if indexed != now {
+                stale.push(p);
+            }
         }
     }
     Ok(json!({"root": root, "origin": origin(&c)?, "symbols": found, "stale": stale}))
@@ -3123,5 +3264,143 @@ diff --git a/src/foo.rs b/src/foo.rs
                 .any(|n| n.contains(".building") || n.contains(".scip")),
             "leftover temp files on error: {root_entries:?}"
         );
+    }
+
+    #[test]
+    fn enclosing_caller_sweep_matches_linear_scan_on_nested_and_overlapping_spans() {
+        let items = vec![
+            ("outer_class", [0, 0, 50, 1]),
+            ("outer_tie_a", [10, 0, 20, 10]),
+            ("outer_tie_b", [10, 0, 20, 10]),
+            ("inner_fn", [12, 4, 18, 5]),
+            ("narrow_col", [14, 10, 14, 25]),
+            ("later_fn", [30, 0, 35, 1]),
+        ];
+        let queries = vec![
+            [14, 15, 14, 20], // inside narrow_col, inner_fn, ties, outer_class
+            [14, 6, 14, 12],  // inside inner_fn (outside narrow_col)
+            [11, 2, 11, 8],   // inside ties (ties must pick first in items order: outer_tie_a)
+            [25, 0, 25, 5],   // inside outer_class only
+            [32, 4, 32, 9],   // inside later_fn
+            [2, 0, 2, 5],     // out-of-order earlier query inside outer_class
+            [60, 0, 60, 5],   // outside all spans
+        ];
+        let idx = SpanIndex::new(&items);
+        let fast_ranges = idx.resolve_ranges(&queries);
+        let expected_ranges: Vec<Option<&str>> = queries
+            .iter()
+            .map(|q| {
+                items
+                    .iter()
+                    .filter(|(_, e)| contains(*e, *q))
+                    .min_by_key(|(_, e)| (e[2] - e[0], e[3] - e[1]))
+                    .map(|&(s, _)| s)
+            })
+            .collect();
+        assert_eq!(fast_ranges, expected_ranges);
+
+        let lines = vec![14, 11, 32, 60, 2];
+        let fast_lines = idx.resolve_lines(&lines);
+        let expected_lines: Vec<Option<&str>> = lines
+            .iter()
+            .map(|&at| {
+                items
+                    .iter()
+                    .filter(|(_, e)| e[0] <= at && at <= e[2])
+                    .min_by_key(|(_, e)| e[2] - e[0])
+                    .map(|&(s, _)| s)
+            })
+            .collect();
+        assert_eq!(fast_lines, expected_lines);
+
+        // Also confirm write() builds all secondary indexes after deferred creation.
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("a.rs"), "").unwrap();
+        let db = dir.path().join("graph.db");
+        write(
+            &db,
+            &repo,
+            &[scip::Document {
+                path: "a.rs".into(),
+                symbols: vec![scip::Symbol {
+                    symbol: "rust-analyzer cargo demo 0.1.0 f().".into(),
+                    display_name: "f".into(),
+                    signature: "fn f()".into(),
+                }],
+                occurrences: vec![scip::Occurrence {
+                    range: [0, 0, 0, 1],
+                    symbol: "rust-analyzer cargo demo 0.1.0 f().".into(),
+                    roles: scip::DEFINITION,
+                    enclosing: Some([0, 0, 2, 1]),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            "compiler",
+            1,
+        )
+        .unwrap();
+        let c = Connection::open(&db).unwrap();
+        let mut indexes: Vec<String> = c
+            .prepare("SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        indexes.sort();
+        assert_eq!(
+            indexes,
+            vec![
+                "guesses_symbol",
+                "refs_caller",
+                "refs_symbol",
+                "symbols_file_line",
+                "symbols_name",
+                "unresolved_caller",
+                "unresolved_file",
+                "unresolved_name",
+            ]
+        );
+    }
+
+    #[test]
+    fn lookup_summary_matches_lookup_fields_without_disk_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("proj");
+        let db = dir.path().join("code.db");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(
+            repo.join("src/math.js"),
+            "export function targetFn(x) { return helper(x); }\nfunction helper(x) { return x + 1; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("src/use.js"),
+            "import { targetFn } from './math.js';\nexport function caller() { return targetFn(2) + targetFn(3); }\n",
+        )
+        .unwrap();
+
+        index(&repo, &db).unwrap();
+        let full = lookup(&db, "targetFn", 10).unwrap();
+        // Delete source files on disk so any staleness disk check would report them stale.
+        std::fs::remove_dir_all(&repo).unwrap();
+
+        let summary = lookup_summary(&db, "targetFn", 10).unwrap();
+        assert_eq!(summary["root"], full["root"]);
+        assert_eq!(summary["origin"], full["origin"]);
+        assert_eq!(summary["stale"], json!([]));
+        let s_arr = summary["symbols"].as_array().unwrap();
+        let f_arr = full["symbols"].as_array().unwrap();
+        assert_eq!(s_arr.len(), 1);
+        assert_eq!(s_arr.len(), f_arr.len());
+        for key in ["name", "kind", "signature", "path", "lines", "references"] {
+            assert_eq!(s_arr[0][key], f_arr[0][key], "mismatch on {key}");
+        }
+        assert!(s_arr[0].get("callers").is_none());
+        assert!(s_arr[0].get("callees").is_none());
+        assert!(s_arr[0].get("guessed_callers").is_none());
     }
 }
