@@ -68,6 +68,7 @@ Every `memory.clean_days` (7 by default; 0 turns it off), the next session start
 On Windows, read-only Git queries resolve `git.exe` from absolute `PATH` entries
 and skip both the process and checkout working directories.
 State directory permissions use native Windows ACL APIs.
+Installation and process cleanup resolve Windows tools from the system directory.
 
 When running Footnote inside Docker (for example on Windows hosts where Application Control blocks local unsigned builds), the container preserves the same local-only, read-only threat model:
 
