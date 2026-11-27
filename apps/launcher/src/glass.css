@@ -837,7 +837,18 @@ html.mini-win, html.mini-win body { background: var(--bg); }
 .back-btn { display: inline-flex; align-items: center; gap: 4px; }
 
 /* Footnote Enterprise: borderless, etched into the sidebar surface using palette contrast. */
-.ent-cta { margin-top: auto; padding: 4px 10px 10px; }
+.side-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; }
+.side-setup { margin-top: auto; flex: none; padding-top: 6px; border-top: 1px solid color-mix(in srgb, var(--line) 75%, transparent); display: flex; flex-direction: column; }
+.side-setup .grp { padding-top: 6px; }
+.side-setup + .foot { margin-top: 0; }
+.nav .item .n.inbox-cnt { color: var(--text); font-weight: 600; }
+.nav .item .dot.inbox-dot.warn { background: var(--warn); }
+.inbox-rail-pip {
+  position: absolute; top: 6px; right: 6px; width: 6px; height: 6px; border-radius: 50%;
+  background: var(--warn); box-shadow: 0 0 0 2px var(--side);
+}
+
+.ent-cta { margin-top: 4px; padding: 4px 10px 8px; }
 .ent-cta + .foot { margin-top: 0; }
 .ent-cta .item {
   align-items: center; height: auto; padding: 8px 10px; border: 0; background: transparent; box-shadow: none;
@@ -896,11 +907,12 @@ html.mini-win, html.mini-win body { background: var(--bg); }
 .top-ctl:hover:not(:disabled) { background: color-mix(in srgb, var(--text) 8%, transparent); border-color: transparent; color: var(--text); }
 
 /* Collapsed lateral rail: icon-only nav + single clickable live KPI bubble */
+.side.collapsed .side-setup { border-top-color: transparent; padding-top: 0; }
 .side.collapsed .grp { height: 1px; width: 24px; margin: 10px auto 8px; padding: 0;
   background: color-mix(in srgb, var(--line) 75%, transparent); overflow: hidden; color: transparent; }
 .side.collapsed .nav { align-items: center; padding: 0 8px; gap: 4px; }
 .side.collapsed .nav .tip-host { display: flex; justify-content: center; }
-.side.collapsed .nav .item { width: 40px; height: 36px; padding: 0; justify-content: center; border-radius: 12px; }
+.side.collapsed .nav .item { width: 40px; height: 36px; padding: 0; justify-content: center; border-radius: 12px; position: relative; }
 .side.collapsed .ent-cta { margin-top: 4px; padding: 0 8px 8px; }
 .side.collapsed .foot { flex-direction: column; align-items: center; justify-content: center; gap: 8px;
   padding: 10px 0 12px; border-top-color: color-mix(in srgb, var(--line) 65%, transparent); }

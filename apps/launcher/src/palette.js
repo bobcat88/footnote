@@ -23,6 +23,7 @@ export const SEARCH_FILTERS = [
 
 export const QUICK_ACTIONS = [
   { id: "action:capture", kind: "action", action: "capture", title: "Capture a memory", detail: "Save a one-line fact, preference, or fix", shortcut: ">" },
+  { id: "action:inbox", kind: "action", action: "route", route: "inbox", title: "Open Review Inbox", detail: "Approve pending memories, skill edits, docs, and index actions" },
   { id: "action:memory", kind: "action", action: "route", route: "memory", title: "Open Memory", detail: "Browse and review saved memories" },
   { id: "action:library", kind: "action", action: "route", route: "library", title: "Open Library", detail: "Manage indexed docs and corpora" },
   { id: "action:code", kind: "action", action: "route", route: "code", title: "Open Code", detail: "Inspect architecture maps and symbol callers" },

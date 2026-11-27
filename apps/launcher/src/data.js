@@ -33,7 +33,14 @@ const getMockDelay = () => {
 const mockLeanState = { rules: null, prose: null };
 let mockPrunedMissing = false;
 const mockSkillState = { rewrite: null, skills: null, synced: false };
-const mockLibraryState = { crawler: null, added: [], installed: [] };
+const mockLibraryState = { crawler: null, autoDocs: null, added: [], installed: [] };
+const mockInboxState = {
+  reviewedMemoryIds: new Set(),
+  reviewedSkillKeys: new Set(),
+  autoDocsAnswers: new Map(),
+  removedCorpora: new Set(),
+  indexedProjects: new Set(),
+};
 
 export const DEFAULT_FRESH_MS = 1_500;
 export const DEFAULT_STALE_MS = 30_000;
@@ -236,14 +243,58 @@ async function execEngine(args) {
     // As the engine: only rows known to be gone (`exists: false`) are removed; rows it could not check (`null`) stay.
     if (args[0] === "corpora" && args[1] === "prune" && args[2] === "--missing") {
       mockPrunedMissing = true;
-      const rows = set.corpora?.corpora ?? [];
+      const rows = (set.corpora?.corpora ?? []).filter((c) => !mockInboxState.removedCorpora.has(c.path));
       const missing = rows.filter((c) => c.exists === false).map((c) => c.path);
       const unchecked = rows.filter((c) => c.exists == null).length;
       return Promise.resolve({ removed: missing, count: missing.length, unchecked });
     }
+    if (args[0] === "corpora" && args[1] === "remove" && args[2]) {
+      mockInboxState.removedCorpora.add(args[2]);
+    }
     if (args[0] === "corpora" && args.length === 1 && Array.isArray(val?.corpora)) {
-      const base = mockPrunedMissing ? val.corpora.filter((c) => c.exists !== false) : val.corpora;
+      const base = (mockPrunedMissing ? val.corpora.filter((c) => c.exists !== false) : val.corpora).filter(
+        (c) => !mockInboxState.removedCorpora.has(c.path),
+      );
       val.corpora = [...base, ...mockLibraryState.added.filter((a) => !base.some((b) => b.path === a.path))];
+    }
+    if (args[0] === "docs" && args[1] === "auto" && (args[2] === "--yes" || args[2] === "--no") && args[3]) {
+      mockInboxState.autoDocsAnswers.set(args[3], args[2] === "--yes" ? "yes" : "no");
+    }
+    if (args[0] === "docs" && args[1] === "auto" && args.length === 2 && val && typeof val === "object") {
+      if (mockLibraryState.autoDocs != null) val.enabled = mockLibraryState.autoDocs;
+      if (mockLibraryState.crawler != null) val.crawler_enabled = mockLibraryState.crawler;
+      if (Array.isArray(val.projects)) {
+        val.projects = val.projects.map((p) => {
+          const ans = mockInboxState.autoDocsAnswers.get(p.root);
+          return ans ? { ...p, consent: ans } : p;
+        });
+      }
+    }
+    if ((args[0] === "memory-restore" || args[0] === "forget") && args[1] != null && typeof val?.error !== "string") {
+      mockInboxState.reviewedMemoryIds.add(String(args[1]));
+    }
+    if (args[0] === "skills" && (args[1] === "approve" || args[1] === "reject") && args[2] && typeof val?.error !== "string") {
+      const idx = args.indexOf("--project");
+      const scope = idx >= 0 && args[idx + 1] ? args[idx + 1] : "global";
+      mockInboxState.reviewedSkillKeys.add(`${scope}/${args[2]}`);
+    }
+    if (args[0] === "memory-review" && val && typeof val === "object") {
+      if (Array.isArray(val.pending)) {
+        val.pending = val.pending.filter((m) => !mockInboxState.reviewedMemoryIds.has(String(m.id)));
+      }
+      if (Array.isArray(val.skills_pending)) {
+        val.skills_pending = val.skills_pending.filter(
+          (s) => !mockInboxState.reviewedSkillKeys.has(`${s.scope || "global"}/${s.name}`),
+        );
+      }
+    }
+    if (args[0] === "code-index" && args[1] && typeof val?.error !== "string") {
+      mockInboxState.indexedProjects.add(args[1]);
+    }
+    if (args[0] === "projects" && Array.isArray(val?.projects)) {
+      val.projects = val.projects.map((p) =>
+        mockInboxState.indexedProjects.has(p.root) ? { ...p, code_graph: true } : p,
+      );
     }
     if (args[0] === "docs" && args[1] === "list" && Array.isArray(val?.docs)) {
       val.docs = [...val.docs, ...mockLibraryState.installed.filter((d) => !val.docs.some((b) => b.db === d.db))];
@@ -253,6 +304,7 @@ async function execEngine(args) {
       if (args[2] === "memory.lean_prose") mockLeanState.prose = args[3];
       if (args[2] === "memory.skill_rewrite") mockSkillState.rewrite = args[3] === "true";
       if (args[2] === "memory.skills") mockSkillState.skills = args[3] === "true";
+      if (args[2] === "library.auto_docs") mockLibraryState.autoDocs = args[3] === "true";
       if (args[2] === "library.crawler_enabled") mockLibraryState.crawler = args[3] === "true";
     }
     if (args[0] === "skills" && args[1] === "sync" && typeof val?.error !== "string" && mockState !== "off") {

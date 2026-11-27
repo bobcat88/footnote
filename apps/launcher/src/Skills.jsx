@@ -363,7 +363,7 @@ function nothing(option) {
 const args = (verb, s) => ["skills", verb, s.name, ...(s.scope === "global" ? [] : ["--project", s.scope])];
 
 /** Specific revision provenance when recorded, falling back gracefully for older revisions. */
-function Provenance({ s, includeDate = false }) {
+export function Provenance({ s, includeDate = false }) {
   const prov = formatProvenance(s);
   const date = includeDate && s.at ? shortDate(s.at.slice(0, 10)) : null;
   if (!prov.hasSpecific) {
@@ -628,7 +628,7 @@ function DetailPane({ s, diff, busy, act }) {
 }
 
 /** The line diff of each changed file: removed lines marked −, added lines +, folded runs of unchanged lines …. */
-function Diff({ id, diff, folder }) {
+export function Diff({ id, diff, folder }) {
   if (!diff) return <div id={id} className="diff" aria-busy="true"><span className="skel" /></div>;
   if (diff.error) return <p id={id} className="warn" role="alert">{diff.error}</p>;
   return (

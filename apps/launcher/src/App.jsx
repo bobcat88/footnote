@@ -14,6 +14,7 @@ import {
   FolderGit2,
   GitCommitHorizontal,
   GitFork,
+  Inbox,
   LayoutDashboard,
   Lock,
   Minimize2,
@@ -35,7 +36,17 @@ import {
 import { GRID_W, ROW_H, SLOT, buildActivityGrid, hh } from "./activityGrid.js";
 import { buildRailKpis, nextRailKpiId } from "./railKpi.js";
 import { AGENTS, footnote, getQuickPaletteHotkey, inApp, installUpdate, load, mb, num, openCodex, openSupport, pollVisible, reportReady, setLastRoute, setQuickPaletteHotkey, shortDate, showPalette, switchTo } from "./data.js";
-import { formatRoute, loadLastRoute, parseRoute, resolveInitialRoute, saveLastRoute } from "./route.js";
+import {
+  NAV_GROUPS,
+  SCREENS,
+  SETUP_ITEMS,
+  countInboxPending,
+  hotkeyTarget,
+  parseLauncherRoute,
+  resolveLauncherRoute,
+} from "./nav.js";
+import { resolveInboxTab } from "./reviewInbox.js";
+import { formatRoute, loadLastRoute, saveLastRoute } from "./route.js";
 import { PALETTES, Scroll, Switch, Tip, Toasts, clip, toast, usePalette, useSpotlight } from "./ui.jsx";
 import { whatsNew } from "./whatsNew.js";
 
@@ -43,6 +54,7 @@ const Code = lazy(() => import("./Code.jsx"));
 const Enterprise = lazy(() => import("./Enterprise.jsx"));
 const Library = lazy(() => import("./Library.jsx"));
 const Memory = lazy(() => import("./Memory.jsx"));
+const ReviewInbox = lazy(() => import("./ReviewInbox.jsx"));
 const Search = lazy(() => import("./Search.jsx"));
 const Skills = lazy(() => import("./Skills.jsx"));
 const Usage = lazy(() => import("./Usage.jsx"));
@@ -52,22 +64,6 @@ const ActivityScreen = lazy(() => import("./Screens.jsx").then((m) => ({ default
 const ProjectCard = lazy(() => import("./Screens.jsx").then((m) => ({ default: m.ProjectCard })));
 
 const ALL_SCOPES = ["status", "projects", "activity"];
-
-const SCREENS = {
-  overview: { title: "Overview", note: "this week" },
-  search: { title: "Search", note: "Memory, Library and Code" },
-  memory: { title: "Memory", note: "review and manage saved memories" },
-  library: { title: "Library", note: "indexed document corpora" },
-  code: { title: "Code" },
-  projects: { title: "Projects" },
-  models: { title: "Models" },
-  activity: { title: "Activity", note: "what Memory did" },
-  usage: { title: "Usage", note: "tokens your agents used" },
-  skills: { title: "Skills", note: "agents' changes, and your review" },
-  enterprise: { title: "Footnote Enterprise" },
-};
-
-const HOTKEY_SCREENS = ["overview", "search", "memory", "library", "code", "projects", "models", "activity", "usage"];
 const SIDEBAR_KEY = "footnote.sidebar.collapsed";
 const RAIL_KPI_KEY = "footnote.rail.kpi";
 
@@ -80,7 +76,7 @@ function readFlag(key) {
 }
 
 /** `#/code/symbol?mock=1` -> ["code", "symbol"]. */
-const route = () => parseRoute(location.hash, SCREENS);
+const route = () => parseLauncherRoute(location.hash);
 
 /** Start native window drag when clicking empty titlebar space (buttons/inputs keep their own clicks). */
 function onDragMouseDown(e) {
@@ -96,7 +92,9 @@ function onTitleDoubleClick(e) {
 }
 
 export default function App() {
-  const [[screen, view], setScreen] = useState(() => resolveInitialRoute(location.hash, loadLastRoute(), SCREENS));
+  const [[screen, view], setScreen] = useState(() => resolveLauncherRoute(location.hash, loadLastRoute()));
+  const [inboxTick, setInboxTick] = useState(0);
+  const [inboxSummary, setInboxSummary] = useState(null);
   const [state, setState] = useState({ loading: true });
   const [maximized, setMaximized] = useState(false);
   const [collapsed, setCollapsed] = useState(() => readFlag(SIDEBAR_KEY));
@@ -143,6 +141,7 @@ export default function App() {
       });
       return { loading: false, data: nextData };
     });
+    setInboxTick((t) => t + 1);
   }, []);
   useEffect(() => {
     refresh(ALL_SCOPES, { force: false });
@@ -178,15 +177,12 @@ export default function App() {
     const onKey = (e) => {
       if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
       const k = e.key.toLowerCase();
-      if (k === "k") {
-        e.preventDefault();
-        go("search");
-      } else if (k === "b") {
+      if (k === "b") {
         if (e.target?.closest?.("input, textarea, select, [contenteditable='true']")) return;
         e.preventDefault();
         toggleSidebar();
-      } else if (e.key >= "1" && e.key <= "9") {
-        const target = HOTKEY_SCREENS[Number(e.key) - 1];
+      } else {
+        const target = hotkeyTarget(e.key);
         if (target) {
           e.preventDefault();
           go(target);
@@ -198,6 +194,27 @@ export default function App() {
   }, [go, toggleSidebar]);
 
   const [status, projects, activity] = state.data ?? [];
+  useEffect(() => {
+    let live = true;
+    Promise.all([
+      footnote("memory-review").catch(() => null),
+      footnote("docs", "auto").catch(() => null),
+      footnote("options").catch(() => null),
+      footnote("corpora").catch(() => null),
+      footnote("docs", "list").catch(() => null),
+    ]).then(([review, autoDocs, options, corpora, docs]) => {
+      if (live) setInboxSummary({ review, autoDocs, options, corpora, docs });
+    });
+    return () => {
+      live = false;
+    };
+  }, [inboxTick, status, projects]);
+
+  const inboxCounts = countInboxPending({
+    ...(inboxSummary ?? {}),
+    projects,
+    status,
+  });
   const meta = SCREENS[screen];
   useSpotlight();
   useUpdatedNote(status);
@@ -243,7 +260,7 @@ export default function App() {
         </div>
       </header>
       <div className="shell">
-        <Sidebar status={status} projects={projects} screen={screen} go={go} collapsed={collapsed} />
+        <Sidebar status={status} projects={projects} inboxCounts={inboxCounts} screen={screen} go={go} collapsed={collapsed} />
         <main className="viewport">
           <Scroll label={meta.title} key={screen}>
           <Suspense fallback={<div className="body"><span className="skel big" /><span className="skel" /></div>}>
@@ -251,6 +268,8 @@ export default function App() {
             <Enterprise />
           ) : state.error ? (
             <Problem error={state.error} retry={() => refresh()} />
+          ) : screen === "inbox" ? (
+            <ReviewInbox initialTab={resolveInboxTab(view)} status={status} projects={projects} go={go} refresh={refresh} />
           ) : screen === "projects" ? (
             <ProjectsScreen projects={projects} refresh={refresh} />
           ) : screen === "models" ? (
@@ -590,13 +609,19 @@ function RailKpiBubble({ status, projects }) {
   );
 }
 
-function Sidebar({ status, projects, screen, go, collapsed }) {
+function Sidebar({ status, projects, inboxCounts, screen, go, collapsed }) {
   const memory = status?.products?.memory;
   const library = status?.products?.library;
   const code = status?.products?.code;
   const models = status?.models?.models ?? [];
   const onDisk = models.reduce((sum, m) => sum + (m.installed ? m.bytes ?? 0 : 0), 0);
-  const item = (name, Icon, label, extra, tipText) => {
+  const badge = (text, product) => (
+    <span className="n">
+      {text}
+      {product !== undefined && <span className={live(product) ? "dot" : "dot off"} />}
+    </span>
+  );
+  const item = (name, Icon, label, extra, tipText, hasPip = false) => {
     const btn = (
       <button
         key={name}
@@ -608,7 +633,10 @@ function Sidebar({ status, projects, screen, go, collapsed }) {
       >
         <Icon size={collapsed ? 16 : 15} strokeWidth={1.75} className="nav-ic" aria-hidden="true" />
         {collapsed ? (
-          <span className="sr-only">{typeof label === "string" ? label : tipText}</span>
+          <>
+            <span className="sr-only">{typeof label === "string" ? label : tipText}</span>
+            {hasPip && <span className="inbox-rail-pip" aria-hidden="true" />}
+          </>
         ) : (
           <>
             <span className="nav-lbl">{label}</span>
@@ -619,43 +647,110 @@ function Sidebar({ status, projects, screen, go, collapsed }) {
     );
     return collapsed ? <Tip key={name} tip={tipText || label} side="right">{btn}</Tip> : btn;
   };
-  const badge = (text, product) => (
-    <span className="n">
-      {text}
-      {product !== undefined && <span className={live(product) ? "dot" : "dot off"} />}
-    </span>
-  );
-  return (
-    <aside className={`side${collapsed ? " collapsed" : ""}`}>
-      <h2 className="grp" aria-hidden={collapsed || undefined}>Products</h2>
-      <nav className="nav" aria-label="Products">
-        {item("overview", LayoutDashboard, "Overview")}
-        {item("search", SearchIcon, "Search", <span className="n kbd">Ctrl K</span>, "Search (Ctrl+K)")}
-        {item("memory", Brain, "Memory", badge(memory ? num(memory.memories) : "", memory), memory ? `Memory · ${num(memory.memories)}` : "Memory")}
-        {item("library", BookOpen, "Library", badge(library?.corpora ? num(library.corpora.length) : "", library), library?.corpora ? `Library · ${num(library.corpora.length)}` : "Library")}
-        {item("code", GitFork, "Code", badge(graphs(code?.graphs), code), code?.graphs !== undefined ? `Code · ${graphs(code.graphs)}` : "Code")}
-      </nav>
-      <h2 className="grp" aria-hidden={collapsed || undefined}>Workspace</h2>
-      <nav className="nav" aria-label="Workspace">
-        {item("projects", FolderGit2, "Projects", <span className="n">{projects ? num(projects.projects.length) : ""}</span>, projects ? `Projects · ${num(projects.projects.length)}` : "Projects")}
-        {item(
+
+  const renderItem = (entry) => {
+    switch (entry.id) {
+      case "overview":
+        return item("overview", LayoutDashboard, entry.label);
+      case "search":
+        return item("search", SearchIcon, entry.label, <span className="n kbd">Ctrl K</span>, "Search (Ctrl+K)");
+      case "code":
+        return item(
+          "code",
+          GitFork,
+          entry.label,
+          badge(graphs(code?.graphs), code),
+          code?.graphs !== undefined ? `Code · ${graphs(code.graphs)}` : "Code",
+        );
+      case "library":
+        return item(
+          "library",
+          BookOpen,
+          entry.label,
+          badge(library?.corpora ? num(library.corpora.length) : "", library),
+          library?.corpora ? `Library · ${num(library.corpora.length)}` : "Library",
+        );
+      case "inbox": {
+        const total = inboxCounts?.total ?? 0;
+        const tip = inboxCounts ? `Review Inbox · ${num(total)} pending` : "Review Inbox";
+        const extra = (
+          <span className={`n${total > 0 ? " inbox-cnt" : ""}`}>
+            {inboxCounts ? num(total) : ""}
+            <span className={total > 0 ? "dot inbox-dot warn" : "dot inbox-dot"} aria-hidden="true" />
+          </span>
+        );
+        return item("inbox", Inbox, entry.label, extra, tip, total > 0);
+      }
+      case "memory":
+        return item(
+          "memory",
+          Brain,
+          entry.label,
+          badge(memory ? num(memory.memories) : "", memory),
+          memory ? `Memory · ${num(memory.memories)}` : "Memory",
+        );
+      case "skills":
+        return item("skills", Sparkles, entry.label);
+      case "usage":
+        return item("usage", BarChart3, entry.label);
+      case "activity":
+        return item("activity", ActivityIcon, entry.label);
+      case "models":
+        return item(
           "models",
           Cpu,
-          "Models",
+          entry.label,
           <span className="n">{status ? `${models.filter((m) => m.installed).length} / ${models.length}` : ""}</span>,
           status ? `Models · ${models.filter((m) => m.installed).length} / ${models.length}` : "Models",
+        );
+      case "projects":
+        return item(
+          "projects",
+          FolderGit2,
+          entry.label,
+          <span className="n">{projects ? num(projects.projects.length) : ""}</span>,
+          projects ? `Projects · ${num(projects.projects.length)}` : "Projects",
+        );
+      default:
+        return null;
+    }
+  };
+
+  const setupMain = SETUP_ITEMS.filter((s) => s.id !== "enterprise");
+  const enterpriseItem = SETUP_ITEMS.find((s) => s.id === "enterprise");
+
+  return (
+    <aside className={`side${collapsed ? " collapsed" : ""}`}>
+      <div className="side-scroll">
+        {NAV_GROUPS.map((group) => (
+          <div key={group.id}>
+            <h2 className="grp" aria-hidden={collapsed || undefined}>{group.label}</h2>
+            <nav className="nav" aria-label={group.label}>
+              {group.items.map(renderItem)}
+            </nav>
+          </div>
+        ))}
+        {collapsed && <RailKpiBubble status={status} projects={projects} />}
+      </div>
+      <div className="side-setup">
+        <h2 className="grp" aria-hidden={collapsed || undefined}>Setup</h2>
+        <nav className="nav" aria-label="Setup">
+          {setupMain.map(renderItem)}
+        </nav>
+        {/* Last before the footer and etched into the rail: an invitation to look, not a sales banner. */}
+        {enterpriseItem && (
+          <nav className="nav ent-cta" aria-label={enterpriseItem.label}>
+            {collapsed
+              ? item("enterprise", Building2, enterpriseItem.label, null, `${enterpriseItem.label} · ${enterpriseItem.subtitle}`)
+              : item(
+                  "enterprise",
+                  Building2,
+                  <span className="ent-t"><b>{enterpriseItem.label}</b><small>{enterpriseItem.subtitle}</small></span>,
+                  <span className="n" aria-hidden="true">›</span>,
+                )}
+          </nav>
         )}
-        {item("activity", ActivityIcon, "Activity")}
-        {item("usage", BarChart3, "Usage")}
-        {item("skills", Sparkles, "Skills")}
-      </nav>
-      {collapsed && <RailKpiBubble status={status} projects={projects} />}
-      {/* Last before the footer and etched into the rail: an invitation to look, not a sales banner. */}
-      <nav className="nav ent-cta" aria-label="Footnote Enterprise">
-        {collapsed
-          ? item("enterprise", Building2, "Footnote Enterprise", null, "Footnote Enterprise · Alias, sign-on, policies")
-          : item("enterprise", Building2, <span className="ent-t"><b>Footnote Enterprise</b><small>Alias, sign-on, policies</small></span>, <span className="n" aria-hidden="true">›</span>)}
-      </nav>
+      </div>
       <div className="foot">
         <Options version={status?.version} />
         {!collapsed && (

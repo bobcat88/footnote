@@ -10,6 +10,7 @@ import {
   FolderGit2,
   GitFork,
   Globe,
+  Inbox,
   Plus,
   Search as SearchIcon,
   Sparkles,
@@ -541,7 +542,9 @@ export default function Palette() {
                           ? BookOpen
                           : item.route === "code"
                             ? GitFork
-                            : SearchIcon;
+                            : item.route === "inbox"
+                              ? Inbox
+                              : SearchIcon;
                   return (
                     <div
                       key={item.id}

@@ -500,7 +500,17 @@ export const fixtures = {
     jobs: { jobs: [], total: 0, hidden: 0 },
     "memory-review": review(pending), "skills list": { themes: [{ theme: "agents", skills: 25 }, { theme: "claude-codex", skills: 18 }], agent: [], detected: [{ theme: "agents", skills: 25, indexed: true, folders: [] }] },
     "skills sync": { themes: [{ theme: "agents", skills: 25 }, { theme: "claude-codex", skills: 18 }], synced: [], skipped_themes: [], agent: [], detected: [] },
-    "skills approve": {}, "skills reject": {}, "memory-restore": {}, forget: {},
+    "skills approve": {}, "skills reject": {}, "memory-restore": {}, forget: {}, "corpora remove": { removed: 1 }, "code-index": { indexed: true },
+    "docs auto": {
+      enabled: true,
+      crawler_enabled: true,
+      projects: [
+        { name: "harbor-web", root: "D:/work/harbor-web", consent: "pending", libraries: ["vite", "lucide-react"], hosts: ["github.com"] },
+        { name: "atlas-api", root: "D:/work/atlas-api", consent: "yes", libraries: ["axum", "tokio"], hosts: ["docs.rs"] },
+      ],
+    },
+    "docs auto --yes": { ok: true },
+    "docs auto --no": { ok: true },
     corpora,
     "memory-list": { total: 6, scopes: [{ scope: "atlas-api", memories: 3 }, { scope: "global", memories: 2 }, { scope: "harbor-web", memories: 1 },
       ...["ledger-sync", "old-prototype", "design-notes", "site", "infra", "mobile-app", "data-pipeline", "billing", "docs-portal",
@@ -587,7 +597,7 @@ export const fixtures = {
   // One product switched off and one left out of the build: the switch's two other states.
   off: {
     status: { ...status, products: { ...status.products, code: { built: false }, library: { built: true, enabled: false } } },
-    projects, activity, usage, "docs list": docsList, "config set": {},
+    projects, activity, usage, "docs list": docsList, "docs auto": { enabled: false, crawler_enabled: true, projects: [] }, "config set": {},
     corpora: {
       ...corpora,
       corpora_dir: "C:/ProgramData/footnote/company-corpora",
@@ -611,7 +621,7 @@ export const fixtures = {
       { product: "code", state: "not_built", results: [] }] },
   },
   lean_error: {
-    ...{ status, projects, activity, usage, corpora, "docs list": docsList, options: options() },
+    ...{ status, projects, activity, usage, corpora, "docs list": docsList, "docs auto": { enabled: true, crawler_enabled: true, projects: [] }, options: options() },
     "config set": { error: "could not save memory.json (permission denied)" },
   },
   empty: {
@@ -636,7 +646,7 @@ export const fixtures = {
       measured_savings: { source: "Footnote Lean (usage/lean.jsonl)", total_saved_bytes: 0, total_saved_tokens_estimate: 0, shell: { commands: 0, before_bytes: 0, after_bytes: 0, saved_bytes: 0, saved_tokens_estimate: 0, saved_share: 0, handles_stored: 0, handles_retrieved: 0, miss_rate: 0, by_family: [], by_day: [] }, footnote: { calls: 0, saved_bytes: 0, saved_tokens_estimate: 0 } } },
     "models list": { ...models, models: models.models.filter((m) => !m.imported).map((m) => ({ ...m, installed: false, used_by_memory: false, bytes: undefined })) },
     options: options({ value: true, source: "user" }), "memory-review": review([]), "skills list": { themes: [], agent: [], detected: [{ theme: "agents", skills: 12, indexed: false, folders: [] }] }, "skills sync": { themes: [{ theme: "agents", skills: 12 }], synced: [{ theme: "agents", skills: 12 }], skipped_themes: [], agent: [], detected: [] }, "config set": {},
-    corpora: { corpora: [] }, "docs list": { docs: [] }, jobs: { jobs: [], total: 0, hidden: 0 },
+    corpora: { corpora: [] }, "docs list": { docs: [] }, "docs auto": { enabled: true, crawler_enabled: true, projects: [] }, jobs: { jobs: [], total: 0, hidden: 0 },
     "find --": { query: "pagination", products: [
       { product: "memory", state: "empty", results: [] },
       { product: "library", state: "empty", results: [] },
