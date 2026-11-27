@@ -400,7 +400,7 @@ fn sync_approved(state: &Path, root: &Path, libs: &[Lib], a: &Add) -> Result<Val
     let mut skipped = Vec::new();
     let mut resolved: Vec<(String, String, String, String)> = Vec::new();
     if !uncached.is_empty() {
-        let agent = http_agent();
+        let agent = http_agent(false);
         for (l, site, version) in uncached {
             match resolve_library_docs(&agent, l) {
                 Ok(url) => resolved.push((url, site, version, l.name.clone())),
@@ -477,10 +477,11 @@ fn sync_approved(state: &Path, root: &Path, libs: &[Lib], a: &Add) -> Result<Val
     }))
 }
 
-fn http_agent() -> ureq::Agent {
-    footnote_library::crawl::pinned_agent(
+fn http_agent(allow_loopback: bool) -> ureq::Agent {
+    footnote_library::crawl::pinned_agent_with_loopback(
         Duration::from_secs(10),
         "footnote/0.9 (+https://github.com/bobcat88/footnote)",
+        allow_loopback,
     )
 }
 
@@ -503,14 +504,25 @@ fn get_json(
 ) -> std::result::Result<Option<Value>, String> {
     let parsed = Url::parse(url).map_err(|e| format!("invalid registry URL {url}: {e}"))?;
     let pinned = footnote_library::crawl::pinned_host_for(base).map(|h| vec![h]);
-    let (mut res, _) =
-        footnote_library::crawl::get_validated(agent, &parsed, allow_loopback, pinned.as_deref())
-            .map_err(|e| match e {
-            ureq::Error::StatusCode(403) => {
-                format!("refused cross-host or unsafe redirect for {url}")
-            }
-            other => format!("request to {url} failed: {other}"),
-        })?;
+    let loopback_agent;
+    let active_agent = if allow_loopback {
+        loopback_agent = http_agent(true);
+        &loopback_agent
+    } else {
+        agent
+    };
+    let (mut res, _) = footnote_library::crawl::get_validated(
+        active_agent,
+        &parsed,
+        allow_loopback,
+        pinned.as_deref(),
+    )
+    .map_err(|e| match e {
+        ureq::Error::StatusCode(403) => {
+            format!("refused cross-host or unsafe redirect for {url}")
+        }
+        other => format!("request to {url} failed: {other}"),
+    })?;
     let code = res.status().as_u16();
     if code == 404 {
         return Ok(None);
@@ -722,7 +734,7 @@ mod tests {
                 let _ = c.write_all(reply.as_bytes());
             }
         });
-        let agent = http_agent();
+        let agent = http_agent(true);
         let base = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
         let err = get_json(
             &agent,

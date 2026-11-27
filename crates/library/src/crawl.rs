@@ -43,8 +43,18 @@ pub struct Options<'a> {
 const TLS_PROVIDER: ureq::tls::TlsProvider = ureq::tls::TlsProvider::Rustls;
 
 /// Build an HTTP agent that pins TLS to rustls + platform verifier, disables forward proxies, disables automatic redirects,
-/// and validates every DNS resolution against SSRF private/special IP ranges.
+/// and validates every DNS resolution against SSRF private/special IP ranges (failing closed on loopback).
 pub fn pinned_agent(timeout: Duration, user_agent: &str) -> ureq::Agent {
+    pinned_agent_with_loopback(timeout, user_agent, false)
+}
+
+/// Build an HTTP agent with the same TLS, proxy, redirect, and SSRF guarantees as [`pinned_agent`],
+/// optionally permitting explicit loopback targets when `allow_loopback` is true.
+pub fn pinned_agent_with_loopback(
+    timeout: Duration,
+    user_agent: &str,
+    allow_loopback: bool,
+) -> ureq::Agent {
     use ureq::tls::{RootCerts, TlsConfig};
     // System roots, not ureq's bundled Mozilla list: fastapi.tiangolo.com fails against the bundle, and companies add their own roots.
     // rustls, not the Windows TLS stack: Cloudflare answers the latter with a challenge (HTTP 429, `cf-mitigated`) on Read the Docs and
@@ -66,16 +76,18 @@ pub fn pinned_agent(timeout: Duration, user_agent: &str) -> ureq::Agent {
     ureq::Agent::with_parts(
         config,
         ureq::unversioned::transport::DefaultConnector::default(),
-        CrawlResolver,
+        CrawlResolver { allow_loopback },
     )
 }
 
-fn agent() -> ureq::Agent {
-    pinned_agent(Duration::from_secs(30), AGENT)
+fn agent_for(allow_loopback: bool) -> ureq::Agent {
+    pinned_agent_with_loopback(Duration::from_secs(30), AGENT, allow_loopback)
 }
 
 #[derive(Debug)]
-struct CrawlResolver;
+struct CrawlResolver {
+    allow_loopback: bool,
+}
 
 impl ureq::unversioned::resolver::Resolver for CrawlResolver {
     fn resolve(
@@ -86,7 +98,7 @@ impl ureq::unversioned::resolver::Resolver for CrawlResolver {
     ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
         let addresses = ureq::unversioned::resolver::DefaultResolver::default()
             .resolve(uri, config, timeout)?;
-        let local = uri.host().is_some_and(loopback_name);
+        let local = self.allow_loopback && uri.host().is_some_and(loopback_name);
         if addresses.iter().any(|a| {
             if local {
                 !a.ip().is_loopback()
@@ -104,15 +116,20 @@ fn is_private_or_special_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let o = v4.octets();
+            let this_network = o[0] == 0;
             let cgnat = o[0] == 100 && (o[1] & 0b1100_0000) == 64;
-            v4.is_loopback()
+            let ietf_protocol = o[0] == 192 && o[1] == 0 && o[2] == 0;
+            let benchmarking = o[0] == 198 && (o[1] & 0xfe) == 18;
+            this_network
+                || v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
-                || v4.is_unspecified()
                 || v4.is_broadcast()
                 || v4.is_multicast()
                 || v4.is_documentation()
                 || cgnat
+                || ietf_protocol
+                || benchmarking
         }
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
@@ -1013,7 +1030,7 @@ pub fn crawl(out: &Path, o: &Options, progress: &mut dyn FnMut(u64, u64)) -> Res
         bail!("refusing to crawl host outside allowlist: {start}");
     }
     fs::create_dir_all(out)?;
-    let agent = agent();
+    let agent = agent_for(allow_loopback);
     let mut landing = None; // the page the start URL redirected to: it may sit outside a folder that has no page of its own
     let start = match call_validated(
         &agent,
@@ -1276,11 +1293,17 @@ pub struct Found {
 }
 
 /// The crawler's HTTP client for refreshes: conditional requests per page, then link and sitemap discovery of new pages.
-pub struct Client(ureq::Agent);
+pub struct Client {
+    public: ureq::Agent,
+    loopback: OnceLock<ureq::Agent>,
+}
 
 impl Default for Client {
     fn default() -> Self {
-        Client(agent())
+        Client {
+            public: agent_for(false),
+            loopback: OnceLock::new(),
+        }
     }
 }
 
@@ -1302,6 +1325,14 @@ fn text_of(body: String, last: &Url, kind: &str) -> Option<(String, Vec<Url>)> {
 }
 
 impl Client {
+    fn agent(&self, allow_loopback: bool) -> &ureq::Agent {
+        if allow_loopback {
+            self.loopback.get_or_init(|| agent_for(true))
+        } else {
+            &self.public
+        }
+    }
+
     /// One conditional GET (`If-None-Match`, `If-Modified-Since`); a 200 whose body hashes the same is also `Same`.
     #[must_use]
     pub fn recheck(&self, url: &str, v: &Validators) -> Recheck {
@@ -1310,7 +1341,7 @@ impl Client {
         };
         let allow_loopback = is_loopback_host(&u);
         let Ok((mut r, last)) = call_validated(
-            &self.0,
+            self.agent(allow_loopback),
             &u,
             allow_loopback,
             None,
@@ -1349,7 +1380,12 @@ impl Client {
         let allow_loopback = is_loopback_host(&scope);
         let queue = seeds
             .into_iter()
-            .chain(sitemap(&self.0, &scope, allow_loopback, None))
+            .chain(sitemap(
+                self.agent(allow_loopback),
+                &scope,
+                allow_loopback,
+                None,
+            ))
             .collect();
         self.fetch_new(&scope, known, queue, room, true, allow_loopback)
     }
@@ -1368,12 +1404,13 @@ impl Client {
             return Vec::new();
         };
         let allow_loopback = is_loopback_host(&scope);
+        let agent = self.agent(allow_loopback);
         let mut queue: VecDeque<Url> = VecDeque::new();
-        if let Some((objects, base)) = inventory(&self.0, &scope, allow_loopback, None) {
+        if let Some((objects, base)) = inventory(agent, &scope, allow_loopback, None) {
             queue.extend(crate::miss::resolve(&objects, query, &base, cap * 4));
         }
         queue.extend(crate::miss::rank_urls(
-            &sitemap(&self.0, &scope, allow_loopback, None),
+            &sitemap(agent, &scope, allow_loopback, None),
             query,
             cap * 4,
         ));
@@ -1390,7 +1427,8 @@ impl Client {
         expand: bool,
         allow_loopback: bool,
     ) -> (Vec<Found>, Vec<String>) {
-        let robots = robots(&self.0, scope, allow_loopback, None);
+        let agent = self.agent(allow_loopback);
+        let robots = robots(agent, scope, allow_loopback, None);
         let mut seen: HashSet<String> = known.clone();
         let (mut out, mut empty) = (Vec::new(), Vec::new());
         while out.len() < room
@@ -1403,7 +1441,7 @@ impl Client {
             {
                 continue;
             }
-            let Some((body, last, kind)) = get(&self.0, &u, allow_loopback, None) else {
+            let Some((body, last, kind)) = get(agent, &u, allow_loopback, None) else {
                 continue;
             };
             let last = normalize(last);
@@ -1695,6 +1733,113 @@ mod tests {
     }
 
     #[test]
+    fn blocks_special_ipv4_ranges_and_mapped_ipv6() {
+        for ip in [
+            "0.0.0.0",
+            "0.1.2.3",
+            "0.255.255.254",
+            "::ffff:0.1.2.3",
+            "192.0.0.1",
+            "198.18.0.1",
+            "198.19.255.254",
+            "::ffff:192.0.0.1",
+            "::ffff:198.18.0.1",
+        ] {
+            assert!(
+                is_private_or_special_ip(ip.parse::<IpAddr>().unwrap()),
+                "expected special/private block for {ip}"
+            );
+        }
+        for bad in [
+            "http://0.1.2.3/",
+            "http://0.255.255.254/",
+            "http://[::ffff:0.1.2.3]/",
+            "http://192.0.0.1/",
+            "http://198.18.0.1/",
+            "http://198.19.255.254/",
+        ] {
+            let u = Url::parse(bad).unwrap();
+            assert!(!validate_target(&u, false), "expected SSRF block for {bad}");
+            assert!(!validate_target(&u, true), "expected SSRF block for {bad}");
+        }
+        for public in ["1.1.1.1", "192.0.1.1", "198.17.255.255", "198.20.0.1"] {
+            assert!(
+                !is_private_or_special_ip(public.parse::<IpAddr>().unwrap()),
+                "unexpected block for public IP {public}"
+            );
+        }
+    }
+
+    #[test]
+    fn pinned_agent_enforces_loopback_policy_at_resolver_layer() {
+        use std::io::{Read, Write};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&hits);
+        thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                seen.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = c.read(&mut buf);
+                let _ = c.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        });
+        let strict = pinned_agent(Duration::from_secs(5), AGENT);
+        let err_ip = strict
+            .get(&format!("http://127.0.0.1:{port}/"))
+            .call()
+            .unwrap_err();
+        assert!(
+            matches!(err_ip, ureq::Error::HostNotFound),
+            "got {err_ip:?}"
+        );
+        let err_host = strict
+            .get(&format!("http://localhost:{port}/"))
+            .call()
+            .unwrap_err();
+        assert!(
+            matches!(err_host, ureq::Error::HostNotFound),
+            "got {err_host:?}"
+        );
+        let strict_explicit = pinned_agent_with_loopback(Duration::from_secs(5), AGENT, false);
+        assert!(matches!(
+            strict_explicit
+                .get(&format!("http://127.0.0.1:{port}/"))
+                .call()
+                .unwrap_err(),
+            ureq::Error::HostNotFound
+        ));
+        assert!(matches!(
+            strict_explicit
+                .get(&format!("http://localhost:{port}/"))
+                .call()
+                .unwrap_err(),
+            ureq::Error::HostNotFound
+        ));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        let loopback_allowed = pinned_agent_with_loopback(Duration::from_secs(5), AGENT, true);
+        let ok_ip = loopback_allowed
+            .get(&format!("http://127.0.0.1:{port}/"))
+            .call()
+            .unwrap();
+        assert_eq!(ok_ip.status().as_u16(), 200);
+        let ok_host = loopback_allowed
+            .get(&format!("http://localhost:{port}/"))
+            .call()
+            .unwrap();
+        assert_eq!(ok_host.status().as_u16(), 200);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
     fn crawl_warns_on_js_only_start_page() {
         use std::io::{Read, Write};
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1768,7 +1913,7 @@ mod tests {
                 let _ = c.write_all(reply.as_bytes());
             }
         });
-        let agent = agent();
+        let agent = agent_for(true);
         let start = Url::parse(&format!("http://localhost:{port}/docs/")).unwrap();
         let pinned = vec![pinned_host_for(&start).unwrap()];
         let err = call_validated(&agent, &start, true, Some(&pinned), None, None).unwrap_err();
