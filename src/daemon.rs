@@ -114,8 +114,11 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
                 std::process::exit(0);
             }
             let Some(idle) = idle else { continue };
-            let quiet = started.elapsed().as_secs() - LAST_END.load(Ordering::SeqCst);
-            if ACTIVE.load(Ordering::SeqCst) == 0 && quiet >= idle.as_secs() {
+            let active = ACTIVE.load(Ordering::SeqCst);
+            let last_end = LAST_END.load(Ordering::SeqCst);
+            let now_secs = started.elapsed().as_secs();
+            if idle_elapsed(now_secs, active, last_end, idle) && ACTIVE.load(Ordering::SeqCst) == 0
+            {
                 std::process::exit(0);
             }
             // Agents keep sessions open all day, so idle is also counted on requests (#515): the models leave RAM
@@ -151,13 +154,18 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
                 // A rejected handshake or a dropped agent is routine, not fatal.
                 eprintln!("footnote daemon: session ended: {e:#}");
             }
-            ACTIVE.fetch_sub(1, Ordering::SeqCst);
             if let Some(started) = STARTED.get() {
                 LAST_END.store(started.elapsed().as_secs(), Ordering::SeqCst);
             }
+            ACTIVE.fetch_sub(1, Ordering::SeqCst);
         });
     }
     Ok(())
+}
+
+/// Whether the daemon has had no active sessions for at least `idle`.
+fn idle_elapsed(now_secs: u64, active: usize, last_end: u64, idle: Duration) -> bool {
+    active == 0 && now_secs.saturating_sub(last_end) >= idle.as_secs()
 }
 
 /// Size and write time of the binary: a different build at the same path changes at least one of them.
@@ -537,5 +545,13 @@ mod tests {
         assert_eq!(result["access"], "read_only");
         drop(client);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn idle_elapsed_saturates_when_last_end_exceeds_now_secs() {
+        assert!(!idle_elapsed(100, 0, 101, Duration::from_secs(60)));
+        assert!(!idle_elapsed(100, 0, 101, Duration::from_secs(1)));
+        assert!(!idle_elapsed(160, 1, 100, Duration::from_secs(60)));
+        assert!(idle_elapsed(160, 0, 100, Duration::from_secs(60)));
     }
 }
