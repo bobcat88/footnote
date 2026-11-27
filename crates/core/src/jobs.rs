@@ -123,7 +123,11 @@ pub fn list(state: &Path) -> Result<Value> {
         else {
             continue;
         };
-        if v["state"] == "running" && !alive(v["pid"].as_u64().unwrap_or(0) as u32) {
+        let pid = v["pid"]
+            .as_u64()
+            .and_then(|p| u32::try_from(p).ok())
+            .unwrap_or(0);
+        if v["state"] == "running" && !alive(pid) {
             v["state"] = json!("interrupted");
         }
         if v["state"] != "running"
@@ -147,32 +151,37 @@ pub fn list(state: &Path) -> Result<Value> {
     Ok(json!({"jobs": jobs, "total": total, "hidden": total - jobs.len()}))
 }
 
-#[cfg(windows)]
 fn alive(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
-    use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if h.is_null() {
-            return false;
-        }
-        let mut code = 0u32;
-        let ok = GetExitCodeProcess(h, &mut code) != 0;
-        CloseHandle(h);
-        ok && code == STILL_ACTIVE as u32
+    // PID 0 on Unix makes `kill -0 0` signal the caller's own process group and succeed.
+    if pid == 0 {
+        return false;
     }
-}
-
-#[cfg(not(windows))]
-fn alive(pid: u32) -> bool {
-    // Signal 0 checks existence without touching the process.
-    std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return false;
+            }
+            let mut code = 0u32;
+            let ok = GetExitCodeProcess(h, &mut code) != 0;
+            CloseHandle(h);
+            ok && code == STILL_ACTIVE as u32
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        // Signal 0 checks existence without touching the process.
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
 }
 
 #[cfg(test)]
@@ -219,5 +228,42 @@ mod tests {
         let jobs = listed["jobs"].as_array().unwrap();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0]["state"], "cancelled");
+    }
+
+    #[test]
+    fn zero_or_missing_pid_is_not_alive_and_lists_as_interrupted() {
+        assert!(!alive(0));
+        assert!(alive(std::process::id()));
+
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("jobs");
+        std::fs::create_dir(&dir).unwrap();
+        let now = now_ms();
+        std::fs::write(
+            dir.join("zero.json"),
+            json!({"id": "zero", "state": "running", "pid": 0, "started": now, "updated": now})
+                .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("missing.json"),
+            json!({"id": "missing", "state": "running", "started": now - 1, "updated": now})
+                .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("overflow.json"),
+            json!({"id": "overflow", "state": "running", "pid": (1_u64 << 32) + u64::from(std::process::id()), "started": now - 2, "updated": now})
+                .to_string(),
+        )
+        .unwrap();
+
+        let listed = list(t.path()).unwrap();
+        let jobs = listed["jobs"].as_array().unwrap();
+        assert_eq!(jobs.len(), 3);
+        assert!(
+            jobs.iter().all(|j| j["state"] == "interrupted"),
+            "jobs with pid 0, missing pid, or out-of-range pid must be marked interrupted: {listed}"
+        );
     }
 }
