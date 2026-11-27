@@ -319,28 +319,170 @@ fn sequence(c: &Connection) -> Result<i64> {
         |r| r.get(0),
     )?)
 }
+type DirGate = (Mutex<bool>, std::sync::Condvar);
+type DirLockMap = Mutex<std::collections::HashMap<PathBuf, std::sync::Weak<DirGate>>>;
+
+/// Per-directory in-process gates so threads synchronize before taking the OS `.tantivy.lock`.
+static DIR_LOCKS: OnceLock<DirLockMap> = OnceLock::new();
+static STAGING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct InProcDirLock {
+    gate: std::sync::Arc<DirGate>,
+}
+
+impl Drop for InProcDirLock {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.gate;
+        let mut busy = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *busy = false;
+        cv.notify_one();
+    }
+}
+
+struct DirLock {
+    _in_proc: InProcDirLock,
+    // OS lock sits beside `dir` (`<db>.tantivy.lock`) rather than inside it so Windows can remove/rename `dir` while locked.
+    _file: Option<fs::File>,
+}
+
+fn lock_path_of(dir: &Path) -> PathBuf {
+    let mut os = dir.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn acquire_in_proc_lock(dir: &Path) -> Result<InProcDirLock> {
+    let key = std::path::absolute(dir)?;
+    let map = DIR_LOCKS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let gate = {
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, w| w.strong_count() > 0);
+        if let Some(existing) = guard.get(&key).and_then(std::sync::Weak::upgrade) {
+            existing
+        } else {
+            let created = std::sync::Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            guard.insert(key, std::sync::Arc::downgrade(&created));
+            created
+        }
+    };
+    let (lock, cv) = &*gate;
+    let mut busy = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while *busy {
+        busy = cv.wait(busy).unwrap_or_else(|e| e.into_inner());
+    }
+    *busy = true;
+    drop(busy);
+    Ok(InProcDirLock { gate })
+}
+
+fn acquire_dir_lock(dir: &Path, seq: i64) -> Result<DirLock> {
+    let in_proc = acquire_in_proc_lock(dir)?;
+    let lock_path = lock_path_of(dir);
+    footnote_core::no_links(&lock_path)?;
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+    {
+        Ok(f) => {
+            f.lock()
+                .with_context(|| format!("lock {}", lock_path.display()))?;
+            Some(f)
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+            ) && matches!(read_built(dir), Ok(MetaState::Ready(b)) if seq <= b) =>
+        {
+            None
+        }
+        Err(e) => {
+            return Err(e).with_context(|| format!("open lock {}", lock_path.display()));
+        }
+    };
+    Ok(DirLock {
+        _in_proc: in_proc,
+        _file: file,
+    })
+}
+
 /// State of the derived Tantivy directory on disk.
 enum MetaState {
     /// Derived directory does not exist yet (first run): safe to build from SQLite.
     Absent,
+    /// Derived directory exists without `footnote.json` (interrupted initial build).
+    Incomplete,
     /// Derived directory and `footnote.json` are present and valid up to `built_seq`.
     Ready(i64),
     /// Built by another analyzer (before sub-word tokens, #678): its terms no longer match the query's, so it is rebuilt.
     Stale,
 }
 
+fn read_meta_bytes(meta: &Path) -> std::io::Result<Vec<u8>> {
+    // On Windows, `MoveFileExW` replacing an existing file can briefly yield `NotFound` or `PermissionDenied`
+    // (`STATUS_DELETE_PENDING`) to a concurrent lockless reader before the replacement entry becomes visible.
+    #[cfg(windows)]
+    for attempt in 0..15 {
+        match fs::read(meta) {
+            Ok(bytes) => return Ok(bytes),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) && attempt < 14 =>
+            {
+                if attempt < 5 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    fs::read(meta)
+}
+
 fn read_built(dir: &Path) -> Result<MetaState> {
-    if !dir.exists() {
-        return Ok(MetaState::Absent);
+    match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(MetaState::Absent),
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("inspect derived lexical index {}", dir.display()));
+        }
+        Ok(m) if !m.is_dir() => {
+            anyhow::bail!(
+                "corrupt derived lexical index at {}: expected directory (remove {} and re-index)",
+                dir.display(),
+                dir.display()
+            );
+        }
+        Ok(_) => {}
     }
     let meta = dir.join(META);
-    let bytes = fs::read(&meta).with_context(|| {
-        format!(
-            "corrupt derived lexical index metadata at {} (remove {} and re-index)",
-            meta.display(),
-            dir.display()
-        )
-    })?;
+    footnote_core::no_links(&meta)?;
+    let bytes = match read_meta_bytes(&meta) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(MetaState::Incomplete),
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "corrupt derived lexical index metadata at {} (remove {} and re-index)",
+                    meta.display(),
+                    dir.display()
+                )
+            });
+        }
+    };
     let v: serde_json::Value = serde_json::from_slice(&bytes).with_context(|| {
         format!(
             "corrupt derived lexical index metadata JSON at {} (remove {} and re-index)",
@@ -360,17 +502,65 @@ fn read_built(dir: &Path) -> Result<MetaState> {
     }
     Ok(MetaState::Ready(seq))
 }
+fn cleanup_stale_meta_temps(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let bytes = name.as_encoded_bytes();
+        if bytes.starts_with(b".footnote.json.")
+            && bytes.ends_with(b".tmp")
+            && entry.file_type().is_ok_and(|t| t.is_file())
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
 fn write_built(dir: &Path, seq: i64) -> Result<()> {
-    fs::write(
-        dir.join(META),
-        serde_json::json!({
-            "built_seq": seq,
-            "analyzer": ANALYZER,
-            "schema": SCHEMA_VERSION,
-            "tantivy": "0.27"
-        })
-        .to_string(),
-    )?;
+    let payload = serde_json::json!({
+        "built_seq": seq,
+        "analyzer": ANALYZER,
+        "schema": SCHEMA_VERSION,
+        "tantivy": "0.27"
+    })
+    .to_string();
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".footnote.json.")
+        .suffix(".tmp")
+        .tempfile_in(dir)
+        .with_context(|| format!("create temp metadata in {}", dir.display()))?;
+    use std::io::Write as _;
+    tmp.write_all(payload.as_bytes())?;
+    tmp.flush()?;
+    tmp.as_file().sync_all()?;
+    let target = dir.join(META);
+    let mut temp_path = tmp.into_temp_path();
+    #[cfg_attr(not(windows), allow(unused_mut, unused_variables))]
+    let mut attempt = 0_u8;
+    loop {
+        match temp_path.persist(&target) {
+            Ok(()) => break,
+            #[cfg(windows)]
+            Err(e) if e.error.kind() == std::io::ErrorKind::PermissionDenied && attempt < 50 => {
+                attempt += 1;
+                temp_path = e.path;
+                if attempt <= 5 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            Err(e) => {
+                return Err(e.error).with_context(|| format!("persist {}", target.display()));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    if let Ok(d) = fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    cleanup_stale_meta_temps(dir);
     Ok(())
 }
 /// Path tokens of a crawled URL (`scheme://host/a/b-c/page.html?x#y` -> `"a b c page"`), empty when absent.
@@ -405,7 +595,11 @@ fn add_chunks(
     body: Field,
     url: Field,
     after: i64,
+    up_to: i64,
 ) -> Result<()> {
+    if up_to <= after {
+        return Ok(());
+    }
     let has_sources: bool = c
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources')",
@@ -418,9 +612,9 @@ fn add_chunks(
         let mut s = c.prepare(
             "SELECT c.id, c.heading, c.text, COALESCE(s.path, '') \
              FROM chunks c LEFT JOIN sources s ON s.id = c.source_id \
-             WHERE c.id > ?1 ORDER BY c.id",
+             WHERE c.id > ?1 AND c.id <= ?2 ORDER BY c.id",
         )?;
-        let mut rows = s.query([after])?;
+        let mut rows = s.query([after, up_to])?;
         while let Some(r) = rows.next()? {
             let (cid, heading, text, path): (i64, String, String, String) =
                 (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
@@ -438,8 +632,9 @@ fn add_chunks(
             ))?;
         }
     } else {
-        let mut s = c.prepare("SELECT id,heading,text FROM chunks WHERE id>?1 ORDER BY id")?;
-        let mut rows = s.query([after])?;
+        let mut s =
+            c.prepare("SELECT id,heading,text FROM chunks WHERE id>?1 AND id<=?2 ORDER BY id")?;
+        let mut rows = s.query([after, up_to])?;
         while let Some(r) = rows.next()? {
             let (cid, heading, text): (i64, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
             writer.add_document(
@@ -449,58 +644,284 @@ fn add_chunks(
     }
     Ok(())
 }
-/// Open the derived index, creating it or appending the chunks it has not seen yet.
-fn open(c: &Connection) -> Result<Option<Open>> {
-    let Some(dir) = dir_of(c) else {
+
+fn commit_with_seq(writer: &mut IndexWriter, seq: i64) -> Result<()> {
+    let mut commit = writer.prepare_commit()?;
+    let payload = serde_json::json!({
+        "built_seq": seq,
+        "analyzer": ANALYZER,
+        "schema": SCHEMA_VERSION,
+    })
+    .to_string();
+    commit.set_payload(&payload);
+    commit.commit()?;
+    Ok(())
+}
+
+fn payload_seq(metas: &tantivy::IndexMeta, dir: &Path) -> Result<Option<i64>> {
+    let Some(raw) = metas.payload.as_deref() else {
         return Ok(None);
     };
-    let cipher_salt = cipher_salt(c)?;
-    if cipher_salt.is_none() {
-        footnote_core::no_links(&dir)?;
+    let v: serde_json::Value = serde_json::from_str(raw).with_context(|| {
+        format!(
+            "corrupt derived lexical index commit payload at {} (remove {} and re-index)",
+            dir.display(),
+            dir.display()
+        )
+    })?;
+    let seq = v["built_seq"].as_i64().with_context(|| {
+        format!(
+            "corrupt derived lexical index commit payload at {}: missing built_seq (remove {} and re-index)",
+            dir.display(),
+            dir.display()
+        )
+    })?;
+    if v["analyzer"] != ANALYZER || v["schema"].as_u64() != Some(SCHEMA_VERSION) {
+        anyhow::bail!(
+            "corrupt derived lexical index commit payload at {}: analyzer/schema mismatch (remove {} and re-index)",
+            dir.display(),
+            dir.display()
+        );
     }
+    Ok(Some(seq))
+}
+
+fn staging_prefix(dir: &Path) -> std::ffi::OsString {
+    let mut prefix = dir
+        .file_name()
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| std::ffi::OsString::from("tantivy"));
+    prefix.push(".tmp-");
+    prefix
+}
+
+struct StagingGuard(Option<PathBuf>);
+
+impl StagingGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for StagingGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
+fn cleanup_stale_staging(dir: &Path) {
+    let parent = parent_dir(dir);
+    let prefix = staging_prefix(dir);
+    let prefix_bytes = prefix.as_encoded_bytes();
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.as_encoded_bytes().starts_with(prefix_bytes)
+            && entry.file_type().is_ok_and(|t| t.is_dir())
+        {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn next_staging_dir(dir: &Path) -> Result<PathBuf> {
+    let parent = parent_dir(dir);
+    let prefix = staging_prefix(dir);
+    let pid = std::process::id();
+    loop {
+        let n = STAGING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut name = prefix.clone();
+        name.push(format!("{pid}-{n}"));
+        let candidate = parent.join(name);
+        footnote_core::no_links(&candidate)?;
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+}
+
+fn is_writer_locked(dir: &Path) -> bool {
+    let lock_path = dir.join(".tantivy-writer.lock");
+    let Ok(file) = fs::OpenOptions::new().write(true).open(&lock_path) else {
+        return false;
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(fs::TryLockError::WouldBlock) => true,
+        Err(_) => false,
+    }
+}
+
+fn evict_cached(dir: &Path, cipher_salt: &Option<String>) {
+    let removed = OPEN
+        .get()
+        .and_then(|cell| cell.lock().ok())
+        .and_then(|mut cache| {
+            cache
+                .iter()
+                .position(|o| o.dir == dir && &o.cipher_salt == cipher_salt)
+                .map(|pos| cache.remove(pos))
+        });
+    drop(removed);
+}
+
+fn index_chunks_and_commit(
+    c: &Connection,
+    index: &Index,
+    id: Field,
+    body: Field,
+    url: Field,
+    after: i64,
+    seq: i64,
+) -> Result<()> {
+    let mut writer: IndexWriter = index
+        .writer(WRITER_HEAP)
+        .context("lexical index is locked")?;
+    if let Err(err) = add_chunks(c, &mut writer, id, body, url, after, seq)
+        .and_then(|()| commit_with_seq(&mut writer, seq))
+    {
+        let _ = writer.wait_merging_threads();
+        return Err(err);
+    }
+    writer.wait_merging_threads()?;
+    Ok(())
+}
+
+fn build_fresh_in_staging(
+    c: &Connection,
+    dir: &Path,
+    schema: Schema,
+    id: Field,
+    body: Field,
+    url: Field,
+    seq: i64,
+) -> Result<()> {
+    cleanup_stale_staging(dir);
+    let staging = next_staging_dir(dir)?;
+    let mut guard = StagingGuard(Some(staging.clone()));
+    crate::state::ensure_private_dir(&staging)?;
+    {
+        let index = Index::create_in_dir(&staging, schema).context("create lexical index")?;
+        index.tokenizers().register(ANALYZER, analyzer());
+        index_chunks_and_commit(c, &index, id, body, url, 0, seq)?;
+    }
+    write_built(&staging, seq)?;
+    fs::rename(&staging, dir)
+        .with_context(|| format!("publish derived lexical index at {}", dir.display()))?;
+    guard.disarm();
+    #[cfg(not(windows))]
+    if let Ok(d) = fs::File::open(parent_dir(dir)) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+/// Open the derived index, creating it or appending the chunks it has not seen yet.
+/// Caller holds `DirLock` when `cipher_salt.is_none()`.
+fn open_locked(c: &Connection, dir: PathBuf, cipher_salt: Option<String>) -> Result<Option<Open>> {
     OPENED.with(|n| n.set(n.get() + 1));
     let seq = sequence(c)?;
     let (schema, id, body, url) = schema();
-    let built = if cipher_salt.is_some() {
-        None
-    } else {
-        match read_built(&dir)? {
-            MetaState::Absent => None,
-            MetaState::Ready(seq) => Some(seq),
-            // A process of the previous version may still hold it open (Windows): use FTS5 until the folder can go.
-            MetaState::Stale if fs::remove_dir_all(&dir).is_err() => return Ok(None),
-            MetaState::Stale => None,
+    if cipher_salt.is_some() {
+        let index = Index::create_in_ram(schema);
+        index.tokenizers().register(ANALYZER, analyzer());
+        index_chunks_and_commit(c, &index, id, body, url, 0, seq)?;
+        let reader = index.reader()?;
+        return Ok(Some(Open {
+            dir,
+            built_seq: seq,
+            cipher_salt,
+            index,
+            reader,
+            id,
+            body,
+            url,
+        }));
+    }
+
+    let state = read_built(&dir)?;
+    let built = match state {
+        MetaState::Absent => None,
+        MetaState::Ready(meta_seq) => Some(meta_seq),
+        MetaState::Stale | MetaState::Incomplete => {
+            evict_cached(&dir, &cipher_salt);
+            if is_writer_locked(&dir) {
+                if matches!(state, MetaState::Stale) {
+                    return Ok(None);
+                }
+                anyhow::bail!("lexical index is locked");
+            }
+            if let Err(err) = fs::remove_dir_all(&dir) {
+                // A process of the previous version may still hold it open (Windows): use FTS5 until the folder can go.
+                if matches!(state, MetaState::Stale) {
+                    return Ok(None);
+                }
+                return Err(err).with_context(|| {
+                    format!(
+                        "clean up incomplete derived lexical index at {}",
+                        dir.display()
+                    )
+                });
+            }
+            None
         }
     };
-    let index = if cipher_salt.is_some() {
-        Index::create_in_ram(schema)
-    } else {
-        match built {
-            Some(_) => Index::open_in_dir(&dir).with_context(|| {
+
+    let (index, built_seq) = match built {
+        Some(meta_seq) => {
+            let index = Index::open_in_dir(&dir).with_context(|| {
                 format!(
                     "corrupt derived lexical index at {} (remove {} and re-index)",
                     dir.display(),
                     dir.display()
                 )
-            })?,
-            None => {
-                crate::state::ensure_private_dir(&dir)?;
-                Index::create_in_dir(&dir, schema).context("create lexical index")?
+            })?;
+            index.tokenizers().register(ANALYZER, analyzer());
+            let metas = index.load_metas().with_context(|| {
+                format!(
+                    "corrupt derived lexical index at {} (remove {} and re-index)",
+                    dir.display(),
+                    dir.display()
+                )
+            })?;
+            // Commit payload advances atomically with Tantivy's `meta.json`; prefer it over a lagging `footnote.json`
+            // after a crash between `commit()` and `write_built()` so chunks are never appended twice (#189).
+            let committed_seq = match payload_seq(&metas, &dir)? {
+                Some(p) => meta_seq.max(p),
+                None => meta_seq,
+            };
+            if seq > committed_seq {
+                evict_cached(&dir, &cipher_salt);
+                index_chunks_and_commit(c, &index, id, body, url, committed_seq, seq)?;
+                write_built(&dir, seq)?;
+                (index, seq)
+            } else {
+                if committed_seq > meta_seq {
+                    write_built(&dir, committed_seq)?;
+                }
+                (index, committed_seq)
             }
         }
-    };
-    index.tokenizers().register(ANALYZER, analyzer());
-    let built_seq = built.unwrap_or(0);
-    if seq > built_seq || built.is_none() {
-        let mut writer: IndexWriter = index
-            .writer(WRITER_HEAP)
-            .context("lexical index is locked")?;
-        add_chunks(c, &mut writer, id, body, url, built_seq)?;
-        writer.commit()?;
-        if cipher_salt.is_none() {
-            write_built(&dir, seq)?;
+        None => {
+            build_fresh_in_staging(c, &dir, schema, id, body, url, seq)?;
+            let index = Index::open_in_dir(&dir).with_context(|| {
+                format!(
+                    "corrupt derived lexical index at {} (remove {} and re-index)",
+                    dir.display(),
+                    dir.display()
+                )
+            })?;
+            index.tokenizers().register(ANALYZER, analyzer());
+            (index, seq)
         }
-    }
+    };
     let reader = index.reader()?;
     Ok(Some(Open {
         dir,
@@ -516,11 +937,53 @@ fn open(c: &Connection) -> Result<Option<Open>> {
 /// Build or extend the derived index now, so the first query does not pay for it (at one million chunks that is about 35 s).
 /// `Ok(None)`: this database has no derived index (in-memory).
 pub fn sync(c: &Connection) -> Result<Option<i64>> {
-    Ok(open(c)?.map(|o| o.built_seq))
+    let Some(dir) = dir_of(c) else {
+        return Ok(None);
+    };
+    let cipher_salt = cipher_salt(c)?;
+    if cipher_salt.is_some() {
+        return Ok(open_locked(c, dir, cipher_salt)?.map(|o| o.built_seq));
+    }
+    footnote_core::no_links(&dir)?;
+    let seq = sequence(c)?;
+    let _lock = acquire_dir_lock(&dir, seq)?;
+    Ok(open_locked(c, dir, cipher_salt)?.map(|o| o.built_seq))
 }
 /// Chunk ids and BM25 scores matching any of the query's words, best first. `Ok(None)`: no derived index here, use FTS5.
 pub fn top_hits(c: &Connection, query: &str, n: usize) -> Result<Option<Vec<(i64, f32)>>> {
     filtered_hits(c, query, n, None)
+}
+
+fn take_current_cached(
+    cell: &Mutex<Vec<std::sync::Arc<Open>>>,
+    dir: &Path,
+    cipher_salt: &Option<String>,
+    seq: i64,
+) -> Result<Option<std::sync::Arc<Open>>> {
+    let stale = {
+        let mut cache = cell
+            .lock()
+            .map_err(|_| anyhow::anyhow!("lexical cache poisoned"))?;
+        let Some(i) = cache
+            .iter()
+            .position(|o| o.dir == dir && &o.cipher_salt == cipher_salt)
+        else {
+            return Ok(None);
+        };
+        let o = cache.remove(i);
+        // Current when nothing was added since it was opened and its folder is still there. Chunks only ever come in
+        // through `open_locked`, which moves `built_seq`, so a reader of a current index needs no `reload()`.
+        let current = o.built_seq == seq
+            && (o.cipher_salt.is_some()
+                || (dir.join("meta.json").exists() && dir.join(META).exists()));
+        if current {
+            cache.push(o.clone());
+            return Ok(Some(o));
+        }
+        Some(o)
+    };
+    drop(stale);
+    Ok(None)
 }
 
 pub(crate) fn filtered_hits(
@@ -535,32 +998,48 @@ pub(crate) fn filtered_hits(
     };
     let cipher_salt = cipher_salt(c)?;
     let cell = OPEN.get_or_init(|| Mutex::new(Vec::new()));
-    let mut cache = cell
-        .lock()
-        .map_err(|_| anyhow::anyhow!("lexical cache poisoned"))?;
-    let at = cache
-        .iter()
-        .position(|o| o.dir == dir && o.cipher_salt == cipher_salt);
-    // Current when nothing was added since it was opened and its folder is still there. Chunks only ever come in through
-    // `open`, which moves `built_seq`, so a reader of a current index needs no `reload()` (the reload policy of the reader
-    // follows commits by itself).
-    let current = |o: &Open| {
-        o.built_seq == seq && (o.cipher_salt.is_some() || dir.join("meta.json").exists())
-    };
-    let o = match at.map(|i| cache.remove(i)) {
-        Some(o) if current(&o) => o,
-        _ => {
-            let Some(o) = open(c)?.map(std::sync::Arc::new) else {
-                return Ok(None);
+    let o = match take_current_cached(cell, &dir, &cipher_salt, seq)? {
+        Some(o) => o,
+        None => {
+            if cipher_salt.is_none() {
+                footnote_core::no_links(&dir)?;
+            }
+            let _lock = if cipher_salt.is_none() {
+                Some(acquire_dir_lock(&dir, seq)?)
+            } else {
+                None
             };
-            o
+            let seq = sequence(c)?;
+            match take_current_cached(cell, &dir, &cipher_salt, seq)? {
+                Some(o) => o,
+                None => {
+                    let Some(o) =
+                        open_locked(c, dir.clone(), cipher_salt.clone())?.map(std::sync::Arc::new)
+                    else {
+                        return Ok(None);
+                    };
+                    let evicted = {
+                        let mut cache = cell
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("lexical cache poisoned"))?;
+                        if let Some(i) = cache.iter().position(|existing| {
+                            existing.dir == dir && existing.cipher_salt == cipher_salt
+                        }) {
+                            cache.remove(i);
+                        }
+                        cache.push(o.clone());
+                        if cache.len() > MAX_OPEN {
+                            Some(cache.remove(0))
+                        } else {
+                            None
+                        }
+                    };
+                    drop(evicted);
+                    o
+                }
+            }
         }
     };
-    cache.push(o.clone());
-    if cache.len() > MAX_OPEN {
-        cache.remove(0);
-    }
-    drop(cache);
     let mut analyzer = o
         .index
         .tokenizers()
@@ -1022,5 +1501,323 @@ mod tests {
                 .unwrap()
                 .contains("\"schema\":2")
         );
+    }
+
+    #[test]
+    fn interrupted_initial_build_with_orphan_meta_json_recovers_cleanly() {
+        let t = tempfile::tempdir().unwrap();
+        let db_path = t.path().join("interrupted.db");
+        let c = db(t.path());
+        // `db()` uses `k.db`, so build directly on `c` whose dir is `k.db.tantivy`, and also check unrelated sibling preservation.
+        drop(c);
+        let _ = fs::remove_file(t.path().join("k.db"));
+        let c = Connection::open(&db_path).unwrap();
+        c.execute_batch("CREATE TABLE chunks(id INTEGER PRIMARY KEY AUTOINCREMENT,heading TEXT NOT NULL,text TEXT NOT NULL);").unwrap();
+        c.execute(
+            "INSERT INTO chunks(heading,text) VALUES('h','alpha interrupted beta')",
+            [],
+        )
+        .unwrap();
+
+        let dir = dir_of(&c).unwrap();
+        let (schema, _, _, _) = schema();
+        fs::create_dir_all(&dir).unwrap();
+        Index::create_in_dir(&dir, schema).unwrap();
+        fs::write(dir.join("partial.seg"), b"orphaned").unwrap();
+        assert!(dir.join("meta.json").is_file());
+        assert!(!dir.join(META).exists());
+
+        // Leftover staging directory from an earlier killed build + an unrelated file in the parent folder.
+        let mut stale_staging_name = staging_prefix(&dir);
+        stale_staging_name.push("999999-0");
+        let stale_staging = t.path().join(stale_staging_name);
+        fs::create_dir_all(&stale_staging).unwrap();
+        fs::write(stale_staging.join("meta.json"), b"partial").unwrap();
+        let unrelated = t.path().join("other.db.tantivy.tmp-1-0");
+        fs::create_dir_all(&unrelated).unwrap();
+
+        assert_eq!(sync(&c).unwrap(), Some(1));
+        assert_eq!(top_ids(&c, "interrupted", 5).unwrap().unwrap(), vec![1]);
+        assert!(dir.join(META).is_file());
+        assert!(!dir.join("partial.seg").exists());
+        assert!(!stale_staging.exists());
+        assert!(unrelated.is_dir(), "unrelated sibling dir must stay intact");
+
+        // An empty `.tantivy` directory with neither `meta.json` nor `footnote.json` also recovers cleanly.
+        let c2 = Connection::open(t.path().join("empty_dir.db")).unwrap();
+        c2.execute_batch("CREATE TABLE chunks(id INTEGER PRIMARY KEY AUTOINCREMENT,heading TEXT NOT NULL,text TEXT NOT NULL);").unwrap();
+        c2.execute(
+            "INSERT INTO chunks(heading,text) VALUES('h','orphan empty directory')",
+            [],
+        )
+        .unwrap();
+        let dir2 = dir_of(&c2).unwrap();
+        fs::create_dir_all(&dir2).unwrap();
+        assert_eq!(top_ids(&c2, "orphan", 5).unwrap().unwrap(), vec![1]);
+    }
+
+    #[test]
+    fn incomplete_dir_with_active_writer_lock_fails_without_clobbering_then_recovers() {
+        let t = tempfile::tempdir().unwrap();
+        let c = db(t.path());
+        c.execute(
+            "INSERT INTO chunks(heading,text) VALUES('h','locked incomplete alpha')",
+            [],
+        )
+        .unwrap();
+        let dir = dir_of(&c).unwrap();
+        let (schema, _, _, _) = schema();
+        fs::create_dir_all(&dir).unwrap();
+        let index = Index::create_in_dir(&dir, schema).unwrap();
+        let writer: IndexWriter = index.writer(15_000_000).unwrap();
+
+        let err = sync(&c).unwrap_err().to_string();
+        assert!(err.contains("locked"), "{err}");
+        assert!(dir.join("meta.json").is_file());
+
+        drop(writer);
+        drop(index);
+        assert!(dir.join(".tantivy-writer.lock").exists());
+        assert_eq!(sync(&c).unwrap(), Some(1));
+        assert_eq!(top_ids(&c, "alpha", 5).unwrap().unwrap(), vec![1]);
+    }
+
+    #[test]
+    fn write_built_is_atomic_under_concurrent_readers() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("atomic.db.tantivy");
+        fs::create_dir_all(&dir).unwrap();
+        write_built(&dir, 0).unwrap();
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(5));
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let dir = dir.clone();
+            let stop = stop.clone();
+            let barrier = barrier.clone();
+            readers.push(std::thread::spawn(move || {
+                barrier.wait();
+                let mut prev = 0;
+                while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                    match read_built(&dir).unwrap() {
+                        MetaState::Ready(seq) => {
+                            assert!(seq >= prev && seq <= 200, "unexpected seq {seq} < {prev}");
+                            prev = seq;
+                        }
+                        other => panic!(
+                            "unexpected state during atomic write: {:?}",
+                            std::mem::discriminant(&other)
+                        ),
+                    }
+                }
+            }));
+        }
+
+        barrier.wait();
+        for seq in 1..=200 {
+            write_built(&dir, seq).unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        for r in readers {
+            r.join().unwrap();
+        }
+        assert!(matches!(read_built(&dir).unwrap(), MetaState::Ready(200)));
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            assert!(!name.ends_with(".tmp"), "leftover temp file: {name}");
+        }
+    }
+
+    #[test]
+    fn crash_between_commit_and_metadata_write_never_duplicates_chunks() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let c = db(t.path());
+        c.execute(
+            "INSERT INTO chunks(heading,text) VALUES('h1','alpha common')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(sync(&c).unwrap(), Some(1));
+
+        c.execute(
+            "INSERT INTO chunks(heading,text) VALUES('h2','beta uniquecrash')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO chunks(heading,text) VALUES('h3','gamma uniquecrash')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(sync(&c).unwrap(), Some(3));
+
+        // Simulate crash right after Tantivy `commit()` (payload built_seq=3) before `write_built()`.
+        let dir = dir_of(&c).unwrap();
+        write_built(&dir, 1).unwrap();
+        unload();
+
+        assert_eq!(sync(&c).unwrap(), Some(3));
+        assert!(matches!(read_built(&dir).unwrap(), MetaState::Ready(3)));
+        let raw_index = Index::open_in_dir(&dir).unwrap();
+        let raw_reader = raw_index.reader().unwrap();
+        assert_eq!(raw_reader.searcher().num_docs(), 3);
+        drop(raw_reader);
+        drop(raw_index);
+
+        // Simulate crash at seq=3 with lagging footnote.json=1, then insert chunk 4 before recovery.
+        write_built(&dir, 1).unwrap();
+        c.execute(
+            "INSERT INTO chunks(heading,text) VALUES('h4','delta uniquecrash')",
+            [],
+        )
+        .unwrap();
+        unload();
+
+        let hits = top_hits(&c, "uniquecrash", 10).unwrap().unwrap();
+        let ids: std::collections::BTreeSet<i64> = hits.iter().map(|(id, _)| *id).collect();
+        assert_eq!(hits.len(), 3, "duplicate hits returned: {hits:?}");
+        assert_eq!(ids, BTreeSet::from([2, 3, 4]));
+        assert!(matches!(read_built(&dir).unwrap(), MetaState::Ready(4)));
+
+        let raw_index = Index::open_in_dir(&dir).unwrap();
+        let raw_reader = raw_index.reader().unwrap();
+        assert_eq!(raw_reader.searcher().num_docs(), 4);
+    }
+
+    #[test]
+    fn concurrent_sync_search_and_incremental_updates_succeed_without_duplicates() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let db_path = t.path().join("concurrent.db");
+        let c = Connection::open(&db_path).unwrap();
+        c.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE chunks(id INTEGER PRIMARY KEY AUTOINCREMENT,heading TEXT NOT NULL,text TEXT NOT NULL);").unwrap();
+        for i in 0..20 {
+            c.execute(
+                "INSERT INTO chunks(heading,text) VALUES(?1,?2)",
+                [format!("h{i}"), format!("sharedtoken item_{i}")],
+            )
+            .unwrap();
+        }
+        unload();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+        let mut handles = Vec::new();
+        for tid in 0..6 {
+            let db_path = db_path.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let conn = Connection::open(&db_path).unwrap();
+                conn.busy_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                barrier.wait();
+                if tid == 3 {
+                    for i in 20..40 {
+                        conn.execute(
+                            "INSERT INTO chunks(heading,text) VALUES(?1,?2)",
+                            [format!("h{i}"), format!("sharedtoken item_{i}")],
+                        )
+                        .unwrap();
+                        if i % 4 == 0 {
+                            sync(&conn).unwrap();
+                        }
+                    }
+                    sync(&conn).unwrap();
+                } else if tid < 3 {
+                    for _ in 0..12 {
+                        sync(&conn).unwrap();
+                        let ids = top_ids(&conn, "sharedtoken", 100).unwrap().unwrap();
+                        assert!(ids.len() >= 20, "expected >=20 hits, got {}", ids.len());
+                    }
+                } else {
+                    for r in 0..12 {
+                        if r % 3 == 0 {
+                            unload();
+                        }
+                        let ids = top_ids(&conn, "sharedtoken", 100).unwrap().unwrap();
+                        let unique: BTreeSet<i64> = ids.iter().copied().collect();
+                        assert_eq!(ids.len(), unique.len(), "duplicate hit ids: {ids:?}");
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        assert_eq!(sync(&c).unwrap(), Some(40));
+        let ids = top_ids(&c, "sharedtoken", 100).unwrap().unwrap();
+        assert_eq!(ids.len(), 40);
+        let unique: BTreeSet<i64> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), 40);
+
+        let dir = dir_of(&c).unwrap();
+        let raw_index = Index::open_in_dir(&dir).unwrap();
+        let raw_reader = raw_index.reader().unwrap();
+        assert_eq!(raw_reader.searcher().num_docs(), 40);
+    }
+
+    #[test]
+    fn concurrent_stale_rebuilds_converge_without_errors_or_duplicates() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let db_path = t.path().join("stale_concurrent.db");
+        let c = Connection::open(&db_path).unwrap();
+        c.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE chunks(id INTEGER PRIMARY KEY AUTOINCREMENT,heading TEXT NOT NULL,text TEXT NOT NULL);").unwrap();
+        for i in 0..10 {
+            c.execute(
+                "INSERT INTO chunks(heading,text) VALUES(?1,?2)",
+                [format!("h{i}"), format!("staletoken doc_{i}")],
+            )
+            .unwrap();
+        }
+        sync(&c).unwrap();
+        let dir = dir_of(&c).unwrap();
+        fs::write(
+            dir.join(META),
+            r#"{"built_seq":10,"analyzer":"footnote_subword","tantivy":"0.27"}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("stale-marker"), b"old").unwrap();
+        unload();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+        let mut handles = Vec::new();
+        for tid in 0..6 {
+            let db_path = db_path.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let conn = Connection::open(&db_path).unwrap();
+                conn.busy_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                barrier.wait();
+                if tid % 2 == 0 {
+                    assert_eq!(sync(&conn).unwrap(), Some(10));
+                } else {
+                    let ids = top_ids(&conn, "staletoken", 20).unwrap().unwrap();
+                    assert_eq!(ids.len(), 10);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        assert!(!dir.join("stale-marker").exists());
+        assert!(
+            fs::read_to_string(dir.join(META))
+                .unwrap()
+                .contains(ANALYZER)
+        );
+        assert!(
+            fs::read_to_string(dir.join(META))
+                .unwrap()
+                .contains("\"schema\":2")
+        );
+        let raw_index = Index::open_in_dir(&dir).unwrap();
+        let raw_reader = raw_index.reader().unwrap();
+        assert_eq!(raw_reader.searcher().num_docs(), 10);
     }
 }
