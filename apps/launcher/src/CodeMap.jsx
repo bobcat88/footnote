@@ -691,7 +691,7 @@ export default function CodeMap({ root, project, ioRequested = false, onIoChange
                     </div>
                   )}
                   {L.hidden.length > 0 && (
-                    <p className="hint">{L.hidden.length} test or example block{L.hidden.length === 1 ? "" : "s"} left off the main map: {L.hidden.slice(0, 12).map((h) => <span key={h} className="chip">{h}</span>)}{L.hidden.length > 12 ? " …" : ""}</p>
+                    <p className="hint">{L.hidden.length} test, skill, or auxiliary block{L.hidden.length === 1 ? "" : "s"} left off the main map: {L.hidden.slice(0, 12).map((h) => <span key={h} className="chip">{h}</span>)}{L.hidden.length > 12 ? " …" : ""}</p>
                   )}
                   {L.bridges?.length > 0 && (
                     <>
