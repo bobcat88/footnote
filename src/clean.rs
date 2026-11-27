@@ -910,15 +910,20 @@ fn stems(t: &str) -> HashSet<String> {
         .collect()
 }
 
+fn parse_reply_json(reply: &str) -> Result<Value> {
+    let json = reply
+        .find('{')
+        .zip(reply.rfind('}'))
+        .and_then(|(start, end)| reply.get(start..=end))
+        .context("the model's answer holds no JSON object")?;
+    serde_json::from_str(json).context("the model's answer is not valid JSON")
+}
+
 /// The groups the model asked for. A group is dropped, whole, when it holds fewer than two ids, a repeated id, an id that
 /// was not sent, an id another group already took, memories of two scopes or two kinds, or no usable text. Returns the
 /// groups kept and how many were dropped.
 fn parse_merge_reply(reply: &str, sent: &HashMap<i64, &Memory>) -> Result<(Vec<Proposal>, usize)> {
-    let (Some(a), Some(b)) = (reply.find('{'), reply.rfind('}')) else {
-        bail!("the model's answer holds no JSON object");
-    };
-    let v: Value =
-        serde_json::from_str(&reply[a..=b]).context("the model's answer is not valid JSON")?;
+    let v = parse_reply_json(reply)?;
     let (mut taken, mut kept, mut rejected) = (HashSet::new(), Vec::new(), 0);
     for g in v["merge"].as_array().into_iter().flatten() {
         let raw = g["ids"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -1219,11 +1224,7 @@ fn deterministic(live: &[Memory]) -> Vec<(i64, String, &'static str)> {
 
 /// The ids the model asked to retire, each with its reason; ids outside `allowed` are dropped.
 fn parse_reply(reply: &str, allowed: &HashSet<i64>) -> Result<Vec<(i64, String)>> {
-    let (Some(a), Some(b)) = (reply.find('{'), reply.rfind('}')) else {
-        bail!("the model's answer holds no JSON object");
-    };
-    let v: Value =
-        serde_json::from_str(&reply[a..=b]).context("the model's answer is not valid JSON")?;
+    let v = parse_reply_json(reply)?;
     let mut seen = HashSet::new();
     Ok(v["retire"]
         .as_array()
@@ -1445,6 +1446,16 @@ fn ask_codex(state: &Path, model: &str, prompt: &str) -> Result<(String, Value)>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retirement_reply_rejects_reversed_json_braces() {
+        assert!(parse_reply("} {", &HashSet::new()).is_err());
+    }
+
+    #[test]
+    fn merge_reply_rejects_reversed_json_braces() {
+        assert!(parse_merge_reply("} {", &HashMap::new()).is_err());
+    }
 
     fn mem(id: i64, kind: &str, scope: &str, date: &str, text: &str) -> Memory {
         Memory {
