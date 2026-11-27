@@ -96,6 +96,7 @@ jobs:
           python scripts/check_repo_hygiene.py --strict
           python scripts/test_check_repo_hygiene.py
           python scripts/test_backlog_rank.py
+          python scripts/test_format_release_notes.py
       - name: Launcher JS tests and site build
         run: |
           node --test "apps/launcher/src/**/*.test.js"

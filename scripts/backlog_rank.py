@@ -219,7 +219,7 @@ def compute_scores(raw_issues: list[dict]) -> tuple[list[ScoredIssue], list[Scor
             )
         )
 
-    scored.sort(key=lambda it: (-it.score, -(it.val or 0), -(it.spd or 0), it.number))
+    scored.sort(key=lambda it: (0 if "bug" in it.labels else 1, -it.score, -(it.val or 0), -(it.spd or 0), it.number))
     return scored, epics
 
 
@@ -227,7 +227,10 @@ def pick_wave(items: list[ScoredIssue], n: int, mix: str | None = None) -> list[
     """Select an execution wave of up to `n` runnable issues (`Q+B` or `pure`)."""
     if n <= 0:
         return []
-    runnable = [it for it in items if it.status == "runnable"]
+    runnable = sorted(
+        [it for it in items if it.status == "runnable"],
+        key=lambda it: (0 if "bug" in it.labels else 1, -it.score, -(it.val or 0), -(it.spd or 0), it.number),
+    )
     if not runnable:
         return []
 
@@ -282,7 +285,7 @@ def pick_wave(items: list[ScoredIssue], n: int, mix: str | None = None) -> list[
         remaining = [it for it in runnable if it.number not in picked_nums]
         big_bets = sorted(
             [it for it in remaining if (it.val or 0) >= 4 and (it.spd or 0) <= 3],
-            key=lambda it: (-(it.val or 0), -it.score, it.number),
+            key=lambda it: (0 if "bug" in it.labels else 1, -(it.val or 0), -it.score, it.number),
         )
         _take_disjoint(big_bets, min(b_target, n - len(picked)), "Big Bet")
 

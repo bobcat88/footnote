@@ -203,7 +203,34 @@ fn codex_server(path: &Path, name: &str, db: &Path, dry_run: bool) -> Result<&'s
         portable(&exe),
         portable(db)
     );
-    append_once(path, &header, &block, dry_run)
+    if !path.exists() {
+        return append_once(path, &header, &block, dry_run);
+    }
+    let existing =
+        std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    if !existing.contains(&header) {
+        return append_once(path, &header, &block, dry_run);
+    }
+    if existing.contains(block.trim()) {
+        return Ok("already registered");
+    }
+    if let Some(stripped) = without_toml_table(&existing, name) {
+        if !dry_run {
+            backup(path)?;
+            let mut text = if stripped.trim().is_empty() {
+                String::new()
+            } else {
+                stripped
+            };
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&block);
+            std::fs::write(path, text)?;
+        }
+        return Ok("registered");
+    }
+    Ok("already registered")
 }
 
 /// Append `block` to a text file unless `marker` is already in it (creating the file and its folder if needed).
@@ -448,7 +475,7 @@ fn is_memory_hook(command: &str) -> bool {
 }
 
 #[cfg(feature = "memory")]
-/// Add an MCP server entry under `mcpServers`, leaving an existing entry of that name untouched.
+/// Add or update an MCP server entry under `mcpServers` when missing or different.
 fn add_server(path: &Path, name: &str, entry: &Value, dry_run: bool) -> Result<&'static str> {
     merge_json(path, dry_run, |root| {
         let servers = root
@@ -456,7 +483,7 @@ fn add_server(path: &Path, name: &str, entry: &Value, dry_run: bool) -> Result<&
             .or_insert_with(|| json!({}))
             .as_object_mut()
             .with_context(|| format!("{}: mcpServers is not an object", path.display()))?;
-        if servers.contains_key(name) {
+        if servers.get(name) == Some(entry) {
             return Ok(false);
         }
         servers.insert(name.to_string(), entry.clone());
@@ -1119,13 +1146,59 @@ pub fn uninstall_lean(dry_run: bool) -> Result<Value> {
     }))
 }
 
+#[cfg(feature = "memory")]
+fn upsert_dsh_block(
+    path: &Path,
+    marker: &str,
+    tail: &str,
+    block: &str,
+    dry_run: bool,
+) -> Result<&'static str> {
+    if !path.exists() {
+        return append_once(path, marker, block, dry_run);
+    }
+    let existing =
+        std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    if let Some(start) = existing.find(marker)
+        && let Some(rel_end) = existing[start..].find(tail)
+    {
+        let end = start + rel_end + tail.len();
+        if &existing[start..end] == block {
+            return Ok("already registered");
+        }
+        if !dry_run {
+            backup(path)?;
+            let updated = format!("{}{block}{}", &existing[..start], &existing[end..]);
+            std::fs::write(path, updated)?;
+        }
+        return Ok("registered");
+    }
+    append_once(path, marker, block, dry_run)
+}
+
+#[cfg(feature = "memory")]
+fn resolved_memory_db(state: &Path) -> Result<PathBuf> {
+    let db = crate::status::memory_db(state)?;
+    if db.as_os_str().is_empty() {
+        Ok(state.join("memory.db"))
+    } else {
+        Ok(db)
+    }
+}
+
 /// `install --memory`: one agent memory database for every detected agent, its MCP server, the memory hook and a
 /// /remember command. Claude Code's files also serve Grok, which reads ~/.claude.json and ~/.claude/settings.json.
 #[cfg(feature = "memory")]
 pub fn memory(dry_run: bool, selected: Option<&str>) -> Result<Value> {
     let home = home()?;
+    let state = crate::state::state_dir()?;
+    memory_in(&home, &state, dry_run, selected)
+}
+
+#[cfg(feature = "memory")]
+fn memory_in(home: &Path, state: &Path, dry_run: bool, selected: Option<&str>) -> Result<Value> {
     if let Some(name) = selected {
-        let agents = memory_registrations()?;
+        let agents = memory_registrations_in(home, Some(state))?;
         let matches = agents
             .as_array()
             .into_iter()
@@ -1135,8 +1208,7 @@ pub fn memory(dry_run: bool, selected: Option<&str>) -> Result<Value> {
         anyhow::ensure!(matches == 1, "unknown or ambiguous Memory agent: {name}");
     }
     let wants = |name: &str| selected.is_none_or(|target| target == name);
-    let state = crate::state::state_dir()?;
-    let db = state.join("memory.db");
+    let db = resolved_memory_db(state)?;
     let exe = std::env::current_exe().context("locate this executable")?;
     let mut warnings = Vec::new();
     let command = format!("{} hook", shell_word(&exe, &mut warnings));
@@ -1156,8 +1228,8 @@ pub fn memory(dry_run: bool, selected: Option<&str>) -> Result<Value> {
         };
 
     if !dry_run {
-        crate::state::ensure_private_dir(&state)?;
-        if !db.exists() {
+        crate::state::ensure_private_dir(state)?;
+        if !db.exists() && crate::app::personal_dir(&db).is_none() {
             drop(crate::app::open(&db, true)?); // empty memory database, so read tools work before the first memory
         }
     }
@@ -1166,7 +1238,7 @@ pub fn memory(dry_run: bool, selected: Option<&str>) -> Result<Value> {
     let status = merge_json(&settings, dry_run, |root| {
         let mut changed = false;
         for (k, v) in defaults.as_object().into_iter().flatten() {
-            if !root.contains_key(k) {
+            if root.get(k).is_none_or(Value::is_null) {
                 root.insert(k.clone(), v.clone());
                 changed = true;
             }
@@ -1222,7 +1294,7 @@ pub fn memory(dry_run: bool, selected: Option<&str>) -> Result<Value> {
             append_once(&cmd, "Footnote", remember, dry_run),
         )?;
     }
-    for (agent, dir) in claude_profiles(&home)
+    for (agent, dir) in claude_profiles(home)
         .into_iter()
         .filter(|(agent, _)| wants(agent))
     {
@@ -1339,17 +1411,23 @@ pub fn memory(dry_run: bool, selected: Option<&str>) -> Result<Value> {
             portable(&hooks),
             portable(&exe),
             portable(&db),
-            portable(&home)
+            portable(home)
         );
-        let marker = format!("id: {MEMORY_SERVER}-hooks");
+        let marker = "# Footnote agent memory (footnote install --memory)\n";
         add(
             "deepseek-harness",
             "hooks bridge + mcp server",
             &patch,
-            append_once(&patch, &marker, &block, dry_run),
+            upsert_dsh_block(
+                &patch,
+                marker,
+                "failOnStartupError: false\n",
+                &block,
+                dry_run,
+            ),
         )?;
     }
-    for (agent, cfg) in antigravity_config_dirs(&home)
+    for (agent, cfg) in antigravity_config_dirs(home)
         .into_iter()
         .filter(|(agent, _)| wants(agent))
     {
@@ -1689,6 +1767,12 @@ fn codex_hooks_untrusted(sessions: &Path, state: &Path) -> bool {
 #[cfg(feature = "memory")]
 pub fn memory_registrations() -> Result<Value> {
     let home = home()?;
+    let state = crate::state::state_dir().ok();
+    memory_registrations_in(&home, state.as_deref())
+}
+
+#[cfg(feature = "memory")]
+fn memory_registrations_in(home: &Path, state: Option<&Path>) -> Result<Value> {
     let json_file = |p: &Path| -> Value {
         std::fs::read_to_string(p)
             .ok()
@@ -1721,7 +1805,7 @@ pub fn memory_registrations() -> Result<Value> {
             "hooks": has_hooks(&home.join(".claude/settings.json"))}),
         );
     }
-    for (agent, dir) in claude_profiles(&home) {
+    for (agent, dir) in claude_profiles(home) {
         out.push(
             json!({"agent": agent, "mcp_server": has_server(&dir.join(".claude.json")),
             "hooks": has_hooks(&dir.join("settings.json"))}),
@@ -1731,10 +1815,10 @@ pub fn memory_registrations() -> Result<Value> {
         let hooks = has_hooks(&home.join(".codex/hooks.json"));
         // With Memory off the hook writes nothing, so its absence would prove nothing.
         let untrusted = hooks
-            && crate::state::state_dir().is_ok_and(|s| {
-                footnote_core::config::product_settings(&s, "memory")
+            && state.is_some_and(|s| {
+                footnote_core::config::product_settings(s, "memory")
                     .is_ok_and(|m| m["enabled"].as_bool() != Some(false))
-                    && codex_hooks_untrusted(&home.join(".codex/sessions"), &s)
+                    && codex_hooks_untrusted(&home.join(".codex/sessions"), s)
             });
         out.push(
             json!({"agent": "codex", "mcp_server": has_table(&home.join(".codex/config.toml")),
@@ -1753,7 +1837,7 @@ pub fn memory_registrations() -> Result<Value> {
                 .is_ok_and(|t| t.contains(&format!("id: {MEMORY_SERVER}-mcp"))),
             "hooks": has_hooks(&home.join(".dsh/footnote-memory-hooks.json"))}));
     }
-    for (agent, cfg) in antigravity_config_dirs(&home) {
+    for (agent, cfg) in antigravity_config_dirs(home) {
         let agy_hooks = json_file(&cfg.join("hooks.json"));
         let hooks = agy_hooks.get(MEMORY_SERVER).is_some_and(|spec| {
             spec.get("enabled").and_then(Value::as_bool) != Some(false)
@@ -1854,5 +1938,125 @@ mod tests {
         let spec = &agy_parsed[super::MEMORY_SERVER];
         assert!(spec["PreToolUse"].as_array().unwrap().len() == 1);
         assert!(spec["PostToolUse"].as_array().unwrap().len() == 1);
+    }
+
+    /// #200: install --memory resolves the configured encrypted personal store from memory.json,
+    /// avoids creating a plaintext state/memory.db, and updates existing MCP entries when switching stores.
+    #[test]
+    fn memory_install_uses_configured_encrypted_store_and_skips_plaintext_db() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("home");
+        let state = t.path().join("state");
+        let store = t.path().join("personal-vault");
+        for dir in [
+            ".claude",
+            ".codex",
+            ".grok",
+            ".dsh/profiles/desktop",
+            ".gemini/config",
+        ] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        std::fs::write(
+            home.join(".dsh/profiles/desktop/cordis.patch.yml"),
+            "- id: other\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let store_db = store.join("memory.db");
+        std::fs::write(&store_db, b"encrypted-db-placeholder").unwrap();
+        std::fs::write(store.join("ready"), b"").unwrap();
+        std::fs::write(store.join("key.id"), [7u8; 16]).unwrap();
+
+        let store_db_str = super::portable(&store_db);
+        footnote_core::config::set_value(&state, "memory", "db", serde_json::json!(store_db_str))
+            .unwrap();
+
+        let out = super::memory_in(&home, &state, false, None).unwrap();
+        assert_eq!(out["memory_db"], store_db_str);
+        assert!(
+            !state.join("memory.db").exists(),
+            "plaintext <state>/memory.db must not be created when encrypted store is configured"
+        );
+
+        let claude: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(home.join(".claude.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            claude["mcpServers"]["footnote-memory"]["args"][1],
+            store_db_str
+        );
+        let agy: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(home.join(".gemini/config/mcp_config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            agy["mcpServers"]["footnote-memory"]["args"][1],
+            store_db_str
+        );
+        let codex = std::fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+        assert!(codex.contains(&store_db_str), "{codex}");
+        let grok = std::fs::read_to_string(home.join(".grok/config.toml")).unwrap();
+        assert!(grok.contains(&store_db_str), "{grok}");
+        let dsh =
+            std::fs::read_to_string(home.join(".dsh/profiles/desktop/cordis.patch.yml")).unwrap();
+        assert!(dsh.contains(&store_db_str), "{dsh}");
+
+        // Second run with the same configured store is idempotent for settings, MCP configs, and Antigravity hooks.
+        // (Claude/Codex/DSH hooks match `footnote(.exe) hook`, whereas cargo test runs as `footnote-<hash>.exe`.)
+        let claude_before = std::fs::read_to_string(home.join(".claude.json")).unwrap();
+        let codex_before = std::fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+        let again = super::memory_in(&home, &state, false, None).unwrap();
+        assert!(
+            again["targets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["what"] != "hooks" || row["agent"] == "antigravity")
+                .all(|row| row["status"] == "already registered"),
+            "{again}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join(".claude.json")).unwrap(),
+            claude_before
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join(".codex/config.toml")).unwrap(),
+            codex_before
+        );
+
+        // Switching to a second store updates already-registered agent MCP entries in place.
+        let store2 = t.path().join("personal-vault-2");
+        std::fs::create_dir_all(&store2).unwrap();
+        let store2_db = store2.join("memory.db");
+        std::fs::write(&store2_db, b"encrypted-db-2").unwrap();
+        std::fs::write(store2.join("ready"), b"").unwrap();
+        std::fs::write(store2.join("key.id"), [9u8; 16]).unwrap();
+        let store2_db_str = super::portable(&store2_db);
+        footnote_core::config::set_value(&state, "memory", "db", serde_json::json!(store2_db_str))
+            .unwrap();
+
+        let switched = super::memory_in(&home, &state, false, None).unwrap();
+        assert_eq!(switched["memory_db"], store2_db_str);
+        assert!(!state.join("memory.db").exists());
+        let claude2: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(home.join(".claude.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            claude2["mcpServers"]["footnote-memory"]["args"][1],
+            store2_db_str
+        );
+        let codex2 = std::fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+        assert!(
+            codex2.contains(&store2_db_str) && !codex2.contains(&store_db_str),
+            "{codex2}"
+        );
+        let dsh2 =
+            std::fs::read_to_string(home.join(".dsh/profiles/desktop/cordis.patch.yml")).unwrap();
+        assert!(
+            dsh2.contains(&store2_db_str) && !dsh2.contains(&store_db_str),
+            "{dsh2}"
+        );
     }
 }

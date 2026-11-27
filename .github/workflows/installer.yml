@@ -196,22 +196,12 @@ jobs:
           gh release upload $env:TAG "$env:SETUP" "$env:SETUP.sha256" "$env:GPU_MODULE" "$env:GPU_MODULE.sha256" --repo $env:GITHUB_REPOSITORY --clobber
 
       # dist writes the notes' download table before this job runs, so it lists only the engine archives. Windows users want
-      # the installer: put it first, once (the marker keeps a re-run from adding it twice).
+      # the installer: put it first in both the lead block and the Download table, idempotently.
       - name: Put the installer first in the release notes
         if: env.TAG != ''
         run: |
-          $name = Split-Path $env:SETUP -Leaf
-          $base = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:TAG"
-          $mb = [math]::Round((Get-Item $env:SETUP).Length / 1MB)
+          $setup = Get-Item $env:SETUP
           $body = (gh release view $env:TAG --repo $env:GITHUB_REPOSITORY --json body --jq .body) -join "`n"
-          if ($body -match '<!-- windows-installer -->') { Write-Host "the notes already lead with the installer"; exit 0 }
-          $lead = @(
-            "## Windows: download the installer",
-            "",
-            "**[$name]($base/$name)** ($mb MB, [SHA-256]($base/$name.sha256)): the engine and the tray launcher in one step, for your user, with no administrator rights. From 0.2.0 on, Footnote then updates itself from the launcher.",
-            "",
-            "<!-- windows-installer -->",
-            ""
-          ) -join "`n"
-          Set-Content -Path notes.md -Value "$lead`n$body" -Encoding utf8NoBOM
+          Set-Content -Path notes.md -Value $body -NoNewline -Encoding utf8NoBOM
+          python scripts/format_release_notes.py --notes-file notes.md --tag $env:TAG --repo $env:GITHUB_REPOSITORY --setup-name $setup.Name --setup-bytes $setup.Length
           gh release edit $env:TAG --repo $env:GITHUB_REPOSITORY --notes-file notes.md

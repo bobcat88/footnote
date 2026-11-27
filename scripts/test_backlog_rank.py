@@ -95,6 +95,25 @@ class BacklogRankTests(unittest.TestCase):
         wave = pick_wave(scored, 4, "3+1")
         self.assertEqual([e["issue"].number for e in wave], [20, 21, 22, 23])
 
+    def test_bugs_structurally_outrank_stories_and_win_wave_slots(self) -> None:
+        issues = [
+            make_issue(40, "Top perf story", ["story", "search", "val:5", "spd:5", "conf:high"]),   # 25.0
+            make_issue(41, "Val4 bug QW", ["bug", "memory", "val:4", "spd:4", "conf:high"]),         # 16.0
+            make_issue(42, "Val3 bug QW", ["bug", "hooks", "val:3", "spd:5", "conf:med"]),           # 12.75
+            make_issue(43, "Big Bet perf story", ["story", "code", "val:5", "spd:3", "conf:high"]),  # 15.0
+            make_issue(44, "Val4 bug Big Bet", ["bug", "installer", "val:4", "spd:2", "conf:med"]),  # 6.8
+        ]
+        scored, _ = compute_scores(issues)
+        self.assertEqual([it.number for it in scored], [41, 42, 44, 40, 43])
+
+        wave_3_plus_1 = pick_wave(scored, 4, "3+1")
+        self.assertEqual([e["slot"] for e in wave_3_plus_1], ["Quick Win", "Quick Win", "Quick Win", "Big Bet"])
+        self.assertEqual([e["issue"].number for e in wave_3_plus_1], [41, 42, 40, 44])
+
+        # Also verify pure mode and unsorted direct pick_wave input put all bugs ahead of stories.
+        wave_pure = pick_wave(list(reversed(scored)), 4, "pure")
+        self.assertEqual([e["issue"].number for e in wave_pure], [41, 42, 44, 40])
+
     def test_html_report_is_self_contained(self) -> None:
         issues = [
             make_issue(30, "Ship matrix", ["story", "engineering", "val:5", "spd:4", "conf:high"]),

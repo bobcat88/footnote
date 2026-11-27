@@ -101,7 +101,8 @@ Filename: "{sys}\taskkill.exe"; Parameters: "/IM footnote-launcher.exe /T /F"; F
 Filename: "{app}\footnote.exe"; Parameters: "uninstall --memory --lean"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveAgentHooks"
 ; Stop any remaining footnote.exe running from {app} (e.g. resident daemon or launcher-spawned check)
 ; and wait briefly for Windows to release DLL section handles before Inno deletes {app}\footnote.exe and *.dll.
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -WindowStyle Hidden -Command ""$t = Join-Path '{app}' 'footnote.exe'; for ($i = 0; $i -lt 50; $i++) {{ $p = @(Get-Process -Name footnote -ErrorAction SilentlyContinue | Where-Object Path -EQ $t); if (-not $p.Count) {{ break }; $p | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 100 }; Start-Sleep -Milliseconds 300"""; Flags: runhidden waituntilterminated; RunOnceId: "StopAppEngine"
+; CurUninstallStepChanged(usUninstall) exports {app} into FOOTNOTE_UNINSTALL_DIR so paths with apostrophes, $, or spaces never break PowerShell quoting.
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -WindowStyle Hidden -Command ""if ($env:FOOTNOTE_UNINSTALL_DIR) {{ $t = Join-Path $env:FOOTNOTE_UNINSTALL_DIR 'footnote.exe'; for ($i = 0; $i -lt 50; $i++) {{ $p = @(Get-Process -Name footnote -ErrorAction SilentlyContinue | Where-Object Path -EQ $t); if (-not $p.Count) {{ break }; $p | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 100 }; Start-Sleep -Milliseconds 300 }"""; Flags: runhidden waituntilterminated; RunOnceId: "StopAppEngine"
 
 [UninstallDelete]
 ; Copies set aside by an upgrade or by `footnote update`.
@@ -110,6 +111,9 @@ Type: files; Name: "{app}\*.replaced-*"
 [Code]
 const
   EnvKey = 'Environment';
+
+function SetEnvironmentVariableW(lpName: String; lpValue: String): BOOL;
+  external 'SetEnvironmentVariableW@kernel32.dll stdcall';
 
 function Stamp: String;
 begin
@@ -120,12 +124,51 @@ end;
   old one is renamed aside, the way `footnote update` does it, and the new one is copied in its place. }
 procedure SetAside(const Name: String);
 var
-  Path: String;
+  Path, Dest: String;
+  N: Integer;
 begin
   Path := ExpandConstant('{app}\' + Name);
   if FileExists(Path) then
-    if not RenameFile(Path, Path + '.replaced-' + Stamp) then
+  begin
+    Dest := Path + '.replaced-' + Stamp;
+    N := 1;
+    while FileExists(Dest) do
+    begin
+      Dest := Path + '.replaced-' + Stamp + '-' + IntToStr(N);
+      N := N + 1;
+    end;
+    if not RenameFile(Path, Dest) then
       Log('Could not set aside ' + Path);
+  end;
+end;
+
+{ Enumerate and set aside every DLL in {app} (VC++ runtime plus llama.dll, ggml.dll, ggml-base.dll, and ggml-cpu-*.dll)
+  before Inno Setup replaces files, so a running footnote.exe with loaded models does not block upgrades. }
+procedure SetAsideDlls;
+var
+  FindRec: TFindRec;
+  Names: TArrayOfString;
+  Count, I: Integer;
+begin
+  Count := 0;
+  if FindFirst(ExpandConstant('{app}\*.dll'), FindRec) then
+  begin
+    try
+      repeat
+        if ((FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0) and
+           (CompareText(ExtractFileExt(FindRec.Name), '.dll') = 0) then
+        begin
+          SetArrayLength(Names, Count + 1);
+          Names[Count] := FindRec.Name;
+          Count := Count + 1;
+        end;
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+  for I := 0 to Count - 1 do
+    SetAside(Names[I]);
 end;
 
 { The launcher is ours: close it for an upgrade, so the new one starts clean. }
@@ -172,12 +215,8 @@ begin
     StopLauncher;
     SetAside('footnote.exe');
     SetAside('footnote-launcher.exe');
-    { A running footnote.exe also holds its runtime DLLs. }
-    SetAside('vcruntime140.dll');
-    SetAside('vcruntime140_1.dll');
-    SetAside('msvcp140.dll');
-    SetAside('msvcp140_1.dll');
-    SetAside('vcomp140.dll');
+    { A running footnote.exe also holds its VC++ runtime and llama.cpp / ggml DLLs. }
+    SetAsideDlls;
   end;
   if CurStep = ssPostInstall then
   begin
@@ -190,5 +229,7 @@ end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
+  if CurUninstallStep = usUninstall then
+    SetEnvironmentVariableW('FOOTNOTE_UNINSTALL_DIR', ExpandConstant('{app}'));
   if CurUninstallStep = usPostUninstall then RemoveFromPath(ExpandConstant('{app}'));
 end;

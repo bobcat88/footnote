@@ -238,20 +238,64 @@ pub fn list(state: &Path) -> Result<Value> {
     )
 }
 
-fn agent_config() -> ureq::config::Config {
+fn agent_config_with(https_only: bool) -> ureq::config::Config {
+    use std::time::Duration;
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-    ureq::Agent::config_builder()
+    let builder = ureq::Agent::config_builder()
         .tls_config(
             TlsConfig::builder()
                 .provider(TlsProvider::Rustls)
                 .root_certs(RootCerts::PlatformVerifier) // OS roots via rustls-platform-verifier, so company TLS proxies work (as in crawl.rs)
                 .build(),
         )
-        .build()
+        .https_only(https_only)
+        .max_redirects(5)
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_recv_response(Some(Duration::from_secs(30)))
+        .timeout_per_read(Some(Duration::from_secs(30)))
+        .timeout_global(Some(Duration::from_secs(1800)));
+    #[cfg(any(test, debug_assertions))]
+    let builder = if !https_only {
+        builder.middleware(reject_non_https_unless_loopback)
+    } else {
+        builder
+    };
+    builder.build()
+}
+
+#[cfg(any(test, not(debug_assertions)))]
+fn agent_config() -> ureq::config::Config {
+    agent_config_with(true)
+}
+
+#[cfg(any(test, debug_assertions))]
+fn reject_non_https_unless_loopback(
+    req: ureq::http::Request<ureq::SendBody>,
+    next: ureq::middleware::MiddlewareNext,
+) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    let uri = req.uri();
+    if uri.scheme_str() != Some("https") {
+        let loopback = uri.host().is_some_and(|h| {
+            let h = h.trim_matches(['[', ']']);
+            h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1"
+        });
+        if !loopback {
+            return Err(ureq::Error::RequireHttpsOnly(uri.to_string()));
+        }
+    }
+    next.handle(req)
 }
 
 pub(crate) fn agent() -> ureq::Agent {
-    agent_config().into()
+    #[cfg(not(any(test, debug_assertions)))]
+    {
+        agent_config().into()
+    }
+    #[cfg(any(test, debug_assertions))]
+    {
+        // Unit and integration tests in debug builds bind plaintext loopback listeners; keep non-loopback HTTPS-only.
+        agent_config_with(false).into()
+    }
 }
 
 /// Stream `url` into `to`, reporting bytes against the size the server announces.
@@ -412,7 +456,7 @@ fn ignore_models(state: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Download `url` to `path` unless present, then check its sha256 against `pinned` (a mismatching file is removed).
+/// Download `url` to `path` unless present, verifying its sha256 against `pinned` on `.partial` before renaming into place.
 fn fetch(state: &Path, name: &str, path: &Path, url: &str, pinned: Option<&str>) -> Result<String> {
     let file = path
         .file_name()
@@ -423,16 +467,31 @@ fn fetch(state: &Path, name: &str, path: &Path, url: &str, pinned: Option<&str>)
         let mut partial = path.as_os_str().to_owned();
         partial.push(".partial");
         let partial = PathBuf::from(partial);
+        let _ = fs::remove_file(&partial);
         let mut job = footnote_core::jobs::Job::start(
             state,
             "models.install",
             &format!("{name} {file}"),
             "bytes",
         )?;
-        let done = download(url, &partial, &mut job);
-        job.finish(&done);
-        done?;
-        fs::rename(&partial, path)?;
+        let res: Result<String> = (|| {
+            download(url, &partial, &mut job)?;
+            let digest = sha256_file(&partial)?;
+            if let Some(pinned) = pinned
+                && digest != pinned
+            {
+                bail!(
+                    "{name}/{file}: sha256 {digest} does not match the pinned {pinned}; file removed"
+                );
+            }
+            fs::rename(&partial, path)?;
+            Ok(digest)
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(&partial);
+        }
+        job.finish(&res);
+        return res;
     }
     let digest = sha256_file(path)?;
     if let Some(pinned) = pinned
@@ -1169,12 +1228,145 @@ mod tests {
 
     #[test]
     fn model_http_client_uses_rustls_with_platform_verifier() {
+        use std::time::Duration;
         let cfg = super::agent_config();
         assert_eq!(cfg.tls_config().provider(), ureq::tls::TlsProvider::Rustls);
         assert!(matches!(
             cfg.tls_config().root_certs(),
             ureq::tls::RootCerts::PlatformVerifier
         ));
-        let _agent = super::agent();
+        assert!(cfg.https_only());
+        assert_eq!(cfg.max_redirects(), 5);
+        assert_eq!(cfg.timeouts().connect, Some(Duration::from_secs(15)));
+        assert_eq!(cfg.timeouts().recv_response, Some(Duration::from_secs(30)));
+        assert_eq!(cfg.timeout_per_read(), Some(Duration::from_secs(30)));
+        assert_eq!(cfg.timeouts().global, Some(Duration::from_secs(1800)));
+
+        let err = super::agent()
+            .get("http://example.com/model.onnx")
+            .call()
+            .unwrap_err();
+        assert!(matches!(err, ureq::Error::RequireHttpsOnly(_)), "{err:?}");
+    }
+
+    #[test]
+    fn model_http_client_enforces_redirect_limit_and_timeouts() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        // 6 redirect hops exceed max_redirects(5).
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let r_addr = redirect_listener.local_addr().unwrap();
+        let r_srv = std::thread::spawn(move || {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = redirect_listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        let err = super::agent()
+            .get(&format!("http://{r_addr}/start"))
+            .call()
+            .unwrap_err();
+        assert!(matches!(err, ureq::Error::TooManyRedirects), "{err:?}");
+        drop(r_srv);
+
+        // A stalled server that accepts without answering triggers recv_response timeout.
+        let stall_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let s_addr = stall_listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s_srv = std::thread::spawn(move || {
+            if let Ok((stream, _)) = stall_listener.accept() {
+                let _ = rx.recv_timeout(Duration::from_secs(2));
+                drop(stream);
+            }
+        });
+        let err = super::agent()
+            .get(&format!("http://{s_addr}/hang"))
+            .config()
+            .timeout_recv_response(Some(Duration::from_millis(120)))
+            .build()
+            .call()
+            .unwrap_err();
+        let _ = tx.send(());
+        let _ = s_srv.join();
+        assert!(matches!(err, ureq::Error::Timeout(_)), "{err:?}");
+    }
+
+    #[test]
+    fn fetch_verifies_sha256_on_partial_before_renaming_to_final_path() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let model_path = state.join("models/test-model/model.onnx");
+        let partial_path = model_path.with_extension("onnx.partial");
+        let good_bytes = b"valid-model-weights-payload";
+        let good_sha = footnote_core::hash(good_bytes);
+        let bad_sha = "f".repeat(64);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    good_bytes.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(good_bytes);
+            }
+        });
+
+        // 1. Hash mismatch fails before renaming .partial -> final model_path.
+        let url = format!("http://{addr}/model.onnx");
+        let err = super::fetch(&state, "test-model", &model_path, &url, Some(&bad_sha))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("sha256"), "{err}");
+        assert!(
+            !model_path.exists(),
+            "final model file must never exist after a sha256 mismatch"
+        );
+        assert!(
+            !partial_path.exists(),
+            ".partial file must be removed after a sha256 mismatch"
+        );
+        let jobs = footnote_core::jobs::list(&state).unwrap();
+        assert!(
+            jobs["jobs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|j| j["kind"] == "models.install" && j["state"] == "failed")
+        );
+
+        // 2. Matching hash verifies .partial and atomically renames to final model_path.
+        let digest =
+            super::fetch(&state, "test-model", &model_path, &url, Some(&good_sha)).unwrap();
+        assert_eq!(digest, good_sha);
+        assert_eq!(std::fs::read(&model_path).unwrap(), good_bytes);
+        assert!(!partial_path.exists());
+        let jobs = footnote_core::jobs::list(&state).unwrap();
+        assert!(
+            jobs["jobs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|j| j["kind"] == "models.install" && j["state"] == "done")
+        );
+        let _ = srv.join();
     }
 }
