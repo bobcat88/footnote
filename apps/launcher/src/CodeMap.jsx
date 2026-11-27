@@ -24,7 +24,18 @@ import {
   nextCategoryId,
   nodeIdForEvidence,
 } from "./ioMap.js";
-import { bridgeKindLabel, closure, engineLevel, filesLevel, langLabel, languageGroups } from "./layout.js";
+import {
+  LANG_LAYOUT_MODES,
+  bridgeKindLabel,
+  closure,
+  engineLevel,
+  filesLevel,
+  langLabel,
+  languageGroups,
+  loadLangLayout,
+  saveLangLayout,
+  shouldShowSwimlanes,
+} from "./layout.js";
 
 // The architecture map by zoom level (#360; the mockup of 22 Nov 2026 approved in chat): the project's blocks, then the
 // files of one block. ELK lays it out left to right (callers left of what they call) with orthogonal routes. Selecting a
@@ -78,7 +89,7 @@ function textWidth(t) {
   return Math.ceil(canvas.measureText(t).width);
 }
 
-async function layout(L, engine, measure, groupByLang = false) {
+async function layout(L, engine, measure, langLayout = "split") {
   const maxLines = Math.max(1, ...L.nodes.map((n) => n.stats?.lines ?? 0));
   measure.innerHTML = L.nodes.map((n) => `<div style="width:${WIDTH[n.kind]}px">${cardHTML(n, maxLines)}</div>`).join("");
   const size = {};
@@ -94,19 +105,22 @@ async function layout(L, engine, measure, groupByLang = false) {
     // Files inside a block are dense: bundle parallel links into shared trunks.
     ...(engine ? {} : { "elk.layered.mergeEdges": "true", "elk.spacing.nodeNode": "20" }) } };
   const parent = {}, holder = { root }, containerParent = { root: null }, groupMeta = {};
-  const ensureZone = (z) => {
+  const ensureZone = (z, extraOpts = {}) => {
     const gid = `g:${z}`;
     if (!holder[gid]) {
-      holder[gid] = { id: gid, children: [], edges: [], layoutOptions: { "elk.padding": "[top=40,left=17,bottom=17,right=17]" } };
+      holder[gid] = { id: gid, children: [], edges: [], layoutOptions: { "elk.padding": "[top=40,left=17,bottom=17,right=17]", ...extraOpts } };
       root.children.push(holder[gid]);
       containerParent[gid] = "root";
     }
     return gid;
   };
 
-  const swimlanes = engine && groupByLang && (L.languages?.length ?? 0) > 1;
+  const swimlanes = shouldShowSwimlanes(engine, langLayout, L.languages?.length ?? 0);
   if (swimlanes) {
-    const codeGid = ensureZone("code");
+    const codeGid = ensureZone("code", {
+      "elk.spacing.componentComponent": "28",
+      "elk.padding": "[top=44,left=18,bottom=18,right=18]",
+    });
     for (const grp of languageGroups(L.nodes)) {
       const lgid = `g:lang:${grp.id}`;
       holder[lgid] = {
@@ -195,7 +209,8 @@ function render(vp, L, G, engine, zoneTitle) {
     if (g.meta?.kind === "lang") {
       const grp = el("g", { class: "grp lang-lane", "data-lang": g.meta.lang }, gGroups);
       el("rect", { x: g.x, y: g.y, width: g.width, height: g.height, rx: 12 }, grp);
-      el("text", { x: g.x + 14, y: g.y + 22 }, grp).textContent =
+      el("circle", { class: "lane-dot", cx: g.x + 15, cy: g.y + 18, r: 4, "aria-hidden": "true" }, grp);
+      el("text", { x: g.x + 26, y: g.y + 22 }, grp).textContent =
         `${g.meta.label} · ${g.meta.blockCount} ${g.meta.blockCount === 1 ? "block" : "blocks"}`;
       continue;
     }
@@ -260,7 +275,11 @@ export default function CodeMap({ root, project, ioRequested = false, onIoChange
   const [raw, setRaw] = useState({ loading: true });
   const [level, setLevel] = useState({ loading: true });
   const [sel, setSel] = useState(null);
-  const [groupByLang, setGroupByLang] = useState(false);
+  const [langLayout, setLangLayout] = useState(() => loadLangLayout());
+  const setLangMode = useCallback((mode) => {
+    const next = saveLangLayout(mode);
+    setLangLayout(next);
+  }, []);
   const [ioOpen, setIoOpen] = useState(Boolean(ioRequested));
   const [ioState, setIoState] = useState({ status: "idle" });
   const [ioReloadSeq, setIoReloadSeq] = useState(0);
@@ -354,7 +373,7 @@ export default function CodeMap({ root, project, ioRequested = false, onIoChange
     }
     let live = true;
     setLevel((l) => ({ ...l, loading: true }));
-    layout(raw.L, engine, measure.current, groupByLang)
+    layout(raw.L, engine, measure.current, langLayout)
       .then((G) => {
         if (!live) return;
         drawn.current = render(vp.current, raw.L, G, engine, project);
@@ -363,7 +382,7 @@ export default function CodeMap({ root, project, ioRequested = false, onIoChange
       })
       .catch((err) => live && setLevel({ error: String(err) }));
     return () => { live = false; };
-  }, [raw, groupByLang, project, engine]);
+  }, [raw, langLayout, project, engine]);
 
   useEffect(() => { if (level.G) fit(); }, [level.G, fit]);
   useEffect(() => {
@@ -545,15 +564,20 @@ export default function CodeMap({ root, project, ioRequested = false, onIoChange
           </span>
         </div>
         {engine && (L?.languages?.length ?? 0) > 1 && (
-          <button
-            type="button"
-            className={`cmap-lang-toggle${groupByLang ? " on" : ""}`}
-            aria-pressed={groupByLang}
-            onClick={() => setGroupByLang((v) => !v)}
-          >
-            <Layers size={13} strokeWidth={1.9} aria-hidden="true" />
-            <span>Group by language</span>
-          </button>
+          <div className="cmap-lang-switch" role="group" aria-label="Language layout">
+            <Layers size={13} strokeWidth={1.9} className="cmap-lang-ic" aria-hidden="true" />
+            {LANG_LAYOUT_MODES.map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                className={langLayout === m.id ? "on" : ""}
+                aria-pressed={langLayout === m.id}
+                onClick={() => setLangMode(m.id)}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
         )}
         <button
           type="button"

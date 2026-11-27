@@ -56,7 +56,20 @@
 .cmap .grp rect { fill: color-mix(in srgb, var(--panel) 35%, transparent); stroke: var(--line); stroke-width: 1; }
 .cmap .grp.dashed rect { fill: none; stroke-dasharray: 5 5; }
 .cmap .grp.lang-lane rect { fill: color-mix(in srgb, var(--side) 70%, transparent); stroke: color-mix(in srgb, var(--line2) 75%, transparent); stroke-dasharray: 4 3; }
-.cmap .grp.lang-lane text { fill: var(--mute); font: 600 10.5px var(--f-mono); letter-spacing: .04em; text-transform: none; }
+.cmap .grp.lang-lane .lane-dot { fill: var(--mute); }
+.cmap .grp.lang-lane text { fill: var(--text); font: 600 10.5px var(--f-mono); letter-spacing: .04em; text-transform: none; }
+.cmap .grp.lang-lane[data-lang="rust"] rect { stroke: color-mix(in srgb, var(--c4) 45%, var(--line)); fill: color-mix(in srgb, var(--c4) 6%, var(--side)); }
+.cmap .grp.lang-lane[data-lang="rust"] .lane-dot { fill: var(--c4); }
+.cmap .grp.lang-lane[data-lang="typescript"] rect { stroke: color-mix(in srgb, var(--c1) 45%, var(--line)); fill: color-mix(in srgb, var(--c1) 6%, var(--side)); }
+.cmap .grp.lang-lane[data-lang="typescript"] .lane-dot { fill: var(--c1); }
+.cmap .grp.lang-lane[data-lang="javascript"] rect { stroke: color-mix(in srgb, var(--warn) 45%, var(--line)); fill: color-mix(in srgb, var(--warn) 6%, var(--side)); }
+.cmap .grp.lang-lane[data-lang="javascript"] .lane-dot { fill: var(--warn); }
+.cmap .grp.lang-lane[data-lang="python"] rect { stroke: color-mix(in srgb, var(--c2) 48%, var(--line)); fill: color-mix(in srgb, var(--c2) 6%, var(--side)); }
+.cmap .grp.lang-lane[data-lang="python"] .lane-dot { fill: var(--c2); }
+.cmap .grp.lang-lane[data-lang="go"] rect { stroke: color-mix(in srgb, var(--c3) 45%, var(--line)); fill: color-mix(in srgb, var(--c3) 6%, var(--side)); }
+.cmap .grp.lang-lane[data-lang="go"] .lane-dot { fill: var(--c3); }
+.cmap .grp.lang-lane[data-lang="java"] rect { stroke: color-mix(in srgb, var(--acc2) 45%, var(--line)); fill: color-mix(in srgb, var(--acc2) 6%, var(--side)); }
+.cmap .grp.lang-lane[data-lang="java"] .lane-dot { fill: var(--acc2); }
 .cmap .grp text { fill: var(--mute); font: 600 11px var(--f-ui); letter-spacing: .07em; text-transform: uppercase; }
 .cmap .edge { fill: none; stroke: var(--cm-edge); stroke-linecap: round; stroke-linejoin: round; transition: opacity 160ms ease-out; }
 .cmap .edge.boundary { stroke: var(--cm-accent); stroke-dasharray: 6 5; }
@@ -163,7 +176,17 @@
 .cmap-panel .hint { color: var(--mute); font-size: 13px; }
 .cmap-panel .chip { display: inline-block; font: 11px var(--f-mono); color: var(--mute); border: 1px solid var(--line); border-radius: 999px; padding: 0 7px; margin: 2px 2px 0 0; }
 
-/* On-demand Inputs & Outputs split view (#16): launcher palette tokens only, light/dark parity. */
+/* On-demand Inputs & Outputs split view (#16) & language layout segmented toggle: launcher palette tokens only. */
+.cmap-lang-switch { display: inline-flex; align-items: center; gap: 2px; padding: 2px 3px 2px 8px;
+  border: 1px solid var(--line2); border-radius: var(--r-ctl); background: var(--panel); color: var(--mute); }
+.cmap-lang-ic { flex: none; margin-right: 4px; color: var(--mute); }
+.cmap-lang-switch button { padding: 3px 9px; border: 0; border-radius: calc(var(--r-ctl) - 3px); background: transparent;
+  color: var(--mute); font: 500 var(--t-s) var(--f-ui); cursor: pointer;
+  transition: color var(--fast) var(--ease), background-color var(--fast) var(--ease); }
+.cmap-lang-switch button:hover { color: var(--text); }
+.cmap-lang-switch button.on { background: color-mix(in srgb, var(--acc) 14%, var(--raise)); color: var(--acc); font-weight: 600; }
+.cmap-lang-switch button:focus-visible { outline: 2px solid var(--acc); outline-offset: 1px; }
+
 .cmap-io-toggle, .cmap-lang-toggle { display: inline-flex; align-items: center; gap: 6px; padding: 4px 11px; border: 1px solid var(--line2); border-radius: var(--r-ctl);
   background: var(--panel); color: var(--mute); font: 500 var(--t-s) var(--f-ui); cursor: pointer;
   transition: color var(--fast) var(--ease), border-color var(--fast) var(--ease), background-color var(--fast) var(--ease); }
