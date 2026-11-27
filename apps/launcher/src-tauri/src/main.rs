@@ -329,8 +329,60 @@ fn install(mut cmd: Command) -> std::io::Result<std::process::Output> {
     })
 }
 
+/// True when `s` starts with a multi-character URI scheme (`https:`, `http:`, `mailto:`, etc.),
+/// distinguishing URLs from Windows drive letters like `D:/...`.
+#[cfg(any(windows, test))]
+fn is_url_target(s: &str) -> bool {
+    let Some((scheme, _)) = s.split_once(':') else {
+        return false;
+    };
+    let bytes = scheme.as_bytes();
+    bytes.len() > 1
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+/// Normalize a Windows target for `explorer.exe`: local filesystem paths convert `/` to `\`
+/// and strip any `\\?\` verbatim prefix from canonicalization, while URLs stay unchanged (#203).
+#[cfg(any(windows, test))]
+fn normalize_windows_outside_target(target: &std::ffi::OsStr) -> std::ffi::OsString {
+    let Some(s) = target.to_str() else {
+        return target.to_os_string();
+    };
+    if is_url_target(s) {
+        return target.to_os_string();
+    }
+    let normalized = s.replace('/', "\\");
+    let stripped = if let Some(rest) = normalized
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| normalized.strip_prefix(r"\\?\unc\"))
+    {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = normalized.strip_prefix(r"\\?\")
+        && rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && rest.as_bytes().get(1..3) == Some(b":\\")
+    {
+        rest.to_string()
+    } else {
+        normalized
+    };
+    std::ffi::OsString::from(stripped)
+}
+
+#[cfg(any(windows, test))]
+fn resolve_windows_folder_target(folder: &std::path::Path) -> std::ffi::OsString {
+    let resolved = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    normalize_windows_outside_target(resolved.as_os_str())
+}
+
 /// Open a web address or a folder in the system browser, mail app or file manager, outside the window.
 fn open_outside(target: &std::ffi::OsStr) -> Result<(), String> {
+    #[cfg(windows)]
+    let normalized = normalize_windows_outside_target(target);
+    #[cfg(windows)]
+    let target = normalized.as_os_str();
     #[cfg(windows)]
     let mut cmd = std::process::Command::new("explorer.exe");
     #[cfg(target_os = "macos")]
@@ -339,6 +391,16 @@ fn open_outside(target: &std::ffi::OsStr) -> Result<(), String> {
     let mut cmd = std::process::Command::new("xdg-open");
     // explorer.exe returns 1 even when it opened the target, so only a failed start counts.
     cmd.arg(target).spawn().map(drop).map_err(|e| e.to_string())
+}
+
+fn open_folder(folder: &std::path::Path) -> Result<(), String> {
+    if !folder.is_dir() {
+        return Err(format!("{} is not a folder", folder.display()));
+    }
+    #[cfg(windows)]
+    return open_outside(&resolve_windows_folder_target(folder));
+    #[cfg(not(windows))]
+    return open_outside(folder.as_os_str());
 }
 
 /// Open Codex in its own terminal window (#573): at start it lists the hooks that need review, so the user can trust
@@ -421,10 +483,7 @@ fn open_skill_folder(name: String, project: Option<String>) -> Result<(), String
             .as_str()
             .ok_or("the engine named no folder")?,
     );
-    if !folder.is_dir() {
-        return Err(format!("{} is not a folder", folder.display()));
-    }
-    open_outside(folder.as_os_str())
+    open_folder(&folder)
 }
 
 /// Open a project's folder in the file manager (the Projects screen, 22 Nov 2026). Only a folder the engine's own project
@@ -440,11 +499,7 @@ fn open_project_folder(path: String) -> Result<(), String> {
     if !known {
         return Err("not a Footnote project".into());
     }
-    let folder = PathBuf::from(&path);
-    if !folder.is_dir() {
-        return Err(format!("{} is not a folder", folder.display()));
-    }
-    open_outside(folder.as_os_str())
+    open_folder(std::path::Path::new(&path))
 }
 
 /// Restart to update (22 Nov 2026): the page has already had the engine download and verify the installer
@@ -1759,9 +1814,10 @@ mod tests {
     use super::{
         BoxRect, CREATE_NO_WINDOW, INSTALLER_ARGS, INSTALLER_PATH_ENV, LAUNCHER_PATH_ENV, allowed,
         allowed_browse_file, build_installer_command_spec, build_remember_payload, dock_position,
-        hotkey_error_message, main_route_init_script, palette_position,
-        prepare_installer_command_spec, receipt_url, resolve_reopen_route, sanitize_route,
-        should_dismiss_palette_on_blur, should_prevent_exit, tray_only, utc_date_from_secs,
+        hotkey_error_message, main_route_init_script, normalize_windows_outside_target,
+        palette_position, prepare_installer_command_spec, receipt_url, resolve_reopen_route,
+        resolve_windows_folder_target, sanitize_route, should_dismiss_palette_on_blur,
+        should_prevent_exit, tray_only, utc_date_from_secs,
     };
     use std::time::{Duration, Instant};
 
@@ -2482,5 +2538,54 @@ mod tests {
                 assert!(prepare_installer_command_spec(&installer, &file_link).is_err());
             }
         }
+    }
+
+    #[test]
+    fn windows_outside_target_normalizes_local_paths_and_preserves_urls() {
+        let norm = |s: &str| normalize_windows_outside_target(std::ffi::OsStr::new(s));
+        assert_eq!(norm("D:/work/repo"), r"D:\work\repo");
+        assert_eq!(
+            norm("C:/Users/Alice/.footnote/skills/my-skill"),
+            r"C:\Users\Alice\.footnote\skills\my-skill"
+        );
+        assert_eq!(norm("//server/share/repo"), r"\\server\share\repo");
+        assert_eq!(norm(r"\\?\D:\work\repo"), r"D:\work\repo");
+        assert_eq!(norm(r"\\?\D:/work/repo"), r"D:\work\repo");
+        assert_eq!(norm(r"\\?\UNC\server\share\repo"), r"\\server\share\repo");
+        assert_eq!(norm("C:/folder/with:colon"), r"C:\folder\with:colon");
+
+        for url in [
+            "https://github.com/bobcat88/footnote/issues/new",
+            "https://github.com/bobcat88/footnote/releases/latest",
+            "https://github.com/bobcat88/footnote/blob/main/BENCHMARKS.md#embedding-model-comparison",
+            "http://localhost:3000/docs/intro",
+            "mailto:johan.velocity.lab@pm.me?subject=Footnote",
+        ] {
+            assert_eq!(norm(url), url, "URL should remain untouched: {url}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_folder_target_resolves_forward_slash_dir_without_verbatim_prefix() {
+        let root = TempTestDir::new("open-folder");
+        let sub = root.0.join("nested-project");
+        std::fs::create_dir_all(&sub).expect("create nested dir");
+
+        let forward = sub.to_string_lossy().replace('\\', "/");
+        assert!(forward.contains('/'));
+
+        let resolved = resolve_windows_folder_target(std::path::Path::new(&forward));
+        let resolved_str = resolved.to_str().expect("valid UTF-8");
+        assert!(
+            !resolved_str.contains('/'),
+            "unexpected '/': {resolved_str}"
+        );
+        assert!(
+            !resolved_str.starts_with(r"\\?\"),
+            "verbatim prefix should be stripped: {resolved_str}"
+        );
+        assert!(resolved_str.contains('\\'), "expected '\\': {resolved_str}");
+        assert!(std::path::Path::new(resolved_str).is_dir());
     }
 }
