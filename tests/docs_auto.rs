@@ -166,15 +166,18 @@ fn code_index_asks_once_resolves_registries_and_skips_cached_and_disabled() {
                     .into_bytes(),
             ),
         );
-        // Scoped package with pinned version resolves via the lightweight single-version endpoint without `/{pkg}`.
+        // Scoped package resolves via the single-encoded packument endpoint `/@scope%2Fname`.
         r.insert(
-            "/@acme/ui/2.1.0".into(),
+            "/@acme%2Fui".into(),
             (
                 200,
                 "application/json",
-                json!({"homepage": format!("{docs_base}/acme-ui/")})
-                    .to_string()
-                    .into_bytes(),
+                json!({
+                    "dist-tags": {"latest": "2.1.0"},
+                    "versions": {"2.1.0": {"homepage": format!("{docs_base}/acme-ui/")}}
+                })
+                .to_string()
+                .into_bytes(),
             ),
         );
         r.insert(
@@ -286,6 +289,19 @@ fn code_index_asks_once_resolves_registries_and_skips_cached_and_disabled() {
             .contains("no documentation URL"),
         "{yes}"
     );
+    {
+        let reg_paths = reg_log.lock().unwrap();
+        assert!(
+            reg_paths.iter().any(|p| p == "/@acme%2Fui"),
+            "{reg_paths:?}"
+        );
+        assert!(
+            !reg_paths
+                .iter()
+                .any(|p| p.starts_with("/@acme/ui") || p.contains("%252F")),
+            "{reg_paths:?}"
+        );
+    }
 
     // 3. Repeat code-index with a newly added library queues `anyhow` without re-asking, while skipping cached ones.
     reg_log.lock().unwrap().clear();
@@ -521,4 +537,184 @@ fn docs_auto_pins_docs_host_and_surfaces_quarantined_pages_in_docs_list() {
         row["quarantined_pages"][0]["reason"], "instruction_override",
         "{row}"
     );
+}
+
+#[test]
+fn docs_auto_rejects_crafted_manifest_entries_and_encodes_scoped_npm() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let state = tmp.path().join("state");
+    let proj = tmp.path().join("crafted-proj");
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::write(proj.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(
+        proj.join("Cargo.toml"),
+        concat!(
+            "[package]\nname = \"crafted\"\nversion = \"0.1.0\"\n[dependencies]\n",
+            "serde = \"1.0.210\"\n",
+            "\"../evil\" = \"1.0.0\"\n",
+            "alias = { package = \"../evil\", version = \"1.0.0\" }\n",
+            "badver = { version = \"=1.0.0?x=1\" }\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("Cargo.lock"),
+        "[[package]]\nname = \"serde\"\nversion = \"1.0.210\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("package.json"),
+        json!({
+            "dependencies": {
+                "@types/node": "^20.0.0",
+                "../evil": "1.0.0",
+                "bad?q=1": "1.0.0",
+                "@scope/": "1.0.0",
+                "bad#frag": "1.0.0"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("package-lock.json"),
+        r#"{"packages":{"node_modules/@types/node":{"version":"20.11.0"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("pyproject.toml"),
+        "[project]\ndependencies = [\n  \"requests==2.31.0\",\n  \"../evil==1.0.0\",\n  \"evilpkg?x=1\",\n  \"evilpkg2#frag\",\n]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("go.mod"),
+        concat!(
+            "module example.com/demo\nrequire (\n",
+            "\tgithub.com/gin-gonic/gin v1.9.1\n",
+            "\tgithub.com/../evil v1.0.0\n",
+            "\tgithub.com/a/b?x=1 v1.0.0\n",
+            "\tgithub.com/a/b#frag v1.0.0\n",
+            "\tgithub.com/a/b%2f v1.0.0\n",
+            "\tgithub.com/a\\b v1.0.0\n",
+            ")\n",
+        ),
+    )
+    .unwrap();
+
+    let reg_routes: Routes = Arc::default();
+    let docs_routes: Routes = Arc::default();
+    let (reg_port, reg_log) = serve(reg_routes.clone());
+    let (docs_port, docs_log) = serve(docs_routes.clone());
+    let reg_base = format!("http://127.0.0.1:{reg_port}");
+    let docs_base = format!("http://127.0.0.1:{docs_port}");
+    let envs = [
+        ("FOOTNOTE_CRATES_IO_URL", reg_base.as_str()),
+        ("FOOTNOTE_PYPI_URL", reg_base.as_str()),
+        ("FOOTNOTE_NPM_URL", reg_base.as_str()),
+        ("FOOTNOTE_GO_DOCS_URL", docs_base.as_str()),
+    ];
+
+    {
+        let mut r = reg_routes.lock().unwrap();
+        r.insert(
+            "/api/v1/crates/serde/1.0.210".into(),
+            (
+                200,
+                "application/json",
+                json!({"version": {"documentation": format!("{docs_base}/serde/")}})
+                    .to_string()
+                    .into_bytes(),
+            ),
+        );
+        r.insert(
+            "/pypi/requests/2.31.0/json".into(),
+            (
+                200,
+                "application/json",
+                json!({"info": {"project_urls": {"Documentation": format!("{docs_base}/requests/")}}})
+                    .to_string()
+                    .into_bytes(),
+            ),
+        );
+        r.insert(
+            "/@types%2Fnode".into(),
+            (
+                200,
+                "application/json",
+                json!({
+                    "dist-tags": {"latest": "22.0.0"},
+                    "versions": {"20.11.0": {"homepage": format!("{docs_base}/types-node/")}}
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+        );
+    }
+
+    let filler = "Documentation content for testing crafted manifest validation and URL encoding. "
+        .repeat(4);
+    {
+        let mut d = docs_routes.lock().unwrap();
+        for (path, title) in [
+            ("/serde/", "Serde Docs"),
+            ("/requests/", "Requests Docs"),
+            ("/types-node/", "Types Node Docs"),
+            ("/github.com/gin-gonic/gin@v1.9.1", "Gin Docs"),
+        ] {
+            d.insert(path.into(), (200, "text/html", html_page(title, &filler)));
+        }
+    }
+
+    let res = run_cli(
+        &state,
+        &envs,
+        &[
+            "docs",
+            "auto",
+            "--yes",
+            proj.to_str().unwrap(),
+            "--no-embed",
+        ],
+    );
+    assert_eq!(res["status"], "queued", "{res}");
+    assert!(
+        res["skipped"].as_array().unwrap().is_empty(),
+        "unexpected skipped entries: {res}"
+    );
+    let mut ingested: Vec<&str> = res["libraries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|l| l["site"].as_str())
+        .collect();
+    ingested.sort();
+    assert_eq!(
+        ingested,
+        vec![
+            "-types-node",
+            "github.com-gin-gonic-gin",
+            "requests",
+            "serde"
+        ],
+        "{res}"
+    );
+
+    let reg_paths = reg_log.lock().unwrap();
+    assert!(
+        reg_paths.iter().any(|p| p == "/@types%2Fnode"),
+        "{reg_paths:?}"
+    );
+    let docs_paths = docs_log.lock().unwrap();
+    for path in reg_paths.iter().chain(docs_paths.iter()) {
+        assert!(
+            !path.contains("evil")
+                && !path.contains("..")
+                && !path.contains('?')
+                && !path.contains('#')
+                && !path.contains("%25")
+                && !path.contains('\\')
+                && !path.chars().any(char::is_whitespace),
+            "crafted path leaked into request log: {path:?} (reg={reg_paths:?}, docs={docs_paths:?})"
+        );
+    }
 }

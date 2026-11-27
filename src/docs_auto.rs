@@ -498,11 +498,10 @@ fn registry_allows_loopback(eco: &str, base: &Url) -> bool {
 
 fn get_json(
     agent: &ureq::Agent,
-    url: &str,
+    url: &Url,
     base: &Url,
     allow_loopback: bool,
 ) -> std::result::Result<Option<Value>, String> {
-    let parsed = Url::parse(url).map_err(|e| format!("invalid registry URL {url}: {e}"))?;
     let pinned = footnote_library::crawl::pinned_host_for(base).map(|h| vec![h]);
     let loopback_agent;
     let active_agent = if allow_loopback {
@@ -513,7 +512,7 @@ fn get_json(
     };
     let (mut res, _) = footnote_library::crawl::get_validated(
         active_agent,
-        &parsed,
+        url,
         allow_loopback,
         pinned.as_deref(),
     )
@@ -541,6 +540,94 @@ fn get_json(
     Ok(Some(v))
 }
 
+fn build_registry_url(base_url: &Url, segments: &[&str]) -> std::result::Result<Url, String> {
+    let mut url = base_url.clone();
+    url.set_query(None);
+    url.set_fragment(None);
+    {
+        let mut path = url
+            .path_segments_mut()
+            .map_err(|_| format!("invalid registry base URL `{base_url}`"))?;
+        path.pop_if_empty();
+        for &seg in segments {
+            if seg.is_empty() || matches!(seg, "." | "..") {
+                return Err(format!("invalid registry path segment `{seg}`"));
+            }
+            path.push(seg);
+        }
+    }
+    Ok(url)
+}
+
+fn exact_version(lib: &Lib) -> Option<&str> {
+    lib.exact
+        .then_some(lib.version.as_deref())
+        .flatten()
+        .filter(|v| !v.is_empty())
+}
+
+fn crates_io_urls(base_url: &Url, lib: &Lib) -> std::result::Result<(Option<Url>, Url), String> {
+    if lib.eco != "cargo" {
+        return Err(format!("expected cargo ecosystem, got `{}`", lib.eco));
+    }
+    stack::validate_lib(lib)?;
+    let versioned = exact_version(lib)
+        .map(|v| build_registry_url(base_url, &["api", "v1", "crates", &lib.name, v]))
+        .transpose()?;
+    let unversioned = build_registry_url(base_url, &["api", "v1", "crates", &lib.name])?;
+    Ok((versioned, unversioned))
+}
+
+fn pypi_urls(base_url: &Url, lib: &Lib) -> std::result::Result<(Option<Url>, Url), String> {
+    if lib.eco != "pypi" {
+        return Err(format!("expected pypi ecosystem, got `{}`", lib.eco));
+    }
+    stack::validate_lib(lib)?;
+    let versioned = exact_version(lib)
+        .map(|v| build_registry_url(base_url, &["pypi", &lib.name, v, "json"]))
+        .transpose()?;
+    let unversioned = build_registry_url(base_url, &["pypi", &lib.name, "json"])?;
+    Ok((versioned, unversioned))
+}
+
+fn npm_packument_url(base_url: &Url, lib: &Lib) -> std::result::Result<Url, String> {
+    if lib.eco != "npm" {
+        return Err(format!("expected npm ecosystem, got `{}`", lib.eco));
+    }
+    stack::validate_lib(lib)?;
+    build_registry_url(base_url, &[&lib.name])
+}
+
+fn npm_packument_homepage(json: &Value, exact_ver: Option<&str>) -> Option<String> {
+    if let Some(v) = exact_ver
+        && let Some(u) = valid_http_url(json["versions"][v]["homepage"].as_str())
+    {
+        return Some(u);
+    }
+    if let Some(latest) = json["dist-tags"]["latest"].as_str()
+        && let Some(u) = valid_http_url(json["versions"][latest]["homepage"].as_str())
+    {
+        return Some(u);
+    }
+    valid_http_url(json["homepage"].as_str())
+}
+
+fn go_docs_url(base_url: &Url, lib: &Lib) -> std::result::Result<Url, String> {
+    if lib.eco != "go" {
+        return Err(format!("expected go ecosystem, got `{}`", lib.eco));
+    }
+    stack::validate_lib(lib)?;
+    let mut segments: Vec<String> = lib.name.split('/').map(str::to_string).collect();
+    if let Some(v) = exact_version(lib)
+        && let Some(last) = segments.last_mut()
+    {
+        last.push('@');
+        last.push_str(v);
+    }
+    let refs: Vec<&str> = segments.iter().map(String::as_str).collect();
+    build_registry_url(base_url, &refs)
+}
+
 fn valid_http_url(raw: Option<&str>) -> Option<String> {
     let s = raw?.trim();
     if s.is_empty() {
@@ -563,17 +650,15 @@ fn validate_resolved_docs_url(
 }
 
 fn resolve_library_docs(agent: &ureq::Agent, lib: &Lib) -> std::result::Result<String, String> {
+    stack::validate_lib(lib)?;
     let base = registry_base(&lib.eco);
     let base_url = Url::parse(&base).map_err(|e| format!("invalid registry URL {base}: {e}"))?;
     let allow_loopback = registry_allows_loopback(&lib.eco, &base_url);
     let resolved = match lib.eco.as_str() {
-        "cargo" => resolve_crates_io(agent, &base, &base_url, allow_loopback, lib)?,
-        "pypi" => resolve_pypi(agent, &base, &base_url, allow_loopback, lib)?,
-        "npm" => resolve_npm(agent, &base, &base_url, allow_loopback, lib)?,
-        "go" => match lib.version.as_deref() {
-            Some(v) if lib.exact && !v.is_empty() => format!("{base}/{}@{v}", lib.name),
-            _ => format!("{base}/{}", lib.name),
-        },
+        "cargo" => resolve_crates_io(agent, &base_url, allow_loopback, lib)?,
+        "pypi" => resolve_pypi(agent, &base_url, allow_loopback, lib)?,
+        "npm" => resolve_npm(agent, &base_url, allow_loopback, lib)?,
+        "go" => go_docs_url(&base_url, lib)?.into(),
         other => return Err(format!("unsupported ecosystem `{other}`")),
     };
     validate_resolved_docs_url(resolved, allow_loopback)
@@ -581,31 +666,19 @@ fn resolve_library_docs(agent: &ureq::Agent, lib: &Lib) -> std::result::Result<S
 
 fn resolve_crates_io(
     agent: &ureq::Agent,
-    base: &str,
     base_url: &Url,
     allow_loopback: bool,
     lib: &Lib,
 ) -> std::result::Result<String, String> {
-    if lib.exact
-        && let Some(v) = lib.version.as_deref().filter(|v| !v.is_empty())
-        && let Some(json) = get_json(
-            agent,
-            &format!("{base}/api/v1/crates/{}/{v}", lib.name),
-            base_url,
-            allow_loopback,
-        )?
+    let (versioned_url, unversioned_url) = crates_io_urls(base_url, lib)?;
+    if let Some(url) = versioned_url
+        && let Some(json) = get_json(agent, &url, base_url, allow_loopback)?
         && let Some(u) = valid_http_url(json["version"]["documentation"].as_str())
             .or_else(|| valid_http_url(json["version"]["homepage"].as_str()))
     {
         return Ok(u);
     }
-    let Some(json) = get_json(
-        agent,
-        &format!("{base}/api/v1/crates/{}", lib.name),
-        base_url,
-        allow_loopback,
-    )?
-    else {
+    let Some(json) = get_json(agent, &unversioned_url, base_url, allow_loopback)? else {
         return Err(format!("crate `{}` not found on crates.io", lib.name));
     };
     valid_http_url(json["crate"]["documentation"].as_str())
@@ -615,35 +688,18 @@ fn resolve_crates_io(
 
 fn resolve_pypi(
     agent: &ureq::Agent,
-    base: &str,
     base_url: &Url,
     allow_loopback: bool,
     lib: &Lib,
 ) -> std::result::Result<String, String> {
-    let json = if lib.exact
-        && let Some(v) = lib.version.as_deref().filter(|v| !v.is_empty())
-    {
-        match get_json(
-            agent,
-            &format!("{base}/pypi/{}/{v}/json", lib.name),
-            base_url,
-            allow_loopback,
-        )? {
+    let (versioned_url, unversioned_url) = pypi_urls(base_url, lib)?;
+    let json = if let Some(url) = versioned_url {
+        match get_json(agent, &url, base_url, allow_loopback)? {
             Some(j) => Some(j),
-            None => get_json(
-                agent,
-                &format!("{base}/pypi/{}/json", lib.name),
-                base_url,
-                allow_loopback,
-            )?,
+            None => get_json(agent, &unversioned_url, base_url, allow_loopback)?,
         }
     } else {
-        get_json(
-            agent,
-            &format!("{base}/pypi/{}/json", lib.name),
-            base_url,
-            allow_loopback,
-        )?
+        get_json(agent, &unversioned_url, base_url, allow_loopback)?
     };
     let Some(json) = json else {
         return Err(format!("package `{}` not found on PyPI", lib.name));
@@ -667,51 +723,42 @@ fn resolve_pypi(
 
 fn resolve_npm(
     agent: &ureq::Agent,
-    base: &str,
     base_url: &Url,
     allow_loopback: bool,
     lib: &Lib,
 ) -> std::result::Result<String, String> {
-    let exact_version = lib
-        .exact
-        .then_some(lib.version.as_deref())
-        .flatten()
-        .filter(|v| !v.is_empty());
-    if let Some(v) = exact_version
-        && let Some(json) = get_json(
-            agent,
-            &format!("{base}/{}/{v}", lib.name),
-            base_url,
-            allow_loopback,
-        )?
+    if lib.eco != "npm" {
+        return Err(format!("expected npm ecosystem, got `{}`", lib.eco));
+    }
+    stack::validate_lib(lib)?;
+    let exact_ver = exact_version(lib);
+    if lib.name.starts_with('@') {
+        let packument_url = npm_packument_url(base_url, lib)?;
+        let Some(json) = get_json(agent, &packument_url, base_url, allow_loopback)? else {
+            return Err(format!("package `{}` not found on npm", lib.name));
+        };
+        return npm_packument_homepage(&json, exact_ver)
+            .ok_or_else(|| "no homepage URL in npm metadata".to_string());
+    }
+    if let Some(v) = exact_ver {
+        let ver_url = build_registry_url(base_url, &[&lib.name, v])?;
+        if let Some(json) = get_json(agent, &ver_url, base_url, allow_loopback)?
+            && let Some(u) = valid_http_url(json["homepage"].as_str())
+        {
+            return Ok(u);
+        }
+    }
+    let latest_url = build_registry_url(base_url, &[&lib.name, "latest"])?;
+    if let Some(json) = get_json(agent, &latest_url, base_url, allow_loopback)?
         && let Some(u) = valid_http_url(json["homepage"].as_str())
     {
         return Ok(u);
     }
-    if let Some(json) = get_json(
-        agent,
-        &format!("{base}/{}/latest", lib.name),
-        base_url,
-        allow_loopback,
-    )? && let Some(u) = valid_http_url(json["homepage"].as_str())
-    {
-        return Ok(u);
-    }
-    let Some(json) = get_json(
-        agent,
-        &format!("{base}/{}", lib.name),
-        base_url,
-        allow_loopback,
-    )?
-    else {
+    let packument_url = npm_packument_url(base_url, lib)?;
+    let Some(json) = get_json(agent, &packument_url, base_url, allow_loopback)? else {
         return Err(format!("package `{}` not found on npm", lib.name));
     };
-    if let Some(v) = exact_version
-        && let Some(u) = valid_http_url(json["versions"][v]["homepage"].as_str())
-    {
-        return Ok(u);
-    }
-    valid_http_url(json["homepage"].as_str())
+    npm_packument_homepage(&json, exact_ver)
         .ok_or_else(|| "no homepage URL in npm metadata".to_string())
 }
 
@@ -738,7 +785,7 @@ mod tests {
         let base = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
         let err = get_json(
             &agent,
-            &format!("http://127.0.0.1:{port}/api/v1/crates/serde"),
+            &Url::parse(&format!("http://127.0.0.1:{port}/api/v1/crates/serde")).unwrap(),
             &base,
             true,
         )
@@ -755,5 +802,318 @@ mod tests {
         assert!(validate_resolved_docs_url("http://10.0.0.1/docs/".into(), true).is_err());
         assert!(validate_resolved_docs_url("http://127.0.0.1:8080/docs/".into(), false).is_err());
         assert!(validate_resolved_docs_url("https://docs.rs/serde/1.0".into(), false).is_ok());
+    }
+
+    fn mock_registry(
+        routes: Vec<(&'static str, &'static str)>,
+        fallback_json: Option<&'static str>,
+    ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::collections::HashMap;
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Mutex};
+        let table: HashMap<String, String> = routes
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let fallback = fallback_json.map(str::to_string);
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let logged = Arc::new(Mutex::new(Vec::new()));
+        let seen = logged.clone();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let n = c.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                seen.lock().unwrap().push(path.clone());
+                let (status, body) = if let Some(b) = table.get(&path) {
+                    (200, b.as_bytes().to_vec())
+                } else if let Some(b) = fallback.as_ref() {
+                    (200, b.as_bytes().to_vec())
+                } else {
+                    (404, Vec::new())
+                };
+                let head = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = c.write_all(head.as_bytes());
+                let _ = c.write_all(&body);
+            }
+        });
+        (port, logged)
+    }
+
+    fn mk_lib(eco: &str, name: &str, version: Option<&str>, exact: bool) -> Lib {
+        Lib {
+            eco: eco.into(),
+            name: name.into(),
+            version: version.map(str::to_string),
+            exact,
+            source: "manifest".into(),
+        }
+    }
+
+    #[test]
+    fn url_builders_encode_and_reject_crafted_segments() {
+        let npm_base = Url::parse("https://registry.npmjs.org/").unwrap();
+        let npm_url = npm_packument_url(
+            &npm_base,
+            &mk_lib("npm", "@types/node", Some("20.11.0"), true),
+        )
+        .unwrap();
+        assert_eq!(npm_url.as_str(), "https://registry.npmjs.org/@types%2Fnode");
+        assert!(!npm_url.as_str().contains("%252F"));
+
+        let prefixed = Url::parse("http://127.0.0.1:8080/mirror/").unwrap();
+        assert_eq!(
+            npm_packument_url(
+                &prefixed,
+                &mk_lib("npm", "@cloudflare/workers-types", None, false)
+            )
+            .unwrap()
+            .as_str(),
+            "http://127.0.0.1:8080/mirror/@cloudflare%2Fworkers-types"
+        );
+
+        let crates_base = Url::parse("https://crates.io").unwrap();
+        let (ver, unv) = crates_io_urls(
+            &crates_base,
+            &mk_lib("cargo", "serde_json", Some("1.0.120"), true),
+        )
+        .unwrap();
+        assert_eq!(
+            ver.unwrap().as_str(),
+            "https://crates.io/api/v1/crates/serde_json/1.0.120"
+        );
+        assert_eq!(unv.as_str(), "https://crates.io/api/v1/crates/serde_json");
+
+        let pypi_base = Url::parse("https://pypi.org/").unwrap();
+        let (ver, unv) = pypi_urls(
+            &pypi_base,
+            &mk_lib("pypi", "zope.interface", Some("6.0"), true),
+        )
+        .unwrap();
+        assert_eq!(
+            ver.unwrap().as_str(),
+            "https://pypi.org/pypi/zope.interface/6.0/json"
+        );
+        assert_eq!(unv.as_str(), "https://pypi.org/pypi/zope.interface/json");
+
+        let go_base = Url::parse("https://pkg.go.dev/").unwrap();
+        assert_eq!(
+            go_docs_url(
+                &go_base,
+                &mk_lib("go", "github.com/gin-gonic/gin", Some("v1.9.1"), true)
+            )
+            .unwrap()
+            .as_str(),
+            "https://pkg.go.dev/github.com/gin-gonic/gin@v1.9.1"
+        );
+        assert_eq!(
+            go_docs_url(&go_base, &mk_lib("go", "gopkg.in/yaml.v3", None, false))
+                .unwrap()
+                .as_str(),
+            "https://pkg.go.dev/gopkg.in/yaml.v3"
+        );
+
+        for seg in ["", ".", ".."] {
+            assert!(build_registry_url(&crates_base, &[seg]).is_err());
+        }
+        assert!(crates_io_urls(&crates_base, &mk_lib("cargo", "../evil", None, false)).is_err());
+        assert!(pypi_urls(&pypi_base, &mk_lib("pypi", "requests?x=1", None, false)).is_err());
+        assert!(npm_packument_url(&npm_base, &mk_lib("npm", "@scope/..", None, false)).is_err());
+        assert!(go_docs_url(&go_base, &mk_lib("go", "github.com/../evil", None, false)).is_err());
+    }
+
+    #[test]
+    fn resolvers_reject_crafted_names_and_versions_without_hitting_registry() {
+        let ok_body = r#"{"version":{"documentation":"https://docs.example.test/ok"},"crate":{"documentation":"https://docs.example.test/ok"},"info":{"docs_url":"https://docs.example.test/ok"},"homepage":"https://docs.example.test/ok"}"#;
+        let (port, logged) = mock_registry(vec![], Some(ok_body));
+        let base_url = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+        let agent = http_agent(true);
+
+        for lib in [
+            mk_lib("cargo", "../evil", None, false),
+            mk_lib("cargo", ".", None, false),
+            mk_lib("cargo", "..", None, false),
+            mk_lib("cargo", "foo/bar", None, false),
+            mk_lib("cargo", "serde?x=1", None, false),
+            mk_lib("cargo", "serde#frag", None, false),
+            mk_lib("cargo", "serde%2f", None, false),
+            mk_lib("cargo", "serde\\x", None, false),
+            mk_lib("cargo", "serde bad", None, false),
+            mk_lib("cargo", "serde\u{0007}", None, false),
+            mk_lib("cargo", "serde\n", None, false),
+            mk_lib("cargo", "serde", Some("1.0.0/../evil"), true),
+            mk_lib("cargo", "serde", Some("1.0.0?x=1"), true),
+            mk_lib("cargo", "serde", Some("1.0.0#frag"), true),
+            mk_lib("cargo", "serde", Some("1.0.0\n"), true),
+        ] {
+            assert!(
+                resolve_crates_io(&agent, &base_url, true, &lib).is_err(),
+                "cargo lib should be rejected: {lib:?}"
+            );
+        }
+
+        for lib in [
+            mk_lib("pypi", "../evil", None, false),
+            mk_lib("pypi", ".", None, false),
+            mk_lib("pypi", "..", None, false),
+            mk_lib("pypi", "requests/../../evil", None, false),
+            mk_lib("pypi", "requests?x=1", None, false),
+            mk_lib("pypi", "requests#frag", None, false),
+            mk_lib("pypi", "requests%2f", None, false),
+            mk_lib("pypi", "requests\\x", None, false),
+            mk_lib("pypi", "requests bad", None, false),
+            mk_lib("pypi", "requests\u{0007}", None, false),
+            mk_lib("pypi", "requests\n", None, false),
+            mk_lib("pypi", "requests", Some("2.31.0/../evil"), true),
+            mk_lib("pypi", "requests", Some("2.31.0?x=1"), true),
+            mk_lib("pypi", "requests", Some("2.31.0\n"), true),
+        ] {
+            assert!(
+                resolve_pypi(&agent, &base_url, true, &lib).is_err(),
+                "pypi lib should be rejected: {lib:?}"
+            );
+        }
+
+        for lib in [
+            mk_lib("npm", "../evil", None, false),
+            mk_lib("npm", ".", None, false),
+            mk_lib("npm", "..", None, false),
+            mk_lib("npm", "foo/bar", None, false),
+            mk_lib("npm", "@/pkg", None, false),
+            mk_lib("npm", "@scope/", None, false),
+            mk_lib("npm", "@scope/pkg/extra", None, false),
+            mk_lib("npm", "@../pkg", None, false),
+            mk_lib("npm", "@scope/..", None, false),
+            mk_lib("npm", "express?x=1", None, false),
+            mk_lib("npm", "express#frag", None, false),
+            mk_lib("npm", "express%2f", None, false),
+            mk_lib("npm", "express\\x", None, false),
+            mk_lib("npm", "express bad", None, false),
+            mk_lib("npm", "express\u{0007}", None, false),
+            mk_lib("npm", "express\n", None, false),
+            mk_lib("npm", "@types/node", Some("20.0.0/../evil"), true),
+            mk_lib("npm", "@types/node", Some("20.0.0?x=1"), true),
+            mk_lib("npm", "@types/node", Some("20.0.0\n"), true),
+        ] {
+            assert!(
+                resolve_npm(&agent, &base_url, true, &lib).is_err(),
+                "npm lib should be rejected: {lib:?}"
+            );
+        }
+
+        for lib in [
+            mk_lib("go", "github.com/../evil", None, false),
+            mk_lib("go", "github.com/./evil", None, false),
+            mk_lib("go", "github.com//evil", None, false),
+            mk_lib("go", "github.com/a/b?x=1", None, false),
+            mk_lib("go", "github.com/a/b#frag", None, false),
+            mk_lib("go", "github.com/a/b%2f", None, false),
+            mk_lib("go", "github.com/a\\b", None, false),
+            mk_lib("go", "github.com/a b", None, false),
+            mk_lib("go", "github.com/a\u{0007}b", None, false),
+            mk_lib(
+                "go",
+                "github.com/gin-gonic/gin",
+                Some("v1.9.1/../evil"),
+                true,
+            ),
+            mk_lib("go", "github.com/gin-gonic/gin", Some("v1.9.1?x=1"), true),
+            mk_lib("go", "github.com/gin-gonic/gin", Some("v1.9.1#frag"), true),
+        ] {
+            assert!(
+                resolve_library_docs(&agent, &lib).is_err(),
+                "go lib should be rejected: {lib:?}"
+            );
+        }
+
+        let requests = logged.lock().unwrap();
+        assert!(
+            requests.is_empty(),
+            "crafted inputs must never hit registry, got: {requests:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_npm_scoped_packages_use_single_encoded_packument_and_precedence() {
+        let types_node_packument = r#"{
+            "homepage": "https://fallback.example/node",
+            "dist-tags": {"latest": "22.0.0"},
+            "versions": {
+                "20.11.0": {"homepage": "https://docs.example/types-node-20"},
+                "22.0.0": {"homepage": "https://docs.example/types-node-latest"},
+                "18.0.0": {}
+            }
+        }"#;
+        let cf_packument = r#"{
+            "homepage": "https://docs.example/cf-top",
+            "dist-tags": {"latest": "4.0.0"},
+            "versions": {"4.0.0": {}}
+        }"#;
+        let (port, logged) = mock_registry(
+            vec![
+                ("/@types%2Fnode", types_node_packument),
+                ("/@cloudflare%2Fworkers-types", cf_packument),
+            ],
+            None,
+        );
+        let base_url = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+        let agent = http_agent(true);
+
+        assert_eq!(
+            resolve_npm(
+                &agent,
+                &base_url,
+                true,
+                &mk_lib("npm", "@types/node", Some("20.11.0"), true)
+            )
+            .unwrap(),
+            "https://docs.example/types-node-20"
+        );
+        assert_eq!(
+            resolve_npm(
+                &agent,
+                &base_url,
+                true,
+                &mk_lib("npm", "@types/node", Some("18.0.0"), true)
+            )
+            .unwrap(),
+            "https://docs.example/types-node-latest"
+        );
+        assert_eq!(
+            resolve_npm(
+                &agent,
+                &base_url,
+                true,
+                &mk_lib("npm", "@types/node", Some("^20.0.0"), false)
+            )
+            .unwrap(),
+            "https://docs.example/types-node-latest"
+        );
+        assert_eq!(
+            resolve_npm(
+                &agent,
+                &base_url,
+                true,
+                &mk_lib("npm", "@cloudflare/workers-types", None, false)
+            )
+            .unwrap(),
+            "https://docs.example/cf-top"
+        );
+
+        let requests = logged.lock().unwrap();
+        assert_eq!(
+            *requests,
+            vec![
+                "/@types%2Fnode",
+                "/@types%2Fnode",
+                "/@types%2Fnode",
+                "/@cloudflare%2Fworkers-types",
+            ]
+        );
     }
 }
