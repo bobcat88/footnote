@@ -12,13 +12,13 @@ use std::{
 };
 use wait_timeout::ChildExt;
 
-const SAVE: &str = r#"Footnote memory: before you stop, save what is worth remembering from the recent conversation with the footnote_remember tool (MCP server footnote-memory). Each memory is one self-contained sentence that makes sense alone in a year, with absolute dates (today is {today}).
-- kind: "preference" (how the user likes to work or be answered), "fact" (a decision, convention, constraint, release or date), "fix" (a problem, its cause and what fixed it, in one sentence), or "session" (what was achieved and what is left).
+const SAVE: &str = r#"Footnote memory: before you stop, save what is worth remembering from the recent conversation with the footnote_remember tool (MCP server footnote-memory). Keep each memory concise (<= 450 characters, since recall clips past 500): one self-contained sentence that makes sense alone in a year, with absolute dates (today is {today}).
+- kind: "preference" (how the user likes to work or be answered), "fact" (a decision, convention, constraint, release or date), or "fix" (a problem, its cause and what fixed it, in one sentence). Avoid "session" recaps here unless explicitly handing off unfinished multi-session work.
 - scope: "{project}" by default (anything about this project, including project preferences); "user" only when it would still hold in an unrelated project; "personal" only for private-life data (money, employment, health — owner-only, waits for review). observed_at: "{today}".
 - Name the subject (person, project or component) explicitly. Include only the stack, platform/version, triggering condition or exception needed to interpret the fact, and only when supported by the conversation. "Tested on Linux" does not mean "Linux only"; leave unknown details out. Prefer a short self-contained fact over copied context or keyword lists.
 - Keep exceptions explicit ("usually X; for Y prefers Z"). To correct an outdated memory, pass its id in "supersedes".
 - tags: 1 to 5 short lowercase words for the stack, platform, component or state ("rust", "windows", "daemon", "bugfix", "resolved"), only when the conversation supports them; footnote_tag adds or removes tags on an existing memory.
-- Skip what is already remembered, what is readable in the code or git history, and temporary task state.
+- Skip git-log style recaps, commit/PR summaries, file-change lists, what is already remembered or readable in code/git history, and temporary task state.
 Then tell the user in one short line what you saved (count and ids), or that nothing was worth keeping. Then stop."#;
 /// At this many memories waiting for review (#207), the session start reminds the user, so the queue is never missed.
 const REVIEW_AT: i64 = 5;
@@ -42,8 +42,8 @@ pub(crate) fn unloadable_model(models: &[PathBuf]) -> Option<&Path> {
         .map(PathBuf::as_path)
 }
 const VISIBLE: &str = "Footnote memory: when one of these memories, or one recalled later in this session, shapes your answer, say so in a few words (for example \"from memory: ...\"). Do not mention memories that played no part.";
-const HANDOFF: &str = r#"Footnote: this session's context is {tokens} tokens, and every call re-reads all of it. Before you stop, save one handoff memory with the footnote_remember tool (MCP server footnote-memory): kind "session", scope "{project}", observed_at "{today}", tags ["handoff"], one self-contained paragraph with the task, the decisions made, what is done and left, the next step, and the files and issues involved. Then tell the user in one short line that you saved the handoff (its id); the next compaction or /clear picks it up, as Footnote brings it back first. Then stop."#;
-const IDLE_HANDOFF: &str = r#"Footnote: this session was idle for {idle_min} min (1h prompt cache expired) with {tokens} tokens in context; continuing pays repeated cold cache writes. Before you stop, save one handoff memory with the footnote_remember tool (MCP server footnote-memory): kind "session", scope "{project}", observed_at "{today}", tags ["handoff"], one self-contained paragraph with the task, the decisions made, what is done and left, the next step, and the files and issues involved. Then tell the user in one short line that you saved the handoff (its id) so they can /clear cleanly. Then stop."#;
+const HANDOFF: &str = r#"Footnote: this session's context is {tokens} tokens, and every call re-reads all of it. Before you stop, save one concise handoff memory (<= 450 characters) with the footnote_remember tool (MCP server footnote-memory): kind "session", scope "{project}", observed_at "{today}", tags ["handoff"], stating only unfinished state not readable from code or git history (active goal, open decisions/blockers, exact next step, and key files/issues — skip git-log recaps or committed-change lists). Then tell the user in one short line that you saved the handoff (its id); the next compaction or /clear picks it up, as Footnote brings it back first. Then stop."#;
+const IDLE_HANDOFF: &str = r#"Footnote: this session was idle for {idle_min} min (1h prompt cache expired) with {tokens} tokens in context; continuing pays repeated cold cache writes. Before you stop, save one concise handoff memory (<= 450 characters) with the footnote_remember tool (MCP server footnote-memory): kind "session", scope "{project}", observed_at "{today}", tags ["handoff"], stating only unfinished state not readable from code or git history (active goal, open decisions/blockers, exact next step, and key files/issues — skip git-log recaps or committed-change lists). Then tell the user in one short line that you saved the handoff (its id) so they can /clear cleanly. Then stop."#;
 const LEAN_B_RULES: &str = include_str!("../rules/lean/LEAN-B.md");
 const MAX_EVENT: u64 = 2 * 1024 * 1024;
 
@@ -368,6 +368,9 @@ struct Session {
     /// Whether this session was already asked for a skill edit (#446): at most once.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     skill_edit_asked: bool,
+    /// Whether this session belongs to a disposable subagent/sidechain worker (#222).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    subagent: bool,
     /// Recorded at UserPromptSubmit when resuming after idle cache expiry: `(idle_minutes, tokens)` (#379).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     idle_handoff_due: Option<(u64, u64)>,
@@ -1206,6 +1209,94 @@ fn folder_name(path: &Path) -> String {
     crate::memory::project_scope(&name)
 }
 
+fn normalized_scratch_path(path: &Path) -> PathBuf {
+    let p = fs::canonicalize(path)
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf());
+    strip_verbatim(p)
+}
+
+fn is_dated_scratch_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    let ymd_dash = b.len() >= 10
+        && b[0..4].iter().all(|c| c.is_ascii_digit())
+        && b[4] == b'-'
+        && b[5..7].iter().all(|c| c.is_ascii_digit())
+        && b[7] == b'-'
+        && b[8..10].iter().all(|c| c.is_ascii_digit())
+        && (b.len() == 10 || matches!(b[10], b'-' | b'_' | b' ' | b'.'));
+    let ymd_compact = b.len() >= 9
+        && (b.starts_with(b"19") || b.starts_with(b"20"))
+        && b[0..8].iter().all(|c| c.is_ascii_digit())
+        && matches!(b[8], b'-' | b'_' | b' ' | b'.');
+    ymd_dash || ymd_compact
+}
+
+fn same_path_ci(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .eq_ignore_ascii_case(b.to_string_lossy().trim_end_matches(['\\', '/']))
+    } else {
+        a == b
+    }
+}
+
+/// True when a non-git `cwd` is an ephemeral scratch/temp folder that must not mint a permanent scope (#221).
+fn is_ephemeral_scratch_path(path: &Path) -> bool {
+    let raw_abs = strip_verbatim(std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
+    let norm = normalized_scratch_path(path);
+    let sys_temp_raw = strip_verbatim(std::env::temp_dir());
+    let sys_temp_canon = normalized_scratch_path(&sys_temp_raw);
+    let mut temp_roots: Vec<PathBuf> = vec![sys_temp_raw, sys_temp_canon];
+    for extra in ["/tmp", "/var/tmp", r"C:\Windows\Temp"] {
+        let p = PathBuf::from(extra);
+        temp_roots.push(p);
+    }
+
+    for candidate in [&raw_abs, &norm] {
+        for root in &temp_roots {
+            if same_path_ci(candidate, root)
+                || candidate
+                    .parent()
+                    .is_some_and(|parent| same_path_ci(parent, root))
+            {
+                return true;
+            }
+        }
+        let comps: Vec<String> = candidate
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
+                _ => None,
+            })
+            .collect();
+        if comps.windows(2).any(|w| w[0] == ".t3" && w[1] == "scratch") {
+            return true;
+        }
+        if comps
+            .iter()
+            .any(|c| c == "scratch" || c == "scratchpad" || is_dated_scratch_name(c))
+        {
+            return true;
+        }
+        if let Some(leaf) = comps.last()
+            && (matches!(leaf.as_str(), "tmp" | "temp")
+                || leaf.starts_with(".tmp")
+                || leaf.starts_with("tmp-")
+                || leaf.starts_with("tmp_")
+                || leaf.starts_with("tmp.")
+                || leaf.starts_with("temp-")
+                || leaf.starts_with("temp_")
+                || leaf.starts_with("scratch-")
+                || leaf.starts_with("scratch_"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn project_of_repo(cwd: &str, repo: &Repo) -> String {
     match repo {
         Repo::Read(facts) => {
@@ -1213,7 +1304,19 @@ fn project_of_repo(cwd: &str, repo: &Repo) -> String {
             name.filter(|name| !name.is_empty())
                 .unwrap_or_else(|| folder_name(&facts.main_root))
         }
-        Repo::Absent => folder_name(Path::new(cwd)),
+        Repo::Absent => {
+            let path = Path::new(cwd);
+            if is_ephemeral_scratch_path(path) {
+                "global".into()
+            } else {
+                let name = folder_name(path);
+                if name.is_empty() {
+                    "global".into()
+                } else {
+                    name
+                }
+            }
+        }
         Repo::AskGit => project_from_git(cwd),
     }
 }
@@ -1227,6 +1330,19 @@ fn project_from_git(cwd: &str) -> String {
     let name = name_in_remote(&git(cwd, &["remote", "get-url", "origin"]));
     if !name.is_empty() {
         return name;
+    }
+    let top = git(cwd, &["rev-parse", "--show-toplevel"]);
+    if top.is_empty() {
+        let path = Path::new(cwd);
+        if is_ephemeral_scratch_path(path) {
+            return "global".into();
+        }
+        let name = folder_name(path);
+        return if name.is_empty() {
+            "global".into()
+        } else {
+            name
+        };
     }
     folder_name(Path::new(&primary_root_from_git(cwd)))
 }
@@ -5821,6 +5937,31 @@ fn handle_post_tool_failure(
     Ok(context(e, allocated.text))
 }
 
+fn is_subagent_event(event: &Value, e: &Event) -> bool {
+    let has_nonempty = |keys: &[&str]| {
+        keys.iter()
+            .any(|k| event[k].as_str().is_some_and(|s| !s.trim().is_empty()))
+    };
+    let transcript_subagent = !e.transcript.is_empty()
+        && e.transcript
+            .replace('\\', "/")
+            .to_ascii_lowercase()
+            .contains("/subagents/");
+    event["subagent"] == true
+        || event["is_sidechain"] == true
+        || event["isSidechain"] == true
+        || has_nonempty(&[
+            "parent_session_id",
+            "parentSessionId",
+            "subagent_type",
+            "subagentType",
+            "agent_id",
+            "agentId",
+        ])
+        || transcript_subagent
+        || std::env::var_os("FOOTNOTE_SUBAGENT").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
 fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
     let e = Event::normalize(event);
     if e.name == "PreToolUse" {
@@ -5853,6 +5994,7 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
             None
         };
     let mut st = load_session(&path);
+    st.subagent |= is_subagent_event(event, &e);
     let (observed_reset_epoch, observed_turn_epoch, observed_turns) =
         (st.reset_epoch, st.turn_epoch, st.turns);
     let mut session_saved = false;
@@ -5890,7 +6032,9 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
             let _ = crate::state::fix_private_dir(state);
             let main_root = primary_root_of_repo(&e.cwd, &repo);
             // Best effort: the project list must never cost the agent its memory pack.
-            let _ = crate::projects::seen(state, &project, &main_root, agent_of(&e));
+            if !matches!(project.as_str(), "" | "global" | "personal") {
+                let _ = crate::projects::seen(state, &project, &main_root, agent_of(&e));
+            }
             embed_in_background(s, &db)?;
             // Best effort: a cleaning that cannot start must not cost the agent its memory pack.
             let _ = crate::clean::start_if_due(state, s.clean_days);
@@ -5903,9 +6047,7 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
             st.skills_shown.clear();
             st.docs_shown.clear();
             st.shown.clear();
-            let binding = s.subagent_context == "binding"
-                || event["subagent"] == true
-                || std::env::var_os("FOOTNOTE_SUBAGENT").is_some();
+            let binding = s.subagent_context == "binding" || st.subagent;
             let mut alloc = TurnAllocator::new(s.session_start_budget(binding));
             let mut delivered_handoff: Option<i64> = None;
             let mut had_branch_candidates = false;
@@ -6553,14 +6695,16 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
             }
             let agy_non_normal =
                 e.agy && !e.termination_reason.is_empty() && e.termination_reason != "NO_TOOL_CALL";
-            let tail = (!st.handoff_asked && !e.transcript.is_empty())
+            let disposable_subagent = st.subagent;
+            let allow_handoff = !disposable_subagent;
+            let tail = (allow_handoff && !st.handoff_asked && !e.transcript.is_empty())
                 .then(|| transcript_tail(Path::new(&e.transcript)))
                 .flatten();
-            let size_handoff = (s.handoff_tokens > 0 && !st.handoff_asked)
+            let size_handoff = (allow_handoff && s.handoff_tokens > 0 && !st.handoff_asked)
                 .then(|| tail.map(|t| t.tokens))
                 .flatten()
                 .filter(|&n| n >= s.handoff_tokens);
-            let idle_handoff = if !st.handoff_asked {
+            let idle_handoff = if allow_handoff && !st.handoff_asked {
                 st.idle_handoff_due.or_else(|| {
                     let t = tail?;
                     let mins = idle_handoff_minutes_hit(
@@ -6670,8 +6814,9 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
                     );
                     out = Some(stop_ask(&e, reason));
                 }
-            } else if st.turns.saturating_sub(st.asked_at) >= s.every_turns
-                || st.work_due(s.every_steps)
+            } else if !disposable_subagent
+                && (st.turns.saturating_sub(st.asked_at) >= s.every_turns
+                    || st.work_due(s.every_steps))
             {
                 st.mark_asked();
                 let today = time::OffsetDateTime::now_local()?.date().to_string();
@@ -6702,7 +6847,9 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
                 .flatten()
         })
     };
-    if starts_turn || (ends_turn && st.skill_edit_asked && out.is_some()) {
+    if (starts_turn || (ends_turn && st.skill_edit_asked && out.is_some()))
+        && !matches!(project.as_str(), "" | "global" | "personal")
+    {
         // Best effort: the record must never cost the agent its turn.
         let model = session_model();
         let _ = crate::projects::turn_with_model(
@@ -11148,5 +11295,180 @@ mod tests {
         let final_st = load_session(&sess_path);
         assert_eq!(final_st.turn_emitted_bytes, 0);
         assert!(!final_st.shown.contains(&998));
+    }
+
+    #[test]
+    fn ephemeral_scratch_and_temp_paths_fall_back_to_global_without_minting_projects() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+
+        // 1. Direct temp dir, .t3/scratch/*, and dated scratch dir without git root fall back to "global".
+        let sys_temp = std::env::temp_dir();
+        assert_eq!(project_of(&sys_temp.to_string_lossy()), "global");
+        assert_eq!(project_of(&t.path().to_string_lossy()), "global");
+
+        let t3_scratch = t.path().join("home/.t3/scratch/2026-11-26-temp-task");
+        fs::create_dir_all(&t3_scratch).unwrap();
+        assert_eq!(project_of(&t3_scratch.to_string_lossy()), "global");
+
+        let dated_nongit = t.path().join("work/2026-11-26-scratch-run");
+        fs::create_dir_all(&dated_nongit).unwrap();
+        assert_eq!(project_of(&dated_nongit.to_string_lossy()), "global");
+
+        // Non-existent ephemeral path (AskGit fallback when canonicalize fails) also resolves to "global".
+        let missing_scratch = t.path().join("home/.t3/scratch/2026-11-27-uncreated");
+        assert_eq!(project_of(&missing_scratch.to_string_lossy()), "global");
+
+        // 2. Real git repository inside a dated directory keeps its repository scope.
+        let dated_repo = t.path().join("repos/2026-11-26-real-app");
+        fs::create_dir_all(&dated_repo).unwrap();
+        let hooks = t.path().join("empty-hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .arg("-c")
+            .arg(format!("core.hooksPath={}", hooks.display()))
+            .args(["init", "-q"])
+            .current_dir(&dated_repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            project_of(&dated_repo.to_string_lossy()),
+            "2026-11-26-real-app"
+        );
+
+        // 3. SessionStart from a scratch folder never mints a `<state>/projects/*.json` entry.
+        let settings = Settings {
+            resident: false,
+            clean_days: 0,
+            ..Default::default()
+        };
+        let _ = handle(
+            &state,
+            &settings,
+            &json!({
+                "hook_event_name": "SessionStart",
+                "session_id": "scratch-sess-1",
+                "cwd": t3_scratch.to_string_lossy()
+            }),
+        )
+        .unwrap();
+        let projects_dir = state.join("projects");
+        let minted = fs::read_dir(&projects_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .count();
+        assert_eq!(minted, 0, "scratch session must not mint a project entry");
+    }
+
+    #[test]
+    fn subagent_sessions_suppress_stop_save_and_handoff_prompts_and_prompts_stay_concise() {
+        assert!(SAVE.contains("<= 450 characters"), "{SAVE}");
+        assert!(SAVE.contains("Skip git-log style recaps"), "{SAVE}");
+        assert!(HANDOFF.contains("<= 450 characters"), "{HANDOFF}");
+        assert!(HANDOFF.contains("skip git-log recaps"), "{HANDOFF}");
+        assert!(
+            IDLE_HANDOFF.contains("skip git-log recaps"),
+            "{IDLE_HANDOFF}"
+        );
+
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let repo = t.path().join("alpha");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        let transcript = t.path().join("subagents/agent-1.jsonl");
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        let old_ts = (time::OffsetDateTime::now_utc() - time::Duration::minutes(90))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        fs::write(
+            &transcript,
+            format!(
+                "{}\n",
+                json!({
+                    "type": "assistant",
+                    "timestamp": old_ts,
+                    "message": {
+                        "usage": {
+                            "input_tokens": 1_000,
+                            "cache_read_input_tokens": 160_000,
+                            "cache_creation_input_tokens": 0
+                        }
+                    }
+                })
+            ),
+        )
+        .unwrap();
+
+        let settings = Settings {
+            resident: false,
+            clean_days: 0,
+            every_turns: 1,
+            every_steps: 1,
+            handoff_tokens: 100_000,
+            ..Default::default()
+        };
+
+        // SessionStart marks session as subagent; subsequent Stop with high tokens/turns emits nothing.
+        let _ = handle(
+            &state,
+            &settings,
+            &json!({
+                "hook_event_name": "SessionStart",
+                "session_id": "sub-sess-1",
+                "subagent": true,
+                "cwd": repo.to_string_lossy()
+            }),
+        )
+        .unwrap();
+        let _ = handle(
+            &state,
+            &settings,
+            &json!({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "sub-sess-1",
+                "cwd": repo.to_string_lossy(),
+                "prompt": "check subagent work",
+                "transcript_path": transcript.to_string_lossy()
+            }),
+        )
+        .unwrap();
+        let stop_out = handle(
+            &state,
+            &settings,
+            &json!({
+                "hook_event_name": "Stop",
+                "session_id": "sub-sess-1",
+                "cwd": repo.to_string_lossy(),
+                "transcript_path": transcript.to_string_lossy()
+            }),
+        )
+        .unwrap();
+        assert!(
+            stop_out.is_none(),
+            "disposable subagent Stop must not emit SAVE or HANDOFF: {stop_out:?}"
+        );
+
+        // Standalone Stop with parentSessionId or `/subagents/` transcript also suppresses SAVE/HANDOFF.
+        let standalone_stop = handle(
+            &state,
+            &settings,
+            &json!({
+                "hook_event_name": "Stop",
+                "session_id": "sub-sess-2",
+                "parentSessionId": "parent-1",
+                "cwd": repo.to_string_lossy(),
+                "transcript_path": transcript.to_string_lossy()
+            }),
+        )
+        .unwrap();
+        assert!(
+            standalone_stop.is_none(),
+            "subagent Stop with parentSessionId must emit nothing: {standalone_stop:?}"
+        );
     }
 }

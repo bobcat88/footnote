@@ -26,6 +26,9 @@ use std::path::PathBuf;
 
 const KINDS: [&str; 4] = ["preference", "fact", "fix", "session"];
 const MAX_TEXT: usize = 2000; // one chunk
+const RECALL_SNIPPET_LIMIT: usize = 500;
+const HANDOFF_TTL_DAYS: i64 = 3;
+const SESSION_TTL_DAYS: i64 = 14;
 const MAX_BATCH: usize = 50;
 pub const MAX_TAGS: usize = 10;
 /// Mean dense cosine similarity threshold for save-time `possible_supersedes` hints (#82).
@@ -2001,10 +2004,13 @@ pub fn anchored_under(c: &Connection, under: &str, limit: usize) -> Result<(i64,
         (n, v)
     };
     fn row(r: &rusqlite::Row) -> rusqlite::Result<Value> {
-        Ok(
-            json!({"id": r.get::<_, i64>(0)?, "text": r.get::<_, String>(1)?, "kind": r.get::<_, String>(2)?,
-                  "observed_at": r.get::<_, String>(3)?}),
-        )
+        Ok(json!({
+            "id": r.get::<_, i64>(0)?,
+            "kind": r.get::<_, String>(1)?,
+            "scope": r.get::<_, String>(2)?,
+            "observed_at": r.get::<_, String>(3)?,
+            "text": r.get::<_, String>(4)?,
+        }))
     }
     Ok((n, rows))
 }
@@ -2516,6 +2522,866 @@ fn attach_possible_supersedes(
     Ok(())
 }
 
+fn format_days(days: i64) -> String {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let y = y + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn shift_date(observed_at: &str, delta_days: i64) -> Option<String> {
+    parse_days(observed_at).map(|d| format_days(d + delta_days))
+}
+
+fn current_utc_date() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    format_days((secs / 86_400) as i64)
+}
+
+fn has_ascii_word(lower: &str, word: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let w = word.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut from = 0;
+    while let Some(pos) = lower[from..].find(word) {
+        let start = from + pos;
+        let end = start + w.len();
+        let left_ok = start == 0 || !is_word(bytes[start - 1]);
+        let right_ok = end == bytes.len() || !is_word(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
+fn contains_private_key_or_token(text: &str) -> bool {
+    if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
+        return true;
+    }
+    let b = text.as_bytes();
+    let is_word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    for (i, _) in text.char_indices() {
+        let left_ok = i == 0 || !is_word(b[i - 1]);
+        if !left_ok {
+            continue;
+        }
+        let rest = &text[i..];
+        if (rest.starts_with("AKIA") || rest.starts_with("ASIA"))
+            && rest.len() >= 20
+            && rest.as_bytes()[4..20]
+                .iter()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            && (rest.len() == 20 || !is_word(rest.as_bytes()[20]))
+        {
+            return true;
+        }
+        for pfx in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
+            if let Some(tail) = rest.strip_prefix(pfx)
+                && tail
+                    .bytes()
+                    .take_while(|c| c.is_ascii_alphanumeric())
+                    .count()
+                    >= 20
+            {
+                return true;
+            }
+        }
+        if let Some(tail) = rest.strip_prefix("github_pat_")
+            && tail
+                .bytes()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                .count()
+                >= 20
+        {
+            return true;
+        }
+        if let Some(after) = rest.strip_prefix("sk-") {
+            let tail = ["ant-", "proj-", "live-", "test-"]
+                .iter()
+                .find_map(|sub| after.strip_prefix(sub))
+                .unwrap_or(after);
+            if tail
+                .bytes()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'-')
+                .count()
+                >= 20
+            {
+                return true;
+            }
+        }
+        if rest.starts_with("eyJ") {
+            let tok: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-' || *c == '.')
+                .collect();
+            let mut parts = tok.split('.');
+            if let (Some(p1), Some(p2), Some(p3), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+                && p1.len() >= 13
+                && p2.starts_with("eyJ")
+                && p2.len() >= 13
+                && p3.len() >= 10
+            {
+                return true;
+            }
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    if let Some(mut pos) = lower.find("authorization") {
+        loop {
+            let rest = lower[pos + "authorization".len()..].trim_start();
+            if let Some(after_colon) = rest.strip_prefix(':') {
+                let after_ws = after_colon.trim_start();
+                for scheme in ["bearer", "basic"] {
+                    if let Some(after_scheme) = after_ws.strip_prefix(scheme)
+                        && after_scheme.starts_with(char::is_whitespace)
+                    {
+                        let tok = after_scheme.trim_start();
+                        let len = tok
+                            .bytes()
+                            .take_while(|c| {
+                                c.is_ascii_alphanumeric()
+                                    || matches!(*c, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
+                            })
+                            .count();
+                        if len >= 8 {
+                            return true;
+                        }
+                    }
+                }
+            }
+            let next_start = pos + 1;
+            match lower[next_start..].find("authorization") {
+                Some(rel) => pos = next_start + rel,
+                None => break,
+            }
+        }
+    }
+    // Embedded URL credentials: scheme://user:pass@host
+    let mut search = 0;
+    while let Some(rel) = text[search..].find("://") {
+        let idx = search + rel;
+        let scheme_ok = idx > 0
+            && text[..idx]
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, '+' | '.' | '-'))
+                .count()
+                >= 2;
+        if scheme_ok {
+            let auth = &text[idx + 3..];
+            let authority = auth
+                .split(['/', '?', '#', ' ', '\t', '\n'])
+                .next()
+                .unwrap_or("");
+            if let Some((creds, host)) = authority.split_once('@')
+                && !host.is_empty()
+                && let Some((user, pass)) = creds.split_once(':')
+                && !user.is_empty()
+                && user.len() <= 64
+                && pass.len() >= 6
+                && !pass.contains('<')
+                && !pass.contains('*')
+            {
+                return true;
+            }
+        }
+        search = idx + 3;
+    }
+    // Key/value secrets: password/api_key/token/secret = <value>
+    for key in [
+        "password",
+        "passwd",
+        "secret",
+        "api_key",
+        "api-key",
+        "apikey",
+        "access_token",
+        "access-token",
+        "private_key",
+        "private-key",
+        "client_secret",
+        "client-secret",
+        "auth_token",
+        "auth-token",
+        "db_password",
+    ] {
+        let mut from = 0;
+        while let Some(rel) = lower[from..].find(key) {
+            let start = from + rel;
+            let left_ok = start == 0 || !is_word(lower.as_bytes()[start - 1]);
+            let after_key = &text[start + key.len()..];
+            let right_ok = after_key.is_empty() || !is_word(after_key.as_bytes()[0]);
+            if left_ok && right_ok {
+                let after_ws = after_key.trim_start();
+                if let Some(after_sep) = after_ws
+                    .strip_prefix(':')
+                    .or_else(|| after_ws.strip_prefix('='))
+                {
+                    let mut val = after_sep.trim_start();
+                    if let Some(q) = val.strip_prefix('\'').or_else(|| val.strip_prefix('"')) {
+                        val = q;
+                    }
+                    let val_len = val
+                        .bytes()
+                        .take_while(|c| {
+                            c.is_ascii_alphanumeric()
+                                || matches!(*c, b'_' | b'/' | b'+' | b'.' | b'-')
+                        })
+                        .count();
+                    if val_len >= 8 {
+                        return true;
+                    }
+                }
+            }
+            from = start + 1;
+        }
+    }
+    false
+}
+
+fn iban_mod97_valid(iban: &str) -> bool {
+    if !(15..=34).contains(&iban.len()) {
+        return false;
+    }
+    let bytes = iban.as_bytes();
+    if !bytes[0].is_ascii_alphabetic()
+        || !bytes[1].is_ascii_alphabetic()
+        || !bytes[2].is_ascii_digit()
+        || !bytes[3].is_ascii_digit()
+    {
+        return false;
+    }
+    let mut rem: u32 = 0;
+    for &ch in bytes[4..].iter().chain(&bytes[..4]) {
+        if ch.is_ascii_digit() {
+            rem = (rem * 10 + u32::from(ch - b'0')) % 97;
+        } else if ch.is_ascii_alphabetic() {
+            let v = u32::from(ch.to_ascii_uppercase() - b'A') + 10;
+            rem = (rem * 100 + v) % 97;
+        } else {
+            return false;
+        }
+    }
+    rem == 1
+}
+
+fn contains_iban(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let has_iban_label = has_ascii_word(&lower, "iban");
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i + 15 <= b.len() {
+        let prev_ok = i == 0 || !b[i - 1].is_ascii_alphanumeric();
+        if prev_ok
+            && b[i].is_ascii_alphabetic()
+            && b[i + 1].is_ascii_alphabetic()
+            && b[i + 2].is_ascii_digit()
+            && b[i + 3].is_ascii_digit()
+        {
+            let starts_upper = b[i].is_ascii_uppercase() && b[i + 1].is_ascii_uppercase();
+            let mut j = i + 4;
+            let mut has_lower = b[i].is_ascii_lowercase() || b[i + 1].is_ascii_lowercase();
+            let mut stripped = Vec::with_capacity(34);
+            stripped.extend_from_slice(&b[i..i + 4]);
+            while j < b.len() && stripped.len() <= 35 {
+                let ch = b[j];
+                if ch.is_ascii_alphanumeric() {
+                    if ch.is_ascii_lowercase() {
+                        has_lower = true;
+                    }
+                    stripped.push(ch);
+                    j += 1;
+                } else if (ch == b' ' || ch == b'-')
+                    && j + 1 < b.len()
+                    && b[j + 1].is_ascii_alphanumeric()
+                {
+                    if (15..=34).contains(&stripped.len())
+                        && let Ok(prefix) = std::str::from_utf8(&stripped)
+                        && iban_mod97_valid(prefix)
+                    {
+                        break;
+                    }
+                    let next_end = b[j + 1..]
+                        .iter()
+                        .position(|c| !c.is_ascii_alphanumeric())
+                        .map_or(b.len(), |p| j + 1 + p);
+                    let next_group = &b[j + 1..next_end];
+                    let next_has_lower = next_group.iter().any(|c| c.is_ascii_lowercase());
+                    let next_has_digit = next_group.iter().any(|c| c.is_ascii_digit());
+                    if starts_upper {
+                        if next_has_lower {
+                            break;
+                        }
+                    } else if !next_has_digit {
+                        break;
+                    }
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            let end_ok = j >= b.len() || !b[j].is_ascii_alphanumeric();
+            if end_ok && (15..=34).contains(&stripped.len()) {
+                let digit_count = stripped.iter().filter(|c| c.is_ascii_digit()).count();
+                if let Ok(s) = std::str::from_utf8(&stripped)
+                    && ((starts_upper
+                        && !has_lower
+                        && digit_count >= 6
+                        && (iban_mod97_valid(s) || has_iban_label))
+                        || (has_iban_label && digit_count >= 8))
+                {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn contains_bank_account_or_statement(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    for phrase in [
+        "bank statement",
+        "account statement",
+        "relevé bancaire",
+        "releve bancaire",
+    ] {
+        if has_ascii_word(&lower, phrase) {
+            return true;
+        }
+    }
+    let digit_count = text.bytes().filter(|b| b.is_ascii_digit()).count();
+    if digit_count >= 4 {
+        for phrase in [
+            "checking account",
+            "savings account",
+            "bank account",
+            "routing number",
+            "sort code",
+            "account number",
+            "wire transfer",
+            "direct deposit",
+            "swift code",
+            "compte bancaire",
+            "compte courant",
+            "livret a",
+        ] {
+            if has_ascii_word(&lower, phrase) {
+                return true;
+            }
+        }
+        if lower.contains("acct #")
+            || lower.contains("acct no")
+            || lower.contains("swift/bic")
+            || lower.contains("bic/swift")
+        {
+            return true;
+        }
+    }
+    for label in ["account", "acct", "routing", "bsb", "bic", "swift"] {
+        let mut from = 0;
+        while let Some(rel) = lower[from..].find(label) {
+            let start = from + rel;
+            let left_ok = start == 0 || !lower.as_bytes()[start - 1].is_ascii_alphanumeric();
+            if left_ok {
+                let mut rest = lower[start + label.len()..].trim_start();
+                for suffix in ["number", "no.", "no", "#", "id"] {
+                    if let Some(after) = rest.strip_prefix(suffix) {
+                        rest = after.trim_start();
+                        break;
+                    }
+                }
+                if let Some(after_sep) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('=')) {
+                    let val = after_sep.trim_start();
+                    let digits: usize = val
+                        .bytes()
+                        .take_while(|c| c.is_ascii_digit() || *c == b' ' || *c == b'-')
+                        .filter(|c| c.is_ascii_digit())
+                        .count();
+                    if digits >= 6 {
+                        return true;
+                    }
+                }
+            }
+            from = start + 1;
+        }
+    }
+    false
+}
+
+fn luhn_valid(digits: &[u8]) -> bool {
+    let mut sum = 0u32;
+    for (idx, &d) in digits.iter().rev().enumerate() {
+        let mut v = u32::from(d - b'0');
+        if idx % 2 == 1 {
+            v *= 2;
+            if v > 9 {
+                v -= 9;
+            }
+        }
+        sum += v;
+    }
+    sum.is_multiple_of(10)
+}
+
+fn has_card_iin(digits: &[u8]) -> bool {
+    if digits.is_empty() {
+        return false;
+    }
+    match digits[0] {
+        b'4' => matches!(digits.len(), 13 | 16 | 19),
+        b'3' => digits.len() == 15 && digits.len() >= 2 && matches!(digits[1], b'4' | b'7'),
+        b'5' => digits.len() == 16 && digits.len() >= 2 && (b'1'..=b'5').contains(&digits[1]),
+        b'2' => {
+            digits.len() == 16
+                && digits.len() >= 4
+                && std::str::from_utf8(&digits[..4])
+                    .ok()
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .is_some_and(|n| (2221..=2720).contains(&n))
+        }
+        b'6' => digits.len() == 16,
+        _ => false,
+    }
+}
+
+fn contains_payment_card(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let has_card_ctx = [
+        "credit card",
+        "debit card",
+        "card number",
+        "visa",
+        "mastercard",
+        "amex",
+        "cvv",
+        "cvc",
+    ]
+    .iter()
+    .any(|w| has_ascii_word(&lower, w));
+    if has_card_ctx {
+        for cv in ["cvv", "cvc"] {
+            let mut from = 0;
+            while let Some(rel) = lower[from..].find(cv) {
+                let start = from + rel;
+                let left_ok = start == 0 || !lower.as_bytes()[start - 1].is_ascii_alphanumeric();
+                let after = &lower[start + cv.len()..];
+                if left_ok && after.starts_with(|c: char| c == ':' || c == '=' || c.is_whitespace())
+                {
+                    let val = after
+                        .trim_start_matches(|c: char| c == ':' || c == '=' || c.is_whitespace());
+                    let d = val.bytes().take_while(|c| c.is_ascii_digit()).count();
+                    if (3..=4).contains(&d) {
+                        return true;
+                    }
+                }
+                from = start + 1;
+            }
+        }
+    }
+    let b = text.as_bytes();
+    let bad_boundary = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'/' | b'-' | b'_');
+    let mut i = 0;
+    while i < b.len() {
+        let prev_ok = i == 0 || !bad_boundary(b[i - 1]);
+        if prev_ok && b[i].is_ascii_digit() {
+            let mut j = i;
+            let mut digits = Vec::with_capacity(20);
+            while j < b.len() && digits.len() <= 20 {
+                if b[j].is_ascii_digit() {
+                    digits.push(b[j]);
+                    j += 1;
+                } else if (b[j] == b' ' || b[j] == b'-')
+                    && j + 1 < b.len()
+                    && b[j + 1].is_ascii_digit()
+                {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            let end_ok = j >= b.len() || !bad_boundary(b[j]);
+            if end_ok
+                && (13..=19).contains(&digits.len())
+                && ((has_card_iin(&digits) && luhn_valid(&digits)) || has_card_ctx)
+            {
+                return true;
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn contains_ssn_or_tax_id(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let has_ssn_ctx = has_ascii_word(&lower, "ssn") || has_ascii_word(&lower, "social security");
+    let b = text.as_bytes();
+    let bad_adj = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b'/' | b'_');
+    for i in 0..b.len().saturating_sub(10) {
+        let prev_ok = i == 0 || !bad_adj(b[i - 1]);
+        let end = i + 11;
+        let next_ok = end == b.len() || !bad_adj(b[end]);
+        if prev_ok
+            && next_ok
+            && b[i..i + 3].iter().all(|c| c.is_ascii_digit())
+            && b[i + 3] == b'-'
+            && b[i + 4..i + 6].iter().all(|c| c.is_ascii_digit())
+            && b[i + 6] == b'-'
+            && b[i + 7..i + 11].iter().all(|c| c.is_ascii_digit())
+        {
+            let area: u16 = text[i..i + 3].parse().unwrap_or(0);
+            let grp: u16 = text[i + 4..i + 6].parse().unwrap_or(0);
+            let ser: u16 = text[i + 7..i + 11].parse().unwrap_or(0);
+            let plausible = area != 0 && area != 666 && area < 900 && grp != 0 && ser != 0;
+            if plausible || has_ssn_ctx {
+                return true;
+            }
+        }
+    }
+    for marker in [
+        "social security",
+        "ssn",
+        "tax id",
+        "taxpayer id",
+        "itin",
+        "ein",
+        "tin",
+        "national insurance",
+        "numéro fiscal",
+        "numero fiscal",
+        "siret",
+        "siren",
+    ] {
+        let mut from = 0;
+        while let Some(rel) = lower[from..].find(marker) {
+            let start = from + rel;
+            let end = start + marker.len();
+            let left_ok = start == 0 || !lower.as_bytes()[start - 1].is_ascii_alphanumeric();
+            let right_ok = end >= lower.len() || !lower.as_bytes()[end].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                let tail: String = lower[end..].chars().take(28).collect();
+                let digits = tail.bytes().filter(|c| c.is_ascii_digit()).count();
+                if digits >= 5 {
+                    return true;
+                }
+            }
+            from = start + 1;
+        }
+    }
+    false
+}
+
+/// Deterministic local sensitive-content detector for non-`personal` MCP writes (#221).
+fn sensitive_content_reason(text: &str) -> Option<&'static str> {
+    if contains_private_key_or_token(text) {
+        Some("credential")
+    } else if contains_iban(text) {
+        Some("iban")
+    } else if contains_payment_card(text) {
+        Some("payment_card")
+    } else if contains_ssn_or_tax_id(text) {
+        Some("ssn_or_tax_id")
+    } else if contains_bank_account_or_statement(text) {
+        Some("bank_account")
+    } else {
+        None
+    }
+}
+
+fn norm_tokens(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn is_stopword_for_dedup(w: &str) -> bool {
+    matches!(
+        w,
+        "a" | "an"
+            | "the"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "been"
+            | "being"
+            | "to"
+            | "of"
+            | "in"
+            | "on"
+            | "at"
+            | "for"
+            | "with"
+            | "by"
+            | "from"
+            | "as"
+            | "that"
+            | "this"
+            | "these"
+            | "those"
+            | "it"
+            | "its"
+    )
+}
+
+fn is_protected_diff_word(w: &str) -> bool {
+    matches!(
+        w,
+        "first"
+            | "second"
+            | "third"
+            | "fourth"
+            | "fifth"
+            | "one"
+            | "two"
+            | "three"
+            | "four"
+            | "five"
+            | "six"
+            | "seven"
+            | "eight"
+            | "nine"
+            | "ten"
+            | "old"
+            | "new"
+            | "true"
+            | "false"
+            | "yes"
+            | "no"
+            | "not"
+            | "never"
+            | "always"
+            | "only"
+            | "except"
+            | "unless"
+            | "without"
+            | "before"
+            | "after"
+            | "enable"
+            | "enabled"
+            | "disable"
+            | "disabled"
+            | "allow"
+            | "allowed"
+            | "deny"
+            | "denied"
+            | "must"
+            | "optional"
+            | "required"
+            | "read"
+            | "write"
+            | "fast"
+            | "slow"
+    )
+}
+
+fn shares_inflection_stem(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    if short.chars().count() < 4 {
+        return false;
+    }
+    if let Some(suffix) = long.strip_prefix(short) {
+        return matches!(
+            suffix,
+            "s" | "es" | "d" | "ed" | "ing" | "ly" | "ting" | "er"
+        );
+    }
+    // Strip trailing 'e' on silent-e verbs (e.g., store / storing)
+    if let Some(base) = short.strip_suffix('e')
+        && base.chars().count() >= 4
+        && let Some(suffix) = long.strip_prefix(base)
+    {
+        return matches!(suffix, "ing" | "ed" | "es" | "s" | "er");
+    }
+    false
+}
+
+/// Whether `candidate` and `existing` are normalized or 1-inflection/stopword near-duplicates (#223),
+/// while strictly preserving distinct numbers, code anchors, polarity words, and ordinals.
+fn is_near_duplicate(candidate: &str, existing: &str) -> bool {
+    let tok_a = norm_tokens(candidate);
+    let tok_b = norm_tokens(existing);
+    if tok_a.is_empty() || tok_b.is_empty() {
+        return false;
+    }
+    if tok_a == tok_b {
+        return true;
+    }
+    let nums_a: Vec<&str> = tok_a
+        .iter()
+        .map(String::as_str)
+        .filter(|w| w.bytes().any(|b| b.is_ascii_digit()))
+        .collect();
+    let nums_b: Vec<&str> = tok_b
+        .iter()
+        .map(String::as_str)
+        .filter(|w| w.bytes().any(|b| b.is_ascii_digit()))
+        .collect();
+    if nums_a != nums_b {
+        return false;
+    }
+    if extract_text_anchors(candidate) != extract_text_anchors(existing) {
+        return false;
+    }
+    let content_a: Vec<&str> = tok_a
+        .iter()
+        .map(String::as_str)
+        .filter(|w| !is_stopword_for_dedup(w))
+        .collect();
+    let content_b: Vec<&str> = tok_b
+        .iter()
+        .map(String::as_str)
+        .filter(|w| !is_stopword_for_dedup(w))
+        .collect();
+    if content_a.len() < 3 || content_b.len() < 3 {
+        return false;
+    }
+    if content_a == content_b {
+        return true;
+    }
+    if content_a.len() == content_b.len() && content_a.len() >= 4 {
+        let mut diffs = Vec::new();
+        for (wa, wb) in content_a.iter().zip(&content_b) {
+            if wa != wb {
+                diffs.push((*wa, *wb));
+            }
+        }
+        if diffs.len() == 1 {
+            let (wa, wb) = diffs[0];
+            if !is_protected_diff_word(wa)
+                && !is_protected_diff_word(wb)
+                && shares_inflection_stem(wa, wb)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn near_duplicate_existing(
+    tx: &Connection,
+    scope: &str,
+    kind: &str,
+    text: &str,
+    exclude_chunk_id: Option<i64>,
+) -> Result<Option<i64>> {
+    if scope == "personal" {
+        return Ok(None);
+    }
+    let sql = format!(
+        "SELECT c.id, c.text FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id
+         WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND {MEMORY_SCOPE}=?1 AND m.kind=?2
+         ORDER BY c.id DESC"
+    );
+    let mut stmt = tx.prepare(&sql)?;
+    let mut rows = stmt.query(params![scope, kind])?;
+    while let Some(r) = rows.next()? {
+        let id: i64 = r.get(0)?;
+        if exclude_chunk_id == Some(id) {
+            continue;
+        }
+        let existing: String = r.get(1)?;
+        if is_near_duplicate(text, &existing) {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
+/// Retire stale same-scope handoffs and expired session notes in `tx` relative to `today` (#222).
+fn retire_stale_sessions_in_tx(
+    tx: &Connection,
+    scope: Option<&str>,
+    today: &str,
+    supersede_handoff: Option<(i64, &str, &str)>,
+) -> Result<Vec<i64>> {
+    let mut retired = Vec::new();
+    let tagged = has_tags(tx)?;
+    if tagged && let Some((keep_source_id, h_scope, h_observed)) = supersede_handoff {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT m.source_id FROM memories m JOIN sources s ON s.id=m.source_id
+             WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND {MEMORY_SCOPE}=?1 AND m.kind='session'
+               AND m.source_id<>?2 AND m.observed_at<=?3
+               AND s.id IN (SELECT source_id FROM memory_tags WHERE tag='handoff')"
+        ))?;
+        let ids: Vec<i64> = stmt
+            .query_map(params![h_scope, keep_source_id, h_observed], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for sid in ids {
+            retire(tx, sid, "superseded")?;
+            retired.push(sid);
+        }
+    }
+    if tagged && let Some(handoff_cutoff) = shift_date(today, -HANDOFF_TTL_DAYS) {
+        let scope_norm = scope.map(normalize_scope);
+        let mut stmt = tx.prepare(&format!(
+            "SELECT m.source_id FROM memories m JOIN sources s ON s.id=m.source_id
+             WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND (?1 IS NULL OR {MEMORY_SCOPE}=?1)
+               AND m.kind='session' AND m.observed_at<?2
+               AND s.id IN (SELECT source_id FROM memory_tags WHERE tag='handoff')"
+        ))?;
+        let ids: Vec<i64> = stmt
+            .query_map(params![scope_norm.as_deref(), handoff_cutoff], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for sid in ids {
+            retire(tx, sid, "recalled")?;
+            retired.push(sid);
+        }
+    }
+    if let Some(session_cutoff) = shift_date(today, -SESSION_TTL_DAYS) {
+        let scope_norm = scope.map(normalize_scope);
+        let mut stmt = tx.prepare(&format!(
+            "SELECT m.source_id FROM memories m JOIN sources s ON s.id=m.source_id
+             WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND (?1 IS NULL OR {MEMORY_SCOPE}=?1)
+               AND m.kind='session' AND m.observed_at<?2"
+        ))?;
+        let ids: Vec<i64> = stmt
+            .query_map(params![scope_norm.as_deref(), session_cutoff], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for sid in ids {
+            retire(tx, sid, "deleted")?;
+            retired.push(sid);
+        }
+    }
+    Ok(retired)
+}
+
+/// Retire expired `handoff` (>3d) and `session` (>14d) memories relative to `today` (#222).
+pub fn expire_stale_sessions(
+    c: &mut Connection,
+    scope: Option<&str>,
+    today: &str,
+) -> Result<usize> {
+    date(today)?;
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let retired = retire_stale_sessions_in_tx(&tx, scope, today, None)?;
+    tx.commit()?;
+    Ok(retired.len())
+}
+
 /// Store a batch of memories. Each item: `text`, `kind`, `scope` (a project name, "user"/"global", or "personal"), `observed_at` (YYYY-MM-DD),
 /// optional `session`, optional `supersedes` (id of the memory it replaces, which is kept as history but no longer returned).
 /// Agent-proposed user/global preferences, binding preferences and personal memories wait for the user's review.
@@ -2555,9 +3421,11 @@ pub fn remember_in_project(
     tx.execute_batch(TAGS)?;
     tx.execute_batch(ANCHORS)?;
     tx.execute_batch(ORIGINS)?;
-    let (mut stored, mut duplicates, mut routed) = (Vec::new(), 0, 0);
+    let (mut stored, mut duplicates, mut routed, mut quarantined) = (Vec::new(), 0, 0, 0);
+    let mut deduplicated: Vec<Value> = Vec::new();
     let mut personal_proposals = 0;
     let mut active_saved: Vec<(usize, i64, String)> = Vec::new();
+    let mut active_sources: HashMap<i64, i64> = HashMap::new();
     let mut exclude_ids: HashSet<i64> = HashSet::new();
     for m in items {
         let text = field(m, "text", MAX_TEXT)?
@@ -2609,13 +3477,27 @@ pub fn remember_in_project(
                 Some(source)
             }
         };
+        if !personal_proposal
+            && origin == "mcp"
+            && supersedes.is_none()
+            && let Some(existing_id) = near_duplicate_existing(&tx, &scope, kind, text, None)?
+        {
+            duplicates += 1;
+            deduplicated.push(json!({
+                "existing_id": existing_id,
+                "kind": kind,
+                "scope": scope,
+                "reason": "near_duplicate",
+            }));
+            continue;
+        }
         let path = format!(
             "{PREFIX}{}",
             &hash(format!("{scope}\n{kind}\n{text}").as_bytes())[..32]
         );
         // New, or revived after a forget; an identical live memory is a duplicate.
         let changed = tx.execute(
-            "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES(?1,?2,?3,1,'indexed','memory-v1') ON CONFLICT(path) DO UPDATE SET status='indexed',revision=sources.revision+1 WHERE sources.status!='indexed' AND NOT ?4",
+            "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES(?1,?2,?3,1,'indexed','memory-v1') ON CONFLICT(path) DO UPDATE SET status='indexed',revision=sources.revision+1 WHERE sources.status NOT IN ('indexed','pending') AND NOT ?4",
             params![format!("{PREFIX}{scope}"), path, hash(text.as_bytes()), personal_proposal],
         )?;
         if changed == 0 {
@@ -2656,7 +3538,13 @@ pub fn remember_in_project(
             text,
             "",
         )?;
+        let sensitive_reason = if origin == "mcp" && scope != "personal" {
+            sensitive_content_reason(text)
+        } else {
+            None
+        };
         let pending = personal_proposal
+            || sensitive_reason.is_some()
             || (origin == "mcp"
                 && kind == "preference"
                 && (scope == "global" || tags.contains(&"binding")));
@@ -2676,6 +3564,21 @@ pub fn remember_in_project(
             r.get(0)
         })?;
         exclude_ids.insert(chunk);
+        if !pending
+            && scope != "personal"
+            && kind == "session"
+            && observed <= current_utc_date().as_str()
+        {
+            let is_handoff = tags.contains(&"handoff");
+            let supersede = is_handoff.then_some((id, scope.as_str(), observed));
+            let retired_sources =
+                retire_stale_sessions_in_tx(&tx, Some(&scope), observed, supersede)?;
+            for rs in retired_sources {
+                if let Some(rc) = active_sources.remove(&rs) {
+                    active_saved.retain(|(_, cid, _)| *cid != rc);
+                }
+            }
+        }
         let mut row = json!({"id": chunk, "kind": kind, "scope": scope, "tags": tags});
         if let Some(from) = routed_from {
             row["routed_from"] = json!(from);
@@ -2684,12 +3587,25 @@ pub fn remember_in_project(
         if pending {
             row["pending_review"] = json!(true);
         }
+        if let Some(reason) = sensitive_reason {
+            quarantined += 1;
+            row["quarantined"] = json!(true);
+            row["quarantine_reason"] = json!(format!(
+                "sensitive content detected ({reason}); quarantined for review — store private data with scope \"personal\""
+            ));
+        }
+        if origin == "mcp" && text.chars().count() > RECALL_SNIPPET_LIMIT {
+            row["length_warning"] = json!(format!(
+                "exceeds {RECALL_SNIPPET_LIMIT}-char recall snippet limit; keep memories <= 450 chars so tails are not clipped"
+            ));
+        }
         if !anchors.is_empty() {
             row["code"] = json!(anchors);
         }
         let row_idx = stored.len();
         stored.push(row);
         if !pending && scope != "personal" {
+            active_sources.insert(id, chunk);
             active_saved.push((row_idx, chunk, scope));
         }
     }
@@ -2723,13 +3639,23 @@ pub fn remember_in_project(
     }
     let has_pending = stored.iter().any(|r| r["pending_review"] == true);
     let mut report = json!({"stored": stored, "duplicates": duplicates});
+    if !deduplicated.is_empty() {
+        report["deduplicated"] = json!(deduplicated);
+    }
     if routed != 0 {
         report["routed"] = json!(routed);
     }
     if personal_proposals != 0 {
         report["personal_proposals"] = json!(personal_proposals);
     }
-    if personal_proposals != 0 || has_pending {
+    if quarantined != 0 {
+        report["quarantined"] = json!(quarantined);
+    }
+    if quarantined != 0 {
+        report["note"] = json!(
+            "Sensitive content was quarantined to pending review in `footnote memory-review`; private financial/PII or credential data belongs in `scope: \"personal\"`."
+        );
+    } else if personal_proposals != 0 || has_pending {
         report["note"] = json!(
             "Agent-proposed user/global preferences, binding preferences and personal memories wait for user review in `footnote memory-review`."
         );
@@ -3204,7 +4130,12 @@ pub fn startup_pack(
     let (name, filter, order) = match mode {
         PackMode::Full => (
             "full",
-            "1".to_string(),
+            if tagged {
+                "m.kind<>'session' OR (m.observed_at BETWEEN ?2 AND ?3 AND NOT EXISTS(SELECT 1 FROM memory_tags t WHERE t.source_id=s.id AND t.tag='handoff'))"
+            } else {
+                "m.kind<>'session' OR m.observed_at BETWEEN ?2 AND ?3"
+            }
+            .to_string(),
             format!(
                 "CASE WHEN m.kind='preference' AND {MEMORY_SCOPE}='global' THEN 0 WHEN {MEMORY_SCOPE}=?1 AND m.kind='preference' THEN 1 WHEN {MEMORY_SCOPE}=?1 AND m.kind IN ('fact','fix') THEN 2 WHEN {MEMORY_SCOPE}=?1 THEN 3 ELSE 4 END"
             ),
@@ -3238,13 +4169,18 @@ pub fn startup_pack(
         "{LIVE} AND {PUBLIC_MEMORY} AND ({MEMORY_SCOPE}='global' OR (?1<>'' AND {MEMORY_SCOPE}=?1))
          AND ({filter}) ORDER BY {order}, m.observed_at DESC, c.id DESC"
     ))?;
+    let rows_vec: Vec<Value> = if mode == PackMode::Full {
+        s.query_map(params![p, since, today], row)?
+            .collect::<rusqlite::Result<_>>()?
+    } else {
+        s.query_map([p], row)?.collect::<rusqlite::Result<_>>()?
+    };
     let (mut out, mut used, mut binding_chars) = (Vec::new(), 0, 0);
     let mut delivered_handoff = None;
-    for v in handoff.into_iter().map(Ok).chain(s.query_map([p], row)?) {
+    for v in handoff.into_iter().chain(rows_vec) {
         if out.len() >= limit {
             break;
         }
-        let v = v?;
         let id = v["id"].as_i64().context("pack memory has no id")?;
         if delivered_handoff == Some(id) {
             continue;
@@ -3986,6 +4922,10 @@ pub fn rescope_ids(c: &mut Connection, ids: &[i64], to: &str) -> Result<Value> {
     if to.trim().is_empty() || to.len() > 200 {
         bail!("scope must be 1 to 200 bytes");
     }
+    anyhow::ensure!(
+        to != "personal",
+        "rescope cannot move memories across the personal scope boundary"
+    );
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let (mut moved, mut unchanged, mut kept) = (Vec::new(), Vec::new(), Vec::new());
     for &chunk_id in ids {
@@ -4009,6 +4949,10 @@ pub fn rescope_ids(c: &mut Connection, ids: &[i64], to: &str) -> Result<Value> {
             )
             .optional()?
             .with_context(|| format!("no agent memory with id {chunk_id}"))?;
+        anyhow::ensure!(
+            normalize_scope(&row.scope) != "personal",
+            "rescope cannot move memories across the personal scope boundary"
+        );
         if normalize_scope(&row.scope) == to {
             unchanged.push(chunk_id);
             continue;
@@ -7249,5 +8193,382 @@ mod tests {
         let restored_arch = super::restore(&mut c, ids[2]).unwrap();
         assert_eq!(restored_arch["restored"], ids[2]);
         assert_eq!(restored_arch["was"], "deleted");
+    }
+
+    #[test]
+    fn anchored_under_maps_all_columns_accurately_and_respects_visibility() {
+        let (_dir, mut c) = test_db();
+        let ids = save_test(
+            &mut c,
+            serde_json::json!([
+                {
+                    "text": "Pool size defaults to 64 in src/pool.rs.",
+                    "kind": "fact",
+                    "scope": "alpha",
+                    "observed_at": "2026-11-25",
+                    "code": ["src/pool.rs"]
+                },
+                {
+                    "text": "Root build script uses Cargo.toml.",
+                    "kind": "fix",
+                    "scope": "alpha",
+                    "observed_at": "2026-11-26",
+                    "code": ["Cargo.toml"]
+                },
+                {
+                    "text": "Private personal note on src/pool.rs.",
+                    "kind": "fact",
+                    "scope": "personal",
+                    "observed_at": "2026-11-26",
+                    "code": ["src/pool.rs"]
+                }
+            ]),
+        );
+
+        let (count, rows) = super::anchored_under(&c, "src", 10).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], ids[0]);
+        assert_eq!(rows[0]["kind"], "fact");
+        assert_eq!(rows[0]["scope"], "alpha");
+        assert_eq!(rows[0]["observed_at"], "2026-11-25");
+        assert_eq!(rows[0]["text"], "Pool size defaults to 64 in src/pool.rs.");
+
+        let (root_count, root_rows) = super::anchored_under(&c, ".", 10).unwrap();
+        assert_eq!(root_count, 1);
+        assert_eq!(root_rows.len(), 1);
+        assert_eq!(root_rows[0]["id"], ids[1]);
+        assert_eq!(root_rows[0]["kind"], "fix");
+        assert_eq!(root_rows[0]["scope"], "alpha");
+        assert_eq!(root_rows[0]["observed_at"], "2026-11-26");
+        assert_eq!(root_rows[0]["text"], "Root build script uses Cargo.toml.");
+    }
+
+    #[test]
+    fn rescope_ids_enforces_personal_scope_boundary_in_both_directions() {
+        let (_dir, mut c) = test_db();
+        let ids = save_test(
+            &mut c,
+            serde_json::json!([
+                {"text": "Alpha public memory.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-26"},
+                {"text": "Private personal memory.", "kind": "fact", "scope": "personal", "observed_at": "2026-11-26"}
+            ]),
+        );
+        let public_id = ids[0];
+        let personal_id = ids[1];
+
+        // 1. Moving public -> personal must be refused.
+        let err_to_personal = super::rescope_ids(&mut c, &[public_id], "personal")
+            .unwrap_err()
+            .to_string();
+        assert!(err_to_personal.contains("personal"), "{err_to_personal}");
+
+        // 2. Moving personal -> public must be refused, even in a mixed batch (atomic rollback).
+        let err_from_personal = super::rescope_ids(&mut c, &[public_id, personal_id], "beta")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_from_personal.contains("personal"),
+            "{err_from_personal}"
+        );
+
+        // 3. Moving personal -> personal via rescope_ids must also be refused.
+        assert!(super::rescope_ids(&mut c, &[personal_id], "personal").is_err());
+
+        // Verify neither memory moved.
+        let scope_of = |conn: &rusqlite::Connection, id: i64| -> String {
+            conn.query_row(
+                "SELECT m.scope FROM memories m JOIN chunks ch ON ch.source_id=m.source_id WHERE ch.id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(scope_of(&c, public_id), "alpha");
+        assert_eq!(scope_of(&c, personal_id), "personal");
+
+        // 4. Moving public -> another public project succeeds.
+        let ok = super::rescope_ids(&mut c, &[public_id], "beta").unwrap();
+        assert_eq!(ok["moved"], 1);
+        assert_eq!(scope_of(&c, public_id), "beta");
+    }
+
+    #[test]
+    fn mcp_sensitive_content_is_quarantined_in_non_personal_scopes() {
+        let (_dir, mut c) = test_db();
+        let samples = [
+            (
+                "IBAN DE89 3704 0044 0532 0130 00 belongs to the primary euro account.",
+                "iban",
+            ),
+            (
+                "Monthly bank statement for October shows balance 4200 EUR.",
+                "bank_account",
+            ),
+            (
+                "Checking account number: 1234567890 with routing 021000021.",
+                "bank_account",
+            ),
+            (
+                "SSN 123-45-6789 is filed for tax reporting.",
+                "ssn_or_tax_id",
+            ),
+            (
+                "API secret token: api_key=sk_live_abcdefghij1234567890",
+                "credential",
+            ),
+        ];
+        for (idx, (text, expected_kind)) in samples.iter().enumerate() {
+            let report = super::remember(
+                &mut c,
+                &serde_json::json!([{
+                    "text": text,
+                    "kind": "fact",
+                    "scope": "alpha",
+                    "observed_at": "2026-11-26"
+                }]),
+                &[],
+                "mcp",
+            )
+            .unwrap();
+            assert_eq!(report["quarantined"], 1, "sample {idx}: {report}");
+            let row = &report["stored"][0];
+            assert_eq!(row["pending_review"], true, "{row}");
+            assert_eq!(row["quarantined"], true, "{row}");
+            let reason = row["quarantine_reason"].as_str().unwrap();
+            assert!(reason.contains(expected_kind), "{reason}");
+            assert!(reason.contains("personal"), "{reason}");
+        }
+
+        // Quarantined memories must NOT enter live public recall.
+        let recalled = super::recall(
+            &c,
+            "DE89 bank statement SSN api_key",
+            Some("alpha"),
+            10,
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert!(
+            recalled["memories"].as_array().unwrap().is_empty(),
+            "quarantined items leaked into live recall: {recalled}"
+        );
+        assert_eq!(
+            super::public_pending_count(&c).unwrap(),
+            samples.len() as i64
+        );
+
+        // Benign technical memories mentioning words like IBAN/token without sensitive payloads stay live.
+        let benign = super::remember(
+            &mut c,
+            &serde_json::json!([{
+                "text": "IBAN checksum validator lives in src/billing.rs and token refresh uses OAuth.",
+                "kind": "fact",
+                "scope": "alpha",
+                "observed_at": "2026-11-26"
+            }]),
+            &[],
+            "mcp",
+        )
+        .unwrap();
+        assert!(benign.get("quarantined").is_none(), "{benign}");
+        assert!(
+            benign["stored"][0].get("pending_review").is_none(),
+            "{benign}"
+        );
+    }
+
+    #[test]
+    fn saving_handoff_supersedes_older_handoffs_and_startup_pack_excludes_stale_sessions() {
+        let (_dir, mut c) = test_db();
+        // 1. Expired handoff (5 days old) and expired session note (20 days old).
+        let old = save_test(
+            &mut c,
+            serde_json::json!([
+                {
+                    "text": "Expired worker handoff from five days ago.",
+                    "kind": "session",
+                    "scope": "alpha",
+                    "observed_at": "2026-11-20",
+                    "tags": ["handoff"]
+                },
+                {
+                    "text": "Expired untagged session recap from twenty days ago.",
+                    "kind": "session",
+                    "scope": "alpha",
+                    "observed_at": "2026-11-01"
+                }
+            ]),
+        );
+
+        // Even before saving a new handoff, startup_pack (Full & Compact) excludes expired handoff/session.
+        let (pack_before, delivered_before) = super::startup_pack(
+            &c,
+            Some("alpha"),
+            3000,
+            10,
+            "2026-11-24",
+            "2026-11-27",
+            super::PackMode::Full,
+        )
+        .unwrap();
+        assert!(delivered_before.is_none());
+        assert!(
+            pack_before["memories"].as_array().unwrap().is_empty(),
+            "expired handoff/session must not hijack Full startup_pack: {pack_before}"
+        );
+
+        // 2. Two worker handoffs on the same day: saving the second retires the first and older expired rows.
+        let h1 = save_test(
+            &mut c,
+            serde_json::json!([{
+                "text": "Worker 1 handoff: started refactoring parser.",
+                "kind": "session",
+                "scope": "alpha",
+                "observed_at": "2026-11-27",
+                "tags": ["handoff"]
+            }]),
+        )[0];
+        let h2 = save_test(
+            &mut c,
+            serde_json::json!([{
+                "text": "Worker 2 handoff: finished parser and queued tests.",
+                "kind": "session",
+                "scope": "alpha",
+                "observed_at": "2026-11-27",
+                "tags": ["handoff"]
+            }]),
+        )[0];
+
+        let status_of = |id: i64| -> String {
+            c.query_row(
+                "SELECT s.status FROM sources s JOIN chunks ch ON ch.source_id=s.id WHERE ch.id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_ne!(status_of(old[0]), "indexed", "expired handoff retired");
+        assert_ne!(status_of(old[1]), "indexed", "expired session retired");
+        assert_ne!(status_of(h1), "indexed", "older same-day handoff retired");
+        assert_eq!(status_of(h2), "indexed", "newest handoff stays live");
+
+        let (pack_after, delivered_after) = super::startup_pack(
+            &c,
+            Some("alpha"),
+            3000,
+            10,
+            "2026-11-24",
+            "2026-11-27",
+            super::PackMode::Full,
+        )
+        .unwrap();
+        assert_eq!(delivered_after, Some(h2));
+        let mem_ids: Vec<i64> = pack_after["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(mem_ids, vec![h2]);
+    }
+
+    #[test]
+    fn remember_deduplicates_normalized_and_inflection_near_duplicates_but_keeps_distinct_numbers()
+    {
+        let (_dir, mut c) = test_db();
+        let first = super::remember(
+            &mut c,
+            &serde_json::json!([{
+                "text": "Always run `cargo test --locked` before commit.",
+                "kind": "preference",
+                "scope": "alpha",
+                "observed_at": "2026-11-27"
+            }]),
+            &[],
+            "mcp",
+        )
+        .unwrap();
+        assert_eq!(first["stored"].as_array().unwrap().len(), 1);
+        let first_id = first["stored"][0]["id"].as_i64().unwrap();
+
+        // Punctuation/whitespace/casing + article + single inflectional edit in same scope+kind are deduplicated.
+        let near = super::remember(
+            &mut c,
+            &serde_json::json!([
+                {
+                    "text": "always run cargo test --locked before commit!",
+                    "kind": "preference",
+                    "scope": "alpha",
+                    "observed_at": "2026-11-27"
+                },
+                {
+                    "text": "Always run `cargo test --locked` before committing.",
+                    "kind": "preference",
+                    "scope": "alpha",
+                    "observed_at": "2026-11-27"
+                }
+            ]),
+            &[],
+            "mcp",
+        )
+        .unwrap();
+        assert!(near["stored"].as_array().unwrap().is_empty(), "{near}");
+        assert_eq!(near["duplicates"], 2);
+        assert_eq!(near["deduplicated"][0]["existing_id"], first_id);
+
+        // Distinct numbers / different scope / different kind are NOT treated as near-duplicates.
+        let distinct = super::remember(
+            &mut c,
+            &serde_json::json!([
+                {
+                    "text": "Staging database port is 5433 for orchard.",
+                    "kind": "fact",
+                    "scope": "alpha",
+                    "observed_at": "2026-11-27"
+                },
+                {
+                    "text": "Staging database port is 5434 for orchard.",
+                    "kind": "fact",
+                    "scope": "alpha",
+                    "observed_at": "2026-11-27"
+                },
+                {
+                    "text": "Always run `cargo test --locked` before commit.",
+                    "kind": "fact",
+                    "scope": "alpha",
+                    "observed_at": "2026-11-27"
+                }
+            ]),
+            &[],
+            "mcp",
+        )
+        .unwrap();
+        assert_eq!(
+            distinct["stored"].as_array().unwrap().len(),
+            3,
+            "{distinct}"
+        );
+
+        // Over-500-char MCP write gets an explicit length_warning aligned with recall's 500-char clip.
+        let long_report = super::remember(
+            &mut c,
+            &serde_json::json!([{
+                "text": format!("Long architectural rule: {}", "word ".repeat(110)),
+                "kind": "fact",
+                "scope": "alpha",
+                "observed_at": "2026-11-27"
+            }]),
+            &[],
+            "mcp",
+        )
+        .unwrap();
+        assert!(
+            long_report["stored"][0]["length_warning"]
+                .as_str()
+                .is_some_and(|w| w.contains("500")),
+            "{long_report}"
+        );
     }
 }
