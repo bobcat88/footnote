@@ -140,8 +140,8 @@ Supersedes decisions 1 and 4 above. Footnote Memory is for agents and by agents:
   - A copy records the curated `SKILL.md` hash, and `footnote skills list` flags it as behind when that skill changes; nothing is merged automatically.
   - Changes come from `footnote skills revise` (the user, live at once) or the agent's `footnote_skill_edit` (#445).
   - The agent's tool is listed only with `skill_rewrite` on.
-    - A Markdown-only change must pass the skill-check FAIL rules, then goes live.
-    - Any other change waits as pending, one at a time, until `footnote skills approve`, which is refused if the skill changed since. Session start and `memory-review` show it.
+    - In an untainted session, a Markdown-only change within the rewrite limit must pass the skill-check FAIL rules, then goes live.
+    - Script changes, large `SKILL.md` rewrites (#470), and **any change (including small Markdown edits) from a session tainted by untrusted external content** (`WebFetch`/`WebSearch`/`search_web`/`read_url_content`/`fetch`, external non-Footnote MCP tools, or shell downloaders such as `curl`/`wget`/`Invoke-WebRequest`/`Invoke-RestMethod`, tracked via `PostToolUse` and transcript scan in `skills/agent/.tainted-sessions.json`) wait as pending until `footnote skills approve` (#58). Session start and `footnote memory-review` surface waiting changes with their line-by-line `diff` and `review_reason` (`scripts`, `rewrite`, or `untrusted_content` with `untrusted_source`). Approval is refused if the live skill changed since.
     - The server never runs a skill's tests: running code the agent just wrote, before the user reads it, would defeat the review. The agent runs them in its own shell, under its own permission prompts.
     - Threat model: SECURITY.md, "Agent skill edits".
 - **Rewriting is opt-in** (`skill_rewrite`, off by default). The user is told what it is for and what it costs before turning it on: one extra agent turn per edit request, edited skills re-read by later sessions, and possible roll-back and re-edit cycles (#446, #447). Built in #446:

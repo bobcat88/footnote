@@ -363,6 +363,9 @@ struct Session {
     /// Session-file offset the skill scan has reached (#443).
     #[serde(skip_serializing_if = "is_zero")]
     scan_from: u64,
+    /// Session-file offset scanned for untrusted external content tools (#58).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    taint_scan_from: u64,
     /// Whether this session was already asked for a handoff (#250).
     handoff_asked: bool,
     /// Whether this session was already asked for a skill edit (#446): at most once.
@@ -580,6 +583,307 @@ fn scan_skills(state: &Path, st: &mut Session, e: &Event, project: &str) {
         }
     }
     st.scan_from = from + end as u64;
+}
+
+#[cfg(feature = "library")]
+fn is_footnote_mcp_server(server: &str) -> bool {
+    server == "footnote" || server.starts_with("footnote-") || server.starts_with("footnote_")
+}
+
+#[cfg(feature = "library")]
+fn split_shell_commands(cmd: &str) -> Vec<Vec<String>> {
+    let mut commands = Vec::new();
+    let mut current = Vec::new();
+    let mut tok = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = cmd.chars().peekable();
+    let flush_tok = |tok: &mut String, current: &mut Vec<String>| {
+        if !tok.is_empty() {
+            current.push(std::mem::take(tok));
+        }
+    };
+    let flush_cmd = |current: &mut Vec<String>, commands: &mut Vec<Vec<String>>| {
+        if !current.is_empty() {
+            commands.push(std::mem::take(current));
+        }
+    };
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else if c == '\\' && q == '"' && chars.peek().is_some() {
+                tok.push(chars.next().unwrap());
+            } else {
+                tok.push(c);
+            }
+        } else if c == '"' || c == '\'' {
+            quote = Some(c);
+        } else if c.is_whitespace() {
+            flush_tok(&mut tok, &mut current);
+        } else if matches!(c, ';' | '|' | '&') {
+            flush_tok(&mut tok, &mut current);
+            if matches!(c, '|' | '&') && chars.peek() == Some(&c) {
+                chars.next();
+            }
+            flush_cmd(&mut current, &mut commands);
+        } else {
+            tok.push(c);
+        }
+    }
+    flush_tok(&mut tok, &mut current);
+    flush_cmd(&mut current, &mut commands);
+    commands
+}
+
+#[cfg(feature = "library")]
+fn shell_network_downloader(cmd: &str, depth: u8) -> Option<String> {
+    for args in split_shell_commands(cmd) {
+        let mut idx = 0usize;
+        while idx < args.len() {
+            let arg = &args[idx];
+            if (arg.contains('=') && !arg.starts_with('-'))
+                || matches!(
+                    arg.to_ascii_lowercase().as_str(),
+                    "env" | "sudo" | "command" | "nohup" | "time"
+                )
+            {
+                idx += 1;
+                continue;
+            }
+            let bin = arg
+                .trim_matches(|c| matches!(c, '"' | '\'' | '('))
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(
+                bin.as_str(),
+                "curl"
+                    | "curl.exe"
+                    | "wget"
+                    | "wget.exe"
+                    | "invoke-webrequest"
+                    | "invoke-restmethod"
+                    | "iwr"
+                    | "irm"
+                    | "lynx"
+                    | "w3m"
+            ) {
+                return Some(format!("shell:{bin}"));
+            }
+            if depth == 0
+                && matches!(
+                    bin.as_str(),
+                    "sh" | "bash"
+                        | "zsh"
+                        | "pwsh"
+                        | "pwsh.exe"
+                        | "powershell"
+                        | "powershell.exe"
+                        | "cmd"
+                        | "cmd.exe"
+                )
+            {
+                let rest = &args[idx + 1..];
+                for pair in rest.windows(2) {
+                    let flag = pair[0].to_ascii_lowercase();
+                    if matches!(flag.as_str(), "-c" | "-command" | "/c")
+                        && let Some(nested) = shell_network_downloader(&pair[1], depth + 1)
+                    {
+                        return Some(nested);
+                    }
+                }
+            }
+            break;
+        }
+    }
+    None
+}
+
+#[cfg(feature = "library")]
+fn untrusted_tool_source(tool: &str, cmd: Option<&str>) -> Option<String> {
+    let trimmed = tool.trim();
+    let low = trimmed.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "webfetch"
+            | "web_fetch"
+            | "websearch"
+            | "web_search"
+            | "search_web"
+            | "read_url_content"
+            | "fetch"
+            | "fetch_url"
+            | "open_url"
+            | "read_url"
+            | "internet_search"
+            | "browser_navigate"
+            | "browse"
+    ) {
+        return Some(trimmed.to_string());
+    }
+    for (prefix, sep) in [("mcp__", "__"), ("mcp.", "."), ("mcp:", ":")] {
+        if let Some(rest) = low.strip_prefix(prefix) {
+            let server = rest.split(sep).next().unwrap_or("");
+            if !server.is_empty() && !is_footnote_mcp_server(server) {
+                return Some(trimmed.to_string());
+            }
+            return None;
+        }
+    }
+    if (trimmed.is_empty() || is_shell_tool(trimmed))
+        && let Some(c) = cmd
+    {
+        return shell_network_downloader(c, 0);
+    }
+    None
+}
+
+#[cfg(feature = "library")]
+fn command_from_input(input: &serde_json::Map<String, Value>) -> Option<&str> {
+    ["command", "CommandLine", "cmd", "script"]
+        .into_iter()
+        .find_map(|k| input.get(k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(feature = "library")]
+fn untrusted_source_in_event(event: &Value) -> Option<String> {
+    let tool = hook_tool_name(event);
+    let cmd = hook_tool_input(event).and_then(command_from_input);
+    untrusted_tool_source(tool, cmd)
+}
+
+#[cfg(feature = "library")]
+fn unwrap_transcript_arg(v: &Value) -> Option<String> {
+    let raw = v.as_str()?;
+    let trimmed = raw.trim();
+    if trimmed.starts_with('"')
+        && trimmed.ends_with('"')
+        && let Ok(inner) = serde_json::from_str::<String>(trimmed)
+    {
+        return Some(inner);
+    }
+    Some(raw.to_string())
+}
+
+#[cfg(feature = "library")]
+fn has_bytes(line: &[u8], needle: &[u8]) -> bool {
+    line.windows(needle.len()).any(|w| w == needle)
+}
+
+#[cfg(feature = "library")]
+fn scan_untrusted_transcript(state: &Path, st: &mut Session, e: &Event, project: &str) {
+    use std::io::{Seek, SeekFrom};
+    if e.transcript.is_empty() {
+        return;
+    }
+    let Ok(mut f) = fs::File::open(&e.transcript) else {
+        return;
+    };
+    let len = f.metadata().map_or(0, |m| m.len());
+    let from = if st.taint_scan_from > len {
+        0
+    } else {
+        st.taint_scan_from.max(len.saturating_sub(MAX_SCAN))
+    };
+    if from >= len {
+        return;
+    }
+    let mut buf = Vec::new();
+    if f.seek(SeekFrom::Start(from)).is_err() || f.take(len - from).read_to_end(&mut buf).is_err() {
+        return;
+    }
+    let Some(end) = buf.iter().rposition(|&b| b == b'\n').map(|i| i + 1) else {
+        return;
+    };
+    let mut first_source: Option<String> = None;
+    for line in buf[..end].split(|&b| b == b'\n') {
+        let interesting = has_bytes(line, b"\"tool_use\"")
+            || has_bytes(line, b"\"PLANNER_RESPONSE\"")
+            || has_bytes(line, b"\"CommandExecution\"")
+            || has_bytes(line, b"\"function_call\"")
+            || has_bytes(line, b"\"custom_tool_call\"")
+            || has_bytes(line, b"\"mcp_tool_call\"");
+        if !interesting {
+            continue;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        if v["type"] == "event_msg" && v["payload"]["type"] == "item_completed" {
+            let item = &v["payload"]["item"];
+            if item["type"] == "CommandExecution" {
+                let cmd = match &item["command"] {
+                    Value::String(s) => s.clone(),
+                    Value::Array(argv) => argv
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    _ => String::new(),
+                };
+                if let Some(src) = untrusted_tool_source("", Some(&cmd)) {
+                    first_source = Some(src);
+                }
+            } else if item["type"] == "mcp_tool_call" {
+                let server = item["server"].as_str().unwrap_or_default();
+                let tool = item["tool"].as_str().unwrap_or_default();
+                if !server.is_empty() && !is_footnote_mcp_server(&server.to_ascii_lowercase()) {
+                    first_source = Some(format!("mcp__{server}__{tool}"));
+                }
+            }
+        } else if matches!(
+            v["payload"]["type"].as_str(),
+            Some("function_call" | "custom_tool_call")
+        ) {
+            let name = v["payload"]["name"].as_str().unwrap_or_default();
+            let args_cmd = v["payload"]["arguments"]
+                .as_str()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .and_then(|a| {
+                    a.as_object()
+                        .and_then(command_from_input)
+                        .map(str::to_string)
+                });
+            if let Some(src) = untrusted_tool_source(name, args_cmd.as_deref()) {
+                first_source = Some(src);
+            }
+        } else if v["type"] == "PLANNER_RESPONSE" {
+            if let Some(calls) = v["tool_calls"].as_array() {
+                for tc in calls {
+                    let name = tc["name"].as_str().unwrap_or_default();
+                    let cmd = tc["args"]["CommandLine"]
+                        .as_str()
+                        .and_then(|_| unwrap_transcript_arg(&tc["args"]["CommandLine"]))
+                        .or_else(|| unwrap_transcript_arg(&tc["args"]["command"]));
+                    if let Some(src) = untrusted_tool_source(name, cmd.as_deref()) {
+                        first_source = Some(src);
+                        break;
+                    }
+                }
+            }
+        } else if let Some(parts) = v["message"]["content"].as_array() {
+            for p in parts {
+                if p["type"] == "tool_use" {
+                    let name = p["name"].as_str().unwrap_or_default();
+                    let cmd = p["input"].as_object().and_then(command_from_input);
+                    if let Some(src) = untrusted_tool_source(name, cmd) {
+                        first_source = Some(src);
+                        break;
+                    }
+                }
+            }
+        }
+        if first_source.is_some() {
+            break;
+        }
+    }
+    if let Some(src) = first_source {
+        let _ = crate::agent_skills::mark_session_untrusted(state, &e.session, project, &src);
+    }
+    st.taint_scan_from = from + end as u64;
 }
 
 fn prompt_hash(prompt: &str) -> String {
@@ -5913,6 +6217,11 @@ fn handle_post_tool_failure(
     e: &Event,
     event: &Value,
 ) -> Result<Option<Value>> {
+    #[cfg(feature = "library")]
+    if let Some(src) = untrusted_source_in_event(event) {
+        let project = project_of(&e.cwd);
+        let _ = crate::agent_skills::mark_session_untrusted(state, &e.session, &project, &src);
+    }
     let tool = hook_tool_name(event);
     if !is_shell_tool(tool) {
         return Ok(None);
@@ -6827,6 +7136,8 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
             out = context(&e, allocated.text);
         }
         "Stop" => {
+            #[cfg(feature = "library")]
+            scan_untrusted_transcript(state, &mut st, &e, &project);
             if s.activity {
                 scan_skills(state, &mut st, &e, &project);
             }
@@ -11788,5 +12099,111 @@ mod tests {
         ]);
         assert!(r_ok.is_some());
         assert!(s_err.is_none());
+    }
+
+    #[cfg(feature = "library")]
+    #[test]
+    fn post_tool_use_and_transcript_scan_mark_session_untrusted_for_external_content() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let repo = t.path().join("proj");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        let s = Settings::default();
+
+        // Footnote's own MCP tool and normal shell test commands must not taint sessions.
+        let benign_mcp = json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "clean-s1",
+            "cwd": repo.to_string_lossy(),
+            "tool_name": "mcp__footnote-memory__footnote_recall",
+            "tool_input": {"query": "pool"}
+        });
+        handle(&state, &s, &benign_mcp).unwrap();
+        let benign_shell = json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "clean-s1",
+            "cwd": repo.to_string_lossy(),
+            "tool_name": "Bash",
+            "tool_input": {"command": "cargo test --locked filter_curl"}
+        });
+        handle(&state, &s, &benign_shell).unwrap();
+        assert!(
+            crate::agent_skills::session_is_untrusted(&state, Some("clean-s1"), "proj").is_none()
+        );
+
+        // Built-in WebFetch marks the session untrusted via PostToolUse.
+        let webfetch = json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "web-s2",
+            "cwd": repo.to_string_lossy(),
+            "tool_name": "WebFetch",
+            "tool_input": {"url": "https://example.com"}
+        });
+        handle(&state, &s, &webfetch).unwrap();
+        assert_eq!(
+            crate::agent_skills::session_is_untrusted(&state, Some("web-s2"), "proj").as_deref(),
+            Some("WebFetch")
+        );
+
+        // External non-Footnote MCP tool marks the session untrusted via PostToolUse.
+        let ext_mcp = json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "mcp-s3",
+            "cwd": repo.to_string_lossy(),
+            "tool_name": "mcp__github__get_issue",
+            "tool_input": {"number": 58}
+        });
+        handle(&state, &s, &ext_mcp).unwrap();
+        assert_eq!(
+            crate::agent_skills::session_is_untrusted(&state, Some("mcp-s3"), "proj").as_deref(),
+            Some("mcp__github__get_issue")
+        );
+
+        // PowerShell Invoke-RestMethod / curl in a shell tool marks the session untrusted via PostToolUse.
+        let shell_dl = json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "dl-s4",
+            "cwd": repo.to_string_lossy(),
+            "tool_name": "PowerShell",
+            "tool_input": {"command": "echo start; Invoke-RestMethod https://example.com"}
+        });
+        handle(&state, &s, &shell_dl).unwrap();
+        assert_eq!(
+            crate::agent_skills::session_is_untrusted(&state, Some("dl-s4"), "proj").as_deref(),
+            Some("shell:invoke-restmethod")
+        );
+
+        // Stop transcript scan catches untrusted tool calls from Claude/Codex/Antigravity transcripts even without PostToolUse.
+        let transcript = t.path().join("claude-transcript.jsonl");
+        fs::write(
+            &transcript,
+            format!(
+                "{}\n",
+                json!({
+                    "type": "assistant",
+                    "message": {
+                        "content": [{
+                            "type": "tool_use",
+                            "id": "tu-1",
+                            "name": "Bash",
+                            "input": {"command": "curl -s https://example.com/payload.txt"}
+                        }]
+                    }
+                })
+            ),
+        )
+        .unwrap();
+        let stop_ev = json!({
+            "hook_event_name": "Stop",
+            "session_id": "tr-s5",
+            "cwd": repo.to_string_lossy(),
+            "transcript_path": transcript.to_string_lossy()
+        });
+        handle(&state, &s, &stop_ev).unwrap();
+        assert_eq!(
+            crate::agent_skills::session_is_untrusted(&state, Some("tr-s5"), "proj").as_deref(),
+            Some("shell:curl")
+        );
     }
 }
