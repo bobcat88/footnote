@@ -15,6 +15,8 @@ use crate::hash;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
@@ -119,6 +121,18 @@ pub struct Audit {
     key: Option<Vec<u8>>,
     seq: u64,
     prev: String,
+    file: Option<File>,
+    known_len: Option<u64>,
+    #[cfg(unix)]
+    known_id: Option<(u64, u64)>,
+}
+
+struct UnlockGuard<'a>(&'a mut File);
+
+impl Drop for UnlockGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 impl Audit {
@@ -126,15 +140,15 @@ impl Audit {
     /// chain refuses to serve: an unaccountable session must not start.
     pub fn open(path: &Path, key: Option<Vec<u8>>) -> Result<Self> {
         crate::no_links(path)?;
-        let (seq, prev) = if path.exists() {
-            verify(path, key.as_deref()).with_context(|| {
+        let (seq, prev, verified_len) = if path.exists() {
+            verify_with_len(path, key.as_deref()).with_context(|| {
                 format!(
                     "audit log {} does not verify; refusing to serve",
                     path.display()
                 )
             })?
         } else {
-            (0, GENESIS.to_string())
+            (0, GENESIS.to_string(), 0)
         };
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -142,16 +156,28 @@ impl Audit {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("create audit directory {}", parent.display()))?;
         }
-        OpenOptions::new()
-            .create(true)
+        let file = OpenOptions::new()
+            .read(true)
             .append(true)
+            .create(true)
             .open(path)
             .with_context(|| format!("open audit log {}", path.display()))?;
+        let meta = file
+            .metadata()
+            .with_context(|| format!("stat audit log {}", path.display()))?;
+        let file_len = meta.len();
+        let known_len = (file_len == verified_len).then_some(file_len);
+        #[cfg(unix)]
+        let known_id = Some((meta.dev(), meta.ino()));
         Ok(Self {
             path: path.to_path_buf(),
             key,
             seq,
             prev,
+            file: Some(file),
+            known_len,
+            #[cfg(unix)]
+            known_id,
         })
     }
 
@@ -167,16 +193,52 @@ impl Audit {
         // Several processes share one log (an MCP server per agent session). Under an exclusive lock, continue from the line that is
         // really last, not from the one this process saw: otherwise two sessions both write the next number and the chain forks.
         crate::no_links(&self.path)?;
-        let mut file = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .create(true)
-            .open(&self.path)
-            .with_context(|| format!("append audit log {}", self.path.display()))?;
+        if self.file.is_some() {
+            let reusable = match std::fs::symlink_metadata(&self.path) {
+                #[cfg(unix)]
+                Ok(meta) => self.known_id == Some((meta.dev(), meta.ino())),
+                #[cfg(not(unix))]
+                Ok(_) => true,
+                Err(_) => false,
+            };
+            if !reusable {
+                self.file = None;
+                self.known_len = None;
+                #[cfg(unix)]
+                {
+                    self.known_id = None;
+                }
+            }
+        }
+        if self.file.is_none() {
+            let file = OpenOptions::new()
+                .read(true)
+                .append(true)
+                .create(true)
+                .open(&self.path)
+                .with_context(|| format!("append audit log {}", self.path.display()))?;
+            #[cfg(unix)]
+            {
+                let meta = file
+                    .metadata()
+                    .with_context(|| format!("stat audit log {}", self.path.display()))?;
+                self.known_id = Some((meta.dev(), meta.ino()));
+            }
+            self.known_len = None;
+            self.file = Some(file);
+        }
+        let file = self.file.as_mut().expect("cached audit file handle");
         file.lock()
             .with_context(|| format!("lock audit log {}", self.path.display()))?;
-        if let Some((seq, prev)) = last_entry(&mut file)? {
-            (self.seq, self.prev) = (seq, prev);
+        let locked = UnlockGuard(file);
+        let cur_len = locked.0.seek(SeekFrom::End(0))?;
+        if self.known_len != Some(cur_len) {
+            if let Some((seq, prev)) = last_entry(locked.0)? {
+                (self.seq, self.prev) = (seq, prev);
+            } else {
+                self.seq = 0;
+                self.prev = GENESIS.to_string();
+            }
         }
         let seq = self.seq + 1;
         let result_sha256 = hash(canonical(result).as_bytes());
@@ -202,11 +264,14 @@ impl Audit {
         let entry_hash = hash(format!("{}|{}", self.prev, canonical(&entry)).as_bytes());
         entry["hash"] = json!(entry_hash);
         let line = canonical(&entry);
-        file.write_all(format!("{line}\n").as_bytes())?;
-        file.flush()?; // the lock is released when `file` is dropped
+        let payload = format!("{line}\n");
+        self.known_len = None;
+        locked.0.write_all(payload.as_bytes())?;
+        locked.0.flush()?;
 
         self.seq = seq;
         self.prev = entry_hash;
+        self.known_len = Some(cur_len + payload.len() as u64);
         Ok(Appended {
             seq,
             result_sha256,
@@ -259,6 +324,11 @@ fn last_entry(file: &mut File) -> Result<Option<(u64, String)>> {
 
 /// Recompute the chain. Returns `(entry_count, last_hash)` or the first break.
 pub fn verify(path: &Path, key: Option<&[u8]>) -> Result<(u64, String)> {
+    let (count, prev, _) = verify_with_len(path, key)?;
+    Ok((count, prev))
+}
+
+fn verify_with_len(path: &Path, key: Option<&[u8]>) -> Result<(u64, String, u64)> {
     let file = File::open(path).with_context(|| format!("open audit log {}", path.display()))?;
     // Appends hold an exclusive lock; on Windows that lock is mandatory, so reading during another session's append failed and a
     // server starting at that moment refused to serve (#167). A shared lock waits for the append to finish, then reads whole lines.
@@ -266,7 +336,8 @@ pub fn verify(path: &Path, key: Option<&[u8]>) -> Result<(u64, String)> {
         .with_context(|| format!("lock audit log {}", path.display()))?;
     let mut prev = GENESIS.to_string();
     let mut count = 0_u64;
-    for (index, line) in BufReader::new(file).lines().enumerate() {
+    let mut reader = BufReader::new(file);
+    for (index, line) in reader.by_ref().lines().enumerate() {
         let number = index + 1;
         let line = line.with_context(|| format!("read audit line {number}"))?;
         if line.trim().is_empty() {
@@ -305,7 +376,8 @@ pub fn verify(path: &Path, key: Option<&[u8]>) -> Result<(u64, String)> {
         prev = declared;
         count += 1;
     }
-    Ok((count, prev))
+    let len = reader.into_inner().seek(SeekFrom::End(0))?;
+    Ok((count, prev, len))
 }
 
 #[cfg(test)]
@@ -547,5 +619,106 @@ mod tests {
         std::fs::write(&blanks, b" \n\r\n\t\n").unwrap();
         let mut f = File::open(&blanks).unwrap();
         assert!(last_entry(&mut f).unwrap().is_none());
+    }
+
+    #[test]
+    fn two_handles_interleaved_appends_stay_verified() {
+        let (_t, root) = clean_tempdir();
+        let plain_path = root.join("plain.jsonl");
+        let mut a1 = Audit::open(&plain_path, None).unwrap();
+        let mut a2 = Audit::open(&plain_path, None).unwrap();
+
+        let e1 = a1
+            .append("s1", "t1", &json!({"n": 1}), true, &json!({"ok": 1}), 1)
+            .unwrap();
+        let e2 = a2
+            .append("s2", "t2", &json!({"n": 2}), true, &json!({"ok": 2}), 2)
+            .unwrap();
+        let e3 = a1
+            .append("s1", "t3", &json!({"n": 3}), false, &json!({"err": 3}), 3)
+            .unwrap();
+        let e4 = a2
+            .append("s2", "t4", &json!({"n": 4}), true, &json!({"ok": 4}), 4)
+            .unwrap();
+        assert_eq!([e1.seq, e2.seq, e3.seq, e4.seq], [1, 2, 3, 4]);
+        let (count, head) = verify(&plain_path, None).unwrap();
+        assert_eq!(count, 4);
+        assert_eq!(head, a2.prev);
+
+        // Interleaved appends with MAC key, including external append while handle is still on len 0.
+        let mac_path = root.join("mac.jsonl");
+        let key = vec![0x4b; 32];
+        let mut b1 = Audit::open(&mac_path, Some(key.clone())).unwrap();
+        let mut b2 = Audit::open(&mac_path, Some(key.clone())).unwrap();
+        for round in 0..3_u64 {
+            let first = b2
+                .append(
+                    "sb",
+                    "tool_b",
+                    &json!({"r": round}),
+                    true,
+                    &json!({"step": "b"}),
+                    1,
+                )
+                .unwrap();
+            let second = b1
+                .append(
+                    "sa",
+                    "tool_a",
+                    &json!({"r": round}),
+                    true,
+                    &json!({"step": "a"}),
+                    1,
+                )
+                .unwrap();
+            assert_eq!(first.seq, round * 2 + 1);
+            assert_eq!(second.seq, round * 2 + 2);
+            assert!(first.mac.is_some() && second.mac.is_some());
+        }
+        let (count, head) = verify(&mac_path, Some(&key)).unwrap();
+        assert_eq!(count, 6);
+        assert_eq!(head, b1.prev);
+    }
+
+    #[test]
+    fn cached_append_releases_lock_between_calls_and_verifies() {
+        let (_t, root) = clean_tempdir();
+        let path = root.join("cached.jsonl");
+        let key = vec![0x7c; 32];
+        let mut audit = Audit::open(&path, Some(key.clone())).unwrap();
+        assert_eq!(audit.known_len, Some(0));
+
+        // Consecutive appends must release the exclusive OS lock so `verify` (`lock_shared`) succeeds between them,
+        // and must keep tracking exact file length past 64 KiB without re-seeking.
+        let payload = "x".repeat(16_384);
+        for expected_seq in 1..=6_u64 {
+            let res = audit
+                .append(
+                    "s1",
+                    &payload,
+                    &json!({"i": expected_seq}),
+                    true,
+                    &json!({"ok": expected_seq}),
+                    1,
+                )
+                .unwrap();
+            assert_eq!(res.seq, expected_seq);
+            let disk_len = std::fs::metadata(&path).unwrap().len();
+            assert_eq!(audit.known_len, Some(disk_len));
+            let (count, head) = verify(&path, Some(&key)).unwrap();
+            assert_eq!(count, expected_seq);
+            assert_eq!(head, audit.prev);
+        }
+        assert!(std::fs::metadata(&path).unwrap().len() > 65_536);
+
+        // External file removal resets cached handle + length and starts a clean fresh chain.
+        std::fs::remove_file(&path).unwrap();
+        let reset = audit
+            .append("s1", "reopened", &json!({}), true, &json!({}), 1)
+            .unwrap();
+        assert_eq!(reset.seq, 1);
+        let (count, head) = verify(&path, Some(&key)).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(head, audit.prev);
     }
 }

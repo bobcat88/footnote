@@ -56,9 +56,18 @@ const UNTRUSTED: &str =
 /// Shared, thread-safe state for one server: the corpus, the audit chain and the
 /// daemon token. The audit log has a single writer (behind the mutex) so the hash
 /// chain stays linear even when several agents are connected at once.
+enum AuditSlot {
+    Disabled,
+    Open(crate::audit::Audit),
+    Lazy {
+        path: PathBuf,
+        mac_key: Option<PathBuf>,
+    },
+}
+
 pub struct Shared {
     pub db: std::path::PathBuf,
-    pub audit: std::sync::Mutex<Option<crate::audit::Audit>>,
+    audit: std::sync::Mutex<AuditSlot>,
     pub token: Option<String>,
 }
 
@@ -66,9 +75,48 @@ impl Shared {
     pub fn new(db: &Path, audit: Option<crate::audit::Audit>, token: Option<String>) -> Self {
         Self {
             db: db.to_path_buf(),
-            audit: std::sync::Mutex::new(audit),
+            audit: std::sync::Mutex::new(audit.map_or(AuditSlot::Disabled, AuditSlot::Open)),
             token,
         }
+    }
+
+    pub fn new_lazy_audit(
+        db: &Path,
+        audit_path: Option<PathBuf>,
+        mac_key: Option<PathBuf>,
+    ) -> Self {
+        let slot = match audit_path {
+            Some(path) => AuditSlot::Lazy { path, mac_key },
+            None => AuditSlot::Disabled,
+        };
+        Self {
+            db: db.to_path_buf(),
+            audit: std::sync::Mutex::new(slot),
+            token: None,
+        }
+    }
+
+    fn resolve_audit_slot(slot: &mut AuditSlot) -> Result<Option<&mut crate::audit::Audit>> {
+        if let AuditSlot::Lazy { path, mac_key } = slot {
+            match open_audit(Some(path), mac_key.as_deref())? {
+                Some(audit) => *slot = AuditSlot::Open(audit),
+                None => *slot = AuditSlot::Disabled,
+            }
+        }
+        Ok(match slot {
+            AuditSlot::Open(audit) => Some(audit),
+            AuditSlot::Disabled => None,
+            AuditSlot::Lazy { .. } => unreachable!("lazy audit slot resolved above"),
+        })
+    }
+
+    pub(crate) fn ensure_audit_open(&self) -> Result<()> {
+        let mut guard = match self.audit.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        Self::resolve_audit_slot(&mut guard)?;
+        Ok(())
     }
 }
 
@@ -213,6 +261,7 @@ pub fn session_loop<R: BufRead, W: Write>(
     } else {
         local_session_meta()
     };
+    shared.ensure_audit_open()?;
     let session = crate::audit::session_id();
     let mut buf = Vec::new();
     loop {
@@ -492,8 +541,15 @@ fn audited(
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    let Some(audit) = guard.as_mut() else {
-        return result;
+    let audit = match Shared::resolve_audit_slot(&mut guard) {
+        Ok(Some(audit)) => audit,
+        Ok(None) => return result,
+        Err(e) => {
+            return tool_envelope(
+                format!("internal error: audit write failed, result withheld ({e:#})"),
+                true,
+            );
+        }
     };
     let ok = !result
         .get("isError")
@@ -4045,5 +4101,98 @@ mod tests {
         }))
         .unwrap();
         assert!(scripts.contains("touches scripts"), "{scripts}");
+    }
+
+    #[test]
+    fn lazy_audit_skips_verify_on_construction_and_fails_closed_on_session_start() {
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("corpus.db");
+        drop(crate::app::open(&db, true).unwrap());
+        let audit_path = t.path().join("audit.jsonl");
+        std::fs::write(
+            &audit_path,
+            "{\"seq\":1,\"prev\":\"bad\",\"hash\":\"tampered\"}\n",
+        )
+        .unwrap();
+
+        // Construction does not read or verify the existing audit log.
+        let shared = Shared::new_lazy_audit(&db, Some(audit_path.clone()), None);
+        assert!(matches!(
+            *shared.audit.lock().unwrap(),
+            AuditSlot::Lazy { .. }
+        ));
+
+        // Serving in-process fails closed on tampered log before answering any JSON-RPC request.
+        let reqs = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n";
+        let mut reader = BufReader::new(std::io::Cursor::new(reqs.as_bytes()));
+        let mut out = Vec::new();
+        let err = session_loop(&mut reader, &mut out, &shared, false)
+            .expect_err("tampered audit log must fail closed on session start");
+        assert!(
+            format!("{err:#}").contains("does not verify"),
+            "unexpected error: {err:#}"
+        );
+        assert!(out.is_empty(), "server must not emit replies on failure");
+        assert!(
+            matches!(*shared.audit.lock().unwrap(), AuditSlot::Lazy { .. }),
+            "failed open must not disable lazy audit slot"
+        );
+
+        // Even calling `audited` directly while lazy fails closed and withholds the result.
+        let withheld = audited(
+            &shared,
+            "s1",
+            "footnote_info",
+            &json!({}),
+            tool_envelope("secret".into(), false),
+            std::time::Duration::from_millis(1),
+        );
+        assert_eq!(withheld["isError"], true);
+        let msg = withheld["content"][0]["text"].as_str().unwrap_or("");
+        assert!(msg.contains("audit write failed, result withheld"), "{msg}");
+    }
+
+    #[test]
+    fn lazy_audit_verifies_and_appends_when_serving_in_process() {
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("corpus.db");
+        drop(crate::app::open(&db, true).unwrap());
+        let key_path = t.path().join("audit.key");
+        std::fs::write(&key_path, "ab".repeat(32)).unwrap();
+        let key = crate::audit::load_key(&key_path).unwrap();
+        let audit_path = t.path().join("audit.jsonl");
+
+        let mut seed = crate::audit::Audit::open(&audit_path, Some(key.clone())).unwrap();
+        seed.append("seed", "init", &json!({}), true, &json!({"seed": true}), 1)
+            .unwrap();
+        drop(seed);
+
+        let shared = Shared::new_lazy_audit(&db, Some(audit_path.clone()), Some(key_path));
+        assert!(matches!(
+            *shared.audit.lock().unwrap(),
+            AuditSlot::Lazy { .. }
+        ));
+
+        let reqs = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"footnote_info\",\"arguments\":{\"op\":\"health\"}}}\n"
+        );
+        let mut reader = BufReader::new(std::io::Cursor::new(reqs.as_bytes()));
+        let mut out = Vec::new();
+        session_loop(&mut reader, &mut out, &shared, false).unwrap();
+        assert!(matches!(*shared.audit.lock().unwrap(), AuditSlot::Open(_)));
+
+        let lines: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        let meta = &lines[1]["result"]["_meta"]["footnote"];
+        assert_eq!(meta["seq"], 2);
+        assert!(meta["mac"].as_str().is_some_and(|m| !m.is_empty()));
+
+        let (count, _) = crate::audit::verify(&audit_path, Some(&key)).unwrap();
+        assert_eq!(count, 2);
     }
 }

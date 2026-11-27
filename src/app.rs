@@ -1355,11 +1355,7 @@ fn execute(cli: Cli) -> Result<Value> {
         Action::Mcp => {
             let db = require_db(&cli.db)?;
             let (audit_path, key_path) = managed_audit(false, &None, &None)?;
-            let shared = crate::mcp::Shared::new(
-                db,
-                crate::mcp::open_audit(audit_path.as_deref(), key_path.as_deref())?,
-                None,
-            );
+            let shared = crate::mcp::Shared::new_lazy_audit(db, audit_path, key_path);
             crate::daemon::proxy(&shared)?;
             return Ok(Value::Null);
         }
