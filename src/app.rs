@@ -93,10 +93,10 @@ const DEFAULT_MAX_FILES: usize = 250_000;
 #[cfg(feature = "library")]
 const DEFAULT_MAX_MIB: u64 = 4096;
 #[cfg(all(feature = "encryption", windows))]
-const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, jobs, personal\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory-tag, memory-rescope, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-map, code-io, code, code-unresolved, code-impact (impact), frame, stack, pack, grep\n  Lean & Usage:         run, output, gain, usage\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
+const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, jobs, personal\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory-tag, memory-rescope, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-map, code-io, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep\n  Lean & Usage:         run, output, gain, usage\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
 
 #[cfg(not(all(feature = "encryption", windows)))]
-const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, jobs\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory-tag, memory-rescope, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-map, code-io, code, code-unresolved, code-impact (impact), frame, stack, pack, grep\n  Lean & Usage:         run, output, gain, usage\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
+const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, jobs\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory-tag, memory-rescope, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-map, code-io, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep\n  Lean & Usage:         run, output, gain, usage\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
 
 #[derive(Parser)]
 #[command(
@@ -811,6 +811,43 @@ enum Action {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
+    /// Plan or apply an atomic, conflict-checked workspace refactor.
+    ///
+    /// Footnote Code: plan a symbol rename (`--rename`), module/file move (`--move`), or dissolve (`--dissolve`)
+    /// with `--to <NEW>`, verifying collisions, visibility, import cycles, path containment, and live SHA-256
+    /// preconditions. Planning is read-only unless `--apply` is explicitly passed. Pass `--plan <FILE|->` to
+    /// preview or apply a saved JSON plan, or `--out <FILE>` to save a plan without modifying source files.
+    #[cfg(feature = "code")]
+    #[command(display_order = 78)]
+    CodeRefactor {
+        /// Symbol to rename (e.g. `helper` or `src/util.rs::helper`).
+        #[arg(long, conflicts_with_all = ["move_from", "dissolve", "plan"])]
+        rename: Option<String>,
+        /// Repo-relative source file/module to move cleanly (`--to <DEST>`).
+        #[arg(long = "move", value_name = "FROM", conflicts_with_all = ["rename", "dissolve", "plan"])]
+        move_from: Option<String>,
+        /// Repo-relative source file/module to dissolve into an existing file (`--to <DEST>`).
+        #[arg(long, value_name = "FROM", conflicts_with_all = ["rename", "move_from", "plan"])]
+        dissolve: Option<String>,
+        /// New symbol identifier (`--rename`) or destination path (`--move` / `--dissolve`).
+        #[arg(long, conflicts_with = "plan")]
+        to: Option<String>,
+        /// Saved JSON refactor plan path (`-` reads stdin).
+        #[arg(long, value_name = "FILE")]
+        plan: Option<PathBuf>,
+        /// Write planned JSON output to a file without applying edits unless `--apply` is set.
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+        /// Project folder (defaults to plan root for `--plan`, else `.`).
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Apply edits atomically after checking conflicts and SHA-256 preconditions.
+        #[arg(long, conflicts_with = "dry_run")]
+        apply: bool,
+        /// Force read-only preview without modifying workspace files.
+        #[arg(long = "dry-run", conflicts_with = "apply")]
+        dry_run: bool,
+    },
     /// Search files with native ripgrep, symbol-annotated via Footnote Code.
     ///
     /// Fast native ripgrep-engine search (.gitignore-aware, symbol-annotated via Footnote Code, bounded output).
@@ -1517,6 +1554,29 @@ fn execute(cli: Cli) -> Result<Value> {
                 CodeView::Full
             };
             return code_lookup(root, name, *limit, view);
+        }
+        #[cfg(feature = "code")]
+        Action::CodeRefactor {
+            rename,
+            move_from,
+            dissolve,
+            to,
+            plan,
+            out,
+            root,
+            apply,
+            dry_run: _,
+        } => {
+            return code_refactor(
+                rename.as_deref(),
+                move_from.as_deref(),
+                dissolve.as_deref(),
+                to.as_deref(),
+                plan.as_deref(),
+                out.as_deref(),
+                root.as_deref(),
+                *apply,
+            );
         }
         Action::Status => return crate::status::status(),
         #[cfg(feature = "library")]
@@ -2300,6 +2360,7 @@ fn execute(cli: Cli) -> Result<Value> {
         | Action::CodeMap { .. }
         | Action::CodeIo { .. }
         | Action::CodeImpact { .. }
+        | Action::CodeRefactor { .. }
         | Action::CodeUnresolved { .. }
         | Action::Stack { .. }
         | Action::Frame { .. } => {
@@ -2623,6 +2684,84 @@ pub(crate) fn code_db(root: &Path) -> Result<PathBuf> {
     code_db_in(&crate::state::state_dir()?, root)
 }
 
+#[cfg(feature = "code")]
+#[allow(clippy::too_many_arguments)]
+fn code_refactor(
+    rename: Option<&str>,
+    move_from: Option<&str>,
+    dissolve: Option<&str>,
+    to: Option<&str>,
+    plan_path: Option<&Path>,
+    out_path: Option<&Path>,
+    root_opt: Option<&Path>,
+    apply: bool,
+) -> Result<Value> {
+    use anyhow::Context as _;
+    use footnote_code::{RefactorKind, RefactorPlan, apply_plan, plan_refactor};
+    use std::io::Read as _;
+
+    let (abs_root, plan) = if let Some(p) = plan_path {
+        let raw = if p == Path::new("-") {
+            let mut s = String::new();
+            std::io::stdin()
+                .read_to_string(&mut s)
+                .context("failed to read JSON refactor plan from stdin")?;
+            s
+        } else {
+            footnote_core::no_links(p)
+                .with_context(|| format!("refusing symlink/reparse point `{}`", p.display()))?;
+            std::fs::read_to_string(p)
+                .with_context(|| format!("failed to read refactor plan `{}`", p.display()))?
+        };
+        let parsed_val: Value =
+            serde_json::from_str(&raw).context("refactor plan must be valid JSON")?;
+        let plan = RefactorPlan::from_json(&parsed_val)?;
+        let root_ref = match root_opt {
+            Some(r) => r,
+            None if !plan.root.is_empty() => Path::new(&plan.root),
+            None => Path::new("."),
+        };
+        (canonical(root_ref)?, plan)
+    } else {
+        let (kind, target) = match (rename, move_from, dissolve) {
+            (Some(sym), None, None) => (RefactorKind::Rename, sym),
+            (None, Some(src), None) => (RefactorKind::Move, src),
+            (None, None, Some(src)) => (RefactorKind::Dissolve, src),
+            _ => bail!("specify one of --rename, --move, --dissolve, or --plan"),
+        };
+        let to = to.ok_or_else(|| {
+            anyhow::anyhow!("`--to` is required with --rename, --move, or --dissolve")
+        })?;
+        let abs_root = canonical(root_opt.unwrap_or_else(|| Path::new(".")))?;
+        let db = code_db(&abs_root).ok().filter(|p| p.is_file());
+        let plan = plan_refactor(db.as_deref(), &abs_root, kind, target, to)?;
+        (abs_root, plan)
+    };
+
+    if let Some(out) = out_path {
+        if let Some(parent) = out.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            footnote_core::no_links(parent).ok();
+            std::fs::create_dir_all(parent)?;
+        }
+        if out.exists() {
+            footnote_core::no_links(out)
+                .with_context(|| format!("refusing symlink/reparse point `{}`", out.display()))?;
+        }
+        let body = serde_json::to_string_pretty(&plan.to_json())?;
+        std::fs::write(out, body)
+            .with_context(|| format!("failed to write refactor plan `{}`", out.display()))?;
+    }
+
+    if apply {
+        let db = code_db(&abs_root).ok().filter(|p| p.is_file());
+        let report = apply_plan(&abs_root, db.as_deref(), &plan)?;
+        return Ok(report.to_json());
+    }
+    Ok(plan.to_json())
+}
+
 /// Step name of a command in the metrics file.
 fn action_name(a: &Action) -> &'static str {
     match a {
@@ -2673,6 +2812,8 @@ fn action_name(a: &Action) -> &'static str {
         Action::Code { .. } => "code",
         #[cfg(feature = "code")]
         Action::CodeImpact { .. } => "code-impact",
+        #[cfg(feature = "code")]
+        Action::CodeRefactor { .. } => "code-refactor",
         #[cfg(feature = "code")]
         Action::CodeUnresolved { .. } => "code-unresolved",
         #[cfg(feature = "code")]

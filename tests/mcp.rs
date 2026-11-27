@@ -2602,3 +2602,127 @@ fn concurrent_mcp_writers_preserve_both_deliveries_with_session_file() {
         "both concurrent MCP session-file deliveries must be preserved: {batch:?}"
     );
 }
+
+#[cfg(feature = "code")]
+#[test]
+fn footnote_code_refactor_over_mcp_is_read_only_and_detects_conflicts() {
+    let t = tmp();
+    let state = t.path().join("state");
+    let repo = t.path().join("repo");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"mcp_ref\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    let orig_util = "pub fn helper() -> u32 { 10 }\n";
+    let orig_lib = "pub mod util;\nuse crate::util::helper;\npub fn run() -> u32 { helper() }\n";
+    fs::write(repo.join("src/util.rs"), orig_util).unwrap();
+    fs::write(repo.join("src/lib.rs"), orig_lib).unwrap();
+
+    Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .args(["code-index"])
+        .arg(&repo)
+        .assert()
+        .success();
+
+    let db = state.join("memory.db");
+    let root_str = repo.to_string_lossy().into_owned();
+    let calls = [
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": "footnote_code",
+                "arguments": {"op": "refactor", "target": "helper", "to": "compute", "root": root_str}
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "footnote_code",
+                "arguments": {"op": "refactor", "kind": "move", "target": "src/util.rs", "to": "src/calc.rs", "root": root_str}
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {
+                "name": "footnote_code",
+                "arguments": {"op": "refactor", "target": "move:src/util.rs", "to": "../escape.rs", "root": root_str}
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {
+                "name": "footnote_code",
+                "arguments": {"op": "refactor", "target": "helper", "to": "compute", "root": root_str, "apply": true}
+            }
+        }),
+    ];
+    let stdin: String = calls.iter().map(|c| format!("{c}\n")).collect();
+    let out = cmd(&db)
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .args(["serve", "--mcp"])
+        .write_stdin(stdin)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let replies = responses(&String::from_utf8(out).unwrap());
+    assert_eq!(replies.len(), 4);
+
+    // 1. Valid rename plan.
+    assert_eq!(
+        replies[0]["result"]["isError"],
+        json!(false),
+        "{}",
+        replies[0]
+    );
+    let rename_plan: Value = serde_json::from_str(&text(&replies[0]["result"])).unwrap();
+    assert_eq!(rename_plan["version"], 1);
+    assert_eq!(rename_plan["kind"], "rename");
+    assert_eq!(rename_plan["safe"], true);
+    assert!(rename_plan["files"].as_array().unwrap().len() >= 2);
+
+    // 2. Valid move plan.
+    assert_eq!(
+        replies[1]["result"]["isError"],
+        json!(false),
+        "{}",
+        replies[1]
+    );
+    let move_plan: Value = serde_json::from_str(&text(&replies[1]["result"])).unwrap();
+    assert_eq!(move_plan["kind"], "move");
+    assert_eq!(move_plan["safe"], true);
+
+    // 3. Traversal conflict surfaces structured conflict without failing transport.
+    assert_eq!(
+        replies[2]["result"]["isError"],
+        json!(false),
+        "{}",
+        replies[2]
+    );
+    let esc_plan: Value = serde_json::from_str(&text(&replies[2]["result"])).unwrap();
+    assert_eq!(esc_plan["safe"], false);
+    assert_eq!(esc_plan["conflicts"][0]["kind"], "path_outside_root");
+
+    // 4. Passing unknown `apply` flag over MCP MUST be rejected by schema enforcement.
+    assert_eq!(
+        replies[3]["result"]["isError"],
+        json!(true),
+        "{}",
+        replies[3]
+    );
+
+    // Source files on disk remain completely untouched (100% read-only MCP).
+    assert_eq!(
+        fs::read_to_string(repo.join("src/util.rs")).unwrap(),
+        orig_util
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("src/lib.rs")).unwrap(),
+        orig_lib
+    );
+}
