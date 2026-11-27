@@ -21,6 +21,7 @@ mod fix_capture;
 #[cfg(feature = "code")]
 mod frame;
 mod gguf;
+mod git_query;
 mod gpu;
 mod grep;
 mod hardware;

@@ -459,6 +459,48 @@ fn normalize_rel_file(abs_root: &Path, input: &Path) -> Option<String> {
     Some(norm.to_string())
 }
 
+/// Status for a pack's exact checkout root, with the same Git context for both commands.
+fn checkout_git_status(root: &Path) -> Option<String> {
+    use crate::git_query::{GIT_TIMEOUT, has_untrusted_filter, run_git_command};
+
+    let run = |args: &[&str]| {
+        let mut command = footnote_core::git_command(root).ok()?;
+        command.args(["--git-dir=.git", "--work-tree=."]);
+        for key in [
+            "GIT_DIR",
+            "GIT_COMMON_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_CONFIG",
+        ] {
+            command.env_remove(key);
+        }
+        run_git_command(command, args, GIT_TIMEOUT)
+    };
+    #[cfg(feature = "memory")]
+    let needs_config_query = {
+        use crate::hook::{RepoCheck, check_repo};
+        match root.to_str().map_or(RepoCheck::AskGit, check_repo) {
+            RepoCheck::Absent
+            | RepoCheck::Trusted {
+                has_repo_filter: true,
+            } => return None,
+            RepoCheck::Trusted {
+                has_repo_filter: false,
+            } => false,
+            RepoCheck::AskGit => true,
+        }
+    };
+    #[cfg(not(feature = "memory"))]
+    let needs_config_query = true;
+    if needs_config_query && has_untrusted_filter(run) {
+        return None;
+    }
+    run(&["status", "--porcelain", "--ignore-submodules=all"])
+        .filter(|(code, _)| *code == Some(0))
+        .map(|(_, out)| out)
+}
+
 fn git_touched_files(abs_root: &Path) -> Vec<String> {
     // Only inspect git status when `abs_root` itself is a git checkout/worktree,
     // so temporary directories inside a parent repo never leak outer repo files.
@@ -466,7 +508,7 @@ fn git_touched_files(abs_root: &Path) -> Vec<String> {
     if !git_dir.exists() || footnote_core::no_links(&git_dir).is_err() {
         return Vec::new();
     }
-    let Some(status) = crate::hook::checkout_git_status(abs_root) else {
+    let Some(status) = checkout_git_status(abs_root) else {
         return Vec::new();
     };
     let mut files = BTreeSet::new();
