@@ -175,6 +175,11 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.code === "Space") {
+        e.preventDefault();
+        showPalette().catch(() => {});
+        return;
+      }
       if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
       const k = e.key.toLowerCase();
       if (k === "b") {

@@ -31,7 +31,7 @@ static PENDING_REVEALS: Mutex<Option<HashMap<String, PendingReveal>>> = Mutex::n
 const QUICK_PALETTE_SHORTCUT: &str = "Ctrl+Shift+Space";
 const PALETTE_WIDTH: f64 = 640.0;
 const PALETTE_HEIGHT: f64 = 460.0;
-const PALETTE_BLUR_GRACE: Duration = Duration::from_millis(350);
+const PALETTE_BLUR_GRACE: Duration = Duration::from_millis(500);
 const READY_FALLBACK_TIMEOUT: Duration = Duration::from_millis(280);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1548,6 +1548,15 @@ fn should_dismiss_palette_on_blur(shown_at: Option<Instant>, now: Instant) -> bo
     shown_at.is_none_or(|t| now.saturating_duration_since(t) >= PALETTE_BLUR_GRACE)
 }
 
+fn should_dismiss_palette_event(
+    is_visible: bool,
+    has_pending_reveal: bool,
+    shown_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    is_visible && !has_pending_reveal && should_dismiss_palette_on_blur(shown_at, now)
+}
+
 fn position_palette(window: &tauri::WebviewWindow) {
     let cursor = cursor_position();
     let monitor = cursor
@@ -1664,7 +1673,15 @@ fn mini_outer_size(window: &tauri::WebviewWindow) -> Option<(u32, u32)> {
         .map(|s| (s.width, s.height))
 }
 
-fn destroy_window(app: &tauri::AppHandle, label: &str) {
+fn has_pending_reveal(label: &str) -> bool {
+    PENDING_REVEALS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .is_some_and(|map| map.contains_key(label))
+}
+
+fn clear_pending_reveal(label: &str) {
     if let Some(map) = PENDING_REVEALS
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -1672,6 +1689,10 @@ fn destroy_window(app: &tauri::AppHandle, label: &str) {
     {
         map.remove(label);
     }
+}
+
+fn destroy_window(app: &tauri::AppHandle, label: &str) {
+    clear_pending_reveal(label);
     if let Some(w) = app.get_webview_window(label) {
         let _ = w.destroy();
     }
@@ -1826,16 +1847,37 @@ fn show_mini_at(app: &tauri::AppHandle, anchor: Option<(i32, i32)>) {
     }
 }
 
+fn finish_palette_show(
+    app: &tauri::AppHandle,
+    w: &tauri::WebviewWindow,
+    size_before: Option<(u32, u32)>,
+) {
+    clear_pending_reveal("palette");
+    *PALETTE_SHOWN_AT.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+    let _ = w.show();
+    #[cfg(windows)]
+    if let (Ok(size), Ok(scale)) = (w.outer_size(), w.scale_factor()) {
+        round_mini(&w.as_ref().window(), size, scale);
+    }
+    if should_redock_after_show(size_before, mini_outer_size(w)) {
+        position_palette(w);
+    }
+    let _ = w.set_focus();
+    *PALETTE_SHOWN_AT.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+    destroy_window(app, "mini");
+}
+
 fn show_palette_at(app: &tauri::AppHandle) {
     if let Some(w) = app.get_webview_window("palette") {
         let _ = w.unminimize();
         position_palette(&w);
-        *PALETTE_SHOWN_AT.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
-        let _ = w.show();
-        let _ = w.set_focus();
-        destroy_window(app, "mini");
+        let size_before = mini_outer_size(&w);
+        finish_palette_show(app, &w, size_before);
         return;
     }
+    // Stamp before building so an init-time blur event never dismisses the Quick Palette, and show synchronously to
+    // preserve Windows foreground activation granted to WM_HOTKEY / tray menu clicks (#250).
+    *PALETTE_SHOWN_AT.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
     *REOPEN_START.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
     if let Ok(w) = WebviewWindowBuilder::new(app, "palette", WebviewUrl::App("index.html".into()))
         .initialization_script("window.location.hash = \"#/palette\";")
@@ -1849,13 +1891,9 @@ fn show_palette_at(app: &tauri::AppHandle) {
         .skip_taskbar(true)
         .build()
     {
-        #[cfg(windows)]
-        if let (Ok(size), Ok(scale)) = (w.outer_size(), w.scale_factor()) {
-            round_mini(&w.as_ref().window(), size, scale);
-        }
         position_palette(&w);
-        schedule_reveal_fallback(app, "palette", None);
-        destroy_window(app, "mini");
+        let size_before = mini_outer_size(&w);
+        finish_palette_show(app, &w, size_before);
     }
 }
 
@@ -1891,7 +1929,8 @@ fn show_main(app: tauri::AppHandle, route: Option<String>) {
 
 #[tauri::command(async)]
 fn show_palette(app: tauri::AppHandle) {
-    show_palette_at(&app);
+    let app_copy = app.clone();
+    let _ = app.run_on_main_thread(move || show_palette_at(&app_copy));
 }
 
 #[tauri::command(async)]
@@ -1927,6 +1966,9 @@ fn round_mini(window: &tauri::Window, size: tauri::PhysicalSize<u32>, scale: f64
     const DWMWA_BORDER_COLOR: u32 = 34;
     const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
     let Ok(hwnd) = window.hwnd() else { return };
+    if size.width == 0 || size.height == 0 {
+        return;
+    }
     let hwnd = hwnd.0 as isize;
     let diameter = (2.0 * 18.0 * scale).round() as i32; // --r-card in styles.css
     // SAFETY: HWND belongs to this live window. The region is transferred to Windows only on success.
@@ -2085,7 +2127,9 @@ fn main() {
             }
             tauri::WindowEvent::Focused(false) if window.label() == "palette" => {
                 let shown = *PALETTE_SHOWN_AT.lock().unwrap_or_else(|p| p.into_inner());
-                if should_dismiss_palette_on_blur(shown, Instant::now()) {
+                let visible = window.is_visible().unwrap_or(false);
+                let pending = has_pending_reveal("palette");
+                if should_dismiss_palette_event(visible, pending, shown, Instant::now()) {
                     let app = window.app_handle().clone();
                     let _ = window
                         .app_handle()
@@ -2109,14 +2153,14 @@ fn main() {
 mod tests {
     use super::{
         BoxRect, CREATE_NO_WINDOW, INSTALLER_ARGS, INSTALLER_PATH_ENV, LAUNCHER_PATH_ENV,
-        READY_FALLBACK_TIMEOUT, allowed, allowed_browse_file, build_installer_command_spec,
-        build_remember_payload, dock_position, engine, hotkey_error_message,
-        main_route_init_script, normalize_windows_outside_target, palette_position,
-        prepare_installer_command_spec, receipt_url, register_pending_reveal_in,
+        PALETTE_BLUR_GRACE, READY_FALLBACK_TIMEOUT, allowed, allowed_browse_file,
+        build_installer_command_spec, build_remember_payload, dock_position, engine,
+        hotkey_error_message, main_route_init_script, normalize_windows_outside_target,
+        palette_position, prepare_installer_command_spec, receipt_url, register_pending_reveal_in,
         remember_memory_with, resolve_engine_path, resolve_memory_settings_from,
         resolve_reopen_route, resolve_windows_folder_target, sanitize_route,
-        should_dismiss_palette_on_blur, should_prevent_exit, should_redock_after_show,
-        take_pending_reveal_in, tray_only, utc_date_from_secs,
+        should_dismiss_palette_event, should_dismiss_palette_on_blur, should_prevent_exit,
+        should_redock_after_show, take_pending_reveal_in, tray_only, utc_date_from_secs,
     };
     use std::time::{Duration, Instant};
 
@@ -2560,9 +2604,13 @@ mod tests {
 
         let now = Instant::now();
         assert!(!should_dismiss_palette_on_blur(Some(now), now));
-        assert!(should_dismiss_palette_on_blur(
+        assert!(!should_dismiss_palette_on_blur(
             Some(now),
             now + Duration::from_millis(400)
+        ));
+        assert!(should_dismiss_palette_on_blur(
+            Some(now),
+            now + Duration::from_millis(550)
         ));
         assert!(should_dismiss_palette_on_blur(None, now));
         assert!(hotkey_error_message(1409).contains("already used"));
@@ -3109,6 +3157,36 @@ mod tests {
         assert!(should_redock_after_show(Some((380, 248)), Some((475, 310))));
         assert!(should_redock_after_show(None, Some((380, 248))));
         assert!(!should_redock_after_show(Some((380, 248)), None));
+    }
+
+    #[test]
+    fn palette_blur_dismiss_guards_hidden_pending_and_grace_windows() {
+        assert!(PALETTE_BLUR_GRACE >= Duration::from_millis(500));
+        let now = Instant::now();
+        let past_grace = now + PALETTE_BLUR_GRACE + Duration::from_millis(50);
+
+        // Hidden or pending-reveal palette windows must never be dismissed by focus-loss events.
+        assert!(!should_dismiss_palette_event(false, false, None, now));
+        assert!(!should_dismiss_palette_event(
+            false,
+            false,
+            Some(now),
+            past_grace
+        ));
+        assert!(!should_dismiss_palette_event(
+            true,
+            true,
+            Some(now),
+            past_grace
+        ));
+        // Visible palette within grace window stays open; after grace it dismisses cleanly.
+        assert!(!should_dismiss_palette_event(true, false, Some(now), now));
+        assert!(should_dismiss_palette_event(
+            true,
+            false,
+            Some(now),
+            past_grace
+        ));
     }
 
     #[cfg(windows)]
