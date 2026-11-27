@@ -120,21 +120,19 @@ fn head(root: &str, key: &str) -> String {
     format!("Frame answer {key} of {root}: ")
 }
 
-/// The stored answers of this folder as `key -> (memory ids, value)`.
+/// The stored answers of this folder as `key -> (chunk ids, value)` using an open connection.
 #[cfg(feature = "memory")]
-fn stored(root: &str) -> Result<BTreeMap<&'static str, (Vec<i64>, String)>> {
+fn stored_in(
+    c: &rusqlite::Connection,
+    root: &str,
+    scope: &str,
+) -> Result<BTreeMap<&'static str, (Vec<i64>, String)>> {
     let mut out = BTreeMap::new();
-    let db = crate::status::memory_db(&crate::state::state_dir()?)?;
-    if !db.exists() {
-        return Ok(out);
-    }
-    let c = crate::app::open(&db, false)?;
-    let scope = crate::hook::project_of(root);
     for (key, _) in QUESTIONS {
         let h = head(root, key);
         let mut q = c.prepare(
-            "SELECT s.id, ch.text FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks ch ON ch.source_id=s.id \
-             WHERE m.scope=?1 AND s.status='indexed' AND substr(ch.text,1,length(?2))=?2 ORDER BY s.id",
+            "SELECT ch.id, ch.text FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks ch ON ch.source_id=s.id \
+             WHERE m.scope=?1 AND s.status='indexed' AND substr(ch.text,1,length(?2))=?2 ORDER BY ch.id",
         )?;
         let rows = q.query_map(rusqlite::params![scope, h], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
@@ -147,6 +145,44 @@ fn stored(root: &str) -> Result<BTreeMap<&'static str, (Vec<i64>, String)>> {
         }
     }
     Ok(out)
+}
+
+/// The stored answers of this folder as `key -> (chunk ids, value)`.
+#[cfg(feature = "memory")]
+fn stored(root: &str) -> Result<BTreeMap<&'static str, (Vec<i64>, String)>> {
+    let db = crate::status::memory_db(&crate::state::state_dir()?)?;
+    if !db.exists() {
+        return Ok(BTreeMap::new());
+    }
+    let c = crate::app::open(&db, false)?;
+    let scope = crate::hook::project_of(root);
+    stored_in(&c, root, &scope)
+}
+
+#[cfg(feature = "memory")]
+fn apply_answers(
+    mem_db: &Path,
+    root_s: &str,
+    scope: &str,
+    answers: &[(&'static str, String)],
+    known: &mut BTreeMap<&'static str, (Vec<i64>, String)>,
+) -> Result<()> {
+    let mut c = crate::app::open(mem_db, true)?;
+    let today = time::OffsetDateTime::now_utc().date().to_string();
+    for (key, value) in answers {
+        for id in known.get(key).map(|k| k.0.clone()).unwrap_or_default() {
+            crate::memory::forget(&mut c, id)?;
+        }
+        let report = crate::memory::remember(
+            &mut c,
+            &json!([{"text": format!("{}{value}", head(root_s, key)), "kind": "fact", "scope": scope, "observed_at": today}]),
+            &[],
+            "cli",
+        )?;
+        crate::activity::log_save(mem_db, &report);
+        known.insert(key, (vec![], value.clone()));
+    }
+    Ok(())
 }
 
 /// `footnote frame`. `set`: answers to store (the CLI); the MCP tool passes none and only reads.
@@ -166,22 +202,8 @@ pub fn run(root: &Path, set: &[String], _record: bool) -> Result<Value> {
         let state = crate::state::state_dir()?;
         std::fs::create_dir_all(&state)?;
         let mem_db = crate::status::memory_db(&state)?;
-        let mut c = crate::app::open(&mem_db, true)?;
         let scope = crate::hook::project_of(&root_s);
-        let today = time::OffsetDateTime::now_utc().date().to_string();
-        for (key, value) in &answers {
-            for id in known.get(key).map(|k| k.0.clone()).unwrap_or_default() {
-                crate::memory::forget(&mut c, id)?;
-            }
-            let report = crate::memory::remember(
-                &mut c,
-                &json!([{"text": format!("{}{value}", head(&root_s, key)), "kind": "fact", "scope": scope, "observed_at": today}]),
-                &[],
-                "cli",
-            )?;
-            crate::activity::log_save(&mem_db, &report);
-            known.insert(key, (vec![], value.clone()));
-        }
+        apply_answers(&mem_db, &root_s, &scope, &answers, &mut known)?;
     }
     #[cfg(not(feature = "memory"))]
     if !answers.is_empty() {
@@ -340,5 +362,119 @@ mod progress_tests {
             Some("docs ready 5/8")
         );
         assert_eq!(super::progress_line(0, 0), None);
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn updating_frame_answer_forgets_chunk_id_not_source_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem_db = dir.path().join("memory.db");
+        let proj = dir.path().join("demo");
+        std::fs::create_dir_all(&proj).unwrap();
+        let root_s = proj.to_string_lossy().to_string();
+        let scope = crate::hook::project_of(&root_s);
+
+        let unrelated_chunk = {
+            let mut c = crate::app::open(&mem_db, true).unwrap();
+            let u1 = crate::memory::remember(
+                &mut c,
+                &serde_json::json!([
+                    {"text": "First unrelated note.", "kind": "fact", "scope": scope, "observed_at": "2026-11-26"},
+                    {"text": "Revived note shifts chunks.id past sources.id.", "kind": "fact", "scope": scope, "observed_at": "2026-11-26"}
+                ]),
+                &[],
+                "cli",
+            )
+            .unwrap();
+            let u2_chunk = u1["stored"][1]["id"].as_i64().unwrap();
+            crate::memory::forget(&mut c, u2_chunk).unwrap();
+            // Revive u2 so chunks.id advances while sources.id is reused, then save u3.
+            crate::memory::remember(
+                &mut c,
+                &serde_json::json!([
+                    {"text": "Revived note shifts chunks.id past sources.id.", "kind": "fact", "scope": scope, "observed_at": "2026-11-26"}
+                ]),
+                &[],
+                "cli",
+            )
+            .unwrap();
+            let u3 = crate::memory::remember(
+                &mut c,
+                &serde_json::json!([
+                    {"text": "Unrelated memory whose chunk.id matches frame source.id.", "kind": "fact", "scope": scope, "observed_at": "2026-11-26"}
+                ]),
+                &[],
+                "cli",
+            )
+            .unwrap();
+            u3["stored"][0]["id"].as_i64().unwrap()
+        };
+
+        let mut known = {
+            let c = crate::app::open(&mem_db, false).unwrap();
+            super::stored_in(&c, &root_s, &scope).unwrap()
+        };
+        super::apply_answers(
+            &mem_db,
+            &root_s,
+            &scope,
+            &[("goal", "Initial frame goal".to_string())],
+            &mut known,
+        )
+        .unwrap();
+
+        let (frame_ids, first_chunk_id, first_source_id) = {
+            let c = crate::app::open(&mem_db, false).unwrap();
+            let k = super::stored_in(&c, &root_s, &scope).unwrap();
+            let ids = k["goal"].0.clone();
+            let (sid, cid): (i64, i64) = c
+                .query_row(
+                    "SELECT s.id, ch.id FROM sources s JOIN chunks ch ON ch.source_id=s.id WHERE ch.text LIKE 'Frame answer goal%' AND s.status='indexed'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            (ids, cid, sid)
+        };
+        assert_eq!(first_source_id, unrelated_chunk);
+        assert_ne!(first_chunk_id, first_source_id);
+        assert_eq!(frame_ids, vec![first_chunk_id]);
+
+        // Updating `goal` must forget `first_chunk_id` and leave `unrelated_chunk` indexed.
+        let mut known_before_update = {
+            let c = crate::app::open(&mem_db, false).unwrap();
+            super::stored_in(&c, &root_s, &scope).unwrap()
+        };
+        super::apply_answers(
+            &mem_db,
+            &root_s,
+            &scope,
+            &[("goal", "Updated frame goal".to_string())],
+            &mut known_before_update,
+        )
+        .unwrap();
+
+        let c = crate::app::open(&mem_db, false).unwrap();
+        let status_of = |chunk_id: i64| -> String {
+            c.query_row(
+                "SELECT s.status FROM sources s JOIN chunks ch ON ch.source_id=s.id WHERE ch.id=?1",
+                [chunk_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            status_of(unrelated_chunk),
+            "indexed",
+            "unrelated memory must not be forgotten"
+        );
+        assert_eq!(
+            status_of(first_chunk_id),
+            "deleted",
+            "old frame answer must be forgotten"
+        );
+        let after = super::stored_in(&c, &root_s, &scope).unwrap();
+        assert_eq!(after["goal"].0.len(), 1);
+        assert_eq!(after["goal"].1, "Updated frame goal");
     }
 }

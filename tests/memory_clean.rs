@@ -71,7 +71,7 @@ fn codex_selection_uses_local_rules_without_starting_an_agent() {
         .assert()
         .success();
     let report: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
-    assert_eq!(report["model_review"], "skipped_no_tool_free_mode");
+    assert_eq!(report["model_review"], "skipped_agent_not_found");
     assert!(report["usage"].is_null());
 }
 
