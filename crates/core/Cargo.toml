@@ -17,7 +17,7 @@ sha2.workspace = true
 getrandom.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_UI_Shell", "Win32_System_Com"] }
+windows-sys = { workspace = true, features = ["Win32_Security_Authorization", "Win32_System_Memory", "Win32_UI_Shell", "Win32_System_Com"] }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -67,17 +67,28 @@ fn ensure_parent(path: &Path) -> Result<()> {
 /// the token and the MAC key to sandboxed agents. Inheritance is removed and only
 /// the user and SYSTEM keep access; files created inside inherit that.
 pub fn ensure_private_dir(dir: &Path) -> Result<()> {
-    let existed = dir.exists();
-    std::fs::create_dir_all(dir)
-        .with_context(|| format!("create state directory {}", dir.display()))?;
     #[cfg(windows)]
-    if !existed {
-        restrict_to_current_user(dir, "(OI)(CI)F")?;
+    {
+        if dir.is_dir() {
+            return Ok(());
+        }
+        if let Some(parent) = dir.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create parent directory {}", parent.display()))?;
+        }
+        create_private_dir_win(dir)?;
     }
     #[cfg(not(windows))]
-    if !existed {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    {
+        let existed = dir.exists();
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("create state directory {}", dir.display()))?;
+        if !existed {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
     }
     Ok(())
 }
@@ -86,7 +97,7 @@ pub fn ensure_private_dir(dir: &Path) -> Result<()> {
 /// for secrets written outside the private state folder, such as a `docs keygen` signing key.
 pub fn make_file_private(path: &Path) -> Result<()> {
     #[cfg(windows)]
-    restrict_to_current_user(path, "F")?;
+    restrict_to_current_user(path, false)?;
     #[cfg(not(windows))]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -96,20 +107,16 @@ pub fn make_file_private(path: &Path) -> Result<()> {
 }
 
 /// An existing state folder may predate the private rule or have been loosened since (#209): make it private again.
-/// Called at session and daemon start, not on every write. Windows: a restricted folder has no inherited entries, so
-/// any `(I)` in its access list means it was never restricted (`(I)` is not translated, unlike account names).
+/// Called at session and daemon start, not on every write. Windows: a restricted folder keeps `SE_DACL_PROTECTED` and no
+/// inherited ACEs (`INHERITED_ACE`).
 pub fn fix_private_dir(dir: &Path) -> Result<()> {
     if !dir.is_dir() {
         return Ok(());
     }
     #[cfg(windows)]
     {
-        let out = std::process::Command::new("icacls")
-            .arg(dir)
-            .output()
-            .context("run icacls to read the state directory's access list")?;
-        if String::from_utf8_lossy(&out.stdout).contains("(I)") {
-            restrict_to_current_user(dir, "(OI)(CI)F")?;
+        if dir_needs_acl_restriction(dir)? {
+            restrict_to_current_user(dir, true)?;
         }
     }
     #[cfg(not(windows))]
@@ -123,26 +130,297 @@ pub fn fix_private_dir(dir: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn restrict_to_current_user(dir: &Path, rights: &str) -> Result<()> {
-    let user = std::env::var("USERNAME").context("USERNAME is not set")?;
-    let who = match std::env::var("USERDOMAIN") {
-        Ok(domain) if !domain.is_empty() => format!("{domain}\\{user}"),
-        _ => user,
+struct OwnedHandle(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is an owned Win32 handle opened by `OpenProcessToken`.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+        }
+    }
+}
+
+#[cfg(windows)]
+struct OwnedLocalAlloc(*mut core::ffi::c_void);
+
+#[cfg(windows)]
+impl Drop for OwnedLocalAlloc {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was allocated by `LocalAlloc` via Win32 Security/SDDL APIs
+            // and has not yet been freed.
+            unsafe { windows_sys::Win32::Foundation::LocalFree(self.0) };
+        }
+    }
+}
+
+#[cfg(windows)]
+fn to_wide_os(s: &std::ffi::OsStr) -> Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut wide: Vec<u16> = s.encode_wide().collect();
+    if wide.contains(&0) {
+        bail!("path contains an interior NUL byte");
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
+#[cfg(windows)]
+fn current_user_sid_string() -> Result<String> {
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, GetLastError, HANDLE};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::core::PWSTR;
+
+    let mut token_raw: HANDLE = std::ptr::null_mut();
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle valid for the current process,
+    // and `token_raw` is a valid out-pointer.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token_raw) } == 0 {
+        return Err(std::io::Error::last_os_error()).context("open current process token");
+    }
+    let token = OwnedHandle(token_raw);
+
+    let mut needed: u32 = 0;
+    // SAFETY: Querying required buffer length with a null buffer and zero length is documented.
+    let ok = unsafe {
+        GetTokenInformation(token.0, TokenUser, std::ptr::null_mut(), 0, &raw mut needed)
     };
-    let out = std::process::Command::new("icacls")
-        .arg(dir)
-        .args(["/inheritance:r", "/grant:r"])
-        .arg(format!("{who}:{rights}"))
-        .args(["/grant:r"])
-        .arg(format!("SYSTEM:{rights}"))
-        .output()
-        .context("run icacls to restrict the state directory")?;
-    if !out.status.success() {
-        bail!(
-            "could not restrict {} to the current user: {}",
-            dir.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+    if ok == 0 {
+        // SAFETY: `GetLastError` reads thread-local error immediately after `GetTokenInformation`.
+        let err = unsafe { GetLastError() };
+        if err != ERROR_INSUFFICIENT_BUFFER {
+            return Err(std::io::Error::from_raw_os_error(err as i32))
+                .context("measure current user token buffer");
+        }
+    }
+    if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+        bail!("unexpected TOKEN_USER buffer size: {needed}");
+    }
+    const {
+        assert!(std::mem::align_of::<u64>() >= std::mem::align_of::<TOKEN_USER>());
+    }
+    let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+    let mut buf = vec![0_u64; words];
+    let buf_bytes = (buf.len() * std::mem::size_of::<u64>()) as u32;
+    // SAFETY: `buf` is `u64`-aligned (>= `align_of::<TOKEN_USER>()`) and `buf_bytes` bytes long.
+    if unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            buf_bytes,
+            &raw mut needed,
+        )
+    } == 0
+        || (needed as usize) < std::mem::size_of::<TOKEN_USER>()
+    {
+        return Err(std::io::Error::last_os_error()).context("read current user token SID");
+    }
+    // SAFETY: `GetTokenInformation` initialized at least `size_of::<TOKEN_USER>()` aligned bytes.
+    let token_user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
+    if token_user.User.Sid.is_null() {
+        bail!("process token returned a null user SID");
+    }
+
+    let mut sid_ptr: PWSTR = std::ptr::null_mut();
+    // SAFETY: `token_user.User.Sid` points into `buf` (alive across this call) and `sid_ptr` is a
+    // valid out-pointer freed on drop by `_sid_guard`.
+    let sid_ok = unsafe { ConvertSidToStringSidW(token_user.User.Sid, &raw mut sid_ptr) };
+    let _sid_guard = OwnedLocalAlloc(sid_ptr.cast());
+    if sid_ok == 0 || sid_ptr.is_null() {
+        return Err(std::io::Error::last_os_error()).context("format current user SID");
+    }
+    let mut len = 0usize;
+    // SAFETY: `ConvertSidToStringSidW` succeeded and promises a NUL-terminated UTF-16 string.
+    while unsafe { *sid_ptr.add(len) } != 0 {
+        len += 1;
+    }
+    // SAFETY: `sid_ptr` holds `len` initialized `u16` units inside `_sid_guard`.
+    let slice = unsafe { std::slice::from_raw_parts(sid_ptr, len) };
+    String::from_utf16(slice).context("decode current user SID as UTF-16")
+}
+
+#[cfg(windows)]
+fn private_security_descriptor(is_dir: bool) -> Result<OwnedLocalAlloc> {
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::PSECURITY_DESCRIPTOR;
+
+    let sid = current_user_sid_string()?;
+    let sddl = if is_dir {
+        format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{sid})")
+    } else {
+        format!("D:P(A;;FA;;;SY)(A;;FA;;;{sid})")
+    };
+    let sddl_w: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: `sddl_w` is NUL-terminated UTF-16 and `sd` is an out-pointer freed by `OwnedLocalAlloc`.
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &raw mut sd,
+            std::ptr::null_mut(),
+        )
+    };
+    let owned = OwnedLocalAlloc(sd);
+    if ok == 0 || sd.is_null() {
+        return Err(std::io::Error::last_os_error())
+            .context("build private Windows security descriptor");
+    }
+    Ok(owned)
+}
+
+#[cfg(windows)]
+fn create_private_dir_win(dir: &Path) -> Result<()> {
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+
+    let sd = private_security_descriptor(true)?;
+    let wide_dir = to_wide_os(dir.as_os_str())?;
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: 0,
+    };
+    // SAFETY: `wide_dir` is NUL-terminated UTF-16 and `sa` points to `sd.0`, which stays alive
+    // for the entire `CreateDirectoryW` call.
+    if unsafe { CreateDirectoryW(wide_dir.as_ptr(), &raw const sa) } == 0 {
+        // SAFETY: `GetLastError` reads the error from the immediately preceding `CreateDirectoryW`.
+        let err = unsafe { GetLastError() };
+        if err == ERROR_ALREADY_EXISTS && dir.is_dir() {
+            return Ok(());
+        }
+        return Err(std::io::Error::from_raw_os_error(err as i32))
+            .with_context(|| format!("create state directory {}", dir.display()));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn dir_needs_acl_restriction(dir: &Path) -> Result<bool> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION,
+        GetAce, GetAclInformation, GetSecurityDescriptorControl, INHERITED_ACE,
+        PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
+    };
+
+    let wide = to_wide_os(dir.as_os_str())?;
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut sd_raw: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `dacl`/`sd_raw` are valid out-pointers;
+    // `sd_raw` is unconditionally managed and freed by `_sd`.
+    let err = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &raw mut dacl,
+            std::ptr::null_mut(),
+            &raw mut sd_raw,
+        )
+    };
+    let _sd = OwnedLocalAlloc(sd_raw);
+    if err != ERROR_SUCCESS {
+        return Err(std::io::Error::from_raw_os_error(err as i32))
+            .with_context(|| format!("inspect permissions on {}", dir.display()));
+    }
+    if sd_raw.is_null() || dacl.is_null() {
+        return Ok(true);
+    }
+
+    let mut control: u16 = 0;
+    let mut rev: u32 = 0;
+    // SAFETY: `sd_raw` is non-null and kept alive by `_sd`.
+    if unsafe { GetSecurityDescriptorControl(sd_raw, &raw mut control, &raw mut rev) } == 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("inspect security descriptor control on {}", dir.display()));
+    }
+    if (control & SE_DACL_PROTECTED) == 0 {
+        return Ok(true);
+    }
+
+    let mut size_info = ACL_SIZE_INFORMATION {
+        AceCount: 0,
+        AclBytesInUse: 0,
+        AclBytesFree: 0,
+    };
+    // SAFETY: `dacl` points inside `_sd` and `size_info` matches `ACL_SIZE_INFORMATION`.
+    if unsafe {
+        GetAclInformation(
+            dacl,
+            (&raw mut size_info).cast(),
+            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("inspect ACL size on {}", dir.display()));
+    }
+    for idx in 0..size_info.AceCount {
+        let mut ace_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: `idx < size_info.AceCount` and `dacl` remains valid through `_sd`.
+        if unsafe { GetAce(dacl, idx, &raw mut ace_ptr) } == 0 || ace_ptr.is_null() {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("read ACL entry {idx} on {}", dir.display()));
+        }
+        // SAFETY: Every ACE in a Win32 ACL is DWORD-aligned and begins with `ACE_HEADER`.
+        let header = unsafe { &*ace_ptr.cast::<ACE_HEADER>() };
+        if u32::from(header.AceFlags) & INHERITED_ACE != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(windows)]
+fn restrict_to_current_user(path: &Path, is_dir: bool) -> Result<()> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetNamedSecurityInfoW};
+    use windows_sys::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
+        PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+
+    let sd = private_security_descriptor(is_dir)?;
+    let mut present = 0;
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut defaulted = 0;
+    // SAFETY: `sd.0` is a valid security descriptor converted from SDDL; `dacl` points into `sd.0`
+    // and remains valid until `sd` drops at the end of this function.
+    let ok = unsafe {
+        GetSecurityDescriptorDacl(sd.0, &raw mut present, &raw mut dacl, &raw mut defaulted)
+    };
+    if ok == 0 || present == 0 || dacl.is_null() {
+        return Err(std::io::Error::last_os_error())
+            .context("extract DACL from security descriptor");
+    }
+    let wide = to_wide_os(path.as_os_str())?;
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `dacl` points into `sd`.
+    let err = unsafe {
+        SetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl,
+            std::ptr::null_mut(),
+        )
+    };
+    if err != ERROR_SUCCESS {
+        return Err(std::io::Error::from_raw_os_error(err as i32))
+            .with_context(|| format!("could not restrict {} to the current user", path.display()));
     }
     Ok(())
 }
@@ -192,14 +470,32 @@ pub(crate) fn write_unique_temp(
     )
 }
 
-/// Create `path` with `bytes` unless it already exists, and never expose a partial
-/// file: the content is written to a private temp file, then hard-linked into
+/// Create `path` with `make_bytes()` unless it already exists, and never expose a partial
+/// file: when missing, content is written to a private temp file, then hard-linked into
 /// place (the link fails if the target exists, so two first runs cannot overwrite
 /// each other and a reader never sees an empty file). 0600 on Unix; on Windows the
 /// per-user state directory carries a user-only ACL. Returns true when this call
 /// created it.
-fn write_private(path: &Path, bytes: &[u8]) -> Result<bool> {
+fn write_private_lazy<'a>(
+    path: &Path,
+    make_bytes: impl FnOnce() -> Result<std::borrow::Cow<'a, [u8]>>,
+) -> Result<bool> {
     crate::no_links(path)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o077 != 0 {
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+                }
+            }
+            return Ok(false);
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("inspect {}", path.display())),
+    }
     ensure_parent(path)?;
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -210,7 +506,8 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<bool> {
         .and_then(|n| n.to_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("state");
-    let temp = write_unique_temp(parent, &format!(".{name}.tmp"), bytes, true)?;
+    let bytes = make_bytes()?;
+    let temp = write_unique_temp(parent, &format!(".{name}.tmp"), &bytes, true)?;
     let linked = std::fs::hard_link(&temp, path);
     let _ = std::fs::remove_file(&temp);
     match linked {
@@ -218,6 +515,11 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<bool> {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
         Err(e) => Err(e).with_context(|| format!("create {}", path.display())),
     }
+}
+
+#[cfg(test)]
+fn write_private(path: &Path, bytes: &[u8]) -> Result<bool> {
+    write_private_lazy(path, || Ok(std::borrow::Cow::Borrowed(bytes)))
 }
 
 pub fn random_hex(bytes: usize) -> Result<String> {
@@ -229,7 +531,9 @@ pub fn random_hex(bytes: usize) -> Result<String> {
 /// The audit MAC key, generated on first use.
 pub fn load_or_create_key() -> Result<PathBuf> {
     let path = key_path()?;
-    write_private(&path, random_hex(32)?.as_bytes())?;
+    write_private_lazy(&path, || {
+        Ok(std::borrow::Cow::Owned(random_hex(32)?.into_bytes()))
+    })?;
     let raw = std::fs::read_to_string(&path)
         .with_context(|| format!("read MAC key {}", path.display()))?;
     if raw.trim().len() < 32 {
@@ -246,7 +550,9 @@ pub fn load_or_create_key() -> Result<PathBuf> {
 /// read this same file, so the handshake needs no user action.
 pub fn load_or_create_token() -> Result<String> {
     let path = token_path()?;
-    write_private(&path, random_hex(32)?.as_bytes())?;
+    write_private_lazy(&path, || {
+        Ok(std::borrow::Cow::Owned(random_hex(32)?.into_bytes()))
+    })?;
     let raw = std::fs::read_to_string(&path)
         .with_context(|| format!("read daemon token {}", path.display()))?;
     let token = raw.trim().to_string();
@@ -329,7 +635,72 @@ mod tests {
         assert!(acl(&dir).contains("(I)"), "{}", acl(&dir));
         fix_private_dir(&dir).unwrap();
         assert!(!acl(&dir).contains("(I)"), "{}", acl(&dir));
+        assert!(!dir_needs_acl_restriction(&dir).unwrap());
+        fix_private_dir(&dir).unwrap();
         std::fs::remove_dir_all(&parent).ok();
+    }
+
+    #[test]
+    fn make_file_private_strips_inherited_aces_and_restricts_to_user_and_system() {
+        let t = tempfile::tempdir().unwrap();
+        let parent = t.path().join("loose-parent");
+        std::fs::create_dir_all(&parent).unwrap();
+        let grant = std::process::Command::new("icacls")
+            .arg(&parent)
+            .args(["/grant", "*S-1-1-0:(OI)(CI)R"])
+            .output()
+            .unwrap();
+        assert!(grant.status.success(), "{grant:?}");
+        let secret = parent.join("signing.key");
+        std::fs::write(&secret, b"secret-key-material").unwrap();
+
+        let acl = |p: &Path| {
+            let o = std::process::Command::new("icacls")
+                .arg(p)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&o.stdout).to_lowercase()
+        };
+        let before = acl(&secret);
+        assert!(before.contains("(i)"), "expected inherited ACEs: {before}");
+        assert!(
+            before.contains("everyone"),
+            "expected Everyone ACE: {before}"
+        );
+
+        make_file_private(&secret).unwrap();
+        let after = acl(&secret);
+        let user = std::env::var("USERNAME").unwrap().to_lowercase();
+        assert!(!after.contains("(i)"), "inherited ACE survived: {after}");
+        assert!(!after.contains("everyone"), "Everyone survived: {after}");
+        assert!(
+            after.contains(&format!("\\{user}:")),
+            "user missing: {after}"
+        );
+        assert!(after.contains("system:"), "SYSTEM missing: {after}");
+    }
+
+    #[test]
+    fn ensure_private_dir_creates_nested_missing_ancestors_privately() {
+        let t = tempfile::tempdir().unwrap();
+        let nested = t.path().join("a").join("b").join("state");
+        ensure_private_dir(&nested).unwrap();
+        assert!(nested.is_dir());
+        // Already-existing private directory fast-path succeeds.
+        ensure_private_dir(&nested).unwrap();
+
+        let out = std::process::Command::new("icacls")
+            .arg(&nested)
+            .output()
+            .unwrap();
+        let listing = String::from_utf8_lossy(&out.stdout).to_lowercase();
+        let user = std::env::var("USERNAME").unwrap().to_lowercase();
+        assert!(!listing.contains("(i)"), "inherited ACE present: {listing}");
+        assert!(
+            listing.contains(&format!("\\{user}:")),
+            "user missing: {listing}"
+        );
+        assert!(listing.contains("system:"), "SYSTEM missing: {listing}");
     }
 
     #[test]
@@ -460,5 +831,63 @@ mod write_private_tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(leftovers, vec!["existing.secret".to_string()]);
+    }
+
+    #[test]
+    fn write_private_fast_path_skips_generator_and_still_rejects_links() {
+        let t = tempfile::tempdir().unwrap();
+        let real_dir = t.path().join("real");
+        ensure_private_dir(&real_dir).unwrap();
+        let existing = real_dir.join("daemon.token");
+        assert!(write_private(&existing, b"first").unwrap());
+
+        // Existing regular file returns Ok(false) without invoking the payload generator or leaving temp files.
+        let created = write_private_lazy(&existing, || {
+            panic!("payload generator must not run when file already exists")
+        })
+        .unwrap();
+        assert!(!created);
+        assert!(!write_private(&existing, b"second").unwrap());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"first");
+        let entries: Vec<_> = std::fs::read_dir(&real_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["daemon.token".to_string()]);
+
+        // Symlinks/junctions to an already-existing regular file must still be rejected before the fast path.
+        let link_dir = t.path().join("linked");
+        let linked = {
+            #[cfg(windows)]
+            {
+                std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&link_dir)
+                    .arg(&real_dir)
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&real_dir, &link_dir).is_ok()
+            }
+        };
+        assert!(linked, "creating directory link failed");
+        assert!(write_private(&link_dir.join("daemon.token"), b"third").is_err());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"first");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let created = write_private_lazy(&existing, || {
+                panic!("payload generator must not run on unix chmod fast path")
+            })
+            .unwrap();
+            assert!(!created);
+            let mode = std::fs::metadata(&existing).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 }
