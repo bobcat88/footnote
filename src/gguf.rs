@@ -23,6 +23,11 @@ const MAX_KEYS: u64 = 1 << 16;
 const MAX_KEY: u64 = 1 << 16;
 const MAX_KEPT_STRING: u64 = 1 << 20;
 const MAX_ARRAY: u64 = 1 << 26;
+/// Cumulative bytes the kept keys and string values may take (#295): the per-item caps alone allow tens of GiB. A real header
+/// keeps well under 100 KiB.
+const MAX_HEADER_BYTES: u64 = 16 << 20;
+/// Charged per kept entry on top of its key and string bytes, for the map slot and `Meta` itself.
+const ENTRY_OVERHEAD: u64 = 64;
 
 pub struct Header {
     pub keys: HashMap<String, Meta>,
@@ -75,20 +80,30 @@ fn read_from(r: &mut (impl Read + Seek)) -> Result<Header> {
     let count = u64_(r)?;
     ensure!(count <= MAX_KEYS, "implausible key count {count}");
     let mut keys = HashMap::new();
+    let mut budget = MAX_HEADER_BYTES;
     for _ in 0..count {
         let len = u64_(r)?;
         ensure!(len <= MAX_KEY, "implausible key length {len}");
+        charge(&mut budget, len + ENTRY_OVERHEAD)?;
         let key = string(r, len)?;
         let kind = u32_(r)?;
-        if let Some(v) = value(r, kind)? {
+        if let Some(v) = value(r, kind, &mut budget)? {
             keys.insert(key, v);
         }
     }
     Ok(Header { keys })
 }
 
-/// One value of type `kind`; `None` for an array (skipped).
-fn value(r: &mut (impl Read + Seek), kind: u32) -> Result<Option<Meta>> {
+/// Take `n` bytes from the header budget, failing closed before anything is allocated for them.
+fn charge(budget: &mut u64, n: u64) -> Result<()> {
+    *budget = budget.checked_sub(n).with_context(|| {
+        format!("the GGUF header is too large (over {MAX_HEADER_BYTES} bytes of keys and values)")
+    })?;
+    Ok(())
+}
+
+/// One value of type `kind`; `None` for an array (skipped). Kept strings are charged to `budget`.
+fn value(r: &mut (impl Read + Seek), kind: u32, budget: &mut u64) -> Result<Option<Meta>> {
     Ok(Some(match kind {
         0 => Meta::Int(bytes::<1>(r)?[0].into()),
         1 => Meta::Int(i8::from_le_bytes(bytes(r)?).into()),
@@ -104,6 +119,7 @@ fn value(r: &mut (impl Read + Seek), kind: u32) -> Result<Option<Meta>> {
                 skip(r, len)?;
                 return Ok(None);
             }
+            charge(budget, len)?;
             Meta::Str(string(r, len)?)
         }
         9 => {
@@ -275,6 +291,35 @@ mod tests {
             ),
             ("mean", 384, 512, "Tiny Embed", "apache-2.0")
         );
+    }
+
+    /// 20 string values of 1 MiB each pass every per-item cap (#295) but retain 20 MiB, more than the cumulative budget.
+    #[test]
+    fn refuses_a_header_whose_kept_strings_exceed_the_budget() {
+        let big = "x".repeat(super::MAX_KEPT_STRING as usize);
+        let keys: Vec<(String, Meta)> = (0..20)
+            .map(|i| (format!("k{i}"), Meta::Str(big.clone())))
+            .collect();
+        let keys: Vec<(&str, Meta)> = keys.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+        let err = read_from(&mut Cursor::new(synthetic(&keys)))
+            .err()
+            .expect("over budget");
+        assert!(err.to_string().contains("header is too large"), "{err}");
+        // well inside the budget still parses
+        assert_eq!(header(&keys[..8]).keys.len(), 8);
+    }
+
+    /// Many keys with long names and small values are bounded too, not only big strings.
+    #[test]
+    fn refuses_a_header_whose_keys_exceed_the_budget() {
+        let names: Vec<String> = (0..300)
+            .map(|i| format!("{i:05}{}", "k".repeat(60_000)))
+            .collect();
+        let keys: Vec<(&str, Meta)> = names.iter().map(|k| (k.as_str(), Meta::Int(1))).collect();
+        let err = read_from(&mut Cursor::new(synthetic(&keys)))
+            .err()
+            .expect("over budget");
+        assert!(err.to_string().contains("header is too large"), "{err}");
     }
 
     #[test]
