@@ -100,6 +100,13 @@ describe("buildReviewInbox", () => {
     assert.equal(model.staleAnchorsLastRun, 3);
   });
 
+  it("gives projects without a code graph a root taken from the engine's `path`", () => {
+    const model = buildReviewInbox({
+      projects: { projects: [{ name: "wefton", path: "D:/Projets/wefton", exists: true, code_graph: false }] },
+    });
+    assert.deepEqual(model.missingCodeGraphs.map((p) => p.root), ["D:/Projets/wefton"]);
+  });
+
   it("disables auto-docs approvals when org locks auto_docs off", () => {
     const model = buildReviewInbox({
       autoDocs: {

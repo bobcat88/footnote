@@ -89,7 +89,11 @@ export function buildReviewInbox({
   const codeCfg = status?.products?.code;
   const codeAvailable = codeCfg?.built !== false && codeCfg?.enabled !== false;
   const missingCodeGraphs = codeAvailable
-    ? (projects?.projects ?? []).filter((p) => p?.exists === true && !p.code_graph)
+    ? (projects?.projects ?? [])
+        .filter((p) => p?.exists === true && !p.code_graph)
+        // The engine reports a project's folder as `path`; the rows and `code-index` read `root`.
+        .map((p) => ({ ...p, root: p.root ?? p.path }))
+        .filter((p) => typeof p.root === "string" && p.root !== "")
     : [];
 
   const staleAnchorsLastRun = Number(status?.products?.memory?.clean?.stale_anchors_last_run ?? 0);
