@@ -86,6 +86,10 @@ fn grammar(l: Lang) -> (Language, &'static str, &'static str) {
 }
 
 const JS_IMPORTS: &str = "(import_statement) @imp";
+/// `export { a, b as c } from './x'` and `export * from './x'`: names a module hands on from another one (#404).
+const JS_REEXPORTS: &str = "(export_statement source: (string)) @reexp";
+/// How many re-export hops (`index.ts` -> `index.ts` -> the file that defines the name) are followed.
+const MAX_REEXPORT_HOPS: u8 = 4;
 /// The JavaScript tags query leaves `constructor` out of its method pattern (`#not-eq? @name "constructor"`). It is a definition
 /// here so the calls in its body have a caller (#405); `Def::ctor` keeps it out of every by-name lookup.
 const JS_CONSTRUCTOR: &str = "(method_definition name: (property_identifier) @name (#eq? @name \"constructor\")) @definition.constructor";
@@ -135,6 +139,13 @@ struct Def {
     ctor: bool,
     /// A `class` definition (a `type` that is not an interface or module): the only target of `new X(..)`.
     class: bool,
+}
+
+/// One `export ... from 'module'` statement of a JavaScript or TypeScript file (#404).
+struct ReExport {
+    module: String,
+    /// `(exported name, name in `module`)` for `{ a, b as c }`; `None` for `export *`.
+    names: Option<Vec<(String, String)>>,
 }
 
 /// What a Rust method call is called on, as steps the method tables can follow: `self.store.open()?` is the impl's type,
@@ -288,7 +299,10 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
     let mut calls: Vec<Call> = Vec::new();
     let mut imports: Vec<HashMap<String, String>> = vec![HashMap::new(); files.len()]; // file -> bound name -> module
     let mut top_imports: Vec<HashSet<String>> = vec![HashSet::new(); files.len()];
-    let mut compiled: HashMap<Lang, (Language, Query, Query)> = HashMap::new();
+    let mut compiled: HashMap<Lang, (Language, Query, Query, Option<Query>)> = HashMap::new();
+    // file -> its `export ... from` statements, and the names bound by `import * as ns` (a namespace, not a class).
+    let mut reexports: Vec<Vec<ReExport>> = (0..files.len()).map(|_| Vec::new()).collect();
+    let mut namespaces: Vec<HashSet<String>> = vec![HashSet::new(); files.len()];
     // Per-class fields, (file, class, field) -> declarations/assignments: one step of a receiver chain (`self.store.save()`).
     let mut raw_fields: HashMap<(usize, String, String), Vec<FieldSpec>> = HashMap::new();
     // Every field name declared or assigned on (file, class), including untyped ones, so it hides an inherited method.
@@ -316,9 +330,12 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
             let (Ok(t), Ok(q)) = (Query::new(&lang, &tags), Query::new(&lang, imp)) else {
                 continue;
             };
-            compiled.insert(*l, (lang, t, q));
+            let re = matches!(l, Lang::Ts | Lang::Tsx | Lang::Js)
+                .then(|| Query::new(&lang, JS_REEXPORTS).ok())
+                .flatten();
+            compiled.insert(*l, (lang, t, q, re));
         }
-        let (lang, tags, imp) = &compiled[l];
+        let (lang, tags, imp, reexp) = &compiled[l];
         if parser.set_language(lang).is_err() {
             continue;
         }
@@ -575,8 +592,20 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
                         if top {
                             top_imports[i].insert(bound.clone());
                         }
+                        if text.contains(&format!("* as {bound}")) {
+                            namespaces[i].insert(bound.clone());
+                        }
                         imports[i].insert(bound, module);
                     }
+                }
+            }
+        }
+        if let Some(q) = reexp {
+            let mut cur = QueryCursor::new();
+            let mut it = cur.matches(q, tree.root_node(), src.as_slice());
+            while let Some(m) = it.next() {
+                for c in m.captures() {
+                    reexports[i].extend(reexport_of(c.node, src));
                 }
             }
         }
@@ -786,6 +815,82 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
         method: &method,
     };
     let type_of = |b: &Base, steps: &[Step], file: usize| resolve_type(&env, b, steps, file, 0);
+    // JavaScript and TypeScript files by their path without extension: what a `./x` import names, as `x` or `x/index`.
+    let mut stem_files: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, f) in files.iter().enumerate() {
+        if matches!(f.1, Lang::Ts | Lang::Tsx | Lang::Js) {
+            stem_files.entry(strip_js_ext(&f.0)).or_default().push(i);
+        }
+    }
+    let module_files = |from: usize, module: &str| -> Vec<usize> {
+        let base = if module.starts_with('.') {
+            relative(&files[from].0, module)
+        } else {
+            resolve_js_alias(&tsconfigs, &files[from].0, module, &js_stems)
+        };
+        let Some(base) = base else {
+            return Vec::new();
+        };
+        let index = format!("{base}/index");
+        [base.as_str(), index.as_str()]
+            .iter()
+            .flat_map(|s| stem_files.get(s).into_iter().flatten().copied())
+            .collect()
+    };
+    // The definitions the name `name` imported from `module` reaches: the module's own, or, when it has none (a barrel
+    // `index.ts`) and `follow` is set, those its `export ... from` statements hand on, through renames and `export *`, at most
+    // `MAX_REEXPORT_HOPS` hops away. A named re-export hides a star one, as in the language. The caller links only a single
+    // definition, so two barrels that hand on different ones, a cycle or a dead end abstain (#404).
+    let exported = |from: usize, module: &str, name: &str, follow: bool| -> Vec<usize> {
+        let mut found: Vec<usize> = Vec::new();
+        let mut seen: HashSet<(usize, String)> = HashSet::new();
+        let mut work: Vec<(usize, String, u8)> = module_files(from, module)
+            .into_iter()
+            .map(|f| (f, name.to_string(), 0))
+            .collect();
+        while let Some((f, n, hops)) = work.pop() {
+            if !seen.insert((f, n.clone())) {
+                continue;
+            }
+            let before = found.len();
+            found.extend(
+                by_name
+                    .get(n.as_str())
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    // Past the first module, a method of a class is no export.
+                    .filter(|&d| defs[d].file == f && (hops == 0 || defs[d].owner.is_none())),
+            );
+            if found.len() > before || !follow || hops >= MAX_REEXPORT_HOPS {
+                continue;
+            }
+            let mut next: Vec<(&str, String)> = Vec::new();
+            for r in &reexports[f] {
+                for (exported, original) in r.names.iter().flatten() {
+                    if *exported == n {
+                        next.push((r.module.as_str(), original.clone()));
+                    }
+                }
+            }
+            if next.is_empty() {
+                next.extend(
+                    reexports[f]
+                        .iter()
+                        .filter(|r| r.names.is_none())
+                        .map(|r| (r.module.as_str(), n.clone())),
+                );
+            }
+            for (module, name) in next {
+                for g in module_files(f, module) {
+                    work.push((g, name.clone(), hops + 1));
+                }
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
+    };
     let in_module = |cands: &[usize], module: &str| -> Vec<usize> {
         let last = module
             .trim_start_matches(['.', '/'])
@@ -994,20 +1099,13 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
                         || resolve_js_alias(&tsconfigs, &files[c.file].0, module, &js_stems)
                             .is_some()) =>
                 {
-                    let base = if module.starts_with('.') {
-                        relative(&files[c.file].0, module)
-                    } else {
-                        resolve_js_alias(&tsconfigs, &files[c.file].0, module, &js_stems)
-                    };
-                    cands
-                        .iter()
-                        .copied()
-                        .filter(|&x| {
-                            let p = &files[defs[x].file].0;
-                            let stem = strip_js_ext(p);
-                            base.as_deref()
-                                .is_some_and(|b| stem == b || stem == format!("{b}/index"))
-                        })
+                    // A name reaches through a barrel's re-exports bare or through `import * as ns`; a class
+                    // (`Foo.create()`) could name any member, so it stays on the module's own definitions.
+                    let follow =
+                        c.qualifier.is_empty() || namespaces[c.file].contains(&c.qualifier);
+                    exported(c.file, module, &c.name, follow)
+                        .into_iter()
+                        .filter(|&x| !c.is_new || defs[x].class)
                         .collect()
                 }
                 None => in_module(cands, module),
@@ -3084,6 +3182,45 @@ fn last_word(s: &str) -> String {
         .to_string()
 }
 
+/// The `export ... from 'module'` statement `n` is, if it hands names on: `{ a, b as c }` by name, `*` as a star. `export * as
+/// ns from` binds a namespace, which no call here resolves through, so it is left out.
+fn reexport_of(n: Node, src: &[u8]) -> Option<ReExport> {
+    let unquote = |x: Node| {
+        x.utf8_text(src)
+            .ok()
+            .map(|t| t.trim_matches(['"', '\'']).to_string())
+    };
+    let module = unquote(n.child_by_field_name("source")?)?;
+    let mut cur = n.walk();
+    let children: Vec<Node> = n.children(&mut cur).collect();
+    if children.iter().any(|c| c.kind() == "namespace_export") {
+        return None;
+    }
+    let Some(clause) = children.iter().find(|c| c.kind() == "export_clause") else {
+        return Some(ReExport {
+            module,
+            names: None,
+        });
+    };
+    let mut cur = clause.walk();
+    let names = clause
+        .named_children(&mut cur)
+        .filter(|s| s.kind() == "export_specifier")
+        .filter_map(|s| {
+            let original = unquote(s.child_by_field_name("name")?)?;
+            let exported = s
+                .child_by_field_name("alias")
+                .and_then(unquote)
+                .unwrap_or_else(|| original.clone());
+            Some((exported, original))
+        })
+        .collect();
+    Some(ReExport {
+        module,
+        names: Some(names),
+    })
+}
+
 /// Names an import statement binds, each with the module it comes from.
 fn bindings(l: Lang, text: &str) -> Vec<(String, String)> {
     let text = text.trim().trim_end_matches(';');
@@ -3690,6 +3827,182 @@ function go() {
             .flat_map(|d| d.unresolved.iter().map(|u| u.name.as_str()))
             .collect();
         assert_eq!(miss, ["Zed"], "{miss:?}");
+    }
+
+    fn reexport_project(files: &[(&str, &str)]) -> (Vec<Document>, Vec<String>) {
+        let t = tempfile::tempdir().unwrap();
+        for (p, s) in files {
+            let f = t.path().join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, s).unwrap();
+        }
+        let (docs, _, rules) = parse(t.path(), "demo").unwrap();
+        (docs, rules)
+    }
+
+    fn unresolved_names(docs: &[Document]) -> Vec<&str> {
+        let mut v: Vec<&str> = docs
+            .iter()
+            .flat_map(|d| d.unresolved.iter().map(|u| u.name.as_str()))
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    #[test]
+    fn calls_through_a_barrel_link_to_the_file_that_defines_the_name() {
+        let (docs, mut rules) = reexport_project(&[
+            (
+                "lib/deco.ts",
+                "export function Injectable() {}\nexport class Service {}\n",
+            ),
+            (
+                "lib/util.ts",
+                "export function slug() {}\nexport function other() {}\n",
+            ),
+            (
+                "lib/index.ts",
+                "export { Injectable, Service } from './deco';\nexport * from './util';\n",
+            ),
+            (
+                "app.ts",
+                "import { Injectable, slug, Service } from './lib';\nimport * as lib from './lib/index';\n@Injectable()\nclass A {}\nfunction go() { slug(); lib.other(); new Service(); }\n",
+            ),
+        ]);
+        rules.sort();
+        assert_eq!(
+            rules,
+            [
+                "app.ts\t3\tInjectable\tlib/deco.ts\timport",
+                "app.ts\t5\tService\tlib/deco.ts\timport",
+                "app.ts\t5\tother\tlib/util.ts\timport",
+                "app.ts\t5\tslug\tlib/util.ts\timport",
+            ],
+            "{rules:?}"
+        );
+        assert!(unresolved_names(&docs).is_empty(), "{docs:?}");
+    }
+
+    #[test]
+    fn a_renamed_re_export_links_under_its_original_definition() {
+        let (_, rules) = reexport_project(&[
+            (
+                "a.ts",
+                "export function original() {}\nexport function plain() {}\n",
+            ),
+            (
+                "barrel.ts",
+                "export { original as renamed } from './a';\nexport { plain } from './a';\n",
+            ),
+            ("outer.ts", "export * from './barrel';\n"),
+            (
+                "app.ts",
+                "import { renamed, plain } from './outer';\nfunction go() { renamed(); plain(); }\n",
+            ),
+        ]);
+        assert_eq!(
+            rules,
+            [
+                "app.ts\t2\trenamed\ta.ts\timport",
+                "app.ts\t2\tplain\ta.ts\timport"
+            ],
+            "{rules:?}"
+        );
+    }
+
+    #[test]
+    fn a_barrel_that_reaches_two_definitions_of_a_name_abstains() {
+        let (docs, rules) = reexport_project(&[
+            ("a.ts", "export function dup() {}\n"),
+            ("b.ts", "export function dup() {}\n"),
+            ("barrel.ts", "export * from './a';\nexport * from './b';\n"),
+            (
+                "app.ts",
+                "import { dup } from './barrel';\nfunction go() { dup(); }\n",
+            ),
+            ("one.ts", "export * from './a';\n"),
+            ("two.ts", "export * from './b';\n"),
+            (
+                "mixed.ts",
+                "import { dup } from './one';\nimport { dup as dup2 } from './two';\nfunction go2() { dup(); }\n",
+            ),
+        ]);
+        assert!(rules.iter().all(|r| !r.starts_with("app.ts")), "{rules:?}");
+        assert!(unresolved_names(&docs).contains(&"dup"), "{docs:?}");
+        // Each of the two barrels alone hands on one definition, so a call through it still links.
+        assert_eq!(rules, ["mixed.ts\t3\tdup\ta.ts\timport"], "{rules:?}");
+    }
+
+    #[test]
+    fn a_named_re_export_hides_a_star_one_and_other_names_pass() {
+        let (_, rules) = reexport_project(&[
+            ("a.ts", "export function f() {}\n"),
+            ("b.ts", "export function f() {}\nexport function g() {}\n"),
+            (
+                "barrel.ts",
+                "export * from './b';\nexport { f } from './a';\n",
+            ),
+            (
+                "app.ts",
+                "import { f, g } from './barrel';\nfunction go() { f(); g(); }\n",
+            ),
+        ]);
+        assert_eq!(
+            rules,
+            ["app.ts\t2\tf\ta.ts\timport", "app.ts\t2\tg\tb.ts\timport"],
+            "{rules:?}"
+        );
+    }
+
+    #[test]
+    fn re_export_cycles_terminate_and_chains_stop_after_four_hops() {
+        let (docs, rules) = reexport_project(&[
+            ("x.ts", "export * from './y';\n"),
+            (
+                "y.ts",
+                "export * from './x';\nexport { ghost } from './x';\n",
+            ),
+            (
+                "app.ts",
+                "import { ghost, spin } from './x';\nfunction go() { ghost(); spin(); }\n",
+            ),
+            (
+                "deep/def.ts",
+                "export function far() {}\nexport function near() {}\n",
+            ),
+            ("deep/h1.ts", "export * from './def';\n"),
+            ("deep/h2.ts", "export * from './h1';\n"),
+            ("deep/h3.ts", "export * from './h2';\n"),
+            ("deep/h4.ts", "export * from './h3';\n"),
+            (
+                "deep/h5.ts",
+                "export { far } from './h4';\nexport * from './h4';\n",
+            ),
+            (
+                "use.ts",
+                "import { near as n } from './deep/h4';\nimport { far } from './deep/h5';\nimport { near } from './deep/h4';\nfunction go2() { far(); near(); n(); }\n",
+            ),
+        ]);
+        // `near` is four hops from `h4`; `far` through `h5` is five.
+        assert_eq!(rules, ["use.ts\t4\tnear\tdeep/def.ts\timport"], "{rules:?}");
+        assert!(unresolved_names(&docs).contains(&"far"), "{docs:?}");
+    }
+
+    #[test]
+    fn a_class_import_never_follows_re_exports_to_a_member_name() {
+        let (_, rules) = reexport_project(&[
+            ("util.ts", "export function create() {}\n"),
+            ("foo.ts", "export class Foo { create() {} }\n"),
+            (
+                "barrel.ts",
+                "export * from './util';\nexport * from './foo';\n",
+            ),
+            (
+                "app.ts",
+                "import { Foo } from './barrel';\nfunction go() { Foo.create(); }\n",
+            ),
+        ]);
+        assert!(rules.is_empty(), "{rules:?}");
     }
 
     #[test]
