@@ -1826,6 +1826,86 @@ mod tests {
 }
 
 #[test]
+fn code_refactor_out_refuses_linked_parents_and_dangling_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let outside = dir.path().join("outside");
+    let state = dir.path().join("state");
+    fs::create_dir(&repo).unwrap();
+    fs::create_dir(&outside).unwrap();
+    let plan = dir.path().join("plan.json");
+    fs::write(
+        &plan,
+        json!({
+            "version": footnote_code::REFACTOR_PLAN_VERSION,
+            "root": repo,
+            "kind": "rename",
+            "target": "old",
+            "to": "new",
+            "safe": true,
+            "conflicts": [],
+            "files": [],
+            "summary": "test plan"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let link_directory = |target: &Path, link: &Path| {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        Command::new(footnote_core::windows_system_executable("cmd.exe").unwrap())
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .assert()
+            .success();
+    };
+    let linked = repo.join("linked");
+    link_directory(&outside, &linked);
+    let missing = outside.join("missing");
+    let dangling = repo.join("dangling.json");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&missing, &dangling).unwrap();
+    #[cfg(windows)]
+    if std::os::windows::fs::symlink_file(&missing, &dangling).is_err() {
+        // Junctions work on Windows hosts where file symlink creation is restricted.
+        fs::create_dir(&missing).unwrap();
+        link_directory(&missing, &dangling);
+        fs::remove_dir(&missing).unwrap();
+    }
+
+    let save = |path: &Path| {
+        footnote(
+            &state,
+            &[
+                "code-refactor",
+                "--plan",
+                plan.to_str().unwrap(),
+                "--out",
+                path.to_str().unwrap(),
+            ],
+        )
+    };
+    let linked_result = save(&linked.join("new/plan.json"));
+    let dangling_result = save(&dangling);
+    for response in [linked_result, dangling_result] {
+        assert!(
+            response["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("refusing symlink/reparse point")),
+            "{response}"
+        );
+    }
+    assert!(!outside.join("new").exists());
+    assert!(!missing.exists());
+    let regular = repo.join("exports/plan.json");
+    assert_eq!(save(&regular)["safe"], true);
+    assert!(regular.is_file());
+}
+
+#[test]
 fn code_refactor_cli_plans_validates_preconditions_rolls_back_and_applies_round_trip() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
