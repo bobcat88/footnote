@@ -540,6 +540,10 @@ Rust files:
 - Not covered: blanket impls (`impl<T: A> B for T`), a trait method reached through a generic parameter (`fn f<M: Matcher>(m: M)`),
   associated types, impls produced by macros.
 
+**The unresolved report (#406, 28 November 2026).** `code-unresolved` lists at most five definitions that share a call's name, and they came in file-path
+order, so for a common name (`new`, `build`) the right one was often not shown. They are now ordered by proximity before the cap:
+a definition in the calling file, then in the imported module (or the imported workspace crate), then in the same Rust crate, then
+by the longest shared folder. Resolution is unchanged; it always saw every candidate.
 
 ## 13. Language-native impact tools evaluation (26 November 2026, #147)
 

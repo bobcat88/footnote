@@ -1398,10 +1398,30 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
                 ));
             }
             // The report: where the call is and which project definitions share its name, so an agent knows where to grep.
+            // Five at most, the nearest first (#406): this file, the imported module, this crate, then the longest shared folder.
+            let mut near: Vec<usize> = cands.to_vec();
+            near.sort_by_cached_key(|&d| {
+                let at = &files[defs[d].file].0;
+                let shared = at
+                    .split('/')
+                    .zip(files[c.file].0.split('/'))
+                    .take_while(|(x, y)| x == y)
+                    .count();
+                let imported = via.is_some_and(|m| match crates.get(first(m)) {
+                    Some(dir) if files[c.file].1 == Lang::Rust => at.starts_with(dir.as_str()),
+                    _ => !in_module(&[d], m).is_empty(),
+                });
+                (
+                    defs[d].file != c.file,
+                    !imported,
+                    rust_dir[defs[d].file] != rust_dir[c.file],
+                    std::cmp::Reverse(shared),
+                )
+            });
             docs[c.file].unresolved.push(Unresolved {
                 line: c.range[0] + 1,
                 name: c.name.clone(),
-                candidates: cands
+                candidates: near
                     .iter()
                     .take(5)
                     .map(|&d| format!("{}:{}", files[defs[d].file].0, defs[d].range[0] + 1))
@@ -5071,6 +5091,66 @@ fn run(b: &Builder) {
         .map(|(l, s)| (l, s.to_string()))
         .into();
         assert_eq!(links, want, "{rules:?}");
+    }
+
+    #[test]
+    fn unresolved_candidates_list_the_nearest_definitions_first() {
+        let t = tempfile::tempdir().unwrap();
+        let w = |p: &str, s: &str| {
+            let f = t.path().join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, s).unwrap();
+        };
+        // Six crates sort before `z` and define `build`; so do two files of `z`. Cut at five by path, `z` would not show.
+        for n in 1..=6 {
+            w(
+                &format!("a{n}/Cargo.toml"),
+                &format!(
+                    "[package]
+name = \"a{n}\"
+"
+                ),
+            );
+            w(
+                &format!("a{n}/src/lib.rs"),
+                "pub fn build() {}
+",
+            );
+        }
+        w(
+            "z/Cargo.toml",
+            "[package]
+name = \"z\"
+",
+        );
+        w(
+            "z/src/lib.rs",
+            "fn build() {}
+fn run(x: Foo) {
+    x.build();
+}
+",
+        );
+        w(
+            "z/src/other.rs",
+            "pub fn build() {}
+",
+        );
+        let (docs, _, _) = parse(t.path(), "demo").unwrap();
+        let doc = docs.iter().find(|d| d.path == "z/src/lib.rs").unwrap();
+        let [u] = &doc.unresolved[..] else {
+            panic!("{:?}", doc.unresolved.len());
+        };
+        assert_eq!(
+            u.candidates,
+            [
+                "z/src/lib.rs:1",
+                "z/src/other.rs:1",
+                "a1/src/lib.rs:1",
+                "a2/src/lib.rs:1",
+                "a3/src/lib.rs:1"
+            ],
+        );
     }
 
     #[test]
