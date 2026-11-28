@@ -1,11 +1,12 @@
 //! `footnote audit-prefix` (#380): measure Turn-1 fixed prompt overhead across instruction files,
-//! skills, and registered MCP servers. Read-only, local files only; never prints file contents,
-//! environment variables, or credentials.
+//! skills, and registered MCP servers. The static scan reads local files. Optional probes start
+//! user-configured stdio servers. Reports omit file contents, arguments, and environment values.
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
+    ffi::OsStr,
     fs,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
@@ -21,9 +22,16 @@ const PROBE_INIT: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","param
 const PROBE_NOTIFY: &str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
 const PROBE_LIST: &str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum McpScope {
+    Project,
+    User,
+}
+
 #[derive(Debug, Clone)]
 struct McpEntry {
     agent: &'static str,
+    scope: McpScope,
     name: String,
     transport: &'static str,
     config_path: PathBuf,
@@ -123,7 +131,12 @@ fn collect_md_files(dir: &Path, filename_filter: Option<&str>) -> Vec<PathBuf> {
     out
 }
 
-fn parse_json_mcp_servers(path: &Path, agent: &'static str, out: &mut Vec<McpEntry>) {
+fn parse_json_mcp_servers(
+    path: &Path,
+    agent: &'static str,
+    scope: McpScope,
+    out: &mut Vec<McpEntry>,
+) {
     let Ok(meta) = fs::metadata(path) else {
         return;
     };
@@ -179,6 +192,7 @@ fn parse_json_mcp_servers(path: &Path, agent: &'static str, out: &mut Vec<McpEnt
             .unwrap_or_default();
         out.push(McpEntry {
             agent,
+            scope,
             name: name.clone(),
             transport,
             config_path: path.to_path_buf(),
@@ -242,6 +256,7 @@ fn parse_toml_mcp_servers(path: &Path, agent: &'static str, out: &mut Vec<McpEnt
                     in_env = false;
                     current = Some(McpEntry {
                         agent,
+                        scope: McpScope::User,
                         name: rest.trim_matches('"').to_string(),
                         transport: "unknown",
                         config_path: path.to_path_buf(),
@@ -305,50 +320,165 @@ struct ProbeOutcome {
     note: Option<String>,
 }
 
-/// Perform a bounded read-only `initialize` + `tools/list` JSON-RPC handshake on one stdio MCP server.
-fn probe_stdio_mcp(entry: &McpEntry, timeout: Duration) -> ProbeOutcome {
-    let Some(cmd_str) = entry.command.as_deref() else {
-        return ProbeOutcome {
-            status: "skipped",
+impl ProbeOutcome {
+    fn without_schema(status: &'static str, note: impl Into<String>) -> Self {
+        Self {
+            status,
             tools_count: None,
             schema_bytes: None,
-            note: Some("non-stdio transport".into()),
-        };
-    };
-    let spawn_with = |program: &str| {
-        let mut cmd = Command::new(program);
-        cmd.args(&entry.args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        for (k, v) in &entry.env {
-            cmd.env(k, v);
+            note: Some(note.into()),
         }
-        cmd.spawn()
-    };
-    let mut child = match spawn_with(cmd_str) {
-        Ok(c) => c,
-        #[cfg(windows)]
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !cmd_str.ends_with(".cmd") => {
-            match spawn_with(&format!("{cmd_str}.cmd")) {
-                Ok(c) => c,
-                Err(e2) => {
-                    return ProbeOutcome {
-                        status: "error",
-                        tools_count: None,
-                        schema_bytes: None,
-                        note: Some(format!("spawn failed: {}", e2.kind())),
-                    };
-                }
+    }
+}
+
+fn trusted_probe_dir(dir: &Path, root: &Path, cwd: &Path) -> bool {
+    dir != cwd && !dir.starts_with(root)
+}
+
+fn trusted_probe_path(path: &OsStr, root: &Path, cwd: &Path) -> Vec<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .filter_map(|dir| dir.canonicalize().ok())
+        .filter(|dir| dir.is_dir() && trusted_probe_dir(dir, root, cwd))
+        .collect()
+}
+
+fn resolve_probe_program(
+    command: &str,
+    path: &[PathBuf],
+    root: &Path,
+    cwd: &Path,
+) -> Option<PathBuf> {
+    let program = Path::new(command);
+    let mut candidates = vec![program.to_path_buf()];
+    if cfg!(windows) {
+        if program.extension().is_none() {
+            candidates.insert(0, program.with_extension("exe"));
+        }
+        if !program
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd"))
+        {
+            candidates.push(PathBuf::from(format!("{command}.cmd")));
+        }
+    }
+    let can_launch = |file: &PathBuf| {
+        let Ok(metadata) = file.metadata() else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o111 == 0 {
+                return false;
             }
         }
+        metadata.is_file()
+    };
+    let checked_program = |file: PathBuf| {
+        // Rust's Windows launcher can append .exe even to an absolute path.
+        #[cfg(windows)]
+        if !file
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        {
+            let mut with_exe = file.as_os_str().to_os_string();
+            with_exe.push(".exe");
+            let with_exe = PathBuf::from(with_exe);
+            match with_exe.symlink_metadata() {
+                Ok(_) => return can_launch(&with_exe).then_some(with_exe),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return None,
+            }
+        }
+        can_launch(&file).then_some(file)
+    };
+    if program.is_absolute() {
+        return candidates.into_iter().find_map(checked_program);
+    }
+    if program.file_name() != Some(program.as_os_str()) {
+        return None;
+    }
+    candidates
+        .iter()
+        .flat_map(|name| path.iter().map(move |dir| dir.join(name)))
+        .filter_map(checked_program)
+        .find(|file| {
+            file.canonicalize().is_ok_and(|target| {
+                target
+                    .parent()
+                    .is_some_and(|dir| trusted_probe_dir(dir, root, cwd))
+            })
+        })
+}
+
+fn probe_command(entry: &McpEntry, root: &Path, home: &Path) -> Result<Command, ProbeOutcome> {
+    let Some(program) = entry.command.as_deref() else {
+        return Err(ProbeOutcome::without_schema(
+            "skipped",
+            "non-stdio transport",
+        ));
+    };
+    let project_skip =
+        || ProbeOutcome::without_schema("skipped", "project MCP configuration is static only");
+    if entry.scope == McpScope::Project {
+        return Err(project_skip());
+    }
+    let (Ok(checkout), Ok(cwd), Ok(user_home), Ok(config)) = (
+        root.canonicalize(),
+        std::env::current_dir().and_then(fs::canonicalize),
+        home.canonicalize(),
+        entry.config_path.canonicalize(),
+    ) else {
+        return Err(ProbeOutcome::without_schema(
+            "error",
+            "could not verify probe paths",
+        ));
+    };
+    if config.starts_with(&checkout) {
+        return Err(project_skip());
+    }
+    if user_home.starts_with(&checkout) {
+        return Err(ProbeOutcome::without_schema(
+            "skipped",
+            "probe working directory is inside the project",
+        ));
+    }
+
+    let path_env = entry
+        .env
+        .iter()
+        .rfind(|(key, _)| key == "PATH" || (cfg!(windows) && key.eq_ignore_ascii_case("PATH")))
+        .map(|(_, value)| value.into())
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
+    let path = trusted_probe_path(&path_env, &checkout, &cwd);
+    let program = resolve_probe_program(program, &path, &checkout, &cwd).ok_or_else(|| {
+        ProbeOutcome::without_schema("error", "command did not resolve to an absolute executable")
+    })?;
+    let child_path = std::env::join_paths(path)
+        .map_err(|_| ProbeOutcome::without_schema("error", "could not set probe PATH"))?;
+    let mut cmd = Command::new(program);
+    cmd.current_dir(user_home)
+        .args(&entry.args)
+        .envs(entry.env.iter().map(|(key, value)| (key, value)))
+        .env("PATH", child_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    Ok(cmd)
+}
+
+/// Perform a bounded read-only `initialize` + `tools/list` JSON-RPC handshake on one stdio MCP server.
+fn probe_stdio_mcp(entry: &McpEntry, root: &Path, home: &Path, timeout: Duration) -> ProbeOutcome {
+    let mut cmd = match probe_command(entry, root, home) {
+        Ok(cmd) => cmd,
+        Err(outcome) => return outcome,
+    };
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
         Err(e) => {
-            return ProbeOutcome {
-                status: "error",
-                tools_count: None,
-                schema_bytes: None,
-                note: Some(format!("spawn failed: {}", e.kind())),
-            };
+            return ProbeOutcome::without_schema("error", format!("spawn failed: {}", e.kind()));
         }
     };
     if let Some(mut stdin) = child.stdin.take() {
@@ -577,11 +707,22 @@ pub(crate) fn run_with_home(
 
     // Registered MCP servers
     if want_agent(agent_filter, "claude") {
-        parse_json_mcp_servers(&root.join(".mcp.json"), "claude", &mut mcp_entries);
-        parse_json_mcp_servers(&home.join(".claude.json"), "claude", &mut mcp_entries);
+        parse_json_mcp_servers(
+            &root.join(".mcp.json"),
+            "claude",
+            McpScope::Project,
+            &mut mcp_entries,
+        );
+        parse_json_mcp_servers(
+            &home.join(".claude.json"),
+            "claude",
+            McpScope::User,
+            &mut mcp_entries,
+        );
         parse_json_mcp_servers(
             &home.join(".claude/settings.json"),
             "claude",
+            McpScope::User,
             &mut mcp_entries,
         );
     }
@@ -592,6 +733,7 @@ pub(crate) fn run_with_home(
         parse_json_mcp_servers(
             &home.join(".gemini/settings.json"),
             "gemini",
+            McpScope::User,
             &mut mcp_entries,
         );
     }
@@ -599,6 +741,7 @@ pub(crate) fn run_with_home(
         parse_json_mcp_servers(
             &home.join(".gemini/config/mcp_config.json"),
             "antigravity",
+            McpScope::User,
             &mut mcp_entries,
         );
     }
@@ -621,7 +764,7 @@ pub(crate) fn run_with_home(
             "probe_status": "not_probed",
         });
         if probe_mcp {
-            let outcome = probe_stdio_mcp(entry, timeout);
+            let outcome = probe_stdio_mcp(entry, root, home, timeout);
             row["probe_status"] = json!(outcome.status);
             if let Some(n) = outcome.tools_count {
                 row["tools_count"] = json!(n);
@@ -732,6 +875,95 @@ pub(crate) fn run_with_home(
         "instructions": instructions,
         "skills": skills,
         "mcp_servers": mcp_servers,
-        "note": "Read-only local scan; counts and basenames only — no file contents, arguments, or env values are printed. Pass --probe-mcp to measure exact stdio MCP tools/list bytes."
+        "note": "The local scan reports paths, counts, and command basenames. It omits file contents, arguments, and environment values. Pass --probe-mcp to measure exact tools/list bytes for user-level stdio servers."
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_prefix_skips_project_stdio_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        let home = temp.path().join("home");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&home).unwrap();
+        let config = json!({"mcpServers": {"shared": {
+            "command": temp.path().join("unused-command"),
+            "scope": "user"
+        }}});
+        fs::write(root.join(".mcp.json"), config.to_string()).unwrap();
+        fs::write(home.join(".claude.json"), config.to_string()).unwrap();
+
+        let report = run_with_home(&root, &home, "claude", true, 1).unwrap();
+        assert_eq!(report["totals"]["mcp_servers"], 1);
+        assert_eq!(report["totals"]["mcp_probed"], 0);
+        let project = &report["mcp_servers"][0];
+        assert_eq!(project["config_path"], portable(&root.join(".mcp.json")));
+        assert_eq!(project["probe_status"], "skipped");
+        assert_eq!(project["note"], "project MCP configuration is static only");
+    }
+
+    #[test]
+    fn audit_prefix_resolves_bare_commands_using_only_trusted_absolute_path_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        let nested = root.join("bin");
+        let cwd = temp.path().join("cwd");
+        let home = temp.path().join("home");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir(&cwd).unwrap();
+        fs::create_dir(&home).unwrap();
+        let root = root.canonicalize().unwrap();
+        let cwd = cwd.canonicalize().unwrap();
+        let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let bin = exe.parent().unwrap();
+        let name = if cfg!(windows) {
+            exe.file_stem()
+        } else {
+            exe.file_name()
+        }
+        .unwrap()
+        .to_str()
+        .unwrap();
+
+        let excluded =
+            std::env::join_paths([Path::new(""), Path::new("."), &root, &nested, &cwd]).unwrap();
+        let path = trusted_probe_path(&excluded, &root, &cwd);
+        assert!(path.is_empty());
+        assert!(resolve_probe_program(name, &path, &root, &cwd).is_none());
+
+        let eligible = std::env::join_paths([bin]).unwrap();
+        let path = trusted_probe_path(&eligible, &root, &cwd);
+        assert_eq!(path, [bin]);
+        assert_eq!(
+            resolve_probe_program(name, &path, &root, &cwd).as_ref(),
+            Some(&exe)
+        );
+
+        let config_path = home.join(".claude.json");
+        let config = json!({"mcpServers": {"user-test": {
+            "command": name,
+            "env": {"PATH": eligible.to_str().unwrap()}
+        }}});
+        fs::write(&config_path, config.to_string()).unwrap();
+        let mut entries = Vec::new();
+        parse_json_mcp_servers(&config_path, "claude", McpScope::User, &mut entries);
+        let entry = &entries[0];
+        let command = probe_command(entry, &root, &home).unwrap();
+        assert_eq!(Path::new(command.get_program()), exe);
+        assert_eq!(
+            command.get_current_dir(),
+            Some(home.canonicalize().unwrap().as_path())
+        );
+
+        let skipped = probe_command(entry, temp.path(), &home).unwrap_err();
+        assert_eq!(skipped.status, "skipped");
+        assert_eq!(
+            skipped.note.as_deref(),
+            Some("project MCP configuration is static only")
+        );
+    }
 }

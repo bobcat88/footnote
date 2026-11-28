@@ -50,6 +50,13 @@ fn audit_prefix_measures_instructions_skills_and_mcp_without_leaking_secrets() {
     let db_str = db.to_string_lossy().replace('\\', "/");
     let secret = "sk-live-SUPER-SECRET-SHOULD-NEVER-APPEAR";
 
+    fs::write(
+        project.join(".mcp.json"),
+        json!({"mcpServers": {"project-test": {"command": project.join("unused-command")}}})
+            .to_string(),
+    )
+    .unwrap();
+
     // Claude JSON with footnote MCP + a secret env var (must never leak!)
     fs::write(
         home.join(".claude.json"),
@@ -102,11 +109,12 @@ fn audit_prefix_measures_instructions_skills_and_mcp_without_leaking_secrets() {
         v["totals"]["skill_prefix_bytes"].as_u64().unwrap()
             < v["totals"]["skill_full_bytes"].as_u64().unwrap()
     );
-    assert_eq!(v["totals"]["mcp_servers"], 3);
+    assert_eq!(v["totals"]["mcp_servers"], 4);
     assert_eq!(v["totals"]["mcp_probed"], 0);
 
     // 2. Live --probe-mcp scan against our own footnote MCP server
     let out2 = Command::new(bin())
+        .current_dir(&project)
         .env("USERPROFILE", &home)
         .env("HOME", &home)
         .args(["audit-prefix", "--root"])
@@ -144,4 +152,13 @@ fn audit_prefix_measures_instructions_skills_and_mcp_without_leaking_secrets() {
     assert!(fn_srv["tools_count"].as_u64().unwrap() >= 7);
     let http_srv = servers.iter().find(|s| s["name"] == "remote-http").unwrap();
     assert_eq!(http_srv["probe_status"], "skipped");
+    let project_srv = servers
+        .iter()
+        .find(|s| s["name"] == "project-test")
+        .unwrap();
+    assert_eq!(project_srv["probe_status"], "skipped");
+    assert_eq!(
+        project_srv["note"],
+        "project MCP configuration is static only"
+    );
 }
