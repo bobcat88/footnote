@@ -2735,15 +2735,16 @@ fn code_refactor(
     };
 
     if let Some(out) = out_path {
+        let check_output = || {
+            footnote_core::no_links(out)
+                .with_context(|| format!("refusing symlink/reparse point `{}`", out.display()))
+        };
+        check_output()?;
         if let Some(parent) = out.parent()
             && !parent.as_os_str().is_empty()
         {
-            footnote_core::no_links(parent).ok();
             std::fs::create_dir_all(parent)?;
-        }
-        if out.exists() {
-            footnote_core::no_links(out)
-                .with_context(|| format!("refusing symlink/reparse point `{}`", out.display()))?;
+            check_output()?;
         }
         let body = serde_json::to_string_pretty(&plan.to_json())?;
         std::fs::write(out, body)
