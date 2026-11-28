@@ -489,6 +489,21 @@ Measured on a private benchmark against compiler (SCIP) call edges, parser mode,
 | flask | 0.9286 | 0.9286 | 0.4703 | 0.4703 | 0.6244 | 0.6244 | unchanged |
 | ripgrep | 0.7882 | 0.7882 | 0.3023 | 0.3023 | 0.4369 | 0.4369 | no such callers |
 
+**TypeScript re-exports (#404, 28 November 2026).** An import such as `import { Injectable } from '@nestjs/common'` names a
+barrel (`index.ts`) that holds no definition of the name; it only hands it on with `export { Injectable } from './injectable'` or
+`export * from './util'`. The call stayed unresolved although the parser knew the right definition. That was never a decision, only
+a gap: the import query read `import_statement` alone. Now, for TypeScript, TSX and JavaScript:
+- `export { a, b as c } from './x'` and `export * from './x'` are read next to the imports (`export * as ns from` is not).
+- An imported name that the target module does not define itself is followed through that module's re-exports, at most 4 hops,
+  through renames (`export { a as c } from`) and `export *`, and through relative paths and tsconfig/jsconfig aliases. A named
+  re-export hides a star one, as in the language. A hop also ignores class members, which no module exports.
+- The call links only when exactly one definition is reached. Two barrels or two stars that hand on different definitions of one
+  name, a cycle, a chain longer than 4 hops or a name that ends in a dependency abstain: the call stays in `code-unresolved`.
+- Followed for a bare call (`Injectable()`, `@Injectable()`, `new Foo()`) and for `ns.f()` when `ns` is an `import * as`. Not for
+  `Class.f()`: a class import does not tell which member name the barrel would hand on, so it keeps the module's own definitions only.
+- Not covered: `import { a } from './x'; export { a }` (re-export of an import), `export * as ns`, a renamed import
+  (`import { a as b }`), CommonJS `module.exports`, guessing among same-name definitions without import evidence.
+
 Precision rose on nest instead of dropping (3,039 to 3,445 correct pairs out of 3,377 to 3,610 graded; the 0.02 limit was never
 close). The two non-TypeScript repositories are byte-identical in graded pairs.
 
