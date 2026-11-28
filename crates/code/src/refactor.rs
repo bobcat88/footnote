@@ -5513,7 +5513,7 @@ fn apply_plan_inner(
         let norm = normalize_rel_path(&fp.path)
             .map_err(|r| anyhow::anyhow!("invalid plan path {:?}: {}", fp.path, r.message()))?;
         ensure!(
-            seen.insert(norm.clone()),
+            seen.insert(norm.to_lowercase()),
             "duplicate file entry `{norm}` in refactor plan"
         );
         let abs = root.join(&norm);
@@ -5812,6 +5812,43 @@ mod tests {
             fs::create_dir_all(parent).unwrap();
         }
         fs::write(p, text).unwrap();
+    }
+
+    #[test]
+    fn apply_rejects_case_variant_paths_before_writes() {
+        let t = tempfile::tempdir().unwrap();
+        let plan = RefactorPlan {
+            version: REFACTOR_PLAN_VERSION,
+            kind: RefactorKind::Move,
+            root: t.path().display().to_string(),
+            target: "old.rs".into(),
+            to: "src/Foo.rs".into(),
+            safe: true,
+            conflicts: vec![],
+            files: ["src/Foo.rs", "src/foo.rs"]
+                .into_iter()
+                .map(|path| FilePlan {
+                    path: path.into(),
+                    sha256: String::new(),
+                    action: FileAction::Create,
+                    edits: vec![],
+                    content: Some("fn fixture() {}\n".into()),
+                })
+                .collect(),
+            summary: "case-variant fixture".into(),
+        };
+        let mut writes = 0;
+        let mut record_step = |_: &str| {
+            writes += 1;
+            Ok(())
+        };
+        let error = apply_plan_inner(t.path(), None, &plan, Some(&mut record_step)).unwrap_err();
+        assert!(
+            error.to_string().contains("duplicate file entry"),
+            "{error}"
+        );
+        assert_eq!(writes, 0);
+        assert!(!t.path().join("src").exists());
     }
 
     #[test]
