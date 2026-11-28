@@ -5684,6 +5684,7 @@ fn parse_apply_patch(patch: &str, cwd: &str) -> Vec<PlannedEdit> {
 }
 
 /// Most impact lines one edit adds (#417): the highest radius first.
+#[cfg(feature = "code")]
 const TOOL_MOMENT_IMPACT_LIMIT: usize = 3;
 /// Impact line hashes remembered per session.
 const IMPACT_SHOWN_CAP: usize = 64;
