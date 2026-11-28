@@ -1,0 +1,12 @@
+[package]
+name = "footnote-fellowship"
+description = "Footnote Fellowship (Lean routing): classify a task's tier and pick the cheapest model of the host provider that clears it (#374)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
