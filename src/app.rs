@@ -1450,7 +1450,11 @@ fn execute(cli: Cli) -> Result<Value> {
                 } else {
                     footnote_code::deep::Mode::Ask
                 };
-                report = footnote_code::deep::prepare(&abs, mode, &mut footnote_code::deep::System);
+                report = footnote_code::deep::prepare(
+                    &abs,
+                    mode,
+                    &mut footnote_code::deep::System::new(&abs),
+                );
             }
             let mut out = footnote_code::index(&abs, &code_db(root)?)?;
             if *deep {

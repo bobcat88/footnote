@@ -437,12 +437,8 @@ fn indexer(root: &Path, out: &Path) -> Result<Indexer> {
     if has("tsconfig.json") {
         return Ok(Indexer {
             name: "scip-typescript",
-            // npm installs a .cmd launcher on Windows, which Command does not find by name alone.
-            program: if cfg!(windows) {
-                "scip-typescript.cmd"
-            } else {
-                "scip-typescript"
-            },
+            // On Windows npm installs a .cmd launcher; `deep::resolve_tool` finds it through PATHEXT.
+            program: "scip-typescript",
             args: vec![
                 "index".into(),
                 "--no-progress-bar".into(),
@@ -467,12 +463,14 @@ fn indexer(root: &Path, out: &Path) -> Result<Indexer> {
         let mut args = Vec::new();
         if cfg!(windows) {
             // Resolve the global npm package beside its PATH shim, never from the project being indexed.
-            let entry = std::env::var_os("PATH")
-                .into_iter()
-                .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
-                .filter(|p| p.join("scip-python.cmd").is_file())
-                .map(|p| p.join("node_modules/@sourcegraph/scip-python/index.js"))
-                .find(|p| p.is_file())
+            let entry = deep::resolve_in_env("scip-python", &[root])
+                .and_then(|shim| {
+                    Some(
+                        shim.parent()?
+                            .join("node_modules/@sourcegraph/scip-python/index.js"),
+                    )
+                })
+                .filter(|p| p.is_file())
                 .with_context(|| INSTALL_PY)?;
             args.extend([
                 "-e".into(),
@@ -651,7 +649,7 @@ fn precise(root: &Path, scip_file: &Path) -> Result<(String, Vec<scip::Document>
             report.push(json!({"root": sub, "error": format!("{} not run again: it could not start in an earlier root", ix.name)}));
             continue;
         }
-        match precise_at(&dir, scip_file) {
+        match precise_at(root, &dir, scip_file) {
             Ok((name, found)) => {
                 report.push(json!({"root": sub, "indexer": name, "files": found.len()}));
                 if !names.contains(&name) {
@@ -693,7 +691,10 @@ fn without_python_stub() -> Option<std::ffi::OsString> {
     }
     let path = std::env::var_os("PATH")?;
     let dirs: Vec<_> = std::env::split_paths(&path).collect();
-    let stub = dirs.iter().find(|d| d.join("python3.exe").is_file())?;
+    // Absolute entries only: a relative one would run a `python3.exe` from the project being indexed.
+    let stub = dirs
+        .iter()
+        .find(|d| d.is_absolute() && d.join("python3.exe").is_file())?;
     let runs = deep::run_limited(
         std::process::Command::new(stub.join("python3.exe")).args(["-c", "pass"]),
         std::time::Duration::from_secs(30),
@@ -703,10 +704,18 @@ fn without_python_stub() -> Option<std::ffi::OsString> {
 }
 
 /// One compiler indexer run in `root`, its SCIP output read back.
-fn precise_at(root: &Path, scip_file: &Path) -> Result<(&'static str, Vec<scip::Document>)> {
+fn precise_at(
+    project: &Path,
+    root: &Path,
+    scip_file: &Path,
+) -> Result<(&'static str, Vec<scip::Document>)> {
     let _scip_cleanup = TempFileGuard::new(scip_file.to_path_buf());
     let ix = indexer(root, scip_file)?;
-    let mut cmd = std::process::Command::new(ix.program);
+    // Resolved from PATH here, never by the OS from the project's folder (#272); a missing one is the "not installed" answer.
+    let Some(program) = deep::resolve_in_env(ix.program, &[root, project]) else {
+        bail!(ix.install);
+    };
+    let mut cmd = std::process::Command::new(program);
     cmd.args(&ix.args).current_dir(root);
     if let Some(path) = (ix.name == "scip-python")
         .then(without_python_stub)

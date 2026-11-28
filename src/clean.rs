@@ -17,9 +17,8 @@
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 use wait_timeout::ChildExt;
@@ -507,94 +506,7 @@ fn rotate_candidates(items: &mut Vec<&Memory>, after_id: i64, max: usize) -> i64
     items.last().map_or(after_id, |m| m.id)
 }
 
-#[cfg(windows)]
-fn windows_agent_extension(ext: &OsStr) -> bool {
-    ["exe", "com", "bat", "cmd"]
-        .iter()
-        .any(|supported| ext.eq_ignore_ascii_case(supported))
-}
-
-/// Finds `agent` in the absolute `PATH` directories, skipping any candidate whose directory or resolved target lies
-/// inside one of `excluded` (the working directory, a project root). Fails closed if an excluded path cannot be resolved.
-pub(crate) fn resolve_agent_on_path(
-    agent: &str,
-    path: &OsStr,
-    _pathext: Option<&OsStr>,
-    excluded: &[&Path],
-) -> Option<PathBuf> {
-    let excluded: Vec<PathBuf> = excluded
-        .iter()
-        .map(|dir| dir.canonicalize().ok())
-        .collect::<Option<_>>()?;
-    let inside = |p: &Path| excluded.iter().any(|dir| p.starts_with(dir));
-    #[cfg(windows)]
-    let names: Vec<_> = _pathext
-        .filter(|ext| !ext.is_empty())
-        .unwrap_or(OsStr::new(".COM;.EXE;.BAT;.CMD"))
-        .to_string_lossy()
-        .split(';')
-        .filter_map(|ext| ext.trim().strip_prefix('.'))
-        .filter(|ext| windows_agent_extension(OsStr::new(ext)))
-        .map(|ext| format!("{agent}.{ext}"))
-        .collect();
-    #[cfg(not(windows))]
-    let names = [agent];
-
-    for dir in std::env::split_paths(path).filter(|dir| dir.is_absolute()) {
-        for name in &names {
-            let Ok(program) = dir.join(name).canonicalize() else {
-                continue;
-            };
-            // Check source ancestors too: a directory under cwd can link out of it.
-            if inside(&program)
-                || dir
-                    .ancestors()
-                    .any(|parent| parent.canonicalize().is_ok_and(|p| inside(&p)))
-                || !is_agent_executable(&program)
-            {
-                continue;
-            }
-            return Some(program);
-        }
-    }
-    None
-}
-
-fn is_agent_executable(program: &Path) -> bool {
-    let Ok(metadata) = program.metadata() else {
-        return false;
-    };
-    if !metadata.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(windows)]
-    {
-        let Some(ext) = program
-            .extension()
-            .filter(|ext| windows_agent_extension(ext))
-        else {
-            return false;
-        };
-        if ext.eq_ignore_ascii_case("exe") {
-            return true;
-        }
-        if (ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
-            && program.as_os_str().as_encoded_bytes().contains(&b'%')
-        {
-            return false; // cmd.exe can expand variables in the script path.
-        }
-        // Rust checks for an appended .exe even when given an absolute script path.
-        let mut shadow = program.as_os_str().to_os_string();
-        shadow.push(".exe");
-        std::fs::symlink_metadata(shadow)
-            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
-    }
-}
+pub(crate) use footnote_core::resolve_on_path as resolve_agent_on_path;
 
 #[allow(clippy::too_many_arguments)]
 fn clean(
@@ -1582,10 +1494,10 @@ mod tests {
         let resolve = |pathext| resolve_agent_on_path("codex", &path, pathext, &[cwd.path()]);
         assert_eq!(resolve(None), Some(exe.canonicalize().unwrap()));
         assert_eq!(
-            resolve(Some(OsStr::new(""))),
+            resolve(Some(std::ffi::OsStr::new(""))),
             Some(exe.canonicalize().unwrap())
         );
-        let shim_first = Some(OsStr::new(".CMD;.EXE"));
+        let shim_first = Some(std::ffi::OsStr::new(".CMD;.EXE"));
         assert_eq!(resolve(shim_first), Some(shim.canonicalize().unwrap()));
         write_program_fixture(&shadow);
         assert_eq!(resolve(shim_first), Some(exe.canonicalize().unwrap()));
