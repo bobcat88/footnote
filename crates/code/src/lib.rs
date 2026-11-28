@@ -424,6 +424,114 @@ struct Indexer {
     install: &'static str,
 }
 
+/// The arguments that start scip-python through Node on Windows: the loader shim (#224), then the package's entry file beside the
+/// npm launcher `shim`. `None` when that package is not there. Indexing and `version_probe` both start it this way.
+fn scip_python_loader_args(shim: &Path) -> Option<Vec<std::ffi::OsString>> {
+    let entry = shim
+        .parent()?
+        .join("node_modules/@sourcegraph/scip-python/index.js");
+    entry.is_file().then(|| {
+        vec![
+            "-e".into(),
+            include_str!("scip_python_windows.cjs").into(),
+            entry.into_os_string(),
+        ]
+    })
+}
+
+/// The environment `name` runs in: scip-python gets a PATH without the Microsoft Store `python3` stub (#332).
+fn apply_indexer_env(cmd: &mut std::process::Command, name: &str) {
+    if let Some(path) = (name == "scip-python").then(without_python_stub).flatten() {
+        cmd.env("PATH", path);
+    }
+}
+
+/// The command that asks the indexer launcher `resolved` (found on PATH as `launcher`, e.g. `scip-python`) for its version, started
+/// exactly as indexing starts it (same program, loader shim and environment), so `footnote status` reports an indexer usable
+/// when `code-index` can run it. `None` when it cannot be started that way (Node or the scip-python package is missing).
+#[must_use]
+pub fn version_probe(launcher: &str, resolved: &Path) -> Option<std::process::Command> {
+    let mut cmd = if launcher == "scip-python" && cfg!(windows) {
+        let mut cmd = std::process::Command::new(deep::resolve_in_env("node", &[])?);
+        cmd.args(scip_python_loader_args(resolved)?);
+        cmd
+    } else {
+        std::process::Command::new(resolved)
+    };
+    apply_indexer_env(&mut cmd, launcher);
+    cmd.arg("--version");
+    Some(cmd)
+}
+
+#[cfg(test)]
+mod version_probe_tests {
+    use super::*;
+
+    /// A npm-style install: a launcher that always fails when run bare (as scip-python does on Node 26, #403) and the package
+    /// entry the loader shim runs, which succeeds when asked for `--version`.
+    #[cfg(windows)]
+    fn fake_scip_python(dir: &Path) -> PathBuf {
+        let launcher = dir.join("scip-python.cmd");
+        std::fs::write(
+            &launcher,
+            "@exit /b 1
+",
+        )
+        .unwrap();
+        let pkg = dir.join("node_modules/@sourcegraph/scip-python");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(
+            pkg.join("index.js"),
+            "process.exit(process.argv.includes('--version') ? 0 : 2);
+",
+        )
+        .unwrap();
+        launcher
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scip_python_is_probed_through_the_loader_shim_like_indexing() {
+        if deep::resolve_in_env("node", &[]).is_none() {
+            eprintln!("Node not installed: skipped");
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let launcher = fake_scip_python(t.path());
+        let bare = std::process::Command::new(&launcher)
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert!(!bare.status.success(), "the bare launcher must fail");
+        let out = version_probe("scip-python", &launcher)
+            .expect("a probe command")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scip_python_without_its_package_cannot_be_probed() {
+        let t = tempfile::tempdir().unwrap();
+        let launcher = t.path().join("scip-python.cmd");
+        std::fs::write(
+            &launcher,
+            "@exit /b 0
+",
+        )
+        .unwrap();
+        assert!(version_probe("scip-python", &launcher).is_none());
+    }
+
+    #[test]
+    fn other_indexers_run_their_own_launcher() {
+        let cmd = version_probe("rust-analyzer", Path::new("ra-launcher")).unwrap();
+        assert_eq!(cmd.get_program(), "ra-launcher");
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["--version"]);
+    }
+}
+
 fn indexer(root: &Path, out: &Path) -> Result<Indexer> {
     let has = |f: &str| root.join(f).is_file();
     if has("Cargo.toml") {
@@ -463,20 +571,9 @@ fn indexer(root: &Path, out: &Path) -> Result<Indexer> {
         let mut args = Vec::new();
         if cfg!(windows) {
             // Resolve the global npm package beside its PATH shim, never from the project being indexed.
-            let entry = deep::resolve_in_env("scip-python", &[root])
-                .and_then(|shim| {
-                    Some(
-                        shim.parent()?
-                            .join("node_modules/@sourcegraph/scip-python/index.js"),
-                    )
-                })
-                .filter(|p| p.is_file())
+            args = deep::resolve_in_env("scip-python", &[root])
+                .and_then(|shim| scip_python_loader_args(&shim))
                 .with_context(|| INSTALL_PY)?;
-            args.extend([
-                "-e".into(),
-                include_str!("scip_python_windows.cjs").into(),
-                entry.into_os_string(),
-            ]);
         }
         args.extend([
             "index".into(),
@@ -717,12 +814,7 @@ fn precise_at(
     };
     let mut cmd = std::process::Command::new(program);
     cmd.args(&ix.args).current_dir(root);
-    if let Some(path) = (ix.name == "scip-python")
-        .then(without_python_stub)
-        .flatten()
-    {
-        cmd.env("PATH", path);
-    }
+    apply_indexer_env(&mut cmd, ix.name);
     let out = deep::run_limited(&mut cmd, deep::timeout());
     let out = match out {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(ix.install),

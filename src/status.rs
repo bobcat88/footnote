@@ -107,6 +107,8 @@ fn failing(state: &Path) -> Value {
 
 const PROBE_CACHE_FILE: &str = "code-indexers-cache.json";
 const PROBE_CACHE_TTL_SECS: u64 = 300;
+/// Bump when the way an indexer is probed changes: older cached answers, `false` ones above all, are probed again (#403).
+const PROBE_VERSION: u64 = 2;
 const INDEXER_TOOLS: [(&str, &str); 3] = [
     ("rust_analyzer", "rust-analyzer"),
     ("scip_typescript", "scip-typescript"),
@@ -226,6 +228,9 @@ fn cache_from_json(v: &Value) -> Option<ProbeCache> {
         let Some(probed_at) = entry["probed_at"].as_u64() else {
             continue;
         };
+        if entry["probe_version"].as_u64() != Some(PROBE_VERSION) {
+            continue;
+        }
         entries.insert(
             tool.clone(),
             CachedProbe {
@@ -255,6 +260,7 @@ fn cache_to_json(cache: &ProbeCache) -> Value {
                     "mtime_ns": e.fp.mtime_ns.to_string(),
                     "ok": e.ok,
                     "probed_at": e.probed_at,
+                    "probe_version": PROBE_VERSION,
                 }),
             )
         })
@@ -301,10 +307,24 @@ fn read_cache_file(state: &Path) -> Option<ProbeCache> {
     cache_from_json(&v)
 }
 
-fn probe_command(resolved: &Path) -> bool {
+/// Whether the indexer `launcher` (found at `resolved`) starts. The code crate decides how it is launched, the same way indexing does.
+#[cfg(feature = "code")]
+fn version_command(launcher: &str, resolved: &Path) -> Option<std::process::Command> {
+    footnote_code::version_probe(launcher, resolved)
+}
+
+#[cfg(not(feature = "code"))]
+fn version_command(_launcher: &str, resolved: &Path) -> Option<std::process::Command> {
     let mut cmd = std::process::Command::new(resolved);
-    cmd.arg("--version")
-        .stdout(std::process::Stdio::null())
+    cmd.arg("--version");
+    Some(cmd)
+}
+
+fn probe_command(launcher: &str, resolved: &Path) -> bool {
+    let Some(mut cmd) = version_command(launcher, resolved) else {
+        return false;
+    };
+    cmd.stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     #[cfg(windows)]
     {
@@ -328,7 +348,7 @@ fn probe_indexers_with<F>(
     probe_fn: F,
 ) -> [bool; 3]
 where
-    F: Fn(&Path) -> bool + Sync,
+    F: Fn(&str, &Path) -> bool + Sync,
 {
     let path_key = path_cache_key(path_env, pathext_env);
     let resolved: [Option<(PathBuf, ProbeFingerprint)>; 3] = std::array::from_fn(|i| {
@@ -355,7 +375,7 @@ where
     });
 
     let mut results = [None; 3];
-    let mut to_probe: Vec<(usize, &Path)> = Vec::new();
+    let mut to_probe: Vec<(usize, &str, &Path)> = Vec::new();
     for (i, (key, _)) in INDEXER_TOOLS.iter().enumerate() {
         match &resolved[i] {
             None => {
@@ -368,7 +388,7 @@ where
                 {
                     results[i] = Some(hit.ok);
                 } else {
-                    to_probe.push((i, path.as_path()));
+                    to_probe.push((i, INDEXER_TOOLS[i].1, path.as_path()));
                 }
             }
         }
@@ -379,9 +399,9 @@ where
         let probed: Vec<(usize, bool)> = std::thread::scope(|s| {
             let handles: Vec<_> = to_probe
                 .into_iter()
-                .map(|(i, path)| {
+                .map(|(i, name, path)| {
                     let pfn = &probe_fn;
-                    s.spawn(move || (i, pfn(path)))
+                    s.spawn(move || (i, pfn(name, path)))
                 })
                 .collect();
             handles
@@ -588,7 +608,7 @@ mod tests {
         let peak = AtomicUsize::new(0);
         let calls = AtomicUsize::new(0);
 
-        let res = probe_indexers_with(&state, &path_env, Some(pathext), false, 1_000, |p| {
+        let res = probe_indexers_with(&state, &path_env, Some(pathext), false, 1_000, |_, p| {
             calls.fetch_add(1, Ordering::Relaxed);
             let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
             peak.fetch_max(cur, Ordering::SeqCst);
@@ -623,7 +643,7 @@ mod tests {
         let pathext = OsStr::new(".CMD;.EXE");
 
         let calls = AtomicUsize::new(0);
-        let first = probe_indexers_with(&state, &path_env, Some(pathext), false, 1_000, |_| {
+        let first = probe_indexers_with(&state, &path_env, Some(pathext), false, 1_000, |_, _| {
             calls.fetch_add(1, Ordering::Relaxed);
             true
         });
@@ -632,7 +652,7 @@ mod tests {
         assert!(state.join(PROBE_CACHE_FILE).is_file());
 
         // Second call within TTL reuses disk cache with zero subprocess probes.
-        let second = probe_indexers_with(&state, &path_env, Some(pathext), false, 1_050, |_| {
+        let second = probe_indexers_with(&state, &path_env, Some(pathext), false, 1_050, |_, _| {
             calls.fetch_add(1, Ordering::Relaxed);
             true
         });
@@ -641,7 +661,7 @@ mod tests {
 
         // Changing executable bytes/mtime invalidates cache immediately even within TTL.
         std::fs::write(&ra, b"@echo upgraded-binary-content\n").unwrap();
-        let third = probe_indexers_with(&state, &path_env, Some(pathext), false, 1_055, |_| {
+        let third = probe_indexers_with(&state, &path_env, Some(pathext), false, 1_055, |_, _| {
             calls.fetch_add(1, Ordering::Relaxed);
             false
         });
@@ -655,7 +675,7 @@ mod tests {
             Some(pathext),
             false,
             1_055 + PROBE_CACHE_TTL_SECS,
-            |_| {
+            |_, _| {
                 calls.fetch_add(1, Ordering::Relaxed);
                 true
             },
@@ -665,12 +685,99 @@ mod tests {
 
         // Changing PATH key invalidates cache immediately.
         let other_env: OsString = std::env::join_paths([&alt_bin]).unwrap();
-        let fifth = probe_indexers_with(&state, &other_env, Some(pathext), false, 1_060, |_| {
+        let fifth = probe_indexers_with(&state, &other_env, Some(pathext), false, 1_060, |_, _| {
             calls.fetch_add(1, Ordering::Relaxed);
             true
         });
         assert_eq!(fifth, [false, false, false]);
         assert_eq!(calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn a_cached_answer_from_an_older_probe_is_probed_again() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let bin = t.path().join("bin");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        create_dummy_exec(
+            &bin,
+            "scip-python",
+            b"@echo off
+",
+        );
+        let path_env: OsString = std::env::join_paths([&bin]).unwrap();
+        let pathext = OsStr::new(".CMD;.EXE");
+
+        let first =
+            probe_indexers_with(&state, &path_env, Some(pathext), false, 1_000, |_, _| false);
+        assert_eq!(first, [false, false, false]);
+        // Same launcher, inside the TTL: the false answer is served from the file.
+        let cached =
+            probe_indexers_with(&state, &path_env, Some(pathext), false, 1_010, |_, _| true);
+        assert_eq!(cached, [false, false, false]);
+
+        // An entry written before probe versions existed is dropped, so the launcher is asked again.
+        let file = state.join(PROBE_CACHE_FILE);
+        let mut v: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        v["entries"]["scip_python"]
+            .as_object_mut()
+            .unwrap()
+            .remove("probe_version");
+        std::fs::write(&file, serde_json::to_vec(&v).unwrap()).unwrap();
+        let again =
+            probe_indexers_with(&state, &path_env, Some(pathext), false, 1_020, |_, _| true);
+        assert_eq!(again, [false, false, true]);
+    }
+
+    /// The probe asks the code crate how to launch the indexer: a scip-python whose bare `--version` fails is still usable
+    /// through the loader shim indexing uses (#403).
+    #[cfg(all(windows, feature = "code"))]
+    #[test]
+    fn scip_python_that_only_runs_through_the_shim_is_reported_usable() {
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("Node not installed: skipped");
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let bin = t.path().join("bin");
+        let pkg = bin.join("node_modules/@sourcegraph/scip-python");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(
+            pkg.join("index.js"),
+            "process.exit(process.argv.includes('--version') ? 0 : 2);
+",
+        )
+        .unwrap();
+        let launcher = create_dummy_exec(
+            &bin,
+            "scip-python",
+            b"@exit /b 1
+",
+        );
+        assert!(
+            !std::process::Command::new(&launcher)
+                .arg("--version")
+                .status()
+                .unwrap()
+                .success()
+        );
+        let state = t.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let path_env: OsString = std::env::join_paths([&bin]).unwrap();
+        let res = probe_indexers_with(
+            &state,
+            &path_env,
+            Some(OsStr::new(".CMD;.EXE")),
+            false,
+            1_000,
+            probe_command,
+        );
+        assert_eq!(res, [false, false, true]);
     }
 
     #[test]
