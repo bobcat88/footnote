@@ -235,36 +235,60 @@ fn resolve_engine_path(
     beside: Option<PathBuf>,
     local_app_data: Option<PathBuf>,
     is_windows: bool,
-) -> PathBuf {
+) -> Option<PathBuf> {
     let installed = local_app_data
         .filter(|_| is_windows)
         .map(|l| l.join("Programs").join("footnote").join(exe));
     [beside, installed]
         .into_iter()
         .flatten()
-        .find(|p| p.is_file())
-        .unwrap_or_else(|| PathBuf::from(exe))
+        .find(|p| (!is_windows || p.is_absolute()) && p.is_file())
+        .or_else(|| (!is_windows).then(|| PathBuf::from(exe)))
 }
 
-/// Where the engine is: `FOOTNOTE_BIN`, beside this app, the per-user install folder on Windows, then PATH.
-fn engine() -> PathBuf {
+#[cfg(windows)]
+fn windows_engine_on_path(exe: &str, path: &std::ffi::OsStr, cwd: &Path) -> Option<PathBuf> {
+    let cwd = cwd.canonicalize().ok()?;
+    // Check both the PATH directory and the executable's final location after following links.
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .filter_map(|dir| dir.canonicalize().ok())
+        .filter(|dir| dir != &cwd)
+        .filter_map(|dir| dir.join(exe).canonicalize().ok())
+        .find(|file| file.parent().is_some_and(|dir| dir != cwd) && file.is_file())
+}
+
+/// Check `FOOTNOTE_BIN`, beside this app, the per-user Windows install, then PATH.
+fn engine() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("FOOTNOTE_BIN") {
-        return p.into();
+        #[cfg(windows)]
+        return std::path::absolute(p).ok();
+        #[cfg(not(windows))]
+        return Some(p.into());
     }
-    ENGINE_PATH
-        .get_or_init(|| {
-            let exe = if cfg!(windows) {
-                "footnote.exe"
-            } else {
-                "footnote"
-            };
-            let beside = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.join(exe)));
-            let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-            resolve_engine_path(exe, beside, local, cfg!(windows))
-        })
-        .clone()
+    if let Some(path) = ENGINE_PATH.get() {
+        return Some(path.clone());
+    }
+    let exe = if cfg!(windows) {
+        "footnote.exe"
+    } else {
+        "footnote"
+    };
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(exe)));
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    if let Some(path) = resolve_engine_path(exe, beside, local, cfg!(windows)) {
+        return Some(ENGINE_PATH.get_or_init(|| path).clone());
+    }
+    #[cfg(windows)]
+    return windows_engine_on_path(
+        exe,
+        &std::env::var_os("PATH")?,
+        &std::env::current_dir().ok()?,
+    );
+    #[cfg(not(windows))]
+    None
 }
 
 /// Run one allowed engine command and return its JSON. Errors are the engine's own message, or `ENGINE_MISSING`.
@@ -276,7 +300,7 @@ fn footnote(args: Vec<String>) -> Result<Value, String> {
             args.join(" ")
         ));
     }
-    let mut cmd = Command::new(engine());
+    let mut cmd = Command::new(engine().ok_or("ENGINE_MISSING")?);
     cmd.args(&args);
     #[cfg(windows)]
     {
@@ -405,6 +429,49 @@ fn resolve_windows_folder_target(folder: &std::path::Path) -> std::ffi::OsString
     normalize_windows_outside_target(resolved.as_os_str())
 }
 
+#[cfg(windows)]
+enum WindowsSystemTool {
+    Explorer,
+    Cmd,
+    PowerShell,
+}
+
+#[cfg(windows)]
+impl WindowsSystemTool {
+    fn resolve(self) -> Result<PathBuf, String> {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetSystemWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
+        }
+
+        let mut buffer = [0; 260];
+        // SAFETY: the buffer is writable for the given number of UTF-16 units.
+        let len = unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+        if len == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        if len as usize >= buffer.len() {
+            return Err("Windows directory exceeds the buffer".into());
+        }
+        let root = PathBuf::from(OsString::from_wide(&buffer[..len as usize]));
+        let path = root.join(match self {
+            Self::Explorer => "explorer.exe",
+            Self::Cmd => r"System32\cmd.exe",
+            Self::PowerShell => r"System32\WindowsPowerShell\v1.0\powershell.exe",
+        });
+        if !path.is_absolute() || !path.is_file() {
+            return Err(format!(
+                "missing Windows system executable: {}",
+                path.display()
+            ));
+        }
+        Ok(path)
+    }
+}
+
 /// Open a web address or a folder in the system browser, mail app or file manager, outside the window.
 fn open_outside(target: &std::ffi::OsStr) -> Result<(), String> {
     #[cfg(windows)]
@@ -412,7 +479,7 @@ fn open_outside(target: &std::ffi::OsStr) -> Result<(), String> {
     #[cfg(windows)]
     let target = normalized.as_os_str();
     #[cfg(windows)]
-    let mut cmd = std::process::Command::new("explorer.exe");
+    let mut cmd = Command::new(WindowsSystemTool::Explorer.resolve()?);
     #[cfg(target_os = "macos")]
     let mut cmd = std::process::Command::new("open");
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -441,7 +508,7 @@ fn open_codex() -> Result<(), String> {
     #[cfg(windows)]
     let mut cmd = {
         // `start` gives Codex a new console window, in front.
-        let mut c = std::process::Command::new("cmd.exe");
+        let mut c = Command::new(WindowsSystemTool::Cmd.resolve()?);
         c.args(["/c", "start", "Codex", "codex"]);
         c
     };
@@ -591,7 +658,7 @@ const INSTALLER_ARGS: [&str; 6] = [
 #[cfg(any(windows, test))]
 #[derive(Debug, PartialEq, Eq)]
 struct InstallerCommandSpec {
-    program: &'static str,
+    program: PathBuf,
     args: [&'static str; 6],
     env: [(&'static str, PathBuf); 2],
     creation_flags: u32,
@@ -660,7 +727,11 @@ fn build_installer_command_spec(
     validate_executable_path_syntax(installer, "installer")?;
     validate_executable_path_syntax(launcher, "launcher")?;
     Ok(InstallerCommandSpec {
-        program: "powershell.exe",
+        #[cfg(windows)]
+        program: WindowsSystemTool::PowerShell.resolve()?,
+        #[cfg(not(windows))]
+        // Only the command specification tests run here.
+        program: std::env::current_exe().map_err(|e| e.to_string())?,
         args: INSTALLER_ARGS,
         env: [
             (INSTALLER_PATH_ENV, installer.to_path_buf()),
@@ -1074,7 +1145,7 @@ fn resolve_memory_settings_from(
 fn remember_memory_with(
     payload: &str,
     project_arg: Option<&str>,
-    engine_bin: &Path,
+    engine_bin: Option<&Path>,
     state: &Path,
     policy_path: Option<&Path>,
 ) -> Result<Value, String> {
@@ -1083,7 +1154,7 @@ fn remember_memory_with(
         return Err("Footnote Memory is switched off. Turn it on from Overview.".into());
     }
 
-    let mut cmd = Command::new(engine_bin);
+    let mut cmd = Command::new(engine_bin.ok_or("ENGINE_MISSING")?);
     cmd.arg("--db").arg(&db).arg("remember");
     if let Some(project) = project_arg {
         cmd.args(["--project", project]);
@@ -1137,7 +1208,7 @@ fn remember_memory(
     remember_memory_with(
         &payload,
         project_arg.as_deref(),
-        &engine(),
+        engine().as_deref(),
         &state,
         policy_path.as_deref(),
     )
@@ -2162,6 +2233,8 @@ mod tests {
         should_dismiss_palette_event, should_dismiss_palette_on_blur, should_prevent_exit,
         should_redock_after_show, take_pending_reveal_in, tray_only, utc_date_from_secs,
     };
+    #[cfg(windows)]
+    use super::{WindowsSystemTool, windows_engine_on_path};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -2765,7 +2838,7 @@ mod tests {
             let spec = build_installer_command_spec(&installer, &launcher)
                 .expect("tricky absolute paths should build command spec");
 
-            assert_eq!(spec.program, "powershell.exe");
+            assert!(spec.program.is_absolute());
             assert_eq!(
                 spec.args.iter().map(AsRef::as_ref).collect::<Vec<&str>>(),
                 INSTALLER_ARGS
@@ -2824,7 +2897,7 @@ mod tests {
 
         let spec = prepare_installer_command_spec(&installer, &launcher)
             .expect("real regular files in tricky dir should succeed");
-        assert_eq!(spec.program, "powershell.exe");
+        assert!(spec.program.is_absolute());
         assert_eq!(
             spec.env.as_slice(),
             &[
@@ -2866,7 +2939,7 @@ mod tests {
         #[cfg(windows)]
         {
             let junction_dir = root.0.join("junction-dir");
-            let status = std::process::Command::new("cmd.exe")
+            let status = std::process::Command::new(WindowsSystemTool::Cmd.resolve().unwrap())
                 .args(["/C", "mklink", "/J"])
                 .arg(&junction_dir)
                 .arg(&tricky_dir)
@@ -2884,6 +2957,37 @@ mod tests {
                 assert!(prepare_installer_command_spec(&file_link, &launcher).is_err());
                 assert!(prepare_installer_command_spec(&installer, &file_link).is_err());
             }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_system_tools_resolve_under_system_root() {
+        use std::path::PathBuf;
+
+        let root = PathBuf::from(std::env::var_os("SystemRoot").expect("Windows system root"));
+        let launcher = std::env::current_exe().unwrap();
+        let installer = launcher.with_file_name("Footnote-Setup-1.0.0-x64.exe");
+        let spec = build_installer_command_spec(&installer, &launcher).unwrap();
+        for (program, relative) in [
+            (
+                WindowsSystemTool::Explorer.resolve().unwrap(),
+                "explorer.exe",
+            ),
+            (
+                WindowsSystemTool::Cmd.resolve().unwrap(),
+                r"System32\cmd.exe",
+            ),
+            (
+                spec.program,
+                r"System32\WindowsPowerShell\v1.0\powershell.exe",
+            ),
+        ] {
+            assert!(program.is_absolute());
+            assert_eq!(
+                program.canonicalize().unwrap(),
+                root.join(relative).canonicalize().unwrap()
+            );
         }
     }
 
@@ -2954,7 +3058,7 @@ mod tests {
                 Some(local_app_data.clone()),
                 true,
             ),
-            installed_bin
+            Some(installed_bin)
         );
 
         let beside_bin = beside_dir.join("footnote.exe");
@@ -2966,18 +3070,29 @@ mod tests {
                 Some(local_app_data.clone()),
                 true,
             ),
-            beside_bin
+            Some(beside_bin)
         );
 
-        // Missing everywhere falls back to plain binary name on PATH.
+        let missing = root.0.join("none");
+        assert_eq!(
+            resolve_engine_path(
+                "footnote.exe",
+                Some(missing.join("footnote.exe")),
+                None,
+                true
+            ),
+            None
+        );
+
+        // Unix still delegates PATH lookup to the OS.
         assert_eq!(
             resolve_engine_path(
                 "footnote",
-                Some(root.0.join("none").join("footnote")),
+                Some(missing.join("footnote")),
                 Some(local_app_data),
                 false,
             ),
-            std::path::PathBuf::from("footnote")
+            Some(std::path::PathBuf::from("footnote"))
         );
 
         // `engine()` honors `FOOTNOTE_BIN` dynamically while caching default resolution in `ENGINE_PATH`.
@@ -2991,12 +3106,30 @@ mod tests {
 
         let custom = root.0.join("custom-footnote.exe");
         unsafe { std::env::set_var("FOOTNOTE_BIN", &custom) };
-        assert_eq!(engine(), custom);
+        assert_eq!(engine(), Some(custom));
 
         match prev {
             Some(v) => unsafe { std::env::set_var("FOOTNOTE_BIN", v) },
             None => unsafe { std::env::remove_var("FOOTNOTE_BIN") },
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_engine_path_skips_current_and_relative_directories() {
+        use std::path::Path;
+
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_name().unwrap().to_str().unwrap();
+        let exe_dir = exe.parent().unwrap();
+        let paths = std::env::join_paths([Path::new(""), Path::new("."), exe_dir]).unwrap();
+        assert_eq!(windows_engine_on_path(name, &paths, exe_dir), None);
+
+        let cwd = TempTestDir::new("engine-search-cwd");
+        assert_eq!(
+            windows_engine_on_path(name, &paths, &cwd.0),
+            Some(exe.canonicalize().unwrap())
+        );
     }
 
     #[test]
@@ -3043,15 +3176,15 @@ mod tests {
         // Disabled memory stops remember_memory_with before spawning the engine.
         let (payload, project) =
             build_remember_payload("Fact to save", "alpha", "fact", &[], "2026-11-27").unwrap();
-        let err = remember_memory_with(
-            &payload,
-            project.as_deref(),
-            std::path::Path::new("nonexistent-footnote-bin"),
-            &state,
-            Some(&policy),
-        )
-        .unwrap_err();
+        let err = remember_memory_with(&payload, project.as_deref(), None, &state, Some(&policy))
+            .unwrap_err();
         assert!(err.contains("switched off"), "{err}");
+        std::fs::remove_file(&policy).unwrap();
+        assert_eq!(
+            remember_memory_with(&payload, project.as_deref(), None, &state, Some(&policy))
+                .unwrap_err(),
+            "ENGINE_MISSING"
+        );
     }
 
     #[test]
@@ -3104,8 +3237,14 @@ mod tests {
             "2026-11-27",
         )
         .unwrap();
-        let out = remember_memory_with(&payload, project.as_deref(), &stub, &state, Some(&policy))
-            .unwrap();
+        let out = remember_memory_with(
+            &payload,
+            project.as_deref(),
+            Some(&stub),
+            &state,
+            Some(&policy),
+        )
+        .unwrap();
         assert_eq!(out["stored"][0]["id"], 7);
 
         let recorded_args = std::fs::read_to_string(&args_log).unwrap();

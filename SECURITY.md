@@ -56,6 +56,17 @@ Searches skip paths reached through symlinks or reparse points.
 Compressed session transcripts are capped at 128 MiB of decoded data and a
 128 MiB decoder window. Usage scans skip files outside those limits.
 
+## Windows launcher processes
+
+The launcher uses the Windows system directory API to locate Explorer, Command
+Prompt, and Windows PowerShell before starting them by absolute path. Engine
+discovery checks beside the launcher, the per-user install folder, then
+absolute `PATH` directories outside the working directory. It also excludes
+`PATH` entries or executables that resolve through links to the working
+directory. If no engine is found, the launcher reports `ENGINE_MISSING`.
+The launcher trusts the configured install location and eligible `PATH` entries.
+It resolves `FOOTNOTE_BIN` as an explicit operator override.
+
 ## Agent skill edits
 
 With `memory.skill_rewrite` on (off by default), agents get `footnote_skill_edit`. Skills are instructions that every later agent follows, and some carry scripts that agents run. An agent that read hostile text could try to turn one injected instruction into a standing one, or into code. The defences:
