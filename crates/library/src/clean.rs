@@ -5,6 +5,7 @@
 
 /// Link texts dropped with their link: page chrome, not content.
 const CHROME_LINKS: [&str; 2] = ["Run code", "§"];
+const MAX_LINK_NESTING: usize = 32;
 
 pub fn search_markdown(md: &str) -> String {
     let mut out = String::with_capacity(md.len());
@@ -17,7 +18,8 @@ pub fn search_markdown(md: &str) -> String {
         } else if fence {
             out.push_str(line);
         } else {
-            let l = strip_links(line);
+            let chars: Vec<_> = line.chars().collect();
+            let l = strip_links(&chars, MAX_LINK_NESTING);
             out.push_str(l.replace(" Copy item path", "").trim_end());
         }
         out.push('\n');
@@ -26,9 +28,12 @@ pub fn search_markdown(md: &str) -> String {
 }
 
 /// `[text](target "title")` -> `text`, `![alt](src)` -> `alt`. Inline code spans are copied untouched.
-fn strip_links(line: &str) -> String {
-    let b: Vec<char> = line.chars().collect();
-    let mut out = String::with_capacity(line.len());
+fn strip_links(b: &[char], remaining: usize) -> String {
+    // shortcut: keep deeper labels verbatim; parse iteratively if deeper simplification is needed.
+    if remaining == 0 {
+        return b.iter().collect();
+    }
+    let mut out = String::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
         match b[i] {
@@ -43,8 +48,8 @@ fn strip_links(line: &str) -> String {
             }
             '[' | '!' => {
                 let open = if b[i] == '!' { i + 1 } else { i };
-                if let Some((text, next)) = link_at(&b, open).filter(|_| b[open] == '[') {
-                    let text = strip_links(&text);
+                if let Some((text, next)) = link_at(b, open) {
+                    let text = strip_links(text, remaining - 1);
                     if !CHROME_LINKS.contains(&text.trim()) {
                         out.push_str(&text);
                     }
@@ -64,7 +69,7 @@ fn strip_links(line: &str) -> String {
 }
 
 /// At `[`: the link text and the index after the closing `)`, when a `[...](...)` link starts here.
-fn link_at(b: &[char], open: usize) -> Option<(String, usize)> {
+fn link_at(b: &[char], open: usize) -> Option<(&[char], usize)> {
     if b.get(open) != Some(&'[') {
         return None;
     }
@@ -96,7 +101,7 @@ fn link_at(b: &[char], open: usize) -> Option<(String, usize)> {
             ')' if !quoted => {
                 depth -= 1;
                 if depth == 0 {
-                    return Some((b[open + 1..close].iter().collect(), j + 1));
+                    return Some((&b[open + 1..close], j + 1));
                 }
             }
             _ => {}
@@ -107,7 +112,24 @@ fn link_at(b: &[char], open: usize) -> Option<(String, usize)> {
 
 #[cfg(test)]
 mod tests {
-    use super::search_markdown;
+    use super::{MAX_LINK_NESTING, search_markdown};
+
+    #[test]
+    fn deeply_nested_links_keep_the_remaining_label() {
+        for nesting in [40, 10_000] {
+            let md = format!(
+                "{}label{}",
+                "[".repeat(nesting),
+                "](target)".repeat(nesting)
+            );
+            let clean = search_markdown(&md);
+            assert!(clean.contains("label"));
+            assert_eq!(
+                clean.matches("](target)").count(),
+                nesting - MAX_LINK_NESTING
+            );
+        }
+    }
 
     #[test]
     fn links_keep_their_text_and_chrome_goes() {
