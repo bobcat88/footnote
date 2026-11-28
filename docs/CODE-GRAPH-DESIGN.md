@@ -507,6 +507,44 @@ a gap: the import query read `import_statement` alone. Now, for TypeScript, TSX 
 Precision rose on nest instead of dropping (3,039 to 3,445 correct pairs out of 3,377 to 3,610 graded; the 0.02 limit was never
 close). The two non-TypeScript repositories are byte-identical in graded pairs.
 
+**Rust imported types (#406, 28 November 2026).** Until now a Rust receiver type was refused whenever the file imported its name
+(`use grep_regex::RegexMatcher`), and every type name had to be defined once in the whole project. In a workspace both fail: most
+method calls are on types of another crate, and crates each define their own `Builder`, `Config` or `Error`. The refusal had a
+reason (a dependency's `Store` must never bind to our own `Store`), so the fix adds evidence instead of dropping the guard. For
+Rust files:
+- A `use` path is followed to a type. Its first segment must be a workspace crate (its `Cargo.toml` name), or `crate`, `self` or
+  `super`. `std`, a dependency and any name the project does not hold stay refused, as before, even when a project type has the
+  same name. The type is the one defined in the module the path names (`a::engine::Engine` is `a/src/engine.rs` or
+  `a/src/engine/mod.rs`); when that module defines none (it only re-exports, or the path stops at the crate root), the one of that
+  name in the crate. Two candidates at either step abstain. A path ending in a type (`use a::Kind::Variant`) abstains.
+- A name imported from two different modules in one file (in different scopes) has no single identity and abstains.
+- A type name written in a file that defines exactly one type of that name means that type (an item hides a glob import), even when
+  other crates define one too; else the old rule holds (one in the whole project). A call's qualifier keeps only its last word
+  (`io::Error::new` reaches the parser as `Error`), so for `Type::f()` this file-local step is not used.
+- Method tables are keyed by the type definition, not its name: each `impl` block is attached to the type its own file's `use`
+  or definitions name, so two crates' `Builder::build` never mix. An `impl` that names its type through a path (`impl X for
+  io::Error`) is left out.
+- `Builder::new()` on an imported type links to that type's `new` (rule `type_path`) instead of any unique `new` in its crate
+  (rule `import`).
+- Not covered: `use a::*` (still dropped), crates renamed in `Cargo.toml` (`[lib] name`, `package =`), 2015-style `use engine::X`
+  for a local module, closure and pattern bindings, macro bodies, a type reached through a re-export in another crate.
+
+**Rust trait relations (#406, 28 November 2026).** The inheritance walk read `supers` for Python, TypeScript, JavaScript and Java only, and
+`impl Trait for T` was dropped, so a default method called on a type that implements the trait was refused. Now:
+- `impl Trait for T` and `trait A: B + C` are read as relations between type definitions, each side resolved like any Rust type
+  name (through its `use`, else the file's own item, else the one in the project). A trait of `std` or a dependency, a
+  path-qualified name and a type behind `Box`, `Arc` or `Rc` (`impl Tr for Box<Foo>`) are not relations.
+- A method call looks in the impls of the type itself first, so an override and an inherent method win. Only when they have no
+  method of that name does it take the nearest traits the type implements (then their supertraits, at most 8 levels), and only
+  when exactly one definition is reached. It also serves `dyn Trait` receivers and `Type::f()` paths.
+- Not covered: blanket impls (`impl<T: A> B for T`), a trait method reached through a generic parameter (`fn f<M: Matcher>(m: M)`),
+  associated types, impls produced by macros.
+
+**The unresolved report (#406, 28 November 2026).** `code-unresolved` lists at most five definitions that share a call's name, and they came in file-path
+order, so for a common name (`new`, `build`) the right one was often not shown. They are now ordered by proximity before the cap:
+a definition in the calling file, then in the imported module (or the imported workspace crate), then in the same Rust crate, then
+by the longest shared folder. Resolution is unchanged; it always saw every candidate.
+
 ## 13. Language-native impact tools evaluation (26 November 2026, #147)
 
 **Decision: SKIP all bespoke external impact/bug-targeting adapters; KEEP Footnote's existing two-tier stack** (`tree-sitter` zero-build default + opt-in `rust-analyzer scip` / `scip-python` / `scip-typescript` + `FOOTNOTE_CODE_SCIP=<file>` overlay for `scip-java`), with **zero** new external-adapter follow-up issues filed under `#5` ([`docs/adr/0011-language-native-impact-tools.md`](adr/0011-language-native-impact-tools.md)).
