@@ -21,6 +21,13 @@ Include what you did, what you expected, what happened, and the version (`footno
 - Any way for `footnote_skill_edit` to write outside the agent skill layer, change a curated skill, or make a change to a skill's scripts served without the user's approval.
 - In the official Docker setup (`Dockerfile`, `compose.yaml`): any path-traversal bypass in `FOOTNOTE_PATH_MAP`, privilege escalation out of the non-root container (`UID 10001`, `--network none`, `--read-only`, read-only workspace mounts), or a mounted repository (its files or its `.git/config`) that makes Footnote start a program inside the container.
 
+## Library crawler
+
+The crawler checks literal targets and the resolved address used for each
+connection. It excludes local and special network ranges, including IPv6
+translation and tunnel prefixes. Loopback names and their aliases require
+explicit loopback permission, and their DNS answers must resolve to loopback.
+
 ## Context packs
 
 An MCP context pack only asks Git for touched files when it can read the
