@@ -2,8 +2,9 @@
 //! yes, and run every indexer with a timeout and capped output. The index an indexer writes is untrusted data (see `precise_at`).
 use anyhow::Result;
 use serde_json::{Value, json};
+use std::ffi::OsStr;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -91,29 +92,57 @@ fn marked(dir: &Path) -> Option<&'static Tool> {
     }
 }
 
-fn launcher(tool: &Tool) -> String {
-    if cfg!(windows) && tool.launcher != "rust-analyzer" {
-        format!("{}.cmd", tool.launcher)
-    } else {
-        tool.launcher.into()
-    }
+/// Where `name` runs from: an absolute file found only in trusted `PATH` directories, never the working directory, an empty or
+/// relative entry, or anything inside `excluded` (the project being indexed). Windows resolves a bare name from the working
+/// directory first, so a hostile repository could otherwise ship its own `rust-analyzer.exe` or `npm.cmd` (#272).
+pub(crate) fn resolve_tool(
+    name: &str,
+    path: &OsStr,
+    pathext: Option<&OsStr>,
+    excluded: &[&Path],
+) -> Option<PathBuf> {
+    footnote_core::resolve_on_path(name, path, pathext, excluded)
+}
+
+/// `resolve_tool` against this process's `PATH`, also excluding the working directory.
+pub(crate) fn resolve_in_env(name: &str, excluded: &[&Path]) -> Option<PathBuf> {
+    let cwd = std::env::current_dir().ok()?;
+    let excluded: Vec<&Path> = excluded.iter().copied().chain([cwd.as_path()]).collect();
+    resolve_tool(
+        name,
+        &std::env::var_os("PATH")?,
+        std::env::var_os("PATHEXT").as_deref(),
+        &excluded,
+    )
 }
 
 /// Whether the indexer runs here. rustup's `rust-analyzer` proxy exists without the component and says "Unknown binary".
-pub fn is_present(tool: &Tool) -> bool {
-    run_limited(
-        Command::new(launcher(tool)).arg("--version"),
-        Duration::from_secs(60),
-    )
-    .is_ok_and(|o| !String::from_utf8_lossy(&o.stderr).contains("Unknown binary"))
+pub fn is_present(tool: &Tool, root: &Path) -> bool {
+    resolve_in_env(tool.launcher, &[root]).is_some_and(|program| {
+        run_limited(
+            Command::new(program).arg("--version"),
+            Duration::from_secs(60),
+        )
+        .is_ok_and(|o| !String::from_utf8_lossy(&o.stderr).contains("Unknown binary"))
+    })
 }
 
-/// The real system: PATH, the terminal, and an install run exactly as printed (no shell, constant arguments).
-pub struct System;
+/// The real system: PATH (never the project or working directory), the terminal, and an install run exactly as printed (no
+/// shell, constant arguments).
+pub struct System<'a> {
+    root: &'a Path,
+}
 
-impl Env for System {
+impl<'a> System<'a> {
+    #[must_use]
+    pub fn new(root: &'a Path) -> Self {
+        Self { root }
+    }
+}
+
+impl Env for System<'_> {
     fn present(&mut self, tool: &Tool) -> bool {
-        is_present(tool)
+        is_present(tool, self.root)
     }
     fn ask(&mut self, question: &str) -> bool {
         eprint!("{question} [y/N] ");
@@ -121,10 +150,12 @@ impl Env for System {
         io::stdin().read_line(&mut line).is_ok() && matches!(line.trim(), "y" | "Y" | "yes")
     }
     fn install(&mut self, tool: &Tool) -> Result<()> {
-        let program = match tool.install[0] {
-            "npm" if cfg!(windows) => "npm.cmd",
-            p => p,
-        };
+        let program = resolve_in_env(tool.install[0], &[self.root]).ok_or_else(|| {
+            anyhow::anyhow!(
+                "{} was not found on PATH outside the project, so nothing was run",
+                tool.install[0]
+            )
+        })?;
         let out = run_limited(
             Command::new(program).args(&tool.install[1..]),
             Duration::from_secs(600),
@@ -355,6 +386,65 @@ mod tests {
             (f.asked, f.installed, v["status"].as_str()),
             (0, 0, Some("ready"))
         );
+    }
+
+    /// A program file named like `name` that the OS would run.
+    fn fixture(dir: &Path, name: &str) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let file = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&file, b"MZ").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        file
+    }
+
+    #[test]
+    fn a_program_in_the_project_or_working_directory_is_never_resolved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, cwd, trusted) = (
+            tmp.path().join("repo"),
+            tmp.path().join("cwd"),
+            tmp.path().join("trusted"),
+        );
+        let names = [
+            "rust-analyzer",
+            "scip-typescript",
+            "scip-python",
+            "node",
+            "npm",
+            "rustup",
+        ];
+        for name in names {
+            fixture(&root, name);
+            fixture(&cwd, name);
+        }
+        // PATH entries an attacker controls: empty, ".", relative, the project, the working directory.
+        let hostile = std::env::join_paths([
+            Path::new(""),
+            Path::new("."),
+            Path::new("repo"),
+            &root,
+            &cwd,
+        ])
+        .unwrap();
+        for name in names {
+            assert_eq!(
+                resolve_tool(name, &hostile, None, &[&cwd, &root]),
+                None,
+                "{name} must not come from the project or working directory"
+            );
+        }
+        let path =
+            std::env::join_paths([root.as_path(), cwd.as_path(), trusted.as_path()]).unwrap();
+        for name in names {
+            let good = fixture(&trusted, name);
+            let got = resolve_tool(name, &path, None, &[&cwd, &root]).unwrap();
+            assert!(got.is_absolute());
+            assert_eq!(got, good.canonicalize().unwrap());
+        }
     }
 
     #[test]

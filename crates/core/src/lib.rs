@@ -5,6 +5,8 @@
 //! Footnote's shared foundations: state folder, keys, audit log, metrics, safe file access (ADR 0001).
 use anyhow::{Result, bail};
 use sha2::{Digest, Sha256};
+use std::ffi::OsStr;
+use std::path::PathBuf;
 use std::{fs, path::Path};
 
 pub mod audit;
@@ -51,6 +53,95 @@ pub fn windows_system_executable(executable: &str) -> std::io::Result<std::path:
         ));
     }
     Ok(path)
+}
+
+#[cfg(windows)]
+fn windows_executable_extension(ext: &OsStr) -> bool {
+    ["exe", "com", "bat", "cmd"]
+        .iter()
+        .any(|supported| ext.eq_ignore_ascii_case(supported))
+}
+
+/// Finds `program` in the absolute `PATH` directories (never the working directory, `.` or an empty entry), skipping any candidate whose directory or resolved target lies
+/// inside one of `excluded` (the working directory, a project root). Fails closed if an excluded path cannot be resolved.
+pub fn resolve_on_path(
+    program: &str,
+    path: &OsStr,
+    _pathext: Option<&OsStr>,
+    excluded: &[&Path],
+) -> Option<PathBuf> {
+    let excluded: Vec<PathBuf> = excluded
+        .iter()
+        .map(|dir| dir.canonicalize().ok())
+        .collect::<Option<_>>()?;
+    let inside = |p: &Path| excluded.iter().any(|dir| p.starts_with(dir));
+    #[cfg(windows)]
+    let names: Vec<_> = _pathext
+        .filter(|ext| !ext.is_empty())
+        .unwrap_or(OsStr::new(".COM;.EXE;.BAT;.CMD"))
+        .to_string_lossy()
+        .split(';')
+        .filter_map(|ext| ext.trim().strip_prefix('.'))
+        .filter(|ext| windows_executable_extension(OsStr::new(ext)))
+        .map(|ext| format!("{program}.{ext}"))
+        .collect();
+    #[cfg(not(windows))]
+    let names = [program];
+
+    for dir in std::env::split_paths(path).filter(|dir| dir.is_absolute()) {
+        for name in &names {
+            let Ok(program) = dir.join(name).canonicalize() else {
+                continue;
+            };
+            // Check source ancestors too: a directory under cwd can link out of it.
+            if inside(&program)
+                || dir
+                    .ancestors()
+                    .any(|parent| parent.canonicalize().is_ok_and(|p| inside(&p)))
+                || !is_executable_file(&program)
+            {
+                continue;
+            }
+            return Some(program);
+        }
+    }
+    None
+}
+
+fn is_executable_file(program: &Path) -> bool {
+    let Ok(metadata) = program.metadata() else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(windows)]
+    {
+        let Some(ext) = program
+            .extension()
+            .filter(|ext| windows_executable_extension(ext))
+        else {
+            return false;
+        };
+        if ext.eq_ignore_ascii_case("exe") {
+            return true;
+        }
+        if (ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+            && program.as_os_str().as_encoded_bytes().contains(&b'%')
+        {
+            return false; // cmd.exe can expand variables in the script path.
+        }
+        // Rust checks for an appended .exe even when given an absolute script path.
+        let mut shadow = program.as_os_str().to_os_string();
+        shadow.push(".exe");
+        std::fs::symlink_metadata(shadow)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+    }
 }
 
 pub const MAX_FILE: u64 = 16 * 1024 * 1024;
