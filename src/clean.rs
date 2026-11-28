@@ -17,8 +17,9 @@
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 use wait_timeout::ChildExt;
@@ -506,27 +507,87 @@ fn rotate_candidates(items: &mut Vec<&Memory>, after_id: i64, max: usize) -> i64
     items.last().map_or(after_id, |m| m.id)
 }
 
-fn codex_available() -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
+#[cfg(windows)]
+fn windows_agent_extension(ext: &OsStr) -> bool {
+    ["exe", "com", "bat", "cmd"]
+        .iter()
+        .any(|supported| ext.eq_ignore_ascii_case(supported))
+}
+
+fn resolve_agent_on_path(
+    agent: &str,
+    path: &OsStr,
+    _pathext: Option<&OsStr>,
+    cwd: &Path,
+) -> Option<PathBuf> {
+    let cwd = cwd.canonicalize().ok()?;
+    #[cfg(windows)]
+    let names: Vec<_> = _pathext
+        .filter(|ext| !ext.is_empty())
+        .unwrap_or(OsStr::new(".COM;.EXE;.BAT;.CMD"))
+        .to_string_lossy()
+        .split(';')
+        .filter_map(|ext| ext.trim().strip_prefix('.'))
+        .filter(|ext| windows_agent_extension(OsStr::new(ext)))
+        .map(|ext| format!("{agent}.{ext}"))
+        .collect();
+    #[cfg(not(windows))]
+    let names = [agent];
+
+    for dir in std::env::split_paths(path).filter(|dir| dir.is_absolute()) {
+        for name in &names {
+            let Ok(program) = dir.join(name).canonicalize() else {
+                continue;
+            };
+            // Check source ancestors too: a directory under cwd can link out of it.
+            if program.starts_with(&cwd)
+                || dir
+                    .ancestors()
+                    .any(|parent| parent.canonicalize().is_ok_and(|p| p.starts_with(&cwd)))
+                || !is_agent_executable(&program)
+            {
+                continue;
+            }
+            return Some(program);
+        }
+    }
+    None
+}
+
+fn is_agent_executable(program: &Path) -> bool {
+    let Ok(metadata) = program.metadata() else {
         return false;
     };
-    std::env::split_paths(&path).any(|dir| {
-        #[cfg(windows)]
-        {
-            ["codex.exe", "codex.cmd", "codex.bat"]
-                .iter()
-                .any(|name| dir.join(name).is_file())
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(windows)]
+    {
+        let Some(ext) = program
+            .extension()
+            .filter(|ext| windows_agent_extension(ext))
+        else {
+            return false;
+        };
+        if ext.eq_ignore_ascii_case("exe") {
+            return true;
         }
-        #[cfg(not(windows))]
+        if (ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+            && program.as_os_str().as_encoded_bytes().contains(&b'%')
         {
-            use std::os::unix::fs::PermissionsExt;
-            let bin = dir.join("codex");
-            bin.is_file()
-                && std::fs::metadata(&bin)
-                    .map(|m| m.permissions().mode() & 0o111 != 0)
-                    .unwrap_or(false)
+            return false; // cmd.exe can expand variables in the script path.
         }
-    })
+        // Rust checks for an appended .exe even when given an absolute script path.
+        let mut shadow = program.as_os_str().to_os_string();
+        shadow.push(".exe");
+        std::fs::symlink_metadata(shadow)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -549,15 +610,24 @@ fn clean(
         agent.or(settings["clean_agent"].as_str()),
         model.or(settings["clean_model"].as_str()),
     )?;
-    let skip_model = if agent == "codex" && !codex_available() {
-        Some("skipped_agent_not_found")
-    } else {
-        None
-    };
-    let ask = |prompt: &str| match agent.as_str() {
-        "claude" => ask_claude(state, &model, prompt),
-        "codex" => ask_codex(state, &model, prompt),
-        other => bail!("unknown agent `{other}`: use claude or codex"),
+    let program = resolve_agent_on_path(
+        &agent,
+        &std::env::var_os("PATH").unwrap_or_default(),
+        std::env::var_os("PATHEXT").as_deref(),
+        &std::env::current_dir().context("cannot get the memory-clean working directory")?,
+    );
+    let skip_model = (agent == "codex" && program.is_none()).then_some("skipped_agent_not_found");
+    let ask = |prompt: &str| {
+        let program = program.as_deref().with_context(|| {
+            format!(
+                "no eligible `{agent}` executable on PATH outside the current working directory"
+            )
+        })?;
+        match agent.as_str() {
+            "claude" => ask_claude(program, state, &model, prompt),
+            "codex" => ask_codex(program, state, &model, prompt),
+            other => bail!("unknown agent `{other}`: use claude or codex"),
+        }
     };
     let mut report = clean_with_inner(
         db, state, dry_run, &agent, passes, root, project, code_db, skip_model, &ask,
@@ -1246,7 +1316,6 @@ fn parse_reply(reply: &str, allowed: &HashSet<i64>) -> Result<Vec<(i64, String)>
 }
 
 /// The agent CLI to use: the one given or saved, else Claude Code (Haiku) or Codex when registered with Footnote Memory.
-// shortcut: Claude Code and Codex only, found as `claude` / `codex` executables on PATH (an npm `.cmd` shim is not).
 fn pick(agent: Option<&str>, model: Option<&str>) -> Result<(String, String)> {
     let agent = match agent {
         Some(a) => a.to_string(),
@@ -1285,8 +1354,8 @@ fn pick(agent: Option<&str>, model: Option<&str>) -> Result<(String, String)> {
 
 /// The tool-free Claude Code call every pass (retire and merge) uses: no tools, no MCP servers, nothing saved, in an empty
 /// folder, with Footnote's own hook off.
-fn claude_command(model: &str, dir: &Path) -> Command {
-    let mut cmd = Command::new("claude");
+fn claude_command(program: &Path, model: &str, dir: &Path) -> Command {
+    let mut cmd = Command::new(program);
     cmd.args([
         "-p",
         "--model",
@@ -1335,10 +1404,10 @@ fn run_prompt_cmd(mut cmd: Command, label: &str, prompt: &str) -> Result<String>
 
 /// One non-interactive call, with no tools, in an empty folder, with Footnote's own hook off. Returns the answer text and
 /// the token usage when the agent reports it.
-fn ask_claude(state: &Path, model: &str, prompt: &str) -> Result<(String, Value)> {
+fn ask_claude(program: &Path, state: &Path, model: &str, prompt: &str) -> Result<(String, Value)> {
     let dir = state.join("memory-clean");
     crate::state::ensure_private_dir(&dir)?;
-    let stdout = run_prompt_cmd(claude_command(model, &dir), "Claude Code", prompt)?;
+    let stdout = run_prompt_cmd(claude_command(program, model, &dir), "Claude Code", prompt)?;
     let v: Value = serde_json::from_str(stdout.trim()).context("`claude` did not answer JSON")?;
     if v["is_error"] == true {
         bail!("`claude` reported an error");
@@ -1359,8 +1428,8 @@ fn ask_claude(state: &Path, model: &str, prompt: &str) -> Result<(String, Value)
 }
 
 /// Tool-free read-only Codex CLI call in an isolated empty directory with Footnote hooks disabled (#222).
-fn codex_command(model: &str, dir: &Path, out_path: &Path) -> Command {
-    let mut cmd = Command::new("codex");
+fn codex_command(program: &Path, model: &str, dir: &Path, out_path: &Path) -> Command {
+    let mut cmd = Command::new(program);
     cmd.args(["-a", "never", "exec"]);
     if !model.is_empty() {
         cmd.args(["-m", model]);
@@ -1421,7 +1490,7 @@ fn parse_codex_jsonl(stdout: &str) -> (Option<String>, Value) {
     (last_message, usage)
 }
 
-fn ask_codex(state: &Path, model: &str, prompt: &str) -> Result<(String, Value)> {
+fn ask_codex(program: &Path, state: &Path, model: &str, prompt: &str) -> Result<(String, Value)> {
     let dir = state.join("memory-clean");
     crate::state::ensure_private_dir(&dir)?;
     let out = tempfile::Builder::new()
@@ -1429,7 +1498,7 @@ fn ask_codex(state: &Path, model: &str, prompt: &str) -> Result<(String, Value)>
         .suffix(".txt")
         .tempfile_in(&dir)?
         .into_temp_path();
-    let stdout = run_prompt_cmd(codex_command(model, &dir, &out), "Codex", prompt)?;
+    let stdout = run_prompt_cmd(codex_command(program, model, &dir, &out), "Codex", prompt)?;
     let file_text = std::fs::read_to_string(&out).unwrap_or_default();
     let (jsonl_text, usage) = parse_codex_jsonl(&stdout);
     let reply = if !file_text.trim().is_empty() {
@@ -1446,6 +1515,119 @@ fn ask_codex(state: &Path, model: &str, prompt: &str) -> Result<(String, Value)>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_program_fixture(path: &Path) {
+        std::fs::write(path, []).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    #[test]
+    fn agent_commands_use_absolute_path_outside_the_working_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("cwd");
+        let nested = cwd.join("bin");
+        let trusted = tmp.path().join("trusted tools");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir(&trusted).unwrap();
+
+        let excluded = [
+            Path::new(""),
+            Path::new("."),
+            Path::new("bin"),
+            &cwd,
+            &nested,
+        ];
+        let rejected_path = std::env::join_paths(excluded).unwrap();
+        let path = std::env::join_paths(excluded.into_iter().chain([trusted.as_path()])).unwrap();
+        for agent in ["claude", "codex"] {
+            let name = format!("{agent}{}", std::env::consts::EXE_SUFFIX);
+            for dir in [&cwd, &nested, &trusted] {
+                write_program_fixture(&dir.join(&name));
+            }
+            assert!(resolve_agent_on_path(agent, &rejected_path, None, &cwd).is_none());
+            let program = resolve_agent_on_path(agent, &path, None, &cwd).unwrap();
+            let child_dir = tmp.path();
+            let cmd = if agent == "claude" {
+                claude_command(&program, "haiku", child_dir)
+            } else {
+                codex_command(&program, "", child_dir, &child_dir.join("reply.txt"))
+            };
+            let launched = Path::new(cmd.get_program());
+            assert!(launched.is_absolute());
+            assert_eq!(launched, trusted.join(name).canonicalize().unwrap());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn agent_resolution_honors_windows_executable_and_shim_order() {
+        let cwd = tempfile::tempdir().unwrap();
+        let tools = tempfile::tempdir().unwrap();
+        let path = std::env::join_paths([tools.path()]).unwrap();
+        let exe = tools.path().join("codex.exe");
+        let shim = tools.path().join("codex.cmd");
+        let shadow = tools.path().join("codex.cmd.exe");
+        write_program_fixture(&exe);
+        write_program_fixture(&shim);
+        let resolve = |pathext| resolve_agent_on_path("codex", &path, pathext, cwd.path());
+        assert_eq!(resolve(None), Some(exe.canonicalize().unwrap()));
+        assert_eq!(
+            resolve(Some(OsStr::new(""))),
+            Some(exe.canonicalize().unwrap())
+        );
+        let shim_first = Some(OsStr::new(".CMD;.EXE"));
+        assert_eq!(resolve(shim_first), Some(shim.canonicalize().unwrap()));
+        write_program_fixture(&shadow);
+        assert_eq!(resolve(shim_first), Some(exe.canonicalize().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_resolution_rejects_a_non_executable_file() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("cwd");
+        std::fs::create_dir(&cwd).unwrap();
+        std::fs::write(root.path().join("claude"), []).unwrap();
+        assert!(resolve_agent_on_path("claude", root.path().as_os_str(), None, &cwd).is_none());
+    }
+
+    #[test]
+    fn agent_resolution_checks_both_link_source_and_target() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("cwd");
+        let tools = root.path().join("tools");
+        std::fs::create_dir(&cwd).unwrap();
+        std::fs::create_dir(&tools).unwrap();
+        let name = format!("codex{}", std::env::consts::EXE_SUFFIX);
+        write_program_fixture(&cwd.join(&name));
+        write_program_fixture(&tools.join(&name));
+
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as link_dir;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_dir as link_dir;
+
+        let linked_out = cwd.join("linked-tools");
+        let linked_in = root.path().join("linked-cwd");
+        let link = link_dir(&tools, &linked_out);
+        #[cfg(windows)]
+        if link
+            .as_ref()
+            .is_err_and(|err| err.raw_os_error() == Some(1314))
+        {
+            eprintln!("Skipping link assertions because Windows denied symlink creation");
+            return;
+        }
+        link.unwrap();
+        link_dir(&cwd, &linked_in).unwrap();
+        for dir in [&linked_out, &linked_in] {
+            assert!(resolve_agent_on_path("codex", dir.as_os_str(), None, &cwd).is_none());
+        }
+    }
 
     #[test]
     fn retirement_reply_rejects_reversed_json_braces() {
@@ -2008,7 +2190,8 @@ mod tests {
 
     #[test]
     fn the_agent_runs_without_tools_and_with_footnote_off() {
-        let cmd = claude_command("haiku", Path::new("."));
+        let program = std::env::current_exe().unwrap();
+        let cmd = claude_command(&program, "haiku", Path::new("."));
         let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into()).collect();
         let at = args.iter().position(|a| a == "--tools").unwrap();
         assert_eq!(args[at + 1], "", "an empty tool list");
@@ -2025,7 +2208,8 @@ mod tests {
     fn codex_runs_retire_and_merge_in_tool_free_read_only_mode() {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out.txt");
-        let cmd = codex_command("gpt-5", dir.path(), &out);
+        let program = std::env::current_exe().unwrap();
+        let cmd = codex_command(&program, "gpt-5", dir.path(), &out);
         let args: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
