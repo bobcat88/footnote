@@ -7,6 +7,62 @@ fn bin() -> std::path::PathBuf {
 }
 
 #[test]
+fn grep_respects_footnoteignore_on_walks_direct_files_and_globs() {
+    use std::path::Path;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(root.join("private")).unwrap();
+    fs::create_dir_all(root.join("nested")).unwrap();
+    fs::write(root.join(".footnoteignore"), "/private/\n").unwrap();
+    fs::write(root.join(".gitignore"), "legacy.txt\n").unwrap();
+    fs::write(root.join("nested/.footnoteignore"), "hidden.txt\n").unwrap();
+    fs::create_dir(root.join("private/.git")).unwrap();
+    for file in [
+        "public.txt",
+        "legacy.txt",
+        "private/file.txt",
+        "nested/hidden.txt",
+    ] {
+        fs::write(root.join(file), "synthetic_marker\n").unwrap();
+    }
+
+    let search = |path: &Path, glob: Option<&str>| {
+        let mut cmd = Command::new(bin());
+        cmd.env("FOOTNOTE_STATE_DIR", dir.path().join("state"))
+            .args(["grep", "synthetic_marker"])
+            .arg(path)
+            .arg("--json");
+        if let Some(glob) = glob {
+            cmd.args(["--glob", glob]);
+        }
+        let out = cmd.assert().success();
+        serde_json::from_slice::<Value>(&out.get_output().stdout).unwrap()
+    };
+
+    let plain = search(&root, None);
+    assert_eq!(plain["total_matches"], 1, "{plain}");
+    assert_eq!(plain["matches"][0]["file"], "public.txt");
+    assert_eq!(search(&root.join("private"), None)["total_matches"], 0);
+    assert_eq!(
+        search(&root.join("private/file.txt"), None)["total_matches"],
+        0
+    );
+    #[cfg(windows)]
+    assert_eq!(
+        search(&root.join("PRIVATE/file.txt"), None)["total_matches"],
+        0
+    );
+    assert_eq!(
+        search(&root.join("nested/hidden.txt"), None)["total_matches"],
+        0
+    );
+    let by_glob = search(&root, Some("*.txt"));
+    assert_eq!(by_glob["total_matches"], 2, "{by_glob}");
+    assert_eq!(by_glob["matches"][0]["file"], "legacy.txt");
+}
+
+#[test]
 fn grep_honors_gitignore_annotates_symbols_and_spills_overflow_to_handle() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");

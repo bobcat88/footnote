@@ -1,7 +1,7 @@
 //! `footnote grep` (#382): native ripgrep-engine search (`ignore` + `grep-searcher` + `grep-regex`).
 //!
 //! Features designed specifically for AI coding agents:
-//! - `.gitignore`-aware parallel traversal with binary skipping and symlink/reparse-point rejection.
+//! - Ignore-aware parallel traversal with binary skipping and symlink/reparse-point rejection.
 //! - Matches grouped by file (eliminating repeated file paths).
 //! - Automatic enclosing-symbol annotation (`[fn foo L40-L82]`) when a Footnote Code graph exists.
 //! - Hard inline output byte budget with reversible spillover to `footnote output <id>` (fail-closed on secrets).
@@ -9,16 +9,50 @@
 use anyhow::{Context, Result, bail};
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{BinaryDetection, SearcherBuilder, sinks::UTF8};
-use ignore::{WalkBuilder, WalkState, overrides::OverrideBuilder};
+use ignore::{
+    WalkBuilder, WalkState,
+    gitignore::{Gitignore, GitignoreBuilder},
+    overrides::OverrideBuilder,
+};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
+    collections::{BTreeMap, BTreeSet, HashMap},
+    path::{Path, PathBuf},
     sync::Mutex,
 };
 
 const MAX_INLINE_BYTES: usize = 10_000;
 const MAX_LINE_CHARS: usize = 200;
+
+#[derive(Default)]
+struct FootnoteIgnore {
+    directories: HashMap<PathBuf, Option<Gitignore>>,
+}
+
+impl FootnoteIgnore {
+    // Apply these exclusions separately so an explicit path or --glob cannot override them.
+    fn ignores(&mut self, path: &Path, is_dir: bool) -> bool {
+        for parent in path.ancestors().skip(1) {
+            if !self.directories.contains_key(parent) {
+                let file = parent.join(".footnoteignore");
+                let rules = file.is_file().then(|| {
+                    let mut builder = GitignoreBuilder::new(parent);
+                    let _ = builder.case_insensitive(cfg!(any(windows, target_os = "macos")));
+                    builder.add(file);
+                    builder.build().unwrap_or_else(|_| Gitignore::empty())
+                });
+                self.directories.insert(parent.to_path_buf(), rules);
+            }
+            if self.directories[parent]
+                .as_ref()
+                .is_some_and(|rules| rules.matched_path_or_any_parents(path, is_dir).is_ignore())
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
 
 pub struct Options<'a> {
     pub pattern: &'a str,
@@ -127,8 +161,11 @@ pub fn run(opts: &Options<'_>) -> Result<Value> {
     };
 
     let mut hits: Vec<MatchHit> = Vec::new();
+    let absolute = std::path::absolute(opts.path)?;
     if opts.path.is_file() {
-        if !footnote_core::is_link(opts.path) {
+        if !footnote_core::is_link(opts.path)
+            && !FootnoteIgnore::default().ignores(&absolute, false)
+        {
             let rel = opts
                 .path
                 .file_name()
@@ -153,7 +190,7 @@ pub fn run(opts: &Options<'_>) -> Result<Value> {
             );
         }
     } else {
-        let mut builder = WalkBuilder::new(opts.path);
+        let mut builder = WalkBuilder::new(&absolute);
         builder
             .follow_links(false)
             .git_ignore(true)
@@ -163,7 +200,7 @@ pub fn run(opts: &Options<'_>) -> Result<Value> {
             .hidden(true);
 
         if let Some(glob) = opts.glob {
-            let mut ov = OverrideBuilder::new(opts.path);
+            let mut ov = OverrideBuilder::new(&absolute);
             ov.add(glob)
                 .with_context(|| format!("invalid --glob pattern: {glob:?}"))?;
             builder.overrides(ov.build()?);
@@ -185,6 +222,7 @@ pub fn run(opts: &Options<'_>) -> Result<Value> {
 
         let collected: Mutex<Vec<MatchHit>> = Mutex::new(Vec::new());
         let matcher = &matcher;
+        let absolute = &absolute;
         builder.build_parallel().run(|| {
             let mut batch = Batch {
                 out: &collected,
@@ -194,14 +232,21 @@ pub fn run(opts: &Options<'_>) -> Result<Value> {
                 .binary_detection(BinaryDetection::quit(b'\x00'))
                 .line_number(true)
                 .build();
+            let mut ignored = FootnoteIgnore::default();
             Box::new(move |entry| {
+                if let Ok(e) = &entry
+                    && e.file_type()
+                        .is_some_and(|ft| ignored.ignores(e.path(), ft.is_dir()))
+                {
+                    return WalkState::Skip;
+                }
                 if let Ok(e) = entry
                     && e.file_type().is_some_and(|ft| ft.is_file())
                     && !footnote_core::is_link(e.path())
                 {
                     let rel = e
                         .path()
-                        .strip_prefix(opts.path)
+                        .strip_prefix(absolute)
                         .unwrap_or(e.path())
                         .to_string_lossy()
                         .replace('\\', "/");
