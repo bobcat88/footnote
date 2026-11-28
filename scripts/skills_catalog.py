@@ -76,6 +76,7 @@ SKILL_THEMES: dict[str, str] = {
     "debug-and-test": "engineering",
     "draw-architecture-diagrams": "docs-and-process",
     "fix-ci-and-releases": "ops-and-web",
+    "hunt-code-optimizations": "engineering",
     "launch-website": "ops-and-web",
     "make-code-faster": "engineering",
     "make-slides-and-reports": "docs-and-process",

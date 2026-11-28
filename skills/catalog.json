@@ -6,11 +6,11 @@
   "repository": "https://github.com/bobcat88/footnote",
   "curation_policy": "docs/SKILLS-CURATION.md",
   "corpus_cap": 100,
-  "skill_count": 23,
+  "skill_count": 24,
   "themes": {
     "ai-and-data": 4,
     "docs-and-process": 5,
-    "engineering": 5,
+    "engineering": 6,
     "ops-and-web": 5,
     "ui-design": 4
   },
@@ -259,6 +259,39 @@
       ],
       "has_references": false,
       "references": [],
+      "has_assets": false,
+      "assets": []
+    },
+    {
+      "name": "hunt-code-optimizations",
+      "theme": "engineering",
+      "version": "1.0.0",
+      "license": "MIT",
+      "description": "Use when auditing Rust, TypeScript/React, or Python crates across multiple deep passes for algorithmic speedups, arXiv research transfer, better dependencies, zero-cost robustness, and code simplification. Runs scan_hotspots.py and audit_deps.py to map hot loops, allocations, and crate bloat.",
+      "path": "skills/hunt-code-optimizations",
+      "skill_md": "skills/hunt-code-optimizations/SKILL.md",
+      "content_sha256": "d73872b67ba55e60645be954f4fd7f31e980fd770c36fdd7ebc0c1a88b1c2f31",
+      "skill_hash": "d73872b67ba55e60",
+      "proof_status": "sourced-baseline",
+      "security_review": {
+        "status": "passed",
+        "reviewed": "2026-11-28",
+        "source_hash_matches": true
+      },
+      "skill_md_lines": 38,
+      "file_count": 9,
+      "has_scripts": true,
+      "scripts": [
+        "scripts/audit_deps.py",
+        "scripts/scan_hotspots.py"
+      ],
+      "has_references": true,
+      "references": [
+        "references/known-ledger.md",
+        "references/pass-log.md",
+        "references/pass-playbook.md",
+        "references/research-radar.md"
+      ],
       "has_assets": false,
       "assets": []
     },

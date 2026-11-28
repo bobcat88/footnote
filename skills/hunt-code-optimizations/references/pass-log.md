@@ -1,0 +1,35 @@
+# Optimization Pass Log & Skill Changelog
+
+## Skill Versions
+- **v1 (2026-11-27):** Initial multi-pass skill (`SKILL.md`, `scan_hotspots.py`, `known-ledger.md`, `pass-playbook.md`, `research-radar.md`, `_sources.md`).
+- **v2 (2026-11-27):** Post-Pass 1 upgrades:
+  - Fixed `scan_hotspots.py` to exclude `tests/`, `examples/`, `benches/`, `*_tests.rs` and `#[cfg(all(test, ...))]` blocks, and excluded `&mut Vec`/`&mut String` output buffers from `&Vec` signature noise.
+  - Promoted 5 new detectors from Pass 1 (`dynamic prepare(&format!(...))`, raw `conn/tx.execute` inside loops, `canonicalize(root)` in file helpers, duplicate `symlink_metadata` after `split('/')`, `.to_ascii_lowercase()` inside `.retain`/`.filter`, `write!("{:02x}")` hex loops, plus Python & JS/JSX hotspot rules).
+  - Added `scripts/audit_deps.py` + `scripts/test_audit_deps.py` for Cargo dependency, duplicate-version, proc-macro, license, and callsite auditing.
+  - Populated `references/research-radar.md` & `_sources.md` with Research Batch 1 arXiv IDs.
+
+- **v3 (2026-11-27):** Post-Pass 2 & Pass 3 upgrades:
+  - Added 9 Pass-2/3 detectors to `scan_hotspots.py` (`sort_by_key` allocs, `.collect::<Vec>()[..]`/`.join()`, `Vec<Vec<num>>`, `.to_ascii_lowercase().as_str()`, unbuffered `writeln!(out, ...)`, per-item `Mutex<Option<_>>`, loop `QueryCursor::new()`, Tantivy `STORED | FAST`, bulk `PRAGMA synchronous=OFF` missing `cache_size`).
+  - Updated `research-radar.md` & `_sources.md` with Research Batch 2 (`foldhash`/`rustc-hash`, `rusqlite` `rarray`, Tantivy `IndexWriter`/BMW, `lol_html`, `opt-level = "z"` vs surgical `opt-level = 3`).
+
+- **v4 (2026-11-27):** Post-Pass 4 & Pass 5 upgrades:
+  - Added 7 algorithmic/robustness detectors to `scan_hotspots.py` (`serde_json::Value` loop DOM parse, naive `.windows(N).any()`, `zstd::decode_all`, `sort_by()` + `.truncate()`, crypto key-schedule calls, raw `&s[..n]` UTF-8 slice hazards, and silent `let _ =` on write/flush/commit/rename/sync).
+  - Upgraded `audit_deps.py` to print exact `pkg -> parents` chains for non-permissive licenses (`MPL-2.0`), list zero-cost already-in-tree promotable crates, flag standalone sub-workspaces missing `[profile.release]`, and flag full GUI `opencv-python` in Python lockfiles.
+
+- **v5 (2026-11-27):** Post-Pass 6 & Pass 7 upgrades:
+  - Fixed `scan_hotspots.py` inline `#[cfg(test)]` bug (`;` at `opens == 0` now always clears `pending_cfg_test`), tightened `O6_utf8` noise on known byte buffers and `.find()`/`.rfind()` guards, added 6 Pass 6/7 detectors (`OnceLock<Mutex<HashMap>>` unbounded caches, `Box::leak`/`from_raw`, `.peek().is_some()`, discarded `call()[key]` projections, loop `serde_json::to_vec`/`to_string`, and loop DB/config seam calls), and added cross-file duplicate private `fn` detection (`O7_dup_fn`).
+  - Added Research Batch 3 verified techniques to `references/research-radar.md` and `_sources.md` (AVX-VNNI `VPDPBUSD` + `0x80` bias, incremental Tree-Sitter + CSR bitset BFS, SQLCipher per-page AES key-schedule caching, BoringSSL `ring` SHA-NI vs pure-Rust `sha2`).
+
+## Pass History
+| Pass | Skill Ver | Focus | Domain A | Domain B | Key Outcomes |
+|---|---|---|---|---|---|
+| 1 | v1 | Mechanical hotspot sweep | 15 findings (3H/9M/3L) | 14 findings (3H/7M/4L) | Dynamic `IN (?1,...)` SQL, uncached `prepare`, repeated `canonicalize(root)`, `src/main.rs` 8 MiB thread vs `/STACK`, `tools/embed.py` & `extract.py` loop wins |
+| 2 | v2 | Data structures, memory layout & simplification | 12 findings (3H/6M/3L) | 11 findings (4H/7M/0L) | `Matrix::sigs` `Arc<str>` bloat, `Encoded` nested `Vec<Vec<_>>`, `normalized_words` 5-alloc, unboxed `Action`/`FieldSpec`/`Fetch`/`CandidatePayload`, `strip_comments` `Cow`, `bridges` borrowed `&str` |
+| 3 | v2 | Storage (SQLite/Tantivy), I/O, caching & concurrency | 12 findings (4H/7M/1L) | 10 findings (3H/5M/2L) | Unbuffered `emit()` syscalls, parallel `ts::parse` + reused `QueryCursor`, `refs` covering indexes, `SubwordTokenizer` 4-alloc, `ENCODERS` mutex across `load()`, 256 MB `WRITER_HEAP`, `EmbedCache` PRAGMAs/LRU write amplification |
+| 4 | v3 | Algorithms & arXiv research transfer | 11 findings (5H/6M/0L) | 8 findings (6H/2M/0L) | Hoist SIMD dispatch + AVX-VNNI + prefetch, RaBitQ >50k (`arXiv:2405.12497`/`2409.09913`), ONNX tensor move + input mask, `select_nth_unstable_by` fusion, `rarray`, Tantivy `FilterCollector` BMW, CSR Forward-Push PPR (`arXiv:2403.05198`/`2609.12076`), `AhoCorasick`, SQLCipher cached key schedule, zero-copy SCIP protobuf, CSR impact BFS, zero-alloc `hook` CLI bypass, typed `usage.rs` streaming, launcher direct daemon IPC |
+| 5 | v3 | Dependencies, feature flags, compile speed & binary size | 7 findings (4H/3M/0L) | 10 findings (3H/6M/1L) | Drop `sha2` for `ring`, `dom_query` sole source of all 4 `MPL-2.0` crates, surgical `opt-level = 3` overrides, `flate2/zlib-rs`, trim `tantivy`/`clap`/`regex`, promote 0-cost in-tree crates, drop `widestring`, missing launcher `[profile.release]`, variable fonts, `opencv-python-headless` |
+| 6 | v4 | Zero-cost robustness & monster-file simplification | 10 findings (1H/8M/1L) | 10 findings (1H/6M/3L) | `mark_dirty_embedding_state` silent drop, unbounded `MATRICES`/`NEEDS_REBUILD_CLEAN`, `Gguf::load` `Box::leak`+overflow casts, OOXML `docx`/`pptx` merge, `run::filter_git_log` UTF-8 slice panic, `write_json_atomic` `no_links` fix, duplicated `strip_js_ext`/`is_test_or_fixture_path`/`sha256_file` |
+| 7 | v4 | Cross-crate end-to-end journeys & boundary friction | 8 findings (2H/4M/2L) | 9 findings (3H/6M/0L) | 4-stage ingest triple-hash & chunk scan hoist, `2×N×M` `semantic::identity`, triple `Value` ping-pong, `pack` 32× `code_db` opens, `find::related` double-open + `code_impact` wasted library fan-out, `code::index` double repo walk + triple `.footnoteignore`, `known_project` uncached dir scan, `attach_bounded_related` loop `to_vec`, `ReviewInbox.jsx` 6–8× spawn storm |
+| 8 | v5 | Lightly covered files & contrarian pass | 16 findings (3H/10M/3L) | 12 findings (4H/6M/2L) | `provider_cipher` `InOutBuf::new`, `metrics::enabled()` `SystemTime` syscall when OFF, `bounded_read` double stat+TOCTOU, `clean::search_markdown` `Vec<char>`, `store::text_chunks` char-by-char & `lean()` double `to_vec`, `llama::Gguf` `LlamaBatch` reuse, `App.jsx` 8× cold spawn storm, `skill_outcomes`/`fix_capture` Stop-hook scans, `hardware` eager `PATH` scan, `layout.js` $O(V \cdot E)$ BFS, `provision_embeddings` post-replace SHA256 TOCTOU |
+| 9 | v5 | Adversarial cross-verification (swapped domains) | 91 audited (76V/10R/3D/1AC/1X) | 84 audited (72V/8R/2D/0AC/2X) | Reconciled 175 raw -> 168 distinct verified net-new opportunities (150 straight + 18 revised); 3 cross-domain duplicates merged (`P5-A-02`+`B5-05`, `P5-A-03`+`B5-04`, `B7-06`+`P7-A-07`); 3 rejected (`B2-11`, `B5-01`, `P5-A-04`); 1 already-covered (`P5-A-05`); 0 contested items |
+| 10 | v5 | Conditional convergence pass | skipped (converged at Pass 9) | skipped (converged at Pass 9) | Zero contested high-impact items and >= 2 verified findings in every crate (including `sqlcipher-rust` and `tools/`); stopped cleanly at 9 passes |
