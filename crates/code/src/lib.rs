@@ -3076,6 +3076,60 @@ diff --git a/src/math.js b/src/math.js
     }
 
     #[test]
+    fn typescript_constructor_calls_have_the_constructor_as_caller_and_new_x_calls_the_class() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("ts_proj");
+        let db = dir.path().join("code.db");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let w = |p: &str, s: &str| std::fs::write(repo.join(p), s).unwrap();
+        w(
+            "src/util.ts",
+            "export function wire() {}
+",
+        );
+        w(
+            "src/svc.ts",
+            "import { wire } from './util';
+export class Svc {
+  constructor() {
+    wire();
+  }
+}
+",
+        );
+        w(
+            "src/main.ts",
+            "import { Svc } from './svc';
+export function boot() {
+  return new Svc();
+}
+",
+        );
+        index(&repo, &db).unwrap();
+        let callers = |name: &str| -> Vec<(String, String)> {
+            impact(&db, name, 1, 50).unwrap()["callers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| {
+                    (
+                        c["path"].as_str().unwrap().to_string(),
+                        c["name"].as_str().unwrap().to_string(),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(
+            callers("wire"),
+            [("src/svc.ts".to_string(), "constructor".to_string())]
+        );
+        assert_eq!(
+            callers("Svc"),
+            [("src/main.ts".to_string(), "boot".to_string())]
+        );
+    }
+
+    #[test]
     fn impact_classifies_inline_rust_tests_without_misclassifying_prod_callers() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("rust_inline");
