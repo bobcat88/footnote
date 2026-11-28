@@ -86,6 +86,9 @@ fn grammar(l: Lang) -> (Language, &'static str, &'static str) {
 }
 
 const JS_IMPORTS: &str = "(import_statement) @imp";
+/// The JavaScript tags query leaves `constructor` out of its method pattern (`#not-eq? @name "constructor"`). It is a definition
+/// here so the calls in its body have a caller (#405); `Def::ctor` keeps it out of every by-name lookup.
+const JS_CONSTRUCTOR: &str = "(method_definition name: (property_identifier) @name (#eq? @name \"constructor\")) @definition.constructor";
 const RUST_PATH_CALLS: &str =
     "(call_expression function: (scoped_identifier name: (identifier) @name)) @reference.call";
 const RUST_FIELDS: &str = "(struct_item name: (type_identifier) @s body: (field_declaration_list (field_declaration name: (field_identifier) @f type: (_) @t)))";
@@ -128,6 +131,10 @@ struct Def {
     arity: Option<usize>,
     /// Rust: true when the function is `#[test]` or lives inside a test module / `#[cfg(test)]` scope.
     is_test: bool,
+    /// TypeScript and JavaScript: a class `constructor`. A definition so its calls have a caller, never a callee by name (#405).
+    ctor: bool,
+    /// A `class` definition (a `type` that is not an interface or module): the only target of `new X(..)`.
+    class: bool,
 }
 
 /// What a Rust method call is called on, as steps the method tables can follow: `self.store.open()?` is the impl's type,
@@ -173,6 +180,8 @@ struct Call {
     range: [i32; 4],
     /// Found inside a Rust macro's arguments: linked with `scip::MACRO_ARG`, so a compiler graph can take it (#197).
     in_macro: bool,
+    /// TypeScript and JavaScript `new X(..)`: a call to the class `X`, and to nothing else.
+    is_new: bool,
 }
 
 /// Calls inside a Rust macro's token tree: an identifier right before a `(..)` group, bare (`run(..)`) or after a path
@@ -295,7 +304,13 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
             // TypeScript's own query holds only TS-only items; functions, classes and calls come from the JavaScript one (#216).
             let tags = match l {
                 Lang::Rust => format!("{tags}\n{RUST_PATH_CALLS}"),
-                Lang::Ts | Lang::Tsx => format!("{}\n{tags}", tree_sitter_javascript::TAGS_QUERY),
+                Lang::Ts | Lang::Tsx => {
+                    format!(
+                        "{}\n{tags}\n{JS_CONSTRUCTOR}",
+                        tree_sitter_javascript::TAGS_QUERY
+                    )
+                }
+                Lang::Js => format!("{tags}\n{JS_CONSTRUCTOR}"),
                 _ => tags.to_string(),
             };
             let (Ok(t), Ok(q)) = (Query::new(&lang, &tags), Query::new(&lang, imp)) else {
@@ -321,7 +336,11 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
                 let cap = names[c.index as usize];
                 if cap == "name" {
                     name = Some(c.node);
-                } else if cap.starts_with("definition.") || cap.starts_with("reference.call") {
+                } else if cap.starts_with("definition.")
+                    || cap.starts_with("reference.call")
+                    // Java tags its `new` too, and keeps ignoring it.
+                    || (cap == "reference.class" && matches!(l, Lang::Ts | Lang::Tsx | Lang::Js))
+                {
                     role = Some((cap, c.node));
                 }
             }
@@ -334,7 +353,9 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
                     continue; // Rust methods match both `definition.method` and `definition.function`
                 }
                 let kind = match cap {
-                    "definition.function" | "definition.method" => "function",
+                    "definition.function" | "definition.method" | "definition.constructor" => {
+                        "function"
+                    }
                     // `mod store;`: a module is a path step, never the owner of `Type::f()`.
                     "definition.module" => "module",
                     _ => "type",
@@ -399,7 +420,26 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
                     ret,
                     arity: java_arity(node, *l),
                     is_test: *l == Lang::Rust && kind == "function" && rust_is_test_def(node, src),
+                    ctor: cap == "definition.constructor",
+                    class: cap == "definition.class",
                 });
+            } else if cap == "reference.class" {
+                // `new X(..)` is a call to the class `X` (#405). The TypeScript and JavaScript queries both tag it; only a plain
+                // name counts (`new ns.X()` has a qualifier to resolve), and it is read once.
+                if n.kind() == "identifier" && seen.insert(n.id()) {
+                    calls.push(Call {
+                        name: text.into(),
+                        qualifier: String::new(),
+                        member: false,
+                        recv: None,
+                        args: None,
+                        within: Vec::new(),
+                        file: i,
+                        range: range(&n),
+                        in_macro: false,
+                        is_new: true,
+                    });
+                }
             } else if node.kind() != "macro_invocation" {
                 // The JavaScript query tags `obj.f(x)` on its arguments; the call is their parent.
                 let node = if matches!(node.kind(), "arguments" | "argument_list") {
@@ -456,6 +496,7 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
                     file: i,
                     range: range(&n),
                     in_macro: false,
+                    is_new: false,
                 });
             } else if *l == Lang::Rust {
                 // A macro's arguments are an unparsed token tree: `f(..)` and `a::f(..)` inside them are calls (#197).
@@ -470,6 +511,7 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
                         file: i,
                         range: range(&name),
                         in_macro: true,
+                        is_new: false,
                     });
                 }
             }
@@ -583,9 +625,11 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
             || stems.contains(&first(m).replace('-', "_"))
             || crates.contains_key(first(m)) // a workspace crate (`use deep::helper`)
     };
+    // A class `constructor` is a definition for its calls' caller only: no name, owner or method lookup reaches it (#405).
     let by_name: HashMap<&str, Vec<usize>> =
         defs.iter()
             .enumerate()
+            .filter(|(_, d)| !d.ctor)
             .fold(HashMap::new(), |mut m, (i, d)| {
                 m.entry(d.name.as_str()).or_default().push(i);
                 m
@@ -595,7 +639,7 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
         defs.iter()
             .enumerate()
             .fold(HashMap::new(), |mut m, (i, d)| {
-                if let Some(o) = &d.owner {
+                if let Some(o) = d.owner.as_ref().filter(|_| !d.ctor) {
                     m.entry((o.as_str(), d.name.as_str())).or_default().push(i);
                 }
                 m
@@ -831,9 +875,15 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
         mine[d.file].push(i);
     }
     for c in &calls {
-        let cands = by_name
+        // `new X(..)` reaches a class `X` and nothing else, through the same import and same-file rules as a call.
+        let cands: Vec<usize> = by_name
             .get(c.name.as_str())
-            .map_or(&[][..], |v| v.as_slice());
+            .map_or(&[][..], |v| v.as_slice())
+            .iter()
+            .copied()
+            .filter(|&d| !c.is_new || defs[d].class)
+            .collect();
+        let cands = cands.as_slice();
         let same: Vec<usize> = cands
             .iter()
             .copied()
@@ -1010,6 +1060,8 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
                 files[defs[t].file].0
             ));
             resolved += 1;
+        } else if c.is_new && cands.is_empty() {
+            // `new Map()`, `new Error()`, a class of a dependency: not a project class, so nothing to report.
         } else {
             // Lower tiers (opt-in, FOOTNOTE_CODE_GUESSES=1): kept apart from the links above, so the default graph is unchanged.
             let by_receiver_name = || {
@@ -3514,6 +3566,130 @@ mod tests {
             ],
             "{rules:?}"
         ); // `other.flush(2)` is a call on a value of unknown type: no link
+    }
+
+    #[test]
+    fn typescript_constructors_are_definitions_but_never_callees_by_name() {
+        let t = tempfile::tempdir().unwrap();
+        let w = |p: &str, s: &str| std::fs::write(t.path().join(p), s).unwrap();
+        w(
+            "util.ts",
+            "export function wire() {}
+",
+        );
+        w(
+            "svc.ts",
+            "import { wire } from './util';
+export class Svc {
+  constructor() {
+    wire();
+  }
+}
+",
+        );
+        w(
+            "other.ts",
+            "class A {
+  constructor() {}
+}
+class B {
+  constructor() {}
+}
+function go(x: A, y) {
+  x.constructor();
+  y.constructor();
+  constructor();
+}
+",
+        );
+        let (docs, _, rules) = parse(t.path(), "demo").unwrap();
+        let doc = |p: &str| docs.iter().find(|d| d.path == p).unwrap();
+        // The constructor is a definition spanning its body, so a call in it has the constructor as its caller.
+        let svc = doc("svc.ts");
+        let ctor = svc
+            .symbols
+            .iter()
+            .find(|s| s.display_name == "constructor")
+            .expect("constructor definition");
+        let span = svc
+            .occurrences
+            .iter()
+            .find(|o| o.symbol == ctor.symbol && o.roles & DEFINITION != 0)
+            .and_then(|o| o.enclosing)
+            .unwrap();
+        let call = svc
+            .occurrences
+            .iter()
+            .find(|o| o.roles & DEFINITION == 0)
+            .expect("the call to wire");
+        assert!(
+            span[0] <= call.range[0] && call.range[2] <= span[2],
+            "{span:?}"
+        );
+        assert_eq!(rules, ["svc.ts	4	wire	util.ts	import"], "{rules:?}");
+        // A call named `constructor` on a value, or bare, is linked to no constructor.
+        assert!(
+            doc("other.ts")
+                .unresolved
+                .iter()
+                .all(|u| u.candidates.is_empty())
+        );
+    }
+
+    #[test]
+    fn new_x_links_to_an_imported_or_same_file_class_and_unknown_ones_stay_unresolved() {
+        let t = tempfile::tempdir().unwrap();
+        let w = |p: &str, s: &str| std::fs::write(t.path().join(p), s).unwrap();
+        w(
+            "foo.ts",
+            "export class Foo {}
+export function Bar() {}
+",
+        );
+        w(
+            "zed.ts",
+            "export class Zed {}
+",
+        );
+        w(
+            "lib.ts",
+            "export class Foo {}
+",
+        );
+        w(
+            "main.ts",
+            "import { Foo } from './foo';
+import { Bar } from './foo';
+import { Map2 } from 'dep';
+class Local {}
+function go() {
+  new Foo();
+  new Local();
+  new Bar();
+  new Zed();
+  new Missing();
+  new Map2();
+  new Error('x');
+  new ns.Foo();
+}
+",
+        );
+        let (docs, _, rules) = parse(t.path(), "demo").unwrap();
+        assert_eq!(
+            rules,
+            [
+                "main.ts	6	Foo	foo.ts	import",
+                "main.ts	7	Local	main.ts	same_file"
+            ],
+            "{rules:?}"
+        );
+        // `Bar` is a function and `Zed` is not imported: both stay unlinked; `Missing`, `Error` and the package class are
+        // no project class, so they are not even reported.
+        let miss: Vec<&str> = docs
+            .iter()
+            .flat_map(|d| d.unresolved.iter().map(|u| u.name.as_str()))
+            .collect();
+        assert_eq!(miss, ["Zed"], "{miss:?}");
     }
 
     #[test]

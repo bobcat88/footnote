@@ -467,6 +467,31 @@ a 30-minute timeout (`FOOTNOTE_CODE_INDEXER_TIMEOUT_SECS`) and capped output, an
 `python3` stub (#332: its folder is hidden from scip-python's PATH, so it falls back to `python`). Not covered: Rust crates in
 subfolders are not checked before the run, scip-java is read through `FOOTNOTE_CODE_SCIP`.
 
+**TypeScript constructors and `new X()` (#405, 28 November 2026).** The upstream JavaScript tags query leaves a class `constructor`
+out of the definitions (`#not-eq? @name "constructor"`), so every call in a constructor body was attributed to the class, and
+`new X()` (`reference.class`) made no call edge at all. That was inherited from the query, never decided. Now, for TypeScript,
+TSX and JavaScript:
+- A `constructor` is a definition owned by its class, so the smallest enclosing definition of a call in its body is the constructor.
+  It is kept out of the by-name index and the method tables: a call named `constructor` (`x.constructor()`) never links to one.
+- `new X(...)` with a plain name `X` is a call to the project class `X` (never a function, interface or module of that name),
+  resolved by the rules every call already has: a same-file class, or a name imported from a project module. An unknown `X`
+  (`new Map()`, a dependency's class, a class that is not imported) stays unlinked; it is reported by `code-unresolved` only when
+  a project class of that name exists, so standard-library constructors do not flood the report. `new ns.X()` is not read.
+- Not covered: field initialisers and static blocks (their calls still go to the class), JavaScript prototype constructors
+  (`function Foo() {}` called with `new`), Java and other languages' object creation.
+
+Measured on a private benchmark against compiler (SCIP) call edges, parser mode, same grader and archive as the 28 November run
+(nestjs/nest `50e2c19`; flask and ripgrep as the regression check):
+
+| Repo | Precision before | after | Recall before | after | F1 before | after | Constructor-caller recall |
+|---|---:|---:|---:|---:|---:|---:|---|
+| nest | 0.8999 | 0.9543 | 0.4418 | 0.5008 | 0.5926 | 0.6569 | 0 of 305 to 0.616 |
+| flask | 0.9286 | 0.9286 | 0.4703 | 0.4703 | 0.6244 | 0.6244 | unchanged |
+| ripgrep | 0.7882 | 0.7882 | 0.3023 | 0.3023 | 0.4369 | 0.4369 | no such callers |
+
+Precision rose on nest instead of dropping (3,039 to 3,445 correct pairs out of 3,377 to 3,610 graded; the 0.02 limit was never
+close). The two non-TypeScript repositories are byte-identical in graded pairs.
+
 ## 13. Language-native impact tools evaluation (26 November 2026, #147)
 
 **Decision: SKIP all bespoke external impact/bug-targeting adapters; KEEP Footnote's existing two-tier stack** (`tree-sitter` zero-build default + opt-in `rust-analyzer scip` / `scip-python` / `scip-typescript` + `FOOTNOTE_CODE_SCIP=<file>` overlay for `scip-java`), with **zero** new external-adapter follow-up issues filed under `#5` ([`docs/adr/0011-language-native-impact-tools.md`](adr/0011-language-native-impact-tools.md)).
