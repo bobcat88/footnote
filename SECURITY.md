@@ -81,6 +81,24 @@ Searches skip paths reached through symlinks or reparse points.
 Compressed session transcripts are capped at 128 MiB of decoded data and a
 128 MiB decoder window. Usage scans skip files outside those limits.
 
+## Prefix audit MCP probes
+
+`footnote audit-prefix` lists project MCP definitions for static inspection.
+With `--probe-mcp`, it skips project stdio definitions and starts only eligible
+user-configured stdio servers. The config discovery location determines scope.
+User config paths that resolve into the scanned project are also skipped.
+
+Probes start in the user's home directory, outside the scanned project. Bare
+command names resolve through absolute `PATH` directories. Footnote excludes
+the project tree, the caller's working directory, and commands whose resolved
+paths land in either excluded location. On Windows, bare names can resolve to
+`.exe` binaries or `.cmd` shims. User configs can also specify an explicit
+absolute command path. Footnote filters the child `PATH` using the same
+directory rules and passes through other environment overrides.
+
+The probe requests `initialize` and `tools/list`. Configured servers run with
+the caller's privileges and can perform their own file or network operations.
+
 ## Windows launcher processes
 
 The launcher uses the Windows system directory API to locate Explorer, Command

@@ -889,7 +889,7 @@ enum Action {
         /// Limit scan to one agent (`all`, `claude`, `codex`, `gemini`, `antigravity`).
         #[arg(long, default_value = "all", value_parser = ["all", "claude", "codex", "gemini", "antigravity"])]
         agent: String,
-        /// Opt-in: probe each configured stdio MCP server (`initialize` + `tools/list`) for exact schema bytes.
+        /// Opt-in: probe user-level stdio MCP servers (`initialize` + `tools/list`) for exact schema bytes.
         #[arg(long)]
         probe_mcp: bool,
         /// Per-server probe timeout in seconds when `--probe-mcp` is set.
