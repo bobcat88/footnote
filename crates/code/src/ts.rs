@@ -151,6 +151,19 @@ struct ReExport {
     names: Option<Vec<(String, String)>>,
 }
 
+/// One name a Python `import` or `from .. import ..` statement binds (#411).
+struct PyImport {
+    /// The name bound in the file (`Blueprint`, `flask`, `p` for `import pkg as p`); empty for `import *`.
+    bound: String,
+    /// The module as written, with its leading dots: `flask`, `.blueprints`, `..`.
+    module: String,
+    /// `from module import name [as bound]`: the name in `module`; `None` for `import module [as bound]` and `import *`.
+    name: Option<String>,
+    star: bool,
+    /// Outside any function, class or lambda: the only imports a package hands its names on through.
+    module_level: bool,
+}
+
 /// What a Rust method call is called on, as steps the method tables can follow: `self.store.open()?` is the impl's type,
 /// then field `store`, then method `open`, then `?`.
 #[derive(Clone, Debug)]
@@ -196,6 +209,9 @@ struct Call {
     in_macro: bool,
     /// TypeScript and JavaScript `new X(..)`: a call to the class `X`, and to nothing else.
     is_new: bool,
+    /// Python member calls: the receiver, when it is one plain name that no enclosing function rebinds (`flask` in
+    /// `flask.Flask()`), so an import of that name may be the module the call goes through (#411).
+    module_alias: Option<String>,
 }
 
 /// Calls inside a Rust macro's token tree: an identifier right before a `(..)` group, bare (`run(..)`) or after a path
@@ -307,6 +323,9 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
     // file -> its `export ... from` statements, and the names bound by `import * as ns` (a namespace, not a class).
     let mut reexports: Vec<Vec<ReExport>> = (0..files.len()).map(|_| Vec::new()).collect();
     let mut namespaces: Vec<HashSet<String>> = vec![HashSet::new(); files.len()];
+    // Python, per file: the names its imports bind (with the name each takes from its module) and its `__all__` (#411).
+    let mut py_imports: Vec<Vec<PyImport>> = (0..files.len()).map(|_| Vec::new()).collect();
+    let mut py_all: Vec<PyAll> = vec![PyAll::Absent; files.len()];
     // Per-class fields, (file, class, field) -> declarations/assignments: one step of a receiver chain (`self.store.save()`).
     let mut raw_fields: HashMap<(usize, String, String), Vec<FieldSpec>> = HashMap::new();
     // Every field name declared or assigned on (file, class), including untyped ones, so it hides an inherited method.
@@ -441,7 +460,14 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
                     kind,
                     file: i,
                     range: range(&n),
-                    span: range(&node),
+                    // A decorated Python definition holds its decorators, as a compiler's index does: `@app.route("/")` is
+                    // a call the decorated function makes, not one of the code around it (#411).
+                    span: range(
+                        &node
+                            .parent()
+                            .filter(|p| *l == Lang::Python && p.kind() == "decorated_definition")
+                            .unwrap_or(node),
+                    ),
                     signature: signature.chars().take(200).collect(),
                     owner,
                     ret,
@@ -466,6 +492,7 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
                         range: range(&n),
                         in_macro: false,
                         is_new: true,
+                        module_alias: None,
                     });
                 }
             } else if node.kind() != "macro_invocation" {
@@ -525,6 +552,12 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
                     range: range(&n),
                     in_macro: false,
                     is_new: false,
+                    module_alias: (*l == Lang::Python && member)
+                        .then(|| {
+                            f.and_then(|f| f.child_by_field_name("object"))
+                                .and_then(|o| py_module_name(o, src))
+                        })
+                        .flatten(),
                 });
             } else if *l == Lang::Rust {
                 // A macro's arguments are an unparsed token tree: `f(..)` and `a::f(..)` inside them are calls (#197).
@@ -540,6 +573,7 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
                         range: range(&name),
                         in_macro: true,
                         is_new: false,
+                        module_alias: None,
                     });
                 }
             }
@@ -595,6 +629,9 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
                 }
             }
         }
+        if *l == Lang::Python {
+            py_all[i] = python_all(tree.root_node(), src);
+        }
         let mut cur = QueryCursor::new();
         let mut it = cur.matches(imp, tree.root_node(), src.as_slice());
         while let Some(m) = it.next() {
@@ -605,6 +642,9 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
                     p = x.parent();
                 }
                 let top = p.is_some_and(|x| x.parent().is_none());
+                if *l == Lang::Python {
+                    py_imports[i].extend(python_imports(c.node, src));
+                }
                 if let Ok(text) = c.node.utf8_text(src) {
                     for (bound, module) in bindings(*l, text) {
                         if top {
@@ -833,7 +873,7 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
                 }
                 m
             });
-    let owner = |ty: &str, file: usize| {
+    let plain_owner = |ty: &str, file: usize| {
         if files[file].1 == Lang::Rust {
             return rtype(ty, file, true).map(|d| defs[d].name.clone());
         }
@@ -850,6 +890,278 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
         }
         Some(owner)
     };
+    // Python modules by the dotted name they are imported as (#411), with the folder that name is relative to (its import
+    // root): a file belongs to the package its folders form while they hold an `__init__.py` or sit inside a package that
+    // does (an implicit namespace package), so `src/flask/sansio/app.py` is `flask.sansio.app` under `src`.
+    let init_dirs: HashSet<&str> = files
+        .iter()
+        .filter(|(p, l, _)| *l == Lang::Python && p.rsplit('/').next() == Some("__init__.py"))
+        .map(|(p, ..)| dir_of(p))
+        .collect();
+    let mut py_modules: HashMap<String, Vec<(usize, &str)>> = HashMap::new();
+    let mut py_paths: HashMap<&str, usize> = HashMap::new();
+    for (i, (p, l, _)) in files.iter().enumerate() {
+        if *l != Lang::Python {
+            continue;
+        }
+        py_paths.insert(p.as_str(), i);
+        let stem = p.strip_suffix(".py").unwrap_or(p);
+        let comps: Vec<&str> = stem.split('/').collect();
+        let (file_part, dirs) = comps.split_last().unwrap_or((&"", &[]));
+        let mut parts: Vec<&str> = if *file_part == "__init__" {
+            Vec::new()
+        } else {
+            vec![file_part]
+        };
+        let mut k = dirs.len();
+        let dir_at = |k: usize| -> &str {
+            let end = dirs[..k]
+                .iter()
+                .map(|d| d.len() + 1)
+                .sum::<usize>()
+                .saturating_sub(1);
+            &p[..end]
+        };
+        while k > 0 && (init_dirs.contains(dir_at(k)) || init_dirs.contains(dir_at(k - 1))) {
+            parts.push(dirs[k - 1]);
+            k -= 1;
+        }
+        if parts.is_empty() {
+            continue;
+        }
+        parts.reverse();
+        py_modules
+            .entry(parts.join("."))
+            .or_default()
+            .push((i, dir_at(k)));
+        // Folders above the package without an `__init__.py` are namespace packages, importable from a root higher up.
+        while k > 0 {
+            k -= 1;
+            parts.insert(0, dirs[k]);
+            py_modules
+                .entry(parts.join("."))
+                .or_default()
+                .push((i, dir_at(k)));
+        }
+    }
+    // The files a Python module path names from `from`: `.mod` and `..` are relative to the importing file's folder. An
+    // absolute path names the module of the importing file's own tree when it has one, else the one nearest the project
+    // root; a tie, or a standard library name, names nothing.
+    let py_module_files = |from: usize, module: &str| -> Vec<usize> {
+        let dots = module.chars().take_while(|c| *c == '.').count();
+        let rest = &module[dots..];
+        if dots == 0 {
+            let head = rest.split('.').next().unwrap_or("");
+            if rest.is_empty() || PY_STDLIB.split(' ').any(|s| s == head) {
+                return Vec::new();
+            }
+            let Some(found) = py_modules.get(rest) else {
+                return Vec::new();
+            };
+            let mine = dir_of(&files[from].0);
+            let own: Vec<usize> = found
+                .iter()
+                .filter(|(_, root)| {
+                    root.is_empty() || mine == *root || mine.starts_with(&format!("{root}/"))
+                })
+                .map(|f| f.0)
+                .collect();
+            if own.len() == 1 {
+                return own;
+            }
+            let depth = |root: &str| {
+                if root.is_empty() {
+                    0
+                } else {
+                    root.split('/').count()
+                }
+            };
+            let shallow = found.iter().map(|(_, r)| depth(r)).min().unwrap_or(0);
+            return match found
+                .iter()
+                .filter(|(_, r)| depth(r) == shallow)
+                .map(|f| f.0)
+                .collect::<Vec<_>>()[..]
+            {
+                [one] if own.is_empty() => vec![one],
+                _ => Vec::new(),
+            };
+        }
+        let rest = rest.replace('.', "/");
+        let mut parts: Vec<&str> = dir_of(&files[from].0)
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        for _ in 1..dots {
+            if parts.pop().is_none() {
+                return Vec::new();
+            }
+        }
+        let join = |a: &str, b: &str| match (a.is_empty(), b.is_empty()) {
+            (true, _) => b.to_string(),
+            (_, true) => a.to_string(),
+            _ => format!("{a}/{b}"),
+        };
+        let stem = join(&parts.join("/"), &rest);
+        let module_file = (!rest.is_empty()).then(|| format!("{stem}.py"));
+        module_file
+            .into_iter()
+            .chain([join(&stem, "__init__.py")])
+            .filter_map(|p| py_paths.get(p.as_str()).copied())
+            .collect()
+    };
+    // The module-level functions and classes named `name` that a Python module reaches (#411): its own, or, when it has
+    // none, those its `from .mod import name [as ..]` and `from .mod import *` statements hand on (a star import only
+    // passes what the module's `__all__` lists, or its public names when it has none), at most `MAX_REEXPORT_HOPS` hops away.
+    // The caller links only a single definition, so two re-exports of different ones, a cycle or a dead end abstain.
+    let py_defs = |start: Vec<usize>, name: &str| -> Vec<usize> {
+        let mut found: Vec<usize> = Vec::new();
+        let mut seen: HashSet<(usize, String)> = HashSet::new();
+        let mut work: Vec<(usize, String, u8)> = start
+            .into_iter()
+            .map(|f| (f, name.to_string(), 0))
+            .collect();
+        while let Some((f, n, hops)) = work.pop() {
+            if !seen.insert((f, n.clone())) {
+                continue;
+            }
+            let before = found.len();
+            found.extend(
+                by_name
+                    .get(n.as_str())
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|&d| {
+                        defs[d].file == f
+                            && defs[d].owner.is_none()
+                            && defs[d].span[1] == 0
+                            && matches!(defs[d].kind, "function" | "type")
+                    }),
+            );
+            if found.len() > before || hops >= MAX_REEXPORT_HOPS {
+                continue;
+            }
+            let named: Vec<&PyImport> = py_imports[f]
+                .iter()
+                .filter(|r| r.module_level && r.bound == n && r.name.is_some())
+                .collect();
+            if named.is_empty() {
+                for r in py_imports[f].iter().filter(|r| r.module_level && r.star) {
+                    for g in py_module_files(f, &r.module) {
+                        let passes = match &py_all[g] {
+                            PyAll::Absent => !n.starts_with('_'),
+                            PyAll::Unknown => false,
+                            PyAll::Names(set) => set.contains(&n),
+                        };
+                        if passes {
+                            work.push((g, n.clone(), hops + 1));
+                        }
+                    }
+                }
+            }
+            for r in named {
+                for g in py_module_files(f, &r.module) {
+                    work.push((g, r.name.clone().unwrap_or_default(), hops + 1));
+                }
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
+    };
+    // The module files a name in `file` stands for: `import a [as p]`, or `from a import b` where `b` is a submodule and not
+    // something `a` defines. One binding only: a name bound twice has no single identity.
+    let py_qualifier_modules = |file: usize, q: &str| -> Vec<usize> {
+        let mut bound: Vec<(&str, Option<&str>)> = py_imports[file]
+            .iter()
+            .filter(|r| r.bound == q && !r.star)
+            .map(|r| (r.module.as_str(), r.name.as_deref()))
+            .collect();
+        bound.sort_unstable();
+        bound.dedup();
+        let [(module, name)] = bound[..] else {
+            return Vec::new();
+        };
+        let at = py_module_files(file, module);
+        let Some(name) = name else { return at };
+        if !py_defs(at, name).is_empty() {
+            return Vec::new(); // it is a class or a function of that module, not a module
+        }
+        let sub = if module.ends_with('.') {
+            format!("{module}{name}")
+        } else {
+            format!("{module}.{name}")
+        };
+        py_module_files(file, &sub)
+    };
+    // The one class a Python type name denotes in `file`: through its import (followed across re-exports), else the only
+    // class the file defines, or `pkg.Name` through an imported module. Two candidates abstain (#411).
+    let py_cls = |ty: &str, file: usize| -> Option<usize> {
+        if files[file].1 != Lang::Python {
+            return None;
+        }
+        let ty = ty.trim().trim_matches(['"', '\'']);
+        let plain = |s: &str| !s.is_empty() && s.chars().all(is_ident);
+        let one = |v: Vec<usize>| -> Option<usize> {
+            match v.into_iter().filter(|&d| defs[d].class).collect::<Vec<_>>()[..] {
+                [d] => Some(d),
+                _ => None,
+            }
+        };
+        if let Some((q, n)) = ty.split_once('.') {
+            return (plain(q) && plain(n))
+                .then(|| one(py_defs(py_qualifier_modules(file, q), n)))
+                .flatten();
+        }
+        let name = type_name(ty, file)?;
+        let binds: Vec<&PyImport> = py_imports[file]
+            .iter()
+            .filter(|r| r.bound == name)
+            .collect();
+        let Some(first) = binds.first() else {
+            return match by_name
+                .get(name.as_str())?
+                .iter()
+                .copied()
+                .filter(|&d| defs[d].file == file && defs[d].class && defs[d].span[1] == 0)
+                .collect::<Vec<_>>()[..]
+            {
+                [d] => Some(d),
+                _ => None,
+            };
+        };
+        let original = first.name.as_ref()?;
+        if binds
+            .iter()
+            .any(|r| r.module != first.module || r.name.as_ref() != Some(original))
+        {
+            return None;
+        }
+        one(py_defs(py_module_files(file, &first.module), original))
+    };
+    // Python: the class by identity, else the only class of that name in the project (what every table did before).
+    let py_class_of = |ty: &str, file: usize| -> Option<usize> {
+        py_cls(ty, file).or_else(|| {
+            let name = plain_owner(ty, file)?;
+            match by_name
+                .get(name.as_str())?
+                .iter()
+                .copied()
+                .filter(|&d| defs[d].kind == "type")
+                .collect::<Vec<_>>()[..]
+            {
+                [d] => Some(d),
+                _ => None,
+            }
+        })
+    };
+    let owner = |ty: &str, file: usize| {
+        if files[file].1 == Lang::Python {
+            return py_class_of(ty, file).map(|d| defs[d].name.clone());
+        }
+        plain_owner(ty, file)
+    };
     // The file that declares a type, when the name is unique.
     let home = |o: &str| -> Option<usize> {
         match by_name
@@ -865,6 +1177,9 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
     // Exact class `(file, name)` for field lookup: prefers a type declared directly in `file` (so `this`/`self` in
     // `hono-base.ts` stays distinct from `hono.ts`), else falls back to a project-unique type.
     let class_home = |ty: &str, file: usize| -> Option<(usize, String)> {
+        if let Some(d) = py_class_of(ty, file) {
+            return Some((defs[d].file, defs[d].name.clone()));
+        }
         let rust = files[file].1 == Lang::Rust;
         let name = type_name(ty, file)?;
         if rust && imports[file].contains_key(&name) {
@@ -946,10 +1261,78 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
         }
         None
     };
+    // Python method tables keyed by the class definition, not its name: two packages can define a `Blueprint` each (#411).
+    let py_methods: HashMap<(usize, &str), Vec<usize>> =
+        defs.iter()
+            .enumerate()
+            .fold(HashMap::new(), |mut m, (i, d)| {
+                if files[d.file].1 == Lang::Python
+                    && let Some(o) = d.owner.as_deref().filter(|o| !o.is_empty())
+                    // The innermost class of that name in this file whose body holds the method.
+                    && let Some(&c) = by_name
+                        .get(o)
+                        .into_iter()
+                        .flatten()
+                        .filter(|&&c| {
+                            defs[c].file == d.file
+                                && defs[c].class
+                                && defs[c].span[0] <= d.span[0]
+                                && d.span[2] <= defs[c].span[2]
+                        })
+                        .min_by_key(|&&c| defs[c].span[2] - defs[c].span[0])
+                {
+                    m.entry((c, d.name.as_str())).or_default().push(i);
+                }
+                m
+            });
+    // The method `name` of a Python class definition, or else of the nearest bases that define it: one of them, or none.
+    let py_method = |cls: usize, name: &str, args: Option<usize>| -> Option<usize> {
+        let mut level = vec![cls];
+        let mut seen: HashSet<usize> = level.iter().copied().collect();
+        for _ in 0..8 {
+            let found: Vec<usize> = level
+                .iter()
+                .filter_map(|c| py_methods.get(&(*c, name)))
+                .flatten()
+                .copied()
+                .collect();
+            if !found.is_empty() {
+                return pick(&narrow(&defs, &found, args));
+            }
+            // A field of that name hides the base's method: unknown, not the base's.
+            if level.iter().any(|&c| {
+                field_names.contains(&(defs[c].file, defs[c].name.clone(), name.to_string()))
+            }) {
+                return None;
+            }
+            let mut next = Vec::new();
+            for &c in &level {
+                for s in supers
+                    .get(&(defs[c].file, defs[c].name.clone()))
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(b) = py_class_of(s, defs[c].file)
+                        && seen.insert(b)
+                    {
+                        next.push(b);
+                    }
+                }
+            }
+            level = next;
+            if level.is_empty() {
+                return None;
+            }
+        }
+        None
+    };
     // The method of that type, or else of the nearest ancestors that define the name: one of them, or none.
     let method = |ty: &str, name: &str, file: usize, args: Option<usize>| {
         if files[file].1 == Lang::Rust {
             return rust_method(rtype(ty, file, true)?, name, args);
+        }
+        if files[file].1 == Lang::Python {
+            return py_method(py_class_of(ty, file)?, name, args);
         }
         let mut level = vec![owner(ty, file)?];
         let mut seen: HashSet<String> = level.iter().cloned().collect();
@@ -1109,6 +1492,34 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
             .collect()
     };
 
+    // Python (#411): the definitions a call reaches through its imports. A bare `Name(..)` is the name its `from m import
+    // Orig as Name` takes from `m`, a package re-export followed; `pkg.Name(..)` is `Name` in the module `pkg` stands for.
+    let py_call_defs = |c: &Call| -> Vec<usize> {
+        if !c.member && c.qualifier.is_empty() {
+            let mut bound: Vec<(&str, &str)> = py_imports[c.file]
+                .iter()
+                .filter(|r| r.bound == c.name && !r.star)
+                .filter_map(|r| Some((r.module.as_str(), r.name.as_deref()?)))
+                .collect();
+            bound.sort_unstable();
+            bound.dedup();
+            return match bound[..] {
+                [(module, name)]
+                    if py_imports[c.file]
+                        .iter()
+                        .filter(|r| r.bound == c.name)
+                        .count()
+                        == bound.len().max(1) =>
+                {
+                    py_defs(py_module_files(c.file, module), name)
+                }
+                _ => Vec::new(),
+            };
+        }
+        c.module_alias.as_deref().map_or_else(Vec::new, |q| {
+            py_defs(py_qualifier_modules(c.file, q), &c.name)
+        })
+    };
     let sym = |d: &Def| {
         format!(
             "treesitter local {project} . {}/{}:{}{}",
@@ -1305,6 +1716,11 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
                         .filter(|&x| !c.is_new || defs[x].class)
                         .collect()
                 }
+                // A Python package: the definition its imports reach, or else the module's own by name.
+                None if files[c.file].1 == Lang::Python => match py_call_defs(c)[..] {
+                    [one] => vec![one],
+                    _ => in_module(cands, module),
+                },
                 None => in_module(cands, module),
             };
             pick(&narrow(&defs, &found, c.args)).map(|d| (d, "import"))
@@ -2303,7 +2719,14 @@ fn receiver_dyn(e: Node, src: &[u8], depth: u8) -> Option<(Base, Vec<Step>)> {
             let f = e.child_by_field_name("function")?;
             match f.kind() {
                 "member_expression" | "attribute" => {
-                    then(f.child_by_field_name("object")?, Step::Call(member(f)?))
+                    let obj = f.child_by_field_name("object")?;
+                    then(obj, Step::Call(member(f)?)).or_else(|| {
+                        // Python `pkg.Store(..)`: a class (or function) reached through an imported module (#411).
+                        let module = (f.kind() == "attribute")
+                            .then(|| py_module_name(obj, src))
+                            .flatten()?;
+                        Some((Base::Call(format!("{module}.{}", member(f)?)), vec![]))
+                    })
                 }
                 // `Store(...)` is a constructor when `Store` is a project class, else `make(...)` returns its declared type.
                 "identifier" => Some((Base::Call(text(f)?), vec![])),
@@ -3492,6 +3915,172 @@ fn reexport_of(n: Node, src: &[u8]) -> Option<ReExport> {
     })
 }
 
+/// The names a Python `import a.b`, `import a as p`, `from m import x as y` or `from m import *` statement binds (#411).
+fn python_imports(n: Node, src: &[u8]) -> Vec<PyImport> {
+    let text = |x: Node| {
+        x.utf8_text(src)
+            .unwrap_or("")
+            .split_whitespace()
+            .collect::<String>()
+    };
+    let mut module_level = true;
+    let mut p = n.parent();
+    while let Some(x) = p {
+        if matches!(
+            x.kind(),
+            "function_definition" | "class_definition" | "lambda"
+        ) {
+            module_level = false;
+            break;
+        }
+        p = x.parent();
+    }
+    let item = |x: Node| -> Option<(String, String)> {
+        // (name in the module, name bound here)
+        match x.kind() {
+            "dotted_name" => Some((text(x), text(x))),
+            "aliased_import" => Some((
+                text(x.child_by_field_name("name")?),
+                text(x.child_by_field_name("alias")?),
+            )),
+            _ => None,
+        }
+    };
+    let mut out = Vec::new();
+    let mut cur = n.walk();
+    match n.kind() {
+        "import_statement" => {
+            for x in n.children_by_field_name("name", &mut cur) {
+                let Some((module, bound)) = item(x) else {
+                    continue;
+                };
+                // `import a.b` binds `a`; `import a.b as p` binds `p` to `a.b`.
+                let (bound, module) = if x.kind() == "dotted_name" {
+                    let head = module.split('.').next().unwrap_or("").to_string();
+                    (head.clone(), head)
+                } else {
+                    (bound, module)
+                };
+                out.push(PyImport {
+                    bound,
+                    module,
+                    name: None,
+                    star: false,
+                    module_level,
+                });
+            }
+        }
+        "import_from_statement" => {
+            let Some(module) = n.child_by_field_name("module_name").map(text) else {
+                return out;
+            };
+            let mut c = n.walk();
+            if n.children(&mut c).any(|k| k.kind() == "wildcard_import") {
+                out.push(PyImport {
+                    bound: String::new(),
+                    module: module.clone(),
+                    name: None,
+                    star: true,
+                    module_level,
+                });
+            }
+            for x in n.children_by_field_name("name", &mut cur) {
+                if let Some((name, bound)) = item(x) {
+                    out.push(PyImport {
+                        bound,
+                        module: module.clone(),
+                        name: Some(name),
+                        star: false,
+                        module_level,
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// A Python file's `__all__`: absent, a list of names we can read, or built some other way (then nothing is known).
+#[derive(Clone)]
+enum PyAll {
+    Absent,
+    Unknown,
+    Names(HashSet<String>),
+}
+
+fn python_all(root: Node, src: &[u8]) -> PyAll {
+    let text = |x: Node| x.utf8_text(src).unwrap_or("");
+    let mut out = PyAll::Absent;
+    let mut cur = root.walk();
+    for s in root.named_children(&mut cur) {
+        if s.kind() != "expression_statement" {
+            continue;
+        }
+        let Some(a) = s.named_child(0) else { continue };
+        match a.kind() {
+            "assignment" | "augmented_assignment" => {
+                if a.child_by_field_name("left").map(text) != Some("__all__") {
+                    continue;
+                }
+                let names: Option<Vec<String>> = a
+                    .child_by_field_name("right")
+                    .filter(|r| matches!(r.kind(), "list" | "tuple"))
+                    .and_then(|r| {
+                        let mut c = r.walk();
+                        r.named_children(&mut c)
+                            .map(|e| {
+                                (e.kind() == "string")
+                                    .then(|| text(e).trim_matches(['"', '\'']).to_string())
+                            })
+                            .collect()
+                    });
+                out = match (names, out) {
+                    (Some(n), PyAll::Absent) => PyAll::Names(n.into_iter().collect()),
+                    (Some(n), PyAll::Names(mut set)) if a.kind() == "augmented_assignment" => {
+                        set.extend(n);
+                        PyAll::Names(set)
+                    }
+                    (Some(n), _) if a.kind() == "assignment" => {
+                        PyAll::Names(n.into_iter().collect())
+                    }
+                    _ => PyAll::Unknown,
+                };
+            }
+            // `__all__.extend(..)`, `__all__ += other.__all__` are built at run time.
+            "call" if text(a).starts_with("__all__.") => out = PyAll::Unknown,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The plain name a Python call goes through (`flask` in `flask.Flask()`), unless the function around the call binds that
+/// name itself (a parameter, an assignment, a loop variable), in which case it is a value and not an imported module.
+fn py_module_name(obj: Node, src: &[u8]) -> Option<String> {
+    if obj.kind() != "identifier" {
+        return None;
+    }
+    let name = obj.utf8_text(src).ok()?;
+    if matches!(name, "self" | "cls") {
+        return None;
+    }
+    let mut p = obj.parent();
+    while let Some(x) = p {
+        if matches!(x.kind(), "function_definition" | "lambda") {
+            let text = x.utf8_text(src).ok()?;
+            if rebinds(text, name)
+                || x.child_by_field_name("parameters")
+                    .is_some_and(|ps| ps.utf8_text(src).is_ok_and(|t| has_word(t, name)))
+            {
+                return None;
+            }
+        }
+        p = x.parent();
+    }
+    Some(name.to_string())
+}
+
 /// Names an import statement binds, each with the module it comes from.
 fn bindings(l: Lang, text: &str) -> Vec<(String, String)> {
     let text = text.trim().trim_end_matches(';');
@@ -4274,6 +4863,374 @@ function go() {
             ),
         ]);
         assert!(rules.is_empty(), "{rules:?}");
+    }
+
+    #[test]
+    fn python_calls_through_a_package_link_to_the_submodule_that_defines_the_name() {
+        let (docs, mut rules) = reexport_project(&[
+            (
+                "pkg/__init__.py",
+                "from .sub import Name as Name
+from .util import *
+from .deep import Alias as Renamed
+",
+            ),
+            (
+                "pkg/sub.py",
+                "class Name:
+    pass
+",
+            ),
+            (
+                "pkg/util.py",
+                "__all__ = [\"slug\"]
+
+def slug():
+    pass
+
+def hidden():
+    pass
+",
+            ),
+            (
+                "pkg/extra.py",
+                "def hidden():
+    pass
+",
+            ),
+            (
+                "pkg/deep.py",
+                "def Alias():
+    pass
+",
+            ),
+            (
+                "main.py",
+                "import pkg
+import pkg as p
+from pkg import Name, slug, Renamed
+
+def go():
+    pkg.Name()
+    p.Name()
+    Name()
+    slug()
+    pkg.slug()
+    Renamed()
+    pkg.hidden()
+",
+            ),
+        ]);
+        rules.sort();
+        assert_eq!(
+            rules,
+            [
+                "main.py	10	slug	pkg/util.py	import",
+                "main.py	11	Renamed	pkg/deep.py	import",
+                "main.py	6	Name	pkg/sub.py	import",
+                "main.py	7	Name	pkg/sub.py	import",
+                "main.py	8	Name	pkg/sub.py	import",
+                "main.py	9	slug	pkg/util.py	import",
+            ],
+            "{rules:?}"
+        );
+        // `hidden` is not in the star-imported module's `__all__`: nothing links it.
+        assert_eq!(unresolved_names(&docs), ["hidden"], "{docs:?}");
+    }
+
+    #[test]
+    fn a_python_package_that_reaches_two_definitions_of_a_name_abstains() {
+        let (_, rules) = reexport_project(&[
+            (
+                "pkg/__init__.py",
+                "from .a import Dup
+from .b import Dup
+from .a import One
+",
+            ),
+            (
+                "pkg/a.py",
+                "class Dup:
+    pass
+
+class One:
+    pass
+",
+            ),
+            (
+                "pkg/b.py",
+                "class Dup:
+    pass
+",
+            ),
+            (
+                "main.py",
+                "import pkg
+from pkg import Dup, One
+
+def go():
+    pkg.Dup()
+    Dup()
+    pkg.One()
+    One()
+",
+            ),
+        ]);
+        let mut rules = rules;
+        rules.sort();
+        assert_eq!(
+            rules,
+            [
+                "main.py	7	One	pkg/a.py	import",
+                "main.py	8	One	pkg/a.py	import",
+            ],
+            "{rules:?}"
+        );
+    }
+
+    #[test]
+    fn python_re_exports_stop_after_four_hops_and_survive_cycles() {
+        let chain = |n: usize| -> Vec<(String, String)> {
+            let mut v = vec![(
+                "end.py".to_string(),
+                "def target():
+    pass
+"
+                .to_string(),
+            )];
+            for i in 0..n {
+                let from = if i == 0 {
+                    "end".to_string()
+                } else {
+                    format!("h{}", i - 1)
+                };
+                v.push((
+                    format!("h{i}/__init__.py"),
+                    format!(
+                        "from {from} import target
+from . import h{i}
+"
+                    ),
+                ));
+            }
+            v
+        };
+        let run = |hops: usize| {
+            let mut files = chain(hops);
+            files.push((
+                "main.py".into(),
+                format!(
+                    "from h{} import target
+
+def go():
+    target()
+",
+                    hops - 1
+                ),
+            ));
+            let refs: Vec<(&str, &str)> = files
+                .iter()
+                .map(|(a, b)| (a.as_str(), b.as_str()))
+                .collect();
+            reexport_project(&refs).1
+        };
+        // main -> h3 -> h2 -> h1 -> h0 -> end: four hops past the module `main` imports.
+        assert_eq!(run(4), ["main.py	4	target	end.py	import"]);
+        assert!(run(6).is_empty(), "too far");
+    }
+
+    #[test]
+    fn an_annotated_python_attribute_types_self_calls_even_when_two_classes_share_a_name() {
+        let (docs, mut rules) = reexport_project(&[
+            (
+                "pkg/__init__.py",
+                "from .app import App as App
+",
+            ),
+            (
+                "pkg/app.py",
+                "class App:
+    def run(self):
+        pass
+",
+            ),
+            (
+                "pkg/sansio/app.py",
+                "class App:
+    def run(self):
+        pass
+
+    def stop(self):
+        pass
+",
+            ),
+            (
+                "pkg/ctx.py",
+                "from __future__ import annotations
+import typing as t
+
+if t.TYPE_CHECKING:
+    from .app import App
+
+class Ctx:
+    def __init__(self, app: App, other, plain=None):
+        self.app = app
+        self.other = other
+        self.made = App()
+
+    def go(self):
+        self.app.run()
+        self.other.run()
+        self.made.run()
+        self.app.stop()
+",
+            ),
+            (
+                "main.py",
+                "import pkg
+
+def make():
+    a = pkg.App()
+    a.run()
+    b = pkg.nothing()
+    b.run()
+",
+            ),
+        ]);
+        rules.sort();
+        assert_eq!(
+            rules,
+            [
+                "main.py	4	App	pkg/app.py	import",
+                "main.py	5	run	pkg/app.py	receiver_type",
+                "pkg/ctx.py	11	App	pkg/app.py	import",
+                "pkg/ctx.py	14	run	pkg/app.py	field_type",
+                "pkg/ctx.py	16	run	pkg/app.py	field_type",
+            ],
+            "{rules:?}"
+        );
+        // `self.other` has no annotation, and `stop` is only on the other `App`: neither links.
+        assert_eq!(
+            unresolved_names(&docs),
+            ["nothing", "run", "run", "stop"],
+            "{docs:?}"
+        );
+    }
+
+    #[test]
+    fn a_python_class_is_the_one_its_import_names_when_the_name_is_defined_twice() {
+        let (_, mut rules) = reexport_project(&[
+            (
+                "pkg/a.py",
+                "class Box:
+    def open(self):
+        pass
+
+class Lid(Box):
+    pass
+",
+            ),
+            (
+                "pkg/b.py",
+                "class Box:
+    def open(self):
+        pass
+
+    def shut(self):
+        self.open()
+",
+            ),
+            (
+                "main.py",
+                "from pkg.a import Box, Lid
+
+def go(b: Box, l: Lid):
+    b.open()
+    l.open()
+",
+            ),
+        ]);
+        rules.sort();
+        assert_eq!(
+            rules,
+            [
+                "main.py	4	open	pkg/a.py	receiver_type",
+                "main.py	5	open	pkg/a.py	receiver_type",
+                "pkg/b.py	6	open	pkg/b.py	receiver_type",
+            ],
+            "{rules:?}"
+        );
+    }
+
+    #[test]
+    fn python_locals_typed_by_a_constructor_or_an_annotation_link_through_the_package() {
+        let (_, mut rules) = reexport_project(&[
+            (
+                "pkg/__init__.py",
+                "from .box import Box as Box
+",
+            ),
+            (
+                "pkg/box.py",
+                "class Box:
+    def open(self):
+        pass
+",
+            ),
+            (
+                "other/box.py",
+                "class Box:
+    def open(self):
+        pass
+",
+            ),
+            (
+                "main.py",
+                "import pkg
+from pkg import Box
+
+def go(p):
+    a = Box()
+    a.open()
+    b: Box = p.get()
+    b.open()
+    c = p.get()
+    c.open()
+",
+            ),
+        ]);
+        rules.sort();
+        assert_eq!(
+            rules,
+            [
+                "main.py	5	Box	pkg/box.py	import",
+                "main.py	6	open	pkg/box.py	receiver_type",
+                "main.py	8	open	pkg/box.py	receiver_type",
+            ],
+            "{rules:?}"
+        ); // `c` has no declared type: line 10 stays unresolved
+    }
+
+    #[test]
+    fn a_decorated_python_function_makes_the_calls_in_its_decorators() {
+        let (docs, _) = reexport_project(&[(
+            "m.py",
+            "def deco(x):
+    pass
+
+def outer():
+    @deco(1)
+    def inner():
+        pass
+",
+        )]);
+        let inner = docs
+            .iter()
+            .flat_map(|d| &d.occurrences)
+            .find(|o| o.roles & DEFINITION != 0 && o.symbol.contains("/inner:"))
+            .unwrap();
+        // The decorator is on line 5 (index 4): inside `inner`'s span, as in a compiler's index.
+        assert_eq!(inner.enclosing.map(|e| e[0]), Some(4), "{inner:?}");
     }
 
     #[test]
