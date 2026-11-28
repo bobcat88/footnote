@@ -38,6 +38,13 @@ checkout. Footnote checks the checkout's Git configuration before running
 status and skips repositories with local filter drivers or an unverifiable
 configuration.
 
+## Repository searches
+
+Footnote grep applies `.footnoteignore` exclusions when walking directories
+and reading explicit files. A glob can override `.gitignore` for search
+selection, while `.footnoteignore` exclusions still apply.
+Searches skip paths reached through symlinks or reparse points.
+
 ## Usage reports
 
 Compressed session transcripts are capped at 128 MiB of decoded data and a
