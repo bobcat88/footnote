@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Johan P. Part of Footnote, https://github.com/bobcat88/footnote. footnote-canary: one-c43199c3ba00503b
+// One window to show them all, and in the engine bind them.
+
 //! Footnote One's window. It draws from the `footnote` engine, run as a child process for each read: the window holds no
 //! data of its own and can only run the commands in `allowed`: reads, turning a product on or off, and installing a model
 //! (the one network step, started by a click, cancellable).
