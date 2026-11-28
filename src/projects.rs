@@ -3,7 +3,10 @@
 //! pushed. One small file per project under `<state>/projects/`, so concurrent sessions never rewrite each other's projects.
 use anyhow::Result;
 use serde_json::{Value, json};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 fn file_name(project: &str) -> String {
     let safe: String = project
@@ -249,9 +252,9 @@ pub fn commit_now(state: &Path, project: &str) -> Result<Value> {
     )
 }
 
-fn codex_command(out_file: &std::path::Path) -> std::process::Command {
+fn codex_command(program: &Path, out_file: &Path) -> std::process::Command {
     // `--full-auto` is rejected by Codex 0.171+ (#542); approval and sandbox are spelled out.
-    let mut c = std::process::Command::new("codex");
+    let mut c = std::process::Command::new(program);
     c.args([
         "-a",
         "never",
@@ -268,6 +271,61 @@ fn codex_command(out_file: &std::path::Path) -> std::process::Command {
     c
 }
 
+fn claude_command(program: &Path) -> std::process::Command {
+    let mut c = std::process::Command::new(program);
+    c.args([
+        "-p",
+        "--strict-mcp-config",
+        "--no-session-persistence",
+        "--output-format",
+        "json",
+        "--allowedTools",
+    ]);
+    c.args([
+        "Bash(git status:*)",
+        "Bash(git diff:*)",
+        "Bash(git log:*)",
+        "Bash(git add:*)",
+        "Bash(git commit:*)",
+        "Bash(git push:*)",
+        "Bash(git rev-parse:*)",
+        "Bash(git branch:*)",
+        "Bash(git remote:*)",
+    ]);
+    c
+}
+
+fn agent_command(agent: &str, program: &Path, out_file: &Path) -> std::process::Command {
+    if agent == "claude" {
+        claude_command(program)
+    } else {
+        codex_command(program, out_file)
+    }
+}
+
+/// Resolves the agent CLI from absolute `PATH` entries outside the process working directory and the project root, so a
+/// `claude`/`codex` planted in the repository cannot run (CWE-427, #289). A miss is an `io::ErrorKind::NotFound` error, which
+/// `commit_now` treats as "try the other agent".
+fn agent_program(
+    agent: &str,
+    root: &str,
+    path: &std::ffi::OsStr,
+    pathext: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf> {
+    let cwd = std::env::current_dir()?;
+    crate::clean::resolve_agent_on_path(agent, path, pathext, &[&cwd, Path::new(root)]).ok_or_else(
+        || {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "no `{agent}` executable on PATH outside the working directory and the project"
+                ),
+            )
+            .into()
+        },
+    )
+}
+
 fn create_codex_out_file() -> Result<tempfile::TempPath> {
     Ok(tempfile::Builder::new()
         .prefix("footnote-commit-")
@@ -277,34 +335,22 @@ fn create_codex_out_file() -> Result<tempfile::TempPath> {
 }
 
 fn run_agent(agent: &str, root: &str, prompt: &str) -> Result<String> {
-    use std::process::Command;
-    let (mut cmd, out_file) = if agent == "claude" {
-        let mut c = Command::new("claude");
-        c.args([
-            "-p",
-            "--strict-mcp-config",
-            "--no-session-persistence",
-            "--output-format",
-            "json",
-            "--allowedTools",
-        ]);
-        c.args([
-            "Bash(git status:*)",
-            "Bash(git diff:*)",
-            "Bash(git log:*)",
-            "Bash(git add:*)",
-            "Bash(git commit:*)",
-            "Bash(git push:*)",
-            "Bash(git rev-parse:*)",
-            "Bash(git branch:*)",
-            "Bash(git remote:*)",
-        ]);
-        (c, None)
+    let program = agent_program(
+        agent,
+        root,
+        &std::env::var_os("PATH").unwrap_or_default(),
+        std::env::var_os("PATHEXT").as_deref(),
+    )?;
+    let out_file = if agent == "claude" {
+        None
     } else {
-        let out_file = create_codex_out_file()?;
-        let c = codex_command(&out_file);
-        (c, Some(out_file))
+        Some(create_codex_out_file()?)
     };
+    let mut cmd = agent_command(
+        agent,
+        &program,
+        out_file.as_deref().unwrap_or(Path::new("")),
+    );
     cmd.current_dir(root).env("FOOTNOTE_HOOK_OFF", "1");
     run_agent_command(cmd, agent, prompt, out_file)
 }
@@ -677,8 +723,49 @@ fn memories_by_project(state: &Path) -> Result<std::collections::HashMap<String,
 #[cfg(test)]
 mod tests {
     #[test]
+    fn agent_cli_launches_from_trusted_path_not_the_project_root() {
+        use std::path::Path;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        let trusted = tmp.path().join("trusted tools");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir(&trusted).unwrap();
+        let root_str = root.to_str().unwrap();
+        for agent in ["claude", "codex"] {
+            let name = format!("{agent}{}", std::env::consts::EXE_SUFFIX);
+            for dir in [&root, &trusted] {
+                std::fs::write(dir.join(&name), []).unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let exec = std::fs::Permissions::from_mode(0o700);
+                    std::fs::set_permissions(dir.join(&name), exec).unwrap();
+                }
+            }
+            // Only the project root on PATH: nothing eligible, and commit_now sees NotFound to fall back.
+            let rooted = std::env::join_paths([&root]).unwrap();
+            let err = super::agent_program(agent, root_str, &rooted, None).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<std::io::Error>()
+                    .map(std::io::Error::kind),
+                Some(std::io::ErrorKind::NotFound)
+            );
+            let path =
+                std::env::join_paths([Path::new(""), Path::new("."), &root, &trusted]).unwrap();
+            let program = super::agent_program(agent, root_str, &path, None).unwrap();
+            let cmd = super::agent_command(agent, &program, Path::new("out.txt"));
+            let launched = Path::new(cmd.get_program());
+            assert!(launched.is_absolute());
+            assert_eq!(launched, trusted.join(name).canonicalize().unwrap());
+        }
+    }
+
+    #[test]
     fn codex_commit_arguments_are_pinned() {
-        let c = super::codex_command(std::path::Path::new("out.txt"));
+        let c = super::codex_command(
+            std::path::Path::new("codex"),
+            std::path::Path::new("out.txt"),
+        );
         let args: Vec<_> = c
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())

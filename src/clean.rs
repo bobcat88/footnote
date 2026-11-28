@@ -514,13 +514,19 @@ fn windows_agent_extension(ext: &OsStr) -> bool {
         .any(|supported| ext.eq_ignore_ascii_case(supported))
 }
 
-fn resolve_agent_on_path(
+/// Finds `agent` in the absolute `PATH` directories, skipping any candidate whose directory or resolved target lies
+/// inside one of `excluded` (the working directory, a project root). Fails closed if an excluded path cannot be resolved.
+pub(crate) fn resolve_agent_on_path(
     agent: &str,
     path: &OsStr,
     _pathext: Option<&OsStr>,
-    cwd: &Path,
+    excluded: &[&Path],
 ) -> Option<PathBuf> {
-    let cwd = cwd.canonicalize().ok()?;
+    let excluded: Vec<PathBuf> = excluded
+        .iter()
+        .map(|dir| dir.canonicalize().ok())
+        .collect::<Option<_>>()?;
+    let inside = |p: &Path| excluded.iter().any(|dir| p.starts_with(dir));
     #[cfg(windows)]
     let names: Vec<_> = _pathext
         .filter(|ext| !ext.is_empty())
@@ -540,10 +546,10 @@ fn resolve_agent_on_path(
                 continue;
             };
             // Check source ancestors too: a directory under cwd can link out of it.
-            if program.starts_with(&cwd)
+            if inside(&program)
                 || dir
                     .ancestors()
-                    .any(|parent| parent.canonicalize().is_ok_and(|p| p.starts_with(&cwd)))
+                    .any(|parent| parent.canonicalize().is_ok_and(|p| inside(&p)))
                 || !is_agent_executable(&program)
             {
                 continue;
@@ -614,7 +620,7 @@ fn clean(
         &agent,
         &std::env::var_os("PATH").unwrap_or_default(),
         std::env::var_os("PATHEXT").as_deref(),
-        &std::env::current_dir().context("cannot get the memory-clean working directory")?,
+        &[&std::env::current_dir().context("cannot get the memory-clean working directory")?],
     );
     let skip_model = (agent == "codex" && program.is_none()).then_some("skipped_agent_not_found");
     let ask = |prompt: &str| {
@@ -1548,8 +1554,8 @@ mod tests {
             for dir in [&cwd, &nested, &trusted] {
                 write_program_fixture(&dir.join(&name));
             }
-            assert!(resolve_agent_on_path(agent, &rejected_path, None, &cwd).is_none());
-            let program = resolve_agent_on_path(agent, &path, None, &cwd).unwrap();
+            assert!(resolve_agent_on_path(agent, &rejected_path, None, &[&cwd]).is_none());
+            let program = resolve_agent_on_path(agent, &path, None, &[&cwd]).unwrap();
             let child_dir = tmp.path();
             let cmd = if agent == "claude" {
                 claude_command(&program, "haiku", child_dir)
@@ -1573,7 +1579,7 @@ mod tests {
         let shadow = tools.path().join("codex.cmd.exe");
         write_program_fixture(&exe);
         write_program_fixture(&shim);
-        let resolve = |pathext| resolve_agent_on_path("codex", &path, pathext, cwd.path());
+        let resolve = |pathext| resolve_agent_on_path("codex", &path, pathext, &[cwd.path()]);
         assert_eq!(resolve(None), Some(exe.canonicalize().unwrap()));
         assert_eq!(
             resolve(Some(OsStr::new(""))),
@@ -1592,7 +1598,7 @@ mod tests {
         let cwd = root.path().join("cwd");
         std::fs::create_dir(&cwd).unwrap();
         std::fs::write(root.path().join("claude"), []).unwrap();
-        assert!(resolve_agent_on_path("claude", root.path().as_os_str(), None, &cwd).is_none());
+        assert!(resolve_agent_on_path("claude", root.path().as_os_str(), None, &[&cwd]).is_none());
     }
 
     #[test]
@@ -1625,7 +1631,7 @@ mod tests {
         link.unwrap();
         link_dir(&cwd, &linked_in).unwrap();
         for dir in [&linked_out, &linked_in] {
-            assert!(resolve_agent_on_path("codex", dir.as_os_str(), None, &cwd).is_none());
+            assert!(resolve_agent_on_path("codex", dir.as_os_str(), None, &[&cwd]).is_none());
         }
     }
 

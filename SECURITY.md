@@ -113,6 +113,15 @@ directory rules and passes through other environment overrides.
 The probe requests `initialize` and `tools/list`. Configured servers run with
 the caller's privileges and can perform their own file or network operations.
 
+## Agent CLI launches
+
+`footnote agent-commit` and memory cleaning start `claude` or `codex` by
+absolute path, resolved from absolute `PATH` directories. Footnote excludes the
+working directory, the project root for `agent-commit`, and executables whose
+resolved paths land in either. On Windows, `.exe` binaries and `.cmd`/`.bat`
+shims are accepted. If neither agent is eligible, the commit request waits for
+the next agent turn.
+
 ## Windows launcher processes
 
 The launcher uses the Windows system directory API to locate Explorer, Command
