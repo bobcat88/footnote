@@ -1094,7 +1094,17 @@ fn is_rust_test_mod_name(name: &str) -> bool {
     matches!(name, "test" | "tests") || name.ends_with("_test") || name.ends_with("_tests")
 }
 
+/// Nesting limit for `all(...)` in a `#[cfg]`: deeper input is treated as not requiring `test` (fail closed).
+const MAX_CFG_DEPTH: usize = 32;
+
 fn cfg_expr_requires_test(expr: &str) -> bool {
+    cfg_requires_test_at(expr, 0)
+}
+
+fn cfg_requires_test_at(expr: &str, level: usize) -> bool {
+    if level > MAX_CFG_DEPTH {
+        return false;
+    }
     let s = expr.trim();
     if s == "test" {
         return true;
@@ -1142,7 +1152,7 @@ fn cfg_expr_requires_test(expr: &str) -> bool {
         return false;
     }
     args.push(&inner[start..]);
-    args.into_iter().any(cfg_expr_requires_test)
+    args.into_iter().any(|a| cfg_requires_test_at(a, level + 1))
 }
 
 fn rust_attr_is_cfg_test(attr: Node, src: &[u8]) -> bool {
@@ -1543,7 +1553,7 @@ fn head(t: &str) -> String {
 
 /// The first type argument: `Result<Store, E>` -> `Store`.
 fn generic_arg(t: &str) -> Option<&str> {
-    let inner = &t[t.find('<')? + 1..t.rfind('>')?];
+    let inner = t.get(t.find('<')? + 1..t.rfind('>')?)?;
     let mut depth = 0;
     for (i, ch) in inner.char_indices() {
         match ch {
@@ -4304,6 +4314,45 @@ mod custom_suite {
             ],
             "{marked:?}"
         );
+    }
+
+    #[test]
+    fn generic_arg_rejects_close_before_open_without_panicking() {
+        for t in [">::Box<", ">::Result<", "><", ">", "<", "Box<", "Box>"] {
+            assert_eq!(generic_arg(t), None, "{t:?}");
+            assert_eq!(unwrap_ty(&t.replace("Box", "Option")), None, "{t:?}");
+            let _ = head(t); // must not panic
+        }
+        assert_eq!(head(">::Box<"), "Box");
+        assert_eq!(generic_arg("Result<Store, E>"), Some("Store"));
+        assert_eq!(head("Box<Arc<Store>>"), "Store");
+    }
+
+    #[test]
+    fn cfg_expr_depth_is_bounded_and_fails_closed() {
+        let nest = |n: usize| format!("{}test{}", "all(".repeat(n), ")".repeat(n));
+        assert!(cfg_expr_requires_test(&nest(1)));
+        assert!(cfg_expr_requires_test(&nest(MAX_CFG_DEPTH)));
+        assert!(!cfg_expr_requires_test(&nest(MAX_CFG_DEPTH + 1)));
+        // Deep enough to overflow the thread stack if recursion were unbounded.
+        assert!(!cfg_expr_requires_test(&nest(100_000)));
+    }
+
+    #[test]
+    fn deeply_nested_cfg_attribute_does_not_overflow_the_index() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(t.path().join("src")).unwrap();
+        let n = 20_000;
+        std::fs::write(
+            t.path().join("src/lib.rs"),
+            format!(
+                "#[cfg({}test{})]\nfn deep() {{}}\n",
+                "all(".repeat(n),
+                ")".repeat(n)
+            ),
+        )
+        .unwrap();
+        assert!(parse(t.path(), "demo").is_ok());
     }
 
     #[test]
