@@ -656,7 +656,9 @@ Impact of editing lonely (src/lib.rs): no callers, no tests reach it: radius low
 - **Same answer on demand.** `footnote code-impact <name>` (and `footnote_code(op="impact")`) adds `radius`: the same summary and
   line for every definition of that name.
 - **Cost.** Measured on this repository (240 files, 7,770 symbols, 27,015 references, `rust-analyzer scip` graph) on Windows 11,
-  release builds of `main` and this change, idle machine (about 7% CPU): one `Edit` event per sampled Rust function, a fresh
-  session per run, the two binaries interleaved, 7 runs each, per-edit medians compared. 50 random functions: `PreToolUse`
-  p50 14.0 -> 14.9 ms, added p50 1.0 ms and p95 1.9 ms. The 20 most-referenced functions (walks reaching the 200-caller
-  cap): added p50 2.1 ms, p95 4.3 ms, max 4.9 ms.
+  release builds of `main` and this change, idle machine (about 7-11% CPU): one `Edit` event per sampled Rust function, a
+  fresh session per run, the two binaries interleaved, 7 runs each, per-edit medians compared. 50 random functions:
+  `PreToolUse` p50 15.0 -> 16.4 ms, added p50 1.5 ms and p95 2.7 ms. The 20 most-referenced functions (walks reaching the
+  200-caller cap): added p50 3.0 ms, p95 4.5 ms, max 4.6 ms. Lines are counted from the previous match, so a `replace_all`
+  stays linear in the file size; the line diff is a Myers diff bounded at 256 edit steps, past which the whole differing
+  middle counts as changed.
