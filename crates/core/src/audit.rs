@@ -1,16 +1,10 @@
 //! Append-only, hash-chained audit log for MCP tool calls.
 //!
-//! Every tool call appends one JSON line. Each line names the hash of the
-//! previous line, so removing, reordering or editing a line breaks the chain at
-//! a detectable point. With a MAC key the chain also binds a keyed HMAC over
-//! `seq | result_sha256 | prev`, which a party without the key cannot recompute.
-//!
-//! What this does and does not buy:
-//! * It detects tampering by anything that cannot read the key file: accidental
-//!   edits, truncation, reordering, a proxy rewriting evidence mid-flight.
-//! * It does NOT defend against someone who can read the key and rewrite the
-//!   whole log. Keep the key outside the agent's reach (user-only ACL, 0600).
-//! * Argument text is never stored, only its hash: queries can be sensitive.
+//! Each line names the previous line's hash. With a MAC key, new entries bind
+//! the full entry body and previous link to the key. Legacy entries bind only
+//! `seq | result_sha256 | prev` and can form a prefix of a versioned chain.
+//! Keep the key private and pin a verified head separately to detect truncation.
+//! Argument text is stored only as a hash because queries can be sensitive.
 use crate::hash;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -92,10 +86,56 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> String {
     crate::hex_lower(&second.finalize())
 }
 
-/// Canonical encoding of a JSON value. `serde_json` maps are key-sorted here, so
-/// this is stable across runs and platforms.
+/// Compact JSON encoding. Maps are key-sorted by default in `serde_json`.
 fn canonical(value: &Value) -> String {
     value.to_string()
+}
+
+const FULL_ENTRY_MAC_VERSION: u64 = 2;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MacVersion {
+    Legacy,
+    FullEntry,
+}
+
+fn mac_version(entry: &Value) -> Result<MacVersion> {
+    match entry.get("mac_version") {
+        None => Ok(MacVersion::Legacy),
+        Some(version) if version.as_u64() == Some(FULL_ENTRY_MAC_VERSION) => {
+            Ok(MacVersion::FullEntry)
+        }
+        Some(_) => bail!("unsupported audit MAC version"),
+    }
+}
+
+/// The entry body includes `prev` and `mac_version` and excludes `mac` and `hash`.
+fn full_entry_mac(key: &[u8], body: &mut Value) -> String {
+    body.sort_all_objects();
+    hmac_sha256(
+        key,
+        format!("footnote.audit.v2\0{}", canonical(body)).as_bytes(),
+    )
+}
+
+/// `body` excludes `hash`, and its version and chain fields have been checked.
+fn verify_entry_mac(key: &[u8], version: MacVersion, mut body: Value) -> bool {
+    let Some(declared) = body.as_object_mut().and_then(|entry| entry.remove("mac")) else {
+        return false;
+    };
+    let Some(declared) = declared.as_str() else {
+        return false;
+    };
+    let expected = match version {
+        MacVersion::Legacy => {
+            let seq = &body["seq"];
+            let result_sha = body["result_sha256"].as_str().unwrap_or("");
+            let prev = body["prev"].as_str().unwrap_or("");
+            hmac_sha256(key, format!("{seq}|{result_sha}|{prev}").as_bytes())
+        }
+        MacVersion::FullEntry => full_entry_mac(key, &mut body),
+    };
+    constant_time_eq::constant_time_eq(declared.as_bytes(), expected.as_bytes())
 }
 
 /// What the caller can quote back to a client to bind evidence to a log line.
@@ -119,12 +159,27 @@ impl Appended {
 pub struct Audit {
     path: PathBuf,
     key: Option<Vec<u8>>,
-    seq: u64,
-    prev: String,
+    head: AuditHead,
     file: Option<File>,
     known_len: Option<u64>,
     #[cfg(unix)]
     known_id: Option<(u64, u64)>,
+}
+
+struct AuditHead {
+    seq: u64,
+    hash: String,
+    mac_version: MacVersion,
+}
+
+impl Default for AuditHead {
+    fn default() -> Self {
+        Self {
+            seq: 0,
+            hash: GENESIS.to_string(),
+            mac_version: MacVersion::Legacy,
+        }
+    }
 }
 
 struct UnlockGuard<'a>(&'a mut File);
@@ -140,7 +195,7 @@ impl Audit {
     /// chain refuses to serve: an unaccountable session must not start.
     pub fn open(path: &Path, key: Option<Vec<u8>>) -> Result<Self> {
         crate::no_links(path)?;
-        let (seq, prev, verified_len) = if path.exists() {
+        let (head, verified_len) = if path.exists() {
             verify_with_len(path, key.as_deref()).with_context(|| {
                 format!(
                     "audit log {} does not verify; refusing to serve",
@@ -148,8 +203,11 @@ impl Audit {
                 )
             })?
         } else {
-            (0, GENESIS.to_string(), 0)
+            (AuditHead::default(), 0)
         };
+        if head.mac_version == MacVersion::FullEntry && key.is_none() {
+            bail!("audit log {} requires a MAC key to append", path.display());
+        }
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -172,8 +230,7 @@ impl Audit {
         Ok(Self {
             path: path.to_path_buf(),
             key,
-            seq,
-            prev,
+            head,
             file: Some(file),
             known_len,
             #[cfg(unix)]
@@ -233,14 +290,16 @@ impl Audit {
         let locked = UnlockGuard(file);
         let cur_len = locked.0.seek(SeekFrom::End(0))?;
         if self.known_len != Some(cur_len) {
-            if let Some((seq, prev)) = last_entry(locked.0)? {
-                (self.seq, self.prev) = (seq, prev);
-            } else {
-                self.seq = 0;
-                self.prev = GENESIS.to_string();
-            }
+            self.known_len = None;
+            self.head = last_entry(locked.0)?.unwrap_or_default();
         }
-        let seq = self.seq + 1;
+        if self.head.mac_version == MacVersion::FullEntry && self.key.is_none() {
+            bail!(
+                "audit log {} requires a MAC key to append",
+                self.path.display()
+            );
+        }
+        let seq = self.head.seq + 1;
         let result_sha256 = hash(canonical(result).as_bytes());
         let mut entry = json!({
             "seq": seq,
@@ -251,17 +310,17 @@ impl Audit {
             "ok": ok,
             "result_sha256": result_sha256,
             "elapsed_ms": elapsed_ms,
-            "prev": self.prev,
+            "prev": self.head.hash,
         });
-        let mac = self
-            .key
-            .as_deref()
-            .map(|k| hmac_sha256(k, format!("{seq}|{result_sha256}|{}", self.prev).as_bytes()));
-        if let Some(m) = &mac {
-            entry["mac"] = json!(m);
-        }
+        let mac = self.key.as_deref().map(|key| {
+            entry["mac_version"] = json!(FULL_ENTRY_MAC_VERSION);
+            let mac = full_entry_mac(key, &mut entry);
+            entry["mac"] = json!(mac);
+            entry.sort_all_objects();
+            mac
+        });
         // Hash covers the previous link plus the entry body (mac included).
-        let entry_hash = hash(format!("{}|{}", self.prev, canonical(&entry)).as_bytes());
+        let entry_hash = hash(format!("{}|{}", self.head.hash, canonical(&entry)).as_bytes());
         entry["hash"] = json!(entry_hash);
         let line = canonical(&entry);
         let payload = format!("{line}\n");
@@ -269,8 +328,15 @@ impl Audit {
         locked.0.write_all(payload.as_bytes())?;
         locked.0.flush()?;
 
-        self.seq = seq;
-        self.prev = entry_hash;
+        self.head = AuditHead {
+            seq,
+            hash: entry_hash,
+            mac_version: if mac.is_some() {
+                MacVersion::FullEntry
+            } else {
+                MacVersion::Legacy
+            },
+        };
         self.known_len = Some(cur_len + payload.len() as u64);
         Ok(Appended {
             seq,
@@ -280,10 +346,10 @@ impl Audit {
     }
 }
 
-/// `(seq, hash)` of the last line, or `None` for an empty log. Reads a 64 KiB byte window from the
+/// Head of the last line, or `None` for an empty log. Reads a 64 KiB byte window from the
 /// end (growing if a single entry or trailing blank span exceeds it) so a seek into a multi-byte
 /// UTF-8 character on an earlier line is skipped at the next `\n`.
-fn last_entry(file: &mut File) -> Result<Option<(u64, String)>> {
+fn last_entry(file: &mut File) -> Result<Option<AuditHead>> {
     let len = file.seek(SeekFrom::End(0))?;
     if len == 0 {
         return Ok(None);
@@ -317,25 +383,29 @@ fn last_entry(file: &mut File) -> Result<Option<(u64, String)>> {
     let line = std::str::from_utf8(&last_line).context("last audit line: invalid UTF-8")?;
     let entry: Value = serde_json::from_str(line).context("last audit line: not JSON")?;
     match (entry["seq"].as_u64(), entry["hash"].as_str()) {
-        (Some(seq), Some(h)) => Ok(Some((seq, h.to_string()))),
+        (Some(seq), Some(h)) => Ok(Some(AuditHead {
+            seq,
+            hash: h.to_string(),
+            mac_version: mac_version(&entry).context("last audit line")?,
+        })),
         _ => bail!("last audit line: no seq or hash"),
     }
 }
 
 /// Recompute the chain. Returns `(entry_count, last_hash)` or the first break.
 pub fn verify(path: &Path, key: Option<&[u8]>) -> Result<(u64, String)> {
-    let (count, prev, _) = verify_with_len(path, key)?;
-    Ok((count, prev))
+    let (head, _) = verify_with_len(path, key)?;
+    Ok((head.seq, head.hash))
 }
 
-fn verify_with_len(path: &Path, key: Option<&[u8]>) -> Result<(u64, String, u64)> {
+fn verify_with_len(path: &Path, key: Option<&[u8]>) -> Result<(AuditHead, u64)> {
+    crate::no_links(path)?;
     let file = File::open(path).with_context(|| format!("open audit log {}", path.display()))?;
     // Appends hold an exclusive lock; on Windows that lock is mandatory, so reading during another session's append failed and a
     // server starting at that moment refused to serve (#167). A shared lock waits for the append to finish, then reads whole lines.
     file.lock_shared()
         .with_context(|| format!("lock audit log {}", path.display()))?;
-    let mut prev = GENESIS.to_string();
-    let mut count = 0_u64;
+    let mut head = AuditHead::default();
     let mut reader = BufReader::new(file);
     for (index, line) in reader.by_ref().lines().enumerate() {
         let number = index + 1;
@@ -346,38 +416,45 @@ fn verify_with_len(path: &Path, key: Option<&[u8]>) -> Result<(u64, String, u64)
         let entry: Value = serde_json::from_str(&line)
             .with_context(|| format!("audit line {number}: not JSON"))?;
         let seq = entry["seq"].as_u64().unwrap_or(0);
-        if seq != count + 1 {
+        if seq != head.seq + 1 {
             bail!(
                 "audit line {number}: sequence gap (expected seq {}, found {seq})",
-                count + 1
+                head.seq + 1
             );
         }
-        if entry["prev"].as_str() != Some(prev.as_str()) {
+        if entry["prev"].as_str() != Some(head.hash.as_str()) {
             bail!("audit line {number}: chain break (prev does not match previous hash)");
         }
-        let mut body = entry.clone();
+        let version = mac_version(&entry).with_context(|| format!("audit line {number}"))?;
+        if head.mac_version == MacVersion::FullEntry && version == MacVersion::Legacy {
+            bail!("audit line {number}: legacy entry after versioned MAC");
+        }
+        let mut body = entry;
         let declared = body
             .as_object_mut()
             .and_then(|o| o.remove("hash"))
             .and_then(|v| v.as_str().map(str::to_string))
             .unwrap_or_default();
-        let expected = hash(format!("{}|{}", prev, canonical(&body)).as_bytes());
+        if version == MacVersion::FullEntry {
+            body.sort_all_objects();
+        }
+        let expected = hash(format!("{}|{}", head.hash, canonical(&body)).as_bytes());
         if expected != declared {
             bail!("audit line {number}: hash mismatch (line was modified)");
         }
-        if let Some(k) = key {
-            let declared_mac = entry["mac"].as_str().unwrap_or("");
-            let result_sha = entry["result_sha256"].as_str().unwrap_or("");
-            let expected_mac = hmac_sha256(k, format!("{seq}|{result_sha}|{prev}").as_bytes());
-            if declared_mac != expected_mac {
-                bail!("audit line {number}: MAC mismatch (wrong key or tampered entry)");
-            }
+        if let Some(key) = key
+            && !verify_entry_mac(key, version, body)
+        {
+            bail!("audit line {number}: MAC mismatch (wrong key or tampered entry)");
         }
-        prev = declared;
-        count += 1;
+        head = AuditHead {
+            seq,
+            hash: declared,
+            mac_version: version,
+        };
     }
     let len = reader.into_inner().seek(SeekFrom::End(0))?;
-    Ok((count, prev, len))
+    Ok((head, len))
 }
 
 #[cfg(test)]
@@ -424,6 +501,136 @@ mod tests {
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(target, link).is_ok()
+        }
+    }
+
+    #[test]
+    fn append_authenticates_the_versioned_entry_body() {
+        let (_t, root) = clean_tempdir();
+        let path = root.join("audit.jsonl");
+        let key = [0x42; 32];
+        let mut audit = Audit::open(&path, Some(key.to_vec())).unwrap();
+        let appended = audit
+            .append("session", "tool", &json!({"n": 1}), true, &json!({}), 7)
+            .unwrap();
+
+        let mut body: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(body["mac_version"], 2);
+        let fields = body.as_object_mut().unwrap();
+        fields.remove("hash").unwrap();
+        let declared_mac = fields.remove("mac").unwrap();
+        body.sort_all_objects();
+        let expected_mac = hmac_sha256(&key, format!("footnote.audit.v2\0{body}").as_bytes());
+        assert_eq!(appended.mac.as_deref(), declared_mac.as_str());
+        assert_eq!(declared_mac, expected_mac);
+        assert_eq!(verify(&path, Some(&key)).unwrap().0, 1);
+    }
+
+    #[test]
+    fn full_entry_mac_binds_every_field() {
+        let key = [0x42; 32];
+        let mut body = json!({
+            "mac_version": 2, "seq": 1, "prev": GENESIS, "ts_ms": 100,
+            "session": "session", "tool": "tool", "args_sha256": hash(b"args"),
+            "ok": true, "result_sha256": hash(b"result"), "elapsed_ms": 7,
+        });
+        let mac = full_entry_mac(&key, &mut body);
+        let mut signed = body.clone();
+        signed["mac"] = json!(mac);
+        assert!(verify_entry_mac(&key, MacVersion::FullEntry, signed));
+
+        for (field, value) in [
+            ("seq", json!(2)),
+            ("prev", json!(hash(b"previous"))),
+            ("ts_ms", json!(200)),
+            ("session", json!("other session")),
+            ("tool", json!("other tool")),
+            ("args_sha256", json!(hash(b"other args"))),
+            ("ok", json!(false)),
+            ("result_sha256", json!(hash(b"other result"))),
+            ("elapsed_ms", json!(8)),
+            ("mac_version", json!(3)),
+        ] {
+            let mut changed = body.clone();
+            changed[field] = value;
+            assert_ne!(full_entry_mac(&key, &mut changed), mac, "{field}");
+            changed["mac"] = json!(mac);
+            assert!(
+                !verify_entry_mac(&key, MacVersion::FullEntry, changed),
+                "{field}"
+            );
+        }
+
+        body.as_object_mut().unwrap().remove("mac_version");
+        body["mac"] = json!(mac);
+        assert!(!verify_entry_mac(&key, MacVersion::Legacy, body));
+    }
+
+    fn legacy_fixture(key: &[u8], seq: u64, prev: &str) -> String {
+        let result_sha = hash(b"legacy result");
+        let mut entry = json!({
+            "seq": seq, "prev": prev, "ts_ms": 100, "session": "legacy session",
+            "tool": "legacy tool", "args_sha256": hash(b"legacy args"), "ok": true,
+            "result_sha256": result_sha, "elapsed_ms": 7,
+            "mac": hmac_sha256(key, format!("{seq}|{result_sha}|{prev}").as_bytes()),
+        });
+        entry["hash"] = json!(hash(format!("{prev}|{entry}").as_bytes()));
+        format!("{entry}\n")
+    }
+
+    #[test]
+    fn versioned_chain_accepts_only_a_legacy_prefix() {
+        let (_t, root) = clean_tempdir();
+        let path = root.join("mixed.jsonl");
+        let key = [0x42; 32];
+        let legacy = legacy_fixture(&key, 1, GENESIS);
+        std::fs::write(&path, &legacy).unwrap();
+        assert_eq!(verify(&path, Some(&key)).unwrap().0, 1);
+        let mut unkeyed = Audit::open(&path, None).unwrap();
+        let mut audit = Audit::open(&path, Some(key.to_vec())).unwrap();
+        let appended = audit
+            .append("session", "tool", &json!({}), true, &json!({}), 1)
+            .unwrap();
+        assert_eq!(appended.seq, 2);
+
+        let mixed = std::fs::read_to_string(&path).unwrap();
+        assert!(mixed.starts_with(&legacy));
+        let (count, head) = verify(&path, Some(&key)).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(verify(&path, None).unwrap(), (count, head.clone()));
+        assert!(Audit::open(&path, None).is_err());
+        assert!(
+            unkeyed
+                .append("session", "tool", &json!({}), true, &json!({}), 1)
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), mixed);
+        drop((audit, unkeyed));
+
+        std::fs::write(&path, format!("{mixed}{}", legacy_fixture(&key, 3, &head))).unwrap();
+        for key in [Some(key.as_slice()), None] {
+            let err = verify(&path, key).unwrap_err();
+            assert!(
+                err.to_string().contains("legacy entry after versioned MAC"),
+                "{err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_unknown_mac_versions_are_rejected() {
+        let (_t, root) = clean_tempdir();
+        let path = root.join("unknown.jsonl");
+        for version in [json!(null), json!(1), json!(3), json!("2")] {
+            // Version validation precedes hash and MAC validation.
+            let entry = json!({"seq": 1, "prev": GENESIS, "mac_version": version});
+            std::fs::write(&path, format!("{entry}\n")).unwrap();
+            let err = verify(&path, None).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("unsupported audit MAC version"),
+                "{err:#}"
+            );
         }
     }
 
@@ -490,7 +697,7 @@ mod tests {
         assert_eq!(appended.seq, count + 1);
         let (verified_count, verified_head) = verify(&path, None).unwrap();
         assert_eq!(verified_count, appended.seq);
-        assert_eq!(verified_head, audit.prev);
+        assert_eq!(verified_head, audit.head.hash);
     }
 
     #[test]
@@ -514,18 +721,26 @@ mod tests {
         assert_eq!(appended.seq, 3);
         let (verified_count, verified_head) = verify(&path, None).unwrap();
         assert_eq!(verified_count, 3);
-        assert_eq!(verified_head, audit.prev);
+        assert_eq!(verified_head, audit.head.hash);
     }
 
     #[test]
-    fn open_append_and_load_key_reject_symlinks_and_junctions() {
+    fn audit_paths_reject_symlinks_and_junctions() {
         let (_t, root) = clean_tempdir();
         let real_dir = root.join("real");
         std::fs::create_dir_all(&real_dir).unwrap();
         std::fs::write(real_dir.join("key.hex"), "a1".repeat(32)).unwrap();
+        std::fs::write(real_dir.join("audit.jsonl"), "").unwrap();
 
         let link_dir_path = root.join("linked");
         assert!(link_dir(&real_dir, &link_dir_path));
+
+        let err = verify(&link_dir_path.join("audit.jsonl"), None)
+            .expect_err("verify must reject symlinked/junction parent");
+        assert!(
+            err.to_string().contains("symlinks/reparse points"),
+            "{err:#}"
+        );
 
         let err = Audit::open(&link_dir_path.join("audit.jsonl"), None)
             .err()
@@ -574,6 +789,12 @@ mod tests {
         #[cfg(unix)]
         assert!(file_links_ok, "Unix must support creating file symlinks");
         if file_links_ok {
+            let err = verify(&sym_log, None).expect_err("verify must reject symlinked file");
+            assert!(
+                err.to_string().contains("symlinks/reparse points"),
+                "{err:#}"
+            );
+
             let err = load_key(&sym_key).expect_err("load_key must reject symlinked file");
             assert!(
                 format!("{err:#}").contains("symlinks/reparse points"),
@@ -643,7 +864,7 @@ mod tests {
         assert_eq!([e1.seq, e2.seq, e3.seq, e4.seq], [1, 2, 3, 4]);
         let (count, head) = verify(&plain_path, None).unwrap();
         assert_eq!(count, 4);
-        assert_eq!(head, a2.prev);
+        assert_eq!(head, a2.head.hash);
 
         // Interleaved appends with MAC key, including external append while handle is still on len 0.
         let mac_path = root.join("mac.jsonl");
@@ -677,7 +898,7 @@ mod tests {
         }
         let (count, head) = verify(&mac_path, Some(&key)).unwrap();
         assert_eq!(count, 6);
-        assert_eq!(head, b1.prev);
+        assert_eq!(head, b1.head.hash);
     }
 
     #[test]
@@ -707,7 +928,7 @@ mod tests {
             assert_eq!(audit.known_len, Some(disk_len));
             let (count, head) = verify(&path, Some(&key)).unwrap();
             assert_eq!(count, expected_seq);
-            assert_eq!(head, audit.prev);
+            assert_eq!(head, audit.head.hash);
         }
         assert!(std::fs::metadata(&path).unwrap().len() > 65_536);
 
@@ -719,6 +940,6 @@ mod tests {
         assert_eq!(reset.seq, 1);
         let (count, head) = verify(&path, Some(&key)).unwrap();
         assert_eq!(count, 1);
-        assert_eq!(head, audit.prev);
+        assert_eq!(head, audit.head.hash);
     }
 }
