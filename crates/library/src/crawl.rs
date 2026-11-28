@@ -624,18 +624,38 @@ fn robots(
         .map(|(txt, _, _)| crate::robots::Robot::parse("FootnoteDocs", &txt))
 }
 
-fn find_ascii_ci(haystack: &str, needle_lower: &[u8], from: usize) -> Option<usize> {
-    let bytes = haystack.as_bytes();
-    let n = needle_lower.len();
-    if n == 0 || bytes.len() < from + n {
-        return None;
+const TEMPLATE_CLOSE: &[u8] = b"</template>";
+
+fn opens_template(tag: &[u8]) -> bool {
+    tag.get(1..9)
+        .is_some_and(|name| name.eq_ignore_ascii_case(b"template"))
+        && tag
+            .get(9)
+            .is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
+}
+
+fn template_end(html: &str, mut cursor: usize) -> Option<usize> {
+    let mut depth = 1;
+    while let Some(offset) = html[cursor..].find('<') {
+        let start = cursor + offset;
+        let tag = &html[start..];
+        cursor = start + 1;
+        if let Some(comment) = tag.strip_prefix("<!--") {
+            cursor = start + 4 + comment.find("-->")? + 3;
+        } else if tag
+            .as_bytes()
+            .get(..TEMPLATE_CLOSE.len())
+            .is_some_and(|close| close.eq_ignore_ascii_case(TEMPLATE_CLOSE))
+        {
+            depth -= 1;
+            if depth == 0 {
+                return Some(start);
+            }
+        } else if opens_template(tag.as_bytes()) {
+            depth += 1;
+        }
     }
-    (from..=bytes.len() - n).find(|&i| {
-        bytes[i..i + n]
-            .iter()
-            .zip(needle_lower)
-            .all(|(a, b)| a.to_ascii_lowercase() == *b)
-    })
+    None
 }
 
 /// Strip HTML comments (`<!-- ... -->`) and `<template ...>...</template>` blocks before DOM parsing so neither
@@ -645,6 +665,7 @@ fn strip_html_comments_and_templates(html: &str) -> (String, Vec<String>) {
     let mut hidden = Vec::new();
     let mut i = 0usize;
     let bytes = html.as_bytes();
+    let mut no_more_tag_ends = false;
     while i < bytes.len() {
         let Some(lt_rel) = html[i..].find('<') else {
             out.push_str(&html[i..]);
@@ -671,52 +692,18 @@ fn strip_html_comments_and_templates(html: &str) -> (String, Vec<String>) {
             }
             continue;
         }
-        if bytes
-            .get(i + 1..i + 9)
-            .is_some_and(|s| s.eq_ignore_ascii_case(b"template"))
-            && bytes
-                .get(i + 9)
-                .is_none_or(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
-            && let Some(open_end_rel) = html[i..].find('>')
-        {
-            let content_start = i + open_end_rel + 1;
-            let mut cursor = content_start;
-            let mut depth = 1usize;
-            while depth > 0 {
-                let next_open = find_ascii_ci(html, b"<template", cursor).filter(|&pos| {
-                    bytes
-                        .get(pos + 9)
-                        .is_none_or(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
-                });
-                let next_close = find_ascii_ci(html, b"</template>", cursor);
-                match (next_open, next_close) {
-                    (Some(o), Some(c)) if o < c => {
-                        depth += 1;
-                        cursor = o + 9;
-                    }
-                    (_, Some(c)) => {
-                        depth -= 1;
-                        if depth == 0 {
-                            let inner = html[content_start..c].trim();
-                            if !inner.is_empty() {
-                                hidden.push(inner.to_string());
-                            }
-                            i = c + "</template>".len();
-                        } else {
-                            cursor = c + "</template>".len();
-                        }
-                    }
-                    (_, None) => {
-                        let inner = html[content_start..].trim();
-                        if !inner.is_empty() {
-                            hidden.push(inner.to_string());
-                        }
-                        i = bytes.len();
-                        break;
-                    }
+        if !no_more_tag_ends && opens_template(&bytes[i..]) {
+            if let Some(open_end) = html[i..].find('>') {
+                let content_start = i + open_end + 1;
+                let close = template_end(html, content_start);
+                let inner = html[content_start..close.unwrap_or(bytes.len())].trim();
+                if !inner.is_empty() {
+                    hidden.push(inner.to_string());
                 }
+                i = close.map_or(bytes.len(), |end| end + TEMPLATE_CLOSE.len());
+                continue;
             }
-            continue;
+            no_more_tag_ends = true;
         }
         let next_lt = html[i + 1..].find('<').map_or(bytes.len(), |r| i + 1 + r);
         out.push_str(&html[i..next_lt]);
@@ -1069,6 +1056,31 @@ fn sanitize_raw_markdown(body: &str) -> (String, Vec<String>) {
     (sanitize_text(&stripped), hidden)
 }
 
+/// Keep successful pages in fetch order and isolate page-processing failures.
+fn process_pages<T: Send + std::panic::UnwindSafe, U: Send>(
+    pages: Vec<T>,
+    process: impl Fn(T) -> U + Sync + std::panic::RefUnwindSafe,
+) -> Vec<U> {
+    if pages.len() <= 1 {
+        return pages
+            .into_iter()
+            .filter_map(|page| std::panic::catch_unwind(|| process(page)).ok())
+            .collect();
+    }
+
+    thread::scope(|scope| {
+        let process = &process;
+        let workers: Vec<_> = pages
+            .into_iter()
+            .map(|page| scope.spawn(move || process(page)))
+            .collect();
+        workers
+            .into_iter()
+            .filter_map(|worker| worker.join().ok())
+            .collect()
+    })
+}
+
 pub fn crawl(out: &Path, o: &Options, progress: &mut dyn FnMut(u64, u64)) -> Result<Value> {
     let start = normalize(Url::parse(o.start).context("start URL")?);
     if !matches!(start.scheme(), "http" | "https") {
@@ -1275,19 +1287,9 @@ pub fn crawl(out: &Path, o: &Options, progress: &mut dyn FnMut(u64, u64)) -> Res
                 kind,
             });
         }
-        let processed: Vec<ProcessedPage> = if to_process.len() <= 1 {
-            to_process.into_iter().map(process_page).collect()
-        } else {
-            thread::scope(|s| {
-                let jobs: Vec<_> = to_process
-                    .into_iter()
-                    .map(|p| s.spawn(move || process_page(p)))
-                    .collect();
-                jobs.into_iter()
-                    .map(|j| j.join().expect("crawl page processor panicked"))
-                    .collect()
-            })
-        };
+        let pending = to_process.len();
+        let processed = process_pages(to_process, process_page);
+        skipped += pending - processed.len();
         for item in processed {
             if pages >= o.max_pages {
                 break;
@@ -2640,6 +2642,43 @@ mod tests {
         assert!(abort_res.is_empty());
         assert_eq!(always_hits.load(Ordering::SeqCst), 3);
         assert!(t_abort.elapsed() >= Duration::from_millis(2500));
+    }
+
+    #[test]
+    fn template_like_tags_do_not_hide_a_nested_template_opening() {
+        let html = "<template><templates><template>inner</template>outer</template><p>visible</p>";
+        let (visible, hidden) = strip_html_comments_and_templates(html);
+        assert_eq!(visible, "<p>visible</p>");
+        assert_eq!(hidden, ["<templates><template>inner</template>outer"]);
+    }
+
+    #[test]
+    fn deeply_nested_and_unclosed_templates_stay_hidden() {
+        let nesting = 20_000;
+        let inner = format!(
+            "{}text{}",
+            "<template>".repeat(nesting),
+            "</template>".repeat(nesting)
+        );
+        let html = format!("<template><!-- </template> -->{inner}</template><p>visible</p>");
+        let (visible, hidden) = strip_html_comments_and_templates(&html);
+        assert_eq!(visible, "<p>visible</p>");
+        assert_eq!(hidden, [format!("<!-- </template> -->{inner}")]);
+
+        let html = format!("<p>visible</p><template>{inner}");
+        let (visible, hidden) = strip_html_comments_and_templates(&html);
+        assert_eq!(visible, "<p>visible</p>");
+        assert_eq!(hidden, [inner]);
+    }
+
+    #[test]
+    fn failing_page_workers_preserve_the_other_pages_in_order() {
+        let process = |page| {
+            assert_ne!(page, 1, "synthetic page processing failure");
+            page
+        };
+        assert_eq!(process_pages(vec![0, 1, 2], process), [0, 2]);
+        assert!(process_pages(vec![1], process).is_empty());
     }
 
     #[test]
