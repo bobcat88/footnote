@@ -12091,9 +12091,7 @@ mod tests {
             "tool_input": {"command": "cargo test --locked filter_curl"}
         });
         handle(&state, &s, &benign_shell).unwrap();
-        assert!(
-            crate::agent_skills::session_is_untrusted(&state, Some("clean-s1"), "proj").is_none()
-        );
+        assert!(crate::agent_skills::session_untrusted_source(&state, "clean-s1").is_none());
 
         // Built-in WebFetch marks the session untrusted via PostToolUse.
         let webfetch = json!({
@@ -12105,7 +12103,7 @@ mod tests {
         });
         handle(&state, &s, &webfetch).unwrap();
         assert_eq!(
-            crate::agent_skills::session_is_untrusted(&state, Some("web-s2"), "proj").as_deref(),
+            crate::agent_skills::session_untrusted_source(&state, "web-s2").as_deref(),
             Some("WebFetch")
         );
 
@@ -12119,7 +12117,7 @@ mod tests {
         });
         handle(&state, &s, &ext_mcp).unwrap();
         assert_eq!(
-            crate::agent_skills::session_is_untrusted(&state, Some("mcp-s3"), "proj").as_deref(),
+            crate::agent_skills::session_untrusted_source(&state, "mcp-s3").as_deref(),
             Some("mcp__github__get_issue")
         );
 
@@ -12133,7 +12131,7 @@ mod tests {
         });
         handle(&state, &s, &shell_dl).unwrap();
         assert_eq!(
-            crate::agent_skills::session_is_untrusted(&state, Some("dl-s4"), "proj").as_deref(),
+            crate::agent_skills::session_untrusted_source(&state, "dl-s4").as_deref(),
             Some("shell:invoke-restmethod")
         );
 
@@ -12165,7 +12163,7 @@ mod tests {
         });
         handle(&state, &s, &stop_ev).unwrap();
         assert_eq!(
-            crate::agent_skills::session_is_untrusted(&state, Some("tr-s5"), "proj").as_deref(),
+            crate::agent_skills::session_untrusted_source(&state, "tr-s5").as_deref(),
             Some("shell:curl")
         );
     }
