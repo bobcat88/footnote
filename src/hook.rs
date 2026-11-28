@@ -5705,12 +5705,8 @@ fn edit_impact_lines(
         let Some(change) = &plan.change else {
             continue;
         };
-        let abs = cwd.join(&plan.anchor);
-        // A new file has no callers yet, and a very large one is not worth the hook's time.
-        if !fs::metadata(&abs).is_ok_and(|m| m.len() <= footnote_code::MAX_SOURCE_FILE_BYTES) {
-            continue;
-        }
-        let Ok(current) = fs::read_to_string(&abs) else {
+        // A new file has no callers yet; a FIFO, device, symlink, ignored or oversized file is not read.
+        let Some(current) = footnote_code::radius::read_source(cwd, &plan.anchor) else {
             continue;
         };
         let ranges = match change {
@@ -5755,18 +5751,26 @@ fn edit_impact_lines(
         .map(|(path, _, _)| path.replace('\\', "/"))
         .filter(|p| !impact.unmapped.contains(p))
         .collect();
-    let lines = impact
-        .symbols
+    (unshown_impact_lines(&impact.symbols, shown), mapped)
+}
+
+/// The first `TOOL_MOMENT_IMPACT_LIMIT` impact lines not yet shown, each with its 16-hex hash: lines already in the
+/// context are skipped before the limit, so they never hide the next definitions (#417).
+#[cfg(feature = "code")]
+fn unshown_impact_lines(
+    symbols: &[footnote_code::SymbolImpact],
+    shown: &[String],
+) -> Vec<(String, String)> {
+    symbols
         .iter()
-        .take(TOOL_MOMENT_IMPACT_LIMIT)
         .map(|s| {
             let line = s.line();
             let key = footnote_core::hash(line.as_bytes())[..16].to_string();
             (line, key)
         })
         .filter(|(_, key)| !shown.contains(key))
-        .collect();
-    (lines, mapped)
+        .take(TOOL_MOMENT_IMPACT_LIMIT)
+        .collect()
 }
 
 fn shell_tokens(cmd: &str) -> Vec<String> {
@@ -9163,6 +9167,32 @@ mod tests {
                 .to_string()
         })
         .unwrap_or_default()
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn already_shown_impact_lines_do_not_hide_the_next_ones() {
+        let symbol = |name: &str| footnote_code::SymbolImpact {
+            name: name.into(),
+            kind: "function".into(),
+            path: "src/lib.rs".into(),
+            lines: [1, 2],
+            counts: footnote_code::ImpactCounts::default(),
+            capped: false,
+            is_test: false,
+        };
+        let symbols: Vec<_> = ["a", "b", "c", "d", "e"].into_iter().map(symbol).collect();
+        let first = unshown_impact_lines(&symbols, &[]);
+        assert_eq!(first.len(), TOOL_MOMENT_IMPACT_LIMIT);
+        let shown: Vec<String> = first.iter().map(|(_, key)| key.clone()).collect();
+        // The three shown ones are skipped before the limit, so `d` and `e` come through.
+        let next: Vec<String> = unshown_impact_lines(&symbols, &shown)
+            .into_iter()
+            .map(|(line, _)| line)
+            .collect();
+        assert_eq!(next.len(), 2);
+        assert!(next[0].starts_with("Impact of editing d "), "{next:?}");
+        assert!(next[1].starts_with("Impact of editing e "), "{next:?}");
     }
 
     #[cfg(feature = "code")]
