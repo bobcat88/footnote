@@ -60,6 +60,19 @@ fn grep_respects_footnoteignore_on_walks_direct_files_and_globs() {
     let by_glob = search(&root, Some("*.txt"));
     assert_eq!(by_glob["total_matches"], 2, "{by_glob}");
     assert_eq!(by_glob["matches"][0]["file"], "legacy.txt");
+
+    let alias = root.join("alias");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("private"), &alias).unwrap();
+    #[cfg(windows)]
+    Command::new(footnote_core::windows_system_executable("cmd.exe").unwrap())
+        .args(["/C", "mklink", "/J"])
+        .arg(&alias)
+        .arg(root.join("private"))
+        .assert()
+        .success();
+    assert_eq!(search(&alias.join("file.txt"), None)["total_matches"], 0);
+    assert_eq!(search(&alias, None)["total_matches"], 0);
 }
 
 #[test]

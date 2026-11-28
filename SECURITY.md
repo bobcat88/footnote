@@ -41,6 +41,7 @@ configuration.
 Footnote grep applies `.footnoteignore` exclusions when walking directories
 and reading explicit files. A glob can override `.gitignore` for search
 selection, while `.footnoteignore` exclusions still apply.
+Searches skip paths reached through symlinks or reparse points.
 
 ## Usage reports
 

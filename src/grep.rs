@@ -162,10 +162,9 @@ pub fn run(opts: &Options<'_>) -> Result<Value> {
 
     let mut hits: Vec<MatchHit> = Vec::new();
     let absolute = std::path::absolute(opts.path)?;
-    if opts.path.is_file() {
-        if !footnote_core::is_link(opts.path)
-            && !FootnoteIgnore::default().ignores(&absolute, false)
-        {
+    let safe_root = footnote_core::no_links(&absolute).is_ok();
+    if safe_root && opts.path.is_file() {
+        if !FootnoteIgnore::default().ignores(&absolute, false) {
             let rel = opts
                 .path
                 .file_name()
@@ -189,7 +188,7 @@ pub fn run(opts: &Options<'_>) -> Result<Value> {
                 }),
             );
         }
-    } else {
+    } else if safe_root {
         let mut builder = WalkBuilder::new(&absolute);
         builder
             .follow_links(false)
@@ -235,14 +234,14 @@ pub fn run(opts: &Options<'_>) -> Result<Value> {
             let mut ignored = FootnoteIgnore::default();
             Box::new(move |entry| {
                 if let Ok(e) = &entry
-                    && e.file_type()
-                        .is_some_and(|ft| ignored.ignores(e.path(), ft.is_dir()))
+                    && (footnote_core::is_link(e.path())
+                        || e.file_type()
+                            .is_some_and(|ft| ignored.ignores(e.path(), ft.is_dir())))
                 {
                     return WalkState::Skip;
                 }
                 if let Ok(e) = entry
                     && e.file_type().is_some_and(|ft| ft.is_file())
-                    && !footnote_core::is_link(e.path())
                 {
                     let rel = e
                         .path()
