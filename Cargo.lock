@@ -1201,6 +1201,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "footnote-route"
+version = "0.14.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "footnote-search"
 version = "0.14.0"
 dependencies = [

@@ -1,0 +1,19 @@
+{
+  "anthropic": {
+    "clients": ["claude-code", "claude"],
+    "models": [
+      { "id": "claude-haiku-5-5", "tier": "mechanical" },
+      { "id": "claude-sonnet-5-5", "tier": "executor" },
+      { "id": "claude-opus-5-5", "tier": "reasoning" }
+    ]
+  },
+  "openai": {
+    "clients": ["codex"],
+    "models": []
+  },
+  "google": {
+    "clients": ["antigravity", "gemini"],
+    "advisory_only": true,
+    "models": []
+  }
+}
