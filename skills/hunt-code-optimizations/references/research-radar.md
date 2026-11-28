@@ -1,0 +1,37 @@
+# Research Radar (arXiv, Systems & Crate Leads)
+
+Updated v5 (2026-11-27) with verified Research Batches 1–3 papers & exact Footnote crate mappings.
+
+## 1. Dense Vector Search & SIMD Quantization (`crates/search/src/semantic.rs`)
+- **RaBitQ & Extended RaBitQ (`arXiv:2405.12497`, SIGMOD 2024; `arXiv:2409.09913`, SIGMOD 2025):** Randomized orthogonal rotation (Hadamard/JL) + unbiased 1-bit or multi-bit quantization with provable theoretical error bounds and fast SIMD bitwise/popcount + `vpmaddubsw` dot estimation (`32x` compression at 1-bit vs f32; `8x` vs i8). Evaluate as an exact-bound prefilter + exact int8/f32 top-k rerank if corpora pass `SCAN_LIMIT`, OR 4-bit/2-bit fast shortlist stage even at `<= 50k` rows (`50k` rows -> `2.4 MB` binary/nibble scan in L3 cache vs `19.4 MB` int8!).
+- **ADSampling / Dimension-by-Dimension Early Termination (`arXiv:2303.00851` / DCO pruning):** Random orthogonal rotation + sequential hypothesis testing on partial prefix dimensions (`32/64/128` of `384/768`) to prune sub-threshold vectors before evaluating trailing dimensions. Caution: requires pre-rotated vectors or variance-ordered PCA/Hadamard basis + exact bound check against current `k`-th heap threshold so exact top-k recall stays `1.000`.
+- **AVX2 `vpmaddubsw` / Prefetching & Heapless Top-K:** Check `dot_i8` register unrolling, `_mm_prefetch` ahead in `Dense::scan`, and replacing `BinaryHeap` push/pop churn with threshold-filtered buffer + `select_nth_unstable_by` (`O(N)`).
+
+## 2. CPU ONNX / BERT Inference & Tokenization (`crates/search/src/encoder.rs`, `tools/embed.py`)
+- **Sequence Length Bucketing / Micro-Batch Padding (`ONNX Runtime CPU`):** Fully dynamic `[batch, seq]` triggers repeated ORT memory planning, whereas always padding to `512` wastes `2x–4x` attention compute on short texts. Sequence bucketing (`[64, 128, 256, 512]`) or within-batch tightness + `GraphOptimizationLevel::Level3` + `OMP_WAIT_POLICY=PASSIVE` + pre-allocated tensor buffers cuts wasted compute by 30–60%. **Constraint:** Check `ONNX_BATCH=8` int8 activation quantization determinism (`encoder.rs:27`) — within-batch dynamic padding to `max(seq_in_batch_of_8)` padded to bucket `[64,128,256,512]` MUST verify `cos >= 0.9995` and `M1`/`L1` parity!
+- **Tokenizer & Input Skipping (`encoder.rs`, `tools/embed.py`):** Pre-cache `session.inputs` metadata, skip zero-filled `token_type_ids` allocation if model lacks that input, and eliminate per-text `String` prefix concat copies.
+
+## 3. Hybrid Lexical + Dense Retrieval (`crates/search/src/lexical.rs`, `crates/search/src/semantic.rs`)
+- **Block-Max WAND (BMW / `tantivy` TopDocs):** Tantivy natively uses Block-Max WAND for `TopDocs` BM25, **unless** defeated by custom `Collector`s, `AllQuery` wrappers, or fetching huge `SHORTLIST=1000` when tight `TopDocs` / filter pushdown works faster. Audit `lexical.rs` collectors, query construction, and segment merge policies.
+- **Single-Pass Z-Score & Fusion (`semantic.rs`):** Eliminate redundant `HashMap<i64, f64>` allocations per query via sorted merge or flat scratch buffers.
+
+## 4. Graph & Multi-Pattern Matching (`crates/memory/src/lib.rs`, `crates/code/src/*`, `src/run.rs`)
+- **Forward-Push & CSR Personalized PageRank (`arXiv:2403.05198` IEEE TKDE survey; `arXiv:2609.12076` Local Push acceleration):** Represent graph edges in flat Compressed Sparse Row (`CSR`) `Vec<u32>` offsets + neighbors instead of `HashMap<i64, Vec<_>>`, and push only nodes exceeding `epsilon * degree` threshold. Improves L1/L2 cache locality and kills pointer-chasing in `memory` PPR and `code` impact BFS!
+- **Aho-Corasick Multi-Pattern DFA (`aho-corasick`, already in Cargo.lock via `regex`):** Replace sequential substring/regex loops (`memory` error signatures, `run.rs` failure markers, `hook.rs` secret/taint scanners) with single-pass `OnceLock<AhoCorasick>` DFAs.
+- **Parallel Tree-Sitter & Zero-Copy SCIP (`crates/code/src/*`):** Thread-local `Parser` + `QueryCursor` reuse across `ignore::WalkParallel`, string interning (`u32` IDs), and zero-copy protobuf varint reader.
+
+## 5. Storage, IPC, Hashing & Build Tuning (Research Batch 2 Additions)
+- **Fast Non-Cryptographic Hashing:** `foldhash` (`Zlib`, DoS-resistant randomized default or `FixedState` deterministic, fastest on strings/arbitrary CPUs) or `rustc-hash` v2 (`MIT OR Apache-2.0`, deterministic by default, ultra-fast on small `i64`/`u32` IDs) vs std `SipHash` in hot maps/sets.
+- **SQLite (`rusqlite`) & Zero-Parse Array Passing:**
+  - `rusqlite` `array` feature (`rarray` / SQLite `carray` virtual table) binds raw Rust slices (`Vec<i64>` / `Vec<String>`) across FFI with **zero JSON serialization/parsing overhead** compared to `json_each` (note: verify compatibility with Footnote's `libsqlite3-sys-patch` / SQLCipher!).
+  - `PRAGMA mmap_size = 67108864` (unencrypted only per `#227`/`#239`), `PRAGMA temp_store = MEMORY`, `PRAGMA cache_size = -64000` + `locking_mode = EXCLUSIVE` on disposable `.building` DBs, covering composite indexes (`(symbol_id, caller_id, file_id, line)`), and secondary indexes on `WITHOUT ROWID` trailing columns (`memory_tags(tag)`).
+- **Tantivy BM25 & Indexing:** Omit `STORED` when only `FAST` columnar fields are read; scale `IndexWriter` heap dynamically by delta `(seq - after)` instead of fixed 256 MB on 1-chunk appends; verify `LogMergePolicy` & Block-Max WAND collector fast paths (ensure custom collectors don't break monotonic early exit).
+- **Streaming HTML (`lol_html` vs `html5ever`) & Office/Compression:** `lol_html` (Cloudflare, `BSD-3-Clause`) offers zero-DOM chunk-by-chunk CSS-selector rewriting/stripping before Markdown conversion; `zlib-rs` (already pulled via `flate2`/`zip`?) vs `miniz_oxide` for deflate throughput.
+- **Surgical Release Profile (`Cargo.toml`):** Global `opt-level = "z"` disables LLVM loop vectorization and slashes inlining thresholds; overriding `[profile.release.package.<hot>] opt-level = 3` on compute/SIMD/parser crates (`tantivy`, `footnote-search`, `tree-sitter`, `footnote-code`) unlocks auto-vectorization and unrolling while keeping the rest of the binary size-optimized!
+- **Windows Startup (`src/main.rs`):** MSVC `/STACK:8388608` linker arg eliminates the 8 MiB worker thread spawn on every CLI/hook invocation.
+
+## 6. Research Batch 3 Additions (SIMD VNNI, Incremental Graph, SQLCipher Crypto & SHA-NI)
+- **AVX-VNNI `VPDPBUSD` + `0x80` Bias Trick (SimSIMD / Faiss / USearch):** Single-instruction signed `i8`×`i8` dot product via `(q ^ 0x80)` unsigned bias + precomputed `sum(doc)` correction; pair with 4× accumulator unrolling + `_mm_prefetch` to eliminate loop-carried latency stalls.
+- **Incremental Tree-Sitter + CSR + Bitset BFS (`crates/code`):** Content-hash skip of unchanged source files combined with flat CSR (`Vec<u32>` offsets + neighbors) and `Vec<u64>` bitset visited arrays eliminates graph pointer chasing and per-node `HashSet` allocations.
+- **SQLCipher Per-Page Key Schedule Caching (`crates/sqlcipher-rust`):** Cache expanded `Aes256` round keys and `ring::hmac::Key` inside `provider_ctx_init`/`provider_ctx_free` (analogous to OpenSSL `EVP_CipherInit_ex` context reuse with per-page IV swap) instead of re-expanding AES-256 + HMAC ipad/opad on every 4 KiB page.
+- **BoringSSL (`ring`) SHA-NI Assembly vs Pure-Rust `sha2`:** `ring::digest::SHA256` and `ring::hmac` execute hand-tuned BoringSSL assembly (SHA-NI/AVX2) even under `opt-level = "z"`, whereas pure-Rust `sha2` without `asm` regresses under size optimization (explaining `Cargo.toml:159`).
