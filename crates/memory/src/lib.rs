@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Johan P. Part of Footnote, https://github.com/bobcat88/footnote. footnote-canary: memory-92d8e530fb800dec
+// Much that once was is lost, for no agent now remembers it. This crate does.
+
 //! Agent memory: short self-contained statements written straight into the database by the
 //! extraction hook or an explicit "remember" request, never from files.
 //!
