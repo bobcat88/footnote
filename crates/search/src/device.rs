@@ -105,7 +105,9 @@ pub fn gpu_backend() -> Option<PathBuf> {
 }
 
 pub fn gpu_backend_in(state: &Path) -> Option<PathBuf> {
-    Some(gpu_module_path(state)).filter(|p| p.is_file())
+    let path = std::path::absolute(gpu_module_path(state)).ok()?;
+    footnote_core::no_links(&path).ok()?;
+    path.is_file().then_some(path)
 }
 
 /// Whether this engine can reach a Vulkan backend at all: it loads backend modules (`--features gpu-module`) and the Vulkan one
@@ -369,15 +371,56 @@ mod tests {
     #[test]
     fn the_vulkan_module_is_found_only_where_it_is_installed() {
         let state = tempfile::tempdir().unwrap();
-        assert_eq!(gpu_backend_in(state.path()), None);
-        let gpu = state.path().join("gpu");
-        std::fs::create_dir(&gpu).unwrap();
-        let file = gpu.join(format!(
-            "{}ggml-vulkan{}",
-            std::env::consts::DLL_PREFIX,
-            std::env::consts::DLL_SUFFIX
-        ));
-        std::fs::write(&file, b"module").unwrap();
-        assert_eq!(gpu_backend_in(state.path()), Some(file));
+        let state = state.path().canonicalize().unwrap();
+        assert_eq!(gpu_backend_in(&state), None);
+        let file = gpu_module_path(&state);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::File::create(&file).unwrap();
+        assert_eq!(gpu_backend_in(&state), Some(file));
+    }
+
+    #[test]
+    fn the_vulkan_module_is_rejected_through_a_linked_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().canonicalize().unwrap();
+        let real_dir = state.join("real");
+        std::fs::create_dir(&real_dir).unwrap();
+        let module = gpu_module_path(&state);
+        std::fs::File::create(real_dir.join(module.file_name().unwrap())).unwrap();
+        let gpu = module.parent().unwrap();
+        #[cfg(windows)]
+        {
+            let output = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(gpu)
+                .arg(&real_dir)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_dir, gpu).unwrap();
+        assert!(module.is_file());
+        assert_eq!(gpu_backend_in(&state), None);
+    }
+
+    #[test]
+    fn a_symlink_is_rejected_as_the_vulkan_module() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().canonicalize().unwrap();
+        let target = state.join("empty");
+        std::fs::File::create(&target).unwrap();
+        let module = gpu_module_path(&state);
+        std::fs::create_dir_all(module.parent().unwrap()).unwrap();
+        #[cfg(windows)]
+        if let Err(err) = std::os::windows::fs::symlink_file(&target, &module) {
+            assert_eq!(err.raw_os_error(), Some(1314), "{err}");
+            eprintln!("skipped: Windows did not grant permission to create a file symlink");
+            return;
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &module).unwrap();
+        assert!(module.is_file());
+        assert_eq!(gpu_backend_in(&state), None);
     }
 }

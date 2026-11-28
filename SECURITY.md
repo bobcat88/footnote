@@ -55,6 +55,20 @@ saved separately to detect tail truncation or rollback to an earlier valid prefi
 Verification checks the file path and its ancestors for symlinks and Windows
 reparse points before opening. The check and open are separate operations.
 
+## Embedding backends
+
+The optional Vulkan module must be a regular file at the expected path in the
+state directory. Footnote rejects symlinks and Windows reparse points in that
+path and its ancestors. The check and DLL load are separate operations, so the
+state directory still needs to be protected against concurrent changes.
+
+On Windows, Footnote looks for ggml CPU modules in the executable directory or
+the absolute backend directory recorded at build time. The backend loader
+requires `GGML_BACKEND_PATH` to be unset and stops initialization if it cannot
+register a CPU backend. Runtime DLL dependency lookup uses the executable
+directory and System32, independently of the working directory and `PATH`.
+The Vulkan module remains a separate download with SHA-256 verification.
+
 ## Library crawler
 
 The crawler checks literal targets and the resolved address used for each

@@ -12,7 +12,7 @@ metrics = ["footnote-core/metrics"]
 llama = ["dep:llama-cpp-2"]
 # ggml's backends as modules loaded at run time (#677): the engine links llama.dll, ggml.dll and ggml-base.dll, loads the CPU
 # modules from beside itself and the Vulkan one from `<state dir>/gpu/` when it was downloaded. The Windows installer's engine.
-gpu-module = ["llama", "dep:llama-cpp-sys-2", "llama-cpp-2/dynamic-backends"]
+gpu-module = ["llama", "dep:llama-cpp-sys-2", "llama-cpp-2/dynamic-backends", "dep:windows-sys"]
 # Also builds the Vulkan module (ggml-vulkan.dll), the GPU release asset. Needs the Vulkan SDK to build.
 vulkan = ["gpu-module", "llama-cpp-2/vulkan"]
 encryption = ["rusqlite/bundled-sqlcipher-vendored-openssl", "rusqlite/codec", "dep:zeroize", "dep:url"]
@@ -34,6 +34,9 @@ llama-cpp-2 = { workspace = true, optional = true }
 llama-cpp-sys-2 = { version = "=0.1.161", optional = true }
 zeroize = { version = "1", optional = true }
 url = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, optional = true, features = ["Win32_System_Diagnostics_Debug", "Win32_System_LibraryLoader"] }
 
 # Throughput bench for the GGUF encoder (#629).
 [[example]]
