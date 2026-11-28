@@ -164,16 +164,26 @@ pub fn gpu_candidates() -> Result<Vec<crate::device::Candidate>> {
 }
 
 fn backend() -> Result<&'static LlamaBackend> {
+    backend_with_logs(false)
+}
+
+/// Initialize the shared backend with llama.cpp logs enabled when the benchmark requests them.
+#[doc(hidden)]
+pub fn backend_with_logs(verbose: bool) -> Result<&'static LlamaBackend> {
     static B: OnceLock<Result<LlamaBackend, String>> = OnceLock::new();
     B.get_or_init(|| {
         // Loading a module and the Vulkan backend's device list both log, before `void_logs` below can silence them.
-        llama_cpp_2::send_logs_to_tracing(
-            llama_cpp_2::LogOptions::default().with_logs_enabled(false),
-        );
+        if !verbose {
+            llama_cpp_2::send_logs_to_tracing(
+                llama_cpp_2::LogOptions::default().with_logs_enabled(false),
+            );
+        }
         #[cfg(feature = "gpu-module")]
-        load_modules();
+        load_modules().map_err(|e| format!("{e:#}"))?;
         let mut b = LlamaBackend::init().map_err(|e| e.to_string())?;
-        b.void_logs(); // llama.cpp would otherwise print to stderr on every call
+        if !verbose {
+            b.void_logs(); // llama.cpp would otherwise print to stderr on every call
+        }
         Ok(b)
     })
     .as_ref()
@@ -184,11 +194,14 @@ fn backend() -> Result<&'static LlamaBackend> {
 /// (a dev build), then the Vulkan one, only in a bulk process that may use a GPU, so a query never starts the Vulkan driver.
 /// A Vulkan module that does not load (no `vulkan-1.dll`, a mismatched build) leaves the CPU, as a GPU without room does.
 #[cfg(feature = "gpu-module")]
-fn load_modules() {
+fn load_modules() -> Result<()> {
     let beside_exe = std::env::current_exe()
         .ok()
         .and_then(|exe| Some(exe.parent()?.to_path_buf()))
         .filter(|dir| has_cpu_module(dir));
+    #[cfg(windows)]
+    load_windows_cpu_modules(beside_exe.as_deref())?;
+    #[cfg(not(windows))]
     match beside_exe {
         Some(dir) => llama_cpp_2::llama_backend::load_backends_from_path(&dir),
         // shortcut: a `--features vulkan` dev build loads its Vulkan module here in every process; a release ships the CPU ones only.
@@ -198,21 +211,130 @@ fn load_modules() {
     let registered =
         !unsafe { llama_cpp_sys_2::ggml_backend_reg_by_name(c"Vulkan".as_ptr()) }.is_null();
     if registered || !crate::device::gpu_allowed() {
-        return;
+        return Ok(());
     }
     let Some(vk) = crate::device::gpu_backend() else {
-        return;
+        return Ok(());
     };
-    let Ok(path) = std::ffi::CString::new(vk.to_string_lossy().as_bytes()) else {
-        return;
-    };
-    // SAFETY: a NUL-terminated path; ggml returns null when the module does not load and registers it otherwise.
-    if unsafe { llama_cpp_sys_2::ggml_backend_load(path.as_ptr()) }.is_null() {
+    if !load_vulkan_module(&vk) {
         eprintln!(
             "footnote: the GPU backend at {} did not start (no Vulkan driver, or the module does not load); embedding on the CPU",
             vk.display()
         );
     }
+    Ok(())
+}
+
+#[cfg(all(windows, feature = "gpu-module"))]
+const DLL_SEARCH: u32 = {
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+    LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
+};
+
+#[cfg(all(windows, feature = "gpu-module"))]
+fn restrict_dll_search() -> std::io::Result<()> {
+    use windows_sys::Win32::System::LibraryLoader::SetDefaultDllDirectories;
+    // SAFETY: these are documented flags for the process default DLL search order.
+    if unsafe { SetDefaultDllDirectories(DLL_SEARCH) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(all(windows, feature = "gpu-module"))]
+fn load_windows_cpu_modules(beside_exe: Option<&Path>) -> Result<()> {
+    restrict_dll_search()
+        .context("restrict DLL search to the application directory and System32")?;
+
+    // Even ggml's directory-specific loader reads this separate module override.
+    anyhow::ensure!(
+        std::env::var_os("GGML_BACKEND_PATH").is_none(),
+        "unset GGML_BACKEND_PATH to load Footnote's bundled backends"
+    );
+    let build_dir = llama_cpp_sys_2::BACKENDS_DIR.map(Path::new);
+    let dir = beside_exe
+        .or(build_dir)
+        .filter(|d| d.is_absolute() && d.is_dir())
+        .context("no trusted ggml backend directory found")?;
+    let path = std::ffi::CString::new(
+        dir.to_str()
+            .context("ggml backend directory is not UTF-8")?,
+    )?;
+    // SAFETY: the NUL-terminated UTF-8 path names the executable's or the build's directory.
+    unsafe { llama_cpp_sys_2::ggml_backend_load_all_from_path(path.as_ptr()) };
+    // SAFETY: ggml takes a NUL-terminated name and returns null when the backend is absent.
+    let cpu = unsafe { llama_cpp_sys_2::ggml_backend_reg_by_name(c"CPU".as_ptr()) };
+    // llama_backend_init would otherwise fall back to ggml's unrestricted module scan if no backend loaded.
+    anyhow::ensure!(
+        !cpu.is_null(),
+        "no ggml CPU backend loaded from {}",
+        dir.display()
+    );
+    Ok(())
+}
+
+#[cfg(all(windows, feature = "gpu-module"))]
+fn load_vulkan_module(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        GetThreadErrorMode, SEM_FAILCRITICALERRORS, SetThreadErrorMode,
+    };
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
+
+    // ggml_backend_load accepts a narrow path on Windows. Use the wide loader so the checked path is the one opened.
+    let mut wide: Vec<_> = path.as_os_str().encode_wide().collect();
+    if !path.is_absolute() || wide.contains(&0) {
+        return false;
+    }
+    wide.push(0);
+    // Missing Vulkan dependencies should trigger CPU fallback without a Windows error dialog.
+    // SAFETY: this validated absolute path is NUL-terminated UTF-16.
+    let module = unsafe {
+        let mode = GetThreadErrorMode();
+        let quiet = SetThreadErrorMode(mode | SEM_FAILCRITICALERRORS, std::ptr::null_mut()) != 0;
+        let module = LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), DLL_SEARCH);
+        if quiet {
+            SetThreadErrorMode(mode, std::ptr::null_mut());
+        }
+        module
+    };
+    if module.is_null() {
+        return false;
+    }
+    // SAFETY: the handle is live and the export name is NUL-terminated.
+    if let Some(init) = unsafe { GetProcAddress(module, c"ggml_backend_init".as_ptr().cast()) } {
+        // SAFETY: the matching ggml module exports ggml_backend_init with this ABI.
+        let reg = unsafe {
+            let init: unsafe extern "C" fn() -> llama_cpp_sys_2::ggml_backend_reg_t =
+                std::mem::transmute(init);
+            init()
+        };
+        // The pinned ggml-backend-impl.h defines the first field as `int api_version`.
+        const GGML_BACKEND_API_VERSION: std::ffi::c_int = 3;
+        // SAFETY: when non-null, init returned a pointer to the module's backend registration.
+        if !reg.is_null()
+            && unsafe { reg.cast::<std::ffi::c_int>().read() } == GGML_BACKEND_API_VERSION
+        {
+            // SAFETY: the registration matches ggml's ABI. Keep the module mapped for the process lifetime.
+            unsafe { llama_cpp_sys_2::ggml_backend_register(reg) };
+            return true;
+        }
+    }
+    // SAFETY: this reference has not been registered and is still owned by this function.
+    unsafe { FreeLibrary(module) };
+    false
+}
+
+#[cfg(all(not(windows), feature = "gpu-module"))]
+fn load_vulkan_module(path: &Path) -> bool {
+    let Ok(path) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: a NUL-terminated path; ggml returns null when the module does not load and registers it otherwise.
+    !unsafe { llama_cpp_sys_2::ggml_backend_load(path.as_ptr()) }.is_null()
 }
 
 #[cfg(feature = "gpu-module")]
@@ -221,7 +343,20 @@ fn has_cpu_module(dir: &Path) -> bool {
         .into_iter()
         .flatten()
         .flatten()
-        .any(|e| e.file_name().to_string_lossy().contains("ggml-cpu"))
+        .any(|e| {
+            let file = e.file_name();
+            let name = file.to_string_lossy();
+            #[cfg(windows)]
+            {
+                (name == "ggml-cpu.dll"
+                    || (name.starts_with("ggml-cpu-") && name.ends_with(".dll")))
+                    && e.path().is_file()
+            }
+            #[cfg(not(windows))]
+            {
+                name.contains("ggml-cpu")
+            }
+        })
 }
 
 /// What a GGUF file declares about itself, to import it as an embedding model (#556).
@@ -429,6 +564,64 @@ impl Gguf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(windows, feature = "gpu-module"))]
+    #[test]
+    fn windows_dll_search_ignores_the_working_directory() {
+        use windows_sys::Win32::Foundation::ERROR_MOD_NOT_FOUND;
+        use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+
+        const CHILD: &str = "FOOTNOTE_DLL_SEARCH_TEST_CHILD";
+        const FIXTURE: &str = "footnote-dll-search-test-283.dll";
+        const CHECKED: &str = "checked Windows DLL search policy";
+        if std::env::var_os(CHILD).is_some() {
+            let cwd = std::env::current_dir().unwrap();
+            let trusted = cwd.join("trusted");
+            let error = load_windows_cpu_modules(Some(&trusted)).unwrap_err();
+            let expected = if std::env::var_os("GGML_BACKEND_PATH").is_some() {
+                "unset GGML_BACKEND_PATH"
+            } else {
+                "no ggml CPU backend loaded"
+            };
+            assert!(error.to_string().contains(expected), "{error:#}");
+            let name: Vec<_> = FIXTURE.encode_utf16().chain([0]).collect();
+            // SAFETY: the name is NUL-terminated and the only fixture of this name is an empty file.
+            assert!(unsafe { LoadLibraryW(name.as_ptr()) }.is_null());
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(ERROR_MOD_NOT_FOUND as i32)
+            );
+            assert!(!load_vulkan_module(&cwd.join(FIXTURE)));
+            println!("{CHECKED}");
+            return;
+        }
+
+        // The DLL search policy lasts for the process, so run this case in its own process.
+        let cwd = tempfile::tempdir().unwrap();
+        let trusted = cwd.path().join("trusted");
+        std::fs::create_dir(&trusted).unwrap();
+        std::fs::File::create(trusted.join("ggml-cpu.pdb")).unwrap();
+        assert!(!has_cpu_module(&trusted));
+        std::fs::File::create(cwd.path().join(FIXTURE)).unwrap();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "llama::tests::windows_dll_search_ignores_the_working_directory",
+                "--nocapture",
+            ])
+            .current_dir(cwd.path())
+            .env(CHILD, "1")
+            .env_remove("GGML_BACKEND_PATH");
+        for override_path in [None, Some(FIXTURE)] {
+            if let Some(path) = override_path {
+                command.env("GGML_BACKEND_PATH", path);
+            }
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains(CHECKED));
+        }
+    }
 
     #[test]
     fn gpu_tuning_stays_single_sequence_and_valid() {

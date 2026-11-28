@@ -20,13 +20,12 @@
 use footnote_search::device;
 use footnote_search::llama::{GPU_TUNING, Gguf, Place, Tuning};
 use llama_cpp_2::context::params::{LlamaContextParams, LlamaPoolingType};
-use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::model::params::LlamaModelParams;
 use std::num::NonZeroU32;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Instant;
 
 fn arg<T: std::str::FromStr>(name: &str, default: T) -> T {
@@ -252,31 +251,10 @@ fn run_experimental(
     vectors: &str,
     prefix_kind: &str,
 ) -> anyhow::Result<()> {
-    if !verbose {
-        llama_cpp_2::send_logs_to_tracing(
-            llama_cpp_2::LogOptions::default().with_logs_enabled(false),
-        );
+    if on_gpu {
+        device::allow_gpu_for_bulk();
     }
-    #[cfg(feature = "gpu-module")]
-    {
-        llama_cpp_2::llama_backend::load_backends();
-        let registered =
-            !unsafe { llama_cpp_sys_2::ggml_backend_reg_by_name(c"Vulkan".as_ptr()) }.is_null();
-        if !registered
-            && let Some(vk) = device::gpu_backend()
-            && let Ok(cpath) = std::ffi::CString::new(vk.to_string_lossy().as_bytes())
-        {
-            let _ = unsafe { llama_cpp_sys_2::ggml_backend_load(cpath.as_ptr()) };
-        }
-    }
-    static BACKEND: OnceLock<LlamaBackend> = OnceLock::new();
-    let b = BACKEND.get_or_init(|| {
-        let mut b = LlamaBackend::init().expect("backend init");
-        if !verbose {
-            b.void_logs();
-        }
-        b
-    });
+    let b = footnote_search::llama::backend_with_logs(verbose)?;
     let list_candidates = || -> Vec<device::Candidate> {
         use llama_cpp_2::{LlamaBackendDeviceType as T, list_llama_ggml_backend_devices};
         list_llama_ggml_backend_devices()
