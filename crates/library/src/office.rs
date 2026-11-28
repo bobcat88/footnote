@@ -2,7 +2,7 @@
 //! Replaces Python `.venv` delegation for Office documents (#370).
 use crate::extract::{Extraction, Page};
 use anyhow::{Context, Result, bail};
-use calamine::{Data, Reader, open_workbook_auto_from_rs};
+use calamine::{Data, DataRef, Reader, Sheets, Xlsx, XlsxError, open_workbook_auto_from_rs};
 use quick_xml::{Reader as XmlReader, events::Event};
 use std::io::{Cursor, Read};
 use zip::ZipArchive;
@@ -13,6 +13,8 @@ const MAX_PAGES: usize = 100;
 const MAX_XML_BYTES: u64 = 16_000_000;
 const MAX_ZIP_ENTRIES: usize = 1_000;
 const MAX_ZIP_TOTAL_BYTES: u64 = 64_000_000;
+// calamine materializes a dense grid over a sheet's bounding box (32 bytes per cell).
+const MAX_SHEET_CELLS: u64 = 2_000_000;
 
 pub fn is_office_ext(ext: &str) -> bool {
     matches!(
@@ -566,6 +568,39 @@ fn validate_zip_bounds(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<()> {
     Ok(())
 }
 
+/// Streams the populated cells of an xlsx sheet and fails once their bounding box
+/// is larger than `MAX_SHEET_CELLS`, before calamine allocates the dense range.
+fn ensure_sheet_bounds(xlsx: &mut Xlsx<Cursor<&[u8]>>, name: &str) -> Result<()> {
+    let mut reader = match xlsx.worksheet_cells_reader(name) {
+        Ok(reader) => reader,
+        // calamine returns an empty range for non-worksheet parts.
+        Err(XlsxError::NotAWorksheet(_)) => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("reading sheet {name}")),
+    };
+    let (mut rows, mut cols) = ((u32::MAX, 0u32), (u32::MAX, 0u32));
+    while let Some(cell) = reader
+        .next_cell()
+        .with_context(|| format!("reading sheet {name}"))?
+    {
+        if matches!(cell.get_value(), DataRef::Empty) {
+            continue;
+        }
+        rows = (
+            rows.0.min(cell.get_position().0),
+            rows.1.max(cell.get_position().0),
+        );
+        cols = (
+            cols.0.min(cell.get_position().1),
+            cols.1.max(cell.get_position().1),
+        );
+        let area = u64::from(rows.1 - rows.0 + 1) * u64::from(cols.1 - cols.0 + 1);
+        if area > MAX_SHEET_CELLS {
+            bail!("sheet {name} is too sparse or large (over {MAX_SHEET_CELLS} cells spanned)");
+        }
+    }
+    Ok(())
+}
+
 fn extract_spreadsheet(bytes: &[u8]) -> Result<Vec<Page>> {
     validate_spreadsheet_zip(bytes)?;
     let mut workbook =
@@ -578,6 +613,9 @@ fn extract_spreadsheet(bytes: &[u8]) -> Result<Vec<Page>> {
     let mut pages = Vec::with_capacity(names.len());
     let mut total = 0usize;
     for (idx, name) in names.iter().enumerate() {
+        if let Sheets::Xlsx(xlsx) = &mut workbook {
+            ensure_sheet_bounds(xlsx, name)?;
+        }
         let range = workbook
             .worksheet_range(name)
             .with_context(|| format!("reading sheet {name}"))?;
@@ -1018,6 +1056,46 @@ mod tests {
         }
         assert_eq!(lfh_patched, 1, "expected exactly 1 LFH for entry");
         assert_eq!(cdh_patched, 1, "expected exactly 1 CDH for entry");
+    }
+
+    fn sparse_xlsx_bytes(cells: &str) -> Vec<u8> {
+        let sheet = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>{cells}</sheetData>
+</worksheet>"#
+        );
+        let mut entries = sample_xlsx_entries();
+        entries.retain(|(name, _)| *name != "xl/worksheets/sheet1.xml");
+        entries.push(("xl/worksheets/sheet1.xml", sheet.as_str()));
+        build_zip(&entries)
+    }
+
+    #[test]
+    fn xlsx_sparse_sheet_is_rejected_before_dense_allocation() {
+        // Two cells at opposite corners: ~1 KB of XML, but a dense range of
+        // 1_048_576 x 16_384 cells (hundreds of GB) if materialized.
+        let bytes = sparse_xlsx_bytes(
+            r#"<row r="1"><c r="A1" t="inlineStr"><is><t>a</t></is></c></row>
+<row r="1048576"><c r="XFD1048576" t="inlineStr"><is><t>b</t></is></c></row>"#,
+        );
+        assert!(bytes.len() < 4_000);
+        let err = extract_spreadsheet(&bytes).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("sparse") && msg.contains("Résumé"),
+            "expected sparse sheet error naming the sheet, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn xlsx_sheet_within_cell_bound_is_still_extracted() {
+        let bytes = sparse_xlsx_bytes(
+            r#"<row r="1"><c r="A1" t="inlineStr"><is><t>a</t></is></c></row>
+<row r="1000"><c r="Z1000" t="inlineStr"><is><t>b</t></is></c></row>"#,
+        );
+        let pages = extract_spreadsheet(&bytes).unwrap();
+        assert!(pages[0].text.contains('a') && pages[0].text.contains('b'));
     }
 
     #[test]
