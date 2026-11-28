@@ -8,7 +8,10 @@
 //! memory, rolls back all changes if any step fails mid-apply, and updates an existing code graph DB
 //! on success.
 
-use crate::read::{GuardedFile, normalize_rel_path, parse_symbol_query, safe_read_source};
+use crate::read::{
+    GuardedFile, MAX_SOURCE_FILE_BYTES, guard_canonical_not_excluded, guard_not_excluded,
+    normalize_rel_path, parse_symbol_query, safe_read_source,
+};
 use crate::scip;
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags};
@@ -950,6 +953,8 @@ fn validate_repo_path(
     let norm = normalize_rel_path(raw).map_err(|r| {
         RefactorConflict::new(r.code(), format!("path {raw:?} rejected: {}", r.message()))
     })?;
+    guard_not_excluded(root, &norm)
+        .map_err(|r| RefactorConflict::at(r.code(), norm.clone(), None, r.message()))?;
     let segs: Vec<&str> = norm.split('/').collect();
     let mut cur = root.to_path_buf();
     let mut deepest_existing = root.to_path_buf();
@@ -1024,6 +1029,9 @@ fn validate_repo_path(
             "path escapes repository root",
         ));
     }
+    // Canonical spelling of the existing part: a case-variant of an excluded path must not slip through.
+    guard_canonical_not_excluded(root, canon_root, &canon_deepest)
+        .map_err(|r| RefactorConflict::at(r.code(), norm.clone(), None, r.message()))?;
     Ok(norm)
 }
 
@@ -5531,6 +5539,10 @@ fn apply_plan_inner(
                     fp.edits.is_empty(),
                     "create plan for `{norm}` cannot carry `edits`"
                 );
+                ensure!(
+                    content.len() as u64 <= MAX_SOURCE_FILE_BYTES,
+                    "create plan for `{norm}` exceeds the {MAX_SOURCE_FILE_BYTES}-byte source file limit"
+                );
                 prepared_creates.push(PreparedCreate {
                     rel_path: norm,
                     abs_path: abs,
@@ -5941,6 +5953,72 @@ mod tests {
         let error = apply_plan_inner(root, None, &plan, Some(&mut fail_write)).unwrap_err();
         assert_eq!(error.to_string(), "injected edit write failure");
         assert_eq!(fs::read(root.join(path)).unwrap(), original);
+    }
+
+    #[test]
+    fn apply_refuses_git_metadata_and_footnoteignore_paths_for_every_action() {
+        for path in [
+            ".git/hooks/pre-commit",
+            ".git/config",
+            ".GIT/config",
+            "sub/.git/config",
+            ".env",
+            "secrets/key.rs",
+        ] {
+            for action in [FileAction::Create, FileAction::Edit, FileAction::Delete] {
+                let temp = tempfile::tempdir().unwrap();
+                let root = temp.path();
+                write_file(root, ".footnoteignore", ".env\nsecrets/\n");
+                let original = "fn original() {}\r\n";
+                let before = (action != FileAction::Create).then(|| {
+                    write_file(root, path, original);
+                    original.as_bytes().to_vec()
+                });
+                // Hash by hand: `read_live_file` itself now refuses these paths.
+                let plan = fixture_plan(
+                    root,
+                    vec![FilePlan {
+                        path: path.into(),
+                        sha256: footnote_core::hash(original.as_bytes()),
+                        action,
+                        edits: if action == FileAction::Edit {
+                            vec![TextEdit {
+                                start_byte: 3,
+                                end_byte: 11,
+                                line: 1,
+                                old_text: "original".into(),
+                                new_text: "changed".into(),
+                            }]
+                        } else {
+                            vec![]
+                        },
+                        content: (action == FileAction::Create).then(|| original.into()),
+                    }],
+                );
+
+                let err = apply_plan(root, None, &plan).unwrap_err().to_string();
+                assert!(
+                    err.contains("path_excluded") || err.contains("excluded"),
+                    "{action:?} {path}: {err}"
+                );
+                match before {
+                    Some(bytes) => assert_eq!(fs::read(root.join(path)).unwrap(), bytes),
+                    None => assert!(!root.join(path).exists(), "{path} was created"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn apply_refuses_oversized_create_content() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut file = fixture_file(root, "src/big.rs", FileAction::Create);
+        file.content = Some("a".repeat(crate::read::MAX_SOURCE_FILE_BYTES as usize + 1));
+        let plan = fixture_plan(root, vec![file]);
+        let err = apply_plan(root, None, &plan).unwrap_err().to_string();
+        assert!(err.contains("exceeds"), "{err}");
+        assert!(!root.join("src/big.rs").exists());
     }
 
     #[cfg(any(unix, windows))]

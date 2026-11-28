@@ -90,6 +90,16 @@ and reading explicit files. A glob can override `.gitignore` for search
 selection, while `.footnoteignore` exclusions still apply.
 Searches skip paths reached through symlinks or reparse points.
 
+## Code reads and refactors
+
+`footnote_code` live file reads and refactor plans (create, edit, delete) refuse
+any path under a `.git` folder (including Windows spellings such as `.GIT`,
+`.git.` and `GIT~1`) and any path matched by the project's `.footnoteignore`,
+the same rules the code map uses. The refusal is `path_excluded`. The check runs
+on the requested path and again on the on-disk spelling after canonicalization,
+so `..`, symlinks and case variants cannot bypass it. A refactor create is also
+capped at the 4 MiB source file limit. `.footnoteignore` itself stays editable.
+
 ## Usage reports
 
 Compressed session transcripts are capped at 128 MiB of decoded data and a

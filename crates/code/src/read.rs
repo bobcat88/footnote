@@ -119,6 +119,8 @@ pub enum GuardReason {
     InvalidUtf8,
     Missing,
     IoError,
+    /// Under `.git/` or matched by the project's `.footnoteignore`.
+    Excluded,
 }
 
 impl GuardReason {
@@ -133,6 +135,7 @@ impl GuardReason {
             Self::InvalidUtf8 => "invalid_utf8",
             Self::Missing => "file_missing",
             Self::IoError => "io_error",
+            Self::Excluded => "path_excluded",
         }
     }
 
@@ -147,6 +150,7 @@ impl GuardReason {
             Self::InvalidUtf8 => "source file is not valid UTF-8",
             Self::Missing => "source file does not exist on disk",
             Self::IoError => "failed to read source file",
+            Self::Excluded => "path is git metadata or excluded by .footnoteignore",
         }
     }
 }
@@ -231,13 +235,53 @@ pub fn normalize_rel_path(raw: &str) -> std::result::Result<String, GuardReason>
     Ok(parts.join("/"))
 }
 
+/// Whether a path segment names git metadata, including Windows spellings that resolve to it
+/// (case, trailing dots/spaces, `::$DATA`-style stream suffixes, and the `GIT~1` short name).
+fn is_git_segment(seg: &str) -> bool {
+    let name = seg.split(':').next().unwrap_or(seg);
+    let name = name.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    name == ".git" || name == "git~1"
+}
+
+/// Refuse a normalized repo-relative path that has a `.git` segment or matches the project's
+/// `.footnoteignore` (the same matcher the indexer uses). Pure path check: no filesystem access beyond
+/// loading the ignore file, so it also guards paths that do not exist yet.
+pub(crate) fn guard_not_excluded(root: &Path, norm: &str) -> std::result::Result<(), GuardReason> {
+    if norm.split('/').any(is_git_segment) {
+        return Err(GuardReason::Excluded);
+    }
+    let ig = crate::ts::load_footnote_ignore(root);
+    if ig.matched_path_or_any_parents(norm, false).is_ignore() {
+        return Err(GuardReason::Excluded);
+    }
+    Ok(())
+}
+
+/// Same check against the canonical (on-disk spelling) path, so `.ENV` cannot dodge a `.env` rule on a
+/// case-insensitive filesystem. Paths that do not canonicalize under the root are left to the caller.
+pub(crate) fn guard_canonical_not_excluded(
+    root: &Path,
+    canon_root: &Path,
+    canon: &Path,
+) -> std::result::Result<(), GuardReason> {
+    let Ok(rel) = canon.strip_prefix(canon_root) else {
+        return Ok(());
+    };
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    if rel.is_empty() {
+        return Ok(());
+    }
+    guard_not_excluded(root, &rel)
+}
+
 /// Safely read a live UTF-8 source file under `root` with traversal, symlink/reparse-point,
-/// file-type, size, and binary guards.
+/// exclusion (`.git/`, `.footnoteignore`), file-type, size, and binary guards.
 pub fn safe_read_source(
     root: &Path,
     rel_path: &str,
 ) -> std::result::Result<GuardedFile, GuardReason> {
     let norm = normalize_rel_path(rel_path)?;
+    guard_not_excluded(root, &norm)?;
     let canon_root = fs::canonicalize(root).map_err(|_| GuardReason::IoError)?;
     let mut current = root.to_path_buf();
     for seg in norm.split('/') {
@@ -269,6 +313,7 @@ pub fn safe_read_source(
     if !canon_file.starts_with(&canon_root) {
         return Err(GuardReason::PathEscape);
     }
+    guard_canonical_not_excluded(root, &canon_root, &canon_file)?;
     let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
     File::open(&current)
         .map_err(|_| GuardReason::IoError)?
@@ -1638,6 +1683,58 @@ mod tests {
             safe_read_source(dir.path(), "huge.rs").unwrap_err(),
             GuardReason::FileTooLarge
         );
+    }
+
+    #[test]
+    fn safe_read_source_refuses_git_metadata_and_footnoteignore_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join(".footnoteignore"), ".env\nsecrets/\n*.pem\n").unwrap();
+        for (rel, body) in [
+            (".env", "API_KEY=secret"),
+            ("secrets/token.txt", "tok"),
+            ("deep/key.pem", "pem"),
+            (".git/config", "[core]"),
+            (".git/hooks/pre-commit", "#!/bin/sh"),
+            ("sub/.git/config", "[core]"),
+        ] {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        }
+        fs::write(root.join("ok.rs"), "fn ok() {}").unwrap();
+
+        for rel in [
+            ".env",
+            "secrets/token.txt",
+            "deep/key.pem",
+            ".git/config",
+            ".git/hooks/pre-commit",
+            "sub/.git/config",
+            ".GIT/config",
+            ".git./config",
+            "./.git/config",
+            ".git\\config",
+            "GIT~1/config",
+        ] {
+            let err = safe_read_source(root, rel).unwrap_err();
+            assert!(
+                matches!(err, GuardReason::Excluded | GuardReason::Missing),
+                "{rel}: {err:?}"
+            );
+            if root.join(rel).exists() {
+                assert_eq!(err, GuardReason::Excluded, "{rel}");
+            }
+        }
+        assert_eq!(
+            safe_read_source(root, ".env").unwrap_err(),
+            GuardReason::Excluded
+        );
+        assert_eq!(
+            safe_read_source(root, ".git/config").unwrap_err(),
+            GuardReason::Excluded
+        );
+        assert!(safe_read_source(root, "ok.rs").is_ok());
     }
 
     #[test]
