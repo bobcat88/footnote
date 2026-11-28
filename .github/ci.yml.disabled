@@ -1,3 +1,5 @@
+# PAUSED 2026-11-28: GitHub Actions is unavailable for the account, so every PR sat waiting. Checks run locally (scripts/check.sh,
+# the pre-push hook). To bring CI back: `git mv .github/ci.yml.disabled .github/workflows/ci.yml`.
 # Checks on every pull request and every push to main (ADR 0001). Windows first, Linux from the start; macOS joins with the
 # launcher. Only official GitHub actions: Rust comes preinstalled on the runners, nothing third-party runs here.
 name: ci
