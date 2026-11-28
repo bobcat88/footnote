@@ -5476,11 +5476,11 @@ struct PreparedDelete {
 
 type ApplyStepHook<'a> = &'a mut dyn FnMut(&str) -> Result<()>;
 
-/// Apply a [`RefactorPlan`] atomically after re-checking conflicts, containment, symlinks, and SHA-256 preconditions.
+/// Apply a [`RefactorPlan`] after rechecking conflicts, containment, symlinks, and SHA-256 preconditions.
 ///
-/// If any edit, creation, or deletion fails mid-apply, every touched file and newly created directory
-/// is rolled back to its original byte-for-byte state before returning an error. When `db` points to
-/// an existing code graph DB, it is re-indexed after the filesystem update completes cleanly.
+/// On a filesystem error, restore original file bytes and remove entries created by the apply,
+/// reporting any rollback failures. When `db` points to an existing code graph DB, it is re-indexed
+/// after the filesystem update completes cleanly.
 pub fn apply_plan(root: &Path, db: Option<&Path>, plan: &RefactorPlan) -> Result<ApplyReport> {
     apply_plan_inner(root, db, plan, None)
 }
@@ -5620,59 +5620,64 @@ fn apply_plan_inner(
             if let Some(hook) = fail_hook.as_mut() {
                 hook(&format!("edit:{}", pe.rel_path))?;
             }
-            ensure_no_symlink_file(&pe.abs_path)?;
-            write_exact_file(&pe.abs_path, &pe.new_bytes)
+            validate_apply_path(root, &canon_root, &pe.abs_path, true)?;
+            let mut file = OpenOptions::new()
+                .write(true)
+                .open(&pe.abs_path)
+                .with_context(|| format!("failed to open edited file `{}`", pe.rel_path))?;
+            rollback.edited_files.push(pe);
+            file.set_len(0)
+                .with_context(|| format!("failed to truncate edited file `{}`", pe.rel_path))?;
+            if let Some(hook) = fail_hook.as_mut() {
+                hook(&format!("write:{}", pe.rel_path))?;
+            }
+            file.write_all(&pe.new_bytes)
+                .and_then(|()| file.flush())
                 .with_context(|| format!("failed to write edited file `{}`", pe.rel_path))?;
-            rollback
-                .restored
-                .push((pe.abs_path.clone(), pe.orig_bytes.clone()));
         }
 
         for pc in &prepared_creates {
             if let Some(hook) = fail_hook.as_mut() {
                 hook(&format!("create:{}", pc.rel_path))?;
             }
-            if let Some(parent) = pc.abs_path.parent() {
-                create_dirs_tracked(root, parent, &mut rollback.created_dirs)?;
-            }
+            validate_apply_path(root, &canon_root, &pc.abs_path, false)?;
+            let parent = pc.abs_path.parent().context("create path has no parent")?;
+            create_dirs_tracked(root, &canon_root, parent, &mut rollback.created_dirs)?;
+            validate_apply_path(root, &canon_root, &pc.abs_path, false)?;
             let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&pc.abs_path)
                 .with_context(|| format!("failed to create `{}`", pc.rel_path))?;
-            if let Err(e) = file.write_all(&pc.bytes).and_then(|()| file.flush()) {
-                let _ = fs::remove_file(&pc.abs_path);
-                return Err(e)
-                    .with_context(|| format!("failed writing created file `{}`", pc.rel_path));
-            }
-            rollback.created_files.push(pc.abs_path.clone());
+            rollback.created_files.push(&pc.abs_path);
+            file.write_all(&pc.bytes)
+                .and_then(|()| file.flush())
+                .with_context(|| format!("failed writing created file `{}`", pc.rel_path))?;
         }
 
         for pd in &prepared_deletes {
             if let Some(hook) = fail_hook.as_mut() {
                 hook(&format!("delete:{}", pd.rel_path))?;
             }
-            ensure_no_symlink_file(&pd.abs_path)?;
+            validate_apply_path(root, &canon_root, &pd.abs_path, true)?;
             fs::remove_file(&pd.abs_path)
                 .with_context(|| format!("failed to delete `{}`", pd.rel_path))?;
-            rollback
-                .restored
-                .push((pd.abs_path.clone(), pd.orig_bytes.clone()));
+            rollback.deleted_files.push(pd);
         }
         Ok(())
     })();
 
     if let Err(err) = exec_res {
-        let rb_errs = rollback.execute();
+        let rb_errs = rollback.execute(root, &canon_root);
         if rb_errs.is_empty() {
             return Err(err);
         }
         bail!("{err:#} (rollback warnings: {})", rb_errs.join("; "));
     }
 
-    // Best-effort cleanup of empty parent directories created only by deleted files.
+    // Best-effort cleanup of directories left empty by the deletions.
     for pd in &prepared_deletes {
-        prune_empty_parents(root, pd.abs_path.parent());
+        prune_empty_parents(root, &canon_root, pd.abs_path.parent());
     }
 
     let reindexed = if let Some(db_path) = db.filter(|p| p.is_file()) {
@@ -5705,92 +5710,123 @@ fn apply_plan_inner(
 }
 
 #[derive(Default)]
-struct RollbackLog {
-    restored: Vec<(PathBuf, Vec<u8>)>,
-    created_files: Vec<PathBuf>,
+struct RollbackLog<'a> {
+    edited_files: Vec<&'a PreparedEdit>,
+    created_files: Vec<&'a Path>,
+    deleted_files: Vec<&'a PreparedDelete>,
     created_dirs: Vec<PathBuf>,
 }
 
-impl RollbackLog {
-    fn execute(self) -> Vec<String> {
+impl RollbackLog<'_> {
+    fn execute(self, root: &Path, canon_root: &Path) -> Vec<String> {
         let mut errs = Vec::new();
-        for p in self.created_files.into_iter().rev() {
-            if let Err(e) = fs::remove_file(&p) {
-                errs.push(format!("remove {}: {e}", p.display()));
+        for file in self.deleted_files.into_iter().rev() {
+            if let Err(e) = restore_file(root, canon_root, &file.abs_path, &file.orig_bytes, true) {
+                errs.push(format!("restore {}: {e}", file.rel_path));
             }
         }
-        for (p, bytes) in self.restored.into_iter().rev() {
-            if let Some(parent) = p.parent()
-                && let Err(e) = fs::create_dir_all(parent)
+        for path in self.created_files.into_iter().rev() {
+            if let Err(e) = validate_apply_path(root, canon_root, path, true)
+                .and_then(|()| fs::remove_file(path).map_err(Into::into))
             {
-                errs.push(format!("mkdir {}: {e}", parent.display()));
-                continue;
-            }
-            if let Err(e) = write_exact_file(&p, &bytes) {
-                errs.push(format!("restore {}: {e}", p.display()));
+                errs.push(format!("remove {}: {e}", path.display()));
             }
         }
-        for d in self.created_dirs.into_iter().rev() {
-            if let Err(e) = fs::remove_dir(&d)
-                && e.kind() != std::io::ErrorKind::NotFound
+        for file in self.edited_files.into_iter().rev() {
+            if let Err(e) = restore_file(root, canon_root, &file.abs_path, &file.orig_bytes, false)
             {
-                errs.push(format!("rmdir {}: {e}", d.display()));
+                errs.push(format!("restore {}: {e}", file.rel_path));
+            }
+        }
+        for dir in self.created_dirs.into_iter().rev() {
+            if let Err(e) = validate_apply_path(root, canon_root, &dir, true)
+                .and_then(|()| fs::remove_dir(&dir).map_err(Into::into))
+            {
+                errs.push(format!("rmdir {}: {e}", dir.display()));
             }
         }
         errs
     }
 }
 
-fn ensure_no_symlink_file(path: &Path) -> Result<()> {
-    let meta =
-        fs::symlink_metadata(path).with_context(|| format!("missing `{}`", path.display()))?;
+fn validate_apply_path(
+    root: &Path,
+    canon_root: &Path,
+    path: &Path,
+    must_exist: bool,
+) -> Result<()> {
+    let (_, current_root) = check_root(root)?;
     ensure!(
-        !footnote_core::is_link(path) && !meta.file_type().is_symlink(),
-        "symlink or reparse point refused at `{}`",
-        path.display()
+        current_root == canon_root,
+        "repository root changed during apply"
     );
+    let rel = path
+        .strip_prefix(root)?
+        .to_str()
+        .context("invalid apply path")?;
+    validate_repo_path(root, canon_root, rel, must_exist)
+        .map_err(|conflict| anyhow::anyhow!("path `{rel}`: {}", conflict.detail))?;
     Ok(())
 }
 
-fn write_exact_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut f = OpenOptions::new().write(true).truncate(true).open(path)?;
-    f.write_all(bytes)?;
-    f.flush()
+fn restore_file(
+    root: &Path,
+    canon_root: &Path,
+    path: &Path,
+    bytes: &[u8],
+    deleted: bool,
+) -> Result<()> {
+    validate_apply_path(root, canon_root, path, !deleted)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(deleted)
+        .truncate(!deleted)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.flush()?;
+    Ok(())
 }
 
-fn create_dirs_tracked(root: &Path, dir: &Path, tracked: &mut Vec<PathBuf>) -> Result<()> {
+fn create_dirs_tracked(
+    root: &Path,
+    canon_root: &Path,
+    dir: &Path,
+    tracked: &mut Vec<PathBuf>,
+) -> Result<()> {
     let mut to_make = Vec::new();
-    let mut cur = dir.to_path_buf();
+    let mut cur = dir;
     while cur != root {
-        if cur.exists() {
-            ensure!(
-                !footnote_core::is_link(&cur)
-                    && !fs::symlink_metadata(&cur)?.file_type().is_symlink(),
-                "symlink refused at directory `{}`",
-                cur.display()
-            );
-            break;
+        match fs::symlink_metadata(cur) {
+            Ok(meta) => ensure!(
+                meta.is_dir() && !meta.file_type().is_symlink() && !footnote_core::is_link(cur),
+                "expected a directory without symlinks or reparse points at `{}`",
+                cur.display(),
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => to_make.push(cur),
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to inspect `{}`", cur.display()));
+            }
         }
-        to_make.push(cur.clone());
-        let Some(p) = cur.parent() else {
-            break;
-        };
-        cur = p.to_path_buf();
+        cur = cur
+            .parent()
+            .context("directory is outside the repository")?;
     }
     for d in to_make.into_iter().rev() {
-        fs::create_dir(&d)
+        validate_apply_path(root, canon_root, d, false)?;
+        fs::create_dir(d)
             .with_context(|| format!("failed to create directory `{}`", d.display()))?;
-        tracked.push(d);
+        tracked.push(d.to_path_buf());
     }
     Ok(())
 }
 
-fn prune_empty_parents(root: &Path, mut cur: Option<&Path>) {
+fn prune_empty_parents(root: &Path, canon_root: &Path, mut cur: Option<&Path>) {
     while let Some(dir) = cur {
         if dir == root || dir.file_name().is_some_and(|n| n == "src") {
             break;
         }
-        if fs::remove_dir(dir).is_err() {
+        if validate_apply_path(root, canon_root, dir, true).is_err() || fs::remove_dir(dir).is_err()
+        {
             break;
         }
         cur = dir.parent();
@@ -5812,6 +5848,152 @@ mod tests {
             fs::create_dir_all(parent).unwrap();
         }
         fs::write(p, text).unwrap();
+    }
+
+    fn fixture_plan(root: &Path, files: Vec<FilePlan>) -> RefactorPlan {
+        RefactorPlan {
+            version: REFACTOR_PLAN_VERSION,
+            kind: RefactorKind::Move,
+            root: root.display().to_string(),
+            target: "old.rs".into(),
+            to: "src/new.rs".into(),
+            safe: true,
+            conflicts: vec![],
+            files,
+            summary: "refactor apply fixture".into(),
+        }
+    }
+
+    fn fixture_file(root: &Path, path: &str, action: FileAction) -> FilePlan {
+        let original = "fn original() {}\r\n";
+        let (sha256, content) = if action == FileAction::Create {
+            (String::new(), Some(original.into()))
+        } else {
+            write_file(root, path, original);
+            (read_live_file(root, path).unwrap().guarded.sha256, None)
+        };
+        let edits = if action == FileAction::Edit {
+            vec![TextEdit {
+                start_byte: 3,
+                end_byte: 11,
+                line: 1,
+                old_text: "original".into(),
+                new_text: "changed".into(),
+            }]
+        } else {
+            vec![]
+        };
+        FilePlan {
+            path: path.into(),
+            sha256,
+            action,
+            edits,
+            content,
+        }
+    }
+
+    #[test]
+    fn apply_restores_deleted_file_after_later_delete_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let first = "src/first.rs";
+        let second = "src/second.rs";
+        let plan = fixture_plan(
+            root,
+            vec![
+                fixture_file(root, "new/nested/file.rs", FileAction::Create),
+                fixture_file(root, first, FileAction::Delete),
+                fixture_file(root, second, FileAction::Delete),
+            ],
+        );
+        let original = fs::read(root.join(first)).unwrap();
+        let mut fail_second = |step: &str| {
+            if step == "delete:src/second.rs" {
+                assert!(!root.join(first).exists());
+                assert!(root.join("new/nested/file.rs").is_file());
+                bail!("injected delete failure");
+            }
+            Ok(())
+        };
+
+        let error = apply_plan_inner(root, None, &plan, Some(&mut fail_second)).unwrap_err();
+        assert_eq!(error.to_string(), "injected delete failure");
+        assert!(!root.join("new").exists());
+        assert_eq!(fs::read(root.join(first)).unwrap(), original);
+        assert_eq!(fs::read(root.join(second)).unwrap(), original);
+    }
+
+    #[test]
+    fn apply_restores_edited_file_after_truncation_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let path = "src/file.rs";
+        let plan = fixture_plan(root, vec![fixture_file(root, path, FileAction::Edit)]);
+        let original = fs::read(root.join(path)).unwrap();
+        let mut fail_write = |step: &str| {
+            if step == "write:src/file.rs" {
+                assert_eq!(fs::metadata(root.join(path)).unwrap().len(), 0);
+                bail!("injected edit write failure");
+            }
+            Ok(())
+        };
+
+        let error = apply_plan_inner(root, None, &plan, Some(&mut fail_write)).unwrap_err();
+        assert_eq!(error.to_string(), "injected edit write failure");
+        assert_eq!(fs::read(root.join(path)).unwrap(), original);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn apply_rechecks_linked_parent_for_each_action() {
+        for action in [FileAction::Edit, FileAction::Create, FileAction::Delete] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("repo");
+            let path = "src/sub/file.rs";
+            fs::create_dir_all(root.join("src/sub")).unwrap();
+            let plan = fixture_plan(&root, vec![fixture_file(&root, path, action)]);
+            let outside = temp.path().join("fixture");
+            fs::create_dir_all(outside.join("sub")).unwrap();
+            let outside_file = outside.join("sub/file.rs");
+            if action != FileAction::Create {
+                fs::write(&outside_file, b"untouched").unwrap();
+            }
+            let before_action = match action {
+                FileAction::Edit => "edit:src/sub/file.rs",
+                FileAction::Create => "create:src/sub/file.rs",
+                FileAction::Delete => "delete:src/sub/file.rs",
+            };
+            let mut link_parent = |step: &str| {
+                if step != before_action {
+                    return Ok(());
+                }
+                let link = root.join("src");
+                fs::rename(&link, temp.path().join("parked")).unwrap();
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&outside, &link).unwrap();
+                #[cfg(windows)]
+                {
+                    let output = Command::new(footnote_core::windows_system_executable("cmd.exe")?)
+                        .args(["/C", "mklink", "/J"])
+                        .arg(&link)
+                        .arg(&outside)
+                        .output()?;
+                    assert!(output.status.success(), "{output:?}");
+                }
+                Ok(())
+            };
+
+            let error = apply_plan_inner(&root, None, &plan, Some(&mut link_parent)).unwrap_err();
+            assert!(
+                error.to_string().contains("symlinks and reparse points"),
+                "{error}"
+            );
+            if action == FileAction::Create {
+                assert!(!outside_file.exists());
+            } else {
+                assert_eq!(fs::read(outside_file).unwrap(), b"untouched");
+            }
+        }
     }
 
     #[test]
@@ -6136,9 +6318,11 @@ pub fn label() -> &'static str { "helper" }
         // Inject failure on the second file edit after the first file has already been overwritten.
         let mut steps = 0usize;
         let mut hook = |step: &str| -> Result<()> {
-            steps += 1;
-            if steps == 2 {
-                bail!("simulated mid-apply failure at {step}");
+            if step.starts_with("edit:") {
+                steps += 1;
+                if steps == 2 {
+                    bail!("simulated mid-apply failure at {step}");
+                }
             }
             Ok(())
         };

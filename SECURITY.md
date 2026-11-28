@@ -21,6 +21,12 @@ Include what you did, what you expected, what happened, and the version (`footno
   The crawler scans nested templates without rescanning their contents and skips failed page processors.
 - Refactor plan exports check the destination and its ancestors for symlinks
   or reparse points before creating output directories or writing the plan.
+- Refactor apply rechecks repository containment and refuses symlinks and
+  reparse points before editing, creating, or deleting paths and during
+  rollback and empty-directory cleanup. Rollback restores original bytes after
+  a failed edit and recreates deleted files without overwriting a new entry.
+  Path checks and filesystem writes are separate operations, so these checks
+  cannot prevent a concurrent replacement between the check and the write.
 - Any way for `footnote_skill_edit` to write outside the agent skill layer, change a curated skill, or make a change to a skill's scripts served without the user's approval.
 - In the official Docker setup (`Dockerfile`, `compose.yaml`): any path-traversal bypass in `FOOTNOTE_PATH_MAP`, privilege escalation out of the non-root container (`UID 10001`, `--network none`, `--read-only`, read-only workspace mounts), or a mounted repository (its files or its `.git/config`) that makes Footnote start a program inside the container.
 
