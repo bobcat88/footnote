@@ -529,6 +529,18 @@ Rust files:
 - Not covered: `use a::*` (still dropped), crates renamed in `Cargo.toml` (`[lib] name`, `package =`), 2015-style `use engine::X`
   for a local module, closure and pattern bindings, macro bodies, a type reached through a re-export in another crate.
 
+**Rust trait relations (#406, 28 November 2026).** The inheritance walk read `supers` for Python, TypeScript, JavaScript and Java only, and
+`impl Trait for T` was dropped, so a default method called on a type that implements the trait was refused. Now:
+- `impl Trait for T` and `trait A: B + C` are read as relations between type definitions, each side resolved like any Rust type
+  name (through its `use`, else the file's own item, else the one in the project). A trait of `std` or a dependency, a
+  path-qualified name and a type behind `Box`, `Arc` or `Rc` (`impl Tr for Box<Foo>`) are not relations.
+- A method call looks in the impls of the type itself first, so an override and an inherent method win. Only when they have no
+  method of that name does it take the nearest traits the type implements (then their supertraits, at most 8 levels), and only
+  when exactly one definition is reached. It also serves `dyn Trait` receivers and `Type::f()` paths.
+- Not covered: blanket impls (`impl<T: A> B for T`), a trait method reached through a generic parameter (`fn f<M: Matcher>(m: M)`),
+  associated types, impls produced by macros.
+
+
 ## 13. Language-native impact tools evaluation (26 November 2026, #147)
 
 **Decision: SKIP all bespoke external impact/bug-targeting adapters; KEEP Footnote's existing two-tier stack** (`tree-sitter` zero-build default + opt-in `rust-analyzer scip` / `scip-python` / `scip-typescript` + `FOOTNOTE_CODE_SCIP=<file>` overlay for `scip-java`), with **zero** new external-adapter follow-up issues filed under `#5` ([`docs/adr/0011-language-native-impact-tools.md`](adr/0011-language-native-impact-tools.md)).

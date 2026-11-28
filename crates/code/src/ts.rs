@@ -313,6 +313,8 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
     let mut field_names: HashSet<(usize, String, String)> = HashSet::new();
     // Inheritance: (file, class) -> the types a class or interface extends or implements.
     let mut supers: HashMap<(usize, String), Vec<String>> = HashMap::new();
+    // Rust trait relations as written: (file, an `impl`'s type or a trait, the trait it implements or the supertrait) (#406).
+    let mut rust_links: Vec<(usize, String, String)> = Vec::new();
     let rust_fields = Query::new(&tree_sitter_rust::LANGUAGE.into(), RUST_FIELDS).ok();
     let mut parser = Parser::new();
     for (i, (_, l, src)) in files.iter().enumerate() {
@@ -541,6 +543,13 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
                     });
                 }
             }
+        }
+        if *l == Lang::Rust {
+            rust_links.extend(
+                rust_trait_links(tree.root_node(), src)
+                    .into_iter()
+                    .map(|(a, b)| (i, a, b)),
+            );
         }
         if let (Lang::Rust, Some(q)) = (l, &rust_fields) {
             let mut cur = QueryCursor::new();
@@ -901,12 +910,46 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
             _ => None,
         }
     };
+    // The traits a type implements and the supertraits of a trait, as type definitions: where a default method is found.
+    let mut rust_traits: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (file, ty, tr) in &rust_links {
+        if let (Some(t), Some(r)) = (rtype(ty, *file, true), rtype(tr, *file, true))
+            && t != r
+            && !rust_traits.get(&t).is_some_and(|v| v.contains(&r))
+        {
+            rust_traits.entry(t).or_default().push(r);
+        }
+    }
+    // The method `name` of a Rust type definition: its own impls (they win), else the nearest traits that define it, as a
+    // default method: one definition or none.
+    let rust_method = |t: usize, name: &str, args: Option<usize>| -> Option<usize> {
+        let mut level = vec![t];
+        let mut seen: HashSet<usize> = level.iter().copied().collect();
+        for _ in 0..8 {
+            let found: Vec<usize> = level
+                .iter()
+                .filter_map(|t| rust_methods.get(&(*t, name)))
+                .flatten()
+                .copied()
+                .collect();
+            if !found.is_empty() {
+                return pick(&narrow(&defs, &found, args));
+            }
+            level = level
+                .iter()
+                .flat_map(|t| rust_traits.get(t).into_iter().flatten().copied())
+                .filter(|t| seen.insert(*t))
+                .collect();
+            if level.is_empty() {
+                return None;
+            }
+        }
+        None
+    };
     // The method of that type, or else of the nearest ancestors that define the name: one of them, or none.
     let method = |ty: &str, name: &str, file: usize, args: Option<usize>| {
         if files[file].1 == Lang::Rust {
-            // No inheritance for Rust yet: only the impls of that very type definition.
-            let found = rust_methods.get(&(rtype(ty, file, true)?, name))?;
-            return pick(&narrow(&defs, found, args));
+            return rust_method(rtype(ty, file, true)?, name, args);
         }
         let mut level = vec![owner(ty, file)?];
         let mut seen: HashSet<String> = level.iter().cloned().collect();
@@ -947,8 +990,7 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
     };
     // `Type::f()` on a call's qualifier, which is only the path's last word.
     let path_method = |q: &str, name: &str, file: usize, args: Option<usize>| {
-        let found = rust_methods.get(&(rtype(q, file, false)?, name))?;
-        pick(&narrow(&defs, found, args))
+        rust_method(rtype(q, file, false)?, name, args)
     };
     let env = TypeEnv {
         defs: &defs,
@@ -1609,6 +1651,50 @@ fn owner_name(item: &Node, src: &[u8]) -> Option<String> {
         _ => return None,
     };
     Some(head(item.child_by_field_name(field)?.utf8_text(src).ok()?))
+}
+
+/// The trait relations a Rust file states: `impl Trait for Type` as (`Type`, `Trait`) and `trait A: B + C` as (`A`, `B`),
+/// (`A`, `C`), as written. A type behind `Box`, `Arc` or `Rc` is not the type that implements (`impl Tr for Box<Foo>`).
+fn rust_trait_links(root: Node, src: &[u8]) -> Vec<(String, String)> {
+    let text = |n: Node| n.utf8_text(src).ok().map(|t| t.trim().to_string());
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        match n.kind() {
+            "impl_item" => {
+                if let (Some(t), Some(tr)) = (
+                    n.child_by_field_name("type").and_then(text),
+                    n.child_by_field_name("trait").and_then(text),
+                ) && !["Box<", "Arc<", "Rc<"]
+                    .iter()
+                    .any(|w| t.trim_start_matches(['&', ' ']).starts_with(w))
+                {
+                    out.push((t, tr));
+                }
+            }
+            "trait_item" => {
+                if let (Some(name), Some(bounds)) = (
+                    n.child_by_field_name("name").and_then(text),
+                    n.child_by_field_name("bounds"),
+                ) {
+                    let mut c = bounds.walk();
+                    out.extend(bounds.named_children(&mut c).filter_map(|b| {
+                        matches!(
+                            b.kind(),
+                            "type_identifier" | "generic_type" | "scoped_type_identifier"
+                        )
+                        .then(|| text(b))
+                        .flatten()
+                        .map(|b| (name.clone(), b))
+                    }));
+                }
+            }
+            _ => {}
+        }
+        let mut c = n.walk();
+        stack.extend(n.named_children(&mut c));
+    }
+    out
 }
 
 /// An `impl` whose type is written as a path (`impl From<A> for io::Error`): the name left by `owner_name` is only its last
@@ -4920,6 +5006,71 @@ fn run(b: &Builder) {
 ",
         );
         assert!(!rules.iter().any(|l| l.starts_with("b/")), "{rules:?}");
+    }
+
+    #[test]
+    fn a_rust_trait_default_method_links_through_the_type_that_implements_it() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(t.path().join("src")).unwrap();
+        let src = [
+            "use dep::Tr;",                                           // 1
+            "pub trait Shape {",                                      // 2
+            "    fn area(&self) -> u32;",                             // 3
+            "    fn describe(&self) {}",                              // 4
+            "    fn label(&self) {}",                                 // 5
+            "}",                                                      // 6
+            "pub trait Named: Shape {",                               // 7
+            "    fn name(&self) {}",                                  // 8
+            "}",                                                      // 9
+            "pub struct Sq;",                                         // 10
+            "impl Shape for Sq {",                                    // 11
+            "    fn area(&self) -> u32 { 1 }",                        // 12
+            "    fn label(&self) {}",                                 // 13
+            "}",                                                      // 14
+            "impl Named for Sq {}",                                   // 15
+            "pub struct Circle;",                                     // 16
+            "impl Shape for Circle {",                                // 17
+            "    fn area(&self) -> u32 { 2 }",                        // 18
+            "}",                                                      // 19
+            "pub struct Other;",                                      // 20
+            "impl Tr for Other {}",                                   // 21
+            "fn run(s: &Sq, c: &Circle, n: &dyn Named, o: &Other) {", // 22
+            "    s.describe();",                                      // 23
+            "    s.label();",                                         // 24
+            "    c.label();",                                         // 25
+            "    s.name();",                                          // 26
+            "    n.describe();",                                      // 27
+            "    o.describe();",                                      // 28
+            "}",                                                      // 29
+        ]
+        .join(
+            "
+",
+        );
+        std::fs::write(t.path().join("src/lib.rs"), src).unwrap();
+        let (docs, _, rules) = parse(t.path(), "demo").unwrap();
+        let mut links: Vec<(i32, String)> = docs[0]
+            .occurrences
+            .iter()
+            .filter(|o| o.roles == 0 && o.range[0] >= 22)
+            .map(|o| {
+                let at = o.symbol.rsplit_once('/').unwrap().1;
+                (o.range[0] + 1, at.trim_end_matches("().").to_string())
+            })
+            .collect();
+        links.sort();
+        // `describe` and `name` are defaults of the traits `Sq` implements (`Named: Shape` for `n`); `Sq`'s own `label` (line
+        // 13, 0-based 12) wins over the default `Circle` inherits (line 5); `Other` implements a dependency's trait: no link.
+        let want: Vec<(i32, String)> = [
+            (23, "describe:3"),
+            (24, "label:12"),
+            (25, "label:4"),
+            (26, "name:7"),
+            (27, "describe:3"),
+        ]
+        .map(|(l, s)| (l, s.to_string()))
+        .into();
+        assert_eq!(links, want, "{rules:?}");
     }
 
     #[test]
