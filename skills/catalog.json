@@ -243,12 +243,12 @@
       "description": "Use when a CI run fails or is slow, when writing or reviewing GitHub Actions workflows, or when cutting a release: failing logs, flaky tests, caching, action pinning, token permissions, script injection, pull_request_target risks, release artifacts, checksums, signing and provenance. Runs workflow-check.",
       "path": "skills/fix-ci-and-releases",
       "skill_md": "skills/fix-ci-and-releases/SKILL.md",
-      "content_sha256": "14cc466636e3102801b98e79c36297be2f623c84fe15259b4498b423131fb5dc",
-      "skill_hash": "14cc466636e31028",
+      "content_sha256": "f46502703e1d8bc43a32212d1510b8975b501a23b3fab07eea7aa351900732f7",
+      "skill_hash": "f46502703e1d8bc4",
       "proof_status": "field-evidence",
       "security_review": {
         "status": "passed",
-        "reviewed": "2026-11-25",
+        "reviewed": "2026-11-28",
         "source_hash_matches": true
       },
       "skill_md_lines": 41,

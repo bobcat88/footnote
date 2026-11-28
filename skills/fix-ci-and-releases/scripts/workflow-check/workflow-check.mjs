@@ -10,6 +10,10 @@ import { pathToFileURL } from 'node:url';
 const SHA = /^[0-9a-f]{40}$/;
 // Values an outside contributor controls: titles, bodies, branch names, commit messages, labels, author details.
 const UNTRUSTED = /github\.head_ref|github\.event\.(?:issue|pull_request|comment|review|review_comment|discussion|discussion_comment|head_commit|commits|pages|workflow_run)\b[\w.\[\]*]*\.(?:title|body|head_ref|ref|label|labels|message|name|email|default_branch|page_name|head_branch)\b/;
+// Tag and ref names are chosen by whoever pushes: a tag like `v1.0.0-$(id)` is a legal ref name.
+const REF_NAME = /github\.ref(?:_name)?\b|needs\.[\w-]+\.outputs\.tag[\w-]*/;
+// Downloaded and piped straight into an interpreter, or dist's generated installer step (which does the same).
+const PIPED_INSTALL = /\b(?:curl|wget)\b[^|]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b|\b(?:irm|iwr|Invoke-RestMethod|Invoke-WebRequest)\b[^|]*\|\s*iex\b|\$\{\{\s*matrix\.install_dist\.run\s*\}\}/i;
 
 export function checkWorkflow(text, file = 'workflow.yml') {
   const f = [], add = (id, severity, line, msg) => f.push({ id, severity, file, line, msg });
@@ -18,6 +22,13 @@ export function checkWorkflow(text, file = 'workflow.yml') {
 
   if (!/^permissions\s*:/m.test(text)) add('W2-permissions', 'WARN', 1, 'no top-level permissions: the token gets the repository default, which may be write-all');
   lines.forEach((l, i) => { if (/^\s*permissions\s*:\s*write-all\b/.test(l)) add('W2-permissions', 'FAIL', i + 1, 'permissions: write-all'); });
+  // top-level `permissions:` granting contents: write to every job; grant it per job instead
+  lines.forEach((l, i) => {
+    if (!/^permissions\s*:/.test(l)) return;
+    const body = [l.replace(/^permissions\s*:/, '')];
+    for (let j = i + 1; j < lines.length && (!lines[j].trim() || /^\s/.test(lines[j])); j++) body.push(lines[j]);
+    if (/["']?contents["']?\s*:\s*["']?write\b/.test(body.join('\n'))) add('W2-permissions', 'FAIL', i + 1, 'top-level permissions grant contents: write to every job; set contents: read and give write only to the job that publishes');
+  });
 
   const prTarget = /^\s*(?:on\s*:.*\b|-\s*|)(pull_request_target|workflow_run)\b/m.exec(text)?.[1];
   if (prTarget) {
@@ -34,10 +45,12 @@ export function checkWorkflow(text, file = 'workflow.yml') {
     const run = l.match(/^(\s*)(?:-\s+)?run\s*:\s*(.*)$/);
     const script = block ? l : run ? run[2] : null;
     if (run && /^[|>][-+]?\s*$/.test(run[2])) block = { indent: run[1].length };
-    if (script) for (const m of script.matchAll(/\$\{\{([^}]*)\}\}/g)) {
-      if (UNTRUSTED.test(m[1])) add('W3-injection', 'FAIL', n, `untrusted ${m[1].trim()} expanded inside run:; pass it through env: and quote "$VAR"`);
+    if (script) for (const m of script.matchAll(/\$\{\{(.*?)\}\}/g)) {
+      if (REF_NAME.test(m[1])) add('W3-injection', 'FAIL', n, `${m[1].trim()} is a tag or ref name; pass it through env: and quote "$VAR"`);
+      else if (UNTRUSTED.test(m[1])) add('W3-injection', 'FAIL', n, `untrusted ${m[1].trim()} expanded inside run:; pass it through env: and quote "$VAR"`);
       else if (/github\.event\.|inputs\./.test(m[1])) add('W3-injection', 'WARN', n, `${m[1].trim()} expanded inside run:; prefer env:`);
     }
+    if (script && PIPED_INSTALL.test(script)) add('W6-unverified-install', 'FAIL', n, 'downloads code and runs it without a pinned SHA-256 check (curl | sh, irm | iex, dist install_dist); download to $RUNNER_TEMP, verify the digest, then run');
     const uses = l.match(/^\s*(?:-\s+)?uses\s*:\s*["']?([^\s"'#]+)/);
     if (uses) {
       const ref = uses[1];

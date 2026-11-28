@@ -1,0 +1,45 @@
+# Installs dist (cargo-dist) from the official release archive and refuses to run it unless the archive matches the
+# SHA-256 pinned below. Replaces dist's generated `curl ... | sh` installers (#300). To bump dist: change DIST_VERSION,
+# the two hashes (from the release's cargo-dist-<target>.<ext>.sha256 files, checked against your own download) and
+# `cargo-dist-version` in dist-workspace.toml together.
+name: Install dist
+description: Download dist from its GitHub release, verify the pinned SHA-256, install it on PATH.
+runs:
+  using: composite
+  steps:
+    - name: Install dist (SHA-256 pinned)
+      shell: bash
+      env:
+        DIST_VERSION: 0.34.0
+        DIST_LINUX_SHA256: 7fee44ff3ff71ed0064b32d4ec62fee6b58bd37c5887b12a86aedddc5af0c7b5
+        DIST_WINDOWS_SHA256: 7bb53fbc998321f77a3bbb044084a52747c8ed041cf6d6a604802aa57b9c80c6
+        RUNNER_OS_NAME: ${{ runner.os }}
+      run: |
+        set -euo pipefail
+        case "$RUNNER_OS_NAME" in
+          Linux)   target=x86_64-unknown-linux-gnu; ext=tar.xz; want="$DIST_LINUX_SHA256"; exe=dist ;;
+          Windows) target=x86_64-pc-windows-msvc;   ext=zip;    want="$DIST_WINDOWS_SHA256"; exe=dist.exe ;;
+          *) echo "::error::no pinned dist archive for $RUNNER_OS_NAME"; exit 1 ;;
+        esac
+        archive="cargo-dist-$target.$ext"
+        dir="$RUNNER_TEMP/dist-install"
+        rm -rf "$dir" && mkdir -p "$dir/x"
+        curl --proto '=https' --tlsv1.2 -fsSL -o "$dir/$archive" \
+          "https://github.com/axodotdev/cargo-dist/releases/download/v$DIST_VERSION/$archive"
+        got=$(sha256sum "$dir/$archive" | cut -d' ' -f1)
+        if [ "$got" != "$want" ]; then
+          echo "::error::$archive SHA-256 mismatch: got $got, expected $want"
+          exit 1
+        fi
+        if [ "$ext" = zip ]; then
+          # Git Bash on Windows runners has no guaranteed unzip; PowerShell is always there
+          powershell -NoProfile -Command Expand-Archive -LiteralPath "$(cygpath -w "$dir/$archive")" -DestinationPath "$(cygpath -w "$dir/x")"
+        else
+          tar -xJf "$dir/$archive" -C "$dir/x" --strip-components=1
+        fi
+        mkdir -p "$HOME/.cargo/bin"
+        cp "$dir/x/$exe" "$HOME/.cargo/bin/$exe"
+        chmod +x "$HOME/.cargo/bin/$exe"
+        # the runner wants a native path in GITHUB_PATH
+        if command -v cygpath > /dev/null; then cygpath -w "$HOME/.cargo/bin" >> "$GITHUB_PATH"; else echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; fi
+        "$HOME/.cargo/bin/$exe" --version

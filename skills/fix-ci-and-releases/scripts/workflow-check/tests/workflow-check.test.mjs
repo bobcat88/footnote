@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { checkWorkflow } from '../workflow-check.mjs';
 
 const ids = (text) => checkWorkflow(text).map((f) => `${f.id}:${f.severity}`).sort();
@@ -60,4 +61,53 @@ test('pull_request_target alone is a warning', () => {
 
 test('expressions outside run: are not injection', () => {
   assert.deepEqual(ids(`on: push\npermissions: {}\njobs:\n  t:\n    if: \${{ github.event.head_commit.message != 'x' }}\n    steps:\n      - run: echo ok\n`), []);
+});
+
+test('release hardening (#300): top-level contents: write, curl | sh and tag interpolation fail', () => {
+  const text = `on: push
+permissions:
+  "contents": "write"
+jobs:
+  t:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: "curl --proto '=https' --tlsv1.2 -LsSf https://example.com/installer.sh | sh"
+      - run: \${{ matrix.install_dist.run }}
+      - run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y
+          dist host --tag=\${{ github.ref_name }}
+          gh release create "\${{ needs.plan.outputs.tag }}"
+          dist build \${{ needs.plan.outputs.tag-flag }}
+      - run: irm https://example.com/i.ps1 | iex
+`;
+  assert.deepEqual(ids(text), [
+    'W2-permissions:FAIL',
+    'W3-injection:FAIL', 'W3-injection:FAIL', 'W3-injection:FAIL',
+    'W6-unverified-install:FAIL', 'W6-unverified-install:FAIL', 'W6-unverified-install:FAIL', 'W6-unverified-install:FAIL',
+  ]);
+});
+
+test('release hardening (#300): read-only token, env-passed tag and a verified download are clean', () => {
+  assert.deepEqual(ids(`on: push
+permissions:
+  contents: read
+jobs:
+  host:
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          TAG: \${{ needs.plan.outputs.tag }}
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/x" https://example.com/x
+          echo "$WANT  $RUNNER_TEMP/x" | sha256sum -c -
+          gh release create "$TAG"
+`), []);
+});
+
+test('.github/workflows/release.yml has no FAIL findings (#300)', () => {
+  const file = new URL('../../../../../.github/workflows/release.yml', import.meta.url);
+  const fails = checkWorkflow(readFileSync(file, 'utf8'), 'release.yml').filter((f) => f.severity === 'FAIL');
+  assert.deepEqual(fails, []);
 });
