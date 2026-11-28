@@ -18,6 +18,7 @@ Include what you did, what you expected, what happened, and the version (`footno
 - A way to make the embedding encoder load a model that does not match its pinned manifest.
 - A way to recover a personal-scope memory through project startup, recall, a pointer, or a direct MCP chunk ID.
 - Resource exhaustion through a query, a document or a helper response that the documented bounds should have stopped.
+  The crawler scans nested templates without rescanning their contents and skips failed page processors.
 - Any way for `footnote_skill_edit` to write outside the agent skill layer, change a curated skill, or make a change to a skill's scripts served without the user's approval.
 - In the official Docker setup (`Dockerfile`, `compose.yaml`): any path-traversal bypass in `FOOTNOTE_PATH_MAP`, privilege escalation out of the non-root container (`UID 10001`, `--network none`, `--read-only`, read-only workspace mounts), or a mounted repository (its files or its `.git/config`) that makes Footnote start a program inside the container.
 
