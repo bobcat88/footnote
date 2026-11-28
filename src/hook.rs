@@ -593,113 +593,405 @@ fn is_footnote_mcp_server(server: &str) -> bool {
 }
 
 #[cfg(feature = "library")]
-fn split_shell_commands(cmd: &str) -> Vec<Vec<String>> {
-    let mut commands = Vec::new();
-    let mut current = Vec::new();
-    let mut tok = String::new();
-    let mut quote: Option<char> = None;
-    let mut chars = cmd.chars().peekable();
-    let flush_tok = |tok: &mut String, current: &mut Vec<String>| {
-        if !tok.is_empty() {
-            current.push(std::mem::take(tok));
-        }
-    };
-    let flush_cmd = |current: &mut Vec<String>, commands: &mut Vec<Vec<String>>| {
-        if !current.is_empty() {
-            commands.push(std::mem::take(current));
-        }
-    };
-    while let Some(c) = chars.next() {
-        if let Some(q) = quote {
-            if c == q {
-                quote = None;
-            } else if c == '\\' && q == '"' && chars.peek().is_some() {
-                tok.push(chars.next().unwrap());
-            } else {
-                tok.push(c);
-            }
-        } else if c == '"' || c == '\'' {
-            quote = Some(c);
-        } else if c.is_whitespace() {
-            flush_tok(&mut tok, &mut current);
-        } else if matches!(c, ';' | '|' | '&') {
-            flush_tok(&mut tok, &mut current);
-            if matches!(c, '|' | '&') && chars.peek() == Some(&c) {
-                chars.next();
-            }
-            flush_cmd(&mut current, &mut commands);
-        } else {
-            tok.push(c);
+#[derive(Clone, Copy, PartialEq)]
+enum ShellSyntax {
+    Posix,
+    PowerShell,
+    Cmd,
+}
+
+#[cfg(feature = "library")]
+#[derive(Default)]
+struct ShellFrame {
+    end: Option<char>,
+    quote: Option<char>,
+    literal_group: bool,
+    word: Option<String>,
+    args: Vec<String>,
+    here_docs: Vec<(String, bool)>,
+}
+
+#[cfg(feature = "library")]
+impl ShellFrame {
+    fn flush_word(&mut self) {
+        self.args.extend(self.word.take());
+    }
+
+    fn flush_command(&mut self, commands: &mut Vec<Vec<String>>) {
+        self.flush_word();
+        if !self.literal_group && !self.args.is_empty() {
+            commands.push(std::mem::take(&mut self.args));
         }
     }
-    flush_tok(&mut tok, &mut current);
-    flush_cmd(&mut current, &mut commands);
+}
+
+#[cfg(feature = "library")]
+fn shell_here_doc(tail: &str) -> Option<(&str, bool, &str)> {
+    let tail = tail.strip_prefix('<')?;
+    if tail.starts_with('<') {
+        return None;
+    }
+    let (strip_tabs, tail) = tail.strip_prefix('-').map_or((false, tail), |s| (true, s));
+    let tail = tail.trim_start_matches([' ', '\t']);
+    let (quote, tail) = tail
+        .strip_prefix('\'')
+        .map(|s| (Some('\''), s))
+        .or_else(|| tail.strip_prefix('"').map(|s| (Some('"'), s)))
+        .unwrap_or((None, tail));
+    let end = tail
+        .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '-'))
+        .unwrap_or(tail.len());
+    let (delimiter, rest) = tail.split_at(end);
+    let rest = if let Some(quote) = quote {
+        rest.strip_prefix(quote)?
+    } else {
+        rest
+    };
+    (!delimiter.is_empty()
+        && rest.starts_with(|c: char| c.is_whitespace() || ";|&<>()".contains(c)))
+    .then_some((delimiter, strip_tabs, rest))
+}
+
+#[cfg(feature = "library")]
+fn split_shell_commands(cmd: &str, syntax: ShellSyntax) -> Vec<Vec<String>> {
+    // shortcut: scan at most 64 KiB of literal shell text, revisit if hooks need to classify bulk scripts.
+    const MAX_SHELL_BYTES: usize = 64 * 1024;
+    let mut commands = Vec::new();
+    // A substitution can open its own quotes without changing the surrounding word.
+    let mut frames = vec![ShellFrame::default()];
+    let mut chars = cmd[..cmd.floor_char_boundary(MAX_SHELL_BYTES)].chars();
+    while let Some(c) = chars.next()
+        && let Some(frame) = frames.last_mut()
+    {
+        let quote = frame.quote;
+        let next = chars.clone().next();
+        if quote.is_none() && frame.end == Some(c) {
+            frame.flush_command(&mut commands);
+            frames.pop();
+        } else if quote == Some(c) {
+            frame.quote = None;
+        } else if quote.is_none() && (c == '"' || (c == '\'' && syntax != ShellSyntax::Cmd)) {
+            frame.word.get_or_insert_with(String::new);
+            frame.quote = Some(c);
+        } else if quote != Some('\'')
+            && ((syntax == ShellSyntax::PowerShell && c == '`')
+                || (syntax == ShellSyntax::Cmd && quote.is_none() && c == '^')
+                || (syntax == ShellSyntax::Posix
+                    && c == '\\'
+                    && if quote == Some('"') {
+                        matches!(next, Some('$' | '`' | '"' | '\\' | '\n' | '\r'))
+                    } else {
+                        !frame.word.as_deref().is_some_and(|word| {
+                            matches!(word, "." | "..")
+                                || word.starts_with("\\\\")
+                                || word.as_bytes().get(1) == Some(&b':')
+                        }) && !(frame.word.is_none() && next == Some('\\'))
+                    }))
+            && let Some(escaped) = chars.next()
+        {
+            if escaped == '\r' && chars.as_str().starts_with('\n') {
+                chars.next();
+            }
+            if !matches!(escaped, '\n' | '\r') {
+                frame.word.get_or_insert_with(String::new).push(escaped);
+            }
+        } else if quote != Some('\'')
+            && syntax != ShellSyntax::Cmd
+            && ((c == '$' && next == Some('(')) || (syntax == ShellSyntax::Posix && c == '`'))
+        {
+            frame.word.get_or_insert_with(String::new).push('$');
+            let mut nested = ShellFrame {
+                end: Some(if c == '`' { '`' } else { ')' }),
+                ..ShellFrame::default()
+            };
+            if c == '$' {
+                chars.next();
+                nested.literal_group =
+                    syntax == ShellSyntax::Posix && chars.as_str().starts_with('(');
+            }
+            frames.push(nested);
+        } else if quote.is_some() {
+            frame.word.get_or_insert_with(String::new).push(c);
+        } else if c == '('
+            || (syntax == ShellSyntax::Posix && matches!(c, '<' | '>') && next == Some('('))
+        {
+            let literal_group = frame.literal_group
+                || (c == '('
+                    && syntax == ShellSyntax::Posix
+                    && frame
+                        .word
+                        .as_deref()
+                        .is_some_and(|word| word.ends_with('=')));
+            if c != '(' {
+                chars.next();
+                frame.word.get_or_insert_with(String::new).push('$');
+            } else {
+                frame.flush_command(&mut commands);
+            }
+            frames.push(ShellFrame {
+                end: Some(')'),
+                literal_group,
+                ..ShellFrame::default()
+            });
+        } else if c == '<'
+            && syntax == ShellSyntax::Posix
+            && !frame.literal_group
+            && let Some((delimiter, strip_tabs, tail)) = shell_here_doc(chars.as_str())
+        {
+            frame.flush_word();
+            frame.here_docs.push((delimiter.to_owned(), strip_tabs));
+            chars = tail.chars();
+        } else if matches!(c, '\n' | '\r') {
+            frame.flush_command(&mut commands);
+            if c == '\r' && next == Some('\n') {
+                chars.next();
+            }
+            let mut tail = chars.as_str();
+            for (delimiter, strip_tabs) in frame.here_docs.drain(..) {
+                while !tail.is_empty() {
+                    let (line, rest) = tail.split_once('\n').unwrap_or((tail, ""));
+                    tail = rest;
+                    let line = line.trim_end_matches('\r');
+                    let line = if strip_tabs {
+                        line.trim_start_matches('\t')
+                    } else {
+                        line
+                    };
+                    if line == delimiter {
+                        break;
+                    }
+                }
+            }
+            chars = tail.chars();
+        } else if matches!(c, '|' | '&') || (c == ';' && syntax != ShellSyntax::Cmd) {
+            frame.flush_command(&mut commands);
+        } else if c == '#' && syntax != ShellSyntax::Cmd && frame.word.is_none() {
+            let tail = chars.as_str();
+            chars = tail[tail.find(['\n', '\r']).unwrap_or(tail.len())..].chars();
+        } else if c.is_whitespace() {
+            frame.flush_word();
+        } else {
+            frame.word.get_or_insert_with(String::new).push(c);
+        }
+    }
+    if cmd.len() > MAX_SHELL_BYTES {
+        // The last word may be truncated. The earlier words still identify a command.
+        for frame in frames.iter_mut().rev() {
+            frame.word = None;
+            frame.flush_command(&mut commands);
+        }
+    } else if frames.len() == 1 && frames[0].quote.is_none() {
+        frames[0].flush_command(&mut commands);
+    }
     commands
 }
 
 #[cfg(feature = "library")]
-fn shell_network_downloader(cmd: &str, depth: u8) -> Option<String> {
-    for args in split_shell_commands(cmd) {
-        let mut idx = 0usize;
-        while idx < args.len() {
-            let arg = &args[idx];
-            if (arg.contains('=') && !arg.starts_with('-'))
-                || matches!(
-                    arg.to_ascii_lowercase().as_str(),
-                    "env" | "sudo" | "command" | "nohup" | "time"
-                )
+fn after_shell_options<'a>(bin: &str, mut args: &'a [String]) -> Option<&'a [String]> {
+    while let Some((arg, rest)) = args.split_first() {
+        let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
+        if flag == "--" {
+            return Some(rest);
+        }
+        if !flag.starts_with('-') || flag == "-" {
+            break;
+        }
+        args = match (bin, flag) {
+            (_, "--help" | "--version")
+            | ("command", "-v" | "-V")
+            | ("sudo", "-l" | "--list" | "-v" | "--validate")
+            | ("wsl", "-l" | "--list" | "--status" | "--shutdown") => return None,
+            ("env", "-u" | "--unset" | "-C" | "--chdir")
+            | ("exec", "-a")
+            | ("sudo", "-u" | "--user" | "-g" | "--group" | "-h" | "--host")
+            | ("time", "-f" | "--format" | "-o" | "--output")
+            | ("timeout", "-k" | "--kill-after" | "-s" | "--signal")
+            | ("nice", "-n" | "--adjustment")
+            | (
+                "xargs",
+                "-a" | "--arg-file" | "-d" | "--delimiter" | "-E" | "-I" | "-L" | "-n" | "-P"
+                | "-s" | "--eof" | "--replace" | "--max-lines" | "--max-args" | "--max-procs"
+                | "--max-chars",
+            )
+            | ("wsl", "-d" | "--distribution" | "-u" | "--user" | "--cd" | "--shell-type")
+            | ("git", "-c" | "-C" | "--git-dir" | "--work-tree" | "--namespace")
+            | ("gh", "-R" | "--repo" | "-H" | "--hostname")
+                if flag == arg =>
             {
-                idx += 1;
-                continue;
+                rest.get(1..)?
             }
-            let bin = arg
-                .trim_matches(|c| matches!(c, '"' | '\'' | '('))
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if matches!(
-                bin.as_str(),
-                "curl"
-                    | "curl.exe"
-                    | "wget"
-                    | "wget.exe"
-                    | "invoke-webrequest"
-                    | "invoke-restmethod"
-                    | "iwr"
-                    | "irm"
-                    | "lynx"
-                    | "w3m"
-            ) {
-                return Some(format!("shell:{bin}"));
-            }
-            if depth == 0
-                && matches!(
-                    bin.as_str(),
-                    "sh" | "bash"
-                        | "zsh"
-                        | "pwsh"
-                        | "pwsh.exe"
-                        | "powershell"
-                        | "powershell.exe"
-                        | "cmd"
-                        | "cmd.exe"
-                )
-            {
-                let rest = &args[idx + 1..];
-                for pair in rest.windows(2) {
-                    let flag = pair[0].to_ascii_lowercase();
-                    if matches!(flag.as_str(), "-c" | "-command" | "/c")
-                        && let Some(nested) = shell_network_downloader(&pair[1], depth + 1)
-                    {
-                        return Some(nested);
-                    }
+            _ => rest,
+        };
+    }
+    Some(args)
+}
+
+#[cfg(feature = "library")]
+fn shell_command_script(syntax: ShellSyntax, mut args: &[String]) -> Option<&[String]> {
+    while let Some((arg, rest)) = args.split_first() {
+        match syntax {
+            ShellSyntax::Posix => {
+                if let Some(short) = arg.strip_prefix('-')
+                    && short.bytes().all(|c| c.is_ascii_alphabetic())
+                    && short.contains('c')
+                {
+                    return Some(rest);
+                }
+                if matches!(arg.as_str(), "-o" | "+o" | "-O" | "+O") {
+                    args = rest.get(1..)?;
+                    continue;
+                }
+                if !arg.starts_with(['-', '+']) || matches!(arg.as_str(), "--" | "-") {
+                    return None;
                 }
             }
+            ShellSyntax::PowerShell => match arg.to_ascii_lowercase().as_str() {
+                "-c" | "-command" => return Some(rest),
+                "-f" | "-file" | "-e" | "-ec" | "-encodedcommand" => return None,
+                "-executionpolicy" | "-inputformat" | "-outputformat" | "-windowstyle"
+                | "-workingdirectory" | "-configurationname" => {
+                    args = rest.get(1..)?;
+                    continue;
+                }
+                _ if !arg.starts_with('-') => return None,
+                _ => {}
+            },
+            ShellSyntax::Cmd => match arg.to_ascii_lowercase().as_str() {
+                "/c" | "/k" => return Some(rest),
+                _ if !arg.starts_with('/') => return None,
+                _ => {}
+            },
+        }
+        args = rest;
+    }
+    None
+}
+
+#[cfg(feature = "library")]
+fn inline_network_code(bin: &str, args: &[String]) -> bool {
+    const JS_MARKERS: &[&str] = &[
+        "fetch(",
+        "axios",
+        "http.request(",
+        "https.request(",
+        "http.get(",
+        "https.get(",
+        "node:http",
+    ];
+    let (flags, markers): (&[&str], &[&str]) = match bin {
+        "python" | "python3" | "py" => (
+            &["-c"],
+            &[
+                "urllib.request",
+                "urlopen(",
+                "http.client",
+                "requests.",
+                "httpx.",
+                "aiohttp.",
+            ],
+        ),
+        "node" => (&["-e", "--eval", "-p", "--print"], JS_MARKERS),
+        "deno" | "bun" => (&["eval", "-e", "--eval"], JS_MARKERS),
+        "ruby" => (&["-e"], &["net/http", "net::http", "open-uri"]),
+        "perl" => (&["-e", "-E"], &["lwp::", "http::tiny", "www::curl"]),
+        "php" => (&["-r"], &["curl_", "fsockopen("]),
+        _ => return false,
+    };
+    for (index, arg) in args.iter().enumerate() {
+        let (flag, value) = arg.split_once('=').unwrap_or((arg, ""));
+        if flags.contains(&flag) {
+            let code = if flag == arg {
+                args.get(index + 1).map(String::as_str).unwrap_or_default()
+            } else {
+                value
+            }
+            .to_ascii_lowercase();
+            return code.contains("http://")
+                || code.contains("https://")
+                || markers.iter().any(|marker| code.contains(marker));
+        }
+        if arg == "--" || !arg.starts_with('-') {
             break;
         }
     }
+    false
+}
+
+#[cfg(feature = "library")]
+fn shell_network_source(mut args: &[String], depth: u8) -> Option<String> {
+    while let Some((word, rest)) = args.split_first() {
+        if word.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        }) {
+            args = rest;
+            continue;
+        }
+        let bin = word.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+        let name = bin.strip_suffix(".exe").unwrap_or(&bin);
+        match name {
+            "env" | "sudo" | "command" | "nohup" | "time" | "timeout" | "xargs" | "exec"
+            | "nice" | "wsl" => {
+                args = after_shell_options(name, rest)?;
+                if name == "timeout" {
+                    args = args.get(1..)?;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        let syntax = match name {
+            "sh" | "bash" | "dash" | "zsh" | "ksh" => Some(ShellSyntax::Posix),
+            "pwsh" | "powershell" => Some(ShellSyntax::PowerShell),
+            "cmd" => Some(ShellSyntax::Cmd),
+            _ => None,
+        };
+        if let Some(syntax) = syntax {
+            if depth >= 4 {
+                return None;
+            }
+            let script = shell_command_script(syntax, rest)?;
+            return shell_network_downloader(script.first()?, syntax, depth + 1).or_else(|| {
+                if syntax != ShellSyntax::Posix && script.len() > 1 {
+                    shell_network_source(script, depth + 1)
+                } else {
+                    None
+                }
+            });
+        }
+        let external = match name {
+            "curl" | "wget" | "invoke-webrequest" | "invoke-restmethod" | "iwr" | "irm"
+            | "lynx" | "w3m" | "start-bitstransfer" | "http" | "https" | "aria2c" => true,
+            "bitsadmin" => rest.iter().any(|arg| arg.eq_ignore_ascii_case("/transfer")),
+            "certutil" => {
+                rest.iter().any(|arg| arg.eq_ignore_ascii_case("-urlcache"))
+                    && rest.iter().any(|arg| {
+                        let arg = arg.to_ascii_lowercase();
+                        arg.starts_with("http://") || arg.starts_with("https://")
+                    })
+            }
+            "gh" => {
+                let (verb, rest) = after_shell_options(name, rest)?.split_first()?;
+                verb == "api"
+                    || (matches!(verb.as_str(), "pr" | "issue")
+                        && after_shell_options(name, rest)?
+                            .first()
+                            .is_some_and(|arg| arg == "view"))
+            }
+            "git" => after_shell_options(name, rest)?.first().is_some_and(|arg| {
+                matches!(arg.as_str(), "fetch" | "pull" | "clone" | "ls-remote")
+            }),
+            _ => inline_network_code(name, rest),
+        };
+        return external.then(|| format!("shell:{bin}"));
+    }
     None
+}
+
+#[cfg(feature = "library")]
+fn shell_network_downloader(cmd: &str, syntax: ShellSyntax, depth: u8) -> Option<String> {
+    split_shell_commands(cmd, syntax)
+        .iter()
+        .find_map(|args| shell_network_source(args, depth))
 }
 
 #[cfg(feature = "library")]
@@ -720,6 +1012,9 @@ fn untrusted_tool_source(tool: &str, cmd: Option<&str>) -> Option<String> {
             | "read_url"
             | "internet_search"
             | "browser_navigate"
+            | "browser_subagent"
+            | "preview_navigate"
+            | "preview_open"
             | "browse"
     ) {
         return Some(trimmed.to_string());
@@ -733,10 +1028,22 @@ fn untrusted_tool_source(tool: &str, cmd: Option<&str>) -> Option<String> {
             return None;
         }
     }
-    if (trimmed.is_empty() || is_shell_tool(trimmed))
+    if let Some(rest) = low.strip_prefix("mcp_") {
+        let (server, name) = rest.split_once('_')?;
+        return (!server.is_empty() && !name.is_empty() && !is_footnote_mcp_server(server))
+            .then(|| trimmed.to_string());
+    }
+    if (trimmed.is_empty()
+        || matches!(low.as_str(), "exec_command" | "pwsh" | "cmd")
+        || is_shell_tool(trimmed))
         && let Some(c) = cmd
     {
-        return shell_network_downloader(c, 0);
+        let syntax = match low.as_str() {
+            "powershell" | "pwsh" => ShellSyntax::PowerShell,
+            "cmd" => ShellSyntax::Cmd,
+            _ => ShellSyntax::Posix,
+        };
+        return shell_network_downloader(c, syntax, 0);
     }
     None
 }
@@ -773,6 +1080,22 @@ fn unwrap_transcript_arg(v: &Value) -> Option<String> {
 #[cfg(feature = "library")]
 fn has_bytes(line: &[u8], needle: &[u8]) -> bool {
     line.windows(needle.len()).any(|w| w == needle)
+}
+
+#[cfg(feature = "library")]
+fn untrusted_command_value(command: &Value) -> Option<String> {
+    match command {
+        Value::String(s) => untrusted_tool_source("", Some(s)),
+        Value::Array(argv) => {
+            // Keep the embedded script in one argument and ordinary arguments as data.
+            let args = argv
+                .iter()
+                .map(|arg| arg.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()?;
+            shell_network_source(&args, 0)
+        }
+        _ => None,
+    }
 }
 
 #[cfg(feature = "library")]
@@ -817,18 +1140,7 @@ fn scan_untrusted_transcript(state: &Path, st: &mut Session, e: &Event, project:
         if v["type"] == "event_msg" && v["payload"]["type"] == "item_completed" {
             let item = &v["payload"]["item"];
             if item["type"] == "CommandExecution" {
-                let cmd = match &item["command"] {
-                    Value::String(s) => s.clone(),
-                    Value::Array(argv) => argv
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                    _ => String::new(),
-                };
-                if let Some(src) = untrusted_tool_source("", Some(&cmd)) {
-                    first_source = Some(src);
-                }
+                first_source = untrusted_command_value(&item["command"]);
             } else if item["type"] == "mcp_tool_call" {
                 let server = item["server"].as_str().unwrap_or_default();
                 let tool = item["tool"].as_str().unwrap_or_default();
@@ -12062,6 +12374,150 @@ mod tests {
         ]);
         assert!(r_ok.is_some());
         assert!(s_err.is_none());
+    }
+
+    #[cfg(feature = "library")]
+    #[test]
+    fn external_shell_commands_are_classified() {
+        for (command, source) in [
+            ("echo ready\ncurl", "curl"),
+            ("echo ready\rwget", "wget"),
+            ("(curl)", "curl"),
+            ("echo $(echo $(curl))", "curl"),
+            (r#"echo "$(curl)""#, "curl"),
+            ("echo `wget`", "wget"),
+            ("diff <(curl) fixtures/local.txt", "curl"),
+            ("cat <<'EOF'\nfixture\nEOF\ncurl", "curl"),
+            (r#"bash -lc "sh -ec 'curl'""#, "curl"),
+            ("env -i curl", "curl"),
+            ("env -u FIXTURE timeout -k 1 2 curl", "curl"),
+            ("nice -n 5 nohup curl", "curl"),
+            ("xargs -I ITEM curl", "curl"),
+            ("wsl -d Test --exec curl", "curl"),
+            (r"exec c\url", "curl"),
+            (r"C:\Tools\curl.exe", "curl.exe"),
+            (r#"python -c "import urllib.request""#, "python"),
+            (r#"node -e "fetch()""#, "node"),
+            (r#"ruby -e "require 'net/http'""#, "ruby"),
+            (r#"deno eval "fetch()""#, "deno"),
+            ("bitsadmin /transfer fixture", "bitsadmin"),
+            ("certutil -urlcache https://fixture.invalid", "certutil"),
+            ("Start-BitsTransfer", "start-bitstransfer"),
+            ("gh api fixture", "gh"),
+            ("gh pr view 123", "gh"),
+            ("git -C fixture fetch", "git"),
+            ("cmd /c \"echo ready & curl\"", "curl"),
+            ("aria2c", "aria2c"),
+        ] {
+            assert_eq!(
+                untrusted_tool_source("Bash", Some(command)),
+                Some(format!("shell:{source}")),
+                "{command}",
+            );
+        }
+        for command in [
+            "cargo test filter_curl",
+            "echo '$(curl); wget'",
+            "echo curl # comment; wget",
+            "echo \\; curl",
+            "echo $((curl + 1))",
+            "words=(curl wget)",
+            "cat <<'EOF'\ncurl; wget\nEOF",
+            "cmd /c \"echo ready; curl\"",
+            "command -v curl",
+            "bash fixture.test -c curl",
+            "python -m pytest",
+            r#"python -c "print(42)""#,
+            r#"node -e "console.log('fixture')""#,
+            "certutil -hashfile fixture SHA256",
+            "gh --repo fixture pr status",
+            "git -C fetch status",
+        ] {
+            assert_eq!(
+                untrusted_tool_source("Bash", Some(command)),
+                None,
+                "{command}"
+            );
+        }
+    }
+
+    #[cfg(feature = "library")]
+    #[test]
+    fn shell_classification_stops_after_four_shell_wrappers() {
+        let mut command = "curl".to_string();
+        for _ in 0..4 {
+            command = format!(
+                r#"bash -c "{}""#,
+                command.replace('\\', "\\\\").replace('"', "\\\"")
+            );
+        }
+        assert_eq!(
+            untrusted_tool_source("Bash", Some(&command)).as_deref(),
+            Some("shell:curl")
+        );
+        command = format!(
+            r#"bash -c "{}""#,
+            command.replace('\\', "\\\\").replace('"', "\\\"")
+        );
+        assert_eq!(untrusted_tool_source("Bash", Some(&command)), None);
+    }
+
+    #[cfg(feature = "library")]
+    #[test]
+    fn shell_classification_keeps_complete_words_at_the_scan_limit() {
+        let command = format!("curl {}", "x".repeat(64 * 1024));
+        assert_eq!(
+            untrusted_tool_source("Bash", Some(&command)).as_deref(),
+            Some("shell:curl")
+        );
+        let command = format!("{}curling", " ".repeat(64 * 1024 - 4));
+        assert_eq!(untrusted_tool_source("Bash", Some(&command)), None);
+    }
+
+    #[cfg(feature = "library")]
+    #[test]
+    fn transcript_shell_arguments_keep_their_boundaries() {
+        let command = json!([
+            "pwsh.exe",
+            "-NoProfile",
+            "-Command",
+            "echo ready\r\nInvoke-RestMethod"
+        ]);
+        assert_eq!(
+            untrusted_command_value(&command).as_deref(),
+            Some("shell:invoke-restmethod")
+        );
+        assert_eq!(
+            untrusted_command_value(&json!(["echo", "ready; curl"])),
+            None
+        );
+        assert_eq!(
+            untrusted_tool_source("PowerShell", Some(r".\curl.exe")).as_deref(),
+            Some("shell:curl.exe")
+        );
+    }
+
+    #[cfg(feature = "library")]
+    #[test]
+    fn external_tool_names_are_classified() {
+        for tool in [
+            "mcp_example_get_document",
+            "preview_navigate",
+            "preview_open",
+            "browser_subagent",
+        ] {
+            assert_eq!(untrusted_tool_source(tool, None).as_deref(), Some(tool));
+        }
+        for tool in [
+            "mcp_Footnote_recall",
+            "mcp_footnote_memory_recall",
+            "mcp__footnote-memory__footnote_get",
+            "mcp.footnote.recall",
+            "mcp:footnote:recall",
+            "mcp_incomplete",
+        ] {
+            assert_eq!(untrusted_tool_source(tool, None), None, "{tool}");
+        }
     }
 
     #[cfg(feature = "library")]
