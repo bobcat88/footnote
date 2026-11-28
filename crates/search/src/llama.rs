@@ -61,6 +61,28 @@ pub(crate) fn validate_tuning(tuning: Tuning) -> Result<()> {
     Ok(())
 }
 
+/// The context parameters of one tuning, each converted with a check: an `as` cast would wrap a large count into a small or
+/// negative one, and a zero context would silently become `None`.
+struct CtxSizes {
+    threads: i32,
+    n_ctx: NonZeroU32,
+    seqs: u32,
+    budget: u32,
+}
+
+fn context_sizes(tuning: Tuning) -> Result<CtxSizes> {
+    let seqs = u32::try_from(tuning.seqs).context("sequences per decode")?;
+    Ok(CtxSizes {
+        threads: i32::try_from(tuning.threads).context("thread count")?,
+        n_ctx: CTX
+            .checked_mul(seqs)
+            .and_then(NonZeroU32::new)
+            .context("context size")?,
+        seqs,
+        budget: u32::try_from(token_budget(tuning.seqs)).context("token budget")?,
+    })
+}
+
 /// Partition token lengths into contiguous decode groups bounded by `seqs` and `budget`.
 ///
 /// Every group takes at least one item so a single text up to `CTX` tokens always makes progress.
@@ -101,10 +123,10 @@ impl Default for Tuning {
 /// freed after the context in `Drop`. A resident daemon drops encoders after `idle_seconds` unused (#515); the model was leaked
 /// before, which kept its weights (about 200 MB for Jina v5 nano) resident for the life of the process (#517).
 pub struct Gguf {
-    /// Borrows `*model`; dropped first.
+    /// Borrows `*model`; dropped first, in `Gguf::drop`.
     ctx: ManuallyDrop<LlamaContext<'static>>,
-    /// From `Box::into_raw` in `load`, freed once in `Drop`.
-    model: NonNull<LlamaModel>,
+    /// Frees the model when the field drops, after `Gguf::drop` has dropped the context.
+    model: ModelGuard,
     max_len: usize,
     /// Texts per decode, and the tokens one decode may hold (`n_ubatch`).
     seqs: usize,
@@ -115,14 +137,28 @@ pub struct Gguf {
 // SAFETY: `LlamaModel` is Send and Sync and `LlamaContext` is Send (llama-cpp-2); the model pointer is owned by this value alone.
 unsafe impl Send for Gguf {}
 
+/// Owns a model that was moved to the heap so a context can borrow it for `'static`. Freeing lives in `Drop`, so every exit from
+/// `load` (an error, a panic) releases the weights without a hand-written cleanup on each path.
+struct ModelGuard(NonNull<LlamaModel>);
+
+impl ModelGuard {
+    fn new(model: LlamaModel) -> Self {
+        Self(NonNull::from(Box::leak(Box::new(model))))
+    }
+}
+
+impl Drop for ModelGuard {
+    fn drop(&mut self) {
+        // SAFETY: the pointer came from `Box::leak` in `new` and is freed only here; the context that borrowed it is dropped
+        // first by `Gguf::drop`, or was never made.
+        drop(unsafe { Box::from_raw(self.0.as_ptr()) });
+    }
+}
+
 impl Drop for Gguf {
     fn drop(&mut self) {
-        // SAFETY: the context is the model's only borrower and goes first; the pointer came from `Box::into_raw` and is freed
-        // only here.
-        unsafe {
-            ManuallyDrop::drop(&mut self.ctx);
-            drop(Box::from_raw(self.model.as_ptr()));
-        }
+        // SAFETY: the context is the model's only borrower and is dropped once, here, before the `model` field's guard frees it.
+        unsafe { ManuallyDrop::drop(&mut self.ctx) };
     }
 }
 
@@ -425,46 +461,32 @@ impl Gguf {
             bail!("unsupported max_length for a GGUF model");
         }
         let b = backend()?;
-        let owned = Box::new(
+        let guard = ModelGuard::new(
             LlamaModel::load_from_file(b, path, &model_params(place)?)
                 .map_err(|e| anyhow!("load GGUF model: {e}"))?,
         );
-        let ptr = NonNull::from(Box::leak(owned));
-        // SAFETY: the model lives until `Gguf::drop`, which frees the context first; on an error below it is freed here.
-        let model: &'static LlamaModel = unsafe { ptr.as_ref() };
-        let free = || {
-            // SAFETY: nothing borrows the model yet (no context was made); the pointer came from `Box::leak` above.
-            drop(unsafe { Box::from_raw(ptr.as_ptr()) });
-        };
-        let threads = tuning.threads as i32;
+        // SAFETY: the model lives until the guard drops, which `Gguf` orders after its context; on an early return or a panic
+        // below the guard frees it here, and nothing else borrows it by then.
+        let model: &'static LlamaModel = unsafe { guard.0.as_ref() };
+        let sizes = context_sizes(tuning)?;
         // An encoder decode needs every token of the batch in one micro-batch, so the micro-batch bounds the tokens per decode.
         let budget = token_budget(tuning.seqs);
         let params = LlamaContextParams::default()
-            .with_n_ctx(NonZeroU32::new(CTX * tuning.seqs as u32))
-            .with_n_seq_max(tuning.seqs as u32)
-            .with_n_batch(budget as u32)
-            .with_n_ubatch(budget as u32)
-            .with_n_threads(threads)
-            .with_n_threads_batch(threads)
+            .with_n_ctx(Some(sizes.n_ctx))
+            .with_n_seq_max(sizes.seqs)
+            .with_n_batch(sizes.budget)
+            .with_n_ubatch(sizes.budget)
+            .with_n_threads(sizes.threads)
+            .with_n_threads_batch(sizes.threads)
             .with_embeddings(true)
             .with_pooling_type(pooling);
-        let dimension = match usize::try_from(model.n_embd_out()) {
-            Ok(d) => d,
-            Err(e) => {
-                free();
-                return Err(e).context("embedding width");
-            }
-        };
-        let ctx = match model.new_context(b, params) {
-            Ok(ctx) => ctx,
-            Err(e) => {
-                free();
-                bail!("llama.cpp context: {e}");
-            }
-        };
+        let dimension = usize::try_from(model.n_embd_out()).context("embedding width")?;
+        let ctx = model
+            .new_context(b, params)
+            .map_err(|e| anyhow!("llama.cpp context: {e}"))?;
         Ok(Self {
             ctx: ManuallyDrop::new(ctx),
-            model: ptr,
+            model: guard,
             max_len,
             seqs: tuning.seqs,
             budget,
@@ -474,7 +496,7 @@ impl Gguf {
 
     fn model(&self) -> &LlamaModel {
         // SAFETY: owned by `self` and freed only in `drop`.
-        unsafe { self.model.as_ref() }
+        unsafe { self.model.0.as_ref() }
     }
 
     /// One unit vector per text (`text` already carries its prefix) and whether it was cut at `max_length`.
@@ -487,12 +509,17 @@ impl Gguf {
     fn tokens(&self, text: &str) -> Result<(Vec<llama_cpp_2::token::LlamaToken>, bool)> {
         let vocab = self.model().vocab();
         let mut cut = false;
-        let mut text = text.as_bytes().to_vec();
+        // Borrowed unless the text is cut: nearly every query and short chunk is tokenized without a copy.
+        let mut text = std::borrow::Cow::Borrowed(text.as_bytes());
         if text.len() >= self.max_len - 4 {
             // every token covers at least one byte, so a shorter text always fits
             let plain = vocab.tokenize(&text, false, false);
             if plain.len() > self.max_len - 4 {
-                text = vocab.detokenize(&plain[..self.max_len - 4], false, false);
+                text = std::borrow::Cow::Owned(vocab.detokenize(
+                    &plain[..self.max_len - 4],
+                    false,
+                    false,
+                ));
                 cut = true;
             }
         }
@@ -526,7 +553,7 @@ impl Gguf {
         let mut batch = LlamaBatch::new(total, 1);
         for (i, (tokens, _)) in group.iter().enumerate() {
             batch
-                .add_sequence(tokens, i as i32, true)
+                .add_sequence(tokens, i32::try_from(i)?, true)
                 .map_err(|e| anyhow!("{e}"))?;
         }
         self.ctx.clear_kv_cache();
@@ -540,7 +567,7 @@ impl Gguf {
         for (i, (_, cut)) in group.iter().enumerate() {
             let v = self
                 .ctx
-                .embeddings_seq_ith(i as i32)
+                .embeddings_seq_ith(i32::try_from(i)?)
                 .map_err(|_| anyhow!("no pooled embedding"))?;
             if v.len() != self.dimension {
                 bail!("invalid embedding output");
@@ -635,6 +662,35 @@ mod tests {
         );
         validate_tuning(GPU_TUNING).unwrap();
         assert_eq!(token_budget(GPU_TUNING.seqs), CTX as usize);
+    }
+
+    #[test]
+    fn context_sizes_are_checked_not_truncated() {
+        let ok = context_sizes(Tuning {
+            threads: 4,
+            seqs: MAX_SEQS,
+        })
+        .unwrap();
+        assert_eq!(ok.threads, 4);
+        assert_eq!(ok.n_ctx.get(), CTX * MAX_SEQS as u32);
+        assert_eq!(ok.seqs, MAX_SEQS as u32);
+        assert_eq!(ok.budget as usize, token_budget(MAX_SEQS));
+        // `as i32` used to turn this into a negative thread count.
+        assert!(
+            context_sizes(Tuning {
+                threads: i32::MAX as usize + 1,
+                seqs: 1
+            })
+            .is_err()
+        );
+        // `as u32` used to wrap this to a small context, and a zero product became `None` instead of an error.
+        assert!(
+            context_sizes(Tuning {
+                threads: 1,
+                seqs: u32::MAX as usize + 1
+            })
+            .is_err()
+        );
     }
 
     #[test]

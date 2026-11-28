@@ -175,7 +175,7 @@ fn encode_with_identity(
             }
         }
     }
-    Ok(merged.expect("texts is not empty"))
+    merged.context("embedding batch produced no vectors")
 }
 fn encode(model: &Path, texts: &[String], kind: &str) -> Result<Encoded> {
     if texts.is_empty() {
@@ -426,6 +426,29 @@ struct Matrix {
 }
 type ConnStateKey = (u32, i64, u64);
 const MAX_CONN_CHECKS: usize = 8;
+/// Resident vector matrices kept at once (about 10 to 40 MB each at `SCAN_LIMIT`): a daemon serving many projects and libraries
+/// holds the most recently used ones and reloads an evicted one from SQLite on its next search.
+const MAX_MATRICES: usize = 8;
+/// Remembered clean `(database, model)` pairs: a few bytes each, bounded so the map cannot grow with every database ever opened.
+const MAX_CLEAN_ENTRIES: usize = 64;
+static CACHE_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// A monotonic use stamp for least-recently-used eviction.
+fn next_tick() -> u64 {
+    CACHE_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+/// Make room for one new entry: drop the least recently used (smallest stamp) until fewer than `cap` remain.
+fn evict_lru<V>(map: &mut HashMap<MatrixKey, V>, cap: usize, stamp: impl Fn(&V) -> u64) {
+    while map.len() >= cap {
+        let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, v)| stamp(v))
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        map.remove(&oldest);
+    }
+}
 static NEXT_CONN_TOKEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
 /// Per-connection token (`PRAGMA analysis_limit`), `PRAGMA data_version`, and `total_changes()` so
@@ -451,6 +474,7 @@ fn record_conn_check(checks: &mut Vec<ConnStateKey>, check: ConnStateKey) {
 }
 
 struct MatrixEntry {
+    used: u64,
     fingerprint: (i64, i64),
     conn_checks: Vec<ConnStateKey>,
     matrix: Arc<Matrix>,
@@ -470,9 +494,10 @@ fn matrix(c: &Connection, identity: &str) -> Result<Arc<Matrix>> {
         if let Some(entry) = cache
             .lock()
             .map_err(|_| anyhow::anyhow!("vector cache poisoned"))?
-            .get(&key)
+            .get_mut(&key)
             && entry.conn_checks.contains(&check)
         {
+            entry.used = next_tick();
             return Ok(entry.matrix.clone());
         }
         Some(check)
@@ -490,6 +515,7 @@ fn matrix(c: &Connection, identity: &str) -> Result<Arc<Matrix>> {
         && entry.fingerprint == fingerprint
     {
         record_conn_check(&mut entry.conn_checks, check);
+        entry.used = next_tick();
         return Ok(entry.matrix.clone());
     }
     let mut m = Matrix {
@@ -520,17 +546,21 @@ fn matrix(c: &Connection, identity: &str) -> Result<Arc<Matrix>> {
     let m = Arc::new(m);
     if !key.0.is_empty() {
         let check = conn_state_key(c)?;
-        cache
+        let mut cache = cache
             .lock()
-            .map_err(|_| anyhow::anyhow!("vector cache poisoned"))?
-            .insert(
-                key,
-                MatrixEntry {
-                    fingerprint,
-                    conn_checks: vec![check],
-                    matrix: m.clone(),
-                },
-            );
+            .map_err(|_| anyhow::anyhow!("vector cache poisoned"))?;
+        if !cache.contains_key(&key) {
+            evict_lru(&mut cache, MAX_MATRICES, |e| e.used);
+        }
+        cache.insert(
+            key,
+            MatrixEntry {
+                used: next_tick(),
+                fingerprint,
+                conn_checks: vec![check],
+                matrix: m.clone(),
+            },
+        );
     }
     Ok(m)
 }
@@ -766,10 +796,9 @@ fn query_vectors(recipes: &[(PathBuf, String, String)], q: &str) -> Result<Vec<V
             out[idx] = Some(vec);
         }
     }
-    Ok(out
-        .into_iter()
-        .map(|v| v.expect("every recipe resolved"))
-        .collect())
+    out.into_iter()
+        .map(|v| v.context("a query recipe was left unresolved"))
+        .collect()
 }
 
 // ------------------------------------------------------------------ entries
@@ -830,8 +859,9 @@ struct RebuildFingerprint {
     max_emb_record_id: i64,
 }
 
-static NEEDS_REBUILD_CLEAN: OnceLock<Mutex<HashMap<MatrixKey, Vec<ConnStateKey>>>> =
-    OnceLock::new();
+/// Per `(database, model)`: when it was last used, and the connection states known clean.
+type CleanEntry = (u64, Vec<ConnStateKey>);
+static NEEDS_REBUILD_CLEAN: OnceLock<Mutex<HashMap<MatrixKey, CleanEntry>>> = OnceLock::new();
 
 const EMBEDDING_STATE_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS embedding_state(
@@ -996,16 +1026,21 @@ fn save_clean_embedding_state(tx: &Connection, identity: &str, helper: &str) -> 
     Ok(())
 }
 
-fn mark_dirty_embedding_state(c: &Connection, identity: &str) {
+/// Count one more un-rebuilt change for `identity`, failing closed: the clean fast path is dropped first, and a write that does
+/// not land (busy database, I/O error) is an error the caller returns, never a silent `dirty=0` over mutated vectors.
+fn mark_dirty_embedding_state(c: &Connection, db_path: &str, identity: &str) -> Result<()> {
+    invalidate_needs_rebuild_clean(db_path, identity);
     if has_embedding_state_table(c) {
-        let _ = write_tx(c, |tx| {
+        write_tx(c, |tx| {
             tx.execute(
                 "UPDATE embedding_state SET dirty=dirty+1 WHERE model=?1",
                 [identity],
             )?;
             Ok(())
-        });
+        })
+        .context("mark embedding state dirty")?;
     }
+    Ok(())
 }
 
 fn record_needs_rebuild_clean(c: &Connection, db_path: &str, identity: &str) {
@@ -1015,10 +1050,13 @@ fn record_needs_rebuild_clean(c: &Connection, db_path: &str, identity: &str) {
     if let Ok(check) = conn_state_key(c)
         && let Ok(mut map) = NEEDS_REBUILD_CLEAN.get_or_init(Default::default).lock()
     {
-        let entry = map
-            .entry((db_path.to_string(), identity.to_string()))
-            .or_default();
-        record_conn_check(entry, check);
+        let key = (db_path.to_string(), identity.to_string());
+        if !map.contains_key(&key) {
+            evict_lru(&mut map, MAX_CLEAN_ENTRIES, |e| e.0);
+        }
+        let entry = map.entry(key).or_default();
+        entry.0 = next_tick();
+        record_conn_check(&mut entry.1, check);
     }
 }
 
@@ -1093,8 +1131,11 @@ pub fn needs_rebuild(c: &Connection, models: &[PathBuf]) -> Result<bool> {
             && map
                 .lock()
                 .map_err(|_| anyhow::anyhow!("needs_rebuild cache poisoned"))?
-                .get(&(db_path.to_string(), identity.clone()))
-                .is_some_and(|checks| checks.contains(&check))
+                .get_mut(&(db_path.to_string(), identity.clone()))
+                .is_some_and(|(used, checks)| {
+                    *used = next_tick();
+                    checks.contains(&check)
+                })
         {
             continue;
         }
@@ -1662,8 +1703,7 @@ fn rebuild_batches_with_encoder(
                     )
                 })?;
             }
-            mark_dirty_embedding_state(c, &identity);
-            invalidate_needs_rebuild_clean(&db_path, &identity);
+            mark_dirty_embedding_state(c, &db_path, &identity)?;
             cache_hits_total += cache_hits;
             cache_misses_total += cache_misses;
             return Ok(
@@ -1672,8 +1712,7 @@ fn rebuild_batches_with_encoder(
         }
         for (n, batch) in pending.chunks(BATCH).enumerate() {
             if batches >= max_batches {
-                mark_dirty_embedding_state(c, &identity);
-                invalidate_needs_rebuild_clean(&db_path, &identity);
+                mark_dirty_embedding_state(c, &db_path, &identity)?;
                 bail!("stopped after {batches} batches");
             }
             let texts: Vec<String> = batch.iter().map(|b| b.text.clone()).collect();
@@ -1718,8 +1757,7 @@ fn rebuild_batches_with_encoder(
             batches += 1;
             let done = first + n * BATCH + batch.len();
             if !keep_going(done, total) && done < total {
-                mark_dirty_embedding_state(c, &identity);
-                invalidate_needs_rebuild_clean(&db_path, &identity);
+                mark_dirty_embedding_state(c, &db_path, &identity)?;
                 embedded_total += embedded;
                 cache_hits_total += cache_hits;
                 cache_misses_total += cache_misses;
@@ -3890,6 +3928,118 @@ mod resident_tests {
         };
         assert!(hit(2)["dense_cosine"].is_null(), "stale vector not scored");
         assert!(hit(3)["dense_cosine"].is_number());
+    }
+
+    /// A file database with the two tables the caches read, so `matrix` and the clean-state checks work on it.
+    fn cache_db(dir: &Path) -> Connection {
+        let c = Connection::open(dir.join("c.db")).unwrap();
+        c.execute_batch(
+            "CREATE TABLE embeddings(model TEXT, kind TEXT, id INTEGER, signature TEXT, vector BLOB);",
+        )
+        .unwrap();
+        c
+    }
+
+    /// The `embedding_state` table without its triggers (they watch tables these tests do not create).
+    fn state_table_only() -> &'static str {
+        EMBEDDING_STATE_SCHEMA
+            .split("CREATE TRIGGER")
+            .next()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_failed_dirty_mark_is_an_error_and_drops_the_clean_cache() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        unload();
+        let t = tempfile::tempdir().unwrap();
+        let c = cache_db(t.path());
+        c.execute_batch(state_table_only()).unwrap();
+        let db_path = c.path().unwrap().to_string();
+        record_needs_rebuild_clean(&c, &db_path, "m");
+        assert_eq!(NEEDS_REBUILD_CLEAN.get().unwrap().lock().unwrap().len(), 1);
+        // An open transaction makes `BEGIN IMMEDIATE` fail, as a busy database or an I/O error would.
+        c.execute_batch("BEGIN").unwrap();
+        assert!(mark_dirty_embedding_state(&c, &db_path, "m").is_err());
+        c.execute_batch("ROLLBACK").unwrap();
+        assert!(
+            NEEDS_REBUILD_CLEAN
+                .get()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "a failed mark must not leave the clean fast path in place"
+        );
+    }
+
+    #[test]
+    fn a_dirty_mark_bumps_the_counter() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let c = cache_db(t.path());
+        c.execute_batch(state_table_only()).unwrap();
+        c.execute(
+            "INSERT INTO embedding_state VALUES('m','h',0,0,0,0,0,0,0,0,0,0,0,0,0)",
+            [],
+        )
+        .unwrap();
+        mark_dirty_embedding_state(&c, "x.db", "m").unwrap();
+        let dirty: i64 = c
+            .query_row("SELECT dirty FROM embedding_state", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(dirty, 1);
+    }
+
+    #[test]
+    fn resident_matrices_are_capped_and_evict_the_least_recently_used() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        unload();
+        let t = tempfile::tempdir().unwrap();
+        let c = cache_db(t.path());
+        let held = || -> HashSet<String> {
+            MATRICES
+                .get()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .keys()
+                .map(|k| k.1.clone())
+                .collect()
+        };
+        for i in 0..MAX_MATRICES {
+            matrix(&c, &format!("m{i}")).unwrap();
+        }
+        assert_eq!(held().len(), MAX_MATRICES);
+        matrix(&c, "m0").unwrap(); // m0 is now the most recently used, m1 the least
+        matrix(&c, "extra").unwrap();
+        let after = held();
+        assert_eq!(after.len(), MAX_MATRICES, "{after:?}");
+        assert!(after.contains("m0") && after.contains("extra"));
+        assert!(!after.contains("m1"), "the least recently used goes first");
+        for i in 0..3 * MAX_MATRICES {
+            matrix(&c, &format!("more{i}")).unwrap();
+        }
+        assert_eq!(held().len(), MAX_MATRICES);
+    }
+
+    #[test]
+    fn the_clean_state_cache_is_capped() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        unload();
+        let t = tempfile::tempdir().unwrap();
+        let c = cache_db(t.path());
+        let db_path = c.path().unwrap().to_string();
+        for i in 0..3 * MAX_CLEAN_ENTRIES {
+            record_needs_rebuild_clean(&c, &db_path, &format!("m{i}"));
+        }
+        let map = NEEDS_REBUILD_CLEAN.get().unwrap().lock().unwrap();
+        assert_eq!(map.len(), MAX_CLEAN_ENTRIES);
+        let newest = format!("m{}", 3 * MAX_CLEAN_ENTRIES - 1);
+        assert!(
+            map.contains_key(&(db_path, newest)),
+            "the newest entry stays"
+        );
     }
 
     #[test]
