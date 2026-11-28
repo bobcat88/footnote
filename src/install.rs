@@ -279,14 +279,20 @@ fn register_daemon(db: &Path, dry_run: bool) -> Value {
         if dry_run {
             return json!({"task": task, "status": "dry-run", "command": command});
         }
-        let created = std::process::Command::new("schtasks")
+        let schtasks = match footnote_core::windows_system_executable("schtasks.exe") {
+            Ok(exe) => exe,
+            Err(e) => {
+                return json!({"task": task, "status": format!("error: {e}"), "command": command});
+            }
+        };
+        let created = std::process::Command::new(&schtasks)
             .args([
                 "/create", "/f", "/tn", &task, "/sc", "onlogon", "/tr", &command,
             ])
             .output();
         match created {
             Ok(out) if out.status.success() => {
-                let _ = std::process::Command::new("schtasks")
+                let _ = std::process::Command::new(&schtasks)
                     .args(["/run", "/tn", &task])
                     .output();
                 json!({
@@ -986,7 +992,9 @@ pub fn add_to_path(dry_run: bool) -> Result<Value> {
     #[cfg(windows)]
     {
         let dir_str = dir.to_string_lossy().to_string();
-        let current = std::process::Command::new("powershell")
+        let powershell =
+            footnote_core::windows_system_executable("WindowsPowerShell/v1.0/powershell.exe")?;
+        let current = std::process::Command::new(&powershell)
             .args([
                 "-NoProfile",
                 "-Command",
@@ -994,6 +1002,9 @@ pub fn add_to_path(dry_run: bool) -> Result<Value> {
             ])
             .output()
             .context("read Windows User PATH")?;
+        if !current.status.success() {
+            bail!("failed to read Windows User PATH (exit {})", current.status);
+        }
         let cur_str = String::from_utf8_lossy(&current.stdout).trim().to_string();
         let already = cur_str
             .split(';')
@@ -1012,7 +1023,7 @@ pub fn add_to_path(dry_run: bool) -> Result<Value> {
             } else {
                 format!("{cur_str};{dir_str}")
             };
-            let status = std::process::Command::new("powershell")
+            let status = std::process::Command::new(&powershell)
                 .args([
                     "-NoProfile",
                     "-Command",

@@ -1187,9 +1187,9 @@ const WAC_CIRCUIT_SECS: u64 = 15;
 /// would go on, each blocked one raising its own alert.
 fn kill_tree(child: &mut std::process::Child) {
     #[cfg(windows)]
-    {
+    if let Ok(taskkill) = footnote_core::windows_system_executable("taskkill.exe") {
         use std::os::windows::process::CommandExt;
-        let _ = Command::new("taskkill")
+        let _ = Command::new(taskkill)
             .args(["/F", "/T", "/PID", &child.id().to_string()])
             .creation_flags(0x08000000) // CREATE_NO_WINDOW
             .stdin(Stdio::null())

@@ -10,6 +10,45 @@ pub mod metrics;
 pub mod path_map;
 pub mod state;
 
+/// Resolve an executable by its path relative to the Windows system directory.
+#[cfg(windows)]
+pub fn windows_system_executable(executable: &str) -> std::io::Result<std::path::PathBuf> {
+    use std::ffi::OsString;
+    use std::io::{Error, ErrorKind};
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::{Component, PathBuf};
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let relative = Path::new(executable);
+    if executable.is_empty()
+        || relative
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "expected a path under System32",
+        ));
+    }
+    let mut buffer = [0; 260];
+    // SAFETY: the buffer is writable for the given number of UTF-16 units.
+    let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if len == 0 {
+        return Err(Error::last_os_error());
+    }
+    if len >= buffer.len() {
+        return Err(Error::other("Windows system directory exceeds the buffer"));
+    }
+    let path = PathBuf::from(OsString::from_wide(&buffer[..len])).join(relative);
+    if !path.is_absolute() || !path.is_file() {
+        return Err(Error::new(
+            ErrorKind::NotFound,
+            format!("missing Windows system executable: {}", path.display()),
+        ));
+    }
+    Ok(path)
+}
+
 pub const MAX_FILE: u64 = 16 * 1024 * 1024;
 #[must_use]
 pub fn hex_lower(bytes: &[u8]) -> String {
@@ -178,6 +217,28 @@ pub fn bounded_read(p: &Path) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod helper_env_tests {
+    #[cfg(windows)]
+    #[test]
+    fn windows_tools_are_resolved_under_system32() {
+        use std::path::PathBuf;
+
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        for tool in [
+            "taskkill.exe",
+            "schtasks.exe",
+            "WindowsPowerShell/v1.0/powershell.exe",
+        ] {
+            let path = crate::windows_system_executable(tool).unwrap();
+            assert!(path.is_absolute(), "{path:?}");
+            assert!(path.is_file(), "{path:?}");
+            assert_eq!(
+                path.canonicalize().unwrap(),
+                system.join(tool).canonicalize().unwrap()
+            );
+        }
+        assert!(crate::windows_system_executable("../explorer.exe").is_err());
+        assert!(crate::windows_system_executable("footnote-missing.exe").is_err());
+    }
     #[cfg(windows)]
     #[test]
     fn git_command_uses_an_absolute_executable() {
