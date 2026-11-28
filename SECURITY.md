@@ -30,6 +30,31 @@ Include what you did, what you expected, what happened, and the version (`footno
 - Any way for `footnote_skill_edit` to write outside the agent skill layer, change a curated skill, or make a change to a skill's scripts served without the user's approval.
 - In the official Docker setup (`Dockerfile`, `compose.yaml`): any path-traversal bypass in `FOOTNOTE_PATH_MAP`, privilege escalation out of the non-root container (`UID 10001`, `--network none`, `--read-only`, read-only workspace mounts), or a mounted repository (its files or its `.git/config`) that makes Footnote start a program inside the container.
 
+## Audit log
+
+With a MAC key, new records carry `mac_version: 2`. Their HMAC-SHA256 covers
+the `footnote.audit.v2` domain followed by a NUL byte and the compact, key-sorted
+JSON body. The body includes the version and previous record's hash and excludes
+`hash` and `mac`. Verification recomputes the chain hash and compares MACs in
+constant time. Verification without a key checks only the structure and hashes.
+
+An absent version selects the legacy MAC, which authenticates only the sequence
+number, result digest and previous hash. An intact legacy keyed log can be
+verified and extended in place with its key. The legacy tail's other fields
+lack independent keyed protection. The first version 2 record binds the legacy
+prefix as it existed at the time of the append and cannot establish that the
+prefix was authentic before that point.
+
+Verification rejects unknown versions and legacy records after version 2. Stop
+older writers before upgrading a shared log. Older keyed verifiers cannot read
+the new MACs, and an older writer can leave a suffix that current verifiers reject.
+Current writers require the MAC key to continue a version 2 chain.
+
+Keep the key private. Use `footnote audit verify --expect-last` with a head hash
+saved separately to detect tail truncation or rollback to an earlier valid prefix.
+Verification checks the file path and its ancestors for symlinks and Windows
+reparse points before opening. The check and open are separate operations.
+
 ## Library crawler
 
 The crawler checks literal targets and the resolved address used for each

@@ -14,6 +14,7 @@ metrics = []
 anyhow.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+constant_time_eq.workspace = true
 getrandom.workspace = true
 
 [target.'cfg(windows)'.dependencies]

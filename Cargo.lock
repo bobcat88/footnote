@@ -1148,6 +1148,7 @@ name = "footnote-core"
 version = "0.14.0"
 dependencies = [
  "anyhow",
+ "constant_time_eq",
  "getrandom 0.4.3",
  "serde_json",
  "sha2",
