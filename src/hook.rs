@@ -359,6 +359,10 @@ struct Session {
     /// Cached Library doc site keys already hinted in this context; reset at SessionStart.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     docs_shown: Vec<String>,
+    /// Edit impact lines already in this context (#417), by 16-hex hash of the line: a symbol's summary comes back only
+    /// when it changed. Newest last, at most `IMPACT_SHOWN_CAP`; reset at SessionStart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    impact_shown: Vec<String>,
     /// Suggested skills watched in the session file for reads and script runs (#443); kept across compactions.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     skill_watch: Vec<crate::skill_outcomes::Watch>,
@@ -2593,6 +2597,7 @@ impl SharedDeliverySync {
                         st.skills_shown.push(skill.clone());
                     }
                 }
+                merge_impact_shown(&mut st.impact_shown, &disk_st.impact_shown);
                 st.turns = st.turns.max(disk_st.turns);
                 st.steps = st.steps.max(disk_st.steps);
                 st.reset_epoch = st.reset_epoch.max(current_reset_epoch);
@@ -2772,6 +2777,17 @@ fn resolve_turn_state(
         next_key,
         next_turn_epoch,
     }
+}
+
+/// Add impact line hashes not yet in `into`, keeping the newest `IMPACT_SHOWN_CAP` (#417).
+fn merge_impact_shown(into: &mut Vec<String>, keys: &[String]) {
+    for key in keys {
+        if !into.contains(key) {
+            into.push(key.clone());
+        }
+    }
+    let excess = into.len().saturating_sub(IMPACT_SHOWN_CAP);
+    into.drain(..excess);
 }
 
 fn merge_session_shown_lists(st: &mut Session, shown: &[i64], docs_shown: &[String]) {
@@ -5334,7 +5350,16 @@ fn hook_tool_input(event: &Value) -> Option<&serde_json::Map<String, Value>> {
 fn is_edit_tool(tool: &str) -> bool {
     matches!(
         tool.to_ascii_lowercase().as_str(),
-        "edit" | "multiedit" | "write" | "edit_file" | "write_file"
+        "edit"
+            | "multiedit"
+            | "write"
+            | "edit_file"
+            | "write_file"
+            | "multi_edit"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "write_to_file"
+            | "apply_patch"
     )
 }
 
@@ -5485,6 +5510,11 @@ fn extract_edit_path(input: &serde_json::Map<String, Value>, cwd: &str) -> Optio
     .find_map(|k| input.get(k).and_then(Value::as_str))
     .map(str::trim)
     .filter(|s| !s.is_empty())?;
+    edit_anchor(raw, cwd)
+}
+
+/// A tool's file path as a repo-relative anchor (`src/hook.rs`), from an absolute or relative path.
+fn edit_anchor(raw: &str, cwd: &str) -> Option<String> {
     let cwd_norm = cwd.trim().replace('\\', "/");
     let cwd_norm = cwd_norm.trim_end_matches('/');
     clean_path_candidate(raw, cwd_norm).or_else(|| {
@@ -5492,6 +5522,250 @@ fn extract_edit_path(input: &serde_json::Map<String, Value>, cwd: &str) -> Optio
         let rel = strip_cwd_prefix(&norm, cwd_norm);
         footnote_memory::anchor(&rel).filter(|a| !a.ends_with('/'))
     })
+}
+
+/// One replaced text in an edit: `(old, new)`, and whether every occurrence is replaced.
+type EditChunk = (String, Option<String>, bool);
+
+/// What an edit tool call changes in one file, read from its input before the edit lands (#417).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EditChange {
+    /// Texts replaced in place (`Edit`, `MultiEdit`, Antigravity `replace_file_content`, an `apply_patch` update).
+    Replace(Vec<EditChunk>),
+    /// The file's whole new content (`Write`, `write_file`, `write_to_file`).
+    Rewrite(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlannedEdit {
+    anchor: String,
+    change: Option<EditChange>,
+}
+
+fn input_str<'a>(obj: &'a serde_json::Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(Value::as_str))
+}
+
+fn edit_chunk(obj: &serde_json::Map<String, Value>) -> Option<EditChunk> {
+    let old = input_str(
+        obj,
+        &[
+            "old_string",
+            "oldString",
+            "old_str",
+            "Target",
+            "TargetContent",
+            "target_content",
+        ],
+    )?;
+    let new = input_str(
+        obj,
+        &[
+            "new_string",
+            "newString",
+            "new_str",
+            "Replacement",
+            "ReplacementContent",
+            "replacement_content",
+        ],
+    );
+    let all = ["replace_all", "replaceAll", "AllowMultiple"]
+        .iter()
+        .any(|k| obj.get(*k).and_then(Value::as_bool) == Some(true));
+    Some((old.to_string(), new.map(str::to_string), all))
+}
+
+/// The files an edit tool call changes and how, from its input: Claude Code `Edit` / `MultiEdit` / `Write`, Antigravity
+/// `edit_file` (`Path`, `Target`, `Replacement`) and `write_file` (`Path`, `Content`, `Overwrite` or `Append`) plus the
+/// older `replace_file_content` / `multi_replace_file_content` / `write_to_file`, and Codex `apply_patch` (the patch
+/// text in `command`). A path without readable old or new text keeps `change: None`.
+fn planned_edits(input: &serde_json::Map<String, Value>, cwd: &str) -> Vec<PlannedEdit> {
+    if let Some(patch) = input_str(input, &["command", "input", "patch"])
+        .filter(|p| p.trim_start().starts_with("*** Begin Patch"))
+    {
+        return parse_apply_patch(patch, cwd);
+    }
+    let Some(anchor) = extract_edit_path(input, cwd) else {
+        return vec![];
+    };
+    let mut chunks: Vec<EditChunk> = edit_chunk(input).into_iter().collect();
+    for key in ["edits", "ReplacementChunks", "replacement_chunks"] {
+        for item in input
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(chunk) = item.as_object().and_then(edit_chunk) {
+                chunks.push(chunk);
+            }
+        }
+    }
+    // Antigravity `write_file` sends `Append` as a bool or a string: appending changes no existing definition.
+    let append = input
+        .get("Append")
+        .is_some_and(|v| v.as_bool() == Some(true) || v.as_str() == Some("true"));
+    let change = if append {
+        None
+    } else if chunks.is_empty() {
+        input_str(
+            input,
+            &["content", "Content", "CodeContent", "file_text", "contents"],
+        )
+        .map(|c| EditChange::Rewrite(c.to_string()))
+    } else {
+        Some(EditChange::Replace(chunks))
+    };
+    vec![PlannedEdit { anchor, change }]
+}
+
+/// The updated files of a Codex `apply_patch` envelope, each hunk as `(old, new)` text: context and `-` lines on the
+/// old side, context and `+` lines on the new side. Added files have no old text and report nothing.
+// shortcut: a deleted file (`*** Delete File:`) is skipped, not reported with all its definitions; add it if agents
+// delete shared code through patches.
+fn parse_apply_patch(patch: &str, cwd: &str) -> Vec<PlannedEdit> {
+    struct Hunks<'a> {
+        anchor: String,
+        chunks: Vec<EditChunk>,
+        old: Vec<&'a str>,
+        new: Vec<&'a str>,
+    }
+    impl Hunks<'_> {
+        fn flush(&mut self) {
+            if !self.old.is_empty() {
+                self.chunks
+                    .push((self.old.join("\n"), Some(self.new.join("\n")), false));
+            }
+            self.old.clear();
+            self.new.clear();
+        }
+        fn finish(mut self) -> PlannedEdit {
+            self.flush();
+            let change = (!self.chunks.is_empty()).then_some(EditChange::Replace(self.chunks));
+            PlannedEdit {
+                anchor: self.anchor,
+                change,
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut current: Option<Hunks<'_>> = None;
+    for line in patch.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if let Some(path) = line.strip_prefix("*** Update File: ") {
+            out.extend(current.take().map(Hunks::finish));
+            current = edit_anchor(path.trim(), cwd).map(|anchor| Hunks {
+                anchor,
+                chunks: Vec::new(),
+                old: Vec::new(),
+                new: Vec::new(),
+            });
+        } else if line.starts_with("*** Move to: ") || line.starts_with("*** End of File") {
+            // The hunks still belong to the file being updated.
+        } else if line.starts_with("*** ") {
+            out.extend(current.take().map(Hunks::finish));
+        } else if let Some(h) = current.as_mut() {
+            if line.starts_with("@@") {
+                h.flush();
+            } else if let Some(rest) = line.strip_prefix('-') {
+                h.old.push(rest);
+            } else if let Some(rest) = line.strip_prefix('+') {
+                h.new.push(rest);
+            } else {
+                let rest = line.strip_prefix(' ').unwrap_or(line);
+                h.old.push(rest);
+                h.new.push(rest);
+            }
+        }
+    }
+    out.extend(current.take().map(Hunks::finish));
+    out
+}
+
+/// Most impact lines one edit adds (#417): the highest radius first.
+const TOOL_MOMENT_IMPACT_LIMIT: usize = 3;
+/// Impact line hashes remembered per session.
+const IMPACT_SHOWN_CAP: usize = 64;
+
+/// The impact lines of planned edits (#417), each with the hash that marks it shown, and the anchors where the edit
+/// found a definition (those need no file-level dependents line). Lines already shown in this context are left out,
+/// so a symbol comes back only when its summary changed.
+#[cfg(feature = "code")]
+fn edit_impact_lines(
+    db: &Path,
+    cwd: &Path,
+    plans: &[PlannedEdit],
+    shown: &[String],
+) -> (Vec<(String, String)>, Vec<String>) {
+    use footnote_code::{EditSite, LineRange};
+    let mut owned: Vec<(String, String, Vec<LineRange>)> = Vec::new();
+    for plan in plans {
+        let Some(change) = &plan.change else {
+            continue;
+        };
+        let abs = cwd.join(&plan.anchor);
+        // A new file has no callers yet, and a very large one is not worth the hook's time.
+        if !fs::metadata(&abs).is_ok_and(|m| m.len() <= footnote_code::MAX_SOURCE_FILE_BYTES) {
+            continue;
+        }
+        let Ok(current) = fs::read_to_string(&abs) else {
+            continue;
+        };
+        let ranges = match change {
+            EditChange::Replace(chunks) => {
+                let pick = |all: bool| -> Vec<(&str, Option<&str>)> {
+                    chunks
+                        .iter()
+                        .filter(|c| c.2 == all)
+                        .map(|(o, n, _)| (o.as_str(), n.as_deref()))
+                        .collect()
+                };
+                let mut r = footnote_code::replacement_ranges(&current, &pick(false), false);
+                r.extend(footnote_code::replacement_ranges(
+                    &current,
+                    &pick(true),
+                    true,
+                ));
+                r
+            }
+            EditChange::Rewrite(new) => footnote_code::changed_ranges(&current, new),
+        };
+        if !ranges.is_empty() {
+            owned.push((plan.anchor.clone(), current, ranges));
+        }
+    }
+    if owned.is_empty() {
+        return (vec![], vec![]);
+    }
+    let sites: Vec<EditSite<'_>> = owned
+        .iter()
+        .map(|(path, current, ranges)| EditSite {
+            path,
+            ranges,
+            current: Some(current),
+        })
+        .collect();
+    let Ok(impact) = footnote_code::edit_impact(db, &sites) else {
+        return (vec![], vec![]);
+    };
+    let mapped: Vec<String> = owned
+        .iter()
+        .map(|(path, _, _)| path.replace('\\', "/"))
+        .filter(|p| !impact.unmapped.contains(p))
+        .collect();
+    let lines = impact
+        .symbols
+        .iter()
+        .take(TOOL_MOMENT_IMPACT_LIMIT)
+        .map(|s| {
+            let line = s.line();
+            let key = footnote_core::hash(line.as_bytes())[..16].to_string();
+            (line, key)
+        })
+        .filter(|(_, key)| !shown.contains(key))
+        .collect();
+    (lines, mapped)
 }
 
 fn shell_tokens(cmd: &str) -> Vec<String> {
@@ -5728,7 +6002,10 @@ fn handle_pre_tool_use(
     let db = s.db(state);
 
     if is_edit_tool(tool) {
-        let Some(anchor) = extract_edit_path(input, &e.cwd) else {
+        let plans = planned_edits(input, &e.cwd);
+        let Some(anchor) =
+            extract_edit_path(input, &e.cwd).or_else(|| plans.first().map(|p| p.anchor.clone()))
+        else {
             return Ok(lean_out);
         };
         crate::state::ensure_private_dir(&dir)?;
@@ -5766,12 +6043,25 @@ fn handle_pre_tool_use(
         } else {
             vec![]
         };
+        // The impact radius of the edited definitions replaces the file-level dependents line; a file with no
+        // definition on the edited lines (or not in the graph, or changed since indexing) keeps that line (#417).
         #[cfg(feature = "code")]
-        let dependents: Vec<String> = crate::app::code_db_in(state, Path::new(&e.cwd))
+        let code_db = crate::app::code_db_in(state, Path::new(&e.cwd))
             .ok()
-            .filter(|p| p.exists())
+            .filter(|p| p.exists());
+        #[cfg(feature = "code")]
+        let (impact_lines, impact_mapped) = code_db.as_deref().map_or_else(
+            || (vec![], vec![]),
+            |p| edit_impact_lines(p, Path::new(&e.cwd), &plans, &st.impact_shown),
+        );
+        #[cfg(not(feature = "code"))]
+        let (impact_lines, impact_mapped): (Vec<(String, String)>, Vec<String>) = (vec![], vec![]);
+        #[cfg(feature = "code")]
+        let dependents: Vec<String> = code_db
+            .as_deref()
+            .filter(|_| !impact_mapped.contains(&anchor))
             .and_then(|p| {
-                footnote_code::file_dependents(&p, &anchor, TOOL_MOMENT_DEPENDENTS_LIMIT + 1).ok()
+                footnote_code::file_dependents(p, &anchor, TOOL_MOMENT_DEPENDENTS_LIMIT + 1).ok()
             })
             .unwrap_or_default();
         #[cfg(not(feature = "code"))]
@@ -5781,7 +6071,11 @@ fn handle_pre_tool_use(
         #[cfg(not(feature = "library"))]
         let doc_hints: Vec<String> = vec![];
 
-        if memories.is_empty() && dependents.is_empty() && doc_hints.is_empty() {
+        if memories.is_empty()
+            && dependents.is_empty()
+            && doc_hints.is_empty()
+            && impact_lines.is_empty()
+        {
             note_recall_outcome(
                 s,
                 &dir,
@@ -5789,7 +6083,7 @@ fn handle_pre_tool_use(
                 &project,
                 &session_id,
                 &[],
-                Some(if raw_count > 0 {
+                Some(if raw_count > 0 || !impact_mapped.is_empty() {
                     "already_shown"
                 } else {
                     "no_match"
@@ -5841,6 +6135,14 @@ fn handle_pre_tool_use(
                 ),
             );
         }
+        for (rank, (line, _)) in impact_lines.iter().enumerate() {
+            alloc.push_block(
+                TurnSection::CodeDependents,
+                0.85 - (rank as f64) * 0.01,
+                rank,
+                line.clone(),
+            );
+        }
         #[cfg(feature = "library")]
         let doc_hint_sites =
             if let Some((line, emitted_sites)) = format_jit_doc_hint(&anchor, &doc_hints) {
@@ -5862,7 +6164,14 @@ fn handle_pre_tool_use(
             alloc,
             &doc_hint_sites,
             false,
-            |_, _| {},
+            |st, allocated| {
+                let delivered: Vec<String> = impact_lines
+                    .iter()
+                    .filter(|(line, _)| allocated.text.contains(line.as_str()))
+                    .map(|(_, key)| key.clone())
+                    .collect();
+                merge_impact_shown(&mut st.impact_shown, &delivered);
+            },
         )?;
         if allocated.text.is_empty() {
             note_recall_outcome(
@@ -6782,6 +7091,7 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
             st.turn_epoch = 0;
             st.skills_shown.clear();
             st.docs_shown.clear();
+            st.impact_shown.clear();
             st.shown.clear();
             let binding = s.subagent_context == "binding" || st.subagent;
             let mut alloc = TurnAllocator::new(s.session_start_budget(binding));
@@ -8659,6 +8969,340 @@ mod tests {
         let log = fs::read_to_string(state.join("memory-hook/activity.jsonl")).unwrap();
         assert!(log.contains("\"event\":\"tool_moment\""));
         assert!(log.contains("\"event\":\"tool_moment_skip\""));
+    }
+
+    #[test]
+    fn planned_edits_read_claude_antigravity_and_codex_inputs() {
+        let cwd = "/work/alpha";
+        let obj = |v: Value| v.as_object().unwrap().clone();
+        let edit = planned_edits(
+            &obj(
+                json!({"file_path": "/work/alpha/src/lib.rs", "old_string": "a", "new_string": "b"}),
+            ),
+            cwd,
+        );
+        assert_eq!(
+            edit,
+            vec![PlannedEdit {
+                anchor: "src/lib.rs".into(),
+                change: Some(EditChange::Replace(vec![(
+                    "a".into(),
+                    Some("b".into()),
+                    false
+                )])),
+            }]
+        );
+        let multi = planned_edits(
+            &obj(json!({"file_path": "src/lib.rs", "edits": [
+                {"old_string": "a", "new_string": "b"},
+                {"old_string": "c", "new_string": "d", "replace_all": true}
+            ]})),
+            cwd,
+        );
+        assert_eq!(
+            multi[0].change,
+            Some(EditChange::Replace(vec![
+                ("a".into(), Some("b".into()), false),
+                ("c".into(), Some("d".into()), true)
+            ]))
+        );
+        let write = planned_edits(
+            &obj(json!({"file_path": "src/lib.rs", "content": "x"})),
+            cwd,
+        );
+        assert_eq!(write[0].change, Some(EditChange::Rewrite("x".into())));
+        let agy = planned_edits(
+            &obj(
+                json!({"TargetFile": "/work/alpha/src/lib.rs", "ReplacementChunks": [
+                    {"TargetContent": "a", "ReplacementContent": "b", "AllowMultiple": false}
+                ]}),
+            ),
+            cwd,
+        );
+        assert_eq!(agy[0].anchor, "src/lib.rs");
+        assert_eq!(
+            agy[0].change,
+            Some(EditChange::Replace(vec![(
+                "a".into(),
+                Some("b".into()),
+                false
+            )]))
+        );
+        let agy_write = planned_edits(
+            &obj(json!({"TargetFile": "src/lib.rs", "CodeContent": "x"})),
+            cwd,
+        );
+        assert_eq!(agy_write[0].change, Some(EditChange::Rewrite("x".into())));
+        // Antigravity's current `edit_file` and `write_file` arguments.
+        let agy_edit = planned_edits(
+            &obj(json!({"Path": "/work/alpha/src/lib.rs", "Target": "a", "Replacement": "b"})),
+            cwd,
+        );
+        assert_eq!(
+            agy_edit[0].change,
+            Some(EditChange::Replace(vec![(
+                "a".into(),
+                Some("b".into()),
+                false
+            )]))
+        );
+        let agy_overwrite = planned_edits(
+            &obj(json!({"Path": "src/lib.rs", "Content": "x", "Overwrite": "true"})),
+            cwd,
+        );
+        assert_eq!(
+            agy_overwrite[0].change,
+            Some(EditChange::Rewrite("x".into()))
+        );
+        for append in [json!(true), json!("true")] {
+            let agy_append = planned_edits(
+                &obj(json!({"Path": "src/lib.rs", "Content": "x", "Append": append})),
+                cwd,
+            );
+            assert_eq!(agy_append[0].change, None);
+        }
+        // A path alone keeps the anchor without a change.
+        let bare = planned_edits(&obj(json!({"path": "src/lib.rs"})), cwd);
+        assert_eq!(bare[0].change, None);
+
+        let patch = "*** Begin Patch\n*** Update File: src/lib.rs\n@@ fn a\n fn a() {\n-    1\n+    2\n }\n@@\n-x\n+y\n*** Add File: src/new.rs\n+fn n() {}\n*** Update File: src/api.rs\n*** Move to: src/api2.rs\n@@\n+only_added\n*** Delete File: src/old.rs\n*** End Patch";
+        let codex = planned_edits(&obj(json!({"command": patch})), cwd);
+        assert_eq!(
+            codex,
+            vec![
+                PlannedEdit {
+                    anchor: "src/lib.rs".into(),
+                    change: Some(EditChange::Replace(vec![
+                        (
+                            "fn a() {\n    1\n}".into(),
+                            Some("fn a() {\n    2\n}".into()),
+                            false
+                        ),
+                        ("x".into(), Some("y".into()), false)
+                    ])),
+                },
+                PlannedEdit {
+                    anchor: "src/api.rs".into(),
+                    change: None,
+                }
+            ]
+        );
+    }
+
+    /// A repository `alpha` with `helper` (3 callers in 2 files, one a test) and `lonely` (no callers), indexed (#417).
+    #[cfg(feature = "code")]
+    fn impact_fixture(t: &Path) -> (PathBuf, PathBuf, String) {
+        let state = t.join("state");
+        let repo = t.join("alpha");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(repo.join("tests")).unwrap();
+        let mut lines = vec!["// lib", "", "pub fn helper() -> u32 {"];
+        lines.extend(["    let x = 1;"; 5]);
+        lines.extend([
+            "    x",
+            "}",
+            "",
+            "fn lonely() {",
+            "    let y = 2;",
+            "    y;",
+            "}",
+        ]);
+        let lib = lines.join("\n") + "\n";
+        fs::write(repo.join("src/lib.rs"), &lib).unwrap();
+        drop(crate::app::open(&state.join("memory.db"), true).unwrap());
+        let code_db = crate::app::code_db_in(&state, &repo).unwrap();
+        fs::create_dir_all(code_db.parent().unwrap()).unwrap();
+        let cc = rusqlite::Connection::open(&code_db).unwrap();
+        cc.execute_batch(
+            "CREATE TABLE files(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL);
+             CREATE TABLE symbols(id INTEGER PRIMARY KEY, scip TEXT NOT NULL UNIQUE, name TEXT NOT NULL, kind TEXT NOT NULL,
+               signature TEXT NOT NULL, file_id INTEGER, line INTEGER, end_line INTEGER);
+             CREATE TABLE refs(symbol_id INTEGER NOT NULL, file_id INTEGER NOT NULL, line INTEGER NOT NULL,
+               caller_id INTEGER, origin TEXT NOT NULL);",
+        )
+        .unwrap();
+        cc.execute(
+            "INSERT INTO files(id, path, sha256) VALUES (1, 'src/lib.rs', ?1), (2, 'src/api.rs', 'h2'),
+               (3, 'tests/helper_test.rs', 'h3')",
+            [footnote_core::hash(lib.as_bytes())],
+        )
+        .unwrap();
+        cc.execute_batch(
+            "INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+               (1, 's1', 'helper', 'function', 'pub fn helper() -> u32', 1, 3, 10),
+               (2, 's2', 'lonely', 'function', 'fn lonely()', 1, 12, 15),
+               (3, 's3', 'prod_a', 'function', 'pub fn prod_a()', 2, 1, 4),
+               (4, 's4', 'prod_b', 'function', 'pub fn prod_b()', 2, 6, 9),
+               (5, 's5', 'test_helper', 'function', 'fn test_helper()', 3, 1, 5);
+             INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES
+               (1, 2, 2, 3, 'compiler'), (1, 2, 7, 4, 'compiler'), (1, 3, 3, 5, 'compiler');",
+        )
+        .unwrap();
+        (state, repo, lib)
+    }
+
+    #[cfg(feature = "code")]
+    fn pre_edit(repo: &Path, session: &str, tool: &str, input: Value) -> Value {
+        json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": session,
+            "cwd": repo.to_string_lossy(),
+            "tool_name": tool,
+            "tool_input": input,
+        })
+    }
+
+    #[cfg(feature = "code")]
+    fn hook_context(out: Option<Value>) -> String {
+        out.map(|v| {
+            v["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .unwrap_or_default()
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn pre_tool_use_edit_shows_the_impact_radius_once_and_falls_back_to_dependents() {
+        let t = tempfile::tempdir().unwrap();
+        let (state, repo, _) = impact_fixture(t.path());
+        let settings = Settings {
+            resident: false,
+            ..Default::default()
+        };
+        let helper_line = "Impact of editing helper (src/lib.rs): 3 callers in 2 files, depth 1, 1 test reaches it, public: radius low";
+        let edit = |session: &str| {
+            pre_edit(
+                &repo,
+                session,
+                "Edit",
+                json!({"file_path": repo.join("src/lib.rs").to_string_lossy(),
+                       "old_string": "    x\n}", "new_string": "    x + 1\n}"}),
+            )
+        };
+        let ctx = hook_context(handle(&state, &settings, &edit("s1")).unwrap());
+        assert_eq!(
+            ctx, helper_line,
+            "the symbol line replaces the dependents line"
+        );
+        // Deterministic: another session gets the same bytes.
+        let other = hook_context(handle(&state, &settings, &edit("s2")).unwrap());
+        assert_eq!(other, ctx);
+        // The same summary is not repeated in the same session.
+        assert!(handle(&state, &settings, &edit("s1")).unwrap().is_none());
+
+        // No callers and no tests: said so, radius low (MultiEdit).
+        let multi = pre_edit(
+            &repo,
+            "s1",
+            "MultiEdit",
+            json!({"file_path": "src/lib.rs", "edits": [
+                {"old_string": "    let y = 2;", "new_string": "    let y = 3;"}
+            ]}),
+        );
+        assert_eq!(
+            hook_context(handle(&state, &settings, &multi).unwrap()),
+            "Impact of editing lonely (src/lib.rs): no callers, no tests reach it: radius low"
+        );
+
+        // Lines outside any definition: the file-level dependents line, as before.
+        let blank = pre_edit(
+            &repo,
+            "s3",
+            "Edit",
+            json!({"file_path": "src/lib.rs", "old_string": "// lib\n", "new_string": "// lib!\n"}),
+        );
+        let ctx = hook_context(handle(&state, &settings, &blank).unwrap());
+        assert!(
+            ctx.starts_with("Code-graph dependents of src/lib.rs: "),
+            "{ctx}"
+        );
+        assert!(!ctx.contains("Impact of editing"));
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn pre_tool_use_write_patch_and_antigravity_edits_report_changed_symbols() {
+        let t = tempfile::tempdir().unwrap();
+        let (state, repo, lib) = impact_fixture(t.path());
+        let settings = Settings {
+            resident: false,
+            ..Default::default()
+        };
+        // Write to an existing file: only the definitions whose lines change.
+        let write = pre_edit(
+            &repo,
+            "w1",
+            "Write",
+            json!({"file_path": "src/lib.rs", "content": lib.replace("let y = 2;", "let y = 4;")}),
+        );
+        assert_eq!(
+            hook_context(handle(&state, &settings, &write).unwrap()),
+            "Impact of editing lonely (src/lib.rs): no callers, no tests reach it: radius low"
+        );
+        // Write to a new file: nothing.
+        let new_file = pre_edit(
+            &repo,
+            "w2",
+            "Write",
+            json!({"file_path": "src/new.rs", "content": "pub fn n() {}\n"}),
+        );
+        assert!(handle(&state, &settings, &new_file).unwrap().is_none());
+
+        // Codex apply_patch.
+        let patch = pre_edit(
+            &repo,
+            "p1",
+            "apply_patch",
+            json!({"command": "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n pub fn helper() -> u32 {\n-    let x = 1;\n+    let x = 9;\n*** End Patch\n"}),
+        );
+        let ctx = hook_context(handle(&state, &settings, &patch).unwrap());
+        assert!(
+            ctx.starts_with("Impact of editing helper (src/lib.rs): 3 callers"),
+            "{ctx}"
+        );
+
+        // Antigravity edit_file.
+        let agy = json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "agy-1",
+            "workspaceRoot": repo.to_string_lossy(),
+            "toolCall": {"name": "edit_file", "args": {
+                "Path": repo.join("src/lib.rs").to_string_lossy(),
+                "Target": "    y;\n",
+                "Replacement": "    y + 1;\n"
+            }}
+        });
+        let out = handle(&state, &settings, &agy).unwrap().unwrap();
+        assert_eq!(out["decision"], "allow");
+        assert_eq!(
+            out["injectSteps"][0]["systemMessage"]["systemMessage"],
+            "Impact of editing lonely (src/lib.rs): no callers, no tests reach it: radius low"
+        );
+
+        // A tight turn budget: the line is left out rather than cut.
+        let tight = Settings {
+            resident: false,
+            turn_budget_chars: 128,
+            ..Default::default()
+        };
+        let ctx = hook_context(
+            handle(
+                &state,
+                &tight,
+                &pre_edit(
+                    &repo,
+                    "b1",
+                    "Edit",
+                    json!({"file_path": "src/lib.rs", "old_string": "    x\n}", "new_string": "    0\n}"}),
+                ),
+            )
+            .unwrap(),
+        );
+        assert!(ctx.len() <= 128, "{ctx}");
     }
 
     #[test]

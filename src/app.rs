@@ -2497,7 +2497,13 @@ pub(crate) fn code_lookup(root: &Path, name: &str, limit: usize, view: CodeView)
 /// The impact radius plus the memories anchored to the files it reaches ("last time this broke...").
 #[cfg(feature = "code")]
 pub(crate) fn code_impact(root: &Path, name: &str, depth: usize, limit: usize) -> Result<Value> {
-    let mut v = footnote_code::impact(&code_db(root)?, name, depth, limit)?;
+    let db = code_db(root)?;
+    let mut v = footnote_code::impact(&db, name, depth, limit)?;
+    // The same per-definition summary and radius the PreToolUse hook shows before an edit (#417).
+    v["radius"] = footnote_code::symbol_impacts(&db, Some(root), name)?
+        .iter()
+        .map(footnote_code::SymbolImpact::to_json)
+        .collect();
     let files: Vec<String> = v["found"]
         .as_array()
         .into_iter()

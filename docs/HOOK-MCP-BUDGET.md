@@ -47,6 +47,7 @@ Candidates across every section carry a normalized priority/relevance score in `
 | Prompt recall & tool-moment memories | `recall_relevance_prob(m, rank)` | Anchors `0.90–0.95`, hybrid cosine calibrated, lexical rank prior |
 | `REVIEW` / `SKILLS_REVIEW` notices | `0.89` / `0.88` | Pending review queue notices |
 | `LEAN_B_RULES` (opt-in) | `0.86` | Competes in the same `SessionStart` budget |
+| `PreToolUse` edit impact / file dependents (`CodeDependents`) | `0.85` (`-0.01/rank`) | One line per edited definition (at most 3, highest radius first; `#417`, rule in `docs/CODE-GRAPH-DESIGN.md` section 14), each shown once per session unless its summary changed; the file-level dependents line only when the edit maps to no definition |
 | Suggested skills (`memory.skills`) | `0.84` / `0.78` | Individual skills compete fairly against recall hits |
 | Workspace capabilities (`WorkspaceCapabilities`) | `0.74` | Single bounded line (`<= 260 B`) naming local Code Graph and ready cached Library docs; omitted when absent or in `binding` subagent mode |
 | Legacy `startup_pack: "full"` unpinned items | `0.74` (`-0.01/rank`) | Yields to higher-value decisions, notices, and rules |

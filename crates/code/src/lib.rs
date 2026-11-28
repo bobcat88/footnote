@@ -8,11 +8,16 @@
 mod bridges;
 pub mod deep;
 pub mod io_map;
+pub mod radius;
 pub mod read;
 pub mod refactor;
 pub mod scip;
 mod ts;
 pub use io_map::{DEFAULT_IO_LIMIT, IoMapOptions, MAX_IO_FILES, MAX_IO_LIMIT, io_map};
+pub use radius::{
+    EDIT_IMPACT_DEPTH, EditImpact, EditSite, ImpactCounts, LineRange, Radius, Spread, SymbolImpact,
+    changed_ranges, edit_impact, replacement_ranges, symbol_impacts,
+};
 pub use read::{
     BodyMode, BoundedSlice, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_BODY_LINES,
     DEFAULT_OUTLINE_FIRST_LINES, DEFAULT_OUTLINE_LIMIT, GraphReadStats, GuardReason, GuardedFile,
@@ -1801,6 +1806,28 @@ fn hunk_contained_in_symbol(start: i64, count: i64, line: i64, end_line: i64) ->
     }
 }
 
+/// Indexes into `spans` (`(line, end_line)` of a file's definitions) of the definitions a hunk touches: each one it
+/// overlaps, except a definition holding a tighter one that contains the whole hunk (#85, #417).
+pub(crate) fn hunk_symbol_indexes(spans: &[(i64, i64)], start: i64, count: i64) -> Vec<usize> {
+    let overlapping: Vec<usize> = (0..spans.len())
+        .filter(|&i| hunk_matches_symbol(start, count, spans[i].0, spans[i].1))
+        .collect();
+    overlapping
+        .iter()
+        .copied()
+        .filter(|&i| {
+            let (line, end) = spans[i];
+            !overlapping.iter().any(|&j| {
+                let (inner_line, inner_end) = spans[j];
+                line <= inner_line
+                    && inner_end <= end
+                    && (inner_end - inner_line) < (end - line)
+                    && hunk_contained_in_symbol(start, count, inner_line, inner_end)
+            })
+        })
+        .collect()
+}
+
 fn hunk_display_range(h: DiffHunk, status: DiffStatus) -> [i64; 2] {
     if status == DiffStatus::Deleted || (h.new_count == 0 && h.old_count > 0) {
         let end = if h.old_count > 0 {
@@ -1980,6 +2007,7 @@ pub fn impact_from_diff(
                     })
                 })?
                 .collect::<rusqlite::Result<_>>()?;
+            let spans: Vec<(i64, i64)> = syms.iter().map(|s| (s.line, s.end_line)).collect();
             let mut matched_ids: HashSet<i64> = HashSet::new();
             for h in &df.hunks {
                 let (start, count) = if use_old_ranges {
@@ -1987,19 +2015,9 @@ pub fn impact_from_diff(
                 } else {
                     (h.new_start, h.new_count)
                 };
-                let overlapping: Vec<&IndexedSym> = syms
-                    .iter()
-                    .filter(|s| hunk_matches_symbol(start, count, s.line, s.end_line))
-                    .collect();
-                for s in &overlapping {
-                    let has_tighter_inner = overlapping.iter().any(|inner| {
-                        s.line <= inner.line
-                            && inner.end_line <= s.end_line
-                            && (inner.end_line - inner.line) < (s.end_line - s.line)
-                            && hunk_contained_in_symbol(start, count, inner.line, inner.end_line)
-                    });
-                    if !has_tighter_inner && matched_ids.insert(s.id) {
-                        file_matched.push((*s).clone());
+                for i in hunk_symbol_indexes(&spans, start, count) {
+                    if matched_ids.insert(syms[i].id) {
+                        file_matched.push(syms[i].clone());
                     }
                 }
             }
