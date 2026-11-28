@@ -387,7 +387,7 @@ pub fn edit_impact(db: &Path, sites: &[EditSite<'_>]) -> Result<EditImpact> {
             .collect::<rusqlite::Result<_>>()?;
         let spans: Vec<(i64, i64)> = defs.iter().map(|d| (d.line, d.end_line)).collect();
         let mut hit: BTreeSet<usize> = BTreeSet::new();
-        for r in site.ranges {
+        for r in &merge_ranges(site.ranges) {
             hit.extend(super::hunk_symbol_indexes(&spans, r.start, r.count));
         }
         if hit.is_empty() {
@@ -444,21 +444,96 @@ pub fn symbol_impacts(db: &Path, root: Option<&Path>, name: &str) -> Result<Vec<
     for def in &defs {
         let source = sources
             .entry(def.path.clone())
-            .or_insert_with(|| root.and_then(|r| std::fs::read_to_string(r.join(&def.path)).ok()));
+            .or_insert_with(|| root.and_then(|r| read_source(r, &def.path)));
         out.push(summarize(&c, def, source.as_deref())?);
     }
     out.sort_by(by_radius);
     Ok(out)
 }
 
+/// A project file's text for an impact summary, through the guarded reader: regular files only (a FIFO or device would
+/// block), no symlinks or ignored paths, at most `MAX_SOURCE_FILE_BYTES` read, UTF-8 text. `None` otherwise.
+#[must_use]
+pub fn read_source(root: &Path, rel_path: &str) -> Option<String> {
+    crate::read::safe_read_source(root, rel_path)
+        .ok()
+        .map(|g| g.text)
+}
+
 fn split_lines(text: &str) -> Vec<&str> {
     text.lines().collect()
 }
 
+/// Most edit steps the line diff explores before it gives up and marks the whole differing middle as changed: its
+/// trace holds about `MAX_DIFF_STEPS²` integers (256 KiB here) and its time is `O((n + m) · MAX_DIFF_STEPS)`.
+const MAX_DIFF_STEPS: usize = 256;
+
+/// A minimal line diff of `a` against `b` (Myers, O((n + m) · d)): which lines of `a` are deleted, and before which
+/// index of `a` new lines are inserted. `None` when more than `MAX_DIFF_STEPS` edits are needed.
+fn myers(a: &[&str], b: &[&str]) -> Option<(Vec<bool>, Vec<usize>)> {
+    let (n, m) = (a.len() as isize, b.len() as isize);
+    let max_d = (a.len() + b.len()).min(MAX_DIFF_STEPS) as isize;
+    let off = max_d + 1;
+    let mut v = vec![0isize; (2 * off + 1) as usize];
+    // `trace[d]` keeps `v[k]` for `k` in `-(d + 1)..=d + 1` as it was before step `d`.
+    let mut trace: Vec<Vec<isize>> = Vec::new();
+    let mut end = None;
+    'search: for d in 0..=max_d {
+        trace.push(v[(off - d - 1) as usize..=(off + d + 1) as usize].to_vec());
+        for k in (-d..=d).step_by(2) {
+            let idx = (off + k) as usize;
+            let mut x = if k == -d || (k != d && v[idx - 1] < v[idx + 1]) {
+                v[idx + 1]
+            } else {
+                v[idx - 1] + 1
+            };
+            let mut y = x - k;
+            while x < n && y < m && a[x as usize] == b[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            v[idx] = x;
+            if x >= n && y >= m {
+                end = Some(d);
+                break 'search;
+            }
+        }
+    }
+    end?;
+    let mut deleted = vec![false; a.len()];
+    let mut inserts = Vec::new();
+    let (mut x, mut y) = (n, m);
+    for (d, snap) in trace.iter().enumerate().rev() {
+        let d = d as isize;
+        let at = |k: isize| snap[(k + d + 1) as usize];
+        let k = x - y;
+        let prev_k = if k == -d || (k != d && at(k - 1) < at(k + 1)) {
+            k + 1
+        } else {
+            k - 1
+        };
+        let prev_x = at(prev_k);
+        let prev_y = prev_x - prev_k;
+        while x > prev_x && y > prev_y {
+            x -= 1;
+            y -= 1;
+        }
+        if d > 0 {
+            if x == prev_x {
+                inserts.push(x as usize);
+            } else {
+                deleted[prev_x as usize] = true;
+            }
+        }
+        x = prev_x;
+        y = prev_y;
+    }
+    Some((deleted, inserts))
+}
+
 /// The old-side line ranges that turning `old` into `new` changes, 1-based within `old`: common leading and trailing
-/// lines are dropped, then a greedy pass marks the old lines that are gone and where new lines are inserted.
-// shortcut: greedy matching, not a minimal diff; a moved block may mark more lines than a real diff would. Upgrade to a
-// Myers diff if edit ranges prove too wide.
+/// lines are dropped, then a minimal line diff of the middle marks the old lines that go and where new lines come in.
+/// A middle that needs more than `MAX_DIFF_STEPS` edits is marked changed as a whole.
 #[must_use]
 pub fn changed_ranges(old: &str, new: &str) -> Vec<LineRange> {
     let (old, new) = (split_lines(old), split_lines(new));
@@ -473,33 +548,14 @@ pub fn changed_ranges(old: &str, new: &str) -> Vec<LineRange> {
         .count();
     let o = &old[prefix..old.len() - suffix];
     let n = &new[prefix..new.len() - suffix];
-    let mut left: HashMap<&str, usize> = HashMap::new();
-    for &line in o {
-        *left.entry(line).or_default() += 1;
-    }
-    let mut changed = vec![false; o.len()];
-    let mut inserts: Vec<usize> = Vec::new();
-    let mut i = 0usize;
-    for line in n {
-        if left.get(line).copied().unwrap_or(0) == 0 {
-            inserts.push(i);
-            continue;
-        }
-        while o[i] != *line {
-            changed[i] = true;
-            if let Some(k) = left.get_mut(o[i]) {
-                *k -= 1;
-            }
-            i += 1;
-        }
-        if let Some(k) = left.get_mut(line) {
-            *k -= 1;
-        }
-        i += 1;
-    }
-    for flag in &mut changed[i..] {
-        *flag = true;
-    }
+    let (changed, inserts) = myers(o, n).unwrap_or_else(|| {
+        let inserts = if o.is_empty() && !n.is_empty() {
+            vec![0]
+        } else {
+            vec![]
+        };
+        (vec![true; o.len()], inserts)
+    });
     let mut out = Vec::new();
     let mut j = 0usize;
     while j < o.len() {
@@ -531,12 +587,54 @@ pub fn changed_ranges(old: &str, new: &str) -> Vec<LineRange> {
     out
 }
 
-fn line_at(text: &str, byte: usize) -> i64 {
-    text.as_bytes()[..byte]
-        .iter()
-        .filter(|&&b| b == b'\n')
-        .count() as i64
-        + 1
+/// The 1-based line of a byte offset, counting only the newlines since the previous call (#417): matches come in file
+/// order, so a `replace_all` over a large file stays linear. A position before the last one counts from the start.
+struct LineCursor {
+    byte: usize,
+    line: i64,
+}
+
+impl LineCursor {
+    fn line_at(&mut self, text: &str, byte: usize) -> i64 {
+        if byte < self.byte {
+            (self.byte, self.line) = (0, 1);
+        }
+        self.line += text.as_bytes()[self.byte..byte]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count() as i64;
+        self.byte = byte;
+        self.line
+    }
+}
+
+/// Sorted ranges with overlapping or touching changed spans merged, and insertions inside a changed span dropped, so
+/// a `replace_all` with thousands of matches maps to definitions in a few passes.
+fn merge_ranges(ranges: &[LineRange]) -> Vec<LineRange> {
+    let mut sorted = ranges.to_vec();
+    sorted.sort();
+    let mut spans: Vec<LineRange> = Vec::new();
+    for r in sorted.iter().filter(|r| r.count > 0) {
+        match spans.last_mut() {
+            Some(last) if r.start <= last.start + last.count => {
+                last.count = last.count.max(r.start + r.count - last.start);
+            }
+            _ => spans.push(*r),
+        }
+    }
+    let mut out = spans.clone();
+    for r in sorted.iter().filter(|r| r.count == 0) {
+        // An insertion after line `start` sits inside a span holding both `start` and `start + 1`.
+        let inside = spans
+            .iter()
+            .any(|s| s.start <= r.start && r.start + 1 < s.start + s.count);
+        if !inside {
+            out.push(*r);
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Where the text an edit replaces sits in `current`, as old-side line ranges. Each `(old, new)` chunk is searched from
@@ -552,6 +650,7 @@ pub fn replacement_ranges(
     let crlf = current.contains("\r\n");
     let mut out = Vec::new();
     let mut cursor = 0usize;
+    let mut lines = LineCursor { byte: 0, line: 1 };
     for &(old, new) in chunks {
         if old.is_empty() {
             continue;
@@ -578,7 +677,7 @@ pub fn replacement_ranges(
                 });
             let Some(at) = hit else { break };
             found_any = true;
-            let first = line_at(current, at);
+            let first = lines.line_at(current, at);
             match &local {
                 Some(ranges) => out.extend(ranges.iter().map(|r| LineRange {
                     start: first + r.start - 1,
@@ -813,6 +912,101 @@ mod tests {
             false,
         );
         assert_eq!(r, vec![LineRange { start: 2, count: 1 }]);
+    }
+
+    #[test]
+    fn changed_ranges_do_not_jump_over_untouched_definitions() {
+        // Review repro: a block added inside `a` and `d`'s body changed. Shared lines (`}`, blank) must not pull `b` and
+        // `c` in, as the greedy pass did.
+        let old = "fn a() {\n    x;\n}\n\nfn b() {\n    y;\n}\n\nfn c() {\n    w;\n}\n\nfn d() {\n    v;\n}\n";
+        let new = old
+            .replace("    x;\n", "    x;\n    if c {\n        z;\n    }\n")
+            .replace("    v;\n", "    v2;\n");
+        let ranges = changed_ranges(old, &new);
+        assert_eq!(
+            ranges,
+            vec![
+                LineRange { start: 2, count: 0 },
+                LineRange {
+                    start: 14,
+                    count: 1
+                }
+            ]
+        );
+        // Mapped to `a` (1-3) and `d` (13-15) only.
+        let spans = [(1, 3), (5, 7), (9, 11), (13, 15)];
+        let hit: BTreeSet<usize> = merge_ranges(&ranges)
+            .iter()
+            .flat_map(|r| super::super::hunk_symbol_indexes(&spans, r.start, r.count))
+            .collect();
+        assert_eq!(hit.into_iter().collect::<Vec<_>>(), vec![0, 3]);
+    }
+
+    #[test]
+    fn changed_ranges_fall_back_to_the_whole_middle_past_the_step_cap() {
+        let old: String = (0..600).map(|i| format!("old {i}\n")).collect();
+        let new: String = (0..600).map(|i| format!("new {i}\n")).collect();
+        assert_eq!(
+            changed_ranges(&old, &new),
+            vec![LineRange {
+                start: 1,
+                count: 600
+            }]
+        );
+    }
+
+    #[test]
+    fn large_replace_all_stays_linear_and_merges_ranges() {
+        // Review repro: 40,000 one-letter matches in a 0.9 MB file took 13 s when each match counted lines from byte 0.
+        let mut current = String::with_capacity(1 << 20);
+        for i in 0..40_000 {
+            current.push_str("q\n");
+            current.push_str(&format!("    let value_{i:05} = compute();\n"));
+        }
+        assert!(current.len() > 900_000);
+        let started = std::time::Instant::now();
+        let ranges = replacement_ranges(&current, &[("q", Some("r"))], true);
+        let merged = merge_ranges(&ranges);
+        let took = started.elapsed();
+        assert_eq!(ranges.len(), 40_000);
+        assert_eq!(
+            ranges[39_999],
+            LineRange {
+                start: 79_999,
+                count: 1
+            }
+        );
+        // Generous for an unoptimized test build; the quadratic count took seconds even in release.
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+        assert_eq!(merged.len(), 40_000, "lines 1, 3, 5... do not touch");
+        let touching = merge_ranges(&[
+            LineRange { start: 1, count: 2 },
+            LineRange { start: 3, count: 1 },
+            LineRange { start: 2, count: 0 },
+            LineRange { start: 9, count: 0 },
+            LineRange { start: 2, count: 3 },
+        ]);
+        assert_eq!(
+            touching,
+            vec![
+                LineRange { start: 1, count: 4 },
+                LineRange { start: 9, count: 0 }
+            ]
+        );
+    }
+
+    #[test]
+    fn read_source_reads_regular_files_only() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src/dir.rs")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "fn a() {}\n").unwrap();
+        assert_eq!(
+            read_source(dir.path(), "src/lib.rs").as_deref(),
+            Some("fn a() {}\n")
+        );
+        assert_eq!(read_source(dir.path(), "src/dir.rs"), None);
+        assert_eq!(read_source(dir.path(), "src/missing.rs"), None);
+        assert_eq!(read_source(dir.path(), "../outside.rs"), None);
     }
 
     fn fixture(dir: &Path, lib_sha: &str) -> std::path::PathBuf {
