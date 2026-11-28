@@ -1,5 +1,6 @@
-//! Task-aware model routing, layer 1 (#374): detect the host provider (#375), classify a task into a tier (#376),
-//! and pick the cheapest model of that provider's ladder that clears it, with guardrail floors (#377).
+//! Fellowship: task-aware model routing, layer 1 (#374). Like the Fellowship, every task gets the member suited to it:
+//! detect the host provider (#375), classify a task into a tier (#376), and pick the cheapest model of that
+//! provider's ladder that clears it, with guardrail floors (#377).
 //! Pure functions only: loading user config, logging and the MCP tool live with their callers (#379).
 
 use serde::Deserialize;

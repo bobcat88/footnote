@@ -1157,6 +1157,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "footnote-fellowship"
+version = "0.14.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "footnote-library"
 version = "0.14.0"
 dependencies = [
@@ -1198,14 +1206,6 @@ dependencies = [
  "tempfile",
  "windows-sys 0.61.2",
  "zeroize",
-]
-
-[[package]]
-name = "footnote-route"
-version = "0.14.0"
-dependencies = [
- "serde",
- "serde_json",
 ]
 
 [[package]]

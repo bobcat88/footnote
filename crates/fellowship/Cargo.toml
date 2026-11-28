@@ -1,6 +1,6 @@
 [package]
-name = "footnote-route"
-description = "Footnote routing: classify a task's tier and pick the cheapest model of the host provider that clears it (#374)"
+name = "footnote-fellowship"
+description = "Footnote Fellowship (Lean routing): classify a task's tier and pick the cheapest model of the host provider that clears it (#374)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
