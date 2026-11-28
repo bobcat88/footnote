@@ -545,6 +545,38 @@ order, so for a common name (`new`, `build`) the right one was often not shown. 
 a definition in the calling file, then in the imported module (or the imported workspace crate), then in the same Rust crate, then
 by the longest shared folder. Resolution is unchanged; it always saw every candidate.
 
+**Python imports and class identity (#411, 28 November 2026).** On pallets/flask a private benchmark against compiler (SCIP) call
+edges showed the parser seeing most of its missing calls and declining to link them: `flask.Blueprint(...)` in tests (the package
+re-exports `Blueprint` from `.blueprints`; two classes are called `Blueprint`), `app.route(...)` on an `app = flask.Flask(...)`
+local, `self.app.run()` on an attribute typed by an annotation. A Python name had to be unique in the whole project to be a
+type, which no framework with a `sansio` layer satisfies. The old guard stays; evidence is added in front of it. For Python files:
+- **Modules.** A file is the module its folders spell while they hold an `__init__.py`, or sit inside a package that does (an
+  implicit namespace package): `src/flask/sansio/app.py` is `flask.sansio.app` under `src`. Folders above that without an
+  `__init__.py` are namespace packages too, so `pkg/a.py` is also `pkg.a` from the project root. `.mod`, `..mod` and `.` are
+  relative to the importing file. An absolute name means the module of the importing file's own tree when it has one, else the
+  one nearest the project root; a tie names nothing. A standard library name (`json`, `typing`) never names a project file.
+- **Re-exports.** `from .mod import Name [as Alias]` and `from .mod import *` in a module-level scope (`if TYPE_CHECKING:` and
+  `try:` included, functions and classes not) hand a name on, at most 4 hops, like #404. A star import passes the names the
+  target's `__all__` lists, or its public names when it has none; an `__all__` built any other way than a list or tuple of
+  strings passes nothing. A definition the module holds wins over an import of the same name. Only column-0 functions and classes
+  are exports.
+- **Calls.** `Name(..)` with `from pkg import Name [as Other]` and `pkg.Name(..)` with `import pkg [as p]` (or `from . import pkg`
+  when `pkg` is a submodule) link when exactly one definition is reached; `pkg` must not be rebound by a parameter or an
+  assignment in the enclosing function. When the new evidence finds none or several, the old module-name rule decides, as before.
+- **Types.** A class name in a file means: the one its import reaches (through re-exports), else the only class the file itself
+  defines, else, as before, the only class of that name in the project. `pkg.Name(..)` is a constructor through the module. Method
+  tables are keyed by the class definition, so two `Blueprint` classes never mix their methods or their field types, and the
+  base-class walk resolves each base the same way. An annotated parameter assigned to `self.x` in `__init__` types
+  `self.x.method()`; an unannotated one does not (nothing to follow).
+- **Decorators.** A decorated function's span now includes its decorators, as in a compiler's index: `@app.route("/")` is a call
+  the decorated function makes, not the code around it. Without this the new links were right but filed under the wrong caller,
+  and precision on flask fell to 0.864.
+- Not covered: `pkg.sub.f()` (two dots), `__all__` in conditionals, `import a.b` binding `a.b` as a module path, a class alias
+  assignment (`Name = Other`), conditional definitions, `setattr`, and a pytest fixture parameter without annotation.
+
+Measured against the same compiler edges (parser mode): flask precision 0.9286 to 0.9618, recall
+0.4703 to 0.8173; nest and ripgrep unchanged to the pair.
+
 ## 13. Language-native impact tools evaluation (26 November 2026, #147)
 
 **Decision: SKIP all bespoke external impact/bug-targeting adapters; KEEP Footnote's existing two-tier stack** (`tree-sitter` zero-build default + opt-in `rust-analyzer scip` / `scip-python` / `scip-typescript` + `FOOTNOTE_CODE_SCIP=<file>` overlay for `scip-java`), with **zero** new external-adapter follow-up issues filed under `#5` ([`docs/adr/0011-language-native-impact-tools.md`](adr/0011-language-native-impact-tools.md)).
