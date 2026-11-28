@@ -119,26 +119,38 @@ fn is_private_or_special_ip(ip: IpAddr) -> bool {
             let this_network = o[0] == 0;
             let cgnat = o[0] == 100 && (o[1] & 0b1100_0000) == 64;
             let ietf_protocol = o[0] == 192 && o[1] == 0 && o[2] == 0;
+            let deprecated_6to4_relay = o[..3] == [192, 88, 99];
             let benchmarking = o[0] == 198 && (o[1] & 0xfe) == 18;
             this_network
+                || o[0] >= 240
                 || v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
-                || v4.is_broadcast()
                 || v4.is_multicast()
                 || v4.is_documentation()
                 || cgnat
                 || ietf_protocol
+                || deprecated_6to4_relay
                 || benchmarking
         }
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_private_or_special_ip(IpAddr::V4(v4));
             }
-            let seg0 = v6.segments()[0];
-            let ula = (seg0 & 0xfe00) == 0xfc00;
-            let link_local = (seg0 & 0xffc0) == 0xfe80;
-            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || ula || link_local
+            let [a, b, c, d, e, f, _, _] = v6.segments();
+            let unique_local = a & 0xfe00 == 0xfc00;
+            let link_or_site_local = matches!(a & 0xffc0, 0xfe80 | 0xfec0);
+            let special = matches!(
+                [a, b, c, d, e, f],
+                [0, 0, 0, 0, 0, 0]           // IPv4-compatible, unspecified and loopback
+                    | [0, 0, 0, 0, 0xffff, 0]  // IPv4-translated
+                    | [0x64, 0xff9b, 0, 0, 0, 0] // NAT64 well-known prefix
+                    | [0x64, 0xff9b, 1, _, _, _] // NAT64 local-use prefix
+                    | [0x100, 0, 0, 0, _, _]    // discard-only
+                    | [0x2001, 0 | 0xdb8, _, _, _, _] // Teredo and documentation
+                    | [0x2002, _, _, _, _, _] // 6to4
+            );
+            v6.is_multicast() || unique_local || link_or_site_local || special
         }
     }
 }
@@ -159,14 +171,11 @@ pub fn is_loopback_url(url: &Url) -> bool {
 }
 
 fn loopback_name(host: &str) -> bool {
-    let h = host.trim_matches(|c| c == '[' || c == ']');
-    if h.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    if let Ok(ip) = h.parse::<IpAddr>() {
-        return ip.is_loopback();
-    }
-    false
+    let h = host.trim_end_matches('.').trim_matches(['[', ']']);
+    h.eq_ignore_ascii_case("localhost")
+        || h.rsplit_once('.')
+            .is_some_and(|(_, label)| label.eq_ignore_ascii_case("localhost"))
+        || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Reject non-http(s) URLs and any private, loopback, link-local, or cloud-metadata address unless the crawl itself
@@ -178,17 +187,14 @@ fn validate_target(url: &Url, allow_loopback: bool) -> bool {
     let Some(host) = url.host_str() else {
         return false;
     };
-    if allow_loopback && is_loopback_host(url) {
-        return true;
+    if loopback_name(host) {
+        return allow_loopback;
     }
     let clean = host.trim_matches(|c| c == '[' || c == ']');
     if let Ok(ip) = clean.parse::<IpAddr>() {
         return !is_private_or_special_ip(ip);
     }
     // Literal IPv4/IPv6 in URL forms like 0x7f000001 or decimal are already normalized by `url::Url` to dotted IPv4.
-    if clean.eq_ignore_ascii_case("localhost") || clean.ends_with(".localhost") {
-        return false;
-    }
     // The transport validates and uses the same DNS answer when it connects.
     true
 }
@@ -1932,6 +1938,45 @@ mod tests {
                 "unexpected block for public IP {public}"
             );
         }
+    }
+
+    #[test]
+    fn blocks_special_address_prefixes_at_resolver() {
+        for address in [
+            "64:ff9b::192.0.2.1",
+            "64:ff9b:1::1",
+            "::192.0.2.1",
+            "::ffff:0:192.0.2.1",
+            "2002::1",
+            "2001::1",
+            "fec0::1",
+            "2001:db8::1",
+            "100::1",
+            "240.0.0.1",
+            "192.88.99.1",
+        ] {
+            assert!(
+                is_private_or_special_ip(address.parse().unwrap()),
+                "{address}"
+            );
+        }
+        for public in ["1.1.1.1", "::ffff:1.1.1.1", "2606:4700:4700::1111"] {
+            assert!(
+                !is_private_or_special_ip(public.parse().unwrap()),
+                "{public}"
+            );
+        }
+    }
+
+    #[test]
+    fn loopback_aliases_require_explicit_permission() {
+        for name in ["localhost.", "sub.LOCALHOST", "sub.LOCALHOST."] {
+            assert!(loopback_name(name), "{name}");
+            let url = Url::parse(&format!("http://{name}/")).unwrap();
+            assert!(!validate_target(&url, false), "{url}");
+            assert!(validate_target(&url, true), "{url}");
+        }
+        assert!(!loopback_name("localhost.example.org"));
     }
 
     #[test]
