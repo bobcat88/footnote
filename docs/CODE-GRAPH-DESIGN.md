@@ -577,6 +577,36 @@ type, which no framework with a `sansio` layer satisfies. The old guard stays; e
 Measured against the same compiler edges (parser mode): flask precision 0.9286 to 0.9618, recall
 0.4703 to 0.8173; nest and ripgrep unchanged to the pair.
 
+**Rust test-macro closures and tuple variants (#413, 28 November 2026).** On BurntSushi/ripgrep a private benchmark against
+compiler (SCIP) call edges showed the two biggest blocks of missed Rust edges to be calls made inside `rgtest!(name, |dir: Dir,
+mut cmd: TestCommand| { .. })` (the grammar leaves a macro's arguments as an unparsed token tree, so those calls had no caller
+and `dir` no type) and calls of enum variants (`FlagValue::Value(v)`). Evidence is added in front of the old rules; no guard is
+loosened. For Rust files:
+- **Test-macro closures.** A `macro_rules!` of the project whose every rule is `($name:ident, $f:expr) => { .. fn $name .. $f ..
+  }` (`tt` also counts for `$f`) is a closure-to-function macro; an invocation `m!(name, |..| body)` of it, with exactly those
+  two arguments, defines the function `name` at the name token and spans the invocation, as a compiler's index does. The
+  function is a test when the macro's output carries `#[test]`. Its body is parsed as Rust: the file is copied with each such
+  invocation's `!` blanked (same length, so every position holds) and parsed again, and the call must come back as `(identifier,
+  closure)` without a syntax error, else its rewrite is undone; a rewrite that adds a syntax error to a file that parsed cleanly
+  is dropped whole. Calls in the body then resolve by the existing rules, with a caller. A macro the project does not define
+  (`rstest`, a dependency's), one defined twice in different shapes, one whose rules do not all define the function, an
+  invocation with another argument shape and any macro other than `(..)` abstain: no function, no caller, the old macro-argument
+  links stay as they were. No allow-list was needed: ripgrep's `rgtest!` is a `macro_rules!`.
+- **Closure parameters.** A closure parameter with a written type (`|dir: Dir|`) types its receiver, in any closure; an untyped
+  or destructured one still gives up. This changed one old expectation (`let f = |s: Other| s.save()` now links to `Other::save`).
+- **Tuple variants.** `enum Error { Io(io::Error), .. }` gives each tuple variant a symbol (kind type), owned by its enum, and
+  `Error::Io(e)` links to it with the existing type rules (`use` path, workspace crate, `type_path`): a dependency's or `std`'s
+  type of the same name does not bind, two enums of one name abstain. Variants are kept out of every by-name lookup, so a variant
+  named `Error` never makes the struct `Error` ambiguous. Unit and struct-like variants are not called, so they get no symbol. A
+  tuple struct was already a symbol, and `W(1)` already linked.
+- Not covered: a variant used bare through `use Kind::*`, `Self::Variant(x)`, a variant in a pattern (`Kind::Regex(_) => ..`;
+  the benchmark counts a pattern as a call, a call graph should not), a fully written path (`other::Kind::V(x)` keeps only its
+  last word, as for methods), method calls inside other macros' bodies (`eqnice!(expected, cmd.stdout())`), brace or bracket
+  invocations (`m! { .. }`), and macro scoping (a macro name is global to the project, `#[macro_use]` order is not modelled).
+
+Measured against the same compiler edges (parser mode, ripgrep 3e85c6c): precision 0.8433 to 0.8716, recall 0.5830 to 0.7661,
+F1 0.6894 to 0.8155 (recall 0.7450 from test-macro closures alone, the rest from variants); flask and nest are unchanged to the pair.
+
 ## 13. Language-native impact tools evaluation (26 November 2026, #147)
 
 **Decision: SKIP all bespoke external impact/bug-targeting adapters; KEEP Footnote's existing two-tier stack** (`tree-sitter` zero-build default + opt-in `rust-analyzer scip` / `scip-python` / `scip-typescript` + `FOOTNOTE_CODE_SCIP=<file>` overlay for `scip-java`), with **zero** new external-adapter follow-up issues filed under `#5` ([`docs/adr/0011-language-native-impact-tools.md`](adr/0011-language-native-impact-tools.md)).

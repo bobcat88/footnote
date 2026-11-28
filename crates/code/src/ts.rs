@@ -7,7 +7,7 @@ use crate::scip::{DEFINITION, Document, GUESS, MACRO_ARG, Occurrence, Symbol, TE
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use streaming_iterator::StreamingIterator;
-use tree_sitter::{Language, Node, Parser, Query, QueryCursor};
+use tree_sitter::{Language, Node, Parser, Query, QueryCursor, Tree};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Lang {
@@ -142,6 +142,9 @@ struct Def {
     /// Rust: the `impl` names its type through a path (`impl Trait for io::Error`), so `owner` is only the last word and
     /// could be a dependency's type that shares a name with ours (#406).
     qualified_owner: bool,
+    /// Rust: a tuple variant of an enum (`Kind::Regex(s)`), with the enum as `owner`. Reached through its enum's path, as a
+    /// method is, never by its bare name: a variant called `Error` must not make the type `Error` ambiguous (#413).
+    variant: bool,
 }
 
 /// One `export ... from 'module'` statement of a JavaScript or TypeScript file (#404).
@@ -336,6 +339,8 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
     let mut rust_links: Vec<(usize, String, String)> = Vec::new();
     let rust_fields = Query::new(&tree_sitter_rust::LANGUAGE.into(), RUST_FIELDS).ok();
     let mut parser = Parser::new();
+    // Rust macros defined in the project that turn `m!(name, |..| body)` into a function (#413), name -> is a test wrapper.
+    let closure_macros = project_closure_macros(&files, &mut parser);
     for (i, (_, l, src)) in files.iter().enumerate() {
         if !compiled.contains_key(l) {
             let (lang, tags, imp) = grammar(*l);
@@ -367,6 +372,65 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
         let Some(tree) = parser.parse(src, None) else {
             continue;
         };
+        // A closure-taking test macro's invocations, parsed as the Rust they stand for (#413).
+        let mut tree = tree;
+        let mut macro_fns: Vec<MacroFn> = Vec::new();
+        let rewritten: Vec<u8>;
+        let src = match rust_macro_closures(&mut parser, *l, &tree, src, &closure_macros) {
+            Some((t, buf, f)) => {
+                (tree, rewritten, macro_fns) = (t, buf, f);
+                &rewritten
+            }
+            None => src,
+        };
+        // `m!(name, |..| body)` defines the function `name`, where a compiler's index defines it too.
+        for m in &macro_fns {
+            defs.push(Def {
+                name: m.name.clone(),
+                kind: "function",
+                file: i,
+                range: m.name_range,
+                span: m.span,
+                signature: format!("fn {}()", m.name),
+                owner: None,
+                ret: None,
+                arity: None,
+                is_test: m.is_test,
+                ctor: false,
+                class: false,
+                qualified_owner: false,
+                variant: false,
+            });
+        }
+        if *l == Lang::Rust {
+            for (variant, owner) in rust_tuple_variants(tree.root_node(), src) {
+                let Some(name) = variant.child_by_field_name("name") else {
+                    continue;
+                };
+                defs.push(Def {
+                    name: name.utf8_text(src).unwrap_or_default().into(),
+                    kind: "type",
+                    file: i,
+                    range: range(&name),
+                    span: range(&variant),
+                    signature: variant
+                        .utf8_text(src)
+                        .unwrap_or("")
+                        .trim()
+                        .chars()
+                        .take(200)
+                        .collect(),
+                    owner: Some(owner),
+                    ret: None,
+                    arity: None,
+                    is_test: false,
+                    ctor: false,
+                    class: false,
+                    qualified_owner: false,
+                    variant: true,
+                });
+            }
+        }
         let names = tags.capture_names();
         let mut seen = HashSet::new();
         let mut cur = QueryCursor::new();
@@ -476,6 +540,7 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
                     ctor: cap == "definition.constructor",
                     class: cap == "definition.class",
                     qualified_owner,
+                    variant: false,
                 });
             } else if cap == "reference.class" {
                 // `new X(..)` is a call to the class `X` (#405). The TypeScript and JavaScript queries both tag it; only a plain
@@ -495,6 +560,8 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
                         module_alias: None,
                     });
                 }
+            } else if macro_fns.iter().any(|m| m.macro_at == n.start_byte()) {
+                // The macro's own name, now a call of the closure's function: not a call of a function `m`.
             } else if node.kind() != "macro_invocation" {
                 // The JavaScript query tags `obj.f(x)` on its arguments; the call is their parent.
                 let node = if matches!(node.kind(), "arguments" | "argument_list") {
@@ -721,14 +788,14 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
             || crates.contains_key(first(m)) // a workspace crate (`use deep::helper`)
     };
     // A class `constructor` is a definition for its calls' caller only: no name, owner or method lookup reaches it (#405).
-    let by_name: HashMap<&str, Vec<usize>> =
-        defs.iter()
-            .enumerate()
-            .filter(|(_, d)| !d.ctor)
-            .fold(HashMap::new(), |mut m, (i, d)| {
-                m.entry(d.name.as_str()).or_default().push(i);
-                m
-            });
+    let by_name: HashMap<&str, Vec<usize>> = defs
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| !d.ctor && !d.variant)
+        .fold(HashMap::new(), |mut m, (i, d)| {
+            m.entry(d.name.as_str()).or_default().push(i);
+            m
+        });
     // Method tables: (type, method) -> its definitions, from every `impl Type` and `trait Type` block.
     let methods: HashMap<(&str, &str), Vec<usize>> =
         defs.iter()
@@ -2133,6 +2200,278 @@ fn rust_trait_links(root: Node, src: &[u8]) -> Vec<(String, String)> {
     out
 }
 
+/// The `macro_rules!` definitions of a Rust file as (name, `Some(is_test)` when the macro turns its closure into a function):
+/// `($name:ident, $f:expr) => { #[test] fn $name() { .. $f(..) .. } }`, a test wrapper such as ripgrep's `rgtest!`. Every
+/// rule of the macro must have that shape; any other macro is `None` (#413).
+fn rust_closure_macros(root: Node, src: &[u8]) -> Vec<(String, Option<bool>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "macro_definition" {
+            if let Some(name) = n
+                .child_by_field_name("name")
+                .and_then(|x| x.utf8_text(src).ok())
+            {
+                let mut c = n.walk();
+                let rules: Vec<Option<bool>> = n
+                    .children(&mut c)
+                    .filter(|r| r.kind() == "macro_rule")
+                    .map(|r| closure_rule(r, src))
+                    .collect();
+                let shape = match rules[..] {
+                    [Some(t), ..] if rules.iter().all(|r| *r == Some(t)) => Some(t),
+                    _ => None,
+                };
+                out.push((name.to_string(), shape));
+            }
+            continue;
+        }
+        let mut c = n.walk();
+        stack.extend(n.children(&mut c));
+    }
+    out
+}
+
+/// One rule of a macro: `Some(is_test)` for `($name:ident, $f:expr) => { .. fn $name .. $f .. }`, where `is_test` says the
+/// output carries `#[test]`. The matcher is an `ident`, a comma, then an `expr` or `tt`.
+fn closure_rule(rule: Node, src: &[u8]) -> Option<bool> {
+    let text = |n: Node| n.utf8_text(src).unwrap_or("");
+    let (left, right) = (
+        rule.child_by_field_name("left")?,
+        rule.child_by_field_name("right")?,
+    );
+    let mut c = left.walk();
+    let parts: Vec<Node> = left
+        .children(&mut c)
+        .filter(|k| !matches!(k.kind(), "(" | ")" | "[" | "]" | "{" | "}"))
+        .collect();
+    let [a, comma, b] = parts[..] else {
+        return None;
+    };
+    let binding = |k: Node, kinds: &[&str]| -> Option<String> {
+        let ty = k.child_by_field_name("type").map(text)?;
+        (k.kind() == "token_binding_pattern" && kinds.contains(&ty))
+            .then(|| k.child_by_field_name("name").map(|n| text(n).to_string()))
+            .flatten()
+    };
+    let (name, fun) = (binding(a, &["ident"])?, binding(b, &["expr", "tt"])?);
+    if comma.kind() != "," || name == fun {
+        return None;
+    }
+    // The output's tokens in order: `fn $name` defines the function, `$f` is used, `#[test]` marks it a test.
+    let mut out = Vec::new();
+    let mut stack = vec![right];
+    while let Some(n) = stack.pop() {
+        if n.child_count() == 0 {
+            out.push(text(n).to_string());
+        }
+        let mut c = n.walk();
+        let kids: Vec<Node> = n.children(&mut c).collect();
+        stack.extend(kids.into_iter().rev());
+    }
+    let defines = out.windows(2).any(|w| w[0] == "fn" && w[1] == name);
+    let uses = out.contains(&fun);
+    (defines && uses).then(|| out.concat().contains("#[test]"))
+}
+
+/// The tuple variants of the enums in a Rust file, each with its enum's name: `Io(io::Error)` in `enum Error`. A unit or
+/// struct-like variant is not called like a function, so it is left out (#413).
+fn rust_tuple_variants<'a>(root: Node<'a>, src: &[u8]) -> Vec<(Node<'a>, String)> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "enum_item" {
+            let owner = n
+                .child_by_field_name("name")
+                .and_then(|x| x.utf8_text(src).ok());
+            if let (Some(owner), Some(body)) = (owner, n.child_by_field_name("body")) {
+                let mut c = body.walk();
+                out.extend(
+                    body.named_children(&mut c)
+                        .filter(|v| {
+                            v.kind() == "enum_variant"
+                                && v.child_by_field_name("body")
+                                    .is_some_and(|b| b.kind() == "ordered_field_declaration_list")
+                        })
+                        .map(|v| (v, owner.to_string())),
+                );
+            }
+        }
+        let mut c = n.walk();
+        stack.extend(n.children(&mut c));
+    }
+    out
+}
+
+/// A call `m!(name, |..| body)` of a project macro that turns its closure into the function `name` (#413).
+struct MacroFn {
+    name: String,
+    /// The first argument, where the generated function is defined.
+    name_range: [i32; 4],
+    /// The whole invocation: the generated function's body.
+    span: [i32; 4],
+    /// Where the macro's own name starts: the call the rewritten source holds there is not a call of a function `m`.
+    macro_at: usize,
+    is_test: bool,
+}
+
+/// Whether the arguments of a macro invocation are `(name, |..| body)`: an identifier, a comma, a closure, nothing else.
+fn closure_args(args: Node, src: &[u8]) -> bool {
+    let mut c = args.walk();
+    let kids: Vec<Node> = args.children(&mut c).collect();
+    let text = |n: &Node| n.utf8_text(src).unwrap_or("").to_string();
+    let [open, name, comma, rest @ .., close] = &kids[..] else {
+        return false;
+    };
+    let rest: Vec<String> = rest.iter().take(2).map(text).collect();
+    text(open) == "("
+        && text(close) == ")"
+        && name.kind() == "identifier"
+        && text(comma) == ","
+        && match &rest[..] {
+            [p, ..] if p == "|" || p == "||" => true,
+            [m, p] => m == "move" && (p == "|" || p == "||"),
+            _ => false,
+        }
+}
+
+/// The closure-taking test macros invoked in a Rust file (see `rust_closure_macros`), parsed as Rust. The grammar leaves a
+/// macro's arguments as a token tree, so the calls in `rgtest!(name, |dir: Dir| { dir.create(); })` had no caller and
+/// `dir` no type. The source is copied with the `!` of each such invocation blanked (same length, so every position holds)
+/// and parsed again: `rgtest (name, |dir: Dir| { .. })` is a call whose closure is code. Each one must come back as exactly
+/// `(identifier, closure)` without a syntax error, or its rewrite is undone; a rewrite that adds a syntax error to the
+/// file, or does not settle after one retry, leaves the first parse alone.
+fn rust_macro_closures(
+    parser: &mut Parser,
+    l: Lang,
+    tree: &Tree,
+    src: &[u8],
+    macros: &HashMap<String, bool>,
+) -> Option<(Tree, Vec<u8>, Vec<MacroFn>)> {
+    if l != Lang::Rust || macros.is_empty() {
+        return None;
+    }
+    // Per candidate: the `!` byte, the macro name's start byte and the invocation's end byte.
+    let mut keep: Vec<(usize, usize, usize)> = Vec::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "macro_invocation" {
+            let mut c = n.walk();
+            let kids: Vec<Node> = n.children(&mut c).collect();
+            if let (Some(name), Some(bang), Some(args)) = (
+                n.child_by_field_name("macro")
+                    .filter(|m| m.kind() == "identifier"),
+                kids.iter().find(|k| k.kind() == "!"),
+                kids.iter().find(|k| k.kind() == "token_tree"),
+            ) && name.utf8_text(src).is_ok_and(|t| macros.contains_key(t))
+                && closure_args(*args, src)
+            {
+                keep.push((bang.start_byte(), name.start_byte(), args.end_byte()));
+            }
+            continue;
+        }
+        let mut c = n.walk();
+        stack.extend(n.children(&mut c));
+    }
+    for _ in 0..2 {
+        if keep.is_empty() {
+            return None;
+        }
+        let mut buf = src.to_vec();
+        for (bang, ..) in &keep {
+            buf[*bang] = b' ';
+        }
+        let new = parser.parse(&buf, None)?;
+        // A rewrite that breaks a file that parsed cleanly is not worth it.
+        if new.root_node().has_error() && !tree.root_node().has_error() {
+            return None;
+        }
+        let found: Vec<Option<MacroFn>> = keep
+            .iter()
+            .map(|&(_, at, end)| macro_fn(&new, &buf, at, end, macros))
+            .collect();
+        if found.iter().all(Option::is_some) {
+            return Some((new, buf, found.into_iter().flatten().collect()));
+        }
+        keep = keep
+            .into_iter()
+            .zip(&found)
+            .filter(|(_, f)| f.is_some())
+            .map(|(c, _)| c)
+            .collect();
+    }
+    None
+}
+
+/// The closure-taking test macros the project's Rust files define, by name. A name defined twice, once in another shape,
+/// is not one (#413).
+fn project_closure_macros(
+    files: &[(String, Lang, Vec<u8>)],
+    parser: &mut Parser,
+) -> HashMap<String, bool> {
+    let mut found: HashMap<String, Option<bool>> = HashMap::new();
+    if parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .is_err()
+    {
+        return HashMap::new();
+    }
+    for (_, _, src) in files.iter().filter(|f| f.1 == Lang::Rust) {
+        if !src.windows(12).any(|w| w == b"macro_rules!") {
+            continue;
+        }
+        let Some(tree) = parser.parse(src, None) else {
+            continue;
+        };
+        for (name, shape) in rust_closure_macros(tree.root_node(), src) {
+            let prior = found.insert(name.clone(), shape);
+            if prior.is_some_and(|p| p != shape) {
+                found.insert(name, None);
+            }
+        }
+    }
+    found
+        .into_iter()
+        .filter_map(|(n, t)| Some((n, t?)))
+        .collect()
+}
+
+/// The rewritten call that starts at byte `at` and ends at `end`, when it is `m(name, |..| body)` with no syntax error.
+fn macro_fn(
+    t: &Tree,
+    buf: &[u8],
+    at: usize,
+    end: usize,
+    macros: &HashMap<String, bool>,
+) -> Option<MacroFn> {
+    let call = t
+        .root_node()
+        .descendant_for_byte_range(at, at)?
+        .parent()
+        .filter(|p| p.kind() == "call_expression" && p.start_byte() == at && p.end_byte() == end)?;
+    let f = call.child_by_field_name("function")?;
+    let args = call.child_by_field_name("arguments")?;
+    let mut c = args.walk();
+    let kids: Vec<Node> = args.named_children(&mut c).collect();
+    let [name, closure] = kids[..] else {
+        return None;
+    };
+    if call.has_error()
+        || f.kind() != "identifier"
+        || name.kind() != "identifier"
+        || closure.kind() != "closure_expression"
+    {
+        return None;
+    }
+    Some(MacroFn {
+        name: name.utf8_text(buf).ok()?.to_string(),
+        name_range: range(&name),
+        span: range(&call),
+        macro_at: at,
+        is_test: *macros.get(f.utf8_text(buf).ok()?)?,
+    })
+}
+
 /// An `impl` whose type is written as a path (`impl From<A> for io::Error`): the name left by `owner_name` is only its last
 /// word. Generic arguments do not count (`impl Wrapper<a::B>`).
 fn impl_names_a_path(item: &Node, src: &[u8]) -> bool {
@@ -2501,6 +2840,12 @@ fn declared(e: Node, src: &[u8], depth: u8) -> Option<(Base, Vec<Step>)> {
             }
             "closure_expression" | "for_expression" | "if_expression" | "while_expression"
             | "match_arm" => {
+                // `|dir: Dir| dir.create()`: a closure parameter with a written type is that type (#413).
+                if p.kind() == "closure_expression"
+                    && let Some(ty) = closure_param_type(p, name, src)
+                {
+                    return Some((Base::Type(ty), vec![]));
+                }
                 let head = String::from_utf8_lossy(&src[p.start_byte()..child.start_byte()]);
                 if has_word(&head, name) {
                     return None;
@@ -2511,6 +2856,27 @@ fn declared(e: Node, src: &[u8], depth: u8) -> Option<(Base, Vec<Step>)> {
         child = p;
     }
     None
+}
+
+/// The written type of the closure parameter `name` (`|dir: Dir, mut cmd: TestCommand|`); none for an untyped or destructured one.
+fn closure_param_type(closure: Node, name: &str, src: &[u8]) -> Option<String> {
+    let params = closure.child_by_field_name("parameters")?;
+    let mut c = params.walk();
+    let found = params
+        .named_children(&mut c)
+        .filter(|k| k.kind() == "parameter")
+        .find(|k| {
+            k.child_by_field_name("pattern")
+                .and_then(|x| x.utf8_text(src).ok())
+                .is_some_and(|x| x.trim_start_matches("mut ").trim() == name)
+        })?;
+    Some(
+        found
+            .child_by_field_name("type")?
+            .utf8_text(src)
+            .ok()?
+            .into(),
+    )
 }
 
 /// A TypeScript or Python type's own class: `Store | null`, `Optional[Store]`, `"Store"` -> `Store`. Arrays, unions of
@@ -5770,6 +6136,7 @@ class C {
                 "src/main.rs\t12\trun\tsrc/other.rs\treceiver_type", // parameter `o: &Other`
                 "src/main.rs\t3\tsave\tsrc/store.rs\treceiver_type", // `Store::open().unwrap()`
                 "src/main.rs\t5\trun\tsrc/store.rs\treceiver_type", // shadowed `s`, `?`, then field `db: Db`
+                "src/main.rs\t6\tsave\tsrc/other.rs\treceiver_type", // closure parameter `s: Other` (#413)
                 "src/store.rs\t13\trun\tsrc/store.rs\treceiver_type", // `self.db`
             ],
             "{rules:?}"
@@ -5876,6 +6243,230 @@ fn run(b: &Builder, e: &Engine) {
                 "b/src/lib.rs	7	new	a/src/lib.rs	type_path",
             ],
             "{rules:?}"
+        );
+    }
+
+    /// The (file, line) of each definition `name` and the calls `parse` linked, for a one-crate Rust fixture.
+    fn rust_fixture(files: &[(&str, &str)]) -> (Vec<Document>, Vec<String>) {
+        let t = tempfile::tempdir().unwrap();
+        for (p, s) in files {
+            let f = t.path().join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, s).unwrap();
+        }
+        let (docs, _, rules) = parse(t.path(), "demo").unwrap();
+        (docs, rules)
+    }
+
+    /// The line span (0-based) of the definition named `name` in `doc`, and whether it is marked a test.
+    fn def_span(doc: &Document, name: &str) -> Option<([i32; 2], bool)> {
+        let sym = doc.symbols.iter().find(|s| s.display_name == name)?;
+        let o = doc
+            .occurrences
+            .iter()
+            .find(|o| o.symbol == sym.symbol && o.roles & DEFINITION != 0)?;
+        let e = o.enclosing?;
+        Some(([e[0], e[2]], o.roles & TEST != 0))
+    }
+
+    const TEST_MACRO: &str = "macro_rules! t {
+    ($name:ident, $f:expr) => {
+        #[test]
+        fn $name() {
+            ($f)(Dir::new())
+        }
+    };
+}
+";
+
+    #[test]
+    fn a_closure_given_to_a_project_test_macro_is_a_function_with_calls_and_typed_receivers() {
+        let src = format!(
+            "{TEST_MACRO}pub struct Dir;
+impl Dir {{
+    pub fn new() -> Dir {{
+        Dir
+    }}
+    pub fn create(&self) {{}}
+}}
+fn helper() {{}}
+t!(case, |d: Dir| {{
+    d.create();
+    helper();
+}});
+fn after() {{
+    helper();
+}}
+t!(quiet, || {{
+    helper();
+}});
+t!(moved, move |d: Dir| {{
+    d.create();
+}});
+"
+        );
+        let (docs, rules) = rust_fixture(&[("tests/t.rs", &src)]);
+        let doc = &docs[0];
+        assert_eq!(def_span(doc, "quiet"), Some(([23, 25], true)), "{doc:?}");
+        assert_eq!(def_span(doc, "moved"), Some(([26, 28], true)), "{doc:?}");
+        // `case` is defined at its name, spans the invocation (lines 17 to 20) and is a test.
+        assert_eq!(def_span(doc, "case"), Some(([16, 19], true)), "{doc:?}");
+        // No call of a function `t` is made by the macro's own name.
+        assert!(doc.unresolved.is_empty(), "{:?}", doc.unresolved);
+        let mut got: Vec<&str> = rules.iter().map(String::as_str).collect();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                "tests/t.rs	18	create	tests/t.rs	receiver_type",
+                "tests/t.rs	19	helper	tests/t.rs	same_file",
+                "tests/t.rs	22	helper	tests/t.rs	same_file",
+                "tests/t.rs	25	helper	tests/t.rs	same_file",
+                "tests/t.rs	28	create	tests/t.rs	receiver_type",
+            ],
+            "{rules:?}"
+        );
+    }
+
+    #[test]
+    fn a_macro_the_project_does_not_define_or_without_a_closure_makes_no_function() {
+        let src = format!(
+            "{TEST_MACRO}macro_rules! plain {{
+    ($name:ident, $f:expr) => {{
+        const $name: u32 = 0;
+    }};
+}}
+pub struct Dir;
+impl Dir {{
+    pub fn create(&self) {{}}
+}}
+fn helper() {{}}
+other!(outside, |d: Dir| {{
+    d.create();
+    helper();
+}});
+plain!(plain_one, |d: Dir| {{
+    helper();
+}});
+t!(not_a_closure, make);
+t!(two, |d: Dir| {{ helper(); }}, 1);
+"
+        );
+        let (docs, rules) = rust_fixture(&[("tests/t.rs", &src)]);
+        for name in ["outside", "plain_one", "not_a_closure", "two"] {
+            assert_eq!(def_span(&docs[0], name), None, "{name}: {docs:?}");
+        }
+        // The closure's calls have no caller: the old macro-argument links stay what they were.
+        assert!(!rules.iter().any(|l| l.contains("create")), "{rules:?}");
+    }
+
+    #[test]
+    fn a_test_macro_defined_in_another_file_or_twice_with_other_shapes() {
+        let (docs, _) = rust_fixture(&[
+            ("tests/macros.rs", TEST_MACRO),
+            (
+                "tests/a.rs",
+                "t!(far, |d: Dir| { run(); });
+fn run() {}
+",
+            ),
+        ]);
+        let a = docs.iter().find(|d| d.path == "tests/a.rs").unwrap();
+        assert_eq!(def_span(a, "far"), Some(([0, 0], true)), "{a:?}");
+        // The name `t` is also a macro that is not a test wrapper elsewhere: neither definition is trusted.
+        let (docs, _) = rust_fixture(&[
+            ("tests/macros.rs", TEST_MACRO),
+            (
+                "tests/other.rs",
+                "macro_rules! t { () => {}; }
+",
+            ),
+            (
+                "tests/a.rs",
+                "t!(far, |d: Dir| { run(); });
+fn run() {}
+",
+            ),
+        ]);
+        let a = docs.iter().find(|d| d.path == "tests/a.rs").unwrap();
+        assert_eq!(def_span(a, "far"), None, "{a:?}");
+    }
+
+    #[test]
+    fn tuple_structs_and_enum_variants_are_callees_through_their_type() {
+        let (docs, rules) = rust_fixture(&[
+            (
+                "Cargo.toml",
+                "[package]
+name = \"demo\"
+",
+            ),
+            (
+                "src/lib.rs",
+                "pub struct W(u32);
+pub enum E {
+    A(u8),
+    Unit,
+    Named { x: u8 },
+}
+pub struct Error;
+pub enum Kind {
+    Error(String),
+}
+fn run() {
+    W(1);
+    E::A(1);
+    Kind::Error(String::new());
+    let _ = Error;
+}
+",
+            ),
+            (
+                "src/user.rs",
+                "use crate::{E, Kind};
+fn go() {
+    E::A(2);
+    Kind::Error(String::new());
+}
+",
+            ),
+            (
+                "src/dep.rs",
+                "use dependency::{E, Kind};
+use std::io::Error;
+fn go() {
+    E::A(2);
+    Kind::Error(String::new());
+    Error::new();
+}
+",
+            ),
+        ]);
+        let mut got: Vec<&str> = rules.iter().map(String::as_str).collect();
+        got.sort();
+        // `W(1)` was already a call of the struct; `E::A(1)` reaches the variant, not the unit or struct-like ones, and a
+        // variant called `Error` does not make the struct `Error` ambiguous. Types a dependency or `std` provides, under the
+        // same names, stay outside the project (src/dep.rs).
+        assert_eq!(
+            got,
+            [
+                "src/lib.rs	12	W	src/lib.rs	same_file",
+                "src/lib.rs	13	A	src/lib.rs	type_path",
+                "src/lib.rs	14	Error	src/lib.rs	type_path",
+                "src/user.rs	3	A	src/lib.rs	type_path",
+                "src/user.rs	4	Error	src/lib.rs	type_path",
+            ],
+            "{rules:?}"
+        );
+        let lib = docs.iter().find(|d| d.path == "src/lib.rs").unwrap();
+        let names: Vec<&str> = lib
+            .symbols
+            .iter()
+            .map(|s| s.display_name.as_str())
+            .collect();
+        assert!(
+            names.contains(&"A") && !names.contains(&"Unit") && !names.contains(&"x"),
+            "{names:?}"
         );
     }
 
