@@ -507,6 +507,28 @@ a gap: the import query read `import_statement` alone. Now, for TypeScript, TSX 
 Precision rose on nest instead of dropping (3,039 to 3,445 correct pairs out of 3,377 to 3,610 graded; the 0.02 limit was never
 close). The two non-TypeScript repositories are byte-identical in graded pairs.
 
+**Rust imported types (#406, 28 November 2026).** Until now a Rust receiver type was refused whenever the file imported its name
+(`use grep_regex::RegexMatcher`), and every type name had to be defined once in the whole project. In a workspace both fail: most
+method calls are on types of another crate, and crates each define their own `Builder`, `Config` or `Error`. The refusal had a
+reason (a dependency's `Store` must never bind to our own `Store`), so the fix adds evidence instead of dropping the guard. For
+Rust files:
+- A `use` path is followed to a type. Its first segment must be a workspace crate (its `Cargo.toml` name), or `crate`, `self` or
+  `super`. `std`, a dependency and any name the project does not hold stay refused, as before, even when a project type has the
+  same name. The type is the one defined in the module the path names (`a::engine::Engine` is `a/src/engine.rs` or
+  `a/src/engine/mod.rs`); when that module defines none (it only re-exports, or the path stops at the crate root), the one of that
+  name in the crate. Two candidates at either step abstain. A path ending in a type (`use a::Kind::Variant`) abstains.
+- A name imported from two different modules in one file (in different scopes) has no single identity and abstains.
+- A type name written in a file that defines exactly one type of that name means that type (an item hides a glob import), even when
+  other crates define one too; else the old rule holds (one in the whole project). A call's qualifier keeps only its last word
+  (`io::Error::new` reaches the parser as `Error`), so for `Type::f()` this file-local step is not used.
+- Method tables are keyed by the type definition, not its name: each `impl` block is attached to the type its own file's `use`
+  or definitions name, so two crates' `Builder::build` never mix. An `impl` that names its type through a path (`impl X for
+  io::Error`) is left out.
+- `Builder::new()` on an imported type links to that type's `new` (rule `type_path`) instead of any unique `new` in its crate
+  (rule `import`).
+- Not covered: `use a::*` (still dropped), crates renamed in `Cargo.toml` (`[lib] name`, `package =`), 2015-style `use engine::X`
+  for a local module, closure and pattern bindings, macro bodies, a type reached through a re-export in another crate.
+
 ## 13. Language-native impact tools evaluation (26 November 2026, #147)
 
 **Decision: SKIP all bespoke external impact/bug-targeting adapters; KEEP Footnote's existing two-tier stack** (`tree-sitter` zero-build default + opt-in `rust-analyzer scip` / `scip-python` / `scip-typescript` + `FOOTNOTE_CODE_SCIP=<file>` overlay for `scip-java`), with **zero** new external-adapter follow-up issues filed under `#5` ([`docs/adr/0011-language-native-impact-tools.md`](adr/0011-language-native-impact-tools.md)).

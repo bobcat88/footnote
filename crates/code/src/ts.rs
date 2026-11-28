@@ -139,6 +139,9 @@ struct Def {
     ctor: bool,
     /// A `class` definition (a `type` that is not an interface or module): the only target of `new X(..)`.
     class: bool,
+    /// Rust: the `impl` names its type through a path (`impl Trait for io::Error`), so `owner` is only the last word and
+    /// could be a dependency's type that shares a name with ours (#406).
+    qualified_owner: bool,
 }
 
 /// One `export ... from 'module'` statement of a JavaScript or TypeScript file (#404).
@@ -299,6 +302,7 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
     let mut calls: Vec<Call> = Vec::new();
     let mut imports: Vec<HashMap<String, String>> = vec![HashMap::new(); files.len()]; // file -> bound name -> module
     let mut top_imports: Vec<HashSet<String>> = vec![HashSet::new(); files.len()];
+    let mut conflicting: Vec<HashSet<String>> = vec![HashSet::new(); files.len()];
     let mut compiled: HashMap<Lang, (Language, Query, Query, Option<Query>)> = HashMap::new();
     // file -> its `export ... from` statements, and the names bound by `import * as ns` (a namespace, not a class).
     let mut reexports: Vec<Vec<ReExport>> = (0..files.len()).map(|_| Vec::new()).collect();
@@ -384,6 +388,7 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
                     .next()
                     .unwrap_or("")
                     .trim();
+                let mut qualified_owner = false;
                 let (owner, ret) = if kind == "function" && *l != Lang::Go {
                     // The `impl`, trait or class whose body holds this function (a Python decorator wraps it once).
                     let owner = node
@@ -403,6 +408,9 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
                             )
                         })
                         .and_then(|p| p.parent())
+                        .inspect(|p| {
+                            qualified_owner = *l == Lang::Rust && impl_names_a_path(p, src)
+                        })
                         .and_then(|p| owner_name(&p, src))
                         // `{ getPath: () => .. }` and `Deno.upgradeWebSocket = () => ..` bind no name: a member of no
                         // known type, so a bare call never reaches them (hono, 18 Nov 2026).
@@ -439,6 +447,7 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
                     is_test: *l == Lang::Rust && kind == "function" && rust_is_test_def(node, src),
                     ctor: cap == "definition.constructor",
                     class: cap == "definition.class",
+                    qualified_owner,
                 });
             } else if cap == "reference.class" {
                 // `new X(..)` is a call to the class `X` (#405). The TypeScript and JavaScript queries both tag it; only a plain
@@ -595,6 +604,14 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
                         if text.contains(&format!("* as {bound}")) {
                             namespaces[i].insert(bound.clone());
                         }
+                        // One name imported from two modules (in different scopes of a file) has no single identity.
+                        // An alias (`use a::Other as Builder`) hides the real name, so `Builder` is not a lookup key.
+                        if *l == Lang::Rust
+                            && (imports[i].get(&bound).is_some_and(|m| *m != module)
+                                || text.contains(&format!(" as {bound}")))
+                        {
+                            conflicting[i].insert(bound.clone());
+                        }
                         imports[i].insert(bound, module);
                     }
                 }
@@ -684,16 +701,137 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
             head_dyn(ty)
         }
     };
+    // Rust, per file: the folder of the workspace crate that holds it (the deepest `Cargo.toml` above it).
+    let rust_dir: Vec<Option<&str>> = files
+        .iter()
+        .map(|(p, l, _)| {
+            (*l == Lang::Rust)
+                .then(|| {
+                    crates
+                        .values()
+                        .map(String::as_str)
+                        .filter(|d| p.starts_with(d))
+                        .max_by_key(|d| d.len())
+                })
+                .flatten()
+        })
+        .collect();
+    // The module a `src/` file is: `src/a/mod.rs` and `src/a.rs` are `a`, `lib.rs` and `main.rs` the crate root.
+    let rust_mod = |f: usize| -> Option<Vec<&str>> {
+        let rel = files[f].0.strip_prefix(rust_dir[f]?)?;
+        let rel = rel.strip_prefix("src/")?.strip_suffix(".rs")?;
+        let rel = rel.strip_suffix("/mod").unwrap_or(rel);
+        Some(if matches!(rel, "lib" | "main") {
+            Vec::new()
+        } else {
+            rel.split('/').collect()
+        })
+    };
+    // `use <module>::<name>` in a Rust file, followed to the type it names (#406). The module is a workspace crate
+    // (`grep_regex::..`) or a path inside the file's own (`crate::`, `self::`, `super::`); anything else (`std`, a
+    // dependency) is not ours, so a dependency's type never binds to a project type of the same name. In that crate the
+    // type is the one defined in the named module; when the module only re-exports it, the one of that name in the crate.
+    // Two candidates at either step abstain.
+    let rust_import_type = |name: &str, file: usize, module: &str| -> Option<usize> {
+        let mut segs = module.split("::");
+        let head = segs.next()?;
+        let (dir, mut at) = match head {
+            "crate" => (rust_dir[file]?, Vec::new()),
+            "self" => (rust_dir[file]?, rust_mod(file)?),
+            "super" => {
+                let mut m = rust_mod(file)?;
+                m.pop();
+                (rust_dir[file]?, m)
+            }
+            h => (crates.get(h)?.as_str(), Vec::new()),
+        };
+        for s in segs {
+            if s == "super" {
+                at.pop();
+            } else {
+                at.push(s);
+            }
+        }
+        // `use a::Kind::Variant` and the like name a member of a type, not a type of a module.
+        if at.last().is_some_and(|s| s.starts_with(char::is_uppercase)) {
+            return None;
+        }
+        let relative = matches!(head, "self" | "super");
+        let all: Vec<usize> = by_name
+            .get(name)?
+            .iter()
+            .copied()
+            .filter(|&d| defs[d].kind == "type" && rust_dir[defs[d].file] == Some(dir))
+            .collect();
+        let there: Vec<usize> = all
+            .iter()
+            .copied()
+            .filter(|&d| {
+                rust_mod(defs[d].file).is_some_and(|m| m == at)
+                    // `mod tests { use super::Store; }` sits in the file that defines it.
+                    || (relative && defs[d].file == file)
+            })
+            .collect();
+        match if there.is_empty() { &all } else { &there }[..] {
+            [d] => Some(d),
+            _ => None,
+        }
+    };
+    // The one type definition a Rust type name denotes in `file`: through its `use`, else (`local_ok`) the only one the
+    // file defines (an item hides a glob import), else the only one in the project. A call's qualifier keeps only its last
+    // word (`io::Error::new` is `Error`), so path calls pass `local_ok = false` and keep the project-wide rule.
+    let rtype = |ty: &str, file: usize, local_ok: bool| -> Option<usize> {
+        let name = type_name(ty, file)?;
+        if let Some(m) = imports[file].get(&name) {
+            return (!conflicting[file].contains(&name))
+                .then(|| rust_import_type(&name, file, m))
+                .flatten();
+        }
+        let types: Vec<usize> = by_name
+            .get(name.as_str())?
+            .iter()
+            .copied()
+            .filter(|&d| defs[d].kind == "type")
+            .collect();
+        if local_ok
+            && let [d] = types
+                .iter()
+                .copied()
+                .filter(|&d| defs[d].file == file)
+                .collect::<Vec<_>>()[..]
+        {
+            return Some(d);
+        }
+        match types[..] {
+            [d] => Some(d),
+            _ => None,
+        }
+    };
+    // Rust method tables keyed by the type definition, not its name: crates can define a `Builder` each.
+    let rust_methods: HashMap<(usize, &str), Vec<usize>> =
+        defs.iter()
+            .enumerate()
+            .fold(HashMap::new(), |mut m, (i, d)| {
+                if files[d.file].1 == Lang::Rust
+                    && !d.qualified_owner
+                    && let Some(t) = d
+                        .owner
+                        .as_deref()
+                        .filter(|o| !o.is_empty())
+                        .and_then(|o| rtype(o, d.file, true))
+                {
+                    m.entry((t, d.name.as_str())).or_default().push(i);
+                }
+                m
+            });
     let owner = |ty: &str, file: usize| {
-        let rust = files[file].1 == Lang::Rust;
-        // Qualified types need module resolution; stripping their path could bind a dependency to our own type.
-        let owner = type_name(ty, file)?;
+        if files[file].1 == Lang::Rust {
+            return rtype(ty, file, true).map(|d| defs[d].name.clone());
+        }
         // Imported type identity is not established by this table, except a TypeScript or Python class imported from
         // the project's own module: its name is checked unique below.
-        if imports[file]
-            .get(&owner)
-            .is_some_and(|m| rust || !local(m, file))
-        {
+        let owner = type_name(ty, file)?;
+        if imports[file].get(&owner).is_some_and(|m| !local(m, file)) {
             return None;
         }
         // Equal short names in different modules are distinct types. Never combine their method tables.
@@ -720,10 +858,10 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
     let class_home = |ty: &str, file: usize| -> Option<(usize, String)> {
         let rust = files[file].1 == Lang::Rust;
         let name = type_name(ty, file)?;
-        if imports[file]
-            .get(&name)
-            .is_some_and(|m| rust || !local(m, file))
-        {
+        if rust && imports[file].contains_key(&name) {
+            return rtype(ty, file, true).map(|d| (defs[d].file, name));
+        }
+        if imports[file].get(&name).is_some_and(|m| !local(m, file)) {
             return None;
         }
         let types = by_name.get(name.as_str())?;
@@ -765,6 +903,11 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
     };
     // The method of that type, or else of the nearest ancestors that define the name: one of them, or none.
     let method = |ty: &str, name: &str, file: usize, args: Option<usize>| {
+        if files[file].1 == Lang::Rust {
+            // No inheritance for Rust yet: only the impls of that very type definition.
+            let found = rust_methods.get(&(rtype(ty, file, true)?, name))?;
+            return pick(&narrow(&defs, found, args));
+        }
         let mut level = vec![owner(ty, file)?];
         let mut seen: HashSet<String> = level.iter().cloned().collect();
         for _ in 0..8 {
@@ -801,6 +944,11 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
             }
         }
         None
+    };
+    // `Type::f()` on a call's qualifier, which is only the path's last word.
+    let path_method = |q: &str, name: &str, file: usize, args: Option<usize>| {
+        let found = rust_methods.get(&(rtype(q, file, false)?, name))?;
+        pick(&narrow(&defs, found, args))
     };
     let env = TypeEnv {
         defs: &defs,
@@ -1047,6 +1195,11 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
                     .is_some_and(|x| matches!(x, Step::Field(_)))
             });
         let by_return = matches!(&c.recv, Some((Base::Call(f), _)) if owner(f, c.file).is_none());
+        // `Builder::new()` on a Rust type that the file imports (#406). A name defined here or once in the project is
+        // `type_path` below; an import would otherwise reach any `new` of its crate.
+        let imported_path = (rust && !c.member && imports[c.file].contains_key(&c.qualifier))
+            .then(|| path_method(&c.qualifier, &c.name, c.file, c.args))
+            .flatten();
         let target: Option<(usize, &str)> = if let Some(d) = typed {
             Some((
                 d,
@@ -1058,6 +1211,8 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
                     "receiver_type"
                 },
             ))
+        } else if let Some(d) = imported_path {
+            Some((d, "type_path"))
         } else if !same.is_empty()
             // A name imported at the top of the file wins over a same-file definition of it (hono's
             // `Deno.upgradeWebSocket = ...` in a test). Only the top: `use super::f` inside `mod tests` must not hide `f`.
@@ -1116,12 +1271,12 @@ fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Ve
         } else if let Some(one) = if rust {
             // Rust: only a method of that very type. The file rule linked `ByteBuf::default()` (derived) to a neighbour's
             // `impl Default for Phase` (brotli, 18 Nov 2026).
-            method(&c.qualifier, &c.name, c.file, c.args)
+            path_method(&c.qualifier, &c.name, c.file, c.args)
         } else {
             owned_by(&c.qualifier)
         } {
             Some((one, "type_path"))
-        } else if rust && owner(&c.qualifier, c.file).is_some() {
+        } else if rust && rtype(&c.qualifier, c.file, false).is_some() {
             None // a project type without that method: derived, a trait default, or a trait from a dependency
         } else if !c.qualifier.is_empty() {
             // `footnote_core::hash()`, `store::open()`: the qualifier names a crate (its folder) or a module (its file).
@@ -1454,6 +1609,16 @@ fn owner_name(item: &Node, src: &[u8]) -> Option<String> {
         _ => return None,
     };
     Some(head(item.child_by_field_name(field)?.utf8_text(src).ok()?))
+}
+
+/// An `impl` whose type is written as a path (`impl From<A> for io::Error`): the name left by `owner_name` is only its last
+/// word. Generic arguments do not count (`impl Wrapper<a::B>`).
+fn impl_names_a_path(item: &Node, src: &[u8]) -> bool {
+    item.kind() == "impl_item"
+        && item
+            .child_by_field_name("type")
+            .and_then(|t| t.utf8_text(src).ok())
+            .is_some_and(|t| t.split('<').next().unwrap_or("").contains("::"))
 }
 
 fn impl_owner(n: &Node, src: &[u8]) -> Option<String> {
@@ -4546,6 +4711,215 @@ class C {
             ],
             "{rules:?}"
         );
+    }
+
+    /// A Cargo workspace of three crates in a temp folder: two define a `Builder` (and an `Engine` in a module), one uses them.
+    fn two_crate_workspace(user: &str) -> Vec<String> {
+        let t = tempfile::tempdir().unwrap();
+        let w = |p: &str, s: &str| {
+            let f = t.path().join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, s).unwrap();
+        };
+        for n in ["a", "b", "c"] {
+            w(
+                &format!("{n}/Cargo.toml"),
+                &format!(
+                    "[package]
+name = \"{n}\"
+"
+                ),
+            );
+        }
+        w(
+            "a/src/lib.rs",
+            "pub mod engine;
+pub struct Builder;
+impl Builder {
+    pub fn new() -> Builder {
+        Builder
+    }
+    pub fn build(&self) -> Engine {
+        todo!()
+    }
+}
+use crate::engine::Engine;
+pub struct Wrapper;
+impl Wrapper {
+    pub fn wrap(&self) {}
+}
+",
+        );
+        w(
+            "a/src/engine.rs",
+            "pub struct Engine;
+impl Engine {
+    pub fn start(&self) {}
+}
+",
+        );
+        w(
+            "c/src/lib.rs",
+            "pub mod engine;
+pub struct Builder;
+impl Builder {
+    pub fn new() -> Builder {
+        Builder
+    }
+    pub fn build(&self) {}
+}
+",
+        );
+        w(
+            "c/src/engine.rs",
+            "pub struct Engine;
+impl Engine {
+    pub fn start(&self) {}
+}
+",
+        );
+        w("b/src/lib.rs", user);
+        parse(t.path(), "demo").unwrap().2
+    }
+
+    #[test]
+    fn a_rust_type_imported_from_a_workspace_crate_links_to_that_crates_method() {
+        let rules = two_crate_workspace(
+            "use a::Builder;
+use a::engine::Engine;
+fn run(b: &Builder, e: &Engine) {
+    b.build();
+    e.start();
+    Builder::new().build().start();
+    let x = Builder::new();
+}
+",
+        );
+        let mut got: Vec<&str> = rules
+            .iter()
+            .map(String::as_str)
+            .filter(|l| l.starts_with("b/"))
+            .collect();
+        got.sort();
+        // Both `a` and `c` define `Builder` and `Engine`: the `use` path says which, and `c`'s methods never join `a`'s.
+        assert_eq!(
+            got,
+            [
+                "b/src/lib.rs	4	build	a/src/lib.rs	receiver_type",
+                "b/src/lib.rs	5	start	a/src/engine.rs	receiver_type",
+                "b/src/lib.rs	6	build	a/src/lib.rs	receiver_type",
+                "b/src/lib.rs	6	new	a/src/lib.rs	type_path",
+                "b/src/lib.rs	6	start	a/src/engine.rs	receiver_type",
+                "b/src/lib.rs	7	new	a/src/lib.rs	type_path",
+            ],
+            "{rules:?}"
+        );
+    }
+
+    #[test]
+    fn a_rust_type_from_a_dependency_never_binds_to_a_project_type_of_that_name() {
+        // `Wrapper` is defined once in the project (crate `a`); `other` is not a workspace crate, nor is `std`.
+        let rules = two_crate_workspace(
+            "use other::{Builder, Wrapper};
+use std::fmt::Engine;
+fn run(b: &Builder, w: &Wrapper, e: &Engine, q: &other::Wrapper) {
+    b.build();
+    w.wrap();
+    e.start();
+    q.wrap();
+    Wrapper::new();
+}
+",
+        );
+        assert!(!rules.iter().any(|l| l.starts_with("b/")), "{rules:?}");
+    }
+
+    #[test]
+    fn a_rust_import_links_only_when_its_path_names_one_type() {
+        let t = tempfile::tempdir().unwrap();
+        let w = |p: &str, s: &str| {
+            let f = t.path().join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, s).unwrap();
+        };
+        w(
+            "a/Cargo.toml",
+            "[package]
+name = \"a\"
+",
+        );
+        w(
+            "b/Cargo.toml",
+            "[package]
+name = \"b\"
+",
+        );
+        w(
+            "a/src/lib.rs",
+            "pub mod x;
+pub mod y;
+",
+        );
+        for m in ["x", "y"] {
+            w(
+                &format!("a/src/{m}.rs"),
+                "pub struct Item;
+impl Item {
+    pub fn go(&self) {}
+}
+",
+            );
+        }
+        let run = "fn run(i: &Item) {
+    i.go();
+}
+";
+        // Two `Item` in the crate and the path stops at the crate root: no link.
+        w(
+            "b/src/one.rs",
+            &format!(
+                "use a::Item;
+{run}"
+            ),
+        );
+        // The module names one of them.
+        w(
+            "b/src/two.rs",
+            &format!(
+                "use a::y::Item;
+{run}"
+            ),
+        );
+        // The same name imported from two modules of one file has no single identity.
+        w(
+            "b/src/three.rs",
+            &format!(
+                "use a::x::Item;
+{run}mod m {{
+    use a::y::Item;
+}}
+"
+            ),
+        );
+        let rules = parse(t.path(), "demo").unwrap().2;
+        assert_eq!(
+            rules,
+            ["b/src/two.rs	3	go	a/src/y.rs	receiver_type"],
+            "{rules:?}"
+        );
+    }
+
+    #[test]
+    fn a_rust_alias_does_not_borrow_the_name_of_another_type() {
+        // `Builder` here is `a::Wrapper`: it must not link to `a::Builder::build`.
+        let rules = two_crate_workspace(
+            "use a::Wrapper as Builder;
+fn run(b: &Builder) {
+    b.build();
+}
+",
+        );
+        assert!(!rules.iter().any(|l| l.starts_with("b/")), "{rules:?}");
     }
 
     #[test]
