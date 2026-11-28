@@ -268,9 +268,33 @@ fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
+/// Writes JSON through a temp file and a rename, so a concurrent reader sees the old or the new file, never a torn one.
 fn write_json(path: &Path, v: &Value) -> Result<()> {
-    fs::write(path, serde_json::to_vec_pretty(v)?)
+    let dir = path.parent().unwrap_or(Path::new("."));
+    persist_bytes_atomic(dir, path, &serde_json::to_vec_pretty(v)?)
         .with_context(|| format!("writing {}", path.display()))
+}
+
+const SKILL_LOCK: &str = ".lock";
+
+/// Holds one skill's exclusive lock until dropped (the file closes, which releases it). Every mutation of a skill takes
+/// it, so revision numbers, `skill.json` and the live folder change one writer at a time, across processes too (#265).
+/// Not re-entrant: a function that holds it calls only `_locked` helpers.
+struct SkillLock {
+    _file: fs::File,
+}
+
+fn lock_skill(state: &Path, scope: &str, stem: &str) -> Result<SkillLock> {
+    let dir = history(state, scope, stem);
+    fs::create_dir_all(&dir)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(SKILL_LOCK))?;
+    file.lock()?;
+    Ok(SkillLock { _file: file })
 }
 
 /// A path inside a skill folder: relative, plain components only.
@@ -685,8 +709,8 @@ pub fn change_with_provenance(
             has_main_file = true;
         }
     }
+    let _lock = lock_skill(state, scope, &stem)?;
     let meta_file = meta_path(state, scope, &stem);
-    fs::create_dir_all(history(state, scope, &stem))?;
     let mut meta = read_json(&meta_file)
         .unwrap_or_else(|| json!({"name": name, "scope": scope, "dropped": true}));
     ensure!(
@@ -833,6 +857,8 @@ fn set_status(state: &Path, scope: &str, stem: &str, n: u64, status: &str) -> Re
 /// Serves the pending agent change to a skill. Refused when the live skill changed since the change was proposed.
 pub fn approve(state: &Path, name: &str, scope: &str) -> Result<Value> {
     let stem = check(name, scope)?;
+    let _lock = lock_skill(state, scope, &stem)?;
+    // Read and compare under the lock: a revise, restore or rollback cannot slip in between the check and the write.
     let meta_file = meta_path(state, scope, &stem);
     let mut meta = read_json(&meta_file)
         .with_context(|| format!("no agent version of `{name}` for scope {scope}"))?;
@@ -866,6 +892,7 @@ pub fn approve(state: &Path, name: &str, scope: &str) -> Result<Value> {
 /// Refuses the pending agent change to a skill; it stays in the history as rejected.
 pub fn reject(state: &Path, name: &str, scope: &str) -> Result<Value> {
     let stem = check(name, scope)?;
+    let _lock = lock_skill(state, scope, &stem)?;
     let meta_file = meta_path(state, scope, &stem);
     let mut meta = read_json(&meta_file)
         .with_context(|| format!("no agent version of `{name}` for scope {scope}"))?;
@@ -1080,10 +1107,23 @@ pub fn restore(state: &Path, name: &str, scope: &str, n: u64) -> Result<Value> {
 
 fn restore_as(state: &Path, name: &str, scope: &str, n: u64, reason: &str) -> Result<Value> {
     let stem = check(name, scope)?;
-    let meta_file = meta_path(state, scope, &stem);
+    let _lock = lock_skill(state, scope, &stem)?;
+    restore_locked(state, name, scope, &stem, n, reason)
+}
+
+/// `restore_as` for a caller that already holds the skill's lock.
+fn restore_locked(
+    state: &Path,
+    name: &str,
+    scope: &str,
+    stem: &str,
+    n: u64,
+    reason: &str,
+) -> Result<Value> {
+    let meta_file = meta_path(state, scope, stem);
     let mut meta = read_json(&meta_file)
         .with_context(|| format!("no agent version of `{name}` for scope {scope}"))?;
-    let files = history(state, scope, &stem)
+    let files = history(state, scope, stem)
         .join(n.to_string())
         .join("files");
     ensure!(files.is_dir(), "`{name}` has no revision {n}");
@@ -1109,6 +1149,7 @@ fn restore_as(state: &Path, name: &str, scope: &str, n: u64, reason: &str) -> Re
 /// Stops serving the agent version: the curated skill, if any, is served again. Revisions stay.
 pub fn drop_version(state: &Path, name: &str, scope: &str) -> Result<Value> {
     let stem = check(name, scope)?;
+    let _lock = lock_skill(state, scope, &stem)?;
     let meta_file = meta_path(state, scope, &stem);
     let mut meta = read_json(&meta_file)
         .with_context(|| format!("no agent version of `{name}` for scope {scope}"))?;
@@ -1265,6 +1306,14 @@ pub fn end_trials(state: &Path, uses: u64) -> Result<Vec<Value>> {
             "kept"
         };
         let result = json!({"verdict": verdict, "uses": uses, "revision": tried.json(), "previous": base.json()});
+        // Decide and write under the skill's lock, and only if the trial is still the one judged: a change, restore or
+        // drop since the snapshot above ended it, and a rollback then would undo that newer work.
+        let _lock = lock_skill(state, scope, &stem)?;
+        let still_on_trial = read_json(&meta_path(state, scope, &stem))
+            .is_some_and(|cur| cur["trial"]["revision"] == n && cur["trial"]["previous"] == prev);
+        if !still_on_trial {
+            continue;
+        }
         let rev_meta = history(state, scope, &stem)
             .join(n.to_string())
             .join("meta.json");
@@ -1273,10 +1322,11 @@ pub fn end_trials(state: &Path, uses: u64) -> Result<Vec<Value>> {
             write_json(&rev_meta, &r)?;
         }
         if worse {
-            restore_as(
+            restore_locked(
                 state,
                 name,
                 scope,
+                &stem,
                 prev,
                 &format!("rolled back revision {n} after its trial"),
             )?;
@@ -2126,5 +2176,200 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn every_mutation_of_a_skill_waits_for_its_lock_and_approve_rechecks_under_it() {
+        let t = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(t.path().to_path_buf());
+        let v1 = skill_md("locked", "start");
+        revise(
+            &state,
+            "locked",
+            "global",
+            &changes(&[("SKILL.md", &v1)]),
+            "start",
+        )
+        .unwrap();
+        // A script change by an agent waits for review, so approve and reject have a pending revision to act on.
+        let r = change(
+            &state,
+            "locked",
+            "global",
+            &changes(&[("scripts/a.sh", "echo 1")]),
+            "add a script",
+            Origin::Agent,
+        )
+        .unwrap();
+        assert_eq!(r["status"], "pending", "{r}");
+        type Op = Box<dyn Fn(&Path) + Send>;
+        let ops: Vec<(&str, Op)> = vec![
+            (
+                "revise",
+                Box::new(|s| {
+                    let text = skill_md("locked", "other");
+                    let _ = revise(
+                        s,
+                        "locked",
+                        "global",
+                        &changes(&[("SKILL.md", &text)]),
+                        "edit",
+                    );
+                }),
+            ),
+            (
+                "approve",
+                Box::new(|s| {
+                    let _ = approve(s, "locked", "global");
+                }),
+            ),
+            (
+                "reject",
+                Box::new(|s| {
+                    let _ = reject(s, "locked", "global");
+                }),
+            ),
+            (
+                "restore",
+                Box::new(|s| {
+                    let _ = restore(s, "locked", "global", 1);
+                }),
+            ),
+            (
+                "drop",
+                Box::new(|s| {
+                    let _ = drop_version(s, "locked", "global");
+                }),
+            ),
+        ];
+        for (label, op) in ops {
+            let held = lock_skill(&state, "global", "locked").unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let s2 = state.clone();
+            let h = std::thread::spawn(move || {
+                op(&s2);
+                tx.send(()).unwrap();
+            });
+            assert!(
+                rx.recv_timeout(std::time::Duration::from_millis(300))
+                    .is_err(),
+                "{label} ran while another writer held the skill lock"
+            );
+            drop(held);
+            rx.recv_timeout(std::time::Duration::from_secs(30))
+                .unwrap_or_else(|_| panic!("{label} never ran after the lock was released"));
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn approve_refuses_a_pending_edit_when_the_skill_changed_since_it_was_proposed() {
+        let t = tempfile::tempdir().unwrap();
+        let s = t.path();
+        let v1 = skill_md("stale", "start");
+        revise(
+            s,
+            "stale",
+            "global",
+            &changes(&[("SKILL.md", &v1)]),
+            "start",
+        )
+        .unwrap();
+        change(
+            s,
+            "stale",
+            "global",
+            &changes(&[("scripts/a.sh", "echo 1")]),
+            "add a script",
+            Origin::Agent,
+        )
+        .unwrap();
+        let v2 = skill_md("stale", "newer");
+        revise(
+            s,
+            "stale",
+            "global",
+            &changes(&[("SKILL.md", &v2)]),
+            "newer",
+        )
+        .unwrap();
+        let err = approve(s, "stale", "global").unwrap_err();
+        assert!(err.to_string().contains("changed since"), "{err}");
+    }
+
+    #[test]
+    fn concurrent_changes_to_one_skill_get_distinct_revisions_and_a_whole_skill_json() {
+        let t = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(t.path().to_path_buf());
+        revise(
+            &state,
+            "racy",
+            "global",
+            &changes(&[("SKILL.md", &skill_md("racy", "start"))]),
+            "start",
+        )
+        .unwrap();
+        let (threads, rounds) = (6usize, 4usize);
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(threads + 1));
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let (state, done) = (state.clone(), done.clone());
+            std::thread::spawn(move || {
+                let path = meta_path(&state, "global", "racy");
+                let mut torn = 0usize;
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Ok(bytes) = fs::read(&path)
+                        && serde_json::from_slice::<Value>(&bytes).is_err()
+                    {
+                        torn += 1;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                torn
+            })
+        };
+        let writers: Vec<_> = (0..threads)
+            .map(|tid| {
+                let (state, gate) = (state.clone(), gate.clone());
+                std::thread::spawn(move || {
+                    gate.wait();
+                    (0..rounds)
+                        .map(|j| {
+                            let text = skill_md("racy", &format!("edit {tid}-{j}"));
+                            revise(
+                                &state,
+                                "racy",
+                                "global",
+                                &changes(&[("SKILL.md", &text)]),
+                                "edit",
+                            )
+                            .map(|r| r["revision"].as_u64().unwrap())
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        gate.wait();
+        let results: Vec<_> = writers
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let torn = reader.join().unwrap();
+        let mut revs: Vec<u64> = results
+            .iter()
+            .map(|r| *r.as_ref().expect("every edit is taken"))
+            .collect();
+        revs.sort_unstable();
+        let expected: Vec<u64> = (2..2 + (threads * rounds) as u64).collect();
+        assert_eq!(revs, expected, "each edit gets its own revision");
+        assert_eq!(torn, 0, "skill.json was read truncated");
+        let meta = read_json(&meta_path(&state, "global", "racy")).unwrap();
+        assert_eq!(meta["revision"], *expected.last().unwrap());
+        let listed = revisions(&state, "racy", "global").unwrap();
+        assert_eq!(
+            listed["revisions"].as_array().unwrap().len(),
+            1 + threads * rounds
+        );
     }
 }
