@@ -16,8 +16,9 @@ Design: [DESIGN.md](../../DESIGN.md) section 11.
 
 ## Build and run (Windows; Linux and macOS untested)
 
-Needs Node 20+, Rust 1.92+, WebView2 (shipped with Windows 11), and the `footnote` engine: `FOOTNOTE_BIN`, beside the app,
-`%LOCALAPPDATA%\Programs\footnote\footnote.exe`, or on PATH.
+Needs Node 20+, Rust 1.92+, WebView2 (shipped with Windows 11), and the `footnote` engine. Set `FOOTNOTE_BIN` to the engine's path,
+or leave it unset to discover the engine beside the app, at `%LOCALAPPDATA%\Programs\footnote\footnote.exe`, or in an absolute
+Windows `PATH` entry outside the working directory.
 
 ```sh
 npm ci --ignore-scripts        # 25 packages, none needs an install script (checked 16 Nov 2026); .npmrc enforces it
