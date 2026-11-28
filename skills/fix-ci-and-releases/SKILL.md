@@ -13,7 +13,7 @@ license: MIT
 |---|---|---|
 | W1 | action not on a full commit SHA (third-party FAIL / `actions/*`, `github/*` WARN) / `docker://` without digest | FAIL / WARN |
 | W2 | no top-level `permissions:` (WARN) / `write-all` (FAIL) | WARN / FAIL |
-| W3 | `${{ }}` inside `run:`: titles, bodies, branch names, commit messages FAIL / other event or input values WARN → pass via `env:`, quote `"$VAR"` | FAIL / WARN |
+| W3 | `${{ }}` inside `run:`: titles, bodies, branch names, commit messages and `steps.*.outputs` FAIL / `needs.*.outputs`, other event or input values WARN → pass via `env:`, quote `"$VAR"` | FAIL / WARN |
 | W4 | `pull_request_target` / `workflow_run`: checks out contributor code FAIL, else WARN | FAIL / WARN |
 | W5 | `continue-on-error: true` | WARN |
 

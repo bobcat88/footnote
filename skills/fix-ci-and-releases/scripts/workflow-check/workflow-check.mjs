@@ -11,6 +11,9 @@ const SHA = /^[0-9a-f]{40}$/;
 // Values an outside contributor controls: titles, bodies, branch names, commit messages, labels, author details.
 const UNTRUSTED = /github\.head_ref|github\.event\.(?:issue|pull_request|comment|review|review_comment|discussion|discussion_comment|head_commit|commits|pages|workflow_run)\b[\w.\[\]*]*\.(?:title|body|head_ref|ref|label|labels|message|name|email|default_branch|page_name|head_branch)\b/;
 
+// Step and job outputs are computed at run time, often from an input or a tag, so a step's counts as untrusted (FAIL) and a job's (`needs`) as worth a look (WARN).
+const STEP_OUTPUT = /\bsteps\.[\w-]+\.outputs\b/;
+
 export function checkWorkflow(text, file = 'workflow.yml') {
   const f = [], add = (id, severity, line, msg) => f.push({ id, severity, file, line, msg });
   const lines = text.split(/\r?\n/);
@@ -35,7 +38,9 @@ export function checkWorkflow(text, file = 'workflow.yml') {
     const script = block ? l : run ? run[2] : null;
     if (run && /^[|>][-+]?\s*$/.test(run[2])) block = { indent: run[1].length };
     if (script) for (const m of script.matchAll(/\$\{\{([^}]*)\}\}/g)) {
-      if (UNTRUSTED.test(m[1])) add('W3-injection', 'FAIL', n, `untrusted ${m[1].trim()} expanded inside run:; pass it through env: and quote "$VAR"`);
+      if (STEP_OUTPUT.test(m[1])) add('W3-injection', 'FAIL', n, `${m[1].trim()} expanded inside run:; a step or job output can carry attacker text, pass it through env: and quote it`);
+      else if (UNTRUSTED.test(m[1])) add('W3-injection', 'FAIL', n, `untrusted ${m[1].trim()} expanded inside run:; pass it through env: and quote "$VAR"`);
+      else if (/\bneeds\.[\w-]+\.outputs\b/.test(m[1])) add('W3-injection', 'WARN', n, `${m[1].trim()} expanded inside run:; prefer env:`);
       else if (/github\.event\.|inputs\./.test(m[1])) add('W3-injection', 'WARN', n, `${m[1].trim()} expanded inside run:; prefer env:`);
     }
     const uses = l.match(/^\s*(?:-\s+)?uses\s*:\s*["']?([^\s"'#]+)/);

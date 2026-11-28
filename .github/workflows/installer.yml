@@ -29,8 +29,10 @@ on:
         required: true
         type: string
 
+# Read-only by default (#260): the build runs on pull requests too. Only the publish job, which never runs on a pull request,
+# gets contents: write.
 permissions:
-  contents: write
+  contents: read
 
 env:
   INNO_URL: https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe
@@ -45,10 +47,12 @@ jobs:
   installer:
     runs-on: windows-latest
     timeout-minutes: 90
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
     env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       PLAN: ${{ inputs.plan || '' }}
       TAG: ${{ inputs.tag || '' }}
+      PR_NUMBER: ${{ github.event.number || '0' }}
     defaults:
       run:
         shell: pwsh
@@ -63,10 +67,15 @@ jobs:
         id: version
         run: |
           # From release.yml, the tag comes in dist's plan.
-          if ($env:PLAN) { $env:TAG = ($env:PLAN | ConvertFrom-Json).announcement_tag; "TAG=$env:TAG" >> $env:GITHUB_ENV }
-          $v = if ($env:TAG) { $env:TAG -replace '^v', '' } else { "0.0.0-pr${{ github.event.number }}" }
+          $tag = $env:TAG
+          if ($env:PLAN) { $tag = ($env:PLAN | ConvertFrom-Json).announcement_tag }
+          $v = if ($tag) { $tag -replace '^v', '' } else { "0.0.0-pr$env:PR_NUMBER" }
+          # Fail closed (#301): the version reaches ISCC's command line and the tag reaches GITHUB_ENV and gh, so anything but
+          # SemVer (a quote, a $(...), a newline) stops the run here. \z, not $: $ would let a trailing newline through.
+          if ($v -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?\z') { throw "not a SemVer version: '$v'" }
+          if ($tag) { "TAG=$tag" >> $env:GITHUB_ENV; "tag=$tag" >> $env:GITHUB_OUTPUT }
           "value=$v" >> $env:GITHUB_OUTPUT
-          Write-Host "installer version $v (tag: '$env:TAG')"
+          Write-Host "installer version $v (tag: '$tag')"
 
       # The installer's engine loads ggml's backends as modules (#677): the CPU ones ship beside it, the Vulkan one is a separate
       # release asset the launcher downloads. One build makes both, so the module matches the engine's ggml exactly.
@@ -170,8 +179,10 @@ jobs:
 
       - name: Build the installer
         working-directory: installer
+        env:
+          APP_VERSION: ${{ steps.version.outputs.value }}
         run: |
-          & $env:ISCC /Q "/DAppVersion=${{ steps.version.outputs.value }}" "/DEngine=$env:ENGINE" "/DLauncher=$env:LAUNCHER" "/DRuntimeDir=$env:RUNTIME" "/DModulesDir=$env:MODULES" "/DOutDir=$PWD\out" footnote.iss
+          & $env:ISCC /Q "/DAppVersion=$env:APP_VERSION" "/DEngine=$env:ENGINE" "/DLauncher=$env:LAUNCHER" "/DRuntimeDir=$env:RUNTIME" "/DModulesDir=$env:MODULES" "/DOutDir=$PWD\out" footnote.iss
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $setup = Get-ChildItem out -Filter 'Footnote-Setup-*.exe' | Select-Object -First 1
           $sha = (Get-FileHash $setup.FullName -Algorithm SHA256).Hash.ToLower()
@@ -187,20 +198,60 @@ jobs:
           name: footnote-installer
           path: installer/out/Footnote-Setup-*
 
-      - name: Attach to the release
-        if: env.TAG != ''
+      # The Vulkan module and its SHA-256 for the launcher's GPU download (#677). The publish job attaches them, so the
+      # build job never needs a write token.
+      - name: Checksum the Vulkan module
         run: |
-          # the Vulkan module too, with its SHA-256, for the launcher's GPU download (#677)
           $sha = (Get-FileHash $env:GPU_MODULE -Algorithm SHA256).Hash.ToLower()
           "$sha  ggml-vulkan.dll" | Set-Content -NoNewline "$env:GPU_MODULE.sha256"
-          gh release upload $env:TAG "$env:SETUP" "$env:SETUP.sha256" "$env:GPU_MODULE" "$env:GPU_MODULE.sha256" --repo $env:GITHUB_REPOSITORY --clobber
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: footnote-vulkan-module
+          path: gpu/ggml-vulkan.dll*
+
+  # Release runs only (#260): the one job with a write token. It runs no build or test code, only the release upload and the
+  # notes, so a pull request (which has a tag-less build and never reaches this job) cannot get contents: write.
+  publish:
+    needs: installer
+    if: github.event_name != 'pull_request' && needs.installer.outputs.tag != ''
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ needs.installer.outputs.tag }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      # scripts/format_release_notes.py, from the tag being published
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.tag || '' }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: footnote-installer
+          path: dl/installer
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: footnote-vulkan-module
+          path: dl/gpu
+
+      - name: Attach to the release
+        run: |
+          $setup = Get-Item dl\installer\Footnote-Setup-*.exe
+          gh release upload $env:TAG $setup.FullName "$($setup.FullName).sha256" dl\gpu\ggml-vulkan.dll dl\gpu\ggml-vulkan.dll.sha256 --repo $env:GITHUB_REPOSITORY --clobber
 
       # dist writes the notes' download table before this job runs, so it lists only the engine archives. Windows users want
       # the installer: put it first in both the lead block and the Download table, idempotently.
       - name: Put the installer first in the release notes
-        if: env.TAG != ''
         run: |
-          $setup = Get-Item $env:SETUP
+          $setup = Get-Item dl\installer\Footnote-Setup-*.exe
           $body = (gh release view $env:TAG --repo $env:GITHUB_REPOSITORY --json body --jq .body) -join "`n"
           Set-Content -Path notes.md -Value $body -NoNewline -Encoding utf8NoBOM
           python scripts/format_release_notes.py --notes-file notes.md --tag $env:TAG --repo $env:GITHUB_REPOSITORY --setup-name $setup.Name --setup-bytes $setup.Length

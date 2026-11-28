@@ -61,3 +61,27 @@ test('pull_request_target alone is a warning', () => {
 test('expressions outside run: are not injection', () => {
   assert.deepEqual(ids(`on: push\npermissions: {}\njobs:\n  t:\n    if: \${{ github.event.head_commit.message != 'x' }}\n    steps:\n      - run: echo ok\n`), []);
 });
+
+test('a step output in run: fails, a job output warns', () => {
+  assert.deepEqual(ids(`on: push
+permissions: {}
+jobs:
+  t:
+    steps:
+      - run: |
+          & $env:ISCC "/DAppVersion=\${{ steps.version.outputs.value }}"
+      - run: echo \${{ needs.build.outputs.tag }}
+`), ['W3-injection:FAIL', 'W3-injection:WARN']);
+});
+
+test('a step output passed through env: is clean', () => {
+  assert.deepEqual(ids(`on: push
+permissions: {}
+jobs:
+  t:
+    steps:
+      - env:
+          APP_VERSION: \${{ steps.version.outputs.value }}
+        run: echo "$env:APP_VERSION"
+`), []);
+});
