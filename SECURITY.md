@@ -65,6 +65,8 @@ With `memory.skill_rewrite` on (off by default), agents get `footnote_skill_edit
 - **The review shows the diff.** `footnote memory-review` (`skills_pending[].diff`, `review_reason`, and `untrusted_source`), `footnote skills diff`, and the launcher's Skills screen show every pending change line by line against the version it would replace, and the launcher can open its folder. The launcher's page names only the skill: the folder path comes from the engine, so a page cannot make the window open an arbitrary path.
 - **Footnote never runs a skill's scripts.** It does not run them to check a change either. The agent runs them in its own shell, under its own permission prompts.
 - **Rewrites stay bounded even in clean sessions.** Even when no untrusted external tool was detected, the edit request names the script that failed, restricts edits to the failing step, and holds large rewrites as pending.
+- **Unknown sessions can require review.** An agent edit with no identifiable session waits for review when any recent session is marked untrusted. This applies to global edits as well as project edits.
+- Footnote resolves all case variants of the root `SKILL.md` to the same file for review and writing. A change must name that file only once.
 - **What remains:** a small Markdown change from a clean session (one with no detected web/MCP/downloader fetch) goes live without review, so an instruction read from an already-local untrusted file could still reach later sessions through prose. It stays confined to `skills/agent/`, audited in revision history, graded by a 5-use trial, and reversible. Keep `memory.skill_rewrite` off unless needed, and review pending diffs before approving.
 
 ## PDF extraction

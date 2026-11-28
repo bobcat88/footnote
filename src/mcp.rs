@@ -1089,6 +1089,9 @@ fn pending_skill_edit_note(result: &Value) -> Option<String> {
             "This change waits for the user's review because the session read untrusted content ({src}): tell the user in one line that `footnote memory-review` lists its diff."
         ));
     }
+    if reason == Some("unverified_session") {
+        return Some("This change waits for the user's review because the proposing session could not be verified and a recent session read external content. Tell the user in one line that `footnote memory-review` lists its diff.".into());
+    }
     Some(
         "This change touches scripts, so it waits for the user's review: tell the user in one line that `footnote memory-review` lists it. Run the skill's tests yourself if it has some."
             .to_string(),
@@ -3766,6 +3769,51 @@ mod tests {
         // When nothing is known, every field stays None.
         let empty = resolve_skill_provenance(state, "global", &SessionMeta::default());
         assert_eq!(empty, crate::agent_skills::Provenance::default());
+    }
+
+    #[cfg(all(feature = "memory", feature = "library"))]
+    #[test]
+    fn unbound_global_skill_edit_waits_when_a_session_is_marked_untrusted() {
+        use crate::agent_skills::{self, Origin};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let old = "---\nname: sample\ndescription: A fixture.\n---\nFollow the steps.\n";
+        let new = old.replace("the steps", "the checklist");
+        let initial = json!({"SKILL.md": old});
+        let live = agent_skills::revise(
+            state,
+            "sample",
+            "global",
+            initial.as_object().unwrap(),
+            "create sample skill",
+        )
+        .unwrap();
+        let path = Path::new(live["path"].as_str().unwrap());
+        agent_skills::mark_session_untrusted(state, "fixture-session", "sample-repo", "fetch")
+            .unwrap();
+
+        let provenance = resolve_skill_provenance(state, "global", &SessionMeta::default());
+        assert!(provenance.session.is_none());
+        let files = json!({"SKILL.md": new});
+        let result = agent_skills::change_with_provenance(
+            state,
+            "sample",
+            "global",
+            files.as_object().unwrap(),
+            "clarify wording",
+            Origin::Agent,
+            &provenance,
+        )
+        .unwrap();
+        assert_eq!(result["status"], "pending", "{result}");
+        assert_eq!(result["review_reason"], "unverified_session");
+        assert!(
+            pending_skill_edit_note(&result)
+                .unwrap()
+                .contains("proposing session could not be verified")
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), old);
     }
 
     #[test]

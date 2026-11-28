@@ -23,7 +23,7 @@ fn overlap(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
     if union == 0.0 { 0.0 } else { inter / union }
 }
 
-const SKILLS_HOW: &str = "A pending skill change shows its line diff in `diff`, its hold cause in `review_reason` (`scripts`, `rewrite`, or `untrusted_content`), and its files in `files`: inspect the diff, then `footnote skills approve <name> [--project P]` serves it or `footnote skills reject <name> [--project P]` refuses it.";
+const SKILLS_HOW: &str = "A pending skill change shows its line diff in `diff`, its hold cause in `review_reason`, and its files in `files`. Inspect the diff, then `footnote skills approve <name> [--project P]` serves it or `footnote skills reject <name> [--project P]` refuses it.";
 
 pub fn review(limit: usize) -> Result<Value> {
     let state = crate::state::state_dir()?;

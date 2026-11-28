@@ -178,19 +178,22 @@ fn mark_session_untrusted_at(
     persist_bytes_atomic(&dir, &path, &bytes)
 }
 
-/// Return the recorded untrusted content source when `session_id` has been tainted within the TTL window (#58).
-/// Taint is tracked per session across scopes so a tainted session cannot bypass review by targeting `scope: "global"`.
-pub fn session_is_untrusted(state: &Path, session_id: Option<&str>, scope: &str) -> Option<String> {
-    session_is_untrusted_at(state, session_id, scope, now_unix_secs())
+#[derive(Debug, PartialEq, Eq)]
+enum SessionReview {
+    Untrusted(String),
+    Unverified,
 }
 
-fn session_is_untrusted_at(
-    state: &Path,
-    session_id: Option<&str>,
-    _scope: &str,
-    now_secs: u64,
-) -> Option<String> {
-    let sid = Provenance::clean(session_id)?;
+#[cfg(test)]
+pub fn session_untrusted_source(state: &Path, session_id: &str) -> Option<String> {
+    match session_review(state, Some(session_id), now_unix_secs()) {
+        Some(SessionReview::Untrusted(source)) => Some(source),
+        _ => None,
+    }
+}
+
+// Check session records across scopes, including when the proposing session is unknown.
+fn session_review(state: &Path, session_id: Option<&str>, now_secs: u64) -> Option<SessionReview> {
     let dir = root(state);
     let path = dir.join(TAINT_FILE);
     if !path.is_file() {
@@ -201,12 +204,24 @@ fn session_is_untrusted_at(
         .open(dir.join(TAINT_LOCK))
         .ok()
         .and_then(|f| f.lock_shared().ok().map(|_| f));
-    let entry = read_json(&path)?.get("sessions")?.get(&sid)?.clone();
-    let at = entry["at_unix"].as_u64()?;
-    if now_secs.saturating_sub(at) > TAINT_TTL_SECS {
-        return None;
+    let records = read_json(&path)?;
+    let sessions = records["sessions"].as_object()?;
+    let recent = |entry: &Value| {
+        entry["at_unix"]
+            .as_u64()
+            .is_some_and(|at| now_secs.saturating_sub(at) <= TAINT_TTL_SECS)
+    };
+    if let Some(sid) = Provenance::clean(session_id) {
+        let entry = sessions.get(&sid).filter(|entry| recent(entry))?;
+        Some(SessionReview::Untrusted(clean_taint_source(
+            entry["source"].as_str()?,
+        )))
+    } else {
+        sessions
+            .values()
+            .any(recent)
+            .then_some(SessionReview::Unverified)
     }
-    Some(clean_taint_source(entry["source"].as_str()?))
 }
 
 fn root(state: &Path) -> PathBuf {
@@ -267,6 +282,13 @@ fn inside(rel: &str) -> Result<PathBuf> {
             && !rel.contains(':'),
         "{rel}: a skill file is a relative path inside the skill's folder"
     );
+    let mut components = p.components();
+    if let Some(Component::Normal(name)) = components.next()
+        && name.eq_ignore_ascii_case("SKILL.md")
+        && components.next().is_none()
+    {
+        return Ok(PathBuf::from("SKILL.md"));
+    }
     Ok(p.to_path_buf())
 }
 
@@ -653,6 +675,16 @@ pub fn change_with_provenance(
     let stem = check(name, scope)?;
     ensure!(!changes.is_empty(), "no change given");
     ensure!(!reason.trim().is_empty(), "say why the skill changes");
+    let mut has_main_file = false;
+    for rel in changes.keys() {
+        if inside(rel)? == Path::new("SKILL.md") {
+            ensure!(
+                !has_main_file,
+                "a change may have only one entry for SKILL.md"
+            );
+            has_main_file = true;
+        }
+    }
     let meta_file = meta_path(state, scope, &stem);
     fs::create_dir_all(history(state, scope, &stem))?;
     let mut meta = read_json(&meta_file)
@@ -689,9 +721,13 @@ pub fn change_with_provenance(
     };
     // Hold an agent change when it touches non-Markdown scripts, rewrites more than `rewrite_limit` (#470),
     // or comes from a session that read untrusted external content (#58).
-    let taint = (origin == Origin::Agent)
-        .then(|| session_is_untrusted(state, provenance.session.as_deref(), scope))
+    let session_review = (origin == Origin::Agent)
+        .then(|| session_review(state, provenance.session.as_deref(), now_unix_secs()))
         .flatten();
+    let taint = match &session_review {
+        Some(SessionReview::Untrusted(source)) => Some(source),
+        _ => None,
+    };
     let held = (origin == Origin::Agent)
         .then(|| rewrite(from.as_deref(), changes))
         .flatten();
@@ -703,6 +739,8 @@ pub fn change_with_provenance(
         Some("rewrite")
     } else if taint.is_some() {
         Some("untrusted_content")
+    } else if session_review == Some(SessionReview::Unverified) {
+        Some("unverified_session")
     } else {
         None
     };
@@ -745,7 +783,7 @@ pub fn change_with_provenance(
             if let Some(held) = &held {
                 m["rewrite"] = held.clone();
             }
-            if let Some(src) = &taint {
+            if let Some(src) = taint {
                 m["untrusted_content"] = json!(true);
                 m["untrusted_source"] = json!(src);
             }
@@ -1448,7 +1486,25 @@ mod tests {
             .replace("Step 7.", "Seven.")
             .replace("Step 8.", "Eight.");
         assert_eq!(changed_lines(&at, &over), REWRITE_FLOOR + 2);
-        let r = agent_edit(s, "rewrite", &over);
+        let invalid = change(
+            s,
+            "rewrite",
+            "global",
+            &changes(&[("SKILL.md", &at), ("skill.md", &over)]),
+            "replace the main file",
+            Origin::Agent,
+        )
+        .unwrap_err();
+        assert!(invalid.to_string().contains("one entry for SKILL.md"));
+        let r = change(
+            s,
+            "rewrite",
+            "global",
+            &changes(&[("Skill.MD", &over)]),
+            "replace the main file",
+            Origin::Agent,
+        )
+        .unwrap();
         assert_eq!(r["status"], "pending", "{r}");
         assert_eq!(r["rewrite"]["changed_lines"], REWRITE_FLOOR + 2);
         assert_eq!(r["rewrite"]["limit"], REWRITE_FLOOR);
@@ -1929,14 +1985,10 @@ mod tests {
         // (b) Tainted session + small `.md` edit is held as pending (even across scopes, e.g. targeting `global` after taint in `alpha`).
         mark_session_untrusted(s, "tainted-sess-2", "alpha", "WebFetch").unwrap();
         assert_eq!(
-            session_is_untrusted(s, Some("tainted-sess-2"), "alpha").as_deref(),
-            Some("WebFetch")
+            session_review(s, Some("tainted-sess-2"), now_unix_secs()),
+            Some(SessionReview::Untrusted("WebFetch".into()))
         );
-        assert_eq!(
-            session_is_untrusted(s, Some("tainted-sess-2"), "global").as_deref(),
-            Some("WebFetch")
-        );
-        assert!(session_is_untrusted(s, Some("clean-sess-1"), "alpha").is_none());
+        assert!(session_review(s, Some("clean-sess-1"), now_unix_secs()).is_none());
 
         let tainted_md = clean_md.replace("Keep output short.", "Keep output concise.");
         let tainted_prov = Provenance {
@@ -2011,20 +2063,15 @@ mod tests {
 
         // Expired entry is pruned when a newer entry is written and rejected on read.
         mark_session_untrusted_at(s, "old-sess", "alpha", "WebSearch", 1_000).unwrap();
-        assert!(
-            session_is_untrusted_at(s, Some("old-sess"), "alpha", 1_000 + TAINT_TTL_SECS + 1)
-                .is_none()
-        );
+        let expired = 1_000 + TAINT_TTL_SECS + 1;
+        assert!(session_review(s, Some("old-sess"), expired).is_none());
+        assert!(session_review(s, None, expired).is_none());
         mark_session_untrusted_at(s, "fresh-sess", "alpha", "curl", 1_000 + TAINT_TTL_SECS + 5)
             .unwrap();
-        assert!(
-            session_is_untrusted_at(s, Some("old-sess"), "alpha", 1_000 + TAINT_TTL_SECS + 5)
-                .is_none()
-        );
+        assert!(session_review(s, Some("old-sess"), 1_000 + TAINT_TTL_SECS + 5).is_none());
         assert_eq!(
-            session_is_untrusted_at(s, Some("fresh-sess"), "alpha", 1_000 + TAINT_TTL_SECS + 5)
-                .as_deref(),
-            Some("curl")
+            session_review(s, Some("fresh-sess"), 1_000 + TAINT_TTL_SECS + 5),
+            Some(SessionReview::Untrusted("curl".into()))
         );
 
         // Bounding keeps at most MAX_TAINTED_SESSIONS newest entries and merges sources per session.
