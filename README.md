@@ -224,7 +224,7 @@ Footnote assumes retrieved text is **untrusted data** that may contain prompt in
 
 ## Support
 
-Questions, bugs and ideas: [GitLab issues](https://gitlab.com/johanproust/footnote/-/issues). Security problems: private reporting, see [SECURITY.md](SECURITY.md). Contributing: [CONTRIBUTING.md](CONTRIBUTING.md).
+Questions, bugs and ideas: [GitLab issues](https://gitlab.com/johanproust/footnote/-/work_items). Security problems: private reporting, see [SECURITY.md](SECURITY.md). Contributing: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
