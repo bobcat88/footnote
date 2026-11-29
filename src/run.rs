@@ -898,6 +898,17 @@ pub fn run_cli(opts: &RunOptions) -> i32 {
     }
 }
 
+/// `ls -t`, `ls -lt`, `--time-style`, `--full-time`: the listing is about dates, so the filter keeps them.
+/// `command` is empty in `--stdin` mode, where only `--family` says what the piped text is.
+fn listing_shows_time(family: CommandFamily, command: &[String]) -> bool {
+    family == CommandFamily::Listing
+        && command.get(1..).unwrap_or_default().iter().any(|a| {
+            a.starts_with("--time")
+                || a == "--full-time"
+                || (a.starts_with('-') && !a.starts_with("--") && a.contains('t'))
+        })
+}
+
 fn run_inner(opts: &RunOptions) -> Result<i32> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let (raw_output, exit_code, family) = if opts.stdin_mode {
@@ -956,13 +967,7 @@ fn run_inner(opts: &RunOptions) -> Result<i32> {
 
     let raw_bytes = raw_output.len();
     let has_secrets = contains_secrets(&raw_output);
-    // `ls -t`, `ls -lt`, `--time-style`, `--full-time`: the listing is about dates, so the filter keeps them.
-    let shows_time = family == CommandFamily::Listing
-        && opts.command[1..].iter().any(|a| {
-            a.starts_with("--time")
-                || a == "--full-time"
-                || (a.starts_with('-') && !a.starts_with("--") && a.contains('t'))
-        });
+    let shows_time = listing_shows_time(family, &opts.command);
     let family_sub = if family == CommandFamily::Listing {
         shows_time.then_some("time")
     } else {
@@ -3902,6 +3907,14 @@ fn log_hook_decision(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #350: `echo a | footnote run --stdin --family listing` has no command, and used to panic on `command[1..]`.
+    #[test]
+    fn listing_family_without_a_command_does_not_panic() {
+        assert!(!listing_shows_time(CommandFamily::Listing, &[]));
+        let ls_t: Vec<String> = ["ls", "-lt"].map(String::from).into();
+        assert!(listing_shows_time(CommandFamily::Listing, &ls_t));
+    }
 
     #[test]
     fn git_log_compaction_keeps_utf8_commit_tokens_whole() {
