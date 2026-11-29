@@ -564,35 +564,9 @@ pub(crate) fn lock_file_shared_if_exists(lock_path: &Path) -> Option<FileLock> {
     Some(FileLock { file })
 }
 
-/// Atomically persist a temporary file onto `path`, retrying transient Windows sharing denials
-/// with a doubling backoff (5 ms up to 100 ms per sleep, about 1 s in total).
-#[cfg(windows)]
-pub(crate) fn persist_temp(mut temp: tempfile::NamedTempFile, path: &Path) -> Result<()> {
-    const BUDGET: Duration = Duration::from_secs(1);
-    let mut delay = Duration::from_millis(5);
-    let mut waited = Duration::ZERO;
-    loop {
-        match temp.persist(path) {
-            Ok(_) => return Ok(()),
-            Err(err)
-                if err.error.kind() == std::io::ErrorKind::PermissionDenied && waited < BUDGET =>
-            {
-                temp = err.file;
-                let pause = delay.min(BUDGET - waited);
-                std::thread::sleep(pause);
-                waited += pause;
-                delay = (delay * 2).min(Duration::from_millis(100));
-            }
-            Err(err) => return Err(err.into()),
-        }
-    }
-}
-
-/// Atomically persist a temporary file onto `path`.
-#[cfg(not(windows))]
+/// Atomically persist a temporary file onto `path`; see [`crate::atomic::persist_temp`].
 pub(crate) fn persist_temp(temp: tempfile::NamedTempFile, path: &Path) -> Result<()> {
-    temp.persist(path)?;
-    Ok(())
+    crate::atomic::persist_temp(temp, path)
 }
 
 fn read_process_delivery_unlocked(path: &Path, binding: &Binding, db: &Path) -> Option<Delivery> {

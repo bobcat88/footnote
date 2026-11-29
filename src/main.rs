@@ -7,6 +7,7 @@
 #[cfg(feature = "memory")]
 mod activity;
 mod app;
+mod atomic;
 mod audit_prefix;
 #[cfg(feature = "library")]
 mod bundle;

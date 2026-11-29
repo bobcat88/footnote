@@ -5779,13 +5779,16 @@ fn shell_tokens(cmd: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
-    let mut chars = cmd.chars().peekable();
+    let mut chars = cmd.chars();
     while let Some(c) = chars.next() {
         if let Some(q) = quote {
             if c == q {
                 quote = None;
-            } else if c == '\\' && q == '"' && chars.peek().is_some() {
-                cur.push(chars.next().unwrap());
+            } else if c == '\\'
+                && q == '"'
+                && let Some(escaped) = chars.next()
+            {
+                cur.push(escaped);
             } else {
                 cur.push(c);
             }
@@ -9563,6 +9566,24 @@ mod tests {
             "tool_input": {"title": "Unrelated astronomical ephemeris"}
         });
         assert!(handle(&state, &settings, &miss_ev).unwrap().is_none());
+    }
+
+    #[test]
+    fn shell_tokens_keep_escapes_and_a_trailing_backslash() {
+        assert_eq!(
+            shell_tokens(r#"gh issue create --title "say \"hi\"" --body 'a\b'"#),
+            [
+                "gh",
+                "issue",
+                "create",
+                "--title",
+                r#"say "hi""#,
+                "--body",
+                r"a\b"
+            ]
+        );
+        // A backslash that ends the line inside double quotes has nothing to escape: it stays.
+        assert_eq!(shell_tokens(r#"echo "abc\"#), ["echo", r"abc\"]);
     }
 
     #[test]

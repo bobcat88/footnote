@@ -71,16 +71,8 @@ fn read_state(state: &Path) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
-fn write_json_atomic(dir: &Path, path: &Path, value: &Value) -> Result<()> {
-    crate::state::ensure_private_dir(dir)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    tmp.write_all(&serde_json::to_vec_pretty(value)?)?;
-    tmp.flush()?;
-    crate::session_context::persist_temp(tmp, path)
-}
-
 fn write_state(state: &Path, v: &Value) -> Result<()> {
-    write_json_atomic(state, &file(state), v)
+    crate::atomic::write_bytes_atomic(&file(state), &serde_json::to_vec_pretty(v)?)
 }
 
 fn today() -> time::Date {
@@ -586,6 +578,10 @@ fn clean_with_inner(
     skip_model: Option<&'static str>,
     ask: Ask<'_>,
 ) -> Result<Value> {
+    // The run's state and proposal are written last, and their writer refuses a link on the path: refuse it now, before
+    // the agent is paid and memories are retired.
+    footnote_core::no_links(&file(state))?;
+    footnote_core::no_links(&proposal_file(state))?;
     let read = crate::app::open(db, false)?;
     let live = live(&read)?;
     let stale_anchors = sweep_with_conn(&read, state, root, project, code_db, false)?;
@@ -992,10 +988,9 @@ fn save_proposal(state: &Path, groups: &[Group], remaining_cap: usize) -> Result
         .iter()
         .map(|g| json!({"ids": g.proposal.ids, "text": g.proposal.text, "reason": g.proposal.reason}))
         .collect();
-    write_json_atomic(
-        state,
+    crate::atomic::write_bytes_atomic(
         &path,
-        &json!({"groups": list, "remaining_cap": remaining_cap}),
+        &serde_json::to_vec_pretty(&json!({"groups": list, "remaining_cap": remaining_cap}))?,
     )
 }
 
@@ -2298,6 +2293,54 @@ mod tests {
             .filter(|name| name.contains(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn memory_clean_state_is_never_written_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        // A state folder that is a link: the write would land in the folder it points to.
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let linked = dir.path().join("linked");
+        std::os::unix::fs::symlink(&real, &linked).unwrap();
+        assert!(write_state(&linked, &json!({"next_due": "2026-01-01"})).is_err());
+        assert!(!file(&real).exists());
+        // A state file that is a link to a file elsewhere.
+        let state = dir.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        let outside = dir.path().join("outside.json");
+        std::fs::write(&outside, "{}").unwrap();
+        std::os::unix::fs::symlink(&outside, file(&state)).unwrap();
+        assert!(write_state(&state, &json!({"next_due": "2026-01-01"})).is_err());
+        assert!(
+            std::fs::symlink_metadata(file(&state))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "{}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_state_folder_is_refused_before_the_model_or_the_database() {
+        let (dir, db, ids) = merge_fixture();
+        let before = live_ids(&db);
+        let real = dir.path().join("real-state");
+        std::fs::create_dir(&real).unwrap();
+        let linked = dir.path().join("linked-state");
+        std::os::unix::fs::symlink(&real, &linked).unwrap();
+        let asked = std::cell::Cell::new(0);
+        let ask = |p: &str| {
+            asked.set(asked.get() + 1);
+            Ok(script(&ids, p))
+        };
+        // Not a dry run: the fixture's exact duplicate would be retired, and the agent asked, were the run let through.
+        assert!(clean_with(&db, &linked, false, "claude", BOTH, None, None, None, &ask).is_err());
+        assert_eq!(asked.get(), 0, "no model call");
+        assert_eq!(live_ids(&db), before, "nothing retired");
+        assert!(!file(&real).exists() && !proposal_file(&real).exists());
     }
 
     #[test]

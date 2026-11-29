@@ -440,38 +440,7 @@ fn turn_path(state: &Path, project: &str) -> std::path::PathBuf {
 /// Write `value` whole: a unique temporary file in the same directory, then an atomic persist,
 /// so concurrent writers never collide and a reader or another writer never sees half.
 fn write_atomic(path: &Path, value: &Value) -> Result<()> {
-    use std::io::Write;
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    footnote_core::state::ensure_private_dir(dir)?;
-    footnote_core::no_links(path)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    tmp.write_all(value.to_string().as_bytes())?;
-    tmp.flush()?;
-    #[cfg(windows)]
-    {
-        for delay_ms in [5u64, 10, 20, 40, 80, 120, 150, 200] {
-            match tmp.persist(path) {
-                Ok(_) => return Ok(()),
-                Err(err)
-                    if err.error.kind() == std::io::ErrorKind::PermissionDenied
-                        || err.error.raw_os_error() == Some(32) =>
-                {
-                    tmp = err.file;
-                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-                }
-                Err(err) => return Err(err.into()),
-            }
-        }
-        tmp.persist(path)?;
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        crate::session_context::persist_temp(tmp, path)
-    }
+    crate::atomic::write_bytes_atomic(path, value.to_string().as_bytes())
 }
 
 /// Record that `session` started a turn in `project` (a session start or a prompt), which makes it the project's last
