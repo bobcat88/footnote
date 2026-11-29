@@ -255,7 +255,7 @@ pub(crate) fn hash_file(root: &Path, rel: &str) -> Option<String> {
 }
 
 /// Larger files are never read by a sync (the parser itself stops at 1 MiB).
-const MAX_READ: u64 = 16 << 20;
+pub(crate) const MAX_READ: u64 = 16 << 20;
 
 /// The bytes of `root/rel` when it is a regular file of at most `MAX_READ` reached through no link: a link to `/dev/zero`,
 /// a FIFO or a folder swapped for a link outside the project reads as deleted, so a sync never blocks or fills memory.
