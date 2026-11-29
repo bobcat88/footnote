@@ -970,6 +970,8 @@ fn add_keyword_with_pin(state: &Path, a: &Add, pin_host: bool) -> Result<Value> 
         };
         let built = (|| {
             let mut c = crate::app::open(&part, true)?;
+            // Before its index exists, so the index of the version this one replaces never reads as this one's (#286).
+            crate::lexical::assign_identity(&c)?;
             let report = index(
                 &mut c,
                 &folder,
@@ -1006,9 +1008,9 @@ fn add_keyword_with_pin(state: &Path, a: &Add, pin_host: bool) -> Result<Value> 
         if a.url.is_some() {
             let _ = std::fs::remove_dir_all(&pages_old);
         }
-        std::fs::rename(&part, &db)?;
-        // The lexical index was built beside `<db>.part`: it moves too, or the next search would build it inline (#421, #422).
-        let _ = crate::lexical::moved(&part, &db);
+        // The lexical index was built beside `<db>.part` and moves with it, or the next search would build it inline (#421,
+        // #422). The earlier version's index goes first, and the swap stops if it cannot (#286).
+        crate::lexical::swap_in(&part, &db)?;
         find::register(state, &db)?;
         let mut out = json!({
             "site": site,

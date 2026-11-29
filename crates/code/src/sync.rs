@@ -1305,6 +1305,24 @@ fn parser_failed_at(db: &Path) -> Option<i64> {
 /// `try_sync`'s answer when only a full build would bring the graph up to date.
 pub const NEEDS_FULL: &str = "needs a full build";
 
+/// How many of the graph's `docs` the parser still has to read: those of a language it knows and within its size cap, with
+/// no stored facts. A file it never reads (over 1 MiB, or a language only the compiler indexed) never gets facts, and must
+/// not send every edit to the background (#286).
+/// shortcut: the parser's cap of 20,000 files is not applied, so a graph with more of them still counts the ones past it.
+fn unparsed(
+    root: &Path,
+    docs: &[(String, DocKind, String, String)],
+    has_facts: impl Fn(&str, &str) -> bool,
+) -> usize {
+    docs.iter()
+        .filter(|(p, _, sha, _)| {
+            ts::lang_name(p).is_some()
+                && !has_facts(p, sha)
+                && std::fs::metadata(root.join(p)).is_ok_and(|m| m.len() <= ts::MAX_FILE)
+        })
+        .count()
+}
+
 /// `inline`: inside a query, so a full build is not run (`NEEDS_FULL`). Otherwise it is, of the kind the graph has: a parser
 /// graph stays one, and a compiler graph runs the precise pass again (in the background, so its time costs no answer).
 fn sync_locked(root: &Path, db: &Path, inline: bool) -> Result<Value> {
@@ -1359,11 +1377,7 @@ fn sync_locked(root: &Path, db: &Path, inline: bool) -> Result<Value> {
     // Inside a query the store must answer at once: a sync that waits for it is the background's job.
     let mut store = Store::open_with(db, false, if inline { INLINE_BUSY } else { STORE_BUSY })?;
     if inline {
-        let unstored = old
-            .docs
-            .iter()
-            .filter(|(p, _, sha, _)| !store.has_facts(p, sha))
-            .count();
+        let unstored = unparsed(root, &old.docs, |p, sha| store.has_facts(p, sha));
         if unstored > INLINE_PARSE_MAX {
             return Ok(needs_full(
                 "the parser facts of most files are not stored yet",
@@ -2125,6 +2139,29 @@ mod tests {
         assert_eq!(iso_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(iso_utc(951_782_400), "2000-02-29T00:00:00Z");
         assert_eq!(iso_utc(1_795_860_245), "2026-11-28T10:04:05Z");
+    }
+
+    /// #286: files the parser never reads do not count as "without facts", so they cannot push every edit to the background.
+    #[test]
+    fn files_the_parser_never_reads_are_not_waited_for() {
+        let t = tempfile::tempdir().unwrap();
+        let big = vec![b'#'; usize::try_from(ts::MAX_FILE).unwrap() + 1];
+        let mut docs = Vec::new();
+        let mut add = |name: String, bytes: &[u8]| {
+            std::fs::write(t.path().join(&name), bytes).unwrap();
+            docs.push((name, DocKind::Compiler, "sha".to_string(), String::new()));
+        };
+        for i in 0..3 {
+            add(format!("big{i}.py"), &big);
+            add(format!("other{i}.kt"), b"fun a() {}");
+        }
+        add(
+            "small.py".into(),
+            b"x = 1
+",
+        );
+        assert_eq!(unparsed(t.path(), &docs, |_, _| false), 1);
+        assert_eq!(unparsed(t.path(), &docs, |p, _| p == "small.py"), 0);
     }
 
     #[test]
