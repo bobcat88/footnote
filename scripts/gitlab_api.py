@@ -64,14 +64,20 @@ def _run(cmd: list[str], stdin: str | None = None) -> str:
     return proc.stdout if proc.returncode == 0 else ""
 
 
+def looks_like_token(text: str) -> bool:
+    """True for one word of token characters, false for empty output or a help page."""
+    return re.fullmatch(r"[A-Za-z0-9_.\-]{20,}", text) is not None
+
+
 def find_token() -> tuple[str, str] | None:
     """Return (header_name, token) or None when no credential is available."""
     if os.environ.get("GITLAB_TOKEN"):
         return "PRIVATE-TOKEN", os.environ["GITLAB_TOKEN"].strip()
     if os.environ.get("CI_JOB_TOKEN"):
         return "JOB-TOKEN", os.environ["CI_JOB_TOKEN"].strip()
+    # glab releases without `auth token` print their help text and exit 0: accept only a single token-shaped word.
     glab = _run(["glab", "auth", "token"]).strip()
-    if glab:
+    if looks_like_token(glab):
         return "PRIVATE-TOKEN", glab
     cred = _run(["git", "credential", "fill"], stdin=f"protocol=https\nhost={HOST}\n\n")
     for line in cred.splitlines():

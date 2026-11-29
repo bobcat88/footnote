@@ -60,6 +60,7 @@ if [[ -n $PY ]]; then
   "$PY" scripts/check_repo_hygiene.py --strict
   "$PY" scripts/test_check_repo_hygiene.py
   "$PY" scripts/test_backlog_rank.py
+  "$PY" scripts/test_gitlab_api.py
   "$PY" scripts/test_check_commits.py
   "$PY" scripts/test_provision_embeddings.py
   "$PY" scripts/check_wiki.py
@@ -71,6 +72,7 @@ else
     "$PY_SYS" scripts/check_repo_hygiene.py --strict
     "$PY_SYS" scripts/test_check_repo_hygiene.py
     "$PY_SYS" scripts/test_backlog_rank.py
+    "$PY_SYS" scripts/test_gitlab_api.py
     "$PY_SYS" scripts/test_check_commits.py
     "$PY_SYS" scripts/test_provision_embeddings.py
     "$PY_SYS" scripts/check_wiki.py

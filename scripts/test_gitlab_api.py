@@ -3,10 +3,17 @@
 
 import unittest
 
-from gitlab_api import next_page_url, parse_remote_url, project_ref
+from gitlab_api import looks_like_token, next_page_url, parse_remote_url, project_ref
 
 
 class GitLabApiTests(unittest.TestCase):
+    def test_token_shape(self) -> None:
+        self.assertTrue(looks_like_token("glpat-abcdefghijklmnopqrst"))
+        self.assertTrue(looks_like_token("a" * 40))
+        self.assertFalse(looks_like_token(""))
+        self.assertFalse(looks_like_token("Manage glab's authentication state.\n\n  USAGE\n    glab auth <command>"))
+        self.assertFalse(looks_like_token("short"))
+
     def test_remote_urls(self) -> None:
         for url in (
             "https://gitlab.com/johanproust/footnote.git",
