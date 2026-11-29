@@ -1582,6 +1582,33 @@ mod tests {
         assert!(site.join("3.0.db.tantivy").join("footnote.json").is_file());
         assert!(!site.join("3.0.db.part.tantivy").exists());
     }
+    /// #424: a folder the sweep cannot read is reported in `errors`, and every other folder is still swept.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_site_folder_does_not_stop_the_sweep() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let (locked, open) = (
+            state.join("docs").join("locked"),
+            state.join("docs").join("acme"),
+        );
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::create_dir_all(open.join("1.0.db.part.tantivy")).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&locked).is_ok() {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            eprintln!("skipped: folder permissions are not enforced here (root)");
+            return;
+        }
+        let v = super::sweep_orphan_indexes(state, std::time::Duration::ZERO, false);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(v["removed"], 1, "{v}");
+        assert!(!open.join("1.0.db.part.tantivy").exists());
+        let errors = v["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1, "{v}");
+        assert!(errors[0].as_str().unwrap().contains("locked"), "{v}");
+    }
     /// #425: a folder's indexing job blocks its own corpus only, never one whose slug merely starts the same.
     #[test]
     fn a_folder_slug_owns_its_database_names_only() {

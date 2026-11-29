@@ -530,8 +530,10 @@ fn try_acquire_dir_lock(dir: &Path) -> Result<Option<DirLock>> {
 
 /// What became of an index left at a `<db>.part` name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Orphan {
-    /// Nothing done: none there, or its build may still run (its lock is held, or its `<db>.part` exists).
+    /// Nothing done: none there, its build may still run (its lock is held, or its `<db>.part` exists), or it is its
+    /// database's own index and cannot be moved into place now.
     Untouched,
     /// Removed, with the bytes its files held.
     Removed(u64),
@@ -543,7 +545,8 @@ pub enum Orphan {
 /// Settle the index an interrupted build left beside `part_db` (a `<db>.part` that no longer exists, #421, #425), under
 /// its lock: an index another process holds (a crawl building or moving it) is kept, and so is one whose `<db>.part` is
 /// back once the lock is held. One built for the database now at `<db>` is moved into place when that database has no
-/// current index (#424); any other is removed. The lock file goes only while this process holds it.
+/// current index (#424), and kept while it cannot be (that database's index lock is held, or it cannot be read); only a
+/// foreign or redundant one is removed. The lock file goes only while this process holds it.
 pub fn settle_orphan(part_db: &Path) -> Result<Orphan> {
     let dir = PathBuf::from(format!("{}.tantivy", part_db.display()));
     let lock_path = lock_path_of(&dir);
@@ -559,21 +562,35 @@ pub fn settle_orphan(part_db: &Path) -> Result<Orphan> {
         return Ok(Orphan::Untouched);
     }
     evict_cached(&dir, &None);
-    let settled = if fs::symlink_metadata(&dir).is_err() {
-        // Only its lock file was left: it goes, nothing is freed.
-        Orphan::Untouched
-    } else if let Some((identity, dst)) = adoption_target(part_db, &dir)?
-        // Only tried: a build holding the final index finishes on its own, and this orphan goes.
-        && let Some(_dst_lock) = try_acquire_dir_lock(&dst)?
-        && !matches!(read_built(&dst, Some(&identity)), Ok(MetaState::Ready(_)))
-        && adopt_locked(&dir, &dst, &identity).is_some()
-    {
-        Orphan::Adopted
-    } else {
+    let remove = || -> Result<Orphan> {
         let bytes = dir_bytes(&dir);
         fs::remove_dir_all(&dir)
             .with_context(|| format!("remove the orphan lexical index {}", dir.display()))?;
-        Orphan::Removed(bytes)
+        Ok(Orphan::Removed(bytes))
+    };
+    let settled = if fs::symlink_metadata(&dir).is_err() {
+        // Only its lock file was left: it goes, nothing is freed.
+        Orphan::Untouched
+    } else {
+        match adoption_target(part_db, &dir) {
+            // Its database cannot be read now (busy, or not a database): kept, to be settled another time.
+            Err(_) => Orphan::Untouched,
+            Ok(None) => remove()?,
+            // This database's own index: never removed unless the database has a current one of its own.
+            Ok(Some((identity, dst))) => match try_acquire_dir_lock(&dst)? {
+                None => Orphan::Untouched,
+                Some(_dst_lock) => {
+                    if matches!(read_built(&dst, Some(&identity)), Ok(MetaState::Ready(_))) {
+                        remove()?
+                    } else if adopt_locked(&dir, &dst, &identity).is_some() {
+                        Orphan::Adopted
+                    } else {
+                        // The destination cannot be cleared now (another process still has it open, on Windows).
+                        Orphan::Untouched
+                    }
+                }
+            },
+        }
     };
     let _ = fs::remove_file(&lock_path);
     drop(lock);
@@ -588,10 +605,10 @@ fn would_settle(part_db: &Path, dir: &Path) -> Result<Orphan> {
     {
         return Ok(Orphan::Untouched);
     }
-    Ok(if adoption_target(part_db, dir)?.is_some() {
-        Orphan::Adopted
-    } else {
-        Orphan::Removed(dir_bytes(dir))
+    Ok(match adoption_target(part_db, dir) {
+        Err(_) => Orphan::Untouched,
+        Ok(Some(_)) => Orphan::Adopted,
+        Ok(None) => Orphan::Removed(dir_bytes(dir)),
     })
 }
 
@@ -619,6 +636,8 @@ fn identity_at(db: &Path) -> Result<Option<String>> {
     }
     let c = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("open {}", db.display()))?;
+    // As long as `store::open` waits for a writer holding the database.
+    c.busy_timeout(Duration::from_secs(5))?;
     identity(&c)
 }
 
@@ -2175,6 +2194,42 @@ mod tests {
             Orphan::Removed(_)
         ));
         assert!(!at("x.db.tantivy").exists());
+
+        // Its own index is never removed while it cannot be moved: the database's index lock is held elsewhere...
+        built_at(&at("u.db.part"), "epsilon");
+        fs::rename(at("u.db.part"), at("u.db")).unwrap();
+        let (held, release) = (
+            std::sync::mpsc::channel::<()>(),
+            std::sync::mpsc::channel::<()>(),
+        );
+        let dst_lock = at("u.db.tantivy.lock");
+        let holder = std::thread::spawn(move || {
+            let f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(dst_lock)
+                .unwrap();
+            f.lock().unwrap();
+            held.0.send(()).unwrap();
+            release.1.recv().unwrap();
+        });
+        held.1.recv().unwrap();
+        assert_eq!(settle_orphan(&at("u.db.part")).unwrap(), Orphan::Untouched);
+        assert!(
+            at("u.db.part.tantivy").join(META).is_file(),
+            "kept while the lock is held"
+        );
+        release.0.send(()).unwrap();
+        holder.join().unwrap();
+        assert_eq!(settle_orphan(&at("u.db.part")).unwrap(), Orphan::Adopted);
+        // ...or the database at the final name cannot be read now.
+        fs::create_dir_all(at("y.db.part.tantivy")).unwrap();
+        fs::write(at("y.db.part.tantivy").join("seg"), b"x").unwrap();
+        fs::write(at("y.db"), b"not a database, or busy").unwrap();
+        assert_eq!(settle_orphan(&at("y.db.part")).unwrap(), Orphan::Untouched);
+        assert!(at("y.db.part.tantivy").join("seg").is_file());
     }
     /// #424: what protects the corpora already on disk: an index written before identities (no `db_identity` in its
     /// `footnote.json`) beside a database made before them (no `db_identity` table) stays current and is reused as it is.
