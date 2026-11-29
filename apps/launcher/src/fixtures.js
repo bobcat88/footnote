@@ -352,7 +352,8 @@ const options = (o = {}, gpu = {}, lean = {}, sk = {}, cr = {}, cd = {}) => ({ o
   { key: "library.embed_gpu", default: false, value: false, locked: false, reason: null, source: "default", ...gpu },
   { ...leanRulesOpt, ...(lean.rules ?? lean) },
   { ...leanProseOpt, ...(lean.prose ?? {}) },
-  { key: "launcher.quick_palette_hotkey", default: false, value: false, locked: false, reason: null, source: "default" }] });
+  { key: "launcher.quick_palette_hotkey", default: false, value: false, locked: false, reason: null, source: "default" },
+  { key: "launcher.update_check", default: true, value: true, locked: false, reason: null, source: "default" }] });
 const history = "C:\\Users\\maya\\AppData\\Local\\footnote\\skills\\agent\\.history";
 const review = (skills_pending) => ({ pending: skills_pending.length ? [
   { id: 88, kind: "preference", scope: "global", observed_at: "2026-11-21", text: "Prefers one pull request per issue, merged only after CI passes." }] : [], duplicates: [], old_sessions: [], unused: [], counts: {}, skills_pending });

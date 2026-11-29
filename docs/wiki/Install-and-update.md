@@ -70,7 +70,8 @@ Without them, search still works by keyword. Other models, licences and language
 
 - **From the launcher (Windows):** the refresh icon in the window checks GitLab's latest release at start and every six
   hours. When a newer one exists, download it (the installer is verified), then choose **restart to update**. Restart your
-  agents afterwards so they load the new MCP server.
+  agents afterwards so they load the new MCP server. To check only when you click, turn off **Check for updates
+  automatically** in Options (`launcher.update_check`).
 - **From the command line:**
 
 ```bash

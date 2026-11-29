@@ -161,12 +161,13 @@ fn allowed(args: &[String]) -> bool {
             | "library.auto_docs"
             | "library.crawler_enabled"
             | "launcher.quick_palette_hotkey"
+            | "launcher.update_check"
             | "memory.lean_rules",
             "true" | "false",
         ] => true,
         // User-configured directory for locally indexed folder corpora (#123); empty resets to `<state>/corpora/`.
         ["config", "set", "library.corpora_dir", dir] => dir.is_empty() || local_path(dir),
-        ["config", "get", "launcher.quick_palette_hotkey"] => true,
+        ["config", "get", "launcher.quick_palette_hotkey" | "launcher.update_check"] => true,
         [
             "config",
             "set",
@@ -2682,6 +2683,10 @@ mod tests {
         assert!(ok("config set launcher.quick_palette_hotkey true"));
         assert!(ok("config set launcher.quick_palette_hotkey false"));
         assert!(!ok("config set launcher.quick_palette_hotkey maybe"));
+        assert!(ok("config get launcher.update_check"));
+        assert!(ok("config set launcher.update_check true"));
+        assert!(ok("config set launcher.update_check false"));
+        assert!(!ok("config set launcher.update_check maybe"));
         assert!(!ok("config get memory.enabled"));
 
         let work = BoxRect {

@@ -47,6 +47,7 @@ import {
 } from "./nav.js";
 import { resolveInboxTab } from "./reviewInbox.js";
 import { formatRoute, loadLastRoute, saveLastRoute } from "./route.js";
+import { UPDATE_CHECK_KEY, UPDATE_CHECK_EVENT, announceUpdateCheck, autoCheckOn, idleUpdateTip, updateCheckToast } from "./updateCheck.js";
 import { PALETTES, Scroll, Switch, Tip, Toasts, clip, toast, usePalette, useSpotlight } from "./ui.jsx";
 import { whatsNew } from "./whatsNew.js";
 
@@ -311,14 +312,20 @@ function Options({ version }) {
   const [palette, choose] = usePalette();
   const [hotkey, setHotkey] = useState({ enabled: false, registered: false, supported: true, shortcut: "Ctrl+Shift+Space", locked: false, reason: null, error: null });
   const [hkBusy, setHkBusy] = useState(false);
+  const [autoUpd, setAutoUpd] = useState({ value: true, locked: false, reason: null, error: null });
+  const [autoBusy, setAutoBusy] = useState(false);
   const menu = useRef(null);
   const loadHotkey = useCallback(() => {
     getQuickPaletteHotkey().then((s) => s && setHotkey((prev) => ({ ...prev, ...s })), () => {});
   }, []);
-  useEffect(() => { loadHotkey(); }, [loadHotkey]);
+  const loadAutoUpd = useCallback(() => {
+    footnote("config", "get", UPDATE_CHECK_KEY).then((o) => setAutoUpd((prev) => ({ ...prev, value: autoCheckOn(o), locked: Boolean(o?.locked), reason: o?.reason ?? null })), () => {});
+  }, []);
+  useEffect(() => { loadHotkey(); loadAutoUpd(); }, [loadHotkey, loadAutoUpd]);
   const onToggle = (e) => {
     if (e.newState === "open") {
       loadHotkey();
+      loadAutoUpd();
       requestAnimationFrame(() => menu.current?.querySelector("[aria-checked='true']")?.focus());
     }
   };
@@ -332,6 +339,19 @@ function Options({ version }) {
       setHotkey((prev) => ({ ...prev, error: String(e) }));
     } finally {
       setHkBusy(false);
+    }
+  };
+  const flipAutoUpd = async (next) => {
+    setAutoBusy(true);
+    try {
+      await footnote("config", "set", UPDATE_CHECK_KEY, next ? "true" : "false");
+      setAutoUpd((prev) => ({ ...prev, value: next, error: null }));
+      announceUpdateCheck(next);
+      toast(updateCheckToast(next));
+    } catch (e) {
+      setAutoUpd((prev) => ({ ...prev, error: String(e) }));
+    } finally {
+      setAutoBusy(false);
     }
   };
   const onKey = (e) => {
@@ -396,6 +416,21 @@ function Options({ version }) {
         <div className="menu-title">Footnote One</div>
         <div className="upd">
           <div className="upd-line"><span className="dimmed">Version</span><b className="mono">{version ?? "–"}</b></div>
+          <div className="opt-hotkey-row">
+            <div className="opt-hotkey-copy">
+              <span>Check for updates automatically</span>
+            </div>
+            {autoUpd.locked ? (
+              <span className="opt-lock" title={autoUpd.reason ?? "Locked by policy"}>
+                <Lock size={12} strokeWidth={2} aria-hidden="true" />
+                <span>{autoUpd.value ? "On" : "Off"}</span>
+              </span>
+            ) : (
+              <Switch checked={autoUpd.value} label="Check for updates automatically" disabled={autoBusy} onChange={flipAutoUpd} />
+            )}
+          </div>
+          {autoUpd.locked && autoUpd.reason && <p className="small warn">{autoUpd.reason}</p>}
+          {autoUpd.error && <p className="small warn" role="alert">{autoUpd.error}</p>}
           <span className="small">
             <button type="button" className="help-link" onClick={() => openSupport("install")}>Release notes</button>
             {" · "}
@@ -419,7 +454,8 @@ const bold = (t) => t.split(/\*\*(.+?)\*\*/g).map((part, i) => (i % 2 ? <b key={
 
 /** The update button (T3 Code's flow): a sync mark that checks GitLab's latest release, a download mark with "what's new"
  * on hover when one is newer, a ring while it downloads and verifies, then "restart to update", which installs without
- * any window and reopens Footnote. It checks at start and every six hours: one request to GitLab's releases, nothing sent. */
+ * any window and reopens Footnote. It checks at start and every six hours (unless `launcher.update_check` is off): one request
+ * to GitLab's releases, nothing sent. Clicking the button always checks. */
 function Updater({ version }) {
   const [u, setU] = useState({ state: "idle" }); // idle | checking | current | available | downloading | ready | installing | error
   const check = useCallback(() => {
@@ -430,11 +466,20 @@ function Updater({ version }) {
       (e) => setU((x) => ({ ...x, state: "error", error: String(e), retry: "check" })),
     );
   }, []);
+  const [auto, setAuto] = useState(null); // null until `launcher.update_check` is read
   useEffect(() => {
+    let live = true;
+    footnote("config", "get", UPDATE_CHECK_KEY).then((o) => live && setAuto(autoCheckOn(o)), () => live && setAuto(true));
+    const onChange = (e) => setAuto(Boolean(e.detail?.value));
+    window.addEventListener(UPDATE_CHECK_EVENT, onChange);
+    return () => { live = false; window.removeEventListener(UPDATE_CHECK_EVENT, onChange); };
+  }, []);
+  useEffect(() => {
+    if (!auto) return undefined;
     const first = setTimeout(check, 4000);
     const every = setInterval(check, SIX_HOURS);
     return () => { clearTimeout(first); clearInterval(every); };
-  }, [check]);
+  }, [auto, check]);
   useEffect(() => {
     if (u.state !== "downloading") return;
     let active = true;
@@ -476,7 +521,7 @@ function Updater({ version }) {
     </span>
   );
   const view = {
-    idle: { Icon: RefreshCw, tip: `Check for updates · ${version ?? ""}`, act: check },
+    idle: { Icon: RefreshCw, tip: idleUpdateTip(version, auto !== false), act: check },
     checking: { Icon: RefreshCw, tip: "Checking GitLab for a newer release…", spin: true },
     current: { Icon: RefreshCw, tip: `Up to date · ${u.latest ?? version ?? ""}. Click to check again.`, act: check, badge: "ok" },
     available: { Icon: Download, tip: card("Update ready to download"), act: download, badge: "new", on: true },
