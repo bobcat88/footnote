@@ -318,7 +318,7 @@ pub fn session_loop<R: BufRead, W: Write>(
         });
         let response = handle(shared, &request, &session, &mut session_meta);
         if let Some(span) = span {
-            span.finish(response.as_ref().is_none_or(response_ok));
+            span.finish(response.as_ref().is_none_or(|r| span_ok(&request, r)));
         }
         let sent = response.map_or(Ok(()), |r| emit(out, &r));
         IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
@@ -331,6 +331,15 @@ pub fn session_loop<R: BufRead, W: Write>(
 /// A JSON-RPC response that is neither a protocol error nor a tool error.
 fn response_ok(response: &Value) -> bool {
     response.get("error").is_none() && response["result"]["isError"] != true
+}
+
+/// Whether a request's span counts as a success. Clients of MCP 2026-07-28 that also speak the `initialize` protocol
+/// probe with `server/discover` first; a legacy server such as this one answers with an error and the client falls back
+/// to `initialize` (spec: basic/transports/stdio, backward compatibility). That reply is the expected answer, so it is
+/// not a failed step (#344).
+fn span_ok(request: &Value, response: &Value) -> bool {
+    response_ok(response)
+        || (request["method"] == "server/discover" && response["error"]["code"] == -32601)
 }
 
 /// Longest handshake line accepted before authentication (they are ~150 bytes).
@@ -4246,5 +4255,35 @@ mod tests {
 
         let (count, _) = crate::audit::verify(&audit_path, Some(&key)).unwrap();
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn server_discover_probe_gets_legacy_answer_not_failed_step() {
+        // #344: an MCP 2026-07-28 client probes with `server/discover`; a legacy server answers with an error and the
+        // client falls back to `initialize`. The answer is expected, so the span must not count it as a failure.
+        let probe = json!({"jsonrpc": "2.0", "id": "discover-1", "method": "server/discover",
+            "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}});
+        let t = tempfile::tempdir().unwrap();
+        let shared = Shared::new_lazy_audit(&t.path().join("docs.db"), None, None);
+        let mut reader = BufReader::new(std::io::Cursor::new(format!("{probe}\n").into_bytes()));
+        let mut out = Vec::new();
+        session_loop(&mut reader, &mut out, &shared, false).unwrap();
+        let reply: Value = serde_json::from_slice(out.trim_ascii_end()).unwrap();
+        assert_eq!(reply["id"], "discover-1");
+        assert_eq!(reply["error"]["code"], -32601);
+        assert!(!response_ok(&reply));
+        assert!(span_ok(&probe, &reply));
+
+        // Any other unknown method is still a failed step.
+        let other = json!({"jsonrpc": "2.0", "id": 2, "method": "resources/list"});
+        assert!(!span_ok(
+            &other,
+            &rpc_error(json!(2), -32601, "method not found")
+        ));
+        // A different error to the probe is a real failure, too.
+        assert!(!span_ok(
+            &probe,
+            &rpc_error(json!(1), -32603, "internal error")
+        ));
     }
 }
