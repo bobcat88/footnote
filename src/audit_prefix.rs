@@ -41,10 +41,7 @@ struct McpEntry {
 }
 
 fn home_dir() -> Result<PathBuf> {
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .context("cannot determine home directory")
+    crate::home::home_dir().context("cannot determine home directory")
 }
 
 fn tokens_est(bytes: u64) -> u64 {

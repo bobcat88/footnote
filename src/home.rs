@@ -1,0 +1,65 @@
+//! The user's home directory, chosen per platform (#351).
+//!
+//! On Windows `USERPROFILE` comes first, then `HOME`. Elsewhere only `HOME` counts: under WSL a forwarded
+//! `USERPROFILE` (e.g. `/mnt/c/Users/x`) would otherwise point Linux code at the Windows profile.
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+/// Pure choice between the two variables, so it can be tested without touching the process environment.
+pub fn pick_home(
+    home: Option<OsString>,
+    userprofile: Option<OsString>,
+    windows: bool,
+) -> Option<PathBuf> {
+    let chosen = if windows { userprofile.or(home) } else { home };
+    chosen.map(PathBuf::from)
+}
+
+/// The home directory of the current user, if the environment names one.
+pub fn home_dir() -> Option<PathBuf> {
+    pick_home(
+        std::env::var_os("HOME"),
+        std::env::var_os("USERPROFILE"),
+        cfg!(windows),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os(s: &str) -> Option<OsString> {
+        Some(OsString::from(s))
+    }
+
+    #[test]
+    fn unix_prefers_home_over_forwarded_userprofile() {
+        assert_eq!(
+            pick_home(os("/home/x"), os("/mnt/c/Users/x"), false),
+            Some(PathBuf::from("/home/x"))
+        );
+    }
+
+    #[test]
+    fn unix_ignores_userprofile_when_home_missing() {
+        assert_eq!(pick_home(None, os("/mnt/c/Users/x"), false), None);
+    }
+
+    #[test]
+    fn windows_keeps_userprofile_first_then_home() {
+        assert_eq!(
+            pick_home(os("C:/msys/home/x"), os("C:/Users/x"), true),
+            Some(PathBuf::from("C:/Users/x"))
+        );
+        assert_eq!(
+            pick_home(os("C:/msys/home/x"), None, true),
+            Some(PathBuf::from("C:/msys/home/x"))
+        );
+    }
+
+    #[test]
+    fn nothing_set_gives_none() {
+        assert_eq!(pick_home(None, None, true), None);
+        assert_eq!(pick_home(None, None, false), None);
+    }
+}

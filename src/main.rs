@@ -30,6 +30,7 @@ mod git_query;
 mod gpu;
 mod grep;
 mod hardware;
+mod home;
 #[cfg(feature = "memory")]
 mod hook;
 mod install;
