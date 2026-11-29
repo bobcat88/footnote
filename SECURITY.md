@@ -68,6 +68,15 @@ register a CPU backend. Runtime DLL dependency lookup uses the executable
 directory and System32, independently of the working directory and `PATH`.
 The Vulkan module remains a separate download with SHA-256 verification.
 
+Restarting workers for a GPU change stops only Footnote processes. On Windows,
+`footnote.exe` workers are stopped through one process handle: Footnote opens
+the PID once, reads the executable name from that handle, and terminates that
+same handle only if the name is `footnote.exe`. The handle keeps the process
+object alive, so a PID reused by another program after the worker exits cannot
+be terminated by mistake. On Linux and macOS the check and `kill -TERM` are
+separate operations on a PID, so a PID reused in that window could receive the
+signal.
+
 ## Library crawler
 
 The crawler checks literal targets and the resolved address used for each
