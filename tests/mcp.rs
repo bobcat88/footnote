@@ -5,6 +5,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod support;
+
 fn cmd(db: &Path) -> Command {
     let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
     c.arg("--db").arg(db);
@@ -1502,7 +1504,7 @@ fn path_map_translates_windows_host_paths_for_hook_and_mcp_code() {
     let state = t.path().join("state");
     fs::create_dir(&state).unwrap();
     let repo = t.path().join("demo");
-    fs::create_dir(&repo).unwrap();
+    support::init_project(&repo);
     fs::write(repo.join("app.py"), "def greet():\n    return 42\n").unwrap();
 
     let map_spec = format!(r"C:\work\repos={}", t.path().display());
@@ -2122,7 +2124,7 @@ fn daemon_proxied_mcp_shares_shown_log_and_respects_tools_list_budget() {
     let state = root.join("state");
     let cwd = root.join("daemon-proj");
     fs::create_dir_all(&state).unwrap();
-    fs::create_dir_all(&cwd).unwrap();
+    support::init_project(&cwd);
     let db = state.join("memory.db");
 
     let fact = "Daemon proxy dedup invariant for #60.";

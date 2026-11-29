@@ -1,5 +1,5 @@
 //! What some tests need that a fresh checkout lacks (#206): such a test skips with the reason instead of failing.
-//! `python scripts/setup_tests.py` prepares everything.
+//! `python scripts/setup_tests.py` prepares everything. Also fixtures that several test crates share.
 #![allow(dead_code)] // each test crate uses only some of these
 use std::path::Path;
 
@@ -27,4 +27,16 @@ pub fn extraction() -> bool {
         eprintln!("extraction environment (.venv) missing: skipped ({SETUP})");
     }
     ok
+}
+
+/// Creates `dir` as a git repository, so it keeps its folder name as scope: a plain folder under the temp folder is
+/// scratch and resolves to `global` (#264).
+pub fn init_project(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    let out = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git init {}: {out:?}", dir.display());
 }

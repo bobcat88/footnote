@@ -1860,7 +1860,22 @@ fn same_path_ci(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// True when a non-git `cwd` is an ephemeral scratch/temp folder that must not mint a permanent scope (#221).
+/// True when `path` is one of the temp `roots` or lies below one, at any depth (#264). A filesystem root is no temp root
+/// (`TMPDIR=/` would make every folder scratch), and a path with `..` is below none: `std::path::absolute` keeps `..` on
+/// Unix, so the lexical ancestors of `/tmp/../srv/app` include `/tmp`.
+fn is_under_temp_root(path: &Path, roots: &[PathBuf]) -> bool {
+    !path
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+        && path.ancestors().any(|ancestor| {
+            roots
+                .iter()
+                .any(|root| root.parent().is_some() && same_path_ci(ancestor, root))
+        })
+}
+
+/// True when a non-git `cwd` is an ephemeral scratch/temp folder that must not mint a permanent scope (#221): a temp
+/// root or any folder below one (#264), or a folder named like scratch.
 fn is_ephemeral_scratch_path(path: &Path) -> bool {
     let raw_abs = strip_verbatim(std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
     let norm = normalized_scratch_path(path);
@@ -1873,14 +1888,8 @@ fn is_ephemeral_scratch_path(path: &Path) -> bool {
     }
 
     for candidate in [&raw_abs, &norm] {
-        for root in &temp_roots {
-            if same_path_ci(candidate, root)
-                || candidate
-                    .parent()
-                    .is_some_and(|parent| same_path_ci(parent, root))
-            {
-                return true;
-            }
+        if is_under_temp_root(candidate, &temp_roots) {
+            return true;
         }
         let comps: Vec<String> = candidate
             .components()
@@ -8951,7 +8960,8 @@ mod tests {
         let state = t.path().join("state");
         let repo = t.path().join("alpha");
         fs::create_dir_all(&state).unwrap();
-        fs::create_dir_all(repo.join("src")).unwrap();
+        init_project(&repo);
+        fs::create_dir(repo.join("src")).unwrap();
         let db = state.join("memory.db");
         {
             let mut c = crate::app::open(&db, true).unwrap();
@@ -9412,7 +9422,7 @@ mod tests {
         let state = t.path().join("state");
         let repo = t.path().join("beta");
         fs::create_dir_all(&state).unwrap();
-        fs::create_dir_all(&repo).unwrap();
+        init_project(&repo);
         let db = state.join("memory.db");
         {
             let mut c = crate::app::open(&db, true).unwrap();
@@ -9497,7 +9507,7 @@ mod tests {
         let state = t.path().join("state");
         let repo = t.path().join("gamma");
         fs::create_dir_all(&state).unwrap();
-        fs::create_dir_all(&repo).unwrap();
+        init_project(&repo);
         let db = state.join("memory.db");
         {
             let mut c = crate::app::open(&db, true).unwrap();
@@ -9571,7 +9581,8 @@ mod tests {
         let state = t.path().join("state");
         let repo = t.path().join("agy-repo");
         fs::create_dir_all(&state).unwrap();
-        fs::create_dir_all(repo.join("src")).unwrap();
+        init_project(&repo);
+        fs::create_dir(repo.join("src")).unwrap();
         let db = state.join("memory.db");
         {
             let mut c = crate::app::open(&db, true).unwrap();
@@ -9703,7 +9714,7 @@ mod tests {
         let state = t.path().join("state");
         let repo = t.path().join("delta");
         fs::create_dir_all(&state).unwrap();
-        fs::create_dir_all(&repo).unwrap();
+        init_project(&repo);
         let db = state.join("memory.db");
         {
             let mut c = crate::app::open(&db, true).unwrap();
@@ -10442,7 +10453,7 @@ mod tests {
         let state = t.path().join("state");
         let repo = t.path().join("budget-repo");
         fs::create_dir_all(&state).unwrap();
-        fs::create_dir_all(&repo).unwrap();
+        init_project(&repo);
         let db = state.join("memory.db");
         {
             let mut c = crate::app::open(&db, true).unwrap();
@@ -10601,7 +10612,7 @@ mod tests {
         let state = t.path().join("state");
         let repo = t.path().join("replay-app");
         fs::create_dir_all(&state).unwrap();
-        fs::create_dir_all(&repo).unwrap();
+        init_project(&repo);
         let db = state.join("memory.db");
         let mut stored_ids: Vec<i64> = Vec::new();
         {
@@ -11597,7 +11608,8 @@ mod tests {
         let state = t.path().join("state");
         let repo = t.path().join("jit-repo");
         fs::create_dir_all(&state).unwrap();
-        fs::create_dir_all(repo.join("src")).unwrap();
+        init_project(&repo);
+        fs::create_dir(repo.join("src")).unwrap();
 
         let src_file = repo.join("src/main.rs");
         fs::write(
@@ -12561,7 +12573,8 @@ mod tests {
         let dir = state.join("memory-hook");
         let repo = root.join("conc-turn-repo");
         fs::create_dir_all(&dir).unwrap();
-        fs::create_dir_all(repo.join("src")).unwrap();
+        init_project(&repo);
+        fs::create_dir(repo.join("src")).unwrap();
         fs::write(repo.join("src/a.rs"), "pub fn a() {}\n").unwrap();
         fs::write(repo.join("src/b.rs"), "pub fn b() {}\n").unwrap();
 
@@ -12866,6 +12879,79 @@ mod tests {
             .flatten()
             .count();
         assert_eq!(minted, 0, "scratch session must not mint a project entry");
+    }
+
+    /// Creates `dir` as a git repository, so it keeps its folder name as scope: a plain folder under the temp folder is
+    /// scratch and resolves to `global` (#264).
+    fn init_project(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        let out = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git init {}: {out:?}", dir.display());
+    }
+
+    /// A non-git folder at any depth under a temp root is scratch, not only the root and its direct children (#264). A
+    /// repository there keeps its scope, and a folder that only starts like a temp root is not scratch.
+    #[test]
+    fn non_git_folders_nested_under_a_temp_root_resolve_to_global() {
+        let mut roots = vec![std::env::temp_dir()];
+        if cfg!(unix) {
+            roots.extend(["/tmp", "/var/tmp"].map(PathBuf::from));
+        }
+        for root in roots {
+            let t = tempfile::Builder::new()
+                .prefix("fn264-")
+                .tempdir_in(&root)
+                .unwrap();
+            for nested in ["work", "agent-run/work"] {
+                let dir = t.path().join(nested);
+                fs::create_dir_all(&dir).unwrap();
+                assert!(is_ephemeral_scratch_path(&dir), "{}", dir.display());
+                assert_eq!(
+                    project_of(&dir.to_string_lossy()),
+                    "global",
+                    "{}",
+                    dir.display()
+                );
+            }
+            let repo = t.path().join("agent-run/real-app");
+            init_project(&repo);
+            fs::create_dir(repo.join("src")).unwrap();
+            assert_eq!(project_of(&repo.join("src").to_string_lossy()), "real-app");
+        }
+
+        // A filesystem root is no temp root, and a `..` path's lexical ancestors are not its own.
+        let roots = ["/", "/tmp", "/var/tmp"].map(PathBuf::from);
+        for path in ["/tmp/agent-run/work", "/var/tmp/agent-run/sub/work"] {
+            assert!(is_under_temp_root(Path::new(path), &roots), "{path}");
+        }
+        for path in [
+            "/tmpfoo/agent-run/work",
+            "/var/tmp-old/agent-run/work",
+            "/srv/agent-run/work",
+            "/tmp/../srv/agent-run/work",
+        ] {
+            assert!(!is_under_temp_root(Path::new(path), &roots), "{path}");
+        }
+        #[cfg(windows)]
+        {
+            for path in [
+                r"C:\Windows\Temp\agent-run\work",
+                r"c:/windows/temp/agent-run/sub/work",
+                r"\\?\C:\WINDOWS\TEMP\agent-run\work",
+            ] {
+                assert!(is_ephemeral_scratch_path(Path::new(path)), "{path}");
+            }
+            for path in [
+                r"C:\Windows\Temporary\agent-run\work",
+                r"C:\Windows\Temp-old\agent-run\work",
+            ] {
+                assert!(!is_ephemeral_scratch_path(Path::new(path)), "{path}");
+            }
+        }
     }
 
     #[test]

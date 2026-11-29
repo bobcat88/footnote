@@ -7,6 +7,8 @@ use assert_cmd::Command;
 use serde_json::{Value, json};
 use std::{fs, path::Path, time::Duration};
 
+mod support;
+
 fn run_raw(state: &Path, args: &[&str]) -> std::process::Output {
     Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
         .env("FOOTNOTE_STATE_DIR", state)
@@ -65,7 +67,8 @@ fn pack_gracefully_handles_missing_code_index_and_missing_memory_db() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
     let repo = dir.path().join("alpha-app");
-    fs::create_dir_all(repo.join("src")).unwrap();
+    support::init_project(&repo);
+    fs::create_dir(repo.join("src")).unwrap();
     fs::write(
         repo.join("src/engine.rs"),
         "pub fn execute_plan() -> usize {\n    42\n}\n",
@@ -118,7 +121,8 @@ fn pack_is_deterministic_excludes_personal_and_inactive_and_ranks_decisions_firs
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
     let repo = dir.path().join("ledger-svc");
-    fs::create_dir_all(repo.join("src")).unwrap();
+    support::init_project(&repo);
+    fs::create_dir(repo.join("src")).unwrap();
     fs::write(repo.join("src/wal.rs"), "pub fn checkpoint_wal() {}\n").unwrap();
     fs::write(repo.join("src/api.rs"), "pub fn serve_api() {}\n").unwrap();
 
@@ -313,7 +317,8 @@ fn pack_enforces_strict_byte_budget_and_utf8_boundaries_in_json_and_markdown() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
     let repo = dir.path().join("budget-repo");
-    fs::create_dir_all(repo.join("src")).unwrap();
+    support::init_project(&repo);
+    fs::create_dir(repo.join("src")).unwrap();
     fs::write(repo.join("src/core.rs"), "pub fn run_budget_test() {}\n").unwrap();
 
     let mem_db = state.join("memory.db");

@@ -794,6 +794,13 @@ mod tests {
         let state = dir.path().join("state");
         let folder = dir.path().join("Shop-API");
         std::fs::create_dir_all(&folder).unwrap();
+        // A repository: a plain folder under the temp folder is scratch, listed as `global` (#264).
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&folder)
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "{init:?}");
         let folder = folder.to_string_lossy().into_owned();
         super::ignore(&state, "shop-api", true).unwrap();
         let added = super::add(&state, &folder).unwrap();

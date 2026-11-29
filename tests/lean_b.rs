@@ -6,6 +6,8 @@ use assert_cmd::Command;
 use serde_json::{Value, json};
 use std::{fs, path::Path, time::Duration};
 
+mod support;
+
 const LEAN_B_MD: &str = include_str!("../rules/lean/LEAN-B.md");
 const SESSION_START_BUDGET_BYTES: usize = 3_400;
 
@@ -299,7 +301,7 @@ fn lean_b_coexists_with_startup_pack_under_unified_turn_allocator() {
     let state = t.path().join("state");
     let repo = t.path().join("coexist-app");
     fs::create_dir_all(&state).unwrap();
-    fs::create_dir_all(&repo).unwrap();
+    support::init_project(&repo);
 
     let today = time::OffsetDateTime::now_utc().date().to_string();
     footnote(&state)
