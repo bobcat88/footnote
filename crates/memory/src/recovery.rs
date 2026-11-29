@@ -3,11 +3,11 @@
 //! This is not connected to a UI or key store. The caller must protect the returned secret.
 use anyhow::{Result, bail};
 use sha2::{Digest, Sha256};
-use std::fmt::Write;
 use zeroize::Zeroizing;
 
 const PREFIX: &str = "footnote-recovery-v1";
 const DOMAIN: &[u8] = b"footnote-recovery-v1 checksum\0";
+const HEX: &[u8; 16] = b"0123456789abcdef";
 
 /// Generate a key using OS entropy. No key is written to persistent storage.
 pub fn generate() -> Result<Zeroizing<[u8; 32]>> {
@@ -21,7 +21,9 @@ fn checksum(key: &[u8; 32]) -> [u8; 8] {
     hash.update(DOMAIN);
     hash.update(key);
     let digest = hash.finalize();
-    digest[..8].try_into().expect("SHA-256 has 32 bytes")
+    let mut out = [0_u8; 8];
+    out.copy_from_slice(&digest[..8]);
+    out
 }
 
 /// The returned string is secret; its checksum detects errors, not tampering.
@@ -29,14 +31,18 @@ pub fn encode(key: &[u8; 32]) -> Zeroizing<String> {
     let mut out = Zeroizing::new(String::with_capacity(PREFIX.len() + 82));
     out.push_str(PREFIX);
     out.push(':');
-    for byte in key {
-        write!(&mut out, "{byte:02x}").expect("writing to a String cannot fail");
-    }
+    push_hex(&mut out, key);
     out.push(':');
-    for byte in checksum(key) {
-        write!(&mut out, "{byte:02x}").expect("writing to a String cannot fail");
-    }
+    push_hex(&mut out, &checksum(key));
     out
+}
+
+/// Lowercase hex without `fmt`, so no formatting machinery handles key bytes and nothing can fail.
+fn push_hex(out: &mut String, bytes: &[u8]) {
+    for &byte in bytes {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
 }
 
 /// Return a square matrix of 0 (light) and 1 (dark) modules. The matrix is the secret.
@@ -45,12 +51,19 @@ pub fn qr(key: &[u8; 32]) -> Result<(usize, Zeroizing<Vec<u8>>)> {
     let payload = encode(key);
     let code = qrcode::QrCode::new(payload.as_bytes())?;
     let width = code.width();
-    let mut modules = Zeroizing::new(Vec::with_capacity(width * width));
-    for y in 0..width {
-        for x in 0..width {
-            modules.push(u8::from(code[(x, y)] == qrcode::Color::Dark));
-        }
-    }
+    // Take the code's own matrix out so it can be overwritten; the code is gone once it is converted.
+    let mut colors = code.into_colors();
+    let modules = Zeroizing::new(
+        colors
+            .iter()
+            .map(|&c| u8::from(c == qrcode::Color::Dark))
+            .collect::<Vec<u8>>(),
+    );
+    // shortcut: `qrcode::Color` has no `Zeroize`, so this is a plain overwrite kept alive with `black_box`, not a
+    // guaranteed wipe, and the encoder's own temporaries (bit stream, codewords) are out of reach. A volatile wipe would
+    // need `unsafe`, or a QR encoder of our own.
+    colors.fill(qrcode::Color::Light);
+    std::hint::black_box(&colors);
     Ok((width, modules))
 }
 

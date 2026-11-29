@@ -1,7 +1,7 @@
 //! Experimental per-user Windows Credential Manager storage for personal database keys.
 //! The random identifier is not the key; callers must persist it separately with database metadata.
 use anyhow::{Context, Result, bail};
-use std::{fmt::Write, ptr};
+use std::ptr;
 use windows_sys::Win32::{
     Foundation::ERROR_NOT_FOUND,
     Security::Credentials::{
@@ -9,6 +9,11 @@ use windows_sys::Win32::{
     },
 };
 use zeroize::{Zeroize, Zeroizing};
+
+const TARGET_PREFIX: &[u8; 27] = b"Footnote/PersonalMemory/v1/";
+const HEX: &[u8; 16] = b"0123456789abcdef";
+/// The prefix, 32 hex digits for the 16 id bytes, and the terminating NUL.
+const TARGET_LEN: usize = TARGET_PREFIX.len() + 32 + 1;
 
 /// A randomly generated identifier, safe to store separately from the secret key.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -23,12 +28,18 @@ impl KeyId {
         &self.0
     }
 
-    fn target(&self) -> Vec<u16> {
-        let mut name = String::from("Footnote/PersonalMemory/v1/");
-        for byte in self.0 {
-            write!(&mut name, "{byte:02x}").expect("writing to a String cannot fail");
+    /// The credential's wide target name, NUL terminated. Its length is fixed, so it lives on the stack.
+    fn target(&self) -> [u16; TARGET_LEN] {
+        let mut name = [0_u16; TARGET_LEN];
+        for (dest, &c) in name.iter_mut().zip(TARGET_PREFIX) {
+            *dest = u16::from(c);
         }
-        name.encode_utf16().chain(Some(0)).collect()
+        let digits = &mut name[TARGET_PREFIX.len()..TARGET_LEN - 1];
+        for (pair, &byte) in digits.as_chunks_mut::<2>().0.iter_mut().zip(&self.0) {
+            pair[0] = u16::from(HEX[usize::from(byte >> 4)]);
+            pair[1] = u16::from(HEX[usize::from(byte & 0x0f)]);
+        }
+        name
     }
 }
 
@@ -118,7 +129,7 @@ pub(crate) fn delete(id: &KeyId) -> Result<()> {
     {
         let e = std::io::Error::last_os_error();
         // ERROR_NOT_FOUND: nothing to delete.
-        if e.raw_os_error() != Some(1168) {
+        if e.raw_os_error() != Some(ERROR_NOT_FOUND as i32) {
             return Err(e).context("cannot delete the Windows credential");
         }
     }
@@ -133,6 +144,7 @@ pub(crate) fn delete_fixture(id: &KeyId) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write;
     use windows_sys::Win32::Security::Credentials::CredDeleteW;
 
     struct Cleanup(KeyId);
@@ -141,6 +153,20 @@ mod tests {
             let target = self.0.target();
             unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) };
         }
+    }
+
+    #[test]
+    fn target_is_the_prefixed_lowercase_hex_name_with_a_trailing_nul() {
+        let id = KeyId::from_bytes([
+            0x00, 0x01, 0x0a, 0x0f, 0x10, 0x7f, 0x80, 0xab, 0xcd, 0xef, 0xff, 0x12, 0x34, 0x56,
+            0x78, 0x9e,
+        ]);
+        let expected: Vec<u16> = "Footnote/PersonalMemory/v1/00010a0f107f80abcdefff123456789e"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        assert_eq!(id.target().as_slice(), expected.as_slice());
+        assert_eq!(id.target().len(), 60);
     }
 
     #[test]

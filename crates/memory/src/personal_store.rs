@@ -55,10 +55,19 @@ fn remove_partial(dir: &Path) {
 /// touched for two minutes (so a creation still running in another process is left alone). Its key is deleted from the
 /// credential store and the folder removed, so the next attempt starts clean. A completed store is never touched.
 fn abandon_unfinished(dir: &Path, keys: &impl Keys) -> Result<()> {
+    abandon_unfinished_at(dir, keys, std::time::SystemTime::now())
+}
+
+/// `abandon_unfinished` with the clock passed in, so the age rule can be tested.
+fn abandon_unfinished_at(dir: &Path, keys: &impl Keys, now: std::time::SystemTime) -> Result<()> {
     if !dir.is_dir() || dir.join(MARKER).exists() {
         return Ok(());
     }
-    let recent = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+    let Some(recent) = now.checked_sub(std::time::Duration::from_secs(120)) else {
+        bail!(
+            "the system clock is too early to date an unfinished personal store; fix the clock and try again"
+        );
+    };
     for e in fs::read_dir(dir)? {
         let e = e?;
         let name = e.file_name().to_string_lossy().into_owned();
@@ -68,7 +77,14 @@ fn abandon_unfinished(dir: &Path, keys: &impl Keys) -> Result<()> {
                 dir.display()
             );
         }
-        if e.metadata()?.modified()? > recent {
+        // Creation never writes a link, so one here was placed by someone else: keep it and everything around it.
+        if footnote_core::is_link(&e.path()) {
+            bail!(
+                "{} is an unfinished personal store holding a link ({name}); remove it yourself",
+                dir.display()
+            );
+        }
+        if fs::symlink_metadata(e.path())?.modified()? > recent {
             bail!(
                 "{} is being created by another process; try again in two minutes",
                 dir.display()
@@ -150,12 +166,13 @@ pub fn open_existing(dir: &Path, write: bool) -> Result<Connection> {
 
 /// Copy an existing protected store to a new encrypted backup file.
 pub fn backup(dir: &Path, output: &Path) -> Result<()> {
-    let key = unlock(dir, &WindowsKeys)?;
-    drop(footnote_search::store::open_encrypted_existing(
-        &dir.join(DB),
-        false,
-        &key,
-    )?);
+    backup_with(dir, output, &WindowsKeys)
+}
+
+fn backup_with(dir: &Path, output: &Path, keys: &impl Keys) -> Result<()> {
+    let key = unlock(dir, keys)?;
+    // `copy_encrypted` keys the source, checks cipher status, reads `sqlite_master` and requires the current schema
+    // before it writes anything, so a separate open would only repeat that work.
     footnote_search::store::copy_encrypted(&dir.join(DB), output, &key)
 }
 
@@ -171,6 +188,8 @@ fn restore_new_with(
     keys: &impl Keys,
 ) -> Result<()> {
     let key = recovery::decode(recovery_text)?;
+    // Kept ahead of `copy_encrypted` on purpose: it makes a wrong key or a bad backup fail before `abandon_unfinished`
+    // deletes anything at the destination and before the folder is created.
     drop(footnote_search::store::open_encrypted_existing(
         backup, false, &key,
     )?);
@@ -305,6 +324,64 @@ mod tests {
         assert_eq!(fs::read_to_string(other.join("notes.md")).unwrap(), "mine");
     }
 
+    fn link_file(target: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link).is_ok()
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+    }
+
+    fn age(path: &Path, secs: u64) {
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+
+    #[test]
+    fn an_unfinished_folder_holding_a_link_is_never_cleaned_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("personal");
+        let keys = FixtureKeys::default();
+        let outside = tmp.path().join("outside.db");
+        fs::write(&outside, "not ours").unwrap();
+        age(&outside, 3600); // an old target would make a followed link look abandoned
+        fs::create_dir(&dir).unwrap();
+        if !link_file(&outside, &dir.join(DB)) {
+            return; // creating links needs a privilege this machine does not grant
+        }
+        let err = create_new_with(&dir, &keys).unwrap_err().to_string();
+        assert!(err.contains("link"), "{err}");
+        assert!(fs::symlink_metadata(dir.join(DB)).is_ok(), "link kept");
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "not ours");
+    }
+
+    // Windows only: its `SystemTime` starts in 1601, so a representable instant can sit inside the 120 s window.
+    #[cfg(windows)]
+    #[test]
+    fn a_clock_near_its_minimum_refuses_instead_of_panicking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("personal");
+        let keys = FixtureKeys::default();
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(KEY_ID), [0x31; 16]).unwrap();
+        age(&dir.join(KEY_ID), 3600);
+        // Windows dates start in 1601, 11_644_473_600 s before the Unix epoch; 60 s after that is inside the 120 s window.
+        let now = std::time::SystemTime::UNIX_EPOCH
+            .checked_sub(std::time::Duration::from_secs(11_644_473_600 - 60))
+            .unwrap();
+        let err = abandon_unfinished_at(&dir, &keys, now).unwrap_err();
+        assert!(err.to_string().contains("clock"), "{err}");
+        assert!(dir.join(KEY_ID).exists(), "nothing was removed");
+    }
+
     #[test]
     fn initializes_reopens_and_never_overwrites() {
         let tmp = tempfile::tempdir().unwrap();
@@ -406,6 +483,48 @@ mod tests {
         drop(cleanup);
         assert!(windows_keystore::load(&id).unwrap().is_none());
         assert!(open_existing(&dir, true).is_err());
+    }
+
+    #[test]
+    fn backup_copies_a_store_and_a_wrong_key_leaves_nothing_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("personal");
+        let out = tmp.path().join("out");
+        fs::create_dir(&out).unwrap();
+        let keys = FixtureKeys::default();
+        let token = create_new_with(&dir, &keys).unwrap();
+        backup_with(&dir, &out.join("good.db"), &keys).unwrap();
+        let key = recovery::decode(&token).unwrap();
+        footnote_search::store::open_encrypted_existing(&out.join("good.db"), false, &key).unwrap();
+        // The credential store hands back a key that does not open the database.
+        keys.0.borrow_mut().insert([0x31; 16], [0x42; 32]);
+        assert!(backup_with(&dir, &out.join("bad.db"), &keys).is_err());
+        let names: Vec<_> = fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["good.db"], "no output or temp file was left");
+    }
+
+    #[test]
+    fn a_bad_recovery_key_never_touches_an_existing_unfinished_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let original = tmp.path().join("original");
+        let target = tmp.path().join("restored");
+        let backup = tmp.path().join("backup.db");
+        let keys = FixtureKeys::default();
+        let token = create_new_with(&original, &keys).unwrap();
+        let key = recovery::decode(&token).unwrap();
+        footnote_search::store::copy_encrypted(&original.join(DB), &backup, &key).unwrap();
+        // An abandoned creation sits at the destination, old enough to be cleaned up by a restore that goes ahead.
+        let orphan = keys.insert(&[7; 32]).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join(KEY_ID), orphan).unwrap();
+        age(&target.join(KEY_ID), 3600);
+        let wrong = recovery::encode(&[0x88; 32]);
+        assert!(restore_new_with(&target, &backup, &wrong, &keys).is_err());
+        assert!(target.join(KEY_ID).exists(), "the folder was left alone");
+        assert_eq!(*keys.load(&orphan).unwrap().unwrap(), [7; 32]);
     }
 
     #[test]
