@@ -651,15 +651,17 @@ button.stat.clear-missing-stat.armed:focus-visible .stat-ic { color: var(--bad);
 .vd.yes { color: var(--ok); }
 .vd.no { color: var(--bad); }
 .vd path { stroke-dasharray: 1; stroke-dashoffset: 0; }
-.vd:hover:not(:disabled), .vd:focus-visible { scale: 1.1; }
-.vd.yes:hover:not(:disabled), .vd.yes:focus-visible, .vd.yes.chosen { color: #fff; background: var(--ok); border-color: var(--ok); }
-.vd.no:hover:not(:disabled), .vd.no:focus-visible, .vd.no.chosen { color: #fff; background: var(--bad); border-color: var(--bad); }
-.vd.yes:hover:not(:disabled) path { animation: draw 360ms var(--ease-out); }
-.vd.no:hover:not(:disabled) path { animation: draw 260ms var(--ease-out); }
-.vd.no:hover:not(:disabled) path + path { animation-delay: 90ms; animation-fill-mode: backwards; }
-.vd.no:hover:not(:disabled) svg { rotate: 90deg; transition: rotate 360ms var(--spring); }
-.vd:active:not(:disabled) { scale: 0.9; }
+/* Off: `disabled` while busy; `aria-disabled` (still focusable, #298) until the change may be decided. Neither lights up. */
+.vd:hover:not(:disabled, [aria-disabled="true"]), .vd:focus-visible:not([aria-disabled="true"]) { scale: 1.1; }
+.vd.yes:hover:not(:disabled, [aria-disabled="true"]), .vd.yes:focus-visible:not([aria-disabled="true"]), .vd.yes.chosen { color: #fff; background: var(--ok); border-color: var(--ok); }
+.vd.no:hover:not(:disabled, [aria-disabled="true"]), .vd.no:focus-visible:not([aria-disabled="true"]), .vd.no.chosen { color: #fff; background: var(--bad); border-color: var(--bad); }
+.vd.yes:hover:not(:disabled, [aria-disabled="true"]) path { animation: draw 360ms var(--ease-out); }
+.vd.no:hover:not(:disabled, [aria-disabled="true"]) path { animation: draw 260ms var(--ease-out); }
+.vd.no:hover:not(:disabled, [aria-disabled="true"]) path + path { animation-delay: 90ms; animation-fill-mode: backwards; }
+.vd.no:hover:not(:disabled, [aria-disabled="true"]) svg { rotate: 90deg; transition: rotate 360ms var(--spring); }
+.vd:active:not(:disabled, [aria-disabled="true"]) { scale: 0.9; }
 .vd:disabled { cursor: progress; opacity: 0.45; }
+.vd[aria-disabled="true"] { cursor: default; opacity: 0.45; }
 .vd.chosen:disabled { opacity: 1; }
 .vd.chosen:disabled::after { content: ""; position: absolute; inset: -1px; border-radius: inherit; border: 2px solid var(--pulse); pointer-events: none;
   animation: verdict-pulse 900ms var(--ease) infinite; }

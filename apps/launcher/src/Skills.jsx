@@ -3,12 +3,14 @@ import { RefreshCw } from "lucide-react";
 import { footnote, num, openReceipt, openSkillFolder, shortDate } from "./data.js";
 import {
   busyState,
+  decisionGate,
   formatProvenance,
   keepDiffs,
   pendingKey,
   resolveSelectedKey,
   shouldUseSplitLayout,
   skillsPrereqState,
+  storeDiff,
 } from "./skills.js";
 import { Switch, Tip, Verdict, toast } from "./ui.jsx";
 
@@ -398,6 +400,7 @@ function Pending({ list, option, done, split, reading }) {
   const [openInline, setOpenInline] = useState(() => new Set());
   const [diffs, setDiffs] = useState({});
   const fetched = useRef(new Set());
+  const listed = useRef(new Set());
 
   const activeKey = resolveSelectedKey(list, selectedKey);
   const selectedItem = list?.find((s) => pendingKey(s) === activeKey) ?? null;
@@ -408,26 +411,28 @@ function Pending({ list, option, done, split, reading }) {
     if (fetched.current.has(key)) return;
     fetched.current.add(key);
     footnote(...args("diff", s)).then(
-      (res) => setDiffs((prev) => ({ ...prev, [key]: res })),
+      (res) => setDiffs((prev) => storeDiff(prev, listed.current, key, res)),
       (err) => {
         // Not kept as read, so it is tried again: on the next open or selection, and for the selected change on the
         // next read of the list (#298).
         fetched.current.delete(key);
-        setDiffs((prev) => ({ ...prev, [key]: { error: String(err) } }));
+        setDiffs((prev) => storeDiff(prev, listed.current, key, { error: String(err) }));
       },
     );
   }, []);
 
-  useEffect(() => {
-    if (split && selectedItem) ensureDiff(selectedItem);
-  }, [split, selectedItem, ensureDiff]);
-
-  // A settled or replaced change keeps no cached diff: only the changes listed now do (#298).
+  // A settled or replaced change keeps no cached diff: only the changes listed now do (#298). Before the effect below,
+  // so `listed` is current when a diff is first asked for.
   useEffect(() => {
     const keys = new Set((list ?? []).map(pendingKey));
+    listed.current = keys;
     for (const key of fetched.current) if (!keys.has(key)) fetched.current.delete(key);
     setDiffs((prev) => keepDiffs(prev, keys));
   }, [list]);
+
+  useEffect(() => {
+    if (split && selectedItem) ensureDiff(selectedItem);
+  }, [split, selectedItem, ensureDiff]);
 
   if (!list) return null;
   if (list.length === 0) return <p className="empty"><span>{nothing(option)}</span></p>;
@@ -487,6 +492,7 @@ function Pending({ list, option, done, split, reading }) {
             reading={reading}
             onSelect={() => selectItem(s)}
             onToggleInline={() => toggleInline(s)}
+            onRetry={() => ensureDiff(s)}
             act={act}
           />
         );
@@ -509,6 +515,7 @@ function Pending({ list, option, done, split, reading }) {
               diff={diffs[pendingKey(selectedItem)] ?? null}
               busy={busy}
               reading={reading}
+              onRetry={() => ensureDiff(selectedItem)}
               act={act}
             />
           )}
@@ -520,10 +527,14 @@ function Pending({ list, option, done, split, reading }) {
 }
 
 /** One pending change: why, what, provenance, the diff on demand (or in the split pane), and the decision. */
-function Change({ s, split, selected, open, diff, busy, reading, onSelect, onToggleInline, act }) {
+function Change({ s, split, selected, open, diff, busy, reading, onSelect, onToggleInline, onRetry, act }) {
   const key = pendingKey(s);
   const [note, setNote] = useState(null);
   const bs = busyState(busy, s, reading);
+  // Wide: its diff is the one in the pane only while it is selected.
+  const gate = decisionGate(s, diff, split
+    ? { shown: selected, howToShow: "Select this change" }
+    : { shown: open, howToShow: "Show the changes" });
   const folder = () => openSkillFolder(s.name, s.scope).catch((e) => setNote(String(e)));
   const id = `diff-${key.replace(/[^a-z0-9]/gi, "-")}`;
   const scopeLabel = s.scope === "global" ? "every project" : `project ${s.scope}`;
@@ -544,7 +555,7 @@ function Change({ s, split, selected, open, diff, busy, reading, onSelect, onTog
       <Provenance s={s} />
       <p className="reason">{s.reason}</p>
       <p className="files">Changes {(s.changed ?? []).map((f, i) => <code key={f} className="mono">{i ? `, ${f}` : f}</code>)}</p>
-      {!split && open && <Diff id={id} diff={diff} folder={folder} />}
+      {!split && open && <Diff id={id} diff={diff} folder={folder} retry={onRetry} />}
       {note && <p className="warn" role="alert">{note}</p>}
       <div className="actions">
         {split ? (
@@ -583,6 +594,7 @@ function Change({ s, split, selected, open, diff, busy, reading, onSelect, onTog
         <Verdict
           what={`the change to ${s.name}`}
           busy={bs.isAnyBusy}
+          blocked={gate.reason}
           active={bs.activeVerb}
           approveTip="Approve: serve this change"
           rejectTip="Reject: refuse this change"
@@ -595,9 +607,10 @@ function Change({ s, split, selected, open, diff, busy, reading, onSelect, onTog
 }
 
 /** Right-hand sticky diff pane on wide viewports (`>= 1020px` container). */
-function DetailPane({ s, diff, busy, reading, act }) {
+function DetailPane({ s, diff, busy, reading, onRetry, act }) {
   const [note, setNote] = useState(null);
   const bs = busyState(busy, s, reading);
+  const gate = decisionGate(s, diff, { shown: true });
   const folder = () => openSkillFolder(s.name, s.scope).catch((e) => setNote(String(e)));
   const scopeLabel = s.scope === "global" ? "every project" : `project ${s.scope}`;
 
@@ -627,6 +640,7 @@ function DetailPane({ s, diff, busy, reading, act }) {
           <Verdict
             what={`the change to ${s.name}`}
             busy={bs.isAnyBusy}
+            blocked={gate.reason}
             active={bs.activeVerb}
             approveTip="Approve: serve this change"
             rejectTip="Reject: refuse this change"
@@ -637,15 +651,22 @@ function DetailPane({ s, diff, busy, reading, act }) {
       </div>
       <p className="skills-detail-reason">{s.reason}</p>
       {note && <p className="warn" role="alert">{note}</p>}
-      <Diff id="skills-detail-diff" diff={diff} folder={folder} />
+      <Diff id="skills-detail-diff" diff={diff} folder={folder} retry={onRetry} />
     </aside>
   );
 }
 
 /** The line diff of each changed file: removed lines marked −, added lines +, folded runs of unchanged lines …. */
-export function Diff({ id, diff, folder }) {
+export function Diff({ id, diff, folder, retry }) {
   if (!diff) return <div id={id} className="diff" aria-busy="true"><span className="skel" /></div>;
-  if (diff.error) return <p id={id} className="warn" role="alert">{diff.error}</p>;
+  if (diff.error) {
+    return (
+      <p id={id} className="warn" role="alert">
+        {diff.error}
+        {retry && <> <button type="button" className="link-btn" onClick={retry}>Try again</button></>}
+      </p>
+    );
+  }
   return (
     <div id={id} className="diff">
       {diff.files.map((f) => <File key={f.file} f={f} folder={folder} />)}

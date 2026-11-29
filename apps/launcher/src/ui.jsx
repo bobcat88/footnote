@@ -176,25 +176,28 @@ export function Trash({ onConfirm, busy, disabled = false, what = "this", size =
 }
 
 /** Approve or reject: a green check and a red cross. Hovering draws the mark again; the one clicked pulses until the
- * engine answers. `active` ("approve" | "reject" | null) syncs busy state when multiple surfaces share one action. */
-export function Verdict({ onApprove, onReject, busy, active = null, what = "this", approveTip = "Approve", rejectTip = "Reject" }) {
+ * engine answers. `active` ("approve" | "reject" | null) syncs busy state when multiple surfaces share one action.
+ * `blocked`: why both are off; they stay focusable (`aria-disabled`, clicks ignored) so the reason can be reached. */
+export function Verdict({ onApprove, onReject, busy, blocked = null, active = null, what = "this", approveTip = "Approve", rejectTip = "Reject" }) {
   const [localChosen, setLocalChosen] = useState(null);
+  const reasonId = useId();
   useEffect(() => {
     if (!busy) setLocalChosen(null);
   }, [busy]);
   const chosen = active === "approve" ? "yes" : active === "reject" ? "no" : localChosen;
   const pick = (which, run) => (e) => {
     e.stopPropagation();
-    if (busy) return;
+    if (busy || blocked) return;
     setLocalChosen(which);
     run();
   };
   const approving = Boolean(busy && chosen === "yes");
   const rejecting = Boolean(busy && chosen === "no");
+  const off = blocked ? { "aria-disabled": true, "aria-describedby": reasonId } : {};
   return (
     <span className="verdict">
-      <Tip tip={approving ? "Approving…" : approveTip}>
-        <button type="button" className={`vd yes${chosen === "yes" ? " chosen" : ""}`} disabled={busy}
+      <Tip tip={approving ? "Approving…" : blocked || approveTip}>
+        <button type="button" className={`vd yes${chosen === "yes" ? " chosen" : ""}`} disabled={busy} {...off}
           aria-busy={approving || undefined}
           aria-label={approving ? `Approving ${what}` : `Approve ${what}`} onClick={pick("yes", onApprove)}>
           <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2.4"
@@ -203,8 +206,8 @@ export function Verdict({ onApprove, onReject, busy, active = null, what = "this
           </svg>
         </button>
       </Tip>
-      <Tip tip={rejecting ? "Rejecting…" : rejectTip}>
-        <button type="button" className={`vd no${chosen === "no" ? " chosen" : ""}`} disabled={busy}
+      <Tip tip={rejecting ? "Rejecting…" : blocked || rejectTip}>
+        <button type="button" className={`vd no${chosen === "no" ? " chosen" : ""}`} disabled={busy} {...off}
           aria-busy={rejecting || undefined}
           aria-label={rejecting ? `Rejecting ${what}` : `Reject ${what}`} onClick={pick("no", onReject)}>
           <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2.4"
@@ -214,6 +217,7 @@ export function Verdict({ onApprove, onReject, busy, active = null, what = "this
           </svg>
         </button>
       </Tip>
+      {blocked && <span id={reasonId} hidden>{blocked}</span>}
     </span>
   );
 }

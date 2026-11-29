@@ -16,7 +16,7 @@ import { footnote, footnoteFresh, num, openProjectFolder, openSkillFolder, short
 import { KindIcon } from "./Memory.jsx";
 import { Diff, Provenance } from "./Skills.jsx";
 import { buildReviewInbox, latestOnly } from "./reviewInbox.js";
-import { keepDiffs, needsDiff, pendingKey } from "./skills.js";
+import { decisionGate, keepDiffs, needsDiff, pendingKey, storeDiff } from "./skills.js";
 import { PathPill, Tabs, Trash, Verdict, clip, toast, useSpotlight } from "./ui.jsx";
 
 const nameOf = (text) => clip(String(text ?? "").split(/(?<=[.!?])\s|\n/)[0], 140);
@@ -107,8 +107,10 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
   const { counts } = model;
 
   // A settled or replaced skill change keeps no cached diff: only the changes listed now do (#298).
+  const listed = useRef(new Set());
   useEffect(() => {
     const keys = new Set(model.skills.map((s) => s.key));
+    listed.current = keys;
     setDiffs((prev) => keepDiffs(prev, keys));
   }, [model.skills]);
 
@@ -142,7 +144,18 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
     }
   };
 
-  const toggleDiff = async (s) => {
+  // Stored only while its change is still listed: an answer after a refresh or a decision is dropped (#298).
+  const loadDiff = async (s) => {
+    const key = s.key || pendingKey(s);
+    try {
+      const res = await footnote(...skillArgs("diff", s));
+      setDiffs((d) => storeDiff(d, listed.current, key, res));
+    } catch (e) {
+      setDiffs((d) => storeDiff(d, listed.current, key, { error: String(e) }));
+    }
+  };
+
+  const toggleDiff = (s) => {
     const key = s.key || pendingKey(s);
     const willOpen = !openDiffs.has(key);
     setOpenDiffs((prev) => {
@@ -151,14 +164,7 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
       else next.add(key);
       return next;
     });
-    if (willOpen && needsDiff(diffs[key])) {
-      try {
-        const res = await footnote(...skillArgs("diff", s));
-        setDiffs((d) => ({ ...d, [key]: res }));
-      } catch (e) {
-        setDiffs((d) => ({ ...d, [key]: { error: String(e) } }));
-      }
-    }
+    if (willOpen && needsDiff(diffs[key])) loadDiff(s);
   };
 
   const decideSkill = async (verb, s) => {
@@ -464,6 +470,7 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
                     const diffId = `inbox-diff-${key.replace(/[^a-z0-9]/gi, "-")}`;
                     const scopeLabel = s.scope === "global" ? "every project" : `project ${s.scope}`;
                     const busy = busyKey === `skill:${key}`;
+                    const gate = decisionGate(s, diffs[key], { shown: isOpen, howToShow: "Inspect the diff" });
                     return (
                       <li key={key} className={`change surface sq lit${busy ? " is-busy" : ""}`}>
                         <div className="head">
@@ -475,6 +482,7 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
                             <Verdict
                               what={s.name}
                               busy={busy || refreshing}
+                              blocked={gate.reason}
                               approveTip="Approve and apply"
                               rejectTip="Reject changes"
                               onApprove={() => decideSkill("approve", s)}
@@ -522,6 +530,7 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
                             id={diffId}
                             diff={diffs[key]}
                             folder={() => openSkillFolder(s.name, s.scope).catch((e) => toast(String(e), "warn"))}
+                            retry={() => loadDiff(s)}
                           />
                         )}
                       </li>

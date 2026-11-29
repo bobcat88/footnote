@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   SPLIT_MIN_WIDTH,
   busyState,
+  decisionGate,
   formatAgent,
   formatProvenance,
   keepDiffs,
@@ -13,6 +14,7 @@ import {
   shortSession,
   shouldUseSplitLayout,
   skillsPrereqState,
+  storeDiff,
 } from "./skills.js";
 import { fixtures } from "./fixtures.js";
 
@@ -95,6 +97,35 @@ test("needsDiff reads a diff again after a failed read, never keeping the failur
   assert.equal(needsDiff(undefined), true, "not read yet");
   assert.equal(needsDiff({ files: [] }), false, "read: cached");
   assert.equal(needsDiff({ error: "engine busy" }), true, "failed: read again");
+});
+
+test("decisionGate opens Approve and Reject only once this revision's own diff is loaded and shown (#298)", () => {
+  const item = { name: "foo", scope: "global", revision: 3 };
+  const loaded = { revision: 3, files: [] };
+  const off = (entry, shown, how) => decisionGate(item, entry, { shown, howToShow: how });
+  assert.deepEqual(off(undefined, false), { allowed: false, reason: "Open the diff to review this revision first" });
+  assert.equal(off(loaded, false).allowed, false, "loaded but not on screen (closed, or not the selected change)");
+  assert.equal(off(loaded, false, "Select this change").reason, "Select this change to review this revision first");
+  assert.deepEqual(off(undefined, true), { allowed: false, reason: "Loading the diff of this revision…" });
+  assert.deepEqual(off({ error: "engine busy" }, true), {
+    allowed: false,
+    reason: "The diff did not load: try again before deciding",
+  });
+  assert.deepEqual(off({ revision: 2, files: [] }, true), {
+    allowed: false,
+    reason: "This diff is of revision 2, not 3: refresh to review the current change",
+  });
+  assert.deepEqual(off(loaded, true), { allowed: true, reason: null });
+});
+
+test("storeDiff drops a diff that answers after its change left the list (#298)", () => {
+  const listed = { name: "foo", scope: "global", revision: 3 };
+  const removed = { ...listed, revision: 2 };
+  const keys = new Set([pendingKey(listed)]);
+  const diffs = {};
+  const kept = storeDiff(diffs, keys, pendingKey(listed), { revision: 3, files: [] });
+  assert.deepEqual(kept, { [pendingKey(listed)]: { revision: 3, files: [] } });
+  assert.equal(storeDiff(kept, keys, pendingKey(removed), { revision: 2, files: [] }), kept, "late answer: not stored");
 });
 
 test("busyState isolates the active card and disables siblings during in-flight actions", () => {

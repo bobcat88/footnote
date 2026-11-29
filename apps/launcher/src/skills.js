@@ -65,6 +65,24 @@ export const pendingKey = (item) => `${item.name}@${item.scope}#${item.revision}
 /** True when a change's diff must be read: not read yet, or the last read failed (a failure is retried, never kept). */
 export const needsDiff = (entry) => !entry || Boolean(entry.error);
 
+/** Whether Approve and Reject may act on a pending change (#298): only once the diff of that very revision has loaded
+ * and is on screen (`shown`). Otherwise `reason` says what is missing; `howToShow` names the action that shows it. */
+export function decisionGate(item, entry, { shown, howToShow = "Open the diff" }) {
+  const off = (reason) => ({ allowed: false, reason });
+  if (!shown) return off(`${howToShow} to review this revision first`);
+  if (!entry) return off("Loading the diff of this revision…");
+  if (entry.error) return off("The diff did not load: try again before deciding");
+  if (entry.revision !== item.revision) {
+    const is = `This diff is of revision ${entry.revision}, not ${item.revision}`;
+    return off(`${is}: refresh to review the current change`);
+  }
+  return { allowed: true, reason: null };
+}
+
+/** `diffs` with the answer for `key`, unless its change is no longer listed (`keys`): a diff asked for before a refresh
+ * or a decision must not come back after the cleanup (#298). */
+export const storeDiff = (diffs, keys, key, entry) => (keys.has(key) ? { ...diffs, [key]: entry } : diffs);
+
 /** The cached diffs of the changes whose keys are in `keys` (those listed now); `diffs` itself when none is dropped. */
 export function keepDiffs(diffs, keys) {
   const kept = Object.entries(diffs).filter(([key]) => keys.has(key));
