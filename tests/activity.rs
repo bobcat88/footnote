@@ -1,22 +1,57 @@
 use assert_cmd::Command;
 use serde_json::{Value, json};
-use std::{fs, path::Path, time::Duration};
+use std::{ffi::OsString, fs, path::Path, sync::OnceLock, time::Duration};
 
+/// PATH without the folders that hold Footnote Code's compiler indexers. `footnote status` runs each one it finds with
+/// `--version` (Node behind both scip ones) and a fresh state folder has no probe cache, so under a parallel cold build that
+/// alone outlasted the per-command limit (#320). This test is about memory activity, not about the machine's indexers.
+fn path_without_indexers() -> &'static OsString {
+    static PATH: OnceLock<OsString> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let has_indexer = |dir: &Path| {
+            fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
+                let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                ["rust-analyzer", "scip-typescript", "scip-python"]
+                    .iter()
+                    .any(|t| {
+                        name.strip_prefix(t)
+                            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+                    })
+            })
+        };
+        std::env::join_paths(std::env::split_paths(&path).filter(|d| !has_indexer(d))).unwrap()
+    })
+}
+
+/// Run the engine on `state` and return its JSON output. A failed command fails here, naming itself with its exit status and
+/// output: a command that failed silently used to surface later as an unrelated error, such as `memory-list` reporting
+/// "unable to open database file" after `remember` had not created the database (#320).
 fn footnote(state: &Path, args: &[&str], stdin: Option<Value>) -> Value {
     let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
     c.env("FOOTNOTE_STATE_DIR", state)
         .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
+        .env("PATH", path_without_indexers())
         .args(args)
-        .timeout(Duration::from_secs(30));
+        // Only a guard against a hang: under parallel cold builds starting one process has taken over 10 s (#320).
+        .timeout(Duration::from_secs(120));
     if let Some(v) = stdin {
         c.write_stdin(v.to_string());
     }
     let out = c.output().unwrap();
-    let text = String::from_utf8(out.stdout).unwrap();
-    if text.trim().is_empty() {
-        Value::Null
+    let text = String::from_utf8_lossy(&out.stdout);
+    let value = if text.trim().is_empty() {
+        Some(Value::Null)
     } else {
-        serde_json::from_str(&text).unwrap()
+        serde_json::from_str(&text).ok()
+    };
+    match value {
+        Some(v) if out.status.success() && v.get("error").is_none() => v,
+        _ => panic!(
+            "footnote {args:?} failed: {}\nstdout: {text}\nstderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        ),
     }
 }
 
