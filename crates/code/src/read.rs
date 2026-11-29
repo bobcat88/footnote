@@ -413,7 +413,9 @@ pub fn slice_guarded_text(
     }
 }
 
-fn is_valid_ident(s: &str) -> bool {
+/// An ASCII identifier: a letter or `_`, then letters, digits or `_`.
+#[must_use]
+pub(crate) fn is_ident(s: &str) -> bool {
     let mut chars = s.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -464,7 +466,9 @@ fn looks_like_file_path(s: &str) -> bool {
     s.contains('/') || s.contains('\\') || has_known_file_ext(s)
 }
 
-fn parse_line_range(spec: &str) -> Option<(usize, usize)> {
+/// A line `12` or a line range `12-40` as `(start, end)`: 1-based, `end >= start`.
+#[must_use]
+pub(crate) fn parse_line_range(spec: &str) -> Option<(usize, usize)> {
     if let Some((a, b)) = spec.split_once('-') {
         let start: usize = a.parse().ok()?;
         let end: usize = b.parse().ok()?;
@@ -499,7 +503,7 @@ pub fn parse_read_target(raw: &str, db: Option<&Connection>) -> ReadTarget {
         .rsplit_once("::")
         .or_else(|| trimmed.rsplit_once(':'))
         && looks_like_file_path(lhs)
-        && is_valid_ident(rhs)
+        && is_ident(rhs)
     {
         let file = lhs.replace('\\', "/").trim_start_matches("./").to_string();
         return ReadTarget::Symbol {
@@ -541,7 +545,7 @@ pub fn parse_symbol_query(raw: &str) -> ReadTarget {
         .rsplit_once("::")
         .or_else(|| trimmed.rsplit_once(':'))
         && looks_like_file_path(lhs)
-        && is_valid_ident(rhs)
+        && is_ident(rhs)
     {
         return ReadTarget::Symbol {
             name: rhs.to_string(),
@@ -561,7 +565,7 @@ pub fn parse_symbol_query(raw: &str) -> ReadTarget {
     }
     if let Some((qual, name)) = trimmed.rsplit_once('.')
         && !qual.is_empty()
-        && is_valid_ident(name)
+        && is_ident(name)
         && !has_known_file_ext(trimmed)
     {
         return ReadTarget::Symbol {

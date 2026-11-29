@@ -249,10 +249,15 @@ pub fn run_limited(cmd: &mut Command, limit: Duration) -> io::Result<Output> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let (out, err) = (
-        drain(child.stdout.take().expect("piped")),
-        drain(child.stderr.take().expect("piped")),
-    );
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        // Not reached (both are piped above), but never leave the child running on an error.
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::other(
+            "the child's stdout or stderr is not piped",
+        ));
+    };
+    let (out, err) = (drain(stdout), drain(stderr));
     let started = Instant::now();
     let status = loop {
         if let Some(s) = child.try_wait()? {
