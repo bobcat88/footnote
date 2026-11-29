@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { INBOX_TABS, buildReviewInbox, resolveInboxTab } from "./reviewInbox.js";
+import { INBOX_TABS, buildReviewInbox, latestOnly, resolveInboxTab } from "./reviewInbox.js";
 
 describe("resolveInboxTab", () => {
   it("normalizes aliases and falls back to all", () => {
@@ -125,5 +125,56 @@ describe("buildReviewInbox", () => {
     assert.equal(model.autoLocked, true);
     assert.equal(model.autoOffReason, "Auto-fetch is disabled by your company policy.");
     assert.equal(model.autoPrompts[0].canApprove, false);
+  });
+});
+
+describe("latestOnly", () => {
+  // The inbox's load, reduced: it marks the inbox refreshing, waits for the engine, then writes the list and ends the
+  // refresh, each only if it is still the latest load (#298).
+  function inbox() {
+    const startRead = latestOnly();
+    const state = { raw: null, refreshing: false };
+    const load = async (answer) => {
+      const isLatest = startRead();
+      state.refreshing = true;
+      try {
+        const raw = await answer;
+        if (isLatest()) state.raw = raw;
+      } finally {
+        if (isLatest()) state.refreshing = false;
+      }
+    };
+    return { state, load };
+  }
+  const later = () => {
+    let resolve;
+    const promise = new Promise((r) => (resolve = r));
+    return { promise, resolve };
+  };
+
+  it("keeps an older load that ends last from writing its list or ending the refresh (#298)", async () => {
+    const { state, load } = inbox();
+    const [older, newer] = [later(), later()];
+    const first = load(older.promise);
+    const second = load(newer.promise);
+    newer.resolve("revision 3");
+    await second;
+    assert.deepEqual(state, { raw: "revision 3", refreshing: false });
+    older.resolve("revision 2");
+    await first;
+    assert.deepEqual(state, { raw: "revision 3", refreshing: false });
+  });
+
+  it("keeps an older load that ends first from ending the newer refresh, so decisions wait (#298)", async () => {
+    const { state, load } = inbox();
+    const [older, newer] = [later(), later()];
+    const first = load(older.promise);
+    const second = load(newer.promise);
+    older.resolve("revision 2");
+    await first;
+    assert.deepEqual(state, { raw: null, refreshing: true });
+    newer.resolve("revision 3");
+    await second;
+    assert.deepEqual(state, { raw: "revision 3", refreshing: false });
   });
 });

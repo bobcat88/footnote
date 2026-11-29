@@ -25,6 +25,17 @@ export function resolveInboxTab(view) {
   return "all";
 }
 
+/** Orders overlapping loads: each call starts one and returns `isLatest()`, true until a newer load starts. Only the
+ * latest may write what it read or end the refresh, so an older one ending last cannot bring back a replaced list or
+ * re-enable decisions while the newer one runs (#298). */
+export function latestOnly() {
+  let latest = 0;
+  return () => {
+    const mine = ++latest;
+    return () => mine === latest;
+  };
+}
+
 /** Build the unified Review Inbox model from engine reads. */
 export function buildReviewInbox({
   review = null,

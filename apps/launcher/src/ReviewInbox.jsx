@@ -15,7 +15,7 @@ import {
 import { footnote, footnoteFresh, num, openProjectFolder, openSkillFolder, shortDate } from "./data.js";
 import { KindIcon } from "./Memory.jsx";
 import { Diff, Provenance } from "./Skills.jsx";
-import { buildReviewInbox } from "./reviewInbox.js";
+import { buildReviewInbox, latestOnly } from "./reviewInbox.js";
 import { keepDiffs, needsDiff, pendingKey } from "./skills.js";
 import { PathPill, Tabs, Trash, Verdict, clip, toast, useSpotlight } from "./ui.jsx";
 
@@ -58,8 +58,11 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
     setTab(initialTab);
   }, [initialTab]);
 
+  // One order of loads for the screen's life (the initializer runs once): only the latest writes and ends the refresh.
+  const [startRead] = useState(latestOnly);
   const loadInbox = useCallback(async ({ force = false } = {}) => {
     const run = force ? footnoteFresh : footnote;
+    const isLatest = startRead();
     if (force) setRefreshing(true);
     try {
       const [review, autoDocs, options, corpora, docs, skillsList] = await Promise.all([
@@ -70,12 +73,14 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
         run("docs", "list").catch(() => null),
         run("skills", "list").catch(() => null),
       ]);
-      setRaw({ review, autoDocs, options, corpora, docs, skillsList });
+      if (isLatest()) setRaw({ review, autoDocs, options, corpora, docs, skillsList });
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (isLatest()) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
-  }, []);
+  }, [startRead]);
 
   useEffect(() => {
     loadInbox({ force: false });
