@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { RefreshCw } from "lucide-react";
-import { footnote, num, openReceipt, openSkillFolder, shortDate } from "./data.js";
+import { footnote, footnoteFresh, num, openReceipt, openSkillFolder, shortDate } from "./data.js";
 import {
   busyState,
+  createSkillDiffCache,
+  diffKey,
   formatProvenance,
   pendingKey,
   resolveSelectedKey,
@@ -20,28 +22,28 @@ const SUGGEST_OPTION = "memory.skills";
 const NAME = "Agents may change skills";
 
 function useReads(round) {
-  const [state, setState] = useState({ loading: true });
+  const [state, setState] = useState({});
   useEffect(() => {
     let live = true;
-    setState((s) => ({ ...s, loading: true }));
     Promise.all([
       footnote("options"),
-      footnote("memory-review"),
+      (round ? footnoteFresh : footnote)("memory-review"),
       footnote("skills", "list").catch(() => ({ themes: [], detected: [] })),
     ]).then(
       ([options, review, skillsList]) =>
         live &&
         setState({
+          round,
           option: options.options.find((o) => o.key === OPTION),
           skillsOpt: options.options.find((o) => o.key === SUGGEST_OPTION),
           pending: review.skills_pending ?? [],
           skillsList,
         }),
-      (error) => live && setState({ error: String(error) }),
+      (error) => live && setState({ round, error: String(error) }),
     );
     return () => { live = false; };
   }, [round]);
-  return state;
+  return { ...state, loading: state.round !== round };
 }
 
 /** Tracks whether the Skills workspace container is wide enough for the side-by-side list + diff workbench (#59). */
@@ -112,9 +114,11 @@ const Loading = () => (
 export default function Skills({ onChange }) {
   const [round, setRound] = useState(0);
   const { option, skillsOpt, pending, skillsList, error, loading } = useReads(round);
+  const [diffCache, diffs] = useSkillDiffs();
   const [bodyRef, split] = useSplitLayout();
   const prereq = skillsPrereqState({ rewriteOpt: option, skillsOpt, skillsList });
   const reread = () => {
+    diffCache.invalidate();
     setRound((r) => r + 1);
     onChange?.();
   };
@@ -135,7 +139,7 @@ export default function Skills({ onChange }) {
             <span className="note">proposed while agents could change skills</span>
           )}
         </h2>
-        <Pending list={pending} option={option} done={reread} split={split} />
+        <Pending list={pending} option={option} done={reread} split={split} loading={loading} diffCache={diffCache} diffs={diffs} />
       </section>
     </div>
   );
@@ -360,7 +364,13 @@ function nothing(option) {
   return "No change is waiting. When an agent changes a skill's scripts, the change waits here until you approve or reject it.";
 }
 
-const args = (verb, s) => ["skills", verb, s.name, ...(s.scope === "global" ? [] : ["--project", s.scope])];
+export const skillArgs = (verb, s) => ["skills", verb, s.name, ...(s.scope === "global" ? [] : ["--project", s.scope])];
+
+export function useSkillDiffs() {
+  const [cache] = useState(() => createSkillDiffCache((item) => footnote(...skillArgs("diff", item))));
+  const diffs = useSyncExternalStore(cache.subscribe, cache.snapshot);
+  return [cache, diffs];
+}
 
 /** Specific revision provenance when recorded, falling back gracefully for older revisions. */
 export function Provenance({ s, includeDate = false }) {
@@ -388,32 +398,25 @@ export function Provenance({ s, includeDate = false }) {
 }
 
 /** Agents' changes to skill scripts, held until the user serves or refuses each one. */
-function Pending({ list, option, done, split }) {
+function Pending({ list, option, done, split, loading, diffCache, diffs }) {
   const [busy, setBusy] = useState(null); // { key, verb } | null
   const inFlight = useRef(false);
   const [error, setError] = useState(null);
   const [selectedKey, setSelectedKey] = useState(null);
   const [openInline, setOpenInline] = useState(() => new Set());
-  const [diffs, setDiffs] = useState({});
-  const fetched = useRef(new Set());
-
   const activeKey = resolveSelectedKey(list, selectedKey);
   const selectedItem = list?.find((s) => pendingKey(s) === activeKey) ?? null;
 
-  const ensureDiff = useCallback((s) => {
-    if (!s) return;
-    const key = pendingKey(s);
-    if (fetched.current.has(key)) return;
-    fetched.current.add(key);
-    footnote(...args("diff", s)).then(
-      (res) => setDiffs((prev) => ({ ...prev, [key]: res })),
-      (err) => setDiffs((prev) => ({ ...prev, [key]: { error: String(err) } })),
-    );
-  }, []);
-
   useEffect(() => {
-    if (split && selectedItem) ensureDiff(selectedItem);
-  }, [split, selectedItem, ensureDiff]);
+    if (loading || busy) return;
+    if (split) {
+      if (selectedItem) diffCache.load(selectedItem);
+    } else {
+      for (const item of list ?? []) {
+        if (openInline.has(pendingKey(item))) diffCache.load(item);
+      }
+    }
+  }, [loading, busy, split, selectedItem, list, openInline, diffCache]);
 
   if (!list) return null;
   if (list.length === 0) return <p className="empty"><span>{nothing(option)}</span></p>;
@@ -426,25 +429,22 @@ function Pending({ list, option, done, split }) {
       else next.add(key);
       return next;
     });
-    ensureDiff(s);
-  };
-
-  const selectItem = (s) => {
-    const key = pendingKey(s);
-    setSelectedKey(key);
-    ensureDiff(s);
   };
 
   const act = async (verb, s) => {
-    if (inFlight.current) return;
+    if (inFlight.current || loading) return;
     const key = pendingKey(s);
+    if (verb === "approve") {
+      const open = split ? key === activeKey : openInline.has(key);
+      const diff = diffs.get(diffKey(s));
+      if (!open || !diffCache.canApprove(s, diff)) return;
+    }
     inFlight.current = true;
     setBusy({ key, verb });
     setError(null);
+    diffCache.invalidate();
     try {
-      await footnote(...args(verb, s));
-      fetched.current.delete(key);
-      done();
+      await footnote(...skillArgs(verb, s));
       requestAnimationFrame(() => {
         if (!document.activeElement || document.activeElement === document.body) {
           document.getElementById("pending-title")?.focus();
@@ -453,6 +453,7 @@ function Pending({ list, option, done, split }) {
     } catch (e) {
       setError(`${s.name}: ${e}`);
     } finally {
+      done();
       inFlight.current = false;
       setBusy(null);
     }
@@ -469,9 +470,10 @@ function Pending({ list, option, done, split }) {
             split={split}
             selected={split && key === activeKey}
             open={!split && openInline.has(key)}
-            diff={diffs[key] ?? null}
+            diff={diffs.get(diffKey(s))}
+            onRefresh={done}
             busy={busy}
-            onSelect={() => selectItem(s)}
+            onSelect={() => setSelectedKey(key)}
             onToggleInline={() => toggleInline(s)}
             act={act}
           />
@@ -492,7 +494,8 @@ function Pending({ list, option, done, split }) {
           {selectedItem && (
             <DetailPane
               s={selectedItem}
-              diff={diffs[pendingKey(selectedItem)] ?? null}
+              diff={diffs.get(diffKey(selectedItem))}
+              onRefresh={done}
               busy={busy}
               act={act}
             />
@@ -505,7 +508,7 @@ function Pending({ list, option, done, split }) {
 }
 
 /** One pending change: why, what, provenance, the diff on demand (or in the split pane), and the decision. */
-function Change({ s, split, selected, open, diff, busy, onSelect, onToggleInline, act }) {
+function Change({ s, split, selected, open, diff, onRefresh, busy, onSelect, onToggleInline, act }) {
   const key = pendingKey(s);
   const [note, setNote] = useState(null);
   const bs = busyState(busy, s);
@@ -529,7 +532,7 @@ function Change({ s, split, selected, open, diff, busy, onSelect, onToggleInline
       <Provenance s={s} />
       <p className="reason">{s.reason}</p>
       <p className="files">Changes {(s.changed ?? []).map((f, i) => <code key={f} className="mono">{i ? `, ${f}` : f}</code>)}</p>
-      {!split && open && <Diff id={id} diff={diff} folder={folder} />}
+      {!split && open && <Diff id={id} diff={diff} folder={folder} onRefresh={onRefresh} />}
       {note && <p className="warn" role="alert">{note}</p>}
       <div className="actions">
         {split ? (
@@ -568,6 +571,7 @@ function Change({ s, split, selected, open, diff, busy, onSelect, onToggleInline
         <Verdict
           what={`the change to ${s.name}`}
           busy={bs.isAnyBusy}
+          approveDisabled={!(selected || open) || !Array.isArray(diff?.files)}
           active={bs.activeVerb}
           approveTip="Approve: serve this change"
           rejectTip="Reject: refuse this change"
@@ -580,7 +584,7 @@ function Change({ s, split, selected, open, diff, busy, onSelect, onToggleInline
 }
 
 /** Right-hand sticky diff pane on wide viewports (`>= 1020px` container). */
-function DetailPane({ s, diff, busy, act }) {
+function DetailPane({ s, diff, onRefresh, busy, act }) {
   const [note, setNote] = useState(null);
   const bs = busyState(busy, s);
   const folder = () => openSkillFolder(s.name, s.scope).catch((e) => setNote(String(e)));
@@ -612,6 +616,7 @@ function DetailPane({ s, diff, busy, act }) {
           <Verdict
             what={`the change to ${s.name}`}
             busy={bs.isAnyBusy}
+            approveDisabled={!Array.isArray(diff?.files)}
             active={bs.activeVerb}
             approveTip="Approve: serve this change"
             rejectTip="Reject: refuse this change"
@@ -622,14 +627,20 @@ function DetailPane({ s, diff, busy, act }) {
       </div>
       <p className="skills-detail-reason">{s.reason}</p>
       {note && <p className="warn" role="alert">{note}</p>}
-      <Diff id="skills-detail-diff" diff={diff} folder={folder} />
+      <Diff id="skills-detail-diff" diff={diff} folder={folder} onRefresh={onRefresh} />
     </aside>
   );
 }
 
 /** The line diff of each changed file: removed lines marked −, added lines +, folded runs of unchanged lines …. */
-export function Diff({ id, diff, folder }) {
+export function Diff({ id, diff, folder, onRefresh }) {
   if (!diff) return <div id={id} className="diff" aria-busy="true"><span className="skel" /></div>;
+  if (diff.stale) return (
+    <div id={id} className="diff">
+      <p className="warn" role="alert">This diff is out of date. Refresh to review the current change.</p>
+      <button type="button" className="btn" onClick={() => onRefresh()}>Refresh</button>
+    </div>
+  );
   if (diff.error) return <p id={id} className="warn" role="alert">{diff.error}</p>;
   return (
     <div id={id} className="diff">

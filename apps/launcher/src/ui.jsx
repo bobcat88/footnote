@@ -177,7 +177,7 @@ export function Trash({ onConfirm, busy, disabled = false, what = "this", size =
 
 /** Approve or reject: a green check and a red cross. Hovering draws the mark again; the one clicked pulses until the
  * engine answers. `active` ("approve" | "reject" | null) syncs busy state when multiple surfaces share one action. */
-export function Verdict({ onApprove, onReject, busy, active = null, what = "this", approveTip = "Approve", rejectTip = "Reject" }) {
+export function Verdict({ onApprove, onReject, busy, active = null, what = "this", approveTip = "Approve", rejectTip = "Reject", approveDisabled = false }) {
   const [localChosen, setLocalChosen] = useState(null);
   useEffect(() => {
     if (!busy) setLocalChosen(null);
@@ -194,7 +194,7 @@ export function Verdict({ onApprove, onReject, busy, active = null, what = "this
   return (
     <span className="verdict">
       <Tip tip={approving ? "Approving…" : approveTip}>
-        <button type="button" className={`vd yes${chosen === "yes" ? " chosen" : ""}`} disabled={busy}
+        <button type="button" className={`vd yes${chosen === "yes" ? " chosen" : ""}`} disabled={busy || approveDisabled}
           aria-busy={approving || undefined}
           aria-label={approving ? `Approving ${what}` : `Approve ${what}`} onClick={pick("yes", onApprove)}>
           <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2.4"
