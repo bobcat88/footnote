@@ -42,3 +42,8 @@ site/node_modules/
 /review/
 # Agent worktrees
 /.claude/worktrees/
+
+# Secrets (agent-rules contract)
+*.pem
+*.key
+.claude/settings.local.json
