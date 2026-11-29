@@ -392,7 +392,7 @@ impl<'a> SpanIndex<'a> {
     fn sweep<Q, K>(
         &self,
         queries: Vec<(usize, Q)>,
-        mut start_of: impl FnMut(&Q) -> (i32, i32),
+        mut start_of: impl FnMut(&Q) -> (i64, i64),
         mut active_end_ok: impl FnMut([i32; 4], &Q) -> bool,
         mut contains_q: impl FnMut([i32; 4], &Q) -> bool,
         mut score_key: impl FnMut([i32; 4], usize) -> K,
@@ -412,7 +412,7 @@ impl<'a> SpanIndex<'a> {
             let q_start = start_of(&q);
             while cursor < self.by_start.len() {
                 let d = self.by_start[cursor];
-                if (d.span[0], d.span[1]) > q_start {
+                if (i64::from(d.span[0]), i64::from(d.span[1])) > q_start {
                     break;
                 }
                 if active_end_ok(d.span, &q) {
@@ -434,20 +434,21 @@ impl<'a> SpanIndex<'a> {
         let queries: Vec<(usize, [i32; 4])> = ranges.iter().copied().enumerate().collect();
         self.sweep(
             queries,
-            |r| (r[0], r[1]),
+            |r| (i64::from(r[0]), i64::from(r[1])),
             |span, r| (span[2], span[3]) >= (r[0], r[1]),
             |span, r| contains(span, *r),
             |span, orig| (size(span[0], span[2]), size(span[1], span[3]), orig),
         )
     }
 
-    fn resolve_lines(&self, lines: &[i32]) -> Vec<Option<&'a str>> {
-        let queries: Vec<(usize, i32)> = lines.iter().copied().enumerate().collect();
+    /// Lines are 0-based and `i64`: one comes from a 1-based line minus one, which `i32` could not hold for `i32::MIN`.
+    fn resolve_lines(&self, lines: &[i64]) -> Vec<Option<&'a str>> {
+        let queries: Vec<(usize, i64)> = lines.iter().copied().enumerate().collect();
         self.sweep(
             queries,
-            |&at| (at, i32::MAX),
-            |span, &at| span[2] >= at,
-            |span, &at| span[0] <= at && at <= span[2],
+            |&at| (at, i64::MAX),
+            |span, &at| i64::from(span[2]) >= at,
+            |span, &at| i64::from(span[0]) <= at && at <= i64::from(span[2]),
             |span, orig| (size(span[0], span[2]), 0, orig),
         )
     }
@@ -1050,13 +1051,14 @@ fn precise_at(
     }
     // The index is data from another program: refuse a huge one, and a bad one is an error the caller reports (never a panic).
     let bytes = read_index(scip_file, deep::MAX_INDEX_BYTES)
-        .with_context(|| format!("{} wrote", ix.name))?;
+        .with_context(|| format!("{} index {}", ix.name, scip_file.display()))?;
     Ok((ix.name, scip::read(&bytes)?))
 }
 
 /// The bytes of a SCIP index, read whole into memory, so refused over `max`. Only a regular file is opened (a FIFO would
 /// block the open, `/dev/zero` never ends), a huge one is refused from its size without a read, and the read stops past
-/// `max` should the file grow in between.
+/// `max` should the file grow in between. The check and the open are two steps: a FIFO swapped in between would still
+/// block the open.
 fn read_index(path: &Path, max: u64) -> Result<Vec<u8>> {
     use std::io::Read as _;
     let meta = std::fs::metadata(path)?;
@@ -1067,9 +1069,9 @@ fn read_index(path: &Path, max: u64) -> Result<Vec<u8>> {
     if size > max {
         bail!("an index of {size} bytes, over the {max} byte limit");
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
     std::fs::File::open(path)?
-        .take(max + 1)
+        .take(max.saturating_add(1))
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max {
         bail!("an index over the {max} byte limit");
@@ -1254,7 +1256,8 @@ fn write_known(
                 refs += 1;
             }
             // Calls the parser could not resolve, each with the item that holds it (by line) and same-named project definitions.
-            let unres_lines: Vec<i32> = d.unresolved.iter().map(|u| u.line - 1).collect();
+            let unres_lines: Vec<i64> =
+                d.unresolved.iter().map(|u| i64::from(u.line) - 1).collect();
             let unres_callers = span_index.resolve_lines(&unres_lines);
             for (u, caller_sym) in d.unresolved.iter().zip(unres_callers) {
                 let caller =
@@ -2253,20 +2256,22 @@ pub fn impact_from_diff(
             .optional()?;
         let mut file_matched: Vec<IndexedSym> = Vec::new();
         if let Some((file_id, indexed_sha)) = file_row {
-            let is_stale = indexed_sha.len() == 64
-                && match root.map(|r| safe_read_source(r, &path)) {
-                    Some(Ok(now)) => now.sha256 != indexed_sha,
-                    // A deleted file is its diff status's to report; one the guarded read refuses (a link, over the
-                    // size cap, outside the root) cannot be vouched for.
-                    Some(Err(reason)) => reason != GuardReason::Missing,
-                    None => false,
-                };
-            if is_stale || (df.status == DiffStatus::Deleted && indexed_sha.len() == 64) {
+            let disk = root
+                .filter(|_| indexed_sha.len() == 64)
+                .map(|r| safe_read_source(r, &path));
+            let changed = matches!(&disk, Some(Ok(now)) if now.sha256 != indexed_sha);
+            // A deleted file is its diff status's to report. One the guarded read refuses (a link, over the size cap, not
+            // text, outside the root) cannot be vouched for: stale, though nothing says its lines moved.
+            let unverified = matches!(disk, Some(Err(reason)) if reason != GuardReason::Missing);
+            if changed
+                || unverified
+                || (df.status == DiffStatus::Deleted && indexed_sha.len() == 64)
+            {
                 stale.insert(path.clone());
             }
             // When the graph was indexed before uncommitted working-tree edits, its line numbers match the old side of the diff.
             let use_old_ranges =
-                df.status == DiffStatus::Deleted || (df.status == DiffStatus::Modified && is_stale);
+                df.status == DiffStatus::Deleted || (df.status == DiffStatus::Modified && changed);
             let syms: Vec<IndexedSym> = sym_stmt
                 .query_map([file_id], |r| {
                     Ok(IndexedSym {
@@ -3801,7 +3806,7 @@ diff --git a/src/foo.rs b/src/foo.rs
             .map(|&at| {
                 items
                     .iter()
-                    .filter(|(_, e)| e[0] <= at && at <= e[2])
+                    .filter(|(_, e)| i64::from(e[0]) <= at && at <= i64::from(e[2]))
                     .min_by_key(|(_, e)| e[2] - e[0])
                     .map(|&(s, _)| s)
             })
@@ -4100,6 +4105,31 @@ diff --git a/src/foo.rs b/src/foo.rs
         }
     }
 
+    #[test]
+    fn impact_from_diff_matches_a_file_it_may_not_read_on_the_new_side() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let big = oversized(&repo.join("src/big.rs"));
+        let db = dir.path().join("code.db");
+        graph(&db, &repo, &[("src/big.rs", &big)]);
+        // 200 lines inserted at the top: nothing on the old side, lines 1-200 on the new one.
+        let diff = [DiffFile {
+            path: "src/big.rs".into(),
+            status: DiffStatus::Modified,
+            hunks: vec![DiffHunk {
+                old_start: 0,
+                old_count: 0,
+                new_start: 1,
+                new_count: 200,
+            }],
+        }];
+        let out = impact_from_diff(&db, Some(&repo), &diff, None, &[], 1, 10).unwrap();
+        // Not vouched for, so stale; but no hash said it changed, so its lines are this tree's (the new side).
+        assert_eq!(out["stale"], json!(["src/big.rs"]), "{out}");
+        assert_eq!(out["changed_symbols"][0]["name"], "in_big", "{out}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn map_reads_no_description_through_a_link() {
@@ -4144,13 +4174,7 @@ diff --git a/src/foo.rs b/src/foo.rs
         let err = read_index(&small, 8).unwrap_err();
         assert!(format!("{err:#}").contains("limit"), "{err:#}");
         assert_eq!(read_index(&small, 9).unwrap().len(), 9);
-        // The real limit: a sparse file one byte over it is refused from its size, never read (as in tests/code_deep.rs).
-        let big = dir.path().join("big.scip");
-        std::fs::File::create(&big)
-            .unwrap()
-            .set_len(deep::MAX_INDEX_BYTES + 1)
-            .unwrap();
-        assert!(read_index(&big, deep::MAX_INDEX_BYTES).is_err());
+        // The real 512 MiB limit is tests/code_deep.rs's (a sparse file one byte over it).
         // Not a regular file, endless: refused before it is opened.
         #[cfg(unix)]
         assert!(read_index(Path::new("/dev/zero"), 8).is_err());
@@ -4210,6 +4234,12 @@ diff --git a/src/foo.rs b/src/foo.rs
         let doc = scip::Document {
             path: "a.rs".into(),
             occurrences: vec![def, at(0, 2), at(scip::GUESS, 4)],
+            // A parser line is 1-based: the line before `i32::MIN` is past `i32` as well.
+            unresolved: vec![scip::Unresolved {
+                line: i32::MIN,
+                name: "missing".into(),
+                candidates: vec![],
+            }],
             ..Default::default()
         };
         let db = dir.path().join("graph.db");
@@ -4226,6 +4256,7 @@ diff --git a/src/foo.rs b/src/foo.rs
         );
         assert_eq!(one("SELECT line FROM refs"), line);
         assert_eq!(one("SELECT line FROM guesses"), line);
+        assert_eq!(one("SELECT line FROM unresolved"), i64::from(i32::MIN));
         // The reference sits inside the definition's enclosing span, which a wrapped size would not rank.
         assert_eq!(
             one("SELECT caller_id FROM refs"),

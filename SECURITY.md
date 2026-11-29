@@ -100,6 +100,17 @@ on the requested path and again on the on-disk spelling after canonicalization,
 so `..`, symlinks and case variants cannot bypass it. A refactor create is also
 capped at the 4 MiB source file limit. `.footnoteignore` itself stays editable.
 
+The code graph's own checks of live files go through the same guarded read
+(#274): `lookup` and `impact` report a file they may not read (a link, over
+4 MiB, not text, outside the project) as stale instead of hashing it, and the
+code map shows no description from such a file or manifest. Indexing hashes
+each file a SCIP index names with the sync's bounded read (a regular file of at
+most 16 MiB, reached through no link). An index given with `FOOTNOTE_CODE_SCIP`
+is read only when it is a regular file of at most 512 MiB, so a pipe (or
+`/dev/stdin` fed by one) is refused. The file is checked, then opened: a FIFO
+swapped in between those two steps would block the open (the variable names a
+file the user chose).
+
 ## Usage reports
 
 Compressed session transcripts are capped at 128 MiB of decoded data and a
