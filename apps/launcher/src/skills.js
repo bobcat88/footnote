@@ -83,10 +83,12 @@ export function resolveSelectedKey(list, currentKey) {
   return pendingKey(list[0]);
 }
 
-/** Derive busy-state flags and status copy for one pending skill change card. */
-export function busyState(busy, item) {
-  const isAnyBusy = Boolean(busy && busy.key);
-  const isItemBusy = Boolean(isAnyBusy && item && busy.key === pendingKey(item));
+/** Derive busy-state flags and status copy for one pending skill change card. `reading`: the list is being read again,
+ * so no card may be decided, since it may show a change already replaced (#298). */
+export function busyState(busy, item, reading = false) {
+  const deciding = Boolean(busy && busy.key);
+  const isAnyBusy = deciding || Boolean(reading);
+  const isItemBusy = Boolean(deciding && item && busy.key === pendingKey(item));
   const activeVerb = isItemBusy ? busy.verb : null;
   const statusText = activeVerb === "approve" ? "Approving…" : activeVerb === "reject" ? "Rejecting…" : null;
   return { isAnyBusy, isItemBusy, activeVerb, statusText };

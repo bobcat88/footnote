@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -77,9 +77,16 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
     }
   }, []);
 
-  // Again on the launcher's Refresh (`reload`), which clears the read cache first (#298).
   useEffect(() => {
     loadInbox({ force: false });
+  }, [loadInbox]);
+
+  // Again on the launcher's Refresh (`reload`), as a refresh: skill decisions wait for the new list (#298).
+  const seenReload = useRef(reload);
+  useEffect(() => {
+    if (seenReload.current === reload) return;
+    seenReload.current = reload;
+    loadInbox({ force: true });
   }, [loadInbox, reload]);
 
   const model = useMemo(
@@ -462,7 +469,7 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
                           <div style={{ marginLeft: "auto" }}>
                             <Verdict
                               what={s.name}
-                              busy={busy}
+                              busy={busy || refreshing}
                               approveTip="Approve and apply"
                               rejectTip="Reject changes"
                               onApprove={() => decideSkill("approve", s)}

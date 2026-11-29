@@ -307,4 +307,25 @@ describe("clearCache", () => {
       delete globalThis.location;
     }
   });
+
+  it("keeps a read started before it from writing its older answer back into the cache (#298)", async () => {
+    const answers = [deferred(), deferred()];
+    let calls = 0;
+    const client = createFootnoteClient({
+      now: () => 0,
+      freshMs: 10_000,
+      staleMs: 30_000,
+      exec: () => answers[calls++].promise,
+    });
+    const before = client.run(["memory-review"]);
+    client.clear();
+    const after = client.run(["memory-review"]);
+    assert.equal(calls, 2, "the read after clear goes to the engine");
+    answers[1].resolve({ revision: 3 });
+    assert.deepEqual(await after, { revision: 3 });
+    answers[0].resolve({ revision: 2 });
+    assert.deepEqual(await before, { revision: 2 }, "its caller still gets its answer");
+    assert.deepEqual(await client.run(["memory-review"]), { revision: 3 }, "the cache keeps the fresh answer");
+    assert.equal(calls, 2);
+  });
 });

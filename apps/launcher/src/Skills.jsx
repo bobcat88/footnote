@@ -137,7 +137,7 @@ export default function Skills({ onChange, reload }) {
             <span className="note">proposed while agents could change skills</span>
           )}
         </h2>
-        <Pending list={pending} option={option} done={reread} split={split} />
+        <Pending list={pending} option={option} done={reread} split={split} reading={loading} />
       </section>
     </div>
   );
@@ -390,7 +390,7 @@ export function Provenance({ s, includeDate = false }) {
 }
 
 /** Agents' changes to skill scripts, held until the user serves or refuses each one. */
-function Pending({ list, option, done, split }) {
+function Pending({ list, option, done, split, reading }) {
   const [busy, setBusy] = useState(null); // { key, verb } | null
   const inFlight = useRef(false);
   const [error, setError] = useState(null);
@@ -484,6 +484,7 @@ function Pending({ list, option, done, split }) {
             open={!split && openInline.has(key)}
             diff={diffs[key] ?? null}
             busy={busy}
+            reading={reading}
             onSelect={() => selectItem(s)}
             onToggleInline={() => toggleInline(s)}
             act={act}
@@ -507,6 +508,7 @@ function Pending({ list, option, done, split }) {
               s={selectedItem}
               diff={diffs[pendingKey(selectedItem)] ?? null}
               busy={busy}
+              reading={reading}
               act={act}
             />
           )}
@@ -518,10 +520,10 @@ function Pending({ list, option, done, split }) {
 }
 
 /** One pending change: why, what, provenance, the diff on demand (or in the split pane), and the decision. */
-function Change({ s, split, selected, open, diff, busy, onSelect, onToggleInline, act }) {
+function Change({ s, split, selected, open, diff, busy, reading, onSelect, onToggleInline, act }) {
   const key = pendingKey(s);
   const [note, setNote] = useState(null);
-  const bs = busyState(busy, s);
+  const bs = busyState(busy, s, reading);
   const folder = () => openSkillFolder(s.name, s.scope).catch((e) => setNote(String(e)));
   const id = `diff-${key.replace(/[^a-z0-9]/gi, "-")}`;
   const scopeLabel = s.scope === "global" ? "every project" : `project ${s.scope}`;
@@ -593,9 +595,9 @@ function Change({ s, split, selected, open, diff, busy, onSelect, onToggleInline
 }
 
 /** Right-hand sticky diff pane on wide viewports (`>= 1020px` container). */
-function DetailPane({ s, diff, busy, act }) {
+function DetailPane({ s, diff, busy, reading, act }) {
   const [note, setNote] = useState(null);
-  const bs = busyState(busy, s);
+  const bs = busyState(busy, s, reading);
   const folder = () => openSkillFolder(s.name, s.scope).catch((e) => setNote(String(e)));
   const scopeLabel = s.scope === "global" ? "every project" : `project ${s.scope}`;
 

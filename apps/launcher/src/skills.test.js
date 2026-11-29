@@ -121,6 +121,12 @@ test("busyState isolates the active card and disables siblings during in-flight 
   assert.equal(idle.isAnyBusy, false);
   assert.equal(idle.isItemBusy, false);
   assert.equal(idle.statusText, null);
+
+  // While the list is read again (Refresh, #298) no card may be decided: it may show a change already replaced.
+  const reading = busyState(null, first, true);
+  assert.equal(reading.isAnyBusy, true);
+  assert.equal(reading.isItemBusy, false);
+  assert.equal(reading.statusText, null);
 });
 
 test("fixtures provide specific provenance for pending skills and a slow_approve mock state", () => {
