@@ -78,6 +78,95 @@ fn portable(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
+/// `portable`, refusing a path that no config file, command line or scheduled task can carry safely: a line break or
+/// NUL ends the line a profile, TOML or YAML file is read by (CWE-74/78, #201).
+fn checked(path: &Path) -> Result<String> {
+    let p = portable(path);
+    if let Some(c) = p.chars().find(|c| matches!(c, '\n' | '\r' | '\0')) {
+        let what = match c {
+            '\n' => "a newline",
+            '\r' => "a carriage return",
+            _ => "a NUL character",
+        };
+        bail!(
+            "refusing the path {p:?}: it contains {what}, which cannot be stored safely in a config file, hook command or scheduled task"
+        );
+    }
+    Ok(p)
+}
+
+/// A TOML basic string and YAML double-quoted scalar for `s`, quotes included. Both accept `\"`, `\\`, `\n`, `\r`, `\t`
+/// and `\uXXXX`; every control character (C0, DEL, C1), the Unicode line separators and the two non-characters are
+/// escaped too, so a value can never end its line or string early. Ordinary text is written unchanged.
+fn quoted(s: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control()
+                || matches!(c, '\u{2028}' | '\u{2029}' | '\u{fffe}' | '\u{ffff}') =>
+            {
+                let _ = write!(out, "\\u{:04X}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A POSIX shell word for `s`: single-quoted, so nothing in it is special; an embedded `'` becomes `'\''`.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// A character that can stay unquoted in a shell word (a `~` only after the first character, where it is not a home folder).
+fn is_bare_char(i: usize, c: char) -> bool {
+    c.is_alphanumeric() || "/._-:+@,=%".contains(c) || (c == '~' && i > 0)
+}
+
+/// Whether `s` is literal inside double quotes in bash, PowerShell and cmd: none of `"`, `$`, backtick, `\` and `!` is in it.
+fn is_double_quote_safe(s: &str) -> bool {
+    !s.contains(['"', '$', '`', '\\', '!'])
+}
+
+/// The `export PATH=...` line that prepends `dir` (still `$PATH`-expandable), and the marker that tells it is already in a profile.
+/// A folder with nothing special in it keeps the long-standing `export PATH="dir:$PATH"` form; any other is single-quoted.
+#[cfg(any(not(windows), test))]
+fn posix_path_line(dir: &str) -> (String, String) {
+    if is_double_quote_safe(dir) {
+        (
+            dir.to_string(),
+            format!("export PATH=\"{dir}:$PATH\" # footnote\n"),
+        )
+    } else {
+        let word = sh_quote(dir);
+        let line = format!("export PATH={word}:\"$PATH\" # footnote\n");
+        (word, line)
+    }
+}
+
+/// The Task Scheduler `/tr` command line: the daemon, quoted for the Windows command-line rules. A Windows path cannot
+/// hold a `"`, so one is refused instead of escaped; no shell reads this line, so `$`, `;`, `&` and `|` are literal.
+#[cfg(any(windows, test))]
+fn windows_task_command(exe: &Path, db: &Path) -> Result<String> {
+    let (exe, db) = (checked(exe)?, checked(db)?);
+    for p in [&exe, &db] {
+        if p.contains('"') {
+            bail!(
+                "refusing the path {p:?}: a double quote cannot be quoted in a Windows command line"
+            );
+        }
+    }
+    Ok(format!("\"{exe}\" --db \"{db}\" serve --mcp --daemon"))
+}
+
 fn command(db: &Path) -> Result<Value> {
     let exe = std::env::current_exe().context("locate this executable")?;
     Ok(json!({
@@ -195,14 +284,19 @@ fn write_codex_toml(path: &Path, db: &Path, dry_run: bool) -> Result<&'static st
     codex_server(path, SERVER, db, dry_run)
 }
 
+/// The `[mcp_servers.<name>]` table (Codex and Grok `config.toml`) that starts `exe --db <db> mcp`.
+fn codex_block(name: &str, exe: &Path, db: &Path) -> Result<String> {
+    Ok(format!(
+        "\n[mcp_servers.{name}]\ncommand = {}\nargs = [\"--db\", {}, \"mcp\"]\n",
+        quoted(&checked(exe)?),
+        quoted(&checked(db)?)
+    ))
+}
+
 fn codex_server(path: &Path, name: &str, db: &Path, dry_run: bool) -> Result<&'static str> {
     let exe = std::env::current_exe().context("locate this executable")?;
     let header = format!("[mcp_servers.{name}]");
-    let block = format!(
-        "\n{header}\ncommand = \"{}\"\nargs = [\"--db\", \"{}\", \"mcp\"]\n",
-        portable(&exe),
-        portable(db)
-    );
+    let block = codex_block(name, &exe, db)?;
     if !path.exists() {
         return append_once(path, &header, &block, dry_run);
     }
@@ -271,11 +365,10 @@ fn register_daemon(db: &Path, dry_run: bool) -> Value {
             Ok(exe) => exe,
             Err(e) => return json!({"task": task, "status": format!("error: {e}")}),
         };
-        let command = format!(
-            "\"{}\" --db \"{}\" serve --mcp --daemon",
-            portable(&exe),
-            portable(db)
-        );
+        let command = match windows_task_command(&exe, db) {
+            Ok(command) => command,
+            Err(e) => return json!({"task": task, "status": format!("error: {e}")}),
+        };
         if dry_run {
             return json!({"task": task, "status": "dry-run", "command": command});
         }
@@ -338,6 +431,7 @@ pub fn run(db: &Option<PathBuf>, dry_run: bool) -> Result<Value> {
         crate::find::record_corpus(&db);
     }
     let entry = command(&db)?;
+    checked(&db)?; // before any agent file is touched
     let mut report: Vec<Value> = Vec::new();
 
     let claude = home.join(".claude.json");
@@ -577,16 +671,22 @@ fn add_agy_hooks(path: &Path, command: &str, dry_run: bool) -> Result<&'static s
 }
 
 /// Quote a path only when it must be: an unquoted command runs the same under bash (Claude Code), PowerShell (Grok) and cmd.
-fn shell_word(path: &Path, warnings: &mut Vec<String>) -> String {
-    let p = portable(path);
-    if p.contains(' ') {
-        warnings.push(format!(
-            "{p} contains a space: the hook command is quoted for bash; Grok runs hooks under PowerShell, so set GROK_SHELL=bash for it"
-        ));
-        format!("\"{p}\"")
-    } else {
-        p
+/// A path that is safe in double quotes (spaces, parentheses, `;`, `&`, `'`...) keeps the double-quoted form; anything
+/// that expands inside them (`$`, backtick, `"`, `!`) or splits outside them is single-quoted for bash (#201).
+fn shell_word(path: &Path, warnings: &mut Vec<String>) -> Result<String> {
+    let p = checked(path)?;
+    if p.chars().enumerate().all(|(i, c)| is_bare_char(i, c)) {
+        return Ok(p);
     }
+    let (word, what) = if p.contains(' ') && is_double_quote_safe(&p) {
+        (format!("\"{p}\""), "a space")
+    } else {
+        (sh_quote(&p), "a space or a shell character")
+    };
+    warnings.push(format!(
+        "{p} contains {what}: the hook command is quoted for bash; Grok runs hooks under PowerShell, so set GROK_SHELL=bash for it"
+    ));
+    Ok(word)
 }
 
 const LEAN_SERVER: &str = "footnote-lean";
@@ -870,7 +970,7 @@ pub fn lean(dry_run: bool, remove_rtk: bool) -> Result<Value> {
     let home = home()?;
     let exe = std::env::current_exe().context("locate this executable")?;
     let mut warnings = Vec::new();
-    let command = format!("{} hook lean", shell_word(&exe, &mut warnings));
+    let command = format!("{} hook lean", shell_word(&exe, &mut warnings)?);
     let mut report = Vec::new();
     let mut add =
         |agent: &str, what: &str, path: &Path, status: Result<&'static str>| -> Result<()> {
@@ -1048,8 +1148,8 @@ pub fn add_to_path(dry_run: bool) -> Result<Value> {
     #[cfg(not(windows))]
     {
         let home = home()?;
-        let dir_posix = portable(dir);
-        let export_line = format!("export PATH=\"{dir_posix}:$PATH\" # footnote\n");
+        let dir_posix = checked(dir)?;
+        let (marker, export_line) = posix_path_line(&dir_posix);
         let mut candidates = vec![home.join(".profile")];
         for rc in [".bashrc", ".zshrc"] {
             let p = home.join(rc);
@@ -1059,7 +1159,7 @@ pub fn add_to_path(dry_run: bool) -> Result<Value> {
         }
         let mut targets = Vec::new();
         for rc in candidates {
-            let st = append_once(&rc, &dir_posix, &export_line, dry_run)?;
+            let st = append_once(&rc, &marker, &export_line, dry_run)?;
             let label = match (dry_run, st) {
                 (true, "registered") => "would add",
                 (false, "registered") => "added",
@@ -1197,6 +1297,18 @@ fn resolved_memory_db(state: &Path) -> Result<PathBuf> {
     }
 }
 
+/// The DeepSeek Harness profile patch (`cordis.patch.yml`): the hooks bridge and the memory MCP client.
+#[cfg(feature = "memory")]
+fn dsh_block(hooks: &Path, exe: &Path, db: &Path, home: &Path) -> Result<String> {
+    Ok(format!(
+        "# Footnote agent memory (footnote install --memory)\n- insert:\n    - id: {MEMORY_SERVER}-hooks\n      name: \"@deepseek-ai/dsh-hooks-claude-code\"\n      config:\n        configPath: {}\n    - id: {MEMORY_SERVER}-mcp\n      name: \"@deepseek-ai/dsh-mcp-client\"\n      config:\n        transport: stdio\n        serverName: {MEMORY_SERVER}\n        command: {}\n        args: [\"--db\", {}, \"mcp\"]\n        env: {{}}\n        cwd: {}\n        toolCallTimeoutMs: 60000\n        closeTimeoutMs: 5000\n        expandTemplates: false\n        failOnStartupError: false\n",
+        quoted(&checked(hooks)?),
+        quoted(&checked(exe)?),
+        quoted(&checked(db)?),
+        quoted(&checked(home)?)
+    ))
+}
+
 /// `install --memory`: one agent memory database for every detected agent, its MCP server, the memory hook and a
 /// /remember command. Claude Code's files also serve Grok, which reads ~/.claude.json and ~/.claude/settings.json.
 #[cfg(feature = "memory")]
@@ -1221,8 +1333,12 @@ fn memory_in(home: &Path, state: &Path, dry_run: bool, selected: Option<&str>) -
     let wants = |name: &str| selected.is_none_or(|target| target == name);
     let db = resolved_memory_db(state)?;
     let exe = std::env::current_exe().context("locate this executable")?;
+    for path in [&exe, &db] {
+        checked(path)?; // before any agent file is touched
+    }
+    checked(home)?;
     let mut warnings = Vec::new();
-    let command = format!("{} hook", shell_word(&exe, &mut warnings));
+    let command = format!("{} hook", shell_word(&exe, &mut warnings)?);
     let entry = json!({"command": portable(&exe), "args": ["--db", portable(&db), "mcp"]});
     // The same three events everywhere: pack at start, recall per prompt, and at Stop the request that makes the agent save
     // its memories (Codex and DeepSeek's bridge have no compaction or end-of-session event, and none is needed).
@@ -1417,13 +1533,7 @@ fn memory_in(home: &Path, state: &Path, dry_run: bool, selected: Option<&str>) -
                 h1
             }),
         )?;
-        let block = format!(
-            "# Footnote agent memory (footnote install --memory)\n- insert:\n    - id: {MEMORY_SERVER}-hooks\n      name: \"@deepseek-ai/dsh-hooks-claude-code\"\n      config:\n        configPath: \"{}\"\n    - id: {MEMORY_SERVER}-mcp\n      name: \"@deepseek-ai/dsh-mcp-client\"\n      config:\n        transport: stdio\n        serverName: {MEMORY_SERVER}\n        command: \"{}\"\n        args: [\"--db\", \"{}\", \"mcp\"]\n        env: {{}}\n        cwd: \"{}\"\n        toolCallTimeoutMs: 60000\n        closeTimeoutMs: 5000\n        expandTemplates: false\n        failOnStartupError: false\n",
-            portable(&hooks),
-            portable(&exe),
-            portable(&db),
-            portable(home)
-        );
+        let block = dsh_block(&hooks, &exe, &db, home)?;
         let marker = "# Footnote agent memory (footnote install --memory)\n";
         add(
             "deepseek-harness",
@@ -2069,5 +2179,389 @@ mod tests {
             dsh2.contains(&store2_db_str) && !dsh2.contains(&store_db_str),
             "{dsh2}"
         );
+    }
+}
+
+/// Paths with every character that breaks out of a TOML/YAML string, a shell word or a command line (#201).
+#[cfg(test)]
+mod escaping_tests {
+    use std::path::Path;
+
+    const HOSTILE: &[&str] = &[
+        "/h/a\"b/db",
+        "/h/a$HOME/db",
+        "/h/a$(touch pwned)/db",
+        "/h/a`id`/db",
+        "/h/a;rm -rf x/db",
+        "/h/a&b|c/db",
+        "/h/it's here/db",
+        "/h/a b\"c d/db",
+        "/h/a'; echo pwned; echo '/db",
+        "/h/a(b)<c>*?[d]{e}!#~f/db",
+        "/h/tab\there/db",
+        "/h/del\u{7f}c1\u{85}ls\u{2028}ps\u{2029}/db",
+        "/h/caf\u{e9} \u{1f980}/db",
+    ];
+
+    /// Paths nothing may carry: a line break or NUL ends the line a config or profile is read by.
+    const REFUSED: &[&str] = &[
+        "/h/a\nb/db",
+        "/h/a\rb/db",
+        "/h/a\0b/db",
+        "/h/a\n[mcp_servers.x]/db",
+    ];
+
+    /// Decode one TOML basic string / YAML double-quoted scalar at the start of `text`; returns it and the rest.
+    /// Written from the two specs' escape tables, independent of the encoder (no TOML or YAML crate is in the tree).
+    fn decode(text: &str) -> (String, &str) {
+        let mut chars = text.char_indices();
+        assert_eq!(
+            chars.next().map(|(_, c)| c),
+            Some('"'),
+            "not quoted: {text}"
+        );
+        let mut out = String::new();
+        while let Some((i, c)) = chars.next() {
+            match c {
+                '"' => return (out, &text[i + 1..]),
+                '\n' | '\r' | '\0' => {
+                    panic!("raw line break or NUL inside a quoted string: {text:?}")
+                }
+                c if c.is_control() && c != '\t' => panic!("raw control char {c:?} in: {text:?}"),
+                '\\' => {
+                    let (_, e) = chars.next().expect("dangling backslash");
+                    match e {
+                        'b' => out.push('\u{8}'),
+                        't' => out.push('\t'),
+                        'n' => out.push('\n'),
+                        'f' => out.push('\u{c}'),
+                        'r' => out.push('\r'),
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        'u' | 'U' => {
+                            let len = if e == 'u' { 4 } else { 8 };
+                            let hex: String = chars.by_ref().take(len).map(|(_, c)| c).collect();
+                            out.push(
+                                char::from_u32(u32::from_str_radix(&hex, 16).unwrap()).unwrap(),
+                            );
+                        }
+                        other => panic!("escape \\{other} is not in the TOML/YAML tables"),
+                    }
+                }
+                c => out.push(c),
+            }
+        }
+        panic!("unterminated string: {text}");
+    }
+
+    /// Split one POSIX shell word the way sh does, or None when it is more than one word or expands anything.
+    /// With `path_var`, `$PATH` inside double quotes is allowed and becomes `<PATH>`.
+    fn sh_word(word: &str, path_var: bool) -> Option<String> {
+        let mut out = String::new();
+        let mut it = word.chars().peekable();
+        while let Some(c) = it.next() {
+            match c {
+                '\'' => loop {
+                    match it.next()? {
+                        '\'' => break,
+                        c => out.push(c),
+                    }
+                },
+                '"' => loop {
+                    match it.next()? {
+                        '"' => break,
+                        '\\' => match it.next()? {
+                            c @ ('"' | '$' | '`' | '\\') => out.push(c),
+                            c => {
+                                out.push('\\');
+                                out.push(c);
+                            }
+                        },
+                        '`' => return None,
+                        '$' => {
+                            let rest: String = it.clone().take(4).collect();
+                            if path_var && rest == "PATH" {
+                                it.nth(3);
+                                out.push_str("<PATH>");
+                            } else {
+                                return None;
+                            }
+                        }
+                        c => out.push(c),
+                    }
+                },
+                c if c.is_alphanumeric() || "/._-:+@,=%".contains(c) || c == '~' => out.push(c),
+                _ => return None, // space, ; & | < > ( ) $ ` \ newline, glob and history characters
+            }
+        }
+        Some(out)
+    }
+
+    #[test]
+    fn quoted_round_trips_every_hostile_value() {
+        for s in HOSTILE
+            .iter()
+            .copied()
+            .chain(["back\\slash", "a\u{8}b\u{c}c", "\u{fffe}x"])
+        {
+            let q = super::quoted(s);
+            let (back, rest) = decode(&q);
+            assert_eq!((back.as_str(), rest), (s, ""), "{q}");
+        }
+    }
+
+    #[test]
+    fn checked_refuses_line_breaks_and_nul_with_a_readable_error() {
+        for p in REFUSED {
+            let err = super::checked(Path::new(p)).unwrap_err().to_string();
+            assert!(!err.contains(['\n', '\r', '\0']), "{err:?}");
+            assert!(err.contains("cannot be stored safely"), "{err}");
+        }
+        assert_eq!(
+            super::checked(Path::new("/h/ok dir/db")).unwrap(),
+            "/h/ok dir/db"
+        );
+    }
+
+    #[test]
+    fn codex_toml_round_trips_hostile_exe_and_db_paths() {
+        for p in HOSTILE {
+            for (exe, db) in [(*p, "/h/db"), ("/h/footnote", *p)] {
+                let block = super::codex_block("footnote", Path::new(exe), Path::new(db)).unwrap();
+                let lines: Vec<&str> = block.lines().collect();
+                assert_eq!(lines.len(), 4, "an extra line broke out: {block:?}");
+                assert_eq!(lines[1], "[mcp_servers.footnote]");
+                let (command, rest) = decode(lines[2].strip_prefix("command = ").unwrap());
+                assert_eq!((command.as_str(), rest), (exe, ""), "{block}");
+                let args = lines[3].strip_prefix("args = [\"--db\", ").unwrap();
+                let (got_db, rest) = decode(args);
+                assert_eq!((got_db.as_str(), rest), (db, ", \"mcp\"]"), "{block}");
+            }
+        }
+    }
+
+    #[test]
+    fn codex_server_refuses_line_breaks_and_writes_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        for p in REFUSED {
+            let config = t.path().join("config.toml");
+            let err = super::codex_server(&config, "footnote", Path::new(p), false).unwrap_err();
+            assert!(err.to_string().contains("cannot be stored safely"), "{err}");
+            assert!(!config.exists(), "{p:?} reached the config");
+        }
+    }
+
+    #[test]
+    fn codex_server_writes_a_table_that_reads_back_the_db() {
+        let t = tempfile::tempdir().unwrap();
+        let config = t.path().join("config.toml");
+        let db = Path::new("/h/a\"b$c`d;e/db");
+        assert_eq!(
+            super::codex_server(&config, "footnote", db, false).unwrap(),
+            "registered"
+        );
+        let text = std::fs::read_to_string(&config).unwrap();
+        let args = text
+            .lines()
+            .find_map(|l| l.strip_prefix("args = [\"--db\", "))
+            .unwrap();
+        assert_eq!(decode(args).0, "/h/a\"b$c`d;e/db");
+        assert_eq!(
+            super::codex_server(&config, "footnote", db, false).unwrap(),
+            "already registered"
+        );
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn deepseek_yaml_round_trips_hostile_paths() {
+        for p in HOSTILE {
+            let (hooks, exe, db, home) = (
+                Path::new(p),
+                Path::new("/h/footnote"),
+                Path::new(p),
+                Path::new(p),
+            );
+            let block = super::dsh_block(hooks, exe, db, home).unwrap();
+            let value = |key: &str| {
+                let line = block
+                    .lines()
+                    .find(|l| l.trim_start().starts_with(key))
+                    .unwrap();
+                decode(line.trim_start().strip_prefix(key).unwrap()).0
+            };
+            assert_eq!(value("configPath: "), *p, "{block}");
+            assert_eq!(value("command: "), "/h/footnote", "{block}");
+            assert_eq!(value("cwd: "), *p, "{block}");
+            let args = block.lines().find(|l| l.contains("args: [")).unwrap();
+            let (got, rest) = decode(args.split("args: [\"--db\", ").nth(1).unwrap());
+            assert_eq!((got.as_str(), rest), (*p, ", \"mcp\"]"), "{block}");
+            assert_eq!(
+                block.lines().count(),
+                19,
+                "an extra line broke out: {block:?}"
+            );
+        }
+        for p in REFUSED {
+            let err = super::dsh_block(
+                Path::new(p),
+                Path::new("/h/f"),
+                Path::new("/h/db"),
+                Path::new("/h"),
+            );
+            assert!(err.is_err(), "{p:?}");
+            let err = super::dsh_block(
+                Path::new("/h/h"),
+                Path::new("/h/f"),
+                Path::new("/h/db"),
+                Path::new(p),
+            );
+            assert!(err.is_err(), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn shell_word_never_lets_a_path_expand_or_split() {
+        for p in HOSTILE {
+            let mut warnings = Vec::new();
+            let word = super::shell_word(Path::new(p), &mut warnings).unwrap();
+            assert_eq!(sh_word(&word, false).as_deref(), Some(*p), "{word}");
+        }
+        for p in REFUSED {
+            assert!(
+                super::shell_word(Path::new(p), &mut Vec::new()).is_err(),
+                "{p:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sh_quote_escapes_embedded_single_quotes() {
+        assert_eq!(super::sh_quote("a'b"), r"'a'\''b'");
+        assert_eq!(super::sh_quote("plain"), "'plain'");
+    }
+
+    #[test]
+    fn posix_path_export_keeps_path_expandable_and_the_dir_literal() {
+        for p in HOSTILE {
+            let (marker, line) = super::posix_path_line(p);
+            assert!(line.ends_with(" # footnote\n"), "{line:?}");
+            assert_eq!(line.matches('\n').count(), 1, "{line:?}");
+            assert!(line.contains(&marker), "marker must find the line again");
+            let word = line
+                .strip_prefix("export PATH=")
+                .unwrap()
+                .strip_suffix(" # footnote\n")
+                .unwrap();
+            assert_eq!(sh_word(word, true), Some(format!("{p}:<PATH>")), "{line}");
+        }
+    }
+
+    #[test]
+    fn windows_task_command_rejects_what_it_cannot_quote() {
+        let ok = Path::new("C:/Program Files/Footnote/footnote.exe");
+        for bad in [
+            "C:/a\"b/db",
+            "C:/a\nb/db",
+            "C:/a\rb/db",
+            "C:/a\0b/db",
+            "C:/a\" & calc & \"/db",
+        ] {
+            let err = super::windows_task_command(ok, Path::new(bad))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("cannot be stored safely") || err.contains("quote"),
+                "{err}"
+            );
+            assert!(
+                super::windows_task_command(Path::new(bad), Path::new("C:/db")).is_err(),
+                "{bad:?}"
+            );
+        }
+        // `$`, backtick, `;`, `&` and `|` are literal in a CreateProcess command line, which no shell reads.
+        let cmd = super::windows_task_command(ok, Path::new("C:/a$b`c;d&e|f/db")).unwrap();
+        assert_eq!(
+            cmd,
+            "\"C:/Program Files/Footnote/footnote.exe\" --db \"C:/a$b`c;d&e|f/db\" serve --mcp --daemon"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn register_daemon_refuses_a_db_it_cannot_quote_before_running_schtasks() {
+        for bad in ["C:/a\"b/db", "C:/a\nb/db"] {
+            let out = super::register_daemon(Path::new(bad), true);
+            assert!(
+                out["status"].as_str().unwrap().starts_with("error:"),
+                "{out}"
+            );
+            assert!(out.get("command").is_none(), "{out}");
+        }
+    }
+
+    /// Existing installs must not churn: ordinary paths are written exactly as before.
+    #[test]
+    fn ordinary_paths_are_written_byte_for_byte_as_before() {
+        let exe = Path::new("C:/Program Files/Footnote/footnote.exe");
+        let db = Path::new("D:/Projets/Foot note/corpus-1.sqlite");
+        let (exe_s, db_s) = (
+            "C:/Program Files/Footnote/footnote.exe",
+            "D:/Projets/Foot note/corpus-1.sqlite",
+        );
+        assert_eq!(
+            super::codex_block("footnote", exe, db).unwrap(),
+            format!(
+                "\n[mcp_servers.footnote]\ncommand = \"{exe_s}\"\nargs = [\"--db\", \"{db_s}\", \"mcp\"]\n"
+            )
+        );
+        assert_eq!(
+            super::windows_task_command(exe, db).unwrap(),
+            format!("\"{exe_s}\" --db \"{db_s}\" serve --mcp --daemon")
+        );
+        for dir in [
+            "/usr/local/bin",
+            "/home/jo/My Apps/bin",
+            "/opt/foot(note)/bin",
+            "C:/Users/o'brien/bin",
+        ] {
+            assert_eq!(
+                super::posix_path_line(dir),
+                (
+                    dir.to_string(),
+                    format!("export PATH=\"{dir}:$PATH\" # footnote\n")
+                ),
+                "{dir}"
+            );
+        }
+        let mut warnings = Vec::new();
+        assert_eq!(
+            super::shell_word(Path::new("/usr/bin/footnote"), &mut warnings).unwrap(),
+            "/usr/bin/footnote"
+        );
+        assert_eq!(
+            super::shell_word(Path::new("C:/Users/JO~1/footnote.exe"), &mut warnings).unwrap(),
+            "C:/Users/JO~1/footnote.exe"
+        );
+        assert!(warnings.is_empty());
+        assert_eq!(
+            super::shell_word(exe, &mut warnings).unwrap(),
+            format!("\"{exe_s}\"")
+        );
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn ordinary_deepseek_block_is_byte_for_byte_as_before() {
+        let block = super::dsh_block(
+            Path::new("C:/Users/jo/.dsh/footnote-memory-hooks.json"),
+            Path::new("C:/Program Files/Footnote/footnote.exe"),
+            Path::new("D:/state/memory.db"),
+            Path::new("C:/Users/jo"),
+        )
+        .unwrap();
+        let expected = "# Footnote agent memory (footnote install --memory)\n- insert:\n    - id: footnote-memory-hooks\n      name: \"@deepseek-ai/dsh-hooks-claude-code\"\n      config:\n        configPath: \"C:/Users/jo/.dsh/footnote-memory-hooks.json\"\n    - id: footnote-memory-mcp\n      name: \"@deepseek-ai/dsh-mcp-client\"\n      config:\n        transport: stdio\n        serverName: footnote-memory\n        command: \"C:/Program Files/Footnote/footnote.exe\"\n        args: [\"--db\", \"D:/state/memory.db\", \"mcp\"]\n        env: {}\n        cwd: \"C:/Users/jo\"\n        toolCallTimeoutMs: 60000\n        closeTimeoutMs: 5000\n        expandTemplates: false\n        failOnStartupError: false\n";
+        assert_eq!(block, expected);
     }
 }
