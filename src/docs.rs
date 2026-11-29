@@ -884,6 +884,8 @@ fn add_keyword_with_pin(state: &Path, a: &Add, pin_host: bool) -> Result<Value> 
     // Crawl/build beside the final paths and swap at the end, so a failed run (including `--force`) leaves existing data intact.
     let part = db.with_extension("db.part");
     let _ = std::fs::remove_file(&part);
+    // An index an earlier run left at the `.part` name describes another database (#422).
+    let _ = std::fs::remove_dir_all(db.with_extension("db.part.tantivy"));
     // The crawled pages stay beside the database: `docs refresh` re-checks them and re-indexes only what changed.
     let pages = db.with_extension("pages");
     let pages_part = db.with_extension("pages.part");
@@ -1001,6 +1003,8 @@ fn add_keyword_with_pin(state: &Path, a: &Add, pin_host: bool) -> Result<Value> 
         let _ = std::fs::remove_dir_all(&pages_old);
     }
     std::fs::rename(&part, &db)?;
+    // The lexical index was built beside `<db>.part`: it moves too, or the next search would build it inline (#421, #422).
+    let _ = crate::lexical::moved(&part, &db);
     find::register(state, &db)?;
     let mut out = json!({
         "site": site,
@@ -1384,6 +1388,45 @@ mod tests {
         // A library named with its language is not every project's docs in that language.
         assert_eq!(u("polars-python"), (Some("pypi".into()), vec![]));
         assert_eq!(u("duckdb"), (None, vec![]));
+    }
+
+    /// #422: the lexical index built beside `<v>.db.part` is moved with the database, so no search builds it inline, and a
+    /// forced re-build never keeps the previous version's index.
+    #[test]
+    fn a_built_corpus_keeps_its_lexical_index() {
+        let t = tempfile::tempdir().unwrap();
+        let (state, pages) = (t.path().join("state"), t.path().join("pages"));
+        std::fs::create_dir_all(&pages).unwrap();
+        std::fs::write(pages.join("guide.md"), "# Guide\n\nThe alpha widget.\n").unwrap();
+        let mut a = Add {
+            url: None,
+            from: Some(&pages),
+            site: Some("demo"),
+            version: Some("1"),
+            max_pages: 10,
+            models: &[],
+            no_embed: true,
+            force: false,
+        };
+        let v = add_keyword(&state, &a).unwrap();
+        let db = PathBuf::from(v["db"].as_str().unwrap());
+        let index = PathBuf::from(format!("{}.tantivy", db.display()));
+        let orphan = PathBuf::from(format!("{}.part.tantivy", db.display()));
+        assert!(index.join("footnote.json").is_file(), "{v}");
+        assert!(!orphan.exists(), "no index left at the .part name");
+        std::fs::write(index.join("earlier"), b"x").unwrap();
+        a.force = true;
+        add_keyword(&state, &a).unwrap();
+        assert!(!index.join("earlier").exists(), "the earlier index went");
+        let c = crate::app::open(&db, false).unwrap();
+        assert!(
+            footnote_search::lexical::ready_only(|| footnote_search::lexical::top_ids(
+                &c, "alpha", 5
+            ))
+            .unwrap()
+            .is_some_and(|ids| !ids.is_empty()),
+            "the index is current"
+        );
     }
 
     #[test]

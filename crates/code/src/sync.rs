@@ -39,6 +39,12 @@ const CHECK_TTL: Duration = Duration::from_millis(1500);
 const CLEAN_TTL_MS: i64 = 5000;
 /// Paths listed per kind in an answer's `out_of_date`.
 const LIST_PATHS: usize = 5;
+/// Files without stored parser facts that a sync inside a query may still parse (about 10 ms each); with more, the sync goes
+/// to the background (#420).
+const INLINE_PARSE_MAX: usize = 32;
+/// How long a sync waits for another connection holding the facts store: in the background, and inside a query.
+const STORE_BUSY: Duration = Duration::from_secs(5);
+const INLINE_BUSY: Duration = Duration::from_millis(200);
 
 /// Another process holds the database: wait for it, never delete it.
 fn is_busy(e: &anyhow::Error) -> bool {
@@ -291,7 +297,12 @@ impl Store {
     /// Open (or create) the facts store of `db`. It is a cache: one that cannot be opened or read as this build expects
     /// (corrupt, foreign, an older shape) is deleted and made again, so it never stops a build.
     pub fn open(db: &Path, fresh: bool) -> Result<Store> {
-        match Self::open_once(db, fresh) {
+        Self::open_with(db, fresh, STORE_BUSY)
+    }
+
+    /// `open`, waiting at most `busy` for another connection that holds the store.
+    pub fn open_with(db: &Path, fresh: bool, busy: Duration) -> Result<Store> {
+        match Self::open_once(db, fresh, busy) {
             Ok(s) => Ok(s),
             Err(e) if is_busy(&e) => Err(e),
             Err(_) => {
@@ -301,14 +312,14 @@ impl Store {
                     p.push(suffix);
                     let _ = std::fs::remove_file(PathBuf::from(p));
                 }
-                Self::open_once(db, fresh)
+                Self::open_once(db, fresh, busy)
             }
         }
     }
 
-    fn open_once(db: &Path, fresh: bool) -> Result<Store> {
+    fn open_once(db: &Path, fresh: bool, busy: Duration) -> Result<Store> {
         let c = Connection::open(facts_path(db))?;
-        c.busy_timeout(Duration::from_secs(5))?;
+        c.busy_timeout(busy)?;
         c.execute_batch(
             "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;
              CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
@@ -358,6 +369,29 @@ impl Store {
             pending_facts: Vec::new(),
             pending_macros: Vec::new(),
         })
+    }
+
+    /// Whether the store of `db` holds parser facts of this release, read without changing it.
+    pub fn facts_current(db: &Path) -> bool {
+        let read = || -> rusqlite::Result<bool> {
+            let c = Connection::open_with_flags(facts_path(db), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            c.busy_timeout(INLINE_BUSY)?;
+            let v: Option<String> = c
+                .query_row("SELECT value FROM meta WHERE key = 'version'", [], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            Ok(v.as_deref() == Some(FACTS_VERSION))
+        };
+        read().unwrap_or(false)
+    }
+
+    /// Whether parser facts of `path` with content `sha` are stored (under any macro set).
+    pub fn has_facts(&self, path: &str, sha: &str) -> bool {
+        self.c
+            .prepare_cached("SELECT 1 FROM facts WHERE path = ?1 AND sha = ?2 LIMIT 1")
+            .and_then(|mut q| q.exists([path, sha]))
+            .unwrap_or(false)
     }
 
     fn blob(&self, sql: &str, p: &[&str]) -> Option<Vec<u8>> {
@@ -1121,25 +1155,45 @@ pub fn annotate(db: &Path, v: &mut Value) {
 // ---------------------------------------------------------------------------------------------------------------------
 // Sync.
 
-/// The previous graph's sync tables.
+thread_local! {
+    /// Read-only opens of a graph by `open_graph` on this thread, for tests (#420).
+    static GRAPH_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn open_graph(db: &Path) -> rusqlite::Result<Connection> {
+    GRAPH_OPENS.with(|n| n.set(n.get() + 1));
+    Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+}
+
+/// The previous graph's sync tables, and the connection that read them.
 struct Old {
     origin: String,
     precise_at: Option<i64>,
     docs: Vec<(String, DocKind, String, String)>,
-    db: PathBuf,
+    /// Kept for `symbols_in`, so a sync opens the graph once however many files lost their compiler document (#420).
+    /// Closed before the new graph replaces it: Windows renames no file a reader holds.
+    graph: std::cell::RefCell<Option<Connection>>,
 }
 
 impl Old {
     /// Every symbol the old graph defines in `path`: what goes when no stored compiler document says more.
     fn symbols_in(&self, path: &str) -> Vec<String> {
+        let graph = self.graph.borrow();
+        let Some(c) = graph.as_ref() else {
+            return Vec::new();
+        };
         let read = || -> rusqlite::Result<Vec<String>> {
-            let c = Connection::open_with_flags(&self.db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            let mut q = c.prepare(
+            let mut q = c.prepare_cached(
                 "SELECT s.scip FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.path = ?1",
             )?;
             q.query_map([path], |r| r.get(0))?.collect()
         };
         read().unwrap_or_default()
+    }
+
+    /// Let go of the old graph before it is replaced.
+    fn close(&self) {
+        self.graph.borrow_mut().take();
     }
 }
 
@@ -1147,7 +1201,7 @@ fn read_old(db: &Path) -> Result<Option<Old>> {
     if !db.is_file() {
         return Ok(None);
     }
-    let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let c = open_graph(db)?;
     if meta(&c, "sync_version").as_deref() != Some(SYNC_VERSION) || !has_table(&c, "docs") {
         return Ok(None);
     }
@@ -1167,7 +1221,7 @@ fn read_old(db: &Path) -> Result<Option<Old>> {
         origin: crate::origin(&c)?,
         precise_at: meta(&c, "precise_at").and_then(|v| v.parse().ok()),
         docs,
-        db: db.to_path_buf(),
+        graph: std::cell::RefCell::new(Some(c)),
     }))
 }
 
@@ -1297,9 +1351,27 @@ fn sync_locked(root: &Path, db: &Path, inline: bool) -> Result<Value> {
             json!({"root": root, "db": db, "sync": "stamps refreshed", "total_ms": started.elapsed().as_millis()}),
         );
     }
+    // After a release (new parser facts) or a lost store, every file would be parsed again: seconds, not a query's
+    // milliseconds. The background does that (#420), and resets the store: a query writes nothing to it first.
+    if inline && !Store::facts_current(db) {
+        return Ok(needs_full("the parser facts are from another release"));
+    }
+    // Inside a query the store must answer at once: a sync that waits for it is the background's job.
+    let mut store = Store::open_with(db, false, if inline { INLINE_BUSY } else { STORE_BUSY })?;
+    if inline {
+        let unstored = old
+            .docs
+            .iter()
+            .filter(|(p, _, sha, _)| !store.has_facts(p, sha))
+            .count();
+        if unstored > INLINE_PARSE_MAX {
+            return Ok(needs_full(
+                "the parser facts of most files are not stored yet",
+            ));
+        }
+    }
     let snap = Snapshot::take(root);
     let project = crate::project_name(root);
-    let mut store = Store::open(db, false)?;
     let parsed = ts::index_with(root, &project, snap.all.clone(), &mut store)?;
     let ig = ts::load_footnote_ignore(root);
     let mut pdocs = parsed.docs;
@@ -1360,6 +1432,7 @@ fn sync_locked(root: &Path, db: &Path, inline: bool) -> Result<Value> {
             }
             None => {
                 drop(store);
+                old.close();
                 let mut v = crate::build_locked(root, db, crate::Build::Auto)?;
                 v["sync"] = json!("full: too many files changed to patch a compiler graph");
                 return Ok(v);
@@ -1380,6 +1453,7 @@ fn sync_locked(root: &Path, db: &Path, inline: bool) -> Result<Value> {
         let flags = vec![false; pdocs.len()];
         (pdocs, flags, rows)
     };
+    old.close();
     let reparsed = rows.iter().filter(|r| r.kind == DocKind::Reparsed).count();
     let building = crate::unique_temp_path(db, "building")?;
     let mut guard = crate::TempFileGuard::new(building.clone());
@@ -2018,6 +2092,10 @@ pub fn reconcile(
         if !f.updating && (!f.tracked || f.changed() > inline_limit) {
             return Ok(Reconciled::Background);
         }
+        // Only a full build updates a graph without change tracking, and it takes far longer than `wait` (#421).
+        if f.updating && !f.tracked {
+            return Ok(Reconciled::Updating);
+        }
         if !f.updating
             && let Some(v) = try_sync(root, db)?
         {
@@ -2098,6 +2176,35 @@ mod tests {
         assert!(
             st.compiler("src/a.rs", "abc").is_none(),
             "dropped on a new shape"
+        );
+    }
+
+    /// #420 item 3: a sync opens the old graph once, however many files ask for their old symbols.
+    #[test]
+    fn the_old_graph_is_opened_once_per_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("demo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+        for f in ["a.py", "b.py", "c.py"] {
+            std::fs::write(
+                root.join(f),
+                format!("def f_{}():\n    return 1\n", &f[..1]),
+            )
+            .unwrap();
+        }
+        let db = dir.path().join("g.db");
+        crate::index_parser(&root, &db).unwrap();
+        let before = GRAPH_OPENS.with(std::cell::Cell::get);
+        let old = read_old(&db).unwrap().unwrap();
+        for f in ["a.py", "b.py", "c.py", "a.py"] {
+            assert!(!old.symbols_in(f).is_empty(), "{f}");
+        }
+        assert_eq!(GRAPH_OPENS.with(std::cell::Cell::get) - before, 1);
+        old.close();
+        assert!(
+            old.symbols_in("a.py").is_empty(),
+            "closed before the graph is replaced"
         );
     }
 }

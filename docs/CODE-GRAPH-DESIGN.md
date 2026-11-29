@@ -694,6 +694,8 @@ changed (`stale`), and nothing else. The design in section 5 asked for CodeGraph
      with every release): a new release re-reads the facts once but keeps compiler rows. A compiler file whose document is
      missing anyway counts all its old definitions as gone, so the files that use them are re-parsed.
    - The facts store is a cache: one that is corrupt, foreign or of an older shape is deleted and made again.
+   - A sync inside a query never parses the whole project: when more than 32 files have no stored facts (after a release
+     resets them, or a lost store) it answers `NEEDS_FULL` without parsing, and the background sync does the work (#420).
    - Files are read only when they are regular files reached through no link (a link to `/dev/zero` or a FIFO reads as
      deleted) and at most 16 MiB. Temporary files of a killed build older than an hour are swept by the next build or sync.
 4. **Agent edits.** The PostToolUse hook, for edit tools on a tracked source file and for shell commands, starts one detached
@@ -703,13 +705,23 @@ changed (`stale`), and nothing else. The design in section 5 asked for CodeGraph
    answer, the graph's stored size and modification time of every file (and of every folder, for new files) are compared with
    the disk, with a content hash only where they moved or are within three seconds of the stamp (git's "racy" rule). Up to 32
    changed files are synced inside the query; more go to a background sync; a running sync is waited for up to two seconds. A
-   new file counts only when a build would list it (`git ls-files -co --exclude-standard`, or the `.gitignore` files outside
-   git), so generated files never show as added. A clean check is reused for 1.5 s in a process and 5 s across processes
+   new file counts only when a build would list it (`git ls-files -co --exclude-standard`, or outside git the `.ignore` and
+   `.gitignore` files the build's walker reads, above the project too), so generated files never show as added. A clean check is reused for 1.5 s in a process and 5 s across processes
    (`<graph>.fresh`); the edit hook deletes that file, which also ends every process's cached answer. This
    also catches edits made while Footnote was not running. `FOOTNOTE_CODE_AUTOSYNC=0` turns layers 4 and 5 off.
+   The query only ever tries the graph's lock, so a query without autosync never waits for it, and one with autosync
+   returns within the two seconds even while a long build holds it (`a_query_never_waits_long_for_a_held_lock`), and at
+   once when the graph predates change tracking: only a full build can be holding it then.
 6. **Out-of-date answers (#415).** Every answer's `graph` block carries `indexed_at`, and, while anything is still not
    synced (failed, skipped, in progress), `out_of_date` with the counts of edited, added and missing files, up to five paths
    of each, `updating`, and a note telling the agent to read those files directly. The per-answer `stale` list is unchanged.
+
+The minutes-long first queries of #421 came from elsewhere: `footnote code` adds Memory and Library passages that name the
+symbol (`find::related`), and a Library corpus without its derived lexical index built it inside that search, behind a
+blocking per-corpus lock. A docs crawl left every new corpus's index at the `.part` name (#422), so the first code query
+after a 360-corpus crawl built 357 indexes in about three minutes, and a second query waited for them. Since then those
+passages search only indexes that are current and free (`lexical::ready_only`, FTS5 otherwise), and the crawl moves the
+index with its database.
 
 Deviation from section 5: no OS file watcher. The hook covers agent edits within two seconds, and the reconcile covers every
 other edit at the next query for about 9 ms; a watcher would add a dependency and a resident process per project for no

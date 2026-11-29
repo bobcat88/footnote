@@ -862,9 +862,15 @@ pub(crate) fn find_local(query: &str, limit: usize) -> Result<Value> {
 
 /// What Memory and Library hold about a code symbol, added to `footnote code` answers (CODE-GRAPH-DESIGN.md section 12): past
 /// fixes and decisions that name it, and documentation passages about it. Keyword search only: a symbol name is an exact word,
-/// and a lookup must stay fast (no model load).
+/// and a lookup must stay fast (no model load). A corpus whose derived lexical index is missing, behind or being built is
+/// searched with FTS5: a code answer never builds an index nor waits for another process's build (#421).
 #[cfg(feature = "code")]
 pub fn related(name: &str, files: &[String], limit: usize) -> Value {
+    footnote_search::lexical::ready_only(|| related_now(name, files, limit))
+}
+
+#[cfg(feature = "code")]
+fn related_now(name: &str, files: &[String], limit: usize) -> Value {
     if limit == 0 {
         return json!({"memory": [], "library": []});
     }
