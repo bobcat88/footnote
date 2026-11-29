@@ -30,6 +30,7 @@ const getMockDelay = () => {
   return Number.isFinite(raw) && raw > 0 ? Math.min(raw, 15_000) : 0;
 };
 
+const mockUpdateCheck = { value: true };
 const mockLeanState = { rules: null, prose: null };
 let mockPrunedMissing = false;
 const mockSkillState = { rewrite: null, skills: null, synced: false };
@@ -209,6 +210,10 @@ async function execEngine(args) {
   if (mockState) {
     const { fixtures } = await loadFixtures();
     const key = args.join(" ");
+    if (args[0] === "config" && args[2] === "launcher.update_check" && mockState !== "off") {
+      if (args[1] === "set") mockUpdateCheck.value = args[3] === "true";
+      return Promise.resolve({ key: args[2], default: true, value: mockUpdateCheck.value, locked: false, reason: null, source: "default" });
+    }
     const set = fixtures[mockState] ?? fixtures.ok;
     if (args[0] === "corpora" && args[1] === "index" && args[2] && mockState !== "off") {
       const folder = String(args[2]);

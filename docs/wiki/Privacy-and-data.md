@@ -57,14 +57,14 @@ text in every case.
 
 ## Network calls and how to turn them off
 
-Apart from the Launcher's update check, a call happens only when you run its command, when you agreed to it for a
+Apart from the Launcher's automatic update check (on by default, one switch to turn it off), a call happens only when you run its command, when you agreed to it for a
 project, or during a search that finds no good cached match (fetch on miss).
 
 | Call | When | Goes to | How to avoid |
 |---|---|---|---|
 | Model download | `footnote models install` | `huggingface.co`, pinned revisions checked by SHA-256 | Do not run it, or copy a prepared `models/` folder ([model guide](../MODELS.md)). Search then uses keywords only |
 | GPU add-on | `footnote gpu enable` | `gitlab.com` (release file, SHA-256 checked) | Do not run it |
-| Update check | `footnote update --check` or `--download`, and the Launcher on opening and every six hours | `gitlab.com` releases | Do not run it. `footnote options` lists no switch for the Launcher's check |
+| Update check | `footnote update --check` or `--download`, and the Launcher on opening and every six hours | `gitlab.com` releases | `footnote config set launcher.update_check false`, or the switch in the Launcher's Options, stops the automatic check. Otherwise do not run it |
 | Docs crawl | `footnote docs add`, `docs refresh`, `crawl` | The docs site you name (respects `robots.txt`) | `footnote config set library.crawler_enabled false` |
 | Automatic docs | `footnote docs auto <project> --yes`, only after you agree for that project | `crates.io`, `pypi.org`, `registry.npmjs.org` and `pkg.go.dev` to find a library's docs, then the docs site | `library.crawler_enabled false`, or `library.auto_docs false` to stop the offer |
 | Fetch on miss | `footnote find`, and `footnote_recall` with `all: true`, when cached docs have no strong match | Up to 3 pages of an already cached docs site; your query is never sent | `FOOTNOTE_NO_LIVE_FETCH=1`, or `library.crawler_enabled false` |

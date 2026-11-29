@@ -35,7 +35,8 @@ The sidebar groups the screens by task.
 | | **Projects** | See the projects agents worked in; ignore or add one. |
 
 `Ctrl+1` to `Ctrl+9` jump to Overview, Search, Memory, Library, Code, Projects, Models, Activity and Usage, in that order.
-The gear at the foot of the sidebar opens Options: colour palette, the Quick Palette shortcut, the version and help.
+The gear at the foot of the sidebar opens Options: colour palette, the Quick Palette shortcut, the version, automatic
+update checks and help.
 
 ## Quick Palette
 
@@ -47,7 +48,9 @@ in Options, or with `footnote config set launcher.quick_palette_hotkey true`.
 
 The refresh icon at the top of the window checks for a new release (at start and every six hours), downloads and verifies
 it, and installs it when you choose **restart to update**. It sends one request to GitLab's releases and nothing about you.
-See [Install and update](Install-and-update.md).
+To stop the automatic checks, turn off **Check for updates automatically** in Options, or run
+`footnote config set launcher.update_check false`. Clicking the icon still checks. See
+[Install and update](Install-and-update.md).
 
 ## What the launcher can change
 

@@ -272,6 +272,14 @@ pub fn catalogue() -> Vec<OptionSpec> {
             gain: "Press Ctrl+Shift+Space from anywhere on Windows to open Footnote's quick-search and memory capture palette",
             cost: "Registers a global Ctrl+Shift+Space shortcut while Footnote runs in the tray; off by default so it never overrides another app's shortcut",
         },
+        OptionSpec {
+            key: "launcher.update_check",
+            default: json!(true),
+            range: None,
+            choices: None,
+            gain: "The Launcher tells you when a newer Footnote release is out: one request to GitLab's releases at start and every six hours",
+            cost: "One HTTPS request to gitlab.com that sends nothing about you or your data; off means you check by hand with the update button or `footnote update --check`",
+        },
     ]
 }
 
@@ -681,6 +689,25 @@ mod tests {
 
         let off = set(dir.path(), "launcher.quick_palette_hotkey", "false").unwrap();
         assert_eq!(off["value"], false);
+    }
+
+    #[test]
+    fn update_check_defaults_true_and_toggles_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let initial = get(dir.path(), Some("launcher.update_check")).unwrap();
+        assert_eq!(initial["value"], true);
+        assert_eq!(initial["default"], true);
+        assert_eq!(initial["source"], "default");
+
+        let off = set(dir.path(), "launcher.update_check", "false").unwrap();
+        assert_eq!(off["value"], false);
+        let after_off = get(dir.path(), Some("launcher.update_check")).unwrap();
+        assert_eq!(after_off["value"], false);
+        assert_eq!(after_off["source"], "user");
+
+        let on = set(dir.path(), "launcher.update_check", "true").unwrap();
+        assert_eq!(on["value"], true);
+        assert!(set(dir.path(), "launcher.update_check", "maybe").is_err());
     }
 
     #[test]
