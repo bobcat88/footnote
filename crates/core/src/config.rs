@@ -619,31 +619,12 @@ pub fn set_value(state: &Path, product: &str, name: &str, value: Value) -> Resul
         payload.as_bytes(),
         false,
     )?;
-    if let Err(e) = rename_replace(&tmp, &dest) {
+    if let Err(e) = crate::state::rename_replace(&tmp, &dest) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e).with_context(|| format!("write {}", dest.display()));
     }
     invalidate_user_cache(&dest);
     Ok(())
-}
-
-#[cfg(windows)]
-fn rename_replace(tmp: &Path, dest: &Path) -> std::io::Result<()> {
-    for delay_ms in [5u64, 10, 15, 20] {
-        match std::fs::rename(tmp, dest) {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    std::fs::rename(tmp, dest)
-}
-
-#[cfg(not(windows))]
-fn rename_replace(tmp: &Path, dest: &Path) -> std::io::Result<()> {
-    std::fs::rename(tmp, dest)
 }
 
 /// `footnote config get`: one option's effective value, or every option.

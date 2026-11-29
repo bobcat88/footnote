@@ -18,9 +18,23 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+enum Outcome {
+    Running,
+    Done,
+    Failed(String),
+    Cancelled,
+}
+
 pub struct Job {
     path: PathBuf,
-    v: Value,
+    id: String,
+    kind: String,
+    label: String,
+    unit: String,
+    started: u64,
+    done: u64,
+    total: Option<u64>,
+    outcome: Outcome,
     last: Instant,
 }
 
@@ -29,59 +43,78 @@ impl Job {
     pub fn start(state: &Path, kind: &str, label: &str, unit: &str) -> Result<Self> {
         let dir = state.join("jobs");
         crate::state::ensure_private_dir(&dir)?;
+        let started = now_ms();
         let id = format!(
-            "{}-{}-{}",
-            now_ms(),
+            "{started}-{}-{}",
             std::process::id(),
             label.replace(|c: char| !c.is_ascii_alphanumeric(), "-")
         );
-        let mut job = Self {
+        let job = Self {
             path: dir.join(format!("{id}.json")),
-            v: json!({"id": id, "kind": kind, "label": label, "unit": unit, "pid": std::process::id(), "state": "running",
-                "done": 0, "total": null, "started": now_ms(), "updated": now_ms()}),
+            id,
+            kind: kind.to_string(),
+            label: label.to_string(),
+            unit: unit.to_string(),
+            started,
+            done: 0,
+            total: None,
+            outcome: Outcome::Running,
             last: Instant::now(),
         };
-        job.write();
+        let _ = job.write();
         Ok(job)
     }
 
     /// Record progress; written at most four times a second.
     pub fn progress(&mut self, done: u64, total: Option<u64>) {
-        self.v["done"] = json!(done);
-        self.v["total"] = json!(total);
+        self.done = done;
+        self.total = total;
         if self.last.elapsed() >= Duration::from_millis(250) {
             self.last = Instant::now();
-            self.write();
+            let _ = self.write();
         }
     }
 
     pub fn id(&self) -> &str {
-        self.v["id"].as_str().unwrap_or_default()
+        &self.id
     }
 
     pub fn finish<T>(mut self, result: &Result<T>) {
-        match result {
-            Ok(_) => self.v["state"] = json!("done"),
-            Err(e) => {
-                self.v["state"] = json!("failed");
-                self.v["error"] = json!(format!("{e:#}"));
-            }
-        }
-        self.write();
+        self.outcome = match result {
+            Ok(_) => Outcome::Done,
+            Err(e) => Outcome::Failed(format!("{e:#}")),
+        };
+        let _ = self.write();
     }
 
     pub fn cancel(mut self) {
-        self.v["state"] = json!("cancelled");
-        self.write();
+        self.outcome = Outcome::Cancelled;
+        let _ = self.write();
     }
 
-    fn write(&mut self) {
-        self.v["updated"] = json!(now_ms());
-        // Beside, then rename: a reader never sees half a file. Progress is best effort: it never fails the job itself.
-        let tmp = self.path.with_extension("tmp");
-        if std::fs::write(&tmp, self.v.to_string()).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.path);
+    /// The whole record, replaced beside then renamed so a reader never sees half a file; the temporary file never stays
+    /// behind. Callers ignore the error: progress is best effort and never fails the job itself. A lost write is repaired
+    /// by the next one, and after a lost final write `list` reports the job as interrupted once its process has ended.
+    fn write(&self) -> std::io::Result<()> {
+        let (state, error) = match &self.outcome {
+            Outcome::Running => ("running", None),
+            Outcome::Done => ("done", None),
+            Outcome::Failed(e) => ("failed", Some(e)),
+            Outcome::Cancelled => ("cancelled", None),
+        };
+        // The same keys, in the same order, as the launcher, the CLI and older builds read them (`error` last).
+        let mut v = json!({"id": self.id, "kind": self.kind, "label": self.label, "unit": self.unit, "pid": std::process::id(),
+            "state": state, "done": self.done, "total": self.total, "started": self.started, "updated": now_ms()});
+        if let Some(e) = error {
+            v["error"] = json!(e);
         }
+        let tmp = self.path.with_extension("tmp");
+        let written = std::fs::write(&tmp, v.to_string())
+            .and_then(|()| crate::state::rename_replace(&tmp, &self.path));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written
     }
 }
 
@@ -152,7 +185,7 @@ pub fn list(state: &Path) -> Result<Value> {
 }
 
 fn alive(pid: u32) -> bool {
-    // PID 0 on Unix makes `kill -0 0` signal the caller's own process group and succeed.
+    // PID 0 means the caller's own process group to kill(2): never a job's process.
     if pid == 0 {
         return false;
     }
@@ -173,14 +206,16 @@ fn alive(pid: u32) -> bool {
             ok && code == STILL_ACTIVE as u32
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        // Signal 0 checks existence without touching the process.
-        std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+        // Above i32::MAX the pid_t would be negative: a process group, or every process for -1.
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: signal 0 is never delivered; kill(2) only checks that the process exists and may be signalled.
+        let signalled = unsafe { libc::kill(pid, 0) } == 0;
+        // 0: alive; EPERM: alive and another user's; ESRCH: gone.
+        signalled || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
 }
 
@@ -265,5 +300,108 @@ mod tests {
             jobs.iter().all(|j| j["state"] == "interrupted"),
             "jobs with pid 0, missing pid, or out-of-range pid must be marked interrupted: {listed}"
         );
+    }
+
+    #[test]
+    fn alive_follows_kill_semantics() {
+        assert!(alive(std::process::id()));
+        assert!(!alive(0));
+        // Above i32::MAX a Unix pid_t is negative, which kill(2) reads as a process group (or every process).
+        assert!(!alive(1 << 31));
+        assert!(!alive(u32::MAX));
+        let mut child = if cfg!(windows) {
+            std::process::Command::new("cmd")
+                .args(["/C", "exit"])
+                .spawn()
+        } else {
+            std::process::Command::new("true").spawn()
+        }
+        .unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        assert!(!alive(pid), "a child that exited and was waited for");
+        // pid 1 (init, launchd) belongs to root: for any other user kill(1, 0) fails with EPERM, and it is still alive.
+        #[cfg(unix)]
+        assert!(alive(1));
+    }
+
+    fn job_file(state: &Path, id: &str) -> String {
+        std::fs::read_to_string(state.join("jobs").join(format!("{id}.json"))).unwrap()
+    }
+
+    /// A record as the `Value`-backed `Job` wrote it before #327: the start literal, the fields it then changed in place,
+    /// and the file's own `id`, `started` and `updated` (time-dependent).
+    fn old_record(file: &str, kind_label_unit: [&str; 3], changes: &[(&str, Value)]) -> String {
+        let disk: Value = serde_json::from_str(file).unwrap();
+        let [kind, label, unit] = kind_label_unit;
+        let mut v = json!({"id": disk["id"], "kind": kind, "label": label, "unit": unit, "pid": std::process::id(), "state": "running",
+            "done": 0, "total": null, "started": disk["started"], "updated": 0});
+        for (key, value) in changes {
+            v[*key] = value.clone();
+        }
+        v["updated"] = disk["updated"].clone();
+        v.to_string()
+    }
+
+    /// The launcher, the CLI and the tests read these files: same keys, same order, same types, byte for byte.
+    #[test]
+    fn job_files_keep_their_exact_json() {
+        let t = tempfile::tempdir().unwrap();
+        let kind_label_unit = ["models.install", "jina v5/nano.gguf", "bytes"];
+        let [kind, label, unit] = kind_label_unit;
+        let mut job = Job::start(t.path(), kind, label, unit).unwrap();
+        let id = job.id().to_string();
+        let suffix = format!("-{}-jina-v5-nano-gguf", std::process::id());
+        assert!(id.ends_with(&suffix), "{id}");
+        let file = job_file(t.path(), &id);
+        assert_eq!(file, old_record(&file, kind_label_unit, &[]));
+        job.progress(5, Some(9));
+        let failed = Err::<(), _>(anyhow::anyhow!("disk full").context("write model"));
+        job.finish(&failed);
+        let file = job_file(t.path(), &id);
+        let changes = [
+            ("done", json!(5)),
+            ("total", json!(9)),
+            ("state", json!("failed")),
+            ("error", json!("write model: disk full")),
+        ];
+        assert_eq!(file, old_record(&file, kind_label_unit, &changes));
+
+        let kind_label_unit = ["library.index", "corpus", "files"];
+        let [kind, label, unit] = kind_label_unit;
+        let mut job = Job::start(t.path(), kind, label, unit).unwrap();
+        let id = job.id().to_string();
+        job.progress(3, None);
+        job.finish(&Ok(()));
+        let file = job_file(t.path(), &id);
+        let changes = [("done", json!(3)), ("state", json!("done"))];
+        assert_eq!(file, old_record(&file, kind_label_unit, &changes));
+
+        let kind_label_unit = ["docs.embed", "docs.db", "chunks"];
+        let [kind, label, unit] = kind_label_unit;
+        let job = Job::start(t.path(), kind, label, unit).unwrap();
+        let id = job.id().to_string();
+        job.cancel();
+        let file = job_file(t.path(), &id);
+        let changes = [("state", json!("cancelled"))];
+        assert_eq!(file, old_record(&file, kind_label_unit, &changes));
+    }
+
+    #[test]
+    fn a_failed_record_write_leaves_no_temp_file() {
+        let t = tempfile::tempdir().unwrap();
+        let job = Job::start(t.path(), "library.index", "corpus", "files").unwrap();
+        let dir = t.path().join("jobs");
+        let path = dir.join(format!("{}.json", job.id()));
+        // A directory at the record's path: the rename onto it fails on every platform.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(job.write().is_err());
+        job.finish(&Ok(()));
+        let left: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(left, [path]);
     }
 }

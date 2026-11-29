@@ -1151,6 +1151,7 @@ dependencies = [
  "anyhow",
  "constant_time_eq",
  "getrandom 0.4.3",
+ "libc",
  "serde_json",
  "sha2",
  "tempfile",

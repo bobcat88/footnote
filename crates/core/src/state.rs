@@ -425,6 +425,32 @@ fn restrict_to_current_user(path: &Path, is_dir: bool) -> Result<()> {
     Ok(())
 }
 
+/// Rename `tmp` over `dest`. On Windows, a reader that has `dest` open (another process listing it, an antivirus or a
+/// search indexer) makes the replace fail for a moment: retried for about 50 ms.
+#[cfg(windows)]
+pub(crate) fn rename_replace(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    // Not mapped to `PermissionDenied` by std.
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    for delay_ms in [5u64, 10, 15, 20] {
+        match std::fs::rename(tmp, dest) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    || e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    std::fs::rename(tmp, dest)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn rename_replace(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    std::fs::rename(tmp, dest)
+}
+
 /// Write `bytes` to a newly created unique temp file in `dir` (`create_new(true)`, 0600 on Unix).
 /// Cleans up the temp file if writing or syncing fails.
 pub(crate) fn write_unique_temp(
@@ -525,7 +551,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<bool> {
 pub fn random_hex(bytes: usize) -> Result<String> {
     let mut buf = vec![0_u8; bytes];
     getrandom::fill(&mut buf).map_err(|e| anyhow::anyhow!("OS entropy unavailable: {e}"))?;
-    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+    Ok(crate::hex_lower(&buf))
 }
 
 /// The audit MAC key, generated on first use.
@@ -761,6 +787,15 @@ mod append_tests {
 #[cfg(test)]
 mod write_private_tests {
     use super::*;
+
+    #[test]
+    fn random_hex_is_two_lowercase_hex_digits_per_byte() {
+        let hex = random_hex(32).unwrap();
+        assert_eq!(hex.len(), 64);
+        let lower_hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+        assert!(hex.bytes().all(lower_hex), "{hex}");
+        assert_ne!(hex, random_hex(32).unwrap());
+    }
 
     #[test]
     fn write_private_concurrent_writers_never_collide_or_leak_temp_files() {
