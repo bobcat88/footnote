@@ -316,7 +316,7 @@ describe("Refresh (#298)", () => {
     }
   });
 
-  it("client clear keeps a read started before it from writing its older answer back into the cache", async () => {
+  it("keeps a read started before it from writing its older answer back into the cache", async () => {
     const answers = [deferred(), deferred()];
     let calls = 0;
     const client = createFootnoteClient({
@@ -326,9 +326,9 @@ describe("Refresh (#298)", () => {
       exec: () => answers[calls++].promise,
     });
     const before = client.run(["memory-review"]);
-    client.clear();
+    client.invalidate(REFRESH_DOMAINS);
     const after = client.run(["memory-review"]);
-    assert.equal(calls, 2, "the read after clear goes to the engine");
+    assert.equal(calls, 2, "the read after Refresh goes to the engine");
     answers[1].resolve({ revision: 3 });
     assert.deepEqual(await after, { revision: 3 });
     answers[0].resolve({ revision: 2 });

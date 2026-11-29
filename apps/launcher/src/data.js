@@ -128,9 +128,6 @@ export function createFootnoteClient({
     }
   };
 
-  // Invalidates every domain cached or being read. Generations only grow, so a read started before cannot write back.
-  const clear = () => invalidate([...cache.values(), ...inFlight.values()].map((entry) => entry.domain));
-
   const startFetch = (key, domain, args) => {
     const existing = inFlight.get(key);
     const currentGen = genOf(domain);
@@ -193,7 +190,7 @@ export function createFootnoteClient({
     return startFetch(key, spec.domain, args);
   };
 
-  return { run, invalidate, clear, stats, cache, inFlight };
+  return { run, invalidate, stats, cache, inFlight };
 }
 
 async function execEngine(args) {

@@ -1,6 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
-import { footnote, latestOnly, num, openReceipt, openSkillFolder, shortDate } from "./data.js";
+import {
+  REFRESH_DOMAINS,
+  footnote,
+  invalidateCache,
+  latestOnly,
+  num,
+  openReceipt,
+  openSkillFolder,
+  shortDate,
+} from "./data.js";
 import {
   busyState,
   formatProvenance,
@@ -476,6 +485,8 @@ function Pending({ list, option, done, split, reading }) {
       if (!check.send) {
         if (!fresh.error && isLatest()) setDiffs((prev) => storeDiff(prev, listed.current, key, fresh));
         setError(check.note);
+        // The list is read again past the cache: nothing else invalidated `memory-review` (#298).
+        invalidateCache(REFRESH_DOMAINS);
         done();
         return;
       }
