@@ -306,28 +306,34 @@ pub fn restart_workers(state: &Path) -> Result<Value> {
     }))
 }
 
+/// Lower-cased file name of the executable behind an already open process handle (needs
+/// `PROCESS_QUERY_LIMITED_INFORMATION`). Reading it from the handle keeps the answer tied to that process object.
+#[cfg(windows)]
+fn handle_image_name(h: windows_sys::Win32::Foundation::HANDLE) -> Option<String> {
+    use windows_sys::Win32::System::Threading::QueryFullProcessImageNameW;
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    if unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) } == 0 {
+        return None;
+    }
+    let path = String::from_utf16_lossy(&buf[..len as usize]);
+    std::path::Path::new(&path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+}
+
 #[cfg(windows)]
 fn process_image_name(pid: u32) -> Option<String> {
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {
             return None;
         }
-        let mut buf = [0u16; 1024];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
+        let name = handle_image_name(h);
         CloseHandle(h);
-        if !ok {
-            return None;
-        }
-        let path = String::from_utf16_lossy(&buf[..len as usize]);
-        std::path::Path::new(&path)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        name
     }
 }
 
@@ -338,15 +344,19 @@ fn is_footnote_pid(pid: u32) -> bool {
 
 #[cfg(windows)]
 fn stop_footnote_pid(pid: u32) -> bool {
+    stop_pid_if(pid, |name| name == "footnote.exe")
+}
+
+/// Terminate `pid` only if `accept` approves the image name read from the same handle that is then terminated.
+/// One `OpenProcess` pins the process object, so the PID cannot be recycled between the check and the kill (CWE-367, #202).
+#[cfg(windows)]
+fn stop_pid_if(pid: u32, accept: impl FnOnce(&str) -> bool) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
         WaitForSingleObject,
     };
     const SYNCHRONIZE: u32 = 0x0010_0000;
-    if !is_footnote_pid(pid) {
-        return false;
-    }
     unsafe {
         let h = OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
@@ -356,7 +366,8 @@ fn stop_footnote_pid(pid: u32) -> bool {
         if h.is_null() {
             return false;
         }
-        let killed = TerminateProcess(h, 0) != 0;
+        let killed =
+            handle_image_name(h).is_some_and(|n| accept(&n)) && TerminateProcess(h, 0) != 0;
         if killed {
             let _ = WaitForSingleObject(h, 2000);
         }
@@ -704,5 +715,52 @@ mod tests {
         );
         drop(second);
         drop(cloned);
+    }
+
+    #[cfg(windows)]
+    fn spawn_sleeper() -> std::process::Child {
+        std::process::Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn ping")
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn handle_image_name_reads_the_held_handle() {
+        let me = std::env::current_exe().unwrap();
+        let want = me
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        // The current-process pseudo-handle is a valid handle with query rights.
+        let h = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() };
+        assert_eq!(handle_image_name(h).as_deref(), Some(want.as_str()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stop_refuses_a_non_footnote_process_and_leaves_it_running() {
+        let mut child = spawn_sleeper();
+        assert!(!stop_footnote_pid(child.id()));
+        assert!(!stop_pid_if(child.id(), |name| name == "footnote.exe"));
+        assert!(child.try_wait().unwrap().is_none(), "child must survive");
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stop_terminates_only_after_the_held_handle_passes_the_check() {
+        let mut child = spawn_sleeper();
+        let mut seen = None;
+        assert!(stop_pid_if(child.id(), |name| {
+            seen = Some(name.to_string());
+            name == "ping.exe"
+        }));
+        assert_eq!(seen.as_deref(), Some("ping.exe"));
+        assert!(child.try_wait().unwrap().is_some(), "child must be gone");
     }
 }
