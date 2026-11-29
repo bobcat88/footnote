@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub fn status() -> Result<Value> {
     let state = crate::state::state_dir()?;
@@ -109,6 +109,8 @@ const PROBE_CACHE_FILE: &str = "code-indexers-cache.json";
 const PROBE_CACHE_TTL_SECS: u64 = 300;
 /// Bump when the way an indexer is probed changes: older cached answers, `false` ones above all, are probed again (#403).
 const PROBE_VERSION: u64 = 2;
+/// How long one `--version` probe may run. A slower indexer is reported as not responding instead of stalling `status` (#324).
+const PROBE_LIMIT: Duration = Duration::from_secs(3);
 const INDEXER_TOOLS: [(&str, &str); 3] = [
     ("rust_analyzer", "rust-analyzer"),
     ("scip_typescript", "scip-typescript"),
@@ -320,18 +322,79 @@ fn version_command(_launcher: &str, resolved: &Path) -> Option<std::process::Com
     Some(cmd)
 }
 
-fn probe_command(launcher: &str, resolved: &Path) -> bool {
+/// What asking an indexer for its version told us.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Probe {
+    /// It started and answered.
+    Up,
+    /// It is missing, cannot be started, or exited with an error.
+    Down,
+    /// It did not answer within the limit: its state is unknown, so it is never cached as missing.
+    Unresponsive,
+}
+
+impl From<bool> for Probe {
+    fn from(up: bool) -> Self {
+        if up { Self::Up } else { Self::Down }
+    }
+}
+
+impl PartialEq<bool> for Probe {
+    fn eq(&self, other: &bool) -> bool {
+        (*self == Self::Up) == *other
+    }
+}
+
+fn probe_command(launcher: &str, resolved: &Path) -> Probe {
+    probe_command_within(launcher, resolved, PROBE_LIMIT)
+}
+
+/// Run `<indexer> --version` for at most `limit`; past it the process (and its children) are killed.
+fn probe_command_within(launcher: &str, resolved: &Path, limit: Duration) -> Probe {
     let Some(mut cmd) = version_command(launcher, resolved) else {
-        return false;
+        return Probe::Down;
     };
-    cmd.stdout(std::process::Stdio::null())
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    cmd.status().is_ok_and(|s| s.success())
+    let Ok(mut child) = cmd.spawn() else {
+        return Probe::Down;
+    };
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Probe::from(status.success()),
+            Ok(None) if started.elapsed() < limit => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(None) => {
+                kill_tree(&mut child);
+                return Probe::Unresponsive;
+            }
+            Err(_) => return Probe::Down,
+        }
+    }
+}
+
+/// Kill the probe and what it started: the npm launchers are `.cmd` files that start node.
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .creation_flags(0x0800_0000)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn path_cache_key(path_env: &OsStr, pathext_env: Option<&OsStr>) -> String {
@@ -339,16 +402,17 @@ fn path_cache_key(path_env: &OsStr, pathext_env: Option<&OsStr>) -> String {
     format!("{}\0{ext}", path_env.to_string_lossy())
 }
 
-fn probe_indexers_with<F>(
+fn probe_indexers_with<F, R>(
     state: &Path,
     path_env: &OsStr,
     pathext_env: Option<&OsStr>,
     use_mem_cache: bool,
     now_secs: u64,
     probe_fn: F,
-) -> [bool; 3]
+) -> [Probe; 3]
 where
-    F: Fn(&str, &Path) -> bool + Sync,
+    R: Into<Probe> + Send,
+    F: Fn(&str, &Path) -> R + Sync,
 {
     let path_key = path_cache_key(path_env, pathext_env);
     let resolved: [Option<(PathBuf, ProbeFingerprint)>; 3] = std::array::from_fn(|i| {
@@ -374,19 +438,19 @@ where
         entries: HashMap::new(),
     });
 
-    let mut results = [None; 3];
+    let mut results: [Option<Probe>; 3] = [None; 3];
     let mut to_probe: Vec<(usize, &str, &Path)> = Vec::new();
     for (i, (key, _)) in INDEXER_TOOLS.iter().enumerate() {
         match &resolved[i] {
             None => {
-                results[i] = Some(false);
+                results[i] = Some(Probe::Down);
             }
             Some((path, fp)) => {
                 if let Some(hit) = cache.entries.get(*key)
                     && hit.fp == *fp
                     && now_secs.saturating_sub(hit.probed_at) < PROBE_CACHE_TTL_SECS
                 {
-                    results[i] = Some(hit.ok);
+                    results[i] = Some(Probe::from(hit.ok));
                 } else {
                     to_probe.push((i, INDEXER_TOOLS[i].1, path.as_path()));
                 }
@@ -396,22 +460,27 @@ where
 
     let mut dirty = false;
     if !to_probe.is_empty() {
-        let probed: Vec<(usize, bool)> = std::thread::scope(|s| {
+        let probed: Vec<(usize, Probe)> = std::thread::scope(|s| {
             let handles: Vec<_> = to_probe
                 .into_iter()
                 .map(|(i, name, path)| {
                     let pfn = &probe_fn;
-                    s.spawn(move || (i, pfn(name, path)))
+                    s.spawn(move || (i, pfn(name, path).into()))
                 })
                 .collect();
             handles
                 .into_iter()
-                .map(|h| h.join().unwrap_or((usize::MAX, false)))
+                .map(|h| h.join().unwrap_or((usize::MAX, Probe::Down)))
                 .collect()
         });
-        for (i, ok) in probed {
+        for (i, probe) in probed {
             if let Some(Some((_, fp))) = resolved.get(i) {
-                results[i] = Some(ok);
+                results[i] = Some(probe);
+                // An indexer that did not answer in time is unknown, not missing: ask again next time.
+                if probe == Probe::Unresponsive {
+                    continue;
+                }
+                let ok = probe == Probe::Up;
                 cache.entries.insert(
                     INDEXER_TOOLS[i].0.to_string(),
                     CachedProbe {
@@ -441,14 +510,10 @@ where
         write_cache_file(state, &cache);
     }
 
-    [
-        results[0].unwrap_or(false),
-        results[1].unwrap_or(false),
-        results[2].unwrap_or(false),
-    ]
+    results.map(|r| r.unwrap_or(Probe::Down))
 }
 
-fn probe_indexers(state: &Path) -> [bool; 3] {
+fn probe_indexers(state: &Path) -> [Probe; 3] {
     let path_env = std::env::var_os("PATH").unwrap_or_default();
     let pathext_env = std::env::var_os("PATHEXT");
     let now_secs = SystemTime::now()
@@ -475,7 +540,15 @@ fn code(state: &Path) -> Value {
             .filter(|e| e.path().extension().is_some_and(|x| x == "db"))
             .count()
     });
-    let [rust, ts, py] = probe_indexers(state);
+    let probes = probe_indexers(state);
+    let [rust, ts, py] = probes.map(|p| p == Probe::Up);
+    // Indexers that did not answer within PROBE_LIMIT: reported false above, but unknown rather than missing (#324).
+    let not_responding: Vec<&str> = INDEXER_TOOLS
+        .iter()
+        .zip(probes)
+        .filter(|(_, p)| *p == Probe::Unresponsive)
+        .map(|((key, _), _)| *key)
+        .collect();
     json!({
         "built": true,
         "enabled": enabled,
@@ -485,7 +558,8 @@ fn code(state: &Path) -> Value {
             "rust_analyzer": rust,
             "scip_typescript": ts,
             "scip_python": py,
-        }
+        },
+        "indexers_not_responding": not_responding,
     })
 }
 
@@ -780,6 +854,103 @@ mod tests {
         assert_eq!(res, [false, false, true]);
     }
 
+    /// A fake indexer that sleeps far longer than the limit, written as the platform's script type.
+    fn slow_indexer(dir: &Path, base: &str) -> PathBuf {
+        #[cfg(windows)]
+        let body: &[u8] = b"@echo off
+ping -n 60 127.0.0.1 >nul
+";
+        #[cfg(not(windows))]
+        let body: &[u8] = b"#!/bin/sh
+sleep 60
+";
+        create_dummy_exec(dir, base, body)
+    }
+
+    /// A hung indexer cannot stall `status` (#324): the probe returns within its limit and says it did not answer.
+    #[test]
+    fn a_probe_that_outlasts_its_limit_returns_not_responding() {
+        let t = tempfile::tempdir().unwrap();
+        let ra = slow_indexer(t.path(), "rust-analyzer");
+        let started = Instant::now();
+        let probe = probe_command_within("rust-analyzer", &ra, Duration::from_millis(300));
+        assert_eq!(probe, Probe::Unresponsive);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the probe took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A responsive indexer is still reported as before, a failing one as down.
+    #[test]
+    fn a_probe_within_its_limit_reports_up_or_down() {
+        let t = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        let (ok, bad): (&[u8], &[u8]) = (
+            b"@exit /b 0
+",
+            b"@exit /b 1
+",
+        );
+        #[cfg(not(windows))]
+        let (ok, bad): (&[u8], &[u8]) = (
+            b"#!/bin/sh
+exit 0
+",
+            b"#!/bin/sh
+exit 1
+",
+        );
+        let up = create_dummy_exec(t.path(), "rust-analyzer", ok);
+        let down = create_dummy_exec(t.path(), "scip-typescript", bad);
+        let limit = Duration::from_secs(30);
+        assert_eq!(probe_command_within("rust-analyzer", &up, limit), Probe::Up);
+        assert_eq!(
+            probe_command_within("scip-typescript", &down, limit),
+            Probe::Down
+        );
+    }
+
+    /// One hung indexer does not delay the others, and is not cached as missing, so the next status asks it again.
+    #[test]
+    fn a_hung_indexer_is_not_cached_as_missing_and_does_not_delay_the_others() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let bin = t.path().join("bin");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        slow_indexer(&bin, "rust-analyzer");
+        create_dummy_exec(
+            &bin,
+            "scip-typescript",
+            b"@echo off
+",
+        );
+        let path_env: OsString = std::env::join_paths([&bin]).unwrap();
+        let pathext = OsStr::new(".CMD;.EXE");
+        let limit = Duration::from_millis(300);
+        let started = Instant::now();
+        let res = probe_indexers_with(&state, &path_env, Some(pathext), false, 1_000, |name, p| {
+            if name == "rust-analyzer" {
+                probe_command_within(name, p, limit)
+            } else {
+                Probe::Up
+            }
+        });
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(res, [Probe::Unresponsive, Probe::Up, Probe::Down]);
+
+        // Inside the TTL the answered indexer is served from the cache, the unanswered one is probed again.
+        let calls = AtomicUsize::new(0);
+        let again = probe_indexers_with(&state, &path_env, Some(pathext), false, 1_010, |_, _| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Probe::Up
+        });
+        assert_eq!(again, [Probe::Up, Probe::Up, Probe::Down]);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
     #[test]
     fn code_status_preserves_json_schema() {
         let t = tempfile::tempdir().unwrap();
@@ -792,6 +963,7 @@ mod tests {
             assert!(v["indexers"]["rust_analyzer"].is_boolean());
             assert!(v["indexers"]["scip_typescript"].is_boolean());
             assert!(v["indexers"]["scip_python"].is_boolean());
+            assert!(v["indexers_not_responding"].is_array());
         } else {
             assert_eq!(v["built"], false);
         }
