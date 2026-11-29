@@ -2049,11 +2049,14 @@ fn execute(cli: Cli) -> Result<Value> {
                 }
                 Some(CorporaAction::Prune { dry_run, missing }) => {
                     let state = crate::state::state_dir()?;
-                    if *missing {
-                        crate::find::corpora_prune_missing(&state, *dry_run)
+                    let mut out = if *missing {
+                        crate::find::corpora_prune_missing(&state, *dry_run)?
                     } else {
-                        crate::find::corpora_prune(&state, *dry_run)
-                    }
+                        crate::find::corpora_prune(&state, *dry_run)?
+                    };
+                    // The disk an interrupted build left behind (#286), freed whichever list prune ran.
+                    out["orphan_indexes"] = crate::find::sweep_orphan_indexes(&state, *dry_run);
+                    Ok(out)
                 }
             };
         }

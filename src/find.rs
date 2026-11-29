@@ -259,6 +259,38 @@ pub fn corpora_prune_missing(state: &Path, dry_run: bool) -> Result<Value> {
     )
 }
 
+/// How long a keyword-index folder at a `.part` name must have been left alone before the sweep takes it: a build that still
+/// runs keeps its `.part` file and its lock, this covers the moments around one.
+const ORPHAN_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Remove the keyword-index folders interrupted builds left at a `.part` name (`<db>.part.tantivy` with no `<db>.part`,
+/// #285, #286) in the corpora folder, the docs cache and each of its sites. `{"count", "bytes_freed"}`; on a dry run
+/// `bytes_to_free`. Best effort: a folder that cannot go stays for the next sweep.
+pub fn sweep_orphan_indexes(state: &Path, dry_run: bool) -> Value {
+    sweep_orphans_older_than(state, ORPHAN_AGE, dry_run)
+}
+
+fn sweep_orphans_older_than(state: &Path, min_age: std::time::Duration, dry_run: bool) -> Value {
+    let docs = state.join("docs");
+    let mut dirs: Vec<PathBuf> = resolve_corpora_dir_readonly(state)
+        .map(|c| c.dir)
+        .into_iter()
+        .collect();
+    dirs.extend(
+        std::fs::read_dir(&docs)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|site| site.path()),
+    );
+    dirs.push(docs);
+    let (count, bytes) = dirs.iter().fold((0, 0), |(n, b), d| {
+        let (dn, db) = footnote_search::lexical::sweep_orphans(d, min_age, dry_run);
+        (n + dn, b + db)
+    });
+    json!({"count": count, if dry_run { "bytes_to_free" } else { "bytes_freed" }: bytes})
+}
+
 fn is_transient_corpus_path(path: &Path) -> bool {
     if path.starts_with(std::env::temp_dir()) {
         return true;
@@ -688,6 +720,10 @@ pub fn corpora_index_with(
     };
     let indexed = (|| -> Result<(Value, String)> {
         let mut c = crate::app::open(&target, true)?;
+        if !existing_db {
+            // Before its index exists, so a leftover index never reads as this database's (#286).
+            crate::lexical::assign_identity(&c)?;
+        }
         let report = footnote_library::index_with(
             &mut c,
             &canonical,
@@ -722,9 +758,8 @@ pub fn corpora_index_with(
         }
     };
     if !existing_db {
-        std::fs::rename(&target, &db)?;
-        // The keyword index was built beside the `.part` name: it moves too, or the corpus reads as unindexed (#425).
-        let _ = crate::lexical::moved(&target, &db);
+        // The keyword index was built beside the `.part` name and moves with it, or the corpus reads as unindexed (#425, #286).
+        crate::lexical::swap_in(&target, &db)?;
     }
 
     roots.insert(folder_key, filename);
@@ -1558,6 +1593,41 @@ mod tests {
         assert!(!super::may_rescue(24, 20, 20));
         assert!(super::may_rescue(24, 4, 5), "fewer hits than asked for");
         assert!(super::may_rescue(24, 0, 5));
+    }
+
+    /// #286: the sweep covers the corpora folder and every docs site, frees only orphans, and reports the bytes.
+    #[test]
+    fn the_orphan_index_sweep_covers_corpora_and_docs() {
+        let t = tempfile::tempdir().unwrap();
+        let orphan = |dir: std::path::PathBuf, name: &str| {
+            let d = dir.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("x"), [0u8; 10]).unwrap();
+            d
+        };
+        let (corpora_dir, site) = (t.path().join("corpora"), t.path().join("docs").join("acme"));
+        let a = orphan(corpora_dir.clone(), ".h.db.4242.part.tantivy");
+        let b = orphan(site.clone(), "1.0.db.part.tantivy");
+        let running = orphan(site.clone(), "2.0.db.part.tantivy");
+        std::fs::write(site.join("2.0.db.part"), b"").unwrap();
+        let zero = std::time::Duration::ZERO;
+        let dry = super::sweep_orphans_older_than(t.path(), zero, true);
+        assert_eq!(
+            (dry["count"].as_u64(), dry["bytes_to_free"].as_u64()),
+            (Some(2), Some(20))
+        );
+        assert!(a.exists() && b.exists(), "a dry run removes nothing");
+        assert_eq!(
+            super::sweep_orphan_indexes(t.path(), false)["count"],
+            0,
+            "too new for the real sweep"
+        );
+        let freed = super::sweep_orphans_older_than(t.path(), zero, false);
+        assert_eq!(
+            (freed["count"].as_u64(), freed["bytes_freed"].as_u64()),
+            (Some(2), Some(20))
+        );
+        assert!(!a.exists() && !b.exists() && running.exists());
     }
 
     #[test]

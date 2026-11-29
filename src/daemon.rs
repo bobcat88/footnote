@@ -197,6 +197,11 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
             eprintln!("footnote: the state folder may be readable by others: {e:#}");
         }
         let _ = std::fs::write(state.join("daemon.pid"), std::process::id().to_string());
+        // Free what interrupted builds left (#286), off the startup path: the folders of hundreds of corpora are read.
+        let sweep_state = state.clone();
+        std::thread::spawn(move || {
+            crate::find::sweep_orphan_indexes(&sweep_state, false);
+        });
     }
     // Idle exit, when started on demand (the memory hook): leave once no session has been open for `idle`, so nothing
     // stays resident that nobody uses. Agents' MCP sessions stay open, so the daemon lives as long as one of them does.

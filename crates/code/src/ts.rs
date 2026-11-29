@@ -118,7 +118,7 @@ const SKIP: &[&str] = &[
     "obj",
     "coverage",
 ];
-const MAX_FILE: u64 = 1 << 20;
+pub(crate) const MAX_FILE: u64 = 1 << 20;
 const MAX_FILES: usize = 20_000;
 
 /// One definition: its name, kind (`function` or `type`), the file, the name's range and the whole item's range.

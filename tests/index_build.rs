@@ -232,4 +232,39 @@ fn listings_report_the_index_and_reindex_builds_it() {
         t.path().join("other.db").to_str().unwrap(),
     ]);
     assert!(msg.contains("not a registered corpus"), "{msg}");
+
+    // A re-fetch swaps in a database with its own index: the new content is searchable through the index, which reads built (#286).
+    fs::write(
+        notes.join("a.md"),
+        "# Pool
+Connections are recycled.
+",
+    )
+    .unwrap();
+    run(&[
+        "docs",
+        "add",
+        "--from",
+        from,
+        "--site",
+        "acme",
+        "--version",
+        "1.0",
+        "--force",
+        "--no-embed",
+    ]);
+    assert_eq!(
+        index_of(),
+        "built",
+        "the re-fetched database's index moved with it"
+    );
+    assert!(!tantivy(&db, ".part.tantivy").exists());
+
+    // `corpora prune` frees orphaned `.part` indexes once they are old enough: a fresh one (a build may be starting) stays.
+    let orphan = tantivy(&db, ".part.tantivy");
+    fs::create_dir_all(&orphan).unwrap();
+    fs::write(orphan.join("x"), b"0123456789").unwrap();
+    let pruned = run(&["corpora", "prune", "--dry-run"]);
+    assert_eq!(pruned["orphan_indexes"]["count"], 0, "{pruned}");
+    assert!(orphan.exists());
 }
