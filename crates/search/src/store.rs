@@ -152,11 +152,12 @@ fn protect_temporary_storage(c: &Connection) -> Result<()> {
 
 #[cfg(feature = "encryption")]
 fn sqlcipher_raw_key(key: &[u8; 32]) -> zeroize::Zeroizing<String> {
-    use std::fmt::Write;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut raw = zeroize::Zeroizing::new(String::with_capacity(67));
     raw.push_str("x'");
     for byte in key {
-        write!(&mut raw, "{byte:02x}").expect("writing to a String cannot fail");
+        raw.push(char::from(HEX[usize::from(byte >> 4)]));
+        raw.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
     raw.push('\'');
     raw
@@ -766,6 +767,22 @@ pub fn backup(c: &Connection, output: &Path) -> Result<Value> {
 #[cfg(test)]
 mod chunk_tests {
     use super::*;
+
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn sqlcipher_raw_key_format_is_pinned() {
+        let mut key = [0u8; 32];
+        for (i, b) in key.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+        }
+        key[0] = 0x00;
+        key[31] = 0xff;
+        let raw = sqlcipher_raw_key(&key);
+        assert_eq!(
+            raw.as_str(),
+            "x'0030557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c61ff'"
+        );
+    }
 
     #[test]
     fn search_paths_drop_the_windows_verbatim_prefix() {
