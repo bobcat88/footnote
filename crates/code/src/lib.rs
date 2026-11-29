@@ -1054,11 +1054,16 @@ fn precise_at(
     Ok((ix.name, scip::read(&bytes)?))
 }
 
-/// The bytes of a SCIP index, read whole into memory, so refused over `max`: from its size first (a huge file is never
-/// read), then by stopping the read past `max` (a file whose size says nothing, a FIFO or `/dev/zero`, cannot get by).
+/// The bytes of a SCIP index, read whole into memory, so refused over `max`. Only a regular file is opened (a FIFO would
+/// block the open, `/dev/zero` never ends), a huge one is refused from its size without a read, and the read stops past
+/// `max` should the file grow in between.
 fn read_index(path: &Path, max: u64) -> Result<Vec<u8>> {
     use std::io::Read as _;
-    let size = std::fs::metadata(path)?.len();
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        bail!("an index must be a regular file");
+    }
+    let size = meta.len();
     if size > max {
         bail!("an index of {size} bytes, over the {max} byte limit");
     }
@@ -4011,11 +4016,12 @@ diff --git a/src/foo.rs b/src/foo.rs
         }
     }
 
-    /// A file over `safe_read_source`'s cap, sparse (never written), and the hash of its bytes.
+    /// A text file one byte over `safe_read_source`'s cap, and its hash: valid UTF-8 with no NUL, so only the size check
+    /// can refuse it.
     fn oversized(path: &Path) -> String {
-        let len = MAX_SOURCE_FILE_BYTES + 1;
-        std::fs::File::create(path).unwrap().set_len(len).unwrap();
-        footnote_core::hash(&vec![0; len as usize])
+        let text = "a".repeat(MAX_SOURCE_FILE_BYTES as usize + 1);
+        std::fs::write(path, &text).unwrap();
+        footnote_core::hash(text.as_bytes())
     }
 
     #[test]
@@ -4145,9 +4151,31 @@ diff --git a/src/foo.rs b/src/foo.rs
             .set_len(deep::MAX_INDEX_BYTES + 1)
             .unwrap();
         assert!(read_index(&big, deep::MAX_INDEX_BYTES).is_err());
-        // A file whose size says nothing (here endless) is still cut at the limit.
+        // Not a regular file, endless: refused before it is opened.
         #[cfg(unix)]
         assert!(read_index(Path::new("/dev/zero"), 8).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_index_refuses_a_fifo_without_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("index.scip");
+        if !std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            eprintln!("skipped: mkfifo is not available");
+            return;
+        }
+        // Opening a FIFO nobody writes to blocks: the answer must come without opening it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_index(&path, 8).is_err());
+        });
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(true));
     }
 
     #[test]
