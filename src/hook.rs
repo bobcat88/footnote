@@ -1860,11 +1860,40 @@ fn same_path_ci(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// True when `path` is one of the temp `roots` or lies below one (#264). Below a broad root, a filesystem root (`TMPDIR=/`)
-/// or one of the `homes` (Windows falls back to `%USERPROFILE%` when TMP and TEMP are unset), only the root and its direct
-/// children count, as before; below any other root, every depth does. A path with `..` is under none:
-/// `std::path::absolute` keeps `..` on Unix, so the lexical ancestors of `/tmp/../srv/app` include `/tmp`.
-fn is_under_temp_root(path: &Path, roots: &[PathBuf], homes: &[PathBuf]) -> bool {
+/// A temp folder in one of its forms, and whether only the folder and its direct children are scratch (`shallow`).
+#[derive(Debug, PartialEq)]
+struct TempRoot {
+    path: PathBuf,
+    shallow: bool,
+}
+
+/// The temp folders `raw`, each in its raw and resolved forms. A folder is shallow when one of its forms is a filesystem
+/// root (`TMPDIR=/`) or one of the `homes` or a parent of one (Windows falls back to `%USERPROFILE%` when TMP and TEMP are
+/// unset): as before #264, only its direct children are scratch then, not every folder of the disk or of the user. Every
+/// other temp folder holds scratch at any depth (#264).
+fn temp_roots(raw: impl IntoIterator<Item = PathBuf>, homes: &[PathBuf]) -> Vec<TempRoot> {
+    let broad = |root: &Path| {
+        root.parent().is_none()
+            || homes.iter().any(|home| {
+                home.ancestors()
+                    .any(|ancestor| same_path_ci(ancestor, root))
+            })
+    };
+    raw.into_iter()
+        .flat_map(|raw| {
+            let forms = with_resolved_forms([raw]);
+            let shallow = forms.iter().any(|form| broad(form));
+            forms
+                .into_iter()
+                .map(move |path| TempRoot { path, shallow })
+        })
+        .collect()
+}
+
+/// True when `path` is one of the temp `roots` or lies below one: at any depth, or as a direct child of a shallow root. A
+/// path with `..` is under none: `std::path::absolute` keeps `..` on Unix, so the lexical ancestors of `/tmp/../srv/app`
+/// include `/tmp`.
+fn is_under_temp_root(path: &Path, roots: &[TempRoot]) -> bool {
     if path
         .components()
         .any(|c| c == std::path::Component::ParentDir)
@@ -1872,14 +1901,14 @@ fn is_under_temp_root(path: &Path, roots: &[PathBuf], homes: &[PathBuf]) -> bool
         return false;
     }
     roots.iter().any(|root| {
-        if root.parent().is_none() || homes.iter().any(|home| same_path_ci(root, home)) {
-            same_path_ci(path, root)
+        if root.shallow {
+            same_path_ci(path, &root.path)
                 || path
                     .parent()
-                    .is_some_and(|parent| same_path_ci(parent, root))
+                    .is_some_and(|parent| same_path_ci(parent, &root.path))
         } else {
             path.ancestors()
-                .any(|ancestor| same_path_ci(ancestor, root))
+                .any(|ancestor| same_path_ci(ancestor, &root.path))
         }
     })
 }
@@ -1898,27 +1927,61 @@ fn with_resolved_forms(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf>
     forms
 }
 
+/// The user's home folders: `USERPROFILE` (Windows; WSL may forward it) and `HOME`.
+fn home_folders() -> Vec<PathBuf> {
+    ["USERPROFILE", "HOME"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// The system's temp folders, `temp_dir`, `/tmp`, `/var/tmp` and `C:\Windows\Temp`, judged against the `homes`.
+fn system_temp_roots_with(temp_dir: PathBuf, homes: Vec<PathBuf>) -> Vec<TempRoot> {
+    temp_roots(
+        [
+            strip_verbatim(temp_dir),
+            PathBuf::from("/tmp"),
+            PathBuf::from("/var/tmp"),
+            PathBuf::from(r"C:\Windows\Temp"),
+        ],
+        &with_resolved_forms(homes),
+    )
+}
+
+/// This process's temp folders, resolved once: every non-git `project_of` (each tool hook) asks.
+fn system_temp_roots() -> &'static [TempRoot] {
+    static ROOTS: std::sync::OnceLock<Vec<TempRoot>> = std::sync::OnceLock::new();
+    ROOTS.get_or_init(|| system_temp_roots_with(std::env::temp_dir(), home_folders()))
+}
+
+/// `path` as given (made absolute) and resolved.
+fn path_forms(path: &Path) -> [PathBuf; 2] {
+    [
+        strip_verbatim(std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())),
+        normalized_scratch_path(path),
+    ]
+}
+
+/// True when `path`, as given or resolved, is itself one of the system's temp folders.
+pub(crate) fn is_temp_root(path: &Path) -> bool {
+    let forms = path_forms(path);
+    system_temp_roots()
+        .iter()
+        .any(|root| forms.iter().any(|form| same_path_ci(form, &root.path)))
+}
+
 /// True when a non-git `cwd` is an ephemeral scratch/temp folder that must not mint a permanent scope (#221): a temp
 /// root or a folder below one (#264), or a folder named like scratch.
 fn is_ephemeral_scratch_path(path: &Path) -> bool {
-    let temp_roots = with_resolved_forms([
-        strip_verbatim(std::env::temp_dir()),
-        PathBuf::from("/tmp"),
-        PathBuf::from("/var/tmp"),
-        PathBuf::from(r"C:\Windows\Temp"),
-    ]);
-    // With no home folder known, only filesystem roots keep the shallow rule.
-    let homes = with_resolved_forms(crate::install::home());
-    is_scratch_among(path, &temp_roots, &homes)
+    is_scratch_among(path, system_temp_roots())
 }
 
-/// `is_ephemeral_scratch_path` with the given temp roots and home folders (see `is_under_temp_root`).
-fn is_scratch_among(path: &Path, temp_roots: &[PathBuf], homes: &[PathBuf]) -> bool {
-    let raw_abs = strip_verbatim(std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
-    let norm = normalized_scratch_path(path);
-
-    for candidate in [&raw_abs, &norm] {
-        if is_under_temp_root(candidate, temp_roots, homes) {
+/// `is_ephemeral_scratch_path` with the given temp roots.
+fn is_scratch_among(path: &Path, temp_roots: &[TempRoot]) -> bool {
+    for candidate in &path_forms(path) {
+        if is_under_temp_root(candidate, temp_roots) {
             return true;
         }
         let comps: Vec<String> = candidate
@@ -12866,6 +12929,11 @@ mod tests {
         // Non-existent ephemeral path (AskGit fallback when canonicalize fails) also resolves to "global".
         let missing_scratch = t.path().join("home/.t3/scratch/2026-11-27-uncreated");
         assert_eq!(project_of(&missing_scratch.to_string_lossy()), "global");
+        // The folder names decide these alone, as they would outside every temp folder.
+        for path in [&t3_scratch, &dated_nongit, &missing_scratch] {
+            assert!(is_scratch_among(path, &[]), "{}", path.display());
+        }
+        assert!(is_scratch_among(Path::new("/x/tmp-run"), &[]));
 
         // 2. Real git repository inside a dated directory keeps its repository scope.
         let dated_repo = t.path().join("repos/2026-11-26-real-app");
@@ -12932,10 +13000,15 @@ mod tests {
             roots.extend(["/tmp", "/var/tmp"].map(PathBuf::from));
         }
         for root in roots {
-            let t = tempfile::Builder::new()
-                .prefix("fn264-")
-                .tempdir_in(&root)
-                .unwrap();
+            let Ok(t) = tempfile::Builder::new().prefix("fn264-").tempdir_in(&root) else {
+                assert_ne!(
+                    root,
+                    std::env::temp_dir(),
+                    "the temp folder must be writable"
+                );
+                eprintln!("{} is not a writable folder: skipped", root.display());
+                continue;
+            };
             for nested in ["work", "agent-run/work"] {
                 let dir = t.path().join(nested);
                 fs::create_dir_all(&dir).unwrap();
@@ -12953,47 +13026,84 @@ mod tests {
             assert_eq!(project_of(&repo.join("src").to_string_lossy()), "real-app");
         }
 
+        // A plain folder outside every temp folder keeps its own name.
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        assert_eq!(
+            project_of_repo(&src.to_string_lossy(), &Repo::Absent),
+            "src"
+        );
+
         // Lookalike names are no temp roots, and a `..` path's lexical ancestors are not its own.
-        let roots = ["/tmp", "/var/tmp"].map(PathBuf::from);
+        let roots = temp_roots(["/tmp", "/var/tmp"].map(PathBuf::from), &[]);
         for path in ["/tmp/agent-run/work", "/var/tmp/agent-run/sub/work"] {
-            assert!(is_under_temp_root(Path::new(path), &roots, &[]), "{path}");
+            assert!(is_under_temp_root(Path::new(path), &roots), "{path}");
         }
         for path in [
             "/tmpfoo/agent-run/work",
             "/var/tmp-old/agent-run/work",
             "/tmp/../srv/agent-run/work",
         ] {
-            assert!(!is_under_temp_root(Path::new(path), &roots, &[]), "{path}");
+            assert!(!is_under_temp_root(Path::new(path), &roots), "{path}");
         }
     }
 
-    /// A broad temp root, a filesystem root (`TMPDIR=/`) or the home folder (Windows falls back to `%USERPROFILE%` when
-    /// TMP and TEMP are unset), keeps the rule from before #264: only the root and its direct children are scratch.
+    /// A broad temp root keeps the rule from before #264, only the root and its direct children are scratch: a filesystem
+    /// root (`TMPDIR=/`), the home folder (Windows falls back to `%USERPROFILE%` when TMP and TEMP are unset) or a parent
+    /// of it (`TMPDIR=/home`). A temp folder inside the home folder is scratch at every depth.
     #[test]
     fn a_filesystem_root_or_home_as_temp_folder_keeps_only_its_direct_children_as_scratch() {
-        let roots = ["/", "/home/me"].map(PathBuf::from);
         let homes = [PathBuf::from("/home/me")];
-        for path in ["/", "/srv", "/home/me", "/home/me/notes"] {
-            assert!(
-                is_under_temp_root(Path::new(path), &roots, &homes),
-                "{path}"
-            );
+        let roots = temp_roots(
+            ["/", "/home", "/home/me", "/home/me/tmp"].map(PathBuf::from),
+            &homes,
+        );
+        for path in [
+            "/",
+            "/srv",
+            "/home/me",
+            "/home/me/notes",
+            "/home/me/tmp/a/b",
+        ] {
+            assert!(is_under_temp_root(Path::new(path), &roots), "{path}");
         }
         for path in ["/srv/agent-run", "/home/me/notes/work"] {
-            assert!(
-                !is_under_temp_root(Path::new(path), &roots, &homes),
-                "{path}"
-            );
+            assert!(!is_under_temp_root(Path::new(path), &roots), "{path}");
         }
-        // The same folder, when it is not the home folder, is scratch at every depth.
-        assert!(is_under_temp_root(
-            Path::new("/home/me/notes/work"),
-            &roots[1..],
-            &[]
-        ));
+        // The same folders, when they hold no home folder, are scratch at every depth.
+        let deep = temp_roots(["/home", "/home/me"].map(PathBuf::from), &[]);
+        assert!(is_under_temp_root(Path::new("/home/me/notes/work"), &deep));
     }
 
-    /// A temp root or a `cwd` named through a link (macOS `/tmp` is `/private/tmp`) matches in either form.
+    /// The process's temp folders are the ones `system_temp_roots_with` builds from `std::env::temp_dir()` and the home
+    /// folders, read from both `USERPROFILE` and `HOME`.
+    #[test]
+    fn the_system_temp_folders_are_judged_against_every_home_folder() {
+        let homes = home_folders();
+        for var in ["USERPROFILE", "HOME"] {
+            if let Some(home) = std::env::var_os(var).filter(|home| !home.is_empty()) {
+                assert!(homes.contains(&PathBuf::from(home)), "{var}");
+            }
+        }
+        assert_eq!(
+            system_temp_roots(),
+            system_temp_roots_with(std::env::temp_dir(), homes).as_slice()
+        );
+        let home = PathBuf::from("/srv/fn264-home");
+        let roots = system_temp_roots_with(home.clone(), vec![home.clone()]);
+        assert!(
+            roots.iter().any(|root| root.path == home && root.shallow),
+            "{roots:?}"
+        );
+        assert!(
+            roots
+                .iter()
+                .any(|root| root.path == Path::new("/var/tmp") && !root.shallow),
+            "{roots:?}"
+        );
+    }
+
+    /// A temp root or a `cwd` named through a link (macOS `/tmp` is `/private/tmp`) matches in either form, and every
+    /// form of a root is shallow when one of them is.
     #[cfg(unix)]
     #[test]
     fn a_temp_root_or_cwd_named_through_a_link_matches_in_either_form() {
@@ -13003,22 +13113,26 @@ mod tests {
         fs::create_dir_all(real.join("session/work")).unwrap();
         std::os::unix::fs::symlink(&real, &alias).unwrap();
         let work = real.join("session/work");
-        assert!(!is_scratch_among(&work, &[], &[]), "no name rule decides");
-        assert!(!is_under_temp_root(
-            &work,
-            std::slice::from_ref(&alias),
-            &[]
-        ));
+        assert!(!is_scratch_among(&work, &[]), "no name rule decides");
+        let raw_alias = [TempRoot {
+            path: alias.clone(),
+            shallow: false,
+        }];
+        assert!(!is_under_temp_root(&work, &raw_alias));
         // The root through its link and the `cwd` by its real path, then the reverse.
         for (root, base) in [(&alias, &real), (&real, &alias)] {
             let cwd = base.join("session/work");
             assert!(
-                is_scratch_among(&cwd, &with_resolved_forms([root.clone()]), &[]),
+                is_scratch_among(&cwd, &temp_roots([root.clone()], &[])),
                 "{} under {}",
                 cwd.display(),
                 root.display()
             );
         }
+        // A home folder known by its real path keeps the root shallow when the root is named through the link.
+        let roots = temp_roots([alias.clone()], std::slice::from_ref(&real));
+        assert!(roots.iter().all(|root| root.shallow), "{roots:?}");
+        assert!(!is_scratch_among(&alias.join("session/work"), &roots));
     }
 
     #[test]

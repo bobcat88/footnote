@@ -146,7 +146,8 @@ fn ignored(state: &Path) -> std::collections::BTreeSet<String> {
 /// `footnote projects add <folder>`: list a folder before any agent session starts there (the launcher's Add project). It
 /// gets the name and top folder a session there would record: the git remote's name, else the folder's, at the repository's
 /// top. Adding an ignored project stops ignoring it. A folder that resolves to `global` (a temporary or scratch folder, #264)
-/// is refused: sessions there record nothing, and every such folder would overwrite one `global` entry.
+/// is refused, as the hook never records it: every such folder would overwrite one `global` entry. (A folder or remote
+/// named `personal` or `global` is `repo:<name>`, so no folder resolves to `personal`.)
 pub fn add(state: &Path, folder: &str) -> Result<Value> {
     let dir = Path::new(folder);
     anyhow::ensure!(dir.is_dir(), "{folder} is not a folder");
@@ -158,11 +159,17 @@ pub fn add(state: &Path, folder: &str) -> Result<Value> {
     };
     let name = crate::hook::project_of(&root);
     anyhow::ensure!(!name.is_empty(), "{folder} has no name to list it under");
-    anyhow::ensure!(
-        name != "global",
-        "{folder} resolves to the shared `global` scope, as temporary and scratch folders do: run `git init` there or \
-         choose another folder"
-    );
+    if name == "global" {
+        // A repository in a temp folder itself would make every scratch folder below it one project.
+        anyhow::ensure!(
+            !crate::hook::is_temp_root(Path::new(&root)),
+            "{folder} is a temporary folder: choose a folder outside it"
+        );
+        anyhow::bail!(
+            "{folder} is a temporary or scratch folder: choose a folder outside the temporary folder, or make it a git \
+             repository"
+        );
+    }
     if ignored(state).contains(&name) {
         ignore(state, &name, false)?;
     }
@@ -794,19 +801,23 @@ mod tests {
         );
     }
 
+    /// Creates `dir` as a git repository: a plain folder under the temp folder is scratch and refused (#264).
+    fn git_init(dir: &std::path::Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "{init:?}");
+    }
+
     #[test]
     fn a_folder_added_by_hand_is_listed_under_its_name_and_unignored() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
         let folder = dir.path().join("Shop-API");
-        std::fs::create_dir_all(&folder).unwrap();
-        // A repository: a plain folder under the temp folder is scratch and refused (#264).
-        let init = std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&folder)
-            .output()
-            .unwrap();
-        assert!(init.status.success(), "{init:?}");
+        git_init(&folder);
         let folder = folder.to_string_lossy().into_owned();
         super::ignore(&state, "shop-api", true).unwrap();
         let added = super::add(&state, &folder).unwrap();
@@ -817,18 +828,28 @@ mod tests {
         assert!(super::add(&state, &dir.path().join("missing").to_string_lossy()).is_err());
     }
 
-    /// Plain folders under the temp folder resolve to `global` (#264): adding one is refused with a way out, instead of
-    /// each such folder overwriting the same `global` entry.
+    /// Folders that resolve to `global` (temporary or scratch, #264) are refused with a way out, instead of each one
+    /// overwriting the same entry. A temp folder itself gets no advice to make it a repository.
     #[test]
     fn temporary_folders_are_refused_and_never_listed_as_global() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
+        let refusal = |folder: &std::path::Path| {
+            super::add(&state, &folder.to_string_lossy())
+                .unwrap_err()
+                .to_string()
+        };
         for name in ["alpha", "beta"] {
             let folder = dir.path().join("session").join(name);
             std::fs::create_dir_all(&folder).unwrap();
-            let err = super::add(&state, &folder.to_string_lossy()).unwrap_err();
-            assert!(err.to_string().contains("run `git init` there"), "{err:#}");
+            let err = refusal(&folder);
+            assert!(err.contains("or make it a git repository"), "{err}");
         }
+        let err = refusal(&std::env::temp_dir());
+        assert!(
+            err.contains("is a temporary folder") && !err.contains("git"),
+            "{err}"
+        );
         assert!(!state.join("projects").join("global.json").exists());
         assert_eq!(
             super::list(&state, true).unwrap()["projects"],
@@ -836,17 +857,35 @@ mod tests {
         );
     }
 
-    /// A plain folder outside any repository and temp folder is listed under its own name, at its own path. Tests cannot
-    /// create such a folder, so `/usr` stands in: nothing is written there.
-    #[cfg(unix)]
+    /// A plain folder outside any repository and temp folder is listed under its own name, at its path with `/`
+    /// separators. Tests cannot create such a folder, so a system folder stands in (`/usr`, else `%SystemRoot%`): nothing
+    /// is written there.
     #[test]
     fn a_plain_folder_outside_the_temp_folder_is_listed_under_its_name() {
+        let folder = [
+            Some(std::path::PathBuf::from("/usr")),
+            std::env::var_os("SystemRoot").map(Into::into),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|folder| folder.is_dir())
+        .expect("a system folder");
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
-        let added = super::add(&state, "/usr").unwrap();
-        assert_eq!(added["name"], "usr", "{added}");
-        assert_eq!(added["path"], "/usr", "{added}");
-        assert!(state.join("projects").join("usr.json").is_file());
+        let added = super::add(&state, &folder.to_string_lossy()).unwrap();
+        let name = folder.file_name().unwrap().to_string_lossy().to_lowercase();
+        assert_eq!(added["name"], name, "{added}");
+        assert_eq!(
+            added["path"],
+            folder.to_string_lossy().replace('\\', "/"),
+            "{added}"
+        );
+        assert!(
+            state
+                .join("projects")
+                .join(format!("{name}.json"))
+                .is_file()
+        );
     }
 
     #[test]

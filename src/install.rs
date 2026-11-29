@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 const SERVER: &str = "footnote";
 
-pub(crate) fn home() -> Result<PathBuf> {
+fn home() -> Result<PathBuf> {
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from)
