@@ -3,12 +3,14 @@
     python tools/provision_embeddings.py                  provision every recipe below
     python tools/provision_embeddings.py bekko-a8m gte-small
 
-Each artifact is pinned to a Hugging Face commit. Recipes with `sha256` are verified against the pinned hashes (the same ones the
-benchmark lock holds: bench/models.lock.json) and refused on a mismatch; the manifest written beside the files is what the Rust core
-and the embedding helper check before every use.
+Each artifact is pinned to a Hugging Face commit and a SHA-256 (the same pins as the engine's recipes in src/models.rs, checked by
+scripts/test_provision_embeddings.py). A recipe without a pin for every file is refused, and a download that does not match its
+pin is removed before it reaches its final name; the manifest written beside the files is what the Rust core and the embedding
+helper check before every use.
 """
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 import urllib.request
@@ -34,33 +36,53 @@ CANDIDATES = {
     "e5-small": {
         "repo": "Xenova/multilingual-e5-small", "revision": "761b726dd34fb83930e26aab4e9ac3899aa1fa78",
         "onnx": "onnx/model_quantized.onnx", "query_prefix": "query: ", "passage_prefix": "passage: ", "max_length": 512,
-        "pad_token": "<pad>", "quantization": "onnx-dynamic-int8", "sha256": {},
+        "pad_token": "<pad>", "quantization": "onnx-dynamic-int8",
+        "sha256": {"model.onnx": "f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193",
+                   "tokenizer.json": "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39"},
     },
     "minilm": {
         "repo": "Xenova/paraphrase-multilingual-MiniLM-L12-v2", "revision": "2c4055b12046f11709e9df2c122e59ffbdc2f900",
         "onnx": "onnx/model_quantized.onnx", "query_prefix": "", "passage_prefix": "", "max_length": 128, "pad_token": "<pad>",
-        "quantization": "onnx-dynamic-int8", "sha256": {},
+        "quantization": "onnx-dynamic-int8",
+        "sha256": {"model.onnx": "66fc00f5f29afcaff34092e1bdd20008ca3918265a82fb9695a551e510cc4ebc",
+                   "tokenizer.json": "b60b6b43406a48bf3638526314f3d232d97058bc93472ff2de930d43686fa441"},
     },
 }
+SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        while block := f.read(1 << 20):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def provision(name):
     r = CANDIDATES[name]
+    files = [("tokenizer.json", "tokenizer.json"), (r["onnx"], "model.onnx")]
+    # Fail closed: a recipe without a pin for every file is refused before anything is fetched.
+    pins = {local: r["sha256"].get(local) or "" for _, local in files}
+    for local, pinned in pins.items():
+        if not SHA256_HEX.fullmatch(pinned):
+            raise SystemExit(f"{name}/{local}: no pinned sha256 in the recipe; refusing an unverified download")
     destination = ROOT / "artifacts/models" / name
     destination.mkdir(parents=True, exist_ok=True)
     artifacts = {}
-    for remote, local in [("tokenizer.json", "tokenizer.json"), (r["onnx"], "model.onnx")]:
+    for remote, local in files:
         path = destination / local
         url = f"https://huggingface.co/{r['repo']}/resolve/{r['revision']}/{remote}"
-        if not path.exists():
-            partial = path.with_suffix(".partial")
-            urllib.request.urlretrieve(url, partial)
-            partial.replace(path)
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        pinned = r["sha256"].get(local)
-        if pinned and digest != pinned:
-            path.unlink()
-            raise SystemExit(f"{name}/{local}: sha256 {digest} does not match the pinned {pinned}; file removed")
+        # A download is checked at its .partial name, so an unverified file never sits at the final path.
+        candidate = path if path.exists() else path.with_suffix(".partial")
+        if candidate != path:
+            urllib.request.urlretrieve(url, candidate)
+        digest = sha256_file(candidate)
+        if digest != pins[local]:
+            candidate.unlink()
+            raise SystemExit(f"{name}/{local}: sha256 {digest} does not match the pinned {pins[local]}; file removed")
+        if candidate != path:
+            candidate.replace(path)
         artifacts[local] = {"sha256": digest, "bytes": path.stat().st_size, "url": url}
     manifest = {"repository": r["repo"], "revision": r["revision"], "files": artifacts, "pooling": "attention-mask-mean-l2",
                 "query_prefix": r["query_prefix"], "passage_prefix": r["passage_prefix"], "max_length": r["max_length"],
