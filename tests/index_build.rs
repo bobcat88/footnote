@@ -86,8 +86,8 @@ fn listings_report_the_index_and_reindex_builds_it() {
     for out in [&a, &b] {
         assert!(out.status.success(), "{out:?}");
         let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-        let state = &v["built"][0]["index"];
-        assert!(state == "built" || state == "building", "{v}");
+        // The second waits for the first's lock, then finds the index built.
+        assert_eq!(v["built"][0]["index"], "built", "{v}");
         assert_eq!(v["built"][0]["site"], "acme", "{v}");
     }
     assert_eq!(index_of(), "built");
@@ -100,6 +100,41 @@ fn listings_report_the_index_and_reindex_builds_it() {
     assert_eq!(again["built"][0]["was"], "built", "{again}");
     let msg = fails(&["docs", "reindex", "acme", "--version", "9.9"]);
     assert!(msg.contains("not in the docs cache"), "{msg}");
+
+    // Every version gets its own result: one that cannot be built does not stop the next.
+    run(&[
+        "docs",
+        "add",
+        "--from",
+        from,
+        "--site",
+        "acme",
+        "--version",
+        "2.0",
+        "--no-embed",
+    ]);
+    fs::remove_dir_all(tantivy(&db, ".tantivy")).unwrap();
+    fs::write(tantivy(&db, ".tantivy"), b"not a folder").unwrap();
+    let both = run(&["docs", "reindex", "acme"]);
+    let rows = both["built"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{both}");
+    let by = |v: &str| rows.iter().find(|r| r["version"] == v).unwrap().clone();
+    assert!(by("1.0")["error"].is_string(), "{both}");
+    assert_eq!(by("2.0")["index"], "built", "{both}");
+    let msg = fails(&["docs", "reindex", "acme", "--version", "1.0"]);
+    assert!(msg.contains("acme@1.0"), "{msg}");
+    fs::remove_file(tantivy(&db, ".tantivy")).unwrap();
+    assert_eq!(
+        run(&["docs", "reindex", "acme", "--version", "1.0"])["built"][0]["index"],
+        "built"
+    );
+
+    // A doc site's database is refused by `corpora reindex`, with the command that builds it.
+    let msg = fails(&["corpora", "reindex", db.to_str().unwrap()]);
+    assert!(
+        msg.contains("footnote docs reindex acme --version 1.0"),
+        "{msg}"
+    );
 
     // A folder corpus: its new index moved off the `.part` name, so it reads as built; `corpora reindex` rebuilds it.
     let folder = t.path().join("handbook");

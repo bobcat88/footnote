@@ -160,6 +160,7 @@ main > .scroll-wrap { flex: 1; }
 .trash.armed, .trash.armed:hover:not(:disabled) { color: #fff; background: var(--bad); border-color: var(--bad); animation: shake 380ms var(--ease); }
 .trash.armed .lid { rotate: 28deg; translate: 0 -2.5px; }
 .trash.busy { color: var(--bad); }
+.trash:disabled:not(.busy) { opacity: 0.4; cursor: default; }
 .trash.busy svg { animation: drop 700ms var(--ease) infinite; }
 /* Build index (#425): the Trash's footprint and quiet look; the arrow turns once on hover and spins while it builds. */
 .row-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 4px; }
@@ -167,17 +168,17 @@ main > .scroll-wrap { flex: 1; }
   color: var(--dim); border: 1px solid transparent;
   transition: color 200ms var(--ease), background-color 200ms var(--ease), border-color 200ms var(--ease), opacity 200ms var(--ease); }
 .idx-btn .spin { transform-origin: 12px 12px; transition: rotate 420ms var(--spring); }
-.idx-btn:hover:not(:disabled), .idx-btn:focus-visible { color: var(--acc); background: color-mix(in srgb, var(--acc) 12%, transparent); }
-.idx-btn:hover:not(:disabled) .spin, .idx-btn:focus-visible .spin { rotate: 120deg; }
-.idx-btn:active:not(:disabled) { scale: 0.94; }
-.idx-btn:disabled { opacity: 0.4; cursor: default; }
-.idx-btn.busy, .idx-btn.busy:disabled { color: var(--acc); opacity: 1; }
+.idx-btn:hover:not([aria-disabled="true"]), .idx-btn:focus-visible:not([aria-disabled="true"]) { color: var(--acc); background: color-mix(in srgb, var(--acc) 12%, transparent); }
+.idx-btn:hover:not([aria-disabled="true"]) .spin, .idx-btn:focus-visible:not([aria-disabled="true"]) .spin { rotate: 120deg; }
+.idx-btn:active:not([aria-disabled="true"]) { scale: 0.94; }
+.idx-btn[aria-disabled="true"] { opacity: 0.4; cursor: default; }
+.idx-btn.busy, .idx-btn.busy[aria-disabled="true"] { color: var(--acc); opacity: 1; }
 .idx-btn.busy .spin { animation: idx-spin 900ms linear infinite; }
 @keyframes idx-spin { to { rotate: 360deg; } }
 .state-dot.busy { color: var(--acc); }
 @media (prefers-reduced-motion: reduce) {
   .idx-btn .spin { transition: none; }
-  .idx-btn:hover:not(:disabled) .spin, .idx-btn:focus-visible .spin { rotate: none; }
+  .idx-btn .spin, .idx-btn:hover .spin, .idx-btn:focus-visible .spin { rotate: none; }
   .idx-btn.busy .spin { animation: none; }
 }
 @keyframes shake { 20% { rotate: -9deg; } 45% { rotate: 7deg; } 70% { rotate: -4deg; } 100% { rotate: 0deg; } }

@@ -767,7 +767,7 @@ pub fn corpora_index_with(
     }))
 }
 
-/// Build one corpus's keyword index now; `building` without waiting when another build holds it (#425).
+/// Build one corpus's keyword index now (#425), after any build or search holding it.
 pub(crate) fn build_index(db: &Path) -> Result<Value> {
     let c = crate::app::open(db, false)?;
     let started = std::time::Instant::now();
@@ -777,12 +777,11 @@ pub(crate) fn build_index(db: &Path) -> Result<Value> {
         "{} has no keyword index on disk (encrypted)",
         db.display()
     );
-    if before == Some(footnote_search::lexical::IndexState::Building) {
-        return Ok(json!({"db": db, "index": "building"}));
-    }
+    // An explicit build waits for whoever holds the lock (a build, or a search opening the index for an instant), then
+    // builds or extends what is still missing.
     let built_seq = footnote_search::lexical::sync(&c)?;
-    let after = footnote_search::lexical::index_state(&c)?
-        .map(footnote_search::lexical::IndexState::as_str);
+    // `sync` returned under the lock with the index current; probing again could meet the next holder (another build).
+    let after = built_seq.map(|_| footnote_search::lexical::IndexState::Built.as_str());
     Ok(json!({
         "db": db,
         "index": after,
@@ -795,7 +794,7 @@ pub(crate) fn build_index(db: &Path) -> Result<Value> {
 /// The keyword index of a registered folder corpus (#425), read without building it. Doc sites are left out (`docs list`
 /// reports theirs, and probing every cached site here would slow this list down), and so are encrypted personal stores.
 fn folder_index(state: &Path, db: &Path) -> Option<&'static str> {
-    if db.starts_with(state.join("docs")) || crate::app::personal_dir(db).is_some() {
+    if doc_site(state, db).is_some() || crate::app::personal_dir(db).is_some() {
         return None;
     }
     let c = footnote_search::store::open(db, false).ok()?;
@@ -803,6 +802,18 @@ fn folder_index(state: &Path, db: &Path) -> Option<&'static str> {
         .ok()
         .flatten()
         .map(footnote_search::lexical::IndexState::as_str)
+}
+
+/// `(site, version)` when `db` is a cached doc site, `<state>/docs/<site>/<version>.db`.
+fn doc_site(state: &Path, db: &Path) -> Option<(String, String)> {
+    let site_dir = db.parent()?;
+    same_path(site_dir.parent()?, &state.join("docs")).then(|| {
+        let name = |p: Option<&std::ffi::OsStr>| {
+            p.map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        (name(site_dir.file_name()), name(db.file_stem()))
+    })
 }
 
 /// Whether `corpora index` is writing the folder corpus `db`: its job is labelled with the folder slug, and the database
@@ -836,6 +847,12 @@ pub fn corpora_reindex(state: &Path, db: &Path) -> Result<Value> {
                 wanted.display()
             )
         })?;
+    if let Some((site, version)) = doc_site(state, &db) {
+        anyhow::bail!(
+            "{} is a cached doc site: use `footnote docs reindex {site} --version {version}`",
+            db.display()
+        );
+    }
     ensure!(db.is_file(), "{} does not exist", db.display());
     ensure!(
         crate::app::personal_dir(&db).is_none(),

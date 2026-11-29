@@ -1327,23 +1327,34 @@ pub fn reindex(state: &Path, site: &str, version: Option<&str>) -> Result<Value>
             None => bail!("{site_safe} is not in the docs cache (see `footnote docs list`)"),
         }
     }
-    ensure!(
-        !crawling(state, &site_safe),
-        "{site_safe} is being crawled; build its search index when the crawl ends"
-    );
+    // One result per version: a version that fails, or whose site starts crawling meanwhile, does not stop the others.
     let mut out = Vec::new();
+    let mut errors = Vec::new();
     for (version, db) in dbs {
-        // An index an interrupted crawl left at the `.part` name describes no database (#421, #422). A crawl that starts
-        // now creates `<db>.part` before it builds an index there.
-        if !db.with_extension("db.part").exists() {
-            let orphan = db.with_extension("db.part.tantivy");
-            let _ = std::fs::remove_dir_all(&orphan);
-            let _ = std::fs::remove_file(db.with_extension("db.part.tantivy.lock"));
-        }
-        out.push(find::build_index(&db).with_context(|| format!("{site_safe}@{version}"))?);
-        let last = out.len() - 1;
-        out[last]["site"] = json!(site_safe);
-        out[last]["version"] = json!(version);
+        let built = (|| {
+            ensure!(
+                !crawling(state, &site_safe),
+                "{site_safe} is being crawled; build its search index when the crawl ends"
+            );
+            // An index an interrupted crawl left at the `.part` name describes no database (#421, #422): removed under
+            // its lock, never while a crawl holds or has rebuilt it.
+            crate::lexical::remove_orphan(&db.with_extension("db.part"))?;
+            find::build_index(&db)
+        })();
+        let mut row = match built {
+            Ok(row) => row,
+            Err(e) => {
+                errors.push(format!("{site_safe}@{version}: {e:#}"));
+                json!({"db": db, "error": format!("{e:#}")})
+            }
+        };
+        row["site"] = json!(site_safe);
+        row["version"] = json!(version);
+        out.push(row);
+    }
+    // Nothing built: an error, so a caller asking for one version sees why.
+    if errors.len() == out.len() {
+        bail!("{}", errors.join("; "));
     }
     Ok(json!({"built": out}))
 }

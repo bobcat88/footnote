@@ -458,6 +458,33 @@ fn try_acquire_dir_lock(dir: &Path) -> Result<Option<DirLock>> {
     }
 }
 
+/// Remove the index an interrupted build left beside `part_db` (a `<db>.part` that no longer exists, #421, #425), under
+/// its lock: an index another process holds (a crawl building or moving it) is kept, and so is one whose `<db>.part` is
+/// back once the lock is held. The lock file goes only while this process holds it. Returns whether anything was removed.
+pub fn remove_orphan(part_db: &Path) -> Result<bool> {
+    let dir = PathBuf::from(format!("{}.tantivy", part_db.display()));
+    let lock_path = lock_path_of(&dir);
+    footnote_core::no_links(&dir)?;
+    footnote_core::no_links(&lock_path)?;
+    if fs::symlink_metadata(&dir).is_err() && fs::symlink_metadata(&lock_path).is_err() {
+        return Ok(false);
+    }
+    let Some(lock) = try_acquire_dir_lock(&dir)? else {
+        return Ok(false);
+    };
+    if fs::symlink_metadata(part_db).is_ok() {
+        return Ok(false);
+    }
+    evict_cached(&dir, &None);
+    if fs::symlink_metadata(&dir).is_ok() {
+        fs::remove_dir_all(&dir)
+            .with_context(|| format!("remove the orphan lexical index {}", dir.display()))?;
+    }
+    let _ = fs::remove_file(&lock_path);
+    drop(lock);
+    Ok(true)
+}
+
 /// Move the derived index of the database `from` to the database `to`, after `from` was renamed to `to` (a corpus built
 /// as `<db>.part`, #422). The index `to` had (an earlier version's) goes first: it describes another database. Best
 /// effort: an index left behind only means the next search builds one.
@@ -1091,6 +1118,7 @@ fn is_building(dir: &Path) -> bool {
         return true;
     }
     // A shared lock for an instant: it fails only while a holder has the exclusive one. A missing lock file: nobody built.
+    // The caller checked the lock path is no link.
     let Ok(file) = fs::File::open(lock_path_of(dir)) else {
         return false;
     };
@@ -1117,6 +1145,7 @@ pub fn index_state(c: &Connection) -> Result<Option<IndexState>> {
         Ok(())
     };
     leaf(&dir)?;
+    leaf(&lock_path_of(&dir))?;
     if is_building(&dir) {
         return Ok(Some(IndexState::Building));
     }
@@ -1508,6 +1537,53 @@ mod tests {
         assert_eq!(index_state(&c).unwrap(), Some(IndexState::Built));
         let mem = Connection::open_in_memory().unwrap();
         assert_eq!(index_state(&mem).unwrap(), None, "in-memory: no index");
+    }
+    /// #425: an orphan index at the `.part` name goes only under its lock, and only while `<db>.part` is gone.
+    #[test]
+    fn orphans_are_removed_only_under_their_lock() {
+        let t = tempfile::tempdir().unwrap();
+        let part = t.path().join("k.db.part");
+        let dir = t.path().join("k.db.part.tantivy");
+        let lock = lock_path_of(&dir);
+        assert!(!remove_orphan(&part).unwrap(), "nothing there");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("seg"), b"x").unwrap();
+        fs::write(&part, b"").unwrap();
+        assert!(
+            !remove_orphan(&part).unwrap(),
+            "a live `<db>.part` keeps its index"
+        );
+        assert!(dir.exists());
+        fs::remove_file(&part).unwrap();
+        // Another process holds the lock (a crawl moving its index): kept, lock file untouched.
+        let (held, release) = (
+            std::sync::mpsc::channel::<()>(),
+            std::sync::mpsc::channel::<()>(),
+        );
+        let lock_for_holder = lock.clone();
+        let holder = std::thread::spawn(move || {
+            let f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(lock_for_holder)
+                .unwrap();
+            f.lock().unwrap();
+            held.0.send(()).unwrap();
+            release.1.recv().unwrap();
+        });
+        held.1.recv().unwrap();
+        assert!(!remove_orphan(&part).unwrap(), "a held index is kept");
+        assert!(dir.exists() && lock.exists());
+        release.0.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(remove_orphan(&part).unwrap());
+        assert!(!dir.exists() && !lock.exists(), "index and lock file gone");
+        // A lock file left alone is cleared too.
+        fs::write(&lock, b"").unwrap();
+        assert!(remove_orphan(&part).unwrap());
+        assert!(!lock.exists());
     }
     /// #422: a corpus built as `<db>.part` keeps its index after the rename, and an earlier version's index goes.
     #[test]

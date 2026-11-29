@@ -142,8 +142,12 @@ export function Switch({ checked, onChange, label, labelledBy, disabled, innerRe
 
 /** A small trash button: the first click arms it (lid lifts, it takes the danger colour), the second does it. It disarms
  * itself after a few seconds or when focus leaves. */
-export function Trash({ onConfirm, busy, what = "this", size = 28 }) {
+/** `disabled`: off without the busy look (another action holds the row, such as a search index build). */
+export function Trash({ onConfirm, busy, disabled = false, what = "this", size = 28 }) {
   const [armed, setArmed] = useState(false);
+  useEffect(() => {
+    if (disabled) setArmed(false);
+  }, [disabled]);
   useEffect(() => {
     if (!armed) return;
     const t = setTimeout(() => setArmed(false), 4000);
@@ -152,7 +156,7 @@ export function Trash({ onConfirm, busy, what = "this", size = 28 }) {
   const label = busy ? `Removing ${what}` : armed ? `Click again to remove ${what}` : `Remove ${what}`;
   return (
     <Tip tip={busy ? "Removing…" : armed ? "Click again to confirm" : `Remove ${what}`}>
-      <button type="button" className={`trash${armed ? " armed" : ""}${busy ? " busy" : ""}`} aria-label={label} disabled={busy}
+      <button type="button" className={`trash${armed ? " armed" : ""}${busy ? " busy" : ""}`} aria-label={label} disabled={busy || disabled}
         style={{ "--sz": `${size}px` }} onBlur={() => setArmed(false)}
         onClick={(e) => {
           e.stopPropagation();
