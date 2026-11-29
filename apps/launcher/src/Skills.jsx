@@ -10,6 +10,7 @@ import {
   resolveSelectedKey,
   shouldUseSplitLayout,
   skillsPrereqState,
+  suggestionSwitchProps,
 } from "./skills.js";
 import { Switch, Tip, Verdict, toast } from "./ui.jsx";
 
@@ -219,12 +220,7 @@ function SuggestionsCard({ skillsOpt, prereq, done }) {
           </span>
         ) : (
           <span className="toggle">
-            <Switch
-              on={on}
-              busy={busy || syncing}
-              label="Prompt skill suggestions"
-              onChange={toggle}
-            />
+            <Switch {...suggestionSwitchProps({ on, busy, syncing, request: toggle })} />
             <span className="toggle-state" aria-hidden="true">{on ? "On" : "Off"}</span>
           </span>
         )}

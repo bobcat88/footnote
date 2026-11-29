@@ -13,6 +13,7 @@ import {
   shortSession,
   shouldUseSplitLayout,
   skillsPrereqState,
+  suggestionSwitchProps,
 } from "./skills.js";
 import { fixtures } from "./fixtures.js";
 
@@ -247,4 +248,30 @@ test("skillsPrereqState flags missing suggestions or themes only when rewrite is
   assert.equal(lockedOff.needsSetup, true);
   assert.equal(lockedOff.skillsLocked, true);
   assert.match(lockedOff.message, /company/i);
+});
+
+test("suggestions switch uses the props Switch reads (#207)", () => {
+  const asked = [];
+  const request = (next) => asked.push(next);
+  const props = suggestionSwitchProps({ on: true, busy: false, syncing: false, request });
+  assert.equal(props.checked, true);
+  assert.equal(props.disabled, false);
+  assert.equal(props.label, "Prompt skill suggestions");
+  // Switch's click handler is onChange(!checked): turning suggestions off must ask for false.
+  props.onChange(!props.checked);
+  assert.deepEqual(asked, [false]);
+  assert.equal(suggestionSwitchProps({ on: true, busy: true, syncing: false, request }).disabled, true);
+  assert.equal(suggestionSwitchProps({ on: false, busy: false, syncing: true, request }).disabled, true);
+  assert.equal(suggestionSwitchProps({ on: false, busy: false, syncing: false, request }).checked, false);
+});
+
+test("every <Switch> in the launcher uses checked/disabled, never on/busy (#207)", async () => {
+  const { readdirSync, readFileSync } = await import("node:fs");
+  const dir = new URL(".", import.meta.url);
+  for (const f of readdirSync(dir).filter((n) => n.endsWith(".jsx"))) {
+    const src = readFileSync(new URL(f, dir), "utf8");
+    for (const m of src.matchAll(/<Switch\b[\s\S]*?\/>/g)) {
+      assert.doesNotMatch(m[0], /\s(on|busy)=/, `${f}: ${m[0].slice(0, 60)}`);
+    }
+  }
 });
