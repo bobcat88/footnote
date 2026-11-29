@@ -169,6 +169,18 @@ fn posix_path_entry(dir: &str) -> Result<()> {
     Ok(())
 }
 
+/// Refuse a folder the Windows user `PATH` would split into two entries: `;` separates them and cannot be escaped, so
+/// the folder would never land on `PATH` (#323).
+#[cfg(any(windows, test))]
+fn windows_path_entry(dir: &str) -> Result<()> {
+    if dir.contains(';') {
+        bail!(
+            "refusing the folder {dir:?} for PATH: it contains ';', which separates PATH entries, so Windows would split it in two; move Footnote to a folder without one"
+        );
+    }
+    Ok(())
+}
+
 /// The Task Scheduler `/tr` command line: the daemon, quoted for the Windows command-line rules. A Windows path cannot
 /// hold a `"`, so one is refused instead of escaped; no shell reads this line, so `$`, `;`, `&` and `|` are literal.
 #[cfg(any(windows, test))]
@@ -1120,6 +1132,7 @@ pub fn add_to_path(dry_run: bool) -> Result<Value> {
     #[cfg(windows)]
     {
         let dir_str = dir.to_string_lossy().to_string();
+        windows_path_entry(&dir_str)?;
         let powershell =
             footnote_core::windows_system_executable("WindowsPowerShell/v1.0/powershell.exe")?;
         let current = std::process::Command::new(&powershell)
@@ -2583,6 +2596,24 @@ mod escaping_tests {
             .chain(&["/usr/local/bin", "/home/jo/My Apps/bin"])
         {
             assert!(super::posix_path_entry(p).is_ok(), "{p}");
+        }
+    }
+
+    #[test]
+    fn windows_path_refuses_a_folder_the_user_path_would_split() {
+        for p in [r"C:\a;b\bin", r"C:\a;\bin", r";C:\bin", "C:\\a;"] {
+            let err = super::windows_path_entry(p).unwrap_err().to_string();
+            assert!(
+                err.contains("';'") && err.contains(&format!("{p:?}")),
+                "{err}"
+            );
+        }
+        for p in [
+            r"C:\Program Files\Footnote",
+            r"D:\My Apps\it's&(x)\bin",
+            r"\\server\share\bin",
+        ] {
+            assert!(super::windows_path_entry(p).is_ok(), "{p}");
         }
     }
 
