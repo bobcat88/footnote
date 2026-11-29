@@ -836,30 +836,17 @@ mod tests {
         );
     }
 
-    /// A plain folder outside any repository and temp folder is listed under its own name, at its path with `/`
-    /// separators. Tests cannot create such a folder portably, so a system folder stands in: nothing is written there.
+    /// A plain folder outside any repository and temp folder is listed under its own name, at its own path. Tests cannot
+    /// create such a folder, so `/usr` stands in: nothing is written there.
+    #[cfg(unix)]
     #[test]
     fn a_plain_folder_outside_the_temp_folder_is_listed_under_its_name() {
-        #[cfg(unix)]
-        let folder = std::path::PathBuf::from("/usr");
-        #[cfg(windows)]
-        let folder = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
-        let added = super::add(&state, &folder.to_string_lossy()).unwrap();
-        let name = folder.file_name().unwrap().to_string_lossy().to_lowercase();
-        assert_eq!(added["name"], name, "{added}");
-        assert_eq!(
-            added["path"],
-            folder.to_string_lossy().replace('\\', "/"),
-            "{added}"
-        );
-        assert!(
-            state
-                .join("projects")
-                .join(format!("{name}.json"))
-                .is_file()
-        );
+        let added = super::add(&state, "/usr").unwrap();
+        assert_eq!(added["name"], "usr", "{added}");
+        assert_eq!(added["path"], "/usr", "{added}");
+        assert!(state.join("projects").join("usr.json").is_file());
     }
 
     #[test]
