@@ -182,3 +182,8 @@ export function skillsPrereqState({ rewriteOpt, skillsOpt, skillsList }) {
     message,
   };
 }
+
+/** The props `SuggestionsCard` gives its `<Switch>` (#207): `checked`/`disabled` are the names `Switch` reads. */
+export function suggestionSwitchProps({ on, busy, syncing, request }) {
+  return { checked: on, disabled: Boolean(busy || syncing), label: "Prompt skill suggestions", onChange: request };
+}
