@@ -2,7 +2,18 @@ import { useEffect, useId, useRef, useState } from "react";
 import { BookOpen, Cpu, Globe } from "lucide-react";
 import { cancelInstall, footnote, footnoteFresh, invalidateCache, mb, num, pollVisible, restartApp, shortDate } from "./data.js";
 import { gpuView, runningWorkers } from "./gpu.js";
-import { activeIndexJobs, corporaDirView, corpusName, corpusState, partitionOwnCorpora, sameCorpusPath as samePath } from "./corpora.js";
+import {
+  activeIndexJobs,
+  canBuildIndex,
+  corporaDirView,
+  corpusName,
+  corpusState,
+  folderIndexing,
+  indexState,
+  partitionOwnCorpora,
+  sameCorpusPath as samePath,
+  siteCrawling,
+} from "./corpora.js";
 import { PathPill, Switch, Tip, Trash, clip, toast } from "./ui.jsx";
 import { ChooseCorporaDir, ImportCorpus, IndexLocalFolder } from "./Folders.jsx";
 import { UNUSED, groupDocs } from "./docGroups.js";
@@ -171,7 +182,50 @@ function DocState({ d, paused }) {
   return q > 0 ? <span className="doc-progress">{main}{badge}</span> : main;
 }
 
-function DocRow({ d, paused, busy, onRemove }) {
+/** The Index column (#425): the keyword search index's state, explained in its tooltip. */
+function IndexCell({ index, building }) {
+  const st = indexState(index, building);
+  return (
+    <Tip tip={st.tip}>
+      <span className={`state-dot index-state${st.tone ? ` ${st.tone}` : ""}`}>
+        <span className="sr-only">Search index: </span>
+        {st.tone === "busy" ? <span className="shimmer">{st.label}</span> : st.label}
+      </span>
+    </Tip>
+  );
+}
+
+/** Build index (#425): sits just before the row's Trash. Spins while the engine builds; off while the row is busy,
+ * crawled or already building. */
+function BuildIndex({ what, index, building, busy, crawling, onBuild }) {
+  const can = canBuildIndex(index, { building, busy, crawling });
+  const st = indexState(index, building);
+  const tip = building || index === "building"
+    ? "Building the search index…"
+    : crawling
+      ? "Being crawled or indexed: build the search index when it ends"
+      : index == null
+        ? "This corpus has no search index to build"
+        : `${st.tip} Click to build it now.`;
+  return (
+    <Tip tip={tip}>
+      <button type="button" className={`idx-btn${building ? " busy" : ""}`} disabled={!can}
+        aria-label={building ? `Building search index for ${what}` : `Build search index for ${what}`}
+        aria-busy={building || undefined}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (can) onBuild();
+        }}>
+        <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.8"
+          strokeLinecap="round" strokeLinejoin="round">
+          <g className="spin"><path d="M20 12a8 8 0 1 1-2.34-5.66" /><path d="M20 4.5v4.2h-4.2" /></g>
+        </svg>
+      </button>
+    </Tip>
+  );
+}
+
+function DocRow({ d, paused, busy, building, crawling, onRemove, onBuild }) {
   const users = d.used_by ?? [];
   return (
     <li className="line-row surface sq lit">
@@ -183,12 +237,17 @@ function DocRow({ d, paused, busy, onRemove }) {
           <span className="cell-dim">{users.length ? `${users.length} ${users.length === 1 ? "project" : "projects"}` : "–"}</span>
         </Tip>
       )}
+      <IndexCell index={d.index} building={building} />
       <span className="num-r mono small">{d.pages != null ? num(d.pages) : "–"}</span>
       <span className="num-r mono small">{d.bytes != null ? mb(d.bytes) : "–"}</span>
       <span className="num-r mono small dimmed">
         {d.modified_unix ? shortDate(new Date(d.modified_unix * 1000).toISOString().slice(0, 10)) : "–"}
       </span>
-      <Trash what={`${d.site} ${d.version}`} busy={busy} onConfirm={() => onRemove(d)} />
+      <span className="row-actions">
+        <BuildIndex what={`${d.site} ${d.version}`} index={d.index} building={building} busy={busy} crawling={crawling}
+          onBuild={() => onBuild(d)} />
+        <Trash what={`${d.site} ${d.version}`} busy={busy} onConfirm={() => onRemove(d)} />
+      </span>
     </li>
   );
 }
@@ -198,6 +257,7 @@ export default function Library({ status: parentStatus, refresh }) {
   const [state, setState] = useState({ loading: true });
   const [busyPath, setBusyPath] = useState(null);
   const [busyDoc, setBusyDoc] = useState(null);
+  const [buildingIdx, setBuildingIdx] = useState(() => new Set());
   const [pruning, setPruning] = useState(false);
   const [pruneError, setPruneError] = useState(null);
   const [ctlBusy, setCtlBusy] = useState(false);
@@ -327,7 +387,10 @@ export default function Library({ status: parentStatus, refresh }) {
   const corporaDir = corporaDirView(state.options, state.data);
   const runningIndexJobs = activeIndexJobs(liveJobs ?? state.jobs);
   const watchingIndex = indexing !== null || runningIndexJobs.length > 0;
-  const embedding = activeJobs.length > 0 || (state.docs ?? []).some(
+  // Another process building an index (#425): re-read until it is built.
+  const indexBuilding = (state.docs ?? []).some((d) => d.index === "building")
+    || (state.data?.corpora ?? []).some((c) => c.index === "building");
+  const embedding = indexBuilding || activeJobs.length > 0 || (state.docs ?? []).some(
     (d) => d.state === "embedding" || d.state === "queued" || String(d.state).startsWith("embedding "),
   );
   useEffect(() => {
@@ -427,6 +490,28 @@ export default function Library({ status: parentStatus, refresh }) {
       setBusyDoc(null);
     }
   };
+
+  /** Build one corpus's keyword search index (#425); `key` marks its row busy until the engine answers. */
+  const buildIndex = async (key, args, what) => {
+    if (buildingIdx.has(key)) return;
+    setBuildingIdx((s) => new Set(s).add(key));
+    try {
+      const r = await footnote(...args);
+      const st = r?.built?.[0]?.index ?? r?.index;
+      toast(st === "building" ? `The search index for ${what} is already being built.` : `Built the search index for ${what}.`);
+    } catch (e) {
+      toast(String(e), "warn");
+    } finally {
+      setBuildingIdx((s) => {
+        const next = new Set(s);
+        next.delete(key);
+        return next;
+      });
+      setRound((n) => n + 1);
+    }
+  };
+  const buildDocIndex = (d) =>
+    buildIndex(`${d.site}@${d.version}`, ["docs", "reindex", d.site, "--version", d.version], `${d.site} ${d.version}`);
 
   const pruneMissing = async () => {
     if (pruning) return;
@@ -560,13 +645,16 @@ export default function Library({ status: parentStatus, refresh }) {
             const rows = (
               <div className={`docs${usage ? " used" : ""}`}>
                 <div className="row-head" aria-hidden="true">
-                  <span>Site</span><span>Version</span><span>State</span>{usage && <span>Used by</span>}
+                  <span>Site</span><span>Version</span><span>State</span>{usage && <span>Used by</span>}<span>Index</span>
                   <span className="num-r">Pages</span><span className="num-r">Size</span><span className="num-r">Updated</span><span />
                 </div>
                 <ul className="rows" aria-label={g.name ?? "Doc sites"}>
                   {g.docs.map((d) => {
                     const key = `${d.site}@${d.version}`;
-                    return <DocRow key={key} d={d} paused={state.paused} busy={busyDoc === key} onRemove={removeDoc} />;
+                    return (
+                      <DocRow key={key} d={d} paused={state.paused} busy={busyDoc === key} building={buildingIdx.has(key)}
+                        crawling={siteCrawling(liveJobs ?? state.jobs, d.site)} onRemove={removeDoc} onBuild={buildDocIndex} />
+                    );
                   })}
                 </ul>
               </div>
@@ -658,7 +746,7 @@ export default function Library({ status: parentStatus, refresh }) {
               </p>
             ) : (
               <div className="corpora">
-                <div className="row-head" aria-hidden="true"><span>Corpus</span><span>Database</span><span>State</span><span /></div>
+                <div className="row-head" aria-hidden="true"><span>Corpus</span><span>Database</span><span>State</span><span>Index</span><span /></div>
                 <ul className="rows" aria-label="Your corpora">
                   {own.map((c) => {
                     const name = corpusName(c.path);
@@ -668,7 +756,13 @@ export default function Library({ status: parentStatus, refresh }) {
                         <Tip tip={name.length > 32 ? name : null}><span className="cell-name">{clip(name, 32)}</span></Tip>
                         <span><PathPill path={c.path} keep={2} missing={c.exists === false} /></span>
                         <Tip tip={st.tip}><span className={`state-dot${st.tone ? ` ${st.tone}` : ""}`}>{st.label}</span></Tip>
-                        <Trash what={name} busy={busyPath === c.path} onConfirm={() => remove(c.path)} />
+                        <IndexCell index={c.index} building={buildingIdx.has(c.path)} />
+                        <span className="row-actions">
+                          <BuildIndex what={name} index={c.index} building={buildingIdx.has(c.path)} busy={busyPath === c.path}
+                            crawling={folderIndexing(liveJobs ?? state.jobs, c.path)}
+                            onBuild={() => buildIndex(c.path, ["corpora", "reindex", c.path], name)} />
+                          <Trash what={name} busy={busyPath === c.path} onConfirm={() => remove(c.path)} />
+                        </span>
                       </li>
                     );
                   })}

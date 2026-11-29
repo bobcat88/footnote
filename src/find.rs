@@ -1,7 +1,7 @@
 //! `footnote find <query>`: one search over every product that is in this build and switched on, for the launcher's search
 //! screen (goal 13). Each product answers on its own, so one failing (a missing graph, an unreadable corpus) never hides the
 //! others; a switched-off product says so instead of being searched.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -723,6 +723,8 @@ pub fn corpora_index_with(
     };
     if !existing_db {
         std::fs::rename(&target, &db)?;
+        // The keyword index was built beside the `.part` name: it moves too, or the corpus reads as unindexed (#425).
+        let _ = crate::lexical::moved(&target, &db);
     }
 
     roots.insert(folder_key, filename);
@@ -765,6 +767,89 @@ pub fn corpora_index_with(
     }))
 }
 
+/// Build one corpus's keyword index now; `building` without waiting when another build holds it (#425).
+pub(crate) fn build_index(db: &Path) -> Result<Value> {
+    let c = crate::app::open(db, false)?;
+    let started = std::time::Instant::now();
+    let before = footnote_search::lexical::index_state(&c)?;
+    ensure!(
+        before.is_some(),
+        "{} has no keyword index on disk (encrypted)",
+        db.display()
+    );
+    if before == Some(footnote_search::lexical::IndexState::Building) {
+        return Ok(json!({"db": db, "index": "building"}));
+    }
+    let built_seq = footnote_search::lexical::sync(&c)?;
+    let after = footnote_search::lexical::index_state(&c)?
+        .map(footnote_search::lexical::IndexState::as_str);
+    Ok(json!({
+        "db": db,
+        "index": after,
+        "was": before.map(footnote_search::lexical::IndexState::as_str),
+        "built_seq": built_seq,
+        "ms": started.elapsed().as_millis() as u64,
+    }))
+}
+
+/// The keyword index of a registered folder corpus (#425), read without building it. Doc sites are left out (`docs list`
+/// reports theirs, and probing every cached site here would slow this list down), and so are encrypted personal stores.
+fn folder_index(state: &Path, db: &Path) -> Option<&'static str> {
+    if db.starts_with(state.join("docs")) || crate::app::personal_dir(db).is_some() {
+        return None;
+    }
+    let c = footnote_search::store::open(db, false).ok()?;
+    footnote_search::lexical::index_state(&c)
+        .ok()
+        .flatten()
+        .map(footnote_search::lexical::IndexState::as_str)
+}
+
+/// Whether `corpora index` is writing the folder corpus `db`: its job is labelled with the folder slug, and the database
+/// is `<slug>.db` or `<slug>-<hash>.db`.
+fn folder_indexing(state: &Path, db: &Path) -> bool {
+    let stem = db
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    footnote_core::jobs::list(state)
+        .ok()
+        .and_then(|v| v["jobs"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter(|j| j["kind"] == "library.index" && j["state"] == "running")
+        .filter_map(|j| j["label"].as_str().map(str::to_lowercase))
+        .any(|label| !label.is_empty() && (stem == label || stem.starts_with(&format!("{label}-"))))
+}
+
+/// `footnote corpora reindex <db>`: build a registered folder corpus's keyword index now (#425). Refused while the folder
+/// is being indexed; `building` at once when another process builds it.
+pub fn corpora_reindex(state: &Path, db: &Path) -> Result<Value> {
+    let wanted = std::path::absolute(db).unwrap_or_else(|_| db.to_path_buf());
+    let list: Vec<PathBuf> = read_strict(state, LIST)?;
+    let db = list
+        .into_iter()
+        .find(|p| same_path(p, &wanted))
+        .with_context(|| {
+            format!(
+                "{} is not a registered corpus (see `footnote corpora`)",
+                wanted.display()
+            )
+        })?;
+    ensure!(db.is_file(), "{} does not exist", db.display());
+    ensure!(
+        crate::app::personal_dir(&db).is_none(),
+        "{} is an encrypted personal store: it keeps no keyword index on disk",
+        db.display()
+    );
+    ensure!(
+        !folder_indexing(state, &db),
+        "{} is being indexed; build its search index when indexing ends",
+        db.display()
+    );
+    build_index(&db)
+}
+
 /// `footnote corpora [add|remove <db>]`: the corpus list Search uses. Adding checks the file is a Footnote corpus (not the
 /// memory database or an arbitrary third-party SQLite file); removing only drops it from the list, the database stays. An
 /// explicit add is kept even in a temp folder.
@@ -791,8 +876,14 @@ pub fn corpora_command(action: Option<(&str, &Path)>) -> Result<Value> {
         })?;
     }
     let dir = resolve_corpora_dir_readonly(&state)?;
+    let mut rows = listing(&list);
+    for (row, db) in rows.iter_mut().zip(&list) {
+        if row["exists"] == true {
+            row["index"] = json!(folder_index(&state, db));
+        }
+    }
     Ok(json!({
-        "corpora": listing(&list),
+        "corpora": rows,
         "corpora_dir": dir.dir,
         "corpora_dir_locked": dir.locked,
         "corpora_dir_reason": dir.policy_reason,

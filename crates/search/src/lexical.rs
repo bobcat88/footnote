@@ -559,6 +559,11 @@ fn read_meta_bytes(meta: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 fn read_built(dir: &Path) -> Result<MetaState> {
+    read_built_with(dir, footnote_core::no_links)
+}
+
+/// `read_built` with the caller's check that `footnote.json` is no link.
+fn read_built_with(dir: &Path, no_link: impl Fn(&Path) -> Result<()>) -> Result<MetaState> {
     match fs::symlink_metadata(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(MetaState::Absent),
         Err(e) => {
@@ -575,7 +580,7 @@ fn read_built(dir: &Path) -> Result<MetaState> {
         Ok(_) => {}
     }
     let meta = dir.join(META);
-    footnote_core::no_links(&meta)?;
+    no_link(&meta)?;
     let bytes = match read_meta_bytes(&meta) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(MetaState::Incomplete),
@@ -1047,6 +1052,83 @@ fn open_locked(c: &Connection, dir: PathBuf, cipher_salt: Option<String>) -> Res
         url,
     }))
 }
+/// Where a database's derived index stands, for listings (#425).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexState {
+    /// Current: searches use it at once.
+    Built,
+    /// Built, but behind the database (or by another analyzer): the next search extends or rebuilds it.
+    Stale,
+    /// None yet (or only an interrupted build, or one left at the `<db>.part` name): the first search builds it.
+    Missing,
+    /// Another thread or process holds its lock (a build or an extension).
+    Building,
+}
+
+impl IndexState {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Built => "built",
+            Self::Stale => "stale",
+            Self::Missing => "missing",
+            Self::Building => "building",
+        }
+    }
+}
+
+/// Whether a build or an extension holds `dir`'s lock, in this process or another, read without taking or creating it.
+fn is_building(dir: &Path) -> bool {
+    let in_proc = DIR_LOCKS.get().is_some_and(|map| {
+        std::path::absolute(dir).ok().is_some_and(|key| {
+            map.lock()
+                .ok()
+                .and_then(|m| m.get(&key)?.upgrade())
+                .is_some_and(|gate| *gate.0.lock().unwrap_or_else(|e| e.into_inner()))
+        })
+    });
+    if in_proc {
+        return true;
+    }
+    // A shared lock for an instant: it fails only while a holder has the exclusive one. A missing lock file: nobody built.
+    let Ok(file) = fs::File::open(lock_path_of(dir)) else {
+        return false;
+    };
+    matches!(file.try_lock_shared(), Err(fs::TryLockError::WouldBlock))
+}
+
+/// The state of `c`'s derived index, without building, extending, opening for write or waiting for it, as `ready_only`
+/// searches read it. `Ok(None)`: this database has no derived index on disk (in-memory or encrypted).
+///
+/// Only the index folder and its `footnote.json` are checked for links: the folder sits beside the database, whose path
+/// `store::open` already checked, and walking every ancestor again for each of 400 corpora made `docs list` 15 % slower.
+pub fn index_state(c: &Connection) -> Result<Option<IndexState>> {
+    let Some(dir) = dir_of(c) else {
+        return Ok(None);
+    };
+    if cipher_salt(c)?.is_some() {
+        return Ok(None);
+    }
+    let leaf = |p: &Path| {
+        anyhow::ensure!(
+            !footnote_core::is_link(p),
+            "symlinks/reparse points are not allowed"
+        );
+        Ok(())
+    };
+    leaf(&dir)?;
+    if is_building(&dir) {
+        return Ok(Some(IndexState::Building));
+    }
+    let seq = sequence(c)?;
+    Ok(Some(match read_built_with(&dir, leaf) {
+        Ok(MetaState::Ready(built)) if built >= seq => IndexState::Built,
+        Ok(MetaState::Ready(_) | MetaState::Stale) => IndexState::Stale,
+        // A corrupt index is rebuilt by the next build, like an absent one.
+        Ok(MetaState::Absent | MetaState::Incomplete) | Err(_) => IndexState::Missing,
+    }))
+}
+
 /// Build or extend the derived index now, so the first query does not pay for it (at one million chunks that is about 35 s).
 /// `Ok(None)`: this database has no derived index (in-memory).
 pub fn sync(c: &Connection) -> Result<Option<i64>> {
@@ -1360,6 +1442,72 @@ mod tests {
         ids.sort_unstable();
         assert_eq!(ids, vec![1, 2], "the index is used once the lock is free");
         assert!(!is_ready_only(), "the mode ends with its scope");
+    }
+    /// #425: the listing probe reads every state without building, extending or creating anything.
+    #[test]
+    fn index_state_reads_without_building() {
+        let t = tempfile::tempdir().unwrap();
+        let c = db(t.path());
+        let dir = t.path().join("k.db.tantivy");
+        c.execute("INSERT INTO chunks(heading,text) VALUES('a','alpha')", [])
+            .unwrap();
+        // Only an index left at the `.part` name: still missing.
+        fs::create_dir_all(t.path().join("k.db.part.tantivy")).unwrap();
+        assert_eq!(index_state(&c).unwrap(), Some(IndexState::Missing));
+        assert!(
+            !dir.exists() && !lock_path_of(&dir).exists(),
+            "nothing created"
+        );
+        // An interrupted build (no `footnote.json`): missing too.
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(index_state(&c).unwrap(), Some(IndexState::Missing));
+        fs::remove_dir_all(&dir).unwrap();
+        sync(&c).unwrap();
+        assert_eq!(index_state(&c).unwrap(), Some(IndexState::Built));
+        c.execute("INSERT INTO chunks(heading,text) VALUES('b','beta')", [])
+            .unwrap();
+        assert_eq!(index_state(&c).unwrap(), Some(IndexState::Stale));
+        assert!(
+            matches!(read_built(&dir).unwrap(), MetaState::Ready(1)),
+            "not extended"
+        );
+        // Built by another analyzer: stale.
+        fs::write(
+            dir.join(META),
+            r#"{"built_seq":2,"analyzer":"old","schema":1}"#,
+        )
+        .unwrap();
+        assert_eq!(index_state(&c).unwrap(), Some(IndexState::Stale));
+        sync(&c).unwrap();
+        assert_eq!(index_state(&c).unwrap(), Some(IndexState::Built));
+        // A holder of the lock in another thread (or process): building, answered at once.
+        let (held, release) = (
+            std::sync::mpsc::channel::<()>(),
+            std::sync::mpsc::channel::<()>(),
+        );
+        let lock = lock_path_of(&dir);
+        let holder = std::thread::spawn(move || {
+            let f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(lock)
+                .unwrap();
+            f.lock().unwrap();
+            held.0.send(()).unwrap();
+            release.1.recv().unwrap();
+        });
+        held.1.recv().unwrap();
+        assert_eq!(index_state(&c).unwrap(), Some(IndexState::Building));
+        release.0.send(()).unwrap();
+        holder.join().unwrap();
+        assert_eq!(index_state(&c).unwrap(), Some(IndexState::Built));
+        // This process's own build: building.
+        let gate = acquire_in_proc_lock(&dir).unwrap();
+        assert_eq!(index_state(&c).unwrap(), Some(IndexState::Building));
+        drop(gate);
+        assert_eq!(index_state(&c).unwrap(), Some(IndexState::Built));
+        let mem = Connection::open_in_memory().unwrap();
+        assert_eq!(index_state(&mem).unwrap(), None, "in-memory: no index");
     }
     /// #422: a corpus built as `<db>.part` keeps its index after the rename, and an earlier version's index goes.
     #[test]

@@ -1242,10 +1242,17 @@ pub fn list(state: &Path) -> Result<Value> {
     let rows: Vec<Value> = entries(state)
         .into_iter()
         .map(|(site, version, db)| {
-            let pages: Option<i64> = crate::app::open(&db, false).ok().and_then(|c| {
+            let conn = crate::app::open(&db, false).ok();
+            let pages: Option<i64> = conn.as_ref().and_then(|c| {
                 c.query_row("SELECT count(*) FROM sources WHERE status='indexed'", [], |r| r.get(0))
                     .ok()
             });
+            // The keyword index, read without building it (#425): `null` when the database cannot be read.
+            let index = conn
+                .as_ref()
+                .and_then(|c| crate::lexical::index_state(c).ok().flatten())
+                .map(crate::lexical::IndexState::as_str);
+            drop(conn);
             let meta = std::fs::metadata(&db).ok();
             let date = meta
                 .as_ref()
@@ -1258,7 +1265,7 @@ pub fn list(state: &Path) -> Result<Value> {
                 (s, Some((d, t))) => format!("{s} {d}/{t}"),
                 (s, None) => s.to_string(),
             };
-            let mut v = json!({"site": site, "version": version, "state": state_text, "pages": pages, "bytes": meta.map(|m| m.len()), "modified_unix": date, "db": db});
+            let mut v = json!({"site": site, "version": version, "state": state_text, "pages": pages, "bytes": meta.map(|m| m.len()), "modified_unix": date, "db": db, "index": index});
             let quarantined_list: Vec<crawl::QuarantinedPage> =
                 std::fs::read(db.with_extension("pages").join("quarantined.json"))
                     .ok()
@@ -1291,6 +1298,54 @@ pub fn list(state: &Path) -> Result<Value> {
         "paused": is_paused(state),
         "effort": effort(state).as_str(),
     }))
+}
+
+/// Whether a crawl of `site` is running (`docs add` labels its job with the site).
+fn crawling(state: &Path, site: &str) -> bool {
+    jobs::list(state)
+        .ok()
+        .and_then(|v| v["jobs"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .any(|j| j["kind"] == "docs.crawl" && j["state"] == "running" && j["label"] == site)
+}
+
+/// Build or extend the keyword index of one cached doc site (all versions, or only `--version`) now (#425), so its
+/// searches stop falling back to the slower full-text scan. Refused while the site is crawled. A version whose index
+/// another process is building answers `building` at once instead of waiting.
+pub fn reindex(state: &Path, site: &str, version: Option<&str>) -> Result<Value> {
+    let site_safe = safe("site", site)?;
+    let ver_safe = version.map(|v| safe("version", v)).transpose()?;
+    let dbs: Vec<(String, PathBuf)> = entries(state)
+        .into_iter()
+        .filter(|(s, v, _)| *s == site_safe && ver_safe.as_ref().is_none_or(|want| v == want))
+        .map(|(_, v, db)| (v, db))
+        .collect();
+    if dbs.is_empty() {
+        match ver_safe {
+            Some(v) => bail!("{site_safe}@{v} is not in the docs cache (see `footnote docs list`)"),
+            None => bail!("{site_safe} is not in the docs cache (see `footnote docs list`)"),
+        }
+    }
+    ensure!(
+        !crawling(state, &site_safe),
+        "{site_safe} is being crawled; build its search index when the crawl ends"
+    );
+    let mut out = Vec::new();
+    for (version, db) in dbs {
+        // An index an interrupted crawl left at the `.part` name describes no database (#421, #422). A crawl that starts
+        // now creates `<db>.part` before it builds an index there.
+        if !db.with_extension("db.part").exists() {
+            let orphan = db.with_extension("db.part.tantivy");
+            let _ = std::fs::remove_dir_all(&orphan);
+            let _ = std::fs::remove_file(db.with_extension("db.part.tantivy.lock"));
+        }
+        out.push(find::build_index(&db).with_context(|| format!("{site_safe}@{version}"))?);
+        let last = out.len() - 1;
+        out[last]["site"] = json!(site_safe);
+        out[last]["version"] = json!(version);
+    }
+    Ok(json!({"built": out}))
 }
 
 fn remove_db_files(db: &Path) {

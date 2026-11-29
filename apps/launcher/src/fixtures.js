@@ -462,9 +462,11 @@ const corpora = {
   corpora_dir_locked: false,
   corpora_dir_reason: null,
   corpora: [
-  { path: "D:/docs/atlas.db", exists: true },
-  { path: "C:/Users/sample/AppData/Local/footnote/docs/rust-perf-book/latest.db", exists: true },
-  { path: "C:/Users/sample/AppData/Local/footnote/docs/jiff-guide/1.0.db", exists: true },
+  // `index` (#425): folder corpora only; doc sites report theirs in `docs list`.
+  { path: "D:/docs/atlas.db", exists: true, index: "missing" },
+  { path: "C:/Users/sample/AppData/Local/footnote/corpora/handbook.db", exists: true, index: "built" },
+  { path: "C:/Users/sample/AppData/Local/footnote/docs/rust-perf-book/latest.db", exists: true, index: null },
+  { path: "C:/Users/sample/AppData/Local/footnote/docs/jiff-guide/1.0.db", exists: true, index: null },
   { path: "C:/Users/sample/.t3/worktrees/footnote/wt-1/bench/work/run-1/ens/k.db", exists: false },
   // On a drive or share that is away: the engine cannot tell, so it is shown as unreadable and kept by the clear.
   { path: "Z:/library/specs.db", exists: null },
@@ -484,6 +486,8 @@ const docsList = { docs: [
   ["docsrs-numpy", "0.22.1", "cargo", [], 319, 12, [1576, 3621], "keyword-only"],
   ["duckdb", "1.5", null, [], 441, 18]].map(([site, version, ecosystem, used_by, pages, mbs, prog, idle]) => ({
   site, version, ecosystem, used_by, pages, bytes: mbs * 1e6, modified_unix: 1763683200,
+  // The keyword index (#425): one of each state.
+  index: { pandas: "stale", "docsrs-numpy": "missing", duckdb: "missing", nextjs: "building" }[site] ?? "built",
   db: `C:/Users/sample/AppData/Local/footnote/docs/${site}/${version}.db`,
   ...(prog ? { state: idle ?? "embedding", done: prog[0], total: prog[1] } : { state: "ready" }) })), paused: false, effort: "medium" };
 

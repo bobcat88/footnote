@@ -1097,6 +1097,13 @@ enum DocsAction {
         #[arg(long)]
         version: Option<String>,
     },
+    /// Build the keyword search index of a cached doc site (all versions, or one `--version`) now, so its searches stop
+    /// using the slower full-text scan. Refused while the site is crawled.
+    Reindex {
+        site: String,
+        #[arg(long)]
+        version: Option<String>,
+    },
     /// Record the source licence of a cached library; `bundle` needs it.
     Licence {
         library: String,
@@ -1234,6 +1241,8 @@ enum CorporaAction {
     },
     /// Drop a corpus database from the list (the database itself stays).
     Remove { db: PathBuf },
+    /// Build a registered corpus's keyword search index now. Refused while its folder is being indexed.
+    Reindex { db: PathBuf },
     /// List registered corpora that have never been searched.
     Unused,
     /// Remove never-searched or missing corpora from the Search list (database files stay on disk).
@@ -1896,6 +1905,9 @@ fn execute(cli: Cli) -> Result<Value> {
                 DocsAction::Remove { site, version } => {
                     crate::docs::remove(&state, site, version.as_deref())
                 }
+                DocsAction::Reindex { site, version } => {
+                    crate::docs::reindex(&state, site, version.as_deref())
+                }
                 DocsAction::Licence {
                     library,
                     version,
@@ -2028,6 +2040,9 @@ fn execute(cli: Cli) -> Result<Value> {
                 }
                 Some(CorporaAction::Remove { db }) => {
                     crate::find::corpora_command(Some(("remove", db.as_path())))
+                }
+                Some(CorporaAction::Reindex { db }) => {
+                    crate::find::corpora_reindex(&crate::state::state_dir()?, db)
                 }
                 Some(CorporaAction::Unused) => {
                     crate::find::corpora_unused(&crate::state::state_dir()?)
