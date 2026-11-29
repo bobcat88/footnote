@@ -157,6 +157,10 @@ pub fn add(state: &Path, folder: &str) -> Result<Value> {
     };
     let name = crate::hook::project_of(&root);
     anyhow::ensure!(!name.is_empty(), "{folder} has no name to list it under");
+    anyhow::ensure!(
+        name != "global",
+        "{folder} is a temporary scratch folder (or has no name), so it was not added as a project; add a git repository or a regular folder instead"
+    );
     if ignored(state).contains(&name) {
         ignore(state, &name, false)?;
     }
@@ -794,6 +798,13 @@ mod tests {
         let state = dir.path().join("state");
         let folder = dir.path().join("Shop-API");
         std::fs::create_dir_all(&folder).unwrap();
+        // A real repo: a non-git folder under the temp root now resolves to "global" (#176).
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&folder)
+            .output()
+            .unwrap();
+        assert!(init.status.success());
         let folder = folder.to_string_lossy().into_owned();
         super::ignore(&state, "shop-api", true).unwrap();
         let added = super::add(&state, &folder).unwrap();
@@ -802,6 +813,22 @@ mod tests {
         assert_eq!(listed["projects"][0]["name"], "shop-api", "{listed}");
         assert_eq!(listed["ignored"], serde_json::json!([]));
         assert!(super::add(&state, &dir.path().join("missing").to_string_lossy()).is_err());
+    }
+
+    /// #176: a non-git folder under the temp root is scratch, never a project; adding one is refused and records nothing.
+    #[test]
+    fn a_temporary_scratch_folder_is_refused_as_a_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let folder = dir.path().join("session-abc").join("work");
+        std::fs::create_dir_all(&folder).unwrap();
+        let err = super::add(&state, &folder.to_string_lossy()).unwrap_err();
+        assert!(
+            err.to_string().contains("temporary scratch folder"),
+            "{err}"
+        );
+        let listed = super::list(&state, true).unwrap();
+        assert_eq!(listed["projects"], serde_json::json!([]), "{listed}");
     }
 
     #[test]

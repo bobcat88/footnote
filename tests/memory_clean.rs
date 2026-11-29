@@ -2,6 +2,8 @@ use assert_cmd::Command;
 use serde_json::{Value, json};
 use std::time::Duration;
 
+mod common;
+
 /// A scheduled cleaning whose agent cannot start retires nothing, records the failure and retries tomorrow (#437).
 #[test]
 fn a_failed_scheduled_cleaning_changes_nothing_and_retries_tomorrow() {
@@ -116,6 +118,7 @@ fn stale_anchor_sweeper_links_to_code_graph_and_remediates_reversibly() {
     std::fs::create_dir_all(&state).unwrap();
     let repo = dir.path().join("demo-repo");
     std::fs::create_dir_all(repo.join("src")).unwrap();
+    common::init_git_repo(&repo);
     std::fs::write(
         repo.join("src/auth.rs"),
         "pub fn verify_session_token(raw: &str) -> bool { !raw.is_empty() }\n",

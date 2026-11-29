@@ -6,6 +6,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod common;
+
 fn command(state: &Path) -> Command {
     let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
     // A hang guard, not a speed check: at 15 s the first parallel batch of launches timed out on loaded Windows machines.
@@ -614,6 +616,7 @@ fn startup_pack_loads_only_marked_context_binding_rules_and_latest_handoff() {
     let state = t.path();
     let cwd = state.join("startup-fixture");
     fs::create_dir(&cwd).unwrap();
+    common::init_git_repo(&cwd);
     let today = time::OffsetDateTime::now_utc().date().to_string();
     command(state)
         .arg("--db")
@@ -720,6 +723,7 @@ fn personal_anchors_never_render_as_recall_pointers() {
     let t = tempfile::tempdir().unwrap();
     let cwd = t.path().join("personal");
     fs::create_dir(&cwd).unwrap();
+    common::init_git_repo(&cwd);
     fs::create_dir(cwd.join("src")).unwrap();
     fs::write(cwd.join("src/map.rs"), "").unwrap();
     fs::write(
@@ -772,6 +776,7 @@ fn follow_up_recall_uses_one_project_topic_from_the_same_completed_reply() {
     let state = t.path();
     let cwd = state.join("follow-up-fixture");
     fs::create_dir(&cwd).unwrap();
+    common::init_git_repo(&cwd);
     let id = "019a9d4e-918b-7000-a027-38fe53eec001";
     let transcript = state.join(format!("{id}.jsonl"));
     command(state)
@@ -867,6 +872,7 @@ fn standalone_mcp_marks_only_full_deliveries_from_its_bound_session() {
     let root = t.path().canonicalize().unwrap();
     let cwd = root.join("context-fixture");
     fs::create_dir(&cwd).unwrap();
+    common::init_git_repo(&cwd);
     let db = root.join("memory.db");
     let fact = "Calibration widgets are violet.";
     let stored = command(&root)
@@ -2138,7 +2144,9 @@ fn agent_skill_layer_shadows_curated_skills_by_scope() {
     let before = snapshot(&curated);
     let (a, b) = (state.join("proj-a"), state.join("proj-b"));
     fs::create_dir_all(&a).unwrap();
+    common::init_git_repo(&a);
     fs::create_dir_all(&b).unwrap();
+    common::init_git_repo(&b);
     let mut n = 0;
     let mut served = |cwd: &Path| -> String {
         n += 1;
@@ -2861,6 +2869,7 @@ fn failed_command_error_signature_recall_e2e_scope_dedup_and_latency() {
     let state = t.path();
     let repo = state.join("sig-fixture");
     fs::create_dir(&repo).unwrap();
+    common::init_git_repo(&repo);
     fs::write(
         state.join("memory.json"),
         r#"{"resident":false,"metrics":true,"activity":true,"clean_days":0}"#,
@@ -3284,7 +3293,9 @@ fn parent_process_binding_shares_shown_log_across_hook_and_mcp_with_full_isolati
     let repo_b = root.join("proc-beta");
     fs::create_dir_all(&state).unwrap();
     fs::create_dir_all(repo_a.join("src")).unwrap();
+    common::init_git_repo(&repo_a);
     fs::create_dir_all(&repo_b).unwrap();
+    common::init_git_repo(&repo_b);
     fs::write(
         state.join("memory.json"),
         r#"{"resident":false,"clean_days":0}"#,
@@ -3654,6 +3665,7 @@ fn unified_turn_budget_and_cache_stability_cli() {
     let repo = t.path().join("utf8-budget");
     fs::create_dir_all(&state).unwrap();
     fs::create_dir_all(&repo).unwrap();
+    common::init_git_repo(&repo);
     fs::write(
         state.join("memory.json"),
         json!({
@@ -3748,7 +3760,9 @@ fn concurrent_hook_and_mcp_preserve_both_deliveries_in_process_binding() {
     let repo_b = root.join("conc-beta");
     fs::create_dir_all(&state).unwrap();
     fs::create_dir_all(&repo_a).unwrap();
+    common::init_git_repo(&repo_a);
     fs::create_dir_all(&repo_b).unwrap();
+    common::init_git_repo(&repo_b);
     fs::write(
         state.join("memory.json"),
         r#"{"resident":false,"clean_days":0}"#,
