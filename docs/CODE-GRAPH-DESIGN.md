@@ -446,6 +446,8 @@ Next: receivers through generics.
 - **`footnote code-unresolved <file|function>` / MCP `op: unresolved`:** the calls the graph did not link, with the project definitions
   that share the callee's name to grep, or none.
 - **`FOOTNOTE_CODE_SCIP=<file>`:** read an existing SCIP index as the compiler graph. The compiler was already the top tier.
+  Like an indexer's own output, the file must be a regular file of at most 512 MiB (`deep::MAX_INDEX_BYTES`); a pipe (or
+  `/dev/stdin` fed by one) is refused (#274). It is checked, then opened, so a FIFO swapped in between would still block it.
 - **Miss buckets:** a method on a value of unknown type is the largest real one (51% Python, 54% TypeScript of missed calls).
   TypeScript recall is now scored without `<constructor>`/`<get>`/`<set>` references, which are not calls.
 
