@@ -270,7 +270,7 @@ pub fn install(state: &Path, source: &str, trust: &[String]) -> Result<Value> {
 
 /// Bounded global timeout for downloading a bundle (shortcut: fixed 5-minute ceiling for up to 1 GiB bundles).
 const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
-const FETCH_USER_AGENT: &str = "FootnoteDocs/0.1 (+https://github.com/bobcat88/footnote)";
+const FETCH_USER_AGENT: &str = "FootnoteDocs/0.1 (+https://gitlab.com/johanproust/footnote)";
 
 /// Pinned HTTP client for bundle downloads: rustls + OS roots, no proxy, no auto-redirects, global timeout, SSRF blocking.
 fn fetch_agent() -> ureq::Agent {

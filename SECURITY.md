@@ -5,8 +5,7 @@ The model that describes what it defends against is in the README under [Securit
 
 ## Reporting a vulnerability
 
-Please do not open a public issue for a security problem. Use GitHub's private reporting:
-**Security → Report a vulnerability** on this repository.
+Please do not open a public issue for a security problem. Open a confidential issue on this repository: in the issue form, tick **This issue is confidential and should only be visible to team members with at least the Planner role**.
 
 Include what you did, what you expected, what happened, and the version (`footnote --version`) and operating system.
 
@@ -197,7 +196,7 @@ When running Footnote inside Docker (for example on Windows hosts where Applicat
 - Mounts user repositories read-only (`:ro`). Host-to-container path translation (`FOOTNOTE_PATH_MAP`) is operator-configured via environment variable only, matches full path-segment boundaries, and fails closed on `..` traversal segments before `known_project()` and `no_links()` run. Agent session files are not mounted into the container.
 - Git trusts mounted repositories for ownership (`safe.directory`) only at `/workspace` and `/workspaces`, never `*`. Every git query Footnote runs turns `core.fsmonitor` off on the command line. `git status` is skipped for a repository that defines its own filter driver. So a repository's `.git/config` cannot start a program next to the state volume.
 - The Compose daemon is bounded (`pids_limit`, `mem_limit`, rotated logs), so one runaway agent cannot exhaust the host.
-- Base images are pinned by `@sha256` digest. The ONNX Runtime archive that `ort-sys` downloads at build time is checked against the hashes pinned in that crate, which `Cargo.lock` pins in turn. Dependabot proposes refreshed digests every week, so the runtime image picks up Debian security fixes.
+- Base images are pinned by `@sha256` digest. The ONNX Runtime archive that `ort-sys` downloads at build time is checked against the hashes pinned in that crate, which `Cargo.lock` pins in turn. Digests are refreshed by hand, and the weekly scheduled pipeline reports pending dependency updates (ADR 0013), so the runtime image picks up Debian security fixes.
 
 ### One person per container
 

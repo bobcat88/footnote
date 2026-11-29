@@ -87,7 +87,7 @@ The script prints this entry at the end:
 - **Update:** run the release installer again inside WSL. It replaces `~/.cargo/bin/footnote`; a running daemon exits
   when its binary is replaced, and the next hook starts the new one. `footnote update` is for Windows only.
   ```bash
-  curl --proto '=https' --tlsv1.2 -LsSf https://github.com/bobcat88/footnote/releases/latest/download/footnote-installer.sh | INSTALLER_NO_MODIFY_PATH=1 sh
+  curl --proto '=https' --tlsv1.2 -LsSf https://gitlab.com/johanproust/footnote/-/releases/permalink/latest/downloads/footnote-installer.sh | INSTALLER_NO_MODIFY_PATH=1 sh
   ```
   Running `scripts\wsl-agents.ps1` again does not update: it keeps the `footnote` it finds. The last line of
   `~/.local/bin/footnote-wsl-env` names the binary the agents run.

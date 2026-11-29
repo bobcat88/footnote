@@ -4,7 +4,7 @@ Thanks for looking. Footnote is small on purpose, and every claim in it has a re
 
 ## Run the checks
 
-`bash scripts/check.sh` runs everything CI runs (formatting, clippy for each feature set, tests, launcher and site checks). Piece by piece:
+`bash scripts/check.sh` runs every check (formatting, clippy for each feature set, tests, launcher and site checks); the pre-push hook runs it, and GitLab CI does not repeat it ([ADR 0002](docs/adr/0002-local-checks-before-push.md), [ADR 0013](docs/adr/0013-gitlab-ci-and-releases.md)). Piece by piece:
 
 ```bash
 cargo fmt --check
@@ -52,7 +52,7 @@ documents embed on the CPU (`#657`; see `BENCHMARKS.md`).
   CPU, with one line on stderr and the reason in `footnote models list` (`embedding_device`) and `footnote status`
   (`embedding_device.last_run`). `FOOTNOTE_EMBED_DEVICE=cpu` forces the CPU.
 - **Build:** `--features vulkan` (implies `gpu-module`) builds the engine and the Vulkan module from one ggml, as the installer
-  job does (`.github/workflows/installer.yml`). It needs the Vulkan SDK (`glslc`, headers, `vulkan-1.lib`; set `VULKAN_SDK`) on top of the prerequisites above, and a short
+  job does (`installer:windows` in `.gitlab-ci.yml`). It needs the Vulkan SDK (`glslc`, headers, `vulkan-1.lib`; set `VULKAN_SDK`) on top of the prerequisites above, and a short
   target folder. The first build may fail with `not a CMake build directory (missing CMakeCache.txt)`, a race between steps
   of llama.cpp's shader generator under MSBuild; run it again (up to three times).
 
@@ -82,6 +82,6 @@ A change that does not help is still welcome as a result: add a row summarizing 
 
 Keep the model in the README true. New tools must be read-only over MCP; anything that writes needs an explicit CLI command. Add a test that fails without your change. See [SECURITY.md](SECURITY.md) for how to report a vulnerability.
 
-## Pull requests
+## Merge requests
 
-One topic per pull request, tracked by a GitHub issue, with the evidence in the description. Commits follow [Conventional Commits](https://www.conventionalcommits.org/): `type(scope): summary`, 72 characters at most, with `type` one of `feat`, `fix`, `perf`, `refactor`, `docs`, `test`, `build`, `ci`, `chore`, `style` or `revert` (`scripts/check-commits.py` checks it). Those types decide the next version: [docs/VERSIONING.md](docs/VERSIONING.md). New to the code? Issues labelled [good first issue](https://github.com/bobcat88/footnote/labels/good%20first%20issue) are small and self-contained. Issue structure, Epic nesting, and AI attribution rules are documented in [docs/ISSUE-RULES.md](docs/ISSUE-RULES.md) and tracked with `python scripts/agent_metrics.py`; Rust code follows [docs/RUST-RULES.md](docs/RUST-RULES.md). AI agents filing issues, comments, or PRs sign them with their agent name, model, and logo (see [.github/AGENT-SIGNATURES.md](.github/AGENT-SIGNATURES.md)).
+One topic per merge request, tracked by a GitLab issue, with the evidence in the description. Commits follow [Conventional Commits](https://www.conventionalcommits.org/): `type(scope): summary`, 72 characters at most, with `type` one of `feat`, `fix`, `perf`, `refactor`, `docs`, `test`, `build`, `ci`, `chore`, `style` or `revert` (`scripts/check-commits.py` checks it). Those types decide the next version: [docs/VERSIONING.md](docs/VERSIONING.md). New to the code? Issues labelled [good first issue](https://gitlab.com/johanproust/footnote/-/labels?search=good+first+issue) are small and self-contained. Issue structure, Epic nesting, and AI attribution rules are documented in [docs/ISSUE-RULES.md](docs/ISSUE-RULES.md) and tracked with `python scripts/agent_metrics.py`; Rust code follows [docs/RUST-RULES.md](docs/RUST-RULES.md). AI agents filing issues, comments, or merge requests sign them with their agent name, model, and logo (see [docs/AGENT-SIGNATURES.md](docs/AGENT-SIGNATURES.md)).

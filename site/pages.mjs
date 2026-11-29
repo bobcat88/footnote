@@ -1,6 +1,6 @@
 // One list drives everything: <head> tags, JSON-LD, sitemap, llms.txt, the .md twins and the social cards.
 // Bodies live in src/pages/<slug>.html; nav and footer in src/partials/.
-export const GH = "https://github.com/bobcat88/footnote";
+export const GH = "https://gitlab.com/johanproust/footnote";
 export const SUPPORT = "johan.velocity.lab@pm.me";
 export const pages = [
   { slug: "index", path: "/", name: "Footnote One", mark: "n",

@@ -114,8 +114,8 @@
           <div class="install two">
             <div class="step">
               <h3>1 · Windows Setup (Engine + Tray Launcher)</h3>
-              <p>Download <code>Footnote-Setup-&lt;version&gt;-x64.exe</code> from <a href="https://github.com/bobcat88/footnote/releases">GitHub Releases</a>. Installs per-user without admin rights and bundles the Visual C++ runtime. Unsigned binary: SmartScreen asks once (<b>More info</b> → <b>Run anyway</b>).</p>
-              <a class="btn primary linkbtn" href="https://github.com/bobcat88/footnote/releases/latest">Download latest Release</a>
+              <p>Download <code>Footnote-Setup-&lt;version&gt;-x64.exe</code> from <a href="https://gitlab.com/johanproust/footnote/-/releases">GitLab Releases</a>. Installs per-user without admin rights and bundles the Visual C++ runtime. Unsigned binary: SmartScreen asks once (<b>More info</b> → <b>Run anyway</b>).</p>
+              <a class="btn primary linkbtn" href="https://gitlab.com/johanproust/footnote/-/releases/permalink/latest">Download latest Release</a>
             </div>
             <div class="step">
               <h3>Silent install flag (optional)</h3>
@@ -130,7 +130,7 @@
               <h3>1 · PowerShell CLI installer (Windows x64)</h3>
               <p>Installs the standalone CLI engine. Skip the VC++ Redistributable line if Visual Studio or another app already installed it.</p>
               <div class="cmd"><code tabindex="0">winget install --id Microsoft.VCRedist.2015+.x64 -e
-irm https://github.com/bobcat88/footnote/releases/latest/download/footnote-installer.ps1 | iex</code><button class="copy" type="button" aria-label="Copy the PowerShell install command">Copy</button></div>
+irm https://gitlab.com/johanproust/footnote/-/releases/permalink/latest/downloads/footnote-installer.ps1 | iex</code><button class="copy" type="button" aria-label="Copy the PowerShell install command">Copy</button></div>
             </div>
             <div class="step">
               <h3>In-place binary update &amp; rollback</h3>
@@ -146,12 +146,12 @@ footnote rollback</code><button class="copy" type="button" aria-label="Copy upda
               <h3>1 · Linux CLI installer (x86_64)</h3>
               <p>Targets glibc 2.38+ (Ubuntu 24.04, Debian 13, Fedora 39+). Debian &amp; Ubuntu need OpenMP and OpenSSL 3 libraries first.</p>
               <div class="cmd"><code tabindex="0">sudo apt install libgomp1 libssl3t64
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/bobcat88/footnote/releases/latest/download/footnote-installer.sh | sh</code><button class="copy" type="button" aria-label="Copy Linux install command">Copy</button></div>
+curl --proto '=https' --tlsv1.2 -LsSf https://gitlab.com/johanproust/footnote/-/releases/permalink/latest/downloads/footnote-installer.sh | sh</code><button class="copy" type="button" aria-label="Copy Linux install command">Copy</button></div>
             </div>
             <div class="step">
               <h3>Self-contained CLI engine</h3>
               <p>Office docs and digital PDFs extract natively in Rust/PDFium; Python 3.11+ is optional only for scanned/diagram PDF OCR fallback.</p>
-              <a class="btn linkbtn" href="https://github.com/bobcat88/footnote/releases">Browse release tarballs</a>
+              <a class="btn linkbtn" href="https://gitlab.com/johanproust/footnote/-/releases">Browse release tarballs</a>
             </div>
           </div>
         </div>
@@ -160,7 +160,7 @@ curl --proto '=https' --tlsv1.2 -LsSf https://github.com/bobcat88/footnote/relea
             <div class="step">
               <h3>1 · Build from source</h3>
               <p>Requires <b>Rust 1.100+</b>. Produces a single release binary on Windows and Linux.</p>
-              <div class="cmd"><code tabindex="0">git clone https://github.com/bobcat88/footnote
+              <div class="cmd"><code tabindex="0">git clone https://gitlab.com/johanproust/footnote
 cd footnote
 cargo build --locked --release</code><button class="copy" type="button" aria-label="Copy build from source command">Copy</button></div>
             </div>
@@ -188,7 +188,7 @@ footnote models use bekko-a8m gte-small</code><button class="copy" type="button"
       </div>
     </div>
 
-    <p class="tnote">Remove hooks with <code>footnote uninstall --memory --lean</code> while keeping your databases. Something failed? <a href="https://github.com/bobcat88/footnote/issues">Open an issue on GitHub</a> or write to <a href="mailto:johan.velocity.lab@pm.me">johan.velocity.lab@pm.me</a>.</p>
+    <p class="tnote">Remove hooks with <code>footnote uninstall --memory --lean</code> while keeping your databases. Something failed? <a href="https://gitlab.com/johanproust/footnote/-/issues">Open an issue on GitLab</a> or write to <a href="mailto:johan.velocity.lab@pm.me">johan.velocity.lab@pm.me</a>.</p>
     <p class="tnote">Next: <a href="/library">index your documents</a>, <a href="/memory">see what Memory saves</a>, <a href="/code">build a code graph</a>, <a href="/lean">trim turn bloat</a>.</p>
   </section>
 
@@ -301,5 +301,5 @@ footnote models use bekko-a8m gte-small</code><button class="copy" type="button"
         </div>
       </div>
     </div>
-    <p class="tnote">Public test sets may overlap with data upstream models were trained on; competitor versions are dated snapshots. All tables, intervals and reproduction commands: <a href="/library#quality">Library results</a>, <a href="/memory#recall">Memory results</a>, <a href="/code#precision">Code precision</a>, <a href="/lean#numbers">Lean benchmarks</a>, <a href="https://github.com/bobcat88/footnote/blob/main/BENCHMARKS.md">BENCHMARKS.md on GitHub</a>.</p>
+    <p class="tnote">Public test sets may overlap with data upstream models were trained on; competitor versions are dated snapshots. All tables, intervals and reproduction commands: <a href="/library#quality">Library results</a>, <a href="/memory#recall">Memory results</a>, <a href="/code#precision">Code precision</a>, <a href="/lean#numbers">Lean benchmarks</a>, <a href="https://gitlab.com/johanproust/footnote/-/blob/main/BENCHMARKS.md">BENCHMARKS.md on GitHub</a>.</p>
   </section>

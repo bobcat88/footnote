@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Johan P. Part of Footnote, https://github.com/bobcat88/footnote. footnote-canary: engine-64e7454c39966bce
+// Copyright 2026 Johan P. Part of Footnote, https://gitlab.com/johanproust/footnote. footnote-canary: engine-64e7454c39966bce
 // A daemon is never late, nor is it early: it starts precisely when it means to.
 
 //! The `footnote` binary's entry point: declares the modules and runs `app::run` on a thread with an 8 MB stack, because

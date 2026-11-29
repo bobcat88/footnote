@@ -6,7 +6,7 @@ resolver = "3"
 version = "0.14.0"
 edition = "2024"
 license = "Apache-2.0"
-repository = "https://github.com/bobcat88/footnote"
+repository = "https://gitlab.com/johanproust/footnote"
 rust-version = "1.100"
 
 # One version of each dependency for the whole family (ADR 0001).

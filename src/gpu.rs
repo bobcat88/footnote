@@ -1,10 +1,10 @@
-//! Opt-in GPU embedding add-on (`ggml-vulkan.dll`, #677): readiness check, verified download from the matching GitHub
+//! Opt-in GPU embedding add-on (`ggml-vulkan.dll`, #677): readiness check, verified download from the matching GitLab
 //! release, clean removal on toggle-off, and clean restart of background Footnote workers.
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::path::Path;
 
-const RELEASE_TAG_BASE: &str = "https://api.github.com/repos/bobcat88/footnote/releases/tags";
+const RELEASE_TAG_BASE: &str = "https://gitlab.com/api/v4/projects/johanproust%2Ffootnote/releases";
 
 pub fn asset_name() -> String {
     format!(
@@ -29,7 +29,6 @@ fn get_text(url: &str) -> Result<String> {
     let mut r = crate::models::agent()
         .get(url)
         .header("User-Agent", "footnote-gpu")
-        .header("Accept", "application/vnd.github+json")
         .call()
         .with_context(|| format!("read {url}"))?;
     Ok(r.body_mut().read_to_string()?)
@@ -110,13 +109,12 @@ pub fn enable_with(
     let _lock = lock_change(state)?;
     let release_raw = get_text(release_api_url).with_context(|| {
         format!(
-            "could not read release v{version} on GitHub (the release or its GPU add-on may not be published yet)"
+            "could not read release v{version} on GitLab (the release or its GPU add-on may not be published yet)"
         )
     })?;
     let release: Value =
-        serde_json::from_str(&release_raw).context("GitHub release metadata is not valid JSON")?;
-    let assets = release["assets"]
-        .as_array()
+        serde_json::from_str(&release_raw).context("GitLab release metadata is not valid JSON")?;
+    let assets = crate::update::asset_links(&release)
         .with_context(|| format!("release v{version} has no published assets yet"))?;
 
     let dll_name = asset_name();
@@ -129,12 +127,8 @@ pub fn enable_with(
     let sha_asset = find_asset(&sha_name)
         .with_context(|| format!("release v{version} publishes no checksum ({sha_name})"))?;
 
-    let dll_url = dll_asset["browser_download_url"]
-        .as_str()
-        .context("GPU add-on download URL missing")?;
-    let sha_url = sha_asset["browser_download_url"]
-        .as_str()
-        .context("GPU add-on checksum URL missing")?;
+    let dll_url = crate::update::asset_url(dll_asset).context("GPU add-on download URL missing")?;
+    let sha_url = crate::update::asset_url(sha_asset).context("GPU add-on checksum URL missing")?;
     ensure!(
         valid_download_url(dll_url) && valid_download_url(sha_url),
         "unexpected GPU add-on download URL scheme"
@@ -505,10 +499,10 @@ mod tests {
         let base = format!("http://{addr}");
         let release_json = json!({
             "tag_name": "v0.9.0",
-            "assets": [
-                {"name": name, "browser_download_url": format!("{base}/dll")},
-                {"name": sha_name, "browser_download_url": format!("{base}/sha")},
-            ]
+            "assets": {"links": [
+                {"name": name, "direct_asset_url": format!("{base}/dll")},
+                {"name": sha_name, "direct_asset_url": format!("{base}/sha")},
+            ]}
         })
         .to_string()
         .into_bytes();
@@ -596,10 +590,10 @@ mod tests {
         let base = format!("http://{addr}");
         let release_json = json!({
             "tag_name": "v0.9.0",
-            "assets": [
-                {"name": name, "browser_download_url": format!("{base}/dll")},
-                {"name": sha_name, "browser_download_url": format!("{base}/sha")},
-            ]
+            "assets": {"links": [
+                {"name": name, "direct_asset_url": format!("{base}/dll")},
+                {"name": sha_name, "direct_asset_url": format!("{base}/sha")},
+            ]}
         })
         .to_string()
         .into_bytes();
@@ -663,7 +657,7 @@ mod tests {
     fn missing_release_asset_fails_gracefully() {
         let t = tempfile::tempdir().unwrap();
         let state = t.path();
-        let release_json = json!({"tag_name": "v0.9.0", "assets": []})
+        let release_json = json!({"tag_name": "v0.9.0", "assets": {"links": []}})
             .to_string()
             .into_bytes();
         let (base, srv) = spawn_mock_release_server(vec![("/release".into(), 200, release_json)]);

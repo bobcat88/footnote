@@ -417,9 +417,9 @@ const ago = (iso) => {
 
 const bold = (t) => t.split(/\*\*(.+?)\*\*/g).map((part, i) => (i % 2 ? <b key={i}>{part}</b> : part));
 
-/** The update button (T3 Code's flow): a sync mark that checks GitHub's latest release, a download mark with "what's new"
+/** The update button (T3 Code's flow): a sync mark that checks GitLab's latest release, a download mark with "what's new"
  * on hover when one is newer, a ring while it downloads and verifies, then "restart to update", which installs without
- * any window and reopens Footnote. It checks at start and every six hours: one request to GitHub's releases, nothing sent. */
+ * any window and reopens Footnote. It checks at start and every six hours: one request to GitLab's releases, nothing sent. */
 function Updater({ version }) {
   const [u, setU] = useState({ state: "idle" }); // idle | checking | current | available | downloading | ready | installing | error
   const check = useCallback(() => {
@@ -477,7 +477,7 @@ function Updater({ version }) {
   );
   const view = {
     idle: { Icon: RefreshCw, tip: `Check for updates · ${version ?? ""}`, act: check },
-    checking: { Icon: RefreshCw, tip: "Checking GitHub for a newer release…", spin: true },
+    checking: { Icon: RefreshCw, tip: "Checking GitLab for a newer release…", spin: true },
     current: { Icon: RefreshCw, tip: `Up to date · ${u.latest ?? version ?? ""}. Click to check again.`, act: check, badge: "ok" },
     available: { Icon: Download, tip: card("Update ready to download"), act: download, badge: "new", on: true },
     downloading: { Icon: Download, tip: `Downloading and verifying ${u.latest} · ${u.pct ?? 0}%`, ring: true, on: true },

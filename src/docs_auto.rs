@@ -480,7 +480,7 @@ fn sync_approved(state: &Path, root: &Path, libs: &[Lib], a: &Add) -> Result<Val
 fn http_agent(allow_loopback: bool) -> ureq::Agent {
     footnote_library::crawl::pinned_agent_with_loopback(
         Duration::from_secs(10),
-        "footnote/0.9 (+https://github.com/bobcat88/footnote)",
+        "footnote/0.9 (+https://gitlab.com/johanproust/footnote)",
         allow_loopback,
     )
 }

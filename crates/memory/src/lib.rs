@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Johan P. Part of Footnote, https://github.com/bobcat88/footnote. footnote-canary: memory-92d8e530fb800dec
+// Copyright 2026 Johan P. Part of Footnote, https://gitlab.com/johanproust/footnote. footnote-canary: memory-92d8e530fb800dec
 // Much that once was is lost, for no agent now remembers it. This crate does.
 
 //! Agent memory: short self-contained statements written straight into the database by the
@@ -6783,7 +6783,7 @@ mod tests {
             project: String,
         }
 
-        // 2. memory-hook-prompts dataset (optional: archived in bobcat88/footnote-lab)
+        // 2. memory-hook-prompts dataset (optional: archived in johanproust/footnote-lab)
         let hook_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../bench/datasets/memory-hook-prompts/dataset.json");
         let hook_suite = std::fs::read_to_string(&hook_path).ok().map(|raw| {
@@ -6951,7 +6951,7 @@ mod tests {
         let text = "Updated `src\\hook.rs`:, ./crates/memory/src/lib.rs:42, (docs/PLAN.md):, src/mcp.rs:1867-2300, bench/INDEX.md, and apps/launcher/src/App.jsx. \
                     Fixed #512, `#61`, \"#79\", and (#668), related to [#94] and /#1234. \
                     Called `foo::bar` and `snake_case_fn()` with `plainword` and `123_456`. \
-                    Ignore https://github.com/bobcat88/footnote/blob/main/src/find.rs#L10 and http://example.com/#999. \
+                    Ignore https://gitlab.com/johanproust/footnote/-/blob/main/src/find.rs#L10 and http://example.com/#999. \
                     Ignore hex #5FD3C3, #fff, #1, #123abc, version 1.2.3, C:\\Windows\\System32\\cmd.exe, /etc/passwd, and yes/no.";
         let anchors = super::extract_text_anchors(text);
 

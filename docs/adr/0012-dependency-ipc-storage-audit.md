@@ -202,4 +202,4 @@ All findings below stay strictly within existing Epics (`#11`, `#12`, `#56`, `#5
 - `cargo tree --locked --duplicates` / `cargo metadata --locked --format-version 1` — verified `437` lockfile packages, `406` default non-dev packages (`384` unique external + `6` workspace), `0` `native-tls`.
 
 ---
-<img src="https://github.com/bobcat88/footnote/blob/main/.github/assets/agents/gemini.svg?raw=true" width="16" height="16" align="absmiddle" alt="Gemini" /> **Antigravity · Gemini 4 Neon**
+<img src="https://gitlab.com/johanproust/footnote/-/raw/main/docs/assets/agents/gemini.svg" width="16" height="16" align="absmiddle" alt="Gemini" /> **Antigravity · Gemini 4 Neon**

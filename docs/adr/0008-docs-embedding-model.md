@@ -105,4 +105,4 @@ Measured 26 November 2026 on Windows 11 (`footnote.exe` `opt-level = "z"` releas
 Re-open only if a sub-350 MB commercial-safe (`MIT`/`Apache-2.0`) model clears `>= +0.015` `nDCG@5` with 95% bootstrap `ci_low > 0` on unseen held-out documentation sets while staying within `<= 2.0×` query latency and `<= 350 MiB` resident RSS.
 
 ---
-<img src="https://github.com/bobcat88/footnote/blob/main/.github/assets/agents/gemini.svg?raw=true" width="16" height="16" align="absmiddle" alt="Gemini" /> **Antigravity · Gemini 4 Neon**
+<img src="https://gitlab.com/johanproust/footnote/-/raw/main/docs/assets/agents/gemini.svg" width="16" height="16" align="absmiddle" alt="Gemini" /> **Antigravity · Gemini 4 Neon**

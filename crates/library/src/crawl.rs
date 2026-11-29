@@ -18,7 +18,7 @@ use std::{
 use url::Url;
 
 const AGENT: &str =
-    "FootnoteDocs/0.1 (+https://github.com/bobcat88/footnote; local documentation index)";
+    "FootnoteDocs/0.1 (+https://gitlab.com/johanproust/footnote; local documentation index)";
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
 /// Most HTTP redirect hops followed manually after validating every hop against SSRF rules.
 const MAX_REDIRECTS: usize = 5;

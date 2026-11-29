@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Johan P. Part of Footnote, https://github.com/bobcat88/footnote. footnote-canary: one-c43199c3ba00503b
+// Copyright 2026 Johan P. Part of Footnote, https://gitlab.com/johanproust/footnote. footnote-canary: one-c43199c3ba00503b
 // One window to show them all, and in the engine bind them.
 
 //! Footnote One's window. It draws from the `footnote` engine, run as a child process for each read: the window holds no
@@ -212,7 +212,7 @@ fn allowed(args: &[String]) -> bool {
         ["projects", "ignore" | "unignore", project] => plain(project),
         // Add project: the folder the user picked in the window's folder browser.
         ["projects", "add", folder] => plain(folder),
-        // Options (22 Nov 2026): compare with the latest GitHub release, fetch and verify its installer (run by
+        // Options (22 Nov 2026): compare with the latest GitLab release, fetch and verify its installer (run by
         // `install_update`, never by the page), and reconnect the agents whose hooks or MCP server are missing.
         ["update", "--check"] | ["update", "--download"] => true,
         // Opt-in Vulkan GPU add-on (#677): exact fixed subcommands only.
@@ -535,8 +535,8 @@ fn open_codex() -> Result<(), String> {
 #[tauri::command]
 fn open_support(to: String) -> Result<(), String> {
     let url = match to.as_str() {
-        "issues" => "https://github.com/bobcat88/footnote/issues/new",
-        "install" => "https://github.com/bobcat88/footnote/releases/latest",
+        "issues" => "https://gitlab.com/johanproust/footnote/-/issues/new",
+        "install" => "https://gitlab.com/johanproust/footnote/-/releases/permalink/latest",
         "email" => "mailto:johan.velocity.lab@pm.me?subject=Footnote",
         "litellm" => "https://models.litellm.ai",
         // The licence texts the Models screen explains (22 Nov 2026).
@@ -561,7 +561,7 @@ fn receipt_url(path: &str) -> Option<String> {
         }),
         None => false,
     };
-    ok.then(|| format!("https://github.com/bobcat88/footnote/blob/main/{path}"))
+    ok.then(|| format!("https://gitlab.com/johanproust/footnote/-/blob/main/{path}"))
 }
 
 /// Open the measurement behind an option's cost (#472), on the project's site.
@@ -2336,12 +2336,12 @@ mod tests {
     fn only_measurement_reports_open_as_receipts() {
         assert_eq!(
             receipt_url("BENCHMARKS.md").as_deref(),
-            Some("https://github.com/bobcat88/footnote/blob/main/BENCHMARKS.md")
+            Some("https://gitlab.com/johanproust/footnote/-/blob/main/BENCHMARKS.md")
         );
         assert_eq!(
             receipt_url("BENCHMARKS.md#embedding-model-comparison").as_deref(),
             Some(
-                "https://github.com/bobcat88/footnote/blob/main/BENCHMARKS.md#embedding-model-comparison"
+                "https://gitlab.com/johanproust/footnote/-/blob/main/BENCHMARKS.md#embedding-model-comparison"
             )
         );
         for bad in [
@@ -3021,9 +3021,9 @@ mod tests {
         assert_eq!(norm("C:/folder/with:colon"), r"C:\folder\with:colon");
 
         for url in [
-            "https://github.com/bobcat88/footnote/issues/new",
-            "https://github.com/bobcat88/footnote/releases/latest",
-            "https://github.com/bobcat88/footnote/blob/main/BENCHMARKS.md#embedding-model-comparison",
+            "https://gitlab.com/johanproust/footnote/-/issues/new",
+            "https://gitlab.com/johanproust/footnote/-/releases/permalink/latest",
+            "https://gitlab.com/johanproust/footnote/-/blob/main/BENCHMARKS.md#embedding-model-comparison",
             "http://localhost:3000/docs/intro",
             "mailto:johan.velocity.lab@pm.me?subject=Footnote",
         ] {

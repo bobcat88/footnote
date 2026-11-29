@@ -37,7 +37,7 @@ ALLOWED_TOP_LEVEL_DIRS: frozenset[str] = frozenset(
         "skills",
         "rules",
         "tools",
-        ".github",
+        ".gitlab",
         ".cargo",
         ".githooks",
     }

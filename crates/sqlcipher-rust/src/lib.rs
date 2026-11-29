@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Johan P. Part of Footnote, https://github.com/bobcat88/footnote. footnote-canary: sqlcipher-05fcb07c3163fbae
+// Copyright 2026 Johan P. Part of Footnote, https://gitlab.com/johanproust/footnote. footnote-canary: sqlcipher-05fcb07c3163fbae
 // Keep it secret. Keep it safe.
 
 //! Pure-Rust SQLCipher 4 cryptographic provider (`SQLCIPHER_CRYPTO_CUSTOM`).

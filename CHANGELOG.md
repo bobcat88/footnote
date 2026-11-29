@@ -599,11 +599,11 @@ breaking changes between versions.
 
 - **Windows, with the launcher:** download `Footnote-Setup-0.1.0-alpha.3-x64.exe` below and run it.
 - **Windows, command line only:**
-  `powershell -ExecutionPolicy Bypass -c "irm https://github.com/bobcat88/footnote/releases/download/v0.1.0-alpha.3/footnote-installer.ps1 | iex"`
+  `powershell -ExecutionPolicy Bypass -c "irm https://gitlab.com/johanproust/footnote/-/releases/v0.1.0-alpha.3/downloads/footnote-installer.ps1 | iex"`
 - **Linux x64:**
-  `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/bobcat88/footnote/releases/download/v0.1.0-alpha.3/footnote-installer.sh | sh`
+  `curl --proto '=https' --tlsv1.2 -LsSf https://gitlab.com/johanproust/footnote/-/releases/v0.1.0-alpha.3/downloads/footnote-installer.sh | sh`
 
-Then follow [HOW-TO.md](https://github.com/bobcat88/footnote/blob/main/HOW-TO.md) to connect your agents.
+Then follow [HOW-TO.md](https://gitlab.com/johanproust/footnote/-/blob/main/HOW-TO.md) to connect your agents.
 
 ## 0.1.0-alpha.2 - 2026-11-21
 

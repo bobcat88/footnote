@@ -34,13 +34,13 @@ Measured 26 November 2026 on a single Windows 11 workstation (Intel Core Ultra 7
 
 1. **Mutation-broken test oracle:** inject a single deterministic semantic fault into each target function/method and record the exact set of failing test files.
 2. **Compiler / bytecode / language API oracle:** compare callers and affected tests against `rust-analyzer scip`, `cargo check --tests` signature-break errors, TypeScript `6.0.3` Compiler API (`createLanguageService.findReferences`), `javac 21` Compiler Tree API + Class Hierarchy Analysis (CHA), `javap -c` bytecode CHA, Python `ast` transitive import closure, and Python `sys.settrace` dynamic runtime tracing.
-3. **Real git history co-change replay:** replay `11` real commits from `bobcat88/footnote` (`6` Rust, `4` JavaScript launcher, `1` Python) via `footnote code-impact --diff` at `<C>~1` against co-changed files and test files in `<C>`.
+3. **Real git history co-change replay:** replay `11` real commits from `johanproust/footnote` (`6` Rust, `4` JavaScript launcher, `1` Python) via `footnote code-impact --diff` at `<C>~1` against co-changed files and test files in `<C>`.
 
 ### Measurement caveats
 
 - **Background load:** the clean sequential timing pass ran with zero competing Cargo builds at `37% -> 34%` Windows system CPU load (`1` cold build, median of `3` warm rebuilds, `10` timed `code-impact` runs for `p50`/`p95`, and `5` timed `--diff` runs for `p50`).
 - **Cargo default fail-fast on Rust root integration tests:** during root integration mutation runs (`cargo test --locked --test audit --test config --test lean_graph_reads --test code`), Cargo's default fail-fast stopped after `tests/audit.rs` failed on `hex_lower`, `hash`, and `bounded_read` before executing `tests/lean_graph_reads.rs`. Accordingly, `tests/lean_graph_reads.rs` predictions on those three symbols are reported explicitly alongside that stop caveat rather than treated as guaranteed false positives.
-- **Fixture scale:** `py-scripts` (`26` `.py` files, `24` real unit tests), `js-launcher` (`47` files, `15` test files / `68` real tests), and `rust-repo` (`bobcat88/footnote`, `230` source files) are real codebases; `py-multi`, `ts-multi`, and `java-repo` are compact multi-module fixtures designed to stress inheritance, overloads, path aliases, barrel re-exports, generics, and dispatch tables, complemented by existing large-repo Java `javac` receipts (`BENCHMARKS.md` `C3`).
+- **Fixture scale:** `py-scripts` (`26` `.py` files, `24` real unit tests), `js-launcher` (`47` files, `15` test files / `68` real tests), and `rust-repo` (`johanproust/footnote`, `230` source files) are real codebases; `py-multi`, `ts-multi`, and `java-repo` are compact multi-module fixtures designed to stress inheritance, overloads, path aliases, barrel re-exports, generics, and dispatch tables, complemented by existing large-repo Java `javac` receipts (`BENCHMARKS.md` `C3`).
 
 ---
 
@@ -68,7 +68,7 @@ Every `footnote code-impact` query stays between **`10.2 ms` and `11.6 ms` p50**
 
 ## Per-Language Head-to-Head Findings
 
-### 1. Rust (`bobcat88/footnote`, 8 targets across `crates/core` and `crates/code`)
+### 1. Rust (`johanproust/footnote`, 8 targets across `crates/core` and `crates/code`)
 
 Targets tested: `hex_lower`, `hash`, `map_with_spec`, `bounded_read`, `parse_unified_diff`, `estimate_tokens`, `parse_symbol_query`, `is_test_caller`. (`rust-analyzer scip` stored `17,992` compiler refs + `2,810` resolved polyglot refs = `20,802` total.)
 
@@ -163,7 +163,7 @@ Key observations:
 
 ---
 
-### 5. Real Historical Git Co-Change Replay (`11` commits on `bobcat88/footnote`)
+### 5. Real Historical Git Co-Change Replay (`11` commits on `johanproust/footnote`)
 
 Each commit `<C>` was indexed at `<C>~1` and queried via `footnote code-impact --diff` (comparing diff-changed symbols against actual existing co-changed files and test files in `<C>`):
 
@@ -229,4 +229,4 @@ Zero external candidates pass all three pre-registered gates:
   2. A permissive zero-build static compiler analyzer emerges for Rust or Java that lifts `tree-sitter` / SCIP F1 by `>= +0.10` without requiring workspace compilation or external dependency classpaths.
 
 ---
-<img src="https://github.com/bobcat88/footnote/blob/main/.github/assets/agents/gemini.svg?raw=true" width="16" height="16" align="absmiddle" alt="Gemini" /> **Antigravity · Gemini 4 Neon**
+<img src="https://gitlab.com/johanproust/footnote/-/raw/main/docs/assets/agents/gemini.svg" width="16" height="16" align="absmiddle" alt="Gemini" /> **Antigravity · Gemini 4 Neon**

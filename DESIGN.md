@@ -161,8 +161,8 @@ Design pass selected D1's structure for the full window and D2's lenses for the 
   - **Options (sidebar foot):** a gear opens the palette (five squircle swatches; both windows follow the choice), the
     version and help. The installed version shows in full beside the brand (`0.1.0-alpha.3`, as shipped). The palette
     button left the top bar.
-  - **Updates (T3 Code's flow), beside the gear:** a sync mark checks the latest GitHub release at start and every six
-    hours (one request to GitHub's releases API; nothing is sent). When a newer release exists it becomes a download mark
+  - **Updates (T3 Code's flow), beside the gear:** a sync mark checks the latest GitLab release at start and every six
+    hours (one request to GitLab's releases API; nothing is sent). When a newer release exists it becomes a download mark
     with a green badge, and hovering shows "what's new" from the release notes (top-level bullets, issue numbers dropped).
     A click downloads the Windows installer and checks it against the release's `.sha256`, drawing a squircle progress
     ring; then the mark becomes "restart to update". That click runs the installer with no window (`/VERYSILENT`), closes

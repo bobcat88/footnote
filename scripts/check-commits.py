@@ -2,13 +2,17 @@
 
     python scripts/check-commits.py <base> [head]   every non-merge commit in <base>..<head> (default HEAD)
     python scripts/check-commits.py --message FILE  one message (a commit-msg hook can call this)
+    python scripts/check-commits.py --mr-title      the title of this CI merge request (it becomes the squash commit)
 
 Types: feat fix perf refactor docs test build ci chore style revert (git-cliff reads them for CHANGELOG.md and the next
 version). Commits authored before the rule (16 November 2026, 07:00 CET) are not checked: published history is not rewritten.
 """
+import json
+import os
 import re
 import subprocess
 import sys
+import urllib.request
 
 TYPES = "feat|fix|perf|refactor|docs|test|build|ci|chore|style|revert"
 RULE = re.compile(rf"^({TYPES})(\([a-z0-9._/-]+\))?!?: \S")
@@ -28,7 +32,33 @@ def problem(subject: str, *, allow_pr_suffix: bool = False) -> str | None:
     return None
 
 
+def mr_title() -> str:
+    """The merge request title now. CI_MERGE_REQUEST_TITLE is frozen when the pipeline starts, so a retried job would
+    keep judging the old title after a rename; ask the API first and fall back to the variable if it cannot be reached."""
+    api, project, iid = (os.environ.get(k) for k in ("CI_API_V4_URL", "CI_PROJECT_ID", "CI_MERGE_REQUEST_IID"))
+    if api and project and iid:
+        try:
+            with urllib.request.urlopen(f"{api}/projects/{project}/merge_requests/{iid}", timeout=20) as resp:
+                return json.load(resp)["title"]
+        except (OSError, ValueError, KeyError):
+            pass  # shortcut: a private project needs a token the job does not have; the frozen title is the fallback
+    return os.environ.get("CI_MERGE_REQUEST_TITLE", "")
+
+
+def title_problem(title: str) -> str | None:
+    title = title.removeprefix("Draft: ").strip()
+    bad = problem(title)
+    if not bad:
+        return None
+    return f"merge request title: {bad}" + chr(10) + f"  {title}" + chr(10) + "  Rename it (a title edit does not start a pipeline), then retry this job."
+
+
 def main() -> int:
+    if sys.argv[1:2] == ["--mr-title"]:
+        bad = title_problem(mr_title())
+        if bad:
+            print(bad)
+        return 1 if bad else 0
     if sys.argv[1:2] == ["--message"]:
         subject = open(sys.argv[2], encoding="utf-8").read().splitlines()[0]
         bad = problem(subject)

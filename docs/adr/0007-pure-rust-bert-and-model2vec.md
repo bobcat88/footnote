@@ -115,4 +115,4 @@ Neither pure-Rust BERT GEMM replacement (`candle`, `tract`) nor static Model2Vec
 - A compact multilingual static/sparse encoder (`<= 100 MB` disk, `<= 200 MiB` RAM) proves `>= +0.020` hybrid `nDCG@10` gains over Tantivy BM25 across both English and French benchmarks without per-corpus regressions.
 
 ---
-<img src="https://github.com/bobcat88/footnote/blob/main/.github/assets/agents/gemini.svg?raw=true" width="16" height="16" align="absmiddle" alt="Gemini" /> **Antigravity · Gemini 4 Neon**
+<img src="https://gitlab.com/johanproust/footnote/-/raw/main/docs/assets/agents/gemini.svg" width="16" height="16" align="absmiddle" alt="Gemini" /> **Antigravity · Gemini 4 Neon**
