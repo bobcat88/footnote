@@ -3,12 +3,13 @@
     python tools/provision_embeddings.py                  provision every recipe below
     python tools/provision_embeddings.py bekko-a8m gte-small
 
-Each artifact is pinned to a Hugging Face commit. Recipes with `sha256` are verified against the pinned hashes (the same ones the
+Each artifact is pinned to a Hugging Face commit. Every recipe must pin `sha256` (provisioning refuses one that does not) and is verified against the pinned hashes (the same ones the
 benchmark lock holds: bench/models.lock.json) and refused on a mismatch; the manifest written beside the files is what the Rust core
 and the embedding helper check before every use.
 """
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 import urllib.request
@@ -34,18 +35,25 @@ CANDIDATES = {
     "e5-small": {
         "repo": "Xenova/multilingual-e5-small", "revision": "761b726dd34fb83930e26aab4e9ac3899aa1fa78",
         "onnx": "onnx/model_quantized.onnx", "query_prefix": "query: ", "passage_prefix": "passage: ", "max_length": 512,
-        "pad_token": "<pad>", "quantization": "onnx-dynamic-int8", "sha256": {},
+        "pad_token": "<pad>", "quantization": "onnx-dynamic-int8",
+        "sha256": {"model.onnx": "f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193",
+                   "tokenizer.json": "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39"},
     },
     "minilm": {
         "repo": "Xenova/paraphrase-multilingual-MiniLM-L12-v2", "revision": "2c4055b12046f11709e9df2c122e59ffbdc2f900",
         "onnx": "onnx/model_quantized.onnx", "query_prefix": "", "passage_prefix": "", "max_length": 128, "pad_token": "<pad>",
-        "quantization": "onnx-dynamic-int8", "sha256": {},
+        "quantization": "onnx-dynamic-int8",
+        "sha256": {"model.onnx": "66fc00f5f29afcaff34092e1bdd20008ca3918265a82fb9695a551e510cc4ebc",
+                   "tokenizer.json": "b60b6b43406a48bf3638526314f3d232d97058bc93472ff2de930d43686fa441"},
     },
 }
 
 
 def provision(name):
     r = CANDIDATES[name]
+    for local in ("model.onnx", "tokenizer.json"):  # fail closed: never write an unverified digest into the manifest
+        if not re.fullmatch(r"[0-9a-f]{64}", r["sha256"].get(local, "")):
+            raise SystemExit(f"{name}/{local}: no pinned sha256 in CANDIDATES; refusing to provision unverified files")
     destination = ROOT / "artifacts/models" / name
     destination.mkdir(parents=True, exist_ok=True)
     artifacts = {}
