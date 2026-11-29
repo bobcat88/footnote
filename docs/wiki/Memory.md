@@ -1,0 +1,113 @@
+# Footnote Memory
+
+Use this page to understand what your agent remembers between sessions, how that memory reaches the agent, and how you
+review, correct or remove it. Footnote Memory is installed with `footnote install` (see
+[Connect your agent](Connect-your-agent.md)).
+
+## What gets remembered
+
+The agent you already use writes the memories, with the `footnote_remember` tool. No second model reads your chat.
+Each memory is one self-contained sentence with a kind, a scope and the date it was observed.
+
+| Kind | What it holds |
+|---|---|
+| `preference` | How you like to work |
+| `fact` | A decision or a fact about a project |
+| `fix` | A problem and how it was solved |
+| `session` | A summary or handoff of a working session |
+
+A memory can also carry tags (at most 10, lowercase) and the files or symbols it concerns (its code anchors).
+Content that can be read in the code, the documents or the git history is not meant to be stored.
+
+## Scopes: what a memory is about
+
+| Scope | Use it for | Notes |
+|---|---|---|
+| project (the default, named after the repository) | Anything about one project, including your preferences there | Linked to that project's code graph |
+| `user` | How you work in every project | Stored as `global`; `user` is accepted everywhere as an alias |
+| `personal` | Private life (money, health, employment) | Never offered to agents; see [Privacy and data](Privacy-and-data.md) |
+
+If an agent saves a `user` memory whose text names the current project, Footnote stores it in that project and says so
+in the save result. Move memories later with `footnote memory-rescope`.
+
+## When the agent saves
+
+Footnote asks the agent to save at fixed moments, at the end of a turn and never twice in a row:
+
+- every 10 prompts (`memory.every_turns`) or every 25 finished tool calls (`memory.every_steps`), whichever comes first;
+- after a failed test passes following an edit, or after a `fix:` commit, to save a `fix` memory (Claude Code and Codex);
+- once when the session grows past 140,000 tokens of context (`memory.handoff_tokens`), to save a handoff tagged
+  `handoff`;
+- when you type `/remember`, which sends the same request.
+
+Which signals each agent supports differs: Claude Code and Codex run all of them, Antigravity runs the periodic save and
+handoffs, and Grok and DeepSeek Harness should be assumed to run the periodic save only. The detail is in
+[HOW-TO.md](../../HOW-TO.md#a-footnote-memory-persistent-cross-session-agent-memory).
+
+## How recall works in a session
+
+1. **Session start.** The agent receives a small pack: the project's newest handoff (of the last 3 days), memories tagged
+   `project-context`, and preferences tagged `binding`. A handoff is delivered once, then retired.
+2. **Each prompt.** Footnote searches your memories for the prompt and adds the relevant ones before the model sees it
+   (up to 4, `memory.recall_limit`). It never repeats a memory already shown in the session.
+3. **Moments of work.** It also surfaces fixes after a failed command, and notes when you switch branch or worktree.
+4. **On demand.** The agent can search with `footnote_recall` (add `all: true` to search Memory, Library and Code
+   together), read a memory in full with `footnote_get`, and hide one with `footnote_forget`.
+
+Recall uses keyword and meaning search together when the local models are installed and resident, and keywords only
+otherwise. For the Library side of this, see [Footnote Library](Library.md).
+
+Retrieval quality is measured on the shipped binary: on LongMemEval-S (500 questions) it reaches `any@5` 0.978,
+`all@5` 0.910 and `nDCG@10` 0.941. That benchmark measures retrieval over stored conversations, not whether the right
+things were saved. Details and caveats: [BENCHMARKS.md](../../BENCHMARKS.md).
+
+## Review, correct and forget
+
+```bash
+footnote memory-list --limit 20          # newest first; the ids are what the other commands take
+footnote memory-list --project personal  # your approved personal memories
+footnote memory-review                   # near-duplicates, old summaries, unused memories, and anything waiting for you
+footnote forget 354                      # remove from recall (kept as history)
+footnote memory-restore 354              # bring it back, or approve a pending memory
+footnote memory-tag 354 --add binding    # add a tag; --remove to drop one
+footnote memory-rescope --id 354 --to user
+```
+
+- **Correcting.** An agent corrects a memory by saving a new one that supersedes the old one. Nothing is deleted:
+  `footnote memory-restore <id>` brings the old one back.
+- **Waiting for your review.** A `user` preference proposed by an agent, a `binding` preference, and any `personal`
+  memory proposed by an agent are held as pending. They are not recalled until you approve them with
+  `footnote memory-restore <id>`, or reject them with `footnote forget <id>`. A preference can steer an agent in
+  every project, so an agent that read hostile text cannot make one stick without you. From 5 pending, the next session
+  start asks the agent to tell you.
+- **Binding preferences.** In the compact start-up pack a preference needs the `binding` tag. Use
+  `footnote memory-tag <id> --add binding` on one you want in every session.
+- **The Launcher** shows the same reviews in its Review Inbox: see [Launcher](Launcher.md).
+
+## Keeping memory tidy
+
+Every 7 days (`memory.clean_days`), the next session start reviews stale project memories with an agent you already use
+(Claude Code with Haiku; with Codex it uses local rules only). It sends project memories only, never conversations, global or
+personal memories, and changes nothing if it would retire or merge more than 15% of them.
+
+```bash
+footnote memory-clean --dry-run              # what it would retire, and why
+footnote memory-clean --merge --dry-run      # near-duplicates it would merge
+footnote memory-clean --merge --approve all  # apply the proposed merges
+footnote memory-clean --stale-anchors        # memories pointing at renamed or deleted files and symbols
+footnote config set memory.clean_days 0      # turn the schedule off
+```
+
+Every retirement and merge can be undone with `footnote memory-restore <id>`.
+
+## Turning parts off
+
+| To | Run |
+|---|---|
+| Stop all memory hooks without uninstalling | `footnote config set memory.enabled false` |
+| Remove the hooks and the MCP entry (data is kept) | `footnote uninstall --memory` |
+| Ask for fewer saves | raise `memory.every_turns` or `memory.every_steps` (`footnote options` lists each trade-off) |
+| Start sessions with a broader selection of memories | `footnote config set memory.startup_pack full` |
+
+Memories are stored in a local file, `%LOCALAPPDATA%\footnote\memory.db` on Windows and
+`~/.local/state/footnote/memory.db` on Linux.
