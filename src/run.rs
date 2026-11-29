@@ -20,6 +20,8 @@ use std::{
 
 /// Default threshold above which generic (unrecognized) command output is summarized.
 const GENERIC_THRESHOLD_BYTES: usize = 12 * 1024;
+/// Test-runner output this small is shown as printed (#328).
+const TEST_RUNNER_PASSTHROUGH_BYTES: usize = 200;
 /// Minimum stdout size for uniform JSON-array compaction (#381).
 const JSON_ARRAY_MIN_BYTES: usize = 2 * 1024;
 /// Minimum object count for uniform JSON-array compaction (#381).
@@ -2165,10 +2167,30 @@ fn filter_cargo_test(raw: &str) -> String {
     }
 }
 
+/// A line where the runner itself states a total or the verdict: unittest `Ran 24 tests in 0.5s` and `OK`, pytest
+/// `120 passed in 3.4s`. These are kept verbatim so a summary never has to count anything (#328).
+fn is_runner_total(trimmed: &str) -> bool {
+    let counted = |word: &str| {
+        trimmed
+            .split_whitespace()
+            .next()
+            .is_some_and(|w| w.chars().all(|c| c.is_ascii_digit()) && !w.is_empty())
+            && trimmed.contains(word)
+    };
+    (trimmed.starts_with("Ran ") && trimmed.contains(" test"))
+        || trimmed == "OK"
+        || trimmed.starts_with("OK (")
+        || counted(" passed")
+        || counted(" failed")
+}
+
 fn filter_test_runner(raw: &str) -> String {
+    if raw.len() <= TEST_RUNNER_PASSTHROUGH_BYTES {
+        return raw.to_string();
+    }
     let clean = strip_ansi(raw);
     let mut kept = Vec::new();
-    let mut passed_count = 0usize;
+    let mut saw_passing = false;
     let mut in_failure_block = false;
 
     for line in clean.lines() {
@@ -2187,7 +2209,7 @@ fn filter_test_runner(raw: &str) -> String {
                 || (trimmed.chars().all(|c| c == '.' || c == 's' || c == ' ')
                     && trimmed.contains('.')))
         {
-            passed_count += 1;
+            saw_passing = true;
             continue;
         }
 
@@ -2233,6 +2255,11 @@ fn filter_test_runner(raw: &str) -> String {
         }
 
         // An error header (`TypeError: …`, `Error [ERR_MODULE_NOT_FOUND]: …`) is often the only cause node prints (#679).
+        if is_runner_total(trimmed) {
+            kept.push(line.to_string());
+            continue;
+        }
+
         let error_header = trimmed.split_once([':', ' ']).is_some_and(|(head, _)| {
             head.ends_with("Error") && head.chars().all(char::is_alphanumeric)
         });
@@ -2254,15 +2281,16 @@ fn filter_test_runner(raw: &str) -> String {
         }
     }
 
-    if kept.is_empty() && passed_count > 0 {
-        return format!("tests: ok ({passed_count} passed, 0 failed)");
+    // Passing lines are counted by no runner here, so the summary states no number the raw output did not print (#328).
+    if kept.is_empty() && saw_passing {
+        return "tests: ok".to_string();
     }
-    if passed_count > 0
+    if saw_passing
         && !kept
             .iter()
             .any(|l| l.contains("passed") || l.contains("pass "))
     {
-        kept.push(format!("({passed_count} passed lines omitted)"));
+        kept.push("(passing test lines omitted)".to_string());
     }
     if kept.is_empty() {
         raw.to_string()
@@ -4325,5 +4353,111 @@ Caused by:
             !filter_output(CommandFamily::CargoBuild, Some("build"), plain)
                 .contains("Application Control")
         );
+    }
+}
+
+/// #328: the test-runner summary never states a number the raw output did not print.
+#[cfg(test)]
+mod test_count_tests {
+    use super::*;
+
+    fn numbers(s: &str) -> Vec<String> {
+        s.split(|c: char| !c.is_ascii_digit())
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The tail of `python -m unittest ... 2>&1 | tail -2`, exactly as the issue reports it.
+    #[test]
+    fn bare_ok_marker_gets_no_invented_count() {
+        let raw = "\nOK\n";
+        assert_eq!(filter_test_runner(raw), raw);
+        assert_eq!(filter_test_runner("\nOK"), "\nOK");
+        let out = filter_output(CommandFamily::TestRunner, Some("unittest"), "\nOK");
+        assert_eq!(out, "\nOK");
+    }
+
+    #[test]
+    fn small_output_passes_through_byte_identical() {
+        for raw in [
+            "",
+            "OK",
+            "\nOK\n",
+            "ok  \texample.com/a\t0.012s\n",
+            "..........\n",
+            "5 passed in 0.10s\n",
+            "PASS src/a.test.js\r\n",
+        ] {
+            assert!(raw.len() <= TEST_RUNNER_PASSTHROUGH_BYTES);
+            assert_eq!(filter_test_runner(raw), raw, "{raw:?}");
+        }
+    }
+
+    const UNITTEST_OK: &str = "........................\n----------------------------------------------------------------------\nRan 24 tests in 0.512s\n\nOK\n";
+    const PYTEST_Q: &str = "....................................................................... [ 45%]\n....................................................................... [ 91%]\n..........                                                               [100%]\n120 passed in 3.41s\n";
+    const GO_TEST: &str = "ok  \texample.com/a\t0.012s\nok  \texample.com/b\t0.340s\nok  \texample.com/c\t(cached)\nok  \texample.com/d\t0.002s\n";
+    const GO_V: &str = "=== RUN   TestOne\n--- PASS: TestOne (0.00s)\n=== RUN   TestTwo\n--- PASS: TestTwo (0.00s)\n=== RUN   TestThree\n--- PASS: TestThree (0.00s)\nPASS\nok  \texample.com/a\t0.012s\n";
+    const NODE_TEST: &str = "✔ groups by language (4.8ms)\n✔ sorts rows (1.2ms)\n✔ filters rows (0.9ms)\nℹ tests 3\nℹ suites 0\nℹ pass 3\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 112.4\n";
+    const PYTEST_V: &str = "============================= test session starts =============================\nplatform linux -- Python 3.12.1, pytest-8.0.0\ncollected 3 items\n\ntests/test_a.py::test_one PASSED [ 33%]\ntests/test_a.py::test_two PASSED [ 66%]\ntests/test_a.py::test_three PASSED [100%]\n\n============================== 3 passed in 0.02s ===============================\n";
+    const UNITTEST_FAIL: &str = "..F.\n======================================================================\nFAIL: test_two (tests.test_a.A)\nTraceback (most recent call last):\n  File \"tests/test_a.py\", line 9, in test_two\nAssertionError: 1 != 2\n\n----------------------------------------------------------------------\nRan 4 tests in 0.003s\n\nFAILED (failures=1)\n";
+    const DOTS_ONLY: &str = "..................................................................................................................................................................................................................\n";
+    const GO_V_NO_COUNT: &str = "=== RUN   TestOne
+--- PASS: TestOne (0.00s)
+=== RUN   TestTwo
+--- PASS: TestTwo (0.00s)
+=== RUN   TestThree
+--- PASS: TestThree (0.00s)
+=== RUN   TestFour
+--- PASS: TestFour (0.00s)
+=== RUN   TestFive
+--- PASS: TestFive (0.00s)
+PASS
+";
+
+    fn fixtures() -> Vec<&'static str> {
+        vec![
+            UNITTEST_OK,
+            PYTEST_Q,
+            GO_TEST,
+            GO_V,
+            NODE_TEST,
+            PYTEST_V,
+            UNITTEST_FAIL,
+            DOTS_ONLY,
+            GO_V_NO_COUNT,
+        ]
+    }
+
+    /// Property: every number in the summary appears in the raw output.
+    #[test]
+    fn every_number_in_a_summary_appears_in_the_input() {
+        for raw in fixtures() {
+            let out = filter_test_runner(raw);
+            let seen = numbers(raw);
+            for n in numbers(&out) {
+                assert!(
+                    seen.contains(&n),
+                    "{n} invented\n--- input\n{raw}\n--- output\n{out}"
+                );
+            }
+        }
+    }
+
+    /// Real counts survive: unittest `Ran N tests`, pytest `N passed`, node `ℹ pass N`.
+    #[test]
+    fn counts_the_runner_printed_are_kept() {
+        assert!(filter_test_runner(UNITTEST_OK).contains("Ran 24 tests"));
+        assert!(filter_test_runner(PYTEST_Q).contains("120 passed"));
+        assert!(filter_test_runner(NODE_TEST).contains("ℹ pass 3"));
+        assert!(filter_test_runner(PYTEST_V).contains("3 passed"));
+        assert!(filter_test_runner(UNITTEST_FAIL).contains("FAILED (failures=1)"));
+    }
+
+    /// With passes and no printed count, the summary says `ok` and gives no number.
+    #[test]
+    fn passes_without_a_printed_count_omit_the_count() {
+        assert_eq!(filter_test_runner(DOTS_ONLY), "tests: ok");
+        assert_eq!(filter_test_runner(GO_V_NO_COUNT), "tests: ok");
     }
 }
