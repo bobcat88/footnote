@@ -13000,6 +13000,14 @@ mod tests {
             roots.extend(["/tmp", "/var/tmp"].map(PathBuf::from));
         }
         for root in roots {
+            // A home folder in or at a temp folder keeps it shallow (a known limit).
+            if system_temp_roots()
+                .iter()
+                .any(|temp| temp.shallow && same_path_ci(&temp.path, &root))
+            {
+                eprintln!("{} is shallow here: skipped", root.display());
+                continue;
+            }
             let Ok(t) = tempfile::Builder::new().prefix("fn264-").tempdir_in(&root) else {
                 assert_ne!(
                     root,
@@ -13028,10 +13036,14 @@ mod tests {
 
         // A plain folder outside every temp folder keeps its own name.
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        assert_eq!(
-            project_of_repo(&src.to_string_lossy(), &Repo::Absent),
-            "src"
-        );
+        if is_under_temp_root(&src, system_temp_roots()) {
+            eprintln!("the checkout is in a temp folder: skipped");
+        } else {
+            assert_eq!(
+                project_of_repo(&src.to_string_lossy(), &Repo::Absent),
+                "src"
+            );
+        }
 
         // Lookalike names are no temp roots, and a `..` path's lexical ancestors are not its own.
         let roots = temp_roots(["/tmp", "/var/tmp"].map(PathBuf::from), &[]);

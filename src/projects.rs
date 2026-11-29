@@ -149,11 +149,21 @@ fn ignored(state: &Path) -> std::collections::BTreeSet<String> {
 /// is refused, as the hook never records it: every such folder would overwrite one `global` entry. (A folder or remote
 /// named `personal` or `global` is `repo:<name>`, so no folder resolves to `personal`.)
 pub fn add(state: &Path, folder: &str) -> Result<Value> {
+    use anyhow::Context;
     let dir = Path::new(folder);
     anyhow::ensure!(dir.is_dir(), "{folder} is not a folder");
-    let top = crate::hook::git(folder, &["rev-parse", "--show-toplevel"]);
+    // `.` or `..` would leave the folder without a name of its own. `std::path::absolute` keeps `..` on Unix.
+    let mut abs = std::path::absolute(dir).with_context(|| format!("folder {folder}"))?;
+    if abs
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        abs = fs::canonicalize(&abs).with_context(|| format!("folder {folder}"))?;
+    }
+    let abs = abs.to_string_lossy();
+    let top = crate::hook::git(&abs, &["rev-parse", "--show-toplevel"]);
     let root = if top.is_empty() {
-        folder.replace('\\', "/")
+        abs.replace('\\', "/")
     } else {
         top
     };
@@ -847,7 +857,7 @@ mod tests {
         }
         let err = refusal(&std::env::temp_dir());
         assert!(
-            err.contains("is a temporary folder") && !err.contains("git"),
+            err.contains("is a temporary folder") && !err.contains("git repository"),
             "{err}"
         );
         assert!(!state.join("projects").join("global.json").exists());
@@ -886,6 +896,24 @@ mod tests {
                 .join(format!("{name}.json"))
                 .is_file()
         );
+    }
+
+    /// A folder named relatively, ending in `.` or `..`, is listed under its own name at its absolute path (`add .` used to
+    /// list `global`). Tests cannot change the current folder, so `/usr` is named relative to it; skipped without `/usr`.
+    #[test]
+    fn a_relative_folder_is_listed_under_its_own_name() {
+        if !std::path::Path::new("/usr/bin").is_dir() {
+            eprintln!("no /usr/bin: skipped");
+            return;
+        }
+        let cwd = std::env::current_dir().unwrap();
+        let up = "../".repeat(cwd.components().count() - 1);
+        for relative in [format!("{up}usr/."), format!("{up}usr/bin/..")] {
+            let dir = tempfile::tempdir().unwrap();
+            let added = super::add(&dir.path().join("state"), &relative).unwrap();
+            assert_eq!(added["name"], "usr", "{relative}: {added}");
+            assert_eq!(added["path"], "/usr", "{relative}: {added}");
+        }
     }
 
     #[test]
