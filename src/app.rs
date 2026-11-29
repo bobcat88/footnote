@@ -1245,7 +1245,8 @@ enum CorporaAction {
     Reindex { db: PathBuf },
     /// List registered corpora that have never been searched.
     Unused,
-    /// Remove never-searched or missing corpora from the Search list (database files stay on disk).
+    /// Remove never-searched or missing corpora from the Search list (database files stay on disk), and keyword indexes
+    /// interrupted builds left at a `.part` name more than an hour ago.
     Prune {
         #[arg(long)]
         dry_run: bool,
@@ -2049,11 +2050,17 @@ fn execute(cli: Cli) -> Result<Value> {
                 }
                 Some(CorporaAction::Prune { dry_run, missing }) => {
                     let state = crate::state::state_dir()?;
-                    if *missing {
+                    let pruned = if *missing {
                         crate::find::corpora_prune_missing(&state, *dry_run)
                     } else {
                         crate::find::corpora_prune(&state, *dry_run)
-                    }
+                    };
+                    // Keyword indexes left at a `.part` name go too (#424); a failed sweep is reported, the prune stands.
+                    pruned.map(|mut v| {
+                        v["orphan_indexes"] = crate::find::sweep_orphan_indexes(&state, *dry_run)
+                            .unwrap_or_else(|e| json!({"error": format!("{e:#}")}));
+                        v
+                    })
                 }
             };
         }

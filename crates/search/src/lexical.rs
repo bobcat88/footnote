@@ -7,12 +7,14 @@
 //!
 //! Bench evidence (bench/DECISION.md): same precision as FTS5, 0.38 ms vs 43 ms at 100k documents, 3 ms vs 423 ms at 1M.
 use anyhow::{Context, Result};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use std::{
     collections::BTreeSet,
+    ffi::OsStr,
     fs,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
+    time::Duration,
 };
 use tantivy::{
     Index, IndexReader, IndexWriter, Term,
@@ -34,6 +36,8 @@ const WRITER_HEAP: usize = 256_000_000;
 struct Open {
     dir: PathBuf,
     built_seq: i64,
+    /// The identity of the database it was opened for (#424).
+    identity: Option<String>,
     cipher_salt: Option<String>,
     index: Index,
     reader: IndexReader,
@@ -52,6 +56,11 @@ thread_local! {
     static OPENED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Inside `ready_only`: searches use a derived index only when it is already current and free, else FTS5.
     static READY_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+#[cfg(test)]
+thread_local! {
+    /// Run by a search right after it read the database's sequence under the lock: a test commits chunks there (#424).
+    static AFTER_SEQUENCE: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Run `f` with searches on this thread that never build, extend or wait for a derived index: an index that is missing,
@@ -337,6 +346,55 @@ fn sequence(c: &Connection) -> Result<i64> {
         |r| r.get(0),
     )?)
 }
+/// A database's identity (#424): a random token, written once when `store::open` makes the database, and recorded in its
+/// index's `footnote.json`. An index recorded for another database (the earlier version's, left beside a re-fetched one)
+/// is stale: its chunk ids name other passages.
+pub const IDENTITY_MIGRATION: &str = "CREATE TABLE db_identity(token TEXT NOT NULL);
+    INSERT INTO db_identity VALUES(lower(hex(randomblob(16))));";
+
+/// `c`'s identity. `None` for a database made before #424 (or outside `store::open`): its index is trusted as before.
+/// Read at every search, so both statements stay prepared on the connection.
+fn identity(c: &Connection) -> Result<Option<String>> {
+    let made: bool = c
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='db_identity')",
+        )?
+        .query_row([], |r| r.get(0))?;
+    if !made {
+        return Ok(None);
+    }
+    Ok(c.prepare_cached("SELECT token FROM db_identity")?
+        .query_row([], |r| r.get(0))
+        .optional()?)
+}
+
+/// What an index must match to answer for a database: the chunks added so far, and which database it is.
+struct Stamp {
+    seq: i64,
+    identity: Option<String>,
+}
+
+impl Stamp {
+    /// Current for no index: a lock taken to move one, never to read it.
+    const NEVER: Stamp = Stamp {
+        seq: i64::MAX,
+        identity: None,
+    };
+
+    fn of(c: &Connection) -> Result<Stamp> {
+        Ok(Stamp {
+            seq: sequence(c)?,
+            identity: identity(c)?,
+        })
+    }
+}
+
+/// Whether a search may write the index: build, extend or rebuild it, or (`ready_only`) only open one already current.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Write,
+    Read,
+}
 type DirGate = (Mutex<bool>, std::sync::Condvar);
 type DirLockMap = Mutex<std::collections::HashMap<PathBuf, std::sync::Weak<DirGate>>>;
 
@@ -460,34 +518,115 @@ fn try_acquire_dir_lock(dir: &Path) -> Result<Option<DirLock>> {
 
 /// Remove the index an interrupted build left beside `part_db` (a `<db>.part` that no longer exists, #421, #425), under
 /// its lock: an index another process holds (a crawl building or moving it) is kept, and so is one whose `<db>.part` is
-/// back once the lock is held. The lock file goes only while this process holds it. Returns whether anything was removed.
-pub fn remove_orphan(part_db: &Path) -> Result<bool> {
+/// back once the lock is held. The lock file goes only while this process holds it. Returns the bytes freed when anything
+/// was removed.
+pub fn remove_orphan(part_db: &Path) -> Result<Option<u64>> {
     let dir = PathBuf::from(format!("{}.tantivy", part_db.display()));
     let lock_path = lock_path_of(&dir);
     footnote_core::no_links(&dir)?;
     footnote_core::no_links(&lock_path)?;
     if fs::symlink_metadata(&dir).is_err() && fs::symlink_metadata(&lock_path).is_err() {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(lock) = try_acquire_dir_lock(&dir)? else {
-        return Ok(false);
+        return Ok(None);
     };
     if fs::symlink_metadata(part_db).is_ok() {
-        return Ok(false);
+        return Ok(None);
     }
     evict_cached(&dir, &None);
+    let bytes = dir_bytes(&dir);
     if fs::symlink_metadata(&dir).is_ok() {
         fs::remove_dir_all(&dir)
             .with_context(|| format!("remove the orphan lexical index {}", dir.display()))?;
     }
     let _ = fs::remove_file(&lock_path);
     drop(lock);
-    Ok(true)
+    Ok(Some(bytes))
+}
+
+/// Bytes the files under `dir` hold, links not followed: an estimate for a report, 0 for what cannot be read.
+fn dir_bytes(dir: &Path) -> u64 {
+    fs::read_dir(dir).map_or(0, |entries| {
+        entries
+            .flatten()
+            .map(|e| match e.file_type() {
+                Ok(t) if t.is_dir() => dir_bytes(&e.path()),
+                Ok(t) if t.is_file() => e.metadata().map_or(0, |m| m.len()),
+                _ => 0,
+            })
+            .sum()
+    })
+}
+
+/// What `sweep_orphans` removed, or would remove in a dry run.
+#[derive(Debug, Default)]
+pub struct Swept {
+    /// Index folders.
+    pub indexes: u64,
+    /// Bytes their files held.
+    pub bytes: u64,
+    /// Folders that could not be removed, each with why.
+    pub errors: Vec<String>,
+}
+
+/// Remove the indexes interrupted builds left at a `<db>.part` name in `dir` (#422, #424): every `*.part.tantivy` folder
+/// older than `min_age` goes through `remove_orphan`, so one whose lock is held or whose `<db>.part` exists stays. The age
+/// covers the moment between a build's rename and `moved`, when its new index has neither. A dry run removes nothing and
+/// counts the folders that are not building and have no `<db>.part`. A missing `dir` has nothing to sweep.
+pub fn sweep_orphans(dir: &Path, min_age: Duration, dry_run: bool) -> Result<Swept> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Swept::default()),
+        Err(e) => return Err(e).with_context(|| format!("list {}", dir.display())),
+    };
+    let mut swept = Swept::default();
+    for entry in entries {
+        let entry = entry.with_context(|| format!("list {}", dir.display()))?;
+        let path = entry.path();
+        let part_db = path.with_extension("");
+        // `file_type` does not follow links: a link named like an orphan is left alone.
+        if path.extension() != Some(OsStr::new("tantivy"))
+            || part_db.extension() != Some(OsStr::new("part"))
+            || !entry.file_type().is_ok_and(|t| t.is_dir())
+        {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age >= min_age);
+        if !old {
+            continue;
+        }
+        if dry_run {
+            if fs::symlink_metadata(&part_db).is_err()
+                && !footnote_core::is_link(&lock_path_of(&path))
+                && !is_building(&path)
+            {
+                swept.indexes += 1;
+                swept.bytes += dir_bytes(&path);
+            }
+            continue;
+        }
+        match remove_orphan(&part_db) {
+            Ok(Some(bytes)) => {
+                swept.indexes += 1;
+                swept.bytes += bytes;
+            }
+            Ok(None) => {}
+            Err(e) => swept.errors.push(format!("{}: {e:#}", path.display())),
+        }
+    }
+    Ok(swept)
 }
 
 /// Move the derived index of the database `from` to the database `to`, after `from` was renamed to `to` (a corpus built
 /// as `<db>.part`, #422). The index `to` had (an earlier version's) goes first: it describes another database. Best
-/// effort: an index left behind only means the next search builds one.
+/// effort: an index left behind only means the next search builds one, and an earlier version's index left beside the
+/// new database is stale for it (another identity, #424), never read.
 pub fn moved(from: &Path, to: &Path) -> Result<()> {
     let (src, dst) = (
         PathBuf::from(format!("{}.tantivy", from.display())),
@@ -495,8 +634,8 @@ pub fn moved(from: &Path, to: &Path) -> Result<()> {
     );
     footnote_core::no_links(&src)?;
     footnote_core::no_links(&dst)?;
-    let _dst_lock = acquire_dir_lock(&dst, i64::MAX)?;
-    let src_lock = acquire_dir_lock(&src, i64::MAX)?;
+    let _dst_lock = acquire_dir_lock(&dst, &Stamp::NEVER)?;
+    let src_lock = acquire_dir_lock(&src, &Stamp::NEVER)?;
     for dir in [&src, &dst] {
         evict_cached(dir, &None);
     }
@@ -514,7 +653,9 @@ pub fn moved(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-fn acquire_dir_lock(dir: &Path, seq: i64) -> Result<DirLock> {
+/// Take `dir`'s lock, waiting for its holder. In a read-only state folder (no lock file can be made there, so nobody builds
+/// there either) the caller goes on without it only when the index is current for `stamp`.
+fn acquire_dir_lock(dir: &Path, stamp: &Stamp) -> Result<DirLock> {
     let in_proc = acquire_in_proc_lock(dir)?;
     let lock_path = lock_path_of(dir);
     footnote_core::no_links(&lock_path)?;
@@ -534,7 +675,10 @@ fn acquire_dir_lock(dir: &Path, seq: i64) -> Result<DirLock> {
             if matches!(
                 e.kind(),
                 std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
-            ) && matches!(read_built(dir), Ok(MetaState::Ready(b)) if seq <= b) =>
+            ) && matches!(
+                read_built(dir, stamp.identity.as_deref()),
+                Ok(MetaState::Ready(b)) if stamp.seq <= b
+            ) =>
         {
             None
         }
@@ -556,7 +700,8 @@ enum MetaState {
     Incomplete,
     /// Derived directory and `footnote.json` are present and valid up to `built_seq`.
     Ready(i64),
-    /// Built by another analyzer (before sub-word tokens, #678): its terms no longer match the query's, so it is rebuilt.
+    /// Built by another analyzer (before sub-word tokens, #678), whose terms no longer match the query's, or for another
+    /// database (#424), whose chunk ids name other passages: it is rebuilt.
     Stale,
 }
 
@@ -585,12 +730,17 @@ fn read_meta_bytes(meta: &Path) -> std::io::Result<Vec<u8>> {
     fs::read(meta)
 }
 
-fn read_built(dir: &Path) -> Result<MetaState> {
-    read_built_with(dir, footnote_core::no_links)
+/// The state of the index in `dir` for the database whose identity is `identity`.
+fn read_built(dir: &Path, identity: Option<&str>) -> Result<MetaState> {
+    read_built_with(dir, identity, footnote_core::no_links)
 }
 
 /// `read_built` with the caller's check that `footnote.json` is no link.
-fn read_built_with(dir: &Path, no_link: impl Fn(&Path) -> Result<()>) -> Result<MetaState> {
+fn read_built_with(
+    dir: &Path,
+    identity: Option<&str>,
+    no_link: impl Fn(&Path) -> Result<()>,
+) -> Result<MetaState> {
     match fs::symlink_metadata(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(MetaState::Absent),
         Err(e) => {
@@ -635,7 +785,11 @@ fn read_built_with(dir: &Path, no_link: impl Fn(&Path) -> Result<()>) -> Result<
             dir.display()
         )
     })?;
-    if v["analyzer"] != ANALYZER || v["schema"].as_u64() != Some(SCHEMA_VERSION) {
+    // An index from before #424 records no identity: it stays trusted beside a database that has none either.
+    if v["analyzer"] != ANALYZER
+        || v["schema"].as_u64() != Some(SCHEMA_VERSION)
+        || v["db_identity"].as_str() != identity
+    {
         return Ok(MetaState::Stale);
     }
     Ok(MetaState::Ready(seq))
@@ -655,11 +809,12 @@ fn cleanup_stale_meta_temps(dir: &Path) {
         }
     }
 }
-fn write_built(dir: &Path, seq: i64) -> Result<()> {
+fn write_built(dir: &Path, seq: i64, identity: Option<&str>) -> Result<()> {
     let payload = serde_json::json!({
         "built_seq": seq,
         "analyzer": ANALYZER,
         "schema": SCHEMA_VERSION,
+        "db_identity": identity,
         "tantivy": "0.27"
     })
     .to_string();
@@ -948,7 +1103,7 @@ fn build_fresh_in_staging(
     id: Field,
     body: Field,
     url: Field,
-    seq: i64,
+    stamp: &Stamp,
 ) -> Result<()> {
     cleanup_stale_staging(dir);
     let staging = next_staging_dir(dir)?;
@@ -957,9 +1112,9 @@ fn build_fresh_in_staging(
     {
         let index = Index::create_in_dir(&staging, schema).context("create lexical index")?;
         index.tokenizers().register(ANALYZER, analyzer());
-        index_chunks_and_commit(c, &index, id, body, url, 0, seq)?;
+        index_chunks_and_commit(c, &index, id, body, url, 0, stamp.seq)?;
     }
-    write_built(&staging, seq)?;
+    write_built(&staging, stamp.seq, stamp.identity.as_deref())?;
     fs::rename(&staging, dir)
         .with_context(|| format!("publish derived lexical index at {}", dir.display()))?;
     guard.disarm();
@@ -970,11 +1125,18 @@ fn build_fresh_in_staging(
     Ok(())
 }
 
-/// Open the derived index, creating it or appending the chunks it has not seen yet.
-/// Caller holds `DirLock` when `cipher_salt.is_none()`.
-fn open_locked(c: &Connection, dir: PathBuf, cipher_salt: Option<String>) -> Result<Option<Open>> {
+/// Open the derived index for the database as `stamp`, read under the lock, describes it. `Access::Write` creates it or
+/// appends the chunks it has not seen yet; `Access::Read` (`ready_only`) opens only an index already current for `stamp`
+/// and writes nothing (#424). Caller holds `DirLock` when `cipher_salt.is_none()`.
+fn open_locked(
+    c: &Connection,
+    dir: PathBuf,
+    cipher_salt: Option<String>,
+    stamp: &Stamp,
+    access: Access,
+) -> Result<Option<Open>> {
     OPENED.with(|n| n.set(n.get() + 1));
-    let seq = sequence(c)?;
+    let seq = stamp.seq;
     let (schema, id, body, url) = schema();
     if cipher_salt.is_some() {
         let index = Index::create_in_ram(schema);
@@ -984,6 +1146,7 @@ fn open_locked(c: &Connection, dir: PathBuf, cipher_salt: Option<String>) -> Res
         return Ok(Some(Open {
             dir,
             built_seq: seq,
+            identity: stamp.identity.clone(),
             cipher_salt,
             index,
             reader,
@@ -992,7 +1155,11 @@ fn open_locked(c: &Connection, dir: PathBuf, cipher_salt: Option<String>) -> Res
         }));
     }
 
-    let state = read_built(&dir)?;
+    let identity = stamp.identity.as_deref();
+    let state = read_built(&dir, identity)?;
+    if access == Access::Read && !matches!(state, MetaState::Ready(built) if built >= seq) {
+        return Ok(None);
+    }
     let built = match state {
         MetaState::Absent => None,
         MetaState::Ready(meta_seq) => Some(meta_seq),
@@ -1046,17 +1213,17 @@ fn open_locked(c: &Connection, dir: PathBuf, cipher_salt: Option<String>) -> Res
             if seq > committed_seq {
                 evict_cached(&dir, &cipher_salt);
                 index_chunks_and_commit(c, &index, id, body, url, committed_seq, seq)?;
-                write_built(&dir, seq)?;
+                write_built(&dir, seq, identity)?;
                 (index, seq)
             } else {
-                if committed_seq > meta_seq {
-                    write_built(&dir, committed_seq)?;
+                if committed_seq > meta_seq && access == Access::Write {
+                    write_built(&dir, committed_seq, identity)?;
                 }
                 (index, committed_seq)
             }
         }
         None => {
-            build_fresh_in_staging(c, &dir, schema, id, body, url, seq)?;
+            build_fresh_in_staging(c, &dir, schema, id, body, url, stamp)?;
             let index = Index::open_in_dir(&dir).with_context(|| {
                 format!(
                     "corrupt derived lexical index at {} (remove {} and re-index)",
@@ -1072,6 +1239,7 @@ fn open_locked(c: &Connection, dir: PathBuf, cipher_salt: Option<String>) -> Res
     Ok(Some(Open {
         dir,
         built_seq: seq.max(built_seq),
+        identity: stamp.identity.clone(),
         cipher_salt,
         index,
         reader,
@@ -1084,7 +1252,8 @@ fn open_locked(c: &Connection, dir: PathBuf, cipher_salt: Option<String>) -> Res
 pub enum IndexState {
     /// Current: searches use it at once.
     Built,
-    /// Built, but behind the database (or by another analyzer): the next search extends or rebuilds it.
+    /// Built, but behind the database (or by another analyzer, or for another database): the next search extends or
+    /// rebuilds it.
     Stale,
     /// None yet (or only an interrupted build, or one left at the `<db>.part` name): the first search builds it.
     Missing,
@@ -1149,13 +1318,15 @@ pub fn index_state(c: &Connection) -> Result<Option<IndexState>> {
     if is_building(&dir) {
         return Ok(Some(IndexState::Building));
     }
-    let seq = sequence(c)?;
-    Ok(Some(match read_built_with(&dir, leaf) {
-        Ok(MetaState::Ready(built)) if built >= seq => IndexState::Built,
-        Ok(MetaState::Ready(_) | MetaState::Stale) => IndexState::Stale,
-        // A corrupt index is rebuilt by the next build, like an absent one.
-        Ok(MetaState::Absent | MetaState::Incomplete) | Err(_) => IndexState::Missing,
-    }))
+    let stamp = Stamp::of(c)?;
+    Ok(Some(
+        match read_built_with(&dir, stamp.identity.as_deref(), leaf) {
+            Ok(MetaState::Ready(built)) if built >= stamp.seq => IndexState::Built,
+            Ok(MetaState::Ready(_) | MetaState::Stale) => IndexState::Stale,
+            // A corrupt index is rebuilt by the next build, like an absent one.
+            Ok(MetaState::Absent | MetaState::Incomplete) | Err(_) => IndexState::Missing,
+        },
+    ))
 }
 
 /// Build or extend the derived index now, so the first query does not pay for it (at one million chunks that is about 35 s).
@@ -1165,13 +1336,18 @@ pub fn sync(c: &Connection) -> Result<Option<i64>> {
         return Ok(None);
     };
     let cipher_salt = cipher_salt(c)?;
+    let stamp = Stamp::of(c)?;
     if cipher_salt.is_some() {
-        return Ok(open_locked(c, dir, cipher_salt)?.map(|o| o.built_seq));
+        return Ok(open_locked(c, dir, cipher_salt, &stamp, Access::Write)?.map(|o| o.built_seq));
     }
     footnote_core::no_links(&dir)?;
-    let seq = sequence(c)?;
-    let _lock = acquire_dir_lock(&dir, seq)?;
-    Ok(open_locked(c, dir, cipher_salt)?.map(|o| o.built_seq))
+    let _lock = acquire_dir_lock(&dir, &stamp)?;
+    // Read again under the lock: chunks committed while another build held it are built too.
+    let stamp = Stamp {
+        seq: sequence(c)?,
+        ..stamp
+    };
+    Ok(open_locked(c, dir, cipher_salt, &stamp, Access::Write)?.map(|o| o.built_seq))
 }
 /// Chunk ids and BM25 scores matching any of the query's words, best first. `Ok(None)`: no derived index here, use FTS5.
 pub fn top_hits(c: &Connection, query: &str, n: usize) -> Result<Option<Vec<(i64, f32)>>> {
@@ -1182,7 +1358,7 @@ fn take_current_cached(
     cell: &Mutex<Vec<std::sync::Arc<Open>>>,
     dir: &Path,
     cipher_salt: &Option<String>,
-    seq: i64,
+    stamp: &Stamp,
 ) -> Result<Option<std::sync::Arc<Open>>> {
     let stale = {
         let mut cache = cell
@@ -1195,9 +1371,11 @@ fn take_current_cached(
             return Ok(None);
         };
         let o = cache.remove(i);
-        // Current when nothing was added since it was opened and its folder is still there. Chunks only ever come in
-        // through `open_locked`, which moves `built_seq`, so a reader of a current index needs no `reload()`.
-        let current = o.built_seq == seq
+        // Current when nothing was added since it was opened, for this very database (a re-fetched one at the same path
+        // may have as many chunks, #424), and its folder is still there. Chunks only ever come in through `open_locked`,
+        // which moves `built_seq`, so a reader of a current index needs no `reload()`.
+        let current = o.built_seq == stamp.seq
+            && o.identity == stamp.identity
             && (o.cipher_salt.is_some()
                 || (dir.join("meta.json").exists() && dir.join(META).exists()));
         if current {
@@ -1216,41 +1394,52 @@ pub(crate) fn filtered_hits(
     n: usize,
     only: Option<&std::collections::HashSet<i64>>,
 ) -> Result<Option<Vec<(i64, f32)>>> {
-    let seq = sequence(c)?;
+    let stamp = Stamp::of(c)?;
     let Some(dir) = dir_of(c) else {
         return Ok(None);
     };
     let cipher_salt = cipher_salt(c)?;
     let cell = OPEN.get_or_init(|| Mutex::new(Vec::new()));
-    let o = match take_current_cached(cell, &dir, &cipher_salt, seq)? {
+    let o = match take_current_cached(cell, &dir, &cipher_salt, &stamp)? {
         Some(o) => o,
         None => {
             if cipher_salt.is_none() {
                 footnote_core::no_links(&dir)?;
             }
-            let _lock = if is_ready_only() {
-                // Never build, extend or wait (#421): only an index that is current and free is opened.
-                if cipher_salt.is_some() {
-                    return Ok(None);
-                }
-                let Some(lock) = try_acquire_dir_lock(&dir)? else {
-                    return Ok(None);
-                };
-                if !matches!(read_built(&dir)?, MetaState::Ready(built) if built >= sequence(c)?) {
-                    return Ok(None);
-                }
-                Some(lock)
-            } else if cipher_salt.is_none() {
-                Some(acquire_dir_lock(&dir, seq)?)
+            let access = if is_ready_only() {
+                Access::Read
             } else {
-                None
+                Access::Write
             };
-            let seq = sequence(c)?;
-            match take_current_cached(cell, &dir, &cipher_salt, seq)? {
+            let _lock = match access {
+                // Never build, extend or wait (#421): only an index that is current and free is opened.
+                Access::Read if cipher_salt.is_some() => return Ok(None),
+                Access::Read => {
+                    let Some(lock) = try_acquire_dir_lock(&dir)? else {
+                        return Ok(None);
+                    };
+                    Some(lock)
+                }
+                Access::Write if cipher_salt.is_none() => Some(acquire_dir_lock(&dir, &stamp)?),
+                Access::Write => None,
+            };
+            // Read once under the lock: `open_locked` builds up to it, or in `ready_only` opens only an index current
+            // for it, whatever a writer commits meanwhile (#424).
+            let stamp = Stamp {
+                seq: sequence(c)?,
+                ..stamp
+            };
+            #[cfg(test)]
+            AFTER_SEQUENCE.with(|h| {
+                if let Some(f) = h.borrow().as_ref() {
+                    f();
+                }
+            });
+            match take_current_cached(cell, &dir, &cipher_salt, &stamp)? {
                 Some(o) => o,
                 None => {
-                    let Some(o) =
-                        open_locked(c, dir.clone(), cipher_salt.clone())?.map(std::sync::Arc::new)
+                    let Some(o) = open_locked(c, dir.clone(), cipher_salt.clone(), &stamp, access)?
+                        .map(std::sync::Arc::new)
                     else {
                         return Ok(None);
                     };
@@ -1443,7 +1632,10 @@ mod tests {
             ready_only(|| top_ids(&c, "alpha", 5)).unwrap().is_none(),
             "an index behind its database is not extended"
         );
-        assert!(matches!(read_built(&dir).unwrap(), MetaState::Ready(1)));
+        assert!(matches!(
+            read_built(&dir, None).unwrap(),
+            MetaState::Ready(1)
+        ));
         sync(&c).unwrap();
         // Another holder of the lock (a build in another process): the search answers at once, from FTS5.
         let (held, release) = (
@@ -1472,6 +1664,106 @@ mod tests {
         assert_eq!(ids, vec![1, 2], "the index is used once the lock is free");
         assert!(!is_ready_only(), "the mode ends with its scope");
     }
+    /// #424: a `ready_only` search opens the index as it found it under the lock: chunks a writer commits meanwhile wait
+    /// for the next build, the search never extends the index.
+    #[test]
+    fn ready_only_never_extends_past_what_it_checked() {
+        let t = tempfile::tempdir().unwrap();
+        let c = db(t.path());
+        let dir = t.path().join("k.db.tantivy");
+        c.execute("INSERT INTO chunks(heading,text) VALUES('a','alpha')", [])
+            .unwrap();
+        sync(&c).unwrap();
+        let path = t.path().join("k.db");
+        AFTER_SEQUENCE.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                Connection::open(&path)
+                    .unwrap()
+                    .execute("INSERT INTO chunks(heading,text) VALUES('b','alpha')", [])
+                    .unwrap();
+            }));
+        });
+        let hits = ready_only(|| top_ids(&c, "alpha", 5)).unwrap();
+        AFTER_SEQUENCE.with(|h| h.borrow_mut().take());
+        assert_eq!(hits, Some(vec![1]), "the index as it was checked");
+        assert!(
+            matches!(read_built(&dir, None).unwrap(), MetaState::Ready(1)),
+            "not extended"
+        );
+        let raw = Index::open_in_dir(&dir).unwrap();
+        assert_eq!(raw.reader().unwrap().searcher().num_docs(), 1);
+    }
+    /// #424: an index never answers for a database it was not built from. A re-fetch renamed its new database over the
+    /// earlier one and stopped before the index moved: the earlier index (current up to the same sequence, and still open
+    /// in this process) is stale for the new database and rebuilt, so no chunk id of the earlier version comes back.
+    #[test]
+    fn an_index_never_answers_for_another_database() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let (path, part) = (t.path().join("v.db"), t.path().join("v.db.part"));
+        let dir = t.path().join("v.db.tantivy");
+        let fill = |p: &Path, word: &str| {
+            let c = crate::store::open(p, true).unwrap();
+            c.execute(
+                "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('','a.md','h',1,'indexed','md')",
+                [],
+            )
+            .unwrap();
+            for i in 1..=3 {
+                c.execute(
+                    "INSERT INTO chunks(source_id,heading,line,text) VALUES(1,'H',?1,?2)",
+                    rusqlite::params![i, format!("{word} passage {i}")],
+                )
+                .unwrap();
+            }
+            c
+        };
+        let earlier = fill(&path, "zebra");
+        assert_eq!(top_ids(&earlier, "zebra", 5).unwrap().unwrap().len(), 3);
+        drop(earlier);
+        let new = fill(&part, "beta");
+        sync(&new).unwrap();
+        drop(new);
+        fs::rename(&part, &path).unwrap();
+
+        let c = crate::store::open(&path, false).unwrap();
+        assert_eq!(
+            index_state(&c).unwrap(),
+            Some(IndexState::Stale),
+            "the earlier index is not this database's"
+        );
+        assert_eq!(
+            ready_only(|| top_ids(&c, "zebra", 5)).unwrap(),
+            None,
+            "never read, not even when current and cached"
+        );
+        assert_eq!(
+            top_ids(&c, "zebra", 5).unwrap(),
+            Some(vec![]),
+            "no chunk id of the earlier version"
+        );
+        let mut ids = top_ids(&c, "beta", 5).unwrap().unwrap();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 2, 3]);
+        assert_eq!(index_state(&c).unwrap(), Some(IndexState::Built));
+        let token: String = c
+            .query_row("SELECT token FROM db_identity", [], |r| r.get(0))
+            .unwrap();
+        let meta: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join(META)).unwrap()).unwrap();
+        assert_eq!(meta["db_identity"], token.as_str(), "{meta}");
+
+        // An index from before identities (no `db_identity`) beside a database that has one: stale, rebuilt safely.
+        fs::write(
+            dir.join(META),
+            format!(r#"{{"built_seq":3,"analyzer":"{ANALYZER}","schema":{SCHEMA_VERSION}}}"#),
+        )
+        .unwrap();
+        unload();
+        assert_eq!(index_state(&c).unwrap(), Some(IndexState::Stale));
+        assert_eq!(sync(&c).unwrap(), Some(3));
+        assert_eq!(index_state(&c).unwrap(), Some(IndexState::Built));
+    }
     /// #425: the listing probe reads every state without building, extending or creating anything.
     #[test]
     fn index_state_reads_without_building() {
@@ -1497,7 +1789,7 @@ mod tests {
             .unwrap();
         assert_eq!(index_state(&c).unwrap(), Some(IndexState::Stale));
         assert!(
-            matches!(read_built(&dir).unwrap(), MetaState::Ready(1)),
+            matches!(read_built(&dir, None).unwrap(), MetaState::Ready(1)),
             "not extended"
         );
         // Built by another analyzer: stale.
@@ -1545,12 +1837,13 @@ mod tests {
         let part = t.path().join("k.db.part");
         let dir = t.path().join("k.db.part.tantivy");
         let lock = lock_path_of(&dir);
-        assert!(!remove_orphan(&part).unwrap(), "nothing there");
+        assert_eq!(remove_orphan(&part).unwrap(), None, "nothing there");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("seg"), b"x").unwrap();
         fs::write(&part, b"").unwrap();
-        assert!(
-            !remove_orphan(&part).unwrap(),
+        assert_eq!(
+            remove_orphan(&part).unwrap(),
+            None,
             "a live `<db>.part` keeps its index"
         );
         assert!(dir.exists());
@@ -1574,16 +1867,76 @@ mod tests {
             release.1.recv().unwrap();
         });
         held.1.recv().unwrap();
-        assert!(!remove_orphan(&part).unwrap(), "a held index is kept");
+        assert_eq!(remove_orphan(&part).unwrap(), None, "a held index is kept");
         assert!(dir.exists() && lock.exists());
         release.0.send(()).unwrap();
         holder.join().unwrap();
-        assert!(remove_orphan(&part).unwrap());
+        assert_eq!(remove_orphan(&part).unwrap(), Some(1), "the bytes freed");
         assert!(!dir.exists() && !lock.exists(), "index and lock file gone");
         // A lock file left alone is cleared too.
         fs::write(&lock, b"").unwrap();
-        assert!(remove_orphan(&part).unwrap());
+        assert_eq!(remove_orphan(&part).unwrap(), Some(0));
         assert!(!lock.exists());
+    }
+    /// #424: a sweep removes the indexes left at a `.part` name once older than its age, through `remove_orphan`: one whose
+    /// `<db>.part` is there (a build running) or whose lock is held stays, and so do recent ones and other entries. A dry
+    /// run only counts.
+    #[test]
+    fn orphans_are_swept_once_old_unless_their_build_runs() {
+        let t = tempfile::tempdir().unwrap();
+        let folder = |name: &str, bytes: usize| {
+            let p = t.path().join(name);
+            fs::create_dir_all(&p).unwrap();
+            fs::write(p.join("seg"), vec![0u8; bytes]).unwrap();
+            p
+        };
+        let crawl = folder("a.db.part.tantivy", 300);
+        let index = folder(".b.db.42.part.tantivy", 200);
+        let running = folder("c.db.part.tantivy", 10);
+        fs::write(t.path().join("c.db.part"), b"").unwrap();
+        let held = folder("d.db.part.tantivy", 10);
+        let own = folder("a.db.tantivy", 10);
+        fs::write(t.path().join("e.db.part.tantivy"), b"a file").unwrap();
+        let swept = |min_age: Duration, dry_run: bool| {
+            let s = sweep_orphans(t.path(), min_age, dry_run).unwrap();
+            assert!(s.errors.is_empty(), "{s:?}");
+            (s.indexes, s.bytes)
+        };
+        assert_eq!(
+            swept(Duration::from_secs(3600), false),
+            (0, 0),
+            "all recent"
+        );
+        let (locked, release) = (
+            std::sync::mpsc::channel::<()>(),
+            std::sync::mpsc::channel::<()>(),
+        );
+        let lock = lock_path_of(&held);
+        let holder = std::thread::spawn(move || {
+            let f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(lock)
+                .unwrap();
+            f.lock().unwrap();
+            locked.0.send(()).unwrap();
+            release.1.recv().unwrap();
+        });
+        locked.1.recv().unwrap();
+        assert_eq!(swept(Duration::ZERO, true), (2, 500), "a dry run");
+        assert!(crawl.exists() && index.exists());
+        assert_eq!(swept(Duration::ZERO, false), (2, 500));
+        assert!(!crawl.exists() && !index.exists());
+        assert!(running.exists() && held.exists() && own.exists());
+        assert!(t.path().join("e.db.part.tantivy").is_file());
+        release.0.send(()).unwrap();
+        holder.join().unwrap();
+        assert_eq!(swept(Duration::ZERO, false), (1, 10), "its lock is free");
+        assert!(!held.exists() && running.exists());
+        let none = sweep_orphans(&t.path().join("none"), Duration::ZERO, false).unwrap();
+        assert_eq!((none.indexes, none.bytes), (0, 0), "a missing folder");
     }
     /// #422: a corpus built as `<db>.part` keeps its index after the rename, and an earlier version's index goes.
     #[test]
@@ -2024,7 +2377,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let dir = t.path().join("atomic.db.tantivy");
         fs::create_dir_all(&dir).unwrap();
-        write_built(&dir, 0).unwrap();
+        write_built(&dir, 0, None).unwrap();
 
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(5));
@@ -2037,7 +2390,7 @@ mod tests {
                 barrier.wait();
                 let mut prev = 0;
                 while !stop.load(std::sync::atomic::Ordering::Acquire) {
-                    match read_built(&dir).unwrap() {
+                    match read_built(&dir, None).unwrap() {
                         MetaState::Ready(seq) => {
                             assert!(seq >= prev && seq <= 200, "unexpected seq {seq} < {prev}");
                             prev = seq;
@@ -2053,13 +2406,16 @@ mod tests {
 
         barrier.wait();
         for seq in 1..=200 {
-            write_built(&dir, seq).unwrap();
+            write_built(&dir, seq, None).unwrap();
         }
         stop.store(true, std::sync::atomic::Ordering::Release);
         for r in readers {
             r.join().unwrap();
         }
-        assert!(matches!(read_built(&dir).unwrap(), MetaState::Ready(200)));
+        assert!(matches!(
+            read_built(&dir, None).unwrap(),
+            MetaState::Ready(200)
+        ));
         for entry in fs::read_dir(&dir).unwrap().flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
@@ -2093,11 +2449,14 @@ mod tests {
 
         // Simulate crash right after Tantivy `commit()` (payload built_seq=3) before `write_built()`.
         let dir = dir_of(&c).unwrap();
-        write_built(&dir, 1).unwrap();
+        write_built(&dir, 1, None).unwrap();
         unload();
 
         assert_eq!(sync(&c).unwrap(), Some(3));
-        assert!(matches!(read_built(&dir).unwrap(), MetaState::Ready(3)));
+        assert!(matches!(
+            read_built(&dir, None).unwrap(),
+            MetaState::Ready(3)
+        ));
         let raw_index = Index::open_in_dir(&dir).unwrap();
         let raw_reader = raw_index.reader().unwrap();
         assert_eq!(raw_reader.searcher().num_docs(), 3);
@@ -2105,7 +2464,7 @@ mod tests {
         drop(raw_index);
 
         // Simulate crash at seq=3 with lagging footnote.json=1, then insert chunk 4 before recovery.
-        write_built(&dir, 1).unwrap();
+        write_built(&dir, 1, None).unwrap();
         c.execute(
             "INSERT INTO chunks(heading,text) VALUES('h4','delta uniquecrash')",
             [],
@@ -2117,7 +2476,10 @@ mod tests {
         let ids: std::collections::BTreeSet<i64> = hits.iter().map(|(id, _)| *id).collect();
         assert_eq!(hits.len(), 3, "duplicate hits returned: {hits:?}");
         assert_eq!(ids, BTreeSet::from([2, 3, 4]));
-        assert!(matches!(read_built(&dir).unwrap(), MetaState::Ready(4)));
+        assert!(matches!(
+            read_built(&dir, None).unwrap(),
+            MetaState::Ready(4)
+        ));
 
         let raw_index = Index::open_in_dir(&dir).unwrap();
         let raw_reader = raw_index.reader().unwrap();

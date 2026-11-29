@@ -1505,6 +1505,72 @@ mod tests {
         );
     }
 
+    /// #424: a re-fetch interrupted after the new database was renamed in, before its index moved, leaves the earlier
+    /// version's index beside it, current up to a higher sequence. Searches never read it: they return only passages of
+    /// the new database.
+    #[test]
+    fn an_interrupted_refetch_never_serves_the_earlier_index() {
+        let t = tempfile::tempdir().unwrap();
+        let (state, pages) = (t.path().join("state"), t.path().join("pages"));
+        std::fs::create_dir_all(&pages).unwrap();
+        for i in 0..3 {
+            std::fs::write(
+                pages.join(format!("z{i}.md")),
+                format!("# Zebra {i}\n\nThe zebra stripes, part {i}.\n"),
+            )
+            .unwrap();
+        }
+        let mut a = Add {
+            url: None,
+            from: Some(&pages),
+            site: Some("demo"),
+            version: Some("1"),
+            max_pages: 10,
+            models: &[],
+            no_embed: true,
+            force: false,
+        };
+        let v = add_keyword(&state, &a).unwrap();
+        let db = PathBuf::from(v["db"].as_str().unwrap());
+        let index = PathBuf::from(format!("{}.tantivy", db.display()));
+        let earlier = t.path().join("earlier.tantivy");
+        std::fs::rename(&index, &earlier).unwrap();
+        // The site changed: two pages now, so the new database's chunk ids are a subset of the earlier ones.
+        for i in 0..3 {
+            std::fs::remove_file(pages.join(format!("z{i}.md"))).unwrap();
+        }
+        for i in 0..2 {
+            std::fs::write(
+                pages.join(format!("b{i}.md")),
+                format!("# Beta {i}\n\nThe beta release, part {i}.\n"),
+            )
+            .unwrap();
+        }
+        a.force = true;
+        add_keyword(&state, &a).unwrap();
+        // Interrupted after the rename: the new index still at the `.part` name, the earlier one where it was.
+        std::fs::rename(&index, format!("{}.part.tantivy", db.display())).unwrap();
+        std::fs::rename(&earlier, &index).unwrap();
+        let c = crate::app::open(&db, false).unwrap();
+        let search = |q: &str| {
+            footnote_search::store::search(&c, q, 5, &footnote_search::records::Filters::default())
+                .unwrap()
+        };
+        let zebra = search("zebra");
+        assert_eq!(
+            zebra["results"],
+            json!([]),
+            "no passage of the earlier version: {zebra}"
+        );
+        let beta = search("beta");
+        let hits = beta["results"].as_array().unwrap();
+        assert_eq!(hits.len(), 2, "{beta}");
+        assert!(
+            hits.iter().all(|h| h.to_string().contains("beta")),
+            "{beta}"
+        );
+    }
+
     #[test]
     fn the_queue_takes_the_most_imported_then_the_smallest() {
         let q = |v: &[(usize, &str)]| {

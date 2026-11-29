@@ -285,6 +285,9 @@ footnote corpora prune --missing --dry-run          # preview gone registrations
 footnote corpora prune --missing                    # unregister confirmed-missing paths; .db files stay on disk
 ```
 
+Every `corpora prune` (and the daemon, when it starts) also removes the keyword indexes that interrupted builds left at a
+`.part` name more than an hour ago, and reports them as `orphan_indexes` with the bytes freed (`--dry-run` only counts them).
+
 To keep Library strictly offline (blocking `docs add`, `docs refresh`, `docs auto`, `crawl`, and live-fetch-on-miss), toggle **Offline (crawler off)** in Launcher Library or run:
 
 ```bash

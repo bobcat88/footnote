@@ -302,6 +302,8 @@ fn finish_open(mut c: Connection, write: bool) -> Result<Connection> {
             CREATE TABLE chunks(id INTEGER PRIMARY KEY AUTOINCREMENT,source_id INTEGER NOT NULL REFERENCES sources(id),heading TEXT NOT NULL,page INTEGER,line INTEGER NOT NULL,text TEXT NOT NULL);
             CREATE VIRTUAL TABLE search_fts USING fts5(text,heading, tokenize='unicode61 remove_diacritics 2');
             PRAGMA user_version=1;")?;
+        // Once, when the database is made: its lexical index is never taken for another database's (#424).
+        tx.execute_batch(crate::lexical::IDENTITY_MIGRATION)?;
         tx.commit()?;
     }
     if write {

@@ -791,6 +791,46 @@ pub(crate) fn build_index(db: &Path) -> Result<Value> {
     }))
 }
 
+/// How old an index left at a `.part` name must be before a sweep removes it (#424): a build moves its new index off that
+/// name right after renaming the database, so a recent one may still be on its way.
+const ORPHAN_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Remove the keyword indexes interrupted builds left at a `.part` name (#422, #424), in the corpora folder and beside every
+/// cached doc site, each under its lock and only while its `.part` database stays gone. `corpora prune` runs it, and so
+/// does the daemon when it starts. A dry run removes nothing and reports what would go.
+pub fn sweep_orphan_indexes(state: &Path, dry_run: bool) -> Result<Value> {
+    let mut dirs = vec![resolve_corpora_dir_readonly(state)?.dir];
+    let docs = state.join("docs");
+    match std::fs::read_dir(&docs) {
+        Ok(sites) => {
+            for site in sites {
+                let site = site.with_context(|| format!("list {}", docs.display()))?;
+                if site.file_type().is_ok_and(|t| t.is_dir()) {
+                    dirs.push(site.path());
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("list {}", docs.display())),
+    }
+    let (mut indexes, mut bytes, mut errors) = (0, 0, Vec::new());
+    for dir in &dirs {
+        let swept = footnote_search::lexical::sweep_orphans(dir, ORPHAN_AGE, dry_run)?;
+        indexes += swept.indexes;
+        bytes += swept.bytes;
+        errors.extend(swept.errors);
+    }
+    let mut v = if dry_run {
+        json!({"would_remove": indexes, "would_free": bytes})
+    } else {
+        json!({"removed": indexes, "bytes_freed": bytes})
+    };
+    if !errors.is_empty() {
+        v["errors"] = json!(errors);
+    }
+    Ok(v)
+}
+
 /// The keyword index of a registered folder corpus (#425), read without building it. Doc sites are left out (`docs list`
 /// reports theirs, and probing every cached site here would slow this list down), and so are encrypted personal stores.
 fn folder_index(state: &Path, db: &Path) -> Option<&'static str> {

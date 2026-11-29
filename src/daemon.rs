@@ -197,6 +197,16 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
             eprintln!("footnote: the state folder may be readable by others: {e:#}");
         }
         let _ = std::fs::write(state.join("daemon.pid"), std::process::id().to_string());
+        // Keyword indexes interrupted builds left at a `.part` name go once per start, off the accept loop (#424).
+        std::thread::spawn(
+            move || match crate::find::sweep_orphan_indexes(&state, false) {
+                Ok(v) if v["removed"] != 0 || v.get("errors").is_some() => {
+                    eprintln!("footnote daemon: orphaned keyword indexes: {v}");
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("footnote daemon: orphaned keyword indexes not swept: {e:#}"),
+            },
+        );
     }
     // Idle exit, when started on demand (the memory hook): leave once no session has been open for `idle`, so nothing
     // stays resident that nobody uses. Agents' MCP sessions stay open, so the daemon lives as long as one of them does.
