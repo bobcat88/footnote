@@ -711,7 +711,7 @@ pub fn corpora_index_with(
         };
         Ok((report, lexical_state))
     })();
-    job.finish(&indexed);
+    crate::app::warn(job.finish(&indexed));
     let (report, lexical_state) = match indexed {
         Ok(ok) => ok,
         Err(e) => {

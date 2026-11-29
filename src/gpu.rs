@@ -187,7 +187,7 @@ pub fn enable_with(
     if res.is_err() {
         let _ = std::fs::remove_file(&part);
     }
-    job.finish(&res);
+    crate::app::warn(job.finish(&res));
     let got = res?;
     footnote_core::config::set_value(state, "library", "embed_gpu", json!(true))?;
     Ok(json!({

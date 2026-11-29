@@ -295,7 +295,7 @@ pub fn download() -> Result<Value> {
         "bytes",
     )?;
     let fetched = crate::models::download(url, &part, &mut job);
-    job.finish(&fetched);
+    crate::app::warn(job.finish(&fetched));
     fetched?;
     let got = crate::models::sha256_file(&part)?;
     if got != expected {

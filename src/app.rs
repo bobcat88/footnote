@@ -70,6 +70,14 @@ pub(crate) fn keep_heap_out_of_crash_reports() {
     });
 }
 
+/// A problem that leaves the command's own result as it is (such as a job record that could not be updated): one line
+/// on stderr, never in the JSON on stdout.
+pub(crate) fn warn(problem: Result<()>) {
+    if let Err(e) = problem {
+        eprintln!("footnote: {e:#}");
+    }
+}
+
 /// Open a database: an encrypted personal store through its key, anything else as before.
 pub fn open(path: &Path, write: bool) -> Result<rusqlite::Connection> {
     if let Some(dir) = personal_dir(path) {
@@ -1648,7 +1656,7 @@ fn execute(cli: Cli) -> Result<Value> {
             let done = footnote_library::crawl::crawl(out, &options, &mut |pages, _| {
                 job.progress(pages, Some(*max_pages as u64))
             });
-            job.finish(&done);
+            warn(job.finish(&done));
             if let Ok(v) = &done
                 && let Some(level) = v["concurrency"].as_u64()
                 && !host.is_empty()
@@ -2225,7 +2233,7 @@ fn execute(cli: Cli) -> Result<Value> {
                 scan,
                 &mut |files, _| job.progress(files, None),
             );
-            job.finish(&indexed);
+            warn(job.finish(&indexed));
             let mut report = indexed?;
             crate::find::record_corpus(db);
             // Build the lexical index at index time; a failure only means searches fall back to FTS5.

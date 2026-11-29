@@ -827,14 +827,14 @@ fn embed_one(
         })
     })();
     if cancelled {
-        job.cancel();
+        crate::app::warn(job.cancel());
         jobs::clear_cancel(state, &job_id);
         return json!({"db": db, "ok": false, "cancelled": true});
     }
     if r.is_ok() && !paused {
         job.progress(total, Some(total)); // the throttled writes may stop short of the end
     }
-    job.finish(&r);
+    crate::app::warn(job.finish(&r));
     crate::status::note_embed_device(state);
     let mut out = json!({"db": db, "ok": r.is_ok(), "device": footnote_search::device::used()});
     if let Ok(ref rep) = r {
@@ -1024,7 +1024,7 @@ fn add_keyword_with_pin(state: &Path, a: &Add, pin_host: bool) -> Result<Value> 
         Ok(out)
     })();
     if let Some(j) = job {
-        j.finish(&res);
+        crate::app::warn(j.finish(&res));
     }
     res
 }

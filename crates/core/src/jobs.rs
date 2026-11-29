@@ -1,7 +1,7 @@
 //! Long steps (model downloads, indexing) report their progress in `<state dir>/jobs/<id>.json`, so every window and command
 //! can follow them, whoever started them: the launcher, the command line or an agent. A job whose process died before it
 //! finished is reported as interrupted, so a progress bar never hangs.
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -61,17 +61,18 @@ impl Job {
             outcome: Outcome::Running,
             last: Instant::now(),
         };
-        let _ = job.write();
+        // Best effort, like every progress write: the next write replaces the whole record.
+        let _ = job.write(crate::state::RETRY_BRIEF);
         Ok(job)
     }
 
-    /// Record progress; written at most four times a second.
+    /// Record progress; written at most four times a second, best effort (never fails the job itself).
     pub fn progress(&mut self, done: u64, total: Option<u64>) {
         self.done = done;
         self.total = total;
         if self.last.elapsed() >= Duration::from_millis(250) {
             self.last = Instant::now();
-            let _ = self.write();
+            let _ = self.write(crate::state::RETRY_BRIEF);
         }
     }
 
@@ -79,42 +80,62 @@ impl Job {
         &self.id
     }
 
-    pub fn finish<T>(mut self, result: &Result<T>) {
+    /// Record how the job ended. Nothing replaces this write, so it waits longer for a reader to let go of the file (about
+    /// 1.3 s on Windows). An error means the record still says running, until this process ends (then interrupted): warn
+    /// about it, and keep the operation's own result.
+    #[must_use = "a final state that was not recorded leaves the job shown as running: warn about it"]
+    pub fn finish<T>(mut self, result: &Result<T>) -> Result<()> {
         self.outcome = match result {
             Ok(_) => Outcome::Done,
             Err(e) => Outcome::Failed(format!("{e:#}")),
         };
-        let _ = self.write();
+        self.write_final()
     }
 
-    pub fn cancel(mut self) {
+    /// Record that the job was cancelled; the same as [`Job::finish`].
+    #[must_use = "a final state that was not recorded leaves the job shown as running: warn about it"]
+    pub fn cancel(mut self) -> Result<()> {
         self.outcome = Outcome::Cancelled;
-        let _ = self.write();
+        self.write_final()
+    }
+
+    fn write_final(&self) -> Result<()> {
+        self.write(crate::state::RETRY_PATIENT).with_context(|| {
+            format!(
+                "could not record job {} as {}",
+                self.id,
+                self.outcome.state()
+            )
+        })
     }
 
     /// The whole record, replaced beside then renamed so a reader never sees half a file; the temporary file never stays
-    /// behind. Callers ignore the error: progress is best effort and never fails the job itself. A lost write is repaired
-    /// by the next one, and after a lost final write `list` reports the job as interrupted once its process has ended.
-    fn write(&self) -> std::io::Result<()> {
-        let (state, error) = match &self.outcome {
-            Outcome::Running => ("running", None),
-            Outcome::Done => ("done", None),
-            Outcome::Failed(e) => ("failed", Some(e)),
-            Outcome::Cancelled => ("cancelled", None),
-        };
+    /// behind.
+    fn write(&self, retry_ms: &[u64]) -> std::io::Result<()> {
         // The same keys, in the same order, as the launcher, the CLI and older builds read them (`error` last).
         let mut v = json!({"id": self.id, "kind": self.kind, "label": self.label, "unit": self.unit, "pid": std::process::id(),
-            "state": state, "done": self.done, "total": self.total, "started": self.started, "updated": now_ms()});
-        if let Some(e) = error {
+            "state": self.outcome.state(), "done": self.done, "total": self.total, "started": self.started, "updated": now_ms()});
+        if let Outcome::Failed(e) = &self.outcome {
             v["error"] = json!(e);
         }
         let tmp = self.path.with_extension("tmp");
         let written = std::fs::write(&tmp, v.to_string())
-            .and_then(|()| crate::state::rename_replace(&tmp, &self.path));
+            .and_then(|()| crate::state::rename_replace(&tmp, &self.path, retry_ms));
         if written.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
         written
+    }
+}
+
+impl Outcome {
+    fn state(&self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Failed(_) => "failed",
+            Self::Cancelled => "cancelled",
+        }
     }
 }
 
@@ -256,7 +277,7 @@ mod tests {
         assert!(!is_cancelled(t.path(), &id));
         std::fs::write(cancel_path(t.path(), &id).unwrap(), b"1").unwrap();
         assert!(is_cancelled(t.path(), &id));
-        job.cancel();
+        job.cancel().unwrap();
         clear_cancel(t.path(), &id);
         assert!(!is_cancelled(t.path(), &id));
         let listed = list(t.path()).unwrap();
@@ -357,7 +378,7 @@ mod tests {
         assert_eq!(file, old_record(&file, kind_label_unit, &[]));
         job.progress(5, Some(9));
         let failed = Err::<(), _>(anyhow::anyhow!("disk full").context("write model"));
-        job.finish(&failed);
+        job.finish(&failed).unwrap();
         let file = job_file(t.path(), &id);
         let changes = [
             ("done", json!(5)),
@@ -372,7 +393,7 @@ mod tests {
         let mut job = Job::start(t.path(), kind, label, unit).unwrap();
         let id = job.id().to_string();
         job.progress(3, None);
-        job.finish(&Ok(()));
+        job.finish(&Ok(())).unwrap();
         let file = job_file(t.path(), &id);
         let changes = [("done", json!(3)), ("state", json!("done"))];
         assert_eq!(file, old_record(&file, kind_label_unit, &changes));
@@ -381,7 +402,7 @@ mod tests {
         let [kind, label, unit] = kind_label_unit;
         let job = Job::start(t.path(), kind, label, unit).unwrap();
         let id = job.id().to_string();
-        job.cancel();
+        job.cancel().unwrap();
         let file = job_file(t.path(), &id);
         let changes = [("state", json!("cancelled"))];
         assert_eq!(file, old_record(&file, kind_label_unit, &changes));
@@ -396,8 +417,45 @@ mod tests {
         // A directory at the record's path: the rename onto it fails on every platform.
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
-        assert!(job.write().is_err());
-        job.finish(&Ok(()));
+        assert!(job.write(crate::state::RETRY_BRIEF).is_err());
+        let err = job.finish(&Ok(())).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.starts_with("could not record job ") && msg.ends_with(" as done"),
+            "{err:#}"
+        );
+        let left: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(left, [path]);
+    }
+
+    /// A reader holding the record without sharing delete access (as some indexers and antivirus scanners open files)
+    /// blocks the replace on Windows; the final write waits for it to let go.
+    #[cfg(windows)]
+    #[test]
+    fn the_final_state_lands_once_a_reader_lets_go_of_the_record() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x1;
+        let t = tempfile::tempdir().unwrap();
+        let job = Job::start(t.path(), "library.index", "corpus", "files").unwrap();
+        let dir = t.path().join("jobs");
+        let path = dir.join(format!("{}.json", job.id()));
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(reader);
+        });
+        job.finish(&Ok(())).unwrap();
+        release.join().unwrap();
+        let record = std::fs::read_to_string(&path).unwrap();
+        let record: Value = serde_json::from_str(&record).unwrap();
+        assert_eq!(record["state"], "done");
         let left: Vec<PathBuf> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().path())

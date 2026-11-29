@@ -490,7 +490,7 @@ fn fetch(state: &Path, name: &str, path: &Path, url: &str, pinned: Option<&str>)
         if res.is_err() {
             let _ = fs::remove_file(&partial);
         }
-        job.finish(&res);
+        crate::app::warn(job.finish(&res));
         return res;
     }
     let digest = sha256_file(path)?;
