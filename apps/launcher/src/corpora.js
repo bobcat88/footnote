@@ -54,3 +54,41 @@ export function corporaDirView(options, corporaData) {
   const path = locked && configured ? configured : (effective || configured || null);
   return { path, isCustom: Boolean(configured), locked, reason };
 }
+
+/** The keyword search index (`index` in `docs list` and `corpora`, #425): what the Index column shows and its tooltip.
+ * `building` is true while this window asked for a build that has not answered yet. */
+export function indexState(index, building = false) {
+  if (building || index === "building")
+    return { label: "Building", tone: "busy", tip: "Building the search index. Searches use the slower full-text scan until it is done." };
+  if (index === "built") return { label: "Built", tone: "", tip: "Search index is up to date: keyword searches are fast." };
+  if (index === "stale")
+    return { label: "Stale", tone: "warn", tip: "Search index is behind this corpus's latest pages. Build it so searches see them quickly." };
+  if (index === "missing")
+    return { label: "Missing", tone: "warn", tip: "No search index yet: searches use the slower full-text scan. Build it to speed them up." };
+  return { label: "–", tone: "idle", tip: "No search index for this corpus (encrypted or unreadable)." };
+}
+
+/** Whether a corpus's Build index button can run: not for a corpus without an index (`null`), not while one builds,
+ * the row is busy, or its site is being crawled or its folder indexed. */
+export function canBuildIndex(index, { building = false, busy = false, crawling = false } = {}) {
+  return index != null && index !== "building" && !building && !busy && !crawling;
+}
+
+/** Running crawls of a doc site (`docs.crawl` jobs are labelled with the site). */
+export function siteCrawling(jobs, site) {
+  return (jobs ?? []).some((j) => j?.kind === "docs.crawl" && j?.state === "running" && j?.label === site);
+}
+
+/** Whether a folder corpus is being indexed: `library.index` jobs are labelled with the folder slug, and the database is
+ * `<slug>.db`, or `<slug>-<6 hex>.db` when another folder took `<slug>.db`. A longer slug that only starts the same
+ * (`foo` and `foo-bar.db`) is another folder. */
+export function folderIndexing(jobs, path) {
+  const file = String(path ?? "").replace(/\\/g, "/").split("/").pop() ?? "";
+  const stem = file.replace(/\.db$/i, "").toLowerCase();
+  return activeIndexJobs(jobs).some((j) => {
+    const label = String(j?.label ?? "").toLowerCase();
+    if (label === "" || !stem.startsWith(label)) return false;
+    const rest = stem.slice(label.length);
+    return rest === "" || /^-[0-9a-f]{6}$/.test(rest);
+  });
+}

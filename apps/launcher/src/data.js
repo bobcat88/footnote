@@ -33,7 +33,7 @@ const getMockDelay = () => {
 const mockLeanState = { rules: null, prose: null };
 let mockPrunedMissing = false;
 const mockSkillState = { rewrite: null, skills: null, synced: false };
-const mockLibraryState = { crawler: null, autoDocs: null, added: [], installed: [] };
+const mockLibraryState = { crawler: null, autoDocs: null, added: [], installed: [], reindexed: new Set() };
 const mockInboxState = {
   reviewedMemoryIds: new Set(),
   reviewedSkillKeys: new Set(),
@@ -217,7 +217,7 @@ async function execEngine(args) {
       }
       const slug = folder.replace(/\\/g, "/").split("/").filter(Boolean).pop()?.toLowerCase() || "local-corpus";
       const db = `C:/Users/sample/AppData/Local/footnote/corpora/${slug}.db`;
-      if (!mockLibraryState.added.some((c) => c.path === db)) mockLibraryState.added.push({ path: db, exists: true });
+      if (!mockLibraryState.added.some((c) => c.path === db)) mockLibraryState.added.push({ path: db, exists: true, index: "built" });
       return Promise.resolve({ db, name: slug, folder, indexed: 12, unchanged: 0, chunks: 48, lexical_index: "ready", embedding: "skipped" });
     }
     if (args[0] === "corpora" && args[1] === "add" && args[2] && mockState !== "off") {
@@ -235,6 +235,17 @@ async function execEngine(args) {
         db: `C:/Users/sample/AppData/Local/footnote/docs/${base}/local.db`, state: "ready" };
       if (!mockLibraryState.installed.some((d) => d.db === entry.db)) mockLibraryState.installed.push(entry);
       return Promise.resolve({ installed: base, version: "local", pages: 142, licence: "Apache-2.0", db: entry.db });
+    }
+    // Build a corpus's keyword index (#425): a short wait, then the row reads `built`.
+    if (args[1] === "reindex" && args[2] && mockState !== "off" && (args[0] === "docs" || args[0] === "corpora")) {
+      const key = args[0] === "docs" ? `${args[2]}@${args[4]}` : String(args[2]);
+      const delay = getMockDelay() || 1200;
+      return new Promise((resolve) => setTimeout(() => {
+        mockLibraryState.reindexed.add(key);
+        resolve(args[0] === "docs"
+          ? { built: [{ site: args[2], version: args[4], index: "built", was: "missing", ms: delay }] }
+          : { db: key, index: "built", was: "missing", ms: delay });
+      }, delay));
     }
     // The most specific sample wins (`code-map --root x --block src` before `code-map`).
     const hit = Object.entries(set).filter(([k]) => key === k || key.startsWith(k + " ")).sort((a, b) => b[0].length - a[0].length)[0];
@@ -255,7 +266,8 @@ async function execEngine(args) {
       const base = (mockPrunedMissing ? val.corpora.filter((c) => c.exists !== false) : val.corpora).filter(
         (c) => !mockInboxState.removedCorpora.has(c.path),
       );
-      val.corpora = [...base, ...mockLibraryState.added.filter((a) => !base.some((b) => b.path === a.path))];
+      val.corpora = [...base, ...mockLibraryState.added.filter((a) => !base.some((b) => b.path === a.path))]
+        .map((c) => (mockLibraryState.reindexed.has(c.path) ? { ...c, index: "built" } : c));
     }
     if (args[0] === "docs" && args[1] === "auto" && (args[2] === "--yes" || args[2] === "--no") && args[3]) {
       mockInboxState.autoDocsAnswers.set(args[3], args[2] === "--yes" ? "yes" : "no");
@@ -297,7 +309,8 @@ async function execEngine(args) {
       );
     }
     if (args[0] === "docs" && args[1] === "list" && Array.isArray(val?.docs)) {
-      val.docs = [...val.docs, ...mockLibraryState.installed.filter((d) => !val.docs.some((b) => b.db === d.db))];
+      val.docs = [...val.docs, ...mockLibraryState.installed.filter((d) => !val.docs.some((b) => b.db === d.db))]
+        .map((d) => (mockLibraryState.reindexed.has(`${d.site}@${d.version}`) ? { ...d, index: "built" } : d));
     }
     if (args[0] === "config" && args[1] === "set" && typeof val?.error !== "string" && mockState !== "off") {
       if (args[2] === "memory.lean_rules") mockLeanState.rules = args[3] === "true";

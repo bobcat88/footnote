@@ -1,10 +1,19 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { BookOpen, Cpu, Globe } from "lucide-react";
-import { cancelInstall, footnote, footnoteFresh, invalidateCache, mb, num, pollVisible, restartApp, shortDate } from "./data.js";
+import { cancelInstall, footnote, footnoteFresh, invalidateCache, mb, num, pollVisible, restartApp } from "./data.js";
 import { gpuView, runningWorkers } from "./gpu.js";
-import { activeIndexJobs, corporaDirView, corpusName, corpusState, partitionOwnCorpora, sameCorpusPath as samePath } from "./corpora.js";
-import { PathPill, Switch, Tip, Trash, clip, toast } from "./ui.jsx";
+import {
+  activeIndexJobs,
+  corporaDirView,
+  corpusName,
+  folderIndexing,
+  partitionOwnCorpora,
+  sameCorpusPath as samePath,
+  siteCrawling,
+} from "./corpora.js";
+import { PathPill, Switch, Tip, clip, toast } from "./ui.jsx";
 import { ChooseCorporaDir, ImportCorpus, IndexLocalFolder } from "./Folders.jsx";
+import { DocRow, FolderRow } from "./LibraryRows.jsx";
 import { UNUSED, groupDocs } from "./docGroups.js";
 import {
   autoDocsConsentLabel,
@@ -14,7 +23,6 @@ import {
   passiveDocJobs,
   pendingAutoDocs,
   promptTitle,
-  quarantinedCount,
   quarantinedSummary,
 } from "./autoDocs.js";
 
@@ -143,61 +151,12 @@ function ClearMissingPicto({ count, busy, onClear }) {
   );
 }
 
-const pct = (d) => (d.total ? Math.floor((100 * d.done) / d.total) : null);
-
-function DocState({ d, paused }) {
-  const p = pct(d);
-  const q = quarantinedCount(d);
-  const qPages = d.quarantined_pages ?? [];
-  const qTip = qPages.length
-    ? `${num(q)} ${q === 1 ? "page" : "pages"} quarantined: ${qPages.slice(0, 3).map((x) => `${x.url} (${x.reason})`).join("; ")}${qPages.length > 3 ? ` +${qPages.length - 3} more` : ""}`
-    : `${num(q)} ${q === 1 ? "page" : "pages"} quarantined and excluded from search`;
-  const badge = q > 0 && (
-    <Tip tip={qTip}>
-      <span className="state-dot warn">{num(q)} quarantined</span>
-    </Tip>
-  );
-  let main;
-  if (d.state === "ready") main = <span className="state-dot">Ready</span>;
-  else if (d.state === "queued") main = <span className="state-dot idle">{paused ? "Paused" : "Queued"}</span>;
-  else if (d.state === "embedding" || String(d.state).startsWith("embedding "))
-    main = (
-      <span className="doc-progress">
-        <span className="shimmer">{p != null ? `${p} %` : "Embedding"}</span>
-        {p != null && <progress value={d.done} max={d.total} aria-label={`${d.site} embedding ${p} %`} />}
-      </span>
-    );
-  else main = <span className="state-dot idle">{p != null ? `Paused at ${p} %` : "Keyword only"}</span>;
-  return q > 0 ? <span className="doc-progress">{main}{badge}</span> : main;
-}
-
-function DocRow({ d, paused, busy, onRemove }) {
-  const users = d.used_by ?? [];
-  return (
-    <li className="line-row surface sq lit">
-      <span className="cell-name">{d.site}</span>
-      <span className="cell-dim mono">{clip(d.version, 12)}</span>
-      <DocState d={d} paused={paused} />
-      {d.used_by && (
-        <Tip tip={users.length ? users.join(", ") : null}>
-          <span className="cell-dim">{users.length ? `${users.length} ${users.length === 1 ? "project" : "projects"}` : "–"}</span>
-        </Tip>
-      )}
-      <span className="num-r mono small">{d.pages != null ? num(d.pages) : "–"}</span>
-      <span className="num-r mono small">{d.bytes != null ? mb(d.bytes) : "–"}</span>
-      <span className="num-r mono small dimmed">
-        {d.modified_unix ? shortDate(new Date(d.modified_unix * 1000).toISOString().slice(0, 10)) : "–"}
-      </span>
-      <Trash what={`${d.site} ${d.version}`} busy={busy} onConfirm={() => onRemove(d)} />
-    </li>
-  );
-}
-
 export default function Library({ status: parentStatus, refresh }) {
   const [round, setRound] = useState(0);
   const [state, setState] = useState({ loading: true });
   const [busyPath, setBusyPath] = useState(null);
   const [busyDoc, setBusyDoc] = useState(null);
+  const [buildingIdx, setBuildingIdx] = useState(() => new Set());
   const [pruning, setPruning] = useState(false);
   const [pruneError, setPruneError] = useState(null);
   const [ctlBusy, setCtlBusy] = useState(false);
@@ -327,7 +286,10 @@ export default function Library({ status: parentStatus, refresh }) {
   const corporaDir = corporaDirView(state.options, state.data);
   const runningIndexJobs = activeIndexJobs(liveJobs ?? state.jobs);
   const watchingIndex = indexing !== null || runningIndexJobs.length > 0;
-  const embedding = activeJobs.length > 0 || (state.docs ?? []).some(
+  // Another process building an index (#425): re-read until it is built.
+  const indexBuilding = (state.docs ?? []).some((d) => d.index === "building")
+    || (state.data?.corpora ?? []).some((c) => c.index === "building");
+  const embedding = indexBuilding || activeJobs.length > 0 || (state.docs ?? []).some(
     (d) => d.state === "embedding" || d.state === "queued" || String(d.state).startsWith("embedding "),
   );
   useEffect(() => {
@@ -427,6 +389,27 @@ export default function Library({ status: parentStatus, refresh }) {
       setBusyDoc(null);
     }
   };
+
+  /** Build one corpus's keyword search index (#425); `key` marks its row busy until the engine answers. */
+  const buildIndex = async (key, args, what) => {
+    if (buildingIdx.has(key)) return;
+    setBuildingIdx((s) => new Set(s).add(key));
+    try {
+      await footnote(...args);
+      toast(`Built the search index for ${what}.`);
+    } catch (e) {
+      toast(String(e), "warn");
+    } finally {
+      setBuildingIdx((s) => {
+        const next = new Set(s);
+        next.delete(key);
+        return next;
+      });
+      setRound((n) => n + 1);
+    }
+  };
+  const buildDocIndex = (d) =>
+    buildIndex(`${d.site}@${d.version}`, ["docs", "reindex", d.site, "--version", d.version], `${d.site} ${d.version}`);
 
   const pruneMissing = async () => {
     if (pruning) return;
@@ -560,13 +543,16 @@ export default function Library({ status: parentStatus, refresh }) {
             const rows = (
               <div className={`docs${usage ? " used" : ""}`}>
                 <div className="row-head" aria-hidden="true">
-                  <span>Site</span><span>Version</span><span>State</span>{usage && <span>Used by</span>}
+                  <span>Site</span><span>Version</span><span>State</span>{usage && <span>Used by</span>}<span>Index</span>
                   <span className="num-r">Pages</span><span className="num-r">Size</span><span className="num-r">Updated</span><span />
                 </div>
                 <ul className="rows" aria-label={g.name ?? "Doc sites"}>
                   {g.docs.map((d) => {
                     const key = `${d.site}@${d.version}`;
-                    return <DocRow key={key} d={d} paused={state.paused} busy={busyDoc === key} onRemove={removeDoc} />;
+                    return (
+                      <DocRow key={key} d={d} paused={state.paused} busy={busyDoc === key} building={buildingIdx.has(key)}
+                        crawling={siteCrawling(liveJobs ?? state.jobs, d.site)} onRemove={removeDoc} onBuild={buildDocIndex} />
+                    );
                   })}
                 </ul>
               </div>
@@ -658,18 +644,14 @@ export default function Library({ status: parentStatus, refresh }) {
               </p>
             ) : (
               <div className="corpora">
-                <div className="row-head" aria-hidden="true"><span>Corpus</span><span>Database</span><span>State</span><span /></div>
+                <div className="row-head" aria-hidden="true"><span>Corpus</span><span>Database</span><span>State</span><span>Index</span><span /></div>
                 <ul className="rows" aria-label="Your corpora">
                   {own.map((c) => {
                     const name = corpusName(c.path);
-                    const st = corpusState(c);
                     return (
-                      <li key={c.path} className="line-row surface sq lit">
-                        <Tip tip={name.length > 32 ? name : null}><span className="cell-name">{clip(name, 32)}</span></Tip>
-                        <span><PathPill path={c.path} keep={2} missing={c.exists === false} /></span>
-                        <Tip tip={st.tip}><span className={`state-dot${st.tone ? ` ${st.tone}` : ""}`}>{st.label}</span></Tip>
-                        <Trash what={name} busy={busyPath === c.path} onConfirm={() => remove(c.path)} />
-                      </li>
+                      <FolderRow key={c.path} c={c} busy={busyPath === c.path} building={buildingIdx.has(c.path)}
+                        crawling={folderIndexing(liveJobs ?? state.jobs, c.path)} onRemove={() => remove(c.path)}
+                        onBuild={() => buildIndex(c.path, ["corpora", "reindex", c.path], name)} />
                     );
                   })}
                 </ul>

@@ -55,6 +55,9 @@ describe("classifyCommand", () => {
     assert.equal(classifyCommand(["memory-restore", "7"]).kind, "mutation");
     assert.equal(classifyCommand(["projects", "ignore", "app"]).kind, "mutation");
     assert.equal(classifyCommand(["corpora", "remove", "/a.db"]).kind, "mutation");
+    // Building a keyword index (#425) changes the Index column of both lists.
+    assert.deepEqual(classifyCommand(["docs", "reindex", "react", "--version", "19"]).domains, ["docs", "corpora", "status"]);
+    assert.deepEqual(classifyCommand(["corpora", "reindex", "D:/docs/atlas.db"]).domains, ["corpora", "status", "docs"]);
     assert.equal(classifyCommand(["docs", "auto", "--yes", "/repo"]).kind, "mutation");
     assert.equal(classifyCommand(["models", "install", "gte-small"]).kind, "mutation");
     assert.equal(classifyCommand(["skills", "sync"]).kind, "mutation");

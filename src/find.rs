@@ -1,7 +1,7 @@
 //! `footnote find <query>`: one search over every product that is in this build and switched on, for the launcher's search
 //! screen (goal 13). Each product answers on its own, so one failing (a missing graph, an unreadable corpus) never hides the
 //! others; a switched-off product says so instead of being searched.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -723,6 +723,8 @@ pub fn corpora_index_with(
     };
     if !existing_db {
         std::fs::rename(&target, &db)?;
+        // The keyword index was built beside the `.part` name: it moves too, or the corpus reads as unindexed (#425).
+        let _ = crate::lexical::moved(&target, &db);
     }
 
     roots.insert(folder_key, filename);
@@ -765,6 +767,119 @@ pub fn corpora_index_with(
     }))
 }
 
+/// Build one corpus's keyword index now (#425), after any build or search holding it.
+pub(crate) fn build_index(db: &Path) -> Result<Value> {
+    let c = crate::app::open(db, false)?;
+    let started = std::time::Instant::now();
+    let before = footnote_search::lexical::index_state(&c)?;
+    ensure!(
+        before.is_some(),
+        "{} has no keyword index on disk (encrypted)",
+        db.display()
+    );
+    // An explicit build waits for whoever holds the lock (a build, or a search opening the index for an instant), then
+    // builds or extends what is still missing.
+    let built_seq = footnote_search::lexical::sync(&c)?;
+    // `sync` returned under the lock with the index current; probing again could meet the next holder (another build).
+    let after = built_seq.map(|_| footnote_search::lexical::IndexState::Built.as_str());
+    Ok(json!({
+        "db": db,
+        "index": after,
+        "was": before.map(footnote_search::lexical::IndexState::as_str),
+        "built_seq": built_seq,
+        "ms": started.elapsed().as_millis() as u64,
+    }))
+}
+
+/// The keyword index of a registered folder corpus (#425), read without building it. Doc sites are left out (`docs list`
+/// reports theirs, and probing every cached site here would slow this list down), and so are encrypted personal stores.
+fn folder_index(state: &Path, db: &Path) -> Option<&'static str> {
+    if doc_site(state, db).is_some() || crate::app::personal_dir(db).is_some() {
+        return None;
+    }
+    let c = footnote_search::store::open(db, false).ok()?;
+    footnote_search::lexical::index_state(&c)
+        .ok()
+        .flatten()
+        .map(footnote_search::lexical::IndexState::as_str)
+}
+
+/// `(site, version)` when `db` is a cached doc site, `<state>/docs/<site>/<version>.db`.
+fn doc_site(state: &Path, db: &Path) -> Option<(String, String)> {
+    let site_dir = db.parent()?;
+    same_path(site_dir.parent()?, &state.join("docs")).then(|| {
+        let name = |p: Option<&std::ffi::OsStr>| {
+            p.map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        (name(site_dir.file_name()), name(db.file_stem()))
+    })
+}
+
+/// Whether the database file stem `stem` belongs to the folder slug `label`: `<slug>.db`, or `<slug>-<6 hex>.db` when
+/// another folder took `<slug>.db` (`corpora index`). Never a longer slug that only starts the same (`foo` and `foo-bar`).
+fn slug_owns(stem: &str, label: &str) -> bool {
+    !label.is_empty()
+        && stem.strip_prefix(label).is_some_and(|rest| {
+            rest.is_empty()
+                || rest.strip_prefix('-').is_some_and(|h| {
+                    h.len() == 6
+                        && h.bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+        })
+}
+
+/// Whether `corpora index` is writing the folder corpus `db`: its job is labelled with the folder slug.
+fn folder_indexing(state: &Path, db: &Path) -> bool {
+    let stem = db
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    footnote_core::jobs::list(state)
+        .ok()
+        .and_then(|v| v["jobs"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter(|j| j["kind"] == "library.index" && j["state"] == "running")
+        .filter_map(|j| j["label"].as_str().map(str::to_lowercase))
+        .any(|label| slug_owns(&stem, &label))
+}
+
+/// `footnote corpora reindex <db>`: build a registered folder corpus's keyword index now (#425). Refused while the folder
+/// is being indexed or is a cached doc site; waits for any build or search holding its index.
+pub fn corpora_reindex(state: &Path, db: &Path) -> Result<Value> {
+    let wanted = std::path::absolute(db).unwrap_or_else(|_| db.to_path_buf());
+    let list: Vec<PathBuf> = read_strict(state, LIST)?;
+    let db = list
+        .into_iter()
+        .find(|p| same_path(p, &wanted))
+        .with_context(|| {
+            format!(
+                "{} is not a registered corpus (see `footnote corpora`)",
+                wanted.display()
+            )
+        })?;
+    if let Some((site, version)) = doc_site(state, &db) {
+        anyhow::bail!(
+            "{} is a cached doc site: use `footnote docs reindex {site} --version {version}`",
+            db.display()
+        );
+    }
+    ensure!(db.is_file(), "{} does not exist", db.display());
+    ensure!(
+        crate::app::personal_dir(&db).is_none(),
+        "{} is an encrypted personal store: it keeps no keyword index on disk",
+        db.display()
+    );
+    ensure!(
+        !folder_indexing(state, &db),
+        "{} is being indexed; build its search index when indexing ends",
+        db.display()
+    );
+    build_index(&db)
+}
+
 /// `footnote corpora [add|remove <db>]`: the corpus list Search uses. Adding checks the file is a Footnote corpus (not the
 /// memory database or an arbitrary third-party SQLite file); removing only drops it from the list, the database stays. An
 /// explicit add is kept even in a temp folder.
@@ -791,8 +906,14 @@ pub fn corpora_command(action: Option<(&str, &Path)>) -> Result<Value> {
         })?;
     }
     let dir = resolve_corpora_dir_readonly(&state)?;
+    let mut rows = listing(&list);
+    for (row, db) in rows.iter_mut().zip(&list) {
+        if row["exists"] == true {
+            row["index"] = json!(folder_index(&state, db));
+        }
+    }
     Ok(json!({
-        "corpora": listing(&list),
+        "corpora": rows,
         "corpora_dir": dir.dir,
         "corpora_dir_locked": dir.locked,
         "corpora_dir_reason": dir.policy_reason,
@@ -1349,6 +1470,17 @@ fn code(_: &Path, _: &str, _: usize) -> Value {
 
 #[cfg(test)]
 mod tests {
+    /// #425: a folder's indexing job blocks its own corpus only, never one whose slug merely starts the same.
+    #[test]
+    fn a_folder_slug_owns_its_database_names_only() {
+        assert!(super::slug_owns("foo", "foo"));
+        assert!(super::slug_owns("foo-3fa9c1", "foo"));
+        assert!(!super::slug_owns("foo-bar", "foo"));
+        assert!(!super::slug_owns("foobar", "foo"));
+        assert!(!super::slug_owns("foo-3fa9c1x", "foo"));
+        assert!(!super::slug_owns("foo-3FA9C1", "foo"));
+        assert!(!super::slug_owns("foo", ""));
+    }
     #[cfg(all(feature = "code", any(feature = "memory", feature = "library")))]
     #[test]
     fn a_passage_names_a_symbol_only_as_code_or_a_clear_identifier() {

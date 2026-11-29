@@ -92,6 +92,9 @@ fn allowed(args: &[String]) -> bool {
         ["docs", "auto", "--yes" | "--no", project] => plain(project),
         ["docs", "remove", site] => plain(site),
         ["docs", "remove", site, "--version", version] => plain(site) && plain(version),
+        // Build one corpus's keyword search index now (#425): rebuildable derived data, nothing is deleted.
+        ["docs", "reindex", site, "--version", version] => plain(site) && plain(version),
+        ["corpora", "reindex", db] => local_path(db) && db.to_ascii_lowercase().ends_with(".db"),
         ["code", name, "--root", root] => !name.starts_with('-') && local_path(root),
         ["activity" | "usage" | "gain", "--days", d] => d.parse::<u16>().is_ok(),
         ["usage", "--days", d, "--sync-prices"] => d.parse::<u16>().is_ok(),
@@ -2600,6 +2603,14 @@ mod tests {
                 && !ok("docs remove --bad")
                 && !ok("docs remove serde --version --bad")
                 && !ok("docs remove serde extra")
+                && ok("docs reindex serde --version 1.0")
+                && !ok("docs reindex serde")
+                && !ok("docs reindex --bad --version 1.0")
+                && !ok("docs reindex serde --version --bad")
+                && ok("corpora reindex D:/docs/atlas.db")
+                && !ok("corpora reindex --bad.db")
+                && !ok("corpora reindex D:/docs/atlas.txt")
+                && !ok("corpora reindex https://example.com/a.db")
                 && !ok("config set library.embed_paused maybe")
                 && !ok("config set library.embed_effort turbo")
                 && !ok("config set library.embed_effort 4")

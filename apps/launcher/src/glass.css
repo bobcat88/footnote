@@ -160,7 +160,27 @@ main > .scroll-wrap { flex: 1; }
 .trash.armed, .trash.armed:hover:not(:disabled) { color: #fff; background: var(--bad); border-color: var(--bad); animation: shake 380ms var(--ease); }
 .trash.armed .lid { rotate: 28deg; translate: 0 -2.5px; }
 .trash.busy { color: var(--bad); }
+.trash:disabled:not(.busy) { opacity: 0.4; cursor: default; }
 .trash.busy svg { animation: drop 700ms var(--ease) infinite; }
+/* Build index (#425): the Trash's footprint and quiet look; the arrow turns once on hover and spins while it builds. */
+.row-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 4px; }
+.idx-btn { width: 28px; height: 28px; display: inline-grid; place-items: center; flex: none; border-radius: 9px;
+  color: var(--dim); border: 1px solid transparent;
+  transition: color 200ms var(--ease), background-color 200ms var(--ease), border-color 200ms var(--ease), opacity 200ms var(--ease); }
+.idx-btn .spin { transform-origin: 12px 12px; transition: rotate 420ms var(--spring); }
+.idx-btn:hover:not([aria-disabled="true"]), .idx-btn:focus-visible:not([aria-disabled="true"]) { color: var(--acc); background: color-mix(in srgb, var(--acc) 12%, transparent); }
+.idx-btn:hover:not([aria-disabled="true"]) .spin, .idx-btn:focus-visible:not([aria-disabled="true"]) .spin { rotate: 120deg; }
+.idx-btn:active:not([aria-disabled="true"]) { scale: 0.94; }
+.idx-btn[aria-disabled="true"] { opacity: 0.4; cursor: default; }
+.idx-btn.busy, .idx-btn.busy[aria-disabled="true"] { color: var(--acc); opacity: 1; }
+.idx-btn.busy .spin { animation: idx-spin 900ms linear infinite; }
+@keyframes idx-spin { to { rotate: 360deg; } }
+.state-dot.busy { color: var(--acc); }
+@media (prefers-reduced-motion: reduce) {
+  .idx-btn .spin { transition: none; }
+  .idx-btn .spin, .idx-btn:hover .spin, .idx-btn:focus-visible .spin { rotate: none; }
+  .idx-btn.busy .spin { animation: none; }
+}
 @keyframes shake { 20% { rotate: -9deg; } 45% { rotate: 7deg; } 70% { rotate: -4deg; } 100% { rotate: 0deg; } }
 @keyframes drop { 50% { translate: 0 2px; opacity: 0.5; } }
 
@@ -264,8 +284,8 @@ button.stat.ignore:hover:not(:disabled) .stat-ic { color: var(--warn); }
 .mc-size { margin-left: auto; }
 .picker-note { padding: 0 18px; }
 .picker-row.on { background: color-mix(in srgb, var(--acc) 18%, transparent); color: var(--text); }
-.corpora { --cols: minmax(150px, 1.2fr) minmax(160px, 2fr) 96px 32px; }
-.docs { --cols: minmax(150px, 1.4fr) 90px minmax(120px, 1fr) 70px 80px 70px 32px; }
+.corpora { --cols: minmax(150px, 1.2fr) minmax(160px, 2fr) 96px 86px 60px; }
+.docs { --cols: minmax(150px, 1.4fr) 90px minmax(120px, 1fr) 86px 70px 80px 70px 60px; }
 
 /* Library controls (#632): `.stat` / `.stat-ic` pictogram pills inside the hero for Pause / Resume and Embedding effort. */
 .lib-stats { grid-column: 1 / -1; padding-top: 12px; border-top: 1px solid color-mix(in srgb, var(--line) 70%, transparent); gap: 8px; }
@@ -384,7 +404,7 @@ button.stat.clear-missing-stat.armed, button.stat.clear-missing-stat.armed:hover
 button.stat.clear-missing-stat.armed .stat-ic, button.stat.clear-missing-stat.armed:hover:not(:disabled) .stat-ic,
 button.stat.clear-missing-stat.armed:focus-visible .stat-ic { color: var(--bad); background: #fff; }
 @keyframes clear-nudge { 20% { translate: -3px 0; } 45% { translate: 2px 0; } 70% { translate: -1px 0; } 100% { translate: 0 0; } }
-.docs.used { --cols: minmax(150px, 1.4fr) 90px minmax(130px, 1fr) 90px 70px 80px 70px 32px; }
+.docs.used { --cols: minmax(150px, 1.4fr) 90px minmax(130px, 1fr) 90px 86px 70px 80px 70px 60px; }
 /* Library: compact rows capped to a readable width, grouped by language. */
 .library .lib-group { max-width: 1100px; }
 .library .docs .line-row { min-height: 34px; padding-block: 4px; }
