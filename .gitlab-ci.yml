@@ -153,10 +153,8 @@ mr:commits:
     - git config --global --add safe.directory "$CI_PROJECT_DIR"
     # Conventional Commits, 72 characters (scripts/check-commits.py); the MR title becomes the squash commit.
     - python3 scripts/check-commits.py "$CI_MERGE_REQUEST_DIFF_BASE_SHA" "$CI_COMMIT_SHA"
-    - |
-      title="${CI_MERGE_REQUEST_TITLE#Draft: }"
-      printf '%s\n' "$title" > mr-title.txt
-    - python3 scripts/check-commits.py --message mr-title.txt
+    # The title is read live: a retried job would otherwise judge the title the pipeline started with.
+    - python3 scripts/check-commits.py --mr-title
     # docs/VERSIONING.md: every manifest carries the same version.
     - python3 scripts/next-version.py --check
 
