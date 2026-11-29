@@ -108,8 +108,8 @@ impl Job {
         })
     }
 
-    /// The whole record, replaced beside then renamed so a reader never sees half a file; the temporary file never stays
-    /// behind.
+    /// The whole record, replaced beside then renamed so a reader never sees half a file. A failed write removes its
+    /// temporary file (best effort; `list` reclaims one left by a crash).
     fn write(&self) -> std::io::Result<()> {
         // The same keys, in the same order, as the launcher, the CLI and older builds read them (`error` last).
         let mut v = json!({"id": self.id, "kind": self.kind, "label": self.label, "unit": self.unit, "pid": std::process::id(),
@@ -161,12 +161,23 @@ pub fn clear_cancel(state: &Path, id: &str) {
     }
 }
 
-/// `footnote jobs`: running and recent jobs, newest first; finished ones older than a week are removed.
+/// `footnote jobs`: running and recent jobs, newest first; finished ones older than a week are removed, and so are
+/// temporary record files a crash left behind.
 pub fn list(state: &Path) -> Result<Value> {
     let dir = state.join("jobs");
     let mut jobs = Vec::new();
     for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
         let path = entry.path();
+        if path.extension().is_some_and(|e| e == "tmp") {
+            let age = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .map(|t| SystemTime::now().duration_since(t).unwrap_or_default());
+            if age.is_ok_and(|age| age > Duration::from_millis(KEEP_FINISHED)) {
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        }
         if path.extension().is_none_or(|e| e != "json") {
             continue;
         }
@@ -232,10 +243,14 @@ fn alive(pid: u32) -> bool {
         let Ok(pid) = libc::pid_t::try_from(pid) else {
             return false;
         };
+        // Only success counts, as with the `kill -0` program before. A job runs as the owner of the private jobs folder,
+        // so EPERM means its pid now belongs to another user's process: the job is gone.
         // SAFETY: signal 0 is never delivered; kill(2) only checks that the process exists and may be signalled.
-        let signalled = unsafe { libc::kill(pid, 0) } == 0;
-        // 0: alive; EPERM: alive and another user's; ESRCH: gone.
-        signalled || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
     }
 }
 
@@ -340,9 +355,31 @@ mod tests {
         let pid = child.id();
         child.wait().unwrap();
         assert!(!alive(pid), "a child that exited and was waited for");
-        // pid 1 (init, launchd) belongs to root: for any other user kill(1, 0) fails with EPERM, and it is still alive.
+        // pid 1 (init, launchd) is root's: for any other user kill(1, 0) fails with EPERM, which counts as gone (a job's
+        // pid reused by another user's process).
         #[cfg(unix)]
-        assert!(alive(1));
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        assert_eq!(alive(1), unsafe { libc::geteuid() } == 0);
+    }
+
+    #[test]
+    fn list_reclaims_temporary_files_a_crash_left_behind() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("jobs");
+        std::fs::create_dir(&dir).unwrap();
+        let (old, recent) = (dir.join("old.tmp"), dir.join("recent.tmp"));
+        std::fs::write(&old, "{").unwrap();
+        std::fs::write(&recent, "{").unwrap();
+        let older = SystemTime::now() - Duration::from_millis(KEEP_FINISHED + 60_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(older)
+            .unwrap();
+        assert_eq!(list(t.path()).unwrap()["total"], 0);
+        assert!(!old.exists(), "an orphan older than a week is removed");
+        assert!(recent.exists(), "a recent one may still be in use");
     }
 
     fn job_file(state: &Path, id: &str) -> String {

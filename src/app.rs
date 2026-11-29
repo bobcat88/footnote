@@ -74,7 +74,9 @@ pub(crate) fn keep_heap_out_of_crash_reports() {
 /// on stderr, never in the JSON on stdout.
 pub(crate) fn warn(problem: Result<()>) {
     if let Err(e) = problem {
-        eprintln!("footnote: {e:#}");
+        use std::io::Write;
+        // Not `eprintln!`: it panics when stderr is a closed pipe, which would turn the command's success into a crash.
+        let _ = writeln!(std::io::stderr().lock(), "footnote: {e:#}");
     }
 }
 
