@@ -3986,7 +3986,7 @@ fn listed(root: &Path) -> Vec<String> {
 }
 
 /// The paths of `rels` (relative, `/`) that a build would list: inside git, what `git ls-files -co --exclude-standard` keeps
-/// (`.gitignore` at every level, `.git/info/exclude`); outside git, the `.gitignore` files from `root` down to each file.
+/// (`.gitignore` at every level, `.git/info/exclude`); outside git, the `.ignore` and `.gitignore` files the build's walker reads.
 pub(crate) fn keep_listed(root: &Path, rels: Vec<String>) -> Vec<String> {
     if rels.is_empty() {
         return rels;
@@ -4007,9 +4007,10 @@ pub(crate) fn keep_listed(root: &Path, rels: Vec<String>) -> Vec<String> {
                     .map(|p| String::from_utf8_lossy(p).replace('\\', "/")),
             ),
             None => {
+                let mut cache = HashMap::new();
                 return rels
                     .into_iter()
-                    .filter(|r| !gitignored_outside_git(root, r))
+                    .filter(|r| !gitignored_outside_git(root, r, &mut cache))
                     .collect();
             }
         }
@@ -4017,41 +4018,49 @@ pub(crate) fn keep_listed(root: &Path, rels: Vec<String>) -> Vec<String> {
     rels.into_iter().filter(|r| kept.contains(r)).collect()
 }
 
-/// Outside git: whether a `.gitignore` from `root` down to the file's folder ignores it (deeper files win, as in git).
-fn gitignored_outside_git(root: &Path, rel: &str) -> bool {
-    let mut dir = root.to_path_buf();
-    let mut parts: Vec<&str> = rel.split('/').collect();
-    parts.pop();
-    let mut verdict = false;
-    let mut here = String::new();
-    for i in 0..=parts.len() {
-        let gi = dir.join(".gitignore");
-        if gi.is_file() {
-            let mut b = ignore::gitignore::GitignoreBuilder::new(&dir);
-            b.add(gi);
-            if let Ok(ig) = b.build() {
-                let below = if here.is_empty() {
-                    rel.to_string()
-                } else {
-                    rel[here.len() + 1..].to_string()
-                };
-                let m = ig.matched_path_or_any_parents(&below, false);
+/// Outside git: whether the build's walker (`walk_candidates`) would leave the file out by an ignore file: `.ignore` or
+/// `.gitignore` in any folder from the filesystem root down to the file's, as ripgrep's walker reads them (#420). Per kind the
+/// deepest matching rule wins, and an `.ignore` rule beats any `.gitignore` one.
+fn gitignored_outside_git(
+    root: &Path,
+    rel: &str,
+    cache: &mut HashMap<(std::path::PathBuf, &'static str), Option<ignore::gitignore::Gitignore>>,
+) -> bool {
+    let file = root.join(rel);
+    let Some(folder) = file.parent() else {
+        return false;
+    };
+    let mut levels: Vec<&Path> = folder.ancestors().collect();
+    levels.reverse();
+    let (mut by_ignore, mut by_gitignore) = (None, None);
+    for dir in levels {
+        let Ok(below) = file.strip_prefix(dir) else {
+            continue;
+        };
+        for (name, verdict) in [
+            (".ignore", &mut by_ignore),
+            (".gitignore", &mut by_gitignore),
+        ] {
+            let matcher = cache.entry((dir.to_path_buf(), name)).or_insert_with(|| {
+                let path = dir.join(name);
+                if !path.is_file() {
+                    return None;
+                }
+                let mut b = ignore::gitignore::GitignoreBuilder::new(dir);
+                b.add(path);
+                b.build().ok()
+            });
+            if let Some(ig) = matcher {
+                let m = ig.matched_path_or_any_parents(below, false);
                 if m.is_ignore() {
-                    verdict = true;
+                    *verdict = Some(true);
                 } else if m.is_whitelist() {
-                    verdict = false;
+                    *verdict = Some(false);
                 }
             }
         }
-        let Some(part) = parts.get(i) else { break };
-        dir.push(part);
-        here = if here.is_empty() {
-            (*part).to_string()
-        } else {
-            format!("{here}/{part}")
-        };
     }
-    verdict
+    by_ignore.or(by_gitignore).unwrap_or(false)
 }
 
 /// Parallel `.gitignore`-aware file walker backed by ripgrep's `ignore` crate (#355).

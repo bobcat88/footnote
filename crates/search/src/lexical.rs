@@ -50,6 +50,27 @@ static OPEN: OnceLock<Mutex<Vec<std::sync::Arc<Open>>>> = OnceLock::new();
 thread_local! {
     /// Indexes this thread opened from disk, for tests and benchmarks (#670).
     static OPENED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Inside `ready_only`: searches use a derived index only when it is already current and free, else FTS5.
+    static READY_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with searches on this thread that never build, extend or wait for a derived index: an index that is missing,
+/// behind its database, or locked by another build is skipped for FTS5. For context added to answers that must stay fast
+/// (`footnote code`'s Library and Memory passages): the first search of a corpus without its index built it inline under
+/// a blocking lock, and a query that searched 357 such corpora took minutes (#421).
+pub fn ready_only<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            READY_ONLY.with(|r| r.set(self.0));
+        }
+    }
+    let _restore = Restore(READY_ONLY.with(|r| r.replace(true)));
+    f()
+}
+
+fn is_ready_only() -> bool {
+    READY_ONLY.with(std::cell::Cell::get)
 }
 /// How many times this thread opened an index from disk since it started.
 pub fn opened() -> u64 {
@@ -376,6 +397,94 @@ fn acquire_in_proc_lock(dir: &Path) -> Result<InProcDirLock> {
     *busy = true;
     drop(busy);
     Ok(InProcDirLock { gate })
+}
+
+/// `acquire_dir_lock` without waiting: `None` while another thread or process holds the directory (a build or extension).
+fn try_acquire_dir_lock(dir: &Path) -> Result<Option<DirLock>> {
+    let key = std::path::absolute(dir)?;
+    let map = DIR_LOCKS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let gate = {
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, w| w.strong_count() > 0);
+        if let Some(existing) = guard.get(&key).and_then(std::sync::Weak::upgrade) {
+            existing
+        } else {
+            let created = std::sync::Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            guard.insert(key, std::sync::Arc::downgrade(&created));
+            created
+        }
+    };
+    {
+        let mut busy = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+        if *busy {
+            return Ok(None);
+        }
+        *busy = true;
+    }
+    let in_proc = InProcDirLock { gate };
+    let lock_path = lock_path_of(dir);
+    footnote_core::no_links(&lock_path)?;
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+    {
+        Ok(f) => f,
+        // A read-only state folder: nobody can be building here either.
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            return Ok(Some(DirLock {
+                _in_proc: in_proc,
+                _file: None,
+            }));
+        }
+        Err(e) => return Err(e).with_context(|| format!("open lock {}", lock_path.display())),
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(Some(DirLock {
+            _in_proc: in_proc,
+            _file: Some(file),
+        })),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(e)) => {
+            Err(e).with_context(|| format!("lock {}", lock_path.display()))
+        }
+    }
+}
+
+/// Move the derived index of the database `from` to the database `to`, after `from` was renamed to `to` (a corpus built
+/// as `<db>.part`, #422). The index `to` had (an earlier version's) goes first: it describes another database. Best
+/// effort: an index left behind only means the next search builds one.
+pub fn moved(from: &Path, to: &Path) -> Result<()> {
+    let (src, dst) = (
+        PathBuf::from(format!("{}.tantivy", from.display())),
+        PathBuf::from(format!("{}.tantivy", to.display())),
+    );
+    footnote_core::no_links(&src)?;
+    footnote_core::no_links(&dst)?;
+    let _dst_lock = acquire_dir_lock(&dst, i64::MAX)?;
+    let src_lock = acquire_dir_lock(&src, i64::MAX)?;
+    for dir in [&src, &dst] {
+        evict_cached(dir, &None);
+    }
+    if fs::symlink_metadata(&dst).is_ok() {
+        fs::remove_dir_all(&dst)
+            .with_context(|| format!("remove the previous lexical index {}", dst.display()))?;
+    }
+    if src.is_dir() {
+        fs::rename(&src, &dst).with_context(|| {
+            format!("move lexical index {} to {}", src.display(), dst.display())
+        })?;
+    }
+    drop(src_lock);
+    let _ = fs::remove_file(lock_path_of(&src));
+    Ok(())
 }
 
 fn acquire_dir_lock(dir: &Path, seq: i64) -> Result<DirLock> {
@@ -1008,7 +1117,19 @@ pub(crate) fn filtered_hits(
             if cipher_salt.is_none() {
                 footnote_core::no_links(&dir)?;
             }
-            let _lock = if cipher_salt.is_none() {
+            let _lock = if is_ready_only() {
+                // Never build, extend or wait (#421): only an index that is current and free is opened.
+                if cipher_salt.is_some() {
+                    return Ok(None);
+                }
+                let Some(lock) = try_acquire_dir_lock(&dir)? else {
+                    return Ok(None);
+                };
+                if !matches!(read_built(&dir)?, MetaState::Ready(built) if built >= sequence(c)?) {
+                    return Ok(None);
+                }
+                Some(lock)
+            } else if cipher_salt.is_none() {
                 Some(acquire_dir_lock(&dir, seq)?)
             } else {
                 None
@@ -1189,6 +1310,83 @@ mod tests {
         let ids = top_ids(&c, "gamma", 5).unwrap().unwrap();
         assert_eq!(ids, vec![2]);
         assert_eq!(top_ids(&c, "alpha", 5).unwrap().unwrap().len(), 2);
+    }
+    /// #421: inside `ready_only` a search never builds, extends or waits for the derived index; FTS5 answers instead.
+    #[test]
+    fn ready_only_searches_never_build_extend_or_wait() {
+        let t = tempfile::tempdir().unwrap();
+        let c = db(t.path());
+        let dir = t.path().join("k.db.tantivy");
+        c.execute("INSERT INTO chunks(heading,text) VALUES('a','alpha')", [])
+            .unwrap();
+        assert!(ready_only(|| top_ids(&c, "alpha", 5)).unwrap().is_none());
+        assert!(!dir.exists(), "no index is built");
+        sync(&c).unwrap();
+        assert_eq!(
+            ready_only(|| top_ids(&c, "alpha", 5)).unwrap(),
+            Some(vec![1])
+        );
+        c.execute("INSERT INTO chunks(heading,text) VALUES('b','alpha')", [])
+            .unwrap();
+        assert!(
+            ready_only(|| top_ids(&c, "alpha", 5)).unwrap().is_none(),
+            "an index behind its database is not extended"
+        );
+        assert!(matches!(read_built(&dir).unwrap(), MetaState::Ready(1)));
+        sync(&c).unwrap();
+        // Another holder of the lock (a build in another process): the search answers at once, from FTS5.
+        let (held, release) = (
+            std::sync::mpsc::channel::<()>(),
+            std::sync::mpsc::channel::<()>(),
+        );
+        let lock = lock_path_of(&dir);
+        let holder = std::thread::spawn(move || {
+            let f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(lock)
+                .unwrap();
+            f.lock().unwrap();
+            held.0.send(()).unwrap();
+            release.1.recv().unwrap();
+        });
+        held.1.recv().unwrap();
+        let started = std::time::Instant::now();
+        assert!(ready_only(|| top_ids(&c, "alpha", 5)).unwrap().is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        release.0.send(()).unwrap();
+        holder.join().unwrap();
+        let mut ids = ready_only(|| top_ids(&c, "alpha", 5)).unwrap().unwrap();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 2], "the index is used once the lock is free");
+        assert!(!is_ready_only(), "the mode ends with its scope");
+    }
+    /// #422: a corpus built as `<db>.part` keeps its index after the rename, and an earlier version's index goes.
+    #[test]
+    fn a_moved_database_takes_its_index_along() {
+        let t = tempfile::tempdir().unwrap();
+        let (part, db_path) = (t.path().join("k.db.part"), t.path().join("k.db"));
+        let old = PathBuf::from(format!("{}.tantivy", db_path.display()));
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("stale"), b"x").unwrap();
+        {
+            let c = Connection::open(&part).unwrap();
+            c.execute_batch("CREATE TABLE chunks(id INTEGER PRIMARY KEY AUTOINCREMENT,heading TEXT NOT NULL,text TEXT NOT NULL);
+                 INSERT INTO chunks(heading,text) VALUES('a','alpha');")
+                .unwrap();
+            sync(&c).unwrap();
+        }
+        fs::rename(&part, &db_path).unwrap();
+        moved(&part, &db_path).unwrap();
+        assert!(!t.path().join("k.db.part.tantivy").exists());
+        assert!(!t.path().join("k.db.part.tantivy.lock").exists());
+        assert!(!old.join("stale").exists(), "the earlier index is gone");
+        let c = Connection::open(&db_path).unwrap();
+        assert_eq!(
+            ready_only(|| top_ids(&c, "alpha", 5)).unwrap(),
+            Some(vec![1]),
+            "the moved index is current and used"
+        );
     }
     #[test]
     fn in_memory_databases_have_no_derived_index() {

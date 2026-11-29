@@ -905,3 +905,152 @@ fn compiler_graph_without_its_store_leaves_no_dangling_link() {
     footnote_code::index(&p.root, &p.fresh).unwrap();
     assert_eq!(callers(&p.db, "helper"), callers(&p.fresh, "helper"), "{s}");
 }
+
+/// Hold `<graph>.lock` from another thread, as a long build in another process does, until the returned sender is used.
+fn hold_lock(db: &Path) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let lock = footnote_code::sync::lock_path(db);
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let f = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock)
+            .unwrap();
+        f.lock().unwrap();
+        held_tx.send(()).unwrap();
+        let _ = release_rx.recv();
+    });
+    held_rx.recv().unwrap();
+    (release_tx, holder)
+}
+
+/// #421: while another holder keeps the graph's lock for a long build, a query with autosync returns within 2.5 s and says
+/// `updating`; one without autosync (no reconcile, only the answer's `graph` block) never waits for the lock at all.
+#[test]
+fn a_query_never_waits_long_for_a_held_lock() {
+    let p = project(PY.files);
+    edit(&p.root, PY.app, PY.add_call.0, PY.add_call.1);
+    footnote_code::sync::forget_check(&p.db);
+    let (release, holder) = hold_lock(&p.db);
+
+    let started = std::time::Instant::now();
+    let v = footnote_code::lookup(&p.db, "helper", 10).unwrap();
+    let off = started.elapsed();
+    assert!(off < Duration::from_millis(500), "autosync off: {off:?}");
+    assert_eq!(v["graph"]["out_of_date"]["updating"], true, "{v}");
+
+    let started = std::time::Instant::now();
+    let r = footnote_code::reconcile(&p.root, &p.db, 32, Duration::from_secs(2)).unwrap();
+    let v = footnote_code::lookup(&p.db, "helper", 10).unwrap();
+    let on = started.elapsed();
+    assert!(matches!(r, footnote_code::Reconciled::Updating), "{r:?}");
+    assert!(on < Duration::from_millis(2500), "autosync on: {on:?}");
+    assert_eq!(v["graph"]["out_of_date"]["updating"], true, "{v}");
+    assert_eq!(v["graph"]["out_of_date"]["edited"], 1, "{v}");
+
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    let r = footnote_code::reconcile(&p.root, &p.db, 32, Duration::from_secs(2)).unwrap();
+    assert!(matches!(r, footnote_code::Reconciled::Synced(_)), "{r:?}");
+    assert_parity(&p, "after the lock was released");
+}
+
+/// #420 item 1: after a release resets the stored parser facts, a query does not parse every file inline: it leaves the
+/// graph as it is and hands the sync to the background, which then brings it up to date.
+#[test]
+fn a_facts_reset_goes_to_the_background() {
+    let extra: Vec<(String, String)> = (0..40)
+        .map(|i| {
+            (
+                format!("m{i}.py"),
+                format!(
+                    "def m{i}():
+    return {i}
+"
+                ),
+            )
+        })
+        .collect();
+    let mut files: Vec<(&str, &str)> = PY.files.to_vec();
+    files.extend(extra.iter().map(|(a, b)| (a.as_str(), b.as_str())));
+    let p = project(&files);
+    {
+        let c = Connection::open(footnote_code::sync::facts_path(&p.db)).unwrap();
+        c.execute("UPDATE meta SET value = 'older' WHERE key = 'version'", [])
+            .unwrap();
+    }
+    edit(&p.root, PY.app, PY.add_call.0, PY.add_call.1);
+    let before = std::fs::read(&p.db).unwrap();
+    let started = std::time::Instant::now();
+    let v = footnote_code::try_sync(&p.root, &p.db).unwrap().unwrap();
+    assert_eq!(v["sync"], footnote_code::sync::NEEDS_FULL, "{v}");
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(std::fs::read(&p.db).unwrap(), before, "graph untouched");
+    let r = footnote_code::reconcile(&p.root, &p.db, 32, Duration::from_secs(2)).unwrap();
+    assert!(matches!(r, footnote_code::Reconciled::Background), "{r:?}");
+    let s = footnote_code::sync(&p.root, &p.db).unwrap();
+    assert_eq!(s["sync"], "incremental", "{s}");
+    assert_parity(&p, "facts reset, background sync");
+}
+
+/// #420 item 2: outside git, a new file left out only by a `.ignore` file, or by an ignore file above the project, is not
+/// "added" (the build's walker never lists it); a real new file still is.
+#[test]
+fn ignore_files_count_outside_git() {
+    let p = project(PY.files);
+    if git(&p.root, &["rev-parse", "--git-dir"]) {
+        eprintln!("skipped: the temporary folder is inside a git repository");
+        return;
+    }
+    write_all(&p.root, &[(".ignore", "gen.py\n")]);
+    std::fs::write(p.root.parent().unwrap().join(".gitignore"), "above.py\n").unwrap();
+    footnote_code::index_parser(&p.root, &p.db).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    write_all(
+        &p.root,
+        &[
+            ("gen.py", "def g():\n    return 2\n"),
+            ("above.py", "def a():\n    return 3\n"),
+            ("real.py", "def r():\n    return 4\n"),
+        ],
+    );
+    footnote_code::sync::forget_check(&p.db);
+    let f = footnote_code::check(&p.db).unwrap();
+    assert_eq!(f.added, vec!["real.py".to_string()], "{f:?}");
+    let s = footnote_code::sync(&p.root, &p.db).unwrap();
+    assert_eq!(s["sync"], "incremental", "{s}");
+    assert_parity(&p, "ignore files outside git");
+    footnote_code::sync::forget_check(&p.db);
+    assert!(footnote_code::check(&p.db).unwrap().clean());
+}
+
+/// #421: a graph without change tracking is updated only by a full build, which takes minutes with a compiler indexer: a
+/// query does not wait for it at all.
+#[test]
+fn a_query_does_not_wait_for_a_full_build() {
+    let p = project(PY.files);
+    {
+        let c = Connection::open(&p.db).unwrap();
+        c.execute_batch(
+            "DROP TABLE stamps; DROP TABLE stamp_dirs; DROP TABLE docs; DELETE FROM meta WHERE key != 'root' AND key != 'origin';",
+        )
+        .unwrap();
+    }
+    let (release, holder) = hold_lock(&p.db);
+    let started = std::time::Instant::now();
+    let r = footnote_code::reconcile(&p.root, &p.db, 32, Duration::from_secs(2)).unwrap();
+    let waited = started.elapsed();
+    assert!(matches!(r, footnote_code::Reconciled::Updating), "{r:?}");
+    assert!(waited < Duration::from_millis(500), "{waited:?}");
+    let v = footnote_code::lookup(&p.db, "helper", 10).unwrap();
+    assert_eq!(v["graph"]["out_of_date"]["updating"], true, "{v}");
+    release.send(()).unwrap();
+    holder.join().unwrap();
+}
