@@ -126,14 +126,19 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-/// A character that can stay unquoted in a shell word (a `~` only after the first character, where it is not a home folder).
+/// A character that can stay unquoted in a shell word (a `~` only after the first character, where it is not a home folder;
+/// no `,`, which PowerShell reads as an array).
 fn is_bare_char(i: usize, c: char) -> bool {
-    c.is_alphanumeric() || "/._-:+@,=%".contains(c) || (c == '~' && i > 0)
+    c.is_alphanumeric() || "/._-:+@=%".contains(c) || (c == '~' && i > 0)
 }
 
-/// Whether `s` is literal inside double quotes in bash, PowerShell and cmd: none of `"`, `$`, backtick, `\` and `!` is in it.
+/// The characters PowerShell reads as a single quote: each ends a single-quoted string, and two in a row write one back.
+const PS_SINGLE_QUOTES: [char; 5] = ['\'', '\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}'];
+
+/// Whether `s` is literal inside double quotes in bash, PowerShell and cmd: none of `"`, `$`, backtick, `\` and `!` is in it,
+/// nor a curly double quote, which PowerShell ends a double-quoted string at.
 fn is_double_quote_safe(s: &str) -> bool {
-    !s.contains(['"', '$', '`', '\\', '!'])
+    !s.contains(['"', '$', '`', '\\', '!', '\u{201c}', '\u{201d}', '\u{201e}'])
 }
 
 /// The `export PATH=...` line that prepends `dir` (still `$PATH`-expandable), and the marker that tells it is already in a profile.
@@ -150,6 +155,18 @@ fn posix_path_line(dir: &str) -> (String, String) {
         let line = format!("export PATH={word}:\"$PATH\" # footnote\n");
         (word, line)
     }
+}
+
+/// Refuse a folder the shell would split into two `PATH` entries: `:` separates them, and no quoting inside `PATH=...` can
+/// stop that, so the folder would never land on `PATH` (#322).
+#[cfg(any(not(windows), test))]
+fn posix_path_entry(dir: &str) -> Result<()> {
+    if dir.contains(':') {
+        bail!(
+            "refusing the folder {dir:?} for PATH: it contains ':', which separates PATH entries, so the shell would split it in two; move Footnote to a folder without one"
+        );
+    }
+    Ok(())
 }
 
 /// The Task Scheduler `/tr` command line: the daemon, quoted for the Windows command-line rules. A Windows path cannot
@@ -670,23 +687,34 @@ fn add_agy_hooks(path: &Path, command: &str, dry_run: bool) -> Result<&'static s
     })
 }
 
-/// Quote a path only when it must be: an unquoted command runs the same under bash (Claude Code), PowerShell (Grok) and cmd.
-/// A path that is safe in double quotes (spaces, parentheses, `;`, `&`, `'`...) keeps the double-quoted form; anything
-/// that expands inside them (`$`, backtick, `"`, `!`) or splits outside them is single-quoted for bash (#201).
+/// The hook command's executable word. One `settings.json` serves bash (Claude Code) and PowerShell (Grok), so the word is
+/// quoted to read the same in both, and Grok puts the call operator in front of an opening quoted word itself:
+/// - nothing special: unquoted;
+/// - a space and nothing that expands in double quotes: `"..."` (#201);
+/// - no quote character: `'...'`, where nothing expands in either shell;
+/// - a quote character (`'`, or a curly one PowerShell also ends a string at) and nothing that expands: `"..."`.
+///
+/// A quote character together with a character that expands has no word both shells read alike: bash's `'\''` is not
+/// PowerShell's `''`. That word is quoted for bash and the user is told to set `GROK_SHELL=bash` (#322).
 fn shell_word(path: &Path, warnings: &mut Vec<String>) -> Result<String> {
     let p = checked(path)?;
     if p.chars().enumerate().all(|(i, c)| is_bare_char(i, c)) {
         return Ok(p);
     }
-    let (word, what) = if p.contains(' ') && is_double_quote_safe(&p) {
-        (format!("\"{p}\""), "a space")
-    } else {
-        (sh_quote(&p), "a space or a shell character")
-    };
+    let double_quotable = is_double_quote_safe(&p);
+    if p.contains(' ') && double_quotable {
+        return Ok(format!("\"{p}\""));
+    }
+    if !p.contains(PS_SINGLE_QUOTES) {
+        return Ok(sh_quote(&p));
+    }
+    if double_quotable {
+        return Ok(format!("\"{p}\""));
+    }
     warnings.push(format!(
-        "{p} contains {what}: the hook command is quoted for bash; Grok runs hooks under PowerShell, so set GROK_SHELL=bash for it"
+        "{p} contains a quote and a character that expands in double quotes: the hook command is quoted for bash, which PowerShell reads differently; Grok runs hooks under PowerShell, so set GROK_SHELL=bash for it"
     ));
-    Ok(word)
+    Ok(sh_quote(&p))
 }
 
 const LEAN_SERVER: &str = "footnote-lean";
@@ -1149,6 +1177,7 @@ pub fn add_to_path(dry_run: bool) -> Result<Value> {
     {
         let home = home()?;
         let dir_posix = checked(dir)?;
+        posix_path_entry(&dir_posix)?;
         let (marker, export_line) = posix_path_line(&dir_posix);
         let mut candidates = vec![home.join(".profile")];
         for rc in [".bashrc", ".zshrc"] {
@@ -2290,8 +2319,12 @@ mod escaping_tests {
                         c => out.push(c),
                     }
                 },
+                '\\' => match it.next()? {
+                    '\n' => return None, // a line continuation, not a character
+                    c => out.push(c),
+                },
                 c if c.is_alphanumeric() || "/._-:+@,=%".contains(c) || c == '~' => out.push(c),
-                _ => return None, // space, ; & | < > ( ) $ ` \ newline, glob and history characters
+                _ => return None, // space, ; & | < > ( ) $ ` newline, glob and history characters
             }
         }
         Some(out)
@@ -2435,6 +2468,188 @@ mod escaping_tests {
         }
     }
 
+    /// Paths whose word cannot read the same in bash and PowerShell: a quote character (`'`, or a curly one PowerShell also
+    /// ends a single-quoted string at) together with a character that expands inside double quotes (#322).
+    const SHELL_CONFLICTS: &[&str] = &[
+        "/h/it's $HOME/db",
+        "C:/Users/O'Brien/$Recycle/footnote.exe",
+        "/h/a`b'c/db",
+        "/h/Jo\u{2019}s $x/db",
+        "/h/a'b!c/db",
+        "C:/Users/a'b\u{201c}c/footnote.exe", // `\u{201c}` is a PowerShell double quote, `'` a single quote
+    ];
+
+    /// Paths with a quote and no expansion: one word that bash and PowerShell both read as the path.
+    const SHELL_QUOTES: &[&str] = &[
+        "C:/Users/O'Brien/AppData/footnote.exe",
+        "C:/Users/O'Brien (work)/footnote.exe",
+        "C:/Users/Jo\u{2019}s/footnote.exe",
+        "C:/Users/\u{2018}x\u{201a}y\u{201b}z/footnote.exe",
+        "C:/Users/a\u{201c}b\u{201d}c\u{201e}d/footnote.exe", // PowerShell double quotes: single-quoted
+        "/opt/a,b/footnote",
+    ];
+
+    /// Read one PowerShell word the way its parser does: bare, `'...'` (a quote character doubled stands for itself; PowerShell
+    /// treats the curly single quotes as single quotes too) or `"..."` (same with the curly double quotes, and `$` or a
+    /// backtick expands). `None` when the text is more than one word or anything in it would expand.
+    fn ps_word(word: &str) -> Option<String> {
+        const SINGLE: [char; 5] = ['\'', '\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}'];
+        const DOUBLE: [char; 4] = ['"', '\u{201c}', '\u{201d}', '\u{201e}'];
+        let mut it = word.chars().peekable();
+        let first = *it.peek()?;
+        let close: &[char] = if SINGLE.contains(&first) {
+            &SINGLE
+        } else if DOUBLE.contains(&first) {
+            &DOUBLE
+        } else {
+            // A bare word: no quote, space, operator or expansion character; `,` makes an array.
+            return (word
+                .chars()
+                .all(|c| c.is_alphanumeric() || "/._-:+@=%~".contains(c)))
+            .then(|| word.to_string());
+        };
+        it.next();
+        let mut out = String::new();
+        loop {
+            let c = it.next()?;
+            if close.contains(&c) {
+                if it.peek().is_some_and(|n| close.contains(n)) {
+                    out.push(it.next()?); // doubled: one literal quote character
+                    continue;
+                }
+                return it.next().is_none().then_some(out); // closed: nothing may follow
+            }
+            if std::ptr::eq(close, &DOUBLE) && matches!(c, '$' | '`') {
+                return None;
+            }
+            out.push(c);
+        }
+    }
+
+    #[test]
+    fn ps_word_reads_powershell_quoting() {
+        assert_eq!(ps_word("'a''b'").as_deref(), Some("a'b"));
+        assert_eq!(ps_word("'a$b `c'").as_deref(), Some("a$b `c"));
+        assert_eq!(ps_word("\"a b\"").as_deref(), Some("a b"));
+        assert_eq!(
+            ps_word("'a\u{2019}b'"),
+            None,
+            "a curly quote ends the string"
+        );
+        assert_eq!(ps_word("\"a\u{201d}b\""), None);
+        assert_eq!(
+            ps_word("'a'\\''b'"),
+            None,
+            "bash's quote escape is not PowerShell's"
+        );
+        assert_eq!(ps_word("\"a$b\""), None);
+        assert_eq!(ps_word("a,b"), None);
+        assert_eq!(ps_word("a b"), None);
+    }
+
+    #[test]
+    fn shell_word_reads_the_same_in_bash_and_powershell() {
+        for p in HOSTILE.iter().chain(SHELL_QUOTES) {
+            let mut warnings = Vec::new();
+            let word = super::shell_word(Path::new(p), &mut warnings).unwrap();
+            assert_eq!(sh_word(&word, false).as_deref(), Some(*p), "bash: {word}");
+            assert_eq!(ps_word(&word).as_deref(), Some(*p), "PowerShell: {word}");
+            assert!(warnings.is_empty(), "{p}: {warnings:?}");
+        }
+    }
+
+    #[test]
+    fn shell_word_keeps_bash_form_and_warns_when_no_word_reads_the_same_in_both() {
+        for p in SHELL_CONFLICTS {
+            let mut warnings = Vec::new();
+            let word = super::shell_word(Path::new(p), &mut warnings).unwrap();
+            assert_eq!(sh_word(&word, false).as_deref(), Some(*p), "bash: {word}");
+            assert_eq!(warnings.len(), 1, "{p}");
+            assert!(warnings[0].contains("GROK_SHELL=bash"), "{}", warnings[0]);
+        }
+    }
+
+    #[test]
+    fn posix_path_refuses_a_folder_the_shell_would_split() {
+        for p in ["/opt/a:b/bin", "/opt/a:/bin", ":/bin", "/h/it's:x/bin"] {
+            let err = super::posix_path_entry(p).unwrap_err().to_string();
+            assert!(
+                err.contains("':'") && err.contains(&format!("{p:?}")),
+                "{err}"
+            );
+        }
+        for p in HOSTILE
+            .iter()
+            .chain(&["/usr/local/bin", "/home/jo/My Apps/bin"])
+        {
+            assert!(super::posix_path_entry(p).is_ok(), "{p}");
+        }
+    }
+
+    /// Run the quoted word in the real PowerShells on this machine, the way Grok does (`&` before an opening quoted word).
+    #[cfg(windows)]
+    #[test]
+    fn real_powershell_runs_the_quoted_executable() {
+        let host = footnote_core::windows_system_executable("whoami.exe").unwrap();
+        let mut shells = vec![
+            footnote_core::windows_system_executable("WindowsPowerShell/v1.0/powershell.exe")
+                .unwrap(),
+        ];
+        if let Some(pwsh) = std::env::var_os("PATH").and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|d| d.join("pwsh.exe"))
+                .find(|p| p.is_file())
+        }) {
+            shells.push(pwsh);
+        }
+        let t = tempfile::tempdir().unwrap();
+        // Windows folder names cannot hold `"`, `*`, `?`, `<`, `>`, `|` or `:`.
+        for (i, name) in [
+            "plain",
+            "with space",
+            "O'Brien",
+            "Jo\u{2019}s",
+            "$HOME",
+            "a$b",
+            "`id`",
+            "a;b&c (d) [e] {f} #g @h =i %j ~k ^l",
+            "a,b",
+            "it's $x",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = t.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let exe = dir.join("footnote.exe");
+            std::fs::copy(&host, &exe).unwrap();
+            let mut warnings = Vec::new();
+            let word = super::shell_word(&exe, &mut warnings).unwrap();
+            let call = if word.starts_with(['\'', '"']) {
+                format!("& {word}")
+            } else {
+                word.clone()
+            };
+            if name == "it's $x" {
+                assert!(!warnings.is_empty(), "case {i}: no shared form exists");
+                continue;
+            }
+            assert!(warnings.is_empty(), "{name}: {warnings:?}");
+            for shell in &shells {
+                let out = std::process::Command::new(shell)
+                    .args(["-NoProfile", "-NonInteractive", "-Command"])
+                    .arg(call.as_str())
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success() && !out.stdout.is_empty(),
+                    "{shell:?} could not run {call}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+    }
+
     #[test]
     fn sh_quote_escapes_embedded_single_quotes() {
         assert_eq!(super::sh_quote("a'b"), r"'a'\''b'");
@@ -2548,7 +2763,23 @@ mod escaping_tests {
             super::shell_word(exe, &mut warnings).unwrap(),
             format!("\"{exe_s}\"")
         );
-        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings.is_empty(),
+            "Grok reads this word as is: {warnings:?}"
+        );
+        assert_eq!(
+            super::shell_word(Path::new("/h/a$b/footnote"), &mut warnings).unwrap(),
+            "'/h/a$b/footnote'"
+        );
+        assert_eq!(
+            super::shell_word(
+                Path::new("C:/Users/o'brien/my apps/footnote.exe"),
+                &mut warnings
+            )
+            .unwrap(),
+            "\"C:/Users/o'brien/my apps/footnote.exe\""
+        );
+        assert!(warnings.is_empty());
     }
 
     #[cfg(feature = "memory")]
