@@ -2185,22 +2185,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("demo");
         std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(
-            root.join("pyproject.toml"),
-            "[project]
-name = \"demo\"
-",
-        )
-        .unwrap();
+        std::fs::write(root.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
         for f in ["a.py", "b.py", "c.py"] {
             std::fs::write(
                 root.join(f),
-                format!(
-                    "def f_{}():
-    return 1
-",
-                    &f[..1]
-                ),
+                format!("def f_{}():\n    return 1\n", &f[..1]),
             )
             .unwrap();
         }

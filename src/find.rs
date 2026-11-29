@@ -866,7 +866,7 @@ pub(crate) fn find_local(query: &str, limit: usize) -> Result<Value> {
 /// searched with FTS5: a code answer never builds an index nor waits for another process's build (#421).
 #[cfg(feature = "code")]
 pub fn related(name: &str, files: &[String], limit: usize) -> Value {
-    crate::lexical::ready_only(|| related_now(name, files, limit))
+    footnote_search::lexical::ready_only(|| related_now(name, files, limit))
 }
 
 #[cfg(feature = "code")]
