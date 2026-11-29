@@ -229,9 +229,7 @@ pub struct DetectedTheme {
 }
 
 fn user_home() -> Option<PathBuf> {
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
+    crate::home::home_dir()
 }
 
 /// Discover standard local agent skill directories under `home`.

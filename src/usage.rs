@@ -794,9 +794,7 @@ fn sessions(agent: &str, dir: &Path) -> Vec<PathBuf> {
 /// `CODEX_HOME` (default `~/.codex`) `/sessions`, DeepSeek Harness under `DSH_HOME` (default `~/.dsh`) `/sessions`, and
 /// Antigravity under `GEMINI_HOME` (default `~/.gemini`) `/antigravity*/brain` plus T3 Code's isolated provider roots.
 fn sources() -> Vec<(&'static str, PathBuf, Parse)> {
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from);
+    let home = crate::home::home_dir();
     let dir = |var: &str, default: &str| {
         std::env::var_os(var)
             .map(PathBuf::from)

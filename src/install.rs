@@ -10,10 +10,7 @@ use std::path::{Path, PathBuf};
 const SERVER: &str = "footnote";
 
 fn home() -> Result<PathBuf> {
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .context("cannot determine the home directory")
+    crate::home::home_dir().context("cannot determine the home directory")
 }
 
 /// Claude Code profiles besides the default one (#578). Claude Code reads `<dir>/settings.json` and `<dir>/.claude.json`
