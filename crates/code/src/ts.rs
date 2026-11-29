@@ -119,7 +119,8 @@ const SKIP: &[&str] = &[
     "coverage",
 ];
 pub(crate) const MAX_FILE: u64 = 1 << 20;
-const MAX_FILES: usize = 20_000;
+/// How many files the parser reads; the first ones in path order, past it a file never gets facts (#315).
+pub(crate) const MAX_FILES: usize = 20_000;
 
 /// One definition: its name, kind (`function` or `type`), the file, the name's range and the whole item's range.
 #[derive(Serialize, Deserialize)]
