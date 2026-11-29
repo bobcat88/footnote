@@ -395,9 +395,8 @@ export default function Library({ status: parentStatus, refresh }) {
     if (buildingIdx.has(key)) return;
     setBuildingIdx((s) => new Set(s).add(key));
     try {
-      const r = await footnote(...args);
-      const st = r?.built?.[0]?.index ?? r?.index;
-      toast(st === "building" ? `The search index for ${what} is already being built.` : `Built the search index for ${what}.`);
+      await footnote(...args);
+      toast(`Built the search index for ${what}.`);
     } catch (e) {
       toast(String(e), "warn");
     } finally {

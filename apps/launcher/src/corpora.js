@@ -80,12 +80,15 @@ export function siteCrawling(jobs, site) {
 }
 
 /** Whether a folder corpus is being indexed: `library.index` jobs are labelled with the folder slug, and the database is
- * `<slug>.db` or `<slug>-<hash>.db`. */
+ * `<slug>.db`, or `<slug>-<6 hex>.db` when another folder took `<slug>.db`. A longer slug that only starts the same
+ * (`foo` and `foo-bar.db`) is another folder. */
 export function folderIndexing(jobs, path) {
   const file = String(path ?? "").replace(/\\/g, "/").split("/").pop() ?? "";
   const stem = file.replace(/\.db$/i, "").toLowerCase();
   return activeIndexJobs(jobs).some((j) => {
     const label = String(j?.label ?? "").toLowerCase();
-    return label !== "" && (stem === label || stem.startsWith(`${label}-`));
+    if (label === "" || !stem.startsWith(label)) return false;
+    const rest = stem.slice(label.length);
+    return rest === "" || /^-[0-9a-f]{6}$/.test(rest);
   });
 }

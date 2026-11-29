@@ -50,6 +50,52 @@ fn listings_report_the_index_and_reindex_builds_it() {
     let index_of = || run(&["docs", "list"])["docs"][0]["index"].clone();
     assert_eq!(index_of(), "built", "a fresh crawl's index moved with it");
 
+    // The site's job spans the whole build, a folder's too: it ends after the index was written and moved (#425).
+    let crawl_jobs = |state_of: &str| -> Vec<Value> {
+        run(&["jobs"])["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|j| j["kind"] == "docs.crawl" && j["label"] == "acme" && j["state"] == state_of)
+            .cloned()
+            .collect()
+    };
+    let done = crawl_jobs("done");
+    assert_eq!(done.len(), 1, "a `--from` build has its job");
+    let ms = |p: &Path| {
+        fs::metadata(p)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    };
+    let indexed_at = ms(&tantivy(&db, ".tantivy").join("footnote.json"));
+    assert!(
+        done[0]["updated"].as_u64().unwrap() >= indexed_at,
+        "the job ended after the index was built: {done:?}"
+    );
+    let empty = t.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+    fails(&[
+        "docs",
+        "add",
+        "--from",
+        empty.to_str().unwrap(),
+        "--site",
+        "acme",
+        "--version",
+        "0.1",
+        "--no-embed",
+    ]);
+    assert_eq!(
+        crawl_jobs("failed").len(),
+        1,
+        "a failed build ends its job too"
+    );
+    assert!(crawl_jobs("running").is_empty());
+
     // Deleted, with only an index left at the `.part` name: missing, and listing builds nothing.
     fs::remove_dir_all(tantivy(&db, ".tantivy")).unwrap();
     fs::create_dir_all(tantivy(&db, ".part.tantivy")).unwrap();

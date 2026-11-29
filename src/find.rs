@@ -816,8 +816,21 @@ fn doc_site(state: &Path, db: &Path) -> Option<(String, String)> {
     })
 }
 
-/// Whether `corpora index` is writing the folder corpus `db`: its job is labelled with the folder slug, and the database
-/// is `<slug>.db` or `<slug>-<hash>.db`.
+/// Whether the database file stem `stem` belongs to the folder slug `label`: `<slug>.db`, or `<slug>-<6 hex>.db` when
+/// another folder took `<slug>.db` (`corpora index`). Never a longer slug that only starts the same (`foo` and `foo-bar`).
+fn slug_owns(stem: &str, label: &str) -> bool {
+    !label.is_empty()
+        && stem.strip_prefix(label).is_some_and(|rest| {
+            rest.is_empty()
+                || rest.strip_prefix('-').is_some_and(|h| {
+                    h.len() == 6
+                        && h.bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+        })
+}
+
+/// Whether `corpora index` is writing the folder corpus `db`: its job is labelled with the folder slug.
 fn folder_indexing(state: &Path, db: &Path) -> bool {
     let stem = db
         .file_stem()
@@ -830,11 +843,11 @@ fn folder_indexing(state: &Path, db: &Path) -> bool {
         .iter()
         .filter(|j| j["kind"] == "library.index" && j["state"] == "running")
         .filter_map(|j| j["label"].as_str().map(str::to_lowercase))
-        .any(|label| !label.is_empty() && (stem == label || stem.starts_with(&format!("{label}-"))))
+        .any(|label| slug_owns(&stem, &label))
 }
 
 /// `footnote corpora reindex <db>`: build a registered folder corpus's keyword index now (#425). Refused while the folder
-/// is being indexed; `building` at once when another process builds it.
+/// is being indexed or is a cached doc site; waits for any build or search holding its index.
 pub fn corpora_reindex(state: &Path, db: &Path) -> Result<Value> {
     let wanted = std::path::absolute(db).unwrap_or_else(|_| db.to_path_buf());
     let list: Vec<PathBuf> = read_strict(state, LIST)?;
@@ -1457,6 +1470,17 @@ fn code(_: &Path, _: &str, _: usize) -> Value {
 
 #[cfg(test)]
 mod tests {
+    /// #425: a folder's indexing job blocks its own corpus only, never one whose slug merely starts the same.
+    #[test]
+    fn a_folder_slug_owns_its_database_names_only() {
+        assert!(super::slug_owns("foo", "foo"));
+        assert!(super::slug_owns("foo-3fa9c1", "foo"));
+        assert!(!super::slug_owns("foo-bar", "foo"));
+        assert!(!super::slug_owns("foobar", "foo"));
+        assert!(!super::slug_owns("foo-3fa9c1x", "foo"));
+        assert!(!super::slug_owns("foo-3FA9C1", "foo"));
+        assert!(!super::slug_owns("foo", ""));
+    }
     #[cfg(all(feature = "code", any(feature = "memory", feature = "library")))]
     #[test]
     fn a_passage_names_a_symbol_only_as_code_or_a_clear_identifier() {

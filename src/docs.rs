@@ -878,146 +878,155 @@ fn add_keyword_with_pin(state: &Path, a: &Add, pin_host: bool) -> Result<Value> 
         find::register(state, &db)?;
         return Ok(json!({"site": site, "version": version, "db": db, "reused": true}));
     }
-    if let Some(parent) = db.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    // Crawl/build beside the final paths and swap at the end, so a failed run (including `--force`) leaves existing data intact.
-    let part = db.with_extension("db.part");
-    let _ = std::fs::remove_file(&part);
-    // An index an earlier run left at the `.part` name describes another database (#422).
-    let _ = std::fs::remove_dir_all(db.with_extension("db.part.tantivy"));
-    // The crawled pages stay beside the database: `docs refresh` re-checks them and re-indexes only what changed.
-    let pages = db.with_extension("pages");
-    let pages_part = db.with_extension("pages.part");
-    let pages_old = db.with_extension("pages.old");
-    let _ = std::fs::remove_dir_all(&pages_part);
-    let _ = std::fs::remove_dir_all(&pages_old);
-    let mut had_pages = false;
-    let mut crawl_quarantined = 0u64;
-    let mut crawl_quarantined_pages = Value::Null;
-    let folder = match (a.url, a.from) {
-        (Some(u), _) => {
-            let hosts_file = state.join("crawl-hosts.json");
-            let mut hosts: serde_json::Map<String, Value> = std::fs::read_to_string(&hosts_file)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default();
-            let host = url::Url::parse(u)
-                .ok()
-                .and_then(|parsed| parsed.host_str().map(str::to_string))
-                .unwrap_or_default();
-            let remembered = hosts.get(&host).and_then(Value::as_u64).map(|n| n as usize);
-            let options = crawl::Options {
-                start: u,
-                max_pages: a.max_pages,
-                exclude: None,
-                concurrency: remembered.unwrap_or(2),
-                pin_host,
-                allowed_hosts: None,
-            };
-            let mut job = Job::start(state, "docs.crawl", &site, "pages").ok();
-            let res = crawl::crawl(&pages_part, &options, &mut |done, total| {
-                if let Some(j) = job.as_mut() {
-                    j.progress(done, Some(total));
-                }
-            });
-            if let Some(j) = job {
-                j.finish(&res);
-            }
-            let report = res?;
-            crawl_quarantined = report["quarantined"].as_u64().unwrap_or(0);
-            crawl_quarantined_pages = report["quarantined_pages"].clone();
-            if report["pages"].as_u64().unwrap_or(0) == 0 {
-                if crawl_quarantined > 0 {
-                    let _ = std::fs::remove_dir_all(&pages_part);
-                    let unit = if crawl_quarantined == 1 {
-                        "page"
-                    } else {
-                        "pages"
-                    };
-                    bail!("{crawl_quarantined} {unit} quarantined; no safe pages left to index");
-                }
-                if let Some(empty) = report["empty_pages"].as_u64()
-                    && empty > 0
-                {
-                    let _ = std::fs::remove_dir_all(&pages_part);
-                    let unit = if empty == 1 { "page" } else { "pages" };
-                    bail!("{empty} {unit}, no text: the site may need JavaScript");
-                }
-            }
-            if let (false, Some(n)) = (host.is_empty(), report["concurrency"].as_u64()) {
-                hosts.insert(host, json!(n));
-                let _ = std::fs::write(&hosts_file, Value::Object(hosts).to_string());
-            }
-            had_pages = pages.exists();
-            if had_pages {
-                std::fs::rename(&pages, &pages_old)?;
-            }
-            if let Err(e) = std::fs::rename(&pages_part, &pages) {
-                if had_pages {
-                    let _ = std::fs::rename(&pages_old, &pages);
-                }
-                return Err(e.into());
-            }
-            pages.clone()
+    // One job spans the whole build, crawl to rename (#425): while it runs, `docs reindex` refuses this site and the
+    // Library's Build index stays off, until the new database and its index are in place. A folder (`--from`) gets one too.
+    let unit = if a.url.is_some() { "pages" } else { "files" };
+    let mut job = Job::start(state, "docs.crawl", &site, unit).ok();
+    let res = (|| -> Result<Value> {
+        if let Some(parent) = db.parent() {
+            std::fs::create_dir_all(parent)?;
         }
-        (None, Some(f)) => f.to_path_buf(),
-        (None, None) => bail!("give a start URL or --from <folder>"),
-    };
-    let built = (|| {
-        let mut c = crate::app::open(&part, true)?;
-        let report = index(
-            &mut c,
-            &folder,
-            std::slice::from_ref(&folder),
-            100_000,
-            2_048,
-            &mut |_, _| {},
-        )?;
-        // A failure only means searches fall back to FTS5, as for `index`.
-        let _ = crate::lexical::sync(&c);
-        Ok::<_, anyhow::Error>(report)
-    })();
-    // An unreachable site or empty folder must not be cached as an empty corpus that later reads as ready.
-    let built = built.and_then(|r| {
-        ensure!(
-            r["indexed"].as_u64().unwrap_or(0) > 0,
-            "no pages found to index"
-        );
-        Ok(r)
-    });
-    let report = match built {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = std::fs::remove_file(&part);
-            if a.url.is_some() {
-                let _ = std::fs::remove_dir_all(&pages);
-                if had_pages {
-                    let _ = std::fs::rename(&pages_old, &pages);
-                }
-            }
-            return Err(e);
-        }
-    };
-    if a.url.is_some() {
+        // Crawl/build beside the final paths and swap at the end, so a failed run (including `--force`) leaves existing data intact.
+        let part = db.with_extension("db.part");
+        let _ = std::fs::remove_file(&part);
+        // An index an earlier run left at the `.part` name describes another database (#422): removed under its lock.
+        let _ = crate::lexical::remove_orphan(&part);
+        // The crawled pages stay beside the database: `docs refresh` re-checks them and re-indexes only what changed.
+        let pages = db.with_extension("pages");
+        let pages_part = db.with_extension("pages.part");
+        let pages_old = db.with_extension("pages.old");
+        let _ = std::fs::remove_dir_all(&pages_part);
         let _ = std::fs::remove_dir_all(&pages_old);
+        let mut had_pages = false;
+        let mut crawl_quarantined = 0u64;
+        let mut crawl_quarantined_pages = Value::Null;
+        let folder = match (a.url, a.from) {
+            (Some(u), _) => {
+                let hosts_file = state.join("crawl-hosts.json");
+                let mut hosts: serde_json::Map<String, Value> =
+                    std::fs::read_to_string(&hosts_file)
+                        .ok()
+                        .and_then(|s| serde_json::from_str(&s).ok())
+                        .unwrap_or_default();
+                let host = url::Url::parse(u)
+                    .ok()
+                    .and_then(|parsed| parsed.host_str().map(str::to_string))
+                    .unwrap_or_default();
+                let remembered = hosts.get(&host).and_then(Value::as_u64).map(|n| n as usize);
+                let options = crawl::Options {
+                    start: u,
+                    max_pages: a.max_pages,
+                    exclude: None,
+                    concurrency: remembered.unwrap_or(2),
+                    pin_host,
+                    allowed_hosts: None,
+                };
+                let res = crawl::crawl(&pages_part, &options, &mut |done, total| {
+                    if let Some(j) = job.as_mut() {
+                        j.progress(done, Some(total));
+                    }
+                });
+                let report = res?;
+                crawl_quarantined = report["quarantined"].as_u64().unwrap_or(0);
+                crawl_quarantined_pages = report["quarantined_pages"].clone();
+                if report["pages"].as_u64().unwrap_or(0) == 0 {
+                    if crawl_quarantined > 0 {
+                        let _ = std::fs::remove_dir_all(&pages_part);
+                        let unit = if crawl_quarantined == 1 {
+                            "page"
+                        } else {
+                            "pages"
+                        };
+                        bail!(
+                            "{crawl_quarantined} {unit} quarantined; no safe pages left to index"
+                        );
+                    }
+                    if let Some(empty) = report["empty_pages"].as_u64()
+                        && empty > 0
+                    {
+                        let _ = std::fs::remove_dir_all(&pages_part);
+                        let unit = if empty == 1 { "page" } else { "pages" };
+                        bail!("{empty} {unit}, no text: the site may need JavaScript");
+                    }
+                }
+                if let (false, Some(n)) = (host.is_empty(), report["concurrency"].as_u64()) {
+                    hosts.insert(host, json!(n));
+                    let _ = std::fs::write(&hosts_file, Value::Object(hosts).to_string());
+                }
+                had_pages = pages.exists();
+                if had_pages {
+                    std::fs::rename(&pages, &pages_old)?;
+                }
+                if let Err(e) = std::fs::rename(&pages_part, &pages) {
+                    if had_pages {
+                        let _ = std::fs::rename(&pages_old, &pages);
+                    }
+                    return Err(e.into());
+                }
+                pages.clone()
+            }
+            (None, Some(f)) => f.to_path_buf(),
+            (None, None) => bail!("give a start URL or --from <folder>"),
+        };
+        let built = (|| {
+            let mut c = crate::app::open(&part, true)?;
+            let report = index(
+                &mut c,
+                &folder,
+                std::slice::from_ref(&folder),
+                100_000,
+                2_048,
+                &mut |_, _| {},
+            )?;
+            // A failure only means searches fall back to FTS5, as for `index`.
+            let _ = crate::lexical::sync(&c);
+            Ok::<_, anyhow::Error>(report)
+        })();
+        // An unreachable site or empty folder must not be cached as an empty corpus that later reads as ready.
+        let built = built.and_then(|r| {
+            ensure!(
+                r["indexed"].as_u64().unwrap_or(0) > 0,
+                "no pages found to index"
+            );
+            Ok(r)
+        });
+        let report = match built {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = std::fs::remove_file(&part);
+                if a.url.is_some() {
+                    let _ = std::fs::remove_dir_all(&pages);
+                    if had_pages {
+                        let _ = std::fs::rename(&pages_old, &pages);
+                    }
+                }
+                return Err(e);
+            }
+        };
+        if a.url.is_some() {
+            let _ = std::fs::remove_dir_all(&pages_old);
+        }
+        std::fs::rename(&part, &db)?;
+        // The lexical index was built beside `<db>.part`: it moves too, or the next search would build it inline (#421, #422).
+        let _ = crate::lexical::moved(&part, &db);
+        find::register(state, &db)?;
+        let mut out = json!({
+            "site": site,
+            "version": version,
+            "db": db,
+            "reused": false,
+            "quarantined": crawl_quarantined,
+            "index": report
+        });
+        if crawl_quarantined > 0 {
+            out["quarantined_pages"] = crawl_quarantined_pages;
+        }
+        Ok(out)
+    })();
+    if let Some(j) = job {
+        j.finish(&res);
     }
-    std::fs::rename(&part, &db)?;
-    // The lexical index was built beside `<db>.part`: it moves too, or the next search would build it inline (#421, #422).
-    let _ = crate::lexical::moved(&part, &db);
-    find::register(state, &db)?;
-    let mut out = json!({
-        "site": site,
-        "version": version,
-        "db": db,
-        "reused": false,
-        "quarantined": crawl_quarantined,
-        "index": report
-    });
-    if crawl_quarantined > 0 {
-        out["quarantined_pages"] = crawl_quarantined_pages;
-    }
-    Ok(out)
+    res
 }
 
 type ProjectLibs = Vec<(String, Vec<(String, String)>)>;
@@ -1311,8 +1320,9 @@ fn crawling(state: &Path, site: &str) -> bool {
 }
 
 /// Build or extend the keyword index of one cached doc site (all versions, or only `--version`) now (#425), so its
-/// searches stop falling back to the slower full-text scan. Refused while the site is crawled. A version whose index
-/// another process is building answers `building` at once instead of waiting.
+/// searches stop falling back to the slower full-text scan. Each version is refused while the site is crawled (its job
+/// spans crawl to rename), and waits for any build or search holding its index. One result per version; an error only
+/// when no version was built.
 pub fn reindex(state: &Path, site: &str, version: Option<&str>) -> Result<Value> {
     let site_safe = safe("site", site)?;
     let ver_safe = version.map(|v| safe("version", v)).transpose()?;

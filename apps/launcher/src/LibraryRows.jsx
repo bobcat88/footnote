@@ -55,7 +55,9 @@ export function BuildIndex({ what, index, building, busy, crawling, onBuild }) {
   const st = indexState(index, building);
   const tip = building || index === "building"
     ? "Building the search index…"
-    : crawling
+    : busy
+      ? "Being removed"
+      : crawling
       ? "Being crawled or indexed: build the search index when it ends"
       : index == null
         ? "This corpus has no search index to build"
@@ -103,7 +105,7 @@ export function DocRow({ d, paused, busy, building, crawling, onRemove, onBuild 
       <span className="row-actions">
         <BuildIndex what={`${d.site} ${d.version}`} index={d.index} building={building} busy={busy} crawling={crawling}
           onBuild={() => onBuild(d)} />
-        <Trash what={`${d.site} ${d.version}`} busy={busy} disabled={building} onConfirm={() => onRemove(d)} />
+        <Trash what={`${d.site} ${d.version}`} busy={busy} disabled={building || d.index === "building"} onConfirm={() => onRemove(d)} />
       </span>
     </li>
   );
@@ -121,7 +123,7 @@ export function FolderRow({ c, busy, building, crawling, onRemove, onBuild }) {
       <IndexCell index={c.index} building={building} />
       <span className="row-actions">
         <BuildIndex what={name} index={c.index} building={building} busy={busy} crawling={crawling} onBuild={onBuild} />
-        <Trash what={name} busy={busy} disabled={building} onConfirm={onRemove} />
+        <Trash what={name} busy={busy} disabled={building || c.index === "building"} onConfirm={onRemove} />
       </span>
     </li>
   );

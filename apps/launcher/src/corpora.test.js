@@ -114,6 +114,9 @@ test("siteCrawling and folderIndexing read running jobs only", () => {
   assert.equal(folderIndexing(jobs, "C:\\Users\\me\\corpora\\handbook.db"), true);
   assert.equal(folderIndexing(jobs, "C:/Users/me/corpora/handbook-3fa9c1.db"), true);
   assert.equal(folderIndexing(jobs, "C:/Users/me/corpora/handbooks.db"), false);
+  // Another folder whose slug only starts the same is not blocked.
+  assert.equal(folderIndexing(jobs, "C:/Users/me/corpora/handbook-notes.db"), false);
+  assert.equal(folderIndexing(jobs, "C:/Users/me/corpora/handbook-3fa9c1x.db"), false);
   assert.equal(folderIndexing(jobs, "D:/docs/atlas.db"), false);
 });
 

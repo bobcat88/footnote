@@ -1,21 +1,22 @@
 // Library rows rendered to markup (#425): Build index sits just before Trash, names its corpus, and stays focusable when off.
-// Needs the launcher's dependencies (`npm ci` in apps/launcher) for React and the JSX transform; skipped without them.
+// Needs the launcher's dependencies (`npm ci` in apps/launcher): skipped only when React is not installed. With React
+// there, a missing or broken JSX transform (`rolldown`, a pinned dev dependency) fails the test instead of skipping it.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-let deps = null;
+let react = null;
 try {
-  const [{ transformSync }, react, server] = await Promise.all([
-    import("rolldown/experimental"),
-    import("react"),
-    import("react-dom/server"),
-  ]);
+  react = await import("react");
+} catch (e) {
+  if (e?.code !== "ERR_MODULE_NOT_FOUND") throw e;
+}
+let deps = null;
+if (react) {
+  const [{ transformSync }, server] = await Promise.all([import("rolldown/experimental"), import("react-dom/server")]);
   deps = { transformSync, createElement: react.createElement, render: server.renderToStaticMarkup };
-} catch {
-  // Launcher dependencies not installed.
 }
 
 let rows = null;
@@ -31,7 +32,7 @@ if (deps) {
   });
   rows = await import("./LibraryRows.jsx");
 }
-const skip = deps ? false : "launcher dependencies not installed (npm ci in apps/launcher)";
+const skip = deps ? false : "React not installed (npm ci in apps/launcher)";
 
 const doc = { site: "react", version: "19", state: "ready", index: "missing", used_by: [], pages: 412, bytes: 38e6, modified_unix: 1763683200 };
 const folder = { path: "D:/docs/atlas.db", exists: true, index: "stale" };
@@ -48,6 +49,9 @@ function buttons(html) {
   }));
 }
 
+/** The text of the element a button's `aria-describedby` names. */
+const reasonOf = (html, button) => new RegExp(`id="${button.describedBy}" hidden="">([^<]*)<`).exec(html)?.[1];
+
 const docRow = (props) => deps.render(deps.createElement(rows.DocRow, { d: doc, paused: false, onRemove: noop, onBuild: noop, ...props }));
 const folderRow = (props) => deps.render(deps.createElement(rows.FolderRow, { c: folder, onRemove: noop, onBuild: noop, ...props }));
 
@@ -61,24 +65,34 @@ test("a doc row shows its index and puts Build index directly before Trash", { s
   assert.equal(b[0].ariaDisabled, false);
   assert.equal(b[1].label, "Remove react 19");
   // The button's description is the reason text rendered beside it.
-  const reason = new RegExp(`id="${b[0].describedBy}" hidden="">([^<]*)<`).exec(html)?.[1];
-  assert.match(reason, /No search index yet/);
+  assert.equal(
+    reasonOf(html, b[0]),
+    "No search index yet: searches use the slower full-text scan. Build it to speed them up. Click to build it now.",
+  );
 });
 
 test("a doc row's Build index is off but focusable while busy, crawled or building", { skip }, () => {
-  for (const [props, why] of [[{ busy: true }, /./], [{ crawling: true }, /crawled or indexed/], [{ building: true }, /Building/]]) {
+  for (const [props, why] of [
+    [{ busy: true }, "Being removed"],
+    [{ crawling: true }, "Being crawled or indexed: build the search index when it ends"],
+    [{ building: true }, "Building the search index…"],
+    [{ d: { ...doc, index: "building" } }, "Building the search index…"],
+    [{ d: { ...doc, index: null } }, "This corpus has no search index to build"],
+  ]) {
     const html = docRow(props);
     const [build] = buttons(html);
     assert.equal(build.ariaDisabled, true, JSON.stringify(props));
     assert.equal(build.disabled, false, "stays in the tab order");
-    const reason = new RegExp(`id="${build.describedBy}" hidden="">([^<]*)<`).exec(html)?.[1];
-    assert.match(reason, why);
+    assert.equal(reasonOf(html, build), why, JSON.stringify(props));
   }
   const building = buttons(docRow({ building: true }));
   assert.equal(building[0].label, "Building search index for react 19");
   assert.equal(building[1].disabled, true, "Trash is off while the index builds");
   assert.equal(building[1].label, "Remove react 19", "without claiming to remove");
-  assert.equal(buttons(docRow({ d: { ...doc, index: "building" } }))[0].ariaDisabled, true, "another process builds it");
+  const elsewhere = buttons(docRow({ d: { ...doc, index: "building" } }));
+  assert.equal(elsewhere[0].ariaDisabled, true, "another process builds it");
+  assert.equal(elsewhere[1].disabled, true, "Trash is off while another process builds it");
+  assert.equal(buttons(docRow({ busy: true }))[1].label, "Removing react 19");
 });
 
 test("a folder corpus row shows its index and puts Build index directly before Trash", { skip }, () => {
@@ -93,4 +107,7 @@ test("a folder corpus row shows its index and puts Build index directly before T
   const building = buttons(folderRow({ building: true }));
   assert.equal(building[0].ariaDisabled, true);
   assert.equal(building[1].disabled, true);
+  const elsewhere = folderRow({ c: { ...folder, index: "building" } });
+  assert.equal(buttons(elsewhere)[1].disabled, true, "Trash is off while another process builds it");
+  assert.equal(reasonOf(elsewhere, buttons(elsewhere)[0]), "Building the search index…");
 });
