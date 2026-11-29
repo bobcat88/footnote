@@ -3985,6 +3985,75 @@ fn listed(root: &Path) -> Vec<String> {
     walk_candidates(root)
 }
 
+/// The paths of `rels` (relative, `/`) that a build would list: inside git, what `git ls-files -co --exclude-standard` keeps
+/// (`.gitignore` at every level, `.git/info/exclude`); outside git, the `.gitignore` files from `root` down to each file.
+pub(crate) fn keep_listed(root: &Path, rels: Vec<String>) -> Vec<String> {
+    if rels.is_empty() {
+        return rels;
+    }
+    let mut kept: HashSet<String> = HashSet::new();
+    for chunk in rels.chunks(200) {
+        let git = footnote_core::git_command(root).and_then(|mut cmd| {
+            cmd.args(["ls-files", "-co", "--exclude-standard", "-z", "--"])
+                .args(chunk)
+                .stderr(std::process::Stdio::null())
+                .output()
+        });
+        match git.ok().filter(|o| o.status.success()) {
+            Some(out) => kept.extend(
+                out.stdout
+                    .split(|&b| b == 0)
+                    .filter(|p| !p.is_empty())
+                    .map(|p| String::from_utf8_lossy(p).replace('\\', "/")),
+            ),
+            None => {
+                return rels
+                    .into_iter()
+                    .filter(|r| !gitignored_outside_git(root, r))
+                    .collect();
+            }
+        }
+    }
+    rels.into_iter().filter(|r| kept.contains(r)).collect()
+}
+
+/// Outside git: whether a `.gitignore` from `root` down to the file's folder ignores it (deeper files win, as in git).
+fn gitignored_outside_git(root: &Path, rel: &str) -> bool {
+    let mut dir = root.to_path_buf();
+    let mut parts: Vec<&str> = rel.split('/').collect();
+    parts.pop();
+    let mut verdict = false;
+    let mut here = String::new();
+    for i in 0..=parts.len() {
+        let gi = dir.join(".gitignore");
+        if gi.is_file() {
+            let mut b = ignore::gitignore::GitignoreBuilder::new(&dir);
+            b.add(gi);
+            if let Ok(ig) = b.build() {
+                let below = if here.is_empty() {
+                    rel.to_string()
+                } else {
+                    rel[here.len() + 1..].to_string()
+                };
+                let m = ig.matched_path_or_any_parents(&below, false);
+                if m.is_ignore() {
+                    verdict = true;
+                } else if m.is_whitelist() {
+                    verdict = false;
+                }
+            }
+        }
+        let Some(part) = parts.get(i) else { break };
+        dir.push(part);
+        here = if here.is_empty() {
+            (*part).to_string()
+        } else {
+            format!("{here}/{part}")
+        };
+    }
+    verdict
+}
+
 /// Parallel `.gitignore`-aware file walker backed by ripgrep's `ignore` crate (#355).
 /// Never follows symlinks/reparse points and returns deterministically sorted relative paths.
 pub(crate) fn walk_candidates(root: &Path) -> Vec<String> {

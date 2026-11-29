@@ -67,6 +67,43 @@ impl Drop for TempFileGuard {
     }
 }
 
+/// Temporary files of `db` (`.<graph>.<pid>.<seq>.<ext>`) older than an hour: left by a build or sync that was killed.
+/// Builds and syncs call it holding the graph's lock, so no live build of this graph owns one.
+pub(crate) fn sweep_temps(db: &Path) {
+    const AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+    let (Some(parent), Some(stem)) = (db.parent(), db.file_name().and_then(|s| s.to_str())) else {
+        return;
+    };
+    let dir = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let prefix = format!(".{stem}.");
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let mut parts = rest.splitn(3, '.');
+        let numbered = parts.next().is_some_and(|p| p.parse::<u32>().is_ok())
+            && parts.next().is_some_and(|q| q.parse::<u64>().is_ok());
+        let temp = matches!(parts.next(), Some("building" | "scip" | "fresh"));
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|a| a > AGE);
+        if numbered && temp && old && e.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 fn unique_temp_path(db: &Path, ext: &str) -> Result<PathBuf> {
     let parent = db.parent().context("database path")?;
     let stem = db
@@ -648,6 +685,16 @@ pub(crate) fn project_name(root: &Path) -> String {
 /// two seconds (readers hold a graph for one query).
 pub(crate) fn replace_db(building: &Path, db: &Path) -> Result<()> {
     let started = Instant::now();
+    // Callers hold the graph's lock. A rollback journal left by a stamp refresh that died mid-write belongs to the old file:
+    // SQLite would roll it back onto the new one at its next open, so it goes first.
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let mut p = db.as_os_str().to_owned();
+        p.push(suffix);
+        let p = PathBuf::from(p);
+        if p.is_file() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
     loop {
         match std::fs::rename(building, db) {
             Ok(()) => return Ok(()),
@@ -677,6 +724,7 @@ pub(crate) fn build_locked(root: &Path, db: &Path, mode: Build) -> Result<Value>
     } else {
         mode
     };
+    sweep_temps(db);
     let scip_file = std::path::absolute(unique_temp_path(db, "scip")?)?;
     let _scip_guard = TempFileGuard::new(scip_file.clone());
     let project = project_name(root);
@@ -720,6 +768,7 @@ pub(crate) fn build_locked(root: &Path, db: &Path, mode: Build) -> Result<Value>
         }
     };
     docs.retain(keep);
+    let mut parser_failed: Option<String> = None;
     // A mixed project: the precise indexer reads one language; the parser adds every other file, its links graded `resolved`.
     let split = docs.len();
     let mut digests = HashMap::new();
@@ -728,16 +777,19 @@ pub(crate) fn build_locked(root: &Path, db: &Path, mode: Build) -> Result<Value>
             .iter()
             .filter_map(|d| normalize_rel_path(&d.path).ok())
             .collect();
-        if let Ok(mut p) = ts::index_with(root, &project, snap.all.clone(), &mut store) {
-            let mut extra = std::mem::take(&mut p.docs);
-            extra.retain(keep);
-            digests = sync::digests(&extra);
-            let (inside, outside): (Vec<_>, Vec<_>) =
-                extra.into_iter().partition(|d| covered.contains(&d.path));
-            merge_macro_calls(&mut docs, &inside);
-            merge_test_roles(&mut docs, &inside);
-            docs.extend(outside);
-            parsed = Some(p);
+        match ts::index_with(root, &project, snap.all.clone(), &mut store) {
+            Err(e) => parser_failed = Some(format!("{e:#}")),
+            Ok(mut p) => {
+                let mut extra = std::mem::take(&mut p.docs);
+                extra.retain(keep);
+                digests = sync::digests(&extra);
+                let (inside, outside): (Vec<_>, Vec<_>) =
+                    extra.into_iter().partition(|d| covered.contains(&d.path));
+                merge_macro_calls(&mut docs, &inside);
+                merge_test_roles(&mut docs, &inside);
+                docs.extend(outside);
+                parsed = Some(p);
+            }
         }
     } else {
         digests = sync::digests(&docs);
@@ -773,11 +825,7 @@ pub(crate) fn build_locked(root: &Path, db: &Path, mode: Build) -> Result<Value>
             .map(|(d, &compiler)| {
                 let path = normalize_rel_path(&d.path).unwrap_or_else(|_| d.path.clone());
                 let sha = sha_of.get(path.as_str()).map_or_else(
-                    || {
-                        std::fs::read(root.join(&path))
-                            .map(|b| footnote_core::hash(&b))
-                            .unwrap_or_default()
-                    },
+                    || sync::hash_file(root, &path).unwrap_or_default(),
                     |s| (*s).to_string(),
                 );
                 if compiler {
@@ -806,6 +854,17 @@ pub(crate) fn build_locked(root: &Path, db: &Path, mode: Build) -> Result<Value>
         )?;
         store.put_compiler(&compiler_docs)?;
         store.commit(&p.seen)?;
+    } else if let Some(e) = &parser_failed {
+        // Untracked: syncs back off for `sync::PARSER_RETRY_SECS` instead of rebuilding after every edit or query.
+        let c = rusqlite::Connection::open(&building)?;
+        c.execute(
+            "INSERT OR REPLACE INTO meta VALUES('parser_failed_at', ?1)",
+            [sync::now_secs().to_string()],
+        )?;
+        c.execute(
+            "INSERT OR REPLACE INTO meta VALUES('parser_failed', ?1)",
+            [e.as_str()],
+        )?;
     }
     replace_db(&building, db)?;
     building_guard.disarm();
@@ -813,6 +872,11 @@ pub(crate) fn build_locked(root: &Path, db: &Path, mode: Build) -> Result<Value>
         "references": counts.2, "indexer_ms": indexer_ms, "total_ms": started.elapsed().as_millis()});
     if let Some(u) = upgrade {
         out["upgrade"] = json!(u);
+    }
+    if let Some(e) = parser_failed {
+        out["untracked"] = json!(format!(
+            "the parser pass failed, so this graph cannot be synced and edits show only as `stale`: {e}"
+        ));
     }
     if !report.is_empty() {
         out["roots"] = json!(report);
@@ -3590,6 +3654,21 @@ diff --git a/src/foo.rs b/src/foo.rs
 
         #[cfg(windows)]
         let _ = std::fs::remove_dir(&linked_dir);
+    }
+
+    /// Review of #419, finding 5: a rollback journal of the old graph never survives the rename of a new one over it.
+    #[test]
+    fn replace_db_drops_the_old_graphs_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("g.db");
+        let building = dir.path().join("g.building");
+        std::fs::write(&db, b"old").unwrap();
+        std::fs::write(&building, b"new").unwrap();
+        let journal = dir.path().join("g.db-journal");
+        std::fs::write(&journal, b"left by a stamp refresh that died").unwrap();
+        replace_db(&building, &db).unwrap();
+        assert!(!journal.exists());
+        assert_eq!(std::fs::read(&db).unwrap(), b"new");
     }
 
     #[test]

@@ -24,6 +24,9 @@ use std::time::{Duration, Instant};
 pub(crate) const SYNC_VERSION: &str = "1";
 /// Facts depend on the extraction code, so a new Footnote build reads every file again once.
 const FACTS_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "/1");
+/// Shape of the stored compiler documents (`scip::Document` as JSON). Separate from `FACTS_VERSION`: a new release re-reads
+/// parser facts but keeps the precise pass's documents, so its first sync does not re-parse every compiler file.
+const COMPILER_VERSION: &str = "1";
 /// In a compiler graph, a sync that would re-parse more than this share of the files (and at least `LARGE_MIN`) runs the full
 /// build instead: the graph would be mostly parser links, and a branch switch is cheaper to rebuild than to patch.
 const LARGE_SHARE: f64 = 0.25;
@@ -36,6 +39,18 @@ const CHECK_TTL: Duration = Duration::from_millis(1500);
 const CLEAN_TTL_MS: i64 = 5000;
 /// Paths listed per kind in an answer's `out_of_date`.
 const LIST_PATHS: usize = 5;
+
+/// Another process holds the database: wait for it, never delete it.
+fn is_busy(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<rusqlite::Error>()
+        .and_then(rusqlite::Error::sqlite_error_code)
+        .is_some_and(|c| {
+            matches!(
+                c,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+        })
+}
 
 /// The parser facts store beside a graph: `<graph>.facts`, an SQLite file (not `.db`, so graph listings skip it).
 #[must_use]
@@ -220,10 +235,7 @@ impl Snapshot {
 fn stamp_file(root: &Path, rel: &str) -> Option<Seen> {
     let path = root.join(rel);
     let meta = std::fs::symlink_metadata(&path).ok()?;
-    if !meta.is_file() || footnote_core::is_link(&path) {
-        return None;
-    }
-    let bytes = std::fs::read(&path).ok()?;
+    let bytes = read_regular(root, rel)?;
     Some(Seen {
         path: rel.to_string(),
         size: meta.len(),
@@ -232,10 +244,35 @@ fn stamp_file(root: &Path, rel: &str) -> Option<Seen> {
     })
 }
 
-fn hash_file(root: &Path, rel: &str) -> Option<String> {
-    std::fs::read(root.join(rel))
-        .ok()
-        .map(|b| footnote_core::hash(&b))
+pub(crate) fn hash_file(root: &Path, rel: &str) -> Option<String> {
+    read_regular(root, rel).map(|b| footnote_core::hash(&b))
+}
+
+/// Larger files are never read by a sync (the parser itself stops at 1 MiB).
+const MAX_READ: u64 = 16 << 20;
+
+/// The bytes of `root/rel` when it is a regular file of at most `MAX_READ` reached through no link: a link to `/dev/zero`,
+/// a FIFO or a folder swapped for a link outside the project reads as deleted, so a sync never blocks or fills memory.
+fn read_regular(root: &Path, rel: &str) -> Option<Vec<u8>> {
+    let mut path = root.to_path_buf();
+    for part in rel.split('/') {
+        path.push(part);
+        if footnote_core::is_link(&path) {
+            return None;
+        }
+    }
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_READ {
+        return None;
+    }
+    use std::io::Read;
+    let mut out = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    std::fs::File::open(&path)
+        .ok()?
+        .take(MAX_READ + 1)
+        .read_to_end(&mut out)
+        .ok()?;
+    (out.len() as u64 <= MAX_READ).then_some(out)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -251,28 +288,68 @@ pub(crate) struct Store {
 }
 
 impl Store {
+    /// Open (or create) the facts store of `db`. It is a cache: one that cannot be opened or read as this build expects
+    /// (corrupt, foreign, an older shape) is deleted and made again, so it never stops a build.
     pub fn open(db: &Path, fresh: bool) -> Result<Store> {
+        match Self::open_once(db, fresh) {
+            Ok(s) => Ok(s),
+            Err(e) if is_busy(&e) => Err(e),
+            Err(_) => {
+                let f = facts_path(db);
+                for suffix in ["", "-wal", "-shm", "-journal"] {
+                    let mut p = f.clone().into_os_string();
+                    p.push(suffix);
+                    let _ = std::fs::remove_file(PathBuf::from(p));
+                }
+                Self::open_once(db, fresh)
+            }
+        }
+    }
+
+    fn open_once(db: &Path, fresh: bool) -> Result<Store> {
         let c = Connection::open(facts_path(db))?;
         c.busy_timeout(Duration::from_secs(5))?;
         c.execute_batch(
             "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;
-             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS facts(path TEXT NOT NULL, sha TEXT NOT NULL, fp TEXT NOT NULL, body BLOB NOT NULL,
+             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+        )?;
+        let version = |key: &str| -> rusqlite::Result<Option<String>> {
+            c.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+                .optional()
+        };
+        let facts_ok = version("version")?.as_deref() == Some(FACTS_VERSION);
+        let compiler_ok = version("compiler_version")?.as_deref() == Some(COMPILER_VERSION);
+        if !facts_ok {
+            c.execute_batch("DROP TABLE IF EXISTS facts; DROP TABLE IF EXISTS macros;")?;
+        }
+        if !compiler_ok {
+            c.execute_batch("DROP TABLE IF EXISTS compiler;")?;
+        }
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS facts(path TEXT NOT NULL, sha TEXT NOT NULL, fp TEXT NOT NULL, body BLOB NOT NULL,
                PRIMARY KEY(path, sha, fp));
              CREATE TABLE IF NOT EXISTS macros(path TEXT NOT NULL, sha TEXT NOT NULL, body BLOB NOT NULL, PRIMARY KEY(path, sha));
              CREATE TABLE IF NOT EXISTS compiler(path TEXT NOT NULL, sha TEXT NOT NULL, body BLOB NOT NULL,
                PRIMARY KEY(path, sha));",
         )?;
-        let version: Option<String> = c
-            .query_row("SELECT value FROM meta WHERE key = 'version'", [], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        if version.as_deref() != Some(FACTS_VERSION) {
-            c.execute_batch("DELETE FROM facts; DELETE FROM macros; DELETE FROM compiler;")?;
+        // Tables made by another shape fail here, and the store is made again.
+        for probe in [
+            "SELECT path, sha, fp, body FROM facts LIMIT 0",
+            "SELECT path, sha, body FROM macros LIMIT 0",
+            "SELECT path, sha, body FROM compiler LIMIT 0",
+        ] {
+            c.prepare(probe)?;
+        }
+        if !facts_ok {
             c.execute(
                 "INSERT OR REPLACE INTO meta VALUES('version', ?1)",
                 [FACTS_VERSION],
+            )?;
+        }
+        if !compiler_ok {
+            c.execute(
+                "INSERT OR REPLACE INTO meta VALUES('compiler_version', ?1)",
+                [COMPILER_VERSION],
             )?;
         }
         Ok(Store {
@@ -611,6 +688,9 @@ pub struct Freshness {
     pub origin: String,
     pub reparsed: Vec<String>,
     pub updating: bool,
+    /// An untracked compiler graph whose build's parser pass failed: when (seconds), and why.
+    #[serde(default)]
+    pub parser_failed: Option<(i64, String)>,
 }
 
 impl Freshness {
@@ -645,7 +725,15 @@ impl Freshness {
                 );
             }
         }
-        if !self.tracked {
+        if !self.tracked
+            && let Some((_, why)) = &self.parser_failed
+        {
+            g["out_of_date"] = json!({
+                "unknown": true,
+                "note": format!("this graph cannot follow edits: the parser pass of its last build failed ({why}); read the files you change directly, and run `footnote code-index` once it is fixed"),
+                "updating": self.updating,
+            });
+        } else if !self.tracked {
             g["out_of_date"] = json!({
                 "unknown": true,
                 "note": "this graph was built before Footnote tracked changes, so it may be out of date; Footnote rebuilds it in the background, or run `footnote code-index`",
@@ -670,7 +758,16 @@ impl Freshness {
     }
 }
 
-type CheckCache = HashMap<PathBuf, (Instant, Option<std::time::SystemTime>, Freshness)>;
+/// Per graph: when checked, the graph file's time, the shared clean check's time, and the result.
+type CheckCache = HashMap<
+    PathBuf,
+    (
+        Instant,
+        Option<std::time::SystemTime>,
+        Option<std::time::SystemTime>,
+        Freshness,
+    ),
+>;
 
 fn check_cache() -> &'static Mutex<CheckCache> {
     static C: OnceLock<Mutex<CheckCache>> = OnceLock::new();
@@ -685,10 +782,14 @@ fn db_mtime(db: &Path) -> Option<std::time::SystemTime> {
 /// inside one process; a graph rewritten since is checked again.
 pub fn check(db: &Path) -> Result<Freshness> {
     let stamp = db_mtime(db);
+    // The shared clean check's time is part of the key: the edit hook deletes that file, which ends this process's cached
+    // answer too (an MCP server would otherwise call a just-edited graph fresh for up to `CHECK_TTL`).
+    let shared = clean_stamp(db);
     if let Ok(cache) = check_cache().lock()
-        && let Some((at, m, f)) = cache.get(db)
+        && let Some((at, m, sh, f)) = cache.get(db)
         && at.elapsed() < CHECK_TTL
         && *m == stamp
+        && *sh == shared
     {
         let mut f = f.clone();
         f.updating = updating(db);
@@ -708,9 +809,18 @@ pub fn check(db: &Path) -> Result<Freshness> {
         }
     };
     if let Ok(mut cache) = check_cache().lock() {
-        cache.insert(db.to_path_buf(), (Instant::now(), stamp, f.clone()));
+        cache.insert(
+            db.to_path_buf(),
+            (Instant::now(), stamp, clean_stamp(db), f.clone()),
+        );
     }
     Ok(f)
+}
+
+fn clean_stamp(db: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(clean_path(db))
+        .and_then(|m| m.modified())
+        .ok()
 }
 
 fn clean_path(db: &Path) -> PathBuf {
@@ -791,6 +901,9 @@ fn check_now(db: &Path) -> Result<Freshness> {
             .and_then(|v| serde_json::from_str(&v).ok())
             .unwrap_or_default(),
         updating: updating(db),
+        parser_failed: meta(&c, "parser_failed_at")
+            .and_then(|at| at.parse().ok())
+            .zip(meta(&c, "parser_failed")),
         ..Freshness::default()
     };
     if f.indexed_at.is_none() {
@@ -915,6 +1028,9 @@ fn check_now(db: &Path) -> Result<Freshness> {
         v.sort();
         v.dedup();
     }
+    // A new file counts only when a build would list it: generated files that `.gitignore` or `.git/info/exclude` keeps
+    // out (`_version.py`, compiler output) are not out of date, and do not start syncs.
+    f.added = ts::keep_listed(&root, std::mem::take(&mut f.added));
     Ok(f)
 }
 
@@ -1010,6 +1126,21 @@ struct Old {
     origin: String,
     precise_at: Option<i64>,
     docs: Vec<(String, DocKind, String, String)>,
+    db: PathBuf,
+}
+
+impl Old {
+    /// Every symbol the old graph defines in `path`: what goes when no stored compiler document says more.
+    fn symbols_in(&self, path: &str) -> Vec<String> {
+        let read = || -> rusqlite::Result<Vec<String>> {
+            let c = Connection::open_with_flags(&self.db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let mut q = c.prepare(
+                "SELECT s.scip FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.path = ?1",
+            )?;
+            q.query_map([path], |r| r.get(0))?.collect()
+        };
+        read().unwrap_or_default()
+    }
 }
 
 fn read_old(db: &Path) -> Result<Option<Old>> {
@@ -1036,6 +1167,7 @@ fn read_old(db: &Path) -> Result<Option<Old>> {
         origin: crate::origin(&c)?,
         precise_at: meta(&c, "precise_at").and_then(|v| v.parse().ok()),
         docs,
+        db: db.to_path_buf(),
     }))
 }
 
@@ -1044,18 +1176,20 @@ fn read_old(db: &Path) -> Result<Option<Old>> {
 pub fn sync(root: &Path, db: &Path) -> Result<Value> {
     ensure_graph(db)?;
     let _lock = lock(db)?;
-    let out = sync_locked(root, db);
+    let out = sync_locked(root, db, false);
     forget_check(db);
     out
 }
 
-/// `sync` when this graph's lock is free, else `None` at once (another build or sync is running).
+/// `sync` when this graph's lock is free, else `None` at once (another build or sync is running). Made for queries: it never
+/// runs a full build, which can take minutes with a compiler indexer; when one is needed the answer's `sync` is
+/// `NEEDS_FULL` and the graph is left as it was.
 pub fn try_sync(root: &Path, db: &Path) -> Result<Option<Value>> {
     ensure_graph(db)?;
     let Some(_lock) = try_lock(db)? else {
         return Ok(None);
     };
-    let out = sync_locked(root, db);
+    let out = sync_locked(root, db, true);
     forget_check(db);
     out.map(Some)
 }
@@ -1078,7 +1212,7 @@ pub fn sync_queued(root: &Path, db: &Path) -> Result<Option<Value>> {
     let _lock = lock(db)?;
     // Holding the graph's lock now: a newer change may queue the next waiter.
     drop(queue);
-    let out = sync_locked(root, db);
+    let out = sync_locked(root, db, false);
     forget_check(db);
     out.map(Some)
 }
@@ -1106,9 +1240,38 @@ pub fn is_tracked_path(path: &str) -> bool {
     is_tracked_name(&path.replace('\\', "/"))
 }
 
-fn sync_locked(root: &Path, db: &Path) -> Result<Value> {
+/// After a build whose parser pass failed (an untracked compiler graph), how long syncs wait before trying a full build again.
+pub(crate) const PARSER_RETRY_SECS: i64 = 3600;
+
+fn parser_failed_at(db: &Path) -> Option<i64> {
+    let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    meta(&c, "parser_failed_at")?.parse().ok()
+}
+
+/// `try_sync`'s answer when only a full build would bring the graph up to date.
+pub const NEEDS_FULL: &str = "needs a full build";
+
+/// `inline`: inside a query, so a full build is not run (`NEEDS_FULL`). Otherwise it is, of the kind the graph has: a parser
+/// graph stays one, and a compiler graph runs the precise pass again (in the background, so its time costs no answer).
+fn sync_locked(root: &Path, db: &Path, inline: bool) -> Result<Value> {
     let started = Instant::now();
+    let needs_full = |why: &str| -> Value {
+        json!({"root": root, "db": db, "sync": NEEDS_FULL, "reason": why, "total_ms": started.elapsed().as_millis()})
+    };
+    crate::sweep_temps(db);
     let Some(old) = read_old(db)? else {
+        if inline {
+            return Ok(needs_full("the graph has no change tracking"));
+        }
+        if let Some(at) = parser_failed_at(db)
+            && now_secs() - at < PARSER_RETRY_SECS
+        {
+            return Ok(json!({
+                "root": root, "db": db,
+                "sync": "skipped: the last build's parser pass failed; run `footnote code-index` once it is fixed",
+                "total_ms": started.elapsed().as_millis(),
+            }));
+        }
         // The same kind of build the graph had: a parser graph stays a parser graph (no indexer run in the background).
         let parser = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .ok()
@@ -1190,6 +1353,11 @@ fn sync_locked(root: &Path, db: &Path) -> Result<Value> {
     let (docs, flags, rows) = if old.origin == "compiler" {
         match compose_compiler(root, &old, &pdocs, &sha_of, &digests, &store)? {
             Some(c) => c,
+            None if inline => {
+                return Ok(needs_full(
+                    "too many files changed to patch a compiler graph",
+                ));
+            }
             None => {
                 drop(store);
                 let mut v = crate::build_locked(root, db, crate::Build::Auto)?;
@@ -1280,11 +1448,12 @@ fn refresh_stamps(root: &Path, db: &Path) -> Result<bool> {
         q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<_>>()?
     };
-    let dirs: Vec<String> = {
-        let mut q = c.prepare("SELECT path FROM stamp_dirs")?;
-        q.query_map([], |r| r.get(0))?
+    let dirs: Vec<(String, i64)> = {
+        let mut q = c.prepare("SELECT path, mtime FROM stamp_dirs")?;
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?
     };
+    let files: Vec<String> = stamps.iter().map(|s| s.0.clone()).collect();
     let tx = c.transaction()?;
     tx.execute(
         "INSERT OR REPLACE INTO meta VALUES('stamped_at', ?1)",
@@ -1305,14 +1474,53 @@ fn refresh_stamps(root: &Path, db: &Path) -> Result<bool> {
             )?;
         }
     }
-    for d in dirs {
-        let Ok(m) = std::fs::metadata(abs(root, &d)) else {
+    let stamped: HashSet<&str> = files.iter().map(String::as_str).collect();
+    let known_dirs: HashSet<&str> = dirs.iter().map(|(d, _)| d.as_str()).collect();
+    let ig = ts::load_footnote_ignore(root);
+    let mut new_files: Vec<String> = Vec::new();
+    for (d, was) in &dirs {
+        let path = abs(root, d);
+        // The time is read before the listing: a file added after the listing moves it again, and the next check sees it.
+        let Ok(m) = std::fs::metadata(&path) else {
             return Ok(false);
         };
+        let now = ts::mtime_ns(&m);
+        if now == *was {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(&path) else {
+            return Ok(false);
+        };
+        for e in rd.flatten() {
+            let Ok(ft) = e.file_type() else { continue };
+            let name = e.file_name().to_string_lossy().into_owned();
+            let rel = if d.is_empty() {
+                name.clone()
+            } else {
+                format!("{d}/{name}")
+            };
+            if ft.is_dir() {
+                if !known_dirs.contains(rel.as_str())
+                    && !name.starts_with('.')
+                    && !ts::is_skipped_dir(&name)
+                    && !ts::is_ignored_rel(&ig, &format!("{rel}/x"))
+                {
+                    return Ok(false); // a new folder: the caller syncs
+                }
+            } else if !stamped.contains(rel.as_str())
+                && is_tracked_name(&rel)
+                && !ts::is_ignored_rel(&ig, &rel)
+            {
+                new_files.push(rel);
+            }
+        }
         tx.execute(
             "UPDATE stamp_dirs SET mtime = ?2 WHERE path = ?1",
-            params![d, ts::mtime_ns(&m)],
+            params![d, now],
         )?;
+    }
+    if !ts::keep_listed(root, new_files).is_empty() {
+        return Ok(false);
     }
     tx.commit()?;
     Ok(true)
@@ -1563,7 +1771,11 @@ fn compose_compiler(
             DocKind::Compiler => (sha.clone(), store.compiler(path, sha), false),
             DocKind::Reparsed => match store.compiler_base(path) {
                 Some((s, k)) => (s, Some(k), true),
-                None => continue,
+                None => {
+                    // What an earlier sync carried over from a compiler document that is no longer stored goes now.
+                    gone.extend(old.symbols_in(path));
+                    continue;
+                }
             },
         };
         let sha = &sha;
@@ -1575,6 +1787,11 @@ fn compose_compiler(
             }
             (now, k) => {
                 moved.insert(path);
+                if k.is_none() {
+                    // No compiler document for this file (lost store): its old compiler symbols are all gone, so the
+                    // files that link to them are re-parsed rather than left pointing at nothing.
+                    gone.extend(old.symbols_in(path));
+                }
                 let mapped = match (&k, now.is_some(), parsed.get(path.as_str())) {
                     (Some(k), true, Some(p)) => map_defs(p, k, false),
                     _ => HashMap::new(),
@@ -1625,7 +1842,9 @@ fn compose_compiler(
                     }
                 }
                 if let (Some(k), true) = (&k, exists && !keep_defs.is_empty()) {
-                    let text = std::fs::read_to_string(root.join(path)).unwrap_or_default();
+                    let text = read_regular(root, path)
+                        .map(|b| String::from_utf8_lossy(&b).into_owned())
+                        .unwrap_or_default();
                     let (occ, syms, lost) = carry(
                         k,
                         &mapped,
@@ -1763,6 +1982,9 @@ pub enum Reconciled {
     Synced(Value),
     /// Another build or sync of the graph was still running after `wait`: the answer says the graph is updating.
     Updating,
+    /// The graph cannot follow edits for now (its last build's parser pass failed, within `PARSER_RETRY_SECS`): nothing is
+    /// started, and the answer says why.
+    Skipped,
     /// Too many files changed to sync inside a query, or the graph predates change tracking: run `sync` in the
     /// background. The answer says the graph is out of date.
     Background,
@@ -1785,12 +2007,23 @@ pub fn reconcile(
         if f.clean() {
             return Ok(Reconciled::Fresh);
         }
+        // A graph whose parser pass failed is not rebuilt after every query: the background sync would skip it anyway.
+        if !f.tracked
+            && f.parser_failed
+                .as_ref()
+                .is_some_and(|(at, _)| now_secs() - at < PARSER_RETRY_SECS)
+        {
+            return Ok(Reconciled::Skipped);
+        }
         if !f.updating && (!f.tracked || f.changed() > inline_limit) {
             return Ok(Reconciled::Background);
         }
         if !f.updating
             && let Some(v) = try_sync(root, db)?
         {
+            if v["sync"] == NEEDS_FULL {
+                return Ok(Reconciled::Background);
+            }
             return Ok(if f.changed() == 0 {
                 Reconciled::Fresh
             } else {
@@ -1831,5 +2064,40 @@ mod tests {
         assert!(is_input(".footnoteignore"));
         assert!(!is_input("src/.gitignore"));
         assert!(!is_input("package.json"));
+    }
+
+    /// Review of #419, finding 2: a new release re-reads parser facts but keeps the precise pass's documents; a new shape of
+    /// those documents drops them.
+    #[test]
+    fn a_new_facts_version_keeps_compiler_documents() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("g.db");
+        let doc = scip::Document {
+            path: "src/a.rs".into(),
+            ..scip::Document::default()
+        };
+        {
+            let mut st = Store::open(&db, false).unwrap();
+            st.put_compiler(&[("src/a.rs".into(), "abc".into(), &doc)])
+                .unwrap();
+            st.c.execute("UPDATE meta SET value = 'older' WHERE key = 'version'", [])
+                .unwrap();
+        }
+        let st = Store::open(&db, false).unwrap();
+        assert!(
+            st.compiler("src/a.rs", "abc").is_some(),
+            "kept across a facts version"
+        );
+        st.c.execute(
+            "UPDATE meta SET value = 'older' WHERE key = 'compiler_version'",
+            [],
+        )
+        .unwrap();
+        drop(st);
+        let st = Store::open(&db, false).unwrap();
+        assert!(
+            st.compiler("src/a.rs", "abc").is_none(),
+            "dropped on a new shape"
+        );
     }
 }

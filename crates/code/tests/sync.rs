@@ -678,3 +678,230 @@ fn compiler_graph_carries_what_the_parser_does_not_define() {
     assert_eq!(s["reparsed"], 2, "util.rs and app.rs: {s}");
     assert_eq!(dangling(), 0);
 }
+
+/// Review of #419, finding 1: a query never runs a full build. Here the graph predates change tracking, so only a full build
+/// could bring it up to date: `try_sync` leaves the graph alone and says so, and the query hands the work to the background.
+#[test]
+fn a_query_never_runs_a_full_build() {
+    let p = project(PY.files);
+    {
+        let c = Connection::open(&p.db).unwrap();
+        c.execute_batch(
+            "DROP TABLE stamps; DROP TABLE stamp_dirs; DROP TABLE docs; DELETE FROM meta WHERE key != 'root' AND key != 'origin';",
+        )
+        .unwrap();
+    }
+    let before = std::fs::read(&p.db).unwrap();
+    let v = footnote_code::try_sync(&p.root, &p.db).unwrap().unwrap();
+    assert_eq!(v["sync"], footnote_code::sync::NEEDS_FULL, "{v}");
+    assert_eq!(std::fs::read(&p.db).unwrap(), before, "graph untouched");
+}
+
+/// Review finding 2: a lost compiler document (the store was deleted) never leaves links pointing at nothing, and a store a
+/// foreign or broken file replaced is made again (finding 7), for a build and for a sync.
+#[test]
+fn a_broken_facts_store_is_made_again() {
+    let p = project(PY.files);
+    let facts = footnote_code::sync::facts_path(&p.db);
+    std::fs::write(&facts, b"not a database at all, just bytes").unwrap();
+    edit(&p.root, PY.app, PY.add_call.0, PY.add_call.1);
+    let s = footnote_code::sync(&p.root, &p.db).unwrap();
+    assert_eq!(s["sync"], "incremental", "{s}");
+    assert_parity(&p, "broken store, sync");
+    std::fs::write(&facts, b"garbage again").unwrap();
+    footnote_code::index_parser(&p.root, &p.db).unwrap();
+    assert_parity(&p, "broken store, build");
+}
+
+fn git(root: &Path, args: &[&str]) -> bool {
+    std::process::Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Review finding 3: a file `.gitignore` or `.git/info/exclude` keeps out is not "added" when it appears in a folder the graph
+/// already knows, and does not start a sync; a real new file still is.
+#[test]
+fn ignored_new_files_are_not_out_of_date() {
+    let p = project(PY.files);
+    if !git(&p.root, &["init", "-q"]) {
+        eprintln!("skipped: no git");
+        return;
+    }
+    write_all(&p.root, &[(".gitignore", "_version.py\n")]);
+    std::fs::create_dir_all(p.root.join(".git/info")).unwrap();
+    std::fs::write(p.root.join(".git/info/exclude"), "generated.py\n").unwrap();
+    footnote_code::index_parser(&p.root, &p.db).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    write_all(
+        &p.root,
+        &[
+            ("_version.py", "V = 1\n"),
+            ("generated.py", "def g():\n    return 2\n"),
+        ],
+    );
+    footnote_code::sync::forget_check(&p.db);
+    let f = footnote_code::check(&p.db).unwrap();
+    assert!(f.added.is_empty(), "ignored files are not added: {f:?}");
+    assert_eq!(f.changed(), 0, "{f:?}");
+    write_all(&p.root, &[("real.py", "def r():\n    return 3\n")]);
+    footnote_code::sync::forget_check(&p.db);
+    let f = footnote_code::check(&p.db).unwrap();
+    assert_eq!(f.added, vec!["real.py".to_string()], "{f:?}");
+}
+
+/// Review finding 4 (Unix): a tracked file swapped for a link to a device reads as deleted; the sync neither blocks nor
+/// reads it.
+#[cfg(unix)]
+#[test]
+fn a_file_swapped_for_a_link_reads_as_deleted() {
+    let p = project(PY.files);
+    let app = p.root.join(PY.app);
+    std::fs::remove_file(&app).unwrap();
+    std::os::unix::fs::symlink("/dev/zero", &app).unwrap();
+    let s = footnote_code::sync(&p.root, &p.db).unwrap();
+    assert_eq!(s["sync"], "incremental", "{s}");
+    assert!(callers(&p.db, "helper").is_empty(), "app.py is gone");
+}
+
+/// Review finding 8: another process's edit hook deletes the shared clean check; this process's cached answer ends with it.
+#[test]
+fn a_deleted_shared_check_ends_the_cached_one() {
+    let p = project(PY.files);
+    let f = footnote_code::check(&p.db).unwrap();
+    assert!(f.clean(), "{f:?}");
+    edit(&p.root, PY.app, PY.add_call.0, PY.add_call.1);
+    // What the hook of another process does: only the shared file goes, this process's cache is not reachable.
+    let mut fresh = p.db.clone();
+    fresh.set_extension("fresh");
+    assert!(fresh.is_file(), "a clean check is shared");
+    std::fs::remove_file(&fresh).unwrap();
+    let f = footnote_code::check(&p.db).unwrap();
+    assert_eq!(f.edited, vec![PY.app.to_string()], "{f:?}");
+}
+
+/// Review finding 9b: temporary files of the graph left by a killed build, older than an hour, are swept by the next build
+/// or sync; a recent one (maybe still in use) stays.
+#[test]
+fn orphan_temp_files_are_swept() {
+    let p = project(PY.files);
+    let dir = p.db.parent().unwrap();
+    let old = dir.join(".synced.db.4242.7.building");
+    let young = dir.join(".synced.db.4242.8.scip");
+    for f in [&old, &young] {
+        std::fs::write(f, b"x").unwrap();
+    }
+    let hours_ago = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(hours_ago)
+        .unwrap();
+    edit(&p.root, PY.app, PY.add_call.0, PY.add_call.1);
+    footnote_code::sync(&p.root, &p.db).unwrap();
+    assert!(!old.exists(), "old orphan swept");
+    assert!(young.exists(), "recent temp kept");
+}
+
+fn rust_project(extra: &[(String, String)]) -> Project {
+    let mut files: Vec<(&str, &str)> = vec![
+        (
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        (
+            "src/util.rs",
+            "pub fn helper() -> u32 {\n    1\n}\n\npub fn spare() -> u32 {\n    2\n}\n",
+        ),
+    ];
+    files.extend(extra.iter().map(|(p, t)| (p.as_str(), t.as_str())));
+    project(&files)
+}
+
+fn dangling(db: &Path) -> i64 {
+    Connection::open(db)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM refs WHERE symbol_id NOT IN (SELECT id FROM symbols)
+             OR (caller_id IS NOT NULL AND caller_id NOT IN (SELECT id FROM symbols))",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// Review finding 1, compiler graph: a one-file rename that would re-parse more than the share a patch allows (60 callers
+/// of a renamed function) is not rebuilt inside the query; the query leaves it to the background, which runs the precise
+/// pass again.
+#[test]
+fn compiler_graph_large_change_is_not_rebuilt_in_a_query() {
+    let n = 60;
+    let mut extra: Vec<(String, String)> = (0..n)
+        .map(|i| {
+            (
+                format!("src/c{i}.rs"),
+                format!("pub fn caller{i}() -> u32 {{\n    crate::util::helper()\n}}\n"),
+            )
+        })
+        .collect();
+    let mods: String = std::iter::once("pub mod util;\n".to_string())
+        .chain((0..n).map(|i| format!("pub mod c{i};\n")))
+        .collect();
+    extra.push(("src/lib.rs".into(), mods));
+    let p = rust_project(&extra);
+    let v = footnote_code::index(&p.root, &p.db).unwrap();
+    if v["origin"] != "compiler" {
+        eprintln!("skipped: no compiler indexer ({})", v["upgrade"]);
+        return;
+    }
+    edit(
+        &p.root,
+        "src/util.rs",
+        "pub fn helper()",
+        "pub fn helper_renamed()",
+    );
+    let before = std::fs::read(&p.db).unwrap();
+    let v = footnote_code::try_sync(&p.root, &p.db).unwrap().unwrap();
+    assert_eq!(v["sync"], footnote_code::sync::NEEDS_FULL, "{v}");
+    assert_eq!(std::fs::read(&p.db).unwrap(), before, "graph untouched");
+    footnote_code::sync::forget_check(&p.db);
+    let r = footnote_code::reconcile(&p.root, &p.db, 32, Duration::from_millis(10)).unwrap();
+    assert!(matches!(r, footnote_code::Reconciled::Background), "{r:?}");
+    // The background sync rebuilds it precisely.
+    let v = footnote_code::sync(&p.root, &p.db).unwrap();
+    assert!(v["sync"].as_str().unwrap().starts_with("full"), "{v}");
+    assert_eq!(v["origin"], "compiler", "{v}");
+}
+
+/// Review finding 2: with its stored compiler documents gone (the store was deleted), a compiler graph still syncs without
+/// a link to a symbol that is gone, and its callers match a fresh precise build.
+#[test]
+fn compiler_graph_without_its_store_leaves_no_dangling_link() {
+    let p = rust_project(&[
+        ("src/lib.rs".into(), "pub mod util;\npub mod app;\n".into()),
+        (
+            "src/app.rs".into(),
+            "use crate::util::helper;\n\npub fn main_entry() -> u32 {\n    helper()\n}\n".into(),
+        ),
+    ]);
+    let v = footnote_code::index(&p.root, &p.db).unwrap();
+    if v["origin"] != "compiler" {
+        eprintln!("skipped: no compiler indexer ({})", v["upgrade"]);
+        return;
+    }
+    std::fs::remove_file(footnote_code::sync::facts_path(&p.db)).unwrap();
+    edit(
+        &p.root,
+        "src/util.rs",
+        "pub fn helper() -> u32 {",
+        "pub fn helper(x: u32) -> u32 {\n    let _ = x;",
+    );
+    edit(&p.root, "src/app.rs", "    helper()\n", "    helper(1)\n");
+    let s = footnote_code::sync(&p.root, &p.db).unwrap();
+    assert_eq!(dangling(&p.db), 0, "{s}");
+    footnote_code::index(&p.root, &p.fresh).unwrap();
+    assert_eq!(callers(&p.db, "helper"), callers(&p.fresh, "helper"), "{s}");
+}
