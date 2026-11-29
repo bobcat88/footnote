@@ -22,7 +22,7 @@ CLEAN_SAMPLE = [
     "README.md",
     ".cargo/config.toml",
     ".githooks/pre-push",
-    ".github/workflows/ci.yml",
+    ".gitlab/issue_templates/Bug.md",
     "apps/launcher/package.json",
     "bench/README.md",
     "bench/run.py",

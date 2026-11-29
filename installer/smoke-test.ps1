@@ -1,5 +1,5 @@
 # Smoke test for the Windows installer (#125): install silently, check what a user would see, then uninstall and check it is
-# all gone. CI runs it on a fresh runner (.github/workflows/installer.yml). Locally, -KeepInstalled skips the uninstall, which
+# all gone. CI runs it on a fresh runner (installer:windows in .gitlab-ci.yml). Locally, -KeepInstalled skips the uninstall, which
 # would also take Footnote out of your agents (it runs `footnote uninstall --memory --lean`).
 #
 #   pwsh installer/smoke-test.ps1 -Setup .\out\Footnote-Setup-<version>-x64.exe [-KeepInstalled]
@@ -60,7 +60,7 @@ Start-Sleep -Seconds 1
 $before = @(Launchers).Count
 Start-Process $startMenu
 $shown = WaitFor { @(Launchers | Where-Object { $_.MainWindowTitle -eq 'Footnote' }).Count -ge 1 } 20
-if ($env:GITHUB_ACTIONS -eq 'true' -and -not $shown) {
+if ($env:GITLAB_CI -eq 'true' -and -not $shown) {
     # Hosted runners have no visible desktop, so no window title shows up there; checked on a real desktop instead.
     Write-Host 'note  shortcut window not visible on this runner (no desktop); the single-instance check below still applies'
 } else {

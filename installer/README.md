@@ -54,4 +54,5 @@ Needs Inno Setup 6.7 (`winget install JRSoftware.InnoSetup`), a release `footnot
 ISCC /DAppVersion=0.1.0-alpha.3 /DEngine=C:\path\footnote.exe /DLauncher=C:\path\footnote-launcher.exe installer\footnote.iss
 ```
 
-The release workflow builds it on every tagged release and attaches it with its SHA-256 (`.github/workflows/installer.yml`).
+The release pipeline builds it on every release tag, smoke-tests it on a fresh Windows runner and publishes it with its SHA-256
+(`installer:windows` and `publish` in `.gitlab-ci.yml`).
