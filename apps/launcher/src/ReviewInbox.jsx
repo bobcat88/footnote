@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -14,13 +14,12 @@ import {
 } from "lucide-react";
 import { footnote, footnoteFresh, num, openProjectFolder, openSkillFolder, shortDate } from "./data.js";
 import { KindIcon } from "./Memory.jsx";
-import { Diff, Provenance } from "./Skills.jsx";
+import { Diff, Provenance, skillArgs, useSkillDiffs } from "./Skills.jsx";
 import { buildReviewInbox } from "./reviewInbox.js";
-import { pendingKey } from "./skills.js";
+import { diffKey, pendingKey } from "./skills.js";
 import { PathPill, Tabs, Trash, Verdict, clip, toast, useSpotlight } from "./ui.jsx";
 
 const nameOf = (text) => clip(String(text ?? "").split(/(?<=[.!?])\s|\n/)[0], 140);
-const skillArgs = (verb, s) => ["skills", verb, s.name, ...(s.scope === "global" ? [] : ["--project", s.scope])];
 
 const SKILL_KIND = {
   script: ["new script", "warn"],
@@ -46,11 +45,13 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
     skillsList: null,
   });
   const [busyKey, setBusyKey] = useState(null);
+  const [busySkill, setBusySkill] = useState(null);
   const [indexingAll, setIndexingAll] = useState(false);
   const [pruning, setPruning] = useState(false);
   const [openMemos, setOpenMemos] = useState(() => new Set());
   const [openDiffs, setOpenDiffs] = useState(() => new Set());
-  const [diffs, setDiffs] = useState({});
+  const [diffCache, diffs] = useSkillDiffs();
+  const latestRead = useRef(0);
   const titleId = useId();
   const rootRef = useSpotlight();
 
@@ -60,6 +61,8 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
 
   const loadInbox = useCallback(async ({ force = false } = {}) => {
     const run = force ? footnoteFresh : footnote;
+    const read = ++latestRead.current;
+    diffCache.invalidate();
     if (force) setRefreshing(true);
     try {
       const [review, autoDocs, options, corpora, docs, skillsList] = await Promise.all([
@@ -70,12 +73,14 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
         run("docs", "list").catch(() => null),
         run("skills", "list").catch(() => null),
       ]);
-      setRaw({ review, autoDocs, options, corpora, docs, skillsList });
+      if (read === latestRead.current) setRaw({ review, autoDocs, options, corpora, docs, skillsList });
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (read === latestRead.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
-  }, []);
+  }, [diffCache]);
 
   useEffect(() => {
     loadInbox({ force: false });
@@ -92,6 +97,13 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
   );
 
   const { counts } = model;
+
+  useEffect(() => {
+    if (loading || refreshing || busySkill) return;
+    for (const item of model.skills) {
+      if (openDiffs.has(pendingKey(item))) diffCache.load(item);
+    }
+  }, [loading, refreshing, busySkill, model.skills, openDiffs, diffCache]);
 
   const refreshAll = useCallback(
     async (scopes = ["status", "projects"]) => {
@@ -123,37 +135,33 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
     }
   };
 
-  const toggleDiff = async (s) => {
-    const key = s.key || pendingKey(s);
-    const willOpen = !openDiffs.has(key);
+  const toggleDiff = (key) => {
     setOpenDiffs((prev) => {
       const next = new Set(prev);
       if (next.has(key)) next.delete(key);
       else next.add(key);
       return next;
     });
-    if (willOpen && !diffs[key]) {
-      try {
-        const res = await footnote(...skillArgs("diff", s));
-        setDiffs((d) => ({ ...d, [key]: res }));
-      } catch (e) {
-        setDiffs((d) => ({ ...d, [key]: { error: String(e) } }));
-      }
-    }
   };
 
   const decideSkill = async (verb, s) => {
-    const key = s.key || pendingKey(s);
-    const busy = `skill:${key}`;
-    setBusyKey(busy);
+    if (refreshing || busySkill) return;
+    const key = pendingKey(s);
+    if (verb === "approve") {
+      const open = openDiffs.has(key);
+      const diff = diffs.get(diffKey(s));
+      if (!open || !diffCache.canApprove(s, diff)) return;
+    }
+    setBusySkill(key);
+    diffCache.invalidate();
     try {
       await footnote(...skillArgs(verb, s));
       toast(verb === "approve" ? `Approved skill ${s.name}` : `Rejected skill changes for ${s.name}`);
-      await refreshAll(["status"]);
     } catch (e) {
       toast(String(e), "warn");
     } finally {
-      setBusyKey(null);
+      await refreshAll(["status"]).catch((e) => toast(String(e), "warn"));
+      setBusySkill(null);
     }
   };
 
@@ -439,12 +447,13 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
               ) : (
                 <ul className="changes">
                   {model.skills.map((s) => {
-                    const key = s.key || pendingKey(s);
+                    const key = pendingKey(s);
                     const [kindLabel, kindTone] = SKILL_KIND[s.kind] ?? ["edited", "muted"];
                     const isOpen = openDiffs.has(key);
+                    const diff = diffs.get(diffKey(s));
                     const diffId = `inbox-diff-${key.replace(/[^a-z0-9]/gi, "-")}`;
                     const scopeLabel = s.scope === "global" ? "every project" : `project ${s.scope}`;
-                    const busy = busyKey === `skill:${key}`;
+                    const busy = busySkill === key;
                     return (
                       <li key={key} className={`change surface sq lit${busy ? " is-busy" : ""}`}>
                         <div className="head">
@@ -455,7 +464,8 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
                           <div style={{ marginLeft: "auto" }}>
                             <Verdict
                               what={s.name}
-                              busy={busy}
+                              busy={busy || refreshing || Boolean(busySkill)}
+                              approveDisabled={!isOpen || !Array.isArray(diff?.files)}
                               approveTip="Approve and apply"
                               rejectTip="Reject changes"
                               onApprove={() => decideSkill("approve", s)}
@@ -484,7 +494,7 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
                             className="btn"
                             aria-expanded={isOpen}
                             aria-controls={diffId}
-                            onClick={() => toggleDiff(s)}
+                            onClick={() => toggleDiff(key)}
                           >
                             {isOpen ? "Hide diff" : "Inspect diff"}
                           </button>
@@ -501,8 +511,9 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
                         {isOpen && (
                           <Diff
                             id={diffId}
-                            diff={diffs[key]}
+                            diff={diff}
                             folder={() => openSkillFolder(s.name, s.scope).catch((e) => toast(String(e), "warn"))}
+                            onRefresh={refreshAll}
                           />
                         )}
                       </li>

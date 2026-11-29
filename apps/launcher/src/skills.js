@@ -61,6 +61,51 @@ export function formatProvenance(item) {
 /** Stable list key for a pending skill change. */
 export const pendingKey = (item) => `${item.name}@${item.scope}`;
 
+/** Diff identity is separate from the stable card key used for selection. */
+export const diffKey = (item) => JSON.stringify([item.name, item.scope, item.revision]);
+
+export function createSkillDiffCache(fetchDiff) {
+  let requested = new Set();
+  let diffs = new Map();
+  const listeners = new Set();
+  const publish = (next) => {
+    diffs = next;
+    for (const listener of listeners) listener();
+  };
+
+  return {
+    snapshot: () => diffs,
+    canApprove(item, shownDiff) {
+      return Array.isArray(shownDiff?.files) && shownDiff === diffs.get(diffKey(item));
+    },
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    invalidate() {
+      requested = new Set();
+      if (diffs.size) publish(new Map());
+    },
+    async load(item) {
+      const key = diffKey(item);
+      const generation = requested;
+      if (generation.has(key)) return;
+      generation.add(key);
+      let diff;
+      try {
+        const result = await fetchDiff(item);
+        // The CLI reads whichever revision is pending when it runs.
+        diff = Number.isSafeInteger(item.revision) && result && diffKey(result) === key
+          ? result
+          : { stale: true };
+      } catch (error) {
+        diff = { error: String(error) };
+      }
+      if (requested === generation) publish(new Map(diffs).set(key, diff));
+    },
+  };
+}
+
 /** True when the Skills viewport container has enough horizontal room for the side-by-side list + diff workbench. */
 export function shouldUseSplitLayout(containerWidth) {
   return typeof containerWidth === "number" && Number.isFinite(containerWidth) && containerWidth >= SPLIT_MIN_WIDTH;

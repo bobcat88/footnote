@@ -4,6 +4,8 @@ import assert from "node:assert/strict";
 import {
   SPLIT_MIN_WIDTH,
   busyState,
+  createSkillDiffCache,
+  diffKey,
   formatAgent,
   formatProvenance,
   pendingKey,
@@ -13,6 +15,85 @@ import {
   skillsPrereqState,
 } from "./skills.js";
 import { fixtures } from "./fixtures.js";
+
+const reviewItem = { name: "sample-skill", scope: "global", revision: 2 };
+const reviewDiff = (item, text) => ({ ...item, files: [{ file: "SKILL.md", lines: [{ op: "+", text }] }] });
+
+test("pending revisions share a list key but have distinct diff cache keys", () => {
+  const first = reviewItem;
+  const next = { ...first, revision: 3 };
+  assert.equal(pendingKey(first), pendingKey(next));
+  assert.notEqual(diffKey(first), diffKey(next));
+  assert.notEqual(diffKey(first), diffKey({ ...first, scope: "sample-project" }));
+  assert.equal(diffKey(first), diffKey({ ...first, reason: "Updated description" }));
+});
+
+test("refresh clears a shown diff and loads the next pending revision", async () => {
+  const next = { ...reviewItem, revision: 3 };
+  const cache = createSkillDiffCache(async (item) => reviewDiff(item, `Revision ${item.revision}`));
+  await cache.load(reviewItem);
+  const shown = cache.snapshot().get(diffKey(reviewItem));
+  assert.equal(cache.canApprove(reviewItem, shown), true);
+  assert.equal(cache.canApprove(next, shown), false);
+
+  cache.invalidate();
+  assert.equal(cache.snapshot().size, 0);
+  assert.equal(cache.canApprove(reviewItem, shown), false);
+  await cache.load(next);
+  const fresh = cache.snapshot().get(diffKey(next));
+  assert.equal(fresh.files[0].lines[0].text, "Revision 3");
+  assert.equal(cache.canApprove(next, fresh), true);
+  assert.equal(cache.snapshot().has(diffKey(reviewItem)), false);
+});
+
+test("a delayed diff cannot overwrite a new fetch for the same revision after invalidation", async () => {
+  const delayed = Promise.withResolvers();
+  const fresh = reviewDiff(reviewItem, "Fresh result");
+  let reads = 0;
+  const cache = createSkillDiffCache(async () => (++reads === 1 ? delayed.promise : fresh));
+  const oldLoad = cache.load(reviewItem);
+  await cache.load({ ...reviewItem });
+  assert.equal(reads, 1);
+
+  cache.invalidate();
+  await cache.load(reviewItem);
+  assert.equal(reads, 2);
+  assert.equal(cache.snapshot().get(diffKey(reviewItem)), fresh);
+
+  delayed.resolve(reviewDiff(reviewItem, "Earlier result"));
+  await oldLoad;
+  assert.equal(cache.snapshot().get(diffKey(reviewItem)), fresh);
+});
+
+test("a superseded request cannot populate the cache after a pending revision changes", async () => {
+  const delayed = Promise.withResolvers();
+  const next = { ...reviewItem, revision: 3 };
+  const fresh = reviewDiff(next, "Current revision");
+  const cache = createSkillDiffCache(async (item) => (item === reviewItem ? delayed.promise : fresh));
+  const oldLoad = cache.load(reviewItem);
+  cache.invalidate();
+  await cache.load(next);
+
+  delayed.resolve(reviewDiff(reviewItem, "Earlier revision"));
+  await oldLoad;
+  assert.equal(cache.snapshot().get(diffKey(next)), fresh);
+  assert.equal(cache.snapshot().has(diffKey(reviewItem)), false);
+});
+
+test("a diff response for a different pending item shows stale feedback and cannot be approved", async () => {
+  for (const other of [
+    { ...reviewItem, revision: 3 },
+    { ...reviewItem, scope: "sample-project" },
+    { ...reviewItem, name: "another-skill" },
+  ]) {
+    const cache = createSkillDiffCache(async () => reviewDiff(other, "Different change"));
+    await cache.load(reviewItem);
+    const shown = cache.snapshot().get(diffKey(reviewItem));
+    assert.deepEqual(shown, { stale: true });
+    assert.equal(cache.canApprove(reviewItem, shown), false);
+    assert.equal(cache.snapshot().has(diffKey(other)), false);
+  }
+});
 
 test("formatProvenance formats full, partial, and legacy fallback attribution cleanly", () => {
   const full = formatProvenance({
