@@ -153,9 +153,8 @@ fn validate_scip_doc(root: &Path, raw: &str) -> Option<(String, String)> {
     if !canon_file.starts_with(&canon_root) {
         return None;
     }
-    let sha = std::fs::read(&cur)
-        .map(|b| footnote_core::hash(&b))
-        .unwrap_or_default();
+    // Bounded like every other hash of `files.sha256`: a path from the index may name a huge file (`""`: unknown).
+    let sha = sync::hash_file(root, &norm).unwrap_or_default();
     Some((norm, sha))
 }
 
@@ -396,7 +395,7 @@ impl<'a> SpanIndex<'a> {
     fn sweep<Q, K>(
         &self,
         queries: Vec<(usize, Q)>,
-        mut start_of: impl FnMut(&Q) -> (i32, i32),
+        mut start_of: impl FnMut(&Q) -> (i64, i64),
         mut active_end_ok: impl FnMut([i32; 4], &Q) -> bool,
         mut contains_q: impl FnMut([i32; 4], &Q) -> bool,
         mut score_key: impl FnMut([i32; 4], usize) -> K,
@@ -416,7 +415,7 @@ impl<'a> SpanIndex<'a> {
             let q_start = start_of(&q);
             while cursor < self.by_start.len() {
                 let d = self.by_start[cursor];
-                if (d.span[0], d.span[1]) > q_start {
+                if (i64::from(d.span[0]), i64::from(d.span[1])) > q_start {
                     break;
                 }
                 if active_end_ok(d.span, &q) {
@@ -438,23 +437,34 @@ impl<'a> SpanIndex<'a> {
         let queries: Vec<(usize, [i32; 4])> = ranges.iter().copied().enumerate().collect();
         self.sweep(
             queries,
-            |r| (r[0], r[1]),
+            |r| (i64::from(r[0]), i64::from(r[1])),
             |span, r| (span[2], span[3]) >= (r[0], r[1]),
             |span, r| contains(span, *r),
-            |span, orig| (span[2] - span[0], span[3] - span[1], orig),
+            |span, orig| (size(span[0], span[2]), size(span[1], span[3]), orig),
         )
     }
 
-    fn resolve_lines(&self, lines: &[i32]) -> Vec<Option<&'a str>> {
-        let queries: Vec<(usize, i32)> = lines.iter().copied().enumerate().collect();
+    /// Lines are 0-based and `i64`: one comes from a 1-based line minus one, which `i32` could not hold for `i32::MIN`.
+    fn resolve_lines(&self, lines: &[i64]) -> Vec<Option<&'a str>> {
+        let queries: Vec<(usize, i64)> = lines.iter().copied().enumerate().collect();
         self.sweep(
             queries,
-            |&at| (at, i32::MAX),
-            |span, &at| span[2] >= at,
-            |span, &at| span[0] <= at && at <= span[2],
-            |span, orig| (span[2] - span[0], 0, orig),
+            |&at| (at, i64::MAX),
+            |span, &at| i64::from(span[2]) >= at,
+            |span, &at| i64::from(span[0]) <= at && at <= i64::from(span[2]),
+            |span, orig| (size(span[0], span[2]), 0, orig),
         )
     }
+}
+
+/// `end - start` of a SCIP range, exact: the index is another program's data, so any two `i32`s may come.
+fn size(start: i32, end: i32) -> i64 {
+    i64::from(end) - i64::from(start)
+}
+
+/// The 1-based line of a 0-based SCIP line, exact for any `i32` (`i32::MAX` is line 2^31).
+fn line_of(line: i32) -> i64 {
+    i64::from(line) + 1
 }
 
 /// What to tell someone without the Rust indexer.
@@ -741,11 +751,13 @@ pub(crate) fn build_locked(root: &Path, db: &Path, mode: Build) -> Result<Value>
     } else {
         match std::env::var_os("FOOTNOTE_CODE_SCIP") {
             Some(f) => {
-                let docs =
-                    scip::read(&std::fs::read(&f).with_context(|| {
-                        format!("FOOTNOTE_CODE_SCIP {}", Path::new(&f).display())
-                    })?)?;
-                Ok(("existing SCIP index".to_string(), docs, vec![]))
+                let bytes = read_index(Path::new(&f), deep::MAX_INDEX_BYTES)
+                    .with_context(|| format!("FOOTNOTE_CODE_SCIP {}", Path::new(&f).display()))?;
+                Ok((
+                    "existing SCIP index".to_string(),
+                    scip::read(&bytes)?,
+                    vec![],
+                ))
             }
             None => precise(root, &scip_file),
         }
@@ -1041,17 +1053,35 @@ fn precise_at(
         bail!("{} failed: {}", ix.name, msg.trim());
     }
     // The index is data from another program: refuse a huge one, and a bad one is an error the caller reports (never a panic).
-    let size = std::fs::metadata(scip_file)?.len();
-    if size > deep::MAX_INDEX_BYTES {
-        bail!(
-            "{} wrote an index of {size} bytes, over the {} byte limit",
-            ix.name,
-            deep::MAX_INDEX_BYTES
-        );
-    }
-    let bytes = std::fs::read(scip_file)?;
+    let bytes = read_index(scip_file, deep::MAX_INDEX_BYTES)
+        .with_context(|| format!("{} index {}", ix.name, scip_file.display()))?;
     Ok((ix.name, scip::read(&bytes)?))
 }
+
+/// The bytes of a SCIP index, read whole into memory, so refused over `max`. Only a regular file is opened (a FIFO would
+/// block the open, `/dev/zero` never ends), a huge one is refused from its size without a read, and the read stops past
+/// `max` should the file grow in between. The check and the open are two steps: a FIFO swapped in between would still
+/// block the open.
+fn read_index(path: &Path, max: u64) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        bail!("an index must be a regular file");
+    }
+    let size = meta.len();
+    if size > max {
+        bail!("an index of {size} bytes, over the {max} byte limit");
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+    std::fs::File::open(path)?
+        .take(max.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        bail!("an index over the {max} byte limit");
+    }
+    Ok(bytes)
+}
+
 /// `write_known` with nothing known: every file is checked and hashed again.
 #[cfg(test)]
 fn write(
@@ -1157,8 +1187,8 @@ fn write_known(
                     sym_kind,
                     signature,
                     file,
-                    o.range[0] + 1,
-                    end + 1
+                    line_of(o.range[0]),
+                    line_of(end)
                 ])?;
                 let id = tx.last_insert_rowid();
                 ids.entry(&o.symbol).or_insert(id);
@@ -1216,7 +1246,7 @@ fn write_known(
                     caller_sym.and_then(|s| own.get(&(i, s)).or_else(|| ids.get(s)).copied());
                 // A lower-tier guess: stored apart, so every default query is unchanged by it.
                 if o.roles & scip::GUESS != 0 {
-                    guess.execute(params![target, file, o.range[0] + 1, caller, o.rule])?;
+                    guess.execute(params![target, file, line_of(o.range[0]), caller, o.rule])?;
                     continue;
                 }
                 // A call inside macro arguments came from the parser: graded `resolved` even in a compiler file (#197).
@@ -1225,11 +1255,12 @@ fn write_known(
                 } else {
                     origin
                 };
-                add.execute(params![target, file, o.range[0] + 1, caller, origin])?;
+                add.execute(params![target, file, line_of(o.range[0]), caller, origin])?;
                 refs += 1;
             }
             // Calls the parser could not resolve, each with the item that holds it (by line) and same-named project definitions.
-            let unres_lines: Vec<i32> = d.unresolved.iter().map(|u| u.line - 1).collect();
+            let unres_lines: Vec<i64> =
+                d.unresolved.iter().map(|u| i64::from(u.line) - 1).collect();
             let unres_callers = span_index.resolve_lines(&unres_lines);
             for (u, caller_sym) in d.unresolved.iter().zip(unres_callers) {
                 let caller =
@@ -1514,9 +1545,11 @@ fn lookup_symbols(db: &Path, name: &str, limit: usize, mode: LookupMode) -> Resu
                     r.get(0)
                 })
                 .optional()?;
-            let now = std::fs::read(Path::new(&root).join(&p))
-                .map(|b| footnote_core::hash(&b))
-                .ok();
+            // The guarded read `read::lookup_with_stats` uses: a file it refuses (a link, over the size cap, outside the
+            // root) is not vouched for, so it is stale, as a missing one is.
+            let now = safe_read_source(Path::new(&root), &p)
+                .ok()
+                .map(|f| f.sha256);
             if indexed != now {
                 stale.push(p);
             }
@@ -2226,18 +2259,22 @@ pub fn impact_from_diff(
             .optional()?;
         let mut file_matched: Vec<IndexedSym> = Vec::new();
         if let Some((file_id, indexed_sha)) = file_row {
-            let disk_sha = root
-                .and_then(|r| std::fs::read(r.join(&path)).ok())
-                .map(|b| footnote_core::hash(&b));
-            let is_stale = disk_sha
-                .as_deref()
-                .is_some_and(|now| indexed_sha.len() == 64 && now != indexed_sha);
-            if is_stale || (df.status == DiffStatus::Deleted && indexed_sha.len() == 64) {
+            let disk = root
+                .filter(|_| indexed_sha.len() == 64)
+                .map(|r| safe_read_source(r, &path));
+            let changed = matches!(&disk, Some(Ok(now)) if now.sha256 != indexed_sha);
+            // A deleted file is its diff status's to report. One the guarded read refuses (a link, over the size cap, not
+            // text, outside the root) cannot be vouched for: stale, though nothing says its lines moved.
+            let unverified = matches!(disk, Some(Err(reason)) if reason != GuardReason::Missing);
+            if changed
+                || unverified
+                || (df.status == DiffStatus::Deleted && indexed_sha.len() == 64)
+            {
                 stale.insert(path.clone());
             }
             // When the graph was indexed before uncommitted working-tree edits, its line numbers match the old side of the diff.
             let use_old_ranges =
-                df.status == DiffStatus::Deleted || (df.status == DiffStatus::Modified && is_stale);
+                df.status == DiffStatus::Deleted || (df.status == DiffStatus::Modified && changed);
             let syms: Vec<IndexedSym> = sym_stmt
                 .query_map([file_id], |r| {
                     Ok(IndexedSym {
@@ -2461,14 +2498,26 @@ fn block(path: &str, depth: usize) -> String {
 /// What a block says it is, as its author wrote it: the `description` of the manifest in its folder (or, for a `src` or
 /// `lib` folder, its parent's). `Cargo.toml` and `package.json` only; no model writes these.
 fn block_description(root: &Path, block: &str) -> Option<(String, String)> {
-    let dir = root.join(block);
-    let up = matches!(dir.file_name()?.to_str()?, "src" | "lib")
-        .then(|| dir.parent().map(Path::to_path_buf))
-        .flatten();
+    // Repo-relative paths (`""` is the root) through the guarded read: block `.` is the root, never its parent, even
+    // when the root folder itself is called `src`.
+    let dir = if block == "." { "" } else { block };
+    let up = match dir.rsplit_once('/') {
+        Some((parent, "src" | "lib")) => Some(parent),
+        None if matches!(dir, "src" | "lib") => Some(""),
+        _ => None,
+    };
     for d in std::iter::once(dir).chain(up) {
-        if let Ok(t) = std::fs::read_to_string(d.join("Cargo.toml")) {
+        let at = |name: &str| {
+            if d.is_empty() {
+                name.to_string()
+            } else {
+                format!("{d}/{name}")
+            }
+        };
+        if let Ok(f) = safe_read_source(root, &at("Cargo.toml")) {
             // The `[package]` table's `description = "..."`, read by line: enough for the one string we show.
-            let pkg = t
+            let pkg = f
+                .text
                 .split("\n[")
                 .find(|s| s.starts_with("package]") || s.trim_start().starts_with("[package]"));
             if let Some(v) = pkg.and_then(|p| {
@@ -2481,42 +2530,31 @@ fn block_description(root: &Path, block: &str) -> Option<(String, String)> {
             }) {
                 let v = v.trim().trim_matches('"').trim();
                 if !v.is_empty() {
-                    let at = d
-                        .join("Cargo.toml")
-                        .strip_prefix(root)
-                        .ok()?
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    return Some((v.to_string(), at));
+                    return Some((v.to_string(), f.rel_path));
                 }
             }
         }
-        if let Ok(t) = std::fs::read_to_string(d.join("package.json"))
-            && let Some(v) = serde_json::from_str::<Value>(&t)
+        if let Ok(f) = safe_read_source(root, &at("package.json"))
+            && let Some(v) = serde_json::from_str::<Value>(&f.text)
                 .ok()
                 .and_then(|j| j["description"].as_str().map(str::to_string))
             && !v.trim().is_empty()
         {
-            let at = d
-                .join("package.json")
-                .strip_prefix(root)
-                .ok()?
-                .to_string_lossy()
-                .replace('\\', "/");
-            return Some((v.trim().to_string(), at));
+            return Some((v.trim().to_string(), f.rel_path));
         }
     }
     None
 }
 
 /// A file's own one-line description: the first sentence of its leading module doc (`//!` in Rust, a module docstring in
-/// Python, a leading `/** */` in JavaScript and TypeScript), and its line count.
-fn file_doc(path: &Path) -> (Option<String>, usize) {
-    let Ok(t) = std::fs::read_to_string(path) else {
+/// Python, a leading `/** */` in JavaScript and TypeScript), and its line count. A file the guarded read refuses or cannot
+/// find has neither: no description, `0` lines.
+fn file_doc(root: &Path, rel: &str) -> (Option<String>, usize) {
+    let Ok(f) = safe_read_source(root, rel) else {
         return (None, 0);
     };
-    let lines = t.lines().count();
-    let body = t.trim_start_matches('\u{feff}').trim_start();
+    let lines = f.total_lines;
+    let body = f.text.trim_start_matches('\u{feff}').trim_start();
     let text: String = if body.starts_with("//!") {
         body.lines()
             .take_while(|l| l.trim_start().starts_with("//!"))
@@ -2706,7 +2744,7 @@ fn map_inner(db: &Path, depth: usize, inside: Option<&str>) -> Result<Value> {
                 "languages": langs.iter().map(|(l, lf, ls)| json!({"name": l, "files": lf, "symbols": ls})).collect::<Vec<_>>(),
             });
             if inside.is_some() {
-                let (doc, lines) = file_doc(&Path::new(&root).join(b));
+                let (doc, lines) = file_doc(Path::new(&root), b);
                 v["lines"] = json!(lines);
                 v["description"] = json!(doc);
             } else if let Some((d, from)) = block_description(Path::new(&root), b) {
@@ -3818,7 +3856,7 @@ diff --git a/src/foo.rs b/src/foo.rs
             .map(|&at| {
                 items
                     .iter()
-                    .filter(|(_, e)| e[0] <= at && at <= e[2])
+                    .filter(|(_, e)| i64::from(e[0]) <= at && at <= i64::from(e[2]))
                     .min_by_key(|(_, e)| e[2] - e[0])
                     .map(|&(s, _)| s)
             })
@@ -4006,5 +4044,304 @@ diff --git a/src/foo.rs b/src/foo.rs
             .filter_map(|b| b["name"].as_str())
             .collect();
         assert_eq!(names, vec!["src"], "{names:?}");
+    }
+
+    /// A graph of `root` with one function per file (`in_<stem>`, lines 1-3), each file indexed with the given hash.
+    fn graph(db: &Path, root: &Path, files: &[(&str, &str)]) {
+        let c = Connection::open(db).unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        c.execute(
+            "INSERT INTO meta VALUES ('root', ?1), ('origin', 'compiler')",
+            [root.to_string_lossy()],
+        )
+        .unwrap();
+        for (id, (path, sha)) in (1i64..).zip(files) {
+            let stem = Path::new(path).file_stem().unwrap().to_string_lossy();
+            c.execute(
+                "INSERT INTO files(id, path, sha256) VALUES (?1, ?2, ?3)",
+                params![id, path, sha],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO symbols(scip, name, kind, signature, file_id, line, end_line)
+                 VALUES (?1, ?2, 'function', '', ?3, 1, 3)",
+                params![format!("s{id}"), format!("in_{stem}"), id],
+            )
+            .unwrap();
+        }
+    }
+
+    /// A text file one byte over `safe_read_source`'s cap, and its hash: valid UTF-8 with no NUL, so only the size check
+    /// can refuse it.
+    fn oversized(path: &Path) -> String {
+        let text = "a".repeat(MAX_SOURCE_FILE_BYTES as usize + 1);
+        std::fs::write(path, &text).unwrap();
+        footnote_core::hash(text.as_bytes())
+    }
+
+    #[test]
+    fn lookup_counts_a_file_it_may_not_read_as_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let text = "fn ok() {}\n";
+        std::fs::write(repo.join("src/ok.rs"), text).unwrap();
+        // Indexed with its real hash: a plain read finds it current, the guarded one will not read it.
+        let big = oversized(&repo.join("src/big.rs"));
+        let db = dir.path().join("code.db");
+        let ok = footnote_core::hash(text.as_bytes());
+        graph(&db, &repo, &[("src/big.rs", &big), ("src/ok.rs", &ok)]);
+        let stale = |name: &str| lookup(&db, name, 10).unwrap()["stale"].clone();
+        assert_eq!(stale("in_big"), json!(["src/big.rs"]));
+        assert_eq!(stale("in_ok"), json!([]));
+        #[cfg(unix)]
+        {
+            // The same bytes, now through a link to a file outside the project.
+            let outside = dir.path().join("outside.rs");
+            std::fs::write(&outside, text).unwrap();
+            std::fs::remove_file(repo.join("src/ok.rs")).unwrap();
+            std::os::unix::fs::symlink(&outside, repo.join("src/ok.rs")).unwrap();
+            assert_eq!(stale("in_ok"), json!(["src/ok.rs"]));
+        }
+    }
+
+    #[test]
+    fn impact_from_diff_counts_a_file_it_may_not_read_as_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let text = "fn ok() {}\n";
+        std::fs::write(repo.join("src/ok.rs"), text).unwrap();
+        // Outside the project, with the hash a hand-made `../outside.rs` row gives it.
+        std::fs::write(dir.path().join("outside.rs"), text).unwrap();
+        let big = oversized(&repo.join("src/big.rs"));
+        let ok = footnote_core::hash(text.as_bytes());
+        let db = dir.path().join("code.db");
+        let paths = ["src/big.rs", "src/ok.rs", "../outside.rs", "src/gone.rs"];
+        graph(
+            &db,
+            &repo,
+            &[
+                (paths[0], &big),
+                (paths[1], &ok),
+                (paths[2], &ok),
+                (paths[3], &ok),
+            ],
+        );
+        let diff: Vec<DiffFile> = paths
+            .iter()
+            .map(|p| DiffFile {
+                path: (*p).into(),
+                status: DiffStatus::Modified,
+                hunks: vec![DiffHunk {
+                    old_start: 2,
+                    old_count: 1,
+                    new_start: 2,
+                    new_count: 1,
+                }],
+            })
+            .collect();
+        let stale = || {
+            impact_from_diff(&db, Some(&repo), &diff, None, &[], 1, 10).unwrap()["stale"].clone()
+        };
+        // Refused (over the size cap, outside the root) is stale; a missing file is not, as before (its diff says it).
+        assert_eq!(stale(), json!(["../outside.rs", "src/big.rs"]));
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(repo.join("src/ok.rs")).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("outside.rs"), repo.join("src/ok.rs"))
+                .unwrap();
+            assert_eq!(stale(), json!(["../outside.rs", "src/big.rs", "src/ok.rs"]));
+        }
+    }
+
+    #[test]
+    fn impact_from_diff_matches_a_file_it_may_not_read_on_the_new_side() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let big = oversized(&repo.join("src/big.rs"));
+        let db = dir.path().join("code.db");
+        graph(&db, &repo, &[("src/big.rs", &big)]);
+        // 200 lines inserted at the top: nothing on the old side, lines 1-200 on the new one.
+        let diff = [DiffFile {
+            path: "src/big.rs".into(),
+            status: DiffStatus::Modified,
+            hunks: vec![DiffHunk {
+                old_start: 0,
+                old_count: 0,
+                new_start: 1,
+                new_count: 200,
+            }],
+        }];
+        let out = impact_from_diff(&db, Some(&repo), &diff, None, &[], 1, 10).unwrap();
+        // Not vouched for, so stale; but no hash said it changed, so its lines are this tree's (the new side).
+        assert_eq!(out["stale"], json!(["src/big.rs"]), "{out}");
+        assert_eq!(out["changed_symbols"][0]["name"], "in_big", "{out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn map_reads_no_description_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("Cargo.toml"),
+            "[package]\nname = \"x\"\ndescription = \"not this project\"\n",
+        )
+        .unwrap();
+        std::fs::write(outside.join("lib.rs"), "//! Not this project.\n").unwrap();
+        std::os::unix::fs::symlink(outside.join("Cargo.toml"), repo.join("Cargo.toml")).unwrap();
+        std::os::unix::fs::symlink(outside.join("lib.rs"), repo.join("src/lib.rs")).unwrap();
+        std::fs::write(repo.join("src/main.rs"), "//! The entry point.\n").unwrap();
+        let db = dir.path().join("code.db");
+        graph(&db, &repo, &[("src/lib.rs", ""), ("src/main.rs", "")]);
+        let blocks = map(&db, 1, None).unwrap()["blocks"].clone();
+        assert_eq!(blocks[0]["name"], "src", "{blocks}");
+        assert!(blocks[0].get("description").is_none(), "{blocks}");
+        let files = map(&db, 1, Some("src")).unwrap()["blocks"].clone();
+        let doc = |name: &str| {
+            files
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|b| b["name"] == name)
+                .unwrap()["description"]
+                .clone()
+        };
+        assert_eq!(doc("src/main.rs"), "The entry point.", "{files}");
+        assert_eq!(doc("src/lib.rs"), Value::Null, "{files}");
+    }
+
+    #[test]
+    fn read_index_refuses_an_index_over_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let small = dir.path().join("small.scip");
+        std::fs::write(&small, [0u8; 9]).unwrap();
+        let err = read_index(&small, 8).unwrap_err();
+        assert!(format!("{err:#}").contains("limit"), "{err:#}");
+        assert_eq!(read_index(&small, 9).unwrap().len(), 9);
+        // The real 512 MiB limit is tests/code_deep.rs's (a sparse file one byte over it).
+        // Not a regular file, endless: refused before it is opened.
+        #[cfg(unix)]
+        assert!(read_index(Path::new("/dev/zero"), 8).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_index_refuses_a_fifo_without_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("index.scip");
+        if !std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            eprintln!("skipped: mkfifo is not available");
+            return;
+        }
+        // Opening a FIFO nobody writes to blocks: the answer must come without opening it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_index(&path, 8).is_err());
+        });
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(true));
+    }
+
+    #[test]
+    fn span_sizes_stay_exact_on_extreme_scip_ranges() {
+        // Sizes past `i32`: wrapped, the widest span looks the smallest (release) or the sum panics (debug).
+        let items = vec![
+            ("from_minus_one", [-1, 0, i32::MAX, 0]),
+            ("tight", [0, 0, 10, 0]),
+            ("from_min", [i32::MIN, 0, 20, 0]),
+            ("wide_columns", [0, i32::MIN, 10, i32::MAX]),
+        ];
+        let idx = SpanIndex::new(&items);
+        assert_eq!(idx.resolve_ranges(&[[5, 0, 5, 1]]), [Some("tight")]);
+        assert_eq!(idx.resolve_lines(&[5]), [Some("tight")]);
+    }
+
+    #[test]
+    fn write_stores_lines_of_extreme_scip_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("a.rs"), "").unwrap();
+        let sym = "rust-analyzer cargo demo 0.1.0 f().";
+        let at = |roles: i32, col: i32| scip::Occurrence {
+            range: [i32::MAX, col, i32::MAX, col + 1],
+            symbol: sym.into(),
+            roles,
+            ..Default::default()
+        };
+        let mut def = at(scip::DEFINITION, 0);
+        def.enclosing = Some([-1, 0, i32::MAX, i32::MAX]);
+        let doc = scip::Document {
+            path: "a.rs".into(),
+            occurrences: vec![def, at(0, 2), at(scip::GUESS, 4)],
+            // A parser line is 1-based: the line before `i32::MIN` is past `i32` as well.
+            unresolved: vec![scip::Unresolved {
+                line: i32::MIN,
+                name: "missing".into(),
+                candidates: vec![],
+            }],
+            ..Default::default()
+        };
+        let db = dir.path().join("graph.db");
+        write(&db, &repo, &[doc], "compiler", &[true]).unwrap();
+        let c = Connection::open(&db).unwrap();
+        let one = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        let line = i64::from(i32::MAX) + 1;
+        assert_eq!(
+            (
+                one("SELECT line FROM symbols"),
+                one("SELECT end_line FROM symbols")
+            ),
+            (line, line)
+        );
+        assert_eq!(one("SELECT line FROM refs"), line);
+        assert_eq!(one("SELECT line FROM guesses"), line);
+        assert_eq!(one("SELECT line FROM unresolved"), i64::from(i32::MIN));
+        // The reference sits inside the definition's enclosing span, which a wrapped size would not rank.
+        assert_eq!(
+            one("SELECT caller_id FROM refs"),
+            one("SELECT id FROM symbols")
+        );
+    }
+
+    #[test]
+    fn write_hashes_no_file_over_the_read_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::File::create(repo.join("huge.rs"))
+            .unwrap()
+            .set_len(sync::MAX_READ + 1)
+            .unwrap();
+        std::fs::write(repo.join("small.rs"), "fn s() {}\n").unwrap();
+        let docs: Vec<scip::Document> = ["huge.rs", "small.rs"]
+            .iter()
+            .map(|p| scip::Document {
+                path: (*p).into(),
+                ..Default::default()
+            })
+            .collect();
+        let db = dir.path().join("graph.db");
+        write(&db, &repo, &docs, "compiler", &[true, true]).unwrap();
+        let c = Connection::open(&db).unwrap();
+        let sha = |p: &str| {
+            c.query_row("SELECT sha256 FROM files WHERE path = ?1", [p], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap()
+        };
+        // Unknown (`""`, the column's existing convention), never read whole.
+        assert_eq!(sha("huge.rs"), "");
+        assert_eq!(sha("small.rs"), footnote_core::hash(b"fn s() {}\n"));
     }
 }
