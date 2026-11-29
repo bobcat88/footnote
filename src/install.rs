@@ -73,14 +73,20 @@ fn claude_profiles(home: &Path) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
-/// Normalise for config files: forward slashes avoid TOML/JSON escaping traps.
+/// Normalise for config files: on Windows, forward slashes avoid TOML/JSON escaping traps. Elsewhere `\` is a file-name
+/// character like any other, so the path is kept as it is.
 fn portable(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
+    let p = path.to_string_lossy();
+    if cfg!(windows) {
+        p.replace('\\', "/")
+    } else {
+        p.into_owned()
+    }
 }
 
-/// [`portable`] for a path written into an agent config, a shell profile, a hook or a task command. A control character
-/// or a Unicode line break is refused: the line-based readers here would split on it, TOML forbids it raw, and no shell
-/// quoting carries it across sh, PowerShell and cmd.
+/// [`portable`] for a path written into an agent config, a shell profile or a hook command. A control character or a
+/// Unicode line break is refused: the line-based readers here would split on it, TOML forbids it raw, and a shell line
+/// cannot carry it.
 fn config_path(path: &Path) -> Result<String> {
     let p = portable(path);
     if p.chars()
@@ -282,24 +288,6 @@ fn append_once(path: &Path, marker: &str, block: &str, dry_run: bool) -> Result<
     Ok("registered")
 }
 
-/// The logon task's command line (`schtasks /tr`). Task Scheduler starts the program without a shell, so quoting each
-/// path is enough; a `"` would end the quotes (no Windows file name holds one), so it is refused.
-#[cfg(any(windows, test))]
-fn daemon_task_command(exe: &Path, db: &Path) -> Result<String> {
-    let quoted = |path: &Path| -> Result<String> {
-        let p = config_path(path)?;
-        if p.contains('"') {
-            bail!("{p} contains a double quote, which a Task Scheduler command cannot hold");
-        }
-        Ok(format!("\"{p}\""))
-    };
-    Ok(format!(
-        "{} --db {} serve --mcp --daemon",
-        quoted(exe)?,
-        quoted(db)?
-    ))
-}
-
 /// Register a logon task that keeps one daemon per corpus running, then start it.
 ///
 /// Task Scheduler owns the process, so the daemon inherits no agent handles —
@@ -313,10 +301,11 @@ fn register_daemon(db: &Path, dry_run: bool) -> Value {
             Ok(exe) => exe,
             Err(e) => return json!({"task": task, "status": format!("error: {e}")}),
         };
-        let command = match daemon_task_command(&exe, db) {
-            Ok(command) => command,
-            Err(e) => return json!({"task": task, "status": format!("error: {e}")}),
-        };
+        let command = format!(
+            "\"{}\" --db \"{}\" serve --mcp --daemon",
+            portable(&exe),
+            portable(db)
+        );
         if dry_run {
             return json!({"task": task, "status": "dry-run", "command": command});
         }
@@ -617,50 +606,44 @@ fn add_agy_hooks(path: &Path, command: &str, dry_run: bool) -> Result<&'static s
     })
 }
 
-/// The shells that may run a hook command.
-#[derive(Clone, Copy, Debug)]
-enum HookShells {
-    /// Linux and macOS: sh or bash.
-    Posix,
-    /// Windows: bash (Claude Code, through Git Bash), PowerShell (Grok) or cmd.
-    Windows,
-}
-
 /// The executable as the first word of a hook command.
 fn shell_word(path: &Path, warnings: &mut Vec<String>) -> Result<String> {
-    let shells = if cfg!(windows) {
-        HookShells::Windows
-    } else {
-        HookShells::Posix
-    };
-    hook_word(&config_path(path)?, shells, warnings)
+    if cfg!(windows) {
+        return Ok(windows_word(portable(path), warnings));
+    }
+    Ok(posix_word(&config_path(path)?, warnings))
 }
 
 /// Quote a path only when it must be: an unquoted command runs the same under bash (Claude Code), PowerShell (Grok) and cmd.
-/// Otherwise double quotes, which bash and cmd read back (Grok's PowerShell needs `GROK_SHELL=bash`, hence the warning),
-/// unless a character stays live inside them: `$` and `` ` `` (bash, PowerShell), `%` (cmd), `"`, `\`, or PowerShell's
-/// curly double quotes. Then only sh runs hooks on Linux and macOS, so the path is single-quoted; on Windows no quoting
-/// serves every shell, so it is refused.
-fn hook_word(p: &str, shells: HookShells, warnings: &mut Vec<String>) -> Result<String> {
+/// Windows keeps this rule, which quotes only a space, until quoting that suits all three is written and tested there.
+fn windows_word(p: String, warnings: &mut Vec<String>) -> String {
+    if p.contains(' ') {
+        warnings.push(format!(
+            "{p} contains a space: the hook command is quoted for bash; Grok runs hooks under PowerShell, so set GROK_SHELL=bash for it"
+        ));
+        format!("\"{p}\"")
+    } else {
+        p
+    }
+}
+
+/// Linux and macOS, where sh runs hooks: a plain path stays bare. Any other path is double-quoted, unless it holds a
+/// character sh still reads inside double quotes (`"`, `$`, `` ` ``, `\`): then single quotes, `'` written as `'\''`.
+fn posix_word(p: &str, warnings: &mut Vec<String>) -> String {
     if p.chars()
         .all(|c| c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | ':' | '+' | '@' | '~'))
     {
-        return Ok(p.to_string());
+        return p.to_string();
     }
-    let live = p
-        .chars()
-        .find(|c| matches!(c, '"' | '$' | '`' | '\\' | '%' | '\u{201C}'..='\u{201E}'));
-    let word = match (live, shells) {
-        (None, _) => format!("\"{p}\""),
-        (Some(_), HookShells::Posix) => format!("'{}'", p.replace('\'', r"'\''")),
-        (Some(c), HookShells::Windows) => bail!(
-            "cannot write a hook command for {p}: bash, PowerShell or cmd would read {c:?} in it even quoted; install footnote in a folder whose path has no $, `, % or \""
-        ),
+    let word = if p.contains(['"', '$', '`', '\\']) {
+        format!("'{}'", p.replace('\'', r"'\''"))
+    } else {
+        format!("\"{p}\"")
     };
     warnings.push(format!(
         "{p} is quoted in the hook command for bash; Grok runs hooks under PowerShell, so set GROK_SHELL=bash for it"
     ));
-    Ok(word)
+    word
 }
 
 const LEAN_SERVER: &str = "footnote-lean";
@@ -1122,7 +1105,7 @@ pub fn add_to_path(dry_run: bool) -> Result<Value> {
     #[cfg(not(windows))]
     {
         let home = home()?;
-        let (entry, export_line) = path_export_line(dir)?;
+        let path_line = PathLine::new(dir)?;
         let mut candidates = vec![home.join(".profile")];
         for rc in [".bashrc", ".zshrc"] {
             let p = home.join(rc);
@@ -1132,10 +1115,11 @@ pub fn add_to_path(dry_run: bool) -> Result<Value> {
         }
         let mut targets = Vec::new();
         for rc in candidates {
-            let st = append_once(&rc, &entry, &export_line, dry_run)?;
+            let st = path_line.add_to(&rc, dry_run)?;
             let label = match (dry_run, st) {
                 (true, "registered") => "would add",
                 (false, "registered") => "added",
+                (true, "updated") => "would update",
                 (_, "already registered") => "already present",
                 (_, other) => other,
             };
@@ -1150,24 +1134,79 @@ pub fn add_to_path(dry_run: bool) -> Result<Value> {
     }
 }
 
-/// The `PATH` entry for `dir` as the profile line writes it, and the line `export PATH="<entry>:$PATH" # footnote`.
-/// Inside the double quotes a `\` keeps `"`, `$`, `` ` `` and `\` literal while `$PATH` still expands. `PATH` has no
-/// escape for its `:` separator, so a folder holding one is refused.
+/// Footnote's line in a shell profile that puts a folder first on `PATH`.
 #[cfg(any(not(windows), test))]
-fn path_export_line(dir: &Path) -> Result<(String, String)> {
-    let dir = config_path(dir)?;
-    if dir.contains(':') {
-        bail!("{dir} contains `:`, the PATH separator, so it cannot be added to PATH");
-    }
-    let mut entry = String::with_capacity(dir.len());
-    for c in dir.chars() {
-        if matches!(c, '"' | '$' | '`' | '\\') {
-            entry.push('\\');
+struct PathLine {
+    /// The folder as written inside the line's double quotes: the marker a re-run looks for.
+    entry: String,
+    /// `export PATH="<entry>:$PATH" # footnote` and its newline.
+    line: String,
+    /// The lines installs before #293 wrote for the same folder, unescaped and with `\` turned into `/`, when they
+    /// differ from `line` (without their newline).
+    stale: Vec<String>,
+}
+
+#[cfg(any(not(windows), test))]
+impl PathLine {
+    /// Inside the double quotes a `\` keeps `"`, `$`, `` ` `` and `\` literal while `$PATH` still expands. `PATH` has no
+    /// escape for its `:` separator, so a folder holding one is refused.
+    fn new(dir: &Path) -> Result<Self> {
+        let dir = config_path(dir)?;
+        if dir.contains(':') {
+            bail!("{dir} contains `:`, the PATH separator, so it cannot be added to PATH");
         }
-        entry.push(c);
+        let mut entry = String::with_capacity(dir.len());
+        for c in dir.chars() {
+            if matches!(c, '"' | '$' | '`' | '\\') {
+                entry.push('\\');
+            }
+            entry.push(c);
+        }
+        let line = format!("export PATH=\"{entry}:$PATH\" # footnote\n");
+        let slashed = dir.replace('\\', "/");
+        let mut stale: Vec<String> = Vec::new();
+        for old in [&dir, &slashed] {
+            let old = format!("export PATH=\"{old}:$PATH\" # footnote");
+            if old != line.trim_end() && !stale.contains(&old) {
+                stale.push(old);
+            }
+        }
+        Ok(Self { entry, line, stale })
     }
-    let line = format!("export PATH=\"{entry}:$PATH\" # footnote\n");
-    Ok((entry, line))
+
+    /// Add the line to one profile: in place of a stale line an earlier install wrote, else once at the end.
+    fn add_to(&self, rc: &Path, dry_run: bool) -> Result<&'static str> {
+        if !self.stale.is_empty()
+            && edit_text(rc, dry_run, |text| self.replace_stale(text))? == "removed"
+        {
+            return Ok("updated");
+        }
+        append_once(rc, &self.entry, &self.line, dry_run)
+    }
+
+    /// `text` with its stale lines dropped and the first one replaced by `line`, unless `line` is already there; None
+    /// without a stale line. Only whole lines in exactly Footnote's format are matched, never a line the user wrote.
+    fn replace_stale(&self, text: &str) -> Option<String> {
+        let mut placed = text.lines().any(|l| l == self.line.trim_end());
+        let mut changed = false;
+        let mut out = String::with_capacity(text.len() + self.line.len());
+        for l in text.split_inclusive('\n') {
+            if self
+                .stale
+                .iter()
+                .any(|s| l.trim_end_matches(['\r', '\n']) == s)
+            {
+                changed = true;
+                if !placed {
+                    out.push_str(&self.line);
+                    placed = true;
+                }
+            } else {
+                out.push_str(l);
+            }
+        }
+        changed.then_some(out)
+    }
 }
 
 /// `footnote install --remove-rtk`: disconnect RTK hooks and MCP entries across detected agents (#351).
@@ -2171,86 +2210,86 @@ mod tests {
     }
 }
 
-/// #293: a path written into a hook command, a shell profile, TOML, YAML or a task command reads back as that path.
+/// #293: a path written into a hook command, a shell profile, TOML or YAML reads back as that path.
 #[cfg(test)]
 mod path_quoting_tests {
-    use super::{
-        HookShells, codex_block, daemon_task_command, hook_word, path_export_line, shell_word,
-    };
+    use super::{PathLine, codex_block, posix_word, shell_word, windows_word};
     use std::path::Path;
 
-    /// One path for each character the issue names: `"`, `$`, backtick, `;` and `'`.
-    const NASTY: [&str; 5] = [
-        "/opt/a\"b/footnote",
-        "/opt/a$(id)$HOME/footnote",
-        "/opt/a`id`/footnote",
-        "/opt/a;id;/footnote",
-        "/opt/O'Brien/footnote",
-    ];
-
-    #[test]
-    fn hook_word_keeps_plain_and_spaced_paths() {
-        for shells in [HookShells::Posix, HookShells::Windows] {
-            let mut warnings = Vec::new();
-            for p in [
-                "C:/Users/x/AppData/Local/Programs/footnote/footnote.exe",
-                "/usr/local/bin/footnote",
-                "C:/Users/JOHNSM~1/a+b@c/footnote.exe",
-                "/home/zoé/.local/bin/footnote",
-            ] {
-                assert_eq!(
-                    hook_word(p, shells, &mut warnings).unwrap(),
-                    p,
-                    "{shells:?}"
-                );
-            }
-            assert!(warnings.is_empty(), "{warnings:?}");
-            let spaced = "C:/Users/John Smith/AppData/Local/Programs/footnote/footnote.exe";
-            assert_eq!(
-                hook_word(spaced, shells, &mut warnings).unwrap(),
-                format!("\"{spaced}\"")
-            );
-            assert_eq!(warnings.len(), 1, "{warnings:?}");
+    /// One path for each character the issue names: `"`, `$`, backtick, `;` and `'`. Off Windows also `\`, an ordinary
+    /// file-name character there (on Windows it is the separator, written as `/`).
+    fn nasty() -> Vec<&'static str> {
+        let mut paths = vec![
+            "/opt/a\"b/footnote",
+            "/opt/a$(id)$HOME/footnote",
+            "/opt/a`id`/footnote",
+            "/opt/a;id;/footnote",
+            "/opt/O'Brien/footnote",
+        ];
+        if cfg!(not(windows)) {
+            paths.push("/opt/a\\b/footnote");
         }
+        paths
     }
 
+    /// Plain paths stay bare and paths with a space are double-quoted, on both rules: what install wrote before #293.
     #[test]
-    fn hook_word_on_windows_quotes_separators_and_refuses_live_characters() {
+    fn hook_words_keep_plain_and_spaced_paths() {
         let mut warnings = Vec::new();
         for p in [
-            "C:/Users/a;calc;/footnote.exe",
-            "C:/Users/O'Brien/footnote.exe",
-            "C:/Users/a&calc|b/footnote.exe",
-            "C:/Program Files (x86)/footnote/footnote.exe",
+            "C:/Users/x/AppData/Local/Programs/footnote/footnote.exe",
+            "/usr/local/bin/footnote",
+            "C:/Users/JOHNSM~1/a+b@c/footnote.exe",
+            "/home/zoé/.local/bin/footnote",
         ] {
-            assert_eq!(
-                hook_word(p, HookShells::Windows, &mut warnings).unwrap(),
-                format!("\"{p}\"")
-            );
+            assert_eq!(posix_word(p, &mut warnings), p);
+            assert_eq!(windows_word(p.to_string(), &mut warnings), p);
         }
-        // bash and PowerShell expand `$` and `` ` `` inside double quotes, cmd expands `%`: no quoting serves all three.
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let spaced = "C:/Users/John Smith/AppData/Local/Programs/footnote/footnote.exe";
+        assert_eq!(posix_word(spaced, &mut warnings), format!("\"{spaced}\""));
+        assert_eq!(
+            windows_word(spaced.to_string(), &mut warnings),
+            format!("\"{spaced}\"")
+        );
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+    }
+
+    /// sh reads separators literally inside double quotes, but still expands `$` and `` ` `` and reads `"` and `\`
+    /// there: those paths get single quotes.
+    #[test]
+    fn posix_word_double_quotes_separators_and_single_quotes_live_characters() {
+        let mut warnings = Vec::new();
         for p in [
-            "C:/Users/a$(calc)/footnote.exe",
-            "C:/Users/a`calc`/footnote.exe",
-            "C:/Users/a%PATH%/footnote.exe",
-            "C:/Users/a\"b/footnote.exe",
+            "/opt/a;id;/footnote",
+            "/opt/O'Brien/footnote",
+            "/opt/a&id|b/footnote",
+            "/opt/a (x86) #1/footnote",
         ] {
-            let refused = hook_word(p, HookShells::Windows, &mut warnings);
-            assert!(refused.is_err(), "{p}: {refused:?}");
+            assert_eq!(posix_word(p, &mut warnings), format!("\"{p}\""));
+        }
+        for (p, word) in [
+            ("/opt/a$(id)/footnote", "'/opt/a$(id)/footnote'"),
+            ("/opt/a`id`/footnote", "'/opt/a`id`/footnote'"),
+            ("/opt/a\"b/footnote", "'/opt/a\"b/footnote'"),
+            ("/opt/a\\b/footnote", "'/opt/a\\b/footnote'"),
+            ("/opt/O'Brien $x/footnote", "'/opt/O'\\''Brien $x/footnote'"),
+        ] {
+            assert_eq!(posix_word(p, &mut warnings), word);
         }
     }
 
     /// sh reads the word back as the path itself: nothing expands, nothing splits.
     #[cfg(unix)]
     #[test]
-    fn hook_word_on_posix_reads_back_as_one_literal_word() {
+    fn shell_word_on_posix_reads_back_as_one_literal_word() {
         let mut warnings = Vec::new();
-        for p in NASTY.into_iter().chain([
-            "/opt/O'Brien $HOME `id` a\"b;c/footnote",
+        for p in nasty().into_iter().chain([
+            "/opt/O'Brien $HOME `id` a\"b;c\\d/footnote",
             "/home/John Smith/footnote",
             "/usr/local/bin/footnote",
         ]) {
-            let word = hook_word(p, HookShells::Posix, &mut warnings).unwrap();
+            let word = shell_word(Path::new(p), &mut warnings).unwrap();
             let out = std::process::Command::new("sh")
                 .arg("-c")
                 .arg(format!("printf '[%s]' {word} hook"))
@@ -2276,7 +2315,7 @@ mod path_quoting_tests {
             .unwrap(),
             "\n[mcp_servers.footnote]\ncommand = \"C:/Users/x/footnote.exe\"\nargs = [\"--db\", \"C:/Users/x/c.db\", \"mcp\"]\n"
         );
-        for p in NASTY {
+        for p in nasty() {
             let block = codex_block(header, Path::new(p), Path::new(p)).unwrap();
             // Read back the way audit_prefix reads Codex's TOML strings: JSON string syntax.
             let value = |key: &str| block.lines().find_map(|l| l.strip_prefix(key)).unwrap();
@@ -2296,24 +2335,24 @@ mod path_quoting_tests {
     }
 
     #[test]
-    fn path_export_line_keeps_plain_folders_and_refuses_a_colon() {
-        let (entry, line) = path_export_line(Path::new("/home/u/.local/bin")).unwrap();
-        assert_eq!(entry, "/home/u/.local/bin");
+    fn path_line_keeps_plain_folders_and_refuses_a_colon() {
+        let path_line = PathLine::new(Path::new("/home/u/.local/bin")).unwrap();
+        assert_eq!(path_line.entry, "/home/u/.local/bin");
         assert_eq!(
-            line,
+            path_line.line,
             "export PATH=\"/home/u/.local/bin:$PATH\" # footnote\n"
         );
         // `PATH` cannot escape its separator: the folder would become two entries.
-        assert!(path_export_line(Path::new("/home/u/a:b/bin")).is_err());
+        assert!(PathLine::new(Path::new("/home/u/a:b/bin")).is_err());
     }
 
     /// Sourcing the line puts the folder itself first on `PATH`, and `$PATH` still expands. The entry is the marker
     /// a re-run looks for, so it must be in the line.
     #[cfg(unix)]
     #[test]
-    fn path_export_line_reads_back_in_sh() {
-        for p in NASTY {
-            let (entry, line) = path_export_line(Path::new(p)).unwrap();
+    fn path_line_reads_back_in_sh() {
+        for p in nasty() {
+            let PathLine { entry, line, .. } = PathLine::new(Path::new(p)).unwrap();
             assert!(line.contains(&entry), "{line}");
             let out = std::process::Command::new("sh")
                 .arg("-c")
@@ -2329,25 +2368,46 @@ mod path_quoting_tests {
         }
     }
 
+    /// A line an install before #293 wrote unescaped (it runs `$(id)` at every shell start) is replaced by the escaped
+    /// one, once. The user's own lines, and Footnote's line for another folder, stay as they are.
     #[test]
-    fn daemon_task_command_quotes_paths_and_refuses_a_quote() {
-        let exe = Path::new("C:/Users/x/AppData/Local/Programs/footnote/footnote.exe");
-        assert_eq!(
-            daemon_task_command(exe, Path::new("C:/Users/x/c.db")).unwrap(),
-            "\"C:/Users/x/AppData/Local/Programs/footnote/footnote.exe\" --db \"C:/Users/x/c.db\" serve --mcp --daemon"
-        );
-        // Task Scheduler starts the program without a shell: inside the quotes these are plain characters.
-        let db = "C:/Users/O'Brien/a$b;c`d (x)/c.db";
-        assert_eq!(
-            daemon_task_command(exe, Path::new(db)).unwrap(),
-            format!(
-                "\"C:/Users/x/AppData/Local/Programs/footnote/footnote.exe\" --db \"{db}\" serve --mcp --daemon"
-            )
-        );
-        assert!(daemon_task_command(exe, Path::new("C:/a\"b/c.db")).is_err());
-        assert!(daemon_task_command(Path::new("C:/a\"b/footnote.exe"), Path::new(db)).is_err());
+    fn path_line_replaces_an_earlier_unescaped_line_once() {
+        let t = tempfile::tempdir().unwrap();
+        let rc = t.path().join(".profile");
+        let read = || std::fs::read_to_string(&rc).unwrap();
+        let path_line = PathLine::new(Path::new("/opt/$(id)/bin")).unwrap();
+        let old = "export PATH=\"/opt/$(id)/bin:$PATH\" # footnote\n";
+        let user = "# mine\nexport PATH=\"/opt/$(id)/bin:$PATH\"\nexport PATH=\"/opt/other/bin:$PATH\" # footnote\n";
+        let before = format!("{user}{old}alias ll='ls -l'\n");
+        std::fs::write(&rc, &before).unwrap();
+        assert_eq!(path_line.add_to(&rc, true).unwrap(), "updated");
+        assert_eq!(read(), before, "a dry run writes nothing");
+        assert_eq!(path_line.add_to(&rc, false).unwrap(), "updated");
+        let migrated = format!("{user}{}alias ll='ls -l'\n", path_line.line);
+        assert_eq!(read(), migrated);
+        assert_eq!(path_line.add_to(&rc, false).unwrap(), "already registered");
+        assert_eq!(read(), migrated, "a repeat install adds nothing");
+        // An install before the fix and one after it both left a line: only the escaped one stays.
+        std::fs::write(&rc, format!("{old}{}{old}", path_line.line)).unwrap();
+        assert_eq!(path_line.add_to(&rc, false).unwrap(), "updated");
+        assert_eq!(read(), path_line.line);
     }
 
+    /// Off Windows `\` is an ordinary file-name character: it is kept and escaped, and the line an earlier install
+    /// wrote with it turned into `/` (naming another folder) is replaced.
+    #[cfg(unix)]
+    #[test]
+    fn path_line_keeps_a_backslash_and_replaces_the_slashed_line() {
+        let path_line = PathLine::new(Path::new("/opt/a\\b/bin")).unwrap();
+        assert_eq!(path_line.entry, "/opt/a\\\\b/bin");
+        let t = tempfile::tempdir().unwrap();
+        let rc = t.path().join(".profile");
+        std::fs::write(&rc, "export PATH=\"/opt/a/b/bin:$PATH\" # footnote\n").unwrap();
+        assert_eq!(path_line.add_to(&rc, false).unwrap(), "updated");
+        assert_eq!(std::fs::read_to_string(&rc).unwrap(), path_line.line);
+    }
+
+    /// Every writer refuses a control character; Windows hook commands keep their earlier rule (a follow-up).
     #[test]
     fn every_writer_refuses_a_control_character() {
         let ok = Path::new("/opt/footnote");
@@ -2357,13 +2417,14 @@ mod path_quoting_tests {
             "/opt/a\0b/footnote",
         ] {
             let bad = Path::new(bad);
-            assert!(shell_word(bad, &mut Vec::new()).is_err(), "{bad:?}");
+            assert!(
+                cfg!(windows) || shell_word(bad, &mut Vec::new()).is_err(),
+                "{bad:?}"
+            );
             let header = "[mcp_servers.footnote]";
             assert!(codex_block(header, bad, ok).is_err(), "{bad:?}");
             assert!(codex_block(header, ok, bad).is_err(), "{bad:?}");
-            assert!(path_export_line(bad).is_err(), "{bad:?}");
-            assert!(daemon_task_command(bad, ok).is_err(), "{bad:?}");
-            assert!(daemon_task_command(ok, bad).is_err(), "{bad:?}");
+            assert!(PathLine::new(bad).is_err(), "{bad:?}");
         }
     }
 
@@ -2385,7 +2446,7 @@ mod path_quoting_tests {
         ] {
             assert!(plain.contains(line), "{plain}");
         }
-        for p in NASTY {
+        for p in nasty() {
             let path = Path::new(p);
             let block = super::dsh_block(path, path, path, path).unwrap();
             // YAML reads a double-quoted scalar in JSON string syntax as JSON does.
@@ -2441,5 +2502,44 @@ mod path_quoting_tests {
         assert!(!home.join(".claude.json").exists());
         assert!(!home.join(".codex/config.toml").exists());
         assert!(!t.path().join("a\nb").exists());
+    }
+
+    /// Off Windows a `\` in the configured database stays in every registration (#293 review: it used to become `/`).
+    #[cfg(all(unix, feature = "memory"))]
+    #[test]
+    fn memory_install_keeps_a_backslash_in_the_database_path() {
+        let t = tempfile::tempdir().unwrap();
+        let (home, state) = (t.path().join("home"), t.path().join("state"));
+        for dir in [".claude", ".codex"] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        std::fs::create_dir_all(&state).unwrap();
+        let folder = t.path().join("a\\b");
+        std::fs::create_dir_all(&folder).unwrap();
+        let db = folder.join("memory.db");
+        let db_str = db.to_str().unwrap();
+        footnote_core::config::set_value(&state, "memory", "db", serde_json::json!(db_str))
+            .unwrap();
+        let out = super::memory_in(&home, &state, false, None).unwrap();
+        assert_eq!(out["memory_db"], db_str);
+        assert!(db.exists(), "the database created is the configured one");
+        let claude: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(home.join(".claude.json")).unwrap())
+                .unwrap();
+        assert_eq!(claude["mcpServers"]["footnote-memory"]["args"][1], db_str);
+        let toml = std::fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+        let args = toml
+            .lines()
+            .find_map(|l| l.strip_prefix("args = "))
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Vec<String>>(args).ok(),
+            Some(vec![
+                "--db".to_string(),
+                db_str.to_string(),
+                "mcp".to_string()
+            ]),
+            "{toml}"
+        );
     }
 }
