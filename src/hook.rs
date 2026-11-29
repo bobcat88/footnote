@@ -4377,7 +4377,12 @@ pub(crate) fn spawn_background(command: &mut Command) -> Result<()> {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    command.spawn()?;
+    let mut child = command.spawn()?;
+    // A long-lived caller (the MCP server) would keep each finished child as a zombie: a thread reaps it. When the caller
+    // exits first, the child is re-parented to init, which reaps it.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
     Ok(())
 }
 

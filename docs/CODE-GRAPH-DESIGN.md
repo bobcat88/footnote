@@ -682,9 +682,20 @@ changed (`stale`), and nothing else. The design in section 5 asked for CodeGraph
    (constants, enum variants, fields) is carried over, moved by the line shift of the nearest definition both sides know,
    and dropped when its name is no longer on that line. A compiler definition that the edit removed makes the unchanged files
    that use it re-parsed too, so no link points at a symbol that is gone.
-3. **Fallback.** More than a quarter of the files (and at least 50) to re-read, or a graph from before change tracking, runs
-   a full parser build instead (`LARGE_SHARE`, `LARGE_MIN`); a sync that does not end leaves the old graph in place. A
+3. **Full builds, never inside a query.** A parser graph never needs one: any change set is patched (it re-reads only what
+   changed). A compiler graph whose patch would re-parse more than a quarter of the files (and at least 50: `LARGE_SHARE`,
+   `LARGE_MIN`), or a graph from before change tracking, needs a full build of its own kind: the precise pass again for a
+   compiler graph, the parser for a parser graph. A query never runs it (that can take minutes): `try_sync` answers
+   `NEEDS_FULL`, the query starts the detached `code-sync` and answers from the graph it has, saying it is out of date. A
+   compiler build whose parser pass failed leaves an untracked graph; syncs then back off for an hour (`PARSER_RETRY_SECS`)
+   instead of rebuilding after every edit, and answers say why. A sync that does not end leaves the old graph in place. A
    changed input (manifest, `tsconfig.json`, ignore file) is read again and every link re-resolved, like any sync.
+   - The stored compiler documents carry their own version (`COMPILER_VERSION`), apart from the parser facts' (which change
+     with every release): a new release re-reads the facts once but keeps compiler rows. A compiler file whose document is
+     missing anyway counts all its old definitions as gone, so the files that use them are re-parsed.
+   - The facts store is a cache: one that is corrupt, foreign or of an older shape is deleted and made again.
+   - Files are read only when they are regular files reached through no link (a link to `/dev/zero` or a FIFO reads as
+     deleted) and at most 16 MiB. Temporary files of a killed build older than an hour are swept by the next build or sync.
 4. **Agent edits.** The PostToolUse hook, for edit tools on a tracked source file and for shell commands, starts one detached
    `footnote code-sync --queued`; a sync already waiting for the same graph makes it return at once. A one-file sync costs
    0.4 s on Footnote and 1.4 s on nest, above the 150 ms a hook may take, so the agent never waits for it.
@@ -692,7 +703,9 @@ changed (`stale`), and nothing else. The design in section 5 asked for CodeGraph
    answer, the graph's stored size and modification time of every file (and of every folder, for new files) are compared with
    the disk, with a content hash only where they moved or are within three seconds of the stamp (git's "racy" rule). Up to 32
    changed files are synced inside the query; more go to a background sync; a running sync is waited for up to two seconds. A
-   clean check is reused for 1.5 s in a process and 5 s across processes (`<graph>.fresh`), and the edit hook drops it. This
+   new file counts only when a build would list it (`git ls-files -co --exclude-standard`, or the `.gitignore` files outside
+   git), so generated files never show as added. A clean check is reused for 1.5 s in a process and 5 s across processes
+   (`<graph>.fresh`); the edit hook deletes that file, which also ends every process's cached answer. This
    also catches edits made while Footnote was not running. `FOOTNOTE_CODE_AUTOSYNC=0` turns layers 4 and 5 off.
 6. **Out-of-date answers (#415).** Every answer's `graph` block carries `indexed_at`, and, while anything is still not
    synced (failed, skipped, in progress), `out_of_date` with the counts of edited, added and missing files, up to five paths

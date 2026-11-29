@@ -2752,10 +2752,15 @@ pub(crate) fn spawn_code_sync(root: &Path) -> Result<()> {
     #[cfg(not(feature = "memory"))]
     {
         use std::process::Stdio;
-        cmd.stdin(Stdio::null())
+        let mut child = cmd
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
+        // Reaped when it ends, so a long-lived MCP server keeps no zombies.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
     }
     Ok(())
 }
