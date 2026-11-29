@@ -39,7 +39,7 @@ FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f0
 
 LABEL org.opencontainers.image.title="Footnote" \
       org.opencontainers.image.description="Local, read-only memory, document retrieval, code graph, and token-lean tooling for AI coding agents" \
-      org.opencontainers.image.source="https://github.com/bobcat88/footnote" \
+      org.opencontainers.image.source="https://gitlab.com/johanproust/footnote" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 # Runtime dependencies: TLS roots and OpenSSL for `models install` / `docs add`; git for repository scope detection
