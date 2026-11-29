@@ -1191,6 +1191,15 @@ impl Old {
         read().unwrap_or_default()
     }
 
+    /// Whether the parser read `path` at the last build or sync: it stamped every file it read (and the inputs, which have
+    /// no document).
+    fn parser_read(&self, path: &str) -> Result<bool> {
+        let graph = self.graph.borrow();
+        let c = graph.as_ref().context("the old graph is closed")?;
+        Ok(c.prepare_cached("SELECT 1 FROM stamps WHERE path = ?1")?
+            .exists([path])?)
+    }
+
     /// Let go of the old graph before it is replaced.
     fn close(&self) {
         self.graph.borrow_mut().take();
@@ -1359,11 +1368,14 @@ fn sync_locked(root: &Path, db: &Path, inline: bool) -> Result<Value> {
     // Inside a query the store must answer at once: a sync that waits for it is the background's job.
     let mut store = Store::open_with(db, false, if inline { INLINE_BUSY } else { STORE_BUSY })?;
     if inline {
-        let unstored = old
-            .docs
-            .iter()
-            .filter(|(p, _, sha, _)| !store.has_facts(p, sha))
-            .count();
+        // Only a file the parser read at the last build or sync can need parsing now. A compiler document of a file it
+        // never reads (over 1 MiB, past its file cap, another language) never gets facts, and costs nothing (#424).
+        let mut unstored = 0;
+        for (p, _, sha, _) in &old.docs {
+            if !store.has_facts(p, sha) && old.parser_read(p)? {
+                unstored += 1;
+            }
+        }
         if unstored > INLINE_PARSE_MAX {
             return Ok(needs_full(
                 "the parser facts of most files are not stored yet",

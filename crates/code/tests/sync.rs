@@ -1000,6 +1000,44 @@ fn a_facts_reset_goes_to_the_background() {
     assert_parity(&p, "facts reset, background sync");
 }
 
+/// #424 item 4: a compiler graph also documents files the parser never reads (over 1 MiB, or in a language it does not
+/// read). They never get stored parser facts, and do not count toward the files a query may parse: an edit still syncs
+/// inline.
+#[test]
+fn files_the_parser_never_reads_do_not_send_a_sync_to_the_background() {
+    let big = "x = 1\n".repeat((1 << 20) / 6 + 1);
+    let mut skipped: Vec<(String, String)> = (0..3)
+        .map(|i| (format!("big{i}.py"), big.clone()))
+        .collect();
+    skipped.extend((0..30).map(|i| {
+        (
+            format!("native/f{i}.c"),
+            format!("int f{i}(void) {{ return {i}; }}\n"),
+        )
+    }));
+    let mut files: Vec<(&str, &str)> = PY.files.to_vec();
+    files.extend(skipped.iter().map(|(a, b)| (a.as_str(), b.as_str())));
+    let p = project(&files);
+    // What a compiler indexer adds to the graph: a document for each of them.
+    {
+        let c = Connection::open(&p.db).unwrap();
+        let first: i64 = c
+            .query_row("SELECT count(*) FROM docs", [], |r| r.get(0))
+            .unwrap();
+        for (ord, (path, _)) in (first..).zip(&skipped) {
+            c.execute(
+                "INSERT INTO docs VALUES(?1, ?2, 'compiler', 'sha', '')",
+                rusqlite::params![path, ord],
+            )
+            .unwrap();
+        }
+    }
+    edit(&p.root, PY.app, PY.add_call.0, PY.add_call.1);
+    let v = footnote_code::try_sync(&p.root, &p.db).unwrap().unwrap();
+    assert_eq!(v["sync"], "incremental", "{v}");
+    assert_eq!(callers(&p.db, "spare"), vec!["main_entry"]);
+}
+
 /// #420 item 2: outside git, a new file left out only by a `.ignore` file, or by an ignore file above the project, is not
 /// "added" (the build's walker never lists it); a real new file still is.
 #[test]
