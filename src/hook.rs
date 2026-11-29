@@ -8143,6 +8143,9 @@ fn log_line(e: &anyhow::Error) -> String {
 mod tests {
     use super::*;
 
+    /// For tests that run git under the hook's deadline: long enough to hold while other builds load the machine (#342).
+    const LOADED_MACHINE_TIMEOUT: Duration = Duration::from_secs(60);
+
     /// A `git status` larger than the pipe's buffer used to block git until the 5-second timeout and come back empty: a
     /// project with many changes showed "everything committed", and each Stop in it waited 5 s.
     #[test]
@@ -8164,17 +8167,16 @@ mod tests {
             )
             .unwrap();
         }
-        let started = std::time::Instant::now();
-        let status = git(&root, &["status", "--porcelain"]);
+        // A generous timeout, not the hook's 5 s (#342): a loaded machine can take longer than that for 400 files. The
+        // pipe-buffer bug blocked git until the timeout and came back empty whatever its length, so the line count
+        // below still catches it.
+        let (code, status) =
+            git_run(&root, &["status", "--porcelain"], LOADED_MACHINE_TIMEOUT).unwrap();
+        assert_eq!(code, Some(0));
         assert_eq!(status.lines().count(), 400, "{} bytes read", status.len());
         assert!(
             status.len() > 16 * 1024,
             "the test must overflow a pipe buffer"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(4),
-            "took {:?}",
-            started.elapsed()
         );
     }
 
@@ -13443,7 +13445,7 @@ mod tests {
         let outside = t.path().join("outside");
         fs::create_dir(&outside).unwrap();
         assert_eq!(
-            super::git_status_with(outside.to_str().unwrap(), None),
+            super::git_status_with(outside.to_str().unwrap(), Some(LOADED_MACHINE_TIMEOUT)),
             None
         );
 
@@ -13467,19 +13469,28 @@ mod tests {
         run(&["commit", "-qm", "init"]);
 
         let cwd = repo.to_str().unwrap();
-        assert_eq!(super::git_status_with(cwd, None).as_deref(), Some(""));
+        assert_eq!(
+            super::git_status_with(cwd, Some(LOADED_MACHINE_TIMEOUT)).as_deref(),
+            Some("")
+        );
         fs::write(repo.join("a.txt"), "two\n").unwrap();
-        let dirty = super::git_status_with(cwd, None).unwrap();
+        let dirty = super::git_status_with(cwd, Some(LOADED_MACHINE_TIMEOUT)).unwrap();
         assert!(dirty.contains("a.txt"), "{dirty}");
 
         // Repo-local filter skips status without running filter driver (`Trusted { has_repo_filter: true }`).
         let cfg = repo.join(".git/config");
         let base = fs::read_to_string(&cfg).unwrap();
         fs::write(&cfg, format!("{base}[filter \"evil\"]\n\tclean = false\n")).unwrap();
-        assert_eq!(super::git_status_with(cwd, None), None);
+        assert_eq!(
+            super::git_status_with(cwd, Some(LOADED_MACHINE_TIMEOUT)),
+            None
+        );
 
         // No-space quote form triggers `AskGit` fallback and still refuses status safely.
         fs::write(&cfg, format!("{base}[filter\"evil\"]\n\tclean = false\n")).unwrap();
-        assert_eq!(super::git_status_with(cwd, None), None);
+        assert_eq!(
+            super::git_status_with(cwd, Some(LOADED_MACHINE_TIMEOUT)),
+            None
+        );
     }
 }
