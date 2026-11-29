@@ -92,7 +92,7 @@ So **99% of the disk is a cached LSP layer, and three quarters of the graph desc
 1. A tree-sitter pass in-process (Rust crates, parallel per file), with repowise-style origins and fixed confidences, declining below a threshold. Usable within seconds.
 2. A precise pass in the background when the toolchain is present: import SCIP indexes from `rust-analyzer scip`, `scip-typescript` and `scip-python` as edges with origin `compiler`, replacing guesses on the same call sites. This gets compiler precision without Serena's per-query language-server latency and without persisting a language-server surface (the incumbent's 3.4 GB).
 
-**Freshness: copy CodeGraph's three layers onto Footnote's existing daemon.** Debounced OS watcher, per-file stale banner in answers, content-hash reconcile on connect (Footnote already hashes sources with `sha2`). Build every rebuild into a temporary file in the same folder and rename it into place; sweep orphans at start-up. Prove parity with PipesHub's seven-change protocol in CI.
+**Freshness: copy CodeGraph's three layers onto Footnote's existing daemon.** Debounced OS watcher, per-file stale banner in answers, content-hash reconcile on connect (Footnote already hashes sources with `sha2`). Build every rebuild into a temporary file in the same folder and rename it into place; sweep orphans at start-up. Prove parity with PipesHub's seven-change protocol in CI. As built (no watcher, an edit hook and a query-time reconcile instead): section 15.
 
 **Storage: the stack Footnote already has.** One SQLite file per project (`rusqlite`), symbol names in the existing Tantivy index, no graph database server. Short write transactions so WAL files stay small.
 
@@ -184,6 +184,7 @@ Built first: the part every later stage needs, and the answer key for the hands-
   holds them (the caller) and `origin = compiler`. Local variables and references to code outside the project are left out.
 - `footnote code <name> [--root]`: each definition with that name, its signature and lines, its callers (with call lines),
   its callees in the project, and `stale`: files of the answer changed since indexing (the agent should read them directly).
+  Since #415 the `graph` block also says when the graph was built and, while it is out of date, how (section 15).
 - Opt-in build feature `code`, not released; CLI only, no MCP tool yet (design: at most two, `footnote_code` and
   `footnote_impact`).
 
@@ -373,7 +374,7 @@ into a throwaway environment and run on scratch copies only.
 | `get_code_snippet` | `footnote_code name` with `body` (#260) | yes |
 | `get_file_outline` | `footnote_code outline` (#260) | yes |
 | `get_architecture` | `footnote code-map` (blocks, links, outside packages) and the launcher's map | yes |
-| `detect_changes` / `index_status` | `stale` in every answer; `code-index` rebuild | yes |
+| `detect_changes` / `index_status` | `stale` and `graph.out_of_date` in every answer; automatic sync, `code-sync`, `code-index` rebuild | yes |
 | `search_code` (text search) | none; agents' own Grep does it | no need |
 | `query_graph` (Cypher) | none | not used by agents here |
 | `manage_adr` | Footnote Memory (decisions as memories, anchored to code) | different, covered |
@@ -662,3 +663,57 @@ Impact of editing lonely (src/lib.rs): no callers, no tests reach it: radius low
   200-caller cap): added p50 3.0 ms, p95 4.5 ms, max 4.6 ms. Lines are counted from the previous match, so a `replace_all`
   stays linear in the file size; the line diff is a Myers diff bounded at 256 edit steps, past which the whole differing
   middle counts as changed.
+
+## 15. Staying current without a re-index (29 November 2026, #416, #415)
+
+Before this change a graph was only as fresh as the last `footnote code-index`: answers flagged files of the answer that had
+changed (`stale`), and nothing else. The design in section 5 asked for CodeGraph's three layers. Built:
+
+1. **Incremental sync** (`footnote_code::sync`, `crates/code/src/sync.rs`, CLI `footnote code-sync`). The parser's per-file
+   facts (definitions, calls, imports, fields) are kept in a store beside the graph (`<graph>.facts`, SQLite, keyed by path,
+   SHA-256 and the closure-macro set). A sync re-reads only the files whose content changed, rebuilds the links of the whole
+   project from the stored facts with the same resolver a fresh build uses, and writes the graph to a temporary file that is
+   renamed into place, so a reader never sees half a graph. Re-resolving every link from facts is what makes renames, deletes,
+   moves and added files exact: a call in an untouched file that now finds (or loses) its target is linked again with no
+   dependency tracking to get wrong. Builds and syncs of one graph are serialised by `<graph>.lock`.
+2. **Compiler graphs.** Unchanged compiler-indexed files keep their compiler rows. An edited file is re-parsed and graded as
+   parser rows (`resolved`), recorded in the graph (`docs` table: `compiler`, `parser`, `reparsed`) until the next precise
+   build; answers carry `reparsed`, `reparsed_files` and `precise_at`. What only the compiler defines in an edited file
+   (constants, enum variants, fields) is carried over, moved by the line shift of the nearest definition both sides know,
+   and dropped when its name is no longer on that line. A compiler definition that the edit removed makes the unchanged files
+   that use it re-parsed too, so no link points at a symbol that is gone.
+3. **Fallback.** More than a quarter of the files (and at least 50) to re-read, or a graph from before change tracking, runs
+   a full parser build instead (`LARGE_SHARE`, `LARGE_MIN`); a sync that does not end leaves the old graph in place. A
+   changed input (manifest, `tsconfig.json`, ignore file) is read again and every link re-resolved, like any sync.
+4. **Agent edits.** The PostToolUse hook, for edit tools on a tracked source file and for shell commands, starts one detached
+   `footnote code-sync --queued`; a sync already waiting for the same graph makes it return at once. A one-file sync costs
+   0.4 s on Footnote and 1.4 s on nest, above the 150 ms a hook may take, so the agent never waits for it.
+5. **Query-time reconcile.** Before `footnote code`, `code-impact`, `code-map`, `code-unresolved` and the MCP code tool
+   answer, the graph's stored size and modification time of every file (and of every folder, for new files) are compared with
+   the disk, with a content hash only where they moved or are within three seconds of the stamp (git's "racy" rule). Up to 32
+   changed files are synced inside the query; more go to a background sync; a running sync is waited for up to two seconds. A
+   clean check is reused for 1.5 s in a process and 5 s across processes (`<graph>.fresh`), and the edit hook drops it. This
+   also catches edits made while Footnote was not running. `FOOTNOTE_CODE_AUTOSYNC=0` turns layers 4 and 5 off.
+6. **Out-of-date answers (#415).** Every answer's `graph` block carries `indexed_at`, and, while anything is still not
+   synced (failed, skipped, in progress), `out_of_date` with the counts of edited, added and missing files, up to five paths
+   of each, `updating`, and a note telling the agent to read those files directly. The per-answer `stale` list is unchanged.
+
+Deviation from section 5: no OS file watcher. The hook covers agent edits within two seconds, and the reconcile covers every
+other edit at the next query for about 9 ms; a watcher would add a dependency and a resident process per project for no
+answer that these two miss. It stays a possible follow-up for editors that query the graph without going through Footnote.
+
+Parity (the seven-change protocol, `crates/code/tests/sync.rs`, Rust, TypeScript and Python fixtures): after a body edit
+that adds a call, a signature change, a rename across files, a deleted file, an added file, a moved file and edits made while
+Footnote was stopped, the synced graph equals a fresh parser build row for row (files, symbols, links, guesses, unresolved
+calls, outside packages; 0 missing, 0 extra). The same holds on Footnote itself (240 files) and on nest (2,388 files) after
+one-file edits and after one combined rename, add, delete and move.
+
+Measured on Windows 11, release build, warm cache:
+
+| | Footnote (240 files) | nest (2,388 files) |
+|---|---|---|
+| Full parser build | 2.6–3.5 s | 4.3–4.5 s |
+| One-file sync, parser graph | 0.36–0.54 s | 1.39–1.62 s |
+| One-file sync, compiler graph | 0.39–0.44 s | n/a |
+| Freshness check (no change) | 2.6 ms | 8.9 ms |
+| `footnote code` end to end, unchanged project | | 12.7 → 13.2 ms median (+3.6%) |

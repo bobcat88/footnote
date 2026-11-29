@@ -93,10 +93,10 @@ const DEFAULT_MAX_FILES: usize = 250_000;
 #[cfg(feature = "library")]
 const DEFAULT_MAX_MIB: u64 = 4096;
 #[cfg(all(feature = "encryption", windows))]
-const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, jobs, personal\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory-tag, memory-rescope, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-map, code-io, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep\n  Lean & Usage:         run, output, gain, usage\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
+const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, jobs, personal\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory-tag, memory-rescope, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-sync, code-map, code-io, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep\n  Lean & Usage:         run, output, gain, usage\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
 
 #[cfg(not(all(feature = "encryption", windows)))]
-const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, jobs\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory-tag, memory-rescope, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-map, code-io, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep\n  Lean & Usage:         run, output, gain, usage\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
+const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, jobs\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory-tag, memory-rescope, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-sync, code-map, code-io, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep\n  Lean & Usage:         run, output, gain, usage\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
 
 #[derive(Parser)]
 #[command(
@@ -688,6 +688,19 @@ enum Action {
         /// With --deep: only report what is missing, never ask or install (the default when there is no terminal).
         #[arg(long, requires = "deep")]
         no_install: bool,
+    },
+    /// Bring the code graph up to date with the files on disk.
+    ///
+    /// Footnote Code: read again the files changed, added, moved or deleted since the graph was built and update the graph, without a full `code-index`. Hooks and queries do this on their own (set FOOTNOTE_CODE_AUTOSYNC=0 to turn that off); run it to force an update. In a compiler graph, re-parsed files are graded `resolved` until the next `code-index`.
+    #[cfg(feature = "code")]
+    #[command(display_order = 70)]
+    CodeSync {
+        /// Project folder indexed with `code-index`.
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Return at once when another sync already waits for this graph (what hooks run).
+        #[arg(long)]
+        queued: bool,
     },
     /// Show the architecture map of blocks, symbol counts, and dependencies.
     ///
@@ -1470,6 +1483,16 @@ fn execute(cli: Cli) -> Result<Value> {
             return Ok(out);
         }
         #[cfg(feature = "code")]
+        Action::CodeSync { root, queued } => {
+            let (abs, db) = (canonical(root)?, code_db(root)?);
+            if *queued {
+                return Ok(footnote_code::sync::sync_queued(&abs, &db)?.unwrap_or_else(
+                    || serde_json::json!({"sync": "queued behind a running sync"}),
+                ));
+            }
+            return footnote_code::sync(&abs, &db);
+        }
+        #[cfg(feature = "code")]
         Action::CodeMap {
             root,
             depth,
@@ -1488,7 +1511,8 @@ fn execute(cli: Cli) -> Result<Value> {
                     },
                 );
             }
-            let mut map = footnote_code::map(&code_db(root)?, (*depth).max(1), block.as_deref())?;
+            let mut map =
+                footnote_code::map(&code_db_fresh(root)?, (*depth).max(1), block.as_deref())?;
             crate::find::add_block_memories(&mut map);
             return Ok(map);
         }
@@ -1540,7 +1564,7 @@ fn execute(cli: Cli) -> Result<Value> {
             target,
             root,
             limit,
-        } => return footnote_code::unresolved(&code_db(root)?, target, *limit),
+        } => return footnote_code::unresolved(&code_db_fresh(root)?, target, *limit),
         #[cfg(feature = "code")]
         Action::Code {
             name,
@@ -2356,6 +2380,7 @@ fn execute(cli: Cli) -> Result<Value> {
         }
         #[cfg(feature = "code")]
         Action::CodeIndex { .. }
+        | Action::CodeSync { .. }
         | Action::Code { .. }
         | Action::CodeMap { .. }
         | Action::CodeIo { .. }
@@ -2429,7 +2454,7 @@ pub(crate) enum CodeView {
 /// A symbol lookup, with optional source lines and related Memory and Library context.
 #[cfg(feature = "code")]
 pub(crate) fn code_lookup(root: &Path, name: &str, limit: usize, view: CodeView) -> Result<Value> {
-    let db = code_db(root)?;
+    let db = code_db_fresh(root)?;
     let mut v = if view == CodeView::Targeted {
         footnote_code::lookup_targeted(&db, name, limit)?
     } else {
@@ -2497,7 +2522,7 @@ pub(crate) fn code_lookup(root: &Path, name: &str, limit: usize, view: CodeView)
 /// The impact radius plus the memories anchored to the files it reaches ("last time this broke...").
 #[cfg(feature = "code")]
 pub(crate) fn code_impact(root: &Path, name: &str, depth: usize, limit: usize) -> Result<Value> {
-    let db = code_db(root)?;
+    let db = code_db_fresh(root)?;
     let mut v = footnote_code::impact(&db, name, depth, limit)?;
     // The same per-definition summary and radius the PreToolUse hook shows before an edit (#417).
     v["radius"] = footnote_code::symbol_impacts(&db, Some(root), name)?
@@ -2530,7 +2555,7 @@ pub(crate) fn code_impact_diff(
     limit: usize,
 ) -> Result<Value> {
     let abs = canonical(root)?;
-    let mut v = footnote_code::impact_diff(&code_db(&abs)?, &abs, base, depth, limit)?;
+    let mut v = footnote_code::impact_diff(&code_db_fresh(&abs)?, &abs, base, depth, limit)?;
     let mut anchors: Vec<String> = Vec::new();
     for f in v["changed_files"].as_array().into_iter().flatten() {
         if let Some(p) = f["path"].as_str() {
@@ -2690,6 +2715,51 @@ pub(crate) fn code_db(root: &Path) -> Result<PathBuf> {
     code_db_in(&crate::state::state_dir()?, root)
 }
 
+/// Files that may change before a query syncs inside it; more go to a background `code-sync` (#416).
+#[cfg(feature = "code")]
+const CODE_SYNC_INLINE: usize = 32;
+
+/// The project's graph, brought up to date before a query when it is out of date (#416): a few changed files are synced
+/// now, a larger change or a graph from before change tracking goes to a background `code-sync`, and a running sync is
+/// waited for up to two seconds. Never costs the answer: whatever is still out of date, the answer says so (#415).
+#[cfg(feature = "code")]
+pub(crate) fn code_db_fresh(root: &Path) -> Result<PathBuf> {
+    let db = code_db(root)?;
+    if footnote_code::sync::autosync_enabled() && db.is_file() {
+        let abs = canonical(root)?;
+        if let Ok(footnote_code::Reconciled::Background) = footnote_code::reconcile(
+            &abs,
+            &db,
+            CODE_SYNC_INLINE,
+            std::time::Duration::from_secs(2),
+        ) {
+            let _ = spawn_code_sync(&abs);
+        }
+    }
+    Ok(db)
+}
+
+/// Start `footnote code-sync --queued` for `root` in the background, detached from the caller (hooks, queries).
+#[cfg(feature = "code")]
+pub(crate) fn spawn_code_sync(root: &Path) -> Result<()> {
+    if cfg!(test) {
+        return Ok(()); // the test harness is not the footnote binary
+    }
+    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    cmd.args(["code-sync", "--queued", "--root"]).arg(root);
+    #[cfg(feature = "memory")]
+    crate::hook::spawn_background(&mut cmd)?;
+    #[cfg(not(feature = "memory"))]
+    {
+        use std::process::Stdio;
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+    }
+    Ok(())
+}
+
 #[cfg(feature = "code")]
 #[allow(clippy::too_many_arguments)]
 fn code_refactor(
@@ -2815,6 +2885,8 @@ fn action_name(a: &Action) -> &'static str {
         Action::Output { .. } => "output",
         #[cfg(feature = "code")]
         Action::CodeIndex { .. } => "code-index",
+        #[cfg(feature = "code")]
+        Action::CodeSync { .. } => "code-sync",
         #[cfg(feature = "code")]
         Action::Code { .. } => "code",
         #[cfg(feature = "code")]

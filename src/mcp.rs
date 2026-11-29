@@ -1467,7 +1467,7 @@ fn dispatch(
                 // Architecture map (blocks, inter-block links, outside packages) (#345); `target` keeps one block (#529).
                 "map" => {
                     let mut map = footnote_code::map(
-                        &app::code_db(&root)?,
+                        &app::code_db_fresh(&root)?,
                         number("depth", 5, 2)?,
                         target.as_deref(),
                     )?;
@@ -1499,7 +1499,7 @@ fn dispatch(
                         ..footnote_code::ReadOptions::default()
                     };
                     let (mut v, mut stats) = footnote_code::graph_read(
-                        &app::code_db(&root)?,
+                        &app::code_db_fresh(&root)?,
                         &root,
                         need("a symbol, file path, or path:start-end slice")?,
                         opts,
@@ -1519,7 +1519,7 @@ fn dispatch(
                 // A file's definitions and line ranges, to read one of them instead of the whole file (#46, #240).
                 "outline" => {
                     let (v, stats) = footnote_code::outline_bounded(
-                        &app::code_db(&root)?,
+                        &app::code_db_fresh(&root)?,
                         &root,
                         need("a file path")?,
                         number("limit", 200, 150)?,
@@ -1529,7 +1529,7 @@ fn dispatch(
                 }
                 // Calls in a file or function the graph could not link, with candidates to grep.
                 "unresolved" => footnote_code::unresolved(
-                    &app::code_db(&root)?,
+                    &app::code_db_fresh(&root)?,
                     need("a file or function")?,
                     50,
                 ),
@@ -1587,8 +1587,12 @@ fn dispatch(
                         body: body_mode,
                         ..footnote_code::ReadOptions::default()
                     };
-                    let (mut v, stats) =
-                        footnote_code::lookup_with_stats(&app::code_db(&root)?, &root, name, opts)?;
+                    let (mut v, stats) = footnote_code::lookup_with_stats(
+                        &app::code_db_fresh(&root)?,
+                        &root,
+                        name,
+                        opts,
+                    )?;
                     log_lean_code(&stats);
                     if view == app::CodeView::Targeted {
                         v["expand"] = json!(
