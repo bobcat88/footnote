@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { classifyCommand, clearCache, createFootnoteClient, footnote, pollVisible } from "./data.js";
+import {
+  REFRESH_DOMAINS,
+  classifyCommand,
+  createFootnoteClient,
+  footnote,
+  invalidateCache,
+  latestOnly,
+  pollVisible,
+} from "./data.js";
 import { fixtures } from "./fixtures.js";
 
 function deferred() {
@@ -289,8 +297,8 @@ describe("pollVisible", () => {
   });
 });
 
-describe("clearCache", () => {
-  it("forgets every cached read, so Refresh shows a skill change replaced outside the window (#298)", async () => {
+describe("Refresh (#298)", () => {
+  it("drops the review screens' cached reads, so a skill change replaced outside the window shows", async () => {
     // The engine's sample answers (`?mock=1`), whose pending change is then replaced as an agent would, behind the cache.
     globalThis.location = new URL("http://localhost/?mock=1&state=ok");
     const pending = fixtures.ok["memory-review"].skills_pending[0];
@@ -300,7 +308,7 @@ describe("clearCache", () => {
       assert.equal(await revision(), shown);
       pending.revision = shown + 1;
       assert.equal(await revision(), shown, "the cache still serves the replaced revision");
-      clearCache();
+      invalidateCache(REFRESH_DOMAINS);
       assert.equal(await revision(), shown + 1);
     } finally {
       pending.revision = shown;
@@ -308,7 +316,7 @@ describe("clearCache", () => {
     }
   });
 
-  it("keeps a read started before it from writing its older answer back into the cache (#298)", async () => {
+  it("client clear keeps a read started before it from writing its older answer back into the cache", async () => {
     const answers = [deferred(), deferred()];
     let calls = 0;
     const client = createFootnoteClient({
@@ -327,5 +335,23 @@ describe("clearCache", () => {
     assert.deepEqual(await before, { revision: 2 }, "its caller still gets its answer");
     assert.deepEqual(await client.run(["memory-review"]), { revision: 3 }, "the cache keeps the fresh answer");
     assert.equal(calls, 2);
+  });
+});
+
+describe("latestOnly", () => {
+  it("tells each read whether a newer one started since, per key (#298)", () => {
+    const start = latestOnly();
+    const first = start();
+    assert.equal(first(), true);
+    const second = start();
+    assert.equal(first(), false, "a newer read started");
+    assert.equal(second(), true);
+    const foo = start("foo@global#3");
+    const bar = start("bar@global#1");
+    assert.equal(foo(), true, "another key does not supersede it");
+    start("foo@global#3");
+    assert.equal(foo(), false);
+    assert.equal(bar(), true);
+    assert.equal(second(), true, "keys are counted apart from the unkeyed reads");
   });
 });

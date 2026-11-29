@@ -7,9 +7,12 @@ import {
   decisionGate,
   formatAgent,
   formatProvenance,
+  gateFor,
   keepDiffs,
   needsDiff,
   pendingKey,
+  recheck,
+  reloadingDiff,
   resolveSelectedKey,
   shortSession,
   shouldUseSplitLayout,
@@ -116,6 +119,48 @@ test("decisionGate opens Approve and Reject only once this revision's own diff i
     reason: "This diff is of revision 2, not 3: refresh to review the current change",
   });
   assert.deepEqual(off(loaded, true), { allowed: true, reason: null });
+});
+
+test("gateFor knows where each layout shows a change's diff (#298)", () => {
+  const item = { name: "foo", scope: "global", revision: 3 };
+  const loaded = { revision: 3, files: [] };
+  const gate = (where) => gateFor(item, loaded, where);
+  assert.equal(gate({ layout: "narrow", open: true }).allowed, true);
+  assert.equal(gate({ layout: "narrow", open: false }).reason, "Show the changes to review this revision first");
+  assert.equal(gate({ layout: "wide", selected: true }).allowed, true);
+  assert.equal(
+    gate({ layout: "wide", selected: false, open: true }).reason,
+    "Select this change to review this revision first",
+    "wide: a card's diff is the pane's only while it is selected",
+  );
+  assert.equal(gate({ layout: "pane" }).allowed, true);
+  assert.equal(gate({ layout: "inbox", open: true }).allowed, true);
+  assert.equal(gate({ layout: "inbox", open: false }).reason, "Inspect the diff to review this revision first");
+  assert.equal(gateFor(item, undefined, { layout: "pane" }).reason, "Loading the diff of this revision…");
+  assert.throws(() => gate({ layout: "split" }), /layout/);
+});
+
+test("recheck sends a decision only if the change read again just now is still the revision shown (#298)", () => {
+  const shown = { name: "foo", scope: "global", revision: 3 };
+  assert.deepEqual(recheck(shown, { revision: 3, files: [] }), { send: true, note: null });
+  assert.deepEqual(recheck(shown, { revision: 4, files: [] }), {
+    send: false,
+    note: "foo was replaced by revision 4: review it first",
+  });
+  assert.deepEqual(recheck(shown, { error: "engine busy" }), {
+    send: false,
+    note: "Could not check that revision 3 of foo still waits, so nothing was sent: engine busy",
+  });
+});
+
+test("reloadingDiff shows a retried diff as loading again (#298)", () => {
+  const key = "foo@global#3";
+  const retrying = reloadingDiff({ [key]: { error: "engine busy" } }, key);
+  assert.equal(needsDiff(retrying[key]), true);
+  const gate = decisionGate({ revision: 3 }, retrying[key], { shown: true });
+  assert.equal(gate.reason, "Loading the diff of this revision…");
+  const none = {};
+  assert.equal(reloadingDiff(none, key), none, "not cached: the same object");
 });
 
 test("storeDiff drops a diff that answers after its change left the list (#298)", () => {

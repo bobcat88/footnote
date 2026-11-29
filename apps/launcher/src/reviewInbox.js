@@ -25,15 +25,19 @@ export function resolveInboxTab(view) {
   return "all";
 }
 
-/** Orders overlapping loads: each call starts one and returns `isLatest()`, true until a newer load starts. Only the
- * latest may write what it read or end the refresh, so an older one ending last cannot bring back a replaced list or
- * re-enable decisions while the newer one runs (#298). */
-export function latestOnly() {
-  let latest = 0;
-  return () => {
-    const mine = ++latest;
-    return () => mine === latest;
-  };
+/** One Review Inbox load: its reads through `run` (`footnote`, or `footnoteFresh` for a refresh), a failed one as null.
+ * Only while it is the latest load (`isLatest`) does it `write` them and end with `done`, so an older load ending last
+ * cannot bring back a replaced list or re-enable decisions while the newer one runs (#298). */
+export async function loadInboxOnce({ run, isLatest, write, done }) {
+  try {
+    const reads = [["memory-review"], ["docs", "auto"], ["options"], ["corpora"], ["docs", "list"], ["skills", "list"]];
+    const [review, autoDocs, options, corpora, docs, skillsList] = await Promise.all(
+      reads.map((args) => run(...args).catch(() => null)),
+    );
+    if (isLatest()) write({ review, autoDocs, options, corpora, docs, skillsList });
+  } finally {
+    if (isLatest()) done();
+  }
 }
 
 /** Build the unified Review Inbox model from engine reads. */

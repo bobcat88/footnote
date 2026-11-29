@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { INBOX_TABS, buildReviewInbox, latestOnly, resolveInboxTab } from "./reviewInbox.js";
+import { latestOnly } from "./data.js";
+import { INBOX_TABS, buildReviewInbox, loadInboxOnce, resolveInboxTab } from "./reviewInbox.js";
 
 describe("resolveInboxTab", () => {
   it("normalizes aliases and falls back to all", () => {
@@ -128,53 +129,62 @@ describe("buildReviewInbox", () => {
   });
 });
 
-describe("latestOnly", () => {
-  // The inbox's load, reduced: it marks the inbox refreshing, waits for the engine, then writes the list and ends the
-  // refresh, each only if it is still the latest load (#298).
+describe("loadInboxOnce", () => {
+  // Two overlapping loads, as a Refresh during another load: each answers memory-review from its own deferred, and only
+  // the latest may write the list and end the refresh (#298).
   function inbox() {
     const startRead = latestOnly();
-    const state = { raw: null, refreshing: false };
-    const load = async (answer) => {
-      const isLatest = startRead();
+    const state = { review: null, refreshing: false };
+    const load = (answer) => {
       state.refreshing = true;
-      try {
-        const raw = await answer;
-        if (isLatest()) state.raw = raw;
-      } finally {
-        if (isLatest()) state.refreshing = false;
-      }
+      return loadInboxOnce({
+        run: (cmd) => (cmd === "memory-review" ? answer.promise : Promise.resolve(null)),
+        isLatest: startRead(),
+        write: (raw) => (state.review = raw.review),
+        done: () => (state.refreshing = false),
+      });
     };
     return { state, load };
   }
   const later = () => {
     let resolve;
-    const promise = new Promise((r) => (resolve = r));
-    return { promise, resolve };
+    let reject;
+    const promise = new Promise((res, rej) => ((resolve = res), (reject = rej)));
+    return { promise, resolve, reject };
   };
 
   it("keeps an older load that ends last from writing its list or ending the refresh (#298)", async () => {
     const { state, load } = inbox();
     const [older, newer] = [later(), later()];
-    const first = load(older.promise);
-    const second = load(newer.promise);
+    const first = load(older);
+    const second = load(newer);
     newer.resolve("revision 3");
     await second;
-    assert.deepEqual(state, { raw: "revision 3", refreshing: false });
+    assert.deepEqual(state, { review: "revision 3", refreshing: false });
     older.resolve("revision 2");
     await first;
-    assert.deepEqual(state, { raw: "revision 3", refreshing: false });
+    assert.deepEqual(state, { review: "revision 3", refreshing: false });
   });
 
   it("keeps an older load that ends first from ending the newer refresh, so decisions wait (#298)", async () => {
     const { state, load } = inbox();
     const [older, newer] = [later(), later()];
-    const first = load(older.promise);
-    const second = load(newer.promise);
+    const first = load(older);
+    const second = load(newer);
     older.resolve("revision 2");
     await first;
-    assert.deepEqual(state, { raw: null, refreshing: true });
+    assert.deepEqual(state, { review: null, refreshing: true });
     newer.resolve("revision 3");
     await second;
-    assert.deepEqual(state, { raw: "revision 3", refreshing: false });
+    assert.deepEqual(state, { review: "revision 3", refreshing: false });
+  });
+
+  it("reads a failed answer as null and still ends the load", async () => {
+    const { state, load } = inbox();
+    const failing = later();
+    const done = load(failing);
+    failing.reject("ENGINE_MISSING");
+    await done;
+    assert.deepEqual(state, { review: null, refreshing: false });
   });
 });

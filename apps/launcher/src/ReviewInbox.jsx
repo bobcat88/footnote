@@ -12,12 +12,12 @@ import {
   ShieldAlert,
   Sparkles,
 } from "lucide-react";
-import { footnote, footnoteFresh, num, openProjectFolder, openSkillFolder, shortDate } from "./data.js";
+import { footnote, footnoteFresh, latestOnly, num, openProjectFolder, openSkillFolder, shortDate } from "./data.js";
 import { KindIcon } from "./Memory.jsx";
 import { Diff, Provenance } from "./Skills.jsx";
-import { buildReviewInbox, latestOnly } from "./reviewInbox.js";
-import { decisionGate, keepDiffs, needsDiff, pendingKey, storeDiff } from "./skills.js";
-import { PathPill, Tabs, Trash, Verdict, clip, toast, useSpotlight } from "./ui.jsx";
+import { buildReviewInbox, loadInboxOnce } from "./reviewInbox.js";
+import { gateFor, keepDiffs, needsDiff, pendingKey, recheck, reloadingDiff, storeDiff } from "./skills.js";
+import { PathPill, Tabs, Tip, Trash, Verdict, clip, toast, useSpotlight } from "./ui.jsx";
 
 const nameOf = (text) => clip(String(text ?? "").split(/(?<=[.!?])\s|\n/)[0], 140);
 const skillArgs = (verb, s) => ["skills", verb, s.name, ...(s.scope === "global" ? [] : ["--project", s.scope])];
@@ -58,28 +58,21 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
     setTab(initialTab);
   }, [initialTab]);
 
-  // One order of loads for the screen's life (the initializer runs once): only the latest writes and ends the refresh.
+  // One order of loads, and one per change's diff, for the screen's life (the initializers run once): only the latest
+  // answer is kept (#298).
   const [startRead] = useState(latestOnly);
+  const [diffTurn] = useState(latestOnly);
   const loadInbox = useCallback(async ({ force = false } = {}) => {
-    const run = force ? footnoteFresh : footnote;
-    const isLatest = startRead();
     if (force) setRefreshing(true);
-    try {
-      const [review, autoDocs, options, corpora, docs, skillsList] = await Promise.all([
-        run("memory-review").catch(() => null),
-        run("docs", "auto").catch(() => null),
-        run("options").catch(() => null),
-        run("corpora").catch(() => null),
-        run("docs", "list").catch(() => null),
-        run("skills", "list").catch(() => null),
-      ]);
-      if (isLatest()) setRaw({ review, autoDocs, options, corpora, docs, skillsList });
-    } finally {
-      if (isLatest()) {
+    await loadInboxOnce({
+      run: force ? footnoteFresh : footnote,
+      isLatest: startRead(),
+      write: setRaw,
+      done: () => {
         setLoading(false);
         setRefreshing(false);
-      }
-    }
+      },
+    });
   }, [startRead]);
 
   useEffect(() => {
@@ -144,15 +137,14 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
     }
   };
 
-  // Stored only while its change is still listed: an answer after a refresh or a decision is dropped (#298).
+  // Shows the diff as loading (a retry too), then keeps the answer only if it is the newest read of that change and the
+  // change is still listed: an answer after a refresh or a decision is dropped (#298).
   const loadDiff = async (s) => {
     const key = s.key || pendingKey(s);
-    try {
-      const res = await footnote(...skillArgs("diff", s));
-      setDiffs((d) => storeDiff(d, listed.current, key, res));
-    } catch (e) {
-      setDiffs((d) => storeDiff(d, listed.current, key, { error: String(e) }));
-    }
+    const isLatest = diffTurn(key);
+    setDiffs((d) => reloadingDiff(d, key));
+    const entry = await footnote(...skillArgs("diff", s)).catch((e) => ({ error: String(e) }));
+    if (isLatest()) setDiffs((d) => storeDiff(d, listed.current, key, entry));
   };
 
   const toggleDiff = (s) => {
@@ -172,6 +164,16 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
     const busy = `skill:${key}`;
     setBusyKey(busy);
     try {
+      // Just before sending: the engine serves whatever is pending, so it must still be the revision shown (#298).
+      const isLatest = diffTurn(key);
+      const fresh = await footnote(...skillArgs("diff", s)).catch((e) => ({ error: String(e) }));
+      const check = recheck(s, fresh);
+      if (!check.send) {
+        if (!fresh.error && isLatest()) setDiffs((d) => storeDiff(d, listed.current, key, fresh));
+        toast(check.note, "warn");
+        await refreshAll(["status"]);
+        return;
+      }
       await footnote(...skillArgs(verb, s));
       toast(verb === "approve" ? `Approved skill ${s.name}` : `Rejected skill changes for ${s.name}`);
       await refreshAll(["status"]);
@@ -470,7 +472,7 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
                     const diffId = `inbox-diff-${key.replace(/[^a-z0-9]/gi, "-")}`;
                     const scopeLabel = s.scope === "global" ? "every project" : `project ${s.scope}`;
                     const busy = busyKey === `skill:${key}`;
-                    const gate = decisionGate(s, diffs[key], { shown: isOpen, howToShow: "Inspect the diff" });
+                    const gate = gateFor(s, diffs[key], { layout: "inbox", open: isOpen });
                     return (
                       <li key={key} className={`change surface sq lit${busy ? " is-busy" : ""}`}>
                         <div className="head">
@@ -529,6 +531,7 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
                           <Diff
                             id={diffId}
                             diff={diffs[key]}
+                            revision={s.revision}
                             folder={() => openSkillFolder(s.name, s.scope).catch((e) => toast(String(e), "warn"))}
                             retry={() => loadDiff(s)}
                           />

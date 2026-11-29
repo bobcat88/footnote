@@ -661,7 +661,9 @@ button.stat.clear-missing-stat.armed:focus-visible .stat-ic { color: var(--bad);
 .vd.no:hover:not(:disabled, [aria-disabled="true"]) svg { rotate: 90deg; transition: rotate 360ms var(--spring); }
 .vd:active:not(:disabled, [aria-disabled="true"]) { scale: 0.9; }
 .vd:disabled { cursor: progress; opacity: 0.45; }
-.vd[aria-disabled="true"] { cursor: default; opacity: 0.45; }
+/* The mark and frame fade, not the button: its focus outline keeps full contrast. */
+.vd[aria-disabled="true"] { cursor: default; border-color: color-mix(in srgb, var(--line2) 45%, transparent); }
+.vd[aria-disabled="true"] svg { opacity: 0.45; }
 .vd.chosen:disabled { opacity: 1; }
 .vd.chosen:disabled::after { content: ""; position: absolute; inset: -1px; border-radius: inherit; border: 2px solid var(--pulse); pointer-events: none;
   animation: verdict-pulse 900ms var(--ease) infinite; }

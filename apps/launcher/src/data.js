@@ -359,9 +359,20 @@ export function invalidateCache(domains) {
   defaultClient.invalidate(domains);
 }
 
-/** Forgets every cached read: the next read of anything reaches the engine (the Refresh button, #298). */
-export function clearCache() {
-  defaultClient.clear();
+/** What the Refresh button drops from the cache (#298): the reads the Skills screen makes through it (`options`,
+ * `memory-review`, `skills list`). The Review Inbox reads past the cache on Refresh. */
+export const REFRESH_DOMAINS = ["memory", "skills", "options"];
+
+/** Orders overlapping reads: each call starts one (per `key`) and returns `isLatest()`, true until a newer read of the
+ * same key starts. Only the latest may write what it read, so an older one ending last cannot bring back what a newer
+ * read replaced (#298). */
+export function latestOnly() {
+  const latest = new Map();
+  return (key = "") => {
+    const mine = (latest.get(key) ?? 0) + 1;
+    latest.set(key, mine);
+    return () => latest.get(key) === mine;
+  };
 }
 
 /** Run an async poller on `ms` cadence while visible, pausing on `document.hidden` with an in-flight guard. */

@@ -35,7 +35,7 @@ import {
 } from "lucide-react";
 import { GRID_W, ROW_H, SLOT, buildActivityGrid, hh } from "./activityGrid.js";
 import { buildRailKpis, nextRailKpiId } from "./railKpi.js";
-import { AGENTS, clearCache, footnote, getQuickPaletteHotkey, inApp, installUpdate, load, mb, num, openCodex, openSupport, pollVisible, reportReady, setLastRoute, setQuickPaletteHotkey, shortDate, showPalette, switchTo } from "./data.js";
+import { AGENTS, REFRESH_DOMAINS, footnote, getQuickPaletteHotkey, inApp, installUpdate, invalidateCache, load, mb, num, openCodex, openSupport, pollVisible, reportReady, setLastRoute, setQuickPaletteHotkey, shortDate, showPalette, switchTo } from "./data.js";
 import {
   NAV_GROUPS,
   SCREENS,
@@ -146,11 +146,11 @@ export default function App() {
   useEffect(() => {
     refresh(ALL_SCOPES, { force: false });
   }, [refresh]);
-  // The Refresh button: no cached read survives it, and the screens with reads of their own read again (`reload`), so a
-  // skill change replaced outside the window shows before anyone approves it (#298).
+  // The Refresh button: the skill review screens read again (`reload`), past the cache, so a skill change replaced
+  // outside the window shows before anyone approves it (#298).
   const [reloads, setReloads] = useState(0);
   const reloadAll = () => {
-    clearCache();
+    invalidateCache(REFRESH_DOMAINS);
     setReloads((n) => n + 1);
     refresh();
   };

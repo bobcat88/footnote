@@ -72,12 +72,45 @@ export function decisionGate(item, entry, { shown, howToShow = "Open the diff" }
   if (!shown) return off(`${howToShow} to review this revision first`);
   if (!entry) return off("Loading the diff of this revision…");
   if (entry.error) return off("The diff did not load: try again before deciding");
-  if (entry.revision !== item.revision) {
-    const is = `This diff is of revision ${entry.revision}, not ${item.revision}`;
-    return off(`${is}: refresh to review the current change`);
-  }
+  if (entry.revision !== item.revision) return off(otherRevisionNote(entry, item.revision));
   return { allowed: true, reason: null };
 }
+
+/** Said beside a diff (and as the decisions' reason) when it is of another revision than its change's card (#298). */
+export const otherRevisionNote = (entry, revision) =>
+  `This diff is of revision ${entry.revision}, not ${revision}: refresh to review the current change`;
+
+/** Where each layout shows a change's diff (#298): a narrow card while open, a wide card only while selected (its diff
+ * is then the pane's), the wide detail pane always, a Review Inbox card while open. */
+const LAYOUTS = {
+  narrow: ({ open }) => ({ shown: open, howToShow: "Show the changes" }),
+  wide: ({ selected }) => ({ shown: selected, howToShow: "Select this change" }),
+  pane: () => ({ shown: true }),
+  inbox: ({ open }) => ({ shown: open, howToShow: "Inspect the diff" }),
+};
+
+/** `decisionGate` for a change's card in `layout` ("narrow" | "wide" | "pane" | "inbox"). */
+export function gateFor(item, entry, { layout, ...where }) {
+  const shownIn = LAYOUTS[layout];
+  if (!shownIn) throw new Error(`unknown review layout: ${layout}`);
+  return decisionGate(item, entry, shownIn(where));
+}
+
+/** Just before Approve or Reject is sent, the change's diff is read again (`fresh`, `{ error }` when that read failed):
+ * the decision goes out only if it is still the revision shown. Otherwise `note` says why nothing was sent (#298). */
+export function recheck(item, fresh) {
+  if (fresh.error) {
+    const what = `revision ${item.revision} of ${item.name}`;
+    return { send: false, note: `Could not check that ${what} still waits, so nothing was sent: ${fresh.error}` };
+  }
+  if (fresh.revision !== item.revision) {
+    return { send: false, note: `${item.name} was replaced by revision ${fresh.revision}: review it first` };
+  }
+  return { send: true, note: null };
+}
+
+/** `diffs` with `key` loading again (a retried diff); `diffs` itself when it is not cached. */
+export const reloadingDiff = (diffs, key) => (diffs[key] === undefined ? diffs : { ...diffs, [key]: undefined });
 
 /** `diffs` with the answer for `key`, unless its change is no longer listed (`keys`): a diff asked for before a refresh
  * or a decision must not come back after the cleanup (#298). */
