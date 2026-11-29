@@ -12,6 +12,7 @@ pub mod radius;
 pub mod read;
 pub mod refactor;
 pub mod scip;
+pub mod sync;
 mod ts;
 pub use io_map::{DEFAULT_IO_LIMIT, IoMapOptions, MAX_IO_FILES, MAX_IO_LIMIT, io_map};
 pub use radius::{
@@ -30,6 +31,7 @@ pub use refactor::{
     ApplyReport, FileAction, FilePlan, REFACTOR_PLAN_VERSION, RefactorConflict, RefactorKind,
     RefactorPlan, TextEdit, apply_plan, plan_refactor,
 };
+pub use sync::{Freshness, Reconciled, annotate, check, reconcile, sync, try_sync, updating};
 pub use ts::{import_counts, imports};
 
 use anyhow::{Context, Result, bail};
@@ -612,67 +614,200 @@ fn indexer(root: &Path, out: &Path) -> Result<Indexer> {
 
 /// Build the graph of `root` into `db` (written beside it, then renamed: a reader never sees half a graph). The precise pass runs
 /// when the project's compiler indexer is installed and succeeds; otherwise the tree-sitter base layer builds the graph and the
-/// answer's `upgrade` says what would make it precise (CODE-GRAPH-DESIGN.md section 12).
+/// answer's `upgrade` says what would make it precise (CODE-GRAPH-DESIGN.md section 12). Waits for a running sync of the graph.
 pub fn index(root: &Path, db: &Path) -> Result<Value> {
+    let _lock = sync::lock(db)?;
+    build_locked(root, db, Build::Auto)
+}
+
+/// A parser-only build of `root` into `db`, even when a compiler indexer is installed: the reference a synced parser graph
+/// must equal (#416), and what `FOOTNOTE_CODE_PARSER=1` makes `index` do.
+pub fn index_parser(root: &Path, db: &Path) -> Result<Value> {
+    let _lock = sync::lock(db)?;
+    build_locked(root, db, Build::Parser)
+}
+
+/// Which passes a full build runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Build {
+    /// The precise pass when it works, else the parser.
+    Auto,
+    /// The parser only.
+    Parser,
+}
+
+/// The project's own package name in parser symbols: the root folder's name.
+pub(crate) fn project_name(root: &Path) -> String {
+    root.file_name().map_or_else(
+        || "project".into(),
+        |n| n.to_string_lossy().replace(' ', "_"),
+    )
+}
+
+/// Rename a finished graph over the old one. Windows refuses while a reader has the old file open, so it retries for up to
+/// two seconds (readers hold a graph for one query).
+pub(crate) fn replace_db(building: &Path, db: &Path) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        match std::fs::rename(building, db) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    && db.is_file()
+                    && started.elapsed() < std::time::Duration::from_secs(2) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => return Err(e).with_context(|| format!("replace {}", db.display())),
+        }
+    }
+}
+
+/// `index` with the graph's lock already held (`sync` falls back to it).
+pub(crate) fn build_locked(root: &Path, db: &Path, mode: Build) -> Result<Value> {
     let started = Instant::now();
     let parent = db.parent().context("database path")?;
     if !parent.as_os_str().is_empty() {
         std::fs::create_dir_all(parent)?;
     }
+    let mode = if mode == Build::Auto
+        && std::env::var_os("FOOTNOTE_CODE_PARSER").is_some_and(|v| v == "1")
+    {
+        Build::Parser
+    } else {
+        mode
+    };
     let scip_file = std::path::absolute(unique_temp_path(db, "scip")?)?;
     let _scip_guard = TempFileGuard::new(scip_file.clone());
-    let project = root.file_name().map_or_else(
-        || "project".into(),
-        |n| n.to_string_lossy().replace(' ', "_"),
-    );
+    let project = project_name(root);
+    // Folders, candidate files and inputs are stamped before any source is read: a later change shows as out of date.
+    let snap = sync::Snapshot::take(root);
+    let mut store = sync::Store::open(db, true)?;
     // Opt-in overlay: a SCIP index that is already there (rust-analyzer, scip-typescript, scip-python, scip-java) is read as the
     // compiler graph instead of running an indexer; the parser still fills the files it does not cover. A bad file is an error.
-    let ready = match std::env::var_os("FOOTNOTE_CODE_SCIP") {
-        Some(f) => {
-            let docs = scip::read(
-                &std::fs::read(&f)
-                    .with_context(|| format!("FOOTNOTE_CODE_SCIP {}", Path::new(&f).display()))?,
-            )?;
-            Ok(("existing SCIP index".to_string(), docs, vec![]))
+    let ready = if mode == Build::Parser {
+        Err(anyhow::anyhow!("parser build"))
+    } else {
+        match std::env::var_os("FOOTNOTE_CODE_SCIP") {
+            Some(f) => {
+                let docs =
+                    scip::read(&std::fs::read(&f).with_context(|| {
+                        format!("FOOTNOTE_CODE_SCIP {}", Path::new(&f).display())
+                    })?)?;
+                Ok(("existing SCIP index".to_string(), docs, vec![]))
+            }
+            None => precise(root, &scip_file),
         }
-        None => precise(root, &scip_file),
     };
-    let (name, mut docs, origin, upgrade, report) = match ready {
-        Ok((name, docs, report)) => (name, docs, "compiler", None, report),
+    let ig = ts::load_footnote_ignore(root);
+    let keep = |d: &scip::Document| {
+        normalize_rel_path(&d.path).is_ok_and(|p| !ts::is_ignored_rel(&ig, &p))
+    };
+    let (name, mut docs, origin, upgrade, report, mut parsed) = match ready {
+        Ok((name, docs, report)) => (name, docs, "compiler", None, report, None),
         Err(e) => {
-            let (docs, _) = ts::index(root, &project)?;
+            let mut p = ts::index_with(root, &project, snap.all.clone(), &mut store)?;
+            let docs = std::mem::take(&mut p.docs);
+            let upgrade = (mode == Build::Auto).then(|| format!("{e:#}"));
             (
                 "tree-sitter".into(),
                 docs,
                 "resolved",
-                Some(format!("{e:#}")),
+                upgrade,
                 vec![],
+                Some(p),
             )
         }
     };
-    let ig = ts::load_footnote_ignore(root);
-    docs.retain(|d| normalize_rel_path(&d.path).is_ok_and(|p| !ts::is_ignored_rel(&ig, &p)));
+    docs.retain(keep);
     // A mixed project: the precise indexer reads one language; the parser adds every other file, its links graded `resolved`.
     let split = docs.len();
+    let mut digests = HashMap::new();
     if origin == "compiler" {
         let covered: std::collections::HashSet<String> = docs
             .iter()
             .filter_map(|d| normalize_rel_path(&d.path).ok())
             .collect();
-        if let Ok((extra, _)) = ts::index(root, &project) {
+        if let Ok(mut p) = ts::index_with(root, &project, snap.all.clone(), &mut store) {
+            let mut extra = std::mem::take(&mut p.docs);
+            extra.retain(keep);
+            digests = sync::digests(&extra);
             let (inside, outside): (Vec<_>, Vec<_>) =
                 extra.into_iter().partition(|d| covered.contains(&d.path));
             merge_macro_calls(&mut docs, &inside);
             merge_test_roles(&mut docs, &inside);
             docs.extend(outside);
+            parsed = Some(p);
         }
+    } else {
+        digests = sync::digests(&docs);
     }
     let also_parsed = docs.len() - split;
     let indexer_ms = started.elapsed().as_millis();
     let building = unique_temp_path(db, "building")?;
     let mut building_guard = TempFileGuard::new(building.clone());
-    let counts = write(&building, root, &docs, origin, split)?;
-    std::fs::rename(&building, db)?;
+    let flags: Vec<bool> = (0..docs.len())
+        .map(|i| origin == "compiler" && i < split)
+        .collect();
+    let known: HashMap<String, String> = parsed
+        .as_ref()
+        .map(|p| {
+            p.seen
+                .iter()
+                .map(|s| (s.path.clone(), s.sha.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let counts = write_known(&building, root, &docs, origin, &flags, &known)?;
+    // Change tracking needs the parser's view of every file; a compiler graph whose parser pass failed stays untracked.
+    if let Some(p) = &parsed {
+        let sha_of: HashMap<&str, &str> = p
+            .seen
+            .iter()
+            .map(|s| (s.path.as_str(), s.sha.as_str()))
+            .collect();
+        let mut compiler_docs = Vec::new();
+        let rows: Vec<sync::DocRow> = docs
+            .iter()
+            .zip(&flags)
+            .map(|(d, &compiler)| {
+                let path = normalize_rel_path(&d.path).unwrap_or_else(|_| d.path.clone());
+                let sha = sha_of.get(path.as_str()).map_or_else(
+                    || {
+                        std::fs::read(root.join(&path))
+                            .map(|b| footnote_core::hash(&b))
+                            .unwrap_or_default()
+                    },
+                    |s| (*s).to_string(),
+                );
+                if compiler {
+                    compiler_docs.push((path.clone(), sha.clone(), d));
+                }
+                sync::DocRow {
+                    digest: digests.get(&path).cloned().unwrap_or_default(),
+                    kind: if compiler {
+                        sync::DocKind::Compiler
+                    } else {
+                        sync::DocKind::Parser
+                    },
+                    path,
+                    sha,
+                }
+            })
+            .collect();
+        sync::record(
+            &building,
+            &sync::Record {
+                snapshot: &snap,
+                seen: &p.seen,
+                docs: rows,
+                precise_at: (origin == "compiler").then(sync::now_secs),
+            },
+        )?;
+        store.put_compiler(&compiler_docs)?;
+        store.commit(&p.seen)?;
+    }
+    replace_db(&building, db)?;
     building_guard.disarm();
     let mut out = json!({"root": root, "db": db, "indexer": name, "origin": origin, "also_parsed": also_parsed, "files": counts.0, "symbols": counts.1,
         "references": counts.2, "indexer_ms": indexer_ms, "total_ms": started.elapsed().as_millis()});
@@ -850,12 +985,27 @@ fn precise_at(
     let bytes = std::fs::read(scip_file)?;
     Ok((ix.name, scip::read(&bytes)?))
 }
+/// `write_known` with nothing known: every file is checked and hashed again.
+#[cfg(test)]
 fn write(
     db: &Path,
     root: &Path,
     docs: &[scip::Document],
     origin: &str,
-    split: usize, // documents from here on come from the parser: their links are graded `resolved`
+    compiler: &[bool], // per document: from the compiler's index; the others' links are graded `resolved`
+) -> Result<(usize, usize, usize)> {
+    write_known(db, root, docs, origin, compiler, &HashMap::new())
+}
+
+/// `write`, where `known` maps the files the parser has just read (through the same link and root checks) to their hash, so
+/// they are not opened again.
+fn write_known(
+    db: &Path,
+    root: &Path,
+    docs: &[scip::Document],
+    origin: &str,
+    compiler: &[bool],
+    known: &HashMap<String, String>,
 ) -> Result<(usize, usize, usize)> {
     let mut c = Connection::open(db)?;
     // `.building` is disposable and atomically renamed into `db` only after commit, so skip journal/fsync overhead.
@@ -878,7 +1028,10 @@ fn write(
     let mut seen_paths: HashSet<String> = HashSet::new();
     let mut valid_docs: Vec<(bool, &scip::Document, String, String)> = Vec::new();
     for (di, d) in docs.iter().enumerate() {
-        let Some((rel, sha)) = validate_scip_doc(root, &d.path) else {
+        let known = normalize_rel_path(&d.path)
+            .ok()
+            .and_then(|rel| known.get(&rel).map(|sha| (rel, sha.clone())));
+        let Some((rel, sha)) = known.or_else(|| validate_scip_doc(root, &d.path)) else {
             continue;
         };
         if !seen_paths.insert(rel.clone()) {
@@ -887,7 +1040,7 @@ fn write(
         for s in &d.symbols {
             names.insert(&s.symbol, (&s.display_name, &s.signature));
         }
-        valid_docs.push((di < split, d, rel, sha));
+        valid_docs.push((compiler.get(di).copied().unwrap_or(false), d, rel, sha));
     }
     let (mut ids, mut file_ids) = (HashMap::<&str, i64>::new(), Vec::new());
     // Each file in `tests/` is its own crate, and rust-analyzer names its items without the file (`demo 0.1.0 run().`), so
@@ -1089,9 +1242,14 @@ pub fn enclosing_symbols(
     out
 }
 
+/// A file's definitions in line order (see `outline_inner`), with the graph's `graph` block (#415).
+pub fn outline(db: &Path, path: &str) -> Result<Value> {
+    annotated(db, outline_inner(db, path))
+}
+
 /// A file's definitions in line order, each with kind, signature and line range (#240): what an agent reads before
 /// opening a large file, so it can read one function instead of the whole file.
-pub fn outline(db: &Path, path: &str) -> Result<Value> {
+fn outline_inner(db: &Path, path: &str) -> Result<Value> {
     let c = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| {
             format!(
@@ -1151,12 +1309,20 @@ enum LookupMode {
 
 /// Definitions named `name`, each with signature, place, callers and callees. `stale` lists answer files changed since indexing.
 pub fn lookup(db: &Path, name: &str, limit: usize) -> Result<Value> {
-    lookup_symbols(db, name, limit, LookupMode::Full)
+    annotated(db, lookup_symbols(db, name, limit, LookupMode::Full))
+}
+
+/// An answer with the graph's `graph` block: when it was built and what it does not show yet, even when no changed file is
+/// in the answer (#415).
+fn annotated(db: &Path, v: Result<Value>) -> Result<Value> {
+    let mut v = v?;
+    sync::annotate(db, &mut v);
+    Ok(v)
 }
 
 /// The same candidates as a normal lookup, with qualified names and bounded edge previews.
 pub fn lookup_targeted(db: &Path, name: &str, limit: usize) -> Result<Value> {
-    lookup_symbols(db, name, limit, LookupMode::Targeted)
+    annotated(db, lookup_symbols(db, name, limit, LookupMode::Targeted))
 }
 
 /// Lightweight definition summary (`kind`, `name`, `path`, `lines`, `signature`, `references`) without
@@ -1308,9 +1474,14 @@ pub(crate) fn edges_rule(c: &Connection, id: i64, limit: usize) -> Vec<Value> {
     .unwrap_or_default()
 }
 
+/// Calls the parser could not resolve (see `unresolved_inner`), with the graph's `graph` block (#415).
+pub fn unresolved(db: &Path, target: &str, limit: usize) -> Result<Value> {
+    annotated(db, unresolved_inner(db, target, limit))
+}
+
 /// Calls the parser could not resolve, for a file (its path) or a symbol (the item holding the calls): the call site and the
 /// project definitions with the same name, none when the callee lives outside the project. Where an agent falls back to grep.
-pub fn unresolved(db: &Path, target: &str, limit: usize) -> Result<Value> {
+fn unresolved_inner(db: &Path, target: &str, limit: usize) -> Result<Value> {
     let c = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| {
             format!(
@@ -1563,11 +1734,16 @@ fn walk_impact_callers(
     Ok((callers, graded))
 }
 
+/// The callers of `name` up to `depth` levels (see `impact_inner`), with the graph's `graph` block (#415).
+pub fn impact(db: &Path, name: &str, depth: usize, limit: usize) -> Result<Value> {
+    annotated(db, impact_inner(db, name, depth, limit))
+}
+
 /// The impact radius of changing `name`: everything that calls it, then what calls those, up to `depth` levels, with the
 /// call's line and how the link was made (`compiler` or `resolved`). Tests on the way (a caller in a test file, named
 /// `test_*`, or marked as a test definition) are listed apart, and the affected files and blocks are counted, so an agent
 /// sees what to re-check first.
-pub fn impact(db: &Path, name: &str, depth: usize, limit: usize) -> Result<Value> {
+fn impact_inner(db: &Path, name: &str, depth: usize, limit: usize) -> Result<Value> {
     let c = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| {
             format!(
@@ -2117,7 +2293,10 @@ pub fn impact_diff(
     let base = base.map(str::trim).filter(|s| !s.is_empty());
     let (diff_text, untracked) = git_diff(root, base)?;
     let diff_files = parse_unified_diff(&diff_text);
-    impact_from_diff(db, Some(root), &diff_files, base, &untracked, depth, limit)
+    annotated(
+        db,
+        impact_from_diff(db, Some(root), &diff_files, base, &untracked, depth, limit),
+    )
 }
 
 /// What an outside package is for, from a hand-written list across Rust, JavaScript and Python; `None` when not listed.
@@ -2307,10 +2486,15 @@ fn file_doc(path: &Path) -> (Option<String>, usize) {
 /// How many symbol names the map lists per link.
 const TOP_SYMBOLS: usize = 3;
 
+/// The architecture map (see `map_inner`), with the graph's `graph` block (#415).
+pub fn map(db: &Path, depth: usize, inside: Option<&str>) -> Result<Value> {
+    annotated(db, map_inner(db, depth, inside))
+}
+
 /// The architecture map: blocks (folders, `depth` deep) with their symbols, links between blocks counted in
 /// references with the symbol names they use most, and the outside packages each block uses. With `inside`, only the
 /// files under that folder count and each file is its own block (the module level of one block, #504).
-pub fn map(db: &Path, depth: usize, inside: Option<&str>) -> Result<Value> {
+fn map_inner(db: &Path, depth: usize, inside: Option<&str>) -> Result<Value> {
     let c = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| {
             format!(
@@ -3381,7 +3565,8 @@ diff --git a/src/foo.rs b/src/foo.rs
         ];
 
         let db = dir.path().join("out.db");
-        let (files, syms, _) = write(&db, &repo, &docs, "compiler", docs.len()).unwrap();
+        let (files, syms, _) =
+            write(&db, &repo, &docs, "compiler", &vec![true; docs.len()]).unwrap();
         assert_eq!(files, 1);
         assert_eq!(syms, 1);
 
@@ -3434,12 +3619,18 @@ diff --git a/src/foo.rs b/src/foo.rs
             }
         });
 
-        let entries: Vec<String> = std::fs::read_dir(db.parent().unwrap())
+        let mut entries: Vec<String> = std::fs::read_dir(db.parent().unwrap())
             .unwrap()
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(entries, vec!["code.db"], "leftover temp files: {entries:?}");
+        entries.sort();
+        // The graph, its parser facts store and its lock (#416); no temporary file.
+        assert_eq!(
+            entries,
+            vec!["code.db", "code.facts", "code.lock"],
+            "leftover temp files: {entries:?}"
+        );
 
         // Guard cleans up temp file when a build fails before rename.
         let fail_db = dir.path().join("fail_target");
@@ -3531,7 +3722,7 @@ diff --git a/src/foo.rs b/src/foo.rs
                 ..Default::default()
             }],
             "compiler",
-            1,
+            &[true],
         )
         .unwrap();
         let c = Connection::open(&db).unwrap();
@@ -3676,7 +3867,7 @@ diff --git a/src/foo.rs b/src/foo.rs
         ];
         let ig = ts::load_footnote_ignore(&repo);
         docs.retain(|d| normalize_rel_path(&d.path).is_ok_and(|p| !ts::is_ignored_rel(&ig, &p)));
-        write(&db, &repo, &docs, "compiler", docs.len()).unwrap();
+        write(&db, &repo, &docs, "compiler", &vec![true; docs.len()]).unwrap();
 
         let m = map(&db, 2, None).unwrap();
         let names: Vec<&str> = m["blocks"]

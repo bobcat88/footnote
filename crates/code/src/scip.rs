@@ -1,8 +1,20 @@
 //! Reader for SCIP indexes (github.com/sourcegraph/scip, `scip.proto`), the format compiler-grade indexers write. Only the
 //! fields Footnote uses are decoded; protobuf's wire format is short enough to read by hand, so no protobuf dependency.
 use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Default)]
+/// A parser rule name. An alias, so serde's derive does not read it as text borrowed from the input.
+type Rule = &'static str;
+
+/// A stored rule name, back to the `'static` text the parser gives it; a name this build does not know reads as none.
+fn rule<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Rule, D::Error> {
+    Ok(match String::deserialize(d)?.as_str() {
+        "guess_receiver_name" => "guess_receiver_name",
+        _ => "",
+    })
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Occurrence {
     /// `[start_line, start_col, end_line, end_col]`, 0-based (a 3-element SCIP range is one line).
     pub range: [i32; 4],
@@ -11,25 +23,26 @@ pub struct Occurrence {
     /// For a definition, the whole item (a function's body); absent on some references.
     pub enclosing: Option<[i32; 4]>,
     /// Parser links only: the rule that made it (`receiver_type`, `guess_member_unique`...), stored for guesses.
-    pub rule: &'static str,
+    #[serde(deserialize_with = "rule")]
+    pub rule: Rule,
 }
 
 /// A call the parser could not resolve: where it is, and the project definitions that share its name (`path:line`).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Unresolved {
     pub line: i32,
     pub name: String,
     pub candidates: Vec<String>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Symbol {
     pub symbol: String,
     pub display_name: String,
     pub signature: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Document {
     pub path: String,
     pub occurrences: Vec<Occurrence>,

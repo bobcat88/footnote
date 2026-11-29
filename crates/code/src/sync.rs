@@ -1,0 +1,1835 @@
+//! Keeping a project's code graph current without a full re-index (#416), and saying so when it is not (#415).
+//!
+//! A full build keeps, beside the graph, what the parser read from each file on its own (`FileFacts`, keyed by path and
+//! content hash) and, for a compiler graph, each file's compiler document. A sync reads every candidate file again, takes the
+//! facts of unchanged files from that store, extracts the changed ones, and runs the resolution across all files: in a parser
+//! graph the result is the same graph a fresh parser build would write. In a compiler graph, files that changed (and files
+//! whose links the change may move) take the parser's links, graded `resolved`, until the next precise build; every other
+//! file keeps its compiler document. Both are written to a temporary file and renamed into place.
+//!
+//! The graph also records, for every file it read, its size, modification time and hash, and the modification time of every
+//! folder that holds one. A query compares those with the disk (`check`): folder listings give each file's size and time, a
+//! file whose stamp moved is hashed, and a folder whose time moved is listed for new files. Answers say what is out of date.
+use crate::ts::{self, FactsCache, FileFacts, Seen};
+use crate::{normalize_rel_path, scip};
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Shape of the sync tables and the facts store. A graph or store with another version is rebuilt, never read.
+pub(crate) const SYNC_VERSION: &str = "1";
+/// Facts depend on the extraction code, so a new Footnote build reads every file again once.
+const FACTS_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "/1");
+/// In a compiler graph, a sync that would re-parse more than this share of the files (and at least `LARGE_MIN`) runs the full
+/// build instead: the graph would be mostly parser links, and a branch switch is cheaper to rebuild than to patch.
+const LARGE_SHARE: f64 = 0.25;
+const LARGE_MIN: usize = 50;
+/// How long a freshness check is reused inside one process (the MCP server answers many queries in a row).
+const CHECK_TTL: Duration = Duration::from_millis(1500);
+/// How long a clean check is reused across processes (`<graph>.fresh`): a full check costs about 9 ms on a 2,400-file
+/// project, more than a CLI query itself. Agent edits drop it at once (the edit hook); an edit made outside an agent is
+/// noticed at most this late.
+const CLEAN_TTL_MS: i64 = 5000;
+/// Paths listed per kind in an answer's `out_of_date`.
+const LIST_PATHS: usize = 5;
+
+/// The parser facts store beside a graph: `<graph>.facts`, an SQLite file (not `.db`, so graph listings skip it).
+#[must_use]
+pub fn facts_path(db: &Path) -> PathBuf {
+    db.with_extension("facts")
+}
+
+/// The lock that serialises builds and syncs of one graph: `<graph>.lock`.
+#[must_use]
+pub fn lock_path(db: &Path) -> PathBuf {
+    db.with_extension("lock")
+}
+
+fn open_lock(db: &Path) -> Result<std::fs::File> {
+    if let Some(parent) = db.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    Ok(std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path(db))?)
+}
+
+/// Wait for the graph's lock: held for the whole of a build or sync, released when the file is dropped (or the process ends).
+pub(crate) fn lock(db: &Path) -> Result<std::fs::File> {
+    let f = open_lock(db)?;
+    f.lock()?;
+    Ok(f)
+}
+
+/// The graph's lock when nobody holds it, `None` while a build or sync runs.
+pub(crate) fn try_lock(db: &Path) -> Result<Option<std::fs::File>> {
+    let f = open_lock(db)?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+/// Whether a build or sync of this graph is running now.
+#[must_use]
+pub fn updating(db: &Path) -> bool {
+    if !lock_path(db).is_file() {
+        return false;
+    }
+    matches!(try_lock(db), Ok(None))
+}
+
+/// Seconds since 1970.
+pub(crate) fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// `2026-11-28T10:04:05Z` for seconds since 1970 (UTC, proleptic Gregorian calendar).
+#[must_use]
+pub fn iso_utc(secs: i64) -> String {
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+/// Files other than sources whose content changes how calls resolve: Rust crate manifests, TypeScript and JavaScript
+/// configs, and the ignore files that decide which files are read.
+pub(crate) fn is_input(rel: &str) -> bool {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    name == "Cargo.toml"
+        || name == ts::IGNORE_FILE
+        || rel == ".gitignore"
+        || ((name.starts_with("tsconfig") || name.starts_with("jsconfig"))
+            && name.ends_with(".json"))
+}
+
+/// A file the graph tracks: a source the parser reads, or an input.
+fn is_tracked_name(rel: &str) -> bool {
+    ts::lang_name(rel).is_some() || is_input(rel)
+}
+
+/// The folders that hold `paths`, with every folder above them up to the root (`""`).
+fn folders<'a>(paths: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut out: HashSet<String> = HashSet::from([String::new()]);
+    for p in paths {
+        let mut cur = p;
+        while let Some((dir, _)) = cur.rsplit_once('/') {
+            if !out.insert(dir.to_string()) {
+                break;
+            }
+            cur = dir;
+        }
+    }
+    let mut v: Vec<String> = out.into_iter().collect();
+    v.sort();
+    v
+}
+
+fn abs(root: &Path, rel: &str) -> PathBuf {
+    if rel.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel)
+    }
+}
+
+/// What a build saw before reading any source: the candidate files, the inputs with their stamps, and the folders.
+pub(crate) struct Snapshot {
+    pub all: Vec<String>,
+    pub inputs: Vec<Seen>,
+    pub dirs: Vec<(String, i64)>,
+    /// When the stamps were taken (nanoseconds since 1970): a stamp this recent may hide a change made in the same clock tick.
+    pub at: i64,
+}
+
+/// A file or folder whose stamp is within this of the moment it was taken is "racy" (git's term): a change in the same clock
+/// tick would leave its time and size alone, so a check verifies it every time. Three seconds covers FAT's two-second clock.
+const RACY_NS: i64 = 3_000_000_000;
+
+fn now_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+}
+
+impl Snapshot {
+    /// List the project's files (git, else the ignore-aware walker), then stamp its folders and inputs.
+    /// shortcut: a file added between the listing and the folder stamps is missed until its folder changes again; the window
+    /// is the few milliseconds between the two, upgrade by listing twice if it ever matters.
+    pub fn take(root: &Path) -> Snapshot {
+        let at = now_ns();
+        let all = ts::candidates(root);
+        let dirs = folders(
+            all.iter()
+                .map(String::as_str)
+                .filter(|p| is_tracked_name(p)),
+        )
+        .into_iter()
+        .filter_map(|d| {
+            let meta = std::fs::metadata(abs(root, &d)).ok()?;
+            Some((d, ts::mtime_ns(&meta)))
+        })
+        .collect();
+        let mut inputs: Vec<Seen> = all
+            .iter()
+            .filter(|p| is_input(p))
+            .filter_map(|p| stamp_file(root, p))
+            .collect();
+        // The root's ignore files count even when git does not list them.
+        for name in [ts::IGNORE_FILE, ".gitignore"] {
+            if !inputs.iter().any(|s| s.path == name)
+                && let Some(s) = stamp_file(root, name)
+            {
+                inputs.push(s);
+            }
+        }
+        Snapshot {
+            all,
+            inputs,
+            dirs,
+            at,
+        }
+    }
+}
+
+/// A file's stamp: metadata first, then the content's hash (a change in between shows as a newer stamp later).
+fn stamp_file(root: &Path, rel: &str) -> Option<Seen> {
+    let path = root.join(rel);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || footnote_core::is_link(&path) {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    Some(Seen {
+        path: rel.to_string(),
+        size: meta.len(),
+        mtime: ts::mtime_ns(&meta),
+        sha: footnote_core::hash(&bytes),
+    })
+}
+
+fn hash_file(root: &Path, rel: &str) -> Option<String> {
+    std::fs::read(root.join(rel))
+        .ok()
+        .map(|b| footnote_core::hash(&b))
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The facts store.
+
+/// Per-file parser facts and compiler documents, in `<graph>.facts`. A cache: a missing or bad row means "read the file".
+pub(crate) struct Store {
+    c: Connection,
+    /// A full build ignores what is stored (it reads every file) but still writes it.
+    fresh: bool,
+    pending_facts: Vec<(String, String, String, Vec<u8>)>,
+    pending_macros: Vec<(String, String, Vec<u8>)>,
+}
+
+impl Store {
+    pub fn open(db: &Path, fresh: bool) -> Result<Store> {
+        let c = Connection::open(facts_path(db))?;
+        c.busy_timeout(Duration::from_secs(5))?;
+        c.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;
+             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS facts(path TEXT NOT NULL, sha TEXT NOT NULL, fp TEXT NOT NULL, body BLOB NOT NULL,
+               PRIMARY KEY(path, sha, fp));
+             CREATE TABLE IF NOT EXISTS macros(path TEXT NOT NULL, sha TEXT NOT NULL, body BLOB NOT NULL, PRIMARY KEY(path, sha));
+             CREATE TABLE IF NOT EXISTS compiler(path TEXT NOT NULL, sha TEXT NOT NULL, body BLOB NOT NULL,
+               PRIMARY KEY(path, sha));",
+        )?;
+        let version: Option<String> = c
+            .query_row("SELECT value FROM meta WHERE key = 'version'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if version.as_deref() != Some(FACTS_VERSION) {
+            c.execute_batch("DELETE FROM facts; DELETE FROM macros; DELETE FROM compiler;")?;
+            c.execute(
+                "INSERT OR REPLACE INTO meta VALUES('version', ?1)",
+                [FACTS_VERSION],
+            )?;
+        }
+        Ok(Store {
+            c,
+            fresh,
+            pending_facts: Vec::new(),
+            pending_macros: Vec::new(),
+        })
+    }
+
+    fn blob(&self, sql: &str, p: &[&str]) -> Option<Vec<u8>> {
+        self.c
+            .query_row(sql, rusqlite::params_from_iter(p), |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// The parser facts of `path` with content `sha`, under any macro set: its definitions before a change.
+    pub fn any_facts(&self, path: &str, sha: &str) -> Option<FileFacts> {
+        let b = self.blob(
+            "SELECT body FROM facts WHERE path = ?1 AND sha = ?2 LIMIT 1",
+            &[path, sha],
+        )?;
+        serde_json::from_slice(&b).ok()
+    }
+
+    /// A compiler document stored by the last precise build for `path` with content `sha`.
+    pub fn compiler(&self, path: &str, sha: &str) -> Option<scip::Document> {
+        let b = self.blob(
+            "SELECT body FROM compiler WHERE path = ?1 AND sha = ?2",
+            &[path, sha],
+        )?;
+        serde_json::from_slice(&b).ok()
+    }
+
+    /// Replace every stored compiler document with `docs` (path, content hash, document).
+    pub fn put_compiler(&mut self, docs: &[(String, String, &scip::Document)]) -> Result<()> {
+        let tx = self.c.transaction()?;
+        tx.execute("DELETE FROM compiler", [])?;
+        {
+            let mut add = tx.prepare("INSERT OR REPLACE INTO compiler VALUES(?1, ?2, ?3)")?;
+            for (path, sha, d) in docs {
+                add.execute(params![path, sha, serde_json::to_vec(d)?])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The compiler document the last precise build stored for `path`, whatever the file holds now, and its content hash.
+    pub fn compiler_base(&self, path: &str) -> Option<(String, scip::Document)> {
+        let (sha, b): (String, Vec<u8>) = self
+            .c
+            .query_row(
+                "SELECT sha, body FROM compiler WHERE path = ?1 LIMIT 1",
+                [path],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()?;
+        Some((sha, serde_json::from_slice(&b).ok()?))
+    }
+
+    /// Keep only the compiler documents of `keep` (path, content hash), and those of `paths` whatever their hash: files
+    /// re-parsed since the precise build, whose later syncs still carry over what the compiler defined in them.
+    pub fn retain_compiler(
+        &mut self,
+        keep: &HashSet<(String, String)>,
+        paths: &HashSet<String>,
+    ) -> Result<()> {
+        let rows: Vec<(String, String)> = {
+            let mut q = self.c.prepare("SELECT path, sha FROM compiler")?;
+            q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let tx = self.c.transaction()?;
+        for (p, s) in rows {
+            if !paths.contains(&p) && !keep.contains(&(p.clone(), s.clone())) {
+                tx.execute(
+                    "DELETE FROM compiler WHERE path = ?1 AND sha = ?2",
+                    params![p, s],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Write what the build extracted, and drop facts of files and versions the build did not see.
+    pub fn commit(&mut self, seen: &[Seen]) -> Result<()> {
+        let current: HashMap<&str, &str> = seen
+            .iter()
+            .map(|s| (s.path.as_str(), s.sha.as_str()))
+            .collect();
+        let tx = self.c.transaction()?;
+        {
+            let mut add = tx.prepare("INSERT OR REPLACE INTO facts VALUES(?1, ?2, ?3, ?4)")?;
+            for (p, s, fp, b) in self.pending_facts.drain(..) {
+                add.execute(params![p, s, fp, b])?;
+            }
+            let mut add = tx.prepare("INSERT OR REPLACE INTO macros VALUES(?1, ?2, ?3)")?;
+            for (p, s, b) in self.pending_macros.drain(..) {
+                add.execute(params![p, s, b])?;
+            }
+        }
+        for table in ["facts", "macros"] {
+            let rows: Vec<(String, String)> = {
+                let mut q = tx.prepare(&format!("SELECT DISTINCT path, sha FROM {table}"))?;
+                q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?
+            };
+            for (p, s) in rows {
+                // The version a stored compiler document was built from stays: a later sync compares with it.
+                let base: bool = tx
+                    .query_row(
+                        "SELECT 1 FROM compiler WHERE path = ?1 AND sha = ?2",
+                        params![p, s],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+                if current.get(p.as_str()) != Some(&s.as_str()) && !base {
+                    tx.execute(
+                        &format!("DELETE FROM {table} WHERE path = ?1 AND sha = ?2"),
+                        params![p, s],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+impl FactsCache for Store {
+    fn facts(&mut self, path: &str, sha: &str, fp: &str) -> Option<FileFacts> {
+        if self.fresh {
+            return None;
+        }
+        let b = self.blob(
+            "SELECT body FROM facts WHERE path = ?1 AND sha = ?2 AND fp = ?3",
+            &[path, sha, fp],
+        )?;
+        serde_json::from_slice(&b).ok()
+    }
+    fn put_facts(&mut self, path: &str, sha: &str, fp: &str, facts: &FileFacts) {
+        if let Ok(b) = serde_json::to_vec(facts) {
+            self.pending_facts
+                .push((path.into(), sha.into(), fp.into(), b));
+        }
+    }
+    fn macros(&mut self, path: &str, sha: &str) -> Option<Vec<(String, Option<bool>)>> {
+        if self.fresh {
+            return None;
+        }
+        let b = self.blob(
+            "SELECT body FROM macros WHERE path = ?1 AND sha = ?2",
+            &[path, sha],
+        )?;
+        serde_json::from_slice(&b).ok()
+    }
+    fn put_macros(&mut self, path: &str, sha: &str, macros: &[(String, Option<bool>)]) {
+        if let Ok(b) = serde_json::to_vec(macros) {
+            self.pending_macros.push((path.into(), sha.into(), b));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What a build records in the graph.
+
+/// Where a file's rows came from: the compiler's index, the parser in a file the precise pass does not cover, or the parser
+/// in a file the precise pass covers (re-parsed after a change, graded `resolved` until the next precise build).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DocKind {
+    Compiler,
+    Parser,
+    Reparsed,
+}
+
+impl DocKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            DocKind::Compiler => "compiler",
+            DocKind::Parser => "parser",
+            DocKind::Reparsed => "reparsed",
+        }
+    }
+    fn parse(s: &str) -> DocKind {
+        match s {
+            "compiler" => DocKind::Compiler,
+            "reparsed" => DocKind::Reparsed,
+            _ => DocKind::Parser,
+        }
+    }
+}
+
+/// One document of a build, as the next sync needs it.
+pub(crate) struct DocRow {
+    pub path: String,
+    pub kind: DocKind,
+    pub sha: String,
+    pub digest: String,
+}
+
+/// The sync tables and metadata a build adds to the graph it writes (`building`, before the rename).
+pub(crate) struct Record<'a> {
+    pub snapshot: &'a Snapshot,
+    pub seen: &'a [Seen],
+    pub docs: Vec<DocRow>,
+    pub precise_at: Option<i64>,
+}
+
+pub(crate) fn record(building: &Path, r: &Record) -> Result<()> {
+    let mut c = Connection::open(building)?;
+    let tx = c.transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE stamps(path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL, sha256 TEXT NOT NULL);
+         CREATE TABLE stamp_dirs(path TEXT PRIMARY KEY, mtime INTEGER NOT NULL);
+         CREATE TABLE docs(path TEXT PRIMARY KEY, ord INTEGER NOT NULL, kind TEXT NOT NULL, sha256 TEXT NOT NULL,
+           digest TEXT NOT NULL);",
+    )?;
+    write_stamps(&tx, r.snapshot, r.seen)?;
+    {
+        let mut add = tx.prepare("INSERT OR IGNORE INTO docs VALUES(?1, ?2, ?3, ?4, ?5)")?;
+        for (i, d) in r.docs.iter().enumerate() {
+            add.execute(params![d.path, i as i64, d.kind.as_str(), d.sha, d.digest])?;
+        }
+    }
+    let reparsed: Vec<&str> = r
+        .docs
+        .iter()
+        .filter(|d| d.kind == DocKind::Reparsed)
+        .map(|d| d.path.as_str())
+        .collect();
+    let mut meta = vec![
+        ("sync_version", SYNC_VERSION.to_string()),
+        ("indexed_at", now_secs().to_string()),
+        ("reparsed", serde_json::to_string(&reparsed)?),
+    ];
+    if let Some(p) = r.precise_at {
+        meta.push(("precise_at", p.to_string()));
+    }
+    for (k, v) in meta {
+        tx.execute("INSERT OR REPLACE INTO meta VALUES(?1, ?2)", params![k, v])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn write_stamps(tx: &rusqlite::Transaction, snap: &Snapshot, seen: &[Seen]) -> Result<()> {
+    tx.execute("DELETE FROM stamps", [])?;
+    tx.execute("DELETE FROM stamp_dirs", [])?;
+    let mut add = tx.prepare("INSERT OR REPLACE INTO stamps VALUES(?1, ?2, ?3, ?4)")?;
+    for s in seen.iter().chain(&snap.inputs) {
+        add.execute(params![
+            s.path,
+            i64::try_from(s.size).unwrap_or(i64::MAX),
+            s.mtime,
+            s.sha
+        ])?;
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO meta VALUES('stamped_at', ?1)",
+        [snap.at.to_string()],
+    )?;
+    let mut add = tx.prepare("INSERT OR REPLACE INTO stamp_dirs VALUES(?1, ?2)")?;
+    for (d, m) in &snap.dirs {
+        add.execute(params![d, m])?;
+    }
+    Ok(())
+}
+
+/// A parser document's fingerprint for change detection in a compiler graph: its occurrences and unresolved calls, with each
+/// parser symbol named by (file, name, kind, rank among same-named definitions of its file) instead of its line, so that a
+/// file's fingerprint moves only when its own text or the definitions its calls reach change, not when lines shift elsewhere.
+pub(crate) fn digests(docs: &[scip::Document]) -> HashMap<String, String> {
+    let mut names: HashMap<&str, String> = HashMap::new();
+    for d in docs {
+        let mut defs: Vec<&scip::Occurrence> = d
+            .occurrences
+            .iter()
+            .filter(|o| o.roles & scip::DEFINITION != 0)
+            .collect();
+        defs.sort_by_key(|o| o.range);
+        let mut rank: HashMap<(String, &str), usize> = HashMap::new();
+        for o in defs {
+            let Some((path, _, name)) = crate::treesitter_target(&o.symbol) else {
+                continue;
+            };
+            let kind = crate::kind(&o.symbol);
+            let n = rank.entry((name.clone(), kind)).or_default();
+            names.insert(&o.symbol, format!("{path}\u{1}{name}\u{1}{kind}\u{1}{n}"));
+            *n += 1;
+        }
+    }
+    let mut out = HashMap::new();
+    for d in docs {
+        let mut text = String::new();
+        for o in &d.occurrences {
+            let sym = names
+                .get(o.symbol.as_str())
+                .map_or(o.symbol.as_str(), String::as_str);
+            text.push_str(&format!(
+                "{:?} {} {} {} {:?}\n",
+                o.range, o.roles, sym, o.rule, o.enclosing
+            ));
+        }
+        for u in &d.unresolved {
+            text.push_str(&format!("u {} {}\n", u.line, u.name));
+        }
+        let path = normalize_rel_path(&d.path).unwrap_or_else(|_| d.path.clone());
+        out.insert(path, footnote_core::hash(text.as_bytes()));
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Freshness: is the graph out of date, and how.
+
+/// What changed on disk since the graph was built, and when that was.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Freshness {
+    /// The graph records stamps (built by this version or later); without them nothing can be compared.
+    pub tracked: bool,
+    pub edited: Vec<String>,
+    pub added: Vec<String>,
+    pub missing: Vec<String>,
+    /// Files whose size or time moved with the same content, or folders whose time moved with no new file: a sync only
+    /// refreshes their stamps.
+    pub touched: usize,
+    pub indexed_at: Option<i64>,
+    pub precise_at: Option<i64>,
+    pub origin: String,
+    pub reparsed: Vec<String>,
+    pub updating: bool,
+}
+
+impl Freshness {
+    /// Files whose change the graph does not show yet.
+    #[must_use]
+    pub fn changed(&self) -> usize {
+        self.edited.len() + self.added.len() + self.missing.len()
+    }
+
+    /// Nothing to do, not even stamps to refresh.
+    #[must_use]
+    pub fn clean(&self) -> bool {
+        self.tracked && self.changed() == 0 && self.touched == 0
+    }
+
+    /// The `graph` block of an answer: when the graph was built, how, and what it does not show yet.
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        let mut g = json!({"origin": self.origin});
+        if let Some(at) = self.indexed_at {
+            g["indexed_at"] = json!(iso_utc(at));
+        }
+        if self.origin == "compiler" {
+            if let Some(p) = self.precise_at {
+                g["precise_at"] = json!(iso_utc(p));
+            }
+            if !self.reparsed.is_empty() {
+                g["reparsed"] = json!(self.reparsed.len());
+                g["reparsed_files"] = json!(&self.reparsed[..self.reparsed.len().min(LIST_PATHS)]);
+                g["reparsed_note"] = json!(
+                    "these files were re-parsed after edits: their links are graded `resolved` until `footnote code-index` runs the precise pass again"
+                );
+            }
+        }
+        if !self.tracked {
+            g["out_of_date"] = json!({
+                "unknown": true,
+                "note": "this graph was built before Footnote tracked changes, so it may be out of date; Footnote rebuilds it in the background, or run `footnote code-index`",
+                "updating": self.updating,
+            });
+        } else if self.changed() > 0 || self.updating {
+            let list = |v: &[String]| json!(&v[..v.len().min(LIST_PATHS)]);
+            g["out_of_date"] = json!({
+                "edited": self.edited.len(),
+                "added": self.added.len(),
+                "missing": self.missing.len(),
+                "files": {"edited": list(&self.edited), "added": list(&self.added), "missing": list(&self.missing)},
+                "updating": self.updating,
+                "note": if self.updating {
+                    "the graph is updating: answers may miss or show old names and links in these files until it finishes; ask again shortly"
+                } else {
+                    "the graph does not show these changes yet: an empty or old answer may be wrong; run `footnote code-sync` (or `footnote code-index`), or read the files directly"
+                },
+            });
+        }
+        g
+    }
+}
+
+type CheckCache = HashMap<PathBuf, (Instant, Option<std::time::SystemTime>, Freshness)>;
+
+fn check_cache() -> &'static Mutex<CheckCache> {
+    static C: OnceLock<Mutex<CheckCache>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn db_mtime(db: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(db).and_then(|m| m.modified()).ok()
+}
+
+/// Compare the graph with the disk (cheap: folder listings, hashing only files whose stamp moved). Reused for a moment
+/// inside one process; a graph rewritten since is checked again.
+pub fn check(db: &Path) -> Result<Freshness> {
+    let stamp = db_mtime(db);
+    if let Ok(cache) = check_cache().lock()
+        && let Some((at, m, f)) = cache.get(db)
+        && at.elapsed() < CHECK_TTL
+        && *m == stamp
+    {
+        let mut f = f.clone();
+        f.updating = updating(db);
+        return Ok(f);
+    }
+    let f = match read_clean(db, stamp) {
+        Some(mut f) => {
+            f.updating = updating(db);
+            f
+        }
+        None => {
+            let f = check_now(db)?;
+            if f.clean() {
+                write_clean(db, stamp, &f);
+            }
+            f
+        }
+    };
+    if let Ok(mut cache) = check_cache().lock() {
+        cache.insert(db.to_path_buf(), (Instant::now(), stamp, f.clone()));
+    }
+    Ok(f)
+}
+
+fn clean_path(db: &Path) -> PathBuf {
+    db.with_extension("fresh")
+}
+
+fn system_ns(t: Option<std::time::SystemTime>) -> i64 {
+    t.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+}
+
+/// A clean check another process made less than `CLEAN_TTL_MS` ago, of this very graph file.
+fn read_clean(db: &Path, stamp: Option<std::time::SystemTime>) -> Option<Freshness> {
+    let v: Value = serde_json::from_slice(&std::fs::read(clean_path(db)).ok()?).ok()?;
+    let age = now_ns() / 1_000_000 - v["at_ms"].as_i64()?;
+    if !(0..CLEAN_TTL_MS).contains(&age) || v["graph_ns"].as_i64()? != system_ns(stamp) {
+        return None;
+    }
+    serde_json::from_value(v["check"].clone())
+        .ok()
+        .filter(Freshness::clean)
+}
+
+/// Best effort: written beside the graph, then renamed, so a reader never sees half of it.
+fn write_clean(db: &Path, stamp: Option<std::time::SystemTime>, f: &Freshness) {
+    let v = json!({"at_ms": now_ns() / 1_000_000, "graph_ns": system_ns(stamp), "check": f});
+    let Ok(tmp) = crate::unique_temp_path(db, "fresh") else {
+        return;
+    };
+    if std::fs::write(&tmp, v.to_string()).is_ok() && std::fs::rename(&tmp, clean_path(db)).is_err()
+    {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Drop the cached checks of `db` (this process's and the shared clean one): the next answer compares with the disk again.
+/// The edit hook calls it before it starts a sync, so no answer trusts a check made before the edit.
+pub fn forget_check(db: &Path) {
+    if let Ok(mut cache) = check_cache().lock() {
+        cache.remove(db);
+    }
+    let _ = std::fs::remove_file(clean_path(db));
+}
+
+fn has_table(c: &Connection, name: &str) -> bool {
+    c.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        [name],
+        |_| Ok(()),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+fn meta(c: &Connection, key: &str) -> Option<String> {
+    c.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten()
+}
+
+fn check_now(db: &Path) -> Result<Freshness> {
+    let c =
+        Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).with_context(|| {
+            format!(
+                "no code graph at {}; run `footnote code-index` first",
+                db.display()
+            )
+        })?;
+    let root = PathBuf::from(meta(&c, "root").context("graph has no root")?);
+    let mut f = Freshness {
+        origin: crate::origin(&c)?,
+        indexed_at: meta(&c, "indexed_at").and_then(|v| v.parse().ok()),
+        precise_at: meta(&c, "precise_at").and_then(|v| v.parse().ok()),
+        reparsed: meta(&c, "reparsed")
+            .and_then(|v| serde_json::from_str(&v).ok())
+            .unwrap_or_default(),
+        updating: updating(db),
+        ..Freshness::default()
+    };
+    if f.indexed_at.is_none() {
+        // Graphs from before #415 carry no build time: the file's own time is the closest.
+        f.indexed_at = std::fs::metadata(db)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|d| i64::try_from(d.as_secs()).ok());
+    }
+    if meta(&c, "sync_version").as_deref() != Some(SYNC_VERSION) || !has_table(&c, "stamps") {
+        return Ok(f);
+    }
+    f.tracked = true;
+    let mut stamps: HashMap<String, (u64, i64, String)> = HashMap::new();
+    {
+        let mut q = c.prepare("SELECT path, size, mtime, sha256 FROM stamps")?;
+        for row in q.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })? {
+            let (p, size, mtime, sha) = row?;
+            stamps.insert(p, (u64::try_from(size).unwrap_or(0), mtime, sha));
+        }
+    }
+    let dirs: HashMap<String, i64> = {
+        let mut q = c.prepare("SELECT path, mtime FROM stamp_dirs")?;
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let racy_from = meta(&c, "stamped_at")
+        .and_then(|v| v.parse::<i64>().ok())
+        .map_or(i64::MIN, |at| at.saturating_sub(RACY_NS));
+    drop(c);
+    let mut by_dir: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
+    for p in stamps.keys() {
+        let (dir, name) = p.rsplit_once('/').unwrap_or(("", p.as_str()));
+        by_dir.entry(dir).or_default().push((name, p.as_str()));
+    }
+    // Folders are read in parallel: on Windows each costs a handle open and a listing, about 30 microseconds.
+    let dir_list: Vec<(&String, &i64)> = dirs.iter().collect();
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 8));
+    let chunk = dir_list.len().div_ceil(workers).max(64);
+    let scans: Vec<(&str, DirScan)> = std::thread::scope(|s| {
+        let handles: Vec<_> = dir_list
+            .chunks(chunk)
+            .map(|part| {
+                let (root, by_dir) = (&root, &by_dir);
+                s.spawn(move || {
+                    part.iter()
+                        .filter_map(|(dir, stored)| {
+                            let has_files = by_dir.contains_key(dir.as_str());
+                            scan_dir(root, dir, **stored, racy_from, has_files)
+                                .map(|scan| (dir.as_str(), scan))
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    let mut ignore: Option<ignore::gitignore::Gitignore> = None;
+    for (dir, scan) in scans {
+        let DirScan {
+            moved,
+            racy,
+            listed,
+        } = scan;
+        for (name, rel) in by_dir.get(dir).into_iter().flatten() {
+            match listed.get(*name) {
+                Some((size, mtime, false)) => {
+                    let (s0, m0, sha0) = &stamps[*rel];
+                    // A folder listing can lag behind the file on Windows: a real stat settles a difference.
+                    let stat_moved = (size != s0 || mtime != m0)
+                        && std::fs::metadata(root.join(rel))
+                            .map_or(true, |m| m.len() != *s0 || ts::mtime_ns(&m) != *m0);
+                    if stat_moved || *m0 >= racy_from {
+                        if hash_file(&root, rel).as_deref() != Some(sha0.as_str()) {
+                            f.edited.push((*rel).to_string());
+                        } else if stat_moved {
+                            f.touched += 1;
+                        }
+                    }
+                }
+                _ => f.missing.push((*rel).to_string()),
+            }
+        }
+        if !moved && !racy {
+            continue;
+        }
+        let ig = ignore.get_or_insert_with(|| ts::load_footnote_ignore(&root));
+        let before = f.added.len();
+        for (name, (_, _, is_dir)) in &listed {
+            let rel = if dir.is_empty() {
+                name.clone()
+            } else {
+                format!("{dir}/{name}")
+            };
+            if *is_dir {
+                if !dirs.contains_key(&rel) && !name.starts_with('.') && !ts::is_skipped_dir(name) {
+                    f.added.extend(new_files(&root, &rel, ig));
+                }
+            } else if !stamps.contains_key(&rel)
+                && is_tracked_name(&rel)
+                && !ts::is_ignored_rel(ig, &rel)
+            {
+                f.added.push(rel);
+            }
+        }
+        if f.added.len() == before && moved {
+            f.touched += 1;
+        }
+    }
+    for v in [&mut f.edited, &mut f.added, &mut f.missing] {
+        v.sort();
+        v.dedup();
+    }
+    Ok(f)
+}
+
+/// One stamped folder on disk: whether its time moved (or is too recent to trust), and its entries when they are needed
+/// (name -> size, time, is a folder).
+struct DirScan {
+    moved: bool,
+    racy: bool,
+    listed: HashMap<String, (u64, i64, bool)>,
+}
+
+/// `None` when nothing in the folder needs a look: its time is the stamped one and it holds no tracked file.
+fn scan_dir(
+    root: &Path,
+    dir: &str,
+    stored: i64,
+    racy_from: i64,
+    has_files: bool,
+) -> Option<DirScan> {
+    let path = abs(root, dir);
+    let now = std::fs::metadata(&path).ok().map(|m| ts::mtime_ns(&m));
+    let moved = now != Some(stored);
+    let racy = stored >= racy_from;
+    if !moved && !racy && !has_files {
+        return None;
+    }
+    let mut listed = HashMap::new();
+    if let Ok(rd) = std::fs::read_dir(&path) {
+        for e in rd.flatten() {
+            let Ok(ft) = e.file_type() else { continue };
+            let name = e.file_name().to_string_lossy().into_owned();
+            if ft.is_dir() {
+                listed.insert(name, (0, 0, true));
+            } else if ft.is_file() {
+                let Ok(m) = e.metadata() else { continue };
+                listed.insert(name, (m.len(), ts::mtime_ns(&m), false));
+            }
+        }
+    }
+    Some(DirScan {
+        moved,
+        racy,
+        listed,
+    })
+}
+
+/// Tracked files under a folder the graph has never seen, honouring `.gitignore` and `.footnoteignore`; bounded.
+fn new_files(root: &Path, rel: &str, ig: &ignore::gitignore::Gitignore) -> Vec<String> {
+    const MAX: usize = 500;
+    let mut out = Vec::new();
+    let mut walk = ignore::WalkBuilder::new(root.join(rel));
+    walk.hidden(false)
+        .follow_links(false)
+        .require_git(false)
+        .git_global(false)
+        .filter_entry(|e| {
+            e.depth() == 0
+                || !e.file_type().is_some_and(|t| t.is_dir())
+                || !(e.file_name().to_string_lossy().starts_with('.')
+                    || ts::is_skipped_dir(&e.file_name().to_string_lossy()))
+        });
+    for e in walk.build().flatten() {
+        if out.len() >= MAX {
+            break;
+        }
+        if !e.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        let Ok(sub) = e.path().strip_prefix(root) else {
+            continue;
+        };
+        let p = sub.to_string_lossy().replace('\\', "/");
+        if is_tracked_name(&p) && !ts::is_ignored_rel(ig, &p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Add the graph's `graph` block (build time, origin, what is out of date) to an answer. Best effort: an answer is never
+/// lost over it.
+pub fn annotate(db: &Path, v: &mut Value) {
+    if let (Ok(f), Some(obj)) = (check(db), v.as_object_mut()) {
+        obj.insert("graph".into(), f.to_json());
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Sync.
+
+/// The previous graph's sync tables.
+struct Old {
+    origin: String,
+    precise_at: Option<i64>,
+    docs: Vec<(String, DocKind, String, String)>,
+}
+
+fn read_old(db: &Path) -> Result<Option<Old>> {
+    if !db.is_file() {
+        return Ok(None);
+    }
+    let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    if meta(&c, "sync_version").as_deref() != Some(SYNC_VERSION) || !has_table(&c, "docs") {
+        return Ok(None);
+    }
+    let docs = {
+        let mut q = c.prepare("SELECT path, kind, sha256, digest FROM docs ORDER BY ord")?;
+        q.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                DocKind::parse(&r.get::<_, String>(1)?),
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    Ok(Some(Old {
+        origin: crate::origin(&c)?,
+        precise_at: meta(&c, "precise_at").and_then(|v| v.parse().ok()),
+        docs,
+    }))
+}
+
+/// Bring the graph of `root` up to date with the files on disk: waits for any running build or sync of it first. A graph
+/// without sync tables (built before #416), or a compiler graph with a large change set, is rebuilt in full (`index`).
+pub fn sync(root: &Path, db: &Path) -> Result<Value> {
+    ensure_graph(db)?;
+    let _lock = lock(db)?;
+    let out = sync_locked(root, db);
+    forget_check(db);
+    out
+}
+
+/// `sync` when this graph's lock is free, else `None` at once (another build or sync is running).
+pub fn try_sync(root: &Path, db: &Path) -> Result<Option<Value>> {
+    ensure_graph(db)?;
+    let Some(_lock) = try_lock(db)? else {
+        return Ok(None);
+    };
+    let out = sync_locked(root, db);
+    forget_check(db);
+    out.map(Some)
+}
+
+/// What hooks run after an edit: `sync`, with at most one process waiting behind a running sync. `None` when another one
+/// already waits: it takes the lock after the running sync and sees this change too.
+pub fn sync_queued(root: &Path, db: &Path) -> Result<Option<Value>> {
+    ensure_graph(db)?;
+    let queue = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(db.with_extension("queue"))?;
+    match queue.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+    }
+    let _lock = lock(db)?;
+    // Holding the graph's lock now: a newer change may queue the next waiter.
+    drop(queue);
+    let out = sync_locked(root, db);
+    forget_check(db);
+    out.map(Some)
+}
+
+/// Syncs start from a graph; `code-index` builds the first one.
+fn ensure_graph(db: &Path) -> Result<()> {
+    anyhow::ensure!(
+        db.is_file(),
+        "no code graph at {}; run `footnote code-index` first",
+        db.display()
+    );
+    Ok(())
+}
+
+/// Whether hooks and queries keep graphs current on their own (`FOOTNOTE_CODE_AUTOSYNC=0` turns it off).
+#[must_use]
+pub fn autosync_enabled() -> bool {
+    std::env::var_os("FOOTNOTE_CODE_AUTOSYNC").is_none_or(|v| v != "0")
+}
+
+/// Whether a change to `path` can change a code graph: a source file the parser reads, or an input (manifest, config,
+/// ignore file).
+#[must_use]
+pub fn is_tracked_path(path: &str) -> bool {
+    is_tracked_name(&path.replace('\\', "/"))
+}
+
+fn sync_locked(root: &Path, db: &Path) -> Result<Value> {
+    let started = Instant::now();
+    let Some(old) = read_old(db)? else {
+        // The same kind of build the graph had: a parser graph stays a parser graph (no indexer run in the background).
+        let parser = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()
+            .and_then(|c| crate::origin(&c).ok())
+            .is_some_and(|o| o == "resolved");
+        let build = if parser {
+            crate::Build::Parser
+        } else {
+            crate::Build::Auto
+        };
+        let mut v = crate::build_locked(root, db, build)?;
+        v["sync"] = json!("full: the graph had no change tracking");
+        return Ok(v);
+    };
+    let before = check_now(db)?;
+    if before.clean() {
+        return Ok(
+            json!({"root": root, "db": db, "sync": "nothing changed", "total_ms": started.elapsed().as_millis()}),
+        );
+    }
+    if before.changed() == 0 && refresh_stamps(root, db)? {
+        return Ok(
+            json!({"root": root, "db": db, "sync": "stamps refreshed", "total_ms": started.elapsed().as_millis()}),
+        );
+    }
+    let snap = Snapshot::take(root);
+    let project = crate::project_name(root);
+    let mut store = Store::open(db, false)?;
+    let parsed = ts::index_with(root, &project, snap.all.clone(), &mut store)?;
+    let ig = ts::load_footnote_ignore(root);
+    let mut pdocs = parsed.docs;
+    pdocs.retain(|d| normalize_rel_path(&d.path).is_ok_and(|p| !ts::is_ignored_rel(&ig, &p)));
+    let sha_of: HashMap<&str, &str> = parsed
+        .seen
+        .iter()
+        .map(|s| (s.path.as_str(), s.sha.as_str()))
+        .collect();
+    let old_sha: HashMap<&str, &str> = old
+        .docs
+        .iter()
+        .map(|(p, _, s, _)| (p.as_str(), s.as_str()))
+        .collect();
+    let changed: Vec<&str> = parsed
+        .seen
+        .iter()
+        .filter(|s| old_sha.get(s.path.as_str()) != Some(&s.sha.as_str()))
+        .map(|s| s.path.as_str())
+        .chain(
+            old.docs
+                .iter()
+                .filter(|(p, ..)| !sha_of.contains_key(p.as_str()) && !root.join(p).is_file())
+                .map(|(p, ..)| p.as_str()),
+        )
+        .collect();
+    let inputs_moved = {
+        let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut q = c.prepare("SELECT sha256 FROM stamps WHERE path = ?1")?;
+        let mut moved = false;
+        for s in &snap.inputs {
+            let was: Option<String> = q.query_row([&s.path], |r| r.get(0)).optional()?;
+            moved |= was.as_deref() != Some(s.sha.as_str());
+        }
+        let stored: i64 = c.query_row(
+            "SELECT count(*) FROM stamps WHERE path IN (SELECT path FROM stamps EXCEPT SELECT path FROM docs)",
+            [],
+            |r| r.get(0),
+        )?;
+        moved || usize::try_from(stored).unwrap_or(0) != snap.inputs.len()
+    };
+    if changed.is_empty() && !inputs_moved {
+        // The content the graph shows is still on disk: only the stamps move.
+        restamp(db, &snap, &parsed.seen)?;
+        store.commit(&parsed.seen)?;
+        return Ok(
+            json!({"root": root, "db": db, "sync": "stamps refreshed", "total_ms": started.elapsed().as_millis()}),
+        );
+    }
+    let digests = digests(&pdocs);
+    let (docs, flags, rows) = if old.origin == "compiler" {
+        match compose_compiler(root, &old, &pdocs, &sha_of, &digests, &store)? {
+            Some(c) => c,
+            None => {
+                drop(store);
+                let mut v = crate::build_locked(root, db, crate::Build::Auto)?;
+                v["sync"] = json!("full: too many files changed to patch a compiler graph");
+                return Ok(v);
+            }
+        }
+    } else {
+        let rows = pdocs
+            .iter()
+            .map(|d| DocRow {
+                path: d.path.clone(),
+                kind: DocKind::Parser,
+                sha: sha_of
+                    .get(d.path.as_str())
+                    .map_or_else(String::new, |s| (*s).to_string()),
+                digest: digests.get(&d.path).cloned().unwrap_or_default(),
+            })
+            .collect();
+        let flags = vec![false; pdocs.len()];
+        (pdocs, flags, rows)
+    };
+    let reparsed = rows.iter().filter(|r| r.kind == DocKind::Reparsed).count();
+    let building = crate::unique_temp_path(db, "building")?;
+    let mut guard = crate::TempFileGuard::new(building.clone());
+    let known: HashMap<String, String> = parsed
+        .seen
+        .iter()
+        .map(|s| (s.path.clone(), s.sha.clone()))
+        .collect();
+    let counts = crate::write_known(&building, root, &docs, &old.origin, &flags, &known)?;
+    let keep: HashSet<(String, String)> = rows
+        .iter()
+        .filter(|r| r.kind == DocKind::Compiler)
+        .map(|r| (r.path.clone(), r.sha.clone()))
+        .collect();
+    let reparsed_paths: HashSet<String> = rows
+        .iter()
+        .filter(|r| r.kind == DocKind::Reparsed)
+        .map(|r| r.path.clone())
+        .collect();
+    record(
+        &building,
+        &Record {
+            snapshot: &snap,
+            seen: &parsed.seen,
+            docs: rows,
+            precise_at: old.precise_at,
+        },
+    )?;
+    crate::replace_db(&building, db)?;
+    guard.disarm();
+    store.commit(&parsed.seen)?;
+    if old.origin == "compiler" {
+        store.retain_compiler(&keep, &reparsed_paths)?;
+    }
+
+    let mut changed_list: Vec<&str> = changed;
+    changed_list.sort_unstable();
+    changed_list.dedup();
+    Ok(json!({
+        "root": root, "db": db, "sync": "incremental", "origin": old.origin,
+        "changed": changed_list.len(),
+        "changed_files": &changed_list[..changed_list.len().min(20)],
+        "reparsed": reparsed,
+        "files": counts.0, "symbols": counts.1, "references": counts.2,
+        "total_ms": started.elapsed().as_millis(),
+    }))
+}
+
+/// Write new stamps into the graph in place, its content unchanged.
+fn restamp(db: &Path, snap: &Snapshot, seen: &[Seen]) -> Result<()> {
+    let mut c = Connection::open(db)?;
+    c.busy_timeout(Duration::from_secs(2))?;
+    let tx = c.transaction()?;
+    write_stamps(&tx, snap, seen)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// After a check found only touched files or folders (stamps moved, content the same): stamp them again in place. `false`
+/// when a file's content did change meanwhile, so the caller syncs.
+fn refresh_stamps(root: &Path, db: &Path) -> Result<bool> {
+    let mut c = Connection::open(db)?;
+    c.busy_timeout(Duration::from_secs(2))?;
+    let stamps: Vec<(String, i64, i64, String)> = {
+        let mut q = c.prepare("SELECT path, size, mtime, sha256 FROM stamps")?;
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let dirs: Vec<String> = {
+        let mut q = c.prepare("SELECT path FROM stamp_dirs")?;
+        q.query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let tx = c.transaction()?;
+    tx.execute(
+        "INSERT OR REPLACE INTO meta VALUES('stamped_at', ?1)",
+        [now_ns().to_string()],
+    )?;
+    for (p, size, mtime, sha) in stamps {
+        let Ok(m) = std::fs::metadata(root.join(&p)) else {
+            return Ok(false);
+        };
+        let now = (i64::try_from(m.len()).unwrap_or(i64::MAX), ts::mtime_ns(&m));
+        if now != (size, mtime) {
+            if hash_file(root, &p).as_deref() != Some(sha.as_str()) {
+                return Ok(false);
+            }
+            tx.execute(
+                "UPDATE stamps SET size = ?2, mtime = ?3 WHERE path = ?1",
+                params![p, now.0, now.1],
+            )?;
+        }
+    }
+    for d in dirs {
+        let Ok(m) = std::fs::metadata(abs(root, &d)) else {
+            return Ok(false);
+        };
+        tx.execute(
+            "UPDATE stamp_dirs SET mtime = ?2 WHERE path = ?1",
+            params![d, ts::mtime_ns(&m)],
+        )?;
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
+/// A compiler definition's name as the graph stores it (display name, else the symbol's last name).
+fn def_names(d: &scip::Document) -> Vec<(String, &'static str, i32, String)> {
+    let names: HashMap<&str, &str> = d
+        .symbols
+        .iter()
+        .map(|s| (s.symbol.as_str(), s.display_name.as_str()))
+        .collect();
+    let members = crate::members(d);
+    let mut v: Vec<(String, &'static str, i32, String, [i32; 4])> = d
+        .occurrences
+        .iter()
+        .filter(|o| o.roles & scip::DEFINITION != 0 && !o.symbol.starts_with("local "))
+        .map(|o| {
+            let name = names
+                .get(o.symbol.as_str())
+                .filter(|n| !n.is_empty())
+                .map_or_else(
+                    || crate::short_name(&o.symbol, &members),
+                    |n| (*n).to_string(),
+                );
+            (
+                name,
+                crate::kind(&o.symbol),
+                o.range[0],
+                o.symbol.clone(),
+                o.range,
+            )
+        })
+        .collect();
+    v.sort_by_key(|x| x.4);
+    v.into_iter().map(|(n, k, l, s, _)| (n, k, l, s)).collect()
+}
+
+/// Parser definition -> compiler definition of the same file. `exact`: the file is unchanged, so a definition keeps its line
+/// (`(line, name, kind)`); otherwise the n-th definition of a name and kind maps to the n-th, when both sides have as many.
+fn map_defs(
+    parser: &scip::Document,
+    compiler: &scip::Document,
+    exact: bool,
+) -> HashMap<String, String> {
+    let p = def_names(parser);
+    let k = def_names(compiler);
+    let mut out = HashMap::new();
+    if exact {
+        let at: HashMap<(i32, &str, &str), &str> = k
+            .iter()
+            .map(|(n, kind, l, s)| ((*l, n.as_str(), *kind), s.as_str()))
+            .collect();
+        for (n, kind, l, s) in &p {
+            if let Some(c) = at.get(&(*l, n.as_str(), *kind)) {
+                out.insert(s.clone(), (*c).to_string());
+            }
+        }
+        return out;
+    }
+    let group = |v: &[(String, &'static str, i32, String)]| {
+        let mut g: HashMap<(String, &'static str), Vec<String>> = HashMap::new();
+        for (n, kind, _, s) in v {
+            g.entry((n.clone(), *kind)).or_default().push(s.clone());
+        }
+        g
+    };
+    let (gp, gk) = (group(&p), group(&k));
+    for (key, ps) in gp {
+        if let Some(ks) = gk.get(&key).filter(|ks| ks.len() == ps.len()) {
+            out.extend(ps.into_iter().zip(ks.iter().cloned()));
+        }
+    }
+    out
+}
+
+fn clone_occurrence(o: &scip::Occurrence) -> scip::Occurrence {
+    scip::Occurrence {
+        range: o.range,
+        symbol: o.symbol.clone(),
+        roles: o.roles,
+        enclosing: o.enclosing,
+        rule: o.rule,
+    }
+}
+
+/// The definitions `keep` (symbol -> name) of an old compiler document, each moved by as many lines as the nearest
+/// definition above it (else below it) that both the compiler and the parser know (`mapped`, parser symbol -> compiler
+/// symbol) moved. One
+/// whose name is not on its moved line of `text` (the file now) was edited away: it comes back in the third list, gone.
+fn carry(
+    k: &scip::Document,
+    mapped: &HashMap<String, String>,
+    keep: &HashMap<String, String>,
+    parsed: Option<&scip::Document>,
+    text: &str,
+) -> (Vec<scip::Occurrence>, Vec<scip::Symbol>, Vec<String>) {
+    let new_line: HashMap<&str, i32> = parsed
+        .map(|p| {
+            p.occurrences
+                .iter()
+                .filter(|o| o.roles & scip::DEFINITION != 0)
+                .filter_map(|o| Some((mapped.get(&o.symbol)?.as_str(), o.range[0])))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut anchors: Vec<(i32, i32)> = k
+        .occurrences
+        .iter()
+        .filter(|o| o.roles & scip::DEFINITION != 0)
+        .filter_map(|o| Some((o.range[0], new_line.get(o.symbol.as_str())? - o.range[0])))
+        .collect();
+    anchors.sort_unstable();
+    let shift = |line: i32| -> i32 {
+        // Above every anchor, the first one below.
+        let i = anchors.partition_point(|a| a.0 <= line);
+        anchors.get(i.saturating_sub(1)).map_or(0, |a| a.1)
+    };
+    let moved = |r: [i32; 4], d: i32| [r[0] + d, r[1], r[2] + d, r[3]];
+    let lines: Vec<&str> = text.lines().collect();
+    let names_word = |line: i32, name: &str| -> bool {
+        let Some(l) = usize::try_from(line).ok().and_then(|i| lines.get(i)) else {
+            return false;
+        };
+        l.match_indices(name).any(|(i, _)| {
+            let word = |c: char| c.is_alphanumeric() || c == '_';
+            !l[..i].chars().next_back().is_some_and(word)
+                && !l[i + name.len()..].chars().next().is_some_and(word)
+        })
+    };
+    let mut occ = Vec::new();
+    let mut lost: HashSet<String> = HashSet::new();
+    for o in k
+        .occurrences
+        .iter()
+        .filter(|o| o.roles & scip::DEFINITION != 0)
+    {
+        let Some(name) = keep.get(&o.symbol) else {
+            continue;
+        };
+        let d = shift(o.range[0]);
+        // A module's definition can be the whole file (its own `read/`), with no name to look for.
+        if crate::kind(&o.symbol) != "module" && !names_word(o.range[0] + d, name) {
+            lost.insert(o.symbol.clone());
+            continue;
+        }
+        occ.push(scip::Occurrence {
+            range: moved(o.range, d),
+            enclosing: o.enclosing.map(|e| moved(e, d)),
+            ..clone_occurrence(o)
+        });
+    }
+    let syms = k
+        .symbols
+        .iter()
+        .filter(|s| keep.contains_key(&s.symbol) && !lost.contains(&s.symbol))
+        .map(|s| scip::Symbol {
+            symbol: s.symbol.clone(),
+            display_name: s.display_name.clone(),
+            signature: s.signature.clone(),
+        })
+        .collect();
+    (occ, syms, lost.into_iter().collect())
+}
+
+fn translate(d: &scip::Document, t: &HashMap<String, String>) -> scip::Document {
+    let tr = |s: &str| t.get(s).cloned().unwrap_or_else(|| s.to_string());
+    scip::Document {
+        path: d.path.clone(),
+        occurrences: d
+            .occurrences
+            .iter()
+            .map(|o| scip::Occurrence {
+                range: o.range,
+                symbol: tr(&o.symbol),
+                roles: o.roles,
+                enclosing: o.enclosing,
+                rule: o.rule,
+            })
+            .collect(),
+        symbols: d
+            .symbols
+            .iter()
+            .map(|s| scip::Symbol {
+                symbol: tr(&s.symbol),
+                display_name: s.display_name.clone(),
+                signature: s.signature.clone(),
+            })
+            .collect(),
+        unresolved: d
+            .unresolved
+            .iter()
+            .map(|u| scip::Unresolved {
+                line: u.line,
+                name: u.name.clone(),
+                candidates: u.candidates.clone(),
+            })
+            .collect(),
+    }
+}
+
+fn ext(p: &str) -> &str {
+    p.rsplit_once('.').map_or("", |(_, e)| e)
+}
+
+type Composed = (Vec<scip::Document>, Vec<bool>, Vec<DocRow>);
+
+/// A compiler graph after a change: each unchanged file keeps its compiler document unless the change may have moved its
+/// links (it refers to a compiler symbol that no longer exists, or the parser now links its calls differently); every
+/// other covered file takes its parser document, its symbols renamed to the compiler's where the definition is the same, so
+/// compiler links into it stay. `None` when the change is too large to patch.
+fn compose_compiler(
+    root: &Path,
+    old: &Old,
+    pdocs: &[scip::Document],
+    sha_of: &HashMap<&str, &str>,
+    digests: &HashMap<String, String>,
+    store: &Store,
+) -> Result<Option<Composed>> {
+    let parsed: HashMap<&str, &scip::Document> =
+        pdocs.iter().map(|d| (d.path.as_str(), d)).collect();
+    let current_sha = |p: &str| -> Option<String> {
+        sha_of
+            .get(p)
+            .map(|s| (*s).to_string())
+            .or_else(|| hash_file(root, p))
+    };
+    let covered_ext: HashSet<&str> = old
+        .docs
+        .iter()
+        .filter(|(_, k, ..)| *k != DocKind::Parser)
+        .map(|(p, ..)| ext(p))
+        .collect();
+    // Old compiler documents, and the compiler symbols that the change removed.
+    let mut keep: HashMap<&str, scip::Document> = HashMap::new();
+    let mut kept_sha: HashMap<&str, String> = HashMap::new();
+    let mut translate_map: HashMap<String, String> = HashMap::new();
+    let mut gone: HashSet<String> = HashSet::new();
+    let mut moved: HashSet<&str> = HashSet::new();
+    // Per changed file: the compiler's definitions the parser does not make (enum variants, fields, constants), moved with
+    // the nearest definition both sides know, so links from compiler files into them stay.
+    let mut carried: HashMap<&str, (Vec<scip::Occurrence>, Vec<scip::Symbol>)> = HashMap::new();
+    for (path, kind, sha, _) in &old.docs {
+        // A file re-parsed by an earlier sync is compared with the precise build's document again, so what only the
+        // compiler defined in it is still carried over.
+        let (sha, k, base) = match kind {
+            DocKind::Parser => continue,
+            DocKind::Compiler => (sha.clone(), store.compiler(path, sha), false),
+            DocKind::Reparsed => match store.compiler_base(path) {
+                Some((s, k)) => (s, Some(k), true),
+                None => continue,
+            },
+        };
+        let sha = &sha;
+        let now = current_sha(path);
+        match (now, k) {
+            (Some(now), Some(k)) if now == *sha && !base => {
+                kept_sha.insert(path, now);
+                keep.insert(path, k);
+            }
+            (now, k) => {
+                moved.insert(path);
+                let mapped = match (&k, now.is_some(), parsed.get(path.as_str())) {
+                    (Some(k), true, Some(p)) => map_defs(p, k, false),
+                    _ => HashMap::new(),
+                };
+                let still: HashSet<&String> = mapped.values().collect();
+                // In a file still there, a definition is gone when the parser sees fewer definitions of its name than
+                // before the change; a name the parser never defined (an enum variant, a field) is carried over. Without
+                // the parser's earlier view, every unmapped function and type counts as gone.
+                let removed = store
+                    .any_facts(path, sha)
+                    .zip(parsed.get(path.as_str()))
+                    .map(|(old_facts, p)| {
+                        let mut n: HashMap<String, i64> = HashMap::new();
+                        for name in old_facts.def_names() {
+                            *n.entry(name).or_default() += 1;
+                        }
+                        for (name, ..) in def_names(p) {
+                            if let Some(c) = n.get_mut(&name) {
+                                *c -= 1;
+                            }
+                        }
+                        n
+                    });
+                let exists = now.is_some();
+                // A name the parser defines now but could not pair with the compiler's (a function under two `cfg`s)
+                // is the parser's: the compiler's definition goes, and links into it with it.
+                let parser_now: HashSet<(String, &str)> = parsed
+                    .get(path.as_str())
+                    .map(|p| def_names(p).into_iter().map(|x| (x.0, x.1)).collect())
+                    .unwrap_or_default();
+                let mut keep_defs: HashMap<String, String> = HashMap::new();
+                if let Some(k) = &k {
+                    for (name, kind, _, sym) in def_names(k) {
+                        if still.contains(&sym) {
+                            continue;
+                        }
+                        let is_gone = !exists
+                            || parser_now.contains(&(name.clone(), kind))
+                            || match &removed {
+                                Some(r) => r.get(&name).is_some_and(|&c| c > 0),
+                                None => matches!(kind, "function" | "type"),
+                            };
+                        if is_gone {
+                            gone.insert(sym);
+                        } else {
+                            keep_defs.insert(sym, name);
+                        }
+                    }
+                }
+                if let (Some(k), true) = (&k, exists && !keep_defs.is_empty()) {
+                    let text = std::fs::read_to_string(root.join(path)).unwrap_or_default();
+                    let (occ, syms, lost) = carry(
+                        k,
+                        &mapped,
+                        &keep_defs,
+                        parsed.get(path.as_str()).copied(),
+                        &text,
+                    );
+                    gone.extend(lost);
+                    carried.insert(path, (occ, syms));
+                }
+                translate_map.extend(mapped);
+            }
+        }
+    }
+    // Unchanged compiler files that the change reaches go back to the parser.
+    let old_digest: HashMap<&str, &str> = old
+        .docs
+        .iter()
+        .map(|(p, _, _, d)| (p.as_str(), d.as_str()))
+        .collect();
+    let mut downgrade: HashSet<&str> = HashSet::new();
+    for (path, k) in &keep {
+        let refers_gone = k
+            .occurrences
+            .iter()
+            .any(|o| o.roles & scip::DEFINITION == 0 && gone.contains(&o.symbol));
+        let relinked = parsed.contains_key(path)
+            && old_digest.get(path).copied().filter(|d| !d.is_empty())
+                != digests.get(*path).map(String::as_str);
+        if refers_gone || relinked {
+            downgrade.insert(path);
+        }
+    }
+    let total = old.docs.len().max(pdocs.len());
+    let new_files = pdocs
+        .iter()
+        .filter(|d| !old_digest.contains_key(d.path.as_str()))
+        .count();
+    let reparsing = moved.len() + downgrade.len() + new_files;
+    if reparsing > LARGE_MIN.max((total as f64 * LARGE_SHARE) as usize) {
+        return Ok(None);
+    }
+    // Every file with a compiler document: its parser definitions renamed to the compiler's (same line, name and kind).
+    for (path, k) in &keep {
+        if let Some(p) = parsed.get(path) {
+            translate_map.extend(map_defs(p, k, true));
+        }
+    }
+    let mut docs = Vec::new();
+    let mut flags = Vec::new();
+    let mut rows = Vec::new();
+    let mut placed: HashSet<&str> = HashSet::new();
+    let place = |path: &str,
+                 docs: &mut Vec<scip::Document>,
+                 flags: &mut Vec<bool>,
+                 rows: &mut Vec<DocRow>| {
+        let digest = digests.get(path).cloned().unwrap_or_default();
+        if let Some(k) = keep.get(path).filter(|_| !downgrade.contains(path)) {
+            docs.push(translate(k, &HashMap::new()));
+            flags.push(true);
+            rows.push(DocRow {
+                path: path.to_string(),
+                kind: DocKind::Compiler,
+                sha: kept_sha.get(path).cloned().unwrap_or_default(),
+                digest,
+            });
+            return;
+        }
+        let Some(p) = parsed.get(path) else {
+            return; // deleted, or a compiler file the parser cannot read: its rows go
+        };
+        let was = old
+            .docs
+            .iter()
+            .find(|(q, ..)| q == path)
+            .map(|(_, k, ..)| *k);
+        let covered = match was {
+            Some(DocKind::Parser) => false,
+            Some(_) => true,
+            None => covered_ext.contains(ext(path)),
+        };
+        // Uncovered files are written as a fresh compiler build writes them: parser symbols, no renaming.
+        let doc = if covered {
+            let mut d = translate(p, &translate_map);
+            if let Some((occ, syms)) = carried.get(path) {
+                d.occurrences.extend(occ.iter().map(clone_occurrence));
+                d.symbols.extend(syms.iter().map(|s| scip::Symbol {
+                    symbol: s.symbol.clone(),
+                    display_name: s.display_name.clone(),
+                    signature: s.signature.clone(),
+                }));
+            }
+            d
+        } else {
+            translate(p, &HashMap::new())
+        };
+        docs.push(doc);
+        flags.push(false);
+        rows.push(DocRow {
+            path: path.to_string(),
+            kind: if covered {
+                DocKind::Reparsed
+            } else {
+                DocKind::Parser
+            },
+            sha: sha_of
+                .get(path)
+                .map_or_else(String::new, |s| (*s).to_string()),
+            digest,
+        });
+    };
+    for (path, ..) in &old.docs {
+        if placed.insert(path.as_str()) {
+            place(path, &mut docs, &mut flags, &mut rows);
+        }
+    }
+    for d in pdocs {
+        if placed.insert(d.path.as_str()) {
+            place(&d.path, &mut docs, &mut flags, &mut rows);
+        }
+    }
+    Ok(Some((docs, flags, rows)))
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Query time.
+
+/// What `reconcile` did before a query.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Reconciled {
+    /// The graph matches the disk (stamps refreshed if only they had moved).
+    Fresh,
+    /// The graph was out of date and is current now.
+    Synced(Value),
+    /// Another build or sync of the graph was still running after `wait`: the answer says the graph is updating.
+    Updating,
+    /// Too many files changed to sync inside a query, or the graph predates change tracking: run `sync` in the
+    /// background. The answer says the graph is out of date.
+    Background,
+}
+
+/// Before answering from the graph of `root`: compare it with the disk and, when at most `inline_limit` files changed,
+/// sync it now. A build or sync already running is waited for up to `wait`.
+pub fn reconcile(
+    root: &Path,
+    db: &Path,
+    inline_limit: usize,
+    wait: Duration,
+) -> Result<Reconciled> {
+    if !db.is_file() {
+        return Ok(Reconciled::Fresh);
+    }
+    let started = Instant::now();
+    loop {
+        let f = check(db)?;
+        if f.clean() {
+            return Ok(Reconciled::Fresh);
+        }
+        if !f.updating && (!f.tracked || f.changed() > inline_limit) {
+            return Ok(Reconciled::Background);
+        }
+        if !f.updating
+            && let Some(v) = try_sync(root, db)?
+        {
+            return Ok(if f.changed() == 0 {
+                Reconciled::Fresh
+            } else {
+                Reconciled::Synced(v)
+            });
+        }
+        if started.elapsed() >= wait {
+            return Ok(Reconciled::Updating);
+        }
+        std::thread::sleep(Duration::from_millis(40));
+        forget_check(db);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iso_utc_formats_known_instants() {
+        assert_eq!(iso_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(iso_utc(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(iso_utc(1_795_860_245), "2026-11-28T10:04:05Z");
+    }
+
+    #[test]
+    fn folders_include_every_parent() {
+        assert_eq!(
+            folders(["a/b/c.rs", "a/d.rs", "e.py"].into_iter()),
+            vec!["", "a", "a/b"]
+        );
+    }
+
+    #[test]
+    fn inputs_are_manifests_configs_and_ignore_files() {
+        assert!(is_input("crates/x/Cargo.toml"));
+        assert!(is_input("tsconfig.base.json"));
+        assert!(is_input(".footnoteignore"));
+        assert!(!is_input("src/.gitignore"));
+        assert!(!is_input("package.json"));
+    }
+}
