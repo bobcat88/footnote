@@ -13,6 +13,7 @@ use crate::read::{
     normalize_rel_path, parse_symbol_query, safe_read_source,
 };
 use crate::scip;
+use crate::ts::strip_js_ext;
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
@@ -3545,10 +3546,11 @@ fn plan_dissolve(
         }
     };
 
-    let from_lang = CodeLang::from_path(&from_norm);
-    let to_lang = CodeLang::from_path(&to_norm);
-    match (from_lang, to_lang) {
-        (Some(fl), Some(tl)) if fl.same_family(tl) => {}
+    let lang = match (
+        CodeLang::from_path(&from_norm),
+        CodeLang::from_path(&to_norm),
+    ) {
+        (Some(fl), Some(tl)) if fl.same_family(tl) => fl,
         _ => {
             conflicts.push(RefactorConflict::at(
                 "unsupported_language",
@@ -3564,8 +3566,7 @@ fn plan_dissolve(
                 conflicts,
             ));
         }
-    }
-    let lang = from_lang.unwrap();
+    };
     let from_tree = parse_tree(lang, &from_live.guarded.text)?;
     let to_tree = parse_tree(lang, &to_live.guarded.text)?;
 
@@ -5270,15 +5271,6 @@ fn raw_has_js_ext(spec: &str) -> bool {
         spec.rsplit('.').next(),
         Some("ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "mjs" | "cjs")
     )
-}
-
-fn strip_js_ext(path: &str) -> &str {
-    for ext in [".tsx", ".ts", ".jsx", ".js", ".mts", ".cts", ".mjs", ".cjs"] {
-        if let Some(s) = path.strip_suffix(ext) {
-            return s;
-        }
-    }
-    path
 }
 
 fn js_import_matches_file(importer_path: &str, spec: &str, target_file: &str) -> bool {

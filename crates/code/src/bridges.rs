@@ -10,8 +10,8 @@
 //! - Bounded file count, per-file byte limit, per-bridge items/evidence caps, and fanout caps.
 //! - Deterministic sorted output regardless of filesystem or map iteration order.
 
-use crate::io_map::extract_file_bridge_io;
-use crate::read::safe_read_source;
+use crate::io_map::{extract_file_bridge_io, is_test_or_fixture_path};
+use crate::read::{is_ident, safe_read_source};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -363,23 +363,6 @@ pub(crate) fn detect(root: &Path, file_to_block: &HashMap<String, String>) -> Ve
 
 fn distinct_blocks<'a>(iter: impl Iterator<Item = &'a str>) -> usize {
     iter.collect::<HashSet<_>>().len()
-}
-
-fn is_test_or_fixture_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.starts_with("tests/")
-        || lower.starts_with("test/")
-        || lower.starts_with("benches/")
-        || lower.starts_with("bench/")
-        || lower.starts_with("fixtures/")
-        || lower.contains("/tests/")
-        || lower.contains("/fixtures/")
-        || lower.ends_with("_test.rs")
-        || lower.ends_with(".test.js")
-        || lower.ends_with(".test.ts")
-        || lower.ends_with(".test.tsx")
-        || lower.ends_with(".spec.ts")
-        || lower.ends_with(".spec.js")
 }
 
 fn has_sibling_python_module(py_path: &str, module: &str, known_files: &HashSet<&str>) -> bool {
@@ -883,15 +866,6 @@ fn first_quoted_literal(s: &str) -> Option<&str> {
 
 fn is_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
-}
-
-fn is_ident(s: &str) -> bool {
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 #[cfg(test)]
