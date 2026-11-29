@@ -18,8 +18,14 @@ class Rule(unittest.TestCase):
         self.assertIsNotNone(cc.title_problem("Draft: read the live title"))
 
     def test_title_length(self):
-        self.assertIsNotNone(cc.title_problem("fix: " + "x" * 68))
-        self.assertIsNone(cc.title_problem("fix: " + "x" * 67))
+        self.assertIsNotNone(cc.title_problem("fix: " + "x" * 56))
+        self.assertIsNone(cc.title_problem("fix: " + "x" * 55))
+        self.assertIsNotNone(cc.title_problem("fix: " + "x" * 50 + " (#307)"))  # the issue number counts
+
+    def test_commit_subject_keeps_72(self):
+        self.assertIsNone(cc.problem("fix: " + "x" * 67))
+        self.assertIsNotNone(cc.problem("fix: " + "x" * 68))
+        self.assertIsNone(cc.problem("fix: " + "x" * 67 + " (#307)", allow_pr_suffix=True))
 
     def test_title_falls_back_to_the_variable(self):
         import os

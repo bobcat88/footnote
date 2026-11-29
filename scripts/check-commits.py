@@ -1,4 +1,5 @@
-"""Commit message rule (Conventional Commits): `type(scope)!: subject`, the first line at most 72 characters.
+"""Commit message rule (Conventional Commits): `type(scope)!: subject`, the first line at most 72 characters; a merge
+request title at most 60, so the issue number and later prefixes still fit.
 
     python scripts/check-commits.py <base> [head]   every non-merge commit in <base>..<head> (default HEAD)
     python scripts/check-commits.py --message FILE  one message (a commit-msg hook can call this)
@@ -21,14 +22,16 @@ SINCE = 1794808800  # 2026-11-16T07:00:00+01:00
 # package name in a deep folder under 72 characters, so only the type format applies to them.
 BOT_BUMP = re.compile(rf"^({TYPES})\(deps\): bump \S+ from \S+ to \S+")
 SQUASH_SUFFIX = re.compile(r" \(#\d+\)$")
+SUBJECT_MAX = 72
+TITLE_MAX = 60
 
 
-def problem(subject: str, *, allow_pr_suffix: bool = False) -> str | None:
+def problem(subject: str, *, allow_pr_suffix: bool = False, limit: int = SUBJECT_MAX) -> str | None:
     if not RULE.match(subject):
         return f"not `type(scope): subject` with type in {TYPES.replace('|', ', ')}"
     checked = SQUASH_SUFFIX.sub("", subject) if allow_pr_suffix else subject
-    if len(checked) > 72 and not BOT_BUMP.match(subject):
-        return f"{len(subject)} characters (at most 72; details go in the body)"
+    if len(checked) > limit and not BOT_BUMP.match(subject):
+        return f"{len(subject)} characters (at most {limit}; details go in the body)"
     return None
 
 
@@ -47,7 +50,7 @@ def mr_title() -> str:
 
 def title_problem(title: str) -> str | None:
     title = title.removeprefix("Draft: ").strip()
-    bad = problem(title)
+    bad = problem(title, limit=TITLE_MAX)
     if not bad:
         return None
     return f"merge request title: {bad}" + chr(10) + f"  {title}" + chr(10) + "  Rename it (a title edit does not start a pipeline), then retry this job."
