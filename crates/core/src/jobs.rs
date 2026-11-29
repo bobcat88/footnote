@@ -62,7 +62,7 @@ impl Job {
             last: Instant::now(),
         };
         // Best effort, like every progress write: the next write replaces the whole record.
-        let _ = job.write(crate::state::RETRY_BRIEF);
+        let _ = job.write();
         Ok(job)
     }
 
@@ -72,7 +72,7 @@ impl Job {
         self.total = total;
         if self.last.elapsed() >= Duration::from_millis(250) {
             self.last = Instant::now();
-            let _ = self.write(crate::state::RETRY_BRIEF);
+            let _ = self.write();
         }
     }
 
@@ -80,9 +80,8 @@ impl Job {
         &self.id
     }
 
-    /// Record how the job ended. Nothing replaces this write, so it waits longer for a reader to let go of the file (about
-    /// 1.3 s on Windows). An error means the record still says running, until this process ends (then interrupted): warn
-    /// about it, and keep the operation's own result.
+    /// Record how the job ended. Nothing replaces this write: an error means the record still says running, until this
+    /// process ends (then interrupted). Warn about it, and keep the operation's own result.
     #[must_use = "a final state that was not recorded leaves the job shown as running: warn about it"]
     pub fn finish<T>(mut self, result: &Result<T>) -> Result<()> {
         self.outcome = match result {
@@ -100,7 +99,7 @@ impl Job {
     }
 
     fn write_final(&self) -> Result<()> {
-        self.write(crate::state::RETRY_PATIENT).with_context(|| {
+        self.write().with_context(|| {
             format!(
                 "could not record job {} as {}",
                 self.id,
@@ -111,7 +110,7 @@ impl Job {
 
     /// The whole record, replaced beside then renamed so a reader never sees half a file; the temporary file never stays
     /// behind.
-    fn write(&self, retry_ms: &[u64]) -> std::io::Result<()> {
+    fn write(&self) -> std::io::Result<()> {
         // The same keys, in the same order, as the launcher, the CLI and older builds read them (`error` last).
         let mut v = json!({"id": self.id, "kind": self.kind, "label": self.label, "unit": self.unit, "pid": std::process::id(),
             "state": self.outcome.state(), "done": self.done, "total": self.total, "started": self.started, "updated": now_ms()});
@@ -120,7 +119,7 @@ impl Job {
         }
         let tmp = self.path.with_extension("tmp");
         let written = std::fs::write(&tmp, v.to_string())
-            .and_then(|()| crate::state::rename_replace(&tmp, &self.path, retry_ms));
+            .and_then(|()| crate::state::rename_replace(&tmp, &self.path));
         if written.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
@@ -417,45 +416,13 @@ mod tests {
         // A directory at the record's path: the rename onto it fails on every platform.
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
-        assert!(job.write(crate::state::RETRY_BRIEF).is_err());
+        assert!(job.write().is_err());
         let err = job.finish(&Ok(())).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.starts_with("could not record job ") && msg.ends_with(" as done"),
             "{err:#}"
         );
-        let left: Vec<PathBuf> = std::fs::read_dir(&dir)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .collect();
-        assert_eq!(left, [path]);
-    }
-
-    /// A reader holding the record without sharing delete access (as some indexers and antivirus scanners open files)
-    /// blocks the replace on Windows; the final write waits for it to let go.
-    #[cfg(windows)]
-    #[test]
-    fn the_final_state_lands_once_a_reader_lets_go_of_the_record() {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_SHARE_READ: u32 = 0x1;
-        let t = tempfile::tempdir().unwrap();
-        let job = Job::start(t.path(), "library.index", "corpus", "files").unwrap();
-        let dir = t.path().join("jobs");
-        let path = dir.join(format!("{}.json", job.id()));
-        let reader = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .open(&path)
-            .unwrap();
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
-            drop(reader);
-        });
-        job.finish(&Ok(())).unwrap();
-        release.join().unwrap();
-        let record = std::fs::read_to_string(&path).unwrap();
-        let record: Value = serde_json::from_str(&record).unwrap();
-        assert_eq!(record["state"], "done");
         let left: Vec<PathBuf> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().path())

@@ -425,25 +425,14 @@ fn restrict_to_current_user(path: &Path, is_dir: bool) -> Result<()> {
     Ok(())
 }
 
-/// Waits between `rename_replace` attempts on Windows, in milliseconds: about 50 ms in all, for a write that a later
-/// one replaces anyway (settings, job progress).
-pub(crate) const RETRY_BRIEF: &[u64] = &[5, 10, 15, 20];
-/// About 1.3 s in all, for a write that has to land (a job's final state).
-pub(crate) const RETRY_PATIENT: &[u64] = &[5, 10, 20, 40, 80, 160, 320, 640];
-
-/// Rename `tmp` over `dest`. On Windows, a reader that has `dest` open (another process listing it, an antivirus or a
-/// search indexer) makes the replace fail for a moment: retried after each wait of `retry_ms`, then once more.
+/// Rename `tmp` over `dest`. On Windows, a reader that has `dest` open makes the replace fail with `PermissionDenied`
+/// for a moment: retried for about 50 ms.
 #[cfg(windows)]
-pub(crate) fn rename_replace(tmp: &Path, dest: &Path, retry_ms: &[u64]) -> std::io::Result<()> {
-    // Not mapped to `PermissionDenied` by std.
-    const ERROR_SHARING_VIOLATION: i32 = 32;
-    for &delay_ms in retry_ms {
+pub(crate) fn rename_replace(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    for delay_ms in [5u64, 10, 15, 20] {
         match std::fs::rename(tmp, dest) {
             Ok(()) => return Ok(()),
-            Err(e)
-                if e.kind() == std::io::ErrorKind::PermissionDenied
-                    || e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) =>
-            {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                 std::thread::sleep(std::time::Duration::from_millis(delay_ms));
             }
             Err(e) => return Err(e),
@@ -452,9 +441,8 @@ pub(crate) fn rename_replace(tmp: &Path, dest: &Path, retry_ms: &[u64]) -> std::
     std::fs::rename(tmp, dest)
 }
 
-/// Rename `tmp` over `dest`; an open reader never blocks a rename here, so nothing is retried.
 #[cfg(not(windows))]
-pub(crate) fn rename_replace(tmp: &Path, dest: &Path, _retry_ms: &[u64]) -> std::io::Result<()> {
+pub(crate) fn rename_replace(tmp: &Path, dest: &Path) -> std::io::Result<()> {
     std::fs::rename(tmp, dest)
 }
 

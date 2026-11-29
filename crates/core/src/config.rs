@@ -619,7 +619,7 @@ pub fn set_value(state: &Path, product: &str, name: &str, value: Value) -> Resul
         payload.as_bytes(),
         false,
     )?;
-    if let Err(e) = crate::state::rename_replace(&tmp, &dest, crate::state::RETRY_BRIEF) {
+    if let Err(e) = crate::state::rename_replace(&tmp, &dest) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e).with_context(|| format!("write {}", dest.display()));
     }
