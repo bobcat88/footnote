@@ -2,6 +2,8 @@ use assert_cmd::Command;
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 
+mod common;
+
 fn cmd(db: &Path, args: &[&str]) -> Command {
     let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
     c.arg("--db").arg(db).args(args);
@@ -732,6 +734,7 @@ fn user_scoped_save_naming_current_project_routes_to_project() {
     let db = dir.path().join("memory.db");
     let project_dir = dir.path().join("northwind");
     fs::create_dir(&project_dir).unwrap();
+    common::init_git_repo(&project_dir);
 
     // MCP `serve --mcp` in `northwind` routes a `user`-scoped save mentioning Northwind to `northwind`,
     // while keeping a truly cross-project `user` preference in `global` (pending review).

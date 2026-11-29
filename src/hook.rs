@@ -1874,11 +1874,8 @@ fn is_ephemeral_scratch_path(path: &Path) -> bool {
 
     for candidate in [&raw_abs, &norm] {
         for root in &temp_roots {
-            if same_path_ci(candidate, root)
-                || candidate
-                    .parent()
-                    .is_some_and(|parent| same_path_ci(parent, root))
-            {
+            // `ancestors()` starts at the path itself, so the root and any depth below it match.
+            if candidate.ancestors().any(|a| same_path_ci(a, root)) {
                 return true;
             }
         }
@@ -8952,6 +8949,7 @@ mod tests {
         let repo = t.path().join("alpha");
         fs::create_dir_all(&state).unwrap();
         fs::create_dir_all(repo.join("src")).unwrap();
+        init_git_repo(&repo);
         let db = state.join("memory.db");
         {
             let mut c = crate::app::open(&db, true).unwrap();
@@ -9413,6 +9411,7 @@ mod tests {
         let repo = t.path().join("beta");
         fs::create_dir_all(&state).unwrap();
         fs::create_dir_all(&repo).unwrap();
+        init_git_repo(&repo);
         let db = state.join("memory.db");
         {
             let mut c = crate::app::open(&db, true).unwrap();
@@ -9498,6 +9497,7 @@ mod tests {
         let repo = t.path().join("gamma");
         fs::create_dir_all(&state).unwrap();
         fs::create_dir_all(&repo).unwrap();
+        init_git_repo(&repo);
         let db = state.join("memory.db");
         {
             let mut c = crate::app::open(&db, true).unwrap();
@@ -9572,6 +9572,7 @@ mod tests {
         let repo = t.path().join("agy-repo");
         fs::create_dir_all(&state).unwrap();
         fs::create_dir_all(repo.join("src")).unwrap();
+        init_git_repo(&repo);
         let db = state.join("memory.db");
         {
             let mut c = crate::app::open(&db, true).unwrap();
@@ -9704,6 +9705,7 @@ mod tests {
         let repo = t.path().join("delta");
         fs::create_dir_all(&state).unwrap();
         fs::create_dir_all(&repo).unwrap();
+        init_git_repo(&repo);
         let db = state.join("memory.db");
         {
             let mut c = crate::app::open(&db, true).unwrap();
@@ -10443,6 +10445,7 @@ mod tests {
         let repo = t.path().join("budget-repo");
         fs::create_dir_all(&state).unwrap();
         fs::create_dir_all(&repo).unwrap();
+        init_git_repo(&repo);
         let db = state.join("memory.db");
         {
             let mut c = crate::app::open(&db, true).unwrap();
@@ -10602,6 +10605,7 @@ mod tests {
         let repo = t.path().join("replay-app");
         fs::create_dir_all(&state).unwrap();
         fs::create_dir_all(&repo).unwrap();
+        init_git_repo(&repo);
         let db = state.join("memory.db");
         let mut stored_ids: Vec<i64> = Vec::new();
         {
@@ -11598,6 +11602,7 @@ mod tests {
         let repo = t.path().join("jit-repo");
         fs::create_dir_all(&state).unwrap();
         fs::create_dir_all(repo.join("src")).unwrap();
+        init_git_repo(&repo);
 
         let src_file = repo.join("src/main.rs");
         fs::write(
@@ -12562,6 +12567,7 @@ mod tests {
         let repo = root.join("conc-turn-repo");
         fs::create_dir_all(&dir).unwrap();
         fs::create_dir_all(repo.join("src")).unwrap();
+        init_git_repo(&repo);
         fs::write(repo.join("src/a.rs"), "pub fn a() {}\n").unwrap();
         fs::write(repo.join("src/b.rs"), "pub fn b() {}\n").unwrap();
 
@@ -12799,6 +12805,47 @@ mod tests {
         let final_st = load_session(&sess_path);
         assert_eq!(final_st.turn_emitted_bytes, 0);
         assert!(!final_st.shown.contains(&998));
+    }
+
+    /// Make `dir` a git repo so its folder name stays the project scope even under the temp root (#176).
+    fn init_git_repo(dir: &Path) {
+        let hooks = dir.join(".no-hooks");
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .arg("-c")
+            .arg(format!("core.hooksPath={}", hooks.display()))
+            .args(["init", "-q"])
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    }
+
+    #[test]
+    fn nested_dirs_under_a_temp_root_are_ephemeral() {
+        let mut roots = vec![std::env::temp_dir()];
+        if cfg!(windows) {
+            roots.push(PathBuf::from(r"C:\Windows\Temp"));
+        } else {
+            roots.push(PathBuf::from("/tmp"));
+            roots.push(PathBuf::from("/var/tmp"));
+        }
+        for root in &roots {
+            let two = root.join("session-abc").join("work");
+            let three = root.join("session-abc").join("deep").join("project");
+            assert!(is_ephemeral_scratch_path(&two), "{}", two.display());
+            assert!(is_ephemeral_scratch_path(&three), "{}", three.display());
+        }
+        let outside = if cfg!(windows) {
+            PathBuf::from(r"D:\Projets\app")
+        } else {
+            PathBuf::from("/home/user/app")
+        };
+        assert!(!is_ephemeral_scratch_path(&outside));
+        if !cfg!(windows) {
+            assert!(!is_ephemeral_scratch_path(Path::new("/tmpfoo/x")));
+            assert!(!is_ephemeral_scratch_path(Path::new("/var/tmpfoo/x/y")));
+        }
     }
 
     #[test]

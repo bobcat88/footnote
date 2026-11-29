@@ -5,6 +5,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod common;
+
 fn cmd(db: &Path) -> Command {
     let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
     c.arg("--db").arg(db);
@@ -2123,6 +2125,7 @@ fn daemon_proxied_mcp_shares_shown_log_and_respects_tools_list_budget() {
     let cwd = root.join("daemon-proj");
     fs::create_dir_all(&state).unwrap();
     fs::create_dir_all(&cwd).unwrap();
+    common::init_git_repo(&cwd);
     let db = state.join("memory.db");
 
     let fact = "Daemon proxy dedup invariant for #60.";
