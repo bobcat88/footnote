@@ -11,6 +11,7 @@ The product README is [../README.md](../README.md) and the cross-platform Linux/
 | [`../bench/DECISION.md`](../bench/DECISION.md) | Decision rules written before the results, and every outcome: models, fusion, chunking, rerank, storage engine |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | Engine schema, layers, and safety boundaries |
 | [`OPERATIONS.md`](OPERATIONS.md) | Limits, privacy, recovery, and the audit log |
+| [`wiki/`](wiki/README.md) | The user wiki's source: published to the project wiki with each release |
 | [`DEFINITION-OF-DONE.md`](DEFINITION-OF-DONE.md) | Completion checklist for MRs and stories |
 | [`ISSUE-RULES.md`](ISSUE-RULES.md) | Issue structure, label taxonomy, Epic nesting, and AI ownership tracking |
 | [`RUST-RULES.md`](RUST-RULES.md) | Rust API, error handling, store discipline, and performance rules |

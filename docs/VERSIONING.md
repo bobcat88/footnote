@@ -62,3 +62,7 @@ python scripts/next-version.py --check      # every manifest carries the same ve
 
 Then update CHANGELOG.md (`python scripts/changelog.py <git-cliff>`; `git cliff --bumped-version` gives the same answer as
 the script, see `[bump]` in `cliff.toml`), merge, and push the tag.
+
+The tag's pipeline refuses to start the builds unless the user wiki is complete (`python scripts/check_wiki.py --release`),
+then publishes `docs/wiki/` to the project wiki before it creates the release. That step needs `WIKI_TOKEN`, scoped to the
+`wiki` environment (see the header of `.gitlab-ci.yml`).
