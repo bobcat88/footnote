@@ -142,7 +142,7 @@ export default function Skills({ onChange }) {
 }
 
 /** Suggest indexed skills on prompts (`memory.skills`) and sync local agent skill folders (#126). */
-function SuggestionsCard({ skillsOpt, prereq, done }) {
+export function SuggestionsCard({ skillsOpt, prereq, done }) {
   const on = skillsOpt.value === true;
   const [busy, setBusy] = useState(false);
   const [syncing, setSyncing] = useState(false);
@@ -216,8 +216,8 @@ function SuggestionsCard({ skillsOpt, prereq, done }) {
         ) : (
           <span className="toggle">
             <Switch
-              on={on}
-              busy={busy || syncing}
+              checked={on}
+              disabled={busy || syncing}
               label="Prompt skill suggestions"
               onChange={toggle}
             />

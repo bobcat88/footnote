@@ -1,38 +1,9 @@
 // Library rows rendered to markup (#425): Build index sits just before Trash, names its corpus, and stays focusable when off.
-// Needs the launcher's dependencies (`npm ci` in apps/launcher): skipped only when React is not installed. With React
-// there, a missing or broken JSX transform (`rolldown`, a pinned dev dependency) fails the test instead of skipping it.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { registerHooks } from "node:module";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { deps, skip } from "./jsxHarness.js";
 
-let react = null;
-try {
-  react = await import("react");
-} catch (e) {
-  if (e?.code !== "ERR_MODULE_NOT_FOUND") throw e;
-}
-let deps = null;
-if (react) {
-  const [{ transformSync }, server] = await Promise.all([import("rolldown/experimental"), import("react-dom/server")]);
-  deps = { transformSync, createElement: react.createElement, render: server.renderToStaticMarkup };
-}
-
-let rows = null;
-if (deps) {
-  registerHooks({
-    load(url, context, next) {
-      if (!url.startsWith("file:") || !url.endsWith(".jsx")) return next(url, context);
-      const file = fileURLToPath(url);
-      const out = deps.transformSync(file, readFileSync(file, "utf8"), { jsx: { runtime: "automatic" } });
-      if (out.errors?.length) throw new Error(`${file}: ${out.errors.map(String).join("; ")}`);
-      return { format: "module", source: out.code, shortCircuit: true };
-    },
-  });
-  rows = await import("./LibraryRows.jsx");
-}
-const skip = deps ? false : "React not installed (npm ci in apps/launcher)";
+const rows = deps && (await import("./LibraryRows.jsx"));
 
 const doc = { site: "react", version: "19", state: "ready", index: "missing", used_by: [], pages: 412, bytes: 38e6, modified_unix: 1763683200 };
 const folder = { path: "D:/docs/atlas.db", exists: true, index: "stale" };
