@@ -74,14 +74,36 @@ pub fn enabled() -> bool {
 }
 
 fn read_switch() -> bool {
-    match std::env::var("FOOTNOTE_METRICS").as_deref() {
-        Ok("1" | "true") => return true,
-        Ok("0" | "false") => return false,
-        _ => {}
+    switch_from(
+        std::env::var("FOOTNOTE_METRICS").ok().as_deref(),
+        crate::config::policy(),
+        || {
+            crate::state::state_dir()
+                .and_then(|state| crate::config::product_settings(&state, "memory"))
+                .is_ok_and(|v| v["metrics"].as_bool().unwrap_or(false))
+        },
+    )
+}
+
+/// The switch from its sources, strongest first (#185): a company policy lock on `memory.metrics`, then `FOOTNOTE_METRICS`,
+/// then the user's settings. A policy that cannot be read counts as off, so a broken policy never unlocks anything.
+fn switch_from(
+    env: Option<&str>,
+    policy: anyhow::Result<serde_json::Map<String, Value>>,
+    user: impl FnOnce() -> bool,
+) -> bool {
+    let policy = match policy {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+    if let Some(locked) = policy.get("memory.metrics") {
+        return locked["value"].as_bool().unwrap_or(false);
     }
-    crate::state::state_dir()
-        .and_then(|state| crate::config::product_settings(&state, "memory"))
-        .is_ok_and(|v| v["metrics"].as_bool().unwrap_or(false))
+    match env {
+        Some("1" | "true") => true,
+        Some("0" | "false") => false,
+        _ => user(),
+    }
 }
 
 static SINK: OnceLock<Option<Mutex<File>>> = OnceLock::new();
@@ -287,6 +309,41 @@ pub fn recent_failures(state: &Path) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn locked(v: bool) -> anyhow::Result<serde_json::Map<String, Value>> {
+        let Value::Object(m) = json!({"memory.metrics": {"value": v, "reason": "managed"}}) else {
+            unreachable!()
+        };
+        Ok(m)
+    }
+
+    #[test]
+    fn a_policy_lock_on_metrics_beats_the_environment_and_the_user_setting() {
+        for env in [Some("0"), Some("1"), Some("true"), Some("false"), None] {
+            for user in [false, true] {
+                assert!(switch_from(env, locked(true), || user), "env {env:?}");
+                assert!(!switch_from(env, locked(false), || user), "env {env:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn without_a_lock_the_environment_beats_the_user_setting() {
+        let none = || Ok(serde_json::Map::new());
+        assert!(switch_from(Some("1"), none(), || false));
+        assert!(!switch_from(Some("0"), none(), || true));
+        assert!(switch_from(Some("other"), none(), || true));
+        assert!(!switch_from(None, none(), || false));
+    }
+
+    #[test]
+    fn an_unreadable_policy_never_unlocks_metrics() {
+        assert!(!switch_from(
+            Some("1"),
+            Err(anyhow::anyhow!("broken")),
+            || true
+        ));
+    }
 
     fn row(span: &str, t: u64, ok: bool) -> String {
         json!({"span": span, "t": t, "ok": ok, "ms": 1.0, "pid": 1}).to_string()
