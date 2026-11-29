@@ -75,20 +75,20 @@ python scripts/skills_catalog.py --check
 
 1. **Plugin marketplace command:**
    ```text
-   /plugin marketplace add bobcat88/footnote
+   /plugin marketplace add https://gitlab.com/johanproust/footnote.git
    ```
    *(Note: this repository keeps its generated catalog inside `skills/catalog.json` rather than a top-level `.claude-plugin/` directory to satisfy strict repository hygiene checks. Until a separate marketplace wrapper repo or release manifest is published, use the direct local install below from a checkout.)*
 2. **Direct local install (user-wide or per-project):**
    Copy any curated skill folder into `~/.claude/skills/<name>/` (or `.claude/skills/<name>/`), excluding `_`-prefixed maintainer files:
    ```bash
    # POSIX / Git Bash / macOS / Linux
-   git clone --depth 1 https://github.com/bobcat88/footnote.git /tmp/footnote-skills
+   git clone --depth 1 https://gitlab.com/johanproust/footnote.git /tmp/footnote-skills
    mkdir -p ~/.claude/skills/debug-and-test
    rsync -a --exclude '_*' /tmp/footnote-skills/skills/debug-and-test/ ~/.claude/skills/debug-and-test/
    ```
    ```powershell
    # Windows PowerShell
-   git clone --depth 1 https://github.com/bobcat88/footnote.git $env:TEMP\footnote-skills
+   git clone --depth 1 https://gitlab.com/johanproust/footnote.git $env:TEMP\footnote-skills
    $dst = Join-Path $HOME ".claude\skills\debug-and-test"
    New-Item -ItemType Directory -Force -Path $dst | Out-Null
    Get-ChildItem "$env:TEMP\footnote-skills\skills\debug-and-test" -Exclude "_*" |
@@ -97,7 +97,7 @@ python scripts/skills_catalog.py --check
 
 ### Codex CLI
 
-Codex discovers Agent Skills folders under `~/.codex/skills/<name>/` (user scope) or `.codex/skills/<name>/` (repository scope). You can copy individual skills (excluding `_`-prefixed files) or reference a local checkout of `bobcat88/footnote`:
+Codex discovers Agent Skills folders under `~/.codex/skills/<name>/` (user scope) or `.codex/skills/<name>/` (repository scope). You can copy individual skills (excluding `_`-prefixed files) or reference a local checkout of `johanproust/footnote`:
 
 ```bash
 # User-level Codex install (POSIX / macOS / Linux)

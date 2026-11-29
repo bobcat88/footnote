@@ -10,7 +10,7 @@ Works with Claude Code, Codex CLI, Antigravity CLI (`agy`, including T3 Code), G
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-A8281C)](LICENSE)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-1B1915)](Cargo.toml)
 [![MCP](https://img.shields.io/badge/protocol-MCP%20stdio-1B1915)](#connect-your-agent)
-[![Releases](https://img.shields.io/github/v/release/bobcat88/footnote?include_prereleases&color=2F6B3A)](https://github.com/bobcat88/footnote/releases)
+[![Releases](https://img.shields.io/gitlab/v/release/johanproust/footnote?include_prereleases&color=2F6B3A)](https://gitlab.com/johanproust/footnote/-/releases)
 
 [Website](https://footnote-alpha.johanproust.workers.dev/) · [Install](#install) · [What it does](#what-it-does) · [Measured proof](#measured-proof) · [Architecture](#architecture) · [Status & limits](#status--limits) · [Setup Guide (`HOW-TO.md`)](HOW-TO.md)
 
@@ -37,26 +37,26 @@ agent ▸ footnote_recall("why does the WAL checkpoint stall under write load")
 
 ### Windows: the installer (engine + desktop launcher)
 
-Download `Footnote-Setup-<version>-x64.exe` from [GitHub Releases](https://github.com/bobcat88/footnote/releases) and run it.
+Download `Footnote-Setup-<version>-x64.exe` from [GitLab Releases](https://gitlab.com/johanproust/footnote/-/releases) and run it.
 It installs Footnote and its tray launcher for your user, with no administrator rights, adds a Start menu shortcut and, by
 default, starts Footnote in the tray when you sign in. It is not code-signed: SmartScreen asks once (**More info**, then **Run
 anyway**). Details and silent install: [installer/README.md](installer/README.md).
 
 ### Option A: Prebuilt binary (Windows x64 & Linux x64)
 
-Download the latest archive or run the installer from [GitHub Releases](https://github.com/bobcat88/footnote/releases):
+Download the latest archive or run the installer from [GitLab Releases](https://gitlab.com/johanproust/footnote/-/releases):
 
 ```powershell
 # Windows (PowerShell). The engine needs the Visual C++ runtime, which the Setup installer above carries and a fresh
 # Windows lacks; skip this line if Visual Studio or another app already installed it.
 winget install --id Microsoft.VCRedist.2015+.x64 -e
-irm https://github.com/bobcat88/footnote/releases/latest/download/footnote-installer.ps1 | iex
+irm https://gitlab.com/johanproust/footnote/-/releases/permalink/latest/downloads/footnote-installer.ps1 | iex
 ```
 
 ```bash
 # Linux (x86_64): glibc 2.38 or newer (Ubuntu 24.04, Debian 13, Fedora 39 and later), with OpenMP and OpenSSL 3
 sudo apt install libgomp1 libssl3t64   # Debian and Ubuntu; most desktops already have both
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/bobcat88/footnote/releases/latest/download/footnote-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -LsSf https://gitlab.com/johanproust/footnote/-/releases/permalink/latest/downloads/footnote-installer.sh | sh
 ```
 
 ### Option B: Build from source
@@ -64,7 +64,7 @@ curl --proto '=https' --tlsv1.2 -LsSf https://github.com/bobcat88/footnote/relea
 Requires **Rust 1.100+** (Office formats and digital PDFs extract natively; Python 3.11+ is optional and only used for scanned/diagram PDF OCR fallback).
 
 ```bash
-git clone https://github.com/bobcat88/footnote && cd footnote
+git clone https://gitlab.com/johanproust/footnote && cd footnote
 cargo build --locked --release
 export PATH="$PWD/target/release:$PATH"
 ```
@@ -224,7 +224,7 @@ Footnote assumes retrieved text is **untrusted data** that may contain prompt in
 
 ## Support
 
-Questions, bugs and ideas: [GitHub issues](https://github.com/bobcat88/footnote/issues). Security problems: private reporting, see [SECURITY.md](SECURITY.md). Contributing: [CONTRIBUTING.md](CONTRIBUTING.md).
+Questions, bugs and ideas: [GitLab issues](https://gitlab.com/johanproust/footnote/-/issues). Security problems: private reporting, see [SECURITY.md](SECURITY.md). Contributing: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

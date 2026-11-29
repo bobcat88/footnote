@@ -3,7 +3,7 @@
   "generated_by": "scripts/skills_catalog.py",
   "do_not_edit": "Generated deterministically from skills/*/. Run `python scripts/skills_catalog.py --write` to update.",
   "specification": "https://agentskills.io/specification",
-  "repository": "https://github.com/bobcat88/footnote",
+  "repository": "https://gitlab.com/johanproust/footnote",
   "curation_policy": "docs/SKILLS-CURATION.md",
   "corpus_cap": 100,
   "skill_count": 24,
@@ -16,7 +16,7 @@
   },
   "marketplace": {
     "name": "footnote-skills",
-    "claude_code_add": "/plugin marketplace add bobcat88/footnote",
+    "claude_code_add": "/plugin marketplace add https://gitlab.com/johanproust/footnote.git",
     "codex_skills_dir": "~/.codex/skills",
     "footnote_index_example": "footnote skills index <theme> skills/<skill-name>"
   },

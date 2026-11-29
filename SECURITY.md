@@ -5,8 +5,7 @@ The model that describes what it defends against is in the README under [Securit
 
 ## Reporting a vulnerability
 
-Please do not open a public issue for a security problem. Use GitHub's private reporting:
-**Security → Report a vulnerability** on this repository.
+Please do not open a public issue for a security problem. Open a confidential issue on this repository: in the issue form, tick **This issue is confidential and should only be visible to team members with at least the Planner role**.
 
 Include what you did, what you expected, what happened, and the version (`footnote --version`) and operating system.
 

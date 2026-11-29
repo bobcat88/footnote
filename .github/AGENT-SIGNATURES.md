@@ -1,6 +1,6 @@
-# Agent signatures on GitHub
+# Agent signatures on GitLab
 
-Every change in this repository is tracked by a GitHub issue, and every issue, comment, or pull request filed by an AI agent ends with a signature naming the **agent + model** and its logo.
+Every change in this repository is tracked by a GitLab issue, and every issue, comment, or merge request filed by an AI agent ends with a signature naming the **agent + model** and its logo.
 
 ## Logos
 
@@ -12,27 +12,27 @@ Every change in this repository is tracked by a GitHub issue, and every issue, c
 
 ## Signature snippets
 
-Append one of these blocks at the bottom of every GitHub issue, PR description, or issue/PR comment (replace `<Model>` with the exact human-readable model name used for that run):
+Append one of these blocks at the bottom of every GitLab issue, MR description, or issue/MR comment (replace `<Model>` with the exact human-readable model name used for that run):
 
 ### Antigravity · Gemini
 
 ```markdown
 ---
-<img src="https://github.com/bobcat88/footnote/blob/main/.github/assets/agents/gemini.svg?raw=true" width="16" height="16" align="absmiddle" alt="Gemini" /> **Antigravity · Gemini 4 Neon**
+<img src="https://gitlab.com/johanproust/footnote/-/raw/main/.github/assets/agents/gemini.svg" width="16" height="16" align="absmiddle" alt="Gemini" /> **Antigravity · Gemini 4 Neon**
 ```
 
 ### Claude Code · Claude
 
 ```markdown
 ---
-<img src="https://github.com/bobcat88/footnote/blob/main/.github/assets/agents/claude.svg?raw=true" width="16" height="16" align="absmiddle" alt="Claude" /> **Claude Code · Claude Sonnet 5.5**
+<img src="https://gitlab.com/johanproust/footnote/-/raw/main/.github/assets/agents/claude.svg" width="16" height="16" align="absmiddle" alt="Claude" /> **Claude Code · Claude Sonnet 5.5**
 ```
 
 ### Codex · GPT
 
 ```markdown
 ---
-<img src="https://github.com/bobcat88/footnote/blob/main/.github/assets/agents/gpt.svg?raw=true" width="16" height="16" align="absmiddle" alt="GPT" /> **Codex · GPT-6.2 Sol**
+<img src="https://gitlab.com/johanproust/footnote/-/raw/main/.github/assets/agents/gpt.svg" width="16" height="16" align="absmiddle" alt="GPT" /> **Codex · GPT-6.2 Sol**
 ```
 
 ## Ownership & metrics

@@ -6,7 +6,7 @@ Machine-readable index (generated, never edited by hand): [`catalog.json`](catal
 Curation rules, corpus cap, and security review policy: [`docs/SKILLS-CURATION.md`](../docs/SKILLS-CURATION.md).
 
 ## Install
-- **Claude Code:** `/plugin marketplace add bobcat88/footnote` (or copy a skill folder into `~/.claude/skills/<name>/`, leaving out `_`-prefixed maintainer files such as `_sources.md`).
+- **Claude Code:** `/plugin marketplace add https://gitlab.com/johanproust/footnote.git` (or copy a skill folder into `~/.claude/skills/<name>/`, leaving out `_`-prefixed maintainer files such as `_sources.md`).
 - **Codex CLI:** copy a skill folder into `~/.codex/skills/<name>/` (or `.codex/skills/<name>/`), leaving out `_`-prefixed maintainer files.
 - **Footnote router:** `footnote skills index <theme> skills/<name>` and `footnote config set memory.skills true`.
 

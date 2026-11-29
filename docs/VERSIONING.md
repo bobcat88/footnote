@@ -48,8 +48,8 @@ Nothing else moves the number: not the size of a change, not the time since the 
   it is merged.
 - The tag is `v<version>` (`v0.2.0`). Its CHANGELOG.md section is the release notes; the in-app update shows its top-level
   bullets as "what's new".
-- No pre-release tags: a build to try before releasing is the CI artifact of its pull request, not a GitHub release. (A tag
-  with a suffix would also be marked a pre-release, which GitHub's latest release, and so the in-app update, skips.)
+- No pre-release tags: a build to try before releasing is the CI artifact of its merge request, not a GitLab release. (A tag
+  with a suffix would also be marked a pre-release, which GitLab's latest release, and so the in-app update, skips.)
 - Versions before this rule keep their names: `0.1.0-alpha.1` to `0.1.0-alpha.3`. The first release under it is `0.2.0`.
 
 ## Cutting a release

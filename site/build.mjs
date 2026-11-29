@@ -120,13 +120,13 @@ ${pages.slice(1).map(p => `- [${p.name}](${SITE_URL}/${p.slug}.md): ${p.line}`).
 
 ## Evidence and source
 
-- [Benchmark scorecard on GitHub](${GH}/blob/main/BENCHMARKS.md): verified measurements, caveats, and reproduction commands
-- [Benchmarks harness on GitHub](${GH}/tree/main/bench): protocol rules and public scripts that reproduce the core claims
+- [Benchmark scorecard on GitLab](${GH}/blob/main/BENCHMARKS.md): verified measurements, caveats, and reproduction commands
+- [Benchmarks harness on GitLab](${GH}/tree/main/bench): protocol rules and public scripts that reproduce the core claims
 - [Source repository](${GH}): code, README and issues
 
 ## Support
 
-- [GitHub issues](${GH}/issues): bug reports and questions
+- [GitLab issues](${GH}/issues): bug reports and questions
 - [Email](mailto:${SUPPORT}): ${SUPPORT}
 
 ## Optional

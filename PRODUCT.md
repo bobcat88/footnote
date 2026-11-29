@@ -23,7 +23,7 @@ Last reviewed: 2026-11-21 · Owner: Footnote maintainers
 - Is not: hyped, cute, "magical", vague about numbers.
 
 ## 5. Success metric
-A visitor reaches the GitHub repository from the landing page ("View on GitHub") and connects one agent harness on a clean machine in under two minutes.
+A visitor reaches the GitLab repository from the landing page and connects one agent harness on a clean machine in under two minutes.
 
 ## 6. Non-goals
 - Not a cloud service, not a hosted vector database, not a chat UI.

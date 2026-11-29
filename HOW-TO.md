@@ -35,7 +35,7 @@ If you are an LLM setting up or testing Footnote on a user's machine:
 ### Linux (bash / zsh)
 
 ```bash
-git clone https://github.com/bobcat88/footnote.git
+git clone https://gitlab.com/johanproust/footnote.git
 cd footnote
 cargo build --locked --release
 
@@ -54,7 +54,7 @@ footnote --version
 ### Windows (PowerShell 7 / `pwsh`)
 
 ```powershell
-git clone https://github.com/bobcat88/footnote.git
+git clone https://gitlab.com/johanproust/footnote.git
 Set-Location footnote
 
 # Tip: if sccache is configured globally and hits Windows path-length limits, clear RUSTC_WRAPPER for the build:
@@ -476,7 +476,7 @@ To also remove all local data, indexes, and downloaded models, delete the state 
 
 ## 8. Reporting Test Findings
 
-When opening an issue or PR fix after testing on Linux or Windows, include:
+When opening an issue or MR fix after testing on Linux or Windows, include:
 
 1. OS + architecture + shell (e.g. `Ubuntu 24.04 x86_64 / bash`, `Windows 11 x64 / pwsh 7.4`)
 2. `footnote --version` and `git rev-parse --short HEAD`

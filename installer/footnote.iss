@@ -31,9 +31,9 @@ AppName=Footnote One
 AppVersion={#AppVersion}
 AppVerName=Footnote One {#AppVersion}
 AppPublisher=Footnote (open source)
-AppPublisherURL=https://github.com/bobcat88/footnote
-AppSupportURL=https://github.com/bobcat88/footnote/issues
-AppUpdatesURL=https://github.com/bobcat88/footnote/releases
+AppPublisherURL=https://gitlab.com/johanproust/footnote
+AppSupportURL=https://gitlab.com/johanproust/footnote/-/issues
+AppUpdatesURL=https://gitlab.com/johanproust/footnote/-/releases
 ; Agents' hooks and MCP configs point at this folder, so it is fixed.
 DefaultDirName={localappdata}\Programs\footnote
 DisableDirPage=yes
