@@ -151,7 +151,7 @@ mr:commits:
   script:
     - apk add --no-cache python3 git > /dev/null
     - git config --global --add safe.directory "$CI_PROJECT_DIR"
-    # Conventional Commits, 72 characters (scripts/check-commits.py); the MR title becomes the squash commit.
+    # Conventional Commits (scripts/check-commits.py): commit subjects at most 72 characters, the MR title at most 60.
     - python3 scripts/check-commits.py "$CI_MERGE_REQUEST_DIFF_BASE_SHA" "$CI_COMMIT_SHA"
     # The title is read live: a retried job would otherwise judge the title the pipeline started with.
     - python3 scripts/check-commits.py --mr-title
