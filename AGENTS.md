@@ -32,7 +32,7 @@ one) and `## Workflow overrides` to this file, then create the folders listed in
 Add the project's own rules, gates and decisions here. They win over the block above.
 
 ## Gates
-- Full gate: `bash scripts/check.sh`, run from the worktree being merged (fmt, clippy on every feature set, workspace tests, launcher JS checks, site build, repo hygiene, commit messages). Until #307 lands, the pre-push hook checks the main checkout, not a linked worktree.
+- Full gate: `bash scripts/check.sh`, run from the worktree being merged (fmt, clippy on every feature set, workspace tests, launcher JS checks, site build, repo hygiene, commit messages). The pre-push hook runs it in the checkout being pushed, including a linked worktree.
 - Docs-only push: `FOOTNOTE_SKIP_CHECK=1 git push`.
 - CI: `.gitlab-ci.yml` (merge request checks; release pipeline on protected `v*` tags).
 - Definition of done: `docs/DEFINITION-OF-DONE.md`. Issue format and labels: `docs/ISSUE-RULES.md`.
