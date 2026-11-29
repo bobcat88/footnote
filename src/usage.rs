@@ -48,7 +48,10 @@ fn load_litellm_cache() -> Option<LiteLlmCache> {
     serde_json::from_slice(&bytes).ok()
 }
 
-fn write_json_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+/// Write `bytes` to a state file whole: a private folder, no link anywhere on the path, a temporary file beside it, then an
+/// atomic persist (retried while Windows reports a sharing violation). memory-clean writes its state through it too: this
+/// module is in every build, unlike `session_context`.
+pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let dir = path
         .parent()
@@ -80,7 +83,7 @@ fn write_json_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn write_litellm_cache(path: &Path, cache: &LiteLlmCache) -> Result<()> {
-    write_json_atomic(path, &serde_json::to_vec(cache)?)
+    write_bytes_atomic(path, &serde_json::to_vec(cache)?)
 }
 
 /// Download LiteLLM's public model price catalog and store a compact local cache for `footnote usage`.
@@ -990,7 +993,7 @@ fn usage_with_sources(
 
     let dirty = rebuilt || new_bytes > 0 || any_state_changed || removed > 0;
     if dirty {
-        write_json_atomic(&path, &serde_json::to_vec(&index)?)?;
+        write_bytes_atomic(&path, &serde_json::to_vec(&index)?)?;
     }
 
     let first = (time::OffsetDateTime::now_utc().date()

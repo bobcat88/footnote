@@ -331,6 +331,17 @@ impl ProbeOutcome {
     }
 }
 
+/// The probe's outcome, noting that its request could not be sent (`sent`) when no answer came: a server that exits
+/// before reading its input breaks the pipe. The status is still the one its output gave; an answer stays `ok`.
+fn note_send_error(mut outcome: ProbeOutcome, sent: Option<std::io::Error>) -> ProbeOutcome {
+    if let Some(e) = sent
+        && outcome.status != "ok"
+    {
+        outcome.note = Some(format!("could not send the probe request: {}", e.kind()));
+    }
+    outcome
+}
+
 fn trusted_probe_dir(dir: &Path, root: &Path, cwd: &Path) -> bool {
     dir != cwd && !dir.starts_with(root)
 }
@@ -481,10 +492,13 @@ fn probe_stdio_mcp(entry: &McpEntry, root: &Path, home: &Path, timeout: Duration
             return ProbeOutcome::without_schema("error", format!("spawn failed: {}", e.kind()));
         }
     };
+    let mut send_error = None;
     if let Some(mut stdin) = child.stdin.take() {
         let payload = format!("{PROBE_INIT}\n{PROBE_NOTIFY}\n{PROBE_LIST}\n");
-        let _ = stdin.write_all(payload.as_bytes());
-        let _ = stdin.flush();
+        send_error = stdin
+            .write_all(payload.as_bytes())
+            .and_then(|()| stdin.flush())
+            .err();
     }
     let Some(stdout) = child.stdout.take() else {
         let _ = child.kill();
@@ -556,7 +570,7 @@ fn probe_stdio_mcp(entry: &McpEntry, root: &Path, home: &Path, timeout: Duration
     };
     let _ = child.kill();
     let _ = child.wait();
-    outcome
+    note_send_error(outcome, send_error)
 }
 
 pub fn run(root: &Path, agent_filter: &str, probe_mcp: bool, timeout_secs: u64) -> Result<Value> {
@@ -965,5 +979,36 @@ mod tests {
             skipped.note.as_deref(),
             Some("project MCP configuration is static only")
         );
+    }
+
+    #[test]
+    fn a_probe_request_that_could_not_be_sent_is_the_note_unless_answered() {
+        let broken = || Some(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        // The server exited before reading: still an error, now saying why.
+        let silent = note_send_error(
+            ProbeOutcome::without_schema("error", "no tools/list response"),
+            broken(),
+        );
+        assert_eq!(
+            (silent.status, silent.note.as_deref()),
+            (
+                "error",
+                Some("could not send the probe request: broken pipe")
+            )
+        );
+        // An answer is an answer, whatever happened to the rest of the request.
+        let answered = ProbeOutcome {
+            status: "ok",
+            tools_count: Some(1),
+            schema_bytes: Some(2),
+            note: None,
+        };
+        let answered = note_send_error(answered, broken());
+        assert_eq!((answered.status, answered.note), ("ok", None));
+        let sent = note_send_error(
+            ProbeOutcome::without_schema("timeout", "timed out after 1s"),
+            None,
+        );
+        assert_eq!(sent.note.as_deref(), Some("timed out after 1s"));
     }
 }

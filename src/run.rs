@@ -3821,7 +3821,19 @@ fn log_hook_decision(
     });
     let mut line = row.to_string();
     line.push('\n');
-    let _ = file.write_all(line.as_bytes());
+    append_line(&mut file, line.as_bytes());
+}
+
+/// Append one telemetry row (ending in `\n`) with a single `write`: on a file opened with `append`, rows of concurrent
+/// hooks never interleave. Fail-open: an error writes nothing and is dropped. A short write (a full disk) is not retried,
+/// since the rest could land after another hook's row; the piece is closed with a newline so the next row parses.
+fn append_line(w: &mut impl Write, line: &[u8]) {
+    if let Ok(n) = w.write(line)
+        && n > 0
+        && n < line.len()
+    {
+        let _ = w.write_all(b"\n");
+    }
 }
 
 #[cfg(test)]
@@ -4325,5 +4337,53 @@ Caused by:
             !filter_output(CommandFamily::CargoBuild, Some("build"), plain)
                 .contains("Application Control")
         );
+    }
+
+    /// Takes at most `cap` bytes per call (a disk filling up), counting the calls.
+    struct Short {
+        cap: usize,
+        calls: usize,
+        out: Vec<u8>,
+    }
+
+    impl Write for Short {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.calls += 1;
+            let n = b.len().min(self.cap);
+            self.out.extend_from_slice(&b[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_telemetry_row_is_one_write_and_a_short_one_is_closed() {
+        let row = b"{\"t\":1,\"agent\":\"claude\"}\n";
+        let short = |cap| Short {
+            cap,
+            calls: 0,
+            out: Vec::new(),
+        };
+        // One call per row: with O_APPEND, a concurrent hook's row never lands inside it.
+        let mut whole = short(usize::MAX);
+        append_line(&mut whole, row);
+        assert_eq!((whole.calls, whole.out.as_slice()), (1, &row[..]));
+        // A short write is not retried; the piece is closed so the next row starts on its own line.
+        let mut cut = short(5);
+        append_line(&mut cut, row);
+        assert_eq!(cut.out, b"{\"t\":\n");
+        // A failed write writes nothing and never fails the hook.
+        struct Full;
+        impl Write for Full {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("disk full"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        append_line(&mut Full, row);
     }
 }
