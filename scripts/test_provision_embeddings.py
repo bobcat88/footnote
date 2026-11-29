@@ -80,9 +80,18 @@ class ProvisionTests(unittest.TestCase):
     def test_mismatch_never_lands_at_the_final_path(self):
         def download(url, partial):
             Path(partial).write_bytes(b"tampered")
-        with self.assertRaises(SystemExit) as refused:
+        real_hash = pe.sha256_file
+        hashed = []
+
+        def hash_before_publication(path):
+            hashed.append(Path(path).name)
+            self.assertFalse((self.dest / "tokenizer.json").exists(), "a download is hashed before it takes its final name")
+            return real_hash(path)
+        with mock.patch.object(pe, "sha256_file", side_effect=hash_before_publication), \
+                self.assertRaises(SystemExit) as refused:
             self.run_provision({"model.onnx": "a" * 64, "tokenizer.json": "b" * 64}, download)
         self.assertIn("does not match the pinned", str(refused.exception))
+        self.assertEqual(hashed, ["tokenizer.partial"])
         self.assertEqual(list(self.dest.iterdir()), [], "neither the file nor its .partial is left behind")
 
     def test_tampered_existing_file_is_removed_not_trusted(self):
