@@ -889,8 +889,9 @@ fn add_keyword_with_pin(state: &Path, a: &Add, pin_host: bool) -> Result<Value> 
         // Crawl/build beside the final paths and swap at the end, so a failed run (including `--force`) leaves existing data intact.
         let part = db.with_extension("db.part");
         let _ = std::fs::remove_file(&part);
-        // An index an earlier run left at the `.part` name describes another database (#422): removed under its lock.
-        let _ = crate::lexical::remove_orphan(&part);
+        // An index an earlier run left at the `.part` name (#422): removed under its lock, or moved into place when it is
+        // the current database's own (#424).
+        let _ = crate::lexical::settle_orphan(&part);
         // The crawled pages stay beside the database: `docs refresh` re-checks them and re-indexes only what changed.
         let pages = db.with_extension("pages");
         let pages_part = db.with_extension("pages.part");
@@ -1346,9 +1347,9 @@ pub fn reindex(state: &Path, site: &str, version: Option<&str>) -> Result<Value>
                 !crawling(state, &site_safe),
                 "{site_safe} is being crawled; build its search index when the crawl ends"
             );
-            // An index an interrupted crawl left at the `.part` name describes no database (#421, #422): removed under
-            // its lock, never while a crawl holds or has rebuilt it.
-            crate::lexical::remove_orphan(&db.with_extension("db.part"))?;
+            // An index an interrupted crawl left at the `.part` name (#421, #422): under its lock, never while a crawl
+            // holds or has rebuilt it, moved into place when it is this database's own (#424), else removed.
+            crate::lexical::settle_orphan(&db.with_extension("db.part"))?;
             find::build_index(&db)
         })();
         let mut row = match built {
@@ -1375,6 +1376,8 @@ fn remove_db_files(db: &Path) {
     }
     let _ = std::fs::remove_file(db.with_extension("licence.json"));
     let _ = std::fs::remove_dir_all(db.with_extension("pages"));
+    // Its keyword index too, under its lock: a version made again at this path builds its own (#424).
+    let _ = crate::lexical::remove_index(db);
 }
 
 /// Delete every version older than the newest of its site, and drop it from the corpora list.
@@ -1505,6 +1508,35 @@ mod tests {
         );
     }
 
+    /// #424: pruning a version deletes its keyword index with its database (under the index's lock), so a version made again
+    /// at that path builds its own; the newest version keeps its index.
+    #[test]
+    fn pruning_a_version_removes_its_keyword_index() {
+        let t = tempfile::tempdir().unwrap();
+        let (state, pages) = (t.path().join("state"), t.path().join("pages"));
+        std::fs::create_dir_all(&pages).unwrap();
+        std::fs::write(pages.join("guide.md"), "# Guide\n\nThe alpha widget.\n").unwrap();
+        let mut a = Add {
+            url: None,
+            from: Some(&pages),
+            site: Some("demo"),
+            version: Some("1"),
+            max_pages: 10,
+            models: &[],
+            no_embed: true,
+            force: false,
+        };
+        let older = PathBuf::from(add_keyword(&state, &a).unwrap()["db"].as_str().unwrap());
+        a.version = Some("2");
+        let newest = PathBuf::from(add_keyword(&state, &a).unwrap()["db"].as_str().unwrap());
+        let index =
+            |db: &Path, suffix: &str| PathBuf::from(format!("{}.tantivy{suffix}", db.display()));
+        assert!(index(&older, "").join("footnote.json").is_file());
+        prune(&state).unwrap();
+        assert!(!older.exists() && !index(&older, "").exists() && !index(&older, ".lock").exists());
+        assert!(index(&newest, "").join("footnote.json").is_file());
+    }
+
     /// #424: a re-fetch interrupted after the new database was renamed in, before its index moved, leaves the earlier
     /// version's index beside it, current up to a higher sequence. Searches never read it: they return only passages of
     /// the new database.
@@ -1568,6 +1600,10 @@ mod tests {
         assert!(
             hits.iter().all(|h| h.to_string().contains("beta")),
             "{beta}"
+        );
+        assert!(
+            !PathBuf::from(format!("{}.part.tantivy", db.display())).exists(),
+            "the new database's own index was moved into place, not built again"
         );
     }
 

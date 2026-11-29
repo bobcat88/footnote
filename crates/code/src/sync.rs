@@ -1374,6 +1374,9 @@ fn sync_locked(root: &Path, db: &Path, inline: bool) -> Result<Value> {
         for (p, _, sha, _) in &old.docs {
             if !store.has_facts(p, sha) && old.parser_read(p)? {
                 unstored += 1;
+                if unstored > INLINE_PARSE_MAX {
+                    break;
+                }
             }
         }
         if unstored > INLINE_PARSE_MAX {

@@ -2055,10 +2055,13 @@ fn execute(cli: Cli) -> Result<Value> {
                     } else {
                         crate::find::corpora_prune(&state, *dry_run)
                     };
-                    // Keyword indexes left at a `.part` name go too (#424); a failed sweep is reported, the prune stands.
+                    // Keyword indexes left at a `.part` name are settled too (#424); what fails is reported in the answer.
                     pruned.map(|mut v| {
-                        v["orphan_indexes"] = crate::find::sweep_orphan_indexes(&state, *dry_run)
-                            .unwrap_or_else(|e| json!({"error": format!("{e:#}")}));
+                        v["orphan_indexes"] = crate::find::sweep_orphan_indexes(
+                            &state,
+                            crate::find::ORPHAN_AGE,
+                            *dry_run,
+                        );
                         v
                     })
                 }

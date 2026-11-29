@@ -791,44 +791,60 @@ pub(crate) fn build_index(db: &Path) -> Result<Value> {
     }))
 }
 
-/// How old an index left at a `.part` name must be before a sweep removes it (#424): a build moves its new index off that
+/// How old an index left at a `.part` name must be before a sweep settles it (#424): a build moves its new index off that
 /// name right after renaming the database, so a recent one may still be on its way.
-const ORPHAN_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+pub(crate) const ORPHAN_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
 
-/// Remove the keyword indexes interrupted builds left at a `.part` name (#422, #424), in the corpora folder and beside every
-/// cached doc site, each under its lock and only while its `.part` database stays gone. `corpora prune` runs it, and so
-/// does the daemon when it starts. A dry run removes nothing and reports what would go.
-pub fn sweep_orphan_indexes(state: &Path, dry_run: bool) -> Result<Value> {
-    let mut dirs = vec![resolve_corpora_dir_readonly(state)?.dir];
+/// Settle the keyword indexes interrupted builds left at a `.part` name more than `min_age` ago (#422, #424), in the
+/// corpora folder and beside every cached doc site: each under its lock and only while its `.part` database stays gone, an
+/// index built for the database now at the final name is moved into place, any other is removed. `corpora prune` runs it,
+/// and so does the daemon when it starts. A dry run changes nothing and reports what would be done. A folder that cannot
+/// be read is reported in `errors` and the others are still swept.
+pub fn sweep_orphan_indexes(state: &Path, min_age: std::time::Duration, dry_run: bool) -> Value {
+    let mut errors = Vec::new();
+    let mut dirs = Vec::new();
+    match resolve_corpora_dir_readonly(state) {
+        Ok(corpora) => dirs.push(corpora.dir),
+        Err(e) => errors.push(format!("the corpora folder: {e:#}")),
+    }
     let docs = state.join("docs");
     match std::fs::read_dir(&docs) {
         Ok(sites) => {
             for site in sites {
-                let site = site.with_context(|| format!("list {}", docs.display()))?;
-                if site.file_type().is_ok_and(|t| t.is_dir()) {
-                    dirs.push(site.path());
+                match site {
+                    Ok(site) if site.file_type().is_ok_and(|t| t.is_dir()) => {
+                        dirs.push(site.path())
+                    }
+                    Ok(_) => {}
+                    Err(e) => errors.push(format!("list {}: {e}", docs.display())),
                 }
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| format!("list {}", docs.display())),
+        Err(e) => errors.push(format!("list {}: {e}", docs.display())),
     }
-    let (mut indexes, mut bytes, mut errors) = (0, 0, Vec::new());
+    let (mut removed, mut bytes, mut adopted) = (0, 0, 0);
     for dir in &dirs {
-        let swept = footnote_search::lexical::sweep_orphans(dir, ORPHAN_AGE, dry_run)?;
-        indexes += swept.indexes;
-        bytes += swept.bytes;
-        errors.extend(swept.errors);
+        match footnote_search::lexical::sweep_orphans(dir, min_age, dry_run) {
+            Ok(swept) => {
+                removed += swept.indexes;
+                bytes += swept.bytes;
+                adopted += swept.adopted;
+                errors.extend(swept.errors);
+            }
+            // Its context names the folder.
+            Err(e) => errors.push(format!("{e:#}")),
+        }
     }
     let mut v = if dry_run {
-        json!({"would_remove": indexes, "would_free": bytes})
+        json!({"would_remove": removed, "would_free": bytes, "would_adopt": adopted})
     } else {
-        json!({"removed": indexes, "bytes_freed": bytes})
+        json!({"removed": removed, "bytes_freed": bytes, "adopted": adopted})
     };
     if !errors.is_empty() {
         v["errors"] = json!(errors);
     }
-    Ok(v)
+    v
 }
 
 /// The keyword index of a registered folder corpus (#425), read without building it. Doc sites are left out (`docs list`
@@ -1510,6 +1526,62 @@ fn code(_: &Path, _: &str, _: usize) -> Value {
 
 #[cfg(test)]
 mod tests {
+    /// #424: the sweep covers the corpora folder and every cached doc site, once the orphans are old enough: an orphan goes
+    /// with its bytes counted, one whose build runs stays, and one built for the database now at the final name (its
+    /// rename went through, the index did not move) is moved into place.
+    #[test]
+    fn orphan_indexes_are_settled_beside_doc_sites_and_in_the_corpora_folder() {
+        use serde_json::json;
+        use std::path::Path;
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let (site, corpora) = (state.join("docs").join("acme"), state.join("corpora"));
+        let folder = |dir: &Path, name: &str, bytes: usize| {
+            let p = dir.join(name);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("seg"), vec![0u8; bytes]).unwrap();
+            p
+        };
+        let site_orphan = folder(&site, "1.0.db.part.tantivy", 1000);
+        let folder_orphan = folder(&corpora, ".notes.db.4242.part.tantivy", 500);
+        let building = folder(&site, "2.0.db.part.tantivy", 100);
+        std::fs::write(site.join("2.0.db.part"), b"").unwrap();
+        let part = site.join("3.0.db.part");
+        {
+            let c = footnote_search::store::open(&part, true).unwrap();
+            c.execute(
+                "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('','a.md','h',1,'indexed','md')",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO chunks(source_id,heading,line,text) VALUES(1,'H',1,'alpha')",
+                [],
+            )
+            .unwrap();
+            footnote_search::lexical::sync(&c).unwrap();
+        }
+        std::fs::rename(&part, site.join("3.0.db")).unwrap();
+        assert_eq!(
+            super::sweep_orphan_indexes(state, super::ORPHAN_AGE, false),
+            json!({"removed": 0, "bytes_freed": 0, "adopted": 0}),
+            "all made a moment ago"
+        );
+        let sweep =
+            |dry_run| super::sweep_orphan_indexes(state, std::time::Duration::ZERO, dry_run);
+        assert_eq!(
+            sweep(true),
+            json!({"would_remove": 2, "would_free": 1500, "would_adopt": 1})
+        );
+        assert!(site_orphan.exists() && folder_orphan.exists());
+        assert_eq!(
+            sweep(false),
+            json!({"removed": 2, "bytes_freed": 1500, "adopted": 1})
+        );
+        assert!(!site_orphan.exists() && !folder_orphan.exists() && building.exists());
+        assert!(site.join("3.0.db.tantivy").join("footnote.json").is_file());
+        assert!(!site.join("3.0.db.part.tantivy").exists());
+    }
     /// #425: a folder's indexing job blocks its own corpus only, never one whose slug merely starts the same.
     #[test]
     fn a_folder_slug_owns_its_database_names_only() {

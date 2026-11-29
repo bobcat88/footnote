@@ -751,6 +751,14 @@ pub fn backup(c: &Connection, output: &Path) -> Result<Value> {
         let _ = fs::remove_file(output);
         return Err(e.into());
     }
+    // The copy is another database for the lexical index (#424): restored over the original, it gets an index of its own.
+    if let Err(e) = Connection::open(output)
+        .map_err(anyhow::Error::from)
+        .and_then(|copy| crate::lexical::renew_identity(&copy))
+    {
+        let _ = fs::remove_file(output);
+        return Err(e);
+    }
     use std::io::Read;
     let mut file = fs::File::open(output)?;
     let mut digest = Sha256::new();

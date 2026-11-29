@@ -368,6 +368,18 @@ fn identity(c: &Connection) -> Result<Option<String>> {
         .optional()?)
 }
 
+/// Give `c`, a copy of a database (a backup), an identity of its own (#424): restored over the original later, it must not
+/// pass for the database the index was built from since, whose chunk ids it may reuse for other passages.
+pub(crate) fn renew_identity(c: &Connection) -> Result<()> {
+    if identity(c)?.is_some() {
+        c.execute(
+            "UPDATE db_identity SET token = lower(hex(randomblob(16)))",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 /// What an index must match to answer for a database: the chunks added so far, and which database it is.
 struct Stamp {
     seq: i64,
@@ -516,33 +528,151 @@ fn try_acquire_dir_lock(dir: &Path) -> Result<Option<DirLock>> {
     }
 }
 
-/// Remove the index an interrupted build left beside `part_db` (a `<db>.part` that no longer exists, #421, #425), under
+/// What became of an index left at a `<db>.part` name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Orphan {
+    /// Nothing done: none there, or its build may still run (its lock is held, or its `<db>.part` exists).
+    Untouched,
+    /// Removed, with the bytes its files held.
+    Removed(u64),
+    /// The index of the database at the final name (its rename went through, the index did not move, #424): moved into
+    /// place instead of being built again.
+    Adopted,
+}
+
+/// Settle the index an interrupted build left beside `part_db` (a `<db>.part` that no longer exists, #421, #425), under
 /// its lock: an index another process holds (a crawl building or moving it) is kept, and so is one whose `<db>.part` is
-/// back once the lock is held. The lock file goes only while this process holds it. Returns the bytes freed when anything
-/// was removed.
-pub fn remove_orphan(part_db: &Path) -> Result<Option<u64>> {
+/// back once the lock is held. One built for the database now at `<db>` is moved into place when that database has no
+/// current index (#424); any other is removed. The lock file goes only while this process holds it.
+pub fn settle_orphan(part_db: &Path) -> Result<Orphan> {
     let dir = PathBuf::from(format!("{}.tantivy", part_db.display()));
     let lock_path = lock_path_of(&dir);
     footnote_core::no_links(&dir)?;
     footnote_core::no_links(&lock_path)?;
     if fs::symlink_metadata(&dir).is_err() && fs::symlink_metadata(&lock_path).is_err() {
-        return Ok(None);
+        return Ok(Orphan::Untouched);
     }
     let Some(lock) = try_acquire_dir_lock(&dir)? else {
-        return Ok(None);
+        return Ok(Orphan::Untouched);
     };
     if fs::symlink_metadata(part_db).is_ok() {
-        return Ok(None);
+        return Ok(Orphan::Untouched);
     }
     evict_cached(&dir, &None);
-    let bytes = dir_bytes(&dir);
-    if fs::symlink_metadata(&dir).is_ok() {
+    let settled = if fs::symlink_metadata(&dir).is_err() {
+        // Only its lock file was left: it goes, nothing is freed.
+        Orphan::Untouched
+    } else if let Some((identity, dst)) = adoption_target(part_db, &dir)?
+        // Only tried: a build holding the final index finishes on its own, and this orphan goes.
+        && let Some(_dst_lock) = try_acquire_dir_lock(&dst)?
+        && !matches!(read_built(&dst, Some(&identity)), Ok(MetaState::Ready(_)))
+        && adopt_locked(&dir, &dst, &identity).is_some()
+    {
+        Orphan::Adopted
+    } else {
+        let bytes = dir_bytes(&dir);
         fs::remove_dir_all(&dir)
             .with_context(|| format!("remove the orphan lexical index {}", dir.display()))?;
+        Orphan::Removed(bytes)
+    };
+    let _ = fs::remove_file(&lock_path);
+    drop(lock);
+    Ok(settled)
+}
+
+/// What `settle_orphan` would do, read without a lock or a change (a dry run).
+fn would_settle(part_db: &Path, dir: &Path) -> Result<Orphan> {
+    if fs::symlink_metadata(part_db).is_ok()
+        || footnote_core::is_link(&lock_path_of(dir))
+        || is_building(dir)
+    {
+        return Ok(Orphan::Untouched);
+    }
+    Ok(if adoption_target(part_db, dir)?.is_some() {
+        Orphan::Adopted
+    } else {
+        Orphan::Removed(dir_bytes(dir))
+    })
+}
+
+/// Where `dir`, the index left at `part_db`'s `.part` name, belongs: the identity of the database at the final name
+/// (`<db>.part` -> `<db>`) and that database's index folder, when `dir` was built for it and it has no current index of its
+/// own (#424). A folder corpus's `.<file>.<pid>.part` has no such name: its orphan only goes.
+fn adoption_target(part_db: &Path, dir: &Path) -> Result<Option<(String, PathBuf)>> {
+    let db = part_db.with_extension("");
+    let Some(identity) = identity_at(&db)? else {
+        return Ok(None);
+    };
+    let dst = PathBuf::from(format!("{}.tantivy", db.display()));
+    footnote_core::no_links(&dst)?;
+    footnote_core::no_links(&lock_path_of(&dst))?;
+    let built_for_it = matches!(read_built(dir, Some(&identity)), Ok(MetaState::Ready(_)));
+    let has_its_own = matches!(read_built(&dst, Some(&identity)), Ok(MetaState::Ready(_)));
+    Ok((built_for_it && !has_its_own).then_some((identity, dst)))
+}
+
+/// The identity of the database file at `db`; `None` when there is none there or it has none.
+fn identity_at(db: &Path) -> Result<Option<String>> {
+    footnote_core::no_links(db)?;
+    if !db.is_file() {
+        return Ok(None);
+    }
+    let c = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("open {}", db.display()))?;
+    identity(&c)
+}
+
+/// Move `part`, the index of the database whose identity is `identity`, to `dst` (absent, or an index that goes first),
+/// both locks held by the caller. Best effort: `None`, nothing moved, when `part` is not that database's current index or
+/// `dst` cannot be cleared (another process still has it open, on Windows); the caller then builds or removes as before.
+fn adopt_locked(part: &Path, dst: &Path, identity: &str) -> Option<i64> {
+    let Ok(MetaState::Ready(built)) = read_built(part, Some(identity)) else {
+        return None;
+    };
+    evict_cached(part, &None);
+    evict_cached(dst, &None);
+    if fs::symlink_metadata(dst).is_ok() && fs::remove_dir_all(dst).is_err() {
+        return None;
+    }
+    fs::rename(part, dst).ok()?;
+    let _ = fs::remove_file(lock_path_of(part));
+    Some(built)
+}
+
+/// The index a build left at `<db>.part.tantivy` when it renamed its database in and did not move the index (#424): when
+/// it records this database's identity it is this database's own, moved into place rather than built again. The caller
+/// holds `dir`'s lock and found nothing usable there.
+fn adopt_part(dir: &Path, identity: &str) -> Result<Option<i64>> {
+    let part = dir.with_extension("part.tantivy");
+    footnote_core::no_links(&part)?;
+    if !fs::symlink_metadata(&part).is_ok_and(|m| m.is_dir()) {
+        return Ok(None);
+    }
+    let Some(_part_lock) = try_acquire_dir_lock(&part)? else {
+        return Ok(None);
+    };
+    Ok(adopt_locked(&part, dir, identity))
+}
+
+/// Remove the derived index of `db`, a database being deleted, under its lock (after any build holding it) and with its
+/// lock file, so that a database made at the same path later builds its own (#424).
+pub fn remove_index(db: &Path) -> Result<()> {
+    let dir = PathBuf::from(format!("{}.tantivy", db.display()));
+    let lock_path = lock_path_of(&dir);
+    footnote_core::no_links(&dir)?;
+    footnote_core::no_links(&lock_path)?;
+    if fs::symlink_metadata(&dir).is_err() && fs::symlink_metadata(&lock_path).is_err() {
+        return Ok(());
+    }
+    let lock = acquire_dir_lock(&dir, &Stamp::NEVER)?;
+    evict_cached(&dir, &None);
+    if fs::symlink_metadata(&dir).is_ok() {
+        fs::remove_dir_all(&dir)
+            .with_context(|| format!("remove the lexical index {}", dir.display()))?;
     }
     let _ = fs::remove_file(&lock_path);
     drop(lock);
-    Ok(Some(bytes))
+    Ok(())
 }
 
 /// Bytes the files under `dir` hold, links not followed: an estimate for a report, 0 for what cannot be read.
@@ -559,21 +689,24 @@ fn dir_bytes(dir: &Path) -> u64 {
     })
 }
 
-/// What `sweep_orphans` removed, or would remove in a dry run.
+/// What `sweep_orphans` did, or would do in a dry run.
 #[derive(Debug, Default)]
 pub struct Swept {
-    /// Index folders.
+    /// Index folders removed.
     pub indexes: u64,
     /// Bytes their files held.
     pub bytes: u64,
-    /// Folders that could not be removed, each with why.
+    /// Index folders moved into place for the database they were built for.
+    pub adopted: u64,
+    /// Folders that could not be settled, each with why.
     pub errors: Vec<String>,
 }
 
-/// Remove the indexes interrupted builds left at a `<db>.part` name in `dir` (#422, #424): every `*.part.tantivy` folder
-/// older than `min_age` goes through `remove_orphan`, so one whose lock is held or whose `<db>.part` exists stays. The age
-/// covers the moment between a build's rename and `moved`, when its new index has neither. A dry run removes nothing and
-/// counts the folders that are not building and have no `<db>.part`. A missing `dir` has nothing to sweep.
+/// Settle the indexes interrupted builds left at a `<db>.part` name in `dir` (#422, #424): every `*.part.tantivy` folder
+/// older than `min_age` goes through `settle_orphan`, so one whose lock is held or whose `<db>.part` exists stays, and one
+/// built for the database now at the final name is moved into place. The age covers the moment between a build's rename
+/// and `moved`, when its new index has neither. A dry run changes nothing and counts what would be done. A missing `dir`
+/// has nothing to sweep.
 pub fn sweep_orphans(dir: &Path, min_age: Duration, dry_run: bool) -> Result<Swept> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -601,22 +734,18 @@ pub fn sweep_orphans(dir: &Path, min_age: Duration, dry_run: bool) -> Result<Swe
         if !old {
             continue;
         }
-        if dry_run {
-            if fs::symlink_metadata(&part_db).is_err()
-                && !footnote_core::is_link(&lock_path_of(&path))
-                && !is_building(&path)
-            {
-                swept.indexes += 1;
-                swept.bytes += dir_bytes(&path);
-            }
-            continue;
-        }
-        match remove_orphan(&part_db) {
-            Ok(Some(bytes)) => {
+        let settled = if dry_run {
+            would_settle(&part_db, &path)
+        } else {
+            settle_orphan(&part_db)
+        };
+        match settled {
+            Ok(Orphan::Removed(bytes)) => {
                 swept.indexes += 1;
                 swept.bytes += bytes;
             }
-            Ok(None) => {}
+            Ok(Orphan::Adopted) => swept.adopted += 1,
+            Ok(Orphan::Untouched) => {}
             Err(e) => swept.errors.push(format!("{}: {e:#}", path.display())),
         }
     }
@@ -624,9 +753,10 @@ pub fn sweep_orphans(dir: &Path, min_age: Duration, dry_run: bool) -> Result<Swe
 }
 
 /// Move the derived index of the database `from` to the database `to`, after `from` was renamed to `to` (a corpus built
-/// as `<db>.part`, #422). The index `to` had (an earlier version's) goes first: it describes another database. Best
-/// effort: an index left behind only means the next search builds one, and an earlier version's index left beside the
-/// new database is stale for it (another identity, #424), never read.
+/// as `<db>.part`, #422). The index `to` had (an earlier version's) goes first: it describes another database. With no
+/// index at `from` (a search already adopted it, or none was built), `to`'s is left: the adopted one, or one stale for
+/// the new database (another identity, #424) and never read. Best effort: an index left behind only means the next search
+/// builds or adopts one.
 pub fn moved(from: &Path, to: &Path) -> Result<()> {
     let (src, dst) = (
         PathBuf::from(format!("{}.tantivy", from.display())),
@@ -639,11 +769,11 @@ pub fn moved(from: &Path, to: &Path) -> Result<()> {
     for dir in [&src, &dst] {
         evict_cached(dir, &None);
     }
-    if fs::symlink_metadata(&dst).is_ok() {
-        fs::remove_dir_all(&dst)
-            .with_context(|| format!("remove the previous lexical index {}", dst.display()))?;
-    }
     if src.is_dir() {
+        if fs::symlink_metadata(&dst).is_ok() {
+            fs::remove_dir_all(&dst)
+                .with_context(|| format!("remove the previous lexical index {}", dst.display()))?;
+        }
         fs::rename(&src, &dst).with_context(|| {
             format!("move lexical index {} to {}", src.display(), dst.display())
         })?;
@@ -1185,6 +1315,11 @@ fn open_locked(
             }
             None
         }
+    };
+    // A rename that went through without its index (`moved` failed or never ran): that index is this database's own.
+    let built = match (built, identity) {
+        (None, Some(identity)) => adopt_part(&dir, identity)?,
+        (built, _) => built,
     };
 
     let (index, built_seq) = match built {
@@ -1837,13 +1972,17 @@ mod tests {
         let part = t.path().join("k.db.part");
         let dir = t.path().join("k.db.part.tantivy");
         let lock = lock_path_of(&dir);
-        assert_eq!(remove_orphan(&part).unwrap(), None, "nothing there");
+        assert_eq!(
+            settle_orphan(&part).unwrap(),
+            Orphan::Untouched,
+            "nothing there"
+        );
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("seg"), b"x").unwrap();
         fs::write(&part, b"").unwrap();
         assert_eq!(
-            remove_orphan(&part).unwrap(),
-            None,
+            settle_orphan(&part).unwrap(),
+            Orphan::Untouched,
             "a live `<db>.part` keeps its index"
         );
         assert!(dir.exists());
@@ -1867,18 +2006,26 @@ mod tests {
             release.1.recv().unwrap();
         });
         held.1.recv().unwrap();
-        assert_eq!(remove_orphan(&part).unwrap(), None, "a held index is kept");
+        assert_eq!(
+            settle_orphan(&part).unwrap(),
+            Orphan::Untouched,
+            "a held index is kept"
+        );
         assert!(dir.exists() && lock.exists());
         release.0.send(()).unwrap();
         holder.join().unwrap();
-        assert_eq!(remove_orphan(&part).unwrap(), Some(1), "the bytes freed");
+        assert_eq!(
+            settle_orphan(&part).unwrap(),
+            Orphan::Removed(1),
+            "the bytes freed"
+        );
         assert!(!dir.exists() && !lock.exists(), "index and lock file gone");
-        // A lock file left alone is cleared too.
+        // A lock file left alone is cleared too, and nothing counts as removed.
         fs::write(&lock, b"").unwrap();
-        assert_eq!(remove_orphan(&part).unwrap(), Some(0));
+        assert_eq!(settle_orphan(&part).unwrap(), Orphan::Untouched);
         assert!(!lock.exists());
     }
-    /// #424: a sweep removes the indexes left at a `.part` name once older than its age, through `remove_orphan`: one whose
+    /// #424: a sweep removes the indexes left at a `.part` name once older than its age, through `settle_orphan`: one whose
     /// `<db>.part` is there (a build running) or whose lock is held stays, and so do recent ones and other entries. A dry
     /// run only counts.
     #[test]
@@ -1937,6 +2084,166 @@ mod tests {
         assert!(!held.exists() && running.exists());
         let none = sweep_orphans(&t.path().join("none"), Duration::ZERO, false).unwrap();
         assert_eq!((none.indexes, none.bytes), (0, 0), "a missing folder");
+    }
+    /// #424: a link named like an orphan is no orphan: the sweep leaves the link and what it points at alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_named_like_an_orphan_is_left_alone() {
+        let t = tempfile::tempdir().unwrap();
+        let elsewhere = t.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("seg"), b"x").unwrap();
+        let link = t.path().join("l.db.part.tantivy");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        for dry_run in [true, false] {
+            let s = sweep_orphans(t.path(), Duration::ZERO, dry_run).unwrap();
+            assert_eq!((s.indexes, s.adopted), (0, 0), "{s:?}");
+            assert!(s.errors.is_empty(), "{s:?}");
+        }
+        assert!(fs::symlink_metadata(&link).is_ok() && elsewhere.join("seg").is_file());
+    }
+    /// The index of a store database at `part`, its three chunks saying `word`, built there.
+    fn built_at(part: &Path, word: &str) {
+        let c = crate::store::open(part, true).unwrap();
+        c.execute(
+            "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('','a.md','h',1,'indexed','md')",
+            [],
+        )
+        .unwrap();
+        for i in 1..=3 {
+            c.execute(
+                "INSERT INTO chunks(source_id,heading,line,text) VALUES(1,'H',?1,?2)",
+                rusqlite::params![i, format!("{word} passage {i}")],
+            )
+            .unwrap();
+        }
+        sync(&c).unwrap();
+    }
+    /// #424: a rename that went through without its index (`moved` failed or never ran) leaves the new database's own
+    /// index at the `.part` name, its identity recorded. A search moves it into place instead of building another (a
+    /// `ready_only` one moves nothing), and so does `settle_orphan`, which removes it only when the database has its own
+    /// current index, or when it was built for another database.
+    #[test]
+    fn a_database_adopts_its_own_index_left_at_the_part_name() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let at = |name: &str| t.path().join(name);
+        built_at(&at("v.db.part"), "beta");
+        fs::write(at("v.db.part.tantivy").join("built-at-the-part-name"), b"").unwrap();
+        fs::rename(at("v.db.part"), at("v.db")).unwrap();
+        let c = crate::store::open(&at("v.db"), false).unwrap();
+        assert_eq!(ready_only(|| top_ids(&c, "beta", 5)).unwrap(), None);
+        assert!(at("v.db.part.tantivy").exists(), "ready_only moves nothing");
+        let mut ids = top_ids(&c, "beta", 5).unwrap().unwrap();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 2, 3]);
+        assert!(
+            at("v.db.tantivy").join("built-at-the-part-name").exists(),
+            "moved into place, not built again"
+        );
+        assert!(!at("v.db.part.tantivy").exists() && !at("v.db.part.tantivy.lock").exists());
+        assert_eq!(index_state(&c).unwrap(), Some(IndexState::Built));
+        // The crawl's own `moved`, running after a search adopted the index, keeps it.
+        moved(&at("v.db.part"), &at("v.db")).unwrap();
+        assert!(at("v.db.tantivy").join("built-at-the-part-name").exists());
+        assert_eq!(index_state(&c).unwrap(), Some(IndexState::Built));
+
+        // `settle_orphan` (docs reindex, the sweep): adopted while the database has no current index...
+        built_at(&at("w.db.part"), "gamma");
+        fs::rename(at("w.db.part"), at("w.db")).unwrap();
+        assert_eq!(settle_orphan(&at("w.db.part")).unwrap(), Orphan::Adopted);
+        assert!(at("w.db.tantivy").join(META).is_file() && !at("w.db.part.tantivy").exists());
+        // ...removed once it has one (a copy of its own index left at the `.part` name)...
+        fs::create_dir_all(at("w.db.part.tantivy")).unwrap();
+        for entry in fs::read_dir(at("w.db.tantivy")).unwrap().flatten() {
+            fs::copy(
+                entry.path(),
+                at("w.db.part.tantivy").join(entry.file_name()),
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            settle_orphan(&at("w.db.part")).unwrap(),
+            Orphan::Removed(n) if n > 0
+        ));
+        // ...and removed when it was built for another database.
+        drop(crate::store::open(&at("x.db"), true).unwrap());
+        built_at(&at("x.db.part"), "delta");
+        fs::remove_file(at("x.db.part")).unwrap();
+        assert!(matches!(
+            settle_orphan(&at("x.db.part")).unwrap(),
+            Orphan::Removed(_)
+        ));
+        assert!(!at("x.db.tantivy").exists());
+    }
+    /// #424: what protects the corpora already on disk: an index written before identities (no `db_identity` in its
+    /// `footnote.json`) beside a database made before them (no `db_identity` table) stays current and is reused as it is.
+    #[test]
+    fn an_index_from_before_identities_stays_trusted_beside_a_database_from_before() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let c = db(t.path());
+        let dir = t.path().join("k.db.tantivy");
+        c.execute("INSERT INTO chunks(heading,text) VALUES('a','alpha')", [])
+            .unwrap();
+        sync(&c).unwrap();
+        let before_424 = format!(
+            r#"{{"built_seq":1,"analyzer":"{ANALYZER}","schema":{SCHEMA_VERSION},"tantivy":"0.27"}}"#
+        );
+        fs::write(dir.join(META), &before_424).unwrap();
+        fs::write(dir.join("kept"), b"").unwrap();
+        unload();
+        assert_eq!(index_state(&c).unwrap(), Some(IndexState::Built));
+        assert_eq!(
+            ready_only(|| top_ids(&c, "alpha", 5)).unwrap(),
+            Some(vec![1])
+        );
+        assert_eq!(top_ids(&c, "alpha", 5).unwrap(), Some(vec![1]));
+        assert!(dir.join("kept").exists(), "not rebuilt");
+        assert_eq!(fs::read_to_string(dir.join(META)).unwrap(), before_424);
+    }
+    /// #424: a backup is another database for the index. Restored over the original later (an older copy, with a lower
+    /// sequence), it is not taken for the database the index was built from since.
+    #[test]
+    fn a_backup_copy_gets_an_identity_of_its_own() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("m.db");
+        let c = crate::store::open(&path, true).unwrap();
+        let token = identity(&c).unwrap().unwrap();
+        let copy = t.path().join("copy.db");
+        crate::store::backup(&c, &copy).unwrap();
+        let copied = identity(&Connection::open(&copy).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_ne!(copied, token);
+        assert_eq!(copied.len(), 32);
+        assert_eq!(
+            identity(&c).unwrap().unwrap(),
+            token,
+            "the original keeps its own"
+        );
+        c.execute(
+            "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('','a.md','h',1,'indexed','md')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO chunks(source_id,heading,line,text) VALUES(1,'H',1,'alpha')",
+            [],
+        )
+        .unwrap();
+        sync(&c).unwrap();
+        drop(c);
+        unload();
+        fs::copy(&copy, &path).unwrap();
+        let restored = crate::store::open(&path, false).unwrap();
+        assert_eq!(index_state(&restored).unwrap(), Some(IndexState::Stale));
+        // A database from before identities is copied as it is.
+        let legacy = db(t.path());
+        crate::store::backup(&legacy, &t.path().join("legacy.db")).unwrap();
+        let legacy_copy = Connection::open(t.path().join("legacy.db")).unwrap();
+        assert_eq!(identity(&legacy_copy).unwrap(), None);
     }
     /// #422: a corpus built as `<db>.part` keeps its index after the rename, and an earlier version's index goes.
     #[test]

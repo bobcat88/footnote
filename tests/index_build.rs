@@ -9,30 +9,11 @@ fn tantivy(db: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(format!("{}{suffix}", db.display()))
 }
 
-/// Set a folder's modification time `by` in the past.
-fn age(dir: &Path, by: std::time::Duration) {
-    #[cfg(windows)]
-    let folder = {
-        use std::os::windows::fs::OpenOptionsExt;
-        // FILE_WRITE_ATTRIBUTES, and FILE_FLAG_BACKUP_SEMANTICS, without which Windows opens no folder.
-        fs::OpenOptions::new()
-            .access_mode(0x100)
-            .custom_flags(0x0200_0000)
-            .open(dir)
-    };
-    #[cfg(not(windows))]
-    let folder = fs::File::open(dir);
-    folder
-        .unwrap()
-        .set_modified(std::time::SystemTime::now() - by)
-        .unwrap();
-}
-
-/// #424: `corpora prune` sweeps the keyword indexes interrupted builds left at a `.part` name, beside doc sites and in the
-/// corpora folder, once they are older than an hour. One whose `.part` database is still there (a build running) stays,
-/// and so does a recent one or a database's own index. `--dry-run` only reports them.
+/// #424: `corpora prune` (both modes) reports the keyword indexes interrupted builds left at a `.part` name as
+/// `orphan_indexes`, and settles only those older than an hour (`find::sweep_orphan_indexes` is tested with a shorter
+/// age): orphans made a moment ago, one whose `.part` database is being built and a database's own index all stay.
 #[test]
-fn prune_sweeps_orphan_indexes() {
+fn prune_reports_orphan_indexes_and_keeps_recent_ones() {
     let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let state = t.path().join("state");
     let run = |args: &[&str]| -> Value {
@@ -46,45 +27,38 @@ fn prune_sweeps_orphan_indexes() {
         serde_json::from_slice(&out.stdout).unwrap()
     };
     let (site, corpora) = (state.join("docs").join("acme"), state.join("corpora"));
-    let folder = |dir: &Path, name: &str, bytes: usize| -> PathBuf {
+    let folder = |dir: &Path, name: &str| -> PathBuf {
         let p = dir.join(name);
         fs::create_dir_all(&p).unwrap();
-        fs::write(p.join("seg"), vec![0u8; bytes]).unwrap();
+        fs::write(p.join("seg"), b"x").unwrap();
         p
     };
-    let site_orphan = folder(&site, "1.0.db.part.tantivy", 1000);
-    let folder_orphan = folder(&corpora, ".notes.db.4242.part.tantivy", 500);
-    let building = folder(&site, "2.0.db.part.tantivy", 100);
+    let kept = [
+        folder(&site, "1.0.db.part.tantivy"),
+        folder(&corpora, ".notes.db.4242.part.tantivy"),
+        folder(&site, "2.0.db.part.tantivy"),
+        folder(&site, "1.0.db.tantivy"),
+    ];
     fs::write(site.join("2.0.db.part"), b"").unwrap();
-    let recent = folder(&site, "3.0.db.part.tantivy", 100);
-    let own = folder(&site, "1.0.db.tantivy", 100);
-    let hours = std::time::Duration::from_secs(2 * 3600);
-    for dir in [&site_orphan, &folder_orphan, &building, &own] {
-        age(dir, hours);
-    }
 
     let dry = run(&["corpora", "prune", "--dry-run"]);
     assert_eq!(
         dry["orphan_indexes"],
-        json!({"would_remove": 2, "would_free": 1500}),
+        json!({"would_remove": 0, "would_free": 0, "would_adopt": 0}),
         "{dry}"
     );
-    assert!(site_orphan.exists() && folder_orphan.exists());
-    let done = run(&["corpora", "prune"]);
-    assert_eq!(
-        done["orphan_indexes"],
-        json!({"removed": 2, "bytes_freed": 1500}),
-        "{done}"
-    );
-    assert!(!site_orphan.exists() && !folder_orphan.exists());
-    assert!(!tantivy(&site_orphan, ".lock").exists());
-    assert!(building.exists() && recent.exists() && own.exists());
-    let again = run(&["corpora", "prune", "--missing"]);
-    assert_eq!(
-        again["orphan_indexes"],
-        json!({"removed": 0, "bytes_freed": 0}),
-        "{again}"
-    );
+    for args in [
+        &["corpora", "prune"][..],
+        &["corpora", "prune", "--missing"],
+    ] {
+        let done = run(args);
+        assert_eq!(
+            done["orphan_indexes"],
+            json!({"removed": 0, "bytes_freed": 0, "adopted": 0}),
+            "{done}"
+        );
+    }
+    assert!(kept.iter().all(|p| p.join("seg").is_file()));
 }
 
 #[test]
