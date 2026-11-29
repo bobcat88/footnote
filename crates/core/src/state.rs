@@ -525,7 +525,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<bool> {
 pub fn random_hex(bytes: usize) -> Result<String> {
     let mut buf = vec![0_u8; bytes];
     getrandom::fill(&mut buf).map_err(|e| anyhow::anyhow!("OS entropy unavailable: {e}"))?;
-    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+    Ok(crate::hex_lower(&buf))
 }
 
 /// The audit MAC key, generated on first use.
