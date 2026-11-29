@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""Summarize GitHub issue and PR ownership, completion, and hygiene metrics per AI agent and model."""
+"""Summarize GitLab issue and merge-request ownership, completion, and hygiene metrics per AI agent and model.
+
+`--project` defaults to the `origin` remote; `--repo` is a deprecated alias.
+"""
 
 from __future__ import annotations
 
 import argparse
 import json
 import re
-import subprocess
 import sys
 from collections import defaultdict
 
-DEFAULT_REPO = "bobcat88/footnote"
+from gitlab_api import GitLab, detect_project, project_ref
+
+NOT_PLANNED_LABELS = {"wontfix", "not planned", "not-planned", "duplicate", "invalid"}
 
 SIGNATURE_RE = re.compile(
     r"\*\*([A-Za-z0-9 ._-]+?)\s*(?:·|-)\s*([^*]+?)\*\*\s*$",
@@ -21,32 +25,31 @@ AGENT_PREFIX = "agent:"
 FAMILIES = ("gemini", "claude", "gpt")
 
 
-def fetch_items(repo: str, limit: int) -> list[dict]:
-    items: list[dict] = []
-    page = 1
-    while len(items) < limit:
-        per_page = min(100, limit - len(items))
-        endpoint = (
-            f"repos/{repo}/issues?state=all&sort=updated&direction=desc"
-            f"&per_page={per_page}&page={page}"
-        )
-        proc = subprocess.run(
-            ["gh", "api", endpoint],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            check=False,
-        )
-        if proc.returncode != 0:
-            err = proc.stderr.strip() or proc.stdout.strip() or f"gh api exit {proc.returncode}"
-            raise RuntimeError(f"failed to fetch {endpoint}: {err}")
-        batch = json.loads(proc.stdout)
-        if not batch:
-            break
-        items.extend(batch)
-        if len(batch) < per_page:
-            break
-        page += 1
+def normalize_item(row: dict, is_mr: bool) -> dict:
+    """Map a GitLab issue or merge-request payload to the shape `analyze` reads."""
+    labels = [lbl if isinstance(lbl, str) else lbl.get("name", "") for lbl in row.get("labels", [])]
+    state = "open" if row.get("state") == "opened" else "closed"
+    not_planned = bool(row.get("closed_as_duplicate_of")) or any(l.lower() in NOT_PLANNED_LABELS for l in labels)
+    item = {
+        "labels": labels,
+        "body": row.get("description") or "",
+        "state": state,
+        "state_reason": "not_planned" if state == "closed" and not_planned else None,
+        "updated_at": row.get("updated_at") or "",
+    }
+    if is_mr:
+        item["pull_request"] = True
+    return item
+
+
+def fetch_items(project: str, limit: int, client: GitLab | None = None) -> list[dict]:
+    """Most recently updated issues and merge requests, newest first, capped at `limit`."""
+    client = client or GitLab()
+    base = f"/projects/{project_ref(project)}"
+    params = {"state": "all", "order_by": "updated_at", "sort": "desc"}
+    items = [normalize_item(r, False) for r in client.paginate(f"{base}/issues", params, limit=limit)]
+    items += [normalize_item(r, True) for r in client.paginate(f"{base}/merge_requests", params, limit=limit)]
+    items.sort(key=lambda it: it["updated_at"], reverse=True)
     return items[:limit]
 
 
@@ -95,7 +98,7 @@ def analyze(items: list[dict]) -> tuple[dict[str, dict[str, int]], dict[str, dic
     by_model: dict[str, dict[str, int]] = defaultdict(empty_bucket)
 
     for item in items:
-        labels = [lbl.get("name", "") for lbl in item.get("labels", [])]
+        labels = [lbl if isinstance(lbl, str) else lbl.get("name", "") for lbl in item.get("labels", [])]
         body = item.get("body") or ""
         sig = parse_signature(body)
         family = infer_family(labels, sig)
@@ -141,7 +144,7 @@ def render_table(title: str, key_col: str, stats: dict[str, dict[str, int]]) -> 
     lines = [
         f"## {title}",
         "",
-        f"| {key_col} | Issues (Open / Done / Not planned) | PRs (Open / Closed or Merged) | Missing Parent | Missing Sig |",
+        f"| {key_col} | Issues (Open / Done / Not planned) | MRs (Open / Closed or Merged) | Missing Parent | Missing Sig |",
         "|---|---:|---:|---:|---:|",
     ]
     for name, b in stats.items():
@@ -159,18 +162,20 @@ def render_table(title: str, key_col: str, stats: dict[str, dict[str, int]]) -> 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Report AI agent & model ownership metrics from GitHub issues and PRs."
+        description="Report AI agent & model ownership metrics from GitLab issues and merge requests."
     )
     parser.add_argument(
+        "--project",
         "--repo",
-        default=DEFAULT_REPO,
-        help=f"GitHub owner/repo (default: {DEFAULT_REPO})",
+        dest="project",
+        default=None,
+        help="GitLab project path group/name (default: the origin remote); --repo is a deprecated alias",
     )
     parser.add_argument(
         "--limit",
         type=int,
         default=100,
-        help="Maximum recent issues+PRs to sample (default: 100)",
+        help="Maximum recent issues+MRs to sample (default: 100)",
     )
     parser.add_argument(
         "--format",
@@ -182,15 +187,16 @@ def main() -> int:
     if args.limit <= 0:
         parser.error("--limit must be a positive integer")
 
+    project = detect_project(args.project)
     try:
-        items = fetch_items(args.repo, args.limit)
+        items = fetch_items(project, args.limit)
     except RuntimeError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
     by_family, by_model = analyze(items)
     payload = {
-        "repo": args.repo,
+        "project": project,
         "limit": args.limit,
         "sampled": len(items),
         "by_family": by_family,
@@ -202,7 +208,7 @@ def main() -> int:
         return 0
 
     lines = [
-        f"# AI Agent Ownership Metrics (`{args.repo}`, last {len(items)} updated items)",
+        f"# AI Agent Ownership Metrics (`{project}`, last {len(items)} updated items)",
         "",
     ]
     lines.extend(render_table("By agent family", "Family", by_family))

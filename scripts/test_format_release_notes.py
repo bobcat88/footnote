@@ -27,8 +27,8 @@ curl --proto '=https' --tlsv1.2 -LsSf https://example.com/footnote-installer.sh 
 
 |  File  | Platform | Checksum |
 |--------|----------|----------|
-| [footnote-x86_64-pc-windows-msvc.zip](https://github.com/bobcat88/footnote/releases/download/v0.12.0/footnote-x86_64-pc-windows-msvc.zip) | x64 Windows | [checksum](https://github.com/bobcat88/footnote/releases/download/v0.12.0/footnote-x86_64-pc-windows-msvc.zip.sha256) |
-| [footnote-x86_64-unknown-linux-gnu.tar.xz](https://github.com/bobcat88/footnote/releases/download/v0.12.0/footnote-x86_64-unknown-linux-gnu.tar.xz) | x64 Linux | [checksum](https://github.com/bobcat88/footnote/releases/download/v0.12.0/footnote-x86_64-unknown-linux-gnu.tar.xz.sha256) |
+| [footnote-x86_64-pc-windows-msvc.zip](https://gitlab.com/johanproust/footnote/-/releases/v0.12.0/downloads/footnote-x86_64-pc-windows-msvc.zip) | x64 Windows | [checksum](https://gitlab.com/johanproust/footnote/-/releases/v0.12.0/downloads/footnote-x86_64-pc-windows-msvc.zip.sha256) |
+| [footnote-x86_64-unknown-linux-gnu.tar.xz](https://gitlab.com/johanproust/footnote/-/releases/v0.12.0/downloads/footnote-x86_64-unknown-linux-gnu.tar.xz) | x64 Linux | [checksum](https://gitlab.com/johanproust/footnote/-/releases/v0.12.0/downloads/footnote-x86_64-unknown-linux-gnu.tar.xz.sha256) |
 """
 
 
@@ -39,7 +39,7 @@ class FormatReleaseNotesTests(unittest.TestCase):
         out = fmt.format_release_notes(
             SAMPLE_DIST_BODY,
             tag="v0.12.0",
-            repo="bobcat88/footnote",
+            project="johanproust/footnote",
             setup_name=setup_name,
             setup_bytes=setup_bytes,
         )
@@ -56,7 +56,7 @@ class FormatReleaseNotesTests(unittest.TestCase):
         self.assertEqual(len(table_lines), 3)
         self.assertEqual(
             table_lines[0],
-            "| [Footnote-Setup-0.12.0-x64.exe](https://github.com/bobcat88/footnote/releases/download/v0.12.0/Footnote-Setup-0.12.0-x64.exe) | x64 Windows (Installer — recommended) | [checksum](https://github.com/bobcat88/footnote/releases/download/v0.12.0/Footnote-Setup-0.12.0-x64.exe.sha256) |",
+            "| [Footnote-Setup-0.12.0-x64.exe](https://gitlab.com/johanproust/footnote/-/releases/v0.12.0/downloads/Footnote-Setup-0.12.0-x64.exe) | x64 Windows (Installer — recommended) | [checksum](https://gitlab.com/johanproust/footnote/-/releases/v0.12.0/downloads/Footnote-Setup-0.12.0-x64.exe.sha256) |",
         )
         self.assertIn("| x64 Windows (CLI zip) |", table_lines[1])
         self.assertNotIn("| x64 Windows |", out)
@@ -67,14 +67,14 @@ class FormatReleaseNotesTests(unittest.TestCase):
         first = fmt.format_release_notes(
             SAMPLE_DIST_BODY,
             tag="v0.12.0",
-            repo="bobcat88/footnote",
+            project="johanproust/footnote",
             setup_name=setup_name,
             setup_bytes=18 * 1024 * 1024,
         )
         second = fmt.format_release_notes(
             first,
             tag="v0.12.0",
-            repo="bobcat88/footnote",
+            project="johanproust/footnote",
             setup_name=setup_name,
             setup_bytes=18 * 1024 * 1024,
         )
@@ -87,14 +87,14 @@ class FormatReleaseNotesTests(unittest.TestCase):
         setup_name = "Footnote-Setup-0.12.0-x64.exe"
         legacy_body = (
             "## Windows: download the installer\n\n"
-            f"**[{setup_name}](https://github.com/bobcat88/footnote/releases/download/v0.12.0/{setup_name})**\n\n"
+            f"**[{setup_name}](https://gitlab.com/johanproust/footnote/-/releases/v0.12.0/downloads/{setup_name})**\n\n"
             "<!-- windows-installer -->\n\n"
             + SAMPLE_DIST_BODY
         )
         out = fmt.format_release_notes(
             legacy_body.replace("\n", "\r\n"),
             tag="v0.12.0",
-            repo="bobcat88/footnote",
+            project="johanproust/footnote",
             setup_name=setup_name,
             setup_bytes=18 * 1024 * 1024,
         )
@@ -112,8 +112,8 @@ class FormatReleaseNotesTests(unittest.TestCase):
                     str(notes),
                     "--tag",
                     "v0.12.1",
-                    "--repo",
-                    "bobcat88/footnote",
+                    "--project",
+                    "johanproust/footnote",
                     "--setup-name",
                     "Footnote-Setup-0.12.1-x64.exe",
                     "--setup-bytes",
@@ -126,12 +126,18 @@ class FormatReleaseNotesTests(unittest.TestCase):
             self.assertIn("(20 MB, [SHA-256]", text)
             self.assertIn("| x64 Windows (CLI zip) |", text)
 
+    def test_repo_alias_still_accepted(self) -> None:
+        args = fmt.build_parser().parse_args(
+            ["--notes-file", "n.md", "--tag", "v1", "--repo", "a/b", "--setup-name", "x", "--setup-bytes", "1"]
+        )
+        self.assertEqual(args.project, "a/b")
+
     def test_handles_aligned_markdown_table_separators(self) -> None:
         aligned = SAMPLE_DIST_BODY.replace("|--------|----------|----------|", "| :--- | :---: | ---: |")
         out = fmt.format_release_notes(
             aligned,
             tag="v0.12.0",
-            repo="bobcat88/footnote",
+            project="johanproust/footnote",
             setup_name="Footnote-Setup-0.12.0-x64.exe",
             setup_bytes=18 * 1024 * 1024,
         )

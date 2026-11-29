@@ -30,9 +30,11 @@ Apply at least one type label, one area label, the priority matrix labels requir
 Validate wave selection (`0` untriaged open issues) and repository cleanliness with:
 
 ```bash
-python scripts/backlog_rank.py --repo johanproust/footnote --pick 4 --mix 3+1
+python scripts/backlog_rank.py --project johanproust/footnote --pick 4 --mix 3+1
 python scripts/check_repo_hygiene.py --strict
 ```
+
+Both scripts read the GitLab REST API (public reads need no token; `--project` defaults to the `origin` remote, `--repo` is a deprecated alias). Writes such as `--bootstrap-labels` and `--apply-json` read `GITLAB_TOKEN`, then `CI_JOB_TOKEN`, `glab auth token` or the git credential for gitlab.com.
 
 ## 3. Epics & child items
 

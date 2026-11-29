@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
-"""Portable GitHub backlog scoring matrix and wave picker.
+"""Portable GitLab backlog scoring matrix and wave picker.
 
-Scores open GitHub issues directly from standard labels (`val:1..5`, `spd:1..5`,
+Scores open GitLab issues directly from standard labels (`val:1..5`, `spd:1..5`,
 `conf:high|med|low`, `lane:blocked|manual|deferred`) plus parsed body dependencies,
 selects area-disjoint 4-worker waves (`3+1` Quick Wins + Strategic Big Bet), and
 can bootstrap labels, batch-apply triage JSON, or export a 2D Value x Speed HTML view.
 
 Usage:
-    python scripts/backlog_rank.py --bootstrap-labels [--repo owner/repo]
-    python scripts/backlog_rank.py --untriaged [--repo owner/repo]
-    python scripts/backlog_rank.py --apply-json triage.json [--dry-run] [--repo owner/repo]
-    python scripts/backlog_rank.py --top 10 [--include-inactive] [--repo owner/repo]
-    python scripts/backlog_rank.py --pick 4 --mix 3+1 [--repo owner/repo]
-    python scripts/backlog_rank.py --html matrix.html [--repo owner/repo]
+    python scripts/backlog_rank.py --bootstrap-labels [--project group/name]
+    python scripts/backlog_rank.py --untriaged [--project group/name]
+    python scripts/backlog_rank.py --apply-json triage.json [--dry-run] [--project group/name]
+    python scripts/backlog_rank.py --top 10 [--include-inactive] [--project group/name]
+    python scripts/backlog_rank.py --pick 4 --mix 3+1 [--project group/name]
+    python scripts/backlog_rank.py --html matrix.html [--project group/name]
+
+`--project` defaults to the `origin` remote; `--repo` is a deprecated alias. Reads are public;
+writes (`--bootstrap-labels`, `--apply-json`) need GITLAB_TOKEN (or glab / a git credential).
+Epics are issues labelled `epic`; they are excluded from ranking. Children point at their epic
+with `Parent: #N` in the description (as the migrated backlog does), so no extra API call is needed.
 """
 
 from __future__ import annotations
@@ -22,11 +27,13 @@ import html
 import json
 import math
 import re
-import subprocess
 import sys
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from urllib.parse import quote
+
+from gitlab_api import GitLab, detect_project, project_ref
 
 LABELS: dict[str, tuple[str, str]] = {
     "val:5": ("b60205", "Value 5: Critical / flagship impact"),
@@ -123,7 +130,7 @@ def _extract_scoped_label(labels: list[str], prefix: str) -> str | None:
 
 
 def compute_scores(raw_issues: list[dict]) -> tuple[list[ScoredIssue], list[ScoredIssue]]:
-    """Parse raw GitHub issue dicts into ranked stories and excluded epics."""
+    """Parse GitLab issue dicts (see normalize_issue) into ranked stories and excluded epics."""
     open_numbers = {int(row["number"]) for row in raw_issues}
     epics: list[ScoredIssue] = []
     stories: list[dict] = []
@@ -296,50 +303,44 @@ def pick_wave(items: list[ScoredIssue], n: int, mix: str | None = None) -> list[
     return picked
 
 
-def detect_repo(explicit: str | None) -> str:
-    if explicit:
-        return explicit
-    return subprocess.check_output(
-        ["gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
-        text=True,
-        encoding="utf-8",
-    ).strip()
+def normalize_issue(row: dict) -> dict:
+    """Map a GitLab issue payload to the shape compute_scores expects."""
+    return {
+        "number": int(row["iid"]),
+        "title": row["title"],
+        "labels": [str(lbl) for lbl in row.get("labels", [])],
+        "body": row.get("description") or "",
+        "url": row.get("web_url", ""),
+    }
 
 
-def fetch_open_issues(repo: str) -> list[dict]:
-    out = subprocess.check_output(
-        [
-            "gh",
-            "issue",
-            "list",
-            "--repo",
-            repo,
-            "--state",
-            "open",
-            "--limit",
-            "300",
-            "--json",
-            "number,title,labels,body,url",
-        ],
-        text=True,
-        encoding="utf-8",
+def fetch_open_issues(project: str, client: GitLab | None = None, limit: int = 300) -> list[dict]:
+    client = client or GitLab()
+    rows = client.paginate(
+        f"/projects/{project_ref(project)}/issues",
+        {"state": "opened", "scope": "all", "issue_type": "issue"},
+        limit=limit,
     )
-    return json.loads(out)
+    return [normalize_issue(r) for r in rows]
 
 
-def bootstrap_labels(repo: str) -> None:
+def bootstrap_labels(project: str, client: GitLab | None = None) -> None:
+    client = client or GitLab()
+    base = f"/projects/{project_ref(project)}/labels"
     for name, (color, desc) in LABELS.items():
-        subprocess.run(
-            ["gh", "label", "create", name, "--repo", repo, "--color", color, "--description", desc, "--force"],
-            check=True,
-            text=True,
-            encoding="utf-8",
-            capture_output=True,
-        )
-        print(f"[{repo}] ensured label {name}")
+        payload = {"name": name, "color": f"#{color}", "description": desc}
+        try:
+            client.request("POST", base, payload)
+        except RuntimeError as exc:
+            if "HTTP 409" not in str(exc):
+                raise
+            client.request("PUT", f"{base}/{quote(name, safe='')}", {"color": payload["color"], "description": desc})
+        print(f"[{project}] ensured label {name}")
 
 
-def apply_triage_json(repo: str, path: Path, raw_issues: list[dict], dry_run: bool = False) -> tuple[int, int]:
+def apply_triage_json(
+    repo: str, path: Path, raw_issues: list[dict], dry_run: bool = False, client: GitLab | None = None
+) -> tuple[int, int]:
     """Apply `val:*`, `spd:*`, `conf:*`, `lane:*` labels to open issues from JSON."""
     plan: dict[str, dict] = json.loads(path.read_text(encoding="utf-8"))
     by_num = {int(r["number"]): r for r in raw_issues}
@@ -380,16 +381,15 @@ def apply_triage_json(repo: str, path: Path, raw_issues: list[dict], dry_run: bo
             skipped += 1
             continue
 
-        cmd = ["gh", "issue", "edit", str(num), "--repo", repo]
-        if to_add:
-            cmd.extend(["--add-label", ",".join(to_add)])
-        if to_remove:
-            cmd.extend(["--remove-label", ",".join(to_remove)])
-
         if dry_run:
             print(f"[dry-run] #{num}: +{to_add} -{to_remove}")
         else:
-            subprocess.run(cmd, check=True, text=True, encoding="utf-8", capture_output=True)
+            payload = {}
+            if to_add:
+                payload["add_labels"] = ",".join(to_add)
+            if to_remove:
+                payload["remove_labels"] = ",".join(to_remove)
+            (client or GitLab()).request("PUT", f"/projects/{project_ref(repo)}/issues/{num}", payload)
             print(f"[{repo}] #{num}: +{to_add} -{to_remove}")
         updated += 1
 
@@ -466,7 +466,7 @@ def build_html_report(repo: str, scored: list[ScoredIssue], wave: list[dict]) ->
     for entry in wave:
         it: ScoredIssue = entry["issue"]
         slot_cls = "bet" if entry["slot"] == "Big Bet" else "qw"
-        href = html.escape(it.url or f"https://github.com/{repo}/issues/{it.number}")
+        href = html.escape(it.url or f"https://gitlab.com/{repo}/-/issues/{it.number}")
         wave_cards.append(
             f'<a class="wcard {slot_cls}" href="{href}" target="_blank" rel="noopener">'
             f'<div class="wmeta"><span class="badge {slot_cls}">{html.escape(entry["slot"])}</span>'
@@ -665,7 +665,7 @@ function showDetail(d) {{
     <div style="font-size:13px;line-height:1.7">
       Score: <b>${{d.score.toFixed(2)}}</b> (val:${{d.val}} &times; spd:${{d.spd}} &times; ${{d.conf}}${{d.unblocks ? " &times; unblock+" + d.unblocks : ""}})<br>
       Area: <b>${{d.area}}</b><br>Status: <b>${{d.status}}</b>${{slot}}${{deps}}<br>
-      ${{d.url ? `<a class="ilink" href="${{d.url}}" target="_blank">Open on GitHub &rarr;</a>` : ""}}
+      ${{d.url ? `<a class="ilink" href="${{d.url}}" target="_blank">Open on GitLab &rarr;</a>` : ""}}
     </div>`;
 }}
 
@@ -686,10 +686,16 @@ render();
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Portable GitHub backlog scoring matrix and wave picker.")
-    parser.add_argument("--repo", default=None, help="GitHub owner/repo (defaults to current git repo)")
-    parser.add_argument("--input", type=Path, default=None, help="Offline JSON snapshot of `gh issue list`")
-    parser.add_argument("--bootstrap-labels", action="store_true", help="Create/update the 16 score/lane labels on GitHub")
+    parser = argparse.ArgumentParser(description="Portable GitLab backlog scoring matrix and wave picker.")
+    parser.add_argument(
+        "--project",
+        "--repo",
+        dest="project",
+        default=None,
+        help="GitLab project path group/name (default: the origin remote); --repo is a deprecated alias",
+    )
+    parser.add_argument("--input", type=Path, default=None, help="Offline JSON snapshot of normalized issues (number,title,labels,body,url)")
+    parser.add_argument("--bootstrap-labels", action="store_true", help="Create/update the 16 score/lane labels on GitLab")
     parser.add_argument("--apply-json", type=Path, default=None, help="Apply val/spd/conf/lane labels from JSON mapping")
     parser.add_argument("--dry-run", action="store_true", help="Preview --apply-json label edits without writing")
     parser.add_argument("--untriaged", action="store_true", help="List open non-epic issues missing val:* or spd:*")
@@ -702,7 +708,7 @@ def main() -> int:
     parser.add_argument("--format", choices=("table", "json"), default="table", help="Output format")
     args = parser.parse_args()
 
-    repo = args.repo or ("offline" if args.input else detect_repo(None))
+    repo = args.project or ("offline" if args.input else detect_project(None))
     if args.bootstrap_labels:
         bootstrap_labels(repo)
         if not (args.apply_json or args.untriaged or args.top or args.all or args.pick or args.html):

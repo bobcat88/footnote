@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Format GitHub release notes so the Windows installer leads both prose and the Download table.
+"""Format GitLab release notes so the Windows installer leads both prose and the Download table.
 
 Given cargo-dist release notes, this script idempotently:
 1. Prepends the ``## Windows: download the installer`` section guarded by ``<!-- windows-installer -->``.
@@ -100,13 +100,13 @@ def _rewrite_download_table(text: str, base_url: str, setup_name: str) -> str:
 def format_release_notes(
     body: str,
     tag: str,
-    repo: str,
+    project: str,
     setup_name: str,
     setup_bytes: int,
 ) -> str:
     """Return release notes with the Windows installer lead block and first Download table row."""
     normalized = body.replace("\r\n", "\n").replace("\r", "\n")
-    base_url = f"https://github.com/{repo}/releases/download/{tag}"
+    base_url = f"https://gitlab.com/{project}/-/releases/{tag}/downloads"
 
     if MARKER not in normalized:
         lead = _build_lead_block(base_url, setup_name, setup_bytes)
@@ -118,11 +118,17 @@ def format_release_notes(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Format GitHub release notes to lead with the Windows installer."
+        description="Format GitLab release notes to lead with the Windows installer."
     )
     parser.add_argument("--notes-file", type=Path, required=True, help="Markdown notes file")
     parser.add_argument("--tag", required=True, help="Release tag (e.g. v0.12.0)")
-    parser.add_argument("--repo", required=True, help="GitHub repository (owner/name)")
+    parser.add_argument(
+        "--project",
+        "--repo",
+        dest="project",
+        required=True,
+        help="GitLab project path (group/name); --repo is a deprecated alias",
+    )
     parser.add_argument("--setup-name", required=True, help="Installer filename")
     parser.add_argument("--setup-bytes", type=int, required=True, help="Installer size in bytes")
     parser.add_argument(
@@ -142,7 +148,7 @@ def main(argv: list[str] | None = None) -> int:
     updated = format_release_notes(
         original,
         tag=args.tag,
-        repo=args.repo,
+        project=args.project,
         setup_name=args.setup_name,
         setup_bytes=args.setup_bytes,
     )
