@@ -1,7 +1,8 @@
 //! Opt-in observability: timings, failures and unfinished steps, one JSON line each in `<state dir>/metrics.jsonl`.
 //!
 //! On when the memory settings hold `"metrics": true` (option `memory.metrics`, the same switch as the hook's own timings),
-//! when `FOOTNOTE_METRICS=1`, or always in a build with `--features metrics`. Off, a span costs one cached flag read: no clock
+//! when `FOOTNOTE_METRICS=1`, or always in a build with `--features metrics`. A company policy that locks `memory.metrics`
+//! wins over `FOOTNOTE_METRICS`, which wins over the user's setting. Off, a span costs one cached flag read: no clock
 //! read, no allocation, no write. A long-running process (the daemon) re-reads the switch at most once a minute (#517).
 //!
 //! Lines: `{"t":<unix ms>,"pid":..,"start":"cli.index"}` when a long step begins; `{"t":..,"pid":..,"span":"search.hybrid",
@@ -9,7 +10,7 @@
 //! line and no end line from the same process stopped (killed, hung or crashed). `footnote metrics` summarizes the file and
 //! `footnote status` lists steps that failed again and again lately.
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
@@ -74,14 +75,37 @@ pub fn enabled() -> bool {
 }
 
 fn read_switch() -> bool {
-    match std::env::var("FOOTNOTE_METRICS").as_deref() {
-        Ok("1" | "true") => return true,
-        Ok("0" | "false") => return false,
-        _ => {}
+    switch(
+        crate::config::policy(),
+        &std::env::var("FOOTNOTE_METRICS").unwrap_or_default(),
+        || {
+            crate::state::state_dir()
+                .and_then(|state| crate::config::product_settings(&state, "memory"))
+        },
+    )
+}
+
+/// The switch from its sources, strongest first: the company policy's lock on `memory.metrics`, `FOOTNOTE_METRICS` (`env`,
+/// empty when unset), the memory settings. The policy comes before the variable so that a process environment never
+/// unlocks what the company locked (#277). The sources are arguments so tests need neither the machine's policy nor
+/// `set_var`.
+fn switch(
+    policy: anyhow::Result<Map<String, Value>>,
+    env: &str,
+    settings: impl FnOnce() -> anyhow::Result<Value>,
+) -> bool {
+    // A policy that cannot be read may be the one locking the option: off, rather than letting the variable decide.
+    let Ok(policy) = policy else {
+        return false;
+    };
+    if let Some(lock) = policy.get("memory.metrics") {
+        return lock["value"].as_bool().unwrap_or(false);
     }
-    crate::state::state_dir()
-        .and_then(|state| crate::config::product_settings(&state, "memory"))
-        .is_ok_and(|v| v["metrics"].as_bool().unwrap_or(false))
+    match env {
+        "1" | "true" => true,
+        "0" | "false" => false,
+        _ => settings().is_ok_and(|v| v["metrics"].as_bool().unwrap_or(false)),
+    }
 }
 
 static SINK: OnceLock<Option<Mutex<File>>> = OnceLock::new();
@@ -336,5 +360,52 @@ mod tests {
         assert!(s.done);
         let d = Span::new("y");
         drop(d); // records ok:false; must not panic
+    }
+
+    /// A company policy's options, as `config::policy` returns them.
+    fn policy(options: Value) -> anyhow::Result<Map<String, Value>> {
+        Ok(serde_json::from_value(options)?)
+    }
+
+    fn policy_locking(value: Value) -> anyhow::Result<Map<String, Value>> {
+        policy(json!({"memory.metrics": {"value": value, "reason": "no telemetry"}}))
+    }
+
+    fn user_settings(on: bool) -> impl FnOnce() -> anyhow::Result<Value> {
+        move || Ok(json!({"metrics": on}))
+    }
+
+    /// #277: a company policy that locks `memory.metrics` wins over `FOOTNOTE_METRICS`, which wins over the user's settings.
+    /// The sources are passed in: no machine-wide policy, state folder or process environment is read.
+    #[test]
+    fn a_locked_policy_wins_over_the_environment_which_wins_over_settings() {
+        for env in ["1", "true", "0", "false", ""] {
+            assert!(
+                !switch(policy_locking(json!(false)), env, user_settings(true)),
+                "locked off, FOOTNOTE_METRICS={env:?}"
+            );
+            assert!(
+                switch(policy_locking(json!(true)), env, user_settings(false)),
+                "locked on, FOOTNOTE_METRICS={env:?}"
+            );
+        }
+        // A lock without a boolean value, or a policy that cannot be read, is off: the environment never decides then.
+        let not_a_bool = policy_locking(json!("yes"));
+        assert!(!switch(not_a_bool, "1", user_settings(true)));
+        let unreadable = Err(anyhow::anyhow!("broken policy.json"));
+        assert!(!switch(unreadable, "1", user_settings(true)));
+
+        // A policy that locks other options only: the variable, then the user's settings.
+        let open = || policy(json!({"memory.resident": {"value": false, "reason": "managed"}}));
+        assert!(switch(open(), "1", user_settings(false)));
+        assert!(switch(open(), "true", user_settings(false)));
+        assert!(!switch(open(), "0", user_settings(true)));
+        assert!(!switch(open(), "false", user_settings(true)));
+        assert!(switch(open(), "", user_settings(true)));
+        assert!(!switch(open(), "", user_settings(false)));
+        assert!(!switch(open(), "yes", user_settings(false)));
+        let unreadable_settings = || Err(anyhow::anyhow!("broken memory.json"));
+        assert!(!switch(open(), "", unreadable_settings));
+        assert!(switch(Ok(Map::new()), "1", user_settings(false))); // no policy file
     }
 }

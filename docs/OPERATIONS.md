@@ -44,8 +44,9 @@ With the option `memory.metrics` on (`footnote config set memory.metrics true`, 
 every important step is recorded to `<state dir>/metrics.jsonl` (`%LOCALAPPDATA%/footnote` on Windows): its duration, whether it
 succeeded (`"ok":false` when it returned an error or panicked), and a start mark for long steps. Off (the default), a step
 costs one cached flag read: no clock read, no allocation, no write. A running daemon re-reads the option at most once a minute.
-A build with `--features metrics` records always. Until #517 the steps outside the hook were compiled only into such builds, so
-release builds wrote nothing but the hook's own timings.
+A company policy that sets `memory.metrics` wins over `FOOTNOTE_METRICS` (`FOOTNOTE_METRICS=0` or `=1` then changes nothing),
+and an unreadable policy file leaves metrics off. A build with `--features metrics` records always. Until #517 the steps
+outside the hook were compiled only into such builds, so release builds wrote nothing but the hook's own timings.
 
 - `footnote metrics [--top 30]`: per step, count, failures, p50, p95, max and total time, slowest first; then steps that started and never recorded an end in the same process (killed, hung, crashed, or still running, such as an open `serve`); then `failing`, below.
 - `footnote status` lists under `failing` every step that failed at least 3 times in the last 24 hours, with a one-line summary, so a silent breakage (#515: every embed failed for a day) shows up. Only the last 2 MB of the file are read.
