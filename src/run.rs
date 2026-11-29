@@ -243,7 +243,38 @@ pub fn rewrite_command(cmd: &str) -> Option<String> {
 #[must_use]
 pub fn rewrite_command_in(cmd: &str, bin_cmd: &str, shell: Shell) -> Option<String> {
     let inserts = rewrite_points(cmd, shell).ok()?;
-    Some(render_rewrite(cmd, bin_cmd, inserts))
+    Some(render_rewrite(cmd, bin_cmd, inserts)).filter(|out| quoted_len(out) <= REWRITE_MAX_LEN)
+}
+
+/// Claude Code on Windows fails a Bash command near 8,000 characters before bash runs it: bash only reports
+/// `unexpected EOF while looking for matching ''`, whatever the command holds (#303). Measured on Claude Code 2.1.318 to
+/// 2.1.332 over 153 commands of 6,000 characters or more: every one with a `quoted_len` of 7,804 or more failed, every
+/// one of 7,739 or less ran.
+const CLAUDE_WINDOWS_BASH_MAX_LEN: usize = 8_000;
+
+/// A rewrite stays well below that limit, so adding `footnote run -- ` never turns a command that runs into one that fails.
+const REWRITE_MAX_LEN: usize = 7_000;
+
+/// The length a command takes once the agent's shell quotes it: each `'` grows to about six characters there.
+fn quoted_len(cmd: &str) -> usize {
+    cmd.len() + 5 * cmd.matches('\'').count()
+}
+
+/// Why a Bash command from Claude Code on Windows is too long to run, or `None` when it fits.
+fn too_long_for_claude_windows_bash(cmd: &str, agent: &str, tool: &str) -> Option<String> {
+    let len = quoted_len(cmd);
+    (cfg!(windows)
+        && agent == "claude-code"
+        && tool.eq_ignore_ascii_case("bash")
+        && len > CLAUDE_WINDOWS_BASH_MAX_LEN)
+        .then(|| {
+            format!(
+                "Not run: this Bash command is about {len} characters once quoted, and Claude Code on Windows fails Bash \
+                 commands above about 7,800 before bash starts, with an `unexpected EOF while looking for matching` \
+                 quote error that has nothing to do with the command's quotes or heredoc. Footnote did not change the \
+                 command. Write long file content with the Write tool, or save the script to a file and run that file."
+            )
+        })
 }
 
 fn rewrite_points(cmd: &str, shell: Shell) -> Result<Vec<(usize, RunFlags)>, &'static str> {
@@ -3178,6 +3209,16 @@ fn hook_decision(event: &Value, agent: &str, tool: &str) -> (HookDecision, Optio
     } else {
         return (Error("missing-command"), None);
     };
+    if let Some(reason) = too_long_for_claude_windows_bash(cmd_str, agent, tool) {
+        return (
+            Rewrite(json!({"hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": reason,
+            }})),
+            logged_program(cmd_str),
+        );
+    }
     // Codex (#573) sends `turn_id`. It names its tool `Bash` but runs PowerShell on Windows, and its shell's PATH can
     // lack `footnote` even when this hook's has it, so it always gets the full path.
     let shell = shell_for_agent(agent, tool);
@@ -3191,6 +3232,9 @@ fn hook_decision(event: &Value, agent: &str, tool: &str) -> (HookDecision, Optio
     };
     let program = logged_program(&cmd_str[points[0].0..]);
     let rewritten = render_rewrite(cmd_str, &bin_cmd, points);
+    if quoted_len(&rewritten) > REWRITE_MAX_LEN {
+        return (Pass("too-long"), logged_program(cmd_str));
+    }
     if agent == "antigravity" {
         // Antigravity PreToolUse contract: shallow merge into `toolCall.args` via `overwrite`.
         let mut overwrite = serde_json::Map::new();
@@ -3883,6 +3927,146 @@ mod tests {
             py.contains("ModuleNotFoundError: No module named 'yaml'"),
             "{py}"
         );
+    }
+
+    /// #303: a heredoc is never rewritten, and a rewrite never brings a command close to the length at which Claude
+    /// Code on Windows fails it.
+    #[test]
+    fn heredocs_and_long_commands_pass_through_unchanged() {
+        for cmd in [
+            "cat <<'EOF'\nhello $x 'q' \"r\"\nEOF",
+            "cd x && cat > notes.md <<'EOF'\nit's `here`\nEOF\ngit status",
+            "git commit -qm \"$(cat <<'EOF'\nfix: x\n\nbody\nEOF\n)\" && git push",
+            "python - <<\"PY\"\nprint('a')\nPY",
+        ] {
+            assert_eq!(rewrite_command(cmd), None, "{cmd}");
+        }
+        let near_limit = format!("echo '{}' && git status", "x".repeat(6_960));
+        assert!(quoted_len(&near_limit) <= REWRITE_MAX_LEN);
+        assert_eq!(
+            rewrite_command(&near_limit),
+            None,
+            "the rewrite would cross {REWRITE_MAX_LEN}"
+        );
+        let short = format!("echo '{}' && git status", "x".repeat(100));
+        assert!(rewrite_command(&short).is_some());
+    }
+
+    /// #303: a Bash command too long for Claude Code on Windows is refused with a reason that names the cause, since
+    /// bash would only report an unmatched quote. Other agents and platforms run it as sent.
+    #[test]
+    fn claude_windows_bash_refuses_a_command_over_the_length_limit() {
+        let long = format!("cat > f.txt <<'EOF'\n{}\nEOF", "line\n".repeat(1_700));
+        let event = |extra: Value| {
+            let mut e = json!({"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                "tool_input": {"command": long}, "session_id": "s"});
+            e.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            e
+        };
+        let claude = pre_tool_use_hook(&event(json!({})));
+        if cfg!(windows) {
+            let out = claude.expect("refused");
+            assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "deny");
+            let reason = out["hookSpecificOutput"]["permissionDecisionReason"]
+                .as_str()
+                .unwrap();
+            assert!(
+                reason.contains("7,800") && reason.contains("Write tool"),
+                "{reason}"
+            );
+        } else {
+            assert!(claude.is_none());
+        }
+        assert!(pre_tool_use_hook(&event(json!({"turn_id": "t"}))).is_none());
+        let short = json!({"hook_event_name": "PreToolUse", "tool_name": "Bash",
+            "tool_input": {"command": "cat > f.txt <<'EOF'\nx\nEOF"}, "session_id": "s"});
+        assert!(pre_tool_use_hook(&short).is_none());
+    }
+
+    /// Git Bash on Windows (not WSL's `bash.exe` in System32), `bash` elsewhere; `None` when there is none.
+    fn test_bash() -> Option<PathBuf> {
+        let bash = if cfg!(windows) {
+            PathBuf::from("C:/Program Files/Git/bin/bash.exe")
+        } else {
+            PathBuf::from("bash")
+        };
+        Command::new(&bash)
+            .arg("--version")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|_| bash)
+    }
+
+    /// #303: a rewritten Claude Code Bash command still parses, and runs like the original. `fnrun` stands in for
+    /// `footnote run`, running what follows `--` unchanged, so only the shell syntax around it is under test.
+    #[test]
+    fn rewritten_bash_commands_parse_and_run_like_the_original() {
+        let Some(bash) = test_bash() else {
+            eprintln!("skipped: no bash");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        fs::write(dir.path().join("b.txt"), "b\n").unwrap();
+        let run = |script: &str, check_only: bool| {
+            let script = format!(
+                "fnrun() {{ while [ \"$1\" != -- ]; do shift; done; shift; \"$@\"; }}\n{script}"
+            );
+            let mut cmd = Command::new(&bash);
+            if check_only {
+                cmd.arg("-n");
+            }
+            let out = cmd
+                .args(["-c", &script])
+                .current_dir(dir.path())
+                .env("LC_ALL", "C")
+                .output()
+                .unwrap();
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+        let cases = [
+            "ls",
+            "ls -1 | head -1",
+            "ls -1 2>/dev/null | tail -1",
+            "ls # what's here? `x` $(y)",
+            "# list it's files\nls -1",
+            "ls \\\n  -1",
+            "ls -1\nfind . -name 'a*'",
+            "echo $'it\\'s' && ls -1",
+            "X='a b' ls -1 && echo \"say \\\"hi\\\" $X\"",
+            "for f in a b; do ls $f.txt; done",
+            "if ls a.txt; then echo yes; else echo no; fi",
+            "time ls -1 2>&1 | head -2",
+            "ls -1 nope 2>&1 || echo \"missing: it's fine\"",
+            "ls -1 &&\n  find . -name \"*.txt\" -newer nope 2>/dev/null; echo done",
+            "cat <<'EOF'\nhello $HOME 'q' `x`\nEOF",
+            "cat <<'EOF' && ls -1\nbody\nEOF",
+            "git commit -m \"$(cat <<'EOF'\nfix: x\nEOF\n)\" 2>/dev/null; echo after",
+        ];
+        let mut rewritten = 0;
+        for cmd in cases {
+            let Some(new) = rewrite_command_in(cmd, "fnrun", Shell::Posix) else {
+                continue;
+            };
+            rewritten += 1;
+            let (code, _, err) = run(&new, true);
+            assert_eq!(code, Some(0), "{new:?} does not parse: {err}");
+            let (want_code, want_out, _) = run(cmd, false);
+            let (got_code, got_out, err) = run(&new, false);
+            assert_eq!(
+                (got_code, &got_out),
+                (want_code, &want_out),
+                "{cmd:?} became {new:?}: {err}"
+            );
+        }
+        assert!(rewritten >= 12, "only {rewritten} cases were rewritten");
     }
 
     /// #573: Codex's shell may not have `footnote` on PATH, so its rewrite calls this binary by its full path.
