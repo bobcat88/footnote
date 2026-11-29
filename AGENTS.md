@@ -9,7 +9,7 @@ from <rules>/contract/stack-contract.md: "Data Egress Firewall", "UI Design Cont
 Code work follows <rules>/workflow/code-workflow.md (tiers, the cycle, auto-merge).
 
 ## First action of every session
-Run `python "<rules>/tools/ai_contract.py" doctor --harness <claude|codex|hermes|dsh|grok> --project .`
+Run `python "<rules>/tools/ai_contract.py" doctor --harness <claude|codex|dsh|grok> --project .`
 and read the result. Any FAIL line: say so, fix it or ask. Never continue as if it passed. A harness
 that cannot load a required item must name it at the start, not skip it silently.
 
