@@ -622,3 +622,43 @@ Measured head-to-head on 26 November 2026 against mutation-broken tests, compile
 
 Two purely internal SQLite query-layer causes inside [`crates/code/src/lib.rs`](../crates/code/src/lib.rs) — not missing external tools — explain the largest JS/TS and Rust `.tests` misses: `impact()` and `impact_from_diff()` (`crates/code/src/lib.rs:1001,1504`) `INNER JOIN` on `r.caller_id`, dropping `654 / 2,733` (`scip-typescript`) top-level anonymous JS/TS `test()` callback refs (recovering `js-launcher` `0.000 -> 1.000`, `ts-multi` `0.727 -> 0.923`, and historical JS commits `0/3 -> 3/3`), while `is_test_caller` (`crates/code/src/lib.rs:973-979`) omits Rust `#[test]` functions inside `src/*.rs` `mod tests` whose names lack a `test_` prefix (`0/5` -> `5/5`).
 
+## 14. The impact radius of an edit, before it lands (28 November 2026, #417)
+
+Before an agent's edit tool runs, the `PreToolUse` hook finds which definitions the edit touches and how far a change to each
+one spreads, and says so in one line per definition:
+
+```text
+Impact of editing parse_args (src/cli.rs): 14 callers in 6 files, depth 3, 3 tests reach it, public: radius high
+Impact of editing lonely (src/lib.rs): no callers, no tests reach it: radius low
+```
+
+- **Where the edit is.** `Edit` and `MultiEdit`: where each `old_string` sits in the current file, narrowed to the lines that
+  `old_string` → `new_string` changes, so context lines an agent adds for uniqueness do not pull in a neighbour. `Write`: a line
+  diff of the new content against the current file; a new file reports nothing. Antigravity `edit_file` (`Target`,
+  `Replacement`) and `write_file` (`Content`; `Append` reports nothing), and Codex `apply_patch` (each `*** Update File:` hunk's
+  context and `-` lines are the old text). The changed lines map to the tightest enclosing definition, the same rule as
+  `impact --diff`.
+- **What is counted** (`crates/code/src/radius.rs`, `edit_impact`): the existing caller walk to depth 3, per definition:
+  distinct callers (tests included), their distinct files, the deepest level reached, the callers that are tests, and whether the
+  definition is public (Rust `pub`, not `pub(crate)`; TypeScript and JavaScript `export`; Python no leading `_`; Go a capital
+  letter; Java, Kotlin and C# `public`). The walk stops at 200 callers and shows `200+`.
+- **The radius rule.** Tests are coverage, not spread, so the rule reads production callers (callers that are not tests):
+  1. **high** with 20 or more production callers, or production callers in 8 or more files;
+  2. otherwise **medium** with 5 or more, or in 3 or more files, or a production caller 3 levels up;
+  3. otherwise **low**;
+  4. then one level up (never past high) when there is a production caller and either no test reaches the definition, or it
+     is public and its production callers span 2 or more files. A definition only tests call stays low; a walk cut at 200
+     callers is high.
+- **Budget and repeats.** At most 3 lines per edit (highest radius first, at most 8 definitions walked), in the `CodeDependents`
+  section of the shared turn budget. A line already shown in the session is not shown again unless its summary changed (a
+  16-hex hash per line in the session file, reset at `SessionStart`). When the edit maps to no definition, the file is not in
+  the graph, or the file changed since indexing (its line numbers cannot be trusted), the file-level dependents line stays.
+- **Same answer on demand.** `footnote code-impact <name>` (and `footnote_code(op="impact")`) adds `radius`: the same summary and
+  line for every definition of that name.
+- **Cost.** Measured on this repository (240 files, 7,770 symbols, 27,015 references, `rust-analyzer scip` graph) on Windows 11,
+  release builds of `main` and this change, idle machine (about 7-11% CPU): one `Edit` event per sampled Rust function, a
+  fresh session per run, the two binaries interleaved, 7 runs each, per-edit medians compared. 50 random functions:
+  `PreToolUse` p50 15.0 -> 16.4 ms, added p50 1.5 ms and p95 2.7 ms. The 20 most-referenced functions (walks reaching the
+  200-caller cap): added p50 3.0 ms, p95 4.5 ms, max 4.6 ms. Lines are counted from the previous match, so a `replace_all`
+  stays linear in the file size; the line diff is a Myers diff bounded at 256 edit steps, past which the whole differing
+  middle counts as changed.
