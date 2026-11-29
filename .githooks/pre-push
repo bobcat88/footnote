@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
-# ADR 0002: Actions is blocked by billing, so the checks run here before anything leaves the machine.
+# ADR 0002: the checks run here before anything leaves the machine.
 # Enable once per clone: git config core.hooksPath .githooks. Skip for a docs-only push with FOOTNOTE_SKIP_CHECK=1.
 [[ -n ${FOOTNOTE_SKIP_CHECK:-} ]] && exit 0
+# Check the checkout being pushed, not the one that holds this hook: linked worktrees inherit an absolute core.hooksPath
+# that points at the main clone (#307). git runs pre-push from the root of the pushing worktree.
+root="$(git rev-parse --show-toplevel)" || exit 1
 # git exports GIT_DIR and friends to hooks; they make the rust-analyzer test inside check.sh fail, so run it with a clean git environment.
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
-exec "$(dirname "$0")/../scripts/check.sh"
+exec bash "$root/scripts/check.sh"

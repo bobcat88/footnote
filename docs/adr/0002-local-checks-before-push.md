@@ -8,12 +8,12 @@ Running CI locally before pushing catches formatting, multi-feature clippy warni
 
 ## Decision
 
-`scripts/check.sh` (fmt, clippy across feature sets, workspace tests, Launcher JS checks, and site build) is the recommended local check gate. `.githooks/pre-push` runs it before every push; enable it once per clone with `git config core.hooksPath .githooks`. `FOOTNOTE_SKIP_CHECK=1` skips it for a docs-only push.
+`scripts/check.sh` (fmt, clippy across feature sets, workspace tests, Launcher JS checks, and site build) is the canonical check gate. `.githooks/pre-push` runs it before every push, in the checkout being pushed (a linked worktree checks itself, not the main clone; #307); enable it once per clone with `git config core.hooksPath .githooks`. `FOOTNOTE_SKIP_CHECK=1` skips it for a docs-only push.
 
 ## Consequences
 
 - A push runs the local validation suite before network upload, catching cross-feature compiler warnings early.
-- GitHub Actions runs full Windows and Linux checks on PRs as the canonical verification gate.
+- Remote CI does not run tests. GitLab CI (ADR 0013) runs only the commit-message rule on merge requests and the release pipeline on tags, so this gate is the canonical verification.
 
 ## Public release checklist
 
