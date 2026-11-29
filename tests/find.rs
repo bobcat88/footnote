@@ -769,18 +769,18 @@ fn index_without_db_uses_default_custom_and_policy_corpora_dir_and_blocks_escape
     let junction = policy_dir.join("escape-link");
     #[cfg(windows)]
     {
-        let status = Command::new("cmd")
-            .args([
-                "/C",
-                "mklink",
-                "/J",
-                junction.to_str().unwrap(),
-                link_outside.to_str().unwrap(),
-            ])
+        // cmd reads `/x` in a forward-slash path as a switch, so use backslashes.
+        let win = |p: &std::path::Path| p.to_string_lossy().replace('/', "\\");
+        let out = Command::new("cmd")
+            .args(["/C", "mklink", "/J", &win(&junction), &win(&link_outside)])
             .output()
-            .unwrap()
-            .status;
-        assert!(status.success(), "mklink /J failed");
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "mklink /J failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
     #[cfg(unix)]
     std::os::unix::fs::symlink(&link_outside, &junction).unwrap();
