@@ -5,6 +5,12 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## Unreleased
+
+### Removed
+
+- Removed a retired agent host from the supported hosts list.
+
 ## 0.14.0 - 2026-11-27
 
 **v0.14.0** · 11 PRs since v0.13.0

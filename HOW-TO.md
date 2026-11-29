@@ -1,6 +1,6 @@
 # Footnote — Setup & Testing How-To (Linux & Windows)
 
-This guide is written for **both humans and AI coding agents** (Claude Code, Codex CLI, Antigravity CLI, Cursor, Windsurf, Zed, Cline, Hermes). Point an LLM at this file and ask it to set up or verify Footnote on Linux or Windows.
+This guide is written for **both humans and AI coding agents** (Claude Code, Codex CLI, Antigravity CLI, Cursor, Windsurf, Zed, Cline). Point an LLM at this file and ask it to set up or verify Footnote on Linux or Windows.
 
 ---
 
@@ -314,7 +314,7 @@ footnote code-map .
 footnote grep "enclosing_symbols" . --glob "*.rs"
 ```
 
-### E. Manual MCP Entry (Cursor, Windsurf, Zed, VS Code, Cline, Hermes)
+### E. Manual MCP Entry (Cursor, Windsurf, Zed, VS Code, Cline)
 
 Use **absolute paths** (GUI MCP hosts rarely inherit your interactive shell `PATH`):
 

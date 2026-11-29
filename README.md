@@ -114,7 +114,7 @@ Footnote tracks suggested skill reads and script runs passively at `Stop` (zero 
 
 `footnote install` auto-detects Claude Code, Codex CLI, Antigravity CLI (`agy`, `~/.gemini/config` and T3 Code isolated providers), Grok, and DeepSeek Harness. It never overwrites existing entries and backs up every file it touches.
 
-For any other MCP host (Cursor, Windsurf, Zed, VS Code, Cline, Hermes):
+For any other MCP host (Cursor, Windsurf, Zed, VS Code, Cline):
 
 ```json
 {
