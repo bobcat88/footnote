@@ -9,7 +9,7 @@ site/src/partials/     shared defs.html, nav.html, footer.html (so pages cannot 
 site/md.mjs            HTML-to-Markdown converter used by build.mjs
 site/build.mjs         builds dist/: wraps pages, emits /llms.txt, /llms-full.txt, /*.md twins, sitemap.xml; hashes css/js/fonts; asserts CSP, links, anchors, single h1 and social cards (<300 KB)
 site/dist/             build output (git-ignored); this is what wrangler serves
-wrangler.jsonc         worker name `footnote-alpha`, assets = site/dist, not_found_handling = 404-page, no worker script
+wrangler.jsonc         worker name `footnote-alpha`, assets = site/dist, not_found_handling = 404-page; `site/worker.mjs` counts page views (cookieless, no IP) on the page, `.md` and `llms` routes
 ```
 
 ## Build and test locally
