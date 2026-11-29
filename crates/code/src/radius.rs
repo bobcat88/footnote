@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Johan P. Part of Footnote, https://github.com/bobcat88/footnote.
+// Copyright 2026 Johan P. Part of Footnote, https://gitlab.com/johanproust/footnote.
 
 //! The impact radius of an edit before it lands (#417): which definitions the edited lines sit in, how far a change to
 //! each one spreads through its callers, whether a test reaches it, and a low / medium / high level from one rule.

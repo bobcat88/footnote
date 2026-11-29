@@ -29,7 +29,7 @@ DEFAULT_OUTPUT = DEFAULT_SKILLS_DIR / "catalog.json"
 
 SCHEMA_VERSION = 1
 SPECIFICATION_URL = "https://agentskills.io/specification"
-REPOSITORY_URL = "https://github.com/bobcat88/footnote"
+REPOSITORY_URL = "https://gitlab.com/johanproust/footnote"
 CURATION_POLICY_PATH = "docs/SKILLS-CURATION.md"
 
 # Matches `MAX_SKILLS` in src/skills.rs (LEAN-18 routing benchmark corpus cap).
@@ -496,7 +496,7 @@ def generate_catalog(
         "themes": dict(sorted(theme_counts.items())),
         "marketplace": {
             "name": "footnote-skills",
-            "claude_code_add": "/plugin marketplace add bobcat88/footnote",
+            "claude_code_add": "/plugin marketplace add https://gitlab.com/johanproust/footnote.git",
             "codex_skills_dir": "~/.codex/skills",
             "footnote_index_example": "footnote skills index <theme> skills/<skill-name>",
         },

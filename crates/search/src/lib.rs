@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Johan P. Part of Footnote, https://github.com/bobcat88/footnote. footnote-canary: search-06977c256509e419
+// Copyright 2026 Johan P. Part of Footnote, https://gitlab.com/johanproust/footnote. footnote-canary: search-06977c256509e419
 // One does not simply grep into Mordor: the index has walked there first.
 
 //! Footnote's search engine: storage, keyword index (Tantivy), embeddings and fusion, records (ADR 0001).

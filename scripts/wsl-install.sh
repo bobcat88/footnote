@@ -51,7 +51,7 @@ else
   fi
   command -v curl >/dev/null 2>&1 || die "curl is needed to download Footnote: sudo apt install curl"
   echo "[1/4] Installing the latest Footnote release into ~/.cargo/bin..."
-  curl --proto '=https' --tlsv1.2 -LsSf https://github.com/bobcat88/footnote/releases/latest/download/footnote-installer.sh |
+  curl --proto '=https' --tlsv1.2 -LsSf https://gitlab.com/johanproust/footnote/-/releases/permalink/latest/downloads/footnote-installer.sh |
     INSTALLER_NO_MODIFY_PATH=1 FOOTNOTE_NO_MODIFY_PATH=1 sh
   FOOTNOTE="$(command -v footnote || true)"
   [ -n "${FOOTNOTE}" ] || die "the installer did not put footnote on ~/.cargo/bin"

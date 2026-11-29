@@ -95,7 +95,21 @@ fn lacks_llama(from: &Path) -> bool {
     serde_json::from_slice::<Value>(&out.stdout).is_ok_and(|v| v["llama"] == json!(false))
 }
 
-const LATEST: &str = "https://api.github.com/repos/bobcat88/footnote/releases/latest";
+/// GitLab Releases API: the newest release of `johanproust/footnote` (project path URL-encoded, no Accept header needed).
+const LATEST: &str =
+    "https://gitlab.com/api/v4/projects/johanproust%2Ffootnote/releases/permalink/latest";
+
+/// The release's downloadable files: GitLab keeps them under `assets.links` (GitHub had a flat `assets` array).
+pub(crate) fn asset_links(release: &Value) -> Option<&Vec<Value>> {
+    release["assets"]["links"].as_array()
+}
+
+/// Where an asset is fetched from: `direct_asset_url` (the stable, redirect-free link), else the link's own `url`.
+pub(crate) fn asset_url(asset: &Value) -> Option<&str> {
+    asset["direct_asset_url"]
+        .as_str()
+        .or_else(|| asset["url"].as_str())
+}
 
 /// `0.1.0-alpha.3` as comparable parts: the numbers, then the pre-release (none sorts after any pre-release).
 fn parse(v: &str) -> (Vec<u64>, Option<Vec<String>>) {
@@ -137,7 +151,6 @@ fn get_text(url: &str) -> Result<String> {
     let mut r = crate::models::agent()
         .get(url)
         .header("User-Agent", "footnote-update")
-        .header("Accept", "application/vnd.github+json")
         .call()
         .with_context(|| format!("read {url}"))?;
     Ok(r.body_mut().read_to_string()?)
@@ -146,12 +159,12 @@ fn get_text(url: &str) -> Result<String> {
 /// The latest release and its Windows installer asset.
 fn latest() -> Result<(String, Value, Option<Value>)> {
     let release: Value =
-        serde_json::from_str(&get_text(LATEST)?).context("GitHub's release answer")?;
+        serde_json::from_str(&get_text(LATEST)?).context("GitLab's release answer")?;
     let tag = release["tag_name"]
         .as_str()
         .context("the release has no tag")?
         .to_string();
-    let asset = release["assets"].as_array().and_then(|a| {
+    let asset = asset_links(&release).and_then(|a| {
         a.iter()
             .find(|x| {
                 x["name"]
@@ -241,7 +254,8 @@ pub fn check() -> Result<Value> {
     Ok(json!({
         "installed": current, "latest": version, "newer": newer(&version, current),
         "engine": env!("CARGO_PKG_VERSION"), "launcher": launcher_version(),
-        "published_at": release["published_at"], "page": release["html_url"], "notes": release["body"],
+        "published_at": release["released_at"], "page": release["_links"]["self"], "notes": release["description"],
+        // GitLab release links carry no size, so `bytes` is null (the download job reports its own progress).
         "installer": asset.as_ref().map(|a| a["name"].clone()), "bytes": asset.as_ref().map(|a| a["size"].clone()),
     }))
 }
@@ -261,16 +275,13 @@ pub fn download() -> Result<Value> {
         !name.contains(['/', '\\']) && !name.contains(".."),
         "unexpected installer name {name}"
     );
-    let url = asset["browser_download_url"]
-        .as_str()
-        .context("installer address")?;
-    let sum_url = release["assets"]
-        .as_array()
+    let url = asset_url(&asset).context("installer address")?;
+    let sum_url = asset_links(&release)
         .and_then(|a| {
             a.iter()
                 .find(|x| x["name"].as_str() == Some(&format!("{name}.sha256")))
         })
-        .and_then(|x| x["browser_download_url"].as_str())
+        .and_then(asset_url)
         .context("this release publishes no checksum for its installer")?;
     let expected = get_text(sum_url)?
         .split_whitespace()
@@ -349,5 +360,20 @@ mod tests {
         assert!(!newer("0.1.0-alpha.3", "0.1.0-alpha.3"));
         assert!(!newer("0.1.0-alpha.2", "0.1.0-alpha.3"));
         assert!(!newer("0.1.0-alpha.3", "0.1.0"));
+    }
+
+    #[test]
+    fn gitlab_release_shape_is_read() {
+        let release = serde_json::json!({
+            "tag_name": "v0.2.0", "description": "notes", "released_at": "2026-11-01T00:00:00Z",
+            "assets": {"links": [
+                {"name": "a.exe", "url": "https://x/u", "direct_asset_url": "https://x/direct"},
+                {"name": "b.sha256", "url": "https://x/only-url"},
+            ]}
+        });
+        let links = super::asset_links(&release).unwrap();
+        assert_eq!(super::asset_url(&links[0]), Some("https://x/direct"));
+        assert_eq!(super::asset_url(&links[1]), Some("https://x/only-url"));
+        assert!(super::asset_links(&serde_json::json!({"assets": {}})).is_none());
     }
 }

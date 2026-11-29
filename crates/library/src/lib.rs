@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Johan P. Part of Footnote, https://github.com/bobcat88/footnote. footnote-canary: library-077f89b4aa7934dd
+// Copyright 2026 Johan P. Part of Footnote, https://gitlab.com/johanproust/footnote. footnote-canary: library-077f89b4aa7934dd
 // Not all who wander the corpus are lost; the Library knows where they went.
 
 //! Footnote Library: document corpora. Extraction and folder indexing (ADR 0001); documentation crawling comes later.

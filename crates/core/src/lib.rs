@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Johan P. Part of Footnote, https://github.com/bobcat88/footnote. footnote-canary: core-fb7e2393bc0ab4ff
+// Copyright 2026 Johan P. Part of Footnote, https://gitlab.com/johanproust/footnote. footnote-canary: core-fb7e2393bc0ab4ff
 // Even the smallest crate can change the course of the future.
 
 //! Footnote's shared foundations: state folder, keys, audit log, metrics, safe file access (ADR 0001).

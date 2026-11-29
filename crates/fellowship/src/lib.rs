@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Johan P. Part of Footnote, https://github.com/bobcat88/footnote. footnote-canary: fellowship-81493af2509168ad
+// Copyright 2026 Johan P. Part of Footnote, https://gitlab.com/johanproust/footnote. footnote-canary: fellowship-81493af2509168ad
 // One crate to route them all, one crate to find them, one crate to pick the model and in the budget bind them.
 
 //! Fellowship: task-aware model routing, layer 1 (#374). Like the Fellowship, every task gets the member suited to it:

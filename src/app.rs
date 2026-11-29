@@ -428,7 +428,7 @@ enum Action {
     },
     /// Update this binary to a newer release (`--check` or `--download`).
     ///
-    /// The current binary is kept beside it so `rollback` can put it back. Data in the state folder is not touched. `--check` compares this version with the latest GitHub release; `--download` fetches that release's Windows installer and checks its SHA-256 (the launcher then runs it).
+    /// The current binary is kept beside it so `rollback` can put it back. Data in the state folder is not touched. `--check` compares this version with the latest GitLab release; `--download` fetches that release's Windows installer and checks its SHA-256 (the launcher then runs it).
     #[command(display_order = 13)]
     Update {
         /// The new footnote binary (checked with `--version` before anything moves).
@@ -1265,7 +1265,7 @@ enum ConfigAction {
 }
 #[derive(Subcommand)]
 enum GpuAction {
-    /// Download and verify the Vulkan GPU add-on from the matching GitHub release, then turn GPU embedding on.
+    /// Download and verify the Vulkan GPU add-on from the matching GitLab release, then turn GPU embedding on.
     Enable,
     /// Turn GPU embedding off and remove the downloaded Vulkan GPU add-on.
     Disable,

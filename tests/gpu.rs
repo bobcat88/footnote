@@ -50,12 +50,12 @@ fn spawn_release_server(
     let name = dll_name();
     let sha_name = format!("{name}.sha256");
     let assets = if include_assets {
-        json!([
-            {"name": name, "browser_download_url": format!("{base}/dll")},
-            {"name": sha_name, "browser_download_url": format!("{base}/sha")},
-        ])
+        json!({"links": [
+            {"name": name, "direct_asset_url": format!("{base}/dll")},
+            {"name": sha_name, "direct_asset_url": format!("{base}/sha")},
+        ]})
     } else {
-        json!([])
+        json!({"links": []})
     };
     let release_json = json!({"tag_name": "v0.9.0", "assets": assets})
         .to_string()
