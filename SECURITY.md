@@ -132,6 +132,24 @@ resolved paths land in either. On Windows, `.exe` binaries and `.cmd`/`.bat`
 shims are accepted. If neither agent is eligible, the commit request waits for
 the next agent turn.
 
+## Agent registration
+
+`footnote install` writes the engine's path, the database path and the home
+folder into agent configs, shell profiles, hook commands and, on Windows, a
+logon task. Each path is written in the syntax of its target, never pasted raw:
+- TOML (`~/.codex/config.toml`, `~/.grok/config.toml`) and the DeepSeek Harness
+  YAML patch get JSON-escaped double-quoted strings, which both formats read
+  back as the same path.
+- The `export PATH=...` line in `~/.profile`, `~/.bashrc` and `~/.zshrc` escapes
+  `"`, `$`, `` ` `` and `\`. A folder holding `:` is refused.
+- A hook command's executable stays bare when plain and is double-quoted for
+  spaces and shell separators. A path holding `$`, `` ` ``, `%` or `"` is
+  single-quoted on Linux and macOS. On Windows, where bash, PowerShell and cmd
+  may all run hooks, such a path is refused.
+- The logon task refuses a `"` (no Windows file name holds one).
+- A path with a control character or a line break is refused. The engine and
+  database paths are checked before the first write.
+
 ## Windows launcher processes
 
 The launcher uses the Windows system directory API to locate Explorer, Command
