@@ -35,7 +35,7 @@ import {
 } from "lucide-react";
 import { GRID_W, ROW_H, SLOT, buildActivityGrid, hh } from "./activityGrid.js";
 import { buildRailKpis, nextRailKpiId } from "./railKpi.js";
-import { AGENTS, footnote, getQuickPaletteHotkey, inApp, installUpdate, load, mb, num, openCodex, openSupport, pollVisible, reportReady, setLastRoute, setQuickPaletteHotkey, shortDate, showPalette, switchTo } from "./data.js";
+import { AGENTS, clearCache, footnote, getQuickPaletteHotkey, inApp, installUpdate, load, mb, num, openCodex, openSupport, pollVisible, reportReady, setLastRoute, setQuickPaletteHotkey, shortDate, showPalette, switchTo } from "./data.js";
 import {
   NAV_GROUPS,
   SCREENS,
@@ -146,6 +146,14 @@ export default function App() {
   useEffect(() => {
     refresh(ALL_SCOPES, { force: false });
   }, [refresh]);
+  // The Refresh button: no cached read survives it, and the screens with reads of their own read again (`reload`), so a
+  // skill change replaced outside the window shows before anyone approves it (#298).
+  const [reloads, setReloads] = useState(0);
+  const reloadAll = () => {
+    clearCache();
+    setReloads((n) => n + 1);
+    refresh();
+  };
   useEffect(() => {
     const on = () => setScreen(route());
     addEventListener("hashchange", on);
@@ -257,7 +265,7 @@ export default function App() {
             </button>
           </Tip>
           <Tip tip={state.loading ? "Reading…" : "Refresh"} side="bottom">
-            <button type="button" className="ic-btn top-ctl" onClick={() => refresh()} disabled={state.loading} aria-label="Refresh data">
+            <button type="button" className="ic-btn top-ctl" onClick={reloadAll} disabled={state.loading} aria-label="Refresh data">
               <RefreshCw size={15} strokeWidth={1.75} className={state.loading ? "spin" : ""} />
             </button>
           </Tip>
@@ -274,7 +282,7 @@ export default function App() {
           ) : state.error ? (
             <Problem error={state.error} retry={() => refresh()} />
           ) : screen === "inbox" ? (
-            <ReviewInbox initialTab={resolveInboxTab(view)} status={status} projects={projects} go={go} refresh={refresh} />
+            <ReviewInbox initialTab={resolveInboxTab(view)} status={status} projects={projects} go={go} refresh={refresh} reload={reloads} />
           ) : screen === "projects" ? (
             <ProjectsScreen projects={projects} refresh={refresh} />
           ) : screen === "models" ? (
@@ -290,7 +298,7 @@ export default function App() {
           ) : screen === "usage" ? (
             <Usage />
           ) : screen === "skills" ? (
-            <Skills onChange={() => refresh(["status"])} />
+            <Skills onChange={() => refresh(["status"])} reload={reloads} />
           ) : screen === "code" ? (
             <Code projects={projects} view={["symbol", "layers"].includes(view) ? view : "map"} go={(v) => go(`code/${v}`)} />
           ) : (

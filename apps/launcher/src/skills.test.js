@@ -7,6 +7,7 @@ import {
   formatAgent,
   formatProvenance,
   keepDiffs,
+  needsDiff,
   pendingKey,
   resolveSelectedKey,
   shortSession,
@@ -88,6 +89,12 @@ test("keepDiffs drops the cached diffs of changes no longer listed, a replaced r
   assert.deepEqual(keepDiffs({ [pendingKey(replaced)]: { files: [] }, ...bar }, keys), bar);
   assert.equal(keepDiffs(bar, keys), bar, "nothing to drop: the same object, so no re-render");
   assert.deepEqual(keepDiffs(bar, new Set()), {});
+});
+
+test("needsDiff reads a diff again after a failed read, never keeping the failure for good (#298)", () => {
+  assert.equal(needsDiff(undefined), true, "not read yet");
+  assert.equal(needsDiff({ files: [] }), false, "read: cached");
+  assert.equal(needsDiff({ error: "engine busy" }), true, "failed: read again");
 });
 
 test("busyState isolates the active card and disables siblings during in-flight actions", () => {

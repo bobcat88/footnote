@@ -20,7 +20,8 @@ const OPTION = "memory.skill_rewrite";
 const SUGGEST_OPTION = "memory.skills";
 const NAME = "Agents may change skills";
 
-function useReads(round) {
+/** The screen's reads, again after each of its own actions (`round`) and on the launcher's Refresh (`reload`, #298). */
+function useReads(round, reload) {
   const [state, setState] = useState({ loading: true });
   useEffect(() => {
     let live = true;
@@ -41,7 +42,7 @@ function useReads(round) {
       (error) => live && setState({ error: String(error) }),
     );
     return () => { live = false; };
-  }, [round]);
+  }, [round, reload]);
   return state;
 }
 
@@ -110,9 +111,9 @@ const Loading = () => (
   </div>
 );
 
-export default function Skills({ onChange }) {
+export default function Skills({ onChange, reload }) {
   const [round, setRound] = useState(0);
-  const { option, skillsOpt, pending, skillsList, error, loading } = useReads(round);
+  const { option, skillsOpt, pending, skillsList, error, loading } = useReads(round, reload);
   const [bodyRef, split] = useSplitLayout();
   const prereq = skillsPrereqState({ rewriteOpt: option, skillsOpt, skillsList });
   const reread = () => {
@@ -408,7 +409,12 @@ function Pending({ list, option, done, split }) {
     fetched.current.add(key);
     footnote(...args("diff", s)).then(
       (res) => setDiffs((prev) => ({ ...prev, [key]: res })),
-      (err) => setDiffs((prev) => ({ ...prev, [key]: { error: String(err) } })),
+      (err) => {
+        // Not kept as read, so it is tried again: on the next open or selection, and for the selected change on the
+        // next read of the list (#298).
+        fetched.current.delete(key);
+        setDiffs((prev) => ({ ...prev, [key]: { error: String(err) } }));
+      },
     );
   }, []);
 

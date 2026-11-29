@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { classifyCommand, createFootnoteClient, pollVisible } from "./data.js";
+import { classifyCommand, clearCache, createFootnoteClient, footnote, pollVisible } from "./data.js";
+import { fixtures } from "./fixtures.js";
 
 function deferred() {
   let resolve;
@@ -285,5 +286,25 @@ describe("pollVisible", () => {
 
     stop();
     assert.equal(doc.listenerCount("visibilitychange"), 0);
+  });
+});
+
+describe("clearCache", () => {
+  it("forgets every cached read, so Refresh shows a skill change replaced outside the window (#298)", async () => {
+    // The engine's sample answers (`?mock=1`), whose pending change is then replaced as an agent would, behind the cache.
+    globalThis.location = new URL("http://localhost/?mock=1&state=ok");
+    const pending = fixtures.ok["memory-review"].skills_pending[0];
+    const shown = pending.revision;
+    const revision = async () => (await footnote("memory-review")).skills_pending[0].revision;
+    try {
+      assert.equal(await revision(), shown);
+      pending.revision = shown + 1;
+      assert.equal(await revision(), shown, "the cache still serves the replaced revision");
+      clearCache();
+      assert.equal(await revision(), shown + 1);
+    } finally {
+      pending.revision = shown;
+      delete globalThis.location;
+    }
   });
 });

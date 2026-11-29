@@ -62,6 +62,9 @@ export function formatProvenance(item) {
  * own diff, never the diff cached for the one it replaced (#298). */
 export const pendingKey = (item) => `${item.name}@${item.scope}#${item.revision}`;
 
+/** True when a change's diff must be read: not read yet, or the last read failed (a failure is retried, never kept). */
+export const needsDiff = (entry) => !entry || Boolean(entry.error);
+
 /** The cached diffs of the changes whose keys are in `keys` (those listed now); `diffs` itself when none is dropped. */
 export function keepDiffs(diffs, keys) {
   const kept = Object.entries(diffs).filter(([key]) => keys.has(key));

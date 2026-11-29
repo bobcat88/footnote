@@ -16,7 +16,7 @@ import { footnote, footnoteFresh, num, openProjectFolder, openSkillFolder, short
 import { KindIcon } from "./Memory.jsx";
 import { Diff, Provenance } from "./Skills.jsx";
 import { buildReviewInbox } from "./reviewInbox.js";
-import { keepDiffs, pendingKey } from "./skills.js";
+import { keepDiffs, needsDiff, pendingKey } from "./skills.js";
 import { PathPill, Tabs, Trash, Verdict, clip, toast, useSpotlight } from "./ui.jsx";
 
 const nameOf = (text) => clip(String(text ?? "").split(/(?<=[.!?])\s|\n/)[0], 140);
@@ -33,7 +33,7 @@ const SKILL_KIND = {
  * Unified Review Inbox: surfaces every item waiting on human confirmation across
  * Memory approvals, Skills diffs, Auto-docs consent prompts, and Corpus / Code Graph health.
  */
-export default function ReviewInbox({ initialTab = "all", status, projects, go, refresh }) {
+export default function ReviewInbox({ initialTab = "all", status, projects, go, refresh, reload }) {
   const [tab, setTab] = useState(initialTab);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -77,9 +77,10 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
     }
   }, []);
 
+  // Again on the launcher's Refresh (`reload`), which clears the read cache first (#298).
   useEffect(() => {
     loadInbox({ force: false });
-  }, [loadInbox]);
+  }, [loadInbox, reload]);
 
   const model = useMemo(
     () =>
@@ -138,7 +139,7 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
       else next.add(key);
       return next;
     });
-    if (willOpen && !diffs[key]) {
+    if (willOpen && needsDiff(diffs[key])) {
       try {
         const res = await footnote(...skillArgs("diff", s));
         setDiffs((d) => ({ ...d, [key]: res }));

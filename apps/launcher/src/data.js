@@ -362,6 +362,11 @@ export function invalidateCache(domains) {
   defaultClient.invalidate(domains);
 }
 
+/** Forgets every cached read: the next read of anything reaches the engine (the Refresh button, #298). */
+export function clearCache() {
+  defaultClient.clear();
+}
+
 /** Run an async poller on `ms` cadence while visible, pausing on `document.hidden` with an in-flight guard. */
 export function pollVisible(
   fn,
