@@ -48,42 +48,8 @@ fn load_litellm_cache() -> Option<LiteLlmCache> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// Write `bytes` to a state file whole: a private folder, no link anywhere on the path, a temporary file beside it, then an
-/// atomic persist (retried while Windows reports a sharing violation). memory-clean writes its state through it too: this
-/// module is in every build, unlike `session_context`.
-pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    footnote_core::state::ensure_private_dir(dir)?;
-    footnote_core::no_links(path)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    tmp.write_all(bytes)?;
-    tmp.flush()?;
-    #[cfg(windows)]
-    {
-        for delay_ms in [5u64, 10, 20, 40, 80, 120, 150, 200] {
-            match tmp.persist(path) {
-                Ok(_) => return Ok(()),
-                Err(err)
-                    if err.error.kind() == std::io::ErrorKind::PermissionDenied
-                        || err.error.raw_os_error() == Some(32) =>
-                {
-                    tmp = err.file;
-                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-                }
-                Err(err) => return Err(err.into()),
-            }
-        }
-    }
-    tmp.persist(path)?;
-    Ok(())
-}
-
 fn write_litellm_cache(path: &Path, cache: &LiteLlmCache) -> Result<()> {
-    write_bytes_atomic(path, &serde_json::to_vec(cache)?)
+    crate::atomic::write_bytes_atomic(path, &serde_json::to_vec(cache)?)
 }
 
 /// Download LiteLLM's public model price catalog and store a compact local cache for `footnote usage`.
@@ -993,7 +959,7 @@ fn usage_with_sources(
 
     let dirty = rebuilt || new_bytes > 0 || any_state_changed || removed > 0;
     if dirty {
-        write_bytes_atomic(&path, &serde_json::to_vec(&index)?)?;
+        crate::atomic::write_bytes_atomic(&path, &serde_json::to_vec(&index)?)?;
     }
 
     let first = (time::OffsetDateTime::now_utc().date()

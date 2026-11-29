@@ -331,13 +331,18 @@ impl ProbeOutcome {
     }
 }
 
-/// The probe's outcome, noting that its request could not be sent (`sent`) when no answer came: a server that exits
-/// before reading its input breaks the pipe. The status is still the one its output gave; an answer stays `ok`.
+/// The probe's outcome, its note also saying that the request could not be sent (`sent`) when no answer came: a server
+/// that exits before reading its input breaks the pipe. The status is still the one its output gave; an answer stays `ok`.
+#[must_use]
 fn note_send_error(mut outcome: ProbeOutcome, sent: Option<std::io::Error>) -> ProbeOutcome {
     if let Some(e) = sent
         && outcome.status != "ok"
     {
-        outcome.note = Some(format!("could not send the probe request: {}", e.kind()));
+        let unsent = format!("could not send the probe request: {}", e.kind());
+        outcome.note = Some(match outcome.note.take() {
+            Some(note) => format!("{note}; {unsent}"),
+            None => unsent,
+        });
     }
     outcome
 }
@@ -982,9 +987,9 @@ mod tests {
     }
 
     #[test]
-    fn a_probe_request_that_could_not_be_sent_is_the_note_unless_answered() {
+    fn a_probe_request_that_could_not_be_sent_is_in_the_note_unless_answered() {
         let broken = || Some(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
-        // The server exited before reading: still an error, now saying why.
+        // The server exited before reading: still an error, its note now also saying why.
         let silent = note_send_error(
             ProbeOutcome::without_schema("error", "no tools/list response"),
             broken(),
@@ -993,8 +998,16 @@ mod tests {
             (silent.status, silent.note.as_deref()),
             (
                 "error",
-                Some("could not send the probe request: broken pipe")
+                Some("no tools/list response; could not send the probe request: broken pipe")
             )
+        );
+        let late = note_send_error(
+            ProbeOutcome::without_schema("timeout", "timed out after 1s"),
+            broken(),
+        );
+        assert_eq!(
+            late.note.as_deref(),
+            Some("timed out after 1s; could not send the probe request: broken pipe")
         );
         // An answer is an answer, whatever happened to the rest of the request.
         let answered = ProbeOutcome {
