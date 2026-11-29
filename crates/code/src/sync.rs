@@ -1306,20 +1306,36 @@ fn parser_failed_at(db: &Path) -> Option<i64> {
 pub const NEEDS_FULL: &str = "needs a full build";
 
 /// How many of the graph's `docs` the parser still has to read: those of a language it knows and within its size cap, with
-/// no stored facts. A file it never reads (over 1 MiB, or a language only the compiler indexed) never gets facts, and must
-/// not send every edit to the background (#286).
-/// shortcut: the parser's cap of 20,000 files is not applied, so a graph with more of them still counts the ones past it.
+/// no stored facts. A file it never reads (over 1 MiB, a language only the compiler indexed, or past its `max_files` cap in path
+/// order) never gets facts, and must not send every edit to the background (#286, #315).
 fn unparsed(
     root: &Path,
     docs: &[(String, DocKind, String, String)],
+    max_files: usize,
     has_facts: impl Fn(&str, &str) -> bool,
 ) -> usize {
-    docs.iter()
-        .filter(|(p, _, sha, _)| {
-            ts::lang_name(p).is_some()
-                && !has_facts(p, sha)
-                && std::fs::metadata(root.join(p)).is_ok_and(|m| m.len() <= ts::MAX_FILE)
-        })
+    let within_size =
+        |p: &str| std::fs::metadata(root.join(p)).is_ok_and(|m| m.len() <= ts::MAX_FILE);
+    let known: Vec<&(String, DocKind, String, String)> = docs
+        .iter()
+        .filter(|(p, ..)| ts::lang_name(p).is_some())
+        .collect();
+    // Under the cap every readable file is read, so only the files without facts need a size check: this runs inline in
+    // queries, and a stat per graph file would cost more than the sync itself on a large repository.
+    if known.len() <= max_files {
+        return known
+            .into_iter()
+            .filter(|(p, _, sha, _)| !has_facts(p, sha) && within_size(p))
+            .count();
+    }
+    // The parser walks the files in path order and stops after `max_files` it can read; later ones never get facts.
+    let mut readable: Vec<&(String, DocKind, String, String)> =
+        known.into_iter().filter(|(p, ..)| within_size(p)).collect();
+    readable.sort_by(|a, b| a.0.cmp(&b.0));
+    readable
+        .into_iter()
+        .take(max_files)
+        .filter(|(p, _, sha, _)| !has_facts(p, sha))
         .count()
 }
 
@@ -1377,7 +1393,9 @@ fn sync_locked(root: &Path, db: &Path, inline: bool) -> Result<Value> {
     // Inside a query the store must answer at once: a sync that waits for it is the background's job.
     let mut store = Store::open_with(db, false, if inline { INLINE_BUSY } else { STORE_BUSY })?;
     if inline {
-        let unstored = unparsed(root, &old.docs, |p, sha| store.has_facts(p, sha));
+        let unstored = unparsed(root, &old.docs, ts::MAX_FILES, |p, sha| {
+            store.has_facts(p, sha)
+        });
         if unstored > INLINE_PARSE_MAX {
             return Ok(needs_full(
                 "the parser facts of most files are not stored yet",
@@ -2160,8 +2178,45 @@ mod tests {
             b"x = 1
 ",
         );
-        assert_eq!(unparsed(t.path(), &docs, |_, _| false), 1);
-        assert_eq!(unparsed(t.path(), &docs, |p, _| p == "small.py"), 0);
+        assert_eq!(unparsed(t.path(), &docs, ts::MAX_FILES, |_, _| false), 1);
+        assert_eq!(
+            unparsed(t.path(), &docs, ts::MAX_FILES, |p, _| p == "small.py"),
+            0
+        );
+    }
+
+    /// #315: the parser reads only the first `MAX_FILES` files in path order; the ones past the cap never get facts.
+    #[test]
+    fn files_past_the_parser_cap_are_not_waited_for() {
+        let t = tempfile::tempdir().unwrap();
+        let mut docs = Vec::new();
+        for name in ["d.py", "a.py", "c.py", "b.py", "e.py"] {
+            std::fs::write(
+                t.path().join(name),
+                "x = 1
+",
+            )
+            .unwrap();
+            docs.push((
+                name.to_string(),
+                DocKind::Compiler,
+                "sha".to_string(),
+                String::new(),
+            ));
+        }
+        std::fs::write(t.path().join("a.kt"), "fun a() {}").unwrap();
+        docs.push((
+            "a.kt".into(),
+            DocKind::Compiler,
+            "sha".into(),
+            String::new(),
+        ));
+        // Cap 3 keeps a.py, b.py, c.py.
+        assert_eq!(unparsed(t.path(), &docs, 3, |_, _| false), 3);
+        assert_eq!(unparsed(t.path(), &docs, 3, |p, _| p == "a.py"), 2);
+        // d.py and e.py are past the cap: their missing facts do not count.
+        assert_eq!(unparsed(t.path(), &docs, 3, |p, _| p < "d"), 0);
+        assert_eq!(unparsed(t.path(), &docs, 5, |p, _| p < "d"), 2);
     }
 
     #[test]
