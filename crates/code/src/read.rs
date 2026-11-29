@@ -606,8 +606,20 @@ fn qualifier_matches(qualifier: &str, path: &str, signature: &str, scip: &str) -
     !parts.is_empty() && parts.iter().all(|part| hay.contains(part))
 }
 
-/// Bounded file outline with live line/byte counts, staleness check, and savings stats.
+/// Bounded file outline (see `outline_bounded_inner`), with the graph's `graph` block (#415).
 pub fn outline_bounded(
+    db: &Path,
+    root: &Path,
+    path: &str,
+    limit: usize,
+) -> Result<(Value, GraphReadStats)> {
+    let (mut v, stats) = outline_bounded_inner(db, root, path, limit)?;
+    crate::sync::annotate(db, &mut v);
+    Ok((v, stats))
+}
+
+/// Bounded file outline with live line/byte counts, staleness check, and savings stats.
+fn outline_bounded_inner(
     db: &Path,
     root: &Path,
     path: &str,
@@ -979,12 +991,13 @@ pub fn lookup_with_stats(
         }
     }
 
-    let payload = json!({
+    let mut payload = json!({
         "root": graph_root,
         "origin": crate::origin(&c)?,
         "symbols": found,
         "stale": stale,
     });
+    crate::sync::annotate(db, &mut payload);
     let returned_bytes = serialized_len(&payload);
     let symbols_returned = payload["symbols"].as_array().map_or(0, Vec::len);
     let mode = match opts.body {
@@ -1005,13 +1018,25 @@ pub fn lookup_with_stats(
     Ok((payload, stats))
 }
 
+/// Unified graph-first read (see `graph_read_inner`), with the graph's `graph` block (#415).
+pub fn graph_read(
+    db: &Path,
+    root: &Path,
+    target: &str,
+    opts: ReadOptions,
+) -> Result<(Value, GraphReadStats)> {
+    let (mut v, stats) = graph_read_inner(db, root, target, opts)?;
+    crate::sync::annotate(db, &mut v);
+    Ok((v, stats))
+}
+
 /// Unified graph-first read (`footnote_code(op="read", target=...)`):
 /// - Symbol target (`foo`, `mod::foo`, `src/a.rs::foo`): returns guarded body + callers + callees in one call.
 /// - Large indexed file target (`src/big.rs`): returns its outline FIRST before any slice is read.
 /// - Small indexed file target (`src/small.rs`): returns outline + bounded source in one call.
 /// - Explicit slice target (`src/big.rs:40-85`): returns guarded line-bounded slice + enclosing symbols.
 /// - Unindexed file or missing symbol: returns a clean `fallback` response pointing to normal Read/Grep/Glob.
-pub fn graph_read(
+fn graph_read_inner(
     db: &Path,
     root: &Path,
     target: &str,

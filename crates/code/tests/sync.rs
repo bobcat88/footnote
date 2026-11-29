@@ -1,0 +1,907 @@
+//! Freshness parity (#416): after each change of the seven-change protocol, a synced graph equals a fresh parser build of
+//! the same tree (symbols, links, unresolved calls and outside packages: 0 missing, 0 extra). And #415: an out-of-date graph
+//! says so in every answer, even when no changed file is in it.
+use rusqlite::Connection;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+type Files = &'static [(&'static str, &'static str)];
+
+/// One language's small project: a helper, a caller in another file and an unused function to call later.
+struct Fixture {
+    files: Files,
+    /// The file defining `helper` and `spare`, and the one calling `helper` from `main_entry`.
+    lib: &'static str,
+    app: &'static str,
+    /// Text of each change, per language.
+    add_call: (&'static str, &'static str),
+    signature: [(&'static str, &'static str, &'static str); 2],
+    new_file: (&'static str, &'static str),
+    moved: (
+        &'static str,
+        &'static str,
+        [(&'static str, &'static str); 1],
+    ),
+}
+
+const PY: Fixture = Fixture {
+    files: &[
+        (
+            "pyproject.toml",
+            "[project]\nname = \"demo\"\nversion = \"0\"\n",
+        ),
+        (
+            "lib.py",
+            "def helper():\n    return 1\n\n\ndef spare():\n    return 2\n",
+        ),
+        (
+            "app.py",
+            "from lib import helper, spare\n\n\ndef main_entry():\n    return helper()\n",
+        ),
+    ],
+    lib: "lib.py",
+    app: "app.py",
+    add_call: (
+        "    return helper()\n",
+        "    spare()\n    return helper()\n",
+    ),
+    signature: [
+        ("lib.py", "def helper():", "def helper(x, y=2):"),
+        ("app.py", "return helper()", "return helper(1)"),
+    ],
+    new_file: (
+        "extra.py",
+        "from lib import helper\n\n\ndef extra():\n    return helper()\n",
+    ),
+    moved: (
+        "lib.py",
+        "pkg/lib.py",
+        [(
+            "app.py",
+            "from pkg.lib import helper, spare\n\n\ndef main_entry():\n    return helper()\n",
+        )],
+    ),
+};
+
+const TS: Fixture = Fixture {
+    files: &[
+        (
+            "tsconfig.json",
+            "{\"compilerOptions\": {\"strict\": true}}\n",
+        ),
+        (
+            "src/lib.ts",
+            "export function helper(): number {\n  return 1;\n}\n\nexport function spare(): number {\n  return 2;\n}\n",
+        ),
+        (
+            "src/app.ts",
+            "import { helper, spare } from './lib';\n\nexport function main_entry(): number {\n  return helper();\n}\n",
+        ),
+    ],
+    lib: "src/lib.ts",
+    app: "src/app.ts",
+    add_call: ("  return helper();\n", "  spare();\n  return helper();\n"),
+    signature: [
+        (
+            "src/lib.ts",
+            "export function helper(): number {",
+            "export function helper(x: number, y = 2): number {",
+        ),
+        ("src/app.ts", "return helper();", "return helper(1);"),
+    ],
+    new_file: (
+        "src/extra.ts",
+        "import { helper } from './lib';\n\nexport function extra(): number {\n  return helper();\n}\n",
+    ),
+    moved: (
+        "src/lib.ts",
+        "src/core/lib.ts",
+        [(
+            "src/app.ts",
+            "import { helper, spare } from './core/lib';\n\nexport function main_entry(): number {\n  return helper();\n}\n",
+        )],
+    ),
+};
+
+const RS: Fixture = Fixture {
+    files: &[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub mod util;\nmod app;\npub use app::main_entry;\n",
+        ),
+        (
+            "src/util.rs",
+            "pub fn helper() -> u32 {\n    1\n}\n\npub fn spare() -> u32 {\n    2\n}\n",
+        ),
+        (
+            "src/app.rs",
+            "use crate::util::{helper, spare};\n\npub fn main_entry() -> u32 {\n    helper()\n}\n",
+        ),
+    ],
+    lib: "src/util.rs",
+    app: "src/app.rs",
+    add_call: ("    helper()\n", "    spare();\n    helper()\n"),
+    signature: [
+        (
+            "src/util.rs",
+            "pub fn helper() -> u32 {",
+            "pub fn helper(x: u32) -> u32 {",
+        ),
+        ("src/app.rs", "    helper()\n", "    helper(1)\n"),
+    ],
+    new_file: (
+        "src/extra.rs",
+        "use crate::util::helper;\n\npub fn extra() -> u32 {\n    helper()\n}\n",
+    ),
+    moved: (
+        "src/util.rs",
+        "src/core/util.rs",
+        [(
+            "src/lib.rs",
+            "#[path = \"core/util.rs\"]\npub mod util;\nmod app;\npub use app::main_entry;\n",
+        )],
+    ),
+};
+
+fn write_all(root: &Path, files: &[(&str, &str)]) {
+    for (p, text) in files {
+        let path = root.join(p);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+}
+
+fn edit(root: &Path, rel: &str, from: &str, to: &str) {
+    let path = root.join(rel);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains(from), "{rel} has no {from:?}");
+    std::fs::write(path, text.replacen(from, to, 1)).unwrap();
+}
+
+/// Every row of a graph by content (ids differ between builds): files, symbols, links, guesses, unresolved calls, packages.
+fn dump(db: &Path) -> Vec<String> {
+    let c = Connection::open(db).unwrap();
+    let q = |sql: &str| -> Vec<String> {
+        let mut st = c.prepare(sql).unwrap();
+        let n = st.column_count();
+        st.query_map([], |r| {
+            Ok((0..n)
+                .map(|i| {
+                    r.get::<_, rusqlite::types::Value>(i)
+                        .map(|v| format!("{v:?}"))
+                        .unwrap_or_default()
+                })
+                .collect::<Vec<_>>()
+                .join(" | "))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    };
+    let mut out = Vec::new();
+    for (table, sql) in [
+        ("file", "SELECT path, sha256 FROM files"),
+        (
+            "symbol",
+            "SELECT f.path, s.scip, s.name, s.kind, s.signature, s.line, s.end_line FROM symbols s
+             LEFT JOIN files f ON f.id = s.file_id",
+        ),
+        (
+            "ref",
+            "SELECT t.scip, f.path, r.line, c.scip, r.origin FROM refs r JOIN symbols t ON t.id = r.symbol_id
+             JOIN files f ON f.id = r.file_id LEFT JOIN symbols c ON c.id = r.caller_id",
+        ),
+        (
+            "guess",
+            "SELECT t.scip, f.path, g.line, c.scip, g.rule FROM guesses g JOIN symbols t ON t.id = g.symbol_id
+             JOIN files f ON f.id = g.file_id LEFT JOIN symbols c ON c.id = g.caller_id",
+        ),
+        (
+            "unresolved",
+            "SELECT f.path, u.line, c.scip, u.name, u.candidates FROM unresolved u JOIN files f ON f.id = u.file_id
+             LEFT JOIN symbols c ON c.id = u.caller_id",
+        ),
+        (
+            "outside",
+            "SELECT f.path, o.package, o.version, o.refs FROM outside o JOIN files f ON f.id = o.file_id",
+        ),
+    ] {
+        out.extend(q(sql).into_iter().map(|r| format!("{table}: {r}")));
+    }
+    out.sort();
+    out
+}
+
+struct Project {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    db: PathBuf,
+    fresh: PathBuf,
+}
+
+fn project(files: &[(&str, &str)]) -> Project {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("demo");
+    std::fs::create_dir_all(&root).unwrap();
+    write_all(&root, files);
+    let db = dir.path().join("state/synced.db");
+    let fresh = dir.path().join("state/fresh.db");
+    footnote_code::index_parser(&root, &db).unwrap();
+    Project {
+        _dir: dir,
+        root,
+        db,
+        fresh,
+    }
+}
+
+/// The synced graph against a fresh parser build of the same tree: no row missing, none extra.
+fn assert_parity(p: &Project, what: &str) {
+    let _ = std::fs::remove_file(&p.fresh);
+    footnote_code::index_parser(&p.root, &p.fresh).unwrap();
+    let (synced, fresh) = (dump(&p.db), dump(&p.fresh));
+    let missing: Vec<&String> = fresh.iter().filter(|r| !synced.contains(r)).collect();
+    let extra: Vec<&String> = synced.iter().filter(|r| !fresh.contains(r)).collect();
+    assert!(
+        missing.is_empty() && extra.is_empty(),
+        "{what}: {} missing {missing:#?}, {} extra {extra:#?}",
+        missing.len(),
+        extra.len()
+    );
+    assert!(
+        fresh.iter().any(|r| r.starts_with("symbol:")),
+        "{what}: empty graph"
+    );
+}
+
+fn sync_and_check(p: &Project, what: &str) -> Value {
+    let v = footnote_code::sync(&p.root, &p.db).unwrap();
+    assert_eq!(v["sync"], "incremental", "{what}: {v}");
+    assert_parity(p, what);
+    // Now current: answers carry the build time and no staleness signal.
+    let a = footnote_code::lookup(&p.db, "helper", 10).unwrap();
+    assert!(a["graph"]["indexed_at"].is_string(), "{what}: {a}");
+    assert!(a["graph"].get("out_of_date").is_none(), "{what}: {a}");
+    v
+}
+
+fn callers(db: &Path, name: &str) -> Vec<String> {
+    let v = footnote_code::lookup(db, name, 20).unwrap();
+    let mut out: Vec<String> = v["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|s| s["callers"].as_array().cloned().unwrap_or_default())
+        .filter_map(|c| c["name"].as_str().map(String::from))
+        .collect();
+    out.sort();
+    out
+}
+
+fn each(run: impl Fn(&Fixture, &str)) {
+    for (f, lang) in [(&PY, "python"), (&TS, "typescript"), (&RS, "rust")] {
+        run(f, lang);
+    }
+}
+
+#[test]
+fn edit_a_body_to_add_a_call() {
+    each(|f, lang| {
+        let p = project(f.files);
+        assert!(callers(&p.db, "spare").is_empty(), "{lang}");
+        edit(&p.root, f.app, f.add_call.0, f.add_call.1);
+        sync_and_check(&p, &format!("{lang}: add a call"));
+        assert_eq!(callers(&p.db, "spare"), vec!["main_entry"], "{lang}");
+    });
+}
+
+#[test]
+fn change_a_signature() {
+    each(|f, lang| {
+        let p = project(f.files);
+        for (file, from, to) in f.signature {
+            edit(&p.root, file, from, to);
+        }
+        sync_and_check(&p, &format!("{lang}: change a signature"));
+        let v = footnote_code::lookup(&p.db, "helper", 10).unwrap();
+        let sig = v["symbols"][0]["signature"].as_str().unwrap().to_string();
+        assert!(sig.contains('x'), "{lang}: {sig}");
+    });
+}
+
+#[test]
+fn rename_across_files() {
+    each(|f, lang| {
+        let p = project(f.files);
+        for file in [f.lib, f.app] {
+            let path = p.root.join(file);
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, text.replace("helper", "helper2")).unwrap();
+        }
+        sync_and_check(&p, &format!("{lang}: rename"));
+        assert_eq!(callers(&p.db, "helper2"), vec!["main_entry"], "{lang}");
+        let old = footnote_code::lookup(&p.db, "helper", 10).unwrap();
+        assert_eq!(old["symbols"], serde_json::json!([]), "{lang}");
+    });
+}
+
+#[test]
+fn delete_a_file() {
+    each(|f, lang| {
+        let p = project(f.files);
+        std::fs::remove_file(p.root.join(f.lib)).unwrap();
+        sync_and_check(&p, &format!("{lang}: delete"));
+        let v = footnote_code::lookup(&p.db, "helper", 10).unwrap();
+        assert_eq!(v["symbols"], serde_json::json!([]), "{lang}");
+    });
+}
+
+#[test]
+fn add_a_file() {
+    each(|f, lang| {
+        let p = project(f.files);
+        write_all(&p.root, &[f.new_file]);
+        sync_and_check(&p, &format!("{lang}: add"));
+        assert_eq!(
+            callers(&p.db, "helper"),
+            vec!["extra", "main_entry"],
+            "{lang}"
+        );
+    });
+}
+
+#[test]
+fn move_a_file() {
+    each(|f, lang| {
+        let p = project(f.files);
+        let (from, to, rewrites) = f.moved;
+        std::fs::create_dir_all(p.root.join(to).parent().unwrap()).unwrap();
+        std::fs::rename(p.root.join(from), p.root.join(to)).unwrap();
+        write_all(&p.root, &rewrites);
+        sync_and_check(&p, &format!("{lang}: move"));
+        let v = footnote_code::lookup(&p.db, "helper", 10).unwrap();
+        assert_eq!(v["symbols"][0]["path"], to, "{lang}: {v}");
+    });
+}
+
+/// Edits made while Footnote was not running (several at once, outside any hook) are caught at the next query.
+#[test]
+fn edits_while_footnote_was_stopped() {
+    each(|f, lang| {
+        let p = project(f.files);
+        edit(&p.root, f.app, f.add_call.0, f.add_call.1);
+        write_all(&p.root, &[f.new_file]);
+        // The query-time check sees both and syncs before answering.
+        let r = footnote_code::reconcile(&p.root, &p.db, 32, Duration::from_secs(2)).unwrap();
+        assert!(
+            matches!(r, footnote_code::Reconciled::Synced(_)),
+            "{lang}: {r:?}"
+        );
+        assert_parity(&p, &format!("{lang}: stopped"));
+        assert_eq!(callers(&p.db, "spare"), vec!["main_entry"], "{lang}");
+        assert_eq!(
+            callers(&p.db, "helper"),
+            vec!["extra", "main_entry"],
+            "{lang}"
+        );
+        // Nothing left: the next query only checks.
+        let r = footnote_code::reconcile(&p.root, &p.db, 32, Duration::from_secs(2)).unwrap();
+        assert!(
+            matches!(r, footnote_code::Reconciled::Fresh),
+            "{lang}: {r:?}"
+        );
+    });
+}
+
+/// A change set above the inline limit is left to a background sync, and the answer says the graph is out of date.
+#[test]
+fn large_changes_go_to_the_background() {
+    let p = project(PY.files);
+    write_all(&p.root, &[PY.new_file]);
+    edit(&p.root, PY.app, PY.add_call.0, PY.add_call.1);
+    let r = footnote_code::reconcile(&p.root, &p.db, 1, Duration::from_millis(10)).unwrap();
+    assert!(matches!(r, footnote_code::Reconciled::Background), "{r:?}");
+    let v = footnote_code::lookup(&p.db, "extra", 10).unwrap();
+    assert_eq!(v["graph"]["out_of_date"]["added"], 1, "{v}");
+    assert_eq!(v["graph"]["out_of_date"]["edited"], 1, "{v}");
+}
+
+/// Touching files without changing them (a checkout of the same content, a log written beside the sources) refreshes the
+/// stamps without rewriting the graph.
+#[test]
+fn touched_files_only_refresh_stamps() {
+    let p = project(PY.files);
+    let before = dump(&p.db);
+    let text = std::fs::read(p.root.join("lib.py")).unwrap();
+    std::fs::write(p.root.join("lib.py"), [&text[..], b"\n"].concat()).unwrap();
+    std::fs::write(p.root.join("lib.py"), &text).unwrap();
+    std::fs::write(p.root.join("notes.txt"), "not code").unwrap();
+    let v = footnote_code::sync(&p.root, &p.db).unwrap();
+    assert_eq!(v["sync"], "stamps refreshed", "{v}");
+    assert_eq!(dump(&p.db), before);
+    let a = footnote_code::lookup(&p.db, "helper", 10).unwrap();
+    assert!(a["graph"].get("out_of_date").is_none(), "{a}");
+}
+
+/// The reproduction of #415: before any sync, answers about a renamed or added name say the graph is out of date and name
+/// the files; a deleted or moved file is reported as missing, apart from edited ones; every answer carries the build time.
+#[test]
+fn answers_say_when_the_graph_is_out_of_date() {
+    let p = project(&[
+        (
+            "pyproject.toml",
+            "[project]\nname = \"demo\"\nversion = \"0\"\n",
+        ),
+        ("lib.py", "def helper():\n    return 1\n"),
+        (
+            "app.py",
+            "from lib import helper\n\n\ndef main():\n    return helper()\n",
+        ),
+    ]);
+    let v = footnote_code::lookup(&p.db, "helper", 10).unwrap();
+    assert!(
+        v["graph"]["indexed_at"]
+            .as_str()
+            .is_some_and(|t| t.ends_with('Z')),
+        "{v}"
+    );
+    assert!(
+        v["graph"].get("out_of_date").is_none(),
+        "unchanged project: {v}"
+    );
+
+    for file in ["lib.py", "app.py"] {
+        let path = p.root.join(file);
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("helper", "helper2")).unwrap();
+    }
+    // This process asked a moment ago: its short-lived check result is dropped, as a new query process would not have it.
+    footnote_code::sync::forget_check(&p.db);
+    let v = footnote_code::lookup(&p.db, "helper2", 10).unwrap();
+    assert_eq!(v["symbols"], serde_json::json!([]));
+    assert_eq!(
+        v["stale"],
+        serde_json::json!([]),
+        "no file of the answer changed"
+    );
+    let ood = &v["graph"]["out_of_date"];
+    assert_eq!(ood["edited"], 2, "{v}");
+    assert_eq!(
+        ood["files"]["edited"],
+        serde_json::json!(["app.py", "lib.py"])
+    );
+    assert!(ood["note"].as_str().unwrap().contains("footnote code-sync"));
+
+    write_all(
+        &p.root,
+        &[(
+            "extra.py",
+            "from lib import helper2\n\n\ndef extra():\n    return helper2()\n",
+        )],
+    );
+    footnote_code::sync::forget_check(&p.db);
+    let v = footnote_code::lookup(&p.db, "extra", 10).unwrap();
+    assert_eq!(v["symbols"], serde_json::json!([]));
+    assert_eq!(v["graph"]["out_of_date"]["added"], 1, "{v}");
+    assert_eq!(
+        v["graph"]["out_of_date"]["files"]["added"],
+        serde_json::json!(["extra.py"])
+    );
+
+    // After a sync, `footnote code helper2` lists the callers `main` and `extra`, as after `footnote code-index`.
+    footnote_code::sync(&p.root, &p.db).unwrap();
+    assert_eq!(callers(&p.db, "helper2"), vec!["extra", "main"]);
+
+    // A deleted file and a moved one are missing, apart from the edited ones.
+    std::fs::create_dir_all(p.root.join("pkg")).unwrap();
+    std::fs::rename(p.root.join("app.py"), p.root.join("pkg/app.py")).unwrap();
+    std::fs::remove_file(p.root.join("lib.py")).unwrap();
+    footnote_code::sync::forget_check(&p.db);
+    let v = footnote_code::lookup(&p.db, "helper2", 10).unwrap();
+    let ood = &v["graph"]["out_of_date"];
+    assert_eq!(
+        ood["files"]["missing"],
+        serde_json::json!(["app.py", "lib.py"]),
+        "{v}"
+    );
+    assert_eq!(ood["edited"], 0, "{v}");
+    assert_eq!(
+        ood["files"]["added"],
+        serde_json::json!(["pkg/app.py"]),
+        "{v}"
+    );
+
+    footnote_code::sync(&p.root, &p.db).unwrap();
+    let v = footnote_code::lookup(&p.db, "helper2", 10).unwrap();
+    assert!(v["graph"].get("out_of_date").is_none(), "{v}");
+}
+
+/// A graph built before change tracking says it may be out of date, and a sync rebuilds it in full.
+#[test]
+fn untracked_graph_is_rebuilt_once() {
+    let p = project(PY.files);
+    {
+        let c = Connection::open(&p.db).unwrap();
+        c.execute_batch(
+            "DROP TABLE stamps; DROP TABLE stamp_dirs; DROP TABLE docs; DELETE FROM meta WHERE key != 'root' AND key != 'origin';",
+        )
+        .unwrap();
+    }
+    let v = footnote_code::lookup(&p.db, "helper", 10).unwrap();
+    assert_eq!(v["graph"]["out_of_date"]["unknown"], true, "{v}");
+    let r = footnote_code::reconcile(&p.root, &p.db, 32, Duration::from_millis(10)).unwrap();
+    assert!(matches!(r, footnote_code::Reconciled::Background), "{r:?}");
+    // A parser graph is rebuilt by the parser: no indexer runs in the background.
+    let v = footnote_code::sync(&p.root, &p.db).unwrap();
+    assert!(v["sync"].as_str().unwrap().starts_with("full"), "{v}");
+    let v = footnote_code::lookup(&p.db, "helper", 10).unwrap();
+    assert!(v["graph"].get("out_of_date").is_none(), "{v}");
+}
+
+/// A compiler graph (rust-analyzer; skipped when it is not installed): changed files are re-parsed and graded `resolved`,
+/// unchanged ones keep their compiler rows, no link points at a symbol that is gone, and callers match a fresh precise build.
+#[test]
+fn compiler_graph_reparses_only_what_changed() {
+    let p = project(RS.files);
+    let v = footnote_code::index(&p.root, &p.db).unwrap();
+    if v["origin"] != "compiler" {
+        eprintln!("skipped: no compiler indexer ({})", v["upgrade"]);
+        return;
+    }
+    let names = ["helper", "spare", "main_entry", "extra"];
+    let same_callers_as_fresh = |what: &str| {
+        let _ = std::fs::remove_file(&p.fresh);
+        let fresh = footnote_code::index(&p.root, &p.fresh).unwrap();
+        assert_eq!(fresh["origin"], "compiler");
+        for n in names {
+            assert_eq!(
+                callers(&p.db, n),
+                callers(&p.fresh, n),
+                "{what}: callers of {n}"
+            );
+        }
+        let c = Connection::open(&p.db).unwrap();
+        let dangling: i64 = c
+            .query_row(
+                "SELECT count(*) FROM refs WHERE symbol_id NOT IN (SELECT id FROM symbols)
+                 OR (caller_id IS NOT NULL AND caller_id NOT IN (SELECT id FROM symbols))",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dangling, 0, "{what}");
+    };
+
+    edit(&p.root, RS.app, RS.add_call.0, RS.add_call.1);
+    let s = footnote_code::sync(&p.root, &p.db).unwrap();
+    assert_eq!(s["sync"], "incremental", "{s}");
+    assert_eq!(s["reparsed"], 1, "only the edited file: {s}");
+    let a = footnote_code::lookup(&p.db, "spare", 10).unwrap();
+    assert_eq!(a["graph"]["origin"], "compiler");
+    assert_eq!(
+        a["graph"]["reparsed_files"],
+        serde_json::json!(["src/app.rs"]),
+        "{a}"
+    );
+    assert!(a["graph"]["precise_at"].is_string(), "{a}");
+    same_callers_as_fresh("add a call");
+
+    write_all(&p.root, &[RS.new_file]);
+    edit(&p.root, "src/lib.rs", "mod app;", "mod app;\nmod extra;");
+    footnote_code::sync(&p.root, &p.db).unwrap();
+    same_callers_as_fresh("add a file");
+
+    // A full precise build clears the re-parsed list.
+    footnote_code::index(&p.root, &p.db).unwrap();
+    let a = footnote_code::lookup(&p.db, "spare", 10).unwrap();
+    assert!(a["graph"].get("reparsed").is_none(), "{a}");
+}
+
+fn has_symbol(db: &Path, name: &str) -> bool {
+    let c = Connection::open(db).unwrap();
+    c.query_row(
+        "SELECT count(*) FROM symbols WHERE name = ?1",
+        [name],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap()
+        > 0
+}
+
+/// A compiler graph keeps what only the compiler defines in an edited file (a constant, an enum variant), moved with the
+/// code around it, so files that use them stay compiler-graded; a constant edited away goes, and so do links into it.
+#[test]
+fn compiler_graph_carries_what_the_parser_does_not_define() {
+    let p = project(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        ("src/lib.rs", "pub mod util;\npub mod app;\n"),
+        (
+            "src/util.rs",
+            "pub const LIMIT: u32 = 3;\n\npub enum Mode {\n    Fast,\n    Slow,\n}\n\npub fn helper() -> u32 {\n    1\n}\n",
+        ),
+        (
+            "src/app.rs",
+            "use crate::util::{helper, Mode, LIMIT};\n\npub fn main_entry() -> u32 {\n    let _m = Mode::Fast;\n    helper() + LIMIT\n}\n",
+        ),
+    ]);
+    let v = footnote_code::index(&p.root, &p.db).unwrap();
+    if v["origin"] != "compiler" {
+        eprintln!("skipped: no compiler indexer ({})", v["upgrade"]);
+        return;
+    }
+    assert!(has_symbol(&p.db, "LIMIT") && has_symbol(&p.db, "Fast"));
+    let dangling = || -> i64 {
+        Connection::open(&p.db)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM refs WHERE symbol_id NOT IN (SELECT id FROM symbols)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+
+    // Lines above everything shift every definition of util.rs.
+    edit(
+        &p.root,
+        "src/util.rs",
+        "pub const LIMIT",
+        "// one\n// two\npub const LIMIT",
+    );
+    let s = footnote_code::sync(&p.root, &p.db).unwrap();
+    assert_eq!(s["sync"], "incremental", "{s}");
+    assert_eq!(s["reparsed"], 1, "only util.rs: {s}");
+    assert!(has_symbol(&p.db, "LIMIT") && has_symbol(&p.db, "Fast"));
+    assert_eq!(dangling(), 0);
+    let line: i64 = Connection::open(&p.db)
+        .unwrap()
+        .query_row("SELECT line FROM symbols WHERE name = 'LIMIT'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(line, 3, "moved down two lines");
+
+    // A later sync still carries them; a constant edited away is gone, and app.rs, which used it, is re-parsed.
+    edit(&p.root, "src/util.rs", "pub const LIMIT: u32 = 3;\n", "");
+    let s = footnote_code::sync(&p.root, &p.db).unwrap();
+    assert_eq!(s["sync"], "incremental", "{s}");
+    assert!(!has_symbol(&p.db, "LIMIT"), "{s}");
+    assert!(has_symbol(&p.db, "Fast"), "{s}");
+    assert_eq!(s["reparsed"], 2, "util.rs and app.rs: {s}");
+    assert_eq!(dangling(), 0);
+}
+
+/// Review of #419, finding 1: a query never runs a full build. Here the graph predates change tracking, so only a full build
+/// could bring it up to date: `try_sync` leaves the graph alone and says so, and the query hands the work to the background.
+#[test]
+fn a_query_never_runs_a_full_build() {
+    let p = project(PY.files);
+    {
+        let c = Connection::open(&p.db).unwrap();
+        c.execute_batch(
+            "DROP TABLE stamps; DROP TABLE stamp_dirs; DROP TABLE docs; DELETE FROM meta WHERE key != 'root' AND key != 'origin';",
+        )
+        .unwrap();
+    }
+    let before = std::fs::read(&p.db).unwrap();
+    let v = footnote_code::try_sync(&p.root, &p.db).unwrap().unwrap();
+    assert_eq!(v["sync"], footnote_code::sync::NEEDS_FULL, "{v}");
+    assert_eq!(std::fs::read(&p.db).unwrap(), before, "graph untouched");
+}
+
+/// Review finding 2: a lost compiler document (the store was deleted) never leaves links pointing at nothing, and a store a
+/// foreign or broken file replaced is made again (finding 7), for a build and for a sync.
+#[test]
+fn a_broken_facts_store_is_made_again() {
+    let p = project(PY.files);
+    let facts = footnote_code::sync::facts_path(&p.db);
+    std::fs::write(&facts, b"not a database at all, just bytes").unwrap();
+    edit(&p.root, PY.app, PY.add_call.0, PY.add_call.1);
+    let s = footnote_code::sync(&p.root, &p.db).unwrap();
+    assert_eq!(s["sync"], "incremental", "{s}");
+    assert_parity(&p, "broken store, sync");
+    std::fs::write(&facts, b"garbage again").unwrap();
+    footnote_code::index_parser(&p.root, &p.db).unwrap();
+    assert_parity(&p, "broken store, build");
+}
+
+fn git(root: &Path, args: &[&str]) -> bool {
+    std::process::Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Review finding 3: a file `.gitignore` or `.git/info/exclude` keeps out is not "added" when it appears in a folder the graph
+/// already knows, and does not start a sync; a real new file still is.
+#[test]
+fn ignored_new_files_are_not_out_of_date() {
+    let p = project(PY.files);
+    if !git(&p.root, &["init", "-q"]) {
+        eprintln!("skipped: no git");
+        return;
+    }
+    write_all(&p.root, &[(".gitignore", "_version.py\n")]);
+    std::fs::create_dir_all(p.root.join(".git/info")).unwrap();
+    std::fs::write(p.root.join(".git/info/exclude"), "generated.py\n").unwrap();
+    footnote_code::index_parser(&p.root, &p.db).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    write_all(
+        &p.root,
+        &[
+            ("_version.py", "V = 1\n"),
+            ("generated.py", "def g():\n    return 2\n"),
+        ],
+    );
+    footnote_code::sync::forget_check(&p.db);
+    let f = footnote_code::check(&p.db).unwrap();
+    assert!(f.added.is_empty(), "ignored files are not added: {f:?}");
+    assert_eq!(f.changed(), 0, "{f:?}");
+    write_all(&p.root, &[("real.py", "def r():\n    return 3\n")]);
+    footnote_code::sync::forget_check(&p.db);
+    let f = footnote_code::check(&p.db).unwrap();
+    assert_eq!(f.added, vec!["real.py".to_string()], "{f:?}");
+}
+
+/// Review finding 4 (Unix): a tracked file swapped for a link to a device reads as deleted; the sync neither blocks nor
+/// reads it.
+#[cfg(unix)]
+#[test]
+fn a_file_swapped_for_a_link_reads_as_deleted() {
+    let p = project(PY.files);
+    let app = p.root.join(PY.app);
+    std::fs::remove_file(&app).unwrap();
+    std::os::unix::fs::symlink("/dev/zero", &app).unwrap();
+    let s = footnote_code::sync(&p.root, &p.db).unwrap();
+    assert_eq!(s["sync"], "incremental", "{s}");
+    assert!(callers(&p.db, "helper").is_empty(), "app.py is gone");
+}
+
+/// Review finding 8: another process's edit hook deletes the shared clean check; this process's cached answer ends with it.
+#[test]
+fn a_deleted_shared_check_ends_the_cached_one() {
+    let p = project(PY.files);
+    let f = footnote_code::check(&p.db).unwrap();
+    assert!(f.clean(), "{f:?}");
+    edit(&p.root, PY.app, PY.add_call.0, PY.add_call.1);
+    // What the hook of another process does: only the shared file goes, this process's cache is not reachable.
+    let mut fresh = p.db.clone();
+    fresh.set_extension("fresh");
+    assert!(fresh.is_file(), "a clean check is shared");
+    std::fs::remove_file(&fresh).unwrap();
+    let f = footnote_code::check(&p.db).unwrap();
+    assert_eq!(f.edited, vec![PY.app.to_string()], "{f:?}");
+}
+
+/// Review finding 9b: temporary files of the graph left by a killed build, older than an hour, are swept by the next build
+/// or sync; a recent one (maybe still in use) stays.
+#[test]
+fn orphan_temp_files_are_swept() {
+    let p = project(PY.files);
+    let dir = p.db.parent().unwrap();
+    let old = dir.join(".synced.db.4242.7.building");
+    let young = dir.join(".synced.db.4242.8.scip");
+    for f in [&old, &young] {
+        std::fs::write(f, b"x").unwrap();
+    }
+    let hours_ago = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(hours_ago)
+        .unwrap();
+    edit(&p.root, PY.app, PY.add_call.0, PY.add_call.1);
+    footnote_code::sync(&p.root, &p.db).unwrap();
+    assert!(!old.exists(), "old orphan swept");
+    assert!(young.exists(), "recent temp kept");
+}
+
+fn rust_project(extra: &[(String, String)]) -> Project {
+    let mut files: Vec<(&str, &str)> = vec![
+        (
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        (
+            "src/util.rs",
+            "pub fn helper() -> u32 {\n    1\n}\n\npub fn spare() -> u32 {\n    2\n}\n",
+        ),
+    ];
+    files.extend(extra.iter().map(|(p, t)| (p.as_str(), t.as_str())));
+    project(&files)
+}
+
+fn dangling(db: &Path) -> i64 {
+    Connection::open(db)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM refs WHERE symbol_id NOT IN (SELECT id FROM symbols)
+             OR (caller_id IS NOT NULL AND caller_id NOT IN (SELECT id FROM symbols))",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// Review finding 1, compiler graph: a one-file rename that would re-parse more than the share a patch allows (60 callers
+/// of a renamed function) is not rebuilt inside the query; the query leaves it to the background, which runs the precise
+/// pass again.
+#[test]
+fn compiler_graph_large_change_is_not_rebuilt_in_a_query() {
+    let n = 60;
+    let mut extra: Vec<(String, String)> = (0..n)
+        .map(|i| {
+            (
+                format!("src/c{i}.rs"),
+                format!("pub fn caller{i}() -> u32 {{\n    crate::util::helper()\n}}\n"),
+            )
+        })
+        .collect();
+    let mods: String = std::iter::once("pub mod util;\n".to_string())
+        .chain((0..n).map(|i| format!("pub mod c{i};\n")))
+        .collect();
+    extra.push(("src/lib.rs".into(), mods));
+    let p = rust_project(&extra);
+    let v = footnote_code::index(&p.root, &p.db).unwrap();
+    if v["origin"] != "compiler" {
+        eprintln!("skipped: no compiler indexer ({})", v["upgrade"]);
+        return;
+    }
+    edit(
+        &p.root,
+        "src/util.rs",
+        "pub fn helper()",
+        "pub fn helper_renamed()",
+    );
+    let before = std::fs::read(&p.db).unwrap();
+    let v = footnote_code::try_sync(&p.root, &p.db).unwrap().unwrap();
+    assert_eq!(v["sync"], footnote_code::sync::NEEDS_FULL, "{v}");
+    assert_eq!(std::fs::read(&p.db).unwrap(), before, "graph untouched");
+    footnote_code::sync::forget_check(&p.db);
+    let r = footnote_code::reconcile(&p.root, &p.db, 32, Duration::from_millis(10)).unwrap();
+    assert!(matches!(r, footnote_code::Reconciled::Background), "{r:?}");
+    // The background sync rebuilds it precisely.
+    let v = footnote_code::sync(&p.root, &p.db).unwrap();
+    assert!(v["sync"].as_str().unwrap().starts_with("full"), "{v}");
+    assert_eq!(v["origin"], "compiler", "{v}");
+}
+
+/// Review finding 2: with its stored compiler documents gone (the store was deleted), a compiler graph still syncs without
+/// a link to a symbol that is gone, and its callers match a fresh precise build.
+#[test]
+fn compiler_graph_without_its_store_leaves_no_dangling_link() {
+    let p = rust_project(&[
+        ("src/lib.rs".into(), "pub mod util;\npub mod app;\n".into()),
+        (
+            "src/app.rs".into(),
+            "use crate::util::helper;\n\npub fn main_entry() -> u32 {\n    helper()\n}\n".into(),
+        ),
+    ]);
+    let v = footnote_code::index(&p.root, &p.db).unwrap();
+    if v["origin"] != "compiler" {
+        eprintln!("skipped: no compiler indexer ({})", v["upgrade"]);
+        return;
+    }
+    std::fs::remove_file(footnote_code::sync::facts_path(&p.db)).unwrap();
+    edit(
+        &p.root,
+        "src/util.rs",
+        "pub fn helper() -> u32 {",
+        "pub fn helper(x: u32) -> u32 {\n    let _ = x;",
+    );
+    edit(&p.root, "src/app.rs", "    helper()\n", "    helper(1)\n");
+    let s = footnote_code::sync(&p.root, &p.db).unwrap();
+    assert_eq!(dangling(&p.db), 0, "{s}");
+    footnote_code::index(&p.root, &p.fresh).unwrap();
+    assert_eq!(callers(&p.db, "helper"), callers(&p.fresh, "helper"), "{s}");
+}

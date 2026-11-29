@@ -11,6 +11,7 @@ rust-version.workspace = true
 footnote-core.workspace = true
 anyhow.workspace = true
 rusqlite.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 # Tree-sitter base layer (CODE-GRAPH-DESIGN.md section 12). Reviewed 17 Nov 2026: official tree-sitter crates, MIT; build
 # scripts only compile the bundled C parsers with `cc`; wasm and bindgen stay off (default features).

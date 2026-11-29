@@ -562,7 +562,7 @@ fn add_agy_hooks(path: &Path, command: &str, dry_run: bool) -> Result<&'static s
             "hooks": [{"type": "command", "command": command, "timeout": 5}],
         }],
         "PostToolUse": [{
-            "matcher": "run_command",
+            "matcher": "edit_file|write_file|run_command",
             "hooks": [{"type": "command", "command": command, "timeout": 5}],
         }],
         "Stop": [{"type": "command", "command": command, "timeout": 5}],
@@ -1284,7 +1284,7 @@ fn memory_in(home: &Path, state: &Path, dry_run: bool, selected: Option<&str>) -
             &command,
             true,
             "Edit|MultiEdit|Write|edit_file|write_file|Bash|.*create_issue$",
-            "Bash|run_command",
+            "Edit|MultiEdit|Write|edit_file|write_file|Bash|run_command",
             dry_run,
         )?;
         add(
@@ -1323,7 +1323,7 @@ fn memory_in(home: &Path, state: &Path, dry_run: bool, selected: Option<&str>) -
             &command,
             true,
             "Edit|MultiEdit|Write|edit_file|write_file|Bash|.*create_issue$",
-            "Bash|run_command",
+            "Edit|MultiEdit|Write|edit_file|write_file|Bash|run_command",
             dry_run,
         )?;
         add(
@@ -1370,7 +1370,7 @@ fn memory_in(home: &Path, state: &Path, dry_run: bool, selected: Option<&str>) -
             &command,
             false,
             "Edit|MultiEdit|Write|Bash",
-            "Bash",
+            "Edit|MultiEdit|Write|Bash",
             dry_run,
         )?;
         add(
@@ -1404,7 +1404,7 @@ fn memory_in(home: &Path, state: &Path, dry_run: bool, selected: Option<&str>) -
             &command,
             true,
             "Edit|MultiEdit|Write|edit_file|write_file|Bash|.*create_issue$",
-            "Bash|run_command",
+            "Edit|MultiEdit|Write|edit_file|write_file|Bash|run_command",
             dry_run,
         )?;
         add(

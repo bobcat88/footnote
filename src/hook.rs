@@ -4377,7 +4377,12 @@ pub(crate) fn spawn_background(command: &mut Command) -> Result<()> {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    command.spawn()?;
+    let mut child = command.spawn()?;
+    // A long-lived caller (the MCP server) would keep each finished child as a zombie: a thread reaps it. When the caller
+    // exits first, the child is re-parented to init, which reaps it.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
     Ok(())
 }
 
@@ -6799,6 +6804,69 @@ fn handle_post_tool_branch_switch(
     Ok(context(e, allocated.text))
 }
 
+/// After a tool that may have changed files (an edit of a source file, any shell command), bring the project's code graph up
+/// to date (#416). A one-file sync costs more than a hook may (0.3 s and up), so it runs in one detached
+/// `footnote code-sync --queued`; the agent never waits for it, and a query that arrives first waits up to two seconds or
+/// says the graph is updating. Best effort: nothing here can fail the hook.
+#[cfg(feature = "code")]
+fn code_sync_after_tool(state: &Path, e: &Event, event: &Value) {
+    let tool = hook_tool_name(event);
+    let edited: Option<PathBuf> = if is_edit_tool(tool) && e.name == "PostToolUse" {
+        let Some(raw) = hook_tool_input(event).and_then(|input| {
+            [
+                "file_path",
+                "filePath",
+                "path",
+                "Path",
+                "TargetFile",
+                "target_file",
+            ]
+            .into_iter()
+            .find_map(|k| input.get(k).and_then(Value::as_str))
+        }) else {
+            return;
+        };
+        if !footnote_code::sync::is_tracked_path(raw) {
+            return;
+        }
+        let p = Path::new(raw.trim());
+        Some(if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            Path::new(&e.cwd).join(p)
+        })
+    } else if is_shell_tool(tool) {
+        None
+    } else {
+        return;
+    };
+    if e.cwd.is_empty()
+        || !footnote_code::sync::autosync_enabled()
+        || !product_enabled(state, "code")
+    {
+        return;
+    }
+    let mut roots: Vec<PathBuf> = Vec::with_capacity(3);
+    if let Repo::Read(facts) = read_repo(&e.cwd) {
+        roots.push(facts.worktree_root.clone());
+        roots.push(facts.main_root.clone());
+    }
+    roots.push(PathBuf::from(&e.cwd));
+    for root in roots {
+        if edited.as_ref().is_some_and(|p| !p.starts_with(&root)) {
+            continue;
+        }
+        let Ok(db) = crate::app::code_db_in(state, &root) else {
+            continue;
+        };
+        if db.is_file() {
+            footnote_code::sync::forget_check(&db);
+            let _ = crate::app::spawn_code_sync(&root);
+            return;
+        }
+    }
+}
+
 fn handle_post_tool_failure(
     state: &Path,
     s: &Settings,
@@ -7018,6 +7086,8 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
         return handle_pre_tool_use(state, s, &e, event);
     }
     if matches!(e.name.as_str(), "PostToolUse" | "PostToolUseFailure") {
+        #[cfg(feature = "code")]
+        code_sync_after_tool(state, &e, event);
         return handle_post_tool_failure(state, s, &e, event);
     }
     let repo = read_repo(&e.cwd);
