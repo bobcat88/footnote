@@ -135,4 +135,4 @@ Committed commit `7a8b71c` (production code) and `54e0697` (`bench/DECISION.md` 
 Existing cached `.db.tantivy` indexes lacking `"schema": 2` rebuild automatically from SQLite on first search (no re-crawl or re-embedding required), adding `+7.78%`–`+9.44%` fresh index disk while improving sealed documentation search by `+0.0294*` hybrid / `+0.0930*` lexical `nDCG@5` and leaving code identifiers and agent memory bit-exact.
 
 ---
-<img src="https://github.com/bobcat88/footnote/blob/main/.github/assets/agents/gemini.svg?raw=true" width="16" height="16" align="absmiddle" alt="Gemini" /> **Antigravity · Gemini 4 Neon**
+<img src="https://gitlab.com/johanproust/footnote/-/raw/main/docs/assets/agents/gemini.svg" width="16" height="16" align="absmiddle" alt="Gemini" /> **Antigravity · Gemini 4 Neon**

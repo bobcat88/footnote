@@ -6783,7 +6783,7 @@ mod tests {
             project: String,
         }
 
-        // 2. memory-hook-prompts dataset (optional: archived in bobcat88/footnote-lab)
+        // 2. memory-hook-prompts dataset (optional: archived in johanproust/footnote-lab)
         let hook_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../bench/datasets/memory-hook-prompts/dataset.json");
         let hook_suite = std::fs::read_to_string(&hook_path).ok().map(|raw| {
