@@ -1860,22 +1860,32 @@ fn same_path_ci(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// True when `path` is one of the temp `roots` or lies below one, at any depth (#264). A filesystem root is no temp root
-/// (`TMPDIR=/` would make every folder scratch), and a path with `..` is below none: `std::path::absolute` keeps `..` on
-/// Unix, so the lexical ancestors of `/tmp/../srv/app` include `/tmp`.
-fn is_under_temp_root(path: &Path, roots: &[PathBuf]) -> bool {
-    !path
+/// True when `path` is one of the temp `roots` or lies below one (#264). Below a broad root, a filesystem root (`TMP=R:\`,
+/// a RAM disk) or one of the `homes` (Windows falls back to `%USERPROFILE%` when TMP and TEMP are unset), only the root and
+/// its direct children count, as before; below any other root, every depth does. A path with `..` is under none:
+/// `std::path::absolute` keeps `..` on Unix, so the lexical ancestors of `/tmp/../srv/app` include `/tmp`.
+fn is_under_temp_root(path: &Path, roots: &[PathBuf], homes: &[PathBuf]) -> bool {
+    if path
         .components()
         .any(|c| c == std::path::Component::ParentDir)
-        && path.ancestors().any(|ancestor| {
-            roots
-                .iter()
-                .any(|root| root.parent().is_some() && same_path_ci(ancestor, root))
-        })
+    {
+        return false;
+    }
+    roots.iter().any(|root| {
+        if root.parent().is_none() || homes.iter().any(|home| same_path_ci(root, home)) {
+            same_path_ci(path, root)
+                || path
+                    .parent()
+                    .is_some_and(|parent| same_path_ci(parent, root))
+        } else {
+            path.ancestors()
+                .any(|ancestor| same_path_ci(ancestor, root))
+        }
+    })
 }
 
 /// True when a non-git `cwd` is an ephemeral scratch/temp folder that must not mint a permanent scope (#221): a temp
-/// root or any folder below one (#264), or a folder named like scratch.
+/// root or a folder below one (#264), or a folder named like scratch.
 fn is_ephemeral_scratch_path(path: &Path) -> bool {
     let raw_abs = strip_verbatim(std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
     let norm = normalized_scratch_path(path);
@@ -1886,9 +1896,14 @@ fn is_ephemeral_scratch_path(path: &Path) -> bool {
         let p = PathBuf::from(extra);
         temp_roots.push(p);
     }
+    // With no home folder known, only filesystem roots keep the shallow rule.
+    let homes: Vec<PathBuf> = crate::install::home()
+        .into_iter()
+        .flat_map(|home| [normalized_scratch_path(&home), home])
+        .collect();
 
     for candidate in [&raw_abs, &norm] {
-        if is_under_temp_root(candidate, &temp_roots) {
+        if is_under_temp_root(candidate, &temp_roots, &homes) {
             return true;
         }
         let comps: Vec<String> = candidate
@@ -12923,18 +12938,17 @@ mod tests {
             assert_eq!(project_of(&repo.join("src").to_string_lossy()), "real-app");
         }
 
-        // A filesystem root is no temp root, and a `..` path's lexical ancestors are not its own.
-        let roots = ["/", "/tmp", "/var/tmp"].map(PathBuf::from);
+        // Lookalike names are no temp roots, and a `..` path's lexical ancestors are not its own.
+        let roots = ["/tmp", "/var/tmp"].map(PathBuf::from);
         for path in ["/tmp/agent-run/work", "/var/tmp/agent-run/sub/work"] {
-            assert!(is_under_temp_root(Path::new(path), &roots), "{path}");
+            assert!(is_under_temp_root(Path::new(path), &roots, &[]), "{path}");
         }
         for path in [
             "/tmpfoo/agent-run/work",
             "/var/tmp-old/agent-run/work",
-            "/srv/agent-run/work",
             "/tmp/../srv/agent-run/work",
         ] {
-            assert!(!is_under_temp_root(Path::new(path), &roots), "{path}");
+            assert!(!is_under_temp_root(Path::new(path), &roots, &[]), "{path}");
         }
         #[cfg(windows)]
         {
@@ -12950,6 +12964,50 @@ mod tests {
                 r"C:\Windows\Temp-old\agent-run\work",
             ] {
                 assert!(!is_ephemeral_scratch_path(Path::new(path)), "{path}");
+            }
+        }
+    }
+
+    /// A broad temp root, a filesystem root (`TMP=R:\`, a RAM disk) or the home folder (Windows falls back to
+    /// `%USERPROFILE%` when TMP and TEMP are unset), keeps the rule from before #264: only the root and its direct
+    /// children are scratch.
+    #[test]
+    fn a_filesystem_root_or_home_as_temp_folder_keeps_only_its_direct_children_as_scratch() {
+        let roots = ["/", "/home/me"].map(PathBuf::from);
+        let homes = [PathBuf::from("/home/me")];
+        for path in ["/", "/srv", "/home/me", "/home/me/notes"] {
+            assert!(
+                is_under_temp_root(Path::new(path), &roots, &homes),
+                "{path}"
+            );
+        }
+        for path in ["/srv/agent-run", "/home/me/notes/work"] {
+            assert!(
+                !is_under_temp_root(Path::new(path), &roots, &homes),
+                "{path}"
+            );
+        }
+        // The same folder, when it is not the home folder, is scratch at every depth.
+        assert!(is_under_temp_root(
+            Path::new("/home/me/notes/work"),
+            &roots[1..],
+            &[]
+        ));
+        #[cfg(windows)]
+        {
+            let roots = [r"R:\", r"C:\Users\Me\"].map(PathBuf::from);
+            let homes = [PathBuf::from(r"c:\users\me")];
+            for path in [r"R:\", r"R:\scratch-a", r"C:\Users\Me\notes"] {
+                assert!(
+                    is_under_temp_root(Path::new(path), &roots, &homes),
+                    "{path}"
+                );
+            }
+            for path in [r"R:\a\work", r"C:\Users\Me\notes\work"] {
+                assert!(
+                    !is_under_temp_root(Path::new(path), &roots, &homes),
+                    "{path}"
+                );
             }
         }
     }

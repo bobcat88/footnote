@@ -145,7 +145,8 @@ fn ignored(state: &Path) -> std::collections::BTreeSet<String> {
 
 /// `footnote projects add <folder>`: list a folder before any agent session starts there (the launcher's Add project). It
 /// gets the name and top folder a session there would record: the git remote's name, else the folder's, at the repository's
-/// top. Adding an ignored project stops ignoring it.
+/// top. Adding an ignored project stops ignoring it. A folder that resolves to `global` (a temporary or scratch folder, #264)
+/// is refused: sessions there record nothing, and every such folder would overwrite one `global` entry.
 pub fn add(state: &Path, folder: &str) -> Result<Value> {
     let dir = Path::new(folder);
     anyhow::ensure!(dir.is_dir(), "{folder} is not a folder");
@@ -157,6 +158,11 @@ pub fn add(state: &Path, folder: &str) -> Result<Value> {
     };
     let name = crate::hook::project_of(&root);
     anyhow::ensure!(!name.is_empty(), "{folder} has no name to list it under");
+    anyhow::ensure!(
+        name != "global",
+        "{folder} resolves to the shared `global` scope, as temporary and scratch folders do: run `git init` there or \
+         choose another folder"
+    );
     if ignored(state).contains(&name) {
         ignore(state, &name, false)?;
     }
@@ -794,7 +800,7 @@ mod tests {
         let state = dir.path().join("state");
         let folder = dir.path().join("Shop-API");
         std::fs::create_dir_all(&folder).unwrap();
-        // A repository: a plain folder under the temp folder is scratch, listed as `global` (#264).
+        // A repository: a plain folder under the temp folder is scratch and refused (#264).
         let init = std::process::Command::new("git")
             .args(["init", "-q"])
             .current_dir(&folder)
@@ -809,6 +815,51 @@ mod tests {
         assert_eq!(listed["projects"][0]["name"], "shop-api", "{listed}");
         assert_eq!(listed["ignored"], serde_json::json!([]));
         assert!(super::add(&state, &dir.path().join("missing").to_string_lossy()).is_err());
+    }
+
+    /// Plain folders under the temp folder resolve to `global` (#264): adding one is refused with a way out, instead of
+    /// each such folder overwriting the same `global` entry.
+    #[test]
+    fn temporary_folders_are_refused_and_never_listed_as_global() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        for name in ["alpha", "beta"] {
+            let folder = dir.path().join("session").join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            let err = super::add(&state, &folder.to_string_lossy()).unwrap_err();
+            assert!(err.to_string().contains("run `git init` there"), "{err:#}");
+        }
+        assert!(!state.join("projects").join("global.json").exists());
+        assert_eq!(
+            super::list(&state, true).unwrap()["projects"],
+            serde_json::json!([])
+        );
+    }
+
+    /// A plain folder outside any repository and temp folder is listed under its own name, at its path with `/`
+    /// separators. Tests cannot create such a folder portably, so a system folder stands in: nothing is written there.
+    #[test]
+    fn a_plain_folder_outside_the_temp_folder_is_listed_under_its_name() {
+        #[cfg(unix)]
+        let folder = std::path::PathBuf::from("/usr");
+        #[cfg(windows)]
+        let folder = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let added = super::add(&state, &folder.to_string_lossy()).unwrap();
+        let name = folder.file_name().unwrap().to_string_lossy().to_lowercase();
+        assert_eq!(added["name"], name, "{added}");
+        assert_eq!(
+            added["path"],
+            folder.to_string_lossy().replace('\\', "/"),
+            "{added}"
+        );
+        assert!(
+            state
+                .join("projects")
+                .join(format!("{name}.json"))
+                .is_file()
+        );
     }
 
     #[test]
