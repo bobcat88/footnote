@@ -346,23 +346,23 @@ pub(crate) fn sha256_file(path: &Path) -> Result<String> {
 
 /// The manifest exactly as the former Python script wrote it (`json.dumps(indent=2)` plus a newline, in text mode, so CRLF on
 /// Windows): a model's identity is the hash of these bytes.
-fn manifest_text(r: &Recipe, files: &[(&str, String, u64, String)]) -> String {
-    let s = |v: &str| serde_json::to_string(v).expect("string");
-    let entries: Vec<String> = files
+fn manifest_text(r: &Recipe, files: &[(&str, String, u64, String)]) -> Result<String> {
+    let s = |v: &str| serde_json::to_string(v);
+    let entries = files
         .iter()
-        .map(|(local, sha, bytes, url)| {
-            format!(
+        .map(|(local, sha, bytes, url)| -> Result<String> {
+            Ok(format!(
                 "    {}: {{\n      \"sha256\": {},\n      \"bytes\": {bytes},\n      \"url\": {}\n    }}",
-                s(local),
-                s(sha),
-                s(url)
-            )
+                s(local)?,
+                s(sha)?,
+                s(url)?
+            ))
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     if r.gguf() {
         // Byte-identical to the manifest the benchmark lab wrote for test 6 (LF on every platform), so vectors stay valid.
         // shortcut: pooling and width are Jina v5 nano's, generalise when a second GGUF model is offered.
-        return format!(
+        return Ok(format!(
             "{{
   \"repository\": {},
   \"revision\": {},
@@ -379,35 +379,35 @@ fn manifest_text(r: &Recipe, files: &[(&str, String, u64, String)]) -> String {
   \"quantization\": {}
 }}
 ",
-            s(r.repo),
-            s(r.revision),
-            s(r.license),
+            s(r.repo)?,
+            s(r.revision)?,
+            s(r.license)?,
             entries.join(
                 ",
 "
             ),
-            s(r.query_prefix),
-            s(r.passage_prefix),
+            s(r.query_prefix)?,
+            s(r.passage_prefix)?,
             r.max_length,
-            s(r.quantization)
-        );
+            s(r.quantization)?
+        ));
     }
     let text = format!(
         "{{\n  \"repository\": {},\n  \"revision\": {},\n  \"files\": {{\n{}\n  }},\n  \"pooling\": \"attention-mask-mean-l2\",\n  \"query_prefix\": {},\n  \"passage_prefix\": {},\n  \"max_length\": {},\n  \"pad_token\": {},\n  \"dimension\": 384,\n  \"quantization\": {}\n}}\n",
-        s(r.repo),
-        s(r.revision),
+        s(r.repo)?,
+        s(r.revision)?,
         entries.join(",\n"),
-        s(r.query_prefix),
-        s(r.passage_prefix),
+        s(r.query_prefix)?,
+        s(r.passage_prefix)?,
         r.max_length,
-        s(r.pad_token),
-        s(r.quantization)
+        s(r.pad_token)?,
+        s(r.quantization)?
     );
-    if cfg!(windows) {
+    Ok(if cfg!(windows) {
         text.replace('\n', "\r\n")
     } else {
         text
-    }
+    })
 }
 
 pub fn install(state: &Path, names: &[String]) -> Result<Value> {
@@ -435,7 +435,7 @@ pub fn install(state: &Path, names: &[String]) -> Result<Value> {
             let digest = fetch(state, r.name, &path, &url, pinned)?;
             files.push((local, digest, fs::metadata(&path)?.len(), url));
         }
-        fs::write(dir.join("manifest.json"), manifest_text(r, &files))?;
+        fs::write(dir.join("manifest.json"), manifest_text(r, &files)?)?;
         done.push(json!({"name": r.name, "path": dir, "license": (!r.license.is_empty()).then_some(r.license)}));
     }
     Ok(json!({"installed": done}))
@@ -1189,7 +1189,7 @@ mod tests {
 }
 "#;
         assert_eq!(
-            super::manifest_text(r, &files),
+            super::manifest_text(r, &files).unwrap(),
             expected.replace("\r\n", "\n")
         );
     }

@@ -371,11 +371,16 @@ fn test_key(raw: &str) -> Option<String> {
     {
         return None;
     }
-    matches!(
+    if !matches!(
         family,
         crate::run::CommandFamily::CargoTest | crate::run::CommandFamily::TestRunner
-    )
-    .then(|| footnote_core::hash(&serde_json::to_vec(command).expect("strings serialize")))
+    ) {
+        return None;
+    }
+    // A list of strings always serializes; were it ever to fail, the run is simply not keyed.
+    serde_json::to_vec(command)
+        .ok()
+        .map(|bytes| footnote_core::hash(&bytes))
 }
 
 fn codex_key(item: &Value) -> Option<String> {

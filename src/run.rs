@@ -3893,7 +3893,10 @@ fn log_hook_decision(
     });
     let mut line = row.to_string();
     line.push('\n');
-    let _ = file.write_all(line.as_bytes());
+    // One `write` for the whole row: on a file opened with `append`, another hook's row cannot land inside it, as it could
+    // between the calls of `write_all`. Telemetry never fails a hook, so the result is dropped. A short write happens only
+    // when the disk or quota is full, where the next write fails as well; the reader skips the partial line it leaves.
+    let _ = file.write(line.as_bytes());
 }
 
 #[cfg(test)]

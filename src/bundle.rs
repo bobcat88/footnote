@@ -217,7 +217,7 @@ pub fn bundle(
         pages: pages as u64,
         licence: lic.name,
         redistributable: true,
-        db_sha256: sha256_file(&snap)?,
+        db_sha256: crate::models::sha256_file(&snap)?,
         embedding_model: model,
     };
     let mj = serde_json::to_vec_pretty(&m)?;
@@ -236,21 +236,6 @@ pub fn bundle(
     Ok(
         json!({"bundle": out, "library": site, "version": version, "pages": pages, "sha256": m.db_sha256}),
     )
-}
-
-fn sha256_file(p: &Path) -> Result<String> {
-    use std::io::Read as _;
-    let mut f = std::fs::File::open(p)?;
-    let mut h = Sha256::new();
-    let mut buf = [0_u8; 65_536];
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-    }
-    Ok(footnote_core::hex_lower(&h.finalize()))
 }
 
 /// Install a bundle from a file or an https URL. Nothing reaches the cache until every check has passed.
