@@ -58,8 +58,15 @@ export function formatProvenance(item) {
   };
 }
 
-/** Stable list key for a pending skill change. */
-export const pendingKey = (item) => `${item.name}@${item.scope}`;
+/** Stable key of one pending skill change. With its revision: a change replaced by a newer one is a new card, with its
+ * own diff, never the diff cached for the one it replaced (#298). */
+export const pendingKey = (item) => `${item.name}@${item.scope}#${item.revision}`;
+
+/** The cached diffs of the changes whose keys are in `keys` (those listed now); `diffs` itself when none is dropped. */
+export function keepDiffs(diffs, keys) {
+  const kept = Object.entries(diffs).filter(([key]) => keys.has(key));
+  return kept.length === Object.keys(diffs).length ? diffs : Object.fromEntries(kept);
+}
 
 /** True when the Skills viewport container has enough horizontal room for the side-by-side list + diff workbench. */
 export function shouldUseSplitLayout(containerWidth) {

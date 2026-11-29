@@ -16,7 +16,7 @@ import { footnote, footnoteFresh, num, openProjectFolder, openSkillFolder, short
 import { KindIcon } from "./Memory.jsx";
 import { Diff, Provenance } from "./Skills.jsx";
 import { buildReviewInbox } from "./reviewInbox.js";
-import { pendingKey } from "./skills.js";
+import { keepDiffs, pendingKey } from "./skills.js";
 import { PathPill, Tabs, Trash, Verdict, clip, toast, useSpotlight } from "./ui.jsx";
 
 const nameOf = (text) => clip(String(text ?? "").split(/(?<=[.!?])\s|\n/)[0], 140);
@@ -92,6 +92,12 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
   );
 
   const { counts } = model;
+
+  // A settled or replaced skill change keeps no cached diff: only the changes listed now do (#298).
+  useEffect(() => {
+    const keys = new Set(model.skills.map((s) => s.key));
+    setDiffs((prev) => keepDiffs(prev, keys));
+  }, [model.skills]);
 
   const refreshAll = useCallback(
     async (scopes = ["status", "projects"]) => {

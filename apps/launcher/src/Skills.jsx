@@ -4,6 +4,7 @@ import { footnote, num, openReceipt, openSkillFolder, shortDate } from "./data.j
 import {
   busyState,
   formatProvenance,
+  keepDiffs,
   pendingKey,
   resolveSelectedKey,
   shouldUseSplitLayout,
@@ -415,6 +416,13 @@ function Pending({ list, option, done, split }) {
     if (split && selectedItem) ensureDiff(selectedItem);
   }, [split, selectedItem, ensureDiff]);
 
+  // A settled or replaced change keeps no cached diff: only the changes listed now do (#298).
+  useEffect(() => {
+    const keys = new Set((list ?? []).map(pendingKey));
+    for (const key of fetched.current) if (!keys.has(key)) fetched.current.delete(key);
+    setDiffs((prev) => keepDiffs(prev, keys));
+  }, [list]);
+
   if (!list) return null;
   if (list.length === 0) return <p className="empty"><span>{nothing(option)}</span></p>;
 
@@ -443,7 +451,6 @@ function Pending({ list, option, done, split }) {
     setError(null);
     try {
       await footnote(...args(verb, s));
-      fetched.current.delete(key);
       done();
       requestAnimationFrame(() => {
         if (!document.activeElement || document.activeElement === document.body) {

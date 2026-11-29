@@ -6,6 +6,7 @@ import {
   busyState,
   formatAgent,
   formatProvenance,
+  keepDiffs,
   pendingKey,
   resolveSelectedKey,
   shortSession,
@@ -60,13 +61,33 @@ test("split layout threshold and selection continuity behave cleanly across narr
   assert.equal(shouldUseSplitLayout(NaN), false);
 
   const items = [
-    { name: "css-transitions", scope: "global" },
-    { name: "release-checklist", scope: "atlas-api" },
+    { name: "css-transitions", scope: "global", revision: 3 },
+    { name: "release-checklist", scope: "atlas-api", revision: 2 },
   ];
-  assert.equal(resolveSelectedKey([], "css-transitions@global"), null);
-  assert.equal(resolveSelectedKey(items, null), "css-transitions@global");
-  assert.equal(resolveSelectedKey(items, "release-checklist@atlas-api"), "release-checklist@atlas-api");
-  assert.equal(resolveSelectedKey(items, "removed@global"), "css-transitions@global");
+  assert.equal(resolveSelectedKey([], "css-transitions@global#3"), null);
+  assert.equal(resolveSelectedKey(items, null), "css-transitions@global#3");
+  assert.equal(resolveSelectedKey(items, "release-checklist@atlas-api#2"), "release-checklist@atlas-api#2");
+  assert.equal(resolveSelectedKey(items, "removed@global#1"), "css-transitions@global#3");
+  // A selected change replaced by a newer revision counts as gone, like a settled one.
+  assert.equal(resolveSelectedKey(items, "release-checklist@atlas-api#1"), "css-transitions@global#3");
+});
+
+test("pendingKey tells revisions of one skill apart, so a replaced change never shows the old diff (#298)", () => {
+  const shown = { name: "foo", scope: "global", revision: 2 };
+  const replacing = { ...shown, revision: 3 };
+  assert.notEqual(pendingKey(replacing), pendingKey(shown));
+  assert.equal(pendingKey(replacing), "foo@global#3");
+  assert.notEqual(pendingKey({ ...shown, scope: "atlas-api" }), pendingKey(shown));
+});
+
+test("keepDiffs drops the cached diffs of changes no longer listed, a replaced revision's included (#298)", () => {
+  const replaced = { name: "foo", scope: "global", revision: 2 };
+  const listed = [{ ...replaced, revision: 3 }, { name: "bar", scope: "atlas-api", revision: 1 }];
+  const keys = new Set(listed.map(pendingKey));
+  const bar = { [pendingKey(listed[1])]: { files: [] } };
+  assert.deepEqual(keepDiffs({ [pendingKey(replaced)]: { files: [] }, ...bar }, keys), bar);
+  assert.equal(keepDiffs(bar, keys), bar, "nothing to drop: the same object, so no re-render");
+  assert.deepEqual(keepDiffs(bar, new Set()), {});
 });
 
 test("busyState isolates the active card and disables siblings during in-flight actions", () => {

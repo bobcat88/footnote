@@ -25,6 +25,7 @@ describe("buildReviewInbox", () => {
           {
             name: "css-transitions",
             scope: "global",
+            revision: 3,
             kind: "edit",
             agent: "Claude",
             changed: ["SKILL.md", "scripts/check.mjs"],
@@ -88,7 +89,7 @@ describe("buildReviewInbox", () => {
     assert.equal(model.memories.length, 1);
     assert.equal(model.memories[0].id, 88);
     assert.equal(model.skills.length, 1);
-    assert.equal(model.skills[0].key, "css-transitions@global");
+    assert.equal(model.skills[0].key, "css-transitions@global#3");
     assert.equal(model.untrustedAgents.length, 1);
     assert.equal(model.skillPrereq.needsSetup, false);
     assert.equal(model.autoPrompts.length, 1);
