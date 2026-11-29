@@ -4160,11 +4160,13 @@ const JS_EXTENSIONS: &[&str] = &["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", 
 const MAX_TSCONFIG_BYTES: usize = 256 * 1024;
 const MAX_TSCONFIG_EXTENDS_DEPTH: usize = 8;
 
-fn strip_js_ext(path: &str) -> &str {
-    JS_EXTENSIONS
-        .iter()
-        .find_map(|e| path.strip_suffix(&format!(".{e}")))
-        .unwrap_or(path)
+/// `path` without its JS/TS extension (one of `JS_EXTENSIONS`), else `path` unchanged: `src/a.d.ts` is `src/a.d`.
+#[must_use]
+pub(crate) fn strip_js_ext(path: &str) -> &str {
+    match path.rsplit_once('.') {
+        Some((stem, ext)) if JS_EXTENSIONS.contains(&ext) => stem,
+        _ => path,
+    }
 }
 
 fn dir_of(rel: &str) -> &str {
@@ -5118,6 +5120,40 @@ mod tests {
             package_of(Lang::Go, "github.com/acme/kit/log"),
             "github.com/acme/kit"
         );
+    }
+
+    #[test]
+    fn strip_js_ext_drops_one_js_extension() {
+        let cases = [
+            ("src/a.js", "src/a"),
+            ("src/a.mjs", "src/a"),
+            ("src/a.cjs", "src/a"),
+            ("src/a.jsx", "src/a"),
+            ("src/a.ts", "src/a"),
+            ("src/a.mts", "src/a"),
+            ("src/a.cts", "src/a"),
+            ("src/a.tsx", "src/a"),
+            ("src/a.d.ts", "src/a.d"),
+            ("../c.js", "../c"),
+            (".ts", ""),
+            ("src/a.json", "src/a.json"),
+            ("src/a.TS", "src/a.TS"),
+            ("src/a.ts.map", "src/a.ts.map"),
+            ("src.ts/a", "src.ts/a"),
+            ("./ws", "./ws"),
+            ("src/a.", "src/a."),
+            ("ts", "ts"),
+            ("", ""),
+        ];
+        for (path, want) in cases {
+            assert_eq!(strip_js_ext(path), want, "{path}");
+            // The suffix scan it replaces (#337).
+            let scan = JS_EXTENSIONS
+                .iter()
+                .find_map(|e| path.strip_suffix(&format!(".{e}")))
+                .unwrap_or(path);
+            assert_eq!(strip_js_ext(path), scan, "{path}");
+        }
     }
 
     #[test]

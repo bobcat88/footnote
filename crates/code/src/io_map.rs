@@ -9,7 +9,7 @@
 //! - Bounded file count, per-file byte cap, per-category item cap, and per-item evidence cap.
 //! - Deterministic, sorted, deduplicated output across repeated runs.
 
-use crate::read::{GuardReason, normalize_rel_path, safe_read_source};
+use crate::read::{GuardReason, is_ident, normalize_rel_path, parse_line_range, safe_read_source};
 use crate::ts;
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension};
@@ -647,7 +647,9 @@ fn collect_candidate_files(conn: Option<&Connection>, root: &Path) -> Vec<String
     primary
 }
 
-fn is_test_or_fixture_path(path: &str) -> bool {
+/// Tests, benches and fixtures, by folder or file name (case-insensitive).
+#[must_use]
+pub(crate) fn is_test_or_fixture_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.starts_with("tests/")
         || lower.starts_with("test/")
@@ -685,26 +687,6 @@ fn ranges_for_file(scope: &TargetScope, path: &str) -> Option<Vec<(usize, usize)
         TargetScope::SymbolSpans { spans, .. } => spans.get(path).cloned(),
         TargetScope::All | TargetScope::Prefix(_) => None,
     }
-}
-
-fn parse_line_range(spec: &str) -> Option<(usize, usize)> {
-    if let Some((a, b)) = spec.split_once('-') {
-        let start: usize = a.parse().ok()?;
-        let end: usize = b.parse().ok()?;
-        (start > 0 && end >= start).then_some((start, end))
-    } else {
-        let line: usize = spec.parse().ok()?;
-        (line > 0).then_some((line, line))
-    }
-}
-
-fn is_ident(s: &str) -> bool {
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn has_file_extension(path: &str) -> bool {

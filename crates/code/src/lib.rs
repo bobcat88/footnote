@@ -350,6 +350,9 @@ fn member_name<'a>(m: &'a str, file: &HashSet<&str>) -> &'a str {
             continue; // a counter has no leading zero
         }
         let Ok(n) = n.parse::<u32>() else { continue };
+        if n as usize > file.len() {
+            continue; // the scan below needs `n` distinct members, more than `file` holds
+        }
         if (0..n).all(|j| file.contains(format!("{name}{j}:").as_str())) {
             return name;
         }
@@ -2781,6 +2784,53 @@ mod tests {
         assert_eq!(short_name(&many[10], &file), "x");
         assert_eq!(member_name("x10", &HashSet::new()), "x1");
         assert_eq!(member_name("total", &HashSet::new()), "total");
+    }
+
+    #[test]
+    fn member_name_bound_matches_the_full_scan() {
+        // `member_name` without its `n > file.len()` cut-off (#337).
+        fn full_scan<'a>(m: &'a str, file: &HashSet<&str>) -> &'a str {
+            let digits = m.len() - m.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+            for k in (1..=digits).rev() {
+                let (name, n) = m.split_at(m.len() - k);
+                if n.len() > 1 && n.starts_with('0') {
+                    continue;
+                }
+                let Ok(n) = n.parse::<u32>() else { continue };
+                if (0..n).all(|j| file.contains(format!("{name}{j}:").as_str())) {
+                    return name;
+                }
+            }
+            &m[..m.len() - digits.min(1)]
+        }
+        for name in ["x", "a1"] {
+            for size in 0..=12usize {
+                let owned: Vec<String> = (0..size).map(|j| format!("{name}{j}:")).collect();
+                let file: HashSet<&str> = owned.iter().map(String::as_str).collect();
+                let counters =
+                    [0, size.saturating_sub(1), size, size + 1, 2 * size].map(|n| n.to_string());
+                for suffix in counters.iter().map(String::as_str).chain([
+                    "4294967295",
+                    "4294967296",
+                    "99999999999",
+                    "05",
+                    "00",
+                ]) {
+                    let m = format!("{name}{suffix}");
+                    assert_eq!(
+                        member_name(&m, &file),
+                        full_scan(&m, &file),
+                        "{m} in {size}"
+                    );
+                }
+            }
+        }
+        // The boundary: ten members `x0:`..`x9:` are enough for `x10` and one too few for `x11`.
+        let ten: Vec<String> = (0..10).map(|j| format!("x{j}:")).collect();
+        let file: HashSet<&str> = ten.iter().map(String::as_str).collect();
+        assert_eq!(member_name("x10", &file), "x");
+        assert_eq!(member_name("x11", &file), "x1");
+        assert_eq!(member_name("x4294967295", &file), "x429496729");
     }
 
     #[test]
