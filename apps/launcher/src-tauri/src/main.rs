@@ -671,7 +671,6 @@ struct InstallerCommandSpec {
     creation_flags: u32,
 }
 
-#[cfg(any(windows, test))]
 fn is_link(p: &std::path::Path) -> bool {
     let Ok(m) = std::fs::symlink_metadata(p) else {
         return false;
@@ -1082,7 +1081,8 @@ fn ensure_no_symlinks(path: &Path) -> Result<(), String> {
             break;
         }
         match std::fs::symlink_metadata(ancestor) {
-            Ok(meta) if meta.file_type().is_symlink() => {
+            // `is_link` also treats NTFS junctions and any reparse point as links.
+            Ok(_) if is_link(ancestor) => {
                 return Err(format!(
                     "{} must not traverse a symlink or junction",
                     path.display()
@@ -1096,8 +1096,18 @@ fn ensure_no_symlinks(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+const MAX_SETTINGS_BYTES: usize = 4 * 1024 * 1024;
+
+/// Reads at most `max + 1` bytes, so a caller can tell "over the limit" from
+/// "fits" without ever holding more than one byte past the limit in memory.
+fn read_limited<R: std::io::Read>(reader: R, max: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    reader.take(max as u64 + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 fn read_json_object_bounded(path: &Path) -> Result<Option<serde_json::Map<String, Value>>, String> {
-    const MAX_SETTINGS_BYTES: usize = 4 * 1024 * 1024;
     ensure_no_symlinks(path)?;
     if !path.exists() {
         return Ok(None);
@@ -1106,7 +1116,9 @@ fn read_json_object_bounded(path: &Path) -> Result<Option<serde_json::Map<String
     if !meta.file_type().is_file() {
         return Err(format!("{} must be a regular file", path.display()));
     }
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes =
+        read_limited(file, MAX_SETTINGS_BYTES).map_err(|e| format!("{}: {e}", path.display()))?;
     if bytes.len() > MAX_SETTINGS_BYTES {
         return Err(format!("{} exceeds size limit", path.display()));
     }
@@ -2760,6 +2772,83 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn settings_loader_rejects_an_ntfs_junction_ancestor() {
+        let tmp = TempTestDir::new("junction");
+        let real = tmp.0.join("real");
+        std::fs::create_dir_all(&real).expect("create real dir");
+        std::fs::write(real.join("memory.json"), b"{}").expect("write settings");
+        let junction = tmp.0.join("junction");
+        // cmd reads `/x` as a switch, so hand it backslash paths only.
+        let back = |p: &std::path::Path| p.to_string_lossy().replace('/', "\\");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", &back(&junction), &back(&real)])
+            .output()
+            .expect("run mklink");
+        assert!(status.status.success(), "mklink /J failed: {status:?}");
+        let through = junction.join("memory.json");
+        let err =
+            super::ensure_no_symlinks(&through).expect_err("junction ancestor must be rejected");
+        assert!(
+            err.contains("must not traverse a symlink or junction"),
+            "{err}"
+        );
+        let err = super::read_json_object_bounded(&through).expect_err("junction must be rejected");
+        assert!(
+            err.contains("must not traverse a symlink or junction"),
+            "{err}"
+        );
+        // Remove the junction itself, never its target.
+        std::fs::remove_dir(&junction).expect("remove junction");
+    }
+
+    struct CountingReader {
+        left: usize,
+        served: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl std::io::Read for CountingReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(self.left).min(64 * 1024);
+            buf[..n].fill(b' ');
+            self.left -= n;
+            self.served.set(self.served.get() + n);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn read_limited_stops_one_byte_past_the_limit() {
+        let served = std::rc::Rc::new(std::cell::Cell::new(0));
+        let reader = CountingReader {
+            left: super::MAX_SETTINGS_BYTES * 8,
+            served: served.clone(),
+        };
+        let bytes = super::read_limited(reader, super::MAX_SETTINGS_BYTES).expect("read");
+        assert_eq!(bytes.len(), super::MAX_SETTINGS_BYTES + 1);
+        assert!(
+            served.get() <= super::MAX_SETTINGS_BYTES + 1,
+            "read {} bytes from the source",
+            served.get()
+        );
+    }
+
+    #[test]
+    fn settings_loader_rejects_an_oversized_file() {
+        let tmp = TempTestDir::new("oversize");
+        let path = tmp.0.join("memory.json");
+        std::fs::write(&path, vec![b' '; super::MAX_SETTINGS_BYTES + 1]).expect("write big file");
+        let err = super::read_json_object_bounded(&path).expect_err("oversized file rejected");
+        assert!(err.contains("exceeds size limit"), "{err}");
+        std::fs::write(&path, b"{}").expect("write small file");
+        assert!(
+            super::read_json_object_bounded(&path)
+                .expect("small ok")
+                .is_some()
+        );
     }
 
     #[test]
