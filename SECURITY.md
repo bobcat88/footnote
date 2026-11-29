@@ -139,20 +139,23 @@ folder into agent configs, shell profiles and hook commands, each in the
 syntax of its target:
 - TOML (`~/.codex/config.toml`, `~/.grok/config.toml`) and the DeepSeek Harness
   YAML patch get JSON-escaped double-quoted strings, which both formats read
-  back as the same path.
-- The `export PATH=...` line in `~/.profile`, `~/.bashrc` and `~/.zshrc` escapes
-  `"`, `$`, `` ` `` and `\`, and replaces the unescaped line an earlier install
-  wrote for the same folder. A folder holding `:` is refused.
+  back as the same path. A path holding a control character, a line break or a
+  Unicode noncharacter is refused there, and in the agents' JSON MCP entries.
+  The engine and database paths are checked before the first write.
+- On Linux and macOS, the `export PATH=...` line in `~/.profile`, `~/.bashrc`
+  and `~/.zshrc` escapes `"`, `$`, `` ` `` and `\`, and replaces the unescaped
+  line an earlier install wrote for the same folder, writing through a
+  symlinked profile. A folder holding `:` is refused before any other install
+  step writes.
 - On Linux and macOS a hook command's executable stays bare when plain and is
   double-quoted for spaces and shell separators; a path holding `$`, `` ` ``,
-  `"` or `\` is single-quoted. A `\` is kept as part of the file name.
-- A path with a control character or a line break is refused. The engine and
-  database paths are checked before the first write.
+  `"` or `\` is single-quoted, and the same characters as above are refused. A
+  `\` is kept as part of the file name.
 
-On Windows, hook commands still quote only a space, and the daemon's logon
-task wraps each path in `"` (no Windows file name holds one). Quoting that
-suits bash, PowerShell and cmd at once is still to be written and tested on
-Windows.
+On Windows, hook commands still quote only a space and refuse nothing, and the
+daemon's logon task wraps each path in `"` (no Windows file name holds one).
+Quoting that suits bash, PowerShell and cmd at once is still to be written and
+tested on Windows.
 
 ## Windows launcher processes
 

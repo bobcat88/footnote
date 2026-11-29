@@ -763,3 +763,40 @@ fn claude_code_profiles_beside_the_default_are_installed_and_uninstalled() {
             .is_none()
     );
 }
+
+/// #293: `install --memory --add-to-path` from a folder that cannot go on `PATH` (it holds `:`) stops before memory
+/// writes any agent config, instead of failing after them and losing the report.
+#[cfg(unix)]
+#[test]
+fn add_to_path_refusal_comes_before_any_agent_config_is_written() {
+    let t = tempfile::tempdir().unwrap();
+    let (home, state) = (t.path().join("home"), t.path().join("state"));
+    for d in [".claude", ".codex"] {
+        fs::create_dir_all(home.join(d)).unwrap();
+    }
+    let folder = t.path().join("bin:dir");
+    fs::create_dir_all(&folder).unwrap();
+    let exe = folder.join("footnote");
+    fs::copy(assert_cmd::cargo::cargo_bin!("footnote"), &exe).unwrap();
+    let out = Command::new(&exe)
+        .args(["install", "--memory", "--add-to-path"])
+        .env("USERPROFILE", &home)
+        .env("HOME", &home)
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    // Errors are reported as `{"error": ...}` on stdout.
+    let report = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(report.contains("the PATH separator"), "{report}");
+    assert!(!home.join(".claude.json").exists());
+    assert!(!home.join(".claude/settings.json").exists());
+    assert!(!home.join(".codex/config.toml").exists());
+    assert!(!home.join(".profile").exists());
+    assert!(!state.join("memory.db").exists());
+}

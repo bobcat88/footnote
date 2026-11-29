@@ -1398,6 +1398,11 @@ fn execute(cli: Cli) -> Result<Value> {
             if *add_to_path && !*memory && !*lean && !*remove_rtk && cli.db.is_none() {
                 return crate::install::add_to_path(*dry_run);
             }
+            // A folder the profile line refuses stops the install before memory or lean write anything.
+            #[cfg(not(windows))]
+            if *add_to_path {
+                crate::install::check_add_to_path()?;
+            }
             let install_all = !*memory && !*lean && !*remove_rtk && cli.db.is_none();
             let mut out = if (*memory && *lean) || install_all {
                 #[cfg(feature = "memory")]

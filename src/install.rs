@@ -84,15 +84,19 @@ fn portable(path: &Path) -> String {
     }
 }
 
-/// [`portable`] for a path written into an agent config, a shell profile or a hook command. A control character or a
-/// Unicode line break is refused: the line-based readers here would split on it, TOML forbids it raw, and a shell line
-/// cannot carry it.
+/// [`portable`] for a path written into an agent config, a shell profile or a hook command. A control character, a
+/// Unicode line break or a Unicode noncharacter is refused: the line-based readers here would split on a line break,
+/// TOML forbids control characters raw, YAML parsers reject U+FFFE and U+FFFF, and a shell line cannot carry them.
 fn config_path(path: &Path) -> Result<String> {
     let p = portable(path);
-    if p.chars()
-        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
-    {
-        bail!("{p:?} contains a control character or a line break, which no agent config can hold");
+    if p.chars().any(|c| {
+        c.is_control()
+            || matches!(c, '\u{2028}' | '\u{2029}' | '\u{FDD0}'..='\u{FDEF}')
+            || u32::from(c) & 0xFFFE == 0xFFFE
+    }) {
+        bail!(
+            "{p:?} contains a control character, a line break or a Unicode noncharacter, which no agent config can hold"
+        );
     }
     Ok(p)
 }
@@ -611,7 +615,7 @@ fn shell_word(path: &Path, warnings: &mut Vec<String>) -> Result<String> {
     if cfg!(windows) {
         return Ok(windows_word(portable(path), warnings));
     }
-    Ok(posix_word(&config_path(path)?, warnings))
+    Ok(posix_word(&config_path(path)?))
 }
 
 /// Quote a path only when it must be: an unquoted command runs the same under bash (Claude Code), PowerShell (Grok) and cmd.
@@ -629,21 +633,16 @@ fn windows_word(p: String, warnings: &mut Vec<String>) -> String {
 
 /// Linux and macOS, where sh runs hooks: a plain path stays bare. Any other path is double-quoted, unless it holds a
 /// character sh still reads inside double quotes (`"`, `$`, `` ` ``, `\`): then single quotes, `'` written as `'\''`.
-fn posix_word(p: &str, warnings: &mut Vec<String>) -> String {
+fn posix_word(p: &str) -> String {
     if p.chars()
         .all(|c| c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | ':' | '+' | '@' | '~'))
     {
-        return p.to_string();
-    }
-    let word = if p.contains(['"', '$', '`', '\\']) {
+        p.to_string()
+    } else if p.contains(['"', '$', '`', '\\']) {
         format!("'{}'", p.replace('\'', r"'\''"))
     } else {
         format!("\"{p}\"")
-    };
-    warnings.push(format!(
-        "{p} is quoted in the hook command for bash; Grok runs hooks under PowerShell, so set GROK_SHELL=bash for it"
-    ));
-    word
+    }
 }
 
 const LEAN_SERVER: &str = "footnote-lean";
@@ -1163,23 +1162,32 @@ impl PathLine {
             entry.push(c);
         }
         let line = format!("export PATH=\"{entry}:$PATH\" # footnote\n");
+        // With `\` turned into `/` the line names another folder: when a footnote is installed there, the line is its own.
         let slashed = dir.replace('\\', "/");
-        let mut stale: Vec<String> = Vec::new();
-        for old in [&dir, &slashed] {
-            let old = format!("export PATH=\"{old}:$PATH\" # footnote");
-            if old != line.trim_end() && !stale.contains(&old) {
-                stale.push(old);
-            }
-        }
+        let slashed_is_stale = slashed != dir && !Path::new(&slashed).join("footnote").exists();
+        let stale = std::iter::once(&dir)
+            .chain(slashed_is_stale.then_some(&slashed))
+            .map(|old| format!("export PATH=\"{old}:$PATH\" # footnote"))
+            .filter(|old| old != line.trim_end())
+            .collect();
         Ok(Self { entry, line, stale })
     }
 
-    /// Add the line to one profile: in place of a stale line an earlier install wrote, else once at the end.
+    /// Add the line to one profile: in place of a stale line an earlier install wrote, else once at the end. Like
+    /// [`append_once`], the profile is written in place: a symlinked one (stow, chezmoi, home-manager) stays a link to
+    /// its edited target, the file keeps its mode, and a read-only target fails instead of being replaced.
     fn add_to(&self, rc: &Path, dry_run: bool) -> Result<&'static str> {
-        if !self.stale.is_empty()
-            && edit_text(rc, dry_run, |text| self.replace_stale(text))? == "removed"
-        {
-            return Ok("updated");
+        if !self.stale.is_empty() && rc.exists() {
+            let text =
+                std::fs::read_to_string(rc).with_context(|| format!("read {}", rc.display()))?;
+            if let Some(updated) = self.replace_stale(&text) {
+                if !dry_run {
+                    backup_before_edit(rc)?;
+                    std::fs::write(rc, updated)
+                        .with_context(|| format!("write {}", rc.display()))?;
+                }
+                return Ok("updated");
+            }
         }
         append_once(rc, &self.entry, &self.line, dry_run)
     }
@@ -1207,6 +1215,40 @@ impl PathLine {
         }
         changed.then_some(out)
     }
+}
+
+/// [`backup`] before an edit that rewrites what an earlier install wrote. An existing one-time backup predates that, so
+/// this edit's starting point is kept beside it as `<name>.footnote-backup-<seconds>`.
+#[cfg(any(not(windows), test))]
+fn backup_before_edit(path: &Path) -> Result<()> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if !path
+        .with_file_name(format!("{name}.{SERVER}-backup"))
+        .exists()
+    {
+        return backup(path);
+    }
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .context("read the clock")?
+        .as_secs();
+    let versioned = path.with_file_name(format!("{name}.{SERVER}-backup-{seconds}"));
+    std::fs::copy(path, &versioned).with_context(|| format!("write {}", versioned.display()))?;
+    Ok(())
+}
+
+/// Refuse `install --add-to-path` before any other installer writes, when this binary's folder cannot be put on `PATH`,
+/// so a combined install does not stop after the agent configs.
+#[cfg(not(windows))]
+pub fn check_add_to_path() -> Result<()> {
+    let exe = std::env::current_exe().context("locate this executable")?;
+    let dir = exe
+        .parent()
+        .context("locate parent folder of this executable")?;
+    PathLine::new(dir).map(drop)
 }
 
 /// `footnote install --remove-rtk`: disconnect RTK hooks and MCP entries across detected agents (#351).
@@ -2233,6 +2275,7 @@ mod path_quoting_tests {
     }
 
     /// Plain paths stay bare and paths with a space are double-quoted, on both rules: what install wrote before #293.
+    /// Only Windows warns about Grok's PowerShell.
     #[test]
     fn hook_words_keep_plain_and_spaced_paths() {
         let mut warnings = Vec::new();
@@ -2242,31 +2285,35 @@ mod path_quoting_tests {
             "C:/Users/JOHNSM~1/a+b@c/footnote.exe",
             "/home/zoé/.local/bin/footnote",
         ] {
-            assert_eq!(posix_word(p, &mut warnings), p);
+            assert_eq!(posix_word(p), p);
             assert_eq!(windows_word(p.to_string(), &mut warnings), p);
         }
         assert!(warnings.is_empty(), "{warnings:?}");
         let spaced = "C:/Users/John Smith/AppData/Local/Programs/footnote/footnote.exe";
-        assert_eq!(posix_word(spaced, &mut warnings), format!("\"{spaced}\""));
+        assert_eq!(posix_word(spaced), format!("\"{spaced}\""));
         assert_eq!(
             windows_word(spaced.to_string(), &mut warnings),
             format!("\"{spaced}\"")
         );
-        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_eq!(
+            warnings,
+            [format!(
+                "{spaced} contains a space: the hook command is quoted for bash; Grok runs hooks under PowerShell, so set GROK_SHELL=bash for it"
+            )]
+        );
     }
 
     /// sh reads separators literally inside double quotes, but still expands `$` and `` ` `` and reads `"` and `\`
     /// there: those paths get single quotes.
     #[test]
     fn posix_word_double_quotes_separators_and_single_quotes_live_characters() {
-        let mut warnings = Vec::new();
         for p in [
             "/opt/a;id;/footnote",
             "/opt/O'Brien/footnote",
             "/opt/a&id|b/footnote",
             "/opt/a (x86) #1/footnote",
         ] {
-            assert_eq!(posix_word(p, &mut warnings), format!("\"{p}\""));
+            assert_eq!(posix_word(p), format!("\"{p}\""));
         }
         for (p, word) in [
             ("/opt/a$(id)/footnote", "'/opt/a$(id)/footnote'"),
@@ -2275,7 +2322,7 @@ mod path_quoting_tests {
             ("/opt/a\\b/footnote", "'/opt/a\\b/footnote'"),
             ("/opt/O'Brien $x/footnote", "'/opt/O'\\''Brien $x/footnote'"),
         ] {
-            assert_eq!(posix_word(p, &mut warnings), word);
+            assert_eq!(posix_word(p), word);
         }
     }
 
@@ -2315,6 +2362,20 @@ mod path_quoting_tests {
             .unwrap(),
             "\n[mcp_servers.footnote]\ncommand = \"C:/Users/x/footnote.exe\"\nargs = [\"--db\", \"C:/Users/x/c.db\", \"mcp\"]\n"
         );
+        // The exact escapes: a TOML basic string has no JSON-only escape such as `\/`.
+        let quote = codex_block(header, Path::new("/opt/a\"b/footnote"), Path::new("/d")).unwrap();
+        assert!(
+            quote.contains("\ncommand = \"/opt/a\\\"b/footnote\"\n"),
+            "{quote}"
+        );
+        if cfg!(not(windows)) {
+            let slash =
+                codex_block(header, Path::new("/opt/a\\b/footnote"), Path::new("/d")).unwrap();
+            assert!(
+                slash.contains("\ncommand = \"/opt/a\\\\b/footnote\"\n"),
+                "{slash}"
+            );
+        }
         for p in nasty() {
             let block = codex_block(header, Path::new(p), Path::new(p)).unwrap();
             // Read back the way audit_prefix reads Codex's TOML strings: JSON string syntax.
@@ -2407,7 +2468,80 @@ mod path_quoting_tests {
         assert_eq!(std::fs::read_to_string(&rc).unwrap(), path_line.line);
     }
 
-    /// Every writer refuses a control character; Windows hook commands keep their earlier rule (a follow-up).
+    /// The `/` form of a folder holding `\` is also a real folder: when a footnote is installed there, its line stays.
+    #[cfg(unix)]
+    #[test]
+    fn path_line_keeps_the_line_of_a_footnote_in_the_slashed_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let real = t.path().join("a/b/bin");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("footnote"), "").unwrap();
+        let path_line = PathLine::new(&t.path().join("a\\b/bin")).unwrap();
+        let theirs = format!("export PATH=\"{}:$PATH\" # footnote\n", real.display());
+        let rc = t.path().join(".profile");
+        std::fs::write(&rc, &theirs).unwrap();
+        assert_eq!(path_line.add_to(&rc, false).unwrap(), "registered");
+        assert_eq!(
+            std::fs::read_to_string(&rc).unwrap(),
+            format!("{theirs}{}", path_line.line)
+        );
+    }
+
+    /// A profile kept as a symlink (stow, chezmoi, home-manager) stays a link: its target is migrated in place and keeps
+    /// its mode. The starting point of the edit is backed up beside the link, next to the older one-time backup.
+    #[cfg(unix)]
+    #[test]
+    fn path_line_migrates_a_symlinked_profile_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let (dotfiles, home) = (t.path().join("dotfiles"), t.path().join("home"));
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let target = dotfiles.join("bashrc");
+        let old = "alias ll='ls -l'\nexport PATH=\"/opt/$(id)/bin:$PATH\" # footnote\n";
+        std::fs::write(&target, old).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = home.join(".bashrc");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        std::fs::write(home.join(".bashrc.footnote-backup"), "first install\n").unwrap();
+
+        let path_line = PathLine::new(Path::new("/opt/$(id)/bin")).unwrap();
+        assert_eq!(path_line.add_to(&link, false).unwrap(), "updated");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            format!("alias ll='ls -l'\n{}", path_line.line)
+        );
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(
+            std::fs::read_to_string(home.join(".bashrc.footnote-backup")).unwrap(),
+            "first install\n"
+        );
+        let versioned: Vec<String> = std::fs::read_dir(&home)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".bashrc.footnote-backup-"))
+            .collect();
+        assert_eq!(versioned.len(), 1, "{versioned:?}");
+        assert_eq!(
+            std::fs::read_to_string(home.join(&versioned[0])).unwrap(),
+            old
+        );
+        assert!(
+            !dotfiles.join("bashrc.footnote-backup").exists(),
+            "no backup in the dotfiles repository"
+        );
+    }
+
+    /// Every writer refuses a control character, a line break or a Unicode noncharacter; Windows hook commands keep
+    /// their earlier rule (a follow-up).
     #[test]
     fn every_writer_refuses_a_control_character() {
         let ok = Path::new("/opt/footnote");
@@ -2415,6 +2549,11 @@ mod path_quoting_tests {
             "/opt/a\nb/footnote",
             "/opt/a\rb/footnote",
             "/opt/a\0b/footnote",
+            "/opt/a\u{2028}b/footnote",
+            "/opt/a\u{FFFE}b/footnote",
+            "/opt/a\u{FFFF}b/footnote",
+            "/opt/a\u{FDD0}b/footnote",
+            "/opt/a\u{10FFFF}b/footnote",
         ] {
             let bad = Path::new(bad);
             assert!(
@@ -2445,6 +2584,21 @@ mod path_quoting_tests {
             "        cwd: \"/home/u\"\n",
         ] {
             assert!(plain.contains(line), "{plain}");
+        }
+        // The exact escapes, valid in a YAML double-quoted scalar.
+        let quote = Path::new("/opt/a\"b/footnote");
+        let block = super::dsh_block(quote, quote, quote, quote).unwrap();
+        assert!(
+            block.contains("        command: \"/opt/a\\\"b/footnote\"\n"),
+            "{block}"
+        );
+        if cfg!(not(windows)) {
+            let slash = Path::new("/opt/a\\b/footnote");
+            let block = super::dsh_block(slash, slash, slash, slash).unwrap();
+            assert!(
+                block.contains("        cwd: \"/opt/a\\\\b/footnote\"\n"),
+                "{block}"
+            );
         }
         for p in nasty() {
             let path = Path::new(p);
