@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from backlog_rank import build_html_report, compute_scores, parse_dependencies, pick_wave
+from backlog_rank import build_html_report, compute_scores, normalize_issue, parse_dependencies, pick_wave
 
 
 def make_issue(
@@ -17,7 +17,7 @@ def make_issue(
     return {
         "number": number,
         "title": title,
-        "url": f"https://github.com/example/repo/issues/{number}",
+        "url": f"https://gitlab.com/example/repo/-/issues/{number}",
         "labels": [{"name": lbl} for lbl in labels],
         "body": body,
     }
@@ -129,6 +129,17 @@ class BacklogRankTests(unittest.TestCase):
             self.assertIn("Ship matrix", text)
             self.assertIn('"number": 31', text)
             self.assertNotIn("https://cdn", text)
+
+
+class NormalizeIssueTests(unittest.TestCase):
+    def test_gitlab_issue_becomes_story(self) -> None:
+        row = {"iid": 12, "title": "T", "labels": ["val:4", "spd:5"], "description": "Depends on: #3",
+               "web_url": "https://gitlab.com/g/p/-/issues/12"}
+        scored, _ = compute_scores([normalize_issue(row)])
+        self.assertEqual(scored[0].number, 12)
+        self.assertEqual(scored[0].deps, [3])
+        self.assertEqual(scored[0].url, row["web_url"])
+        self.assertEqual(scored[0].status, "runnable")
 
 
 if __name__ == "__main__":
