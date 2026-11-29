@@ -27,7 +27,7 @@ A visitor reaches the GitLab repository from the landing page and connects one a
 
 ## 6. Non-goals
 - Not a cloud service, not a hosted vector database, not a chat UI.
-- No accounts, no telemetry, and no hidden outbound network calls. The one automatic request is the Launcher's update check to GitLab's releases (nothing about you is sent); `launcher.update_check` turns it off.
+- No accounts, no telemetry, and no hidden outbound network calls. Two calls happen without a command: the Launcher's update check to GitLab's releases (nothing about you is sent; `launcher.update_check` turns it off), and the weekly memory cleaning, which goes only to the user's own agent model through its own CLI (`memory.clean_days 0` turns it off). Every other call follows a command or a per-project consent; `README.md` and `docs/wiki/Privacy-and-data.md` list them all.
 - No claim without a receipt: every number carries its dataset, split, conditions, and source reference in `BENCHMARKS.md`.
 
 ## 7. Accessibility floor

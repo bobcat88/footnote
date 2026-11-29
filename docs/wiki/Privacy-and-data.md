@@ -57,8 +57,9 @@ text in every case.
 
 ## Network calls and how to turn them off
 
-Apart from the Launcher's automatic update check (on by default, one switch to turn it off), a call happens only when you run its command, when you agreed to it for a
-project, or during a search that finds no good cached match (fetch on miss).
+Apart from the Launcher's automatic update check and the weekly memory cleaning (each on by default, each with one
+setting to turn it off), a call happens only when you run its command, when you agreed to it for a project, or during a
+search that finds no good cached match (fetch on miss).
 
 | Call | When | Goes to | How to avoid |
 |---|---|---|---|
