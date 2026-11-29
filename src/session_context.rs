@@ -564,21 +564,28 @@ pub(crate) fn lock_file_shared_if_exists(lock_path: &Path) -> Option<FileLock> {
     Some(FileLock { file })
 }
 
-/// Atomically persist a temporary file onto `path`, retrying transient Windows sharing denials.
+/// Atomically persist a temporary file onto `path`, retrying transient Windows sharing denials
+/// with a doubling backoff (5 ms up to 100 ms per sleep, about 1 s in total).
 #[cfg(windows)]
 pub(crate) fn persist_temp(mut temp: tempfile::NamedTempFile, path: &Path) -> Result<()> {
-    for delay_ms in [5u64, 10, 15, 20] {
+    const BUDGET: Duration = Duration::from_secs(1);
+    let mut delay = Duration::from_millis(5);
+    let mut waited = Duration::ZERO;
+    loop {
         match temp.persist(path) {
             Ok(_) => return Ok(()),
-            Err(err) if err.error.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(err)
+                if err.error.kind() == std::io::ErrorKind::PermissionDenied && waited < BUDGET =>
+            {
                 temp = err.file;
-                std::thread::sleep(Duration::from_millis(delay_ms));
+                let pause = delay.min(BUDGET - waited);
+                std::thread::sleep(pause);
+                waited += pause;
+                delay = (delay * 2).min(Duration::from_millis(100));
             }
             Err(err) => return Err(err.into()),
         }
     }
-    temp.persist(path)?;
-    Ok(())
 }
 
 /// Atomically persist a temporary file onto `path`.
@@ -1491,5 +1498,32 @@ mod tests {
             !held_lock_path.exists(),
             "released stale lock should be pruned"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn persist_temp_outlasts_a_destination_held_open_for_200_ms() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("state.json");
+        fs::write(&dest, "old").unwrap();
+        // Without FILE_SHARE_DELETE, replacing the destination fails with access denied.
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 2)
+            .open(&dest)
+            .unwrap();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            held_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            drop(held);
+        });
+        held_rx.recv().unwrap();
+        let mut temp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        std::io::Write::write_all(&mut temp, b"new").unwrap();
+        persist_temp(temp, &dest).unwrap();
+        holder.join().unwrap();
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "new");
     }
 }
