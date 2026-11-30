@@ -1691,7 +1691,7 @@ fn scan_missed_file(
                             let name = item["name"].as_str().unwrap_or("");
                             if !matches!(
                                 name.to_ascii_lowercase().as_str(),
-                                "bash" | "shell" | "run_command" | "terminal"
+                                "bash" | "powershell" | "shell" | "run_command" | "terminal"
                             ) {
                                 continue;
                             }
