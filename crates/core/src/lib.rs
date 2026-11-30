@@ -4,7 +4,6 @@
 
 //! Footnote's shared foundations: state folder, keys, audit log, metrics, safe file access (ADR 0001).
 use anyhow::{Result, bail};
-use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::{fs, path::Path};
@@ -157,6 +156,41 @@ pub fn hex_lower(bytes: &[u8]) -> String {
 #[must_use]
 pub fn hash(data: &[u8]) -> String {
     hex_lower(&Sha256::digest(data))
+}
+
+/// Streaming SHA-256 over `ring` (BoringSSL assembly, hardware accelerated): the one hasher the workspace uses.
+#[derive(Clone)]
+pub struct Sha256(ring::digest::Context);
+
+impl Sha256 {
+    #[must_use]
+    pub fn new() -> Self {
+        Self(ring::digest::Context::new(&ring::digest::SHA256))
+    }
+
+    pub fn update(&mut self, data: impl AsRef<[u8]>) {
+        self.0.update(data.as_ref());
+    }
+
+    #[must_use]
+    pub fn finalize(self) -> [u8; 32] {
+        let mut out = [0_u8; 32];
+        out.copy_from_slice(self.0.finish().as_ref());
+        out
+    }
+
+    #[must_use]
+    pub fn digest(data: impl AsRef<[u8]>) -> [u8; 32] {
+        let mut hasher = Self::new();
+        hasher.update(data);
+        hasher.finalize()
+    }
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 /// Build a child process with a scrubbed environment.
 ///
@@ -315,6 +349,55 @@ pub fn bounded_read(p: &Path) -> Result<Vec<u8>> {
         bail!("source grew beyond bound");
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod sha256_tests {
+    use super::*;
+
+    const EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    const BLOCK_448: &str = "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1";
+    const BLOCK_896: &str = "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1";
+    const MILLION_A: &str = "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0";
+
+    /// FIPS 180-4 / NIST CSRC SHA-256 examples: one block, two blocks, empty, and one million `a`.
+    #[test]
+    fn fips_180_4_vectors() {
+        assert_eq!(hash(b""), EMPTY);
+        assert_eq!(hash(b"abc"), ABC);
+        assert_eq!(
+            hash(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            BLOCK_448
+        );
+        assert_eq!(
+            hash(
+                b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+            ),
+            BLOCK_896
+        );
+        assert_eq!(hash(&vec![b'a'; 1_000_000]), MILLION_A);
+    }
+
+    #[test]
+    fn streaming_matches_one_shot_for_every_chunking() {
+        let million = vec![b'a'; 1_000_000];
+        for chunk in [1, 63, 64, 65, 997, 65_536] {
+            let mut h = Sha256::new();
+            for part in million.chunks(chunk) {
+                h.update(part);
+            }
+            assert_eq!(hex_lower(&h.finalize()), MILLION_A, "chunk {chunk}");
+        }
+        let mut h = Sha256::new();
+        h.update(b"a");
+        h.update(b"b");
+        h.update(b"c");
+        let streamed: [u8; 32] = h.finalize();
+        let one_shot: [u8; 32] = Sha256::digest(b"abc");
+        assert_eq!(streamed, one_shot);
+        assert_eq!(hex_lower(&one_shot), ABC);
+    }
 }
 
 #[cfg(test)]

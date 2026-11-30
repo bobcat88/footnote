@@ -8,7 +8,6 @@
 use crate::hash;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::{
@@ -62,28 +61,10 @@ pub fn load_key(path: &Path) -> Result<Vec<u8>> {
     Ok(key)
 }
 
-/// HMAC-SHA256 (RFC 2104), so keyed integrity needs no extra dependency.
+/// HMAC-SHA256 (RFC 2104) over `ring`, which hashes keys longer than the 64-byte block first.
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> String {
-    const BLOCK: usize = 64;
-    let mut k = if key.len() > BLOCK {
-        Sha256::digest(key).to_vec()
-    } else {
-        key.to_vec()
-    };
-    k.resize(BLOCK, 0);
-    let mut inner = vec![0x36_u8; BLOCK];
-    let mut outer = vec![0x5c_u8; BLOCK];
-    for (i, byte) in k.iter().enumerate() {
-        inner[i] ^= byte;
-        outer[i] ^= byte;
-    }
-    let mut first = Sha256::new();
-    first.update(&inner);
-    first.update(data);
-    let mut second = Sha256::new();
-    second.update(&outer);
-    second.update(first.finalize());
-    crate::hex_lower(&second.finalize())
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    crate::hex_lower(ring::hmac::sign(&key, data).as_ref())
 }
 
 /// Compact JSON encoding. Maps are key-sorted by default in `serde_json`.
@@ -565,6 +546,110 @@ mod tests {
         body.as_object_mut().unwrap().remove("mac_version");
         body["mac"] = json!(mac);
         assert!(!verify_entry_mac(&key, MacVersion::Legacy, body));
+    }
+
+    /// RFC 4231 section 4 test cases 1-4, 6 and 7 (case 5 is a truncated tag); cases 6 and 7 use a 131-byte key, so
+    /// the key is hashed first.
+    #[test]
+    fn hmac_sha256_matches_rfc_4231() {
+        let cases: [(Vec<u8>, Vec<u8>, &str); 6] = [
+            (
+                vec![0x0b; 20],
+                b"Hi There".to_vec(),
+                "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+            ),
+            (
+                b"Jefe".to_vec(),
+                b"what do ya want for nothing?".to_vec(),
+                "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+            ),
+            (
+                vec![0xaa; 20],
+                vec![0xdd; 50],
+                "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe",
+            ),
+            (
+                (1..=25).collect(),
+                vec![0xcd; 50],
+                "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b",
+            ),
+            (
+                vec![0xaa; 131],
+                b"Test Using Larger Than Block-Size Key - Hash Key First".to_vec(),
+                "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54",
+            ),
+            (
+                vec![0xaa; 131],
+                b"This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.".to_vec(),
+                "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2",
+            ),
+        ];
+        for (i, (key, data, expected)) in cases.iter().enumerate() {
+            assert_eq!(hmac_sha256(key, data), *expected, "case {i}");
+        }
+        // Case 5: the RFC only publishes the first 128 bits.
+        let truncated = hmac_sha256(&[0x0c; 20], b"Test With Truncation");
+        assert_eq!(&truncated[..32], "a3b6167473100ee06e0c796c2955552b");
+    }
+
+    /// Keys just under, at and just over the 64-byte block size take different paths in a hand-rolled HMAC.
+    #[test]
+    fn hmac_sha256_block_size_boundary_keys() {
+        for (len, expected) in [
+            (
+                63,
+                "171c259ec4b523e14ae60dbe1998ede82435a5c0797b99fb432194be784ae567",
+            ),
+            (
+                64,
+                "0311bd4b10365a43f7a6173c410c6652e7fd5c78c73f0ee5999803b665889953",
+            ),
+            (
+                65,
+                "64856a62ee8b2653143c2de156faf481fad82106b7e02c1d22fd1a77f4bcb076",
+            ),
+        ] {
+            assert_eq!(
+                hmac_sha256(&vec![0x07; len], b"boundary"),
+                expected,
+                "{len}"
+            );
+        }
+        // The empty key is legal for HMAC and must not panic.
+        assert_eq!(hmac_sha256(b"", b"").len(), 64);
+    }
+
+    /// Golden values computed with Python `hmac`/`hashlib`, for the exact bytes `append` MACs and chains.
+    #[test]
+    fn audit_chain_entry_golden_values() {
+        let key = [0x42; 32];
+        let mut body = json!({
+            "mac_version": 2, "seq": 1, "prev": GENESIS, "ts_ms": 100,
+            "session": "session", "tool": "tool", "args_sha256": hash(b"args"),
+            "ok": true, "result_sha256": hash(b"result"), "elapsed_ms": 7,
+        });
+        let mac = full_entry_mac(&key, &mut body);
+        assert_eq!(
+            mac,
+            "0a3d11da663dc54f8b7c970c5d0fa4eccc490fa1015cc9a83103d51733d7fe7e"
+        );
+        body["mac"] = json!(mac);
+        body.sort_all_objects();
+        assert_eq!(
+            hash(format!("{GENESIS}|{}", canonical(&body)).as_bytes()),
+            "91e62eebb81c0b9bf45a803da68da44cd0a540f44b3161597b44e2c1eb6acc7d"
+        );
+
+        let line = legacy_fixture(&key, 1, GENESIS);
+        let legacy: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            legacy["mac"],
+            "a32ebd2d3ad73abfc5665187dff4be32db34b2ab83a70089ef8714e5ae8c701a"
+        );
+        assert_eq!(
+            legacy["hash"],
+            "015fff6f928e86a7496e64eb4db77f7497ca666d4e8053e993f7049ad4d9b9f5"
+        );
     }
 
     fn legacy_fixture(key: &[u8], seq: u64, prev: &str) -> String {

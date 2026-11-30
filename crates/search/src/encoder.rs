@@ -91,7 +91,7 @@ pub fn files(runtime: &str) -> &'static [&'static str] {
 
 /// Verify a file's SHA-256 against `expected` using a fixed 64 KiB read buffer and symlink checks (#226).
 pub(crate) fn verify_file_hash(path: &Path, expected: &str, name: &str) -> Result<()> {
-    use sha2::{Digest, Sha256};
+    use footnote_core::Sha256;
     use std::io::Read as _;
 
     footnote_core::no_links(path)?;
@@ -465,6 +465,18 @@ impl Encoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verify_file_hash_streams_a_multi_chunk_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.bin");
+        let data: Vec<u8> = (0..200_000).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let golden = "e24bc62381f1224fbbb74688663f8f9743b9680b193edd666835e97b06e730eb";
+        verify_file_hash(&path, golden, "model.bin").unwrap();
+        let err = verify_file_hash(&path, &golden.replace('e', "f"), "model.bin").unwrap_err();
+        assert!(err.to_string().contains("hash mismatch"), "{err}");
+    }
 
     #[test]
     fn tiny_passage_reuses_loaded_query_session_without_allocating_bulk() {

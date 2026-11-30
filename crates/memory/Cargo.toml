@@ -8,7 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [features]
-encryption = ["footnote-search/encryption", "dep:getrandom", "dep:sha2", "dep:zeroize", "dep:qrcode", "dep:windows-sys"]
+encryption = ["footnote-search/encryption", "dep:getrandom", "dep:zeroize", "dep:qrcode", "dep:windows-sys"]
 
 [dependencies]
 footnote-core.workspace = true
@@ -18,7 +18,6 @@ anyhow.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
 getrandom = { workspace = true, optional = true }
-sha2 = { workspace = true, optional = true }
 zeroize = { version = "1", optional = true }
 qrcode = { version = "0.15.0", default-features = false, features = ["std"], optional = true }
 

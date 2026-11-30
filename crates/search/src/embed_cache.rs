@@ -13,8 +13,8 @@
 //! - Bounded disk footprint via explicit entry + byte caps with deterministic monotonic-sequence LRU
 //!   eviction and atomic WAL transactions safe under concurrent readers and writers.
 use anyhow::{Context, Result, bail};
+use footnote_core::Sha256;
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
-use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -622,6 +622,13 @@ impl EmbedCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// First 8 bytes of SHA-256 of `model\0key\0blob` (Python `hashlib`); stored rows depend on it.
+    #[test]
+    fn entry_checksum_golden_value() {
+        let sum = entry_checksum("model-sha", "content-key", &[1, 2, 3, 4]);
+        assert_eq!(footnote_core::hex_lower(&sum), "eace23e0620a5e2a");
+    }
 
     fn unit_blob(dim: usize, seed: usize) -> Vec<u8> {
         let mut v: Vec<f64> = (0..dim)

@@ -18,9 +18,9 @@
 //! - Partial/truncated excerpts are never recorded as shown and never suppress full
 //!   `footnote_get`.
 use anyhow::Result;
+use footnote_core::Sha256;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
@@ -275,7 +275,7 @@ impl Binding {
         feed(self.project.as_bytes());
         feed(self.cwd.as_os_str().as_encoded_bytes());
         feed(db.as_os_str().as_encoded_bytes());
-        Some(hash.finalize().into())
+        Some(hash.finalize())
     }
 
     /// Deterministic private state stem, JSON filename, and lock filename for process-bound shown-logs.
@@ -423,7 +423,7 @@ impl Delivery {
             return;
         };
         if self.shown.contains_key(&id) || self.shown.len() < MAX_SHOWN_ENTRIES {
-            self.shown.insert(id, Sha256::digest(delivered).into());
+            self.shown.insert(id, Sha256::digest(delivered));
         }
     }
 
@@ -439,7 +439,7 @@ impl Delivery {
         if !self.shown.contains_key(&id) && self.shown.len() >= MAX_SHOWN_ENTRIES {
             return false;
         }
-        let digest: [u8; 32] = Sha256::digest(text).into();
+        let digest: [u8; 32] = Sha256::digest(text);
         if self.shown.get(&id) == Some(&digest) {
             return false;
         }
@@ -483,7 +483,7 @@ impl Delivery {
             && self
                 .shown
                 .get(&id)
-                .is_some_and(|hash| *hash == <[u8; 32]>::from(Sha256::digest(text)))
+                .is_some_and(|hash| *hash == Sha256::digest(text))
         {
             *hit = json!({"id": id, "already_shown": true});
             return true;
@@ -1025,7 +1025,7 @@ mod proc_os {
 #[cfg(all(unix, not(target_os = "linux")))]
 mod proc_os {
     use super::{ProcessIdentity, is_transient_shell_name};
-    use sha2::{Digest, Sha256};
+    use footnote_core::Sha256;
     use std::process::Command;
 
     fn inspect_ps(pid: u32) -> Option<(ProcessIdentity, u32, String)> {
@@ -1048,7 +1048,7 @@ mod proc_os {
         let ppid: u32 = parts[0].parse().ok()?;
         let lstart = parts[1..6].join(" ");
         let comm = parts[6..].join(" ");
-        let digest: [u8; 32] = Sha256::digest(lstart.as_bytes()).into();
+        let digest: [u8; 32] = Sha256::digest(lstart.as_bytes());
         let start_time = u64::from_le_bytes(digest[..8].try_into().ok()?) | 1;
         Some((ProcessIdentity { pid, start_time }, ppid, comm))
     }
@@ -1091,6 +1091,36 @@ pub(crate) fn hook_shell_grandparent(parent: ProcessIdentity) -> Option<ProcessI
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The private state stem is `proc-` plus the first 16 bytes of this key, so its framing is pinned here
+    /// (length-prefixed little-endian fields, hashed in order).
+    #[test]
+    fn binding_key_hashes_length_prefixed_fields() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("memory.db");
+        fs::write(&db, "").unwrap();
+        let cwd = root.path().canonicalize().unwrap();
+        let binding = Binding {
+            kind: BindingKind::SessionFile {
+                session: "sess".into(),
+            },
+            project: "proj".into(),
+            cwd: cwd.clone(),
+        };
+        let mut framed = Vec::new();
+        for field in [
+            &b"file"[..],
+            b"sess",
+            b"proj",
+            cwd.as_os_str().as_encoded_bytes(),
+            db.canonicalize().unwrap().as_os_str().as_encoded_bytes(),
+        ] {
+            framed.extend_from_slice(&(field.len() as u64).to_le_bytes());
+            framed.extend_from_slice(field);
+        }
+        let expected: [u8; 32] = Sha256::digest(&framed);
+        assert_eq!(binding.key(&db), Some(expected));
+    }
 
     #[test]
     fn only_complete_project_memories_match_the_bound_session_and_db() {

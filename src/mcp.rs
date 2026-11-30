@@ -3691,6 +3691,20 @@ fn tool_definitions() -> Value {
 mod tests {
     use super::*;
 
+    /// Golden handshake proofs (Python `hmac`): the token is the HMAC key, `side|server|client` the message.
+    #[test]
+    fn handshake_proofs_are_stable() {
+        let (token, server, client) = ("a".repeat(64), "1".repeat(64), "2".repeat(64));
+        assert_eq!(
+            proof(&token, "c", &server, &client),
+            "0c2512a514d8216df8308682e024973226114240669e6e38268961c62d4fb3f5"
+        );
+        assert_eq!(
+            proof(&token, "s", &server, &client),
+            "37cd021a84273fbe0418e15ac61e53b8ed53ea9ab8c2c1cebadfe302fc7896e8"
+        );
+    }
+
     /// Listed only with `memory.skill_rewrite` on, whose cost the option states; kept small all the same (#445).
     #[cfg(all(feature = "memory", feature = "library"))]
     #[test]
