@@ -1,0 +1,195 @@
+{
+  "meta": {
+    "schema": 1,
+    "binary": "footnote.exe",
+    "version": "footnote 0.14.0",
+    "binary_commit": "bf394c570f6f05ab89e29f2a004a8bffb6e1335b",
+    "corpus_commit": "b48a7b64f31816ad4a5d88db040c01ed81ad11f0",
+    "repo_head": "e64d92c29912945ec0688813b611710e8d52284f",
+    "os": "Windows 11 10.0.28000",
+    "machine": "AMD64",
+    "cpu": "Intel64 Family 6 Model 198 Stepping 2, GenuineIntel",
+    "cpu_count": 24,
+    "python": "3.12.10",
+    "runs": 5,
+    "warmup": 1,
+    "timestamp": "2026-11-30T17:37:58+00:00",
+    "env": {
+      "FOOTNOTE_NO_LIVE_FETCH": "1",
+      "FOOTNOTE_CODE_AUTOSYNC": "0",
+      "FOOTNOTE_CODE_PARSER": "1",
+      "FOOTNOTE_EMBED_DEVICE": "cpu",
+      "FOOTNOTE_HOOK_OFF": "1"
+    }
+  },
+  "ops": {
+    "code-index": {
+      "runs": [
+        0.90247,
+        0.913476,
+        0.93183,
+        0.913956,
+        0.945564
+      ],
+      "median": 0.913956,
+      "p95": 0.945564,
+      "min": 0.90247,
+      "max": 0.945564,
+      "cold": true,
+      "command": [
+        "footnote",
+        "code-index",
+        "<sandbox>\\corpus"
+      ]
+    },
+    "code-impact": {
+      "runs": [
+        0.022774,
+        0.022568,
+        0.021652,
+        0.023617,
+        0.021933
+      ],
+      "median": 0.022568,
+      "p95": 0.023617,
+      "min": 0.021652,
+      "max": 0.023617,
+      "cold": false,
+      "command": [
+        "footnote",
+        "code-impact",
+        "search",
+        "--root",
+        "<sandbox>\\corpus"
+      ]
+    },
+    "pack": {
+      "runs": [
+        0.018953,
+        0.018901,
+        0.018974,
+        0.018503,
+        0.018495
+      ],
+      "median": 0.018901,
+      "p95": 0.018974,
+      "min": 0.018495,
+      "max": 0.018974,
+      "cold": false,
+      "command": [
+        "footnote",
+        "pack",
+        "--task",
+        "speed up the search path",
+        "--root",
+        "<sandbox>\\corpus",
+        "--files",
+        "src/find.rs"
+      ]
+    },
+    "find": {
+      "runs": [
+        0.018757,
+        0.017484,
+        0.017677,
+        0.018095,
+        0.017485
+      ],
+      "median": 0.017677,
+      "p95": 0.018757,
+      "min": 0.017484,
+      "max": 0.018757,
+      "cold": false,
+      "command": [
+        "footnote",
+        "find",
+        "daemon"
+      ]
+    },
+    "library-index": {
+      "runs": [
+        0.194937,
+        0.201123,
+        0.19351,
+        0.386555,
+        0.208532
+      ],
+      "median": 0.201123,
+      "p95": 0.386555,
+      "min": 0.19351,
+      "max": 0.386555,
+      "cold": true,
+      "command": [
+        "footnote",
+        "index",
+        "<sandbox>\\corpus\\docs",
+        "--no-embed"
+      ]
+    },
+    "docs-add": {
+      "runs": [
+        0.200199,
+        0.194206,
+        0.208513,
+        0.201797,
+        0.198055
+      ],
+      "median": 0.200199,
+      "p95": 0.208513,
+      "min": 0.194206,
+      "max": 0.208513,
+      "cold": true,
+      "command": [
+        "footnote",
+        "docs",
+        "add",
+        "--from",
+        "<sandbox>\\corpus\\docs",
+        "--site",
+        "bench",
+        "--no-embed"
+      ]
+    },
+    "docs-auto": {
+      "runs": [
+        0.019042,
+        0.017751,
+        0.017813,
+        0.020069,
+        0.01928
+      ],
+      "median": 0.019042,
+      "p95": 0.020069,
+      "min": 0.017751,
+      "max": 0.020069,
+      "cold": false,
+      "command": [
+        "footnote",
+        "docs",
+        "auto",
+        "<sandbox>\\corpus"
+      ]
+    },
+    "memory-recall": {
+      "runs": [
+        0.015612,
+        0.015493,
+        0.015231,
+        0.016378,
+        0.015454
+      ],
+      "median": 0.015493,
+      "p95": 0.016378,
+      "min": 0.015231,
+      "max": 0.016378,
+      "cold": false,
+      "command": [
+        "footnote",
+        "--db",
+        "<state>\\memory.db",
+        "memory-recall",
+        "why do we use sqlite"
+      ]
+    }
+  }
+}
