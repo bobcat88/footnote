@@ -5,6 +5,7 @@
 
 /// Link texts dropped with their link: page chrome, not content.
 const CHROME_LINKS: [&str; 2] = ["Run code", "§"];
+const COPY_PATH: &str = " Copy item path";
 const MAX_LINK_NESTING: usize = 32;
 
 pub fn search_markdown(md: &str) -> String {
@@ -18,9 +19,14 @@ pub fn search_markdown(md: &str) -> String {
         } else if fence {
             out.push_str(line);
         } else {
-            let chars: Vec<_> = line.chars().collect();
-            let l = strip_links(&chars, MAX_LINK_NESTING);
-            out.push_str(l.replace(" Copy item path", "").trim_end());
+            // no `[` means no link: skip the char buffer and the copies on the common line
+            if line.contains('[') || line.contains(COPY_PATH) {
+                let chars: Vec<_> = line.chars().collect();
+                let l = strip_links(&chars, MAX_LINK_NESTING);
+                out.push_str(l.replace(COPY_PATH, "").trim_end());
+            } else {
+                out.push_str(line.trim_end());
+            }
         }
         out.push('\n');
     }
@@ -113,6 +119,21 @@ fn link_at(b: &[char], open: usize) -> Option<(&[char], usize)> {
 #[cfg(test)]
 mod tests {
     use super::{MAX_LINK_NESTING, search_markdown};
+
+    #[test]
+    fn plain_lines_pass_through_trimmed() {
+        assert_eq!(search_markdown(""), "");
+        assert_eq!(search_markdown("\n"), "\n");
+        assert_eq!(
+            search_markdown("  café 中文  \n!bang (x) `a`\n"),
+            "  café 中文\n!bang (x) `a`\n"
+        );
+        assert_eq!(
+            search_markdown("x Copy item path\nCopy item path\nA Copy item path B [t](u)"),
+            "x\nCopy item path\nA B t\n"
+        );
+        assert_eq!(search_markdown("a `[b](c)` d"), "a `[b](c)` d\n");
+    }
 
     #[test]
     fn deeply_nested_links_keep_the_remaining_label() {

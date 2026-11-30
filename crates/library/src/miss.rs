@@ -89,7 +89,7 @@ pub fn parse(bytes: &[u8]) -> Option<Vec<Object>> {
                 let priority: i64 = c[3].parse().ok()?;
                 let uri = c[4]
                     .strip_suffix('$')
-                    .map_or(c[4].to_string(), |u| format!("{u}{}", &c[1]));
+                    .map_or_else(|| c[4].to_string(), |u| format!("{u}{}", &c[1]));
                 (priority >= 0 && !uri.is_empty()).then(|| Object {
                     name: c[1].to_string(),
                     priority,
@@ -113,6 +113,21 @@ pub fn pages<'a>(uris: impl IntoIterator<Item = &'a str>, base: &Url) -> Vec<Url
         .collect()
 }
 
+/// How many of `want` are a whole alphanumeric part of `name`; a stack bitmask when `want` fits, no allocation per object.
+fn count_hits(name: &str, want: &[String]) -> usize {
+    if want.len() > u64::BITS as usize {
+        let parts: HashSet<&str> = name.split(|c: char| !c.is_alphanumeric()).collect();
+        return want.iter().filter(|t| parts.contains(t.as_str())).count();
+    }
+    let mut seen = 0u64;
+    for part in name.split(|c: char| !c.is_alphanumeric()) {
+        if let Some(k) = want.iter().position(|t| t == part) {
+            seen |= 1 << k;
+        }
+    }
+    seen.count_ones() as usize
+}
+
 /// Pages of the objects the query names, best first, at most `cap`. A query word equal to an object's full name
 /// (`requests.Session.mount`) ranks first, one that is the tail of a name (`Session.mount`) next, then objects whose name parts
 /// hold at least half of the query's terms, by how many.
@@ -126,19 +141,20 @@ pub fn resolve(objects: &[Object], query: &str, base: &Url, cap: usize) -> Vec<U
         .filter(|w| !w.is_empty())
         .collect();
     let want = terms(query);
+    let dotted: Vec<String> = words
+        .iter()
+        .filter(|w| w.contains('.'))
+        .map(|w| format!(".{w}"))
+        .collect();
     let mut scored: Vec<(usize, i64, usize)> = Vec::new(); // (score, priority, index)
     for (i, o) in objects.iter().enumerate() {
         let name = o.name.to_lowercase();
         let score = if words.contains(&name) {
             10_000
-        } else if words
-            .iter()
-            .any(|w| w.contains('.') && name.ends_with(&format!(".{w}")))
-        {
+        } else if dotted.iter().any(|d| name.ends_with(d.as_str())) {
             5_000
         } else {
-            let parts: HashSet<&str> = name.split(|c: char| !c.is_alphanumeric()).collect();
-            let hit = want.iter().filter(|t| parts.contains(t.as_str())).count();
+            let hit = count_hits(&name, &want);
             if hit == 0 || hit * 2 < want.len() {
                 0
             } else {
@@ -221,6 +237,41 @@ mod tests {
             !is_weak("how to the", []),
             "no topic terms, nothing to judge"
         );
+    }
+
+    #[test]
+    fn resolve_edge_cases_are_pinned() {
+        let o = |n: &str, u: &str| Object {
+            name: n.into(),
+            priority: 1,
+            uri: u.into(),
+        };
+        let objs = [
+            o("Pkg.Mod.Fn", "a/#1"),
+            o("pkg.other_thing", "b/#2"),
+            o("caf{e9}.cr{e8}me", "c/#3"),
+            o("pkg.mod", "d/#4"),
+        ];
+        let base = Url::parse("https://d.dev/").unwrap();
+        let got = |q: &str| {
+            resolve(&objs, q, &base, 9)
+                .iter()
+                .map(Url::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(got("MOD.fn"), ["https://d.dev/a/", "https://d.dev/d/"]);
+        assert_eq!(
+            got("pkg.mod"),
+            ["https://d.dev/d/", "https://d.dev/a/", "https://d.dev/b/"]
+        );
+        assert_eq!(
+            got("pkg mod fn"),
+            ["https://d.dev/a/", "https://d.dev/d/", "https://d.dev/b/"]
+        );
+        assert_eq!(got("other_thing pkg"), ["https://d.dev/b/"]);
+        assert_eq!(got("caf{e9} cr{e8}me"), ["https://d.dev/c/"]);
+        assert!(got("").is_empty());
+        assert!(got("zz").is_empty());
     }
 
     #[test]
