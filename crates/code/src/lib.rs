@@ -120,7 +120,11 @@ fn unique_temp_path(db: &Path, ext: &str) -> Result<PathBuf> {
     })
 }
 
-fn validate_scip_doc(root: &Path, raw: &str) -> Option<(String, String)> {
+fn validate_scip_doc(
+    root: &Path,
+    canon_root: Option<&Path>,
+    raw: &str,
+) -> Option<(String, String)> {
     let norm = normalize_rel_path(raw).ok()?;
     let mut cur = root.to_path_buf();
     let mut exists = true;
@@ -148,9 +152,8 @@ fn validate_scip_doc(root: &Path, raw: &str) -> Option<(String, String)> {
     if !meta.is_file() {
         return None;
     }
-    let canon_root = std::fs::canonicalize(root).ok()?;
     let canon_file = std::fs::canonicalize(&cur).ok()?;
-    if !canon_file.starts_with(&canon_root) {
+    if !canon_file.starts_with(canon_root?) {
         return None;
     }
     // Bounded like every other hash of `files.sha256`: a path from the index may name a huge file (`""`: unknown).
@@ -759,7 +762,7 @@ pub(crate) fn build_locked(root: &Path, db: &Path, mode: Build) -> Result<Value>
                     vec![],
                 ))
             }
-            None => precise(root, &scip_file),
+            None => precise(root, &snap.all, &scip_file),
         }
     };
     let ig = ts::load_footnote_ignore(root);
@@ -902,6 +905,11 @@ pub(crate) fn build_locked(root: &Path, db: &Path, mode: Build) -> Result<Value>
 /// Where compiler indexers run: the root when it has a marker file, plus every top-level Rust project in a subfolder (a Tauri
 /// app's `src-tauri`, `crates/<name>`), so a project whose Rust is not at the top still gets a compiler graph (#218).
 pub(crate) fn roots(root: &Path) -> Vec<String> {
+    roots_in(root, &ts::candidates(root))
+}
+
+/// `roots` over a file list the caller already took (`ts::candidates(root)`), so a build walks the repository once.
+pub(crate) fn roots_in(root: &Path, files: &[String]) -> Vec<String> {
     const VENDORED: &[&str] = &[
         "vendor",
         "third_party",
@@ -909,8 +917,8 @@ pub(crate) fn roots(root: &Path) -> Vec<String> {
         "node_modules",
         "target",
     ];
-    let mut cargo: Vec<String> = ts::candidates(root)
-        .into_iter()
+    let mut cargo: Vec<String> = files
+        .iter()
         .filter_map(|p| {
             Some(
                 p.strip_suffix("Cargo.toml")?
@@ -942,10 +950,14 @@ pub(crate) fn roots(root: &Path) -> Vec<String> {
 }
 
 /// The precise pass over every root: each indexer's documents, paths made relative to `root`. Fails only when no root worked.
-fn precise(root: &Path, scip_file: &Path) -> Result<(String, Vec<scip::Document>, Vec<Value>)> {
+fn precise(
+    root: &Path,
+    files: &[String],
+    scip_file: &Path,
+) -> Result<(String, Vec<scip::Document>, Vec<Value>)> {
     let (mut names, mut docs, mut report, mut first_err) =
         (Vec::new(), Vec::new(), Vec::new(), None);
-    let all = roots(root);
+    let all = roots_in(root, files);
     if all.is_empty() {
         indexer(root, scip_file)?; // no marker anywhere: its message says which files Footnote looks for
     }
@@ -1124,11 +1136,14 @@ fn write_known(
     let mut names: HashMap<&str, (&str, &str)> = HashMap::new();
     let mut seen_paths: HashSet<String> = HashSet::new();
     let mut valid_docs: Vec<(bool, &scip::Document, String, String)> = Vec::new();
+    let canon_root = std::fs::canonicalize(root).ok();
     for (di, d) in docs.iter().enumerate() {
         let known = normalize_rel_path(&d.path)
             .ok()
             .and_then(|rel| known.get(&rel).map(|sha| (rel, sha.clone())));
-        let Some((rel, sha)) = known.or_else(|| validate_scip_doc(root, &d.path)) else {
+        let Some((rel, sha)) =
+            known.or_else(|| validate_scip_doc(root, canon_root.as_deref(), &d.path))
+        else {
             continue;
         };
         if !seen_paths.insert(rel.clone()) {
@@ -3996,6 +4011,48 @@ diff --git a/src/foo.rs b/src/foo.rs
             .filter_map(|b| b["name"].as_str())
             .collect();
         assert_eq!(after_names, vec!["src"], "{after_names:?}");
+    }
+
+    #[test]
+    fn roots_over_a_taken_listing_equal_roots_that_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        for p in [
+            "crates/a/Cargo.toml",
+            "crates/a/src/lib.rs",
+            "skills/s/Cargo.toml",
+            ".hidden/Cargo.toml",
+            "vendor/v/Cargo.toml",
+            "node_modules/n/Cargo.toml",
+            "app/Cargo.toml",
+        ] {
+            let f = repo.join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, "").unwrap();
+        }
+        std::fs::write(
+            repo.join(ts::IGNORE_FILE),
+            "skills/
+",
+        )
+        .unwrap();
+        let listed = ts::candidates(repo);
+        assert!(
+            !listed.iter().any(|p| p.starts_with("skills/")),
+            "{listed:?}"
+        );
+        let walked = roots(repo);
+        assert_eq!(roots_in(repo, &listed), walked);
+        for want in ["app", "crates/a"] {
+            assert!(walked.iter().any(|r| r == want), "{walked:?}");
+        }
+        assert!(
+            !walked.iter().any(|r| r.starts_with("skills")
+                || r.starts_with(".hidden")
+                || r.starts_with("vendor")
+                || r.starts_with("node_modules")),
+            "{walked:?}"
+        );
     }
 
     #[test]
