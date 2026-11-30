@@ -18,6 +18,8 @@ use walkdir::WalkDir;
 
 const MAX_READ_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_PROBE_LINE: usize = 4 * 1024 * 1024;
+/// Most MCP servers probed at once; each probe may wait out the whole timeout.
+const PROBE_WORKERS: usize = 4;
 const PROBE_INIT: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"footnote-audit-prefix","version":"0.1"}}}"#;
 const PROBE_NOTIFY: &str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
 const PROBE_LIST: &str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
@@ -482,12 +484,72 @@ fn probe_command(entry: &McpEntry, root: &Path, home: &Path) -> Result<Command, 
     Ok(cmd)
 }
 
+/// Ends the probe and what it started. On Windows a `.cmd` shim starts the real server as a child, and a plain kill ends only
+/// the shim. `taskkill` costs a process, so it runs only for a shim that is still alive; a server that left on stdin EOF took
+/// its children with it.
+fn kill_tree(child: &mut std::process::Child, shim: bool) {
+    #[cfg(windows)]
+    if shim
+        && child.try_wait().is_ok_and(|status| status.is_none())
+        && let Ok(taskkill) = footnote_core::windows_system_executable("taskkill.exe")
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new(taskkill)
+            .args(["/F", "/T", "/PID", &child.id().to_string()])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    let _ = shim;
+    let _ = child.kill();
+}
+
+/// Probes every entry, at most `PROBE_WORKERS` at a time; the outcomes come back in `entries` order.
+fn probe_all(
+    entries: &[McpEntry],
+    root: &Path,
+    home: &Path,
+    timeout: Duration,
+) -> Vec<ProbeOutcome> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut out: Vec<Option<ProbeOutcome>> = entries.iter().map(|_| None).collect();
+    std::thread::scope(|s| {
+        let workers: Vec<_> = (0..entries.len().min(PROBE_WORKERS))
+            .map(|_| {
+                s.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(entry) = entries.get(i) else { break };
+                        done.push((i, probe_stdio_mcp(entry, root, home, timeout)));
+                    }
+                    done
+                })
+            })
+            .collect();
+        for w in workers {
+            for (i, o) in w.join().unwrap_or_default() {
+                out[i] = Some(o);
+            }
+        }
+    });
+    out.into_iter()
+        .map(|o| o.unwrap_or_else(|| ProbeOutcome::without_schema("error", "probe did not finish")))
+        .collect()
+}
+
 /// Perform a bounded read-only `initialize` + `tools/list` JSON-RPC handshake on one stdio MCP server.
 fn probe_stdio_mcp(entry: &McpEntry, root: &Path, home: &Path, timeout: Duration) -> ProbeOutcome {
     let mut cmd = match probe_command(entry, root, home) {
         Ok(cmd) => cmd,
         Err(outcome) => return outcome,
     };
+    let shim = Path::new(cmd.get_program())
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -570,7 +632,7 @@ fn probe_stdio_mcp(entry: &McpEntry, root: &Path, home: &Path, timeout: Duration
             note: Some(format!("timed out after {}s", timeout.as_secs())),
         },
     };
-    let _ = child.kill();
+    kill_tree(&mut child, shim);
     let _ = child.wait();
     note_send_error(outcome, send_error)
 }
@@ -769,6 +831,11 @@ pub(crate) fn run_with_home(
     let mut mcp_servers: Vec<Value> = Vec::with_capacity(mcp_entries.len());
     let mut mcp_schema_bytes: u64 = 0;
     let mut mcp_probed: usize = 0;
+    let mut outcomes = if probe_mcp {
+        probe_all(&mcp_entries, root, home, timeout).into_iter()
+    } else {
+        Vec::new().into_iter()
+    };
     for entry in &mcp_entries {
         let mut row = json!({
             "kind": "mcp_server",
@@ -779,8 +846,7 @@ pub(crate) fn run_with_home(
             "config_path": portable(&entry.config_path),
             "probe_status": "not_probed",
         });
-        if probe_mcp {
-            let outcome = probe_stdio_mcp(entry, root, home, timeout);
+        if let Some(outcome) = outcomes.next() {
             row["probe_status"] = json!(outcome.status);
             if let Some(n) = outcome.tools_count {
                 row["tools_count"] = json!(n);
@@ -920,6 +986,41 @@ mod tests {
         assert_eq!(project["config_path"], portable(&root.join(".mcp.json")));
         assert_eq!(project["probe_status"], "skipped");
         assert_eq!(project["note"], "project MCP configuration is static only");
+    }
+
+    #[test]
+    fn parallel_probes_report_every_server_in_the_unprobed_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        let home = temp.path().join("home");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&home).unwrap();
+        let servers: serde_json::Map<String, Value> = (0..9)
+            .map(|i| {
+                let missing = temp.path().join(format!("missing-{i}"));
+                (format!("s{i}"), json!({"command": missing}))
+            })
+            .collect();
+        fs::write(
+            home.join(".claude.json"),
+            json!({ "mcpServers": servers }).to_string(),
+        )
+        .unwrap();
+        let names = |r: &Value| -> Vec<Value> {
+            r["mcp_servers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["name"].clone())
+                .collect()
+        };
+        let plain = run_with_home(&root, &home, "claude", false, 1).unwrap();
+        let probed = run_with_home(&root, &home, "claude", true, 1).unwrap();
+        assert_eq!(names(&plain).len(), 9);
+        assert_eq!(names(&plain), names(&probed));
+        for s in probed["mcp_servers"].as_array().unwrap() {
+            assert_eq!(s["probe_status"], "error", "{s}");
+        }
     }
 
     #[test]
