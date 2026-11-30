@@ -702,9 +702,9 @@ Every third-party package compiled into Footnote's engine and launcher, with its
 
 | Package | Version | Licence |
 |---|---|---|
-| @fontsource/hanken-grotesk | 5.3.0 | OFL-1.1 |
-| @fontsource/jetbrains-mono | 5.3.0 | OFL-1.1 |
-| @fontsource/plus-jakarta-sans | 5.3.0 | OFL-1.1 |
+| @fontsource-variable/hanken-grotesk | 5.3.0 | OFL-1.1 |
+| @fontsource-variable/jetbrains-mono | 5.3.0 | OFL-1.1 |
+| @fontsource-variable/plus-jakarta-sans | 5.3.0 | OFL-1.1 |
 | @tauri-apps/api | 2.12.5 | Apache-2.0 OR MIT |
 | elkjs | 0.12.1 | EPL-2.0 OR GPL-3.0-or-later |
 | lucide-react | 1.77.0 | ISC |
