@@ -108,7 +108,7 @@ fn child_without_loader() {
     let texts: Vec<String> = SAMPLE.iter().map(|t| t.replace("Document: ", "")).collect();
     let done = e.encode(&texts, "passage").expect("embeds on the CPU");
     assert_eq!(done.vectors.len(), texts.len());
-    assert!(done.vectors.iter().all(|v| v.len() == e.dimension()));
+    assert_eq!(done.vectors.dim(), e.dimension());
     let used = device::used().expect("the device is recorded");
     assert!(used.starts_with("CPU ("), "{used}");
     println!("CHILD OK: {used}");
@@ -141,7 +141,7 @@ fn a_handful_of_documents_stays_on_the_cpu_and_a_batch_goes_to_the_gpu() {
     let many = e.encode(&texts, "passage").expect("embeds");
     let used = device::used().unwrap();
     assert!(used.starts_with("GPU "), "{used}");
-    for (a, b) in few.vectors.iter().zip(&many.vectors) {
+    for (a, b) in few.vectors.rows().zip(many.vectors.rows()) {
         assert!(cosine(a, b) >= 0.999);
     }
 }
