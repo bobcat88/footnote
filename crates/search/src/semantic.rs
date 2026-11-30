@@ -109,24 +109,64 @@ pub fn loaded_sessions(model: &Path) -> Option<(bool, bool)> {
     Some(e.loaded_sessions())
 }
 
-fn encode_batch(model: &Path, expected: &str, texts: &[String], kind: &str) -> Result<Encoded> {
-    let one: Shared = {
-        let pool = ENCODERS.get_or_init(Default::default);
-        let mut guard = pool
+/// Per-model load gates: one thread loads a given model, others wanting the same one wait on its gate (single flight), while other models
+/// and cache hits only need the pool lock for a lookup.
+type LoadGates = Mutex<HashMap<PathBuf, std::sync::Arc<Mutex<()>>>>;
+static ENCODER_LOADS: OnceLock<LoadGates> = OnceLock::new();
+
+/// The cached value for `key` when its manifest hash is `expected`, else `load()` it and cache it. The pool lock is held only for
+/// the lookup and the insert, never across `load` (#219: about a second of disk and session setup that used to stall every model).
+/// Two threads wanting the same uncached model serialize on its gate: the second finds the first's value on its re-check and
+/// never loads. A failed load caches nothing, so the next caller retries.
+fn get_or_load<V: Clone>(
+    pool: &Mutex<HashMap<PathBuf, (String, V)>>,
+    gates: &LoadGates,
+    key: &Path,
+    expected: &str,
+    load: impl FnOnce() -> Result<V>,
+) -> Result<V> {
+    let lookup = || -> Result<Option<V>> {
+        let guard = pool
             .lock()
             .map_err(|_| anyhow::anyhow!("encoder pool poisoned"))?;
-        match guard.get(model) {
-            Some((sha, e)) if sha == expected => e.clone(),
-            _ => {
-                // Not loaded yet, or the manifest changed on disk since it was loaded: load the model now.
-                let e =
-                    crate::metrics::timed!("encoder.load", crate::encoder::Encoder::load(model))?;
-                let e: Shared = std::sync::Arc::new(Mutex::new(e));
-                guard.insert(model.to_path_buf(), (expected.to_string(), e.clone()));
-                e
-            }
-        }
+        Ok(match guard.get(key) {
+            Some((sha, v)) if sha == expected => Some(v.clone()),
+            _ => None,
+        })
     };
+    if let Some(v) = lookup()? {
+        return Ok(v);
+    }
+    let gate = gates
+        .lock()
+        .map_err(|_| anyhow::anyhow!("encoder load gates poisoned"))?
+        .entry(key.to_path_buf())
+        .or_default()
+        .clone();
+    // A poisoned gate guards no data: a loader that panicked cached nothing, so go on and load.
+    let _loading = gate.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = lookup()? {
+        return Ok(v);
+    }
+    // Not loaded yet, or the manifest changed on disk since it was loaded: load the model now.
+    let v = load()?;
+    pool.lock()
+        .map_err(|_| anyhow::anyhow!("encoder pool poisoned"))?
+        .insert(key.to_path_buf(), (expected.to_string(), v.clone()));
+    Ok(v)
+}
+
+fn encode_batch(model: &Path, expected: &str, texts: &[String], kind: &str) -> Result<Encoded> {
+    let one: Shared = get_or_load(
+        ENCODERS.get_or_init(Default::default),
+        ENCODER_LOADS.get_or_init(Default::default),
+        model,
+        expected,
+        || {
+            let e = crate::metrics::timed!("encoder.load", crate::encoder::Encoder::load(model))?;
+            Ok(std::sync::Arc::new(Mutex::new(e)))
+        },
+    )?;
     let mut encoder = one
         .lock()
         .map_err(|_| anyhow::anyhow!("encoder poisoned"))?;
@@ -5809,5 +5849,84 @@ mod embed_cache_tests {
 
         // 7. Model change -> returns true.
         assert!(needs_rebuild(&ro, &[model, model_alt]).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod encoder_pool_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Barrier, mpsc};
+    use std::time::Duration;
+
+    type Pool = Mutex<HashMap<PathBuf, (String, usize)>>;
+
+    /// #219: a slow load of model A must not stop a cache hit on model B (the pool lock used to be held across the load).
+    #[test]
+    fn slow_load_does_not_block_a_hit_on_another_model() {
+        let pool = Pool::default();
+        let gates = LoadGates::default();
+        let (a, b) = (Path::new("a"), Path::new("b"));
+        assert_eq!(get_or_load(&pool, &gates, b, "sb", || Ok(2)).unwrap(), 2);
+        let (started_tx, started_rx) = mpsc::channel();
+        let started_tx = Mutex::new(started_tx);
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        std::thread::scope(|s| {
+            let slow = s.spawn(|| {
+                get_or_load(&pool, &gates, a, "sa", || {
+                    started_tx.lock().unwrap().send(()).unwrap();
+                    release_rx.lock().unwrap().recv().unwrap();
+                    Ok(1)
+                })
+                .unwrap()
+            });
+            started_rx.recv().unwrap(); // A is now inside its load
+            let hit = get_or_load(&pool, &gates, b, "sb", || panic!("B is cached"));
+            let other = get_or_load(&pool, &gates, Path::new("c"), "sc", || Ok(3));
+            // These returned while A's load is still parked: neither waited on A.
+            assert_eq!((hit.unwrap(), other.unwrap()), (2, 3));
+            release_tx.send(()).unwrap();
+            assert_eq!(slow.join().unwrap(), 1);
+        });
+    }
+
+    /// Several threads wanting the same uncached model load it once and all get that one value.
+    #[test]
+    fn concurrent_loads_of_one_model_run_once() {
+        let pool = Pool::default();
+        let gates = LoadGates::default();
+        let loads = AtomicUsize::new(0);
+        let barrier = Barrier::new(4);
+        let got: Vec<usize> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        get_or_load(&pool, &gates, Path::new("m"), "sha", || {
+                            std::thread::sleep(Duration::from_millis(50));
+                            Ok(loads.fetch_add(1, Ordering::SeqCst) + 100)
+                        })
+                        .unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        assert_eq!(got, vec![100; 4]);
+    }
+
+    /// A failed load is not cached (the next caller retries), and a changed manifest hash reloads.
+    #[test]
+    fn failed_load_is_retried_and_a_new_hash_reloads() {
+        let pool = Pool::default();
+        let gates = LoadGates::default();
+        let m = Path::new("m");
+        assert!(get_or_load(&pool, &gates, m, "s1", || anyhow::bail!("boom")).is_err());
+        assert!(pool.lock().unwrap().is_empty());
+        assert_eq!(get_or_load(&pool, &gates, m, "s1", || Ok(1)).unwrap(), 1);
+        assert_eq!(get_or_load(&pool, &gates, m, "s1", || Ok(9)).unwrap(), 1);
+        assert_eq!(get_or_load(&pool, &gates, m, "s2", || Ok(2)).unwrap(), 2);
     }
 }
