@@ -79,3 +79,39 @@ so renew it before then.
 The installer files matter for one move: installs up to v0.14.0 look for updates in the GitHub releases and later versions
 look on GitLab, so the first GitLab-era release moves those installs to GitLab (#305). Only Windows installs need it: the
 old in-app update downloads the Windows installer, and other installs update through the installer script.
+
+### Checking the bridge, and publishing it by hand if the job fails (#305)
+
+`github:release` is the normal path. `scripts/github_bridge_release.py` is the by-hand fallback, for when that job fails
+(GitHub outage, expired or missing `GITHUB_RELEASE_TOKEN`), and its `--check` mode is how to verify the result either way.
+After the release pipeline has published the GitLab release:
+
+```bash
+python3 scripts/github_bridge_release.py v0.15.0 --check      # what a v0.14.0 install sees now: "ok": true
+```
+
+If that says `not ok` and the job cannot be retried, publish by hand:
+
+```bash
+git push github v0.15.0                                       # only if the GitHub mirror does not carry the tag yet
+python3 scripts/github_bridge_release.py v0.15.0 --dry-run    # download the GitLab files and check their SHA-256
+read -rs GH_TOKEN && export GH_TOKEN                          # paste a fine-grained token that expires within 7 days
+python3 scripts/github_bridge_release.py v0.15.0              # upload them to a GitHub draft, then publish it
+python3 scripts/github_bridge_release.py v0.15.0 --check
+```
+
+The script needs a fine-grained GitHub token for `bobcat88/footnote` (Contents: read and write) that expires within 7
+days, in `GH_TOKEN`; revoke it afterwards. A token that never expires, such as the one `gh auth login` keeps, is refused
+before anything is written. It is separate from the CI token: the script is run by hand and nothing stores its token.
+Every file is taken from the release's package (`packages/generic/footnote/X.Y.Z`) and must match the SHA-256 GitLab
+recorded when CI uploaded it, as well as `sha256.sum` and its own `.sha256`. It refuses to publish when a file or link
+does not match, when the GitHub tag points at another commit than GitLab's, or when GitHub already has a different file of
+the same name. The GitHub release stays a draft, which old installs never see, until every file is uploaded and checked;
+then it becomes the latest release. A rerun uploads only what is missing.
+
+Then check by hand on a v0.14.0 install: `footnote update --check` names v0.15.0, the launcher offers it, and after the
+update `footnote update --check` reads GitLab. That closes #305.
+
+**When the bridge move ends:** one release that carries the installer is enough to move an install, but GitHub keeps
+getting every release (above), so its latest release always carries the installer and the `.sha256` that installs up to
+v0.14.0 download. Keep the GitHub repository and its releases public while an install older than v0.15.0 is expected.

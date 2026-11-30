@@ -13,6 +13,8 @@
 # Release contract (shared with the release mirror of #304): every file of tag vX.Y.Z goes to the generic package
 # `footnote/X.Y.Z`; the release has one asset link per file (name = file name, direct_asset_path = /<file>), so
 # https://gitlab.com/johanproust/footnote/-/releases/permalink/latest/downloads/<file> works and the updater finds them.
+# Installs up to v0.14.0 read GitHub instead: the github:release job below copies each release there (#359). If it fails,
+# scripts/github_bridge_release.py publishes it by hand with the same file names and verifies it (docs/VERSIONING.md, #305).
 #
 # Hardening: every downloaded tool is pinned by version and SHA-256, every image by version and digest. GitLab variables reach
 # the shell as environment variables (never pasted into the script text), and the only values from a person (tag, MR title)

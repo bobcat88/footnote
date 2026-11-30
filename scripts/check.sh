@@ -65,6 +65,7 @@ if [[ -n $PY ]]; then
   "$PY" scripts/test_provision_embeddings.py
   "$PY" scripts/check_wiki.py
   "$PY" scripts/test_check_wiki.py
+  "$PY" scripts/test_github_bridge_release.py
 else
   printf '%s\n' 'Optional .venv missing: skipped Python environment check' >&2
   if [[ -n $PY_SYS ]]; then
@@ -77,6 +78,7 @@ else
     "$PY_SYS" scripts/test_provision_embeddings.py
     "$PY_SYS" scripts/check_wiki.py
     "$PY_SYS" scripts/test_check_wiki.py
+    "$PY_SYS" scripts/test_github_bridge_release.py
   fi
 fi
 
