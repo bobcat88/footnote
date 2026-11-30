@@ -1407,7 +1407,22 @@ pub(crate) fn filtered_hits(
     }
     let searcher = o.reader.searcher();
     let query = BooleanQuery::new(clauses);
-    let top = TopDocs::with_limit(n.max(1)).order_by_score();
+    // A segment without the `id` column is an error, as it was before the tie-break below; it cannot fail inside the collector.
+    for segment in searcher.segment_readers() {
+        segment.fast_fields().u64("id")?;
+    }
+    // Equal scores order by chunk id, never by `DocAddress`: the writer's threads and merges give the same chunks different
+    // addresses in every build of the derived index, so ties came back in a different order in each process (#361).
+    let top = TopDocs::with_limit(n.max(1)).tweak_score(|segment: &tantivy::SegmentReader| {
+        let ids = segment
+            .fast_fields()
+            .u64("id")
+            .map(|col| col.first_or_default_col(u64::MAX));
+        move |doc: tantivy::DocId, score: tantivy::Score| {
+            let id = ids.as_ref().map_or(u64::MAX, |col| col.get_val(doc));
+            (score, std::cmp::Reverse(id))
+        }
+    });
     let hits = if let Some(ids) = only {
         // FilterCollector clones its predicate per segment; share the eligible set.
         let ids = std::sync::Arc::new(ids.clone());
@@ -1422,24 +1437,12 @@ pub(crate) fn filtered_hits(
     } else {
         searcher.search(&query, &top)?
     };
-    let mut id_cols = vec![None; searcher.segment_readers().len()];
-    let mut ids = Vec::with_capacity(hits.len());
-    for (score, addr) in hits {
-        // Read `id` straight from the `FAST` columnar field instead of decompressing the stored document (#205).
-        let col = match &id_cols[addr.segment_ord as usize] {
-            Some(col) => col,
-            None => {
-                let col = searcher
-                    .segment_reader(addr.segment_ord)
-                    .fast_fields()
-                    .u64("id")?;
-                id_cols[addr.segment_ord as usize].insert(col)
-            }
-        };
-        if let Some(v) = col.values_for_doc(addr.doc_id).next() {
-            ids.push((v as i64, score));
-        }
-    }
+    let ids: Vec<(i64, f32)> = hits
+        .into_iter()
+        // A chunk without an id gets `u64::MAX`; it is skipped, as before.
+        .filter(|((_, std::cmp::Reverse(id)), _)| *id != u64::MAX)
+        .map(|((score, std::cmp::Reverse(id)), _)| (id as i64, score))
+        .collect();
     Ok(Some(ids))
 }
 
@@ -1519,6 +1522,27 @@ mod tests {
         let ids = top_ids(&c, "gamma", 5).unwrap().unwrap();
         assert_eq!(ids, vec![2]);
         assert_eq!(top_ids(&c, "alpha", 5).unwrap().unwrap().len(), 2);
+    }
+    /// #361: equal BM25 scores order by chunk id, whatever segment layout the build gave the chunks. Each fresh index is built by
+    /// several writer threads, so `DocAddress` order differs between builds; the ranking must not.
+    #[test]
+    fn tied_scores_rank_by_chunk_id_in_every_build() {
+        let want: Vec<i64> = (1..=40).collect();
+        for _ in 0..4 {
+            let t = tempfile::tempdir().unwrap();
+            let c = db(t.path());
+            c.execute_batch("BEGIN").unwrap();
+            for i in 0..6000 {
+                c.execute(
+                    "INSERT INTO chunks(heading,text) VALUES('h',?1)",
+                    [format!("alpha beta gamma {}", i % 7)],
+                )
+                .unwrap();
+            }
+            c.execute_batch("COMMIT").unwrap();
+            let got = top_ids(&c, "alpha beta", 40).unwrap().unwrap();
+            assert_eq!(got, want);
+        }
     }
     /// #421: inside `ready_only` a search never builds, extends or waits for the derived index; FTS5 answers instead.
     #[test]
