@@ -20,6 +20,11 @@ MAX_BATCH = 256
 MAX_TEXT_BYTES = 64000
 
 
+def too_long(text):
+    """True when the UTF-8 encoding exceeds MAX_TEXT_BYTES. A str of n chars encodes to at most 4n bytes, so short texts skip the encode."""
+    return len(text) * 4 > MAX_TEXT_BYTES and len(text.encode()) > MAX_TEXT_BYTES
+
+
 class Embedder:
     def __init__(self, model_path):
         model = Path(model_path)
@@ -44,6 +49,7 @@ class Embedder:
         # Documents: same graph, batches and order, more threads (half the logical CPUs; all of them was slower). Vectors are
         # identical to the two-thread session; 2.2x (gte-small) and 2.9x (bekko-a8m) faster.
         self.bulk = self._session(model, max(2, (os.cpu_count() or 4) // 2))
+        self.input_names = tuple(i.name for i in self.session.get_inputs())  # same graph for both sessions
 
     @staticmethod
     def _session(model, threads):
@@ -56,7 +62,7 @@ class Embedder:
         texts, kind = request["texts"], request["kind"]
         if kind not in ("query", "passage"):
             raise ValueError("kind must be query or passage")
-        if not 1 <= len(texts) <= 10000 or any(not isinstance(t, str) or len(t.encode()) > MAX_TEXT_BYTES for t in texts):
+        if not 1 <= len(texts) <= 10000 or any(not isinstance(t, str) or too_long(t) for t in texts):
             raise ValueError("embedding input bound exceeded")
         m = self.m
         prefix = m["query_prefix"] if kind == "query" else m["passage_prefix"]
@@ -67,9 +73,11 @@ class Embedder:
             ids = np.asarray([t.ids for t in tokens], dtype=np.int64)
             mask = np.asarray([t.attention_mask for t in tokens], dtype=np.int64)
             truncated += int((mask.sum(axis=1) >= m["max_length"]).sum())
-            inputs = {"input_ids": ids, "attention_mask": mask, "token_type_ids": np.zeros_like(ids)}
+            inputs = {"input_ids": ids, "attention_mask": mask}
+            if "token_type_ids" in self.input_names:
+                inputs["token_type_ids"] = np.zeros_like(ids)
             session = self.bulk if kind == "passage" else self.session
-            output = session.run(None, {i.name: inputs[i.name] for i in session.get_inputs()})[0]
+            output = session.run(None, {name: inputs[name] for name in self.input_names})[0]
             vectors = (output * mask[:, :, None]).sum(axis=1) / mask.sum(axis=1)[:, None]
             vectors /= np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-12)
             if vectors.shape[1] != m["dimension"] or not np.isfinite(vectors).all():
