@@ -1022,24 +1022,30 @@ pub(crate) fn find_local(query: &str, limit: usize) -> Result<Value> {
 /// searched with FTS5: a code answer never builds an index nor waits for another process's build (#421).
 #[cfg(feature = "code")]
 pub fn related(name: &str, files: &[String], limit: usize) -> Value {
-    footnote_search::lexical::ready_only(|| related_now(name, files, limit))
+    footnote_search::lexical::ready_only(|| related_now(name, files, limit, true))
+}
+
+/// Only the `memory` half of [`related`]: no Library corpus is opened or searched.
+#[cfg(feature = "code")]
+pub fn related_memories(name: &str, files: &[String], limit: usize) -> Value {
+    let mut v = footnote_search::lexical::ready_only(|| related_now(name, files, limit, false));
+    v.get_mut("memory").map_or(Value::Null, Value::take)
 }
 
 #[cfg(feature = "code")]
-fn related_now(name: &str, files: &[String], limit: usize) -> Value {
+fn related_now(name: &str, files: &[String], limit: usize, with_library: bool) -> Value {
     if limit == 0 {
         return json!({"memory": [], "library": []});
     }
     let Ok(state) = crate::state::state_dir() else {
         return json!(null);
     };
-    let _ = (name, files, limit, &state); // used only when Memory or Library is in the build
+    let _ = (name, files, limit, with_library, &state); // used only when Memory or Library is in the build
     #[cfg(any(feature = "memory", feature = "library"))]
-    let words = |db: &Path| -> Result<Vec<Value>> {
-        let c = crate::app::open(db, false)?;
+    let words_in = |c: &rusqlite::Connection| -> Result<Vec<Value>> {
         // The word search splits `search_db` into "search" and "db"; keep only passages that name the symbol itself.
         let hits = crate::app::search(
-            &c,
+            c,
             name,
             limit.saturating_mul(10).clamp(1, 20),
             &crate::records::Filters::default(),
@@ -1058,6 +1064,8 @@ fn related_now(name: &str, files: &[String], limit: usize) -> Value {
             .cloned()
             .collect())
     };
+    #[cfg(feature = "library")]
+    let words = |db: &Path| -> Result<Vec<Value>> { words_in(&crate::app::open(db, false)?) };
     #[cfg(feature = "memory")]
     let memory = if on(&state, "memory") {
         let db = crate::status::memory_db(&state)
@@ -1069,21 +1077,28 @@ fn related_now(name: &str, files: &[String], limit: usize) -> Value {
             .filter_map(footnote_memory::anchor)
             .collect();
         anchors.dedup();
-        let mut hits: Vec<Value> = db
+        // One connection for both searches, and no word search once the anchored memories fill `limit`.
+        let c = db
             .as_deref()
-            .and_then(|db| crate::app::open(db, false).ok())
-            .and_then(|c| footnote_memory::anchored(&c, &anchors, limit).ok())
+            .and_then(|db| crate::app::open(db, false).ok());
+        let mut hits: Vec<Value> = c
+            .as_ref()
+            .and_then(|c| footnote_memory::anchored(c, &anchors, limit).ok())
             .unwrap_or_default()
             .into_iter()
             .map(|h| json!({"id": h["id"], "text": text(&h["text"], 300), "match": "anchor"}))
             .collect();
-        for h in db
-            .as_deref()
-            .and_then(|db| words(db).ok())
-            .unwrap_or_default()
-        {
-            if hits.len() < limit && !hits.iter().any(|x| x["id"] == h["id"]) {
-                hits.push(json!({"id": h["id"], "text": text(&h["text"], 300), "match": "text"}));
+        if hits.len() < limit {
+            for h in c
+                .as_ref()
+                .and_then(|c| words_in(c).ok())
+                .unwrap_or_default()
+            {
+                if hits.len() < limit && !hits.iter().any(|x| x["id"] == h["id"]) {
+                    hits.push(
+                        json!({"id": h["id"], "text": text(&h["text"], 300), "match": "text"}),
+                    );
+                }
             }
         }
         hits
@@ -1093,7 +1108,7 @@ fn related_now(name: &str, files: &[String], limit: usize) -> Value {
     #[cfg(not(feature = "memory"))]
     let memory: Vec<Value> = Vec::new();
     #[cfg(feature = "library")]
-    let library: Vec<Value> = if on(&state, "library") {
+    let library: Vec<Value> = if with_library && on(&state, "library") {
         corpora(&state)
             .iter()
             .filter(|db| db.exists())
