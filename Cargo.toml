@@ -27,6 +27,8 @@ sha2 = "0.11"
 # Audit MAC comparison, already locked through zip.
 constant_time_eq = "0.6"
 walkdir = "2"
+# Substring search in the Stop-hook scanners (src/skill_outcomes.rs, src/fix_capture.rs, #248); already locked through regex.
+memchr = "2"
 # Ripgrep's parallel .gitignore-aware walker & SIMD regex searcher (#355, #382); MIT OR Unlicense.
 ignore = "0.4"
 grep-searcher = "0.1"
@@ -109,6 +111,7 @@ getrandom.workspace = true
 ureq.workspace = true
 ring.workspace = true
 regex.workspace = true
+memchr.workspace = true
 url = { workspace = true, optional = true }
 walkdir.workspace = true
 ignore.workspace = true

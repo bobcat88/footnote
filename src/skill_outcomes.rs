@@ -6,6 +6,7 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::cell::OnceCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -41,7 +42,7 @@ pub struct Watch {
 }
 
 fn has(line: &[u8], needle: &[u8]) -> bool {
-    line.windows(needle.len()).any(|w| w == needle)
+    memchr::memmem::find(line, needle).is_some()
 }
 
 /// A Codex rollout line holding a finished shell command (#471).
@@ -77,21 +78,54 @@ fn norm(s: &str) -> String {
     s.replace('\\', "/").to_lowercase()
 }
 
-/// The skill's folder as written in paths and commands: absolute (normalized), and its last component.
-fn keys(w: &Watch) -> (String, String) {
-    let dir = norm(&w.dir).trim_end_matches('/').to_string();
-    let folder = dir.rsplit('/').next().unwrap_or_default().to_string();
-    (dir, folder)
+/// The skill's folder as written in paths and commands (absolute normalized, and its last component), with the
+/// strings matched against them built once per scan, not once per command.
+struct Key {
+    /// `<dir>/skill.md`
+    skill_md: String,
+    /// `/<folder>/skill.md`
+    folder_md: String,
+    /// `<dir>/scripts/`
+    scripts: String,
+    /// `<folder>/scripts/`
+    folder_scripts: String,
+    folder: String,
+    /// The skill's own folder, as the watch wrote it.
+    raw_dir: PathBuf,
+    /// Whether it has no `scripts/` directory, looked up the first time it is needed (one `stat` per scan).
+    no_scripts: OnceCell<bool>,
 }
 
-fn reads_skill(path: &str, dir: &str, folder: &str) -> bool {
-    path == format!("{dir}/skill.md") || path.ends_with(&format!("/{folder}/skill.md"))
+impl Key {
+    fn no_scripts(&self) -> bool {
+        *self
+            .no_scripts
+            .get_or_init(|| !self.raw_dir.join("scripts").is_dir())
+    }
+}
+
+fn keys(w: &Watch) -> Key {
+    let dir = norm(&w.dir).trim_end_matches('/').to_string();
+    let folder = dir.rsplit('/').next().unwrap_or_default().to_string();
+    Key {
+        skill_md: format!("{dir}/skill.md"),
+        folder_md: format!("/{folder}/skill.md"),
+        scripts: format!("{dir}/scripts/"),
+        folder_scripts: format!("{folder}/scripts/"),
+        folder,
+        raw_dir: PathBuf::from(&w.dir),
+        no_scripts: OnceCell::new(),
+    }
+}
+
+fn reads_skill(path: &str, k: &Key) -> bool {
+    path == k.skill_md || path.ends_with(&k.folder_md)
 }
 
 /// The script a (normalized) command runs from the skill, as the path after `scripts/`, in the command's own case when
 /// lowering kept the byte offsets (`slashed` is the command with `/` separators only).
-fn runs_script(cmd: &str, slashed: &str, dir: &str, folder: &str) -> Option<String> {
-    let start = [format!("{dir}/scripts/"), format!("{folder}/scripts/")]
+fn runs_script(cmd: &str, slashed: &str, k: &Key) -> Option<String> {
+    let start = [&k.scripts, &k.folder_scripts]
         .iter()
         .find_map(|k| cmd.find(k.as_str()).map(|i| i + k.len()))?;
     let source = if slashed.len() == cmd.len() {
@@ -114,14 +148,14 @@ enum Touch {
 }
 
 /// Reads of watched skills' `SKILL.md` in a shell command, then the first watched skill whose script it runs.
-fn touches(raw: &str, keys: &[(String, String)]) -> Vec<Touch> {
+fn touches(raw: &str, keys: &[Key]) -> Vec<Touch> {
     let slashed = raw.replace('\\', "/");
     let cmd = slashed.to_lowercase();
     let mut out = vec![];
-    for (i, (d, f)) in keys.iter().enumerate() {
-        if cmd.contains(&format!("{d}/skill.md")) || cmd.contains(&format!("/{f}/skill.md")) {
+    for (i, k) in keys.iter().enumerate() {
+        if cmd.contains(&k.skill_md) || cmd.contains(&k.folder_md) {
             out.push(Touch::Read(i));
-        } else if let Some(script) = runs_script(&cmd, &slashed, d, f) {
+        } else if let Some(script) = runs_script(&cmd, &slashed, k) {
             out.push(Touch::Script(i, script));
             break;
         }
@@ -215,17 +249,22 @@ fn contains_skill_slug(cmd: &str, folder: &str) -> bool {
     }
     let cmd_bytes = cmd.as_bytes();
     let needle = folder.as_bytes();
-    cmd_bytes.windows(needle.len()).enumerate().any(|(idx, w)| {
-        if w != needle {
-            return false;
-        }
+    let finder = memchr::memmem::Finder::new(needle);
+    let mut from = 0;
+    // Every start offset counts, overlapping ones included, as with a sliding window.
+    while let Some(at) = finder.find(&cmd_bytes[from..]) {
+        let idx = from + at;
+        from = idx + 1;
         let prev_ok =
             idx == 0 || !(cmd_bytes[idx - 1].is_ascii_alphanumeric() || cmd_bytes[idx - 1] == b'_');
         let next_idx = idx + needle.len();
         let next_ok = next_idx == cmd_bytes.len()
             || !(cmd_bytes[next_idx].is_ascii_alphanumeric() || cmd_bytes[next_idx] == b'_');
-        prev_ok && next_ok
-    })
+        if prev_ok && next_ok {
+            return true;
+        }
+    }
+    false
 }
 
 /// Lightweight signal for scriptless skills (`SKILL.md` only, no `scripts/` directory): if the skill was read and a
@@ -234,17 +273,17 @@ fn scriptless_touch(
     raw_cmd: &str,
     watches: &[Watch],
     read_in_slice: &[bool],
-    keys: &[(String, String)],
+    keys: &[Key],
 ) -> Option<usize> {
     let cmd = raw_cmd.replace('\\', "/").to_lowercase();
     for (i, w) in watches.iter().enumerate() {
         if !(w.read || read_in_slice.get(i).copied().unwrap_or(false)) {
             continue;
         }
-        if Path::new(&w.dir).join("scripts").is_dir() {
+        if !keys[i].no_scripts() {
             continue;
         }
-        if contains_skill_slug(&cmd, &keys[i].1) {
+        if contains_skill_slug(&cmd, &keys[i].folder) {
             return Some(i);
         }
     }
@@ -255,7 +294,7 @@ fn scriptless_touch(
 /// Antigravity ACP `transcript.jsonl`), as `(watch index, what)`. Only tool names, the read path, the command and the
 /// result's error flag or exit code are looked at; nothing is kept.
 pub fn scan(chunk: &[u8], watches: &[Watch]) -> Vec<(usize, Seen)> {
-    let keys: Vec<(String, String)> = watches.iter().map(keys).collect();
+    let keys: Vec<Key> = watches.iter().map(keys).collect();
     let mut read_in_slice: Vec<bool> = watches.iter().map(|w| w.read).collect();
     let mut out = vec![];
     let mut running: HashMap<String, (usize, String)> = HashMap::new();
@@ -309,7 +348,7 @@ pub fn scan(chunk: &[u8], watches: &[Watch]) -> Vec<(usize, Seen)> {
                             })
                             .unwrap_or_default();
                         let path = norm(&raw_path);
-                        if let Some(i) = keys.iter().position(|(d, f)| reads_skill(&path, d, f)) {
+                        if let Some(i) = keys.iter().position(|k| reads_skill(&path, k)) {
                             read_in_slice[i] = true;
                             out.push((i, Seen::Read));
                         }
@@ -375,7 +414,7 @@ pub fn scan(chunk: &[u8], watches: &[Watch]) -> Vec<(usize, Seen)> {
                     let input = &p["input"];
                     if p["name"] == "Read" {
                         let path = norm(input["file_path"].as_str().unwrap_or_default());
-                        if let Some(i) = keys.iter().position(|(d, f)| reads_skill(&path, d, f)) {
+                        if let Some(i) = keys.iter().position(|k| reads_skill(&path, k)) {
                             read_in_slice[i] = true;
                             out.push((i, Seen::Read));
                         }
@@ -520,6 +559,60 @@ mod tests {
         line(
             json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "is_error": is_error, "content": text}]}}),
         )
+    }
+
+    #[test]
+    fn has_finds_a_needle_at_the_edges_and_when_overlapping() {
+        assert!(has(b"abc", b"abc"));
+        assert!(has(b"abcdef", b"abc") && has(b"abcdef", b"def"));
+        assert!(has(b"aaab", b"aab"));
+        assert!(!has(b"ab", b"abc") && !has(b"", b"a"));
+        assert!(!has(b"\"type\": \"assistant\"", b"\"type\":\"assistant\""));
+    }
+
+    #[test]
+    fn a_skill_slug_counts_at_any_overlapping_offset() {
+        assert!(contains_skill_slug("xa-a-a", "a-a"));
+        assert!(contains_skill_slug("run debug-and-test", "debug-and-test"));
+        assert!(!contains_skill_slug(
+            "run xdebug-and-tests",
+            "debug-and-test"
+        ));
+        assert!(!contains_skill_slug("aa", "aaa"));
+    }
+
+    #[test]
+    fn a_read_scriptless_skill_is_run_by_naming_its_folder_and_one_with_scripts_is_not() {
+        let t = tempfile::tempdir().unwrap();
+        let bare = t.path().join("bare-skill");
+        let full = t.path().join("full-skill");
+        fs::create_dir_all(&bare).unwrap();
+        fs::create_dir_all(full.join("scripts")).unwrap();
+        let w = [
+            Watch {
+                read: true,
+                ..watch(bare.to_str().unwrap())
+            },
+            Watch {
+                read: true,
+                ..watch(full.to_str().unwrap())
+            },
+        ];
+        let chunk = [
+            tool_use(
+                "a",
+                "Bash",
+                json!({"command": "echo bare-skill; echo full-skill"}),
+            ),
+            tool_result("a", false, "ok"),
+            tool_use("b", "Bash", json!({"command": "echo bare-skill"})),
+            tool_result("b", true, "Exit code 1"),
+        ]
+        .concat();
+        assert_eq!(
+            scan(chunk.as_bytes(), &w),
+            vec![(0, run(true, "")), (0, run(false, ""))]
+        );
     }
 
     #[test]

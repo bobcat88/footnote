@@ -107,16 +107,17 @@ impl Capture {
     fn events(&mut self, bytes: &[u8], cwd: &Path, root: &Path) -> Scan {
         let mut running = HashMap::new();
         let mut scan = Scan::default();
+        let needles = [
+            "\"CommandExecution\"",
+            "\"FileChange\"",
+            "\"tool_use\"",
+            "\"tool_result\"",
+        ]
+        .map(memchr::memmem::Finder::new);
+        // Every call of a session names the same few directories: resolve each once per scan.
+        let mut dirs = HashMap::new();
         for line in bytes.split(|&byte| byte == b'\n') {
-            if ![
-                b"\"CommandExecution\"".as_slice(),
-                b"\"FileChange\"",
-                b"\"tool_use\"",
-                b"\"tool_result\"",
-            ]
-            .iter()
-            .any(|needle| line.windows(needle.len()).any(|part| part == *needle))
-            {
+            if !needles.iter().any(|needle| needle.find(line).is_some()) {
                 continue;
             }
             let Ok(row) = serde_json::from_slice::<Value>(line) else {
@@ -131,13 +132,13 @@ impl Capture {
                 match item["type"].as_str() {
                     Some("CommandExecution") => {
                         if codex_status(item) == Some(true)
-                            && same_directory(&item["cwd"], cwd)
+                            && same_directory(&mut dirs, &item["cwd"], cwd)
                             && codex_raw(item).is_some_and(|raw| mentions_commit(&raw))
                         {
                             scan.commit = true;
                         }
                         if let (Some(ok), Some(key)) = (codex_status(item), codex_key(item))
-                            && same_directory(&item["cwd"], cwd)
+                            && same_directory(&mut dirs, &item["cwd"], cwd)
                         {
                             let event_time = if ok {
                                 command_start(item, at)
@@ -176,7 +177,7 @@ impl Capture {
                     Some("tool_use") if row["type"] == "assistant" => {
                         if let (Some(id), Some(action)) =
                             (part["id"].as_str(), claude_action(part, at))
-                            && same_directory(&row["cwd"], cwd)
+                            && same_directory(&mut dirs, &row["cwd"], cwd)
                         {
                             running.insert(id.to_owned(), action);
                         }
@@ -332,11 +333,17 @@ fn command_start(item: &Value, completed_at: i64) -> Option<i64> {
     completed_at.checked_sub(micros)
 }
 
-fn same_directory(value: &Value, cwd: &Path) -> bool {
-    value
-        .as_str()
-        .and_then(|path| fs::canonicalize(path).ok())
-        .is_some_and(|path: PathBuf| path == cwd)
+/// Whether `value` is a path that resolves to `cwd`. `dirs` remembers the answer per distinct string for one scan.
+fn same_directory(dirs: &mut HashMap<String, bool>, value: &Value, cwd: &Path) -> bool {
+    let Some(path) = value.as_str() else {
+        return false;
+    };
+    if let Some(&same) = dirs.get(path) {
+        return same;
+    }
+    let same = fs::canonicalize(path).is_ok_and(|path: PathBuf| path == cwd);
+    dirs.insert(path.to_owned(), same);
+    same
 }
 
 fn test_key(raw: &str) -> Option<String> {
@@ -444,4 +451,78 @@ fn claude_status(part: &Value, result: &Value) -> Option<bool> {
         .split_whitespace()
         .next()?;
     matches!(code, "1" | "101").then_some(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn codex_command(cwd: &str, at: &str) -> String {
+        json!({"type": "event_msg", "timestamp": at, "payload": {"type": "item_completed", "item": {
+            "type": "CommandExecution", "cwd": cwd, "command": "git commit -m x", "status": "completed",
+            "exit_code": 0, "duration": {"secs": 1, "nanos": 0}}}})
+        .to_string()
+            + "\n"
+    }
+
+    #[test]
+    fn a_directory_is_resolved_once_per_scan_and_equal_however_it_is_written() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(t.path().join("other")).unwrap();
+        let cwd = fs::canonicalize(&repo).unwrap();
+        let mut dirs = HashMap::new();
+        let plain = repo.to_str().unwrap();
+        let dotted = format!("{plain}/../repo/");
+        for path in [plain, dotted.as_str(), plain] {
+            assert!(same_directory(&mut dirs, &json!(path), &cwd), "{path}");
+        }
+        let other = t.path().join("other");
+        assert!(!same_directory(
+            &mut dirs,
+            &json!(other.to_str().unwrap()),
+            &cwd
+        ));
+        assert!(!same_directory(
+            &mut dirs,
+            &json!(t.path().join("missing").to_str().unwrap()),
+            &cwd
+        ));
+        assert!(!same_directory(&mut dirs, &Value::Null, &cwd));
+        assert!(!same_directory(&mut dirs, &json!(7), &cwd));
+        assert_eq!(dirs.len(), 4, "one entry per distinct string");
+    }
+
+    #[test]
+    fn commands_are_matched_by_cwd_at_line_edges_and_among_other_rows() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(t.path().join("other")).unwrap();
+        let cwd = repo.to_str().unwrap();
+        let transcript = t.path().join("t.jsonl");
+        let scan_of = |text: String| {
+            fs::write(&transcript, "").unwrap();
+            let mut capture = Capture::default();
+            capture.start(transcript.to_str().unwrap(), cwd);
+            fs::write(&transcript, text).unwrap();
+            capture.scan(transcript.to_str().unwrap(), cwd)
+        };
+        let at = "2026-11-24T12:00:00Z";
+        let noise = "{\"type\":\"assistant\",\"message\":{\"content\":[]}}\n";
+        let elsewhere = t.path().join("other");
+        let dotted = format!("{cwd}/../repo");
+        let hit = scan_of(format!(
+            "{noise}{}{noise}{}\n",
+            codex_command(&dotted, at),
+            codex_command(cwd, at).trim_end()
+        ));
+        assert!(hit.commit);
+        assert_eq!(hit.steps, 2);
+        let miss = scan_of(codex_command(elsewhere.to_str().unwrap(), at));
+        assert!(!miss.commit);
+        assert_eq!(miss.steps, 1);
+    }
 }

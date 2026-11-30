@@ -1105,6 +1105,7 @@ dependencies = [
  "grep-searcher",
  "ignore",
  "interprocess",
+ "memchr",
  "regex",
  "ring",
  "rusqlite",
