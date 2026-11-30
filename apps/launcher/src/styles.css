@@ -68,9 +68,9 @@
   --r-ctl: 11px;
   --r-menu: 16px;
   --side-w: 232px;
-  --f-title: "Plus Jakarta Sans", system-ui, sans-serif;
-  --f-ui: "Hanken Grotesk", system-ui, sans-serif;
-  --f-mono: "JetBrains Mono", ui-monospace, monospace;
+  --f-title: "Plus Jakarta Sans Variable", system-ui, sans-serif;
+  --f-ui: "Hanken Grotesk Variable", system-ui, sans-serif;
+  --f-mono: "JetBrains Mono Variable", ui-monospace, monospace;
   --t-xs: 11px;
   --t-s: 12px;
   --t-m: 13px;

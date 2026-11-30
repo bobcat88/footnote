@@ -85,7 +85,7 @@ const clipLabel = (s, max = 28) => (!s || s.length <= max ? s : `${s.slice(0, ma
 const canvas = typeof document !== "undefined" ? document.createElement("canvas").getContext("2d") : null;
 function textWidth(t) {
   if (!canvas) return t.length * 7;
-  canvas.font = "11px 'JetBrains Mono', monospace";
+  canvas.font = "11px 'JetBrains Mono Variable', monospace";
   return Math.ceil(canvas.measureText(t).width);
 }
 
