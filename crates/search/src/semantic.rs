@@ -38,7 +38,7 @@ const BATCH: usize = 64;
 const MAX_MODELS: usize = 3;
 
 struct Encoded {
-    vectors: Vec<Vec<f64>>,
+    vectors: crate::encoder::Vectors,
     model_sha256: String,
     truncated_at_limit: usize,
     dimension: usize,
@@ -197,12 +197,12 @@ fn encode_with_identity(
     }
     let mut merged: Option<Encoded> = None;
     for part in texts.chunks(BATCH) {
-        let mut e = encode_batch(model, expected, part, kind)?;
+        let e = encode_batch(model, expected, part, kind)?;
         check_identity(expected, &e)?;
         if e.vectors.len() != part.len()
-            || e.vectors.iter().any(|v| {
-                v.len() != e.dimension
-                    || v.iter().any(|x| !x.is_finite())
+            || e.vectors.dim() != e.dimension
+            || e.vectors.rows().any(|v| {
+                v.iter().any(|x| !x.is_finite())
                     || (v.iter().map(|x| x * x).sum::<f64>() - 1.0).abs() > 0.01
             })
         {
@@ -212,7 +212,7 @@ fn encode_with_identity(
             None => merged = Some(e),
             Some(m) => {
                 m.truncated_at_limit += e.truncated_at_limit;
-                m.vectors.append(&mut e.vectors);
+                m.vectors.append(&e.vectors)?;
             }
         }
     }
@@ -231,7 +231,7 @@ pub fn embed(model: &Path, texts: &[String], kind: &str) -> Result<Value> {
     let t = std::time::Instant::now();
     let e = encode(model, texts, kind)?;
     Ok(
-        json!({"vectors": e.vectors, "model_sha256": e.model_sha256, "truncated_at_limit": e.truncated_at_limit,
+        json!({"vectors": e.vectors.rows().collect::<Vec<_>>(), "model_sha256": e.model_sha256, "truncated_at_limit": e.truncated_at_limit,
               "seconds": t.elapsed().as_secs_f64()}),
     )
 }
@@ -239,15 +239,19 @@ pub fn embed(model: &Path, texts: &[String], kind: &str) -> Result<Value> {
 // ------------------------------------------------------------------ int8 vectors
 /// `[scale: f32 LE][384 x i8]`: a quarter of the memory of f32, the same ranking (bench E10).
 fn quantize(v: &[f64]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + v.len());
+    quantize_into(v, &mut out);
+    out
+}
+/// [`quantize`], appended to `out`: a batch of vectors shares one buffer.
+fn quantize_into(v: &[f64], out: &mut Vec<u8>) {
     let max = v.iter().fold(0f64, |m, x| m.max(x.abs()));
     let scale = if max > 0.0 { max / 127.0 } else { 1.0 };
-    let mut out = Vec::with_capacity(4 + v.len());
     out.extend_from_slice(&(scale as f32).to_le_bytes());
     out.extend(
         v.iter()
             .map(|x| (x / scale).round().clamp(-127.0, 127.0) as i8 as u8),
     );
-    out
 }
 /// Reinterpret the quantized `i8` components (`blob[4..]`) without copying (#207).
 #[inline]
@@ -558,9 +562,35 @@ fn dot_q(blob: &[u8], q: &[f64]) -> Result<f64> {
 struct Matrix {
     dim: usize,
     keys: Vec<(u8, i64)>,
-    sigs: Vec<Arc<str>>,
+    sigs: SigStore,
     scale: Vec<f32>,
     q: Vec<i8>,
+}
+/// Row signatures of a [`Matrix`] in one string buffer plus end offsets: one allocation instead of one `Arc<str>` per row.
+/// Signatures are arbitrary strings (hex digests, `sha:revision`), so this stores them verbatim; `store[i]` is row `i`'s text.
+#[derive(Default)]
+struct SigStore {
+    text: String,
+    ends: Vec<usize>,
+}
+impl SigStore {
+    fn with_capacity(rows: usize) -> Self {
+        SigStore {
+            text: String::new(),
+            ends: Vec::with_capacity(rows),
+        }
+    }
+    fn push(&mut self, sig: &str) {
+        self.text.push_str(sig);
+        self.ends.push(self.text.len());
+    }
+}
+impl std::ops::Index<usize> for SigStore {
+    type Output = str;
+    fn index(&self, i: usize) -> &str {
+        let start = if i == 0 { 0 } else { self.ends[i - 1] };
+        &self.text[start..self.ends[i]]
+    }
 }
 type ConnStateKey = (u32, i64, u64);
 const MAX_CONN_CHECKS: usize = 8;
@@ -659,7 +689,7 @@ fn matrix(c: &Connection, identity: &str) -> Result<Arc<Matrix>> {
     let mut m = Matrix {
         dim: 0,
         keys: Vec::new(),
-        sigs: Vec::new(),
+        sigs: SigStore::with_capacity(usize::try_from(fingerprint.0).unwrap_or(0)),
         scale: Vec::new(),
         q: Vec::new(),
     };
@@ -677,7 +707,7 @@ fn matrix(c: &Connection, identity: &str) -> Result<Arc<Matrix>> {
             bail!("corrupt derived vector; rebuild embeddings");
         }
         m.keys.push((u8::from(kind == "record"), id));
-        m.sigs.push(Arc::from(sig));
+        m.sigs.push(&sig);
         m.scale.push(scale);
         m.q.extend(blob[4..].iter().map(|b| *b as i8));
     }
@@ -775,8 +805,8 @@ fn verify(c: &Connection, m: &Matrix) -> Result<Verified> {
         };
         let text = chunk_text(&r.get::<_, String>(3)?, &r.get::<_, String>(4)?);
         // Both forms: a database not yet rebuilt since the signature change keeps its vectors in use.
-        v.current[i] = *m.sigs[i] == *chunk_signature(&text)
-            || *m.sigs[i] == *old_chunk_signature(&r.get::<_, String>(1)?, r.get(2)?, &text);
+        v.current[i] = m.sigs[i] == *chunk_signature(&text)
+            || m.sigs[i] == *old_chunk_signature(&r.get::<_, String>(1)?, r.get(2)?, &text);
     }
     let mut s = c.prepare("SELECT id,payload_sha256,revision FROM records")?;
     let mut rows = s.query([])?;
@@ -785,7 +815,7 @@ fn verify(c: &Connection, m: &Matrix) -> Result<Verified> {
         v.records.insert(id);
         if let Ok(i) = m.keys.binary_search(&(1, id)) {
             v.current[i] =
-                *m.sigs[i] == *format!("{}:{}", r.get::<_, String>(1)?, r.get::<_, i64>(2)?);
+                m.sigs[i] == *format!("{}:{}", r.get::<_, String>(1)?, r.get::<_, i64>(2)?);
         }
     }
     Ok(v)
@@ -866,7 +896,7 @@ fn query_vector(model: &Path, identity: &str, q: &str) -> Result<Arc<Vec<f64>>> 
         }
     }
     let e = encode_with_identity(model, identity, &[q.to_string()], "query")?;
-    let v = Arc::new(e.vectors[0].clone());
+    let v = Arc::new(e.vectors.row(0).to_vec());
     let mut kept = cache
         .lock()
         .map_err(|_| anyhow::anyhow!("query vector cache poisoned"))?;
@@ -1594,6 +1624,19 @@ fn rebuild_batches(
 
 type EncodeFn<'a> = &'a mut dyn FnMut(&Path, &[String], &str) -> Result<Encoded>;
 
+/// `?,?,...` with `n` placeholders, for an `IN (...)` list.
+fn in_placeholders(n: usize) -> String {
+    std::iter::repeat_n("?", n).collect::<Vec<_>>().join(",")
+}
+
+/// The shortlist vector lookup for `n` ids: parameters are `model`, `kind`, then the `n` ids.
+fn prepare_shortlist(c: &Connection, n: usize) -> Result<rusqlite::Statement<'_>> {
+    Ok(c.prepare(&format!(
+        "SELECT id,signature,vector FROM embeddings WHERE model=?1 AND kind=?2 AND id IN ({})",
+        in_placeholders(n)
+    ))?)
+}
+
 fn fetch_chunk_vectors_by_ids(
     c: &Connection,
     identity: &str,
@@ -1601,11 +1644,9 @@ fn fetch_chunk_vectors_by_ids(
 ) -> Result<HashMap<i64, Vec<u8>>> {
     let mut out = HashMap::with_capacity(ids.len());
     for batch in ids.chunks(250) {
-        let placeholders = std::iter::repeat_n("?", batch.len())
-            .collect::<Vec<_>>()
-            .join(",");
         let sql = format!(
-            "SELECT id,vector FROM embeddings WHERE model=?1 AND kind='chunk' AND id IN ({placeholders})"
+            "SELECT id,vector FROM embeddings WHERE model=?1 AND kind='chunk' AND id IN ({})",
+            in_placeholders(batch.len())
         );
         let mut s = c.prepare(&sql)?;
         let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + batch.len());
@@ -1666,7 +1707,8 @@ fn rebuild_batches_with_encoder(
             )
             .optional()?;
         let need_model_reset = stored.as_deref() != Some(helper.as_str());
-        let mut have: HashMap<(String, i64), Arc<str>> = HashMap::new();
+        // Kind as in `Matrix::keys`: 0 = chunk, 1 = record.
+        let mut have: HashMap<(u8, i64), Arc<str>> = HashMap::new();
         // Map text signature -> donor chunk id without reading every vector blob into RAM up front (#208).
         let mut sig_to_id: HashMap<Arc<str>, i64> = HashMap::new();
         if !need_model_reset {
@@ -1677,7 +1719,7 @@ fn rebuild_batches_with_encoder(
                 if kind == "chunk" {
                     sig_to_id.entry(Arc::clone(&sig)).or_insert(id);
                 }
-                have.insert((kind, id), sig);
+                have.insert((u8::from(kind == "record"), id), sig);
             }
         }
         let total = c.query_row::<i64, _, _>(
@@ -1685,7 +1727,7 @@ fn rebuild_batches_with_encoder(
             [],
             |r| r.get(0),
         )? as usize;
-        let mut live: HashSet<(String, i64)> = HashSet::new();
+        let mut live: HashSet<(u8, i64)> = HashSet::new();
         let (mut embedded, mut reused, mut truncated) = (0usize, 0usize, 0usize);
         let (mut cache_hits, mut cache_misses) = (0usize, 0usize);
         let mut sig_updates: Vec<(i64, String)> = Vec::new();
@@ -1695,8 +1737,8 @@ fn rebuild_batches_with_encoder(
         {
             let mut classify =
                 |id: i64, sha: &str, revision: i64, text: Cow<'_, str>, signature: Cow<'_, str>| {
-                    live.insert(("chunk".into(), id));
-                    let current = have.get(&("chunk".to_string(), id)).map(|s| s.as_ref());
+                    live.insert((0, id));
+                    let current = have.get(&(0, id)).map(|s| s.as_ref());
                     if current == Some(signature.as_ref()) {
                         reused += 1;
                     } else if current
@@ -1815,10 +1857,8 @@ fn rebuild_batches_with_encoder(
                 let (id, sha, revision, payload): (i64, String, i64, String) =
                     (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
                 let signature = format!("{sha}:{revision}");
-                live.insert(("record".into(), id));
-                if have.get(&("record".to_string(), id)).map(|s| s.as_ref())
-                    == Some(signature.as_str())
-                {
+                live.insert((1, id));
+                if have.get(&(1, id)).map(|s| s.as_ref()) == Some(signature.as_str()) {
                     reused += 1;
                 } else {
                     pending.push(PendingEntry {
@@ -1834,7 +1874,7 @@ fn rebuild_batches_with_encoder(
         let removals: Vec<(String, i64)> = have
             .keys()
             .filter(|k| !live.contains(*k))
-            .map(|(k, id)| (k.clone(), *id))
+            .map(|&(k, id)| ((if k == 1 { "record" } else { "chunk" }).to_string(), id))
             .collect();
         let mut header_written =
             !need_model_reset && sig_updates.is_empty() && reused_copies.is_empty();
@@ -1919,7 +1959,13 @@ fn rebuild_batches_with_encoder(
             let encoded = encode_fn(model, &texts, "passage")?;
             check_identity(&identity, &encoded)?;
             truncated += encoded.truncated_at_limit;
-            let quantized: Vec<Vec<u8>> = encoded.vectors.iter().map(|v| quantize(v)).collect();
+            // One buffer of `rows * (4 + dim)` bytes; `blobs` slices it per row.
+            let mut quantized: Vec<u8> =
+                Vec::with_capacity(encoded.vectors.len() * (4 + encoded.vectors.dim()));
+            for v in encoded.vectors.rows() {
+                quantize_into(v, &mut quantized);
+            }
+            let blobs: Vec<&[u8]> = quantized.chunks_exact(4 + encoded.vectors.dim()).collect();
             write_tx(c, |tx| {
                 if !header_written {
                     apply_model_writes(
@@ -1933,7 +1979,7 @@ fn rebuild_batches_with_encoder(
                         &reused_copies,
                     )?;
                 }
-                for (entry, blob) in batch.iter().zip(&quantized) {
+                for (entry, blob) in batch.iter().zip(&blobs) {
                     tx.execute(
                         "INSERT OR REPLACE INTO embeddings VALUES(?1,?2,?3,?4,?5)",
                         params![identity, entry.kind, entry.id, entry.signature, blob],
@@ -1944,9 +1990,9 @@ fn rebuild_batches_with_encoder(
             if let Some(cache) = active_cache {
                 let to_cache: Vec<(&str, &[u8])> = batch
                     .iter()
-                    .zip(&quantized)
+                    .zip(&blobs)
                     .filter(|(entry, _)| entry.cacheable && entry.kind == "chunk")
-                    .map(|(entry, blob)| (entry.signature.as_str(), blob.as_slice()))
+                    .map(|(entry, blob)| (entry.signature.as_str(), *blob))
                     .collect();
                 if !to_cache.is_empty() {
                     let _ = cache.put_batch(&identity, &helper, dim, &to_cache);
@@ -1989,22 +2035,24 @@ fn rebuild_batches_with_encoder(
 /// Keys are sorted, so a lookup is a binary search and a query never builds a hash map over the corpus.
 enum DenseMeta {
     Matrix(Arc<Matrix>),
-    Owned {
-        keys: Vec<(u8, i64)>,
-        sigs: Vec<Arc<str>>,
-    },
+    Owned(Box<OwnedMeta>),
+}
+/// The shortlist's keys (sorted) and the signature each matched row had in the first model (empty when unmatched).
+struct OwnedMeta {
+    keys: Vec<(u8, i64)>,
+    sigs: Vec<Box<str>>,
 }
 impl DenseMeta {
     fn keys(&self) -> &[(u8, i64)] {
         match self {
             DenseMeta::Matrix(m) => &m.keys,
-            DenseMeta::Owned { keys, .. } => keys,
+            DenseMeta::Owned(o) => &o.keys,
         }
     }
-    fn sigs(&self) -> &[Arc<str>] {
+    fn sig(&self, i: usize) -> &str {
         match self {
-            DenseMeta::Matrix(m) => &m.sigs,
-            DenseMeta::Owned { sigs, .. } => sigs,
+            DenseMeta::Matrix(m) => &m.sigs[i],
+            DenseMeta::Owned(o) => &o.sigs[i],
         }
     }
 }
@@ -2210,7 +2258,7 @@ impl Dense {
         const SHORTLIST_BATCH: usize = 250;
         let mut keys: Vec<(u8, i64)> = lex.keys().cloned().collect();
         keys.sort();
-        let mut sigs: Vec<Arc<str>> = vec![Arc::from(""); keys.len()];
+        let mut sigs: Vec<Box<str>> = vec![Box::from(""); keys.len()];
         let mut cos: Vec<Vec<f32>> = vec![vec![f32::NAN; keys.len()]; recipes.len()];
         let mut ok = vec![true; keys.len()];
         let chunk_end = keys.partition_point(|&(k, _)| k == 0);
@@ -2235,7 +2283,7 @@ impl Dense {
                             bail!("query vector has the wrong dimension");
                         }
                         if mi == 0 {
-                            sigs[i] = Arc::from(sig);
+                            sigs[i] = sig.into_boxed_str();
                         }
                         matched[pos] = true;
                         let dot = dot_i8(blob_i8(&blob), &qi);
@@ -2259,26 +2307,11 @@ impl Dense {
                     if batch.len() == SHORTLIST_BATCH {
                         let stmt = match full_stmt.as_mut() {
                             Some(s) => s,
-                            None => {
-                                let placeholders = std::iter::repeat_n("?", SHORTLIST_BATCH)
-                                    .collect::<Vec<_>>()
-                                    .join(",");
-                                let sql = format!(
-                                    "SELECT id,signature,vector FROM embeddings WHERE model=?1 AND kind=?2 AND id IN ({placeholders})"
-                                );
-                                full_stmt.insert(c.prepare(&sql)?)
-                            }
+                            None => full_stmt.insert(prepare_shortlist(c, SHORTLIST_BATCH)?),
                         };
                         query_batch(stmt)?;
                     } else {
-                        let placeholders = std::iter::repeat_n("?", batch.len())
-                            .collect::<Vec<_>>()
-                            .join(",");
-                        let sql = format!(
-                            "SELECT id,signature,vector FROM embeddings WHERE model=?1 AND kind=?2 AND id IN ({placeholders})"
-                        );
-                        let mut stmt = c.prepare(&sql)?;
-                        query_batch(&mut stmt)?;
+                        query_batch(&mut prepare_shortlist(c, batch.len())?)?;
                     }
                     for (pos, &idx) in batch.iter().enumerate() {
                         if !matched[pos] {
@@ -2295,11 +2328,14 @@ impl Dense {
                 }
             }
         }
-        Ok(Dense::blend(DenseMeta::Owned { keys, sigs }, cos))
+        Ok(Dense::blend(
+            DenseMeta::Owned(Box::new(OwnedMeta { keys, sigs })),
+            cos,
+        ))
     }
-    fn get(&self, key: &(u8, i64)) -> Option<(f64, f64, &Arc<str>)> {
+    fn get(&self, key: &(u8, i64)) -> Option<(f64, f64, &str)> {
         let i = self.meta.keys().binary_search(key).ok()?;
-        (!self.z[i].is_nan()).then(|| (self.z[i], self.cos[i], &self.meta.sigs()[i]))
+        (!self.z[i].is_nan()).then(|| (self.z[i], self.cos[i], self.meta.sig(i)))
     }
     /// The `n` best keys by blended score (ties by key).
     fn top(&self, n: usize) -> Vec<(u8, i64)> {
@@ -2355,13 +2391,26 @@ fn zscore(values: &[f64]) -> Vec<f64> {
     let (mean, sd) = zscore_stats(values.len(), || values.iter().copied());
     values.iter().map(|x| (x - mean) / sd).collect()
 }
+/// Keep the `n` first entries of `v` under `cmp`, sorted: select the prefix in O(len), then sort only that prefix.
+fn top_sorted<T>(v: &mut Vec<T>, n: usize, cmp: impl Fn(&T, &T) -> std::cmp::Ordering + Copy) {
+    if n == 0 {
+        v.clear();
+    } else if v.len() > n {
+        v.select_nth_unstable_by(n - 1, cmp);
+        v.truncate(n);
+    }
+    v.sort_unstable_by(cmp);
+}
+
 /// Convex combination of z-scored BM25 and z-scored dense similarity over their own top `pool`, best first.
 /// Without any lexical match the dense order decides; without any dense score the lexical order does.
 fn fuse(cands: &[Cand], pool: usize, alpha: f64) -> Vec<(usize, f64)> {
+    // The candidate index is the last tie-break, so the unstable select/sort below order exactly like the stable full sort did.
     let order = |a: &(usize, f64), b: &(usize, f64)| {
         b.1.total_cmp(&a.1)
             .then(cands[a.0].kind.cmp(&cands[b.0].kind))
             .then(cands[a.0].id.cmp(&cands[b.0].id))
+            .then(a.0.cmp(&b.0))
     };
     let mut lex: Vec<(usize, f64)> = cands
         .iter()
@@ -2373,10 +2422,8 @@ fn fuse(cands: &[Cand], pool: usize, alpha: f64) -> Vec<(usize, f64)> {
         .enumerate()
         .filter_map(|(i, c)| c.dense.map(|d| (i, d)))
         .collect();
-    lex.sort_by(order);
-    den.sort_by(order);
-    lex.truncate(pool);
-    den.truncate(pool);
+    top_sorted(&mut lex, pool, order);
+    top_sorted(&mut den, pool, order);
     if lex.is_empty() {
         return den;
     }
@@ -2596,7 +2643,7 @@ pub fn search(
             };
             dense
                 .get(&(kind, id))
-                .filter(|(_, _, sig)| signature.split('|').any(|s| *s == ***sig))
+                .filter(|(_, _, sig)| signature.split('|').any(|s| *s == **sig))
                 .map(|(z, cos, _)| (z, cos))
         };
         let d = d_entry.map(|(b, _)| b);
@@ -2782,7 +2829,7 @@ mod tests {
     #[test]
     fn model_identity_changed_between_request_and_response_is_refused() {
         let encoded = Encoded {
-            vectors: vec![],
+            vectors: crate::encoder::Vectors::default(),
             model_sha256: "other-manifest".into(),
             truncated_at_limit: 0,
             dimension: DIM,
@@ -2814,6 +2861,104 @@ mod tests {
             lex,
             dense,
             dense_cos: None,
+        }
+    }
+    /// The previous `fuse` (two full stable sorts, then truncate), kept as the reference for the select-based one.
+    fn fuse_full_sort(cands: &[Cand], pool: usize, alpha: f64) -> Vec<(usize, f64)> {
+        let order = |a: &(usize, f64), b: &(usize, f64)| {
+            b.1.total_cmp(&a.1)
+                .then(cands[a.0].kind.cmp(&cands[b.0].kind))
+                .then(cands[a.0].id.cmp(&cands[b.0].id))
+        };
+        let mut lex: Vec<(usize, f64)> = cands
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.lex.filter(|l| *l > 0.0).map(|l| (i, l)))
+            .collect();
+        let mut den: Vec<(usize, f64)> = cands
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.dense.map(|d| (i, d)))
+            .collect();
+        lex.sort_by(order);
+        den.sort_by(order);
+        lex.truncate(pool);
+        den.truncate(pool);
+        if lex.is_empty() {
+            return den;
+        }
+        if den.is_empty() {
+            return lex;
+        }
+        // Zero-allocation z-score stats + direct-indexed buffer instead of 4 temporary Vec<f64> + HashMap (#355).
+        let (mean_l, sd_l) = zscore_stats(lex.len(), || lex.iter().map(|x| x.1));
+        let (mean_d, sd_d) = zscore_stats(den.len(), || den.iter().map(|x| x.1));
+        let mut floor_l = f64::INFINITY;
+        for &(_, v) in &lex {
+            floor_l = floor_l.min((v - mean_l) / sd_l);
+        }
+        // No keyword hit sits one sd below the weakest hit, so a single or tied hit keeps an edge over candidates without the
+        // words (#666).
+        floor_l -= 1.0;
+        let mut floor_d = f64::INFINITY;
+        for &(_, v) in &den {
+            floor_d = floor_d.min((v - mean_d) / sd_d);
+        }
+        floor_d -= 1e-9;
+
+        let mut slots = vec![(false, floor_d, floor_l); cands.len()];
+        for &(i, v) in &lex {
+            slots[i].0 = true;
+            slots[i].2 = (v - mean_l) / sd_l;
+        }
+        for &(i, v) in &den {
+            slots[i].0 = true;
+            slots[i].1 = (v - mean_d) / sd_d;
+        }
+        let mut out: Vec<(usize, f64)> = Vec::with_capacity(lex.len().max(den.len()));
+        for (i, &(seen, d, l)) in slots.iter().enumerate() {
+            if seen {
+                out.push((i, alpha * d + (1.0 - alpha) * l));
+            }
+        }
+        out.sort_by(order);
+        out
+    }
+    #[test]
+    fn fuse_matches_the_full_sort_reference_with_ties() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move |m: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % m
+        };
+        for round in 0..300 {
+            let n = next(60) as usize;
+            // Few distinct scores, so ties are everywhere; a small id range also repeats (kind, id) pairs.
+            let c: Vec<Cand> = (0..n)
+                .map(|_| {
+                    let lex = (next(4) != 0).then(|| next(5) as f64 * 0.5);
+                    let dense = (next(4) != 0).then(|| next(5) as f64 * 0.25 - 0.5);
+                    Cand {
+                        kind: next(2) as u8,
+                        id: next(25) as i64,
+                        lex,
+                        dense,
+                        dense_cos: None,
+                    }
+                })
+                .collect();
+            for pool in [0, 1, 2, 5, 17, 100] {
+                for alpha in [0.0, 0.55, 1.0] {
+                    let (new, old) = (fuse(&c, pool, alpha), fuse_full_sort(&c, pool, alpha));
+                    assert_eq!(new.len(), old.len(), "round {round} pool {pool}");
+                    for (a, b) in new.iter().zip(&old) {
+                        assert_eq!(a.0, b.0, "round {round} pool {pool} alpha {alpha}");
+                        assert_eq!(a.1.to_bits(), b.1.to_bits(), "round {round} pool {pool}");
+                    }
+                }
+            }
         }
     }
     #[test]
@@ -2876,7 +3021,7 @@ mod tests {
         let texts = vec!["checkpoint latency and concurrent readers".to_string()];
         let want: Vec<Vec<f64>> = models
             .iter()
-            .map(|m| encode(m, &texts, "query").unwrap().vectors[0].clone())
+            .map(|m| encode(m, &texts, "query").unwrap().vectors.row(0).to_vec())
             .collect();
         let threads: Vec<_> = (0..8)
             .map(|i| {
@@ -2885,7 +3030,7 @@ mod tests {
                     (
                         i % 2,
                         (0..5)
-                            .map(|_| encode(&m, &t, "query").unwrap().vectors[0].clone())
+                            .map(|_| encode(&m, &t, "query").unwrap().vectors.row(0).to_vec())
                             .collect::<Vec<_>>(),
                     )
                 })
@@ -3256,7 +3401,7 @@ mod tests {
         let qf: Vec<f32> = q.iter().map(|&x| x as f32).collect();
 
         let mut keys = Vec::with_capacity(N);
-        let mut sigs = Vec::with_capacity(N);
+        let mut sigs = SigStore::with_capacity(N);
         let mut scale = Vec::with_capacity(N);
         let mut q_data = Vec::with_capacity(N * D);
         let mut ref_cos = Vec::with_capacity(N);
@@ -3283,7 +3428,7 @@ mod tests {
                 * s;
             ref_cos.push(((0u8, i as i64), exact));
             keys.push((0u8, i as i64));
-            sigs.push(Arc::from("s"));
+            sigs.push("s");
             scale.push(s);
             q_data.extend_from_slice(&row);
         }
@@ -3351,7 +3496,7 @@ mod tests {
 
         for &n in &[10_000usize, 50_000usize] {
             let mut keys = Vec::with_capacity(n);
-            let mut sigs = Vec::with_capacity(n);
+            let mut sigs = SigStore::with_capacity(n);
             let mut scale = Vec::with_capacity(n);
             let mut q_data = Vec::with_capacity(n * D);
             for i in 0..n {
@@ -3360,7 +3505,7 @@ mod tests {
                 scale.push(f32::from_le_bytes(blob[..4].try_into().unwrap()));
                 q_data.extend(blob[4..].iter().map(|&b| b as i8));
                 keys.push((0u8, i as i64));
-                sigs.push(Arc::from("s"));
+                sigs.push("s");
             }
             let mat = Arc::new(Matrix {
                 dim: D,
@@ -3575,7 +3720,7 @@ mod tests {
             let q = unit_vec();
             let (qi, _) = quantize_query(&q);
             let mut keys = Vec::with_capacity(n);
-            let mut sigs = Vec::with_capacity(n);
+            let mut sigs = SigStore::with_capacity(n);
             let mut scale = Vec::with_capacity(n);
             let mut q_data = Vec::with_capacity(n * dim);
             for i in 0..n {
@@ -3584,7 +3729,7 @@ mod tests {
                 scale.push(f32::from_le_bytes(blob[..4].try_into().unwrap()));
                 q_data.extend(blob[4..].iter().map(|&b| b as i8));
                 keys.push((0u8, i as i64));
-                sigs.push(Arc::from("s"));
+                sigs.push("s");
             }
             let mat = Arc::new(Matrix {
                 dim,
@@ -3778,14 +3923,14 @@ mod tests {
             let mut m1 = Matrix {
                 dim,
                 keys: Vec::with_capacity(n),
-                sigs: Vec::with_capacity(n),
+                sigs: SigStore::with_capacity(n),
                 scale: Vec::with_capacity(n),
                 q: Vec::with_capacity(n * dim),
             };
             let mut m2 = Matrix {
                 dim,
                 keys: Vec::with_capacity(n),
-                sigs: Vec::with_capacity(n),
+                sigs: SigStore::with_capacity(n),
                 scale: Vec::with_capacity(n),
                 q: Vec::with_capacity(n * dim),
             };
@@ -3796,7 +3941,7 @@ mod tests {
                 let sig: Arc<str> = Arc::from(format!("sig-{i}"));
                 let b1 = quantize(&unit_vec(dim));
                 m1.keys.push((kind, id));
-                m1.sigs.push(Arc::clone(&sig));
+                m1.sigs.push(&sig);
                 m1.scale
                     .push(f32::from_le_bytes(b1[..4].try_into().unwrap()));
                 m1.q.extend(b1[4..].iter().map(|&b| b as i8));
@@ -3806,7 +3951,7 @@ mod tests {
                 if i % 13 != 0 {
                     let b2 = quantize(&unit_vec(dim));
                     m2.keys.push((kind, id));
-                    m2.sigs.push(if i % 17 == 0 {
+                    m2.sigs.push(&if i % 17 == 0 {
                         Arc::from(format!("stale-{i}"))
                     } else {
                         sig
@@ -3855,7 +4000,7 @@ mod tests {
             let mut m = Matrix {
                 dim,
                 keys: Vec::with_capacity(n),
-                sigs: Vec::with_capacity(n),
+                sigs: SigStore::with_capacity(n),
                 scale: Vec::with_capacity(n),
                 q: Vec::with_capacity(n * dim),
             };
@@ -3863,7 +4008,7 @@ mod tests {
             for i in 0..n {
                 let blob = quantize(&unit_vec(dim));
                 m.keys.push((0, i as i64));
-                m.sigs.push(Arc::clone(&sig));
+                m.sigs.push(&sig);
                 m.scale
                     .push(f32::from_le_bytes(blob[..4].try_into().unwrap()));
                 m.q.extend(blob[4..].iter().map(|&b| b as i8));
@@ -3942,7 +4087,7 @@ mod tests {
 
                 let q = unit_vec();
                 let mut keys = Vec::with_capacity(n);
-                let mut sigs = Vec::with_capacity(n);
+                let mut sigs = SigStore::with_capacity(n);
                 let mut scale = Vec::with_capacity(n);
                 let mut q_data = Vec::with_capacity(n * dim);
                 let shared_sig: Arc<str> = Arc::from("s");
@@ -3952,7 +4097,7 @@ mod tests {
                     scale.push(f32::from_le_bytes(blob[..4].try_into().unwrap()));
                     q_data.extend(blob[4..].iter().map(|&b| b as i8));
                     keys.push((0u8, i as i64));
-                    sigs.push(Arc::clone(&shared_sig));
+                    sigs.push(&shared_sig);
                 }
                 let mat = Arc::new(Matrix {
                     dim,
@@ -4640,10 +4785,10 @@ mod embed_cache_tests {
             let dim = serde_json::from_str::<Value>(&manifest)?["dimension"]
                 .as_u64()
                 .unwrap() as usize;
-            let vectors = texts
-                .iter()
-                .map(|t| deterministic_vec(&model_sha256, t, dim))
-                .collect();
+            let mut vectors = crate::encoder::Vectors::with_capacity(dim, texts.len());
+            for t in texts {
+                vectors.push(&deterministic_vec(&model_sha256, t, dim))?;
+            }
             Ok(Encoded {
                 vectors,
                 model_sha256,
@@ -5370,14 +5515,14 @@ mod embed_cache_tests {
         let mut m0 = Matrix {
             dim,
             keys: Vec::new(),
-            sigs: Vec::new(),
+            sigs: SigStore::default(),
             scale: Vec::new(),
             q: Vec::new(),
         };
         let mut m1 = Matrix {
             dim,
             keys: Vec::new(),
-            sigs: Vec::new(),
+            sigs: SigStore::default(),
             scale: Vec::new(),
             q: Vec::new(),
         };
@@ -5393,7 +5538,7 @@ mod embed_cache_tests {
             let sig: Arc<str> = Arc::from(format!("sig-{kind}-{id}"));
             let b0 = quantize(&unit(dim));
             m0.keys.push((kind, id));
-            m0.sigs.push(Arc::clone(&sig));
+            m0.sigs.push(&sig);
             m0.scale
                 .push(f32::from_le_bytes(b0[..4].try_into().unwrap()));
             m0.q.extend(b0[4..].iter().map(|&x| x as i8));
@@ -5419,7 +5564,7 @@ mod embed_cache_tests {
         m1_rows.dedup_by_key(|(k, _, _)| *k);
         for (k, sig, blob) in m1_rows {
             m1.keys.push(k);
-            m1.sigs.push(sig);
+            m1.sigs.push(&sig);
             m1.scale
                 .push(f32::from_le_bytes(blob[..4].try_into().unwrap()));
             m1.q.extend(blob[4..].iter().map(|&x| x as i8));

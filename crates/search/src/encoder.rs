@@ -47,9 +47,73 @@ fn onnx() -> String {
     "onnx".into()
 }
 
+/// Equal-width vectors in one buffer (`len() * dim()` values): one allocation per batch instead of one per text.
+#[derive(Debug, Default, Clone)]
+pub struct Vectors {
+    data: Vec<f64>,
+    dim: usize,
+}
+impl Vectors {
+    pub fn with_capacity(dim: usize, rows: usize) -> Self {
+        Vectors {
+            data: Vec::with_capacity(dim * rows),
+            dim,
+        }
+    }
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+    pub fn len(&self) -> usize {
+        self.data.len().checked_div(self.dim).unwrap_or(0)
+    }
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+    pub fn row(&self, i: usize) -> &[f64] {
+        &self.data[i * self.dim..(i + 1) * self.dim]
+    }
+    pub fn rows(&self) -> impl ExactSizeIterator<Item = &[f64]> {
+        self.data.chunks_exact(self.dim.max(1))
+    }
+    /// Append one vector; the first one of a default-made set fixes the width.
+    pub fn push(&mut self, v: &[f64]) -> Result<()> {
+        if self.dim == 0 {
+            self.dim = v.len();
+        }
+        if v.is_empty() || v.len() != self.dim {
+            bail!("invalid embedding output");
+        }
+        self.data.extend_from_slice(v);
+        Ok(())
+    }
+    /// Append all vectors of `other` (same width, or `self` empty).
+    pub fn append(&mut self, other: &Vectors) -> Result<()> {
+        if self.dim == 0 {
+            self.dim = other.dim;
+        }
+        if other.dim != self.dim {
+            bail!("invalid embedding output");
+        }
+        self.data.extend_from_slice(&other.data);
+        Ok(())
+    }
+}
+
 pub struct Encoded {
-    pub vectors: Vec<Vec<f64>>,
+    pub vectors: Vectors,
     pub truncated_at_limit: usize,
+}
+
+/// An ONNX session and the inputs its graph takes, read once when the session is made.
+struct OnnxSession {
+    session: Session,
+    inputs: Vec<(Input, String)>,
+}
+#[derive(Clone, Copy)]
+enum Input {
+    Ids,
+    Mask,
+    TokenTypes,
 }
 
 pub struct Encoder {
@@ -63,8 +127,8 @@ enum Backend {
         tokenizer: Box<Tokenizer>,
         /// The model folder: a session is made from `model.onnx`, hashed again, when first needed.
         dir: PathBuf,
-        query: Option<Session>,
-        bulk: Option<Session>,
+        query: Option<OnnxSession>,
+        bulk: Option<OnnxSession>,
     },
     #[cfg(feature = "llama")]
     Llama(Box<LlamaSlots>),
@@ -210,8 +274,12 @@ impl LlamaSlots {
                 return Err("the GPU returned too few vectors".into());
             }
             let truncated = rows.iter().filter(|(_, cut)| *cut).count();
+            let mut vectors = Vectors::with_capacity(m.dimension, rows.len());
+            for (v, _) in &rows {
+                vectors.push(v).map_err(|e| format!("{e:#}"))?;
+            }
             Ok(Encoded {
-                vectors: rows.into_iter().map(|(v, _)| v).collect(),
+                vectors,
                 truncated_at_limit: truncated,
             })
         })
@@ -219,7 +287,7 @@ impl LlamaSlots {
 }
 
 /// An ONNX session over `model.onnx`, loaded from the very bytes that were hashed (no window to swap the file).
-fn onnx_session(model: &Path, m: &Manifest, threads: usize) -> Result<Session> {
+fn onnx_session(model: &Path, m: &Manifest, threads: usize) -> Result<OnnxSession> {
     // ONNX Runtime allows one environment per process, shared by every model.
     static ENV: OnceLock<Result<ort::environment::Environment, String>> = OnceLock::new();
     let env = ENV
@@ -232,14 +300,28 @@ fn onnx_session(model: &Path, m: &Manifest, threads: usize) -> Result<Session> {
         .as_ref()
         .map_err(err)?;
     let bytes = verified_file(model, m, "model.onnx")?;
-    Session::builder(env)
+    let session = Session::builder(env)
         .map_err(err)?
         .with_intra_threads(threads)
         .map_err(err)?
         .with_inter_threads(1)
         .map_err(err)?
         .commit_from_memory(&bytes)
-        .map_err(err)
+        .map_err(err)?;
+    let inputs = session
+        .inputs()
+        .iter()
+        .map(|i| {
+            let kind = match i.name() {
+                "input_ids" => Input::Ids,
+                "attention_mask" => Input::Mask,
+                "token_type_ids" => Input::TokenTypes,
+                other => bail!("unexpected model input: {other}"),
+            };
+            Ok((kind, i.name().to_string()))
+        })
+        .collect::<Result<_>>()?;
+    Ok(OnnxSession { session, inputs })
 }
 
 fn err(e: impl std::fmt::Display) -> anyhow::Error {
@@ -362,11 +444,12 @@ impl Encoder {
                     slots.cpu = Some(load_cpu(&slots.file, &self.m)?);
                 }
                 let g = slots.cpu.as_mut().context("CPU model")?;
-                let (mut vectors, mut truncated) = (Vec::with_capacity(texts.len()), 0);
+                let mut vectors = Vectors::with_capacity(self.m.dimension, texts.len());
+                let mut truncated = 0;
                 for t in &prefixed {
                     let (v, cut) = g.embed(t)?;
                     truncated += usize::from(cut);
-                    vectors.push(v);
+                    vectors.push(&v)?;
                 }
                 if kind == "passage" {
                     crate::device::record(format!("CPU ({})", slots.why_cpu()));
@@ -387,48 +470,45 @@ impl Encoder {
             // allocate the 128 MB bulk session (#669).
             (query, 2)
         };
-        let session = match slot {
+        let OnnxSession { session, inputs } = match slot {
             Some(session) => session,
             None => slot.insert(onnx_session(dir, &self.m, threads)?),
         };
-        let names: Vec<String> = session
-            .inputs()
-            .iter()
-            .map(|i| i.name().to_string())
-            .collect();
-        let (mut vectors, mut truncated) = (Vec::with_capacity(texts.len()), 0);
+        let mut vectors = Vectors::with_capacity(DIM, texts.len());
+        let mut truncated = 0;
         for part in texts.chunks(ONNX_BATCH) {
             let tokens = tokenizer
                 .encode_batch(part.iter().map(|t| format!("{prefix}{t}")).collect(), true)
                 .map_err(err)?;
             let (rows, len) = (tokens.len(), tokens[0].get_ids().len());
-            let ids: Vec<i64> = tokens
+            // Masks and ids are read from the tokens, which keep their padding, so each tensor is built once from one buffer.
+            let lengths: Vec<i64> = tokens
                 .iter()
-                .flat_map(|t| t.get_ids().iter().map(|&x| x as i64))
+                .map(|t| t.get_attention_mask().iter().map(|&x| i64::from(x)).sum())
                 .collect();
-            let mask: Vec<i64> = tokens
-                .iter()
-                .flat_map(|t| t.get_attention_mask().iter().map(|&x| x as i64))
-                .collect();
-            let lengths: Vec<i64> = mask.chunks(len).map(|r| r.iter().sum()).collect();
             truncated += lengths
                 .iter()
                 .filter(|&&n| n as usize >= self.m.max_length)
                 .count();
-            let mut inputs: Vec<(Cow<str>, SessionInputValue)> = Vec::new();
-            for name in &names {
-                let data = match name.as_str() {
-                    "input_ids" => ids.clone(),
-                    "attention_mask" => mask.clone(),
-                    "token_type_ids" => vec![0; ids.len()],
-                    other => bail!("unexpected model input: {other}"),
+            let mut fed: Vec<(Cow<str>, SessionInputValue)> = Vec::with_capacity(inputs.len());
+            for (kind, name) in inputs.iter() {
+                let data: Vec<i64> = match kind {
+                    Input::Ids => tokens
+                        .iter()
+                        .flat_map(|t| t.get_ids().iter().map(|&x| i64::from(x)))
+                        .collect(),
+                    Input::Mask => tokens
+                        .iter()
+                        .flat_map(|t| t.get_attention_mask().iter().map(|&x| i64::from(x)))
+                        .collect(),
+                    Input::TokenTypes => vec![0; rows * len],
                 };
-                inputs.push((
-                    name.clone().into(),
+                fed.push((
+                    Cow::Borrowed(name.as_str()),
                     Tensor::from_array(([rows, len], data)).map_err(err)?.into(),
                 ));
             }
-            let out = session.run(inputs).map_err(err)?;
+            let out = session.run(fed).map_err(err)?;
             let (shape, hidden) = out[0].try_extract_tensor::<f32>().map_err(err)?;
             if shape.len() != 3
                 || shape[0] as usize != rows
@@ -439,9 +519,12 @@ impl Encoder {
             }
             // Mean over real tokens, then L2, in f64 like the Python helper (numpy upcasts f32 * int64).
             for (r, n) in lengths.iter().enumerate() {
-                let mut v = vec![0f64; DIM];
-                for t in 0..len {
-                    if mask[r * len + t] != 0 {
+                let mask = tokens[r].get_attention_mask();
+                let start = vectors.data.len();
+                vectors.data.resize(start + DIM, 0.0);
+                let v = &mut vectors.data[start..];
+                for (t, &m) in mask.iter().enumerate().take(len) {
+                    if m != 0 {
                         let row = &hidden[(r * len + t) * DIM..][..DIM];
                         v.iter_mut().zip(row).for_each(|(a, &x)| *a += x as f64);
                     }
@@ -452,7 +535,6 @@ impl Encoder {
                 if v.iter().any(|a| !a.is_finite()) {
                     bail!("invalid embedding output");
                 }
-                vectors.push(v);
             }
         }
         Ok(Encoded {
@@ -500,7 +582,7 @@ mod tests {
         // 1 or 2 passage texts reuse the already-loaded query session.
         let p1 = enc.encode(&["single passage".into()], "passage").unwrap();
         assert_eq!(p1.vectors.len(), 1);
-        assert_eq!(p1.vectors[0].len(), DIM);
+        assert_eq!(p1.vectors.row(0).len(), DIM);
         assert_eq!(enc.loaded_sessions(), (true, false));
 
         let p2 = enc
