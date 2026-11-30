@@ -66,3 +66,13 @@ the script, see `[bump]` in `cliff.toml`), merge, and push the tag.
 The tag's pipeline refuses to start the builds unless the user wiki is complete (`python scripts/check_wiki.py --release`),
 then publishes `docs/wiki/` to the project wiki before it creates the release. That step needs `WIKI_TOKEN`, scoped to the
 `wiki` environment (see the header of `.gitlab-ci.yml`).
+
+### The GitHub bridge (one release only)
+
+Installs up to v0.14.0 look for updates in the GitHub releases of `bobcat88/footnote`; later versions look on GitLab. The
+first GitLab-era release must therefore also exist on GitHub, as its latest release, with the Windows installer and its
+`.sha256`, so those installs update once and then follow GitLab (#305). The tag's pipeline has a manual job for this,
+`github:bridge`: click it after `publish` succeeds, once `GITHUB_RELEASE_TOKEN` is set for the `github` environment (see the
+header of `.gitlab-ci.yml`). It fails unless GitHub then reports that tag as the latest release. Afterwards, delete the job
+and the token. Only Windows installs need it: the old in-app update downloads the Windows installer, and other installs update
+through the installer script.
