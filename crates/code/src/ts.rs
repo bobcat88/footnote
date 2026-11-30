@@ -467,34 +467,41 @@ fn parse(
     // Rust trait relations as written: (file, an `impl`'s type or a trait, the trait it implements or the supertrait) (#406).
     let mut rust_links: Vec<(usize, String, String)> = Vec::new();
     let rust_fields = Query::new(&tree_sitter_rust::LANGUAGE.into(), RUST_FIELDS).ok();
-    let mut parser = Parser::new();
     // Rust macros defined in the project that turn `m!(name, |..| body)` into a function (#413), name -> is a test wrapper.
     let shas: Vec<&str> = seen.iter().map(|f| f.sha.as_str()).collect();
-    let closure_macros = project_closure_macros(&files, &shas, &mut parser, cache);
+    let closure_macros = project_closure_macros(&files, &shas, &mut Parser::new(), cache);
     let macro_fp = macro_fingerprint(&closure_macros);
-    let mut compiled: Compiled = HashMap::new();
-    for (i, (path, l, src)) in files.iter().enumerate() {
-        let sha = shas[i];
-        let fp = if *l == Lang::Rust {
-            macro_fp.as_str()
-        } else {
-            ""
-        };
-        let facts = match cache.facts(path, sha, fp) {
-            Some(f) => f,
-            None => {
-                let f = extract(
-                    l,
-                    src,
-                    &mut parser,
-                    &mut compiled,
-                    rust_fields.as_ref(),
-                    &closure_macros,
-                );
-                cache.put_facts(path, sha, fp, &f);
-                f
+    let fps: Vec<&str> = files
+        .iter()
+        .map(|f| {
+            if f.1 == Lang::Rust {
+                macro_fp.as_str()
+            } else {
+                ""
             }
-        };
+        })
+        .collect();
+    // The cache is read here, one thread, and written in file order below; only the files it lacks are parsed, in parallel.
+    let mut cached: Vec<Option<FileFacts>> = files
+        .iter()
+        .enumerate()
+        .map(|(i, f)| cache.facts(&f.0, shas[i], fps[i]))
+        .collect();
+    let missing: Vec<usize> = (0..files.len()).filter(|&i| cached[i].is_none()).collect();
+    let extracted = extract_files(
+        &files,
+        &missing,
+        rust_fields.as_ref(),
+        &closure_macros,
+        parse_threads(),
+    );
+    for (&i, f) in missing.iter().zip(extracted) {
+        cache.put_facts(&files[i].0, shas[i], fps[i], &f);
+        cached[i] = Some(f);
+    }
+    // Merged in file order, so ids and links do not depend on how many threads parsed.
+    for (i, facts) in cached.into_iter().enumerate() {
+        let Some(facts) = facts else { continue };
         for mut d in facts.defs {
             d.file = i;
             defs.push(d);
@@ -1693,16 +1700,153 @@ fn parse(
     Ok((docs, resolved, rules, seen))
 }
 
-/// Compiled tree-sitter queries per language: tags, imports and (JavaScript and TypeScript) re-exports.
+/// Compiled tree-sitter queries per language: tags, imports and (JavaScript and TypeScript) re-exports. A language whose
+/// queries do not compile has no entry, and its files read as empty.
 type Compiled = HashMap<Lang, (Language, Query, Query, Option<Query>)>;
+
+/// The queries of one language (see `Compiled`).
+fn compile(l: Lang) -> Option<(Language, Query, Query, Option<Query>)> {
+    let (lang, tags, imp) = grammar(l);
+    // The grammar's tags query plus calls it leaves out: Rust path calls (`a::f()`), measured as the biggest gap.
+    // TypeScript's own query holds only TS-only items; functions, classes and calls come from the JavaScript one (#216).
+    let tags = match l {
+        Lang::Rust => format!("{tags}\n{RUST_PATH_CALLS}"),
+        Lang::Ts | Lang::Tsx => {
+            format!(
+                "{}\n{tags}\n{JS_CONSTRUCTOR}",
+                tree_sitter_javascript::TAGS_QUERY
+            )
+        }
+        Lang::Js => format!("{tags}\n{JS_CONSTRUCTOR}"),
+        _ => tags.to_string(),
+    };
+    let (Ok(t), Ok(q)) = (Query::new(&lang, &tags), Query::new(&lang, imp)) else {
+        return None;
+    };
+    let re = matches!(l, Lang::Ts | Lang::Tsx | Lang::Js)
+        .then(|| Query::new(&lang, JS_REEXPORTS).ok())
+        .flatten();
+    Some((lang, t, q, re))
+}
+
+/// One parsing thread's reusable state: a parser (its grammar is set again only when the language changes) and a query
+/// cursor, both kept across files instead of built for each one.
+struct Worker {
+    parser: Parser,
+    cursor: QueryCursor,
+    loaded: Option<Lang>,
+}
+
+impl Worker {
+    fn new() -> Self {
+        Worker {
+            parser: Parser::new(),
+            cursor: QueryCursor::new(),
+            loaded: None,
+        }
+    }
+
+    /// Make the parser read `l`; false when its grammar is refused.
+    fn load(&mut self, l: Lang, lang: &Language) -> bool {
+        if self.loaded == Some(l) {
+            return true;
+        }
+        self.loaded = None;
+        if self.parser.set_language(lang).is_err() {
+            return false;
+        }
+        self.loaded = Some(l);
+        true
+    }
+}
+
+/// Threads that parse files at once: the cores the machine has, or `FOOTNOTE_CODE_THREADS` (at least 1; a measurement hook).
+fn parse_threads() -> usize {
+    std::env::var("FOOTNOTE_CODE_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+}
+
+/// Stack of a parsing thread: as the main thread's (build.rs), since the tree walks recurse.
+const PARSE_STACK: usize = 8 << 20;
+
+/// The facts of `files[i]` for each `i` in `work`, in that order, whatever the thread count: threads take files from one
+/// shared counter (largest first, so none ends the run alone with a big file) and each result goes back to its place.
+/// Only the tree being read is held per thread, and a result is the file's facts, which the build keeps anyway.
+fn extract_files(
+    files: &[(String, Lang, Vec<u8>)],
+    work: &[usize],
+    rust_fields: Option<&Query>,
+    closure_macros: &HashMap<String, bool>,
+    threads: usize,
+) -> Vec<FileFacts> {
+    let mut compiled: Compiled = HashMap::new();
+    for &i in work {
+        let l = files[i].1;
+        if let std::collections::hash_map::Entry::Vacant(e) = compiled.entry(l)
+            && let Some(c) = compile(l)
+        {
+            e.insert(c);
+        }
+    }
+    let mut order: Vec<usize> = (0..work.len()).collect();
+    order.sort_by_key(|&k| std::cmp::Reverse(files[work[k]].2.len()));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let run = || {
+        let mut w = Worker::new();
+        let mut done: Vec<(usize, FileFacts)> = Vec::new();
+        loop {
+            let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(&k) = order.get(at) else { break };
+            let (_, l, src) = &files[work[k]];
+            done.push((
+                k,
+                extract(l, src, &mut w, &compiled, rust_fields, closure_macros),
+            ));
+        }
+        done
+    };
+    // Small jobs stay on this thread: a hook's sync of a few files is not worth a spawn.
+    let threads = if work.len() < 4 {
+        1
+    } else {
+        threads.min(work.len())
+    };
+    let mut slots: Vec<Option<FileFacts>> = work.iter().map(|_| None).collect();
+    let mut batches: Vec<Vec<(usize, FileFacts)>> = Vec::new();
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (1..threads)
+            .filter_map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(PARSE_STACK)
+                    .spawn_scoped(s, run)
+                    .ok()
+            })
+            .collect();
+        // This thread works too, and takes what a refused spawn leaves.
+        batches.push(run());
+        for h in handles {
+            match h.join() {
+                Ok(b) => batches.push(b),
+                Err(p) => std::panic::resume_unwind(p),
+            }
+        }
+    });
+    for (k, f) in batches.into_iter().flatten() {
+        slots[k] = Some(f);
+    }
+    slots.into_iter().map(Option::unwrap_or_default).collect()
+}
 
 /// What the parser reads from one file alone, before any link across files is made. It depends only on the file's bytes
 /// (and, for Rust, on the project's closure-taking macros), so `sync` keeps it per file and content hash (#416).
 fn extract(
     l: &Lang,
     src: &[u8],
-    parser: &mut Parser,
-    compiled: &mut Compiled,
+    w: &mut Worker,
+    compiled: &Compiled,
     rust_fields: Option<&Query>,
     closure_macros: &HashMap<String, bool>,
 ) -> FileFacts {
@@ -1713,41 +1857,20 @@ fn extract(
     let mut field_names: HashSet<(String, String)> = HashSet::new();
     // Inheritance: class -> the types a class or interface extends or implements.
     let mut supers: HashMap<String, Vec<String>> = HashMap::new();
-    if !compiled.contains_key(l) {
-        let (lang, tags, imp) = grammar(*l);
-        // The grammar's tags query plus calls it leaves out: Rust path calls (`a::f()`), measured as the biggest gap.
-        // TypeScript's own query holds only TS-only items; functions, classes and calls come from the JavaScript one (#216).
-        let tags = match l {
-            Lang::Rust => format!("{tags}\n{RUST_PATH_CALLS}"),
-            Lang::Ts | Lang::Tsx => {
-                format!(
-                    "{}\n{tags}\n{JS_CONSTRUCTOR}",
-                    tree_sitter_javascript::TAGS_QUERY
-                )
-            }
-            Lang::Js => format!("{tags}\n{JS_CONSTRUCTOR}"),
-            _ => tags.to_string(),
-        };
-        let (Ok(t), Ok(q)) = (Query::new(&lang, &tags), Query::new(&lang, imp)) else {
-            return out;
-        };
-        let re = matches!(l, Lang::Ts | Lang::Tsx | Lang::Js)
-            .then(|| Query::new(&lang, JS_REEXPORTS).ok())
-            .flatten();
-        compiled.insert(*l, (lang, t, q, re));
-    }
-    let (lang, tags, imp, reexp) = &compiled[l];
-    if parser.set_language(lang).is_err() {
+    let Some((lang, tags, imp, reexp)) = compiled.get(l) else {
+        return out;
+    };
+    if !w.load(*l, lang) {
         return out;
     }
-    let Some(tree) = parser.parse(src, None) else {
+    let Some(tree) = w.parser.parse(src, None) else {
         return out;
     };
     // A closure-taking test macro's invocations, parsed as the Rust they stand for (#413).
     let mut tree = tree;
     let mut macro_fns: Vec<MacroFn> = Vec::new();
     let rewritten: Vec<u8>;
-    let src = match rust_macro_closures(parser, *l, &tree, src, closure_macros) {
+    let src = match rust_macro_closures(&mut w.parser, *l, &tree, src, closure_macros) {
         Some((t, buf, f)) => {
             (tree, rewritten, macro_fns) = (t, buf, f);
             rewritten.as_slice()
@@ -1804,8 +1927,7 @@ fn extract(
     }
     let names = tags.capture_names();
     let mut seen = HashSet::new();
-    let mut cur = QueryCursor::new();
-    let mut it = cur.matches(tags, tree.root_node(), src);
+    let mut it = w.cursor.matches(tags, tree.root_node(), src);
     while let Some(m) = it.next() {
         let mut name = None;
         let mut role = None;
@@ -2019,8 +2141,7 @@ fn extract(
             .extend(rust_trait_links(tree.root_node(), src));
     }
     if let (Lang::Rust, Some(q)) = (l, rust_fields) {
-        let mut cur = QueryCursor::new();
-        let mut it = cur.matches(q, tree.root_node(), src);
+        let mut it = w.cursor.matches(q, tree.root_node(), src);
         while let Some(m) = it.next() {
             let t: Vec<&str> = m
                 .captures()
@@ -2065,8 +2186,7 @@ fn extract(
     if *l == Lang::Python {
         out.py_all = python_all(tree.root_node(), src);
     }
-    let mut cur = QueryCursor::new();
-    let mut it = cur.matches(imp, tree.root_node(), src);
+    let mut it = w.cursor.matches(imp, tree.root_node(), src);
     while let Some(m) = it.next() {
         for c in m.captures() {
             // At the top of the file: the import (or Rust's `use` around its argument) sits right under the root.
@@ -2100,8 +2220,7 @@ fn extract(
         }
     }
     if let Some(q) = reexp {
-        let mut cur = QueryCursor::new();
-        let mut it = cur.matches(q, tree.root_node(), src);
+        let mut it = w.cursor.matches(q, tree.root_node(), src);
         while let Some(m) = it.next() {
             for c in m.captures() {
                 out.reexports.extend(reexport_of(c.node, src));
@@ -5082,6 +5201,107 @@ mod tests {
         let (docs, resolved, rules, _) =
             super::parse(root, project, candidates(root), &mut NoCache)?;
         Ok((docs, resolved, rules))
+    }
+
+    /// What a file's facts hold that has an order of its own (the maps and sets inside compare as sorted lists).
+    fn facts_key(f: &FileFacts) -> String {
+        let mut imports: Vec<_> = f.imports.iter().collect();
+        imports.sort();
+        let mut tops: Vec<_> = f.top_imports.iter().collect();
+        tops.sort();
+        format!(
+            "{}|{}|{}|{}|{}|{imports:?}|{tops:?}",
+            serde_json::to_string(&f.defs).unwrap(),
+            serde_json::to_string(&f.calls).unwrap(),
+            serde_json::to_string(&f.rust_links).unwrap(),
+            serde_json::to_string(&f.reexports).unwrap(),
+            serde_json::to_string(&f.py_imports).unwrap(),
+        )
+    }
+
+    #[test]
+    fn parallel_extraction_equals_one_fresh_worker_per_file() {
+        let samples: [(&str, Lang, &str); 6] = [
+            (
+                "a.rs",
+                Lang::Rust,
+                "use crate::b::g;
+struct S { v: Vec<u8> }
+impl S { fn m(&self) { g(); self.v.len(); } }
+fn f() { S::m(&S { v: vec![] }); }
+",
+            ),
+            (
+                "a.py",
+                Lang::Python,
+                "from .b import g
+class C:
+    def m(self):
+        g()
+",
+            ),
+            (
+                "a.ts",
+                Lang::Ts,
+                "import { g } from './b';
+export class C { m(): void { g(); new C(); } }
+",
+            ),
+            (
+                "a.js",
+                Lang::Js,
+                "export { g } from './b';
+function h() { g(); }
+",
+            ),
+            (
+                "A.java",
+                Lang::Java,
+                "package a;
+class A { void m() { n(1); } void n(int x) {} }
+",
+            ),
+            (
+                "a.go",
+                Lang::Go,
+                "package a
+func F() { G() }
+func G() {}
+",
+            ),
+        ];
+        // Languages interleave, so a worker reloads its grammar as it goes.
+        let files: Vec<(String, Lang, Vec<u8>)> = (0..48)
+            .map(|i| {
+                let (n, l, src) = samples[i % samples.len()];
+                (
+                    format!("{i}/{n}"),
+                    l,
+                    format!(
+                        "{src}// {i}
+"
+                    )
+                    .into_bytes(),
+                )
+            })
+            .collect();
+        let work: Vec<usize> = (0..files.len()).collect();
+        let none = HashMap::new();
+        let fresh: Vec<String> = files
+            .iter()
+            .map(|(_, l, src)| {
+                let compiled: Compiled = compile(*l).map(|c| (*l, c)).into_iter().collect();
+                facts_key(&extract(l, src, &mut Worker::new(), &compiled, None, &none))
+            })
+            .collect();
+        assert!(fresh.iter().all(|k| k.len() > 20), "files read as empty");
+        for threads in [1, 2, 5, 16] {
+            let got: Vec<String> = extract_files(&files, &work, None, &none, threads)
+                .iter()
+                .map(facts_key)
+                .collect();
+            assert_eq!(got, fresh, "{threads} threads");
+        }
     }
 
     #[test]
