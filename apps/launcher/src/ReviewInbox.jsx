@@ -12,7 +12,7 @@ import {
   ShieldAlert,
   Sparkles,
 } from "lucide-react";
-import { footnote, footnoteFresh, num, openProjectFolder, openSkillFolder, shortDate } from "./data.js";
+import { footnote, footnoteFresh, footnoteRecent, SUMMARY_FRESH_MS, num, openProjectFolder, openSkillFolder, shortDate } from "./data.js";
 import { KindIcon } from "./Memory.jsx";
 import { Diff, Provenance, skillArgs, useSkillDiffs } from "./Skills.jsx";
 import { buildReviewInbox } from "./reviewInbox.js";
@@ -60,7 +60,7 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
   }, [initialTab]);
 
   const loadInbox = useCallback(async ({ force = false } = {}) => {
-    const run = force ? footnoteFresh : footnote;
+    const run = force ? footnoteFresh : (...args) => footnoteRecent(SUMMARY_FRESH_MS, ...args);
     const read = ++latestRead.current;
     diffCache.invalidate();
     if (force) setRefreshing(true);

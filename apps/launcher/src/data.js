@@ -106,6 +106,7 @@ export function createFootnoteClient({
   staleMs = DEFAULT_STALE_MS,
   keyPrefix = () => "",
   shouldBypass = () => false,
+  maxConcurrent = 0,
 } = {}) {
   const cache = new Map(); // key -> { value, fetchedAt, domain }
   const inFlight = new Map(); // key -> { promise, domain, gen }
@@ -113,7 +114,27 @@ export function createFootnoteClient({
   const stats = { hits: 0, swrHits: 0, dedupHits: 0, misses: 0, invalidations: 0 };
 
   const genOf = (domain) => domainGen.get(domain) ?? 0;
-  const cacheKey = (args) => `${keyPrefix()}\0${JSON.stringify(args.map(String))}`;
+  const cacheKey = (args) => `${keyPrefix()}\0${args.join("\0")}`;
+
+  // Cached reads each spawn an engine process: let at most `maxConcurrent` run at once (0 = no limit).
+  let active = 0;
+  const queue = [];
+  const execLimited = (args) => {
+    const direct = () => new Promise((resolve) => resolve(exec(args)));
+    if (maxConcurrent <= 0) return direct();
+    const release = () => {
+      active--;
+      queue.shift()?.();
+    };
+    const go = () => {
+      active++;
+      const p = direct();
+      p.then(release, release);
+      return p;
+    };
+    if (active < maxConcurrent) return go();
+    return new Promise((resolve, reject) => queue.push(() => go().then(resolve, reject)));
+  };
 
   const invalidate = (domains) => {
     const list = Array.isArray(domains) ? domains : [domains];
@@ -141,7 +162,7 @@ export function createFootnoteClient({
     if (existing && existing.gen === currentGen) {
       return existing.promise;
     }
-    const promise = new Promise((resolve) => resolve(exec(args)))
+    const promise = execLimited(args)
       .then((value) => {
         if (genOf(domain) === currentGen) {
           cache.set(key, { value, fetchedAt: now(), domain });
@@ -156,7 +177,7 @@ export function createFootnoteClient({
     return promise;
   };
 
-  const run = (args, { force = false } = {}) => {
+  const run = (args, { force = false, maxAgeMs = freshMs } = {}) => {
     const spec = classifyCommand(args);
     if (shouldBypass(args) || spec.kind === "uncached") {
       return new Promise((resolve) => resolve(exec(args)));
@@ -171,7 +192,7 @@ export function createFootnoteClient({
     if (!force && cache.has(key)) {
       const entry = cache.get(key);
       const age = now() - entry.fetchedAt;
-      if (age < freshMs) {
+      if (age < maxAgeMs) {
         stats.hits++;
         return Promise.resolve(entry.value);
       }
@@ -349,14 +370,25 @@ async function execEngine(args) {
   return Promise.reject("ENGINE_MISSING");
 }
 
+/** Startup and focus bursts queue behind this many engine processes at a time. */
+export const MAX_CONCURRENT_READS = 3;
+/** Summary reads (the inbox counts) reuse a cached answer this long before revalidating. */
+export const SUMMARY_FRESH_MS = 10_000;
+
 const defaultClient = createFootnoteClient({
   exec: execEngine,
   keyPrefix: () => (inApp ? "app" : getMockState() || "none"),
   shouldBypass: () => !inApp && (getMockState() === "loading" || getMockState() === "missing"),
+  maxConcurrent: MAX_CONCURRENT_READS,
 });
 
 export function footnote(...args) {
   return defaultClient.run(args);
+}
+
+/** Like `footnote`, but a cached answer younger than `maxAgeMs` is used without revalidating. */
+export function footnoteRecent(maxAgeMs, ...args) {
+  return defaultClient.run(args, { maxAgeMs });
 }
 
 export function footnoteFresh(...args) {
@@ -371,11 +403,12 @@ export function invalidateCache(domains) {
 export function pollVisible(
   fn,
   ms,
-  { immediate = false, tickOnResume = true, doc = typeof document !== "undefined" ? document : null } = {},
+  { immediate = false, tickOnResume = true, doc = typeof document !== "undefined" ? document : null, now = () => Date.now() } = {},
 ) {
   let stopped = false;
   let inFlight = false;
   let timer = null;
+  let lastTick = -Infinity;
   const isHidden = () => Boolean(doc?.hidden);
   const clear = () => {
     if (timer !== null) {
@@ -386,6 +419,7 @@ export function pollVisible(
   const tick = () => {
     if (stopped || inFlight || isHidden()) return;
     inFlight = true;
+    lastTick = now();
     let res;
     try {
       res = fn();
@@ -411,7 +445,8 @@ export function pollVisible(
     if (isHidden()) {
       clear();
     } else {
-      if (tickOnResume) tick();
+      // A quick tab switch does not re-poll: the last answer is under one period old.
+      if (tickOnResume && now() - lastTick >= ms) tick();
       start();
     }
   };
