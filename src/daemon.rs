@@ -183,11 +183,18 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
         let sddl = widestring::U16CString::from_str("D:P(A;;GA;;;SY)(A;;GA;;;OW)")?;
         options.security_descriptor(SecurityDescriptor::deserialize(&sddl)?)
     };
-    let listener = options.create_sync().with_context(|| {
-        format!(
-            "cannot create a daemon endpoint for {} (another daemon may already serve it)",
+    let listener = options.create_sync().map_err(|err| {
+        // WSL's /mnt/<drive> (9p) and some network shares cannot hold a Unix socket: say so, not "another daemon" (#360).
+        let hint = if err.kind() == std::io::ErrorKind::Unsupported {
+            "the state folder's filesystem does not support Unix sockets (a Windows drive under WSL?); \
+             set FOOTNOTE_STATE_DIR to a folder on a Linux filesystem"
+        } else {
+            "another daemon may already serve it"
+        };
+        anyhow::Error::new(err).context(format!(
+            "cannot create a daemon endpoint for {} ({hint})",
             shared.db.display()
-        )
+        ))
     })?;
     // Record the pid so operators (and tests) can stop an owned daemon without
     // killing every other footnote process on the machine.
@@ -726,6 +733,35 @@ mod tests {
         assert!(run(&"b".repeat(64)).0.is_err(), "impostor server accepted");
     }
 
+    /// Test endpoint name. Unix sockets go in the test's own temp folder: the shared state folder (`target/test-state`) can sit
+    /// on a filesystem without Unix socket support, such as WSL's /mnt/<drive> (#360).
+    fn test_name(dir: &std::path::Path, endpoint: &str) -> Name<'static> {
+        #[cfg(windows)]
+        {
+            let _ = dir;
+            name_of(endpoint).unwrap()
+        }
+        #[cfg(not(windows))]
+        {
+            dir.join(format!("{endpoint}.sock"))
+                .to_fs_name::<GenericFilePath>()
+                .unwrap()
+        }
+    }
+
+    /// Client side of `test_name`; on Windows the product connect, with its busy-pipe wait.
+    fn connect_test(dir: &std::path::Path, endpoint: &str) -> Stream {
+        #[cfg(windows)]
+        {
+            let _ = dir;
+            connect_endpoint(endpoint).unwrap()
+        }
+        #[cfg(not(windows))]
+        {
+            Stream::connect(test_name(dir, endpoint)).unwrap()
+        }
+    }
+
     #[test]
     fn pipelined_call_over_completes_initialize_and_tool_call_with_session_loop() {
         let dir = tempfile::tempdir().unwrap();
@@ -735,7 +771,7 @@ mod tests {
         let shared = Shared::new(&db, None, Some(token.clone()));
         let endpoint = format!("footnote-pipe-test-{}-{}", std::process::id(), 1);
         let listener = ListenerOptions::new()
-            .name(name_of(&endpoint).unwrap())
+            .name(test_name(dir.path(), &endpoint))
             .create_sync()
             .unwrap();
         let server = std::thread::spawn(move || {
@@ -745,7 +781,7 @@ mod tests {
             let _ = session_loop(&mut reader, &mut out, &shared, true);
         });
 
-        let client = Stream::connect(name_of(&endpoint).unwrap()).unwrap();
+        let client = Stream::connect(test_name(dir.path(), &endpoint)).unwrap();
         let mut reader = BufReader::new(&client);
         let mut writer = &client;
         let result = call_over_rw(
@@ -779,7 +815,7 @@ mod tests {
         let shared = Shared::new(&db, None, Some(token.clone()));
         let endpoint = format!("footnote-pipe-many-{}-{}", std::process::id(), 1);
         let listener = ListenerOptions::new()
-            .name(name_of(&endpoint).unwrap())
+            .name(test_name(dir.path(), &endpoint))
             .create_sync()
             .unwrap();
         let server = std::thread::spawn(move || {
@@ -789,7 +825,7 @@ mod tests {
             let _ = session_loop(&mut reader, &mut out, &shared, true);
         });
 
-        let client = Stream::connect(name_of(&endpoint).unwrap()).unwrap();
+        let client = Stream::connect(test_name(dir.path(), &endpoint)).unwrap();
         let mut reader = BufReader::new(&client);
         let mut writer = &client;
         let health_args = serde_json::json!({"op": "health"});
@@ -857,7 +893,7 @@ mod tests {
         let shared = Shared::new(&db, None, Some(token));
         let endpoint = format!("footnote-timeout-test-{}", std::process::id());
         let listener = ListenerOptions::new()
-            .name(name_of(&endpoint).unwrap())
+            .name(test_name(dir.path(), &endpoint))
             .create_sync()
             .unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -873,7 +909,7 @@ mod tests {
         });
 
         let started = Instant::now();
-        let _silent_client = Stream::connect(name_of(&endpoint).unwrap()).unwrap();
+        let _silent_client = Stream::connect(test_name(dir.path(), &endpoint)).unwrap();
         let res = rx
             .recv_timeout(Duration::from_secs(2))
             .expect("server must not hang on silent client");
@@ -895,7 +931,7 @@ mod tests {
         let shared = Arc::new(Shared::new(&db, None, Some(token.clone())));
         let endpoint = format!("footnote-burst-test-{}", std::process::id());
         let listener = ListenerOptions::new()
-            .name(name_of(&endpoint).unwrap())
+            .name(test_name(dir.path(), &endpoint))
             .create_sync()
             .unwrap();
         let server = std::thread::spawn(move || {
@@ -918,9 +954,10 @@ mod tests {
         let mut clients = Vec::with_capacity(12);
         for _ in 0..12 {
             let ep = endpoint.clone();
+            let sock_dir = dir.path().to_path_buf();
             let tok = token.clone();
             clients.push(std::thread::spawn(move || {
-                let stream = connect_endpoint(&ep).unwrap();
+                let stream = connect_test(&sock_dir, &ep);
                 let mut reader = BufReader::new(&stream);
                 let mut writer = &stream;
                 let res = call_over_rw(
