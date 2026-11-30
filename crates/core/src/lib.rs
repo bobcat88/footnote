@@ -291,23 +291,61 @@ pub fn no_links(p: &Path) -> Result<()> {
     }
     Ok(())
 }
+/// Reads a regular file of at most `MAX_FILE` bytes. The size and type are checked
+/// on the opened handle and the read itself is capped, so a file that grows or is
+/// swapped after the check cannot push more than `MAX_FILE + 1` bytes into memory.
 pub fn bounded_read(p: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
     no_links(p)?;
-    if fs::metadata(p)?.len() > MAX_FILE {
-        bail!("source exceeds 16 MiB");
-    }
+    // Cheap pre-check so opening a FIFO or device never blocks; the handle is authoritative.
     if !fs::metadata(p)?.is_file() {
         bail!("source must be a regular file");
     }
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    fs::File::open(p)?
-        .take(MAX_FILE + 1)
-        .read_to_end(&mut bytes)?;
+    let file = fs::File::open(p)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        bail!("source must be a regular file");
+    }
+    if meta.len() > MAX_FILE {
+        bail!("source exceeds 16 MiB");
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_FILE {
         bail!("source grew beyond bound");
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod bounded_read_tests {
+    use super::*;
+
+    #[test]
+    fn reads_a_file_at_the_bound_and_rejects_one_byte_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = dir.path().join("ok.bin");
+        fs::write(&ok, vec![7u8; MAX_FILE as usize]).unwrap();
+        assert_eq!(bounded_read(&ok).unwrap().len() as u64, MAX_FILE);
+        let big = dir.path().join("big.bin");
+        fs::write(&big, vec![7u8; MAX_FILE as usize + 1]).unwrap();
+        let err = bounded_read(&big).unwrap_err().to_string();
+        assert!(err.contains("exceeds 16 MiB"), "{err}");
+    }
+
+    #[test]
+    fn rejects_directories_and_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(bounded_read(dir.path()).is_err());
+        assert!(bounded_read(&dir.path().join("nope")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_device_files() {
+        // /dev/zero would read forever; it must be refused before any read.
+        assert!(bounded_read(Path::new("/dev/zero")).is_err());
+    }
 }
 
 #[cfg(test)]
