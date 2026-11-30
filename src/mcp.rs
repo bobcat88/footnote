@@ -188,6 +188,9 @@ pub(crate) struct SessionMeta {
     pub(crate) client_agent: Option<String>,
     #[cfg(feature = "memory")]
     pub(crate) context_binding: Option<crate::session_context::Binding>,
+    /// The desktop window's connection (#258): the only kind that may call `footnote/read`. Set by the handshake alone,
+    /// and the agents' `footnote mcp` proxy never asks for it, so an agent's session cannot reach those reads.
+    pub(crate) window: bool,
 }
 
 fn clean_meta_value(value: Option<&str>) -> Option<String> {
@@ -237,6 +240,7 @@ pub(crate) fn local_session_meta() -> SessionMeta {
         client_agent: None,
         #[cfg(feature = "memory")]
         context_binding,
+        window: false,
     }
 }
 
@@ -427,6 +431,7 @@ fn server_handshake_meta<R: BufRead, W: Write>(
         client_agent: None,
         #[cfg(feature = "memory")]
         context_binding,
+        window: auth["role"] == "window",
     };
     emit(
         out,
@@ -481,6 +486,9 @@ pub(crate) fn client_handshake_with_meta<R: BufRead, W: Write>(
         && let Ok(val) = serde_json::to_value(binding)
     {
         auth["context_binding"] = val;
+    }
+    if meta.window {
+        auth["role"] = json!("window");
     }
     emit(out, &json!({"footnote": {"auth": auth}}))?;
     let ready = handshake_line(reader)?;
@@ -668,6 +676,28 @@ fn handle(
                 id,
                 audited(shared, session, name, &arguments, result, started.elapsed()),
             )
+        }
+        // The window's read-only reads (#258): an allowlisted CLI read answered in this process instead of a spawned one.
+        "footnote/read" if session_meta.window => {
+            let args: Option<Vec<String>> = serde_json::from_value(params["args"].clone()).ok();
+            let Some(args) = args else {
+                return Some(rpc_error(
+                    id,
+                    -32602,
+                    "invalid params: args must be an array of strings",
+                ));
+            };
+            if !crate::app::is_window_read(&args) {
+                return Some(rpc_error(
+                    id,
+                    -32602,
+                    format!("not a read the window may run here: {}", args.join(" ")),
+                ));
+            }
+            match crate::app::window_read(&args) {
+                Ok(output) => rpc_ok(id, json!({ "output": output })),
+                Err(e) => rpc_error(id, -32000, e.to_string()),
+            }
         }
         other => rpc_error(id, -32601, format!("method not found: {other}")),
     })

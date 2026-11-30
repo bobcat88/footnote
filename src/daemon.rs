@@ -25,6 +25,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// The state-folder file that names the running daemon's endpoint (#258).
+const ENDPOINT_FILE: &str = "daemon.endpoint";
 /// Sessions served at once. A handful of agents is normal; this only stops floods.
 const MAX_SESSIONS: usize = 64;
 /// Maximum time a newly accepted client gets to send its initial authentication line (#256).
@@ -205,6 +207,9 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
             eprintln!("footnote: the state folder may be readable by others: {e:#}");
         }
         let _ = std::fs::write(state.join("daemon.pid"), std::process::id().to_string());
+        // Where the desktop window finds a daemon without knowing which corpus it serves (#258); it still has to prove it
+        // holds the token, so a stale or squatted name gets nothing.
+        let _ = std::fs::write(state.join(ENDPOINT_FILE), &endpoint);
         // Free what interrupted builds left (#286), off the startup path: the folders of hundreds of corpora are read.
         let sweep_state = state.clone();
         std::thread::spawn(move || {

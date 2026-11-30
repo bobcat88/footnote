@@ -7,6 +7,8 @@
 //! (the one network step, started by a click, cancellable).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod daemon;
+
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -311,6 +313,21 @@ fn footnote(args: Vec<String>) -> Result<Value, String> {
             "not allowed from the window: footnote {}",
             args.join(" ")
         ));
+    }
+    // An allowlisted read goes to the resident daemon when one runs (no process to spawn, #258); anything else, and any
+    // failure of that path, spawns the engine as before.
+    if let Some(reply) = daemon::read(&args) {
+        match reply {
+            daemon::Reply::Error(e) => return Err(e),
+            daemon::Reply::Output(text) => {
+                if let Ok(json) = serde_json::from_str::<Value>(&text) {
+                    return match json.get("error").and_then(Value::as_str) {
+                        Some(e) => Err(e.to_string()),
+                        None => Ok(json),
+                    };
+                }
+            }
+        }
     }
     let mut cmd = Command::new(engine().ok_or("ENGINE_MISSING")?);
     cmd.args(&args);
