@@ -59,14 +59,8 @@ fn load_store(state: &Path) -> Store {
 }
 
 fn save_store(state: &Path, store: &Store) -> Result<()> {
-    let path = store_path(state);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_vec_pretty(store)?)?;
-    std::fs::rename(&tmp, &path)?;
-    Ok(())
+    // Temporary file, then an atomic replace that waits out a Windows sharing violation while the Launcher reads the store.
+    crate::atomic::write_bytes_atomic(&store_path(state), &serde_json::to_vec_pretty(store)?)
 }
 
 fn project_name(root: &Path) -> String {
@@ -401,8 +395,9 @@ fn sync_approved(state: &Path, root: &Path, libs: &[Lib], a: &Add) -> Result<Val
     let mut resolved: Vec<(String, String, String, String)> = Vec::new();
     if !uncached.is_empty() {
         let agent = http_agent(false);
-        for (l, site, version) in uncached {
-            match resolve_library_docs(&agent, l) {
+        let outcomes = resolve_all(&agent, uncached.iter().map(|(l, _, _)| *l).collect());
+        for ((l, site, version), outcome) in uncached.into_iter().zip(outcomes) {
+            match outcome {
                 Ok(url) => resolved.push((url, site, version, l.name.clone())),
                 Err(reason) => skipped.push(json!({
                     "name": l.name,
@@ -475,6 +470,37 @@ fn sync_approved(state: &Path, root: &Path, libs: &[Lib], a: &Add) -> Result<Val
         "quarantined": total_quarantined,
         "embedding": ingest_report["embedding"],
     }))
+}
+
+/// Registry lookups in flight at once: the wait per library is the round trip, but one registry must not be flooded.
+const RESOLVE_THREADS: usize = 4;
+
+/// `resolve_library_docs` for every library, a few at a time, results in the order of `libs`.
+fn resolve_all(agent: &ureq::Agent, libs: Vec<&Lib>) -> Vec<std::result::Result<String, String>> {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let next = AtomicUsize::new(0);
+    let out: Mutex<Vec<Option<std::result::Result<String, String>>>> =
+        Mutex::new(vec![None; libs.len()]);
+    std::thread::scope(|scope| {
+        for _ in 0..RESOLVE_THREADS.min(libs.len()) {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(lib) = libs.get(i) else { break };
+                    let r = resolve_library_docs(agent, lib);
+                    out.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(r);
+                }
+            });
+        }
+    });
+    out.into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+        .into_iter()
+        .map(|r| r.unwrap_or_else(|| Err("registry lookup did not finish".into())))
+        .collect()
 }
 
 fn http_agent(allow_loopback: bool) -> ureq::Agent {
@@ -853,6 +879,34 @@ mod tests {
             exact,
             source: "manifest".into(),
         }
+    }
+
+    #[test]
+    fn parallel_resolution_keeps_the_order_of_the_libraries() {
+        // Go needs no registry call, so this runs offline; a crafted name fails in its own slot.
+        let libs: Vec<Lib> = (0..11)
+            .map(|i| {
+                let name = if i == 6 {
+                    "github.com/../evil".to_string()
+                } else {
+                    format!("github.com/acme/lib{i}")
+                };
+                mk_lib("go", &name, None, false)
+            })
+            .collect();
+        let got = resolve_all(&http_agent(false), libs.iter().collect());
+        assert_eq!(got.len(), libs.len());
+        for (i, r) in got.iter().enumerate() {
+            if i == 6 {
+                assert!(r.is_err(), "{r:?}");
+            } else {
+                assert!(
+                    r.as_ref().unwrap().ends_with(&format!("/acme/lib{i}")),
+                    "{r:?}"
+                );
+            }
+        }
+        assert!(resolve_all(&http_agent(false), Vec::new()).is_empty());
     }
 
     #[test]

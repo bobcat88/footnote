@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
@@ -1454,6 +1455,35 @@ struct PendingEntry {
     cacheable: bool,
 }
 
+/// An indexed chunk with the text the encoder sees and its content signature.
+struct ScannedChunk {
+    id: i64,
+    sha: String,
+    revision: i64,
+    text: String,
+    signature: String,
+}
+
+/// Every chunk of an indexed source in id order, with its embedding text and signature.
+fn scan_chunks(c: &Connection, mut each: impl FnMut(ScannedChunk)) -> Result<()> {
+    let mut s = c.prepare("SELECT c.id,s.sha256,s.revision,c.heading,c.text FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed' ORDER BY c.id")?;
+    let mut rows = s.query([])?;
+    while let Some(r) = rows.next()? {
+        let (id, sha, revision, heading, text): (i64, String, i64, String, String) =
+            (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+        let text = chunk_text(&heading, &text);
+        let signature = chunk_signature(&text);
+        each(ScannedChunk {
+            id,
+            sha,
+            revision,
+            text,
+            signature,
+        });
+    }
+    Ok(())
+}
+
 fn is_encrypted_db(c: &Connection) -> bool {
     #[cfg(feature = "encryption")]
     {
@@ -1613,6 +1643,14 @@ fn rebuild_batches_with_encoder(
     let mut cache_hits_total = 0usize;
     let mut cache_misses_total = 0usize;
     let mut dimensions = Vec::new();
+    // The chunk rows, texts and signatures do not depend on the model: read and hash them once for all of them.
+    let scanned: Option<Vec<ScannedChunk>> = if models.len() > 1 {
+        let mut all = Vec::new();
+        scan_chunks(c, |ch| all.push(ch))?;
+        Some(all)
+    } else {
+        None
+    };
     for model in models {
         let (identity, manifest) = identity(model)?;
         let dim = serde_json::from_str::<Value>(&manifest)?["dimension"]
@@ -1655,27 +1693,52 @@ fn rebuild_batches_with_encoder(
         let mut reused_copies: Vec<(i64, String, Vec<u8>)> = Vec::new();
         let mut unmatched_chunks: Vec<(i64, String, String, bool)> = Vec::new();
         {
-            let mut s = c.prepare("SELECT c.id,s.sha256,s.revision,c.heading,c.text FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed' ORDER BY c.id")?;
-            let mut rows = s.query([])?;
-            while let Some(r) = rows.next()? {
-                let (id, sha, revision, heading, text): (i64, String, i64, String, String) =
-                    (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
-                let text = chunk_text(&heading, &text);
-                let signature = chunk_signature(&text);
-                live.insert(("chunk".into(), id));
-                let current = have.get(&("chunk".to_string(), id)).map(|s| s.as_ref());
-                if current == Some(signature.as_str()) {
-                    reused += 1;
-                } else if current == Some(old_chunk_signature(&sha, revision, &text).as_str()) {
-                    sig_updates.push((id, signature));
-                    reused += 1;
-                } else if let Some(&donor_id) = sig_to_id.get(signature.as_str()) {
-                    reused_donors.push((id, signature, donor_id));
-                    reused += 1;
-                } else {
-                    let cacheable = !db_encrypted && !personal_ids.contains(&id);
-                    unmatched_chunks.push((id, signature, text, cacheable));
+            let mut classify =
+                |id: i64, sha: &str, revision: i64, text: Cow<'_, str>, signature: Cow<'_, str>| {
+                    live.insert(("chunk".into(), id));
+                    let current = have.get(&("chunk".to_string(), id)).map(|s| s.as_ref());
+                    if current == Some(signature.as_ref()) {
+                        reused += 1;
+                    } else if current
+                        .is_some_and(|c| c == old_chunk_signature(sha, revision, &text))
+                    {
+                        sig_updates.push((id, signature.into_owned()));
+                        reused += 1;
+                    } else if let Some(&donor_id) = sig_to_id.get(signature.as_ref()) {
+                        reused_donors.push((id, signature.into_owned(), donor_id));
+                        reused += 1;
+                    } else {
+                        let cacheable = !db_encrypted && !personal_ids.contains(&id);
+                        unmatched_chunks.push((
+                            id,
+                            signature.into_owned(),
+                            text.into_owned(),
+                            cacheable,
+                        ));
+                    }
+                };
+            if let Some(scanned) = &scanned {
+                // Several models: the rows, their text and signatures were computed once above.
+                for ch in scanned {
+                    classify(
+                        ch.id,
+                        &ch.sha,
+                        ch.revision,
+                        Cow::Borrowed(&ch.text),
+                        Cow::Borrowed(&ch.signature),
+                    );
                 }
+            } else {
+                // One model: stream the rows, so a warm corpus never sits in memory.
+                scan_chunks(c, |ch| {
+                    classify(
+                        ch.id,
+                        &ch.sha,
+                        ch.revision,
+                        Cow::Owned(ch.text),
+                        Cow::Owned(ch.signature),
+                    )
+                })?;
             }
         }
         drop(sig_to_id);
@@ -5849,6 +5912,94 @@ mod embed_cache_tests {
 
         // 7. Model change -> returns true.
         assert!(needs_rebuild(&ro, &[model, model_alt]).unwrap());
+    }
+
+    #[test]
+    fn two_model_rebuild_hashes_each_chunk_once_and_stores_what_one_model_runs_store() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let models = [
+            make_synthetic_model(t.path(), "m1", DIM),
+            make_synthetic_model(t.path(), "m2", DIM),
+        ];
+        let texts: Vec<(String, String)> = (0..40)
+            .map(|i| {
+                (
+                    format!("Heading {i}"),
+                    format!("Body of chunk {i}. ").repeat(5),
+                )
+            })
+            .collect();
+        let chunks: Vec<(&str, &str)> = texts
+            .iter()
+            .map(|(h, b)| (h.as_str(), b.as_str()))
+            .collect();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut fake = make_fake_encoder(Arc::clone(&calls));
+        let rows = |c: &Connection| -> Vec<(String, i64, String, Vec<u8>)> {
+            c.prepare("SELECT model, id, signature, vector FROM embeddings ORDER BY model, id")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let cold = |name: &str, models: &[PathBuf]| {
+            let mut c = seed_doc_chunks(&t.path().join(name), &chunks);
+            let cache = EmbedCache::open(
+                &t.path().join(format!("{name}.cache")),
+                CacheConfig::default(),
+            )
+            .unwrap();
+            let before = signatures();
+            rebuild_batches_with_encoder(
+                &mut c,
+                models,
+                CacheTarget::Explicit(&cache),
+                &mut |_, _| true,
+                usize::MAX,
+                &mut make_fake_encoder(Arc::new(AtomicUsize::new(0))),
+            )
+            .unwrap();
+            (rows(&c), signatures() - before)
+        };
+
+        let (both, signed) = cold("both.db", &models);
+        assert_eq!(signed, 40, "each chunk is hashed once, not once per model");
+        assert_eq!(both.len(), 80);
+        let (first, _) = cold("first.db", &models[..1]);
+        let (second, _) = cold("second.db", &models[1..]);
+        let separate: Vec<_> = first.into_iter().chain(second).collect();
+        let mut both_sorted = both;
+        both_sorted.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+        let mut separate_sorted = separate;
+        separate_sorted.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+        assert_eq!(both_sorted, separate_sorted);
+
+        // A second run over the finished database reuses every vector and still hashes each chunk once.
+        let mut c = seed_doc_chunks(&t.path().join("warm.db"), &chunks);
+        let cache = EmbedCache::open(&t.path().join("warm.cache"), CacheConfig::default()).unwrap();
+        rebuild_batches_with_encoder(
+            &mut c,
+            &models,
+            CacheTarget::Explicit(&cache),
+            &mut |_, _| true,
+            usize::MAX,
+            &mut fake,
+        )
+        .unwrap();
+        let before = signatures();
+        let r = rebuild_batches_with_encoder(
+            &mut c,
+            &models,
+            CacheTarget::Explicit(&cache),
+            &mut |_, _| true,
+            usize::MAX,
+            &mut fake,
+        )
+        .unwrap();
+        assert_eq!(r["embedded"], 0);
+        assert_eq!(signatures() - before, 40);
     }
 }
 
