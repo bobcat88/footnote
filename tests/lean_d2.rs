@@ -709,3 +709,57 @@ fn gain_missed_ranks_uncovered_prefixes_without_leaking_arguments_or_payloads() 
         );
     }
 }
+
+#[test]
+fn gain_missed_counts_claude_powershell_tool_calls_like_bash() {
+    let home = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let claude_proj = home.path().join(".claude/projects/demo");
+    fs::create_dir_all(&claude_proj).unwrap();
+    let ts = format!("{}T08:00:00Z", time::OffsetDateTime::now_utc().date());
+
+    let lines = [
+        json!({
+            "type": "assistant",
+            "timestamp": ts,
+            "message": {"content": [
+                {"type": "tool_use", "id": "p1", "name": "PowerShell", "input": {"command": "git status"}},
+                {"type": "tool_use", "id": "p2", "name": "PowerShell", "input": {"command": "git diff | Sort-Object"}}
+            ]}
+        }),
+        json!({
+            "type": "user",
+            "timestamp": ts,
+            "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "p1", "content": "On branch main\n"},
+                {"type": "tool_result", "tool_use_id": "p2", "content": "diff output"}
+            ]}
+        }),
+    ];
+    fs::write(
+        claude_proj.join("session.jsonl"),
+        lines
+            .iter()
+            .map(|v| v.to_string() + "\n")
+            .collect::<String>(),
+    )
+    .unwrap();
+
+    let out = cargo_bin_cmd!("footnote")
+        .env("USERPROFILE", home.path())
+        .env("HOME", home.path())
+        .env("CLAUDE_CONFIG_DIR", home.path().join(".claude"))
+        .env("CODEX_HOME", home.path().join(".codex"))
+        .env("GEMINI_HOME", home.path().join(".gemini"))
+        .env("FOOTNOTE_STATE_DIR", state.path())
+        .args(["gain", "--missed", "--days", "7"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let m = &v["missed"];
+    assert_eq!(m["total_shell_calls"], 2, "{v}");
+    assert_eq!(m["covered_calls"], 1, "{v}");
+    assert_eq!(m["uncovered_calls"], 1, "{v}");
+    assert_eq!(m["top_uncovered"][0]["prefix"], "git diff", "{v}");
+}
