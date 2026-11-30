@@ -89,7 +89,7 @@ pub fn mentions_project(text: &str, project: &str) -> bool {
 
 /// Created on first write, not by a schema version: a version bump would make every read-only open of an older database fail
 /// until something writes to it (the hook's recall among them). Reads treat a missing table as "no tags".
-const TAGS: &str = "CREATE TABLE IF NOT EXISTS memory_tags(source_id INTEGER NOT NULL REFERENCES sources(id),tag TEXT NOT NULL,PRIMARY KEY(source_id,tag)) WITHOUT ROWID";
+const TAGS: &str = "CREATE TABLE IF NOT EXISTS memory_tags(source_id INTEGER NOT NULL REFERENCES sources(id),tag TEXT NOT NULL,PRIMARY KEY(source_id,tag)) WITHOUT ROWID;CREATE INDEX IF NOT EXISTS memory_tags_by_tag ON memory_tags(tag)";
 
 /// Code anchors: the files (repository-relative, `/` separators) and symbols a memory is about, so a code lookup finds the
 /// memories about a symbol or its file exactly (CODE-GRAPH-DESIGN.md section 12). Created on first write, like `memory_tags`.
