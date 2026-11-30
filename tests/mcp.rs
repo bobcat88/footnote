@@ -1415,12 +1415,15 @@ fn footnote_remember_uses_configured_memory_models_when_model_omitted() {
         .clone();
     let reply: Value = serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap();
     // Attempting to load the configured dummy runtime proves footnote_remember picked up
-    // `memory.json` models automatically when `model` was omitted.
-    assert_eq!(reply["result"]["isError"], json!(true));
+    // `memory.json` models automatically when `model` was omitted. The save itself succeeds (#357).
+    assert_ne!(reply["result"]["isError"], json!(true), "{reply}");
     let msg = reply["result"]["content"][0]["text"].as_str().unwrap();
+    let report: Value = serde_json::from_str(msg).unwrap();
+    assert_eq!(report["stored"].as_array().unwrap().len(), 1, "{report}");
+    let error = report["embeddings"]["error"].as_str().unwrap_or_default();
     assert!(
-        msg.contains("unsupported embedding runtime: unsupported-test-runtime"),
-        "expected configured model load attempt, got: {msg}"
+        error.contains("unsupported embedding runtime: unsupported-test-runtime"),
+        "expected configured model load attempt, got: {report}"
     );
 }
 
