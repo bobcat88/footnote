@@ -14,6 +14,9 @@ Works with Claude Code, Codex CLI, Antigravity CLI (`agy`, including T3 Code), G
 
 [Website](https://footnote-alpha.johanproust.workers.dev/) · [Install](#install) · [What it does](#what-it-does) · [Measured proof](#measured-proof) · [Architecture](#architecture) · [Status & limits](#status--limits) · [Setup Guide (`HOW-TO.md`)](HOW-TO.md)
 
+**Footnote is developed on [GitLab](https://gitlab.com/johanproust/footnote):** issues, merge requests, CI and releases live there.<br>
+[GitHub](https://github.com/bobcat88/footnote) is a read-only mirror that also gets the releases. Please open issues and merge requests on GitLab.
+
 </div>
 
 ---
