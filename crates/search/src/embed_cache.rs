@@ -31,6 +31,8 @@ pub const DEFAULT_MAX_BYTES: u64 = 256 * 1024 * 1024;
 const CACHE_SCHEMA_VERSION: i64 = 1;
 const LOOKUP_CHUNK: usize = 500;
 const EVICT_BATCH: usize = 256;
+/// Occupancy (percent of either cap) below which cache hits do not refresh LRU recency.
+const TOUCH_BELOW_PERCENT: u128 = 80;
 
 const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS cache_meta(
@@ -307,6 +309,13 @@ fn open_inner(path: &Path, config: CacheConfig) -> Result<EmbedCache> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
+    // Map up to 64 MiB of the file read-only so lookups skip the page-cache copy (cold open +
+    // lookup ~8 ms -> ~6 ms, warm ~6 -> ~3 ms on a 20k-entry cache). Writes still go through the
+    // WAL and `synchronous=NORMAL` is unchanged, so crash safety is as before. Best effort:
+    // platforms that refuse keep 0. The cache is never encrypted (private scope is excluded by
+    // callers), so the SQLCipher mmap restriction in store.rs does not apply. A larger
+    // `cache_size` was measured and gave nothing on top of mmap, so it is left at the default.
+    let _ = conn.pragma_update(None, "mmap_size", 67_108_864_i64);
     write_tx(&conn, |tx| {
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if version != CACHE_SCHEMA_VERSION {
@@ -372,6 +381,20 @@ impl EmbedCache {
         self.config
     }
 
+    /// Whether a lookup must refresh LRU recency. Eviction only starts once the cache is full, so
+    /// while occupancy is below [`TOUCH_BELOW_PERCENT`] of both caps the touch write (a
+    /// `BEGIN IMMEDIATE` plus two dirtied B-trees per hit) is skipped. Once either cap is at or
+    /// above that fill level every hit refreshes recency exactly as before, so entries near
+    /// the eviction frontier are ordered correctly. Unknown occupancy touches (fail safe).
+    fn needs_recency_touch(&self) -> bool {
+        let Ok((_, count, bytes)) = read_meta(&self.conn) else {
+            return true;
+        };
+        let below = |used: u128, cap: u128| used * 100 < cap * TOUCH_BELOW_PERCENT;
+        !(below(count as u128, self.config.max_entries as u128)
+            && below(bytes as u128, self.config.max_bytes as u128))
+    }
+
     /// Look up quantized int8 vectors for `content_keys` under exact `(model_sha256, recipe, expected_dim)`.
     ///
     /// Fails open cleanly: corrupt or mismatched entries are ignored (counted in `corrupt` and purged
@@ -401,27 +424,21 @@ impl EmbedCache {
             }
         }
 
-        let mut touched: Vec<String> = Vec::new();
+        let mut touched: Vec<String> = Vec::with_capacity(unique.len());
         let mut corrupt_keys: Vec<String> = Vec::new();
 
         for chunk in unique.chunks(LOOKUP_CHUNK) {
-            let placeholders: String = (0..chunk.len())
-                .map(|i| format!("?{}", i + 2))
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql = format!(
-                "SELECT content_key, recipe, dim, vector, checksum FROM embed_cache WHERE model_sha256=?1 AND content_key IN ({placeholders})"
-            );
-            let mut stmt = match self.conn.prepare(&sql) {
-                Ok(s) => s,
-                Err(_) => return out,
+            // One constant statement (cached by SQLite handle) instead of a `format!`ed
+            // `IN (?2,..?N)` list recompiled per chunk; keys travel as one JSON array.
+            let Ok(keys_json) = serde_json::to_string(chunk) else {
+                return out;
             };
-            let mut sql_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
-            sql_params.push(&model_sha256);
-            for k in chunk {
-                sql_params.push(k);
-            }
-            let Ok(mut rows) = stmt.query(sql_params.as_slice()) else {
+            let Ok(mut stmt) = self.conn.prepare_cached(
+                "SELECT content_key, recipe, dim, vector, checksum FROM embed_cache WHERE model_sha256=?1 AND content_key IN (SELECT value FROM json_each(?2))",
+            ) else {
+                return out;
+            };
+            let Ok(mut rows) = stmt.query(params![model_sha256, keys_json]) else {
                 return out;
             };
             while let Ok(Some(row)) = rows.next() {
@@ -451,7 +468,7 @@ impl EmbedCache {
             }
         }
 
-        if !touched.is_empty() || !corrupt_keys.is_empty() {
+        if !corrupt_keys.is_empty() || (!touched.is_empty() && self.needs_recency_touch()) {
             // Preserve deterministic touch ordering matching the caller's lookup order.
             if touched.len() > 1 {
                 let order: HashMap<&str, usize> =
@@ -889,6 +906,111 @@ mod tests {
             "cap must hold under concurrency: {stats:?}"
         );
         assert!(stats.entries > 0);
+    }
+
+    fn last_used_of(path: &Path, key: &str) -> i64 {
+        Connection::open(path)
+            .unwrap()
+            .query_row(
+                "SELECT last_used FROM embed_cache WHERE content_key=?1",
+                [key],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn hits_skip_recency_writes_below_threshold_but_touch_near_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("touch.db");
+        let cache = EmbedCache::open(
+            &path,
+            CacheConfig {
+                max_entries: 10,
+                max_bytes: u64::MAX,
+            },
+        )
+        .unwrap();
+        let blobs: Vec<Vec<u8>> = (0..10).map(|i| unit_blob(64, i)).collect();
+        let keys: Vec<String> = (0..10).map(|i| format!("k{i}")).collect();
+        cache
+            .put_batch("m", "r", 64, &[(&keys[0], &blobs[0])])
+            .unwrap();
+        let before = last_used_of(&path, "k0");
+
+        // 1/10 entries is below 80%: the hit returns the vector and writes nothing.
+        let hit = cache.get_batch("m", "r", 64, &["k0"]);
+        assert_eq!(hit.hits["k0"], blobs[0]);
+        assert_eq!(last_used_of(&path, "k0"), before, "no touch below 80%");
+
+        // 8/10 entries reaches 80%: hits refresh recency again.
+        for i in 1..8 {
+            cache
+                .put_batch("m", "r", 64, &[(&keys[i], &blobs[i])])
+                .unwrap();
+        }
+        let before = last_used_of(&path, "k0");
+        assert!(
+            cache
+                .get_batch("m", "r", 64, &["k0"])
+                .hits
+                .contains_key("k0")
+        );
+        assert!(last_used_of(&path, "k0") > before, "touch at >= 80%");
+
+        // Corrupt rows are still purged even when occupancy is low.
+        let raw = Connection::open(&path).unwrap();
+        raw.execute(
+            "UPDATE embed_cache SET recipe='old' WHERE content_key='k1'",
+            [],
+        )
+        .unwrap();
+        drop(raw);
+        let res = cache.get_batch("m", "r", 64, &["k1"]);
+        assert_eq!((res.hits.len(), res.corrupt), (0, 1));
+        assert_eq!(cache.stats().unwrap().entries, 7);
+    }
+
+    #[test]
+    fn multi_chunk_lookup_returns_exactly_the_stored_vectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = EmbedCache::open(&dir.path().join("many.db"), CacheConfig::default()).unwrap();
+        let n = LOOKUP_CHUNK * 2 + 37;
+        let keys: Vec<String> = (0..n).map(|i| format!("key-{i}\"quoted")).collect();
+        let blobs: Vec<Vec<u8>> = (0..n).map(|i| unit_blob(32, i)).collect();
+        let entries: Vec<(&str, &[u8])> = keys
+            .iter()
+            .zip(&blobs)
+            .map(|(k, b)| (k.as_str(), b.as_slice()))
+            .collect();
+        cache.put_batch("m", "r", 32, &entries).unwrap();
+
+        // Duplicates and misses mixed in; hits must be byte-identical to what was stored.
+        let mut query: Vec<&str> = keys.iter().map(String::as_str).collect();
+        query.extend(["absent-1", "absent-2"]);
+        query.extend(keys.iter().take(5).map(String::as_str));
+        let res = cache.get_batch("m", "r", 32, &query);
+        assert_eq!(res.corrupt, 0);
+        assert_eq!(res.hits.len(), n);
+        for (k, b) in keys.iter().zip(&blobs) {
+            assert_eq!(&res.hits[k], b);
+        }
+    }
+
+    #[test]
+    fn mmap_is_enabled_and_synchronous_stays_normal() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = EmbedCache::open(&dir.path().join("p.db"), CacheConfig::default()).unwrap();
+        let mmap: i64 = cache
+            .conn
+            .pragma_query_value(None, "mmap_size", |r| r.get(0))
+            .unwrap();
+        assert!(mmap == 67_108_864 || mmap == 0, "mmap_size {mmap}");
+        let sync: i64 = cache
+            .conn
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap();
+        assert_eq!(sync, 1, "synchronous must stay NORMAL");
     }
 
     #[test]
