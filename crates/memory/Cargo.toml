@@ -13,6 +13,7 @@ encryption = ["footnote-search/encryption", "dep:getrandom", "dep:sha2", "dep:ze
 [dependencies]
 footnote-core.workspace = true
 footnote-search.workspace = true
+aho-corasick = "1"
 anyhow.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true

@@ -59,10 +59,45 @@ pub fn project_scope(name: &str) -> String {
 }
 
 fn normalized_words(s: &str) -> String {
+    normalize_padded(s, false)
+}
+
+/// Lowercased alphanumeric words joined by one space and padded with a space on each side
+/// (`" foo bar "`; `"  "` when there is no word). `ascii_only` keeps only ASCII letters and digits.
+/// ASCII input takes one pass and one allocation; other input keeps the Unicode lowercasing.
+fn normalize_padded(s: &str, ascii_only: bool) -> String {
+    if s.is_ascii() {
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push(' ');
+        let mut gap = false;
+        for b in s.bytes() {
+            if b.is_ascii_alphanumeric() {
+                if gap && out.len() > 1 {
+                    out.push(' ');
+                }
+                gap = false;
+                out.push(b.to_ascii_lowercase() as char);
+            } else {
+                gap = true;
+            }
+        }
+        out.push(' ');
+        return out;
+    }
     let words: String = s
         .to_lowercase()
         .chars()
-        .map(|ch| if ch.is_alphanumeric() { ch } else { ' ' })
+        .map(|ch| {
+            if if ascii_only {
+                ch.is_ascii_alphanumeric()
+            } else {
+                ch.is_alphanumeric()
+            } {
+                ch
+            } else {
+                ' '
+            }
+        })
         .collect();
     format!(
         " {} ",
@@ -2225,15 +2260,7 @@ pub fn prompt_tags(c: &Connection, prompt: &str) -> Result<Vec<String>> {
     if !has_tags(c)? {
         return Ok(vec![]);
     }
-    let words: String = prompt
-        .to_lowercase()
-        .chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { ' ' })
-        .collect();
-    let padded = format!(
-        " {} ",
-        words.split_whitespace().collect::<Vec<_>>().join(" ")
-    );
+    let padded = normalize_padded(prompt, true);
     let mut s = c.prepare_cached(&format!(
         "SELECT DISTINCT t.tag FROM memory_tags t JOIN memories m ON m.source_id=t.source_id
          JOIN sources s ON s.id=m.source_id WHERE s.status='indexed' AND {PUBLIC_MEMORY}
@@ -2242,9 +2269,16 @@ pub fn prompt_tags(c: &Connection, prompt: &str) -> Result<Vec<String>> {
     let tags = s
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut needle = String::new();
     Ok(tags
         .into_iter()
-        .filter(|t| padded.contains(&format!(" {} ", t.replace('-', " "))))
+        .filter(|t| {
+            needle.clear();
+            needle.push(' ');
+            needle.extend(t.chars().map(|ch| if ch == '-' { ' ' } else { ch }));
+            needle.push(' ');
+            padded.contains(needle.as_str())
+        })
         .take(MAX_TAGS)
         .collect())
 }
@@ -2570,78 +2604,103 @@ fn has_ascii_word(lower: &str, word: &str) -> bool {
     false
 }
 
-fn contains_private_key_or_token(text: &str) -> bool {
-    if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
-        return true;
-    }
-    let b = text.as_bytes();
-    let is_word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    for (i, _) in text.char_indices() {
-        let left_ok = i == 0 || !is_word(b[i - 1]);
-        if !left_ok {
-            continue;
+/// Credential prefixes, in the order of the match indices used by `secret_prefix_matches`.
+const SECRET_PREFIXES: [&str; 10] = [
+    "AKIA",
+    "ASIA",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "sk-",
+    "eyJ",
+];
+
+fn secret_prefix_automaton() -> &'static aho_corasick::AhoCorasick {
+    static AC: std::sync::OnceLock<aho_corasick::AhoCorasick> = std::sync::OnceLock::new();
+    AC.get_or_init(|| {
+        aho_corasick::AhoCorasick::builder()
+            .match_kind(aho_corasick::MatchKind::Standard)
+            .build(SECRET_PREFIXES)
+            .expect("static credential prefixes build")
+    })
+}
+
+/// Does the credential prefix `SECRET_PREFIXES[pattern]` at the start of `rest` begin a secret?
+/// `rest` starts at a word boundary; this holds the length and charset rules of each prefix.
+fn secret_prefix_matches(pattern: usize, rest: &str) -> bool {
+    let tail_len = |from: usize, extra: &[u8]| {
+        rest.as_bytes()[from..]
+            .iter()
+            .take_while(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+            .count()
+    };
+    match pattern {
+        // AKIA / ASIA: exactly 20 uppercase-or-digit characters, then a non-word byte or the end.
+        0 | 1 => {
+            let b = rest.as_bytes();
+            b.len() >= 20
+                && b[4..20]
+                    .iter()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                && (b.len() == 20 || !(b[20].is_ascii_alphanumeric() || b[20] == b'_'))
         }
-        let rest = &text[i..];
-        if (rest.starts_with("AKIA") || rest.starts_with("ASIA"))
-            && rest.len() >= 20
-            && rest.as_bytes()[4..20]
-                .iter()
-                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-            && (rest.len() == 20 || !is_word(rest.as_bytes()[20]))
-        {
-            return true;
-        }
-        for pfx in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
-            if let Some(tail) = rest.strip_prefix(pfx)
-                && tail
-                    .bytes()
-                    .take_while(|c| c.is_ascii_alphanumeric())
-                    .count()
-                    >= 20
-            {
-                return true;
-            }
-        }
-        if let Some(tail) = rest.strip_prefix("github_pat_")
-            && tail
-                .bytes()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_')
-                .count()
-                >= 20
-        {
-            return true;
-        }
-        if let Some(after) = rest.strip_prefix("sk-") {
+        2..=6 => tail_len(4, b"") >= 20,
+        7 => tail_len("github_pat_".len(), b"_") >= 20,
+        8 => {
+            let after = &rest[3..];
             let tail = ["ant-", "proj-", "live-", "test-"]
                 .iter()
                 .find_map(|sub| after.strip_prefix(sub))
                 .unwrap_or(after);
-            if tail
-                .bytes()
+            tail.bytes()
                 .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'-')
                 .count()
                 >= 20
-            {
-                return true;
-            }
         }
-        if rest.starts_with("eyJ") {
-            let tok: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-' || *c == '.')
-                .collect();
-            let mut parts = tok.split('.');
-            if let (Some(p1), Some(p2), Some(p3), None) =
-                (parts.next(), parts.next(), parts.next(), parts.next())
-                && p1.len() >= 13
-                && p2.starts_with("eyJ")
-                && p2.len() >= 13
-                && p3.len() >= 10
-            {
-                return true;
-            }
+        // JWT: three dot-separated base64url parts.
+        _ => {
+            let len = rest
+                .bytes()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, b'_' | b'-' | b'.'))
+                .count();
+            let mut parts = rest[..len].split('.');
+            matches!(
+                (parts.next(), parts.next(), parts.next(), parts.next()),
+                (Some(p1), Some(p2), Some(p3), None)
+                    if p1.len() >= 13
+                        && p2.starts_with("eyJ")
+                        && p2.len() >= 13
+                        && p3.len() >= 10
+            )
         }
     }
+}
+
+/// Single pass over `text` for a credential prefix at a left word boundary with a valid tail.
+fn secret_prefix_scan(text: &str) -> bool {
+    let b = text.as_bytes();
+    let is_word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    // Overlapping search: a prefix rejected at one position must not hide one starting inside it.
+    secret_prefix_automaton()
+        .find_overlapping_iter(text)
+        .any(|m| {
+            let i = m.start();
+            (i == 0 || !is_word(b[i - 1]))
+                && secret_prefix_matches(m.pattern().as_usize(), &text[i..])
+        })
+}
+
+fn contains_private_key_or_token(text: &str) -> bool {
+    if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
+        return true;
+    }
+    if secret_prefix_scan(text) {
+        return true;
+    }
+    let is_word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     let lower = text.to_ascii_lowercase();
     if let Some(mut pos) = lower.find("authorization") {
         loop {
@@ -3090,6 +3149,378 @@ fn contains_ssn_or_tax_id(text: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod secret_prefix_scan_parity {
+    //! The Aho-Corasick prefix scan must accept exactly what the old per-boundary scan accepted (#228).
+
+    /// The scan as it was before #228, kept verbatim as the reference.
+    fn legacy_prefix_scan(text: &str) -> bool {
+        let b = text.as_bytes();
+        let is_word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+        for (i, _) in text.char_indices() {
+            let left_ok = i == 0 || !is_word(b[i - 1]);
+            if !left_ok {
+                continue;
+            }
+            let rest = &text[i..];
+            if (rest.starts_with("AKIA") || rest.starts_with("ASIA"))
+                && rest.len() >= 20
+                && rest.as_bytes()[4..20]
+                    .iter()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                && (rest.len() == 20 || !is_word(rest.as_bytes()[20]))
+            {
+                return true;
+            }
+            for pfx in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
+                if let Some(tail) = rest.strip_prefix(pfx)
+                    && tail
+                        .bytes()
+                        .take_while(|c| c.is_ascii_alphanumeric())
+                        .count()
+                        >= 20
+                {
+                    return true;
+                }
+            }
+            if let Some(tail) = rest.strip_prefix("github_pat_")
+                && tail
+                    .bytes()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                    .count()
+                    >= 20
+            {
+                return true;
+            }
+            if let Some(after) = rest.strip_prefix("sk-") {
+                let tail = ["ant-", "proj-", "live-", "test-"]
+                    .iter()
+                    .find_map(|sub| after.strip_prefix(sub))
+                    .unwrap_or(after);
+                if tail
+                    .bytes()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'-')
+                    .count()
+                    >= 20
+                {
+                    return true;
+                }
+            }
+            if rest.starts_with("eyJ") {
+                let tok: String = rest
+                    .chars()
+                    .take_while(|c| {
+                        c.is_ascii_alphanumeric() || *c == '_' || *c == '-' || *c == '.'
+                    })
+                    .collect();
+                let mut parts = tok.split('.');
+                if let (Some(p1), Some(p2), Some(p3), None) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                    && p1.len() >= 13
+                    && p2.starts_with("eyJ")
+                    && p2.len() >= 13
+                    && p3.len() >= 10
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn check(text: &str) {
+        assert_eq!(
+            legacy_prefix_scan(text),
+            super::secret_prefix_scan(text),
+            "scan mismatch on {text:?}"
+        );
+    }
+
+    fn seg(n: usize) -> String {
+        "aZ9_-".repeat(n / 5 + 1).chars().take(n).collect()
+    }
+
+    #[test]
+    fn edge_inputs_match_the_old_scan() {
+        let a20 = "ABCDEFGHIJKLMNOPQRST";
+        let around = [
+            ("", ""),
+            (" ", " "),
+            ("_", ""),
+            ("x", ""),
+            ("-", "-"),
+            ("=", "."),
+            ("é", "é"),
+            ("", "é"),
+            ("\"", "\""),
+        ];
+        let mut cases: Vec<String> = vec![String::new(), "AKIA".into(), "sk-".into(), "eyJ".into()];
+        for p in ["AKIA", "ASIA", "AKIB", "akia"] {
+            for tail in [
+                "IOSFODNN7EXAMPLE",
+                "IOSFODNN7EXAMPLf",
+                "IOSFODNN7EXAMPL",
+                "IOSFODNN7EXAMPLEX",
+                "IOSFODNN7EXAMPLE_",
+                "IOSFODNN7EXAMPLE-",
+                "IOSFODNN7EXAMPLEé",
+                "iosfodnn7example",
+            ] {
+                for (l, r) in around {
+                    cases.push(format!("{l}{p}{tail}{r}"));
+                }
+            }
+        }
+        for p in [
+            "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "ghx_", "GHP_", "ghp-",
+        ] {
+            for n in [0, 1, 19, 20, 21, 40] {
+                let tail: String = "a1".repeat(n).chars().take(n).collect();
+                for (l, r) in around {
+                    cases.push(format!("{l}{p}{tail}{r}"));
+                    cases.push(format!("{l}{p}{}_{}{r}", &tail[..n / 2], &tail[n / 2..]));
+                    cases.push(format!("{l}{p}{}é{}{r}", &tail[..n / 2], &tail[n / 2..]));
+                }
+            }
+        }
+        for n in [0, 19, 20, 21] {
+            let tail: String = "Ab_1".repeat(8).chars().take(n).collect();
+            for (l, r) in around {
+                cases.push(format!("{l}github_pat_{tail}{r}"));
+            }
+            cases.push(format!("{l}github_pat_{tail}-x", l = "xyz"));
+        }
+        for mid in [
+            "",
+            "ant-",
+            "proj-",
+            "live-",
+            "test-",
+            "ant-proj-",
+            "other-",
+            "ANT-",
+        ] {
+            for n in [0, 19, 20, 21] {
+                let tail: String = "a-_B9".repeat(8).chars().take(n).collect();
+                for (l, r) in around {
+                    cases.push(format!("{l}sk-{mid}{tail}{r}"));
+                }
+            }
+        }
+        for (n1, n2, n3) in [
+            (13, 13, 10),
+            (12, 13, 10),
+            (13, 12, 10),
+            (13, 13, 9),
+            (40, 40, 40),
+        ] {
+            for (l, r) in around {
+                cases.push(format!(
+                    "{l}eyJ{}.eyJ{}.{}{r}",
+                    seg(n1 - 3),
+                    seg(n2 - 3),
+                    seg(n3)
+                ));
+                cases.push(format!(
+                    "{l}eyJ{}.xyJ{}.{}{r}",
+                    seg(n1 - 3),
+                    seg(n2 - 3),
+                    seg(n3)
+                ));
+                cases.push(format!(
+                    "{l}eyJ{}.eyJ{}.{}.x{r}",
+                    seg(n1 - 3),
+                    seg(n2 - 3),
+                    seg(n3)
+                ));
+                cases.push(format!(
+                    "{l}eyJ{}.eyJ{}.{}é{r}",
+                    seg(n1 - 3),
+                    seg(n2 - 3),
+                    seg(n3)
+                ));
+            }
+        }
+        // Overlaps: a rejected prefix must not hide a later one, and adjacent prefixes need a boundary.
+        for c in [
+            format!("sk-sk-{a20}"),
+            format!("sk--sk-{a20}"),
+            format!("AKIAAKIA{a20}"),
+            "AKIA AKIAIOSFODNN7EXAMPLE".to_string(),
+            format!("ghp_ghp_{a20}"),
+            format!("ghp_ ghp_{a20}"),
+            format!("github_pat_ghp_{a20}"),
+            format!("sk-ghp_{a20}"),
+            format!("sk-eyJ{}.eyJ{}.{}", seg(13), seg(13), seg(10)),
+            format!("eyJeyJ{}.eyJ{}.{}", seg(13), seg(13), seg(10)),
+            format!("eyJ{}.eyJ{}.{}", seg(5), seg(13), seg(10)),
+            format!("-----BEGIN sk-{a20}"),
+            format!("éAKIAIOSFODNN7EXAMPLE é sk-{a20}"),
+            "日本語 sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWX 日本語".to_string(),
+            "𝕊 AKIAIOSFODNN7EXAMPLE".to_string(),
+            "ſk-ABCDEFGHIJKLMNOPQRSTUVWX".to_string(),
+            "\u{212a}IAIOSFODNN7EXAMPLE sk\u{2011}ABCDEFGHIJKLMNOPQRSTUVWX".to_string(),
+        ] {
+            cases.push(c);
+        }
+        for c in &cases {
+            check(c);
+        }
+        // Sanity: the corpus exercises both outcomes.
+        assert!(cases.iter().any(|c| super::secret_prefix_scan(c)));
+        assert!(cases.iter().any(|c| !super::secret_prefix_scan(c)));
+    }
+
+    #[test]
+    fn known_secrets_are_still_rejected() {
+        for text in [
+            "key AKIAIOSFODNN7EXAMPLE here",
+            "ASIAIOSFODNN7EXAMPLE",
+            "token ghp_0123456789abcdefghij0123 end",
+            "github_pat_11ABCDEFG0123456789_abcdef",
+            "sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWX",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N",
+        ] {
+            assert!(super::contains_private_key_or_token(text), "{text}");
+        }
+        assert!(!super::contains_private_key_or_token(
+            "plain prose, sk-learn and ask-me-anything"
+        ));
+    }
+
+    #[test]
+    fn random_mixed_inputs_match_the_old_scan() {
+        let frags = [
+            "AKIA",
+            "ASIA",
+            "ghp_",
+            "gho_",
+            "ghu_",
+            "ghs_",
+            "ghr_",
+            "github_pat_",
+            "sk-",
+            "ant-",
+            "proj-",
+            "live-",
+            "test-",
+            "eyJ",
+            ".",
+            "_",
+            "-",
+            " ",
+            "\n",
+            "é",
+            "日",
+            "A",
+            "Z",
+            "0",
+            "9",
+            "a",
+            "z",
+            "ABCDEFGHIJKLMNOP",
+            "abcdefghijklmnop0123",
+            "x.y",
+            "=",
+            "\"",
+        ];
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let (mut hit, mut miss) = (0, 0);
+        for _ in 0..200_000 {
+            let n = 1 + (next() % 12) as usize;
+            let text: String = (0..n)
+                .map(|_| frags[(next() % frags.len() as u64) as usize])
+                .collect();
+            check(&text);
+            if super::secret_prefix_scan(&text) {
+                hit += 1;
+            } else {
+                miss += 1;
+            }
+        }
+        assert!(hit > 100 && miss > 100, "hit={hit} miss={miss}");
+    }
+}
+
+#[cfg(test)]
+mod normalize_padded_parity {
+    //! The single-pass normalization must equal the old multi-allocation pipeline (#228).
+
+    fn legacy(s: &str, ascii_only: bool) -> String {
+        let words: String = s
+            .to_lowercase()
+            .chars()
+            .map(|ch| {
+                let keep = if ascii_only {
+                    ch.is_ascii_alphanumeric()
+                } else {
+                    ch.is_alphanumeric()
+                };
+                if keep { ch } else { ' ' }
+            })
+            .collect();
+        format!(
+            " {} ",
+            words.split_whitespace().collect::<Vec<_>>().join(" ")
+        )
+    }
+
+    #[test]
+    fn matches_the_old_pipeline() {
+        let cases = [
+            "",
+            " ",
+            "   \t\n ",
+            "---",
+            "a",
+            "A",
+            " a ",
+            "T3 Code",
+            "  Hello,   WORLD!! 42 ",
+            "t3-code_x.y/z",
+            "ends with dash-",
+            "-starts with dash",
+            "tab\tsep\nnewline\r\nok",
+            "ünïcode Café",
+            "ΟΔΟΣ ΣΟΦΟΣ",
+            "İstanbul",
+            "\u{212a}elvin K",
+            "日本語 テスト 123",
+            "emoji 🎉 party",
+            "a\u{0301}b",
+            "ǅ ǈ ß ẞ",
+            "x\u{00a0}y\u{2003}z",
+        ];
+        for s in cases {
+            for ascii_only in [false, true] {
+                assert_eq!(
+                    super::normalize_padded(s, ascii_only),
+                    legacy(s, ascii_only),
+                    "{s:?} ascii_only={ascii_only}"
+                );
+            }
+        }
+        // Every ASCII byte alone and in pairs.
+        for a in 0u8..128 {
+            for b in 0u8..128 {
+                let s = String::from_utf8(vec![a, b, a]).unwrap();
+                assert_eq!(super::normalize_padded(&s, true), legacy(&s, true), "{s:?}");
+                assert_eq!(
+                    super::normalize_padded(&s, false),
+                    legacy(&s, false),
+                    "{s:?}"
+                );
+            }
+        }
+    }
 }
 
 /// Deterministic local sensitive-content detector for non-`personal` MCP writes (#221).
