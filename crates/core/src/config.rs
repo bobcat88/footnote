@@ -482,9 +482,14 @@ pub fn product_settings(state: &Path, product: &str) -> Result<Value> {
 pub fn options(state: &Path) -> Result<Value> {
     let policy = policy()?;
     let mut out = Vec::new();
+    // One read per product, not per option: the catalogue has ~25 keys over a few products.
+    let mut users: std::collections::HashMap<&str, Map<String, Value>> = Default::default();
     for o in catalogue() {
         let (product, name) = o.key.split_once('.').unwrap_or(("", o.key));
-        let user = read_user(state, product)?;
+        if !users.contains_key(product) {
+            users.insert(product, read_user(state, product)?);
+        }
+        let user = &users[product];
         let (value, source, reason) = match policy.get(o.key) {
             Some(f) => (f["value"].clone(), "policy", f["reason"].clone()),
             None => match user.get(name) {
