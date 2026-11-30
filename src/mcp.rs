@@ -880,13 +880,19 @@ fn has_files_cache() -> &'static std::sync::Mutex<HasFilesCacheMap> {
 }
 
 fn db_has_files(db: &Path) -> bool {
+    db_has_files_checked(db).unwrap_or(false)
+}
+
+/// `db_has_files`, but a database that exists and cannot be read is an error, not "no files" (the write
+/// tools must fail closed). Cached by `(db, wal)` stamp; only successful reads are cached.
+fn db_has_files_checked(db: &Path) -> Result<bool> {
     #[cfg(feature = "memory")]
     {
         if !db.exists() {
             if let Ok(mut g) = has_files_cache().lock() {
                 g.remove(db);
             }
-            return false;
+            return Ok(false);
         }
         let stamp = db_stamp(db);
         if let Some(ref st) = stamp
@@ -896,11 +902,9 @@ fn db_has_files(db: &Path) -> bool {
             && let Some((cached_stamp, has)) = g.get(db)
             && *cached_stamp == *st
         {
-            return *has;
+            return Ok(*has);
         }
-        let has = read_db(db)
-            .and_then(|c| crate::memory::has_files(&c))
-            .unwrap_or(false);
+        let has = crate::memory::has_files(&read_db(db)?)?;
         if let Some(st) = stamp
             && st.db.modified.is_some()
             && (!st.wal.exists || st.wal.modified.is_some())
@@ -911,12 +915,12 @@ fn db_has_files(db: &Path) -> bool {
             }
             g.insert(db.to_path_buf(), (st, has));
         }
-        has
+        Ok(has)
     }
     #[cfg(not(feature = "memory"))]
     {
         let _ = db;
-        false
+        Ok(false)
     }
 }
 
@@ -1515,11 +1519,8 @@ fn dispatch(
                     )?;
                     if let Some((query, files)) = read_related_target(&v) {
                         let related = crate::find::related(&query, &files, 3);
-                        attach_bounded_related(&mut v, related, MAX_RESPONSE);
-                        if v.get("related").is_some()
-                            && let Ok(bytes) = serde_json::to_vec(&v)
-                        {
-                            stats.returned_bytes = bytes.len();
+                        if let Some(bytes) = attach_bounded_related(&mut v, related, MAX_RESPONSE) {
+                            stats.returned_bytes = bytes;
                         }
                     }
                     log_lean_code(&stats);
@@ -1702,6 +1703,57 @@ fn parse_mcp_refactor_kind<'a>(
     }
 }
 
+/// Canonical roots of the hook-recorded projects (`<state>/projects/*.json`). The long-lived server keeps them
+/// between calls, keyed by each file's name, length and mtime (one directory listing, no reads), so a project
+/// registered, rewritten or removed is seen on the next call; any unreadable entry skips the cache.
+#[cfg(feature = "code")]
+fn recorded_project_roots(state: &std::path::Path) -> std::sync::Arc<Vec<PathBuf>> {
+    type Stamp = Vec<(std::ffi::OsString, u64, Option<std::time::SystemTime>)>;
+    type Entry = (Stamp, std::sync::Arc<Vec<PathBuf>>);
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, Entry>>> =
+        std::sync::OnceLock::new();
+    let dir = state.join("projects");
+    let mut stamp: Option<Stamp> = Some(Vec::new());
+    let mut files = Vec::new();
+    for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        match (&mut stamp, e.metadata()) {
+            (Some(st), Ok(m)) => st.push((e.file_name(), m.len(), m.modified().ok())),
+            _ => stamp = None,
+        }
+        files.push(e.path());
+    }
+    if let Some(st) = &mut stamp {
+        st.sort();
+        if st.iter().any(|(_, _, m)| m.is_none()) {
+            stamp = None;
+        }
+    }
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(st) = &stamp
+        && let Ok(g) = cache.lock()
+        && let Some((cached, roots)) = g.get(&dir)
+        && cached == st
+    {
+        return roots.clone();
+    }
+    let roots: std::sync::Arc<Vec<PathBuf>> = std::sync::Arc::new(
+        files
+            .iter()
+            .filter_map(|f| serde_json::from_slice::<Value>(&std::fs::read(f).ok()?).ok())
+            .filter_map(|v| std::fs::canonicalize(std::path::Path::new(v["path"].as_str()?)).ok())
+            .collect(),
+    );
+    if let Some(st) = stamp
+        && let Ok(mut g) = cache.lock()
+    {
+        if g.len() >= 16 && !g.contains_key(&dir) {
+            g.clear();
+        }
+        g.insert(dir, (st, roots.clone()));
+    }
+    roots
+}
+
 /// Whether `root` is a project recorded by the memory hook (`<state>/projects/*.json`), has an indexed code graph
 /// (`<state>/code/*.db`), or is a folder inside one (#211, #345).
 #[cfg(feature = "code")]
@@ -1710,12 +1762,8 @@ fn known_project(state: &std::path::Path, root: &std::path::Path) -> bool {
     let Some(want) = canon(root) else {
         return false;
     };
-    let in_projects = std::fs::read_dir(state.join("projects"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| serde_json::from_slice::<Value>(&std::fs::read(e.path()).ok()?).ok())
-        .filter_map(|v| canon(std::path::Path::new(v["path"].as_str()?)))
+    let in_projects = recorded_project_roots(state)
+        .iter()
         .any(|p| want.starts_with(p));
     if in_projects {
         return true;
@@ -1829,19 +1877,24 @@ fn related_has_hits(related: &Value) -> bool {
 }
 
 /// Attach non-empty `related` context to `v` while trimming `library` then `memory` hits if needed
-/// so the serialized response stays within `max_bytes` (`MAX_RESPONSE`).
+/// so the serialized response stays within `max_bytes` (`MAX_RESPONSE`). Returns the serialized size
+/// of `v` once `related` is attached (`None` when nothing was attached), measured without
+/// re-serializing the whole response: `v` once, then only `related` per trim step.
 #[cfg(feature = "code")]
-fn attach_bounded_related(v: &mut Value, mut related: Value, max_bytes: usize) {
+fn attach_bounded_related(v: &mut Value, mut related: Value, max_bytes: usize) -> Option<usize> {
     if !related.is_object() || !related_has_hits(&related) {
-        return;
+        return None;
     }
-    let Some(obj) = v.as_object_mut() else {
-        return;
-    };
+    let obj = v.as_object_mut()?;
+    obj.remove("related");
+    let base = serde_json::to_vec(&*obj).ok()?.len();
+    // `,"related":` (or `"related":` into an empty object) plus the value, inside the same braces.
+    let overhead = if obj.is_empty() { 10 } else { 11 };
     loop {
-        obj.insert("related".into(), related.clone());
-        if serde_json::to_vec(obj).is_ok_and(|b| b.len() <= max_bytes) {
-            return;
+        let total = base + overhead + serde_json::to_vec(&related).ok()?.len();
+        if total <= max_bytes {
+            obj.insert("related".into(), related);
+            return Some(total);
         }
         let popped = related["library"]
             .as_array_mut()
@@ -1852,8 +1905,7 @@ fn attach_bounded_related(v: &mut Value, mut related: Value, max_bytes: usize) {
                 .and_then(Vec::pop)
                 .is_some();
         if !popped || !related_has_hits(&related) {
-            obj.remove("related");
-            return;
+            return None;
         }
     }
 }
@@ -2013,7 +2065,7 @@ fn read_db(db: &Path) -> Result<Connection> {
 /// Write connection for the memory tools. A corpus database is refused through a read-only
 /// connection first, so an agent call never migrates or touches it.
 fn memory_db(db: &Path) -> Result<Connection> {
-    if db.exists() && crate::memory::has_files(&read_db(db)?)? {
+    if db_has_files_checked(db)? {
         bail!(
             "this server serves a document corpus, which agents cannot write to; agent memory has its own database"
         );
@@ -2572,13 +2624,19 @@ fn joined_code(
         .filter(|p| p.extension().is_some_and(|x| x == "db"))
         .collect();
     graphs.sort();
+    // One `meta.root` read per graph for this call: the sort and the loop below share it.
+    #[cfg(feature = "memory")]
+    let roots: std::collections::HashMap<PathBuf, String> = graphs
+        .iter()
+        .map(|g| (g.clone(), graph_root(g).unwrap_or_default()))
+        .collect();
     #[cfg(feature = "memory")]
     if let Some(proj) = project {
         let want = crate::memory::normalize_scope(proj);
         graphs.sort_by_key(|g| {
-            let matches = graph_root(g)
-                .map(|r| crate::memory::normalize_scope(&crate::hook::project_of(&r)) == want)
-                .unwrap_or(false);
+            let matches = Some(&roots[g]).filter(|r| !r.is_empty()).is_some_and(|r| {
+                crate::memory::normalize_scope(&crate::hook::project_of(r)) == want
+            });
             (!matches, g.clone())
         });
     }
@@ -2604,7 +2662,7 @@ fn joined_code(
 
     for g in &graphs {
         #[cfg(feature = "memory")]
-        let root = graph_root(g).unwrap_or_default();
+        let root = roots[g].clone();
         #[cfg(feature = "memory")]
         let derived_scope = if project.is_none() && !root.is_empty() {
             let p = crate::hook::project_of(&root);
@@ -4054,8 +4112,12 @@ mod tests {
             ]
         });
         let mut fits = base.clone();
-        attach_bounded_related(&mut fits, rich.clone(), MAX_RESPONSE);
+        let size = attach_bounded_related(&mut fits, rich.clone(), MAX_RESPONSE);
         assert_eq!(fits["related"], rich);
+        assert_eq!(size, Some(serde_json::to_vec(&fits).unwrap().len()));
+        let mut empty = json!({});
+        let size = attach_bounded_related(&mut empty, rich.clone(), MAX_RESPONSE);
+        assert_eq!(size, Some(serde_json::to_vec(&empty).unwrap().len()));
 
         // Tight budget drops library hits first before dropping memory hits.
         let one_mem = json!({
@@ -4065,7 +4127,8 @@ mod tests {
         });
         let tight_budget = serde_json::to_vec(&one_mem).unwrap().len();
         let mut tight = base.clone();
-        attach_bounded_related(&mut tight, rich.clone(), tight_budget);
+        let size = attach_bounded_related(&mut tight, rich.clone(), tight_budget);
+        assert_eq!(size, Some(serde_json::to_vec(&tight).unwrap().len()));
         assert_eq!(tight["related"]["memory"].as_array().unwrap().len(), 1);
         assert_eq!(tight["related"]["library"].as_array().unwrap().len(), 0);
         assert!(serde_json::to_vec(&tight).unwrap().len() <= tight_budget);
@@ -4073,9 +4136,38 @@ mod tests {
         // If even one entry exceeds budget, `"related"` is omitted rather than busting the cap.
         let tiny_budget = serde_json::to_vec(&base).unwrap().len() + 5;
         let mut tiny = base.clone();
-        attach_bounded_related(&mut tiny, rich, tiny_budget);
+        assert_eq!(attach_bounded_related(&mut tiny, rich, tiny_budget), None);
         assert!(tiny.get("related").is_none());
         assert!(serde_json::to_vec(&tiny).unwrap().len() <= tiny_budget);
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn known_project_follows_project_files_added_and_removed() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let projects = state.join("projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        let (a, b) = (t.path().join("a"), t.path().join("b"));
+        std::fs::create_dir_all(a.join("src")).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let record = |name: &str, dir: &Path| {
+            std::fs::write(
+                projects.join(name),
+                serde_json::to_vec(&json!({"path": dir.to_string_lossy()})).unwrap(),
+            )
+            .unwrap();
+        };
+        assert!(!known_project(&state, &a));
+        record("a.json", &a);
+        assert!(known_project(&state, &a));
+        assert!(known_project(&state, &a.join("src")));
+        assert!(!known_project(&state, &b));
+        record("b.json", &b);
+        assert!(known_project(&state, &b));
+        std::fs::remove_file(projects.join("a.json")).unwrap();
+        assert!(!known_project(&state, &a));
+        assert!(known_project(&state, &b));
     }
 
     #[cfg(feature = "memory")]
