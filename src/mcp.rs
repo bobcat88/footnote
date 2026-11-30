@@ -251,6 +251,8 @@ pub fn session_loop<R: BufRead, W: Write>(
     shared: &Shared,
     authenticate: bool,
 ) -> Result<()> {
+    // A session outlives one command: let the metrics switch be re-read once a minute (#517).
+    crate::metrics::keep_fresh();
     let mut session_meta = if authenticate {
         // Fail closed: a daemon without a token must not serve anyone.
         let token = shared
