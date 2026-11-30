@@ -311,6 +311,9 @@ fn wake_with(state: &Path, models: &[PathBuf]) -> Result<Value> {
     )
 }
 
+/// A library's state with its `(done, total)` or `(position, total)` detail.
+type Status = (&'static str, Option<(u64, u64)>);
+
 /// The jobs and the embedding queue, read once per command.
 struct Now {
     jobs: Vec<Value>,
@@ -337,7 +340,13 @@ fn now(state: &Path) -> Now {
 /// "embedding" with `(done, total)` while a live `docs.embed` job holds the database, "queued" with `(position, total)`
 /// while it waits for the live worker, "ready" once every chunk has a vector, otherwise "keyword-only" (a corpus whose worker
 /// died is keyword-only again, with the n/m already committed; its job shows as interrupted).
-fn status(db: &Path, now: &Now) -> (&'static str, Option<(u64, u64)>) {
+fn status(db: &Path, now: &Now) -> Status {
+    status_with_total(db, now, false).0
+}
+
+/// `status`, and with `want_total` the number of chunks in the database (as `chunk_count`, 0 when the database was not opened),
+/// read in the same open.
+fn status_with_total(db: &Path, now: &Now, want_total: bool) -> (Status, i64) {
     let label = db.to_string_lossy();
     let running = |j: &&Value| j["kind"] == "docs.embed" && j["state"] == "running";
     if let Some(j) = now
@@ -347,17 +356,20 @@ fn status(db: &Path, now: &Now) -> (&'static str, Option<(u64, u64)>) {
         .find(|j| j["label"] == label.as_ref())
     {
         let n = |k: &str| j[k].as_u64().unwrap_or(0);
-        return ("embedding", Some((n("done"), n("total"))));
+        return (("embedding", Some((n("done"), n("total")))), 0);
     }
     // shortcut: "a docs.embed job is running" stands for "the worker is alive"; between two libraries this reads
     // keyword-only for an instant. Upgrade if the Library list ever flickers.
     if let Some(pos) = now.queue.iter().position(|q| q == db)
         && now.jobs.iter().any(|j| running(&j))
     {
-        return ("queued", Some((pos as u64 + 1, now.queue.len() as u64)));
+        return (
+            ("queued", Some((pos as u64 + 1, now.queue.len() as u64))),
+            0,
+        );
     }
     let Ok(c) = crate::app::open(db, false) else {
-        return ("keyword-only", None);
+        return (("keyword-only", None), 0);
     };
     let n = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
     let chunks = n(
@@ -366,14 +378,20 @@ fn status(db: &Path, now: &Now) -> (&'static str, Option<(u64, u64)>) {
     let embedded = n(
         "SELECT coalesce(max(n),0) FROM (SELECT count(*) n FROM embeddings WHERE kind='chunk' GROUP BY model)",
     );
-    if embedded >= chunks {
+    let total = if want_total {
+        n("SELECT count(*) FROM chunks")
+    } else {
+        0
+    };
+    let state = if embedded >= chunks {
         ("ready", None)
     } else if embedded > 0 {
         // A killed worker's batches are committed: show the real n/m, the next run resumes there.
         ("keyword-only", Some((embedded as u64, chunks as u64)))
     } else {
         ("keyword-only", None)
-    }
+    };
+    (state, total)
 }
 
 /// Whether the cached corpus at `db` has every vector.
@@ -406,8 +424,10 @@ fn embed_ranked(state: &Path, dbs: &[(usize, PathBuf)], a: &Add) -> Result<Value
     let now = now(state);
     let mut todo: Vec<(std::cmp::Reverse<usize>, i64, &PathBuf)> = dbs
         .iter()
-        .filter(|(_, d)| status(d, &now).0 == "keyword-only")
-        .map(|(n, d)| (std::cmp::Reverse(*n), chunk_count(d), d))
+        .filter_map(|(n, d)| {
+            let (state, chunks) = status_with_total(d, &now, true);
+            (state.0 == "keyword-only").then_some((std::cmp::Reverse(*n), chunks, d))
+        })
         .collect();
     if todo.is_empty() {
         return Ok(json!("nothing to embed"));
