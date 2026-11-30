@@ -834,7 +834,7 @@ pub fn lookup_with_stats(
     let mut entries = Vec::with_capacity(matched_rows.len());
     for (id, sym_name, kind, signature, path, line, end, scip) in matched_rows {
         let callers = edges(
-            "SELECT s.name, s.kind, f.path, group_concat(r.line)
+            "SELECT s.name, s.kind, f.path, group_concat(r.line ORDER BY r.rowid)
              FROM refs r JOIN symbols s ON s.id = r.caller_id
              JOIN files f ON f.id = r.file_id
              WHERE r.symbol_id = ?1 AND r.caller_id != ?1
