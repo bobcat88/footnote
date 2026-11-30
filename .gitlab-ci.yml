@@ -164,6 +164,25 @@ mr:commits:
     # docs/VERSIONING.md: every manifest carries the same version.
     - python3 scripts/next-version.py --check
 
+# The github:release job's order (#362) is tested offline against a fake GitHub. check.sh runs it locally, but only where jq
+# exists; here jq is installed and FOOTNOTE_REQUIRE_JQ makes a missing tool a failure, never a silent skip.
+test:release-job:
+  stage: plan
+  image: $ALPINE_IMAGE
+  tags: [$LINUX_RUNNER]
+  interruptible: true
+  timeout: 10m
+  variables:
+    FOOTNOTE_REQUIRE_JQ: "1"
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - .gitlab-ci.yml
+        - scripts/test_github_release_job.py
+  script:
+    - apk add --no-cache python3 jq > /dev/null
+    - python3 scripts/test_github_release_job.py
+
 # --- Release: plan ---------------------------------------------------------------------------------------------------------
 
 # Cheap gate before the long builds: the tag matches the manifests and CHANGELOG.md, and dist knows where the files will live.
