@@ -52,7 +52,8 @@ case "$(uname -s)" in
     ;;
 esac
 
-cargo build --locked --release
+# sccache overflows the Windows command line on release builds (#377); fmt, clippy and tests keep it.
+RUSTC_WRAPPER= cargo build --locked --release
 
 if [[ -n $PY ]]; then
   if command -v uv >/dev/null 2>&1; then
