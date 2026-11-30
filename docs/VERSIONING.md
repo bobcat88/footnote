@@ -67,12 +67,15 @@ The tag's pipeline refuses to start the builds unless the user wiki is complete 
 then publishes `docs/wiki/` to the project wiki before it creates the release. That step needs `WIKI_TOKEN`, scoped to the
 `wiki` environment (see the header of `.gitlab-ci.yml`).
 
-### The GitHub bridge (one release only)
+### The GitHub mirror's releases
 
-Installs up to v0.14.0 look for updates in the GitHub releases of `bobcat88/footnote`; later versions look on GitLab. The
-first GitLab-era release must therefore also exist on GitHub, as its latest release, with the Windows installer and its
-`.sha256`, so those installs update once and then follow GitLab (#305). The tag's pipeline has a manual job for this,
-`github:bridge`: click it after `publish` succeeds, once `GITHUB_RELEASE_TOKEN` is set for the `github` environment (see the
-header of `.gitlab-ci.yml`). It fails unless GitHub then reports that tag as the latest release. Afterwards, delete the job
-and the token. Only Windows installs need it: the old in-app update downloads the Windows installer, and other installs update
-through the installer script.
+GitHub (`bobcat88/footnote`) is a read-only mirror of this project, and every release also appears there, for visibility
+(#359). The tag's pipeline runs `github:release` after `publish`: it creates the GitHub release with the notes, a line
+saying work happens on GitLab, and the Windows installer and its `.sha256`, and fails unless GitHub then reports that tag
+as the latest release. It is allowed to fail, so a GitHub outage never fails a release; retry the job. It needs
+`GITHUB_RELEASE_TOKEN` for the `github` environment (see the header of `.gitlab-ci.yml`); the token expires on 2027-11-29,
+so renew it before then.
+
+The installer files matter for one move: installs up to v0.14.0 look for updates in the GitHub releases and later versions
+look on GitLab, so the first GitLab-era release moves those installs to GitLab (#305). Only Windows installs need it: the
+old in-app update downloads the Windows installer, and other installs update through the installer script.
