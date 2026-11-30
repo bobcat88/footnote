@@ -92,7 +92,15 @@ struct SubwordTokenizer {
     token: Token,
 }
 struct SubwordStream<'a> {
-    tokens: std::vec::IntoIter<(String, usize, usize)>,
+    text: &'a str,
+    /// Where the search for the next word starts.
+    scan: usize,
+    /// The word being cut into parts, as a byte range.
+    word: Option<(usize, usize)>,
+    /// Where the search for the next part of `word` starts.
+    cur: usize,
+    /// How many parts of `word` were given.
+    parts: usize,
     token: &'a mut Token,
 }
 /// True for French vowels (including accented forms) and silent `h`, which trigger orthographic elision.
@@ -190,85 +198,91 @@ fn is_french_elision_prefix(text: &str, from: usize, to: usize) -> bool {
         || word.eq_ignore_ascii_case("quoiqu")
 }
 
-/// Tokens of `text` with their byte offsets, in order.
-fn subwords(text: &str) -> Vec<(String, usize, usize)> {
-    let mut out = Vec::new();
-    let mut word = None;
-    for (at, c) in text.char_indices().chain([(text.len(), ' ')]) {
-        match (word, c.is_alphanumeric() || c == '_') {
-            (None, true) => word = Some(at),
-            (Some(from), false) => {
-                if !is_french_elision_prefix(text, from, at) {
-                    word_parts(text, from, at, &mut out);
-                }
-                word = None;
-            }
-            _ => {}
-        }
-    }
-    out
+/// The next word of `text[at..]` (letters, digits and `_`) as a byte range.
+fn next_word(text: &str, at: usize) -> Option<(usize, usize)> {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let from = at + text[at..].find(is_word)?;
+    let to = text[from..]
+        .find(|c| !is_word(c))
+        .map_or(text.len(), |i| from + i);
+    Some((from, to))
 }
-/// Cuts `text[from..to]` at `_`, where the case goes from lower to upper (`hashMap`) and where a run of capitals ends before a
-/// lower-case letter (`HTTPServer`); digits stay with their letters (`ed25519`).
-fn word_parts(text: &str, from: usize, to: usize, out: &mut Vec<(String, usize, usize)>) {
-    let chars: Vec<(usize, char)> = text[from..to]
-        .char_indices()
-        .map(|(i, c)| (from + i, c))
-        .collect();
-    let mut parts = Vec::new();
-    let mut start = None;
-    for (i, &(at, c)) in chars.iter().enumerate() {
-        if c == '_' {
-            if let Some(s) = start.take() {
-                parts.push((s, at));
-            }
-            continue;
+/// The next part of the word ending at `to`, scanning from `*cur`. Cuts at `_`, where the case goes from lower to upper
+/// (`hashMap`) and where a run of capitals ends before a lower-case letter (`HTTPServer`); digits stay with their letters
+/// (`ed25519`).
+fn next_part(text: &str, to: usize, cur: &mut usize) -> Option<(usize, usize)> {
+    let word = &text[..to];
+    let from = *cur + word[*cur..].find(|c| c != '_')?;
+    let mut chars = word[from..].char_indices().peekable();
+    let mut prev = chars.next()?.1;
+    while let Some((i, c)) = chars.next() {
+        let at = from + i;
+        let next_lower = chars.peek().is_some_and(|&(_, n)| n.is_lowercase());
+        if c == '_'
+            || (c.is_uppercase() && (prev.is_lowercase() || (prev.is_uppercase() && next_lower)))
+        {
+            *cur = at;
+            return Some((from, at));
         }
-        let Some(s) = start else {
-            start = Some(at);
-            continue;
-        };
-        let prev = chars[i - 1].1;
-        let next_lower = chars.get(i + 1).is_some_and(|&(_, n)| n.is_lowercase());
-        if c.is_uppercase() && (prev.is_lowercase() || (prev.is_uppercase() && next_lower)) {
-            parts.push((s, at));
-            start = Some(at);
-        }
+        prev = c;
     }
-    if let Some(s) = start {
-        parts.push((s, to));
-    }
-    let joined: String = parts.iter().map(|&(a, b)| &text[a..b]).collect();
-    let many = parts.len() > 1;
-    out.extend(
-        parts
-            .into_iter()
-            .map(|(a, b)| (text[a..b].to_owned(), a, b)),
-    );
-    if many {
-        out.push((joined, from, to));
-    }
+    *cur = to;
+    Some((from, to))
 }
 impl Tokenizer for SubwordTokenizer {
     type TokenStream<'a> = SubwordStream<'a>;
     fn token_stream<'a>(&'a mut self, text: &'a str) -> SubwordStream<'a> {
         self.token.reset();
         SubwordStream {
-            tokens: subwords(text).into_iter(),
+            text,
+            scan: 0,
+            word: None,
+            cur: 0,
+            parts: 0,
             token: &mut self.token,
         }
     }
 }
-impl TokenStream for SubwordStream<'_> {
-    fn advance(&mut self) -> bool {
-        let Some((text, from, to)) = self.tokens.next() else {
-            return false;
-        };
-        self.token.text = text;
+impl SubwordStream<'_> {
+    fn emit(&mut self, from: usize, to: usize) -> bool {
         self.token.offset_from = from;
         self.token.offset_to = to;
         self.token.position = self.token.position.wrapping_add(1);
         true
+    }
+}
+impl TokenStream for SubwordStream<'_> {
+    fn advance(&mut self) -> bool {
+        loop {
+            let Some((from, to)) = self.word else {
+                let Some((from, to)) = next_word(self.text, self.scan) else {
+                    return false;
+                };
+                self.scan = to;
+                if !is_french_elision_prefix(self.text, from, to) {
+                    self.word = Some((from, to));
+                    self.cur = from;
+                    self.parts = 0;
+                }
+                continue;
+            };
+            if let Some((a, b)) = next_part(self.text, to, &mut self.cur) {
+                self.parts += 1;
+                self.token.text.clear();
+                self.token.text.push_str(&self.text[a..b]);
+                return self.emit(a, b);
+            }
+            self.word = None;
+            if self.parts > 1 {
+                // The parts joined, from the same word, for every spelling of an identifier.
+                let mut cur = from;
+                self.token.text.clear();
+                while let Some((a, b)) = next_part(self.text, to, &mut cur) {
+                    self.token.text.push_str(&self.text[a..b]);
+                }
+                return self.emit(from, to);
+            }
+        }
     }
     fn token(&self) -> &Token {
         self.token
@@ -1454,11 +1468,51 @@ pub fn top_ids(c: &Connection, query: &str, n: usize) -> Result<Option<Vec<i64>>
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Tokens of `text` with their byte offsets, in order, as the analyzer's tokenizer gives them.
+    fn subwords(text: &str) -> Vec<(String, usize, usize)> {
+        let mut tokenizer = SubwordTokenizer::default();
+        let mut stream = tokenizer.token_stream(text);
+        let mut out = Vec::new();
+        while stream.advance() {
+            let t = stream.token();
+            out.push((t.text.clone(), t.offset_from, t.offset_to));
+        }
+        out
+    }
 
     fn db(dir: &Path) -> Connection {
         let c = Connection::open(dir.join("k.db")).unwrap();
         c.execute_batch("CREATE TABLE chunks(id INTEGER PRIMARY KEY AUTOINCREMENT,heading TEXT NOT NULL,text TEXT NOT NULL);").unwrap();
         c
+    }
+    #[test]
+    fn subword_token_stream_gives_parts_then_joined_with_byte_offsets() {
+        let t = |w: &str, a, b| (w.to_owned(), a, b);
+        assert_eq!(subwords(""), vec![]);
+        assert_eq!(subwords("__ _"), vec![]);
+        assert_eq!(
+            subwords("run_flags"),
+            vec![t("run", 0, 3), t("flags", 4, 9), t("runflags", 0, 9)]
+        );
+        assert_eq!(
+            subwords("é HTTPServer"),
+            vec![
+                t("é", 0, 2),
+                t("HTTP", 3, 7),
+                t("Server", 7, 13),
+                t("HTTPServer", 3, 13)
+            ]
+        );
+        assert_eq!(
+            subwords("日本 ed25519 _a_B"),
+            vec![
+                t("日本", 0, 6),
+                t("ed25519", 7, 14),
+                t("a", 16, 17),
+                t("B", 18, 19),
+                t("aB", 15, 19)
+            ]
+        );
     }
     #[test]
     fn identifiers_give_their_parts_and_the_parts_joined() {
