@@ -17,10 +17,9 @@ const MAX_ZIP_TOTAL_BYTES: u64 = 64_000_000;
 const MAX_SHEET_CELLS: u64 = 2_000_000;
 
 pub fn is_office_ext(ext: &str) -> bool {
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "docx" | "pptx" | "xlsx" | "xls" | "ods"
-    )
+    ["docx", "pptx", "xlsx", "xls", "ods"]
+        .iter()
+        .any(|known| ext.eq_ignore_ascii_case(known))
 }
 
 pub fn extract_office(bytes: &[u8], ext: &str) -> Result<Extraction> {
@@ -156,6 +155,58 @@ fn extract_docx(bytes: &[u8]) -> Result<Vec<Page>> {
 }
 
 fn parse_docx_xml(xml: &str) -> Result<String> {
+    parse_ooxml(xml, OoxmlMode::Docx)
+}
+
+fn parse_pptx_xml(xml: &str, emit_headings: bool) -> Result<String> {
+    parse_ooxml(xml, OoxmlMode::Pptx { emit_headings })
+}
+
+/// Which OOXML flavour [`parse_ooxml`] is reading. The two share one event
+/// loop (paragraphs, tables, text budget); only the heading source and the
+/// inline break tags differ.
+#[derive(Clone, Copy)]
+enum OoxmlMode {
+    /// `w:` markup: headings from `pStyle`; `tab` is a tab, `br` and `cr` break.
+    Docx,
+    /// `a:`/`p:` markup: headings from the shape's `ph` type; only `br` breaks.
+    Pptx { emit_headings: bool },
+}
+
+impl OoxmlMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Docx => "docx",
+            Self::Pptx { .. } => "pptx",
+        }
+    }
+
+    fn is_docx(self) -> bool {
+        matches!(self, Self::Docx)
+    }
+
+    fn reads_placeholders(self) -> bool {
+        matches!(
+            self,
+            Self::Pptx {
+                emit_headings: true
+            }
+        )
+    }
+}
+
+/// `Some(level)` when the placeholder carries a `type` attribute (the level is
+/// `None` for non-title types), `None` when it has no `type`.
+fn placeholder_heading_level(e: &quick_xml::events::BytesStart<'_>) -> Option<Option<usize>> {
+    attr_value(e, "type").map(|t| match t.as_str() {
+        "title" | "ctrTitle" => Some(1),
+        "subTitle" => Some(2),
+        _ => None,
+    })
+}
+
+fn parse_ooxml(xml: &str, mode: OoxmlMode) -> Result<String> {
+    let docx = mode.is_docx();
     let mut reader = XmlReader::from_str(xml);
     reader.config_mut().trim_text(false);
 
@@ -166,119 +217,140 @@ fn parse_docx_xml(xml: &str) -> Result<String> {
     let mut in_para = false;
     let mut in_text = false;
     let mut para_buf = String::new();
-    let mut heading_lvl: Option<usize> = None;
     let mut cell_buf = String::new();
-    let mut row_cells: Vec<String> = Vec::new();
-    let mut row_chars: usize = 0;
+    // The current table row, cells joined by " | ". Its length is the row's
+    // contribution to the text budget.
+    let mut row_buf = String::new();
+    let mut row_has_cells = false;
+    let mut row_has_text = false;
+    // docx: the paragraph's own style. pptx: the enclosing shape's placeholder.
+    let mut heading_lvl: Option<usize> = None;
+    let mut in_shape = false;
+    let mut shape_emitted_heading = false;
 
     loop {
         match reader.read_event() {
-            Ok(Event::Start(e)) => match e.local_name().as_ref() {
-                "tbl" => in_table += 1,
-                "tr" if in_table == 1 => {
-                    in_row = true;
-                    row_cells.clear();
-                    row_chars = 0;
-                }
-                "tc" if in_table == 1 && in_row => {
-                    in_cell = true;
-                    cell_buf.clear();
-                }
-                "p" => {
-                    in_para = true;
-                    para_buf.clear();
-                    heading_lvl = None;
-                }
-                "pStyle" if in_para && in_table == 0 => {
-                    if let Some(val) = attr_value(&e, "val") {
-                        heading_lvl = heading_level_from_style(&val);
+            Ok(ev @ (Event::Start(_) | Event::Empty(_))) => {
+                let is_start = matches!(ev, Event::Start(_));
+                let (Event::Start(e) | Event::Empty(e)) = ev else {
+                    unreachable!("matched Start or Empty above");
+                };
+                match e.local_name().as_ref() {
+                    "pStyle" if docx && in_para && in_table == 0 => {
+                        if let Some(val) = attr_value(&e, "val") {
+                            heading_lvl = heading_level_from_style(&val);
+                        }
                     }
-                }
-                "t" if in_para => in_text = true,
-                "tab" if in_para => {
-                    push_para_char(&out, row_chars, &cell_buf, &mut para_buf, '\t')?;
-                }
-                "br" | "cr" if in_para => {
-                    push_para_char(&out, row_chars, &cell_buf, &mut para_buf, '\n')?;
-                }
-                _ => {}
-            },
-            Ok(Event::Empty(e)) => match e.local_name().as_ref() {
-                "pStyle" if in_para && in_table == 0 => {
-                    if let Some(val) = attr_value(&e, "val") {
-                        heading_lvl = heading_level_from_style(&val);
+                    "ph" if in_shape && mode.reads_placeholders() => {
+                        if let Some(lvl) = placeholder_heading_level(&e) {
+                            heading_lvl = lvl;
+                        }
                     }
+                    "tab" if docx && in_para => {
+                        push_para_char(&out, row_buf.len(), &cell_buf, &mut para_buf, '\t')?;
+                    }
+                    "br" if in_para => {
+                        push_para_char(&out, row_buf.len(), &cell_buf, &mut para_buf, '\n')?;
+                    }
+                    "cr" if docx && in_para => {
+                        push_para_char(&out, row_buf.len(), &cell_buf, &mut para_buf, '\n')?;
+                    }
+                    "sp" if !docx && is_start => {
+                        in_shape = true;
+                        heading_lvl = None;
+                        shape_emitted_heading = false;
+                    }
+                    "tbl" if is_start => in_table += 1,
+                    "tr" if is_start && in_table == 1 => {
+                        in_row = true;
+                        row_buf.clear();
+                        row_has_cells = false;
+                        row_has_text = false;
+                    }
+                    "tc" if is_start && in_table == 1 && in_row => {
+                        in_cell = true;
+                        cell_buf.clear();
+                    }
+                    "p" if is_start => {
+                        in_para = true;
+                        para_buf.clear();
+                        if docx {
+                            heading_lvl = None;
+                        }
+                    }
+                    "t" if is_start && in_para => in_text = true,
+                    _ => {}
                 }
-                "tab" if in_para => {
-                    push_para_char(&out, row_chars, &cell_buf, &mut para_buf, '\t')?;
-                }
-                "br" | "cr" if in_para => {
-                    push_para_char(&out, row_chars, &cell_buf, &mut para_buf, '\n')?;
-                }
-                _ => {}
-            },
+            }
             Ok(Event::Text(e)) if in_text => {
-                push_para_str(&out, row_chars, &cell_buf, &mut para_buf, e.as_ref())?;
+                push_para_str(&out, row_buf.len(), &cell_buf, &mut para_buf, e.as_ref())?;
             }
             Ok(Event::GeneralRef(e)) if in_text => {
                 if let Some(ch) = resolve_general_ref(&e) {
-                    push_para_char(&out, row_chars, &cell_buf, &mut para_buf, ch)?;
+                    push_para_char(&out, row_buf.len(), &cell_buf, &mut para_buf, ch)?;
                 }
             }
             Ok(Event::End(e)) => match e.local_name().as_ref() {
                 "t" => in_text = false,
                 "p" if in_para => {
                     in_para = false;
-                    {
-                        let trimmed = para_buf.trim();
-                        if !trimmed.is_empty() {
-                            if in_cell {
-                                if !cell_buf.is_empty() {
-                                    cell_buf.push(' ');
-                                }
-                                cell_buf.push_str(trimmed);
-                            } else if let Some(lvl) = heading_lvl {
-                                for _ in 0..lvl {
-                                    out.push('#');
-                                }
-                                out.push(' ');
-                                out.push_str(trimmed);
-                                out.push('\n');
-                            } else {
-                                out.push_str(trimmed);
-                                out.push('\n');
+                    let trimmed = para_buf.trim();
+                    if !trimmed.is_empty() {
+                        if in_cell {
+                            if !cell_buf.is_empty() {
+                                cell_buf.push(' ');
                             }
+                            cell_buf.push_str(trimmed);
+                        } else if let Some(lvl) = heading_lvl
+                            && (docx || !shape_emitted_heading)
+                        {
+                            shape_emitted_heading = true;
+                            for _ in 0..lvl {
+                                out.push('#');
+                            }
+                            out.push(' ');
+                            out.push_str(trimmed);
+                            out.push('\n');
+                        } else {
+                            out.push_str(trimmed);
+                            out.push('\n');
                         }
                     }
                     para_buf.clear();
-                    ensure_text_budget(&out, row_chars, &cell_buf, &para_buf, 0)?;
+                    ensure_text_budget(&out, row_buf.len(), &cell_buf, &para_buf, 0)?;
                 }
                 "tc" if in_table == 1 && in_cell => {
                     in_cell = false;
-                    let cell = cell_buf.trim().to_string();
-                    cell_buf.clear();
-                    if !row_cells.is_empty() {
-                        row_chars = row_chars.saturating_add(3);
+                    let cell = cell_buf.trim();
+                    if row_has_cells {
+                        row_buf.push_str(" | ");
                     }
-                    row_chars = row_chars.saturating_add(cell.len());
-                    row_cells.push(cell);
-                    ensure_text_budget(&out, row_chars, &cell_buf, &para_buf, 0)?;
+                    row_has_cells = true;
+                    row_has_text |= !cell.is_empty();
+                    row_buf.push_str(cell);
+                    cell_buf.clear();
+                    ensure_text_budget(&out, row_buf.len(), &cell_buf, &para_buf, 0)?;
                 }
                 "tr" if in_table == 1 && in_row => {
                     in_row = false;
-                    if row_cells.iter().any(|c| !c.is_empty()) {
-                        out.push_str(&row_cells.join(" | "));
+                    if row_has_text {
+                        out.push_str(&row_buf);
                         out.push('\n');
                     }
-                    row_cells.clear();
-                    row_chars = 0;
-                    ensure_text_budget(&out, row_chars, &cell_buf, &para_buf, 0)?;
+                    row_buf.clear();
+                    row_has_cells = false;
+                    row_has_text = false;
+                    ensure_text_budget(&out, row_buf.len(), &cell_buf, &para_buf, 0)?;
                 }
                 "tbl" => in_table = in_table.saturating_sub(1),
+                "sp" if !docx => {
+                    in_shape = false;
+                    heading_lvl = None;
+                }
                 _ => {}
             },
             Ok(Event::Eof) => break,
-            Err(e) => bail!("XML parse error in docx: {e}"),
+            Err(e) => bail!("XML parse error in {}: {e}", mode.label()),
             _ => {}
         }
     }
@@ -332,149 +404,6 @@ fn extract_pptx(bytes: &[u8]) -> Result<Vec<Page>> {
         });
     }
     Ok(pages)
-}
-
-fn parse_pptx_xml(xml: &str, emit_headings: bool) -> Result<String> {
-    let mut reader = XmlReader::from_str(xml);
-    reader.config_mut().trim_text(false);
-
-    let mut out = String::new();
-    let mut in_table: usize = 0;
-    let mut in_row = false;
-    let mut in_cell = false;
-    let mut in_shape = false;
-    let mut shape_heading_lvl: Option<usize> = None;
-    let mut shape_emitted_heading = false;
-    let mut in_para = false;
-    let mut in_text = false;
-    let mut para_buf = String::new();
-    let mut cell_buf = String::new();
-    let mut row_cells: Vec<String> = Vec::new();
-    let mut row_chars: usize = 0;
-
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(e)) => match e.local_name().as_ref() {
-                "sp" => {
-                    in_shape = true;
-                    shape_heading_lvl = None;
-                    shape_emitted_heading = false;
-                }
-                "ph" if in_shape && emit_headings => {
-                    if let Some(t) = attr_value(&e, "type") {
-                        shape_heading_lvl = match t.as_str() {
-                            "title" | "ctrTitle" => Some(1),
-                            "subTitle" => Some(2),
-                            _ => None,
-                        };
-                    }
-                }
-                "tbl" => in_table += 1,
-                "tr" if in_table == 1 => {
-                    in_row = true;
-                    row_cells.clear();
-                    row_chars = 0;
-                }
-                "tc" if in_table == 1 && in_row => {
-                    in_cell = true;
-                    cell_buf.clear();
-                }
-                "p" => {
-                    in_para = true;
-                    para_buf.clear();
-                }
-                "t" if in_para => in_text = true,
-                "br" if in_para => {
-                    push_para_char(&out, row_chars, &cell_buf, &mut para_buf, '\n')?;
-                }
-                _ => {}
-            },
-            Ok(Event::Empty(e)) => match e.local_name().as_ref() {
-                "ph" if in_shape && emit_headings => {
-                    if let Some(t) = attr_value(&e, "type") {
-                        shape_heading_lvl = match t.as_str() {
-                            "title" | "ctrTitle" => Some(1),
-                            "subTitle" => Some(2),
-                            _ => None,
-                        };
-                    }
-                }
-                "br" if in_para => {
-                    push_para_char(&out, row_chars, &cell_buf, &mut para_buf, '\n')?;
-                }
-                _ => {}
-            },
-            Ok(Event::Text(e)) if in_text => {
-                push_para_str(&out, row_chars, &cell_buf, &mut para_buf, e.as_ref())?;
-            }
-            Ok(Event::GeneralRef(e)) if in_text => {
-                if let Some(ch) = resolve_general_ref(&e) {
-                    push_para_char(&out, row_chars, &cell_buf, &mut para_buf, ch)?;
-                }
-            }
-            Ok(Event::End(e)) => match e.local_name().as_ref() {
-                "t" => in_text = false,
-                "p" if in_para => {
-                    in_para = false;
-                    {
-                        let trimmed = para_buf.trim();
-                        if !trimmed.is_empty() {
-                            if in_cell {
-                                if !cell_buf.is_empty() {
-                                    cell_buf.push(' ');
-                                }
-                                cell_buf.push_str(trimmed);
-                            } else if !shape_emitted_heading && let Some(lvl) = shape_heading_lvl {
-                                shape_emitted_heading = true;
-                                for _ in 0..lvl {
-                                    out.push('#');
-                                }
-                                out.push(' ');
-                                out.push_str(trimmed);
-                                out.push('\n');
-                            } else {
-                                out.push_str(trimmed);
-                                out.push('\n');
-                            }
-                        }
-                    }
-                    para_buf.clear();
-                    ensure_text_budget(&out, row_chars, &cell_buf, &para_buf, 0)?;
-                }
-                "tc" if in_table == 1 && in_cell => {
-                    in_cell = false;
-                    let cell = cell_buf.trim().to_string();
-                    cell_buf.clear();
-                    if !row_cells.is_empty() {
-                        row_chars = row_chars.saturating_add(3);
-                    }
-                    row_chars = row_chars.saturating_add(cell.len());
-                    row_cells.push(cell);
-                    ensure_text_budget(&out, row_chars, &cell_buf, &para_buf, 0)?;
-                }
-                "tr" if in_table == 1 && in_row => {
-                    in_row = false;
-                    if row_cells.iter().any(|c| !c.is_empty()) {
-                        out.push_str(&row_cells.join(" | "));
-                        out.push('\n');
-                    }
-                    row_cells.clear();
-                    row_chars = 0;
-                    ensure_text_budget(&out, row_chars, &cell_buf, &para_buf, 0)?;
-                }
-                "tbl" => in_table = in_table.saturating_sub(1),
-                "sp" => {
-                    in_shape = false;
-                    shape_heading_lvl = None;
-                }
-                _ => {}
-            },
-            Ok(Event::Eof) => break,
-            Err(e) => bail!("XML parse error in pptx: {e}"),
-            _ => {}
-        }
-    }
-    Ok(out)
 }
 
 fn format_cell(cell: &Data) -> String {
@@ -1285,5 +1214,113 @@ mod tests {
         let pptx_out = parse_pptx_xml(&pptx_xml, true).unwrap();
         assert!(pptx_out.contains(&cell_text));
         assert!(pptx_out.contains(&para_text));
+    }
+
+    const W_NS: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+    const P_NS: &str = r#"xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main""#;
+
+    fn docx_golden(body: &str) -> String {
+        parse_docx_xml(&format!(
+            "<w:document {W_NS}><w:body>{body}</w:body></w:document>"
+        ))
+        .unwrap()
+    }
+
+    fn pptx_golden(body: &str, headings: bool) -> String {
+        parse_pptx_xml(
+            &format!("<p:sld {P_NS}><p:cSld><p:spTree>{body}</p:spTree></p:cSld></p:sld>"),
+            headings,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn golden_docx_headings_breaks_tabs_and_entities() {
+        let out = docx_golden(concat!(
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>Intro &amp; Co</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Top</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>a</w:t><w:tab/><w:t>b</w:t><w:br/><w:t>c</w:t><w:cr/><w:t>d &#233;&#x41; &lt;&gt;&quot;&apos; &bogus;</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>   </w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>plain</w:t></w:r></w:p>"#,
+        ));
+        assert_eq!(
+            out,
+            "## Intro & Co\n# Top\na\tb\nc\nd \u{e9}A <>\"'\nplain\n"
+        );
+    }
+
+    #[test]
+    fn golden_docx_tables() {
+        let out = docx_golden(concat!(
+            r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p><w:p><w:r><w:t>A2</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t> B </w:t></w:r></w:p></w:tc><w:tc></w:tc></w:tr>"#,
+            r#"<w:tr><w:tc><w:p></w:p></w:tc><w:tc><w:p></w:p></w:tc></w:tr>"#,
+            r#"<w:tr><w:tc><w:p></w:p></w:tc><w:tc><w:p><w:r><w:t>x</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            r#"<w:p><w:r><w:t>after</w:t></w:r></w:p>"#,
+        ));
+        assert_eq!(out, "A A2 | B | \n | x\nafter\n");
+    }
+
+    #[test]
+    fn golden_docx_heading_style_ignored_inside_table() {
+        let out = docx_golden(concat!(
+            r#"<w:tbl><w:tr><w:tc><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            r#"<w:p><w:r><w:t>next</w:t></w:r></w:p>"#,
+        ));
+        assert_eq!(out, "cell\nnext\n");
+    }
+
+    #[test]
+    fn golden_pptx_headings_breaks_and_entities() {
+        let body = concat!(
+            r#"<p:sp><p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody>"#,
+            r#"<a:p><a:r><a:t>Deck &amp; Co</a:t></a:r></a:p><a:p><a:r><a:t>second</a:t></a:r></a:p></p:txBody></p:sp>"#,
+            r#"<p:sp><p:nvSpPr><p:nvPr><p:ph type="subTitle"/></p:nvPr></p:nvSpPr><p:txBody>"#,
+            r#"<a:p><a:r><a:t>Sub</a:t></a:r></a:p></p:txBody></p:sp>"#,
+            r#"<p:sp><p:txBody><a:p><a:r><a:t>x</a:t></a:r><a:br/><a:r><a:t>y&#233; &lt;z&gt;</a:t></a:r></a:p></p:txBody></p:sp>"#,
+            r#"<p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>body</a:t></a:r></a:p></p:txBody></p:sp>"#,
+        );
+        assert_eq!(
+            pptx_golden(body, true),
+            "# Deck & Co\nsecond\n## Sub\nx\ny\u{e9} <z>\nbody\n"
+        );
+        assert_eq!(
+            pptx_golden(body, false),
+            "Deck & Co\nsecond\nSub\nx\ny\u{e9} <z>\nbody\n"
+        );
+    }
+
+    #[test]
+    fn golden_pptx_tab_cr_and_pstyle_are_not_special() {
+        let out = pptx_golden(
+            r#"<p:sp><p:txBody><a:p><a:pPr><a:pStyle val="Heading1"/></a:pPr><a:r><a:t>a</a:t></a:r><a:tab/><a:cr/><a:r><a:t>b</a:t></a:r></a:p></p:txBody></p:sp>"#,
+            true,
+        );
+        assert_eq!(out, "ab\n");
+    }
+
+    #[test]
+    fn golden_pptx_tables() {
+        let out = pptx_golden(
+            concat!(
+                r#"<p:graphicFrame><a:graphic><a:graphicData><a:tbl>"#,
+                r#"<a:tr><a:tc><a:txBody><a:p><a:r><a:t>A</a:t></a:r></a:p><a:p><a:r><a:t>A2</a:t></a:r></a:p></a:txBody></a:tc><a:tc><a:txBody><a:p><a:r><a:t>B</a:t></a:r></a:p></a:txBody></a:tc><a:tc></a:tc></a:tr>"#,
+                r#"<a:tr><a:tc><a:txBody><a:p></a:p></a:txBody></a:tc></a:tr>"#,
+                r#"<a:tr><a:tc><a:txBody><a:p></a:p></a:txBody></a:tc><a:tc><a:txBody><a:p><a:r><a:t>x</a:t></a:r></a:p></a:txBody></a:tc></a:tr>"#,
+                r#"</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"#,
+                r#"<p:sp><p:txBody><a:p><a:r><a:t>after</a:t></a:r></a:p></p:txBody></p:sp>"#,
+            ),
+            true,
+        );
+        assert_eq!(out, "A A2 | B | \n | x\nafter\n");
+    }
+
+    #[test]
+    fn golden_xml_errors_name_their_format() {
+        let d = parse_docx_xml("<w:p><w:t>a</w:x>").unwrap_err().to_string();
+        assert!(d.starts_with("XML parse error in docx"), "{d}");
+        let p = parse_pptx_xml("<a:p><a:t>a</a:x>", true)
+            .unwrap_err()
+            .to_string();
+        assert!(p.starts_with("XML parse error in pptx"), "{p}");
     }
 }
