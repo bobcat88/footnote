@@ -1345,6 +1345,57 @@ fn audit_command(action: &AuditAction) -> Result<Value> {
         }
     }
 }
+/// The reads the desktop window may ask the resident daemon to run in its own process (#258): the exact argument lists it
+/// sends on every start and focus, none of which opens a database, writes anything or probes the GPU (`status`, `gain` and
+/// `models list` stay on the spawned path). Anything else is refused; there is no pattern to widen.
+const WINDOW_READS: &[&[&str]] = &[
+    &["jobs"],
+    &["projects"],
+    &["projects", "--quick"],
+    &["activity"],
+    &["corpora"],
+    &["docs", "list"],
+    &["docs", "auto"],
+    &["options"],
+];
+
+/// Whether the window may ask for this read over the daemon.
+pub(crate) fn is_window_read(args: &[String]) -> bool {
+    WINDOW_READS
+        .iter()
+        .any(|read| read.iter().copied().eq(args.iter().map(String::as_str)))
+}
+
+/// One allowlisted read, run in this process, as the exact text the CLI prints on stdout: the same `execute` and the same
+/// size cap as a spawned `footnote <args>`, so the window parses identical bytes either way.
+pub(crate) fn window_read(args: &[String]) -> Result<String> {
+    if !is_window_read(args) {
+        bail!("not a read the window may run here: {}", args.join(" "));
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    // `execute` needs the 8 MB the command thread gets (#265); a daemon session thread has 2 MB.
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn_scoped(scope, || run_window_read(&args))?
+            .join()
+            .map_err(|_| anyhow::anyhow!("internal error: read panicked"))?
+    })
+}
+
+fn run_window_read(args: &[&str]) -> Result<String> {
+    let cli = Cli::try_parse_from(std::iter::once("footnote").chain(args.iter().copied()))
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let name = action_name(&cli.command);
+    let uncapped = matches!(cli.command, Action::Corpora { .. });
+    let value = crate::metrics::timed!(format!("cli.{name}"), execute(cli))?;
+    let encoded = value.to_string();
+    if encoded.len() > 256_000 && !uncapped {
+        bail!("response exceeds 256k byte limit; narrow search");
+    }
+    Ok(encoded)
+}
+
 fn execute(cli: Cli) -> Result<Value> {
     // MCP stdio opens the database lazily, read-only, per request, so a missing
     // or not-yet-migrated database is reported as a tool error instead of
