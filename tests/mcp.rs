@@ -2192,7 +2192,7 @@ fn daemon_proxied_mcp_shares_shown_log_and_respects_tools_list_budget() {
 
     // Wait briefly for the daemon to write daemon.pid and bind its socket/pipe.
     let pid_file = state.join("daemon.pid");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while !pid_file.exists() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(25));
     }

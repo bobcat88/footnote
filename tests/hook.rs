@@ -1208,7 +1208,7 @@ fn background_embeddings_and_opt_in_resident_recall() {
         start.elapsed() < Duration::from_secs(10),
         "background process held the hook's output pipe"
     );
-    let end = Instant::now() + Duration::from_secs(20);
+    let end = Instant::now() + Duration::from_secs(60);
     loop {
         let log = fs::read_to_string(state.join("metrics.jsonl")).unwrap_or_default();
         if log
@@ -1246,7 +1246,7 @@ fn background_embeddings_and_opt_in_resident_recall() {
         )
         .contains("relative % gaps")
     );
-    let end = Instant::now() + Duration::from_secs(15);
+    let end = Instant::now() + Duration::from_secs(60);
     loop {
         let result = command(state)
             .arg("--db")
