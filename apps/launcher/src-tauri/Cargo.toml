@@ -20,3 +20,10 @@ tauri-plugin-single-instance = "=2.5.5"
 [features]
 # Enables embedded `../dist` assets in release builds (`tauri build`); left off in `tauri dev` so `devUrl` works.
 custom-protocol = ["tauri/custom-protocol"]
+
+# Not inherited from the engine workspace: size matters more than speed for a webview shell (#256).
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

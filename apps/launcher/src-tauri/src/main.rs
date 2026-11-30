@@ -167,7 +167,11 @@ fn allowed(args: &[String]) -> bool {
         ] => true,
         // User-configured directory for locally indexed folder corpora (#123); empty resets to `<state>/corpora/`.
         ["config", "set", "library.corpora_dir", dir] => dir.is_empty() || local_path(dir),
-        ["config", "get", "launcher.quick_palette_hotkey" | "launcher.update_check"] => true,
+        [
+            "config",
+            "get",
+            "launcher.quick_palette_hotkey" | "launcher.update_check",
+        ] => true,
         [
             "config",
             "set",
@@ -347,10 +351,11 @@ fn install(mut cmd: Command) -> std::io::Result<std::process::Output> {
     }
     let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let pid = child.id();
-    let (out, err) = (
-        child.stdout.take().expect("piped"),
-        child.stderr.take().expect("piped"),
-    );
+    let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(std::io::Error::other("engine output pipes unavailable"));
+    };
     let read = |mut r: Box<dyn std::io::Read + Send>| {
         std::thread::spawn(move || {
             let mut b = Vec::new();
@@ -361,6 +366,7 @@ fn install(mut cmd: Command) -> std::io::Result<std::process::Output> {
     let (read_out, read_err) = (read(Box::new(out)), read(Box::new(err)));
     *slot = Some(child);
     drop(slot);
+    let mut delay_ms = 25;
     let status = loop {
         let mut slot = INSTALL.lock().unwrap_or_else(|p| p.into_inner());
         match slot
@@ -380,7 +386,8 @@ fn install(mut cmd: Command) -> std::io::Result<std::process::Output> {
             None => return Err(std::io::Error::other("cancelled")),
         }
         drop(slot);
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        delay_ms = (delay_ms * 2).min(200);
     };
     Ok(std::process::Output {
         status,
@@ -795,14 +802,17 @@ fn allowed_browse_file(
     let Some(ext) = path.extension().and_then(|x| x.to_str()) else {
         return false;
     };
-    let lower = ext.to_ascii_lowercase();
     if let Some(exts) = extensions {
         exts.iter()
             .map(|e| e.trim_start_matches('.'))
-            .filter(|e| matches!(e.to_ascii_lowercase().as_str(), "gguf" | "db" | "fnbundle"))
-            .any(|e| lower == e.to_ascii_lowercase())
+            .filter(|e| {
+                ["gguf", "db", "fnbundle"]
+                    .iter()
+                    .any(|k| e.eq_ignore_ascii_case(k))
+            })
+            .any(|e| ext.eq_ignore_ascii_case(e))
     } else {
-        gguf == Some(true) && lower == "gguf"
+        gguf == Some(true) && ext.eq_ignore_ascii_case("gguf")
     }
 }
 
@@ -855,7 +865,7 @@ fn browse_folders(
             })
         })
         .collect();
-    files.sort_by_key(|f| f["name"].as_str().unwrap_or_default().to_lowercase());
+    files.sort_by_cached_key(|f| f["name"].as_str().unwrap_or_default().to_lowercase());
     let mut folders: Vec<Value> = entries
         .iter()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
@@ -869,7 +879,7 @@ fn browse_folders(
             })
         })
         .collect();
-    folders.sort_by_key(|f| f["name"].as_str().unwrap_or_default().to_lowercase());
+    folders.sort_by_cached_key(|f| f["name"].as_str().unwrap_or_default().to_lowercase());
     Ok(serde_json::json!({
         "path": dir.to_string_lossy().replace('\\', "/"),
         "parent": dir.parent().map(|p| p.to_string_lossy().replace('\\', "/")),
@@ -2230,7 +2240,10 @@ fn main() {
             _ => {}
         })
         .build(tauri::generate_context!())
-        .expect("build the Footnote window")
+        .unwrap_or_else(|e| {
+            eprintln!("could not build the Footnote window: {e}");
+            std::process::exit(1);
+        })
         .run(|_app, event| {
             if let tauri::RunEvent::ExitRequested { api, .. } = event
                 && should_prevent_exit(QUIT_REQUESTED.load(Ordering::Acquire))
