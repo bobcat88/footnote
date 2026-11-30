@@ -2,7 +2,7 @@
 //!
 //! This is not connected to a UI or key store. The caller must protect the returned secret.
 use anyhow::{Result, bail};
-use sha2::{Digest, Sha256};
+use footnote_core::Sha256;
 use zeroize::Zeroizing;
 
 const PREFIX: &str = "footnote-recovery-v1";

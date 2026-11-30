@@ -330,7 +330,7 @@ pub(crate) fn download(url: &str, to: &Path, job: &mut footnote_core::jobs::Job)
 }
 
 pub(crate) fn sha256_file(path: &Path) -> Result<String> {
-    use sha2::{Digest, Sha256};
+    use footnote_core::Sha256;
     let mut f = fs::File::open(path)?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
@@ -935,6 +935,18 @@ pub fn recommend(
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+
+    #[test]
+    fn sha256_file_matches_a_golden_multi_chunk_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("blob.bin");
+        let data: Vec<u8> = (0..200_000).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&file, data).unwrap();
+        assert_eq!(
+            super::sha256_file(&file).unwrap(),
+            "e24bc62381f1224fbbb74688663f8f9743b9680b193edd666835e97b06e730eb"
+        );
+    }
 
     #[test]
     fn imported_names_are_folder_safe() {

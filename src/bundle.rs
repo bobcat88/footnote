@@ -8,10 +8,10 @@
 //! Signing: the private key is never in the repository; `docs keygen <file>` makes one and `docs bundle --key <file>` signs.
 use crate::{docs, find};
 use anyhow::{Context, Result, ensure};
+use footnote_core::Sha256;
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -402,6 +402,12 @@ fn install_file(state: &Path, file: &Path, trust: &[String]) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_id_is_the_first_8_bytes_of_the_public_key_sha256() {
+        let public: Vec<u8> = (0..32).collect();
+        assert_eq!(key_id(&public), "630dcd2966c43366");
+    }
 
     fn pair() -> (Ed25519KeyPair, String) {
         let p = Ed25519KeyPair::from_pkcs8(

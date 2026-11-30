@@ -1,9 +1,9 @@
 //! The one database schema (corpus and agent memory share it), its migrations, chunk storage and keyword search.
 use anyhow::{Result, bail};
+use footnote_core::Sha256;
 use footnote_core::{bounded_read, hash, no_links};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs,
