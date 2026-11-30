@@ -83,87 +83,131 @@ fn varint(b: &[u8], i: &mut usize) -> Result<u64> {
     }
 }
 
-/// Every (field number, value) of one message, in order.
-fn fields(b: &[u8]) -> Result<Vec<(u64, Value<'_>)>> {
-    let (mut out, mut i) = (Vec::new(), 0);
-    while i < b.len() {
-        let key = varint(b, &mut i)?;
-        let v = match key & 7 {
-            0 => Value::Int(varint(b, &mut i)?),
-            2 => {
-                let n = usize::try_from(varint(b, &mut i)?)?;
-                let Some(s) = b.get(i..i.saturating_add(n)) else {
-                    bail!("truncated SCIP field")
-                };
-                i += n;
-                Value::Bytes(s)
-            }
-            1 => {
-                i += 8;
-                continue;
-            }
-            5 => {
-                i += 4;
-                continue;
-            }
-            w => bail!("unsupported protobuf wire type {w}"),
-        };
-        out.push((key >> 3, v));
+/// Streams the (field number, value) pairs of one message, in order, without allocating.
+/// A malformed message yields one `Err`, then the iterator ends.
+struct Fields<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> Iterator for Fields<'a> {
+    type Item = Result<(u64, Value<'a>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let r = self.step().transpose();
+        if matches!(r, Some(Err(_))) {
+            self.i = self.b.len();
+        }
+        r
     }
-    Ok(out)
+}
+
+impl<'a> Fields<'a> {
+    fn step(&mut self) -> Result<Option<(u64, Value<'a>)>> {
+        let (b, i) = (self.b, &mut self.i);
+        while *i < b.len() {
+            let key = varint(b, i)?;
+            let v = match key & 7 {
+                0 => Value::Int(varint(b, i)?),
+                2 => {
+                    let n = usize::try_from(varint(b, i)?)?;
+                    let Some(s) = b.get(*i..i.saturating_add(n)) else {
+                        bail!("truncated SCIP field")
+                    };
+                    *i += n;
+                    Value::Bytes(s)
+                }
+                1 => {
+                    *i += 8;
+                    continue;
+                }
+                5 => {
+                    *i += 4;
+                    continue;
+                }
+                w => bail!("unsupported protobuf wire type {w}"),
+            };
+            return Ok(Some((key >> 3, v)));
+        }
+        Ok(None)
+    }
+}
+
+fn fields(b: &[u8]) -> Fields<'_> {
+    Fields { b, i: 0 }
 }
 
 fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
-/// A repeated int32, packed (one bytes field) or not (one varint per field).
-fn ints(acc: &mut Vec<i32>, v: &Value) -> Result<()> {
-    match v {
-        Value::Int(x) => acc.push(*x as i32),
-        Value::Bytes(b) => {
-            let mut i = 0;
-            while i < b.len() {
-                acc.push(varint(b, &mut i)? as i32);
-            }
-        }
-    }
-    Ok(())
+/// A repeated int32 holding a SCIP range: the first four numbers are kept on the stack, the rest only counted
+/// so the "range with N numbers" error stays exact.
+#[derive(Default)]
+struct Nums {
+    n: [i32; 4],
+    len: usize,
 }
 
-fn range(r: &[i32]) -> Result<[i32; 4]> {
-    match *r {
-        [l, c, e] => Ok([l, c, l, e]),
-        [l, c, el, ec] => Ok([l, c, el, ec]),
-        _ => bail!("SCIP range with {} numbers", r.len()),
+impl Nums {
+    fn push(&mut self, x: i32) {
+        if let Some(slot) = self.n.get_mut(self.len) {
+            *slot = x;
+        }
+        self.len += 1;
+    }
+
+    /// Packed (one bytes field) or not (one varint per field).
+    fn add(&mut self, v: &Value) -> Result<()> {
+        match v {
+            Value::Int(x) => self.push(*x as i32),
+            Value::Bytes(b) => {
+                let mut i = 0;
+                while i < b.len() {
+                    self.push(varint(b, &mut i)? as i32);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn range(&self) -> Result<[i32; 4]> {
+        match (self.len, self.n) {
+            (3, [l, c, e, _]) => Ok([l, c, l, e]),
+            (4, r) => Ok(r),
+            (len, _) => bail!("SCIP range with {len} numbers"),
+        }
     }
 }
 
 fn occurrence(b: &[u8]) -> Result<Occurrence> {
-    let (mut o, mut r, mut enc) = (Occurrence::default(), Vec::new(), Vec::new());
-    for (f, v) in fields(b)? {
+    let (mut o, mut r, mut enc) = (Occurrence::default(), Nums::default(), Nums::default());
+    for f in fields(b) {
+        let (f, v) = f?;
         match (f, &v) {
-            (1, _) => ints(&mut r, &v)?,
+            (1, _) => r.add(&v)?,
             (2, Value::Bytes(s)) => o.symbol = text(s),
             (3, Value::Int(x)) => o.roles = *x as i32,
-            (7, _) => ints(&mut enc, &v)?,
+            (7, _) => enc.add(&v)?,
             _ => {}
         }
     }
-    o.range = range(&r)?;
-    o.enclosing = (!enc.is_empty()).then(|| range(&enc)).transpose()?;
+    o.range = r.range()?;
+    o.enclosing = (enc.len > 0).then(|| enc.range()).transpose()?;
     Ok(o)
 }
 
 fn symbol(b: &[u8]) -> Result<Symbol> {
     let mut s = Symbol::default();
-    for (f, v) in fields(b)? {
+    for f in fields(b) {
+        let (f, v) = f?;
         match (f, v) {
             (1, Value::Bytes(x)) => s.symbol = text(x),
             (6, Value::Bytes(x)) => s.display_name = text(x),
             // signature_documentation is a Document; its `text` (field 5) holds the signature.
             (7, Value::Bytes(x)) => {
-                for (g, w) in fields(x)? {
+                for g in fields(x) {
+                    let (g, w) = g?;
                     if let (5, Value::Bytes(t)) = (g, w) {
                         s.signature = text(t);
                     }
@@ -178,12 +222,14 @@ fn symbol(b: &[u8]) -> Result<Symbol> {
 /// The documents of a SCIP `Index` (field 2); metadata and external symbols are not needed.
 pub fn read(index: &[u8]) -> Result<Vec<Document>> {
     let mut docs = Vec::new();
-    for (f, v) in fields(index)? {
+    for f in fields(index) {
+        let (f, v) = f?;
         let (2, Value::Bytes(d)) = (f, v) else {
             continue;
         };
         let mut doc = Document::default();
-        for (g, w) in fields(d)? {
+        for g in fields(d) {
+            let (g, w) = g?;
             match (g, w) {
                 (1, Value::Bytes(p)) => doc.path = text(p).replace('\\', "/"),
                 (2, Value::Bytes(o)) => doc.occurrences.push(occurrence(o)?),
@@ -237,5 +283,54 @@ mod tests {
             read(&[0x12, 0x05, 1]).is_err(),
             "truncated input is an error, not a panic"
         );
+    }
+
+    fn occ_err(b: &[u8]) -> String {
+        read(&field(2, &field(2, b))).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn decodes_three_and_four_number_ranges_packed_or_not() {
+        let one = |occ: &[u8]| read(&field(2, &field(2, occ))).unwrap()[0].occurrences[0].range;
+        assert_eq!(one(&field(1, &[1, 2, 5])), [1, 2, 1, 5]);
+        assert_eq!(one(&field(1, &[1, 2, 3, 5])), [1, 2, 3, 5]);
+        // Unpacked: one varint field per number.
+        assert_eq!(one(&[8, 1, 8, 2, 8, 5]), [1, 2, 1, 5]);
+        assert_eq!(one(&[8, 1, 8, 2, 8, 3, 8, 5]), [1, 2, 3, 5]);
+        // Mixed packed and unpacked pieces of the same repeated field.
+        assert_eq!(one(&[8, 1, 10, 2, 2, 3, 8, 9]), [1, 2, 3, 9]);
+    }
+
+    #[test]
+    fn rejects_wrong_range_lengths_and_malformed_wire() {
+        assert_eq!(occ_err(&field(1, &[1, 2])), "SCIP range with 2 numbers");
+        assert_eq!(
+            occ_err(&field(1, &[1, 2, 3, 4, 5])),
+            "SCIP range with 5 numbers"
+        );
+        assert_eq!(occ_err(&[]), "SCIP range with 0 numbers");
+        let enc5 = [field(1, &[1, 2, 3]), field(7, &[1, 2, 3, 4, 5])].concat();
+        assert_eq!(occ_err(&enc5), "SCIP range with 5 numbers");
+        // Truncated varint (continuation bit set, then end of input).
+        assert_eq!(occ_err(&[8, 0x80]), "truncated SCIP varint");
+        assert_eq!(occ_err(&field(1, &[0x80])), "truncated SCIP varint");
+        // Varint longer than 10 bytes.
+        let mut long = vec![8];
+        long.extend([0xff; 11]);
+        assert_eq!(occ_err(&long), "SCIP varint too long");
+        // Wire types 3 and 4 (groups) are unsupported; so is 6 and 7.
+        assert_eq!(occ_err(&[3 << 3 | 3]), "unsupported protobuf wire type 3");
+        assert_eq!(occ_err(&[1 << 3 | 4]), "unsupported protobuf wire type 4");
+        assert_eq!(occ_err(&[1 << 3 | 6]), "unsupported protobuf wire type 6");
+        // Length-delimited field longer than the input.
+        assert_eq!(occ_err(&[10, 9, 1]), "truncated SCIP field");
+    }
+
+    #[test]
+    fn skips_fixed_width_fields() {
+        let mut occ = vec![2 << 3 | 1, 0, 0, 0, 0, 0, 0, 0, 0, 3 << 3 | 5, 0, 0, 0, 0];
+        occ.extend(field(1, &[1, 2, 5]));
+        let docs = read(&field(2, &field(2, &occ))).unwrap();
+        assert_eq!(docs[0].occurrences[0].range, [1, 2, 1, 5]);
     }
 }
