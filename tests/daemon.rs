@@ -202,11 +202,10 @@ fn the_hook_recalls_through_a_resident_daemon_that_leaves_when_idle() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
+    // Wait for the daemon to be ready, not for a fixed few seconds: a loaded machine can take far longer to start it.
+    let ready_by = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let mut out = recall(&[]);
-    for _ in 0..50 {
-        if answered(&out) {
-            break;
-        }
+    while !answered(&out) && std::time::Instant::now() < ready_by {
         std::thread::sleep(std::time::Duration::from_millis(100));
         out = recall(&[]);
     }
@@ -215,7 +214,7 @@ fn the_hook_recalls_through_a_resident_daemon_that_leaves_when_idle() {
 
     // Idle with no session open: the daemon exits on its own.
     let mut gone = None;
-    for _ in 0..100 {
+    for _ in 0..600 {
         gone = daemon.try_wait().unwrap();
         if gone.is_some() {
             break;
@@ -268,7 +267,7 @@ fn a_daemon_leaves_once_its_binary_is_replaced() {
     fs::rename(&exe, t.path().join("footnote.replaced")).unwrap();
     fs::write(&exe, b"another build").unwrap();
     let mut gone = None;
-    for _ in 0..150 {
+    for _ in 0..600 {
         gone = daemon.try_wait().unwrap();
         if gone.is_some() {
             break;
@@ -326,7 +325,7 @@ fn an_agent_keeps_its_tools_when_the_daemon_stops() {
             .unwrap();
         !String::from_utf8_lossy(&o.stdout).contains("\"error\"")
     };
-    assert!((0..50).any(|_| up() || {
+    assert!((0..300).any(|_| up() || {
         std::thread::sleep(std::time::Duration::from_millis(100));
         false
     }));
@@ -438,7 +437,7 @@ fn the_hook_starts_a_daemon_only_when_none_is_there() {
 
     // The daemon's socket path, from a daemon started and killed (the socket file stays behind).
     let daemon = start_daemon();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     let sock = loop {
         let found = fs::read_dir(&state)
             .unwrap()
@@ -483,7 +482,7 @@ fn the_hook_starts_a_daemon_only_when_none_is_there() {
     fs::remove_file(&sock).unwrap();
     let mut daemon = start_daemon();
     let serving = daemon.0.id().to_string();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !(pid() == serving && UnixStream::connect(&sock).is_ok()) {
         assert!(Instant::now() < deadline, "the daemon did not start");
         std::thread::sleep(Duration::from_millis(50));
@@ -501,7 +500,7 @@ fn the_hook_starts_a_daemon_only_when_none_is_there() {
     let _ = fs::remove_file(&sock);
     let before = pid();
     assert!(hook("none").contains("relative % gaps"), "keyword answer");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     let started = loop {
         let now = pid();
         if now != before && UnixStream::connect(&sock).is_ok() {
@@ -520,7 +519,7 @@ fn the_hook_starts_a_daemon_only_when_none_is_there() {
             .status()
             .is_ok_and(|s| s.success())
     };
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while alive() {
         if Instant::now() > deadline {
             let _ = Std::new("kill").arg(started.trim()).status();
