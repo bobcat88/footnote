@@ -29,6 +29,8 @@ constant_time_eq = "0.6"
 walkdir = "2"
 # Substring search in the Stop-hook scanners (src/skill_outcomes.rs, src/fix_capture.rs, #248); already locked through regex.
 memchr = "2"
+# Multi-pattern line prefilters in footnote-code (io_map, #243); already locked through regex.
+aho-corasick = "1"
 # Ripgrep's parallel .gitignore-aware walker & SIMD regex searcher (#355, #382); MIT OR Unlicense.
 ignore = "0.4"
 grep-searcher = "0.1"

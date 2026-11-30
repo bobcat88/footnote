@@ -9,6 +9,7 @@ rust-version.workspace = true
 
 [dependencies]
 footnote-core.workspace = true
+aho-corasick.workspace = true
 anyhow.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

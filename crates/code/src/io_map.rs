@@ -11,11 +11,14 @@
 
 use crate::read::{GuardReason, is_ident, normalize_rel_path, parse_line_range, safe_read_source};
 use crate::ts;
+use aho_corasick::AhoCorasick;
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::OnceLock;
 
 /// Default maximum items emitted per I/O category.
 pub const DEFAULT_IO_LIMIT: usize = 50;
@@ -951,7 +954,32 @@ fn analyze_source_file(
     }
 }
 
-fn strip_comments(line: &str, is_py: bool, is_sql: bool, in_block: &mut bool) -> String {
+/// Strips comments from one line, tracking `/* ... */` state across lines.
+///
+/// Fast path: outside a block comment, a line with no comment opener (`#` for Python, `/*` plus `--`
+/// for SQL or `//` for the C family) comes back unchanged and borrowed, with no allocation. The opener
+/// check ignores quotes, so a quoted opener only sends the line down the exact scan below.
+fn strip_comments<'a>(
+    line: &'a str,
+    is_py: bool,
+    is_sql: bool,
+    in_block: &mut bool,
+) -> Cow<'a, str> {
+    if !*in_block {
+        let bytes = line.as_bytes();
+        let has_opener = if is_py {
+            bytes.contains(&b'#')
+        } else {
+            line.contains("/*") || line.contains(if is_sql { "--" } else { "//" })
+        };
+        if !has_opener {
+            return Cow::Borrowed(line);
+        }
+    }
+    Cow::Owned(strip_comments_scan(line, is_py, is_sql, in_block))
+}
+
+fn strip_comments_scan(line: &str, is_py: bool, is_sql: bool, in_block: &mut bool) -> String {
     if is_py {
         let mut out = String::with_capacity(line.len());
         let mut quote: Option<char> = None;
@@ -1201,6 +1229,42 @@ fn extract_env_vars(
     line_no: usize,
     collector: &mut Collector,
 ) {
+    // One pass over the line rules out every env marker below (all languages) for most lines.
+    static ENV_MARKERS: OnceLock<AhoCorasick> = OnceLock::new();
+    let has_marker = ENV_MARKERS
+        .get_or_init(|| {
+            AhoCorasick::new([
+                "env::var(",
+                "env::var_os(",
+                "option_env!(",
+                "env!(",
+                "dotenvy::var(",
+                "dotenv::var(",
+                "env::set_var(",
+                ".env(",
+                "process.env.",
+                "import.meta.env.",
+                "Bun.env.",
+                "process.env[",
+                "Deno.env.get(",
+                "Deno.env.set(",
+                "os.getenv(",
+                "os.environ.get(",
+                "environ.get(",
+                "os.environ[",
+                "environ[",
+                "os.putenv(",
+                "os.Getenv(",
+                "os.LookupEnv(",
+                "os.Setenv(",
+                "System.getenv(",
+            ])
+            .expect("static env marker patterns")
+        })
+        .is_match(line);
+    if !has_marker {
+        return;
+    }
     if is_rust {
         for pat in [
             "env::var(",
@@ -1447,6 +1511,55 @@ fn extract_file_io(
     line_no: usize,
     collector: &mut Collector,
 ) {
+    // One pass over the line rules out every file call marker below (all languages) for most lines.
+    static FILE_MARKERS: OnceLock<AhoCorasick> = OnceLock::new();
+    let has_marker = FILE_MARKERS
+        .get_or_init(|| {
+            AhoCorasick::new([
+                "fs::read_to_string(",
+                "fs::read(",
+                "File::open(",
+                "include_str!(",
+                "include_bytes!(",
+                "fs::write(",
+                "File::create(",
+                "fs::append(",
+                "fs::remove_file(",
+                "readFileSync(",
+                "readFile(",
+                "createReadStream(",
+                "Bun.file(",
+                "writeFileSync(",
+                "writeFile(",
+                "appendFileSync(",
+                "appendFile(",
+                "createWriteStream(",
+                "open(",
+                "read_text(",
+                "read_bytes(",
+                "write_text(",
+                "write_bytes(",
+                "os.ReadFile(",
+                "os.Open(",
+                "ioutil.ReadFile(",
+                "os.WriteFile(",
+                "os.Create(",
+                "ioutil.WriteFile(",
+                "Files.readString(",
+                "Files.readAllBytes(",
+                "FileInputStream(",
+                "FileReader(",
+                "Files.writeString(",
+                "Files.write(",
+                "FileOutputStream(",
+                "FileWriter(",
+            ])
+            .expect("static file marker patterns")
+        })
+        .is_match(line);
+    if !has_marker {
+        return;
+    }
     if is_rust {
         check_file_calls(
             line,
@@ -1633,46 +1746,42 @@ fn is_valid_config_key(s: &str) -> bool {
         && t.chars().any(|c| c.is_ascii_alphabetic())
 }
 
+/// Config key reads (input) and writes (output): call prefixes whose first string argument is a key.
+const CONFIG_READ_CALLS: [&str; 11] = [
+    "config.get(",
+    "settings.get(",
+    "get_config(",
+    "read_config(",
+    "viper.Get(",
+    "viper.GetString(",
+    "viper.GetInt(",
+    "viper.GetBool(",
+    "product_settings(",
+    "config[",
+    "settings[",
+];
+const CONFIG_WRITE_CALLS: [&str; 4] = ["config.set(", "settings.set(", "set_config(", "viper.Set("];
+
 fn extract_config_refs(line: &str, path: &str, line_no: usize, collector: &mut Collector) {
-    // Config key reads.
-    for pat in [
-        "config.get(",
-        "settings.get(",
-        "get_config(",
-        "read_config(",
-        "viper.Get(",
-        "viper.GetString(",
-        "viper.GetInt(",
-        "viper.GetBool(",
-        "product_settings(",
-        "config[",
-        "settings[",
-    ] {
-        for key in find_call_string_args(line, pat) {
-            if is_valid_config_key(key) {
-                collector.add(
-                    IoCategory::Config,
-                    key,
-                    Direction::Input,
-                    "config_key",
-                    path,
-                    line_no,
-                );
-            }
-        }
-    }
-    // Config key writes.
-    for pat in ["config.set(", "settings.set(", "set_config(", "viper.Set("] {
-        for key in find_call_string_args(line, pat) {
-            if is_valid_config_key(key) {
-                collector.add(
-                    IoCategory::Config,
-                    key,
-                    Direction::Output,
-                    "config_key",
-                    path,
-                    line_no,
-                );
+    // One pass over the line rules out the 15 call prefixes below, which almost no line contains.
+    static CONFIG_CALLS: OnceLock<AhoCorasick> = OnceLock::new();
+    let has_call = CONFIG_CALLS
+        .get_or_init(|| {
+            AhoCorasick::new(CONFIG_READ_CALLS.iter().chain(&CONFIG_WRITE_CALLS))
+                .expect("static config call patterns")
+        })
+        .is_match(line);
+    if has_call {
+        for (pats, dir) in [
+            (&CONFIG_READ_CALLS[..], Direction::Input),
+            (&CONFIG_WRITE_CALLS[..], Direction::Output),
+        ] {
+            for pat in pats {
+                for key in find_call_string_args(line, pat) {
+                    if is_valid_config_key(key) {
+                        collector.add(IoCategory::Config, key, dir, "config_key", path, line_no);
+                    }
+                }
             }
         }
     }
@@ -1691,25 +1800,30 @@ fn extract_config_refs(line: &str, path: &str, line_no: usize, collector: &mut C
 }
 
 fn looks_like_sql_context(text: &str) -> bool {
-    let upper = text.to_ascii_uppercase();
-    [
-        "SELECT ",
-        "INSERT ",
-        "UPDATE ",
-        "DELETE ",
-        "REPLACE ",
-        "CREATE TABLE",
-        "CREATE TEMP TABLE",
-        "CREATE TEMPORARY TABLE",
-        "CREATE VIEW",
-        "CREATE TEMP VIEW",
-        "CREATE TEMPORARY VIEW",
-        "ALTER TABLE",
-        "DROP TABLE",
-        "DROP VIEW",
-    ]
-    .iter()
-    .any(|kw| upper.contains(kw))
+    static SQL_KEYWORDS: OnceLock<AhoCorasick> = OnceLock::new();
+    SQL_KEYWORDS
+        .get_or_init(|| {
+            AhoCorasick::builder()
+                .ascii_case_insensitive(true)
+                .build([
+                    "SELECT ",
+                    "INSERT ",
+                    "UPDATE ",
+                    "DELETE ",
+                    "REPLACE ",
+                    "CREATE TABLE",
+                    "CREATE TEMP TABLE",
+                    "CREATE TEMPORARY TABLE",
+                    "CREATE VIEW",
+                    "CREATE TEMP VIEW",
+                    "CREATE TEMPORARY VIEW",
+                    "ALTER TABLE",
+                    "DROP TABLE",
+                    "DROP VIEW",
+                ])
+                .expect("static SQL keyword patterns")
+        })
+        .is_match(text)
 }
 
 fn clean_sql_ident(raw: &str) -> Option<String> {
@@ -2030,6 +2144,51 @@ fn extract_routes(
     line_no: usize,
     collector: &mut Collector,
 ) {
+    // One pass over the line rules out every route marker below (all languages) for most lines.
+    static ROUTE_MARKERS: OnceLock<AhoCorasick> = OnceLock::new();
+    let has_marker = ROUTE_MARKERS
+        .get_or_init(|| {
+            AhoCorasick::new([
+                ".route(",
+                "#[get(",
+                "#[post(",
+                "#[put(",
+                "#[delete(",
+                "#[patch(",
+                ".get(",
+                ".post(",
+                ".put(",
+                ".delete(",
+                ".patch(",
+                ".command(",
+                "add_parser(",
+                "HandleFunc(",
+                ".GET(",
+                ".POST(",
+                ".PUT(",
+                ".DELETE(",
+                ".PATCH(",
+                ".Get(",
+                ".Post(",
+                ".Put(",
+                ".Delete(",
+                "@GetMapping(",
+                "@PostMapping(",
+                "@PutMapping(",
+                "@DeleteMapping(",
+                "@PatchMapping(",
+                "@RequestMapping(",
+                "@Path(",
+                "fetch(",
+                "reqwest::get(",
+                "http.Get(",
+            ])
+            .expect("static route marker patterns")
+        })
+        .is_match(line);
+    if !has_marker {
+        return;
+    }
     if is_rust {
         // Axum / generic `.route("/path", get(...))`
         if line.contains(".route(") {
@@ -2407,5 +2566,171 @@ pub fn describe() -> &'static str {
         .unwrap();
         let res = io_map(None, root, IoMapOptions::default()).unwrap();
         assert_eq!(res["counts"]["tables"], 0, "{res}");
+    }
+
+    /// Runs the allocation-free fast path and the full scan side by side: same text, same block-comment state.
+    fn assert_strip_matches_scan(line: &str, is_py: bool, is_sql: bool, in_block: bool) {
+        let (mut fast_state, mut scan_state) = (in_block, in_block);
+        let fast = strip_comments(line, is_py, is_sql, &mut fast_state);
+        let scan = strip_comments_scan(line, is_py, is_sql, &mut scan_state);
+        assert_eq!(
+            (fast.as_ref(), fast_state),
+            (scan.as_str(), scan_state),
+            "line={line:?} py={is_py} sql={is_sql} in_block={in_block}"
+        );
+    }
+
+    #[test]
+    fn strip_comments_borrows_lines_without_openers() {
+        let mut in_block = false;
+        for (line, py, sql) in [
+            ("let x = 1;", false, false),
+            ("", false, false),
+            ("SELECT a / b FROM t -- not a // opener for C", false, true),
+            ("a - b / c; x = 'é' + \"ü\"", false, false),
+            ("x = 1 // c-style comment is no comment in sql", false, true),
+            ("print('/* not a python comment */')", true, false),
+        ] {
+            let got = strip_comments(line, py, sql, &mut in_block);
+            let expect_borrowed = !(py && line.contains('#')
+                || line.contains("/*") && !py
+                || !py && !sql && line.contains("//")
+                || sql && line.contains("--"));
+            assert_eq!(matches!(got, Cow::Borrowed(_)), expect_borrowed, "{line:?}");
+            assert!(!in_block);
+        }
+        // Python never opens a block comment, so a `/* */` pair stays in place.
+        let mut in_block = false;
+        assert_eq!(
+            strip_comments("s = '/* x */' # tail", true, false, &mut in_block),
+            "s = '/* x */' "
+        );
+    }
+
+    #[test]
+    fn strip_comments_edge_cases_match_the_full_scan() {
+        let lines = [
+            "",
+            "plain",
+            "a // c",
+            "a /* c */ b",
+            "a /* open",
+            "still in block */ after",
+            "*/ only a closer",
+            "x = '// not a comment' // real",
+            "x = \"/* nor this */\" /* real */ y",
+            "s = `a // b` + c",
+            "-- sql comment",
+            "SELECT '--' -- c",
+            "a # py comment",
+            "s = '#' # c",
+            "s = \"a\\\"#b\" # c",
+            "é // ü",
+            "'é' /* ü */ ß",
+            "/**/",
+            "/*/ x",
+            "//",
+            "#",
+            "--",
+        ];
+        for line in lines {
+            for in_block in [false, true] {
+                for (py, sql) in [(false, false), (false, true), (true, false)] {
+                    assert_strip_matches_scan(line, py, sql, in_block);
+                }
+            }
+        }
+        // Multi-line block comment carried through the fast path, as in `analyze_source_file`.
+        let mut in_block = false;
+        let kept: Vec<String> = ["a /* x", "y // z", "w */ b", "c"]
+            .iter()
+            .map(|l| strip_comments(l, false, false, &mut in_block).into_owned())
+            .collect();
+        assert_eq!(kept, ["a ", "", " b", "c"]);
+        assert!(!in_block);
+    }
+
+    #[test]
+    fn strip_comments_matches_the_full_scan_on_this_repos_sources() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let (mut lines, mut borrowed) = (0usize, 0usize);
+        for entry in ignore::WalkBuilder::new(&root).build().flatten() {
+            let path = entry.path();
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if !matches!(
+                ext,
+                "rs" | "py" | "js" | "mjs" | "jsx" | "ts" | "tsx" | "sql"
+            ) {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(path) else {
+                continue;
+            };
+            for (py, sql) in [(ext == "py", ext == "sql"), (false, false), (true, false)] {
+                let (mut fast_state, mut scan_state) = (false, false);
+                for line in text.lines() {
+                    let fast = strip_comments(line, py, sql, &mut fast_state);
+                    let scan = strip_comments_scan(line, py, sql, &mut scan_state);
+                    assert_eq!(fast.as_ref(), scan, "{}: {line:?}", path.display());
+                    assert_eq!(fast_state, scan_state, "{}: {line:?}", path.display());
+                    lines += 1;
+                    borrowed += usize::from(matches!(fast, Cow::Borrowed(_)));
+                }
+            }
+        }
+        assert!(lines > 10_000, "corpus too small: {lines} lines");
+        assert!(
+            borrowed * 2 > lines,
+            "fast path rarely taken: {borrowed}/{lines}"
+        );
+    }
+
+    #[test]
+    fn prefilters_keep_every_marker_and_case_insensitive_sql() {
+        // Each line carries one marker of a prefiltered extractor; dropping a marker from its filter loses the hit.
+        let res = |path: &str, text: &str| {
+            let mut c = Collector::default();
+            analyze_source_file(text, path, None, &mut c);
+            let mut out: Vec<String> = Vec::new();
+            for (cat, m) in [
+                ("files", &c.files),
+                ("config", &c.config),
+                ("env", &c.env_vars),
+                ("tables", &c.tables),
+                ("routes", &c.routes),
+            ] {
+                out.extend(m.keys().map(|k| format!("{cat}:{k}")));
+            }
+            out
+        };
+        let rust = res(
+            "a.rs",
+            "let a = option_env!(\"OPT_ENV\"); let b = fs::read(\"data/in.bin\");
+             let c = settings.get(\"ui.theme\"); let d = \"select * from Orders\";
+             #[get(\"/ping\")] fn f() {} let e = reqwest::get(\"https://x.test/a\");",
+        );
+        for want in [
+            "env:OPT_ENV",
+            "files:data/in.bin",
+            "config:ui.theme",
+            "tables:Orders",
+            "routes:GET /ping",
+            "routes:https://x.test/a",
+        ] {
+            assert!(rust.iter().any(|r| r == want), "{want} missing in {rust:?}");
+        }
+        let py = res(
+            "a.py",
+            "x = os.environ['PY_ENV']
+open('out.csv', 'w')
+Create TABLE audit (id int)
+",
+        );
+        for want in ["env:PY_ENV", "files:out.csv", "tables:audit"] {
+            assert!(py.iter().any(|r| r == want), "{want} missing in {py:?}");
+        }
+        assert!(looks_like_sql_context("drop view v"));
+        assert!(looks_like_sql_context("Alter Table t"));
+        assert!(!looks_like_sql_context("selection of rows"));
     }
 }
