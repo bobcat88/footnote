@@ -77,8 +77,42 @@ pub fn opened() -> u64 {
     OPENED.with(std::cell::Cell::get)
 }
 
+/// Tests only (#368): the cache is shared by every test thread, so a test that counts what it holds takes the write side
+/// (`exclusive_cache`); every other use of the cache takes the read side and runs side by side with the rest.
+#[cfg(test)]
+static CACHE_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+#[cfg(test)]
+thread_local! {
+    /// This thread holds the write side, so its own cache calls must not ask for the read side.
+    static HOLDS_GATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+#[cfg(test)]
+fn shared_cache() -> Option<std::sync::RwLockReadGuard<'static, ()>> {
+    if HOLDS_GATE.with(std::cell::Cell::get) {
+        None
+    } else {
+        Some(CACHE_GATE.read().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+#[cfg(test)]
+struct ExclusiveCache(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
+#[cfg(test)]
+impl Drop for ExclusiveCache {
+    fn drop(&mut self) {
+        HOLDS_GATE.with(|h| h.set(false));
+    }
+}
+#[cfg(test)]
+fn exclusive_cache() -> ExclusiveCache {
+    let g = CACHE_GATE.write().unwrap_or_else(|e| e.into_inner());
+    HOLDS_GATE.with(|h| h.set(true));
+    ExclusiveCache(g)
+}
+
 /// Close every open index (a resident daemon left unused): returns how many were open. One in use is freed when its search ends.
 pub fn unload() -> usize {
+    #[cfg(test)]
+    let _shared = shared_cache();
     OPEN.get()
         .and_then(|cache| cache.lock().ok())
         .map_or(0, |mut cache| std::mem::take(&mut *cache).len())
@@ -1326,6 +1360,8 @@ pub(crate) fn filtered_hits(
     n: usize,
     only: Option<&std::collections::HashSet<i64>>,
 ) -> Result<Option<Vec<(i64, f32)>>> {
+    #[cfg(test)]
+    let _shared = shared_cache();
     let seq = sequence(c)?;
     let Some(dir) = dir_of(c) else {
         return Ok(None);
@@ -2063,6 +2099,7 @@ mod tests {
     #[test]
     fn many_indexes_stay_open_side_by_side_up_to_the_cache_size() {
         let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let _cache = exclusive_cache();
         let t = tempfile::tempdir().unwrap();
         let dbs: Vec<Connection> = (0..=MAX_OPEN)
             .map(|i| {
