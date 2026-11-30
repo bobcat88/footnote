@@ -400,9 +400,204 @@ fn head_hash(f: &mut std::fs::File, upto: u64) -> Result<String> {
     Ok(footnote_core::hash(&buf))
 }
 
+/// SIMD substring test for the readers' cheap pre-filters.
+fn has(line: &[u8], needle: &[u8]) -> bool {
+    memchr::memmem::find(line, needle).is_some()
+}
+
+/// A scalar read the way `Value::as_str` / `Value::as_u64` read it: any other type counts as absent.
+#[derive(Default)]
+enum Lax<'a> {
+    Str(std::borrow::Cow<'a, str>),
+    Num(u64),
+    #[default]
+    Other,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for Lax<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
+        struct V<'a>(std::marker::PhantomData<&'a ()>);
+        impl<'de: 'a, 'a> Visitor<'de> for V<'a> {
+            type Value = Lax<'a>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_borrowed_str<E: Error>(self, s: &'de str) -> Result<Lax<'a>, E> {
+                Ok(Lax::Str(s.into()))
+            }
+            fn visit_str<E: Error>(self, s: &str) -> Result<Lax<'a>, E> {
+                Ok(Lax::Str(s.to_owned().into()))
+            }
+            fn visit_u64<E: Error>(self, n: u64) -> Result<Lax<'a>, E> {
+                Ok(Lax::Num(n))
+            }
+            fn visit_i64<E: Error>(self, _: i64) -> Result<Lax<'a>, E> {
+                Ok(Lax::Other)
+            }
+            fn visit_f64<E: Error>(self, _: f64) -> Result<Lax<'a>, E> {
+                Ok(Lax::Other)
+            }
+            fn visit_bool<E: Error>(self, _: bool) -> Result<Lax<'a>, E> {
+                Ok(Lax::Other)
+            }
+            fn visit_unit<E: Error>(self) -> Result<Lax<'a>, E> {
+                Ok(Lax::Other)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Lax<'a>, A::Error> {
+                while a.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(Lax::Other)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Lax<'a>, A::Error> {
+                while a.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(Lax::Other)
+            }
+        }
+        d.deserialize_any(V(std::marker::PhantomData))
+    }
+}
+
+impl<'a> Lax<'a> {
+    fn str(self) -> Option<std::borrow::Cow<'a, str>> {
+        match self {
+            Lax::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+    fn num(&self) -> u64 {
+        match self {
+            Lax::Num(n) => *n,
+            _ => 0,
+        }
+    }
+}
+
+/// The few fields of an assistant line that `claude_line` reads. Everything else (the reply's `content`, often
+/// hundreds of KB) is skipped by the parser without being built.
+#[derive(Deserialize, Default)]
+struct ClaudeLine<'a> {
+    #[serde(borrow, rename = "type")]
+    kind: Lax<'a>,
+    #[serde(borrow)]
+    timestamp: Lax<'a>,
+    #[serde(borrow, rename = "requestId")]
+    request_id: Lax<'a>,
+    #[serde(borrow)]
+    message: Option<ClaudeMessage<'a>>,
+}
+
+#[derive(Deserialize, Default)]
+struct ClaudeMessage<'a> {
+    #[serde(borrow)]
+    id: Lax<'a>,
+    #[serde(borrow)]
+    model: Lax<'a>,
+    #[serde(borrow)]
+    usage: Option<ClaudeUsage<'a>>,
+}
+
+#[derive(Deserialize, Default)]
+struct ClaudeUsage<'a> {
+    #[serde(borrow)]
+    input_tokens: Lax<'a>,
+    #[serde(borrow)]
+    output_tokens: Lax<'a>,
+    #[serde(borrow)]
+    cache_creation_input_tokens: Lax<'a>,
+    #[serde(borrow)]
+    cache_read_input_tokens: Lax<'a>,
+    #[serde(borrow)]
+    cache_creation: Option<ClaudeCacheCreation<'a>>,
+}
+
+#[derive(Deserialize, Default)]
+struct ClaudeCacheCreation<'a> {
+    #[serde(borrow)]
+    ephemeral_1h_input_tokens: Lax<'a>,
+}
+
+/// What `claude_line` needs from one assistant line, from either reader.
+struct ClaudeReply {
+    key: String,
+    model: String,
+    timestamp: Option<String>,
+    tokens: Tokens,
+}
+
+fn claude_tokens(input: u64, output: u64, read: u64, write: u64, w1h: u64) -> Tokens {
+    Tokens {
+        input,
+        output,
+        cache_read: read,
+        cache_write_1h: w1h,
+        cache_write_5m: write.saturating_sub(w1h),
+        ..Default::default()
+    }
+}
+
+/// The typed reader: `None` when the line is not shaped as expected, so the `Value` reader decides it.
+fn claude_reply_typed(line: &[u8]) -> Option<ClaudeReply> {
+    let l: ClaudeLine = serde_json::from_slice(line).ok()?;
+    let m = l.message?;
+    let u = m.usage?;
+    let (kind, model, id) = (l.kind.str()?, m.model.str()?, m.id.str()?);
+    if kind != "assistant" || model.starts_with('<') {
+        return None;
+    }
+    let w1h = u
+        .cache_creation
+        .map_or(0, |c| c.ephemeral_1h_input_tokens.num());
+    Some(ClaudeReply {
+        key: format!("{id}|{}", l.request_id.str().unwrap_or_default()),
+        model: model.into_owned(),
+        timestamp: l.timestamp.str().map(std::borrow::Cow::into_owned),
+        tokens: claude_tokens(
+            u.input_tokens.num(),
+            u.output_tokens.num(),
+            u.cache_read_input_tokens.num(),
+            u.cache_creation_input_tokens.num(),
+            w1h,
+        ),
+    })
+}
+
+/// The `Value` reader: slower, reads any shape the typed one declines (a `null` usage, a wrong type, a repeated key).
+fn claude_reply_value(line: &[u8]) -> Option<ClaudeReply> {
+    let v: Value = serde_json::from_slice(line).ok()?;
+    let m = v.get("message")?;
+    let (u, model) = (m.get("usage")?, m.get("model")?.as_str()?);
+    if v.get("type")?.as_str()? != "assistant" || model.starts_with('<') {
+        return None; // `<synthetic>`: messages Claude Code writes itself, not billed
+    }
+    let key = format!(
+        "{}|{}",
+        m.get("id")?.as_str()?,
+        v["requestId"].as_str().unwrap_or("")
+    );
+    let n = |o: &Value, k: &str| o.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let w1h = u
+        .get("cache_creation")
+        .map_or(0, |c| n(c, "ephemeral_1h_input_tokens"));
+    Some(ClaudeReply {
+        key,
+        model: model.into(),
+        timestamp: v
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        tokens: claude_tokens(
+            n(u, "input_tokens"),
+            n(u, "output_tokens"),
+            n(u, "cache_read_input_tokens"),
+            n(u, "cache_creation_input_tokens"),
+            w1h,
+        ),
+    })
+}
+
 /// Claude Code: assistant lines carry `message.usage`; one request is written once per content block, so dedupe on ids.
 fn claude_line(line: &[u8], st: &mut FileState) -> Option<(String, String, Tokens)> {
-    if line.windows(17).any(|w| w == b"\"rate_limit_info\"") {
+    if has(line, b"\"rate_limit_info\"") {
         // A refused request: Claude Code writes the limit that was hit and when it resets, never the share used before.
         let v: Value = serde_json::from_slice(line).ok()?;
         let r = &v["apiErrorParams"]["rate_limit_info"];
@@ -419,51 +614,29 @@ fn claude_line(line: &[u8], st: &mut FileState) -> Option<(String, String, Token
         st.limit("claude-code", window, l);
         return None;
     }
-    if !line.windows(7).any(|w| w == b"\"usage\"") {
+    if !has(line, b"\"usage\"") {
         return None;
     }
-    let v: Value = serde_json::from_slice(line).ok()?;
-    let m = v.get("message")?;
-    let (u, model) = (m.get("usage")?, m.get("model")?.as_str()?);
-    if v.get("type")?.as_str()? != "assistant" || model.starts_with('<') {
-        return None; // `<synthetic>`: messages Claude Code writes itself, not billed
-    }
-    let key = format!(
-        "{}|{}",
-        m.get("id")?.as_str()?,
-        v["requestId"].as_str().unwrap_or("")
-    );
-    if st.recent.contains(&key) {
+    let reply = claude_reply_typed(line).or_else(|| claude_reply_value(line))?;
+    if st.recent.contains(&reply.key) {
         return None;
     }
-    st.recent.push_back(key);
+    st.recent.push_back(reply.key);
     if st.recent.len() > RECENT {
         st.recent.pop_front();
     }
-    let n = |o: &Value, k: &str| o.get(k).and_then(Value::as_u64).unwrap_or(0);
-    let write = n(u, "cache_creation_input_tokens");
-    let w1h = u
-        .get("cache_creation")
-        .map_or(0, |c| n(c, "ephemeral_1h_input_tokens"));
-    let t = Tokens {
-        input: n(u, "input_tokens"),
-        output: n(u, "output_tokens"),
-        cache_read: n(u, "cache_read_input_tokens"),
-        cache_write_1h: w1h,
-        cache_write_5m: write.saturating_sub(w1h),
-        ..Default::default()
-    };
+    let ts = reply.timestamp?;
     Some((
-        v.get("timestamp")?.as_str()?.get(..10)?.into(),
-        model.into(),
-        request(model, t),
+        ts.get(..10)?.into(),
+        reply.model.clone(),
+        request(&reply.model, reply.tokens),
     ))
 }
 
 /// Antigravity (`agy` CLI / IDE / ACP / T3 Code): each `PLANNER_RESPONSE` line carries `model`, `input_tokens`
 /// (uncached input), `cache_read_tokens`, `output_tokens`, and `created_at` (RFC 3339).
 fn antigravity_line(line: &[u8], _: &mut FileState) -> Option<(String, String, Tokens)> {
-    if !line.windows(18).any(|w| w == b"\"PLANNER_RESPONSE\"") {
+    if !has(line, b"\"PLANNER_RESPONSE\"") {
         return None;
     }
     let v: Value = serde_json::from_slice(line).ok()?;
@@ -496,7 +669,7 @@ fn antigravity_line(line: &[u8], _: &mut FileState) -> Option<(String, String, T
 /// DeepSeek Harness: each `assistant/message` line carries its reply's `usage` (input excludes cache reads) and the model in
 /// `message.source.model`; `time` is in milliseconds.
 fn dsh_line(line: &[u8], _: &mut FileState) -> Option<(String, String, Tokens)> {
-    if !line.windows(7).any(|w| w == b"\"usage\"") {
+    if !has(line, b"\"usage\"") {
         return None;
     }
     let v: Value = serde_json::from_slice(line).ok()?;
@@ -525,10 +698,12 @@ fn dsh_line(line: &[u8], _: &mut FileState) -> Option<(String, String, Tokens)> 
 
 /// Codex: `turn_context` sets the model; each `token_usage_record` is one response, input including its cached part.
 fn codex_line(line: &[u8], st: &mut FileState) -> Option<(String, String, Tokens)> {
-    let has = |s: &[u8]| line.windows(s.len()).any(|w| w == s);
-    let (turn, record) = (has(b"\"turn_context\""), has(b"\"token_usage_record\""));
+    let (turn, record) = (
+        has(line, b"\"turn_context\""),
+        has(line, b"\"token_usage_record\""),
+    );
     if !turn && !record {
-        if has(b"\"rate_limits\"") {
+        if has(line, b"\"rate_limits\"") {
             codex_limits(line, st);
         }
         return None;
@@ -896,61 +1071,50 @@ fn usage_with_sources(
         let workers = std::thread::available_parallelism()
             .map_or(4, |n| n.get().clamp(2, 8))
             .min(work.len());
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        type UsageSlot =
-            std::sync::Mutex<Option<std::result::Result<(String, FileState, u64, bool), bool>>>;
-        let slots: Vec<UsageSlot> = (0..work.len())
-            .map(|_| std::sync::Mutex::new(None))
-            .collect();
-        std::thread::scope(|s| {
-            for _ in 0..workers {
-                s.spawn(|| {
-                    loop {
-                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if idx >= work.len() {
-                            break;
+        // One queue, one lock per item taken: each worker owns the item it pops, previous state included, and keeps its
+        // own results, so no per-item lock and no copy of a file's state.
+        let queue = std::sync::Mutex::new(work.into_iter());
+        type Done = std::result::Result<(String, FileState, u64, bool), bool>;
+        let outcomes: Vec<Done> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut mine = Vec::new();
+                        loop {
+                            let next = queue.lock().ok().and_then(|mut q| q.next());
+                            let Some((key, agent, file, parse, existing)) = next else {
+                                break;
+                            };
+                            let is_new = existing.is_none();
+                            let mut st = existing.unwrap_or_default();
+                            mine.push(match read_file_delta(&file, agent, parse, &mut st) {
+                                Ok((bytes, changed)) => Ok((key, st, bytes, changed || is_new)),
+                                Err(_) => Err(!is_new),
+                            });
                         }
-                        let (ref key, agent, ref file, parse, ref existing) = work[idx];
-                        let is_new = existing.is_none();
-                        let mut st = existing
-                            .as_ref()
-                            .map(|prev| FileState {
-                                offset: prev.offset,
-                                head: prev.head.clone(),
-                                mtime_secs: prev.mtime_secs,
-                                mtime_ns: prev.mtime_ns,
-                                model: prev.model.clone(),
-                                recent: prev.recent.clone(),
-                                rows: prev.rows.clone(),
-                                limits: prev.limits.clone(),
-                            })
-                            .unwrap_or_default();
-                        let outcome = match read_file_delta(file, agent, parse, &mut st) {
-                            Ok((bytes, changed)) => Ok((key.clone(), st, bytes, changed || is_new)),
-                            Err(_) => Err(!is_new),
-                        };
-                        if let Ok(mut slot) = slots[idx].lock() {
-                            *slot = Some(outcome);
-                        }
-                    }
-                });
-            }
+                        mine
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+                .collect()
         });
-        for slot in slots {
-            match slot.into_inner().ok().flatten() {
-                Some(Ok((key, st, bytes, changed))) => {
+        for outcome in outcomes {
+            match outcome {
+                Ok((key, st, bytes, changed)) => {
                     new_bytes += bytes;
                     any_state_changed |= changed;
                     files += 1;
                     index.files.insert(key, st);
                 }
-                Some(Err(had_prior)) => {
+                Err(had_prior) => {
                     // unreadable now (locked, permissions): drop from live set
                     if had_prior {
                         removed += 1;
                     }
                 }
-                None => {}
             }
         }
     }
@@ -1487,21 +1651,15 @@ fn scan_missed_file(
             continue;
         }
         let has_hint = match agent {
-            "claude-code" => {
-                line.windows(10).any(|w| w == b"\"tool_use\"")
-                    || line.windows(13).any(|w| w == b"\"tool_result\"")
-            }
+            "claude-code" => has(line, b"\"tool_use\"") || has(line, b"\"tool_result\""),
             "codex" => {
-                line.windows(15).any(|w| w == b"\"function_call\"")
-                    || line.windows(22).any(|w| w == b"\"function_call_output\"")
-                    || line.windows(18).any(|w| w == b"\"custom_tool_call\"")
-                    || line
-                        .windows(25)
-                        .any(|w| w == b"\"custom_tool_call_output\"")
+                has(line, b"\"function_call\"")
+                    || has(line, b"\"function_call_output\"")
+                    || has(line, b"\"custom_tool_call\"")
+                    || has(line, b"\"custom_tool_call_output\"")
             }
             "antigravity" => {
-                line.windows(12).any(|w| w == b"\"tool_calls\"")
-                    || (!pending.is_empty() && line.windows(9).any(|w| w == b"\"GENERIC\""))
+                has(line, b"\"tool_calls\"") || (!pending.is_empty() && has(line, b"\"GENERIC\""))
             }
             _ => false,
         };
@@ -1916,6 +2074,87 @@ mod tests {
             serde_json::to_value(state.rows).unwrap()
         };
         assert_eq!(summarize(&compressed), summarize(&plain));
+    }
+
+    /// Every shape `claude_line` may meet, valid or not: the typed reader with its `Value` fallback must give what the
+    /// `Value` reader alone gives (#253).
+    #[test]
+    fn claude_typed_reader_matches_the_value_reader_on_odd_lines() {
+        let ok = |extra: &str| {
+            format!(
+                r#"{{"type":"assistant","requestId":"r1","timestamp":"2026-11-02T10:00:00Z","message":{{"id":"m1","model":"claude-opus-4-5","content":[{{"type":"text","text":"héllo \"usage\" ✓ 😀 é ✓"}}],"usage":{{"input_tokens":10,"output_tokens":5,"cache_creation_input_tokens":7,"cache_read_input_tokens":3{extra}}}}}}}"#
+            )
+        };
+        let lines = [
+            ok(r#","cache_creation":{"ephemeral_1h_input_tokens":4}"#),
+            ok(""),
+            ok(r#","cache_creation":null"#),
+            ok(r#","cache_creation":{"ephemeral_1h_input_tokens":"4"}"#),
+            ok(r#","input_tokens":99"#), // repeated key: the last one wins
+            ok(r#","unknown":{"a":[1,{"b":null}]}"#),
+            r#"{"type":"assistant","requestId":5,"timestamp":"2026-11-02T10:00:00Z","message":{"id":"m","model":"claude-opus-4-5","usage":{"input_tokens":-1,"output_tokens":2.5,"cache_read_input_tokens":"9"}}}"#.into(),
+            r#"{"type":"assistant","timestamp":"2026-11-02T10:00:00Z","message":{"id":"m","model":"claude-opus-4-5","usage":null}}"#.into(),
+            r#"{"type":"assistant","timestamp":"2026-11-02T10:00:00Z","message":{"id":"m","model":"claude-opus-4-5","usage":[]}}"#.into(),
+            r#"{"type":"assistant","timestamp":"2026-11-02T10:00:00Z","message":{"id":"m","model":"claude-opus-4-5"}}"#.into(),
+            r#"{"type":"assistant","message":{"id":"m","model":"claude-opus-4-5","usage":{"input_tokens":1}}}"#.into(),
+            r#"{"type":"assistant","timestamp":"2026-11-02","message":{"id":"m","model":"claude-opus-4-5","usage":{"input_tokens":1}}}"#.into(),
+            r#"{"type":"assistant","timestamp":"2026-11-02T10:00:00Z","message":{"id":"m","model":"<synthetic>","usage":{"input_tokens":1}}}"#.into(),
+            r#"{"type":"user","timestamp":"2026-11-02T10:00:00Z","message":{"id":"m","model":"claude-opus-4-5","usage":{"input_tokens":1}}}"#.into(),
+            r#"{"type":"assistant","timestamp":"2026-11-02T10:00:00Z","message":{"id":7,"model":"claude-opus-4-5","usage":{"input_tokens":1}}}"#.into(),
+            r#"{"type":"assistant","timestamp":"2026-11-02T10:00:00Z","message":"usage"}"#.into(),
+            r#"["usage"]"#.into(),
+            r#"{"type":"assistant","message":{"usage":{"input_tokens":1"#.into(), // cut off
+            r#"not json "usage""#.into(),
+            String::new(),
+        ];
+        let summarize = |r: Option<(String, String, Tokens)>| {
+            r.map(|(d, m, t)| (d, m, serde_json::to_value(t).unwrap()))
+        };
+        for line in &lines {
+            let (mut a, mut b) = (FileState::default(), FileState::default());
+            let got = summarize(claude_line(line.as_bytes(), &mut a));
+            // The reference: the `Value` reader alone, through the same bookkeeping.
+            let want = claude_reply_value(line.as_bytes()).and_then(|r| {
+                if b.recent.contains(&r.key) {
+                    return None;
+                }
+                b.recent.push_back(r.key);
+                let ts = r.timestamp?;
+                Some((
+                    ts.get(..10)?.to_string(),
+                    r.model.clone(),
+                    request(&r.model, r.tokens),
+                ))
+            });
+            assert_eq!(got, summarize(want), "line: {line}");
+            assert_eq!(a.recent, b.recent, "line: {line}");
+        }
+        // Spot values, so the table above cannot pass by both sides being None.
+        let mut st = FileState::default();
+        let (d, m, t) = claude_line(lines[0].as_bytes(), &mut st).unwrap();
+        assert_eq!((d.as_str(), m.as_str()), ("2026-11-02", "claude-opus-4-5"));
+        assert_eq!(
+            (
+                t.input,
+                t.output,
+                t.cache_read,
+                t.cache_write_1h,
+                t.cache_write_5m
+            ),
+            (10, 5, 3, 4, 3)
+        );
+        assert!(
+            claude_line(lines[0].as_bytes(), &mut st).is_none(),
+            "same message and request id"
+        );
+    }
+
+    #[test]
+    fn claude_rate_limit_lines_record_the_limit_and_no_tokens() {
+        let line = br#"{"type":"assistant","timestamp":"2026-11-02T10:00:00Z","apiErrorParams":{"rate_limit_info":{"rateLimitType":"five_hour","resetsAt":1793000000}},"message":{"usage":{"input_tokens":1}}}"#;
+        let mut st = FileState::default();
+        assert!(claude_line(line, &mut st).is_none());
+        assert_eq!(st.limits.len(), 1);
     }
 
     #[test]
