@@ -1,0 +1,553 @@
+//! Anchor lookups and error-signature matching against stored memories.
+
+use super::*;
+
+/// One anchor: a path or a symbol, at most 300 characters on one line; `\` becomes `/` and a leading `./` is dropped, so
+/// `src\usage.rs` and `./src/usage.rs` are the same anchor.
+#[must_use]
+pub fn anchor(a: &str) -> Option<String> {
+    let a = a.trim().replace('\\', "/");
+    let a = a.trim_start_matches("./");
+    (!a.is_empty() && a.chars().count() <= 300 && !a.chars().any(char::is_control))
+        .then(|| a.to_string())
+}
+
+pub(crate) fn anchor_list(v: &Value) -> Result<Vec<String>> {
+    if v.is_null() {
+        return Ok(vec![]);
+    }
+    let mut out: Vec<String> = v
+        .as_array()
+        .context("`code` must be an array of file paths or symbol names")?
+        .iter()
+        .map(|a| {
+            a.as_str()
+                .and_then(anchor)
+                .context("each `code` entry is a file path or symbol name of 1 to 300 characters")
+        })
+        .collect::<Result<_>>()?;
+    out.sort_unstable();
+    out.dedup();
+    if out.len() > MAX_ANCHORS {
+        bail!("at most {MAX_ANCHORS} `code` anchors per memory");
+    }
+    Ok(out)
+}
+
+/// Live memories anchored to any of `anchors` (a symbol's name, its file), newest first, as chunk id and text.
+pub fn anchored(c: &Connection, anchors: &[String], limit: usize) -> Result<Vec<Value>> {
+    if !has_anchors(c)? || anchors.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut s = c.prepare(&format!(
+        "SELECT DISTINCT ch.id, ch.text, m.observed_at FROM memory_anchors a JOIN sources s ON s.id=a.source_id
+         JOIN memories m ON m.source_id=s.id JOIN chunks ch ON ch.source_id=s.id
+         WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND a.anchor IN (SELECT value FROM json_each(?1))
+         ORDER BY m.observed_at DESC, ch.id DESC LIMIT ?2",
+    ))?;
+    let rows = s.query_map(params![serde_json::to_string(anchors)?, limit as i64], |r| {
+        Ok(json!({"id": r.get::<_, i64>(0)?, "text": r.get::<_, String>(1)?, "observed_at": r.get::<_, String>(2)?}))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Live memories anchored to any of `anchors`, scoped to `global` plus `project` (or every scope when `None`),
+/// preferring `fix` memories first ("last time this broke, the cause was...") and ordered deterministically (#241).
+pub fn anchored_in_scope(
+    c: &Connection,
+    anchors: &[String],
+    project: Option<&str>,
+    limit: usize,
+) -> Result<Vec<Value>> {
+    if !has_anchors(c)? || anchors.is_empty() || limit == 0 {
+        return Ok(vec![]);
+    }
+    let mut normalized: Vec<String> = anchors.iter().filter_map(|a| anchor(a)).collect();
+    normalized.sort_unstable();
+    normalized.dedup();
+    if normalized.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut s = c.prepare(&format!(
+        "SELECT DISTINCT ch.id, m.kind, m.scope, m.observed_at, ch.text
+         FROM memory_anchors a
+         JOIN sources s ON s.id=a.source_id
+         JOIN memories m ON m.source_id=s.id
+         JOIN chunks ch ON ch.source_id=s.id
+         WHERE s.status='indexed'
+           AND {PUBLIC_MEMORY} AND (?1 IS NULL OR {MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}=?1)
+           AND a.anchor IN (SELECT value FROM json_each(?2))
+         ORDER BY CASE WHEN m.kind='fix' THEN 0 ELSE 1 END, m.observed_at DESC, ch.id DESC
+         LIMIT ?3",
+    ))?;
+    let rows = s
+        .query_map(
+            params![
+                project.map(normalize_scope),
+                serde_json::to_string(&normalized)?,
+                limit as i64
+            ],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let row_ids: Vec<i64> = rows.iter().map(|(id, ..)| *id).collect();
+    let tags_map = tags_for_ids(c, &row_ids)?;
+    let origins_map = origins_for_ids(c, &row_ids)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (id, kind, sc, date, text) in rows {
+        out.push(json!({
+            "id": id,
+            "kind": kind,
+            "scope": sc,
+            "observed_at": date,
+            "tags": tags_map.get(&id).cloned().unwrap_or_default(),
+            "origin": origins_map.get(&id).cloned(),
+            "text": text,
+            "match": "anchor",
+        }));
+    }
+    Ok(out)
+}
+
+/// Fast, deterministic lookup of active `fix` (and tagged `gotcha`/`locked`/`decision` on strong
+/// Tier-1 signatures) memories matching normalized failure signatures (#84).
+///
+/// Strictly enforces `scope = global OR scope = project` with zero `personal` leaks, ranks `fix`
+/// memories first by signature specificity + corroborating context anchors, rejects conflicting
+/// generic fallback hits, and uses a bounded FTS5 fallback only when indexed anchors return no hits
+/// on legacy un-backfilled databases.
+pub fn match_error_signatures(
+    c: &Connection,
+    signatures: &[String],
+    context_anchors: &[String],
+    project: Option<&str>,
+    limit: usize,
+) -> Result<Vec<Value>> {
+    if signatures.is_empty() || limit == 0 {
+        return Ok(vec![]);
+    }
+    let scoped_project = match project {
+        Some(p) => {
+            let norm = normalize_scope(p);
+            if norm.is_empty() || norm == "personal" {
+                return Ok(vec![]);
+            }
+            Some(norm)
+        }
+        None => None,
+    };
+
+    let mut sig_weights: HashMap<String, u32> = HashMap::new();
+    let mut query_anchors: Vec<String> = Vec::new();
+    let mut query_seen: HashSet<String> = HashSet::new();
+    let mut test_symbols: HashSet<String> = HashSet::new();
+    let mut query_has_code_or_exc = false;
+    let mut query_composite_exc_classes: HashSet<String> = HashSet::new();
+
+    for raw in signatures {
+        let Some(norm) = anchor(raw) else {
+            continue;
+        };
+        let w = sig_specificity(&norm);
+        if w == 0 {
+            continue;
+        }
+        if norm.starts_with("err:code:")
+            || norm.starts_with("err:lint:")
+            || norm.starts_with("err:exc:")
+        {
+            query_has_code_or_exc = true;
+        }
+        if let Some(rest) = norm.strip_prefix("err:exc:")
+            && let Some((cls, _)) = rest.split_once(':')
+        {
+            query_composite_exc_classes.insert(cls.to_string());
+        }
+        if let Some(test_name) = norm.strip_prefix("err:test:")
+            && test_name.len() >= 4
+        {
+            test_symbols.insert(test_name.to_string());
+            if query_seen.insert(test_name.to_string()) {
+                query_anchors.push(test_name.to_string());
+            }
+        }
+        sig_weights.insert(norm.clone(), w);
+        if query_seen.insert(norm.clone()) {
+            query_anchors.push(norm);
+        }
+    }
+    if sig_weights.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let mut context_set: HashSet<String> = HashSet::new();
+    for raw in context_anchors {
+        if let Some(norm) = anchor(raw)
+            && !sig_weights.contains_key(&norm)
+            && !test_symbols.contains(&norm)
+            && context_set.insert(norm.clone())
+            && query_seen.insert(norm.clone())
+        {
+            query_anchors.push(norm);
+        }
+    }
+
+    struct Candidate {
+        id: i64,
+        kind: String,
+        scope: String,
+        observed_at: String,
+        text: String,
+        matched_sigs: Vec<String>,
+        best_sig_weight: u32,
+        sig_score: u32,
+        corroboration: u32,
+        has_tier1: bool,
+        only_cmd_match: bool,
+        only_bare_exc_classes: Vec<String>,
+    }
+
+    let mut candidates: HashMap<i64, Candidate> = HashMap::new();
+
+    if has_anchors(c)? {
+        let mut s = c.prepare(&format!(
+            "SELECT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text, a.anchor
+             FROM memory_anchors a
+             JOIN sources s ON s.id=a.source_id
+             JOIN memories m ON m.source_id=s.id
+             JOIN chunks ch ON ch.source_id=s.id
+             WHERE s.status='indexed'
+               AND {PUBLIC_MEMORY}
+               AND (?1 IS NULL OR {MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}=?1)
+               AND m.kind IN ('fix','fact')
+               AND a.anchor IN (SELECT value FROM json_each(?2))"
+        ))?;
+        let rows = s.query_map(
+            params![
+                scoped_project.as_deref(),
+                serde_json::to_string(&query_anchors)?
+            ],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            },
+        )?;
+        for row in rows {
+            let (id, kind, sc, observed_at, text, matched_anchor) = row?;
+            let entry = candidates.entry(id).or_insert_with(|| Candidate {
+                id,
+                kind,
+                scope: sc,
+                observed_at,
+                text,
+                matched_sigs: Vec::new(),
+                best_sig_weight: 0,
+                sig_score: 0,
+                corroboration: 0,
+                has_tier1: false,
+                only_cmd_match: true,
+                only_bare_exc_classes: Vec::new(),
+            });
+            if let Some(&w) = sig_weights.get(&matched_anchor) {
+                if !entry.matched_sigs.contains(&matched_anchor) {
+                    entry.matched_sigs.push(matched_anchor.clone());
+                    entry.sig_score = entry.sig_score.saturating_add(w);
+                    if w > entry.best_sig_weight {
+                        entry.best_sig_weight = w;
+                    }
+                    if w >= 90 {
+                        entry.has_tier1 = true;
+                    }
+                    if !matched_anchor.starts_with("err:cmd:") {
+                        entry.only_cmd_match = false;
+                    }
+                    if let Some(rest) = matched_anchor.strip_prefix("err:exc:")
+                        && !rest.contains(':')
+                    {
+                        entry.only_bare_exc_classes.push(rest.to_string());
+                    }
+                }
+            } else if test_symbols.contains(&matched_anchor) {
+                // Exact failing test symbol match on a `fix` memory (e.g. backticked Rust test name).
+                let w = 85;
+                if entry.kind == "fix" && !entry.matched_sigs.contains(&matched_anchor) {
+                    entry.matched_sigs.push(matched_anchor);
+                    entry.sig_score = entry.sig_score.saturating_add(w);
+                    if w > entry.best_sig_weight {
+                        entry.best_sig_weight = w;
+                    }
+                    entry.has_tier1 = true;
+                    entry.only_cmd_match = false;
+                }
+            } else if context_set.contains(&matched_anchor) {
+                entry.corroboration = (entry.corroboration + 20).min(40);
+            }
+        }
+    }
+
+    // Drop context-only rows that did not match any failure signature.
+    candidates.retain(|_, cand| cand.best_sig_weight > 0);
+
+    // Hydrate tags/origins/anchors for conflict checks and kind gating.
+    let cand_ids: Vec<i64> = candidates.keys().copied().collect();
+    if !cand_ids.is_empty() {
+        let tags_map = tags_for_ids(c, &cand_ids)?;
+        let origins_map = origins_for_ids(c, &cand_ids)?;
+        let tier2_ids: Vec<i64> = candidates
+            .values()
+            .filter(|cand| !cand.has_tier1)
+            .map(|cand| cand.id)
+            .collect();
+        let tier2_anchors = anchors_for_ids(c, &tier2_ids)?;
+
+        let mut ranked: Vec<(bool, u32, String, i64, Value)> = Vec::new();
+        for cand in candidates.into_values() {
+            let mem_tags = tags_map.get(&cand.id).cloned().unwrap_or_default();
+            if cand.kind != "fix" {
+                let tagged_decision_or_gotcha = mem_tags
+                    .iter()
+                    .any(|t| matches!(t.as_str(), "gotcha" | "locked" | "decision"));
+                if !cand.has_tier1 || !tagged_decision_or_gotcha {
+                    continue;
+                }
+            }
+
+            // Conflict guard for Tier-2-only matches so a generic `err:cmd:*` or bare `err:exc:*`
+            // never surfaces a fix anchored to a different error code or stack frame.
+            if !cand.has_tier1
+                && let Some(own_anchors) = tier2_anchors.get(&cand.id)
+            {
+                if cand.only_cmd_match
+                    && query_has_code_or_exc
+                    && own_anchors.iter().any(|a| {
+                        a.starts_with("err:code:")
+                            || a.starts_with("err:lint:")
+                            || a.starts_with("err:exc:")
+                    })
+                {
+                    continue;
+                }
+                if !cand.only_bare_exc_classes.is_empty()
+                    && cand.only_bare_exc_classes.iter().any(|cls| {
+                        query_composite_exc_classes.contains(cls)
+                            && own_anchors
+                                .iter()
+                                .any(|a| a.starts_with(&format!("err:exc:{cls}:")))
+                    })
+                {
+                    continue;
+                }
+            }
+
+            let mut matched_sigs = cand.matched_sigs;
+            matched_sigs.sort_unstable();
+            let total_score = cand.sig_score.saturating_add(cand.corroboration);
+            let is_non_fix = cand.kind != "fix";
+            let obs = cand.observed_at.clone();
+            let id = cand.id;
+            let row = json!({
+                "id": id,
+                "kind": cand.kind,
+                "scope": cand.scope,
+                "observed_at": cand.observed_at,
+                "tags": mem_tags,
+                "origin": origins_map.get(&id).cloned(),
+                "text": cand.text,
+                "match": "error_signature",
+                "matched_signatures": matched_sigs,
+            });
+            ranked.push((is_non_fix, total_score, obs, id, row));
+        }
+
+        if !ranked.is_empty() {
+            ranked.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| b.2.cmp(&a.2))
+                    .then_with(|| b.3.cmp(&a.3))
+            });
+            ranked.truncate(limit);
+            return Ok(ranked.into_iter().map(|(_, _, _, _, v)| v).collect());
+        }
+    }
+
+    // Legacy un-backfilled DB fallback: only if indexed anchors returned nothing AND query has
+    // Tier-1 signatures. Probes FTS5 strictly on Tier-1 diagnostic tokens and verifies exact
+    // normalized signature overlap so zero noise is ever injected.
+    let fts_tokens = fts_probe_tokens_for_tier1(signatures);
+    if fts_tokens.is_empty() || !has_table(c, "search_fts")? {
+        return Ok(vec![]);
+    }
+    let fts_query = fts_tokens
+        .iter()
+        .map(|t| format!("\"{t}\""))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let mut stmt = c.prepare(&format!(
+        "SELECT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text
+         FROM search_fts
+         JOIN chunks ch ON ch.id=search_fts.rowid
+         JOIN sources s ON s.id=ch.source_id
+         JOIN memories m ON m.source_id=s.id
+         WHERE search_fts MATCH ?1
+           AND s.status='indexed'
+           AND {PUBLIC_MEMORY}
+           AND (?2 IS NULL OR {MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}=?2)
+           AND m.kind='fix'
+         ORDER BY m.observed_at DESC, ch.id DESC
+         LIMIT 20"
+    ))?;
+    let rows = match stmt.query_map(params![fts_query, scoped_project.as_deref()], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+        ))
+    }) {
+        Ok(r) => r.collect::<rusqlite::Result<Vec<_>>>()?,
+        Err(_) => return Ok(vec![]),
+    };
+    struct FallbackHit {
+        score: u32,
+        observed_at: String,
+        id: i64,
+        kind: String,
+        scope: String,
+        text: String,
+        overlap: Vec<String>,
+    }
+    let mut verified: Vec<FallbackHit> = Vec::new();
+    for (id, kind, sc, observed_at, text) in rows {
+        let mem_sigs = extract_error_signatures(&text);
+        let mut overlap = Vec::new();
+        let mut score = 0u32;
+        let mut has_tier1 = false;
+        for s in mem_sigs {
+            if let Some(&w) = sig_weights.get(&s) {
+                score = score.saturating_add(w);
+                if w >= 90 {
+                    has_tier1 = true;
+                }
+                overlap.push(s);
+            }
+        }
+        if has_tier1 {
+            overlap.sort_unstable();
+            overlap.dedup();
+            verified.push(FallbackHit {
+                score,
+                observed_at,
+                id,
+                kind,
+                scope: sc,
+                text,
+                overlap,
+            });
+        }
+    }
+    if verified.is_empty() {
+        return Ok(vec![]);
+    }
+    verified.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| b.observed_at.cmp(&a.observed_at))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    verified.truncate(limit);
+    let ids: Vec<i64> = verified.iter().map(|v| v.id).collect();
+    let tags_map = tags_for_ids(c, &ids)?;
+    let origins_map = origins_for_ids(c, &ids)?;
+    let mut out = Vec::with_capacity(verified.len());
+    for hit in verified {
+        out.push(json!({
+            "id": hit.id,
+            "kind": hit.kind,
+            "scope": hit.scope,
+            "observed_at": hit.observed_at,
+            "tags": tags_map.get(&hit.id).cloned().unwrap_or_default(),
+            "origin": origins_map.get(&hit.id).cloned(),
+            "text": hit.text,
+            "match": "error_signature",
+            "matched_signatures": hit.overlap,
+        }));
+    }
+    Ok(out)
+}
+
+/// Live memories anchored to a file under folder `under` (or to `under` itself): their count and the newest `limit`, for
+/// the architecture map's memory pills. `.` (the project root) matches every file anchor without a folder.
+pub fn anchored_under(c: &Connection, under: &str, limit: usize) -> Result<(i64, Vec<Value>)> {
+    if !has_anchors(c)? {
+        return Ok((0, vec![]));
+    }
+    // LIKE escapes: a folder named `a_b` must not match `axb/`.
+    let prefix = format!(
+        "{}/",
+        under
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_")
+    );
+    let filter = if under == "." {
+        "a.anchor NOT LIKE '%/%' AND a.anchor LIKE '%.%'"
+    } else {
+        "(a.anchor = ?1 OR a.anchor LIKE ?2 || '%' ESCAPE '\\')"
+    };
+    let base = format!(
+        "FROM memory_anchors a JOIN sources s ON s.id=a.source_id JOIN memories m ON m.source_id=s.id
+         JOIN chunks ch ON ch.source_id=s.id WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND {filter}"
+    );
+    let bind = |sql: &str| -> rusqlite::Result<rusqlite::Statement<'_>> { c.prepare(sql) };
+    let (n, rows): (i64, Vec<Value>) = if under == "." {
+        let n = c.query_row(&format!("SELECT count(DISTINCT s.id) {base}"), [], |r| {
+            r.get(0)
+        })?;
+        let mut q = bind(&format!(
+            "SELECT DISTINCT ch.id, m.kind, m.scope, m.observed_at, ch.text {base} ORDER BY m.observed_at DESC, ch.id DESC LIMIT ?1"
+        ))?;
+        let v = q
+            .query_map([limit as i64], row)?
+            .collect::<rusqlite::Result<_>>()?;
+        (n, v)
+    } else {
+        let n = c.query_row(
+            &format!("SELECT count(DISTINCT s.id) {base}"),
+            params![under, prefix],
+            |r| r.get(0),
+        )?;
+        let mut q = bind(&format!(
+            "SELECT DISTINCT ch.id, m.kind, m.scope, m.observed_at, ch.text {base} ORDER BY m.observed_at DESC, ch.id DESC LIMIT ?3"
+        ))?;
+        let v = q
+            .query_map(params![under, prefix, limit as i64], row)?
+            .collect::<rusqlite::Result<_>>()?;
+        (n, v)
+    };
+    fn row(r: &rusqlite::Row) -> rusqlite::Result<Value> {
+        Ok(json!({
+            "id": r.get::<_, i64>(0)?,
+            "kind": r.get::<_, String>(1)?,
+            "scope": r.get::<_, String>(2)?,
+            "observed_at": r.get::<_, String>(3)?,
+            "text": r.get::<_, String>(4)?,
+        }))
+    }
+    Ok((n, rows))
+}

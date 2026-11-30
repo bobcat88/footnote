@@ -1,0 +1,2286 @@
+#[test]
+fn dates_are_strict() {
+    assert!(super::date("2026-11-14").is_ok());
+    for bad in ["2026-1-14", "14/11/2026", "2026-11-1x", ""] {
+        assert!(super::date(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn user_scope_alias_and_project_scope_reserved_names() {
+    assert_eq!(super::normalize_scope("user"), "global");
+    assert_eq!(super::normalize_scope(" USER "), "global");
+    assert_eq!(super::normalize_scope("global"), "global");
+    assert_eq!(super::normalize_scope("personal"), "personal");
+    assert_eq!(super::normalize_scope("Footnote"), "footnote");
+    assert_eq!(super::project_scope("user"), "repo:user");
+    assert_eq!(super::project_scope("global"), "repo:global");
+    assert_eq!(super::project_scope("personal"), "repo:personal");
+    assert_eq!(super::project_scope("Footnote"), "footnote");
+}
+
+#[test]
+fn mentions_project_uses_whole_word_boundaries() {
+    assert!(super::mentions_project(
+        "Footnote's core values are sobriety and performance.",
+        "footnote"
+    ));
+    assert!(super::mentions_project(
+        "In T3 Code, always use the preview tool.",
+        "t3-code"
+    ));
+    assert!(!super::mentions_project(
+        "Always show relative % gaps in benchmark tables.",
+        "footnote"
+    ));
+    assert!(!super::mentions_project("Apple pie recipe.", "app"));
+    assert!(!super::mentions_project("A short note.", "a"));
+    assert!(!super::mentions_project("Global preference.", "global"));
+}
+
+fn test_db() -> (tempfile::TempDir, rusqlite::Connection) {
+    let dir = tempfile::tempdir().unwrap();
+    let c = footnote_search::store::open(&dir.path().join("memory.db"), true).unwrap();
+    (dir, c)
+}
+
+fn save_test(c: &mut rusqlite::Connection, items: serde_json::Value) -> Vec<i64> {
+    let report = super::remember(c, &items, &[], "cli").unwrap();
+    report["stored"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_i64().unwrap())
+        .collect()
+}
+
+fn recall_ids(c: &rusqlite::Connection, query: &str) -> Vec<i64> {
+    super::recall(c, query, Some("alpha"), 10, &[], &[]).unwrap()["memories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_i64().unwrap())
+        .collect()
+}
+
+#[test]
+fn remember_succeeds_when_the_embedding_model_cannot_load() {
+    let (dir, mut c) = test_db();
+    let missing = dir.path().join("no-such-model");
+    let items = serde_json::json!([{"text": "The release job publishes the wiki first.", "kind": "fact",
+            "scope": "alpha", "observed_at": "2026-11-30"}]);
+    let report = super::remember(&mut c, &items, &[missing], "mcp").unwrap();
+    assert_eq!(report["stored"].as_array().unwrap().len(), 1);
+    assert!(
+        report["embeddings"]["error"]
+            .as_str()
+            .is_some_and(|e| !e.is_empty())
+    );
+    assert_eq!(recall_ids(&c, "release wiki").len(), 1);
+}
+
+#[test]
+fn parse_days_handles_leap_years_and_invalid_dates() {
+    let d1 = super::parse_days("2024-02-28").unwrap();
+    let d2 = super::parse_days("2024-03-01").unwrap();
+    assert_eq!(d2 - d1, 2);
+    let d3 = super::parse_days("2026-11-24").unwrap();
+    let d4 = super::parse_days("2026-11-10").unwrap();
+    assert_eq!(d3 - d4, 14);
+    assert!(super::parse_days("bad-date").is_none());
+}
+
+#[test]
+fn newer_fact_outranks_equally_relevant_older_fact() {
+    let (_dir, mut c) = test_db();
+    let ids = save_test(
+        &mut c,
+        serde_json::json!([
+            {"text": "Staging database port is 5433 for orchard.", "kind": "fact", "scope": "alpha", "observed_at": "2026-01-01"},
+            {"text": "Staging database port is 5434 for orchard.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-20"},
+        ]),
+    );
+    let got = recall_ids(&c, "staging database port orchard");
+    assert_eq!(got, vec![ids[1], ids[0]]);
+}
+
+#[test]
+fn soft_tag_boost_promotes_tagged_memory_without_excluding_untagged() {
+    let (_dir, mut c) = test_db();
+    let ids = save_test(
+        &mut c,
+        serde_json::json!([
+            {"text": "Database connection uses port 5433.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-20", "tags": []},
+            {"text": "Database connection uses port 5434.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-20", "tags": ["postgres", "staging"]},
+        ]),
+    );
+    let got = recall_ids(&c, "postgres staging database connection");
+    assert_eq!(got.len(), 2, "untagged memory must not be excluded");
+    assert_eq!(got[0], ids[1], "tag-matching memory should rank first");
+}
+
+#[test]
+fn locked_memories_receive_consistent_activation_in_pack_and_recall() {
+    let (_dir, mut c) = test_db();
+    let ids = save_test(
+        &mut c,
+        serde_json::json!([
+            {"text": "Architecture rule: keep modules small and pure.", "kind": "preference", "scope": "alpha", "observed_at": "2026-01-01", "tags": ["locked"]},
+            {"text": "Architecture note: keep modules small and clean.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-24", "tags": []},
+        ]),
+    );
+    let got = recall_ids(&c, "architecture keep modules small");
+    assert_eq!(
+        got[0], ids[0],
+        "locked memory should outrank unlocked newer fact"
+    );
+
+    let (pack, _) = super::startup_pack(
+        &c,
+        Some("alpha"),
+        3000,
+        10,
+        "2026-01-01",
+        "2026-11-24",
+        super::PackMode::Full,
+    )
+    .unwrap();
+    let packed_ids: Vec<i64> = pack["memories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(
+        packed_ids[0], ids[0],
+        "preference/locked memory leads startup pack too"
+    );
+}
+
+#[test]
+fn fix_memories_receive_diagnostic_prior_on_error_queries() {
+    let (_dir, mut c) = test_db();
+    let ids = save_test(
+        &mut c,
+        serde_json::json!([
+            {"text": "Sqlite connection pool uses four readers.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-20"},
+            {"text": "Sqlite connection pool needs busy timeout.", "kind": "fix", "scope": "alpha", "observed_at": "2026-11-20"},
+        ]),
+    );
+    for query in [
+        "error[E0308] sqlite connection pool",
+        "thread main panicked at sqlite connection pool",
+        "test pool FAILED sqlite connection",
+        "stack backtrace sqlite connection pool",
+    ] {
+        let got = recall_ids(&c, query);
+        assert_eq!(
+            got[0], ids[1],
+            "fix should rank first for diagnostic query: {query}"
+        );
+    }
+}
+
+#[test]
+fn batch_hydration_matches_single_row_helpers_and_handles_chunking() {
+    let (_dir, mut c) = test_db();
+    let mut items = Vec::new();
+    for i in 0..210 {
+        items.push(serde_json::json!({
+            "text": format!("Batch hydration memory item number {i} for orchard."),
+            "kind": if i % 2 == 0 { "fact" } else { "fix" },
+            "scope": "alpha",
+            "observed_at": "2026-11-20",
+            "tags": [format!("tag-{}", i % 7)],
+            "code": [format!("src/mod_{}.rs", i % 5)],
+            "session": format!("sess-{}", i % 3),
+        }));
+    }
+    let mut ids = Vec::with_capacity(items.len());
+    for chunk in items.chunks(50) {
+        ids.extend(save_test(&mut c, serde_json::Value::Array(chunk.to_vec())));
+    }
+    assert_eq!(ids.len(), 210);
+
+    let tags_batch = super::tags_for_ids(&c, &ids).unwrap();
+    let anchors_batch = super::anchors_for_ids(&c, &ids).unwrap();
+    let origins_batch = super::origins_for_ids(&c, &ids).unwrap();
+    let meta_batch = super::metadata_for_ids(&c, &ids).unwrap();
+
+    assert_eq!(meta_batch.len(), 210);
+    for (idx, &id) in ids.iter().enumerate() {
+        assert_eq!(
+            tags_batch.get(&id).cloned().unwrap_or_default(),
+            super::tags_of(&c, id).unwrap()
+        );
+        assert_eq!(origins_batch.get(&id).cloned(), Some("cli".to_string()));
+        assert_eq!(
+            anchors_batch.get(&id).cloned().unwrap_or_default(),
+            vec![format!("src/mod_{}.rs", idx % 5)]
+        );
+        let meta = &meta_batch[&id];
+        assert_eq!(meta.scope, "alpha");
+        assert_eq!(
+            meta.session.as_deref(),
+            Some(format!("sess-{}", idx % 3).as_str())
+        );
+    }
+}
+
+#[test]
+fn associative_ppr_promotes_one_hop_siblings_without_surface_keywords() {
+    let (_dir, mut c) = test_db();
+    // Add enough background memories so rare-tag IDF is positive.
+    let mut items = vec![
+        serde_json::json!({
+            "text": "Orchard primary gateway listens on port 8080.",
+            "kind": "fact",
+            "scope": "alpha",
+            "observed_at": "2026-11-20",
+            "tags": ["gateway-cluster"],
+            "code": ["src/gateway.rs"],
+            "session": "sess-gateway-1",
+        }),
+        serde_json::json!({
+            "text": "TLS certificates rotate every ninety days via certbot.",
+            "kind": "fact",
+            "scope": "alpha",
+            "observed_at": "2026-11-20",
+            "code": ["src/gateway.rs"],
+        }),
+        serde_json::json!({
+            "text": "Upstream timeouts default to five seconds.",
+            "kind": "fact",
+            "scope": "alpha",
+            "observed_at": "2026-11-20",
+            "tags": ["gateway-cluster"],
+        }),
+        serde_json::json!({
+            "text": "Rate limiter bucket refills at ten tokens per second.",
+            "kind": "fact",
+            "scope": "alpha",
+            "observed_at": "2026-11-20",
+            "session": "sess-gateway-1",
+        }),
+    ];
+    for i in 0..8 {
+        items.push(serde_json::json!({
+            "text": format!("Unrelated distractor record {i} about billing ledger."),
+            "kind": "fact",
+            "scope": "alpha",
+            "observed_at": "2026-11-20",
+            "tags": ["billing"],
+        }));
+    }
+    let ids = save_test(&mut c, serde_json::Value::Array(items));
+    let seed_id = ids[0];
+    let anchor_sibling = ids[1];
+    let tag_sibling = ids[2];
+    let session_sibling = ids[3];
+
+    // With alpha = 0.0, siblings without query keywords are not retrieved.
+    let mut off_cfg = super::ActivationConfig::DEFAULT;
+    off_cfg.alpha = 0.0;
+    let res_off = super::recall_with_config(
+        &c,
+        "orchard primary gateway",
+        Some("alpha"),
+        10,
+        &[],
+        &[],
+        off_cfg,
+    )
+    .unwrap();
+    let off_ids: Vec<i64> = res_off["memories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(off_ids, vec![seed_id]);
+
+    // With alpha = 0.25, all three 1-hop siblings (anchor, rare tag, session) are promoted.
+    let res_on = super::recall(&c, "orchard primary gateway", Some("alpha"), 10, &[], &[]).unwrap();
+    let on_mems = res_on["memories"].as_array().unwrap();
+    let on_ids: Vec<i64> = on_mems.iter().map(|m| m["id"].as_i64().unwrap()).collect();
+    assert_eq!(on_ids[0], seed_id);
+    assert!(
+        on_ids.contains(&anchor_sibling),
+        "anchor sibling missing: {on_ids:?}"
+    );
+    assert!(
+        on_ids.contains(&tag_sibling),
+        "tag sibling missing: {on_ids:?}"
+    );
+    assert!(
+        on_ids.contains(&session_sibling),
+        "session sibling missing: {on_ids:?}"
+    );
+    for m in on_mems {
+        assert!(
+            m["score"].is_null(),
+            "lexical-only recall must preserve score: null"
+        );
+    }
+}
+
+#[test]
+fn associative_ppr_tie_breaking_is_deterministic() {
+    let (_dir, mut c) = test_db();
+    let items = vec![
+        serde_json::json!({
+            "text": "Orchard primary gateway listens on port 8080.",
+            "kind": "fact",
+            "scope": "alpha",
+            "observed_at": "2026-11-20",
+            "code": ["src/gateway.rs"],
+        }),
+        serde_json::json!({
+            "text": "First TLS certificate note without surface terms.",
+            "kind": "fact",
+            "scope": "alpha",
+            "observed_at": "2026-11-20",
+            "code": ["src/gateway.rs"],
+        }),
+        serde_json::json!({
+            "text": "Second TLS certificate note without surface terms.",
+            "kind": "fact",
+            "scope": "alpha",
+            "observed_at": "2026-11-20",
+            "code": ["src/gateway.rs"],
+        }),
+    ];
+    let ids = save_test(&mut c, serde_json::Value::Array(items));
+    let expected = vec![ids[0], ids[2], ids[1]];
+    for _ in 0..8 {
+        let res =
+            super::recall(&c, "orchard primary gateway", Some("alpha"), 10, &[], &[]).unwrap();
+        let got: Vec<i64> = res["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(got, expected);
+    }
+}
+
+#[test]
+#[ignore = "ablation benchmark; run with --ignored --nocapture"]
+fn ablation_associative_ppr_eval() {
+    fn find_models() -> Vec<std::path::PathBuf> {
+        let Ok(local) = std::env::var("LOCALAPPDATA") else {
+            return vec![];
+        };
+        let base = std::path::PathBuf::from(local)
+            .join("Footnote")
+            .join("models");
+        let m1 = base.join("bekko-a8m");
+        let m2 = base.join("gte-small");
+        if m1.is_dir() && m2.is_dir() {
+            vec![m1, m2]
+        } else {
+            vec![]
+        }
+    }
+
+    fn build_and_embed(
+        items: &[serde_json::Value],
+        models: &[std::path::PathBuf],
+    ) -> (tempfile::TempDir, rusqlite::Connection, Vec<i64>) {
+        let (dir, mut c) = test_db();
+        let mut ids = Vec::with_capacity(items.len());
+        for chunk in items.chunks(50) {
+            ids.extend(save_test(&mut c, serde_json::Value::Array(chunk.to_vec())));
+        }
+        if !models.is_empty() {
+            footnote_search::semantic::rebuild(&mut c, models).unwrap();
+        }
+        (dir, c, ids)
+    }
+
+    let models = find_models();
+    eprintln!("Models found: {}", models.len());
+
+    // 1. Synthetic multi-decision associative suite (4 clusters x 3 sibling decisions + 20 distractors)
+    let mut syn_items = vec![
+        // Cluster A (0, 1, 2): Code-map & context delivery (simulating 217/228/268)
+        serde_json::json!({
+            "text": "Code map architecture rule: keep module summaries under 120 tokens.",
+            "kind": "preference", "scope": "alpha", "observed_at": "2026-11-22",
+            "tags": ["context-pack", "locked"], "code": ["src/hook.rs"], "session": "sess-217"
+        }),
+        serde_json::json!({
+            "text": "Hook injection caps startup memories at three records and 810 bytes.",
+            "kind": "fact", "scope": "alpha", "observed_at": "2026-11-22",
+            "tags": ["context-pack"], "code": ["src/hook.rs"], "session": "sess-217"
+        }),
+        serde_json::json!({
+            "text": "Prompt recall skips duplicate IDs already delivered in the pack.",
+            "kind": "fact", "scope": "alpha", "observed_at": "2026-11-22",
+            "tags": ["context-pack"], "session": "sess-217"
+        }),
+        // Cluster B (3, 4, 5): SQLite hydration
+        serde_json::json!({
+            "text": "SQLite hydration must avoid per-hit sqlite_master schema checks.",
+            "kind": "fix", "scope": "alpha", "observed_at": "2026-11-23",
+            "tags": ["sqlite-hydration"], "code": ["crates/memory/src/lib.rs"], "session": "sess-42"
+        }),
+        serde_json::json!({
+            "text": "Chunk IN-clause queries at 200 IDs to stay well below variable limits.",
+            "kind": "fact", "scope": "alpha", "observed_at": "2026-11-23",
+            "tags": ["sqlite-hydration"], "code": ["crates/memory/src/lib.rs"]
+        }),
+        serde_json::json!({
+            "text": "Batch tag and origin lookups cut recall overhead below two milliseconds.",
+            "kind": "fact", "scope": "alpha", "observed_at": "2026-11-23",
+            "session": "sess-42"
+        }),
+        // Cluster C (6, 7, 8): GPU loader
+        serde_json::json!({
+            "text": "GPU embedding ships as a separate ggml-vulkan.dll loader asset.",
+            "kind": "fact", "scope": "alpha", "observed_at": "2026-11-24",
+            "tags": ["vulkan-loader"], "code": ["apps/launcher/src/main.rs"], "session": "sess-77"
+        }),
+        serde_json::json!({
+            "text": "Installer and default engine stay CPU-only with SHA-256 verification.",
+            "kind": "fact", "scope": "alpha", "observed_at": "2026-11-24",
+            "tags": ["vulkan-loader"], "session": "sess-77"
+        }),
+        serde_json::json!({
+            "text": "Launcher toggle restarts the background worker after download.",
+            "kind": "fact", "scope": "alpha", "observed_at": "2026-11-24",
+            "code": ["apps/launcher/src/main.rs"]
+        }),
+        // Cluster D (9, 10, 11): Personal store encryption
+        serde_json::json!({
+            "text": "Personal store keys live in Windows Credential Manager via DPAPI.",
+            "kind": "fact", "scope": "alpha", "observed_at": "2026-11-21",
+            "tags": ["personal-store"], "code": ["crates/memory/src/personal_store.rs"], "session": "sess-99"
+        }),
+        serde_json::json!({
+            "text": "Recovery phrase uses 24-word BIP39 entropy outside the database.",
+            "kind": "fact", "scope": "alpha", "observed_at": "2026-11-21",
+            "tags": ["personal-store"], "session": "sess-99"
+        }),
+        serde_json::json!({
+            "text": "Private memories wait for explicit user approval before indexing.",
+            "kind": "fact", "scope": "alpha", "observed_at": "2026-11-21",
+            "code": ["crates/memory/src/personal_store.rs"]
+        }),
+    ];
+    for i in 0..20 {
+        syn_items.push(serde_json::json!({
+            "text": format!("Distractor billing note {i}: invoice export runs at 03:00 UTC."),
+            "kind": "fact", "scope": "alpha", "observed_at": "2026-11-10",
+            "tags": ["billing"]
+        }));
+    }
+    let (_syn_dir, syn_c, syn_ids) = build_and_embed(&syn_items, &models);
+    let syn_queries: [(&str, [usize; 3]); 4] = [
+        ("code map architecture module summaries", [0, 1, 2]),
+        ("sqlite hydration sqlite_master schema checks", [3, 4, 5]),
+        ("gpu embedding ggml-vulkan loader asset", [6, 7, 8]),
+        (
+            "personal store windows credential manager dpapi",
+            [9, 10, 11],
+        ),
+    ];
+
+    struct HookSuite {
+        _dir: tempfile::TempDir,
+        conn: rusqlite::Connection,
+        label_to_id: std::collections::HashMap<String, i64>,
+        prompts: Vec<serde_json::Value>,
+        project: String,
+    }
+
+    // 2. memory-hook-prompts dataset (optional: archived in johanproust/footnote-lab)
+    let hook_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../bench/datasets/memory-hook-prompts/dataset.json");
+    let hook_suite = std::fs::read_to_string(&hook_path).ok().map(|raw| {
+        let hook_json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let hook_mems = hook_json["memories"].as_array().unwrap().clone();
+        let (dir, conn, hook_ids) = build_and_embed(&hook_mems, &models);
+        let mut label_to_id = std::collections::HashMap::new();
+        for (m, &id) in hook_mems.iter().zip(hook_ids.iter()) {
+            label_to_id.insert(m["label"].as_str().unwrap().to_string(), id);
+        }
+        let prompts = hook_json["recall_prompts"].as_array().unwrap().clone();
+        let project = hook_json["project"].as_str().unwrap().to_string();
+        HookSuite {
+            _dir: dir,
+            conn,
+            label_to_id,
+            prompts,
+            project,
+        }
+    });
+    if hook_suite.is_none() {
+        eprintln!(
+            "skipping memory-hook-prompts eval: {} not present (archived in footnote-lab)",
+            hook_path.display()
+        );
+    }
+
+    // 3. Latency DB (210 memories)
+    let mut lat_items = Vec::new();
+    for i in 0..210 {
+        lat_items.push(serde_json::json!({
+            "text": format!("Latency benchmark memory {i} about orchard gateway config."),
+            "kind": if i % 2 == 0 { "fact" } else { "fix" },
+            "scope": "alpha",
+            "observed_at": "2026-11-20",
+            "tags": [format!("topic-{}", i % 15)],
+            "code": [format!("src/mod_{}.rs", i % 10)],
+            "session": format!("sess-{}", i % 30),
+        }));
+    }
+    let (_lat_dir, lat_c, _) = build_and_embed(&lat_items, &[]);
+
+    for alpha in [0.0, 0.15, 0.25, 0.35] {
+        let mut cfg = super::ActivationConfig::DEFAULT;
+        cfg.alpha = alpha;
+
+        // Synthetic associative multi-decision eval (hybrid if models available, else lexical)
+        let (mut syn_all4, mut syn_rec4, mut syn_mrr4) = (0.0, 0.0, 0.0);
+        for (q, want_idx) in &syn_queries {
+            let res =
+                super::recall_with_config(&syn_c, q, Some("alpha"), 4, &models, &[], cfg).unwrap();
+            let got: Vec<i64> = res["memories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["id"].as_i64().unwrap())
+                .collect();
+            let want: Vec<i64> = want_idx.iter().map(|&i| syn_ids[i]).collect();
+            let hits = want.iter().filter(|id| got.contains(id)).count();
+            if hits == 3 {
+                syn_all4 += 1.0;
+            }
+            syn_rec4 += (hits as f64) / 3.0;
+            if let Some(pos) = got.iter().position(|id| want.contains(id)) {
+                syn_mrr4 += 1.0 / ((pos + 1) as f64);
+            }
+        }
+        let nq = syn_queries.len() as f64;
+
+        // memory-hook-prompts eval
+        let hook_summary = if let Some(suite) = &hook_suite {
+            let (mut hk_any1, mut hk_any4, mut hk_mrr4, mut hk_n) = (0.0, 0.0, 0.0, 0.0);
+            for p in &suite.prompts {
+                let Some(target) = p["target"].as_str() else {
+                    continue;
+                };
+                let target_id = suite.label_to_id[target];
+                let q = p["prompt"].as_str().unwrap();
+                let res = super::recall_with_config(
+                    &suite.conn,
+                    q,
+                    Some(suite.project.as_str()),
+                    4,
+                    &models,
+                    &[],
+                    cfg,
+                )
+                .unwrap();
+                let got: Vec<i64> = res["memories"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|m| m["id"].as_i64().unwrap())
+                    .collect();
+                hk_n += 1.0;
+                if got.first() == Some(&target_id) {
+                    hk_any1 += 1.0;
+                }
+                if let Some(pos) = got.iter().position(|&id| id == target_id) {
+                    hk_any4 += 1.0;
+                    hk_mrr4 += 1.0 / ((pos + 1) as f64);
+                }
+            }
+            if hk_n > 0.0 {
+                format!(
+                    "hook any@1={:.3} any@4={:.3} MRR@4={:.4}",
+                    hk_any1 / hk_n,
+                    hk_any4 / hk_n,
+                    hk_mrr4 / hk_n,
+                )
+            } else {
+                "hook empty".to_string()
+            }
+        } else {
+            "hook skipped (dataset in footnote-lab)".to_string()
+        };
+
+        // Latency benchmark (50 warmup + 200 timed)
+        for _ in 0..50 {
+            let _ = super::recall_with_config(
+                &lat_c,
+                "orchard gateway config",
+                Some("alpha"),
+                10,
+                &[],
+                &[],
+                cfg,
+            )
+            .unwrap();
+        }
+        let mut times_us = Vec::with_capacity(200);
+        for _ in 0..200 {
+            let t0 = std::time::Instant::now();
+            let _ = super::recall_with_config(
+                &lat_c,
+                "orchard gateway config",
+                Some("alpha"),
+                10,
+                &[],
+                &[],
+                cfg,
+            )
+            .unwrap();
+            times_us.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        times_us.sort_by(|a, b| a.total_cmp(b));
+        let p50 = times_us[times_us.len() / 2];
+        let p95 = times_us[(times_us.len() * 95) / 100];
+
+        eprintln!(
+            "alpha={:.2} | syn all@4={:.3} rec@4={:.3} MRR@4={:.4} | {} | lat p50={:.3}ms p95={:.3}ms",
+            alpha,
+            syn_all4 / nq,
+            syn_rec4 / nq,
+            syn_mrr4 / nq,
+            hook_summary,
+            p50,
+            p95
+        );
+    }
+}
+
+#[test]
+fn extract_text_anchors_paths_issues_symbols_and_rejections() {
+    let text = "Updated `src\\hook.rs`:, ./crates/memory/src/lib.rs:42, (docs/PLAN.md):, src/mcp.rs:1867-2300, bench/INDEX.md, and apps/launcher/src/App.jsx. \
+                    Fixed #512, `#61`, \"#79\", and (#668), related to [#94] and /#1234. \
+                    Called `foo::bar` and `snake_case_fn()` with `plainword` and `123_456`. \
+                    Ignore https://gitlab.com/johanproust/footnote/-/blob/main/src/find.rs#L10 and http://example.com/#999. \
+                    Ignore hex #5FD3C3, #fff, #1, #123abc, version 1.2.3, C:\\Windows\\System32\\cmd.exe, /etc/passwd, and yes/no.";
+    let anchors = super::extract_text_anchors(text);
+
+    for expected in [
+        "src/hook.rs",
+        "crates/memory/src/lib.rs",
+        "docs/PLAN.md",
+        "src/mcp.rs",
+        "bench/INDEX.md",
+        "apps/launcher/src/App.jsx",
+        "#512",
+        "#61",
+        "#79",
+        "#668",
+        "#94",
+        "#1234",
+        "foo::bar",
+        "snake_case_fn",
+    ] {
+        assert!(
+            anchors.iter().any(|a| a == expected),
+            "missing expected anchor `{expected}` in {anchors:?}"
+        );
+    }
+
+    for rejected in [
+        "src/find.rs",
+        "#5FD3C3",
+        "#fff",
+        "#1",
+        "#123abc",
+        "#999",
+        "1.2.3",
+        "C:/Windows/System32/cmd.exe",
+        "/etc/passwd",
+        "yes/no",
+        "plainword",
+        "123_456",
+    ] {
+        assert!(
+            !anchors.iter().any(|a| a == rejected),
+            "unexpected anchor `{rejected}` in {anchors:?}"
+        );
+    }
+}
+
+#[test]
+fn extract_text_anchors_caps_and_deduplicates_deterministically() {
+    let text = "Files: a/f1.rs a/f2.rs a/f3.rs a/f4.rs a/f5.rs a/f6.rs a/f7.rs a/f8.rs \
+                    a/f9.rs a/f10.rs a/f11.rs a/f12.rs a/f13.rs a/f14.rs a/f15.rs a/f16.rs \
+                    a/f17.rs a/f18.rs a/f1.rs #512 #512";
+    let first = super::extract_text_anchors(text);
+    let second = super::extract_text_anchors(text);
+    assert_eq!(first, second);
+    assert_eq!(first.len(), super::MAX_AUTO_ANCHORS);
+    assert_eq!(first[0], "a/f1.rs");
+    assert!(!first.contains(&"a/f17.rs".to_string()));
+}
+
+#[test]
+fn remember_merges_explicit_code_and_auto_anchors() {
+    let (_dir, mut c) = test_db();
+    let report = super::remember(
+            &mut c,
+            &serde_json::json!([{
+                "text": "Fixed anchor extraction in crates/memory/src/lib.rs for #512 via `extract_text_anchors()`.",
+                "kind": "fix",
+                "scope": "footnote",
+                "observed_at": "2026-11-25",
+                "code": ["crates/memory/src/lib.rs", "custom_symbol"]
+            }]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+    let stored_code = report["stored"][0]["code"].as_array().unwrap();
+    let got: Vec<&str> = stored_code.iter().map(|v| v.as_str().unwrap()).collect();
+    assert!(got.contains(&"custom_symbol"));
+    assert!(got.contains(&"crates/memory/src/lib.rs"));
+    assert!(got.contains(&"#512"));
+    assert!(got.contains(&"extract_text_anchors"));
+    assert_eq!(
+        got.iter()
+            .filter(|&&a| a == "crates/memory/src/lib.rs")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn backfill_anchors_is_idempotent_and_skips_inactive() {
+    let (_dir, mut c) = test_db();
+    // Insert an active memory and a forgotten memory without running auto-anchor (simulating legacy DB)
+    let active_ids = save_test(
+        &mut c,
+        serde_json::json!([{
+            "text": "Legacy note about src/hook.rs and #668.",
+            "kind": "fact",
+            "scope": "footnote",
+            "observed_at": "2026-11-24"
+        }, {
+            "text": "Forgotten note about src/old.rs and #100.",
+            "kind": "fact",
+            "scope": "footnote",
+            "observed_at": "2026-11-24"
+        }]),
+    );
+    c.execute("DELETE FROM memory_anchors", []).unwrap();
+    super::forget(&mut c, active_ids[1]).unwrap();
+
+    let first = super::backfill_anchors(&mut c).unwrap();
+    assert_eq!(first["scanned"], 1);
+    assert_eq!(first["memories_newly_anchored"], 1);
+    assert_eq!(first["anchors_added"], 2);
+    assert_eq!(first["total_anchored_memories"], 1);
+    assert_eq!(first["total_anchors"], 2);
+
+    let second = super::backfill_anchors(&mut c).unwrap();
+    assert_eq!(second["scanned"], 1);
+    assert_eq!(second["memories_newly_anchored"], 0);
+    assert_eq!(second["anchors_added"], 0);
+    assert_eq!(second["total_anchored_memories"], 1);
+    assert_eq!(second["total_anchors"], 2);
+}
+
+#[test]
+fn auto_anchored_memories_respect_scope_isolation() {
+    let (_dir, mut c) = test_db();
+    save_test(
+        &mut c,
+        serde_json::json!([
+            {
+                "text": "Footnote project note on crates/memory/src/lib.rs and #512.",
+                "kind": "fact",
+                "scope": "footnote",
+                "observed_at": "2026-11-25"
+            },
+            {
+                "text": "Global note on crates/memory/src/lib.rs and #512.",
+                "kind": "fact",
+                "scope": "global",
+                "observed_at": "2026-11-25"
+            },
+            {
+                "text": "Other project secret on crates/memory/src/lib.rs and #512.",
+                "kind": "fact",
+                "scope": "other-repo",
+                "observed_at": "2026-11-25"
+            },
+            {
+                "text": "Personal private note on crates/memory/src/lib.rs and #512.",
+                "kind": "fact",
+                "scope": "personal",
+                "observed_at": "2026-11-25"
+            }
+        ]),
+    );
+
+    let hits = super::anchored_in_scope(
+        &c,
+        &["crates/memory/src/lib.rs".into(), "#512".into()],
+        Some("footnote"),
+        20,
+    )
+    .unwrap();
+    let scopes: Vec<&str> = hits.iter().map(|h| h["scope"].as_str().unwrap()).collect();
+    assert_eq!(hits.len(), 2);
+    assert!(scopes.contains(&"footnote"));
+    assert!(scopes.contains(&"global"));
+    assert!(!scopes.contains(&"other-repo"));
+    assert!(!scopes.contains(&"personal"));
+}
+
+#[test]
+#[ignore]
+fn measure_backfill_on_db_copy() {
+    let Ok(path) = std::env::var("FOOTNOTE_MEASURE_DB") else {
+        return;
+    };
+    let mut c = rusqlite::Connection::open(&path).unwrap();
+    let before_memories: i64 = c
+            .query_row(
+                "SELECT COUNT(DISTINCT a.source_id) FROM memory_anchors a JOIN sources s ON s.id=a.source_id WHERE s.status='indexed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+    let before_anchors: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM memory_anchors a JOIN sources s ON s.id=a.source_id WHERE s.status='indexed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+    let first = super::backfill_anchors(&mut c).unwrap();
+    let second = super::backfill_anchors(&mut c).unwrap();
+
+    let (path_anchors, issue_anchors, symbol_anchors): (i64, i64, i64) = c
+            .query_row(
+                "SELECT
+                    SUM(CASE WHEN a.anchor LIKE '%/%' OR a.anchor LIKE '%.%' THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN a.anchor LIKE '#%' THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN a.anchor NOT LIKE '%/%' AND a.anchor NOT LIKE '%.%' AND a.anchor NOT LIKE '#%' THEN 1 ELSE 0 END)
+                 FROM memory_anchors a
+                 JOIN sources s ON s.id=a.source_id
+                 WHERE s.status='indexed'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+
+    eprintln!(
+        "MEASURE before_memories={before_memories} before_anchors={before_anchors} \
+             first={first} second_added={} \
+             path_anchors={path_anchors} issue_anchors={issue_anchors} symbol_anchors={symbol_anchors}",
+        second["anchors_added"]
+    );
+}
+
+/// Build a 384-d unit vector with exact cosine `cos` against the basis vector `e_0`
+/// (`v = [cos, sqrt(1 - cos^2), 0, ...]`), so tests control similarity deterministically.
+fn unit_with_cosine(cos: f64) -> Vec<f64> {
+    let mut v = vec![0.0; 384];
+    v[0] = cos;
+    v[1] = (1.0 - cos * cos).max(0.0).sqrt();
+    v
+}
+
+fn seed_chunk_vector(c: &rusqlite::Connection, model: &str, chunk_id: i64, vec: &[f64]) {
+    c.execute(
+        "INSERT OR IGNORE INTO embedding_models VALUES(?1,'{}','h',?2)",
+        rusqlite::params![model, vec.len() as i64],
+    )
+    .unwrap();
+    let (heading, text): (String, String) = c
+        .query_row(
+            "SELECT heading, text FROM chunks WHERE id=?1",
+            [chunk_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let sig = footnote_search::semantic::chunk_vector_signature(&heading, &text);
+    let blob = footnote_search::semantic::quantize_vector(vec);
+    c.execute(
+        "INSERT OR REPLACE INTO embeddings VALUES(?1,'chunk',?2,?3,?4)",
+        rusqlite::params![model, chunk_id, sig, blob],
+    )
+    .unwrap();
+}
+
+#[test]
+fn possible_supersedes_enforces_threshold_ordering_cap_and_formatting() {
+    let (_dir, mut c) = test_db();
+    let long_text = format!(
+        "Staging   database\nport is 5433 for orchard {}",
+        "details ".repeat(30)
+    );
+    let existing = save_test(
+        &mut c,
+        serde_json::json!([
+            {"text": long_text, "kind": "fact", "scope": "alpha", "observed_at": "2026-11-01"},
+            {"text": "Staging database port is 5432 for orchard.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-02"},
+            {"text": "Staging database port is 5431 for orchard.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-03"},
+            {"text": "Staging database port is 5430 for orchard.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-04"},
+            {"text": "Boundary cosine exactly at threshold.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-05"},
+            {"text": "Unrelated memory well below threshold.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-06"},
+        ]),
+    );
+    let new_id = save_test(
+        &mut c,
+        serde_json::json!([
+            {"text": "Staging database port is 5434 for orchard.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-25"}
+        ]),
+    )[0];
+
+    // Plant deterministic vectors: new_id = e_0; candidates at 0.96, 0.88, 0.83, 0.81, 0.79, 0.50.
+    seed_chunk_vector(&c, "m1", new_id, &unit_with_cosine(1.0));
+    for (&cid, cos) in existing.iter().zip([0.96, 0.88, 0.83, 0.81, 0.79, 0.50]) {
+        seed_chunk_vector(&c, "m1", cid, &unit_with_cosine(cos));
+    }
+
+    let model_ids = vec!["m1".to_string()];
+    let hints = super::possible_supersedes(
+        &c,
+        "alpha",
+        &[new_id],
+        &std::collections::HashSet::new(),
+        &model_ids,
+        super::SUPERSESSION_COSINE_THRESHOLD,
+    )
+    .unwrap();
+    let list = hints.get(&new_id).expect("expected hints above threshold");
+    // 4 candidates exceed 0.80, capped at MAX_SUPERSESSION_HINTS (3), sorted descending.
+    assert_eq!(list.len(), super::MAX_SUPERSESSION_HINTS);
+    let got_ids: Vec<i64> = list.iter().map(|h| h["id"].as_i64().unwrap()).collect();
+    assert_eq!(got_ids, vec![existing[0], existing[1], existing[2]]);
+    assert!(!got_ids.contains(&new_id), "must never hint itself");
+
+    // Check shape, excerpt normalization/truncation, observed_at, and rounded similarity.
+    let top = &list[0];
+    assert_eq!(top["observed_at"], "2026-11-01");
+    let excerpt = top["excerpt"].as_str().unwrap();
+    assert!(!excerpt.contains('\n') && !excerpt.contains("  "));
+    assert!(excerpt.ends_with('…'));
+    assert_eq!(excerpt.chars().count(), super::MAX_HINT_EXCERPT_CHARS + 1);
+    let sim = top["similarity"].as_f64().unwrap();
+    assert!((sim - 0.96).abs() < 0.01, "got {sim}");
+    assert_eq!(sim, (sim * 1000.0).round() / 1000.0);
+
+    // Verify strict `>` threshold: a vector with exact cosine <= 0.80 produces no hint.
+    let low_id = save_test(
+        &mut c,
+        serde_json::json!([
+            {"text": "Completely separate topic.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-25"}
+        ]),
+    )[0];
+    let mut ortho = vec![0.0; 384];
+    ortho[2] = 1.0;
+    seed_chunk_vector(&c, "m1", low_id, &ortho);
+    let none = super::possible_supersedes(
+        &c,
+        "alpha",
+        &[low_id],
+        &std::collections::HashSet::new(),
+        &model_ids,
+        super::SUPERSESSION_COSINE_THRESHOLD,
+    )
+    .unwrap();
+    assert!(none.is_empty(), "unrelated vector must yield no hints");
+}
+
+#[test]
+fn possible_supersedes_enforces_strict_scope_isolation() {
+    let (_dir, mut c) = test_db();
+    let existing = save_test(
+        &mut c,
+        serde_json::json!([
+            {"text": "Alpha memory about port 5433.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-01"},
+            {"text": "Beta memory about port 5433.", "kind": "fact", "scope": "beta", "observed_at": "2026-11-01"},
+            {"text": "Global memory about port 5433.", "kind": "fact", "scope": "global", "observed_at": "2026-11-01"},
+        ]),
+    );
+    let new_alpha = save_test(
+        &mut c,
+        serde_json::json!([
+            {"text": "Alpha memory about port 5434.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-25"}
+        ]),
+    )[0];
+    let new_global = save_test(
+        &mut c,
+        serde_json::json!([
+            {"text": "Global memory about port 5434.", "kind": "fact", "scope": "user", "observed_at": "2026-11-25"}
+        ]),
+    )[0];
+
+    // Every record gets the exact same unit vector (cosine = 1.0).
+    let v = unit_with_cosine(1.0);
+    for id in existing.iter().copied().chain([new_alpha, new_global]) {
+        seed_chunk_vector(&c, "m1", id, &v);
+    }
+    let model_ids = vec!["m1".to_string()];
+
+    // Project `alpha` only hints `alpha`, never `beta` or `global`.
+    let alpha_hints = super::possible_supersedes(
+        &c,
+        "alpha",
+        &[new_alpha],
+        &std::collections::HashSet::new(),
+        &model_ids,
+        super::SUPERSESSION_COSINE_THRESHOLD,
+    )
+    .unwrap();
+    let alpha_ids: Vec<i64> = alpha_hints[&new_alpha]
+        .iter()
+        .map(|h| h["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(alpha_ids, vec![existing[0]]);
+
+    // `global` (and `"user"` alias) only hints `global`, never `alpha` or `beta`.
+    for scope_arg in ["global", "user"] {
+        let global_hints = super::possible_supersedes(
+            &c,
+            scope_arg,
+            &[new_global],
+            &std::collections::HashSet::new(),
+            &model_ids,
+            super::SUPERSESSION_COSINE_THRESHOLD,
+        )
+        .unwrap();
+        let global_ids: Vec<i64> = global_hints[&new_global]
+            .iter()
+            .map(|h| h["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(global_ids, vec![existing[2]]);
+    }
+}
+
+#[test]
+fn possible_supersedes_never_leaks_or_compares_personal_records() {
+    let (_dir, mut c) = test_db();
+    let ids = save_test(
+        &mut c,
+        serde_json::json!([
+            {"text": "Private personal medical appointment detail.", "kind": "fact", "scope": "personal", "observed_at": "2026-11-01"},
+            {"text": "Second private personal detail.", "kind": "fact", "scope": "personal", "observed_at": "2026-11-02"},
+            {"text": "Alpha project public fact.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-25"},
+            {"text": "Global public fact.", "kind": "fact", "scope": "global", "observed_at": "2026-11-25"},
+        ]),
+    );
+    let v = unit_with_cosine(1.0);
+    for &id in &ids {
+        seed_chunk_vector(&c, "m1", id, &v);
+    }
+    let model_ids = vec!["m1".to_string()];
+
+    // Neither project nor global nor personal saves may hint personal records.
+    for (scope, tid) in [("alpha", ids[2]), ("global", ids[3]), ("personal", ids[1])] {
+        let hints = super::possible_supersedes(
+            &c,
+            scope,
+            &[tid],
+            &std::collections::HashSet::new(),
+            &model_ids,
+            super::SUPERSESSION_COSINE_THRESHOLD,
+        )
+        .unwrap();
+        assert!(
+            hints.is_empty(),
+            "personal record leaked or compared for scope={scope}: {hints:?}"
+        );
+    }
+}
+
+#[test]
+fn possible_supersedes_excludes_inactive_superseded_and_omits_empty() {
+    let (_dir, mut c) = test_db();
+    let base = save_test(
+        &mut c,
+        serde_json::json!([
+            {"text": "Memory to be forgotten.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-01"},
+            {"text": "Memory to be superseded early.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-02"},
+            {"text": "Memory superseded by current save.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-03"},
+        ]),
+    );
+    super::forget(&mut c, base[0]).unwrap();
+    // Supersede base[1] with an unrelated memory whose vector will be orthogonal.
+    let repl_id = save_test(
+        &mut c,
+        serde_json::json!([{
+            "text": "Replacement for second memory.",
+            "kind": "fact",
+            "scope": "alpha",
+            "observed_at": "2026-11-04",
+            "supersedes": base[1]
+        }]),
+    )[0];
+    // Also insert an MCP pending global preference (status = 'pending').
+    let pending_rep = super::remember(
+        &mut c,
+        &serde_json::json!([{
+            "text": "Pending global preference.",
+            "kind": "preference",
+            "scope": "global",
+            "observed_at": "2026-11-05"
+        }]),
+        &[],
+        "mcp",
+    )
+    .unwrap();
+    let pending_id = pending_rep["stored"][0]["id"].as_i64().unwrap();
+
+    // Save new memory that explicitly supersedes base[2].
+    let mut stored_rows = super::remember(
+        &mut c,
+        &serde_json::json!([{
+            "text": "Current memory superseding third.",
+            "kind": "fact",
+            "scope": "alpha",
+            "observed_at": "2026-11-25",
+            "supersedes": base[2]
+        }]),
+        &[],
+        "cli",
+    )
+    .unwrap()["stored"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let new_id = stored_rows[0]["id"].as_i64().unwrap();
+
+    // Give all retired/superseded/pending records cosine 1.0 with new_id, and repl_id orthogonal.
+    let v = unit_with_cosine(1.0);
+    for id in [base[0], base[1], base[2], pending_id, new_id] {
+        seed_chunk_vector(&c, "m1", id, &v);
+    }
+    let mut ortho = vec![0.0; 384];
+    ortho[2] = 1.0;
+    seed_chunk_vector(&c, "m1", repl_id, &ortho);
+
+    let exclude: std::collections::HashSet<i64> = [new_id, base[2]].into_iter().collect();
+    super::attach_possible_supersedes(
+        &c,
+        &mut stored_rows,
+        &[(0, new_id, "alpha".to_string())],
+        &exclude,
+        &["m1".to_string()],
+        super::SUPERSESSION_COSINE_THRESHOLD,
+    )
+    .unwrap();
+    assert!(
+        stored_rows[0].get("possible_supersedes").is_none(),
+        "empty hints must be omitted, got: {}",
+        stored_rows[0]
+    );
+}
+
+#[test]
+fn remember_omits_possible_supersedes_when_embeddings_unavailable() {
+    let (_dir, mut c) = test_db();
+    let _ = save_test(
+        &mut c,
+        serde_json::json!([
+            {"text": "Staging database port is 5433 for orchard.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-01"}
+        ]),
+    );
+    let report = super::remember(
+            &mut c,
+            &serde_json::json!([
+                {"text": "Staging database port is 5434 for orchard.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-25"}
+            ]),
+            &[],
+            "mcp",
+        )
+        .unwrap();
+    assert!(
+        report["stored"][0].get("possible_supersedes").is_none(),
+        "possible_supersedes must be omitted when embeddings are unavailable: {report}"
+    );
+}
+
+#[test]
+fn error_signatures_extract_compiler_runtime_exceptions_tests_and_commands() {
+    // 1. Compiler, linter, and runtime error codes + noise rejection.
+    let rust_out = "error[E0308]: mismatched types\n\
+                        error[E0597]: `x` does not live long enough\n\
+                        error TS2322: Type 'string' is not assignable to type 'number'\n\
+                        fatal error LNK2019: unresolved external symbol\n\
+                        error: too many args (-D clippy::too_many_arguments)\n\
+                        OperationalError: database is locked (SQLITE_BUSY) EADDRINUSE\n\
+                        Ignore #E0308 0xE0308 E0000 E12345 1E0001 fooE0308";
+    let sigs = super::extract_error_signatures(rust_out);
+    for expected in [
+        "err:code:e0308",
+        "err:code:e0597",
+        "err:code:ts2322",
+        "err:code:lnk2019",
+        "err:lint:clippy::too_many_arguments",
+        "err:code:sqlite_busy",
+        "err:code:eaddrinuse",
+    ] {
+        assert!(
+            sigs.iter().any(|s| s == expected),
+            "missing `{expected}` in {sigs:?}"
+        );
+    }
+    for rejected in ["err:code:e0000", "err:code:e12345", "err:code:e0001"] {
+        assert!(
+            !sigs.iter().any(|s| s == rejected),
+            "unexpected `{rejected}` in {sigs:?}"
+        );
+    }
+
+    // 2. Python traceback skips stdlib frames in favor of deepest project frame.
+    let py_tb = "Traceback (most recent call last):\n\
+                       File \"/repo/src/config.py\", line 42, in parse_config\n\
+                         return json.loads(raw)\n\
+                       File \"/usr/lib/python3.12/json/__init__.py\", line 346, in loads\n\
+                         return _default_decoder.decode(s)\n\
+                     json.decoder.JSONDecodeError: Expecting value: line 1 column 1";
+    let py_sigs = super::extract_error_signatures(py_tb);
+    assert!(
+        py_sigs.contains(&"err:exc:jsondecodeerror:parse_config".to_string()),
+        "{py_sigs:?}"
+    );
+    assert!(
+        py_sigs.contains(&"err:exc:jsondecodeerror".to_string()),
+        "{py_sigs:?}"
+    );
+    assert!(
+        !py_sigs.contains(&"err:exc:jsondecodeerror:loads".to_string()),
+        "stdlib frame should not displace project frame: {py_sigs:?}"
+    );
+
+    // 3. Python ModuleNotFoundError extracts module name.
+    let py_mod = "Traceback (most recent call last):\n\
+                        File \"scripts/bench.py\", line 3, in <module>\n\
+                          import pydantic_settings\n\
+                      ModuleNotFoundError: No module named 'pydantic_settings'";
+    let mod_sigs = super::extract_error_signatures(py_mod);
+    assert!(
+        mod_sigs.contains(&"err:exc:modulenotfounderror:pydantic_settings".to_string()),
+        "{mod_sigs:?}"
+    );
+
+    // 4. JS stack trace skips node_modules and picks first application frame.
+    let js_tb = "TypeError: Cannot read properties of undefined (reading 'userId')\n\
+                         at node:internal/process/task_queues:95:5\n\
+                         at validateSession (/srv/app/src/auth/session.js:54:19)\n\
+                         at Layer.handle (/srv/app/node_modules/express/lib/router/layer.js:95:5)";
+    let js_sigs = super::extract_error_signatures(js_tb);
+    assert!(
+        js_sigs.contains(&"err:exc:typeerror:validatesession".to_string()),
+        "{js_sigs:?}"
+    );
+    assert!(
+        js_sigs.contains(&"err:exc:typeerror".to_string()),
+        "{js_sigs:?}"
+    );
+
+    // 5. Node Cannot find module.
+    let node_mod = "Error: Cannot find module 'better-sqlite3'\nRequire stack:\n- /app/db.js";
+    let node_sigs = super::extract_error_signatures(node_mod);
+    assert!(
+        node_sigs.contains(&"err:exc:module_not_found:better_sqlite3".to_string()),
+        "{node_sigs:?}"
+    );
+    assert!(
+        node_sigs.contains(&"err:code:err_module_not_found".to_string()),
+        "{node_sigs:?}"
+    );
+
+    // 6. Failing Rust & pytest test names.
+    let test_out = "thread 'hook::tests::anchor_lookup_fast' panicked at src/hook.rs:42:9:\n\
+                        test hook::tests::anchor_lookup_fast ... FAILED\n\
+                        FAILED tests/test_auth.py::TestAuth::test_refresh_token[expired] - AssertionError";
+    let test_sigs = super::extract_error_signatures(test_out);
+    assert!(
+        test_sigs.contains(&"err:test:anchor_lookup_fast".to_string()),
+        "{test_sigs:?}"
+    );
+    assert!(
+        test_sigs.contains(&"err:test:test_refresh_token".to_string()),
+        "{test_sigs:?}"
+    );
+
+    // 7. Normalized command + exit code across wrappers and platforms.
+    let cmd_sigs = super::extract_command_failure_signatures(
+        "Set-Location D:\\wt\\w3-84; $env:CARGO_TARGET_DIR = 'D:\\t\\w3-84'; cargo clippy --locked --workspace",
+        "error: build failed",
+        Some(101),
+    );
+    assert_eq!(cmd_sigs, vec!["err:cmd:cargo_clippy:exit101"]);
+
+    let py_cmd_sigs = super::extract_command_failure_signatures(
+        "footnote run -- python3 -m pytest -q tests",
+        "Exit code 2\ncollection error",
+        None,
+    );
+    assert_eq!(py_cmd_sigs, vec!["err:cmd:pytest:exit2"]);
+
+    let npm_cmd_sigs = super::extract_command_failure_signatures(
+        "bash -c \"cd web && npm run build\"",
+        "build failed",
+        Some(1),
+    );
+    assert_eq!(npm_cmd_sigs, vec!["err:cmd:npm_build:exit1"]);
+
+    // 8. Large output (> 64 KB) still extracts tail compiler error deterministically.
+    let big_out = format!(
+        "{}\nerror[E0597]: borrowed value does not live long enough",
+        "compiling noisy line of build log\n".repeat(3000)
+    );
+    assert!(big_out.len() > super::MAX_ERROR_SCAN_BYTES);
+    let big_sigs = super::extract_error_signatures(&big_out);
+    assert!(
+        big_sigs.contains(&"err:code:e0597".to_string()),
+        "{big_sigs:?}"
+    );
+    assert_eq!(big_sigs, super::extract_error_signatures(&big_out));
+}
+
+#[test]
+fn remember_auto_anchors_error_signatures_deterministically() {
+    let (_dir, mut c) = test_db();
+    let report = super::remember(
+            &mut c,
+            &serde_json::json!([{
+                "text": "When cargo build fails with exit code 101 and E0308 or KeyError in parse_config, pass --locked and check optional keys.",
+                "kind": "fix",
+                "scope": "alpha",
+                "observed_at": "2026-11-25"
+            }]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+    let code: Vec<&str> = report["stored"][0]["code"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    for expected in [
+        "err:code:e0308",
+        "err:exc:keyerror:parse_config",
+        "err:cmd:cargo_build:exit101",
+        "err:exc:keyerror",
+    ] {
+        assert!(
+            code.contains(&expected),
+            "missing auto-anchor `{expected}` in {code:?}"
+        );
+    }
+}
+
+#[test]
+fn match_error_signatures_prioritizes_fix_enforces_scope_and_blocks_conflicts() {
+    let (_dir, mut c) = test_db();
+    let saved = save_test(
+        &mut c,
+        serde_json::json!([
+            {
+                "text": "When cargo test fails with E0308 in src/parser.rs, convert PathBuf with as_path().",
+                "kind": "fix",
+                "scope": "alpha",
+                "observed_at": "2026-11-20"
+            },
+            {
+                "text": "Global gotcha for E0308: always align lifetimes before casting.",
+                "kind": "fact",
+                "scope": "global",
+                "observed_at": "2026-11-25",
+                "tags": ["gotcha"]
+            },
+            {
+                "text": "Plain fact about E0308 type mismatch that is not a fix or gotcha.",
+                "kind": "fact",
+                "scope": "alpha",
+                "observed_at": "2026-11-25"
+            },
+            {
+                "text": "Personal secret fix for E0308 that must never leak.",
+                "kind": "fix",
+                "scope": "personal",
+                "observed_at": "2026-11-25"
+            },
+            {
+                "text": "Other project fix for E0308 that must stay isolated.",
+                "kind": "fix",
+                "scope": "beta",
+                "observed_at": "2026-11-25"
+            },
+            {
+                "text": "When cargo test fails with E0433 and exit code 101, pass --locked.",
+                "kind": "fix",
+                "scope": "alpha",
+                "observed_at": "2026-11-24"
+            },
+            {
+                "text": "Fixed KeyError in other_loader when optional section is missing.",
+                "kind": "fix",
+                "scope": "alpha",
+                "observed_at": "2026-11-24"
+            },
+            {
+                "text": "Forgotten fix for E0308 that must not resurface.",
+                "kind": "fix",
+                "scope": "alpha",
+                "observed_at": "2026-11-25"
+            }
+        ]),
+    );
+    super::forget(&mut c, saved[7]).unwrap();
+
+    // 1. E0308 + cargo_test:exit101: ranks `fix` before tagged `gotcha`, excludes untagged
+    //    `fact`, `personal`, `beta`, `forgotten`, AND rejects conflicting `E0433`+`exit101` fix.
+    let sigs = super::extract_command_failure_signatures(
+        "cargo test --locked",
+        "error[E0308]: mismatched types\n --> src/parser.rs:12:5",
+        Some(101),
+    );
+    let hits =
+        super::match_error_signatures(&c, &sigs, &["src/parser.rs".into()], Some("alpha"), 10)
+            .unwrap();
+    let hit_ids: Vec<i64> = hits.iter().map(|h| h["id"].as_i64().unwrap()).collect();
+    assert_eq!(hit_ids, vec![saved[0], saved[1]], "hits: {hits:?}");
+
+    // 2. Frame conflict guard: KeyError in `parse_config` must NOT match `other_loader` fix.
+    let py_sigs = super::extract_error_signatures(
+        "Traceback (most recent call last):\n  File \"src/cfg.py\", line 8, in parse_config\nKeyError: 'k'",
+    );
+    let py_hits = super::match_error_signatures(&c, &py_sigs, &[], Some("alpha"), 5).unwrap();
+    assert!(
+        py_hits.is_empty(),
+        "conflicting frame fix should not match: {py_hits:?}"
+    );
+
+    // 3. Legacy DB without memory_anchors rows still matches Tier-1 `fix` via FTS fallback.
+    c.execute("DELETE FROM memory_anchors", []).unwrap();
+    let legacy_hits = super::match_error_signatures(&c, &sigs, &[], Some("alpha"), 5).unwrap();
+    let legacy_ids: Vec<i64> = legacy_hits
+        .iter()
+        .map(|h| h["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(legacy_ids, vec![saved[0]], "legacy hits: {legacy_hits:?}");
+}
+
+#[test]
+fn match_error_signatures_warm_lookup_under_20ms_on_populated_db() {
+    let (_dir, mut c) = test_db();
+    // Populate 500 representative memories across projects, kinds, and scopes.
+    for batch in 0..10 {
+        let mut items = Vec::with_capacity(50);
+        for j in 0..50 {
+            let idx = batch * 50 + j;
+            let scope = match idx % 5 {
+                0 => "alpha",
+                1 => "beta",
+                2 => "global",
+                3 => "personal",
+                _ => "gamma",
+            };
+            let kind = match idx % 4 {
+                0 => "fix",
+                1 => "fact",
+                2 => "preference",
+                _ => "session",
+            };
+            let code = 1000 + (idx % 120);
+            items.push(serde_json::json!({
+                    "text": format!("Synthetic memory #{idx} about E{code:04} in src/mod_{idx}.rs with KeyError in handler_{idx}."),
+                    "kind": kind,
+                    "scope": scope,
+                    "observed_at": "2026-11-25"
+                }));
+        }
+        save_test(&mut c, serde_json::Value::Array(items));
+    }
+    let target_id = save_test(
+        &mut c,
+        serde_json::json!([{
+            "text": "When cargo test fails with E0597 borrow error in src/hook.rs, clone the owned buffer before the loop.",
+            "kind": "fix",
+            "scope": "alpha",
+            "observed_at": "2026-11-25"
+        }]),
+    )[0];
+
+    let sigs = super::extract_command_failure_signatures(
+        "cargo test --locked",
+        "error[E0597]: `buf` does not live long enough\n --> src/hook.rs:88:12",
+        Some(101),
+    );
+    let ctx_anchors = vec!["src/hook.rs".to_string()];
+
+    // Warm SQLite page cache.
+    let warm = super::match_error_signatures(&c, &sigs, &ctx_anchors, Some("alpha"), 5).unwrap();
+    assert_eq!(warm[0]["id"], target_id);
+    assert!(warm.iter().all(|m| m["scope"] != "personal"));
+
+    let mut samples_ms = Vec::with_capacity(50);
+    for _ in 0..50 {
+        let t0 = std::time::Instant::now();
+        let hits =
+            super::match_error_signatures(&c, &sigs, &ctx_anchors, Some("alpha"), 5).unwrap();
+        samples_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(hits[0]["id"], target_id);
+    }
+    samples_ms.sort_by(|a, b| a.total_cmp(b));
+    let p95 = samples_ms[(samples_ms.len() * 95) / 100];
+    assert!(
+        p95 < 20.0,
+        "warm error-signature lookup p95 {p95:.3} ms exceeded 20 ms budget"
+    );
+}
+
+fn write_code_graph(
+    db_path: &std::path::Path,
+    root: &std::path::Path,
+    origin: &str,
+    files: &[(i64, &str, &str)],
+    symbols: &[(i64, &str, &str, &str, i64, i64)],
+) {
+    let c = rusqlite::Connection::open(db_path).unwrap();
+    c.execute_batch(
+            "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE files(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL);
+             CREATE TABLE symbols(id INTEGER PRIMARY KEY, scip TEXT NOT NULL UNIQUE, name TEXT NOT NULL, kind TEXT NOT NULL,
+                 signature TEXT NOT NULL, file_id INTEGER REFERENCES files(id), line INTEGER, end_line INTEGER);",
+        )
+        .unwrap();
+    c.execute(
+        "INSERT INTO meta(key, value) VALUES ('root', ?1), ('origin', ?2)",
+        rusqlite::params![root.to_string_lossy(), origin],
+    )
+    .unwrap();
+    for &(id, path, sha) in files {
+        c.execute(
+            "INSERT INTO files(id, path, sha256) VALUES (?1, ?2, ?3)",
+            rusqlite::params![id, path, sha],
+        )
+        .unwrap();
+    }
+    for &(id, scip, name, kind, file_id, line) in symbols {
+        c.execute(
+            "INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line)
+                 VALUES (?1, ?2, ?3, ?4, '', ?5, ?6, ?6)",
+            rusqlite::params![id, scip, name, kind, file_id, line],
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn classify_anchor_separates_paths_symbols_and_non_code() {
+    use super::AnchorKind::*;
+    for p in [
+        "src/clean.rs",
+        "crates/memory/src/lib.rs",
+        "Cargo.toml",
+        "build.rs",
+        "docs/ISSUE-RULES.md",
+    ] {
+        assert_eq!(super::classify_anchor(p), Path, "{p}");
+    }
+    for s in [
+        "extract_text_anchors",
+        "Pool::new",
+        "Pool::new()",
+        "crate::clean::run",
+        "AuthService.verify",
+    ] {
+        assert_eq!(super::classify_anchor(s), Symbol, "{s}");
+    }
+    for nc in [
+        "#86",
+        "#729",
+        "err:code:e0308",
+        "err:cmd:cargo_test:exit101",
+        "https://example.com/src/a.rs",
+        "../outside.rs",
+        "/etc/passwd",
+        "C:/Windows/win.ini",
+        "1.2.3",
+    ] {
+        assert_eq!(super::classify_anchor(nc), NonCode, "{nc}");
+    }
+}
+
+#[test]
+fn stale_anchor_sweeper_detects_missing_paths_symbols_renames_and_modified_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("src/security")).unwrap();
+    std::fs::write(
+        repo.join("src/security/auth.rs"),
+        "pub fn verify_token() {}\npub fn compute_vat_tax() {}\n",
+    )
+    .unwrap();
+    let edited_content = "pub fn active_helper() {}\n";
+    std::fs::write(repo.join("src/helpers.rs"), edited_content).unwrap();
+
+    let auth_sha = footnote_core::hash(&std::fs::read(repo.join("src/security/auth.rs")).unwrap());
+    // Simulate stale graph SHA on src/helpers.rs where `removed_helper` was deleted on disk before re-indexing.
+    let old_helpers_sha =
+        footnote_core::hash(b"pub fn removed_helper() {}\npub fn active_helper() {}\n");
+
+    let graph_db = dir.path().join("code.db");
+    write_code_graph(
+        &graph_db,
+        &repo,
+        "compiler",
+        &[
+            (1, "src/security/auth.rs", &auth_sha),
+            (2, "src/helpers.rs", &old_helpers_sha),
+        ],
+        &[
+            (
+                10,
+                "rust-analyzer cargo demo 0.1.0 security/auth/verify_token().",
+                "verify_token",
+                "function",
+                1,
+                1,
+            ),
+            (
+                11,
+                "rust-analyzer cargo demo 0.1.0 security/auth/compute_vat_tax().",
+                "compute_vat_tax",
+                "function",
+                1,
+                2,
+            ),
+            (
+                12,
+                "rust-analyzer cargo demo 0.1.0 helpers/active_helper().",
+                "active_helper",
+                "function",
+                2,
+                1,
+            ),
+            (
+                13,
+                "rust-analyzer cargo demo 0.1.0 helpers/removed_helper().",
+                "removed_helper",
+                "function",
+                2,
+                2,
+            ),
+        ],
+    );
+
+    let (_mem_dir, mut c) = test_db();
+    let ids = save_test(
+        &mut c,
+        serde_json::json!([
+            // 0: renamed path + live symbol -> Code Graph bridges `verify_token` to `src/security/auth.rs`
+            {
+                "text": "Token checks live in src/auth.rs inside `verify_token` (#86).",
+                "kind": "fact",
+                "scope": "alpha",
+                "observed_at": "2026-11-25",
+                "code": ["src/auth.rs", "verify_token", "#86", "err:code:e0308"]
+            },
+            // 1: live file + renamed symbol -> suggests `compute_vat_tax`
+            {
+                "text": "Tax math uses `compute_legacy_tax` in src/security/auth.rs.",
+                "kind": "fact",
+                "scope": "alpha",
+                "observed_at": "2026-11-25",
+                "code": ["src/security/auth.rs", "compute_legacy_tax"]
+            },
+            // 2: symbol removed in modified file before re-indexing -> detected as stale
+            {
+                "text": "Legacy call `removed_helper` in src/helpers.rs.",
+                "kind": "fix",
+                "scope": "alpha",
+                "observed_at": "2026-11-25",
+                "code": ["src/helpers.rs", "removed_helper"]
+            },
+            // 3: completely healthy memory -> must NOT appear in stale list
+            {
+                "text": "Use `active_helper` from src/helpers.rs.",
+                "kind": "fact",
+                "scope": "alpha",
+                "observed_at": "2026-11-25",
+                "code": ["src/helpers.rs", "active_helper"]
+            },
+        ]),
+    );
+
+    let ctx = super::RepoAnchorContext::load(&repo, Some(&graph_db)).unwrap();
+    let report = super::sweep_stale_anchors(&c, "alpha", &ctx).unwrap();
+    assert_eq!(report["changed"], false);
+    assert_eq!(report["counts"]["stale_memories"], 3, "{report}");
+    assert_eq!(report["counts"]["missing_paths"], 1, "{report}");
+    assert_eq!(report["counts"]["missing_symbols"], 2, "{report}");
+    assert!(report["counts"]["skipped_non_code"].as_u64().unwrap() >= 2);
+
+    let stale = report["stale"].as_array().unwrap();
+    let find_entry = |id: i64| stale.iter().find(|e| e["id"] == id).unwrap();
+
+    let e0 = find_entry(ids[0]);
+    assert_eq!(e0["live_anchors"], serde_json::json!(["verify_token"]));
+    assert_eq!(e0["stale_anchors"][0]["anchor"], "src/auth.rs");
+    assert_eq!(e0["stale_anchors"][0]["kind"], "path");
+    assert_eq!(
+        e0["stale_anchors"][0]["suggestions"][0],
+        "src/security/auth.rs"
+    );
+
+    let e1 = find_entry(ids[1]);
+    assert_eq!(e1["stale_anchors"][0]["anchor"], "compute_legacy_tax");
+    assert_eq!(e1["stale_anchors"][0]["kind"], "symbol");
+    assert_eq!(e1["stale_anchors"][0]["reason"], "missing_symbol");
+    assert_eq!(e1["stale_anchors"][0]["suggestions"][0], "compute_vat_tax");
+
+    let e2 = find_entry(ids[2]);
+    assert_eq!(e2["stale_anchors"][0]["anchor"], "removed_helper");
+    assert_eq!(
+        e2["stale_anchors"][0]["reason"],
+        "symbol_removed_in_modified_file"
+    );
+
+    assert!(
+        stale.iter().all(|e| e["id"] != ids[3]),
+        "healthy memory must not be flagged"
+    );
+
+    // Without a Code Graph, missing paths are still detected while symbol anchors are gracefully skipped.
+    let ctx_no_graph = super::RepoAnchorContext::load(&repo, None).unwrap();
+    let no_graph_report = super::sweep_stale_anchors(&c, "alpha", &ctx_no_graph).unwrap();
+    assert_eq!(no_graph_report["counts"]["stale_memories"], 1);
+    assert_eq!(no_graph_report["counts"]["missing_paths"], 1);
+    assert_eq!(no_graph_report["counts"]["missing_symbols"], 0);
+    assert!(
+        no_graph_report["counts"]["skipped_symbols_no_graph"]
+            .as_u64()
+            .unwrap()
+            >= 3
+    );
+}
+
+#[test]
+fn stale_anchor_sweeper_enforces_project_plus_global_scope_and_zero_personal_leaks() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/live.rs"), "pub fn ok() {}\n").unwrap();
+
+    let (_mem_dir, mut c) = test_db();
+    let ids = save_test(
+        &mut c,
+        serde_json::json!([
+            {"text": "Alpha note on src/missing_alpha.rs", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-25"},
+            {"text": "Beta note on src/missing_beta.rs", "kind": "fact", "scope": "beta", "observed_at": "2026-11-25"},
+            {"text": "Global note on src/missing_global.rs", "kind": "fact", "scope": "global", "observed_at": "2026-11-25"},
+            {"text": "Personal secret on src/missing_personal.rs", "kind": "fact", "scope": "personal", "observed_at": "2026-11-25"},
+        ]),
+    );
+
+    let ctx = super::RepoAnchorContext::load(&repo, None).unwrap();
+    let report = super::sweep_stale_anchors(&c, "alpha", &ctx).unwrap();
+    let stale_ids: Vec<i64> = report["stale"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_i64().unwrap())
+        .collect();
+    assert!(
+        stale_ids.contains(&ids[0]),
+        "alpha memory should be surfaced"
+    );
+    assert!(
+        stale_ids.contains(&ids[2]),
+        "global memory should be surfaced"
+    );
+    assert!(
+        !stale_ids.contains(&ids[1]),
+        "foreign project memory must never leak into alpha sweep"
+    );
+    assert!(
+        !stale_ids.contains(&ids[3]),
+        "personal memory must never leak into sweep"
+    );
+    assert!(
+        super::sweep_stale_anchors(&c, "personal", &ctx).is_err(),
+        "personal scope sweep must be rejected"
+    );
+
+    // Safe actions must also refuse personal memories.
+    let personal_id = ids[3];
+    assert!(
+        super::reanchor(
+            &mut c,
+            personal_id,
+            "src/missing_personal.rs",
+            "src/live.rs"
+        )
+        .is_err()
+    );
+    assert!(super::undo_reanchor(&mut c, personal_id).is_err());
+    assert!(super::supersede_memory(&mut c, personal_id, "Replaced text", None, &[]).is_err());
+    assert!(super::archive_memory(&mut c, personal_id).is_err());
+}
+
+#[test]
+fn reanchor_supersede_and_archive_actions_are_safe_and_reversible() {
+    let (_dir, mut c) = test_db();
+    let ids = save_test(
+        &mut c,
+        serde_json::json!([
+            {
+                "text": "Retry logic lives in src/old_retry.rs.",
+                "kind": "fix",
+                "scope": "alpha",
+                "observed_at": "2026-11-25",
+                "tags": ["net"],
+                "code": ["src/old_retry.rs", "retry_loop"]
+            },
+            {
+                "text": "Old cache module in src/old_cache.rs.",
+                "kind": "fact",
+                "scope": "alpha",
+                "observed_at": "2026-11-25",
+                "tags": ["perf"],
+                "code": ["src/old_cache.rs"]
+            },
+            {
+                "text": "Deprecated toggle in src/deleted_flag.rs.",
+                "kind": "fact",
+                "scope": "alpha",
+                "observed_at": "2026-11-25",
+                "code": ["src/deleted_flag.rs"]
+            }
+        ]),
+    );
+
+    // 1. Re-anchor + undo_reanchor restores exact previous anchors.
+    let re = super::reanchor(&mut c, ids[0], "src\\old_retry.rs", "src/net/retry.rs").unwrap();
+    assert_eq!(re["action"], "reanchor");
+    assert_eq!(
+        re["anchors"],
+        serde_json::json!(["retry_loop", "src/net/retry.rs"])
+    );
+    let undone = super::undo_reanchor(&mut c, ids[0]).unwrap();
+    assert_eq!(undone["action"], "undo_reanchor");
+    assert_eq!(
+        undone["anchors"],
+        serde_json::json!(["retry_loop", "src/old_retry.rs"])
+    );
+    // Second undo with no history fails cleanly.
+    assert!(super::undo_reanchor(&mut c, ids[0]).is_err());
+
+    // 2. Supersede keeps old memory as `superseded` history and `restore` brings it back.
+    let sup = super::supersede_memory(
+        &mut c,
+        ids[1],
+        "Cache module moved to src/cache/mod.rs.",
+        Some(&["src/cache/mod.rs".to_string()]),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(sup["action"], "supersede");
+    assert_eq!(sup["superseded"], ids[1]);
+    let new_id = sup["created"].as_i64().unwrap();
+    assert_ne!(new_id, ids[1]);
+    let restored_sup = super::restore(&mut c, ids[1]).unwrap();
+    assert_eq!(restored_sup["restored"], ids[1]);
+    assert_eq!(restored_sup["was"], "superseded");
+
+    // 3. Archive soft-retires without deleting and `restore` brings it back.
+    let arch = super::archive_memory(&mut c, ids[2]).unwrap();
+    assert_eq!(arch["action"], "archive");
+    assert_eq!(arch["archived"], ids[2]);
+    assert!(
+        super::archive_memory(&mut c, ids[2]).is_err(),
+        "already archived memory refuses double archive"
+    );
+    let restored_arch = super::restore(&mut c, ids[2]).unwrap();
+    assert_eq!(restored_arch["restored"], ids[2]);
+    assert_eq!(restored_arch["was"], "deleted");
+}
+
+#[test]
+fn anchored_under_maps_all_columns_accurately_and_respects_visibility() {
+    let (_dir, mut c) = test_db();
+    let ids = save_test(
+        &mut c,
+        serde_json::json!([
+            {
+                "text": "Pool size defaults to 64 in src/pool.rs.",
+                "kind": "fact",
+                "scope": "alpha",
+                "observed_at": "2026-11-25",
+                "code": ["src/pool.rs"]
+            },
+            {
+                "text": "Root build script uses Cargo.toml.",
+                "kind": "fix",
+                "scope": "alpha",
+                "observed_at": "2026-11-26",
+                "code": ["Cargo.toml"]
+            },
+            {
+                "text": "Private personal note on src/pool.rs.",
+                "kind": "fact",
+                "scope": "personal",
+                "observed_at": "2026-11-26",
+                "code": ["src/pool.rs"]
+            }
+        ]),
+    );
+
+    let (count, rows) = super::anchored_under(&c, "src", 10).unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], ids[0]);
+    assert_eq!(rows[0]["kind"], "fact");
+    assert_eq!(rows[0]["scope"], "alpha");
+    assert_eq!(rows[0]["observed_at"], "2026-11-25");
+    assert_eq!(rows[0]["text"], "Pool size defaults to 64 in src/pool.rs.");
+
+    let (root_count, root_rows) = super::anchored_under(&c, ".", 10).unwrap();
+    assert_eq!(root_count, 1);
+    assert_eq!(root_rows.len(), 1);
+    assert_eq!(root_rows[0]["id"], ids[1]);
+    assert_eq!(root_rows[0]["kind"], "fix");
+    assert_eq!(root_rows[0]["scope"], "alpha");
+    assert_eq!(root_rows[0]["observed_at"], "2026-11-26");
+    assert_eq!(root_rows[0]["text"], "Root build script uses Cargo.toml.");
+}
+
+#[test]
+fn rescope_ids_enforces_personal_scope_boundary_in_both_directions() {
+    let (_dir, mut c) = test_db();
+    let ids = save_test(
+        &mut c,
+        serde_json::json!([
+            {"text": "Alpha public memory.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-26"},
+            {"text": "Private personal memory.", "kind": "fact", "scope": "personal", "observed_at": "2026-11-26"}
+        ]),
+    );
+    let public_id = ids[0];
+    let personal_id = ids[1];
+
+    // 1. Moving public -> personal must be refused.
+    let err_to_personal = super::rescope_ids(&mut c, &[public_id], "personal")
+        .unwrap_err()
+        .to_string();
+    assert!(err_to_personal.contains("personal"), "{err_to_personal}");
+
+    // 2. Moving personal -> public must be refused, even in a mixed batch (atomic rollback).
+    let err_from_personal = super::rescope_ids(&mut c, &[public_id, personal_id], "beta")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_from_personal.contains("personal"),
+        "{err_from_personal}"
+    );
+
+    // 3. Moving personal -> personal via rescope_ids must also be refused.
+    assert!(super::rescope_ids(&mut c, &[personal_id], "personal").is_err());
+
+    // Verify neither memory moved.
+    let scope_of = |conn: &rusqlite::Connection, id: i64| -> String {
+        conn.query_row(
+                "SELECT m.scope FROM memories m JOIN chunks ch ON ch.source_id=m.source_id WHERE ch.id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(scope_of(&c, public_id), "alpha");
+    assert_eq!(scope_of(&c, personal_id), "personal");
+
+    // 4. Moving public -> another public project succeeds.
+    let ok = super::rescope_ids(&mut c, &[public_id], "beta").unwrap();
+    assert_eq!(ok["moved"], 1);
+    assert_eq!(scope_of(&c, public_id), "beta");
+}
+
+#[test]
+fn mcp_sensitive_content_is_quarantined_in_non_personal_scopes() {
+    let (_dir, mut c) = test_db();
+    let samples = [
+        (
+            "IBAN DE89 3704 0044 0532 0130 00 belongs to the primary euro account.",
+            "iban",
+        ),
+        (
+            "Monthly bank statement for October shows balance 4200 EUR.",
+            "bank_account",
+        ),
+        (
+            "Checking account number: 1234567890 with routing 021000021.",
+            "bank_account",
+        ),
+        (
+            "SSN 123-45-6789 is filed for tax reporting.",
+            "ssn_or_tax_id",
+        ),
+        (
+            "API secret token: api_key=sk_live_abcdefghij1234567890",
+            "credential",
+        ),
+    ];
+    for (idx, (text, expected_kind)) in samples.iter().enumerate() {
+        let report = super::remember(
+            &mut c,
+            &serde_json::json!([{
+                "text": text,
+                "kind": "fact",
+                "scope": "alpha",
+                "observed_at": "2026-11-26"
+            }]),
+            &[],
+            "mcp",
+        )
+        .unwrap();
+        assert_eq!(report["quarantined"], 1, "sample {idx}: {report}");
+        let row = &report["stored"][0];
+        assert_eq!(row["pending_review"], true, "{row}");
+        assert_eq!(row["quarantined"], true, "{row}");
+        let reason = row["quarantine_reason"].as_str().unwrap();
+        assert!(reason.contains(expected_kind), "{reason}");
+        assert!(reason.contains("personal"), "{reason}");
+    }
+
+    // Quarantined memories must NOT enter live public recall.
+    let recalled = super::recall(
+        &c,
+        "DE89 bank statement SSN api_key",
+        Some("alpha"),
+        10,
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert!(
+        recalled["memories"].as_array().unwrap().is_empty(),
+        "quarantined items leaked into live recall: {recalled}"
+    );
+    assert_eq!(
+        super::public_pending_count(&c).unwrap(),
+        samples.len() as i64
+    );
+
+    // Benign technical memories mentioning words like IBAN/token without sensitive payloads stay live.
+    let benign = super::remember(
+        &mut c,
+        &serde_json::json!([{
+            "text": "IBAN checksum validator lives in src/billing.rs and token refresh uses OAuth.",
+            "kind": "fact",
+            "scope": "alpha",
+            "observed_at": "2026-11-26"
+        }]),
+        &[],
+        "mcp",
+    )
+    .unwrap();
+    assert!(benign.get("quarantined").is_none(), "{benign}");
+    assert!(
+        benign["stored"][0].get("pending_review").is_none(),
+        "{benign}"
+    );
+}
+
+#[test]
+fn saving_handoff_supersedes_older_handoffs_and_startup_pack_excludes_stale_sessions() {
+    let (_dir, mut c) = test_db();
+    // 1. Expired handoff (5 days old) and expired session note (20 days old).
+    let old = save_test(
+        &mut c,
+        serde_json::json!([
+            {
+                "text": "Expired worker handoff from five days ago.",
+                "kind": "session",
+                "scope": "alpha",
+                "observed_at": "2026-11-20",
+                "tags": ["handoff"]
+            },
+            {
+                "text": "Expired untagged session recap from twenty days ago.",
+                "kind": "session",
+                "scope": "alpha",
+                "observed_at": "2026-11-01"
+            }
+        ]),
+    );
+
+    // Even before saving a new handoff, startup_pack (Full & Compact) excludes expired handoff/session.
+    let (pack_before, delivered_before) = super::startup_pack(
+        &c,
+        Some("alpha"),
+        3000,
+        10,
+        "2026-11-24",
+        "2026-11-27",
+        super::PackMode::Full,
+    )
+    .unwrap();
+    assert!(delivered_before.is_none());
+    assert!(
+        pack_before["memories"].as_array().unwrap().is_empty(),
+        "expired handoff/session must not hijack Full startup_pack: {pack_before}"
+    );
+
+    // 2. Two worker handoffs on the same day: saving the second retires the first and older expired rows.
+    let h1 = save_test(
+        &mut c,
+        serde_json::json!([{
+            "text": "Worker 1 handoff: started refactoring parser.",
+            "kind": "session",
+            "scope": "alpha",
+            "observed_at": "2026-11-27",
+            "tags": ["handoff"]
+        }]),
+    )[0];
+    let h2 = save_test(
+        &mut c,
+        serde_json::json!([{
+            "text": "Worker 2 handoff: finished parser and queued tests.",
+            "kind": "session",
+            "scope": "alpha",
+            "observed_at": "2026-11-27",
+            "tags": ["handoff"]
+        }]),
+    )[0];
+
+    let status_of = |id: i64| -> String {
+        c.query_row(
+            "SELECT s.status FROM sources s JOIN chunks ch ON ch.source_id=s.id WHERE ch.id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_ne!(status_of(old[0]), "indexed", "expired handoff retired");
+    assert_ne!(status_of(old[1]), "indexed", "expired session retired");
+    assert_ne!(status_of(h1), "indexed", "older same-day handoff retired");
+    assert_eq!(status_of(h2), "indexed", "newest handoff stays live");
+
+    let (pack_after, delivered_after) = super::startup_pack(
+        &c,
+        Some("alpha"),
+        3000,
+        10,
+        "2026-11-24",
+        "2026-11-27",
+        super::PackMode::Full,
+    )
+    .unwrap();
+    assert_eq!(delivered_after, Some(h2));
+    let mem_ids: Vec<i64> = pack_after["memories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(mem_ids, vec![h2]);
+}
+
+#[test]
+fn remember_deduplicates_normalized_and_inflection_near_duplicates_but_keeps_distinct_numbers() {
+    let (_dir, mut c) = test_db();
+    let first = super::remember(
+        &mut c,
+        &serde_json::json!([{
+            "text": "Always run `cargo test --locked` before commit.",
+            "kind": "preference",
+            "scope": "alpha",
+            "observed_at": "2026-11-27"
+        }]),
+        &[],
+        "mcp",
+    )
+    .unwrap();
+    assert_eq!(first["stored"].as_array().unwrap().len(), 1);
+    let first_id = first["stored"][0]["id"].as_i64().unwrap();
+
+    // Punctuation/whitespace/casing + article + single inflectional edit in same scope+kind are deduplicated.
+    let near = super::remember(
+        &mut c,
+        &serde_json::json!([
+            {
+                "text": "always run cargo test --locked before commit!",
+                "kind": "preference",
+                "scope": "alpha",
+                "observed_at": "2026-11-27"
+            },
+            {
+                "text": "Always run `cargo test --locked` before committing.",
+                "kind": "preference",
+                "scope": "alpha",
+                "observed_at": "2026-11-27"
+            }
+        ]),
+        &[],
+        "mcp",
+    )
+    .unwrap();
+    assert!(near["stored"].as_array().unwrap().is_empty(), "{near}");
+    assert_eq!(near["duplicates"], 2);
+    assert_eq!(near["deduplicated"][0]["existing_id"], first_id);
+
+    // Distinct numbers / different scope / different kind are NOT treated as near-duplicates.
+    let distinct = super::remember(
+        &mut c,
+        &serde_json::json!([
+            {
+                "text": "Staging database port is 5433 for orchard.",
+                "kind": "fact",
+                "scope": "alpha",
+                "observed_at": "2026-11-27"
+            },
+            {
+                "text": "Staging database port is 5434 for orchard.",
+                "kind": "fact",
+                "scope": "alpha",
+                "observed_at": "2026-11-27"
+            },
+            {
+                "text": "Always run `cargo test --locked` before commit.",
+                "kind": "fact",
+                "scope": "alpha",
+                "observed_at": "2026-11-27"
+            }
+        ]),
+        &[],
+        "mcp",
+    )
+    .unwrap();
+    assert_eq!(
+        distinct["stored"].as_array().unwrap().len(),
+        3,
+        "{distinct}"
+    );
+
+    // Over-500-char MCP write gets an explicit length_warning aligned with recall's 500-char clip.
+    let long_report = super::remember(
+        &mut c,
+        &serde_json::json!([{
+            "text": format!("Long architectural rule: {}", "word ".repeat(110)),
+            "kind": "fact",
+            "scope": "alpha",
+            "observed_at": "2026-11-27"
+        }]),
+        &[],
+        "mcp",
+    )
+    .unwrap();
+    assert!(
+        long_report["stored"][0]["length_warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("500")),
+        "{long_report}"
+    );
+}
