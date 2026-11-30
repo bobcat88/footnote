@@ -10,6 +10,8 @@ use std::path::Path;
 use streaming_iterator::StreamingIterator;
 use tree_sitter::{Language, Node, Parser, Query, QueryCursor, Tree};
 
+mod c;
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Lang {
     Rust,
@@ -19,6 +21,7 @@ enum Lang {
     Python,
     Java,
     Go,
+    C,
 }
 
 fn lang_of(path: &str) -> Option<Lang> {
@@ -30,6 +33,8 @@ fn lang_of(path: &str) -> Option<Lang> {
         "py" => Lang::Python,
         "java" => Lang::Java,
         "go" => Lang::Go,
+        // A `.h` file is C unless a C++ source sits in its folder (checked where the project's files are listed).
+        "c" | "h" => Lang::C,
         _ => return None,
     })
 }
@@ -43,6 +48,7 @@ pub(crate) fn lang_name(path: &str) -> Option<&'static str> {
         Lang::Python => "python",
         Lang::Java => "java",
         Lang::Go => "go",
+        Lang::C => "c",
     })
 }
 
@@ -83,6 +89,7 @@ fn grammar(l: Lang) -> (Language, &'static str, &'static str) {
             tree_sitter_go::TAGS_QUERY,
             "(import_spec) @imp",
         ),
+        Lang::C => (tree_sitter_c::LANGUAGE.into(), c::TYPES, c::INCLUDES),
     }
 }
 
@@ -149,6 +156,18 @@ struct Def {
     /// Rust: a tuple variant of an enum (`Kind::Regex(s)`), with the enum as `owner`. Reached through its enum's path, as a
     /// method is, never by its bare name: a variant called `Error` must not make the type `Error` ambiguous (#413).
     variant: bool,
+    #[serde(default)]
+    link: Link,
+}
+
+/// C: how far a definition is seen. A `static` function is the file's own; a function-like macro is a definition of last
+/// resort (a real function of its name wins).
+#[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+enum Link {
+    #[default]
+    External,
+    Internal,
+    Macro,
 }
 
 /// A definition's kind. An alias, so serde's derive does not read it as text borrowed from the input.
@@ -370,6 +389,11 @@ pub(crate) struct FileFacts {
     field_names: Vec<(String, String)>,
     supers: Vec<(String, Vec<String>)>,
     rust_links: Vec<(String, String)>,
+    /// C: typedef names of function pointer types, and members declared with a plain type name (see `c::Member`).
+    #[serde(default)]
+    fp_types: Vec<String>,
+    #[serde(default)]
+    members: Vec<c::Member>,
 }
 
 impl FileFacts {
@@ -422,11 +446,19 @@ fn parse(
         })
         .collect();
     let mut js_stems: HashSet<String> = HashSet::new();
+    let cpp_dirs = c::cpp_dirs(all.iter());
     for rel in all {
         if files.len() >= MAX_FILES {
             break;
         }
         let Some(l) = lang_of(&rel) else { continue };
+        // A `.h` file beside C++ sources is C++, which has no grammar here: left out rather than read as C.
+        if l == Lang::C
+            && rel.ends_with(".h")
+            && cpp_dirs.contains(rel.rsplit_once('/').map_or("", |d| d.0))
+        {
+            continue;
+        }
         if let Some((b, meta)) = safe_read_repo_file(
             root,
             canon_root.as_deref(),
@@ -499,6 +531,8 @@ fn parse(
         cache.put_facts(&files[i].0, shas[i], fps[i], &f);
         cached[i] = Some(f);
     }
+    let mut c_fp_types: HashSet<String> = HashSet::new();
+    let mut c_members: Vec<(usize, c::Member)> = Vec::new();
     // Merged in file order, so ids and links do not depend on how many threads parsed.
     for (i, facts) in cached.into_iter().enumerate() {
         let Some(facts) = facts else { continue };
@@ -527,6 +561,16 @@ fn parse(
             supers.insert((i, class), list);
         }
         rust_links.extend(facts.rust_links.into_iter().map(|(a, b)| (i, a, b)));
+        c_fp_types.extend(facts.fp_types);
+        c_members.extend(facts.members.into_iter().map(|m| (i, m)));
+    }
+    // C members typed by a function pointer typedef (`lua_Alloc frealloc;`) are definitions: what `g->frealloc(..)` calls.
+    for (i, m) in c_members {
+        if c_fp_types.contains(&m.ty) {
+            let mut d = m.def;
+            d.file = i;
+            defs.push(d);
+        }
     }
 
     // Which modules are the project's own: relative paths, `crate`/`self`/`super`, or a name some project path carries.
@@ -1432,6 +1476,8 @@ fn parse(
     for (i, d) in defs.iter().enumerate() {
         mine[d.file].push(i);
     }
+    // C: the files each file includes, directly and through its headers.
+    let c_seen = c::visible(&files, &imports);
     for c in &calls {
         // `new X(..)` reaches a class `X` and nothing else, through the same import and same-file rules as a call.
         let cands: Vec<usize> = by_name
@@ -1463,7 +1509,10 @@ fn parse(
             imports[c.file].get(&c.qualifier)
         };
         // A name the calling item binds itself (a closure in a `let`, a parameter) is not a project function.
-        if bare && binds_locally(&texts[c.file], &starts[c.file], &defs, &mine[c.file], c) {
+        let is_c = files[c.file].1 == Lang::C;
+        // (C reads its locals from the tree, when the call is extracted.)
+        if bare && !is_c && binds_locally(&texts[c.file], &starts[c.file], &defs, &mine[c.file], c)
+        {
             continue;
         }
         let rust = files[c.file].1 == Lang::Rust;
@@ -1505,7 +1554,9 @@ fn parse(
         let imported_path = (rust && !c.member && imports[c.file].contains_key(&c.qualifier))
             .then(|| path_method(&c.qualifier, &c.name, c.file, c.args))
             .flatten();
-        let target: Option<(usize, &str)> = if let Some(d) = typed {
+        let target: Option<(usize, &str)> = if is_c {
+            c::target(c, cands, &defs, &files, &c_seen[c.file])
+        } else if let Some(d) = typed {
             Some((
                 d,
                 if by_field {
@@ -1894,6 +1945,7 @@ fn extract(
             class: false,
             qualified_owner: false,
             variant: false,
+            link: Link::default(),
         });
     }
     if *l == Lang::Rust {
@@ -1922,6 +1974,7 @@ fn extract(
                 class: false,
                 qualified_owner: false,
                 variant: true,
+                link: Link::default(),
             });
         }
     }
@@ -2032,6 +2085,7 @@ fn extract(
                 class: cap == "definition.class",
                 qualified_owner,
                 variant: false,
+                link: Link::default(),
             });
         } else if cap == "reference.class" {
             // `new X(..)` is a call to the class `X` (#405). The TypeScript and JavaScript queries both tag it; only a plain
@@ -2139,6 +2193,9 @@ fn extract(
     if *l == Lang::Rust {
         out.rust_links
             .extend(rust_trait_links(tree.root_node(), src));
+    }
+    if *l == Lang::C {
+        c::extract(tree.root_node(), src, &mut out);
     }
     if let (Lang::Rust, Some(q)) = (l, rust_fields) {
         let mut it = w.cursor.matches(q, tree.root_node(), src);
@@ -4972,6 +5029,15 @@ fn bindings(l: Lang, text: &str) -> Vec<(String, String)> {
             };
             vec![(bound, module)]
         }
+        // `#include "a/b.h"`: bound by its path as written, so a lookup by function name never meets it.
+        Lang::C => {
+            let path = c::include_path(text);
+            if path.is_empty() {
+                vec![]
+            } else {
+                vec![(path.to_string(), path.to_string())]
+            }
+        }
     }
 }
 
@@ -5038,7 +5104,7 @@ pub fn import_counts(root: &Path) -> Vec<((&'static str, String), usize)> {
     let mut files: Vec<(String, Lang, Vec<u8>)> = Vec::new();
     let mut js_stems: HashSet<String> = HashSet::new();
     for rel in &all {
-        let Some(l) = lang_of(rel).filter(|l| *l != Lang::Java) else {
+        let Some(l) = lang_of(rel).filter(|l| !matches!(l, Lang::Java | Lang::C)) else {
             continue;
         };
         if files.len() < MAX_FILES
@@ -7656,5 +7722,208 @@ mod custom_suite {
 
         #[cfg(windows)]
         let _ = std::fs::remove_dir(&linked_dir);
+    }
+
+    /// Write `files` under a temp dir and parse it: the symbol names per file and the links (`file line name target rule`).
+    fn c_project(files: &[(&str, &str)]) -> (Vec<(String, Vec<String>)>, Vec<String>) {
+        let t = tempfile::tempdir().unwrap();
+        for (p, s) in files {
+            let at = t.path().join(p);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, s).unwrap();
+        }
+        let (docs, _, mut rules) = parse(t.path(), "demo").unwrap();
+        rules.sort();
+        let syms = docs
+            .into_iter()
+            .map(|d| {
+                (
+                    d.path,
+                    d.symbols.into_iter().map(|s| s.display_name).collect(),
+                )
+            })
+            .collect();
+        (syms, rules)
+    }
+
+    #[test]
+    fn c_bare_calls_link_by_scope_and_abstain_when_unsure() {
+        let (_, rules) = c_project(&[
+            (
+                "util.h",
+                "static inline int twice(int x) { return x * 2; }\nint shared(int x);\n",
+            ),
+            (
+                "a.c",
+                "#include \"util.h\"
+static int local(int x) { return x; }
+int shared(int x) { return local(x) + twice(x); }
+int clash(int x) { return x; }
+",
+            ),
+            (
+                "c.c",
+                "int third(int x) { return clash(x); }
+",
+            ),
+            (
+                "b.c",
+                "#include \"util.h\"
+static int local(int x) { return x + 1; }
+int clash(int x) { return x + 2; }
+int use(int x, int (*local_cb)(int)) {
+    int unseen = 0;
+    return local(x) + shared(x) + twice(x) + clash(x) + local_cb(x) + printf(\"%d\", unseen);
+}
+",
+            ),
+        ]);
+        assert_eq!(
+            rules,
+            [
+                "a.c\t3\tlocal\ta.c\tsame_file",
+                "a.c\t3\ttwice\tutil.h\tincluded",
+                "b.c\t6\tclash\tb.c\tsame_file",
+                "b.c\t6\tlocal\tb.c\tsame_file",
+                "b.c\t6\tshared\ta.c\texternal",
+                "b.c\t6\ttwice\tutil.h\tincluded",
+                // The prototype in the header is a reference from the header, to the one definition.
+                "util.h\t2\tshared\ta.c\texternal",
+            ],
+            "{rules:?}"
+        ); // `clash` is defined twice and `third` sees neither, `local_cb` is a parameter, `printf` is outside the project
+    }
+
+    #[test]
+    fn c_function_like_macros_are_definitions_and_lose_to_functions() {
+        let (syms, rules) = c_project(&[
+            (
+                "m.h",
+                "#define CHECK(x) ((x) ? 0 : fail())
+#define both(x) ((x) + 1)
+int fail(void);
+",
+            ),
+            (
+                "m.c",
+                "#include \"m.h\"
+int both(int x) { return x; }
+int fail(void) { return 1; }
+int run(int v) { return CHECK(v) + both(v); }
+",
+            ),
+        ]);
+        let m = syms.iter().find(|s| s.0 == "m.h").unwrap();
+        assert_eq!(m.1, ["CHECK", "both"], "{syms:?}");
+        assert!(
+            rules.contains(&"m.c\t4\tCHECK\tm.h\tmacro_included".to_string()),
+            "{rules:?}"
+        );
+        assert!(
+            rules.contains(&"m.c\t4\tboth\tm.c\tsame_file".to_string()),
+            "{rules:?}"
+        );
+    }
+
+    #[test]
+    fn c_definitions_survive_macros_in_the_head_and_unreadable_bodies() {
+        let (syms, rules) = c_project(&[(
+            "z.c",
+            "int ZEXPORT inflateEnd(z_streamp strm) { return helper(strm); }
+LUA_API int (lua_gettop) (lua_State *L) { return helper(L); }
+char *(*pick(int n))(int) { return helper_fn; }
+int ZEXPORT broken(int x) {
+    switch (x) {
+        if (x) {
+            helper(x);
+        }
+        else
+    } while (--x);
+    }
+    Note: not C at all
+}
+int ZEXPORT after(int y) {
+    if (y) {
+        return helper(y);
+    }
+    else if (y > 1) {
+        return 2;
+    }
+    return 0;
+}
+int helper(int h) { return h; }
+",
+        )]);
+        let names = &syms[0].1;
+        for want in [
+            "inflateEnd",
+            "lua_gettop",
+            "pick",
+            "broken",
+            "after",
+            "helper",
+        ] {
+            assert!(names.contains(&want.to_string()), "{want} in {names:?}");
+        }
+        assert!(!names.iter().any(|n| n == "if" || n == "else"), "{names:?}");
+        // `after` follows the unreadable body, and the call inside it still has a caller to be linked from.
+        assert!(
+            rules.iter().any(|r| r.starts_with("z.c\t16\thelper\tz.c")),
+            "{rules:?}"
+        );
+    }
+
+    #[test]
+    fn c_function_pointer_members_are_call_targets() {
+        let (syms, rules) = c_project(&[
+            (
+                "s.h",
+                "typedef void *(*alloc_fn)(void *ud, unsigned n);
+struct ops {
+    int (*read)(struct ops *self, char *buf);
+    alloc_fn alloc;
+    int (*dup)(int);
+    int name;
+};
+struct other { int (*dup)(int); };
+",
+            ),
+            (
+                "s.c",
+                "#include \"s.h\"
+int run(struct ops *o, char *b) {
+    o->alloc(0, 4);
+    o->dup(1);
+    return o->read(o, b);
+}
+",
+            ),
+        ]);
+        let h = syms.iter().find(|s| s.0 == "s.h").unwrap();
+        for want in ["read", "alloc", "dup"] {
+            assert!(h.1.contains(&want.to_string()), "{want} in {:?}", h.1);
+        }
+        assert!(!h.1.contains(&"name".to_string()), "{:?}", h.1);
+        // `dup` is a member of two structs, so it is not decided.
+        assert_eq!(
+            rules,
+            [
+                "s.c\t3\talloc\ts.h\tfn_pointer_member",
+                "s.c\t5\tread\ts.h\tfn_pointer_member"
+            ],
+            "{rules:?}"
+        );
+    }
+
+    #[test]
+    fn c_header_beside_cpp_sources_is_not_read_as_c() {
+        let (syms, _) = c_project(&[
+            ("lib/api.h", "int api(void);\nint api(void) { return 1; }\n"),
+            ("cxx/api.h", "class A { public: int f(); };\n"),
+            ("cxx/a.cpp", "int main() { return 0; }\n"),
+        ]);
+        let paths: Vec<&str> = syms.iter().map(|s| s.0.as_str()).collect();
+        assert!(paths.contains(&"lib/api.h"), "{paths:?}");
+        assert!(!paths.contains(&"cxx/api.h"), "{paths:?}");
     }
 }
