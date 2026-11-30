@@ -1294,6 +1294,46 @@ fn record_wac_block(cwd: &Path, cmd: &[String]) {
     }
 }
 
+/// Adds one argument. On Windows an argument with a `"` and no whitespace is quoted here: Rust leaves it bare
+/// (`\"discover`), and MSYS programs such as Git's grep then take the rest of the command line as part of it (#345).
+/// Never for a `.bat` or `.cmd` program: `cmd.exe` parses those arguments, and only Rust's own escaping is safe there.
+fn push_arg(command: &mut Command, arg: &str) {
+    #[cfg(windows)]
+    if arg.contains('"') && !arg.contains([' ', '\t']) && !is_batch(command.get_program()) {
+        use std::os::windows::process::CommandExt;
+        let mut quoted = String::from("\"");
+        let mut backslashes = 0;
+        for c in arg.chars() {
+            match c {
+                '\\' => backslashes += 1,
+                '"' => {
+                    quoted.push_str(&"\\".repeat(backslashes * 2 + 1));
+                    quoted.push('"');
+                    backslashes = 0;
+                }
+                _ => {
+                    quoted.push_str(&"\\".repeat(backslashes));
+                    quoted.push(c);
+                    backslashes = 0;
+                }
+            }
+        }
+        quoted.push_str(&"\\".repeat(backslashes * 2));
+        quoted.push('"');
+        command.raw_arg(quoted);
+        return;
+    }
+    command.arg(arg);
+}
+
+#[cfg(windows)]
+fn is_batch(program: &std::ffi::OsStr) -> bool {
+    Path::new(program)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"))
+}
+
 /// Runs `cmd` and returns its output (`None` once it outgrew the store and was streamed), its exit code, and whether Windows
 /// Application Control blocked a program it started. With `stop_on_wac` (cargo), the first block ends the run.
 fn spawn_and_capture(
@@ -1301,8 +1341,11 @@ fn spawn_and_capture(
     raw_stderr: bool,
     stop_on_wac: bool,
 ) -> Result<(Option<String>, i32, bool)> {
-    let mut child = Command::new(resolve_program(&cmd[0]))
-        .args(&cmd[1..])
+    let mut command = Command::new(resolve_program(&cmd[0]));
+    for arg in &cmd[1..] {
+        push_arg(&mut command, arg);
+    }
+    let mut child = command
         .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
         .stderr(if raw_stderr {
@@ -3932,6 +3975,52 @@ fn log_hook_decision(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #345: a quote in an argument without whitespace (`grep -n '"discover' f`) reached MSYS programs such as Git's
+    /// grep unquoted, so they swallowed the next arguments into the pattern, then scanned `.` or waited on stdin.
+    /// Batch programs keep Rust's own argument escaping, the only one safe for `cmd.exe`.
+    #[cfg(windows)]
+    #[test]
+    fn batch_programs_keep_rust_escaping() {
+        assert!(is_batch(std::ffi::OsStr::new(r"C:\node\npm.CMD")));
+        assert!(is_batch(std::ffi::OsStr::new("build.bat")));
+        assert!(!is_batch(std::ffi::OsStr::new(r"C:\Git\usr\bin\grep.exe")));
+        assert!(!is_batch(std::ffi::OsStr::new("grep")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn quote_in_a_bare_argument_does_not_swallow_the_next_argument() {
+        let program = resolve_program("grep");
+        if !Path::new(&program).is_file() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("y.txt"),
+            "\"zzqq
+plain
+",
+        )
+        .unwrap();
+        // `-r` with a directory: a swallowed directory would make grep scan the current folder instead of hanging on stdin.
+        let cmd = vec![
+            "grep".to_string(),
+            "-rn".to_string(),
+            "\"zzqq".to_string(),
+            dir.path().to_string_lossy().into_owned(),
+        ];
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(spawn_and_capture(&cmd, false, false));
+        });
+        let (out, code, _) = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("grep hung: the quote swallowed the file argument")
+            .unwrap();
+        assert_eq!(code, 0);
+        assert!(out.unwrap().contains("y.txt:1:\"zzqq"));
+    }
 
     /// #350: `echo a | footnote run --stdin --family listing` has no command, and used to panic on `command[1..]`.
     #[test]
