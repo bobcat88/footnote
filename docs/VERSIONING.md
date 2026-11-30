@@ -70,9 +70,12 @@ then publishes `docs/wiki/` to the project wiki before it creates the release. T
 ### The GitHub mirror's releases
 
 GitHub (`bobcat88/footnote`) is a read-only mirror of this project, and every release also appears there, for visibility
-(#359). The tag's pipeline runs `github:release` after `publish`: it creates the GitHub release with the notes, a line
-saying work happens on GitLab, and the Windows installer and its `.sha256`, and fails unless GitHub then reports that tag
-as the latest release. It is allowed to fail, so a GitHub outage never fails a release; retry the job. It needs
+(#359). The tag's pipeline runs `github:release` after `publish`: it creates the GitHub release as a draft with the notes
+and a line saying work happens on GitLab (or finds the draft an interrupted run left, in the release list, because
+`releases/tags/<tag>` does not return drafts), uploads the Windows installer and its `.sha256`, reads the release back and
+checks both files are listed, and only then publishes it as the latest release (`draft: false, make_latest: "true"`); it
+fails unless GitHub then reports that tag as the latest release. Publishing last matters: `releases/latest` names a release
+as soon as it is public, and an old install reading it must find the installer there (#362). It is allowed to fail, so a GitHub outage never fails a release; retry the job. It needs
 `GITHUB_RELEASE_TOKEN` for the `github` environment (see the header of `.gitlab-ci.yml`); the token expires on 2027-11-29,
 so renew it before then.
 
