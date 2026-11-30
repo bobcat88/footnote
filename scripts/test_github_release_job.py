@@ -1,7 +1,8 @@
 """The `github:release` job's order (#362): `python scripts/test_github_release_job.py`.
 
 Extracts the job's shell script from .gitlab-ci.yml and runs it, offline, against a fake `curl` that plays GitHub's
-releases API and records every call. Needs `sh` and `jq` (the job's image installs jq); without them the tests are skipped.
+releases API and records every call. Needs `sh` and `jq` (the job's image installs jq); without them the tests are skipped, unless FOOTNOTE_REQUIRE_JQ=1 (set by the
+`test:release-job` CI job), which turns a missing tool into a failure so CI cannot pass without running them.
 """
 import json
 import os
@@ -142,6 +143,9 @@ def tools_available() -> bool:
     return shutil.which("sh") is not None and shutil.which("jq") is not None
 
 
+REQUIRE_TOOLS = os.environ.get("FOOTNOTE_REQUIRE_JQ") == "1"
+
+
 def old_release():
     return {"id": 1, "tag_name": "v0.14.0", "draft": False, "prerelease": False, "upload_url": "", "assets": []}
 
@@ -156,7 +160,7 @@ def asset(aid, name, state="uploaded"):
     return {"id": aid, "name": name, "state": state}
 
 
-@unittest.skipUnless(tools_available(), "needs sh and jq")
+@unittest.skipUnless(tools_available() or REQUIRE_TOOLS, "needs sh and jq")
 class GithubReleaseJob(unittest.TestCase):
     def run_job(self, releases, lose_uploads=()):
         tmp = Path(tempfile.mkdtemp(prefix="gh-release-test-"))
@@ -275,6 +279,8 @@ class JobText(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    if not tools_available() and REQUIRE_TOOLS:
+        sys.exit("FAIL: sh or jq not found and FOOTNOTE_REQUIRE_JQ=1; the github:release job was not tested")
     if not tools_available():
         print("SKIP: sh or jq not found; the github:release job was not run", file=sys.stderr)
     unittest.main()
