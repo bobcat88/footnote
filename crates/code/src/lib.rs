@@ -1363,13 +1363,22 @@ pub fn outline(db: &Path, path: &str) -> Result<Value> {
 /// A file's definitions in line order, each with kind, signature and line range (#240): what an agent reads before
 /// opening a large file, so it can read one function instead of the whole file.
 fn outline_inner(db: &Path, path: &str) -> Result<Value> {
-    let c = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| {
-            format!(
-                "no code graph at {}; run `footnote code-index` first",
-                db.display()
-            )
-        })?;
+    outline_in(&open_reader(db)?, path)
+}
+
+/// The graph at `db`, opened read-only once for several [`outline_in`] and [`lookup_in`] calls (what `footnote pack` makes
+/// for each target file and symbol).
+pub fn open_reader(db: &Path) -> Result<Connection> {
+    Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).with_context(|| {
+        format!(
+            "no code graph at {}; run `footnote code-index` first",
+            db.display()
+        )
+    })
+}
+
+/// [`outline`] on an open graph, without the `graph` block.
+pub fn outline_in(c: &Connection, path: &str) -> Result<Value> {
     let path = path.replace('\\', "/");
     let mut s = c.prepare(
         "SELECT s.name, s.kind, s.signature, s.line, s.end_line FROM files f JOIN symbols s ON s.file_id = f.id
@@ -1445,13 +1454,28 @@ pub fn lookup_summary(db: &Path, name: &str, limit: usize) -> Result<Value> {
 }
 
 fn lookup_symbols(db: &Path, name: &str, limit: usize, mode: LookupMode) -> Result<Value> {
-    let c = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| {
-            format!(
-                "no code graph at {}; run `footnote code-index` first",
-                db.display()
-            )
-        })?;
+    lookup_conn(
+        &open_reader(db)?,
+        name,
+        limit,
+        mode,
+        mode != LookupMode::Summary,
+    )
+}
+
+/// [`lookup`] on an open graph, without the `graph` block and without hashing answer files for `stale` (left empty): for
+/// callers that read only the `symbols`.
+pub fn lookup_in(c: &Connection, name: &str, limit: usize) -> Result<Value> {
+    lookup_conn(c, name, limit, LookupMode::Full, false)
+}
+
+fn lookup_conn(
+    c: &Connection,
+    name: &str,
+    limit: usize,
+    mode: LookupMode,
+    with_stale: bool,
+) -> Result<Value> {
     let root: String = c.query_row("SELECT value FROM meta WHERE key='root'", [], |r| r.get(0))?;
     let mut defs = c.prepare(
         "SELECT s.id, s.name, s.kind, s.signature, f.path, s.line, s.end_line, s.scip FROM symbols s JOIN files f ON f.id = s.file_id
@@ -1542,7 +1566,7 @@ fn lookup_symbols(db: &Path, name: &str, limit: usize, mode: LookupMode) -> Resu
         }
         let references: i64 = ref_count.query_row([id], |r| r.get(0))?;
         // Lower-tier guesses (graphs built with FOOTNOTE_CODE_GUESSES=1 only): listed apart, each with its rule.
-        let guessed = edges_rule(&c, id, limit);
+        let guessed = edges_rule(c, id, limit);
         let mut one = json!({"name": name, "kind": kind, "signature": signature, "path": path, "lines": [line, end],
             "references": references, "callers": callers, "callees": callees});
         if !guessed.is_empty() {
@@ -1551,7 +1575,7 @@ fn lookup_symbols(db: &Path, name: &str, limit: usize, mode: LookupMode) -> Resu
         found.push(one);
     }
     let mut stale = Vec::new();
-    if mode != LookupMode::Summary {
+    if with_stale {
         paths.sort();
         paths.dedup();
         for p in paths {
@@ -1570,7 +1594,7 @@ fn lookup_symbols(db: &Path, name: &str, limit: usize, mode: LookupMode) -> Resu
             }
         }
     }
-    Ok(json!({"root": root, "origin": origin(&c)?, "symbols": found, "stale": stale}))
+    Ok(json!({"root": root, "origin": origin(c)?, "symbols": found, "stale": stale}))
 }
 
 /// Guessed callers of one symbol (the `guesses` table; empty when the graph was built without guesses or before they existed).
@@ -3928,6 +3952,35 @@ diff --git a/src/foo.rs b/src/foo.rs
                 "unresolved_file",
                 "unresolved_name",
             ]
+        );
+    }
+
+    #[test]
+    fn open_graph_reads_return_the_same_symbols_as_the_path_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("proj");
+        let db = dir.path().join("code.db");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(
+            repo.join("src/math.js"),
+            "export function targetFn(x) { return helper(x); }\nfunction helper(x) { return x + 1; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("src/use.js"),
+            "import { targetFn } from './math.js';\nexport function caller() { return targetFn(2) + targetFn(3); }\n",
+        )
+        .unwrap();
+        index(&repo, &db).unwrap();
+
+        let c = open_reader(&db).unwrap();
+        let by_path = lookup(&db, "targetFn", 6).unwrap();
+        let by_conn = lookup_in(&c, "targetFn", 6).unwrap();
+        assert!(!by_path["symbols"].as_array().unwrap().is_empty());
+        assert_eq!(by_conn["symbols"], by_path["symbols"]);
+        assert_eq!(
+            outline_in(&c, "src/math.js").unwrap()["symbols"],
+            outline(&db, "src/math.js").unwrap()["symbols"]
         );
     }
 

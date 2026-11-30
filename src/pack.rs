@@ -640,6 +640,10 @@ fn collect_code_slice(
         return ("missing_index", Vec::new());
     }
 
+    // One read-only open for every outline and lookup below; `pack` reads only their `symbols`.
+    let Ok(graph) = footnote_code::open_reader(&code_db) else {
+        return ("no_matches", Vec::new()); // as when every per-call open failed
+    };
     let target_paths: BTreeSet<String> = files.iter().map(|f| f.path.clone()).collect();
     let mut candidate_syms: Vec<(Option<String>, String, bool)> = Vec::new();
     let mut seen_names: BTreeSet<(Option<String>, String)> = BTreeSet::new();
@@ -654,7 +658,7 @@ fn collect_code_slice(
 
     // 2. Enrich target files with outlines and harvest top symbols for graph lookup.
     for f in files.iter_mut() {
-        let Ok(outline) = footnote_code::outline(&code_db, &f.path) else {
+        let Ok(outline) = footnote_code::outline_in(&graph, &f.path) else {
             continue;
         };
         let syms = outline["symbols"].as_array().cloned().unwrap_or_default();
@@ -694,7 +698,7 @@ fn collect_code_slice(
         if slices.len() >= MAX_CODE_SYMBOLS * 2 {
             break;
         }
-        let Ok(v) = footnote_code::lookup(&code_db, &sym_name, 6) else {
+        let Ok(v) = footnote_code::lookup_in(&graph, &sym_name, 6) else {
             continue;
         };
         for s in v["symbols"].as_array().into_iter().flatten() {

@@ -2560,7 +2560,7 @@ pub(crate) fn code_impact(root: &Path, name: &str, depth: usize, limit: usize) -
                 .filter_map(|f| f.as_str().map(String::from)),
         )
         .collect();
-    v["memories"] = crate::find::related(name, &files, 5)["memory"].clone();
+    v["memories"] = crate::find::related_memories(name, &files, 5);
     Ok(v)
 }
 
