@@ -287,3 +287,83 @@ describe("pollVisible", () => {
     assert.equal(doc.listenerCount("visibilitychange"), 0);
   });
 });
+
+describe("engine call limits", () => {
+  it("queues cached reads beyond maxConcurrent and starts them as slots free", async () => {
+    const gates = new Map();
+    let active = 0;
+    let peak = 0;
+    const client = createFootnoteClient({
+      maxConcurrent: 2,
+      exec: (args) => {
+        active++;
+        peak = Math.max(peak, active);
+        const d = deferred();
+        gates.set(args[0], d);
+        return d.promise.finally(() => active--);
+      },
+    });
+    const runs = ["status", "projects", "activity", "options"].map((c) => client.run([c]));
+    await Promise.resolve();
+    assert.deepEqual([...gates.keys()], ["status", "projects"]);
+    gates.get("status").resolve(1);
+    await runs[0];
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual([...gates.keys()], ["status", "projects", "activity"]);
+    for (const d of gates.values()) d.resolve(0);
+    await new Promise((r) => setTimeout(r, 0));
+    gates.get("options").resolve(4);
+    await Promise.all(runs);
+    assert.equal(peak, 2);
+  });
+
+  it("does not queue mutations or uncached calls", async () => {
+    let calls = 0;
+    const client = createFootnoteClient({ maxConcurrent: 1, exec: () => { calls++; return deferred().promise; } });
+    client.run(["status"]);
+    client.run(["jobs"]);
+    client.run(["remember", "x"]);
+    await Promise.resolve();
+    assert.equal(calls, 3);
+  });
+
+  it("maxAgeMs serves a cached read without revalidating past freshMs", async () => {
+    let t = 0;
+    let calls = 0;
+    const client = createFootnoteClient({ now: () => t, exec: async () => ++calls });
+    await client.run(["options"]);
+    t = 5_000;
+    assert.equal(await client.run(["options"], { maxAgeMs: 10_000 }), 1);
+    assert.equal(calls, 1);
+    assert.equal(await client.run(["options"]), 1); // default: stale hit, background revalidate
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(calls, 2);
+  });
+
+  it("shares one call between identical concurrent reads", async () => {
+    let calls = 0;
+    const client = createFootnoteClient({ exec: () => { calls++; return deferred().promise; } });
+    client.run(["docs", "list"]);
+    client.run(["docs", "list"]);
+    assert.equal(calls, 1);
+  });
+});
+
+describe("pollVisible resume", () => {
+  it("skips the resume tick when the last tick is under one period old", () => {
+    const doc = makeFakeDoc(false);
+    let t = 1000;
+    let runs = 0;
+    const stop = pollVisible(() => { runs++; }, 5000, { immediate: true, doc, now: () => t });
+    assert.equal(runs, 1);
+    doc.setHidden(true);
+    t = 2000;
+    doc.setHidden(false);
+    assert.equal(runs, 1);
+    t = 7000;
+    doc.setHidden(true);
+    doc.setHidden(false);
+    assert.equal(runs, 2);
+    stop();
+  });
+});

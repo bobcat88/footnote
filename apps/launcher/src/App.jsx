@@ -35,7 +35,7 @@ import {
 } from "lucide-react";
 import { GRID_W, ROW_H, SLOT, buildActivityGrid, hh } from "./activityGrid.js";
 import { buildRailKpis, nextRailKpiId } from "./railKpi.js";
-import { AGENTS, footnote, getQuickPaletteHotkey, inApp, installUpdate, load, mb, num, openCodex, openSupport, pollVisible, reportReady, setLastRoute, setQuickPaletteHotkey, shortDate, showPalette, switchTo } from "./data.js";
+import { AGENTS, footnote, footnoteRecent, SUMMARY_FRESH_MS, getQuickPaletteHotkey, inApp, installUpdate, load, mb, num, openCodex, openSupport, pollVisible, reportReady, setLastRoute, setQuickPaletteHotkey, shortDate, showPalette, switchTo } from "./data.js";
 import {
   NAV_GROUPS,
   SCREENS,
@@ -133,6 +133,7 @@ export default function App() {
     const r = await load(reads, { force });
     if (r.error) {
       setState((s) => ({ ...s, loading: false, error: r.error }));
+      setInboxTick((t) => t + 1);
       return;
     }
     setState((s) => {
@@ -201,20 +202,23 @@ export default function App() {
 
   const [status, projects, activity] = state.data ?? [];
   useEffect(() => {
+    // Wait for the first status/projects/activity read so cold start runs 3 engine calls, then 5, not 8 at once.
+    if (inboxTick === 0) return;
     let live = true;
+    const read = (...args) => footnoteRecent(SUMMARY_FRESH_MS, ...args).catch(() => null);
     Promise.all([
-      footnote("memory-review").catch(() => null),
-      footnote("docs", "auto").catch(() => null),
-      footnote("options").catch(() => null),
-      footnote("corpora").catch(() => null),
-      footnote("docs", "list").catch(() => null),
+      read("memory-review"),
+      read("docs", "auto"),
+      read("options"),
+      read("corpora"),
+      read("docs", "list"),
     ]).then(([review, autoDocs, options, corpora, docs]) => {
       if (live) setInboxSummary({ review, autoDocs, options, corpora, docs });
     });
     return () => {
       live = false;
     };
-  }, [inboxTick, status, projects]);
+  }, [inboxTick]);
 
   const inboxCounts = countInboxPending({
     ...(inboxSummary ?? {}),
