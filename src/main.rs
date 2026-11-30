@@ -2,8 +2,9 @@
 // Copyright 2026 Johan P. Part of Footnote, https://gitlab.com/johanproust/footnote. footnote-canary: engine-64e7454c39966bce
 // A daemon is never late, nor is it early: it starts precisely when it means to.
 
-//! The `footnote` binary's entry point: declares the modules and runs `app::run` on a thread with an 8 MB stack, because
-//! Windows gives the main thread 1 MB, which a debug build with every feature overflows (#265).
+//! The `footnote` binary's entry point: declares the modules and runs `app::run` with an 8 MB stack, because Windows gives
+//! the main thread 1 MB, which a debug build with every feature overflows (#265). MSVC builds get the 8 MB from the linker
+//! (build.rs); other targets run it on a thread.
 #[cfg(feature = "memory")]
 mod activity;
 mod app;
@@ -78,9 +79,17 @@ use footnote_memory as memory;
 use footnote_search::lexical;
 use footnote_search::{records, semantic};
 
+/// MSVC builds link with an 8 MB main-thread stack (build.rs), so the command runs on the main thread (#247).
+#[cfg(all(windows, target_env = "msvc"))]
 fn main() {
-    // Windows gives the main thread 1 MB, which a debug build with every feature overflows (#265): the command runs on a
-    // thread with 8 MB, the default on Linux. process::exit inside it still ends the process with its code.
+    app::run();
+}
+
+/// Everywhere else the main thread's stack is not under our control (Windows GNU gives 1 MB, Linux takes `ulimit -s`, which
+/// containers and hardened setups lower), so the command runs on a thread with 8 MB. process::exit inside it still ends the
+/// process with its code.
+#[cfg(not(all(windows, target_env = "msvc")))]
+fn main() {
     let worker = std::thread::Builder::new()
         .stack_size(8 << 20)
         .spawn(app::run)

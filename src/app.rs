@@ -3014,7 +3014,42 @@ pub fn search_models(
     }
 }
 
+/// Hook stdout belongs to the agent's event protocol. Failures must never block a session.
+fn run_hook(step: Option<&HookStep>) {
+    if matches!(step, Some(HookStep::Lean)) {
+        crate::run::run_lean_hook();
+    } else {
+        #[cfg(feature = "memory")]
+        crate::hook::run(matches!(step, Some(HookStep::Embed)));
+    }
+}
+
+/// `footnote hook`, `hook lean` and `hook embed` are the most frequent calls (every agent event), so they skip building
+/// the clap tree of ~60 subcommands (#247). Exactly these three argument lists match; anything else (extra arguments,
+/// `--help`, `--version`, a global flag) returns `None` and goes through clap as before. The outer `Option` is the match,
+/// the inner one is the optional sub-step, as in `Action::Hook`.
+fn hook_fast_path<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Option<Option<HookStep>> {
+    match args {
+        [] => Some(None),
+        [step] => match step.as_ref().to_str()? {
+            "lean" => Some(Some(HookStep::Lean)),
+            #[cfg(feature = "memory")]
+            "embed" => Some(Some(HookStep::Embed)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub fn run() {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some((first, rest)) = args.split_first()
+        && first == "hook"
+        && let Some(step) = hook_fast_path(rest)
+    {
+        run_hook(step.as_ref());
+        return;
+    }
     let cli = match Cli::try_parse() {
         Ok(c) => c,
         Err(e)
@@ -3039,16 +3074,8 @@ pub fn run() {
         }
         return;
     }
-    // Hook stdout belongs to the agent's event protocol. Failures must never block a session.
     if let Action::Hook { step } = &cli.command {
-        if matches!(step, Some(HookStep::Lean)) {
-            crate::run::run_lean_hook();
-            return;
-        }
-        #[cfg(feature = "memory")]
-        {
-            crate::hook::run(matches!(step, Some(HookStep::Embed)));
-        }
+        run_hook(step.as_ref());
         return;
     }
     // `footnote run` emits the filtered/raw command output directly and preserves the exact child exit code.
@@ -3134,5 +3161,43 @@ mod crash_report_tests {
         let hr = unsafe { WerGetFlags(GetCurrentProcess(), &mut flags) };
         assert_eq!(hr, 0);
         assert_ne!(flags & WER_FAULT_REPORTING_FLAG_NOHEAP, 0);
+    }
+}
+
+#[cfg(test)]
+mod hook_fast_path_tests {
+    use super::*;
+
+    #[test]
+    fn matches_exactly_the_hook_forms() {
+        let none: [&str; 0] = [];
+        assert!(matches!(hook_fast_path(&none), Some(None)));
+        assert!(matches!(
+            hook_fast_path(&["lean"]),
+            Some(Some(HookStep::Lean))
+        ));
+        #[cfg(feature = "memory")]
+        assert!(matches!(
+            hook_fast_path(&["embed"]),
+            Some(Some(HookStep::Embed))
+        ));
+    }
+
+    #[test]
+    fn leaves_everything_else_to_clap() {
+        for args in [
+            &["--help"][..],
+            &["-h"],
+            &["--version"],
+            &["-V"],
+            &["lean", "extra"],
+            &["lean", "--help"],
+            &["Lean"],
+            &["bogus"],
+            &[""],
+            &["--lean"],
+        ] {
+            assert!(hook_fast_path(args).is_none(), "{args:?}");
+        }
     }
 }
