@@ -17,7 +17,7 @@ import { KindIcon } from "./Memory.jsx";
 import { Diff, Provenance, skillArgs, useSkillDiffs } from "./Skills.jsx";
 import { buildReviewInbox } from "./reviewInbox.js";
 import { diffKey, pendingKey } from "./skills.js";
-import { PathPill, Tabs, Trash, Verdict, clip, toast, useSpotlight } from "./ui.jsx";
+import { PathPill, Tabs, Tip, Trash, Verdict, clip, toast, useSpotlight } from "./ui.jsx";
 
 const nameOf = (text) => clip(String(text ?? "").split(/(?<=[.!?])\s|\n/)[0], 140);
 
