@@ -1,0 +1,131 @@
+//! `footnote memory health` (#312): retire handoffs past `memory.handoff_ttl_hours`, record the run, honour the settings.
+use assert_cmd::Command;
+use serde_json::{Value, json};
+use std::time::Duration;
+
+fn run(state: &std::path::Path, args: &[&str], stdin: Option<Value>) -> (bool, Value) {
+    let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+    c.env("FOOTNOTE_STATE_DIR", state)
+        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
+        .args(args)
+        .timeout(Duration::from_secs(30));
+    if let Some(v) = stdin {
+        c.write_stdin(v.to_string());
+    }
+    let out = c.output().unwrap();
+    let v = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    (out.status.success(), v)
+}
+
+/// A state folder whose memory database holds a handoff saved long ago, one saved just now, and a global one.
+fn fixture() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("memory.db");
+    let day =
+        |ago: i64| (time::OffsetDateTime::now_utc().date() - time::Duration::days(ago)).to_string();
+    let h = |text: &str, scope: &str, ago: i64| json!({"text": text, "kind": "session", "scope": scope, "observed_at": day(ago), "tags": ["handoff"]});
+    // Same-scope handoffs supersede each other on save, so the scopes differ.
+    let (ok, _) = run(
+        dir.path(),
+        &["--db", db.to_str().unwrap(), "remember"],
+        Some(json!([
+            h("Handoff: old work on alpha.", "alpha", 2),
+            h("Handoff: fresh work on beta.", "beta", 0),
+            h("Handoff: global and old.", "global", 9)
+        ])),
+    );
+    assert!(ok);
+    // Age the alpha handoff to 100 hours, as if it had been saved then.
+    let c = rusqlite::Connection::open(&db).unwrap();
+    c.execute(
+        "UPDATE memory_saved_at SET saved_at=saved_at-100*3600 WHERE source_id=(SELECT source_id FROM memories WHERE scope='alpha')",
+        [],
+    )
+    .unwrap();
+    (dir, db)
+}
+
+fn live(db: &std::path::Path) -> i64 {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM sources WHERE status='indexed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn dry_run_lists_candidates_changes_nothing_and_records_nothing() {
+    let (dir, db) = fixture();
+    let before = live(&db);
+    let (ok, r) = run(dir.path(), &["memory", "health", "--dry-run"], None);
+    assert!(ok, "{r}");
+    assert_eq!(r["dry_run"], true);
+    assert_eq!(r["would_retire"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(r["handoff_ttl_hours"], 48);
+    assert_eq!(live(&db), before);
+    assert!(!dir.path().join("memory-health.json").exists());
+}
+
+#[test]
+fn a_run_retires_only_the_expired_handoff_and_records_its_counts() {
+    let (dir, db) = fixture();
+    let before = live(&db);
+    let (ok, r) = run(dir.path(), &["memory", "health"], None);
+    assert!(ok, "{r}");
+    assert_eq!(
+        (r["handoffs"].as_i64(), r["sessions"].as_i64()),
+        (Some(1), Some(0))
+    );
+    assert_eq!(
+        live(&db),
+        before - 1,
+        "the fresh and the global handoff stay"
+    );
+    let (_, last) = run(dir.path(), &["memory", "health", "--last"], None);
+    assert_eq!(last["last"]["handoffs"], 1);
+    assert!(last["last"]["ran_at"].as_i64().unwrap() > 0);
+    assert_eq!(last["last"]["error"], Value::Null);
+}
+
+#[test]
+fn the_lifetime_comes_from_config_and_the_flag_overrides_it() {
+    let (dir, db) = fixture();
+    let before = live(&db);
+    // 200 hours keeps the 100-hour-old handoff.
+    let (ok, _) = run(
+        dir.path(),
+        &["config", "set", "memory.handoff_ttl_hours", "200"],
+        None,
+    );
+    assert!(ok);
+    let (_, r) = run(dir.path(), &["memory", "health", "--dry-run"], None);
+    assert_eq!(r["handoff_ttl_hours"], 200);
+    assert_eq!(r["would_retire"].as_array().unwrap().len(), 0, "{r}");
+    // The flag wins for one run.
+    let (_, r) = run(
+        dir.path(),
+        &["memory", "health", "--dry-run", "--handoff-ttl", "24"],
+        None,
+    );
+    assert_eq!(r["would_retire"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(live(&db), before);
+    // Out-of-range values are refused by the one validator.
+    let (ok, _) = run(
+        dir.path(),
+        &["config", "set", "memory.handoff_ttl_hours", "0"],
+        None,
+    );
+    assert!(!ok);
+}
+
+#[test]
+fn the_last_run_is_null_before_any_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ok, r) = run(dir.path(), &["memory", "health", "--last"], None);
+    assert!(ok);
+    assert_eq!(r["last"], Value::Null);
+    assert_eq!(r["session_ttl_days"], 14);
+}

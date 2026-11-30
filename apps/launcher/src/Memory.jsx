@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { ChevronLeft, ChevronRight, ChevronRight as Chev, FolderTree, Heart, Layers, Lightbulb, MessagesSquare, Search, Wrench } from "lucide-react";
 import { footnote, num } from "./data.js";
 import { Select, Tip, Trash, Verdict, clip } from "./ui.jsx";
+import MemoryHealth from "./MemoryHealth.jsx";
 
 const KINDS = ["", "preference", "fact", "fix", "session"];
 const PAGE = 50;
@@ -110,6 +111,8 @@ export default function Memory({ refresh }) {
           </span>
         )}
       </div>
+
+      <MemoryHealth onRan={() => { setRound((r) => r + 1); refresh?.(["status", "activity"]); }} />
 
       {pending.length > 0 && (
         <section className="group sub" aria-labelledby="review-title" style={{ marginTop: 0 }}>

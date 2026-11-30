@@ -33,6 +33,8 @@ const getMockDelay = () => {
 const mockUpdateCheck = { value: true };
 const mockLeanState = { rules: null, prose: null };
 let mockPrunedMissing = false;
+// The memory health card (#312): what "Run now" recorded and the lifetimes typed since, per page load.
+const mockHealthState = { last: undefined, handoff: null, session: null };
 const mockSkillState = { rewrite: null, skills: null, synced: false };
 const mockLibraryState = { crawler: null, autoDocs: null, added: [], installed: [], reindexed: new Set() };
 const mockInboxState = {
@@ -86,6 +88,11 @@ export function classifyCommand(rawArgs) {
       : { kind: "read", domain: "usage" };
   }
   if (cmd === "code-map") return { kind: "read", domain: "code-map" };
+  if (cmd === "memory" && sub === "health") {
+    return args.length === 3 && args[2] === "--last"
+      ? { kind: "read", domain: "memory-health" }
+      : { kind: "mutation", domains: ["memory-health", "memory", "status", "activity", "projects"] };
+  }
   if (cmd === "memory-list" || cmd === "memory-review") return { kind: "read", domain: "memory" };
   if (cmd === "config" && sub === "set") return { kind: "mutation", domains: ["options", "status", "docs"] };
   if (cmd === "forget" || cmd === "memory-restore" || cmd === "remember") {
@@ -338,7 +345,16 @@ async function execEngine(args) {
       val.docs = [...val.docs, ...mockLibraryState.installed.filter((d) => !val.docs.some((b) => b.db === d.db))]
         .map((d) => (mockLibraryState.reindexed.has(`${d.site}@${d.version}`) ? { ...d, index: "built" } : d));
     }
+    if (args[0] === "memory" && args[1] === "health" && typeof val === "object" && val && typeof val.error !== "string") {
+      if (args.length === 2) {
+        mockHealthState.last = { ran_at: Math.floor(Date.now() / 1000), trigger: "cli", handoffs: val.handoffs, sessions: val.sessions, error: null };
+      } else if (mockHealthState.last !== undefined) {
+        val.last = mockHealthState.last;
+      }
+    }
     if (args[0] === "config" && args[1] === "set" && typeof val?.error !== "string" && mockState !== "off") {
+      if (args[2] === "memory.handoff_ttl_hours") mockHealthState.handoff = Number(args[3]);
+      if (args[2] === "memory.session_ttl_days") mockHealthState.session = Number(args[3]);
       if (args[2] === "memory.lean_rules") mockLeanState.rules = args[3] === "true";
       if (args[2] === "memory.lean_prose") mockLeanState.prose = args[3];
       if (args[2] === "memory.skill_rewrite") mockSkillState.rewrite = args[3] === "true";
@@ -359,6 +375,8 @@ async function execEngine(args) {
         if (!o.locked && o.key === "memory.lean_prose" && mockLeanState.prose != null) o.value = mockLeanState.prose;
         if (!o.locked && o.key === "memory.skill_rewrite" && mockSkillState.rewrite != null) o.value = mockSkillState.rewrite;
         if (!o.locked && o.key === "memory.skills" && mockSkillState.skills != null) o.value = mockSkillState.skills;
+        if (!o.locked && o.key === "memory.handoff_ttl_hours" && mockHealthState.handoff != null) o.value = mockHealthState.handoff;
+        if (!o.locked && o.key === "memory.session_ttl_days" && mockHealthState.session != null) o.value = mockHealthState.session;
         if (!o.locked && o.key === "library.crawler_enabled" && mockLibraryState.crawler != null) o.value = mockLibraryState.crawler;
       }
     }

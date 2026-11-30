@@ -1,7 +1,7 @@
 //! `footnote memory-clean` (#437): retire stale project memories on a schedule, with an agent and model the user already
 //! runs with Footnote Memory. Footnote stores no API key: it calls that agent's own CLI, signed in as the user.
 //!
-//! 1. A deterministic pass: exact duplicates (same scope, kind and words: the older goes) and session notes past 30 days.
+//! 1. A deterministic pass: exact duplicates (same scope, kind and words: the older goes) and handoffs and session notes past their lifetime (`memory.handoff_ttl_hours`, `memory.session_ttl_days`).
 //! 2. A model pass over the remaining project memories. Global memories are never sent and never retired.
 //! 3. A merge pass (#694, `--merge`, and in scheduled runs): groups of near-duplicate memories of one project scope and
 //!    kind are proposed for review. Approval creates one memory with their tags and code anchors and supersedes the sources.
@@ -23,8 +23,6 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 use wait_timeout::ChildExt;
 
-const HANDOFF_TTL_DAYS: i64 = 3;
-const SESSION_TTL_DAYS: i64 = 14;
 /// Share of live memories one run may retire; above it the run applies a bounded batch up to this cap and defers the rest.
 const CAP_PERCENT: usize = 15;
 const MAX_FAILURES: u64 = 7;
@@ -58,6 +56,8 @@ struct Memory {
     date: String,
     text: String,
     handoff: bool,
+    /// Exact save time (unix seconds) when the database has it; handoffs age from it (#312).
+    saved_at: Option<i64>,
 }
 
 fn file(state: &Path) -> std::path::PathBuf {
@@ -589,7 +589,11 @@ fn clean_with_inner(
     let review_cursor = prev_state["review_cursor"].as_i64().unwrap_or(0);
     let merge_cursor = prev_state["merge_cursor"].as_i64().unwrap_or(0);
     let mut retire = if passes.retire {
-        deterministic(&live)
+        deterministic(
+            &live,
+            &footnote_core::config::memory_ttl(state),
+            footnote_memory::now_secs(),
+        )
     } else {
         vec![]
     };
@@ -1126,8 +1130,17 @@ fn live(c: &rusqlite::Connection) -> Result<Vec<Memory>> {
     } else {
         "0"
     };
+    let saved_expr = if c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_saved_at')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        "(SELECT q.saved_at FROM memory_saved_at q WHERE q.source_id=s.id)"
+    } else {
+        "NULL"
+    };
     let mut s = c.prepare(&format!(
-        "SELECT c.id,m.kind,{scope},m.observed_at,c.text,{handoff_expr} FROM memories m JOIN sources s ON s.id=m.source_id
+        "SELECT c.id,m.kind,{scope},m.observed_at,c.text,{handoff_expr},{saved_expr} FROM memories m JOIN sources s ON s.id=m.source_id
          JOIN chunks c ON c.source_id=s.id WHERE s.status='indexed' AND {visible} ORDER BY c.id",
     ))?;
     Ok(s.query_map([], |r| {
@@ -1138,15 +1151,19 @@ fn live(c: &rusqlite::Connection) -> Result<Vec<Memory>> {
             date: r.get(3)?,
             text: r.get(4)?,
             handoff: r.get(5)?,
+            saved_at: r.get(6)?,
         })
     })?
     .collect::<rusqlite::Result<_>>()?)
 }
 
-/// Exact duplicates within a project scope and kind (the newest stays), superseded/expired handoffs (3d), and project session notes older than 14 days.
-fn deterministic(live: &[Memory]) -> Vec<(i64, String, &'static str)> {
-    let handoff_cutoff = (today() - time::Duration::days(HANDOFF_TTL_DAYS)).to_string();
-    let session_cutoff = (today() - time::Duration::days(SESSION_TTL_DAYS)).to_string();
+/// Exact duplicates within a project scope and kind (the newest stays), superseded/expired handoffs, and project session
+/// notes past their lifetime (`memory.handoff_ttl_hours`, `memory.session_ttl_days`: the same rule as the health check).
+fn deterministic(
+    live: &[Memory],
+    ttl: &footnote_core::config::MemoryTtl,
+    now: i64,
+) -> Vec<(i64, String, &'static str)> {
     let words = |t: &str| {
         t.split(|c: char| !c.is_alphanumeric())
             .filter(|w| !w.is_empty())
@@ -1183,19 +1200,26 @@ fn deterministic(live: &[Memory]) -> Vec<(i64, String, &'static str)> {
                         "superseded by a newer handoff in this scope".to_string(),
                         "rule",
                     ))
-                } else if m.date < handoff_cutoff {
+                } else if footnote_memory::handoff_expired(
+                    &m.date,
+                    m.saved_at,
+                    ttl.handoff_hours,
+                    now,
+                ) {
                     Some((
                         m.id,
-                        format!("handoff note older than {HANDOFF_TTL_DAYS} days"),
+                        format!("handoff note older than {} hours", ttl.handoff_hours),
                         "rule",
                     ))
                 } else {
                     None
                 }
-            } else if m.kind == "session" && m.date < session_cutoff {
+            } else if m.kind == "session"
+                && footnote_memory::session_expired(&m.date, ttl.session_days, now)
+            {
                 Some((
                     m.id,
-                    format!("session note older than {SESSION_TTL_DAYS} days"),
+                    format!("session note older than {} days", ttl.session_days),
                     "rule",
                 ))
             } else {
@@ -1552,6 +1576,15 @@ mod tests {
         assert!(parse_merge_reply("} {", &HashMap::new()).is_err());
     }
 
+    const TTL: footnote_core::config::MemoryTtl = footnote_core::config::MemoryTtl {
+        handoff_hours: 48,
+        session_days: 14,
+    };
+
+    fn now_secs() -> i64 {
+        footnote_memory::now_secs()
+    }
+
     fn mem(id: i64, kind: &str, scope: &str, date: &str, text: &str) -> Memory {
         Memory {
             id,
@@ -1560,6 +1593,7 @@ mod tests {
             date: date.into(),
             text: text.into(),
             handoff: false,
+            saved_at: None,
         }
     }
 
@@ -1571,6 +1605,7 @@ mod tests {
             date: date.into(),
             text: text.into(),
             handoff: true,
+            saved_at: None,
         }
     }
 
@@ -1597,7 +1632,10 @@ mod tests {
             mem(6, "fact", "global", &recent, "x"),
             mem(7, "fact", "global", &recent, "X"),
         ];
-        let ids: Vec<i64> = deterministic(&live).iter().map(|r| r.0).collect();
+        let ids: Vec<i64> = deterministic(&live, &TTL, now_secs())
+            .iter()
+            .map(|r| r.0)
+            .collect();
         assert_eq!(ids, [1, 4]);
     }
 
@@ -2344,7 +2382,7 @@ mod tests {
     }
 
     #[test]
-    fn deterministic_retires_3d_handoffs_14d_sessions_and_supersedes_old_scope_handoffs() {
+    fn deterministic_retires_48h_handoffs_14d_sessions_and_supersedes_old_scope_handoffs() {
         let now = today();
         let d2 = (now - time::Duration::days(2)).to_string();
         let d4 = (now - time::Duration::days(4)).to_string();
@@ -2360,7 +2398,7 @@ mod tests {
             mem(6, "session", "alpha", &d15, "Session 15d old (>14d)."),
             handoff_mem(7, "global", &d15, "Global handoff never retired by rule."),
         ];
-        let retired: HashMap<i64, String> = deterministic(&live_items)
+        let retired: HashMap<i64, String> = deterministic(&live_items, &TTL, now_secs())
             .into_iter()
             .map(|(id, why, _)| (id, why))
             .collect();
@@ -2372,10 +2410,13 @@ mod tests {
             !retired.contains_key(&2),
             "newest active alpha handoff: {retired:?}"
         );
-        assert!(retired.contains_key(&3), "4d > 3d handoff TTL: {retired:?}");
+        assert!(
+            retired.contains_key(&3),
+            "4d > 48 h handoff TTL: {retired:?}"
+        );
         assert!(
             !retired.contains_key(&4),
-            "2d <= 3d active gamma handoff: {retired:?}"
+            "2d <= 48 h active gamma handoff: {retired:?}"
         );
         assert!(
             !retired.contains_key(&5),

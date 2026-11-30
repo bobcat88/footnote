@@ -346,7 +346,24 @@ const corporaDirOpt = {
   gain: "Store locally indexed folder corpora in a chosen directory (empty uses <state>/corpora/)",
   cost: "Must be an absolute directory path without .. or symlinks/reparse points; company policy can lock this folder",
 };
+// Memory health (#312): the two lifetimes as `footnote options` sends them, and the last check as `memory health --last`.
+const handoffTtlOpt = {
+  key: "memory.handoff_ttl_hours", default: 48, value: 48, range: [1, 8760], locked: false, reason: null, source: "default",
+  gain: "Shorter: a handoff leaves recall sooner, so a new session is not steered by old work. Counted from the moment it was saved",
+  cost: "Shorter: a handoff nobody picked up within this many hours is no longer offered; it stays as history and `footnote memory-restore` brings it back",
+};
+const sessionTtlOpt = {
+  key: "memory.session_ttl_days", default: 14, value: 14, range: [1, 365], locked: false, reason: null, source: "default",
+  gain: "Shorter: session notes leave recall sooner, so current memories are not crowded out",
+  cost: "Shorter: older session notes are retired; they stay as history and `footnote memory-restore` brings them back",
+};
+const healthLast = (over = {}) => ({
+  last: { ran_at: Math.floor(Date.now() / 1000) - 3 * 3600, trigger: "daemon", handoffs: 1, sessions: 4, handoff_ttl_hours: 48, session_ttl_days: 14, error: null, ...over },
+  handoff_ttl_hours: 48, session_ttl_days: 14,
+});
+const healthRun = { dry_run: false, handoff_ttl_hours: 48, session_ttl_days: 14, handoffs: 2, sessions: 3, retired: [], _delayMs: 900 };
 const options = (o = {}, gpu = {}, lean = {}, sk = {}, cr = {}, cd = {}) => ({ options: [{ key: "memory.enabled", value: true }, { ...skillsOpt, ...sk }, { ...rewrite, ...o },
+  handoffTtlOpt, sessionTtlOpt,
   { key: "memory.resident", value: true, locked: false }, { key: "memory.idle_seconds", value: 1800, locked: false },
   { key: "library.embed_paused", value: false, locked: false }, { key: "library.embed_effort", value: "medium", locked: false, choices: ["low", "medium", "high"] }, { key: "library.auto_docs", value: true, locked: false }, { ...crawlerOpt, ...cr }, { ...corporaDirOpt, ...cd },
   { key: "library.embed_gpu", default: false, value: false, locked: false, reason: null, source: "default", ...gpu },
@@ -494,7 +511,7 @@ const docsList = { docs: [
 
 export const fixtures = {
   ok: { status, projects, activity, "models list": models, "models import": { imported: true, name: "embeddinggemma-300m-q8_0", note: "`footnote models use embeddinggemma-300m-q8_0` makes Footnote Memory use it; its vectors are computed at the next session start. It uses the embeddinggemma family's query and passage prefixes. Its licence is unknown: check the model card before use at work." }, "code-map": codeMap, "code-map --root D:/work/atlas-api --block src": codeMapSrc, "code-map --root D:/work/atlas-api --depth 0": codeIo, "code-map --root D:/work/ledger-sync --depth 0": { ...codeIo, root: "D:/work/ledger-sync" }, "code-impact": codeImpact, code, usage, "config set": {},
-    options: options(), "agent-ask": { queued: true, agent: "claude", session: "3f2a1b9c-77aa-4e0b-9d51-0c2e6a1f8b47", delivery: "next-turn" }, "agent-commit": { agent: "claude", before: 4, uncommitted: 0, unpushed: 0, said: "Committed 2 commits (feat: sync retries; docs: README). Pushed main to origin. Left nothing." }, "projects add": { added: true, name: "shop-api", path: "D:/work/shop-api" }, "projects ignore": { ignored: true }, "projects unignore": { ignored: false }, "install --memory": { installed: true },
+    options: options(), "memory health --last": healthLast(), "memory health": healthRun, "agent-ask": { queued: true, agent: "claude", session: "3f2a1b9c-77aa-4e0b-9d51-0c2e6a1f8b47", delivery: "next-turn" }, "agent-commit": { agent: "claude", before: 4, uncommitted: 0, unpushed: 0, said: "Committed 2 commits (feat: sync retries; docs: README). Pushed main to origin. Left nothing." }, "projects add": { added: true, name: "shop-api", path: "D:/work/shop-api" }, "projects ignore": { ignored: true }, "projects unignore": { ignored: false }, "install --memory": { installed: true },
     "update --check": { installed: "0.1.0-alpha.3", latest: "0.1.0-alpha.4", newer: true, installer: "Footnote-Setup-0.1.0-alpha.4-x64.exe",
       published_at: new Date(Date.now() - 51 * 60000).toISOString(),
       notes: "## Release Notes\n\nSecond alpha. The headline is a Windows installer that brings the desktop launcher, in the tray. Expect rough edges and\nbreaking changes between versions.\n\n### New\n\n- **Windows installer** (`Footnote-Setup-0.1.0-alpha.3-x64.exe`, #125): the engine and the desktop launcher in one step, for\n  your user, with no administrator rights.\n  - **Always added:** a Start menu shortcut.\n  - **On by default:** Footnote starts in the tray (notification area) when you sign in, and goes on PATH. Both can be\n    unchecked.\n  - **Off by default:** a desktop shortcut, and connecting the coding agents found now (`footnote install`).\n  - It carries the Visual C++ runtime the engine needs, so it runs on a fresh Windows.\n  - **Upgrades:** safe while your agents use Footnote. The old binary is set aside, and their MCP servers keep running.\n  - **Uninstall:** takes Footnote out of your agents first, and keeps your data.\n- **Launcher:**\n  - It starts in the tray without opening a window, and runs once: opening it again shows the window that is already open.\n  - A new **Skills** screen: the skill-rewrite switch with its cost, and your review of pending skill changes (#461).\n- **Agent skill layer, opt-in** (#453, #455, #458, #459, #460):\n  - Agents can propose edits to the skills they use, through `footnote_skill_edit`. Each edit passes check gates, and you\n    review it.\n  - An edit that does worse in trials is rolled back.\n  - Skills that are never read stop being suggested.\n  - Off until you turn on `memory.skill_rewrite`.\n- **Curated skills:** 23 agent skills rewritten, each with a check script (#439).\n- **Library:** search hits carry the crawled page's URL (#438). A refresh re-indexes a page whose words were only reordered\n  (#431).\n- **Memory:** a project's handoffs retire once delivered (#436).\n- **Code:** a Rust project in a subfolder (a Tauri app's `src-tauri`, `backend/`) now gets its compiler indexer (#428).\n\n### Before you install\n\n- **Nothing is code-signed.** Windows SmartScreen asks once: **More info**, then **Run anyway**. Check the file against its\n  `.sha256` first.\n- **Windows 11 hides new tray icons.** It puts them behind the `^` arrow next to the clock. To keep Footnote visible:\n  Settings > Personalization > Taskbar > Other system tray icons > Footnote.\n- **Linux needs glibc 2.38 or newer** (Ubuntu 24.04, Debian 13, Fedora 39 or later). The launcher is Windows-only for now.\n- Encrypted memory (`--features encryption`) is experimental and not in these binaries.\n\n### Install\n\n- **Windows, with the launcher:** download `Footnote-Setup-0.1.0-alpha.3-x64.exe` below and run it.\n- **Windows, command line only:**\n  `powershell -ExecutionPolicy Bypass -c \"irm https://gitlab.com/johanproust/footnote/-/releases/v0.1.0-alpha.3/downloads/footnote-installer.ps1 | iex\"`\n- **Linux x64:**\n  `curl --proto '=https' --tlsv1.2 -LsSf https://gitlab.com/johanproust/footnote/-/releases/v0.1.0-alpha.3/downloads/footnote-installer.sh | sh`\n\nThen follow [HOW-TO.md](https:/" },
@@ -630,6 +647,9 @@ export const fixtures = {
     "config set": { error: "could not save memory.json (permission denied)" },
   },
   empty: {
+    "memory health --last": { last: null, handoff_ttl_hours: 48, session_ttl_days: 14 },
+    "memory health": { ...healthRun, handoffs: 0, sessions: 0 },
+    "memory-list": { total: 0, scopes: [], memories: [] },
     status: {
       ...status,
       embedding_device: {
@@ -657,6 +677,13 @@ export const fixtures = {
       { product: "library", state: "empty", results: [] },
       { product: "code", state: "empty", results: [] }] },
   },
+};
+
+// A failed health check (#312): the last record is an error, and "Run now" fails the same way.
+fixtures.health_error = {
+  ...fixtures.ok,
+  "memory health --last": healthLast({ handoffs: undefined, sessions: undefined, error: "open the memory database C:/Users/maya/AppData/Local/footnote/memory.db: database is locked" }),
+  "memory health": { error: "open the memory database C:/Users/maya/AppData/Local/footnote/memory.db: database is locked", _delayMs: 900 },
 };
 
 // Slow Approve/Reject mock state (#59) so in-flight busy indicators and disabled controls can be inspected and captured.

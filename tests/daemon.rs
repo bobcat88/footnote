@@ -654,3 +654,59 @@ fn a_switched_off_product_leaves_the_agents_tools() {
         serde_json::from_slice(&footnote().arg("status").output().unwrap().stdout).unwrap();
     assert_eq!(status["products"]["library"]["enabled"], false, "{status}");
 }
+
+/// The daemon runs the memory health check when it starts (#312): an expired handoff leaves recall although nothing was
+/// saved, and the run is recorded for the launcher.
+#[test]
+fn the_daemon_retires_expired_handoffs_when_it_starts() {
+    use std::process::{Command as Std, Stdio};
+    let t = tmp();
+    let state = t.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let db = state.join("memory.db");
+    let day = (time::OffsetDateTime::now_utc().date() - time::Duration::days(1)).to_string();
+    let memory = serde_json::json!([{"text": "Handoff: finish the exporter.", "kind": "session",
+                                     "scope": "alpha", "observed_at": day, "tags": ["handoff"]}]);
+    bin()
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .arg("--db")
+        .arg(&db)
+        .arg("remember")
+        .write_stdin(memory.to_string())
+        .assert()
+        .success();
+    // Saved 60 hours ago.
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute("UPDATE memory_saved_at SET saved_at=saved_at-60*3600", [])
+        .unwrap();
+    let mut daemon = Std::new(assert_cmd::cargo::cargo_bin!("footnote"))
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .arg("--db")
+        .arg(&db)
+        .args(["serve", "--mcp", "--daemon", "--no-audit"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let recorded = state.join("memory-health.json");
+    let by = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !recorded.exists() && std::time::Instant::now() < by {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    daemon.kill().unwrap();
+    let _ = daemon.wait();
+    let last: Value = serde_json::from_slice(&std::fs::read(&recorded).unwrap()).unwrap();
+    assert_eq!(last["handoffs"], 1, "{last}");
+    assert_eq!(last["trigger"], "daemon");
+    let live: i64 = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM sources WHERE status='indexed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(live, 0, "the expired handoff is out of recall");
+}

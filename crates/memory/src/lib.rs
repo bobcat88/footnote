@@ -31,8 +31,6 @@ use std::path::PathBuf;
 const KINDS: [&str; 4] = ["preference", "fact", "fix", "session"];
 const MAX_TEXT: usize = 2000; // one chunk
 const RECALL_SNIPPET_LIMIT: usize = 500;
-const HANDOFF_TTL_DAYS: i64 = 3;
-const SESSION_TTL_DAYS: i64 = 14;
 const MAX_BATCH: usize = 50;
 pub const MAX_TAGS: usize = 10;
 /// Mean dense cosine similarity threshold for save-time `possible_supersedes` hints (#82).
@@ -133,6 +131,7 @@ const MAX_ANCHORS: usize = 20;
 const MAX_AUTO_ANCHORS: usize = 16;
 
 mod anchored;
+mod health;
 mod merge;
 mod metadata;
 mod pack;
@@ -145,6 +144,7 @@ mod text_extract;
 mod write;
 
 pub use anchored::*;
+pub use health::*;
 pub use merge::*;
 pub use metadata::*;
 pub use pack::*;

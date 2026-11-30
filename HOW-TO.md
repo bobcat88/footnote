@@ -172,7 +172,15 @@ footnote skills drop css-transitions --project my-app        # back to the curat
 footnote skills list            # agent skills too, with `behind` when the curated skill changed since the copy
 ```
 
-**Memory cleaning.** Every 7 days, the next session start uses Claude Code with Haiku, when selected, to review stale project memories: finished work, decisions a later memory replaces, repeats. With Codex selected, cleaning uses only local rules. Those rules retire exact duplicates and session notes older than 30 days. A model review costs about 40k input tokens on your subscription, and never sends conversations or global memories. A failed run (no tokens left, CLI missing) is retried the next day, up to 7 times. `footnote status` shows the next run and any warning.
+**Memory health.** Handoffs and session notes leave recall on their own once past their lifetime: `memory.handoff_ttl_hours` (48, counted from the save time) and `memory.session_ttl_days` (14). The daemon checks when it starts and once a day; the Launcher's Memory screen shows the last check and has a **Run now** button. Retired memories stay as history; global and personal memories are never retired.
+
+```bash
+footnote memory health --dry-run             # what it would retire; changes nothing
+footnote memory health                       # retire now (add --handoff-ttl <hours> to override for one run)
+footnote config set memory.handoff_ttl_hours 72
+```
+
+**Memory cleaning.** Every 7 days, the next session start uses Claude Code with Haiku, when selected, to review stale project memories: finished work, decisions a later memory replaces, repeats. With Codex selected, cleaning uses only local rules. Those rules retire exact duplicates, handoffs older than `memory.handoff_ttl_hours` (48) and session notes older than `memory.session_ttl_days` (14). A model review costs about 40k input tokens on your subscription, and never sends conversations or global memories. A failed run (no tokens left, CLI missing) is retried the next day, up to 7 times. `footnote status` shows the next run and any warning.
 
 ```bash
 footnote memory-clean --dry-run              # what it would retire, and why

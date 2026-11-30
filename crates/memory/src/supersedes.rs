@@ -204,7 +204,7 @@ pub(crate) fn attach_possible_supersedes(
     Ok(())
 }
 
-fn format_days(days: i64) -> String {
+pub(crate) fn format_days(days: i64) -> String {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -216,10 +216,6 @@ fn format_days(days: i64) -> String {
     let m = mp + if mp < 10 { 3 } else { -9 };
     let y = y + i64::from(m <= 2);
     format!("{y:04}-{m:02}-{d:02}")
-}
-
-pub(crate) fn shift_date(observed_at: &str, delta_days: i64) -> Option<String> {
-    parse_days(observed_at).map(|d| format_days(d + delta_days))
 }
 
 pub(crate) fn current_utc_date() -> String {

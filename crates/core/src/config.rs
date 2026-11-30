@@ -9,6 +9,45 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+/// Default handoff lifetime in hours (`memory.handoff_ttl_hours`).
+pub const DEFAULT_HANDOFF_TTL_HOURS: u64 = 48;
+/// Default lifetime of a session note in days (`memory.session_ttl_days`).
+pub const DEFAULT_SESSION_TTL_DAYS: u64 = 14;
+
+/// How long handoffs and session notes stay in recall (#312). The one definition shared by the memory crate, the health
+/// check and `memory-clean`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryTtl {
+    pub handoff_hours: u64,
+    pub session_days: u64,
+}
+
+impl Default for MemoryTtl {
+    fn default() -> Self {
+        Self {
+            handoff_hours: DEFAULT_HANDOFF_TTL_HOURS,
+            session_days: DEFAULT_SESSION_TTL_DAYS,
+        }
+    }
+}
+
+/// The configured lifetimes (company policy over user settings over defaults); unreadable or out-of-range values fall back
+/// to the defaults, so a damaged settings file never makes recall retire everything.
+#[must_use]
+pub fn memory_ttl(state: &Path) -> MemoryTtl {
+    let settings = product_settings(state, "memory").unwrap_or(Value::Null);
+    let pick = |name: &str, lo: u64, hi: u64, default: u64| {
+        settings[name]
+            .as_u64()
+            .filter(|n| (lo..=hi).contains(n))
+            .unwrap_or(default)
+    };
+    MemoryTtl {
+        handoff_hours: pick("handoff_ttl_hours", 1, 8_760, DEFAULT_HANDOFF_TTL_HOURS),
+        session_days: pick("session_ttl_days", 1, 365, DEFAULT_SESSION_TTL_DAYS),
+    }
+}
+
 #[non_exhaustive]
 pub struct OptionSpec {
     pub key: &'static str,
@@ -167,6 +206,22 @@ pub fn catalogue() -> Vec<OptionSpec> {
             choices: None,
             gain: "The scheduled cleaning also merges near-duplicate project memories of one scope into one memory that keeps their tags and code anchors, so recall and the session-start pack stop repeating a fact; `footnote memory-restore` undoes a merge whole",
             cost: "One more tool-free model call per run on the same agent (Claude Code with Haiku), sending only clusters of near-duplicate project memories, each in full; never global or personal memories. `footnote memory-clean --merge --dry-run` lists the proposals first",
+        },
+        OptionSpec {
+            key: "memory.handoff_ttl_hours",
+            default: json!(DEFAULT_HANDOFF_TTL_HOURS),
+            range: Some((1, 8_760)),
+            choices: None,
+            gain: "Shorter: a handoff leaves recall sooner, so a new session is not steered by old work. Counted from the moment it was saved",
+            cost: "Shorter: a handoff nobody picked up within this many hours is no longer offered; it stays as history and `footnote memory-restore` brings it back",
+        },
+        OptionSpec {
+            key: "memory.session_ttl_days",
+            default: json!(DEFAULT_SESSION_TTL_DAYS),
+            range: Some((1, 365)),
+            choices: None,
+            gain: "Shorter: session notes (what happened in one session) leave recall sooner, so current memories are not crowded out",
+            cost: "Shorter: older session notes are retired; they stay as history and `footnote memory-restore` brings them back",
         },
         OptionSpec {
             key: "memory.idle_seconds",
@@ -676,7 +731,29 @@ pub fn get(state: &Path, key: Option<&str>) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{get, set};
+    use super::{MemoryTtl, get, memory_ttl, set};
+
+    #[test]
+    fn memory_lifetimes_default_come_from_settings_and_ignore_bad_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        assert_eq!(memory_ttl(state), MemoryTtl::default());
+        assert_eq!(MemoryTtl::default().handoff_hours, 48);
+        assert_eq!(MemoryTtl::default().session_days, 14);
+        set(state, "memory.handoff_ttl_hours", "72").unwrap();
+        set(state, "memory.session_ttl_days", "30").unwrap();
+        let ttl = memory_ttl(state);
+        assert_eq!((ttl.handoff_hours, ttl.session_days), (72, 30));
+        assert!(set(state, "memory.handoff_ttl_hours", "0").is_err());
+        assert!(set(state, "memory.session_ttl_days", "366").is_err());
+        // A hand-edited file with an out-of-range value falls back to the default, never to "retire everything".
+        std::fs::write(
+            state.join("memory.json"),
+            r#"{"handoff_ttl_hours": 0, "session_ttl_days": "x"}"#,
+        )
+        .unwrap();
+        assert_eq!(memory_ttl(state), MemoryTtl::default());
+    }
 
     #[test]
     fn quick_palette_hotkey_defaults_false_and_toggles_cleanly() {

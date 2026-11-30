@@ -36,6 +36,8 @@ mod home;
 mod hook;
 mod install;
 mod mcp;
+#[cfg(feature = "memory")]
+mod memory_health;
 #[cfg(feature = "library")]
 mod miss;
 mod models;
