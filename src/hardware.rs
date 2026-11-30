@@ -118,9 +118,12 @@ pub fn vulkan_loader_present() -> bool {
             .join("System32")
             .join("vulkan-1.dll")
             .is_file();
-        let on_path = std::env::var_os("PATH")
-            .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("vulkan-1.dll").is_file()));
-        beside || sys || on_path
+        // Last and lazy: the PATH scan (30-60 stats) only runs when the first two places miss.
+        beside
+            || sys
+            || std::env::var_os("PATH").is_some_and(|p| {
+                std::env::split_paths(&p).any(|d| d.join("vulkan-1.dll").is_file())
+            })
     }
     #[cfg(target_os = "linux")]
     {

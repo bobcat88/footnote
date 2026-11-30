@@ -55,14 +55,17 @@ fn test_command(root: &Path) -> Option<&'static str> {
     let has = |f: &str| root.join(f).is_file();
     let mentions =
         |f: &str, w: &str| std::fs::read_to_string(root.join(f)).is_ok_and(|t| t.contains(w));
-    let py_tests = std::fs::read_dir(root.join("tests"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|e| {
-            let n = e.file_name().to_string_lossy().to_string();
-            n.starts_with("test_") && n.ends_with(".py")
-        });
+    // Only the Python branch reads it, so the folder is scanned only when the earlier markers miss.
+    let py_tests = || {
+        std::fs::read_dir(root.join("tests"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                let n = e.file_name().to_string_lossy().to_string();
+                n.starts_with("test_") && n.ends_with(".py")
+            })
+    };
     if has("Cargo.toml") {
         Some("cargo test")
     } else if mentions("package.json", "\"test\"") {
@@ -72,7 +75,7 @@ fn test_command(root: &Path) -> Option<&'static str> {
     } else if has("pytest.ini")
         || has("tox.ini")
         || mentions("pyproject.toml", "pytest")
-        || py_tests
+        || py_tests()
     {
         Some("pytest")
     } else if std::fs::read_to_string(root.join("Makefile"))
@@ -104,11 +107,22 @@ fn cached(libs: &[String]) -> (usize, usize) {
                 .map(|e| &e.2)
                 .collect::<Vec<_>>()
         };
-        let have = libs.iter().filter(|l| !mine(l).is_empty()).count();
-        let ready = libs
-            .iter()
-            .filter(|l| mine(l).iter().any(|db| crate::docs::is_ready(&state, db)))
-            .count();
+        // One match per library, and one readiness check per docs db even when several libraries share it.
+        let mut checked: std::collections::HashMap<&_, bool> = std::collections::HashMap::new();
+        let (mut have, mut ready) = (0, 0);
+        for l in libs {
+            let dbs = mine(l);
+            if dbs.is_empty() {
+                continue;
+            }
+            have += 1;
+            let any = dbs.into_iter().any(|db| {
+                *checked
+                    .entry(db)
+                    .or_insert_with(|| crate::docs::is_ready(&state, db))
+            });
+            ready += usize::from(any);
+        }
         return (have, ready);
     }
     let _ = libs;
