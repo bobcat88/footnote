@@ -1052,7 +1052,9 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 name = "footnote-launcher"
 version = "0.14.0"
 dependencies = [
+ "getrandom 0.3.4",
  "serde_json",
+ "sha2 0.10.9",
  "tauri",
  "tauri-build",
  "tauri-plugin-single-instance",
