@@ -266,7 +266,7 @@ The 16 November decision (section 9, a precise pass for JavaScript, TypeScript, 
 upgrade layer rather than the floor.
 
 **Base layer built (17 November 2026).** `crates/code/src/ts.rs`: tree-sitter 0.27.1 with the official grammars for Rust,
-TypeScript/TSX, JavaScript, Python, Java and Go, using each grammar's own tags query for definitions and calls plus small import
+TypeScript/TSX, JavaScript, Python, Java and Go (C followed on 30 November 2026, below), using each grammar's own tags query for definitions and calls plus small import
 queries. It reads the files git does not ignore. A call links to a same-file definition, through the file's imports (project
 module, or an outside package counted for the map), through `Type::f`, or to a name defined once in the project. It never links a
 method on a value of unknown type, a name the caller binds itself, or a Rust macro. `code-index` uses it whenever the precise
@@ -744,3 +744,29 @@ Measured on Windows 11, release build, warm cache:
 | One-file sync, compiler graph | 0.39–0.44 s | n/a |
 | Freshness check (no change) | 2.6 ms | 8.9 ms |
 | `footnote code` end to end, unchanged project | | 12.7 → 13.2 ms median (+3.6%) |
+
+### C (#297, 30 November 2026)
+
+`tree-sitter-c` 0.24.2 (exact pin, MIT, grammar about 0.66 MB; the release binary grew by 0.63 MiB). `.c` and `.h` files are read;
+a `.h` file in a folder that also holds C++ sources is left alone (C++ has no grammar yet). The grammar's tags query tags
+prototypes and has no calls, so `crates/code/src/ts/c.rs` walks the tree instead:
+
+- **Definitions:** every `function_definition`, also with a macro in the head (`int ZEXPORT f(..)`), a name in parentheses
+  (`LUA_API int (lua_gettop) (..)`) or a body the grammar left as an ERROR (the function then runs to the brace that closes it,
+  and `if`, `else` and the like are never names); function-like macros (a definition of last resort: a function of the same
+  name wins); struct members that hold a function pointer, written `int (*read)(..)` or typed by a typedef of a function pointer
+  (known only once every file has been read); structs, unions, enums and typedefs.
+- **Calls:** `f(..)` and `a->f(..)`. A name the function declares itself (parameter, local, function pointer variable) is not a
+  call to a project function. A prototype is a reference from its file to the function it declares, as a compiler's index
+  records it.
+- **Links:** a bare call goes to the definition in its own file (two of one name there are `#if` variants: no link), else the one
+  in a header the file includes (an include names the file beside the includer, else the files whose path ends with it), else the
+  one external (non-`static`) definition in the project, narrowed by argument count. `a->f(..)` goes to the function pointer member
+  `f` when the project has one member of that name; with several, no link. A function-like macro is linked only when no function
+  has the name and its header is included.
+
+Measured against `scip-clang` keys of the lab (strict precision / recall, lab receipt `CODE-C-RECEIPT-2026-11-30`): `lua` 0.97 /
+0.98 and `zlib` 0.89 / 0.89 (the two projects the parser was tuned on), `curl` 8.23.0 0.97 / 0.84 (held out, graded once). Prototypes
+as references from the header were worth +0.07 recall on `lua` and +0.23 on `zlib`; reading functions inside an ERROR was worth
++0.05 recall on `zlib` (nothing on `lua`) and cost 0.06 precision there, because the key's own parser cannot see those functions and gives their calls to
+the file. Tried and dropped: calls spelled in a `#define` body (+0 recall, -0.02 precision on `lua`).

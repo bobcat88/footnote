@@ -24,6 +24,9 @@ tree-sitter-javascript = "=0.25.0"
 tree-sitter-python = "=0.25.0"
 tree-sitter-java = "=0.23.5"
 tree-sitter-go = "=0.25.0"
+# Reviewed 30 Nov 2026 (#297): official tree-sitter org crate, MIT; src/parser.c is byte-identical to the upstream commit named in
+# its .cargo_vcs_info.json (b780e47f, SHA-256 f2883ff9b21f4a5b), its build.rs only compiles that file with `cc`, no network.
+tree-sitter-c = "=0.24.2"
 ignore.workspace = true
 
 [dev-dependencies]
