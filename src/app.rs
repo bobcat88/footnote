@@ -32,8 +32,14 @@ pub(crate) fn startup_memory_pack(
     limit: usize,
     mode: crate::memory::PackMode,
 ) -> Result<(Value, Option<i64>)> {
-    let today = time::OffsetDateTime::now_utc().date();
-    let since = today - time::Duration::days(3);
+    // The pack's date window is the handoff lifetime (`memory.handoff_ttl_hours`, #312), not a third copy of "3 days".
+    let ttl = crate::state::state_dir()
+        .map(|state| footnote_core::config::memory_ttl(&state))
+        .unwrap_or_default();
+    let now = time::OffsetDateTime::now_utc();
+    let today = now.date();
+    let hours = i64::try_from(ttl.handoff_hours).unwrap_or(i64::MAX / 3600);
+    let since = (now - time::Duration::hours(hours)).date();
     crate::memory::startup_pack(
         c,
         project,
@@ -93,10 +99,10 @@ const DEFAULT_MAX_FILES: usize = 250_000;
 #[cfg(feature = "library")]
 const DEFAULT_MAX_MIB: u64 = 4096;
 #[cfg(all(feature = "encryption", windows))]
-const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, jobs, personal\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory-tag, memory-rescope, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-sync, code-map, code-io, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep\n  Lean & Usage:         run, output, gain, usage\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
+const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, jobs, personal\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory (health), memory-tag, memory-rescope, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-sync, code-map, code-io, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep\n  Lean & Usage:         run, output, gain, usage\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
 
 #[cfg(not(all(feature = "encryption", windows)))]
-const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, jobs\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory-tag, memory-rescope, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-sync, code-map, code-io, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep\n  Lean & Usage:         run, output, gain, usage\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
+const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, jobs\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory (health), memory-tag, memory-rescope, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-sync, code-map, code-io, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep\n  Lean & Usage:         run, output, gain, usage\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
 
 #[derive(Parser)]
 #[command(
@@ -558,6 +564,15 @@ enum Action {
         /// The project's name, as `footnote projects` lists it.
         project: String,
     },
+    /// Memory upkeep (health).
+    ///
+    /// `health` retires handoffs and session notes past their lifetime (`memory.handoff_ttl_hours`, `memory.session_ttl_days`).
+    #[cfg(feature = "memory")]
+    #[command(display_order = 58)]
+    Memory {
+        #[command(subcommand)]
+        action: MemoryAction,
+    },
     /// Show day-by-day memory saves, recalls, and top-used memories.
     #[cfg(feature = "memory")]
     #[command(display_order = 61)]
@@ -995,6 +1010,27 @@ enum ModelsAction {
         language: Option<String>,
     },
 }
+#[cfg(feature = "memory")]
+#[derive(Subcommand)]
+enum MemoryAction {
+    /// Retire handoffs and session notes past their lifetime; they stay as history (`memory-restore` brings one back).
+    ///
+    /// A handoff expires `memory.handoff_ttl_hours` (default 48) after it was saved; a session note after
+    /// `memory.session_ttl_days` (default 14). Only `session` memories are touched, and never global or personal ones.
+    /// The daemon runs this at start and once a day; this runs it now and prints what was retired.
+    Health {
+        /// Handoff lifetime in hours for this run, instead of `memory.handoff_ttl_hours`.
+        #[arg(long, value_name = "HOURS", value_parser = clap::value_parser!(u64).range(1..=8760))]
+        handoff_ttl: Option<u64>,
+        /// List what would be retired; change nothing and record no run.
+        #[arg(long)]
+        dry_run: bool,
+        /// Print the last recorded run (time and counts) and the lifetimes in force; run nothing.
+        #[arg(long, conflicts_with_all = ["handoff_ttl", "dry_run"])]
+        last: bool,
+    },
+}
+
 #[cfg(feature = "library")]
 #[derive(Subcommand)]
 enum DocsAction {
@@ -1357,6 +1393,7 @@ const WINDOW_READS: &[&[&str]] = &[
     &["docs", "list"],
     &["docs", "auto"],
     &["options"],
+    &["memory", "health", "--last"],
 ];
 
 /// Whether the window may ask for this read over the daemon.
@@ -1756,6 +1793,17 @@ fn execute(cli: Cli) -> Result<Value> {
         Action::Activity { days } => return crate::activity::activity(*days),
         #[cfg(feature = "memory")]
         Action::MemoryReview { limit } => return crate::review::review(usize::from(*limit)),
+        #[cfg(feature = "memory")]
+        Action::Memory {
+            action:
+                MemoryAction::Health {
+                    handoff_ttl,
+                    dry_run,
+                    last,
+                },
+        } => {
+            return crate::memory_health::run(cli.db.as_deref(), *handoff_ttl, *dry_run, *last);
+        }
         #[cfg(feature = "memory")]
         Action::MemoryClean {
             dry_run,
@@ -2432,7 +2480,10 @@ fn execute(cli: Cli) -> Result<Value> {
         Action::Serve { .. } => unreachable!("serve is dispatched before the database is opened"),
         Action::Mcp => unreachable!("mcp is dispatched before the database is opened"),
         #[cfg(feature = "memory")]
-        Action::Activity { .. } | Action::MemoryReview { .. } | Action::MemoryClean { .. } => {
+        Action::Activity { .. }
+        | Action::Memory { .. }
+        | Action::MemoryReview { .. }
+        | Action::MemoryClean { .. } => {
             unreachable!("dispatched before the database is opened")
         }
         Action::Usage { .. }
@@ -2942,6 +2993,8 @@ fn action_name(a: &Action) -> &'static str {
         Action::MemoryReview { .. } => "memory-review",
         #[cfg(feature = "memory")]
         Action::MemoryClean { .. } => "memory-clean",
+        #[cfg(feature = "memory")]
+        Action::Memory { .. } => "memory",
         #[cfg(feature = "memory")]
         Action::MemoryTag { .. } => "memory-tag",
         #[cfg(feature = "memory")]

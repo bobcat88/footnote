@@ -46,7 +46,7 @@ handoffs, and Grok and DeepSeek Harness should be assumed to run the periodic sa
 
 ## How recall works in a session
 
-1. **Session start.** The agent receives a small pack: the project's newest handoff (of the last 3 days), memories tagged
+1. **Session start.** The agent receives a small pack: the project's newest handoff (younger than `memory.handoff_ttl_hours`, 48 hours by default), memories tagged
    `project-context`, and preferences tagged `binding`. A handoff is delivered once, then retired.
 2. **Each prompt.** Footnote searches your memories for the prompt and adds the relevant ones before the model sees it
    (up to 4, `memory.recall_limit`). It never repeats a memory already shown in the session.
@@ -83,6 +83,35 @@ footnote memory-rescope --id 354 --to user
 - **Binding preferences.** In the compact start-up pack a preference needs the `binding` tag. Use
   `footnote memory-tag <id> --add binding` on one you want in every session.
 - **The Launcher** shows the same reviews in its Review Inbox: see [Launcher](Launcher.md).
+
+## Handoffs and session notes expire
+
+A handoff is meant to last until the next session picks it up, and a session note describes one day's work. Neither should
+crowd out current memories, so both expire on their own, whether or not a new memory is saved:
+
+| Setting | Default | Range | Counted from |
+|---|---|---|---|
+| `memory.handoff_ttl_hours` | 48 | 1 to 8760 | the moment the handoff was saved: 48 hours means 48 hours |
+| `memory.session_ttl_days` | 14 | 1 to 365 | the note's date (`observed_at`, a day) |
+
+A memory's date has no time of day. A handoff saved before Footnote recorded exact save times counts as saved at the end
+of its day (UTC), so it is never retired earlier than its lifetime, and at most a day later.
+
+The memory health check retires what is past its lifetime. It runs when Footnote's background service (the daemon)
+starts and once a day while it runs, and you can run it yourself. Retired memories stay as history, and
+`footnote memory-restore <id>` brings one back. Only `session` memories are checked, and never global or personal ones.
+
+```bash
+footnote memory health --dry-run             # what it would retire; changes nothing
+footnote memory health                       # retire now; prints what it retired
+footnote memory health --handoff-ttl 24      # this run only, with a 24-hour handoff lifetime
+footnote memory health --last                # the last recorded run, and the lifetimes in force
+footnote config set memory.handoff_ttl_hours 72
+footnote config set memory.session_ttl_days 30
+```
+
+In the Launcher, the Memory screen has a **Memory health** card: the last check and what it retired, **Run now**, and both
+lifetimes as number fields. `footnote memory-clean` uses the same two lifetimes.
 
 ## Keeping memory tidy
 

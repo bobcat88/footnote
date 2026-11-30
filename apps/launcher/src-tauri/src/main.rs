@@ -189,6 +189,15 @@ fn allowed(args: &[String]) -> bool {
         ["docs", "pause" | "resume"] => true,
         // Keep in memory (#555): how long the models stay loaded after the last recall, in whole seconds.
         ["config", "set", "memory.idle_seconds", s] => s.parse::<u32>().is_ok_and(|s| s > 0),
+        // Memory health (#312): how long handoffs (hours) and session notes (days) stay in recall; the engine checks the
+        // range again. The last run is a read; "Run now" runs the check with the configured lifetimes (no other flag).
+        ["config", "set", "memory.handoff_ttl_hours", n] => {
+            n.parse::<u32>().is_ok_and(|n| (1..=8760).contains(&n))
+        }
+        ["config", "set", "memory.session_ttl_days", n] => {
+            n.parse::<u32>().is_ok_and(|n| (1..=365).contains(&n))
+        }
+        ["memory", "health"] | ["memory", "health", "--last"] => true,
         // The options catalogue (what each option gains and costs) and the review queue: reads.
         ["options"] | ["memory-review"] | ["skills", "list"] | ["skills", "sync"] => true,
         // An agent's pending change to a skill's scripts: the user reads its diff (#472), then serves or refuses it (#457).
@@ -2672,6 +2681,26 @@ mod tests {
                 && ok("config set memory.lean_prose ultra")
                 && !ok("config set memory.lean_prose turbo")
                 && !ok("config set memory.lean_prose ")
+        );
+    }
+
+    /// #312: the Memory screen's health line and its lifetimes, and nothing around them.
+    #[test]
+    fn memory_health_commands_pass_and_nothing_else() {
+        assert!(ok("memory health") && ok("memory health --last"));
+        assert!(
+            !ok("memory health --dry-run") && !ok("memory health --handoff-ttl 1") && !ok("memory")
+        );
+        assert!(
+            ok("config set memory.handoff_ttl_hours 48")
+                && ok("config set memory.handoff_ttl_hours 8760")
+                && !ok("config set memory.handoff_ttl_hours 0")
+                && !ok("config set memory.handoff_ttl_hours 8761")
+                && !ok("config set memory.handoff_ttl_hours soon")
+                && ok("config set memory.session_ttl_days 14")
+                && ok("config set memory.session_ttl_days 365")
+                && !ok("config set memory.session_ttl_days 0")
+                && !ok("config set memory.session_ttl_days 366")
         );
     }
 

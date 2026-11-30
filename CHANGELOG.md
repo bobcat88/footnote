@@ -7,6 +7,10 @@ section is also its GitHub release notes.
 
 ## Unreleased
 
+### Added
+
+- Handoffs and session notes now expire on their own. `memory.handoff_ttl_hours` (48 by default, counted from the save time) and `memory.session_ttl_days` (14) are set once and used by the save path, `memory-clean` and the session-start pack. A memory health check retires what is past its lifetime when the daemon starts and once a day; `footnote memory health [--dry-run] [--handoff-ttl <hours>]` runs it now, and the Launcher's Memory screen shows the last check, a **Run now** button and both lifetimes (#312).
+
 ### Removed
 
 - Removed a retired agent host from the supported hosts list.

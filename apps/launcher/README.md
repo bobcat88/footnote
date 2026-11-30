@@ -5,6 +5,7 @@ The desktop window over the `footnote` engine (Tauri 2 + React). It holds no dat
 one Tauri command with an allowlist (`src-tauri/src/main.rs`). The allowlist permits only a few reversible writes:
 - a product's on/off switch;
 - the skill-rewriting switch (`memory.skill_rewrite`), whose cost the Skills screen shows before it is turned on;
+- the memory health card on the Memory screen (#312): `memory health --last` (a read), `memory health` (retire what is past its lifetime now) and the two lifetimes (`memory.handoff_ttl_hours`, `memory.session_ttl_days`), each a whole number inside the engine's range;
 - the GPU embedding toggle (`gpu enable` / `gpu disable` / `gpu restart`), which downloads and SHA-256-checks `ggml-vulkan.dll` from the matching release when a discrete GPU and Vulkan driver are present, or removes it;
 - `skills approve` or `skills reject` for an agent's pending skill change, after `skills diff` (a read) shows it line by line.
   Nothing in the window or the engine runs that change.

@@ -223,8 +223,20 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
     let started = *STARTED.get_or_init(Instant::now);
     let exe = std::env::current_exe().ok();
     let built = exe.as_deref().and_then(binary_stamp);
+    // The memory health check (#312) rides on this watcher: once at start, then looked at once an hour (it runs once a day).
+    #[cfg(feature = "memory")]
+    let health_state = crate::state::state_dir().ok();
     std::thread::spawn(move || {
+        #[cfg(feature = "memory")]
+        let mut next_health = Instant::now();
         loop {
+            #[cfg(feature = "memory")]
+            if let Some(state) = &health_state
+                && Instant::now() >= next_health
+            {
+                crate::memory_health::run_if_due(state);
+                next_health = Instant::now() + Duration::from_secs(3600);
+            }
             std::thread::sleep(
                 idle.map_or(Duration::from_secs(5), |i| Duration::from_secs(5).min(i)),
             );

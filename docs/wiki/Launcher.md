@@ -55,5 +55,5 @@ To stop the automatic checks, turn off **Check for updates automatically** in Op
 ## What the launcher can change
 
 It can only run a short list of engine commands. Besides reading, it can switch a product on or off, switch skill
-rewriting, switch the GPU add-on, and approve or reject an agent's pending skill change after showing you its diff. The
+rewriting, switch the GPU add-on, run the memory health check and change how long handoffs and session notes last (Memory screen), and approve or reject an agent's pending skill change after showing you its diff. The
 list is in [apps/launcher/README.md](../../apps/launcher/README.md).

@@ -536,6 +536,21 @@ code.cmd { font-family: var(--f-mono); font-size: var(--t-s); color: var(--text)
   .skills .setting-body { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 24px; }
 }
 
+/* Memory health card (#312): last check, Run now, and the two lifetimes. Same card as the Skills settings. */
+.mh { margin: 0 0 12px; }
+.mh .title h2 { display: inline-flex; align-items: center; gap: 8px; }
+.mh .mh-run { margin-left: auto; display: inline-flex; }
+.mh-last { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.mh-line { display: flex; align-items: center; gap: 6px; color: var(--text); overflow-wrap: anywhere; }
+.mh-line.is-error { color: var(--warn); }
+.mh-fields { display: flex; flex-wrap: wrap; gap: 12px 32px; }
+.mh-field { display: flex; flex-direction: column; gap: 4px; min-width: 200px; }
+.mh-label { color: var(--mute); font-size: var(--t-s); }
+.mh-input { display: inline-flex; align-items: center; gap: 8px; }
+.mh-input .input { flex: none; width: 88px; text-align: right; font-variant-numeric: tabular-nums; }
+.mh-input .input[aria-invalid="true"] { border-color: var(--warn); }
+.mh-unit { color: var(--mute); font-size: var(--t-s); }
+
 /* GPU embedding opt-in card in Library (#677): mirrors `.skills .setting` and aligns with the Library hero. */
 .gpu-setting { width: 100%; }
 .gpu-setting .title, .gpu-setting .confirm { max-width: 66ch; }

@@ -208,11 +208,12 @@ fn near_duplicate_existing(
     Ok(None)
 }
 
-/// Retire stale same-scope handoffs and expired session notes in `tx` relative to `today` (#222).
+/// Retire older same-scope handoffs a new one supersedes, and handoffs and session notes past `ttl` at `now` in `tx` (#222, #312).
 fn retire_stale_sessions_in_tx(
     tx: &Connection,
     scope: Option<&str>,
-    today: &str,
+    ttl: &MemoryTtl,
+    now: i64,
     supersede_handoff: Option<(i64, &str, &str)>,
 ) -> Result<Vec<i64>> {
     let mut retired = Vec::new();
@@ -232,51 +233,18 @@ fn retire_stale_sessions_in_tx(
             retired.push(sid);
         }
     }
-    if tagged && let Some(handoff_cutoff) = shift_date(today, -HANDOFF_TTL_DAYS) {
-        let scope_norm = scope.map(normalize_scope);
-        let mut stmt = tx.prepare(&format!(
-            "SELECT m.source_id FROM memories m JOIN sources s ON s.id=m.source_id
-             WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND (?1 IS NULL OR {MEMORY_SCOPE}=?1)
-               AND m.kind='session' AND m.observed_at<?2
-               AND s.id IN (SELECT source_id FROM memory_tags WHERE tag='handoff')"
-        ))?;
-        let ids: Vec<i64> = stmt
-            .query_map(params![scope_norm.as_deref(), handoff_cutoff], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        for sid in ids {
-            retire(tx, sid, "recalled")?;
-            retired.push(sid);
-        }
-    }
-    if let Some(session_cutoff) = shift_date(today, -SESSION_TTL_DAYS) {
-        let scope_norm = scope.map(normalize_scope);
-        let mut stmt = tx.prepare(&format!(
-            "SELECT m.source_id FROM memories m JOIN sources s ON s.id=m.source_id
-             WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND (?1 IS NULL OR {MEMORY_SCOPE}=?1)
-               AND m.kind='session' AND m.observed_at<?2"
-        ))?;
-        let ids: Vec<i64> = stmt
-            .query_map(params![scope_norm.as_deref(), session_cutoff], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        for sid in ids {
-            retire(tx, sid, "deleted")?;
-            retired.push(sid);
-        }
+    for e in expired_sessions(tx, scope, ttl, now)? {
+        retire(tx, e.source_id, retire_status(&e))?;
+        retired.push(e.source_id);
     }
     Ok(retired)
 }
 
-/// Retire expired `handoff` (>3d) and `session` (>14d) memories relative to `today` (#222).
-pub fn expire_stale_sessions(
-    c: &mut Connection,
-    scope: Option<&str>,
-    today: &str,
-) -> Result<usize> {
-    date(today)?;
-    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let retired = retire_stale_sessions_in_tx(&tx, scope, today, None)?;
-    tx.commit()?;
-    Ok(retired.len())
+/// The lifetimes that apply to `c`: the settings beside its file (the state folder), or the defaults for a database elsewhere.
+fn ttl_for(c: &Connection) -> MemoryTtl {
+    c.path()
+        .and_then(|p| std::path::Path::new(p).parent())
+        .map_or_else(MemoryTtl::default, footnote_core::config::memory_ttl)
 }
 
 /// Store a batch of memories. Each item: `text`, `kind`, `scope` (a project name, "user"/"global", or "personal"), `observed_at` (YYYY-MM-DD),
@@ -318,6 +286,9 @@ pub fn remember_in_project(
     tx.execute_batch(TAGS)?;
     tx.execute_batch(ANCHORS)?;
     tx.execute_batch(ORIGINS)?;
+    tx.execute_batch(SAVED_AT)?;
+    let ttl = ttl_for(&tx);
+    let saved_now = now_secs();
     let (mut stored, mut duplicates, mut routed, mut quarantined) = (Vec::new(), 0, 0, 0);
     let mut deduplicated: Vec<Value> = Vec::new();
     let mut personal_proposals = 0;
@@ -425,6 +396,10 @@ pub fn remember_in_project(
             "INSERT OR REPLACE INTO memory_origin VALUES(?1,?2)",
             params![id, origin],
         )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO memory_saved_at VALUES(?1,?2)",
+            params![id, saved_now],
+        )?;
         // The heading carries kind, scope and date: every hit shows them, and the model can tell an old fact from a new one.
         footnote_search::store::add_chunk(
             &tx,
@@ -468,8 +443,14 @@ pub fn remember_in_project(
         {
             let is_handoff = tags.contains(&"handoff");
             let supersede = is_handoff.then_some((id, scope.as_str(), observed));
+            // Relative to the memory's own date: a backdated save retires what was already stale on that day.
+            let at = if observed == current_utc_date().as_str() {
+                saved_now
+            } else {
+                recall::parse_days(observed).map_or(saved_now, |d| d * 86_400 + 86_399)
+            };
             let retired_sources =
-                retire_stale_sessions_in_tx(&tx, Some(&scope), observed, supersede)?;
+                retire_stale_sessions_in_tx(&tx, Some(&scope), &ttl, at, supersede)?;
             for rs in retired_sources {
                 if let Some(rc) = active_sources.remove(&rs) {
                     active_saved.retain(|(_, cid, _)| *cid != rc);

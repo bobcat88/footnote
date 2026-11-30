@@ -2284,3 +2284,200 @@ fn remember_deduplicates_normalized_and_inflection_near_duplicates_but_keeps_dis
         "{long_report}"
     );
 }
+
+fn status_by_chunk(c: &rusqlite::Connection, chunk: i64) -> String {
+    c.query_row(
+        "SELECT s.status FROM sources s JOIN chunks ch ON ch.source_id=s.id WHERE ch.id=?1",
+        [chunk],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// Save one session note and pretend it was saved `age_hours` ago (date and exact time both).
+fn aged_session(
+    c: &mut rusqlite::Connection,
+    scope: &str,
+    text: &str,
+    handoff: bool,
+    age_hours: i64,
+    now: i64,
+) -> i64 {
+    let saved = now - age_hours * 3600;
+    let day = super::supersedes::format_days(saved.div_euclid(86_400));
+    let tags = if handoff { vec!["handoff"] } else { vec![] };
+    let id = save_test(
+        c,
+        serde_json::json!([{"text": text, "kind": "session", "scope": scope, "observed_at": day, "tags": tags}]),
+    )[0];
+    c.execute(
+        "UPDATE memory_saved_at SET saved_at=?1 WHERE source_id=(SELECT source_id FROM chunks WHERE id=?2)",
+        rusqlite::params![saved, id],
+    )
+    .unwrap();
+    id
+}
+
+#[test]
+fn health_check_retires_a_handoff_saved_49_hours_ago_and_keeps_one_saved_47_hours_ago() {
+    let (_dir, mut c) = test_db();
+    let now = super::now_secs();
+    let old = aged_session(
+        &mut c,
+        "alpha",
+        "Handoff: finish the parser rewrite.",
+        true,
+        49,
+        now,
+    );
+    let young = aged_session(&mut c, "beta", "Handoff: wire the exporter.", true, 47, now);
+    let ttl = super::MemoryTtl::default();
+    assert_eq!(ttl.handoff_hours, 48);
+    let report = super::memory_health(&mut c, &ttl, now, false).unwrap();
+    assert_eq!(report["handoffs"], 1, "{report}");
+    assert_eq!(report["retired"][0]["id"], old);
+    assert_ne!(status_by_chunk(&c, old), "indexed", "49 h is past 48 h");
+    assert_eq!(status_by_chunk(&c, young), "indexed", "47 h is within 48 h");
+    // The row stays as history and comes back with restore.
+    super::restore(&mut c, old).unwrap();
+    assert_eq!(status_by_chunk(&c, old), "indexed");
+}
+
+#[test]
+fn health_check_uses_the_configured_lifetime_and_never_a_second_early() {
+    let (_dir, mut c) = test_db();
+    let now = super::now_secs();
+    let id = aged_session(&mut c, "alpha", "Handoff: exactly two days.", true, 48, now);
+    let ttl = super::MemoryTtl {
+        handoff_hours: 48,
+        session_days: 14,
+    };
+    let r = super::memory_health(&mut c, &ttl, now, true).unwrap();
+    assert_eq!(
+        r["would_retire"].as_array().unwrap().len(),
+        0,
+        "48 h means 48 h"
+    );
+    let r = super::memory_health(&mut c, &ttl, now + 1, true).unwrap();
+    assert_eq!(r["would_retire"].as_array().unwrap().len(), 1);
+    let short = super::MemoryTtl {
+        handoff_hours: 24,
+        session_days: 14,
+    };
+    let r = super::memory_health(&mut c, &short, now, true).unwrap();
+    assert_eq!(
+        r["would_retire"][0]["id"], id,
+        "a shorter lifetime takes effect"
+    );
+}
+
+#[test]
+fn health_check_dry_run_lists_candidates_and_changes_nothing() {
+    let (_dir, mut c) = test_db();
+    let now = super::now_secs();
+    let h = aged_session(&mut c, "alpha", "Handoff: stale.", true, 100, now);
+    let s = aged_session(
+        &mut c,
+        "alpha",
+        "Session recap from last month.",
+        false,
+        24 * 20,
+        now,
+    );
+    let ttl = super::MemoryTtl::default();
+    let r = super::memory_health(&mut c, &ttl, now, true).unwrap();
+    assert_eq!(r["dry_run"], true);
+    assert_eq!(
+        (r["handoffs"].as_i64(), r["sessions"].as_i64()),
+        (Some(1), Some(1))
+    );
+    assert_eq!(r["would_retire"].as_array().unwrap().len(), 2);
+    assert!(r.get("retired").is_none());
+    assert_eq!(status_by_chunk(&c, h), "indexed");
+    assert_eq!(status_by_chunk(&c, s), "indexed");
+    let r = super::memory_health(&mut c, &ttl, now, false).unwrap();
+    assert_eq!(r["retired"].as_array().unwrap().len(), 2);
+    assert_ne!(status_by_chunk(&c, h), "indexed");
+    assert_ne!(status_by_chunk(&c, s), "indexed");
+}
+
+#[test]
+fn health_check_never_retires_global_or_personal_memories_or_other_kinds() {
+    let (_dir, mut c) = test_db();
+    let now = super::now_secs();
+    let global = aged_session(&mut c, "global", "Handoff: global and old.", true, 500, now);
+    let fact = save_test(
+        &mut c,
+        serde_json::json!([{"text": "Pool size is 64.", "kind": "fact", "scope": "alpha", "observed_at": "2020-01-01"}]),
+    )[0];
+    // A personal-scope session note, written straight into the database as the personal store does.
+    let personal = aged_session(
+        &mut c,
+        "alpha",
+        "Handoff: will be rescoped.",
+        true,
+        500,
+        now,
+    );
+    c.execute("UPDATE memories SET scope='personal' WHERE source_id=(SELECT source_id FROM chunks WHERE id=?1)", [personal]).unwrap();
+    let r = super::memory_health(&mut c, &super::MemoryTtl::default(), now, false).unwrap();
+    assert_eq!(r["retired"].as_array().unwrap().len(), 0, "{r}");
+    for id in [global, fact, personal] {
+        assert_eq!(status_by_chunk(&c, id), "indexed");
+    }
+}
+
+#[test]
+fn a_handoff_without_a_saved_time_counts_from_the_end_of_its_day() {
+    let now = 1_800_000_000; // 2027-01-15 08:00:00 UTC
+    let day_of = |secs: i64| super::supersedes::format_days(secs.div_euclid(86_400));
+    // Date-only: saved at 23:59:59 of its day, so never retired earlier than the lifetime.
+    assert!(!super::handoff_expired(
+        &day_of(now - 2 * 86_400),
+        None,
+        48,
+        now
+    ));
+    assert!(super::handoff_expired(
+        &day_of(now - 3 * 86_400),
+        None,
+        48,
+        now
+    ));
+    // An exact time wins when it is earlier than the end of the day; a later one cannot extend the life.
+    assert!(super::handoff_expired(
+        &day_of(now),
+        Some(now - 49 * 3600),
+        48,
+        now
+    ));
+    assert!(!super::handoff_expired(
+        &day_of(now),
+        Some(now + 3600),
+        48,
+        now
+    ));
+    assert!(!super::handoff_expired("not-a-date", None, 48, now));
+    // Session notes keep the day rule.
+    assert!(!super::session_expired(&day_of(now - 14 * 86_400), 14, now));
+    assert!(super::session_expired(&day_of(now - 15 * 86_400), 14, now));
+}
+
+#[test]
+fn saving_a_memory_applies_the_same_lifetimes_to_older_handoffs() {
+    let (_dir, mut c) = test_db();
+    let now = super::now_secs();
+    let old = aged_session(
+        &mut c,
+        "alpha",
+        "Handoff: left over from last week.",
+        true,
+        24 * 7,
+        now,
+    );
+    save_test(
+        &mut c,
+        serde_json::json!([{"text": "Handoff: today's.", "kind": "session", "scope": "alpha", "observed_at": super::current_utc_date(), "tags": ["handoff"]}]),
+    );
+    assert_ne!(status_by_chunk(&c, old), "indexed");
+}

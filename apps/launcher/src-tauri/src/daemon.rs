@@ -29,6 +29,7 @@ const READS: &[&[&str]] = &[
     &["docs", "list"],
     &["docs", "auto"],
     &["options"],
+    &["memory", "health", "--last"],
 ];
 /// A whole exchange, handshake included. A daemon slower than this is as good as absent: the read is spawned instead.
 const EXCHANGE_TIMEOUT: Duration = Duration::from_millis(2_000);
