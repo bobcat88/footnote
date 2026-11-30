@@ -79,8 +79,69 @@ The script prints this entry at the end:
 
 - A host with Claude Code-style command hooks can also run the hook command above.
 - Without such hooks, memory still works through the MCP tools (`footnote_wake_up`, `footnote_recall`, `footnote_remember`).
-- An agent that runs **inside** WSL needs none of this: run `footnote install` there. For another MCP host inside WSL,
+- An agent that runs **inside** WSL needs none of this: run `footnote install` there (see
+  [Agents inside WSL](#agents-inside-wsl)). For another MCP host inside WSL,
   use the absolute path of `footnote` (`command -v footnote`) with `--db ~/.local/state/footnote/memory.db mcp`.
+
+## Agents inside WSL
+
+An agent that runs inside WSL gets everything Footnote offers: Lean (`footnote run`), `gain` and `usage` from its own
+session files, the session handoff and the test or fix-commit requests. A Windows agent that reaches WSL through
+`wsl.exe` gets memory only (see [Limits](#limits)). If you type `claude` in a WSL terminal and get the Windows program,
+you are in the second case. This section moves you to the first. Claude Code is the example; Codex and Antigravity
+follow the same steps with their own installers.
+
+**1. Check which `claude` runs:**
+
+```bash
+type -a claude
+file -L ~/.local/bin/claude
+```
+
+- `ELF 64-bit` under `~/.local/share/claude/versions/` is the Linux program: go to step 4.
+- A path under `/mnt/c/...`, or `PE32+ executable`, is the Windows program. An earlier WSL script may have linked
+  `~/.local/bin/claude` to it (see [Update and removal](#update-and-removal)).
+
+**2. Remove the Windows link.** Note where it points first, so you can roll back:
+
+```bash
+readlink ~/.local/bin/claude                       # for example /mnt/c/Users/<user>/.local/bin/claude.exe
+rm ~/.local/bin/claude                             # removes the link only, not the Windows program
+# roll back: ln -s <the path printed above> ~/.local/bin/claude
+```
+
+Do not delete the target: your Windows Claude Code still uses it.
+
+**3. Install Claude Code for Linux.** Run Anthropic's official Linux installer, inside WSL:
+
+```bash
+curl -fsSL https://claude.ai/install.sh | bash
+```
+
+It writes the launcher `~/.local/bin/claude`, which points to `~/.local/share/claude/versions/<version>`. Open a new
+terminal and run step 1 again.
+
+**4. Log in again, inside WSL.** Credentials are per install. Run `claude` in WSL and sign in there. Do not copy the
+Windows credential files: they hold a refresh token that rotates, so a copy goes stale as soon as one install uses it.
+
+**5. Register Footnote in WSL:**
+
+```bash
+footnote install
+```
+
+This writes the hooks and the MCP server into WSL's `~/.claude/settings.json`, apart from the Windows ones. If
+`footnote` is not found, install it first (see [Update and removal](#update-and-removal)).
+
+**6. Check with a first session.** Start `claude` in a repository, run a few shell commands (`git status`), end the
+session, then:
+
+```bash
+footnote gain --days 1       # shell.commands grows after the session
+footnote gain --missed       # files_scanned is above 0
+```
+
+If the numbers stay flat, run step 1 again: the Windows program is still the one that starts.
 
 ## Update and removal
 
@@ -112,7 +173,14 @@ The script prints this entry at the end:
   - Footnote reads only WSL's own agent session files, so `usage` and `gain` count what runs inside WSL.
   - The session handoff and the test or fix-commit requests are off: they read the session transcript, which Footnote does
     not map from Windows.
-  - Lean (`footnote run`) is off: its commands would run on the agent's side, in Windows.
+  - Lean (`footnote run`) is off: its commands would run on the agent's side, in Windows, with Windows' git config,
+    its `safe.directory` list and Windows worktree paths. A shell event whose working folder is a Windows path is passed
+    through unchanged (logged as `windows-agent`), whatever the tool is called. To get Lean, run the agent inside WSL
+    ([Agents inside WSL](#agents-inside-wsl)).
+  - Which `footnote` a hook finds depends on the shell. A non-login `bash -c` from Windows keeps the Windows `PATH`: it
+    finds the Windows shims (`footnote` is the Git Bash shim, `codex` the npm shim). `bash -lc` puts the Linux
+    directories first (for example `~/.cargo/bin`) and finds the Linux programs. Check with `type -a footnote`
+    in each.
   - The launcher does not use the WSL install.
 - **The first hook after WSL starts** takes a few seconds: it starts WSL and the memory daemon. After that, measured on
   26 November 2026 through Git Bash (as Claude Code runs hooks) with recall over 30 memories:
