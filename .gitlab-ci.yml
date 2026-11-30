@@ -580,26 +580,41 @@ github:release:
       gh() { curl --fail-with-body -sS --retry 3 -H "Authorization: Bearer ${GITHUB_RELEASE_TOKEN}" \
         -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' "$@"; }
 
-      status="$(curl -sS -o existing.json -w '%{http_code}' -H "Authorization: Bearer ${GITHUB_RELEASE_TOKEN}" \
-        -H 'Accept: application/vnd.github+json' "${API}/releases/tags/${CI_COMMIT_TAG}")"
-      if [ "$status" = 404 ]; then
+      # Draft first, published last (#362): releases/latest names a release the moment it is published, so a release
+      # published before its installer is up would send a v0.14.0 install to a release without it. A draft is not
+      # returned by releases/tags/<tag>, so look for the tag in the release list: that also finds the draft of a
+      # run that was interrupted, which is finished here instead of duplicated.
+      gh "${API}/releases?per_page=100" | jq -c --arg t "$CI_COMMIT_TAG" '[.[] | select(.tag_name == $t)] | first // empty' > existing.json
+      if [ ! -s existing.json ]; then
         { printf 'Footnote is developed on GitLab: %s. This GitHub repository is a read-only mirror; open issues and merge requests on GitLab.\n\n' "$CI_PROJECT_URL"
           cat notes.md; } > body.md
-        # Not a draft or a pre-release, and marked latest: releases/latest is what installs up to v0.14.0 read.
         jq -n --arg tag "$CI_COMMIT_TAG" --arg sha "$CI_COMMIT_SHA" --rawfile body body.md \
-          '{tag_name: $tag, target_commitish: $sha, name: $tag, body: $body, draft: false, prerelease: false, make_latest: "true"}' \
+          '{tag_name: $tag, target_commitish: $sha, name: $tag, body: $body, draft: true, prerelease: false}' \
           > gh-release.json
         gh -X POST --data @gh-release.json "${API}/releases" > existing.json
-        echo "created the GitHub release $CI_COMMIT_TAG"
-      elif [ "$status" != 200 ]; then
-        echo "GET GitHub release: HTTP $status"; cat existing.json; exit 1
+        echo "created the draft GitHub release $CI_COMMIT_TAG"
       fi
+      ID="$(jq -r '.id' existing.json)"
       UPLOAD="$(jq -r '.upload_url' existing.json | sed 's/{.*//')"
       for name in "$SETUP" "$SETUP.sha256"; do
-        if jq -e --arg n "$name" '.assets | any(.name == $n)' existing.json > /dev/null; then echo "has $name"; continue; fi
+        if jq -e --arg n "$name" '.assets | any(.name == $n and .state == "uploaded")' existing.json > /dev/null; then echo "has $name"; continue; fi
+        # An asset left half-uploaded by an interrupted run blocks the same name: remove it first.
+        jq -r --arg n "$name" '.assets[] | select(.name == $n) | .id' existing.json | while read -r stale; do
+          gh -X DELETE "${API}/releases/assets/${stale}" > /dev/null
+          echo "removed the incomplete $name"
+        done
         gh -X POST -H 'Content-Type: application/octet-stream' --data-binary "@release/$name" "${UPLOAD}?name=${name}" > /dev/null
         echo "uploaded $name"
       done
+      # Read the release back by id and publish it only when both files are listed.
+      gh "${API}/releases/${ID}" > release.json
+      for name in "$SETUP" "$SETUP.sha256"; do
+        jq -e --arg n "$name" '.assets | any(.name == $n and .state == "uploaded")' release.json > /dev/null \
+          || { echo "the GitHub release $CI_COMMIT_TAG lacks $name; left as a draft"; exit 1; }
+      done
+      # Not a pre-release, and marked latest: releases/latest is what installs up to v0.14.0 read.
+      gh -X PATCH -H 'Content-Type: application/json' --data '{"draft": false, "prerelease": false, "make_latest": "true"}' "${API}/releases/${ID}" > /dev/null
+      echo "published the GitHub release $CI_COMMIT_TAG"
       # What a v0.14.0 install will see.
       latest="$(curl -sS --fail-with-body "${API}/releases/latest" | jq -r '.tag_name')"
       test "$latest" = "$CI_COMMIT_TAG" || { echo "GitHub's latest release is $latest, not $CI_COMMIT_TAG"; exit 1; }
