@@ -3621,8 +3621,12 @@ pub fn remember_in_project(
     };
     let mut embeddings_report = None;
     if !models.is_empty() {
-        // Only new or changed memories are encoded; the rest are reused.
-        let emb = semantic::rebuild(c, models)?;
+        // Only new or changed memories are encoded; the rest are reused. The memories are already committed, so a model
+        // that cannot load leaves them lexical-only and goes in the report, never fails the save (#357).
+        let emb = match semantic::rebuild(c, models) {
+            Ok(emb) => emb,
+            Err(e) => json!({"error": format!("{e:#}")}),
+        };
         let model_ids: Vec<String> = emb["models"]
             .as_array()
             .into_iter()
@@ -6364,6 +6368,22 @@ mod tests {
             .iter()
             .map(|m| m["id"].as_i64().unwrap())
             .collect()
+    }
+
+    #[test]
+    fn remember_succeeds_when_the_embedding_model_cannot_load() {
+        let (dir, mut c) = test_db();
+        let missing = dir.path().join("no-such-model");
+        let items = serde_json::json!([{"text": "The release job publishes the wiki first.", "kind": "fact",
+            "scope": "alpha", "observed_at": "2026-11-30"}]);
+        let report = super::remember(&mut c, &items, &[missing], "mcp").unwrap();
+        assert_eq!(report["stored"].as_array().unwrap().len(), 1);
+        assert!(
+            report["embeddings"]["error"]
+                .as_str()
+                .is_some_and(|e| !e.is_empty())
+        );
+        assert_eq!(recall_ids(&c, "release wiki").len(), 1);
     }
 
     #[test]
