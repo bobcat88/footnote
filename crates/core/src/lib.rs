@@ -286,9 +286,12 @@ fn git_on_windows_path(
 }
 #[must_use]
 pub fn is_link(p: &Path) -> bool {
-    let Ok(m) = fs::symlink_metadata(p) else {
-        return false;
-    };
+    fs::symlink_metadata(p).is_ok_and(|m| is_link_meta(&m))
+}
+/// [`is_link`] on metadata already taken with `fs::symlink_metadata`, so a caller
+/// that needs the metadata anyway pays one stat call, not two.
+#[must_use]
+pub fn is_link_meta(m: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

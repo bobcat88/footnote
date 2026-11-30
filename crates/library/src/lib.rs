@@ -3,8 +3,8 @@
 // Not all who wander the corpus are lost; the Library knows where they went.
 
 //! Footnote Library: document corpora. Extraction and folder indexing (ADR 0001); documentation crawling comes later.
-use anyhow::{Result, bail};
-use footnote_core::{bounded_read, hash, is_link, no_links};
+use anyhow::{Context, Result, bail};
+use footnote_core::{bounded_read, hash, is_link, is_link_meta, no_links};
 use footnote_search::store::{is_memory_db, text_chunks};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -374,7 +374,9 @@ pub fn index_with(
         .filter_entry(|e| {
             e.path() == root
                 || (!excluded(e.path().strip_prefix(&root).unwrap_or(e.path()))
-                    && !is_link(e.path()))
+                    // Only directories are checked here, to keep a junction from being entered. A file is
+                    // checked once below, on the metadata the scan needs anyway.
+                    && (!e.file_type().is_dir() || !is_link(e.path())))
         })
     {
         let e = entry?;
@@ -395,13 +397,16 @@ pub fn index_with(
         {
             continue;
         }
+        // Taken before the read: if the file changes after this, the next run sees a newer stamp and hashes it again.
+        let meta = fs::symlink_metadata(e.path())?;
+        if is_link_meta(&meta) {
+            continue;
+        }
         let path = e.path().to_string_lossy().to_string();
         seen.insert(path.clone());
         if seen.len() > max_files {
             bail!("index file limit exceeded ({max_files}); raise it with --max-files");
         }
-        // Taken before the read: if the file changes after this, the next run sees a newer stamp and hashes it again.
-        let meta = fs::symlink_metadata(e.path())?;
         let now = stamp(&meta);
         let old = known.remove(&path);
         if let Some(k) = &old
@@ -457,9 +462,12 @@ pub fn index_with(
                 .collect();
             handles
                 .into_iter()
-                .map(|h| h.join().expect("library worker thread panicked"))
-                .collect()
-        });
+                .map(|h| {
+                    h.join()
+                        .map_err(|_| anyhow::anyhow!("library worker thread panicked"))
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
         for batch in worker_batches {
             for (i, res) in batch {
                 results[i] = Some(res);
@@ -470,7 +478,7 @@ pub fn index_with(
     let mut ready = Vec::with_capacity(work_items.len());
     let mut hashed = 0_u64;
     for (idx, res) in results.into_iter().enumerate() {
-        let item = res.expect("every work item processed")?;
+        let item = res.context("a library work item was left unprocessed")??;
         total_bytes += item.bytes_len;
         let seen_so_far = unchanged + idx + 1;
         progress(seen_so_far as u64, total_bytes);
@@ -557,22 +565,24 @@ pub fn index_with(
     }
     let paths: Vec<(i64, String)> = {
         let mut s =
-            tx.prepare("SELECT id,path FROM sources WHERE root=?1 AND status!='deleted'")?;
+            tx.prepare_cached("SELECT id,path FROM sources WHERE root=?1 AND status!='deleted'")?;
         s.query_map([&root_s], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?
     };
     let mut deleted = 0;
-    for (id, p) in paths {
-        if !seen.contains(&p) {
-            tx.execute(
-                "UPDATE sources SET status='deleted',revision=revision+1 WHERE id=?1",
-                [id],
-            )?;
-            tx.execute(
-                "DELETE FROM search_fts WHERE rowid IN (SELECT id FROM chunks WHERE source_id=?1)",
-                [id],
-            )?;
-            deleted += 1;
+    {
+        let mut mark_deleted = tx.prepare_cached(
+            "UPDATE sources SET status='deleted',revision=revision+1 WHERE id=?1",
+        )?;
+        let mut drop_fts = tx.prepare_cached(
+            "DELETE FROM search_fts WHERE rowid IN (SELECT id FROM chunks WHERE source_id=?1)",
+        )?;
+        for (id, p) in paths {
+            if !seen.contains(&p) {
+                mark_deleted.execute([id])?;
+                drop_fts.execute([id])?;
+                deleted += 1;
+            }
         }
     }
     tx.commit()?;
@@ -677,5 +687,75 @@ mod tests {
 
         #[cfg(windows)]
         let _ = fs::remove_dir(&link_dir);
+    }
+
+    #[test]
+    fn file_links_are_skipped_and_vanished_files_are_marked_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("corpus");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("real.md"),
+            "# Real
+text
+",
+        )
+        .unwrap();
+        fs::write(
+            root.join("gone.md"),
+            "# Gone
+text
+",
+        )
+        .unwrap();
+        let target = dir.path().join("target.md");
+        fs::write(
+            &target,
+            "# Target
+never via link
+",
+        )
+        .unwrap();
+        let link = root.join("link.md");
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&target, &link).is_ok();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &link).is_ok();
+        // Creating a file symlink needs a privilege on Windows; the check is best effort there.
+        let mut c = footnote_search::store::open(&dir.path().join("lib.db"), true).unwrap();
+        let run = |c: &mut Connection| {
+            index_with(
+                c,
+                &root,
+                std::slice::from_ref(&root),
+                1_000,
+                128,
+                Scan::Full,
+                &mut |_, _| {},
+            )
+            .unwrap()
+        };
+        let first = run(&mut c);
+        assert_eq!(first["indexed"], 2);
+        let n: i64 = c
+            .query_row(
+                "SELECT count(*) FROM sources WHERE path LIKE '%link.md'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0, "linked file must not be indexed (linked={linked})");
+
+        fs::remove_file(root.join("gone.md")).unwrap();
+        let second = run(&mut c);
+        assert_eq!(second["deleted"], 1);
+        let status: String = c
+            .query_row(
+                "SELECT status FROM sources WHERE path LIKE '%gone.md'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "deleted");
     }
 }

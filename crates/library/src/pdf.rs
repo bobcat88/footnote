@@ -261,14 +261,33 @@ pub(crate) fn normalize_newlines(s: &str) -> String {
 ///   watermarked scans like 23-char overlays) OR any image covers `>= 25%` of page area
 ///   (catches embedded raster diagrams), avoiding false 19-26 s OCR on digital academic
 ///   papers with small figures or logos.
+#[cfg(test)]
 #[must_use]
-pub(crate) fn page_needs_ocr(
+fn page_needs_ocr(
     text: &str,
     has_images: bool,
     max_image_area_ratio: f64,
     has_non_text_objects: bool,
 ) -> bool {
-    let trimmed_chars = text.trim().chars().count();
+    ocr_decision(
+        text.trim().chars().count(),
+        has_images,
+        max_image_area_ratio,
+        has_non_text_objects,
+    )
+}
+
+/// The `page_needs_ocr` rule on an already-counted text length.
+///
+/// Monotone in the object facts: once it returns `true`, finding more objects
+/// cannot turn it back to `false`. The object scan relies on that to stop early.
+#[must_use]
+fn ocr_decision(
+    trimmed_chars: usize,
+    has_images: bool,
+    max_image_area_ratio: f64,
+    has_non_text_objects: bool,
+) -> bool {
     if trimmed_chars == 0 {
         return has_images || has_non_text_objects;
     }
@@ -283,21 +302,46 @@ struct PageObjectStats {
     has_non_text_objects: bool,
 }
 
-fn inspect_page_objects(page: &PdfPage<'_>, page_area: f64) -> PageObjectStats {
+impl PageObjectStats {
+    /// True once the page is certain to need OCR whatever objects remain.
+    fn needs_ocr(&self, trimmed_chars: usize) -> bool {
+        ocr_decision(
+            trimmed_chars,
+            self.has_images,
+            self.max_image_area_ratio,
+            self.has_non_text_objects,
+        )
+    }
+}
+
+/// Scan the page objects, stopping as soon as the OCR decision is settled.
+///
+/// The flags and the ratio only ever grow and `ocr_decision` is monotone in
+/// them, so the first time it turns `true` the final answer is `true` too.
+/// A page that does not need OCR is always scanned in full.
+fn inspect_page_objects(
+    page: &PdfPage<'_>,
+    page_area: f64,
+    trimmed_chars: usize,
+) -> PageObjectStats {
     let mut stats = PageObjectStats::default();
     for obj in page.objects().iter() {
-        visit_object(&obj, 1.0, page_area, 0, &mut stats);
+        if visit_object(&obj, 1.0, page_area, 0, trimmed_chars, &mut stats) {
+            break;
+        }
     }
     stats
 }
 
+/// Returns `true` when the scan can stop because the page needs OCR.
 fn visit_object(
     obj: &PdfPageObject<'_>,
     area_scale: f64,
     page_area: f64,
     depth: usize,
+    trimmed_chars: usize,
     stats: &mut PageObjectStats,
-) {
+) -> bool {
     match obj {
         PdfPageObject::Image(img) => {
             stats.has_images = true;
@@ -312,10 +356,11 @@ fn visit_object(
                     stats.max_image_area_ratio = ratio;
                 }
             }
+            stats.needs_ocr(trimmed_chars)
         }
         PdfPageObject::XObjectForm(form) => {
             if depth >= MAX_FORM_DEPTH {
-                return;
+                return false;
             }
             let child_scale = form
                 .matrix()
@@ -331,13 +376,21 @@ fn visit_object(
                     }
                 })
                 .unwrap_or(area_scale);
-            for child in form.iter() {
-                visit_object(&child, child_scale, page_area, depth + 1, stats);
-            }
+            form.iter().any(|child| {
+                visit_object(
+                    &child,
+                    child_scale,
+                    page_area,
+                    depth + 1,
+                    trimmed_chars,
+                    stats,
+                )
+            })
         }
-        PdfPageObject::Text(_) => {}
+        PdfPageObject::Text(_) => false,
         _ => {
             stats.has_non_text_objects = true;
+            stats.needs_ocr(trimmed_chars)
         }
     }
 }
@@ -421,13 +474,9 @@ fn extract_with_pdfium(pdfium: &Pdfium, bytes: &[u8]) -> Result<PdfOutcome> {
     for (idx, page) in doc.pages().iter().enumerate() {
         let text = extract_page_text(&page)?;
         let page_area = (f64::from(page.width().value) * f64::from(page.height().value)).abs();
-        let stats = inspect_page_objects(&page, page_area);
-        if page_needs_ocr(
-            &text,
-            stats.has_images,
-            stats.max_image_area_ratio,
-            stats.has_non_text_objects,
-        ) {
+        let trimmed_chars = text.trim().chars().count();
+        let stats = inspect_page_objects(&page, page_area, trimmed_chars);
+        if stats.needs_ocr(trimmed_chars) {
             return Ok(PdfOutcome::NeedsOcr);
         }
 
@@ -628,6 +677,54 @@ mod tests {
         // Mixed digital page (>= 80 chars) with large raster diagram (>= 25% area): OCR.
         assert!(page_needs_ocr(prose, true, 0.25, true));
         assert!(page_needs_ocr(prose, true, 0.42, true));
+    }
+
+    #[test]
+    fn ocr_decision_never_flips_back_as_objects_accumulate() {
+        // A scan only ever adds facts: flags turn on, the ratio grows.
+        let steps = [
+            (false, 0.0, false),
+            (false, 0.0, true),
+            (true, 0.1, true),
+            (true, OCR_IMAGE_AREA_RATIO, true),
+            (true, 0.9, true),
+        ];
+        for chars in [0, 1, OCR_MIN_TEXT_CHARS - 1, OCR_MIN_TEXT_CHARS, 500] {
+            let verdicts: Vec<bool> = steps
+                .iter()
+                .map(|&(img, ratio, non)| ocr_decision(chars, img, ratio, non))
+                .collect();
+            assert!(
+                verdicts.windows(2).all(|w| !w[0] || w[1]),
+                "chars={chars}: {verdicts:?}"
+            );
+            // The raw-text wrapper agrees with the counted form.
+            let text = " ".repeat(3) + &"x".repeat(chars);
+            for &(img, ratio, non) in &steps {
+                assert_eq!(
+                    page_needs_ocr(&text, img, ratio, non),
+                    ocr_decision(chars, img, ratio, non)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ocr_scan_settles_on_the_first_deciding_object() {
+        let mut stats = PageObjectStats::default();
+        // No text: the first non-text object decides.
+        assert!(!stats.needs_ocr(0));
+        stats.has_non_text_objects = true;
+        assert!(stats.needs_ocr(0));
+        // Short text: a non-image object does not decide, the first image does.
+        assert!(!stats.needs_ocr(5));
+        stats.has_images = true;
+        assert!(stats.needs_ocr(5));
+        // Long text: a small image does not decide, a large one does.
+        stats.max_image_area_ratio = OCR_IMAGE_AREA_RATIO - 0.01;
+        assert!(!stats.needs_ocr(OCR_MIN_TEXT_CHARS));
+        stats.max_image_area_ratio = OCR_IMAGE_AREA_RATIO;
+        assert!(stats.needs_ocr(OCR_MIN_TEXT_CHARS));
     }
 
     fn clean_tempdir() -> (tempfile::TempDir, PathBuf) {
