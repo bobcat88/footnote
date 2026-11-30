@@ -308,7 +308,9 @@ fn rewrite_points(cmd: &str, shell: Shell) -> Result<Vec<(usize, RunFlags)>, &'s
 }
 
 pub(crate) fn shell_for_agent(agent: &str, tool: &str) -> Shell {
-    if cfg!(windows) && (agent == "codex" || !tool.eq_ignore_ascii_case("bash")) {
+    if tool.eq_ignore_ascii_case("powershell")
+        || (cfg!(windows) && (agent == "codex" || !tool.eq_ignore_ascii_case("bash")))
+    {
         Shell::PowerShell
     } else {
         Shell::Posix
@@ -3201,6 +3203,15 @@ fn hook_decision(event: &Value, agent: &str, tool: &str) -> (HookDecision, Optio
     {
         return (Pass("not-covered"), None);
     }
+    // A Windows agent that reaches this Linux build through `wsl.exe` sends its Windows cwd; its command runs on
+    // Windows, so a rewrite to `footnote run` would change what it means (#349).
+    if cfg!(unix)
+        && event_cwd(event)
+            .and_then(Path::to_str)
+            .is_some_and(is_windows_cwd)
+    {
+        return (Pass("windows-agent"), None);
+    }
     if agent == "antigravity" {
         agy_reread_note_step(event);
     }
@@ -3366,6 +3377,20 @@ fn tool_input_object(event: &Value) -> Option<&serde_json::Map<String, Value>> {
         .or_else(|| event.get("toolInput"))
         .or_else(|| event.get("toolCall").and_then(|tc| tc.get("args")))
         .and_then(Value::as_object)
+}
+
+/// A cwd written the Windows way: `C:\`, `C:/`, a UNC path, or `//wsl.localhost/` and `//wsl$/` (#349).
+fn is_windows_cwd(cwd: &str) -> bool {
+    let b = cwd.as_bytes();
+    let drive = b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && b.get(2).is_none_or(|c| matches!(c, b'\\' | b'/'));
+    drive
+        || cwd.starts_with(r"\\")
+        || ["//wsl.localhost/", "//wsl$/"]
+            .iter()
+            .any(|p| cwd.len() >= p.len() && cwd[..p.len()].eq_ignore_ascii_case(p))
 }
 
 fn event_cwd(event: &Value) -> Option<&Path> {
@@ -3999,6 +4024,82 @@ mod tests {
         let short = json!({"hook_event_name": "PreToolUse", "tool_name": "Bash",
             "tool_input": {"command": "cat > f.txt <<'EOF'\nx\nEOF"}, "session_id": "s"});
         assert!(pre_tool_use_hook(&short).is_none());
+    }
+
+    #[cfg(unix)]
+    fn shell_event(tool: &str, command: &str, cwd: &str) -> Value {
+        json!({"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": {"command": command},
+            "cwd": cwd, "session_id": "s"})
+    }
+
+    /// #349: a Windows agent that reaches the Linux build through `wsl.exe` sends its Windows cwd. Its command never
+    /// runs in WSL, so the rewrite is skipped and logged as `windows-agent`; a Linux cwd still rewrites.
+    #[cfg(unix)]
+    #[test]
+    fn windows_agent_cwd_is_never_rewritten_on_unix() {
+        for (tool, cwd) in [
+            ("PowerShell", r"\\wsl.localhost\Ubuntu\home\u\repo"),
+            ("PowerShell", "//wsl.localhost/Ubuntu/home/u/repo"),
+            ("Bash", r"C:\work\repo"),
+            ("Bash", "D:/work/repo"),
+        ] {
+            let event = shell_event(tool, "git status", cwd);
+            let (agent, tool) = hook_agent_tool(&event);
+            let (decision, _) = hook_decision(&event, agent, tool);
+            assert!(
+                matches!(decision, HookDecision::Pass("windows-agent")),
+                "{tool} {cwd}"
+            );
+            assert!(pre_tool_use_hook(&event).is_none(), "{tool} {cwd}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        log_hook_decision(
+            dir.path(),
+            "claude-code",
+            "PowerShell",
+            Some("git"),
+            &HookDecision::Pass("windows-agent"),
+        );
+        let row: Value = serde_json::from_str(
+            fs::read_to_string(dir.path().join("usage").join(LEAN_HOOK_LOG))
+                .unwrap()
+                .trim(),
+        )
+        .unwrap();
+        assert_eq!(
+            (row["decision"].as_str(), row["reason"].as_str()),
+            (Some("pass"), Some("windows-agent"))
+        );
+        let linux = shell_event("Bash", "git status", "/home/u/repo");
+        assert!(pre_tool_use_hook(&linux).is_some());
+    }
+
+    /// #349: a tool named PowerShell runs PowerShell on every OS, so `ls` (an alias of Get-ChildItem) is not rewritten.
+    #[test]
+    fn powershell_tool_means_powershell_everywhere() {
+        assert!(matches!(
+            shell_for_agent("claude-code", "PowerShell"),
+            Shell::PowerShell
+        ));
+        assert!(!would_rewrite("ls", "claude-code", "PowerShell"));
+    }
+
+    #[test]
+    fn windows_cwd_forms() {
+        for cwd in [
+            r"C:\x",
+            "c:/x",
+            "C:",
+            r"\\wsl.localhost\Ubuntu",
+            r"\\server\share",
+            "//wsl.localhost/Ubuntu/x",
+            "//wsl$/Ubuntu",
+        ] {
+            assert!(is_windows_cwd(cwd), "{cwd}");
+        }
+        for cwd in ["/home/u", "relative/C:", "", "C", "//etc"] {
+            assert!(!is_windows_cwd(cwd), "{cwd}");
+        }
     }
 
     /// Git Bash on Windows (not WSL's `bash.exe` in System32), `bash` elsewhere; `None` when there is none.

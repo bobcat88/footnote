@@ -9049,6 +9049,40 @@ mod tests {
         assert!(log.contains("\"event\":\"tool_moment_skip\""));
     }
 
+    /// #349: the memory hook's PreToolUse path takes Lean's decision, so a Windows agent's shell command that reaches
+    /// the Linux build is passed through untouched, while a Linux cwd still gets the `footnote run` rewrite.
+    #[cfg(unix)]
+    #[test]
+    fn memory_hook_never_rewrites_a_windows_agent_command() {
+        let t = tempfile::tempdir().unwrap();
+        let settings = Settings::default();
+        let event = |tool: &str, cwd: &str| {
+            json!({"hook_event_name": "PreToolUse", "session_id": "s349", "cwd": cwd,
+                "tool_name": tool, "tool_input": {"command": "git status"}})
+        };
+        for (tool, cwd) in [
+            ("Bash", r"\\wsl.localhost\Ubuntu\home\u\repo"),
+            ("PowerShell", r"C:\work\repo"),
+        ] {
+            assert!(
+                handle(t.path(), &settings, &event(tool, cwd))
+                    .unwrap()
+                    .is_none(),
+                "{tool} {cwd}"
+            );
+        }
+        let linux = handle(t.path(), &settings, &event("Bash", "/home/u/repo"))
+            .unwrap()
+            .expect("rewritten");
+        let cmd = linux["hookSpecificOutput"]["updatedInput"]["command"]
+            .as_str()
+            .unwrap();
+        assert!(
+            cmd.contains(" run ") && cmd.ends_with("git status"),
+            "{cmd}"
+        );
+    }
+
     #[test]
     fn planned_edits_read_claude_antigravity_and_codex_inputs() {
         let cwd = "/work/alpha";
