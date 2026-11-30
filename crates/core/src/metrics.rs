@@ -2,7 +2,8 @@
 //!
 //! On when the memory settings hold `"metrics": true` (option `memory.metrics`, the same switch as the hook's own timings),
 //! when `FOOTNOTE_METRICS=1`, or always in a build with `--features metrics`. Off, a span costs one cached flag read: no clock
-//! read, no allocation, no write. A long-running process (the daemon) re-reads the switch at most once a minute (#517).
+//! read, no allocation, no write. A long-running process (the daemon, an MCP session) calls [`keep_fresh`] and then re-reads
+//! the switch at most once a minute (#517); a short-lived command reads it once.
 //!
 //! Lines: `{"t":<unix ms>,"pid":..,"start":"cli.index"}` when a long step begins; `{"t":..,"pid":..,"span":"search.hybrid",
 //! "ms":12.3,"ok":true}` when a step ends. A step that returned an error, or panicked, has `"ok":false`; a step with a start
@@ -16,7 +17,7 @@ use std::{
     path::Path,
     sync::{
         Mutex, OnceLock,
-        atomic::{AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -49,6 +50,13 @@ const RECHECK_SECS: u64 = 60;
 /// 0: not read yet, 1: off, 2: on.
 static ON: AtomicU8 = AtomicU8::new(0);
 static CHECKED_AT: AtomicU64 = AtomicU64::new(0);
+/// Set by a long-running process: only then is the clock read to re-check the switch.
+static FRESH: AtomicBool = AtomicBool::new(false);
+
+/// Mark this process as long-running, so [`enabled`] re-reads the switch once a minute instead of once.
+pub fn keep_fresh() {
+    FRESH.store(true, Ordering::Relaxed);
+}
 
 fn unix_ms() -> u64 {
     SystemTime::now()
@@ -62,8 +70,11 @@ pub fn enabled() -> bool {
     if cfg!(feature = "metrics") {
         return true;
     }
-    let now = unix_ms() / 1000;
     let state = ON.load(Ordering::Relaxed);
+    if state != 0 && !FRESH.load(Ordering::Relaxed) {
+        return state == 2;
+    }
+    let now = unix_ms() / 1000;
     if state != 0 && now.saturating_sub(CHECKED_AT.load(Ordering::Relaxed)) < RECHECK_SECS {
         return state == 2;
     }
@@ -128,7 +139,11 @@ fn write(mut v: Value) {
     v["pid"] = json!(std::process::id());
     if let Some(Ok(mut f)) = sink.as_ref().map(|m| m.lock()) {
         // One write per line (see state::append_line); observability never breaks the operation it observes.
-        let _ = f.write_all(format!("{v}\n").as_bytes());
+        let mut line = Vec::with_capacity(128);
+        if serde_json::to_writer(&mut line, &v).is_ok() {
+            line.push(b'\n');
+            let _ = f.write_all(&line);
+        }
     }
 }
 
@@ -171,29 +186,201 @@ impl Drop for Span {
     }
 }
 
+/// One metrics line read without building a `Value`: each field keeps what `Value`'s `as_u64`/`as_f64`/`as_bool`/`as_str`
+/// would have given (the last duplicate key wins; a field of another type reads as absent).
+#[derive(Default)]
+struct Lax<'a> {
+    u: Option<u64>,
+    f: Option<f64>,
+    b: Option<bool>,
+    s: Option<std::borrow::Cow<'a, str>>,
+}
+impl<'de> serde::Deserialize<'de> for Lax<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
+        use std::borrow::Cow;
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Lax<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_u64<E: Error>(self, v: u64) -> Result<Lax<'de>, E> {
+                Ok(Lax {
+                    u: Some(v),
+                    f: Some(v as f64),
+                    ..Lax::default()
+                })
+            }
+            fn visit_i64<E: Error>(self, v: i64) -> Result<Lax<'de>, E> {
+                Ok(Lax {
+                    f: Some(v as f64),
+                    ..Lax::default()
+                })
+            }
+            fn visit_f64<E: Error>(self, v: f64) -> Result<Lax<'de>, E> {
+                Ok(Lax {
+                    f: Some(v),
+                    ..Lax::default()
+                })
+            }
+            fn visit_bool<E: Error>(self, v: bool) -> Result<Lax<'de>, E> {
+                Ok(Lax {
+                    b: Some(v),
+                    ..Lax::default()
+                })
+            }
+            fn visit_borrowed_str<E: Error>(self, v: &'de str) -> Result<Lax<'de>, E> {
+                Ok(Lax {
+                    s: Some(Cow::Borrowed(v)),
+                    ..Lax::default()
+                })
+            }
+            fn visit_str<E: Error>(self, v: &str) -> Result<Lax<'de>, E> {
+                Ok(Lax {
+                    s: Some(Cow::Owned(v.to_string())),
+                    ..Lax::default()
+                })
+            }
+            fn visit_unit<E: Error>(self) -> Result<Lax<'de>, E> {
+                Ok(Lax::default())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Lax<'de>, A::Error> {
+                while a.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(Lax::default())
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Lax<'de>, A::Error> {
+                while a.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(Lax::default())
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// An object key, as the field it names (`None`: one we do not read).
+struct Key(Option<&'static str>);
+impl<'de> serde::Deserialize<'de> for Key {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Key;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a key")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Key, E> {
+                let names = ["pid", "t", "ms", "ok", "start", "span"];
+                Ok(Key(names.into_iter().find(|n| *n == v)))
+            }
+        }
+        d.deserialize_str(V)
+    }
+}
+
+/// The fields of a metrics line that `summary` and `failing` read. A line that is not a JSON object has none.
+#[derive(Default)]
+struct Row<'a> {
+    pid: Lax<'a>,
+    t: Lax<'a>,
+    ms: Lax<'a>,
+    ok: Lax<'a>,
+    start: Lax<'a>,
+    span: Lax<'a>,
+}
+impl<'de> serde::Deserialize<'de> for Row<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::{IgnoredAny, MapAccess, Visitor};
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Row<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Row<'de>, A::Error> {
+                let mut row = Row::default();
+                while let Some(Key(key)) = a.next_key()? {
+                    match key {
+                        Some("pid") => row.pid = a.next_value()?,
+                        Some("t") => row.t = a.next_value()?,
+                        Some("ms") => row.ms = a.next_value()?,
+                        Some("ok") => row.ok = a.next_value()?,
+                        Some("start") => row.start = a.next_value()?,
+                        Some("span") => row.span = a.next_value()?,
+                        _ => {
+                            a.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(row)
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
 /// `footnote metrics`: per step, how many, failures, p50, p95 and max milliseconds; then steps that started and never ended.
 pub fn summary(top: usize) -> anyhow::Result<Value> {
-    use std::collections::{BTreeMap, HashMap};
     let path = crate::state::state_dir()?.join("metrics.jsonl");
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    Ok(summarize(&path, top, unix_ms()))
+}
+
+fn summarize(path: &Path, top: usize, now: u64) -> Value {
+    use std::collections::{BTreeMap, HashMap};
+    use std::io::{BufRead, BufReader};
     let mut spans: BTreeMap<String, (Vec<f64>, usize)> = BTreeMap::new();
     let mut open: HashMap<(u64, String), Vec<u64>> = HashMap::new();
-    for line in text.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        let pid = v["pid"].as_u64().unwrap_or(0);
-        if let Some(name) = v["start"].as_str() {
-            open.entry((pid, name.to_string()))
-                .or_default()
-                .push(v["t"].as_u64().unwrap_or(0));
-        } else if let Some(name) = v["span"].as_str() {
-            let e = spans.entry(name.to_string()).or_default();
-            e.0.push(v["ms"].as_f64().unwrap_or(0.0));
-            e.1 += usize::from(!v["ok"].as_bool().unwrap_or(true));
-            if let Some(starts) = open.get_mut(&(pid, name.to_string())) {
-                starts.pop();
+    let mut recent = Failing::new(now, FAILING_WINDOW_MS);
+    if let Ok(file) = File::open(path) {
+        // One pass: the step table reads every line, the failure report only the last TAIL_BYTES (lines that start after it).
+        let tail_from = file
+            .metadata()
+            .map_or(0, |m| m.len())
+            .saturating_sub(TAIL_BYTES);
+        let mut reader = BufReader::with_capacity(1 << 16, file);
+        let (mut line, mut offset, mut valid) = (Vec::new(), 0u64, true);
+        loop {
+            line.clear();
+            let Ok(n) = reader.read_until(b'\n', &mut line) else {
+                break;
+            };
+            if n == 0 {
+                break;
             }
+            let start = offset;
+            offset += n as u64;
+            let text = String::from_utf8_lossy(&line);
+            // A file that is not valid UTF-8 has never produced a step table.
+            valid &= matches!(text, std::borrow::Cow::Borrowed(_));
+            let text = text.strip_suffix('\n').unwrap_or(&text);
+            let text = text.strip_suffix('\r').unwrap_or(text);
+            let Ok(row) = serde_json::from_str::<Row>(text) else {
+                continue;
+            };
+            if (tail_from == 0 || start > tail_from) && text.contains("\"span\"") {
+                recent.add(&row);
+            }
+            let pid = row.pid.u.unwrap_or(0);
+            if let Some(name) = row.start.s.as_deref() {
+                open.entry((pid, name.to_string()))
+                    .or_default()
+                    .push(row.t.u.unwrap_or(0));
+            } else if let Some(name) = row.span.s.as_deref() {
+                let e = match spans.get_mut(name) {
+                    Some(e) => e,
+                    None => spans.entry(name.to_string()).or_default(),
+                };
+                e.0.push(row.ms.f.unwrap_or(0.0));
+                e.1 += usize::from(!row.ok.b.unwrap_or(true));
+                if !open.is_empty()
+                    && let Some(starts) = open.get_mut(&(pid, name.to_string()))
+                {
+                    starts.pop();
+                }
+            }
+        }
+        if !valid {
+            spans.clear();
+            open.clear();
         }
     }
     let pct = |s: &[f64], p: f64| s[((s.len() - 1) as f64 * p).round() as usize];
@@ -221,11 +408,9 @@ pub fn summary(top: usize) -> anyhow::Result<Value> {
         .collect();
     unfinished.sort_by_key(|v| std::cmp::Reverse(v["started"].as_u64().unwrap_or(0)));
     unfinished.truncate(top);
-    Ok(
-        json!({"file": path, "on": enabled(), "steps": rows, "unfinished": unfinished,
-        "failing": failing(&state_metrics(&path), unix_ms(), FAILING_WINDOW_MS, FAILING_MIN),
-        "note": "a step in `unfinished` started and never recorded an end in the same process: killed, hung or crashed (or still running)"}),
-    )
+    json!({"file": path, "on": enabled(), "steps": rows, "unfinished": unfinished,
+        "failing": recent.finish(FAILING_MIN),
+        "note": "a step in `unfinished` started and never recorded an end in the same process: killed, hung or crashed (or still running)"})
 }
 
 /// Window and count past which a step's failures are reported: three in the last 24 hours.
@@ -258,41 +443,60 @@ fn state_metrics(path: &Path) -> String {
     text
 }
 
-/// Steps that failed at least `min` times since `now_ms - window_ms`: name, failures, runs, last failure. Most failures first.
-#[must_use]
-pub fn failing(text: &str, now_ms: u64, window_ms: u64, min: usize) -> Vec<Value> {
-    use std::collections::BTreeMap;
-    let since = now_ms.saturating_sub(window_ms);
+/// Per-step run and failure counts since a cutoff, filled one line at a time.
+struct Failing {
+    since: u64,
     // name -> (runs, failed, last failure)
-    let mut steps: BTreeMap<&str, (usize, usize, u64)> = BTreeMap::new();
-    let rows: Vec<Value> = text
-        .lines()
-        .filter(|l| l.contains("\"span\""))
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect();
-    for v in &rows {
-        let (Some(name), Some(t)) = (v["span"].as_str(), v["t"].as_u64()) else {
-            continue;
-        };
-        if t < since {
-            continue;
+    steps: std::collections::BTreeMap<String, (usize, usize, u64)>,
+}
+impl Failing {
+    fn new(now_ms: u64, window_ms: u64) -> Self {
+        Self {
+            since: now_ms.saturating_sub(window_ms),
+            steps: Default::default(),
         }
-        let e = steps.entry(name).or_default();
+    }
+    fn add(&mut self, row: &Row) {
+        let (Some(name), Some(t)) = (row.span.s.as_deref(), row.t.u) else {
+            return;
+        };
+        if t < self.since {
+            return;
+        }
+        let e = match self.steps.get_mut(name) {
+            Some(e) => e,
+            None => self.steps.entry(name.to_string()).or_default(),
+        };
         e.0 += 1;
-        if v["ok"] == false {
+        if row.ok.b == Some(false) {
             e.1 += 1;
             e.2 = e.2.max(t);
         }
     }
-    let mut out: Vec<Value> = steps
-        .into_iter()
-        .filter(|(_, (_, failed, _))| *failed >= min)
-        .map(|(name, (runs, failed, last))| {
-            json!({"step": name, "failed": failed, "runs": runs, "last_failure": last})
-        })
-        .collect();
-    out.sort_by_key(|v| std::cmp::Reverse(v["failed"].as_u64().unwrap_or(0)));
-    out
+    fn finish(self, min: usize) -> Vec<Value> {
+        let mut out: Vec<Value> = self
+            .steps
+            .into_iter()
+            .filter(|(_, (_, failed, _))| *failed >= min)
+            .map(|(name, (runs, failed, last))| {
+                json!({"step": name, "failed": failed, "runs": runs, "last_failure": last})
+            })
+            .collect();
+        out.sort_by_key(|v| std::cmp::Reverse(v["failed"].as_u64().unwrap_or(0)));
+        out
+    }
+}
+
+/// Steps that failed at least `min` times since `now_ms - window_ms`: name, failures, runs, last failure. Most failures first.
+#[must_use]
+pub fn failing(text: &str, now_ms: u64, window_ms: u64, min: usize) -> Vec<Value> {
+    let mut steps = Failing::new(now_ms, window_ms);
+    for line in text.lines().filter(|l| l.contains("\"span\"")) {
+        if let Ok(row) = serde_json::from_str::<Row>(line) {
+            steps.add(&row);
+        }
+    }
+    steps.finish(min)
 }
 
 /// Steps failing again and again in the last 24 hours, from `<state>/metrics.jsonl` (`footnote status`).
@@ -383,6 +587,116 @@ mod tests {
                 .all(|l| serde_json::from_str::<Value>(l).is_ok())
         );
         assert!(tail.ends_with(&row("new.step", 2, false)));
+    }
+
+    fn summarize_text(text: &[u8], now: u64) -> Value {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("metrics.jsonl");
+        std::fs::write(&path, text).unwrap();
+        summarize(&path, 10, now)
+    }
+
+    #[test]
+    fn the_summary_counts_every_step_and_reports_failures_from_the_tail_only() {
+        let now = 10 * FAILING_WINDOW_MS;
+        let filler = row("filler", now, true) + "\n";
+        // Three recent failures of `early` sit before the last TAIL_BYTES: counted as steps, not reported as failing.
+        let mut text: String = (0..3).map(|_| row("early", now, false) + "\n").collect();
+        text.push_str(&json!({"start": "late", "t": now - 5, "pid": 7}).to_string());
+        text.push('\n');
+        text.push_str(&filler.repeat(TAIL_BYTES as usize / filler.len() + 10));
+        text.extend((0..3).map(|_| row("late", now - 1, false) + "\n"));
+        let out = summarize_text(text.as_bytes(), now);
+        let steps = out["steps"].as_array().unwrap();
+        let early = steps.iter().find(|s| s["step"] == "early").unwrap();
+        assert_eq!(
+            (early["count"].as_u64(), early["failed"].as_u64()),
+            (Some(3), Some(3))
+        );
+        assert_eq!(
+            out["failing"],
+            json!([{"step": "late", "failed": 3, "runs": 3, "last_failure": now - 1}])
+        );
+        // The `late` start has no end from pid 7 (the spans above are pid 1).
+        assert_eq!(
+            out["unfinished"],
+            json!([{"step": "late", "pid": 7, "started": now - 5}])
+        );
+    }
+
+    #[test]
+    fn odd_lines_read_as_the_value_accessors_would() {
+        let now = 10 * FAILING_WINDOW_MS;
+        let lines = [
+            // CRLF endings and a last duplicate key that wins.
+            format!(r#"{{"span":"a","span":"b","t":{now},"ok":true,"ok":false,"ms":2.5,"pid":1}}"#)
+                + "\r",
+            // An escaped key is the same key.
+            format!(r#"{{"span":"b","t":{now},"ok":false,"ms":1,"pid":1}}"#),
+            // Fields of another type read as absent: ms 0, ok true, pid 0.
+            format!(r#"{{"span":"c","t":{now},"ok":"no","ms":"fast","pid":-1}}"#),
+            // A negative or float number is no `t`; a string is no `start`.
+            r#"{"span":"c","t":-4,"ok":false,"ms":-1.5}"#.to_string(),
+            r#"{"start":5,"t":1,"pid":2}"#.to_string(),
+            "5".into(),
+            "[1,2]".into(),
+            "null".into(),
+            String::new(),
+            "{not json".into(),
+        ];
+        let out = summarize_text(lines.join("\n").as_bytes(), now);
+        let by_name = |n: &str| {
+            out["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["step"] == n)
+                .cloned()
+                .unwrap()
+        };
+        let (b, c) = (by_name("b"), by_name("c"));
+        assert_eq!(
+            (b["count"].as_u64(), b["failed"].as_u64()),
+            (Some(2), Some(2))
+        );
+        assert_eq!(
+            (b["p50_ms"].as_f64(), b["max_ms"].as_f64()),
+            (Some(2.5), Some(2.5))
+        );
+        assert_eq!(
+            (c["count"].as_u64(), c["failed"].as_u64()),
+            (Some(2), Some(1))
+        );
+        assert_eq!(c["max_ms"].as_f64(), Some(0.0)); // the string `ms` reads as 0, the other is -1.5
+        assert_eq!(out["steps"].as_array().unwrap().len(), 2);
+        assert_eq!(out["unfinished"], json!([]));
+    }
+
+    #[test]
+    fn a_file_that_is_not_utf8_gives_no_step_table_and_a_missing_one_gives_none_too() {
+        let now = 10 * FAILING_WINDOW_MS;
+        let mut text = (row("a", now, true) + "\n").into_bytes();
+        text.extend_from_slice(b"\xff\xfe\n");
+        let out = summarize_text(&text, now);
+        assert_eq!(
+            (out["steps"].clone(), out["unfinished"].clone()),
+            (json!([]), json!([]))
+        );
+        let t = tempfile::tempdir().unwrap();
+        let out = summarize(&t.path().join("none.jsonl"), 10, now);
+        assert_eq!(
+            (out["steps"].clone(), out["failing"].clone()),
+            (json!([]), json!([]))
+        );
+    }
+
+    #[test]
+    fn a_span_line_is_written_as_compact_json_with_a_newline() {
+        let v = json!({"span": "x", "ms": 1.5, "ok": true, "t": 3, "pid": 4});
+        let mut line = Vec::new();
+        serde_json::to_writer(&mut line, &v).unwrap();
+        line.push(b'\n');
+        assert_eq!(line, format!("{v}\n").into_bytes());
     }
 
     #[test]

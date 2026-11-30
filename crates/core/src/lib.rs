@@ -146,10 +146,11 @@ fn is_executable_file(program: &Path) -> bool {
 pub const MAX_FILE: u64 = 16 * 1024 * 1024;
 #[must_use]
 pub fn hex_lower(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
-        let _ = write!(&mut out, "{b:02x}");
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        out.push(char::from(HEX[usize::from(b & 15)]));
     }
     out
 }
@@ -397,6 +398,31 @@ mod sha256_tests {
         let one_shot: [u8; 32] = Sha256::digest(b"abc");
         assert_eq!(streamed, one_shot);
         assert_eq!(hex_lower(&one_shot), ABC);
+    }
+
+    /// The `write!("{b:02x}")` loop `hex_lower` replaced.
+    fn hex_by_format(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn hex_lower_matches_the_formatted_output_on_every_byte_and_random_input() {
+        assert_eq!(hex_lower(&[]), "");
+        let all: Vec<u8> = (0..=255).collect();
+        assert_eq!(hex_lower(&all), hex_by_format(&all));
+        assert!(hex_lower(&all).starts_with("000102") && hex_lower(&all).ends_with("fdfeff"));
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for len in (0..300).chain([1023, 1024, 4096, 65_537]) {
+            let bytes: Vec<u8> = (0..len)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x >> 24) as u8
+                })
+                .collect();
+            assert_eq!(hex_lower(&bytes), hex_by_format(&bytes), "len {len}");
+        }
     }
 }
 

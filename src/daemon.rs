@@ -169,6 +169,7 @@ fn name_of(endpoint: &str) -> Result<Name<'static>> {
 
 /// Run the daemon: accept many concurrent agents, one thread each.
 pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
+    crate::metrics::keep_fresh();
     let endpoint = endpoint_of(&shared.db);
     let options = ListenerOptions::new().name(name_of(&endpoint)?);
     // A crashed daemon leaves its socket file behind; replace it (the client connects first, so a live daemon is found).

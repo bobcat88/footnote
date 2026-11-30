@@ -1109,6 +1109,7 @@ dependencies = [
  "constant_time_eq",
  "getrandom 0.4.3",
  "ring",
+ "serde",
  "serde_json",
  "tempfile",
  "windows-sys 0.61.2",
