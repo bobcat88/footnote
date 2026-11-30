@@ -161,6 +161,10 @@ fn validate_scip_doc(
     Some((norm, sha))
 }
 
+/// The graph's tables and indexes (one statement per `;`, so no comment may sit inside). `refs_symbol` carries the caller, file,
+/// line and origin of each reference after the symbol, so the reads of a symbol's callers (lookup, impact, reference counts)
+/// are answered from the index alone. A graph built before that keeps its narrower `refs_symbol` and answers the same; its
+/// next write (every index or sync rebuilds the file) creates the wider one.
 const SCHEMA: &str = "
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE files(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL);
@@ -170,7 +174,7 @@ CREATE INDEX symbols_name ON symbols(name);
 CREATE INDEX IF NOT EXISTS symbols_file_line ON symbols(file_id, line);
 CREATE TABLE refs(symbol_id INTEGER NOT NULL REFERENCES symbols(id), file_id INTEGER NOT NULL REFERENCES files(id),
   line INTEGER NOT NULL, caller_id INTEGER REFERENCES symbols(id), origin TEXT NOT NULL);
-CREATE INDEX refs_symbol ON refs(symbol_id);
+CREATE INDEX refs_symbol ON refs(symbol_id, caller_id, file_id, line, origin);
 CREATE INDEX refs_caller ON refs(caller_id);
 CREATE TABLE guesses(symbol_id INTEGER NOT NULL REFERENCES symbols(id), file_id INTEGER NOT NULL REFERENCES files(id),
   line INTEGER NOT NULL, caller_id INTEGER REFERENCES symbols(id), rule TEXT NOT NULL);
@@ -1119,7 +1123,7 @@ fn write_known(
     let mut c = Connection::open(db)?;
     // `.building` is disposable and atomically renamed into `db` only after commit, so skip journal/fsync overhead.
     c.execute_batch(
-        "PRAGMA synchronous = OFF; PRAGMA journal_mode = OFF; PRAGMA temp_store = MEMORY;",
+        "PRAGMA synchronous = OFF; PRAGMA journal_mode = OFF; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -64000; PRAGMA locking_mode = EXCLUSIVE;",
     )?;
     let (tables_sql, indexes_sql): (Vec<&str>, Vec<&str>) = SCHEMA
         .split(';')
@@ -1326,31 +1330,36 @@ pub fn enclosing_symbols(
     let Ok(c) = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else {
         return out;
     };
-    let want: std::collections::HashSet<String> =
+    let want: std::collections::BTreeSet<String> =
         paths.iter().map(|p| p.replace('\\', "/")).collect();
+    // One query for all the paths; `s.id` last keeps same-line definitions in the order the per-path index scan gave them.
     let Ok(mut stmt) = c.prepare(
-        "SELECT s.name, s.kind, s.line, s.end_line
+        "SELECT f.path, s.name, s.kind, s.line, s.end_line
          FROM files f
          JOIN symbols s ON s.file_id = f.id
-         WHERE f.path = ?1 AND s.kind != 'module'
-         ORDER BY s.line",
+         WHERE f.path IN (SELECT value FROM json_each(?1)) AND s.kind != 'module'
+         ORDER BY f.path, s.line, s.id",
     ) else {
         return out;
     };
-    for path in want {
-        if let Ok(rows) = stmt.query_map([&path], |r| {
-            Ok(SymbolSpan {
-                name: r.get(0)?,
-                kind: r.get(1)?,
-                line: r.get(2)?,
-                end_line: r.get(3)?,
-            })
-        }) {
-            let spans: Vec<SymbolSpan> = rows.flatten().collect();
-            if !spans.is_empty() {
-                out.insert(path, spans);
-            }
-        }
+    let Ok(list) = serde_json::to_string(&want) else {
+        return out;
+    };
+    let Ok(rows) = stmt.query_map([&list], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            SymbolSpan {
+                name: r.get(1)?,
+                kind: r.get(2)?,
+                line: r.get(3)?,
+                end_line: r.get(4)?,
+            },
+        ))
+    }) else {
+        return out;
+    };
+    for (path, span) in rows.flatten() {
+        out.entry(path).or_default().push(span);
     }
     out
 }
@@ -1477,13 +1486,13 @@ fn lookup_conn(
     with_stale: bool,
 ) -> Result<Value> {
     let root: String = c.query_row("SELECT value FROM meta WHERE key='root'", [], |r| r.get(0))?;
-    let mut defs = c.prepare(
+    let mut defs = c.prepare_cached(
         "SELECT s.id, s.name, s.kind, s.signature, f.path, s.line, s.end_line, s.scip FROM symbols s JOIN files f ON f.id = s.file_id
          WHERE s.name = ?1 AND s.kind != 'module' ORDER BY f.path, s.line LIMIT 10",
     )?;
-    let mut ref_count = c.prepare("SELECT count(*) FROM refs WHERE symbol_id = ?1")?;
+    let mut ref_count = c.prepare_cached("SELECT count(*) FROM refs WHERE symbol_id = ?1")?;
     let edges = |sql: &str, id: i64| -> Result<Vec<Value>> {
-        let mut q = c.prepare(sql)?;
+        let mut q = c.prepare_cached(sql)?;
         let rows = q.query_map(params![id, limit as i64], |r| {
             Ok(json!({"name": r.get::<_, String>(0)?, "kind": r.get::<_, String>(1)?, "path": r.get::<_, String>(2)?,
                 "lines": r.get::<_, String>(3)?.split(',').filter_map(|l| l.parse::<i64>().ok()).collect::<Vec<_>>()}))
@@ -1518,9 +1527,10 @@ fn lookup_conn(
             }));
             continue;
         }
-        // Callers: items whose body holds a reference to this one; the lines are the call sites.
+        // Callers: items whose body holds a reference to this one; the lines are the call sites, in the order the links were
+        // written (`rowid`: what a scan of the table gave, and what a covering `refs_symbol` would otherwise reorder by line).
         let callers = edges(
-            "SELECT s.name, s.kind, f.path, group_concat(r.line) FROM refs r JOIN symbols s ON s.id = r.caller_id
+            "SELECT s.name, s.kind, f.path, group_concat(r.line ORDER BY r.rowid) FROM refs r JOIN symbols s ON s.id = r.caller_id
              JOIN files f ON f.id = r.file_id WHERE r.symbol_id = ?1 AND r.caller_id != ?1
              GROUP BY r.caller_id, r.file_id ORDER BY f.path LIMIT ?2",
             id,
@@ -1578,12 +1588,9 @@ fn lookup_conn(
     if with_stale {
         paths.sort();
         paths.dedup();
+        let mut hash_of = c.prepare_cached("SELECT sha256 FROM files WHERE path = ?1")?;
         for p in paths {
-            let indexed: Option<String> = c
-                .query_row("SELECT sha256 FROM files WHERE path = ?1", [&p], |r| {
-                    r.get(0)
-                })
-                .optional()?;
+            let indexed: Option<String> = hash_of.query_row([&p], |r| r.get(0)).optional()?;
             // The guarded read `read::lookup_with_stats` uses: a file it refuses (a link, over the size cap, outside the
             // root) is not vouched for, so it is stale, as a missing one is.
             let now = safe_read_source(Path::new(&root), &p)
@@ -1599,7 +1606,7 @@ fn lookup_conn(
 
 /// Guessed callers of one symbol (the `guesses` table; empty when the graph was built without guesses or before they existed).
 pub(crate) fn edges_rule(c: &Connection, id: i64, limit: usize) -> Vec<Value> {
-    let Ok(mut q) = c.prepare(
+    let Ok(mut q) = c.prepare_cached(
         "SELECT coalesce(s.name, ''), f.path, g.line, g.rule FROM guesses g JOIN files f ON f.id = g.file_id
          LEFT JOIN symbols s ON s.id = g.caller_id WHERE g.symbol_id = ?1 ORDER BY f.path, g.line LIMIT ?2",
     ) else {
@@ -1729,138 +1736,221 @@ impl ImpactCaller {
     }
 }
 
+/// One caller row of the impact walk: caller id, name, kind, file path, line, first call line, origin, file id, scip.
+type ImpactRow = (
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    String,
+    Option<i64>,
+    i64,
+    String,
+    i64,
+    Option<String>,
+);
+
+/// What the impact walk has seen so far, and what it keeps of each caller row.
+struct ImpactWalk<'c> {
+    mod_q: rusqlite::Statement<'c>,
+    rust_test_mod_spans: HashMap<i64, Vec<(i64, i64)>>,
+    seen_syms: HashSet<i64>,
+    seen_file_refs: HashSet<(i64, String)>,
+    callers: Vec<ImpactCaller>,
+    graded: (usize, usize),
+}
+
+impl ImpactWalk<'_> {
+    /// Take one caller row found at `level`: a caller not seen before joins `callers` (and `next`, the next level's
+    /// frontier); file-scoped references are kept once per file and origin.
+    fn take(&mut self, level: usize, row: ImpactRow, next: &mut Vec<i64>) -> Result<()> {
+        let (caller_id, cs_name, cs_kind, path, cs_line, call_line, edge_origin, file_id, cs_scip) =
+            row;
+        let file = path.replace('\\', "/");
+        let (cname, ckind, line, is_test) =
+            if let (Some(cid), Some(cname), Some(ckind)) = (caller_id, cs_name, cs_kind) {
+                if !self.seen_syms.insert(cid) {
+                    return Ok(());
+                }
+                let line = cs_line.unwrap_or(call_line);
+                let mut test = is_test_caller(&file, &cname, &ckind, cs_scip.as_deref());
+                if !test && file.ends_with(".rs") {
+                    let spans = match self.rust_test_mod_spans.entry(file_id) {
+                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            let loaded = self
+                                .mod_q
+                                .query_map([file_id], |r| {
+                                    Ok((
+                                        r.get::<_, String>(0)?,
+                                        r.get::<_, Option<i64>>(1)?,
+                                        r.get::<_, Option<i64>>(2)?,
+                                    ))
+                                })?
+                                .filter_map(|row| match row {
+                                    Ok((name, Some(start), Some(end)))
+                                        if is_test_mod_segment(&name) && start <= end =>
+                                    {
+                                        Some((start, end))
+                                    }
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>();
+                            e.insert(loaded)
+                        }
+                    };
+                    test = spans
+                        .iter()
+                        .any(|&(start, end)| start <= line && line <= end);
+                }
+                next.push(cid);
+                (cname, ckind, line, test)
+            } else {
+                if !self.seen_file_refs.insert((file_id, edge_origin.clone())) {
+                    return Ok(());
+                }
+                let test = is_test_caller(&file, "<top-level>", "file", None);
+                (
+                    "<top-level>".to_string(),
+                    "file".to_string(),
+                    call_line,
+                    test,
+                )
+            };
+        if edge_origin == "compiler" {
+            self.graded.0 += 1;
+        } else {
+            self.graded.1 += 1;
+        }
+        self.callers.push(ImpactCaller {
+            level,
+            name: cname,
+            kind: ckind,
+            path: file,
+            line,
+            call_line,
+            origin: edge_origin,
+            is_test,
+        });
+        Ok(())
+    }
+}
+
+/// The caller columns of a row of the impact queries, from column `at`.
+fn impact_row(r: &rusqlite::Row, at: usize) -> rusqlite::Result<ImpactRow> {
+    Ok((
+        r.get(at)?,
+        r.get(at + 1)?,
+        r.get(at + 2)?,
+        r.get(at + 3)?,
+        r.get(at + 4)?,
+        r.get(at + 5)?,
+        r.get(at + 6)?,
+        r.get(at + 7)?,
+        r.get(at + 8)?,
+    ))
+}
+
+/// From this many symbols in a level's frontier, the impact walk asks for the whole level in one query. Below it, one probe
+/// per symbol is as fast (measured: a three-symbol level was slower batched) and reads each row as it comes.
+const BATCH_FRONTIER: usize = 8;
+
 /// Walk `refs` outward from `seeds` up to `depth` hops, including file-scoped (`caller_id IS NULL`) references.
+///
+/// A narrow frontier is probed symbol by symbol; a wide one (a hub's callers, a few levels out) goes through one
+/// `IN (...)` query per level instead of one per symbol. `symbol_id` leads that query's grouping and order, so each
+/// symbol's rows come in exactly the order its own query gave them, and they are taken in frontier order: the walk finds,
+/// grades and orders the same callers either way.
 fn walk_impact_callers(
     c: &Connection,
     seeds: &[i64],
     depth: usize,
     limit: usize,
 ) -> Result<(Vec<ImpactCaller>, (usize, usize))> {
-    let mut q = c.prepare(
-        "SELECT r.caller_id, cs.name, cs.kind, cf.path, cs.line, min(r.line), r.origin,
-                COALESCE(cs.file_id, r.file_id), cs.scip
-         FROM refs r
-         LEFT JOIN symbols cs ON cs.id = r.caller_id
-         JOIN files cf ON cf.id = COALESCE(cs.file_id, r.file_id)
-         WHERE r.symbol_id = ?1 AND (r.caller_id IS NULL OR r.caller_id != ?1)
-         GROUP BY r.caller_id, COALESCE(cs.file_id, r.file_id), r.origin
-         ORDER BY cf.path, COALESCE(cs.line, min(r.line)), COALESCE(cs.name, '<top-level>'), r.origin, COALESCE(r.caller_id, -1)",
-    )?;
-    let mut mod_q = c.prepare(
-        "SELECT name, line, end_line FROM symbols WHERE file_id = ?1 AND kind = 'module'",
-    )?;
-    let mut rust_test_mod_spans: HashMap<i64, Vec<(i64, i64)>> = HashMap::new();
-    let mut seen_syms: HashSet<i64> = HashSet::new();
+    walk_impact_callers_from(c, seeds, depth, limit, BATCH_FRONTIER)
+}
+
+/// [`walk_impact_callers`] with the frontier size from which a level is asked for in one query (tests pit both ways).
+fn walk_impact_callers_from(
+    c: &Connection,
+    seeds: &[i64],
+    depth: usize,
+    limit: usize,
+    batch_from: usize,
+) -> Result<(Vec<ImpactCaller>, (usize, usize))> {
+    let level_sql = |test: &str, own: &str, lead: &str, symbol_col: &str| {
+        format!(
+            "SELECT {symbol_col}r.caller_id, cs.name, cs.kind, cf.path, cs.line, min(r.line), r.origin,
+                    COALESCE(cs.file_id, r.file_id), cs.scip
+             FROM refs r
+             LEFT JOIN symbols cs ON cs.id = r.caller_id
+             JOIN files cf ON cf.id = COALESCE(cs.file_id, r.file_id)
+             WHERE {test} AND (r.caller_id IS NULL OR r.caller_id != {own})
+             GROUP BY {lead}r.caller_id, COALESCE(cs.file_id, r.file_id), r.origin
+             ORDER BY {lead}cf.path, COALESCE(cs.line, min(r.line)), COALESCE(cs.name, '<top-level>'), r.origin,
+                      COALESCE(r.caller_id, -1)"
+        )
+    };
+    let mut one_q = None;
+    let mut walk = ImpactWalk {
+        mod_q: c.prepare(
+            "SELECT name, line, end_line FROM symbols WHERE file_id = ?1 AND kind = 'module'",
+        )?,
+        rust_test_mod_spans: HashMap::new(),
+        seen_syms: HashSet::new(),
+        seen_file_refs: HashSet::new(),
+        callers: Vec::new(),
+        graded: (0, 0),
+    };
     let mut frontier: Vec<i64> = Vec::new();
     for &id in seeds {
-        if seen_syms.insert(id) {
+        if walk.seen_syms.insert(id) {
             frontier.push(id);
         }
     }
-    let mut seen_file_refs: HashSet<(i64, String)> = HashSet::new();
-    let mut callers = Vec::new();
-    let mut graded = (0usize, 0usize);
     let max_walk = limit.max(1) * 4;
     for level in 1..=depth.max(1) {
         let mut next = Vec::new();
-        for id in &frontier {
-            let rows = q.query_map([id], |r| {
-                Ok((
-                    r.get::<_, Option<i64>>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, Option<i64>>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, i64>(7)?,
-                    r.get::<_, Option<String>>(8)?,
-                ))
-            })?;
-            for row in rows {
-                let (
-                    caller_id,
-                    cs_name,
-                    cs_kind,
-                    path,
-                    cs_line,
-                    call_line,
-                    edge_origin,
-                    file_id,
-                    cs_scip,
-                ) = row?;
-                let file = path.replace('\\', "/");
-                let (cname, ckind, line, is_test) =
-                    if let (Some(cid), Some(cname), Some(ckind)) = (caller_id, cs_name, cs_kind) {
-                        if !seen_syms.insert(cid) {
-                            continue;
-                        }
-                        let line = cs_line.unwrap_or(call_line);
-                        let mut test = is_test_caller(&file, &cname, &ckind, cs_scip.as_deref());
-                        if !test && file.ends_with(".rs") {
-                            let spans = match rust_test_mod_spans.entry(file_id) {
-                                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                                std::collections::hash_map::Entry::Vacant(e) => {
-                                    let loaded = mod_q
-                                        .query_map([file_id], |r| {
-                                            Ok((
-                                                r.get::<_, String>(0)?,
-                                                r.get::<_, Option<i64>>(1)?,
-                                                r.get::<_, Option<i64>>(2)?,
-                                            ))
-                                        })?
-                                        .filter_map(|row| match row {
-                                            Ok((name, Some(start), Some(end)))
-                                                if is_test_mod_segment(&name) && start <= end =>
-                                            {
-                                                Some((start, end))
-                                            }
-                                            _ => None,
-                                        })
-                                        .collect::<Vec<_>>();
-                                    e.insert(loaded)
-                                }
-                            };
-                            test = spans
-                                .iter()
-                                .any(|&(start, end)| start <= line && line <= end);
-                        }
-                        next.push(cid);
-                        (cname, ckind, line, test)
-                    } else {
-                        if !seen_file_refs.insert((file_id, edge_origin.clone())) {
-                            continue;
-                        }
-                        let test = is_test_caller(&file, "<top-level>", "file", None);
-                        (
-                            "<top-level>".to_string(),
-                            "file".to_string(),
-                            call_line,
-                            test,
-                        )
-                    };
-                if edge_origin == "compiler" {
-                    graded.0 += 1;
-                } else {
-                    graded.1 += 1;
+        if frontier.len() < batch_from {
+            let q = match &mut one_q {
+                Some(q) => q,
+                None => one_q.insert(c.prepare(&level_sql("r.symbol_id = ?1", "?1", "", ""))?),
+            };
+            for &id in &frontier {
+                for row in q.query_map([id], |r| impact_row(r, 0))? {
+                    walk.take(level, row?, &mut next)?;
                 }
-                callers.push(ImpactCaller {
-                    level,
-                    name: cname,
-                    kind: ckind,
-                    path: file,
-                    line,
-                    call_line,
-                    origin: edge_origin,
-                    is_test,
-                });
+            }
+        } else {
+            // The ids are our own integers, so they go into the statement text (a bound `json_each` list was no faster).
+            let list = frontier
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut q = c.prepare(&level_sql(
+                &format!("r.symbol_id IN ({list})"),
+                "r.symbol_id",
+                "r.symbol_id, ",
+                "r.symbol_id, ",
+            ))?;
+            let mut by_symbol: HashMap<i64, Vec<ImpactRow>> =
+                HashMap::with_capacity(frontier.len());
+            for row in q.query_map([], |r| Ok((r.get::<_, i64>(0)?, impact_row(r, 1)?)))? {
+                let (symbol, row) = row?;
+                by_symbol.entry(symbol).or_default().push(row);
+            }
+            for id in &frontier {
+                for row in by_symbol.remove(id).unwrap_or_default() {
+                    walk.take(level, row, &mut next)?;
+                }
             }
         }
-        if next.is_empty() || callers.len() >= max_walk {
+        if next.is_empty() || walk.callers.len() >= max_walk {
             break;
         }
         frontier = next;
     }
+    let (mut callers, graded) = (walk.callers, walk.graded);
     callers.sort_by(|a, b| {
         a.level
             .cmp(&b.level)
@@ -3616,6 +3706,128 @@ diff --git a/src/foo.rs b/src/foo.rs
         );
         let diff_out = impact_from_diff(&db, None, &diff, None, &[], 3, 50).unwrap();
         assert_expected(&diff_out);
+    }
+
+    /// A hub with ten callers, each called from two places (one of them in an inline `tests` module, one file-scoped), in
+    /// two files and with both origins: the walk finds the same callers, in the same order, whether a level is asked for
+    /// symbol by symbol or in one query (#242).
+    #[test]
+    fn impact_walk_batches_a_wide_level_without_changing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("wide.db");
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        c.execute_batch(
+            "INSERT INTO files(id, path, sha256) VALUES (1, 'src/a.rs', 'h1'), (2, 'src/b.rs', 'h2');
+             INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 'rust-analyzer cargo demo 0.1.0 a/hub().', 'hub', 'function', 'fn hub()', 1, 1, 2),
+                (50, 'rust-analyzer cargo demo 0.1.0 a/tests/', 'tests', 'module', 'mod tests', 2, 100, 200);",
+        )
+        .unwrap();
+        for i in 0..10_i64 {
+            let (id, file, line) = (10 + i, 1 + i % 2, 10 + 3 * i);
+            c.execute(
+                "INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES (?1, ?2, ?3, 'function', 'fn', ?4, ?5, ?6)",
+                params![id, format!("rust-analyzer cargo demo 0.1.0 a/mid{i}()."), format!("mid{i}"), file, line, line + 2],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES (1, ?1, ?2, ?3, ?4)",
+                params![file, line + 1, id, if i % 3 == 0 { "resolved" } else { "compiler" }],
+            )
+            .unwrap();
+            // Two callers of each, a shared one among them (reached from several frontier symbols), one in the test module.
+            for (n, caller) in [(0_i64, 30 + i), (1, 40)] {
+                if caller == 40 && i == 0 {
+                    c.execute(
+                        "INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES (40, 'rust-analyzer cargo demo 0.1.0 a/shared().', 'shared', 'function', 'fn', 1, 70, 72)",
+                        [],
+                    )
+                    .unwrap();
+                } else if caller != 40 {
+                    c.execute(
+                        "INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES (?1, ?2, ?3, 'function', 'fn', 2, ?4, ?4)",
+                        params![caller, format!("rust-analyzer cargo demo 0.1.0 a/up{i}()."), format!("up{i}"), 110 + 2 * i],
+                    )
+                    .unwrap();
+                }
+                c.execute(
+                    "INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES (?1, ?2, ?3, ?4, 'compiler')",
+                    params![id, 1 + n, 5 + i + n, caller],
+                )
+                .unwrap();
+            }
+            // A file-scoped call of the middle symbol, in either file.
+            c.execute(
+                "INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES (?1, ?2, 3, NULL, 'resolved')",
+                params![id, 1 + i % 2],
+            )
+            .unwrap();
+        }
+        let walk = |batch_from: usize, depth: usize| {
+            let (callers, graded) =
+                walk_impact_callers_from(&c, &[1], depth, 1000, batch_from).unwrap();
+            let rows: Vec<_> = callers
+                .into_iter()
+                .map(|k| {
+                    (
+                        k.level,
+                        k.name,
+                        k.kind,
+                        k.path,
+                        k.line,
+                        k.call_line,
+                        k.origin,
+                        k.is_test,
+                    )
+                })
+                .collect();
+            (rows, graded)
+        };
+        for depth in [1, 2, 3] {
+            let (one_by_one, graded_one) = walk(usize::MAX, depth);
+            let (batched, graded_batched) = walk(1, depth);
+            assert_eq!(one_by_one, batched, "depth {depth}");
+            assert_eq!(graded_one, graded_batched, "depth {depth}");
+        }
+        let (rows, _) = walk(usize::MAX, 3);
+        assert!(
+            rows.iter().any(|r| r.0 == 2),
+            "the walk reached a second level: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|r| r.1 == "<top-level>"),
+            "file-scoped calls are kept: {rows:?}"
+        );
+        // The default threshold (the frontier here is ten wide) is one of the two ways.
+        let (callers, _) = walk_impact_callers(&c, &[1], 3, 1000).unwrap();
+        assert_eq!(callers.len(), rows.len());
+    }
+
+    /// The call sites of a caller stay in the order the links were written, with the covering `refs_symbol` too: the index
+    /// holds them by line (#242).
+    #[test]
+    fn lookup_lists_call_lines_in_the_order_they_were_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("order.db");
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        c.execute_batch(
+            "INSERT INTO meta(key, value) VALUES ('root', 'repo'), ('origin', 'compiler');
+             INSERT INTO files(id, path, sha256) VALUES (1, 'src/a.rs', 'h1');
+             INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 'rust-analyzer cargo demo 0.1.0 a/callee().', 'callee', 'function', 'fn callee()', 1, 1, 2),
+                (2, 'rust-analyzer cargo demo 0.1.0 a/caller().', 'caller', 'function', 'fn caller()', 1, 10, 40);
+             INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES
+                (1, 1, 25, 2, 'compiler'), (1, 1, 12, 2, 'compiler'), (1, 1, 30, 2, 'compiler'), (1, 1, 11, 2, 'compiler');",
+        )
+        .unwrap();
+        drop(c);
+        let v = lookup_symbols(&db, "callee", 10, LookupMode::Full).unwrap();
+        assert_eq!(
+            v["symbols"][0]["callers"][0]["lines"],
+            json!([25, 12, 30, 11])
+        );
     }
 
     #[test]
