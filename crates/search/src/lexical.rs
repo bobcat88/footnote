@@ -19,7 +19,7 @@ use tantivy::{
     collector::TopDocs,
     doc,
     query::{BooleanQuery, Occur, Query, TermQuery},
-    schema::{FAST, Field, IndexRecordOption, STORED, Schema, TextFieldIndexing, TextOptions},
+    schema::{FAST, Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions},
     tokenizer::{
         AsciiFoldingFilter, Language, LowerCaser, RemoveLongFilter, Stemmer, TextAnalyzer, Token,
         TokenStream, Tokenizer,
@@ -27,9 +27,60 @@ use tantivy::{
 };
 
 const ANALYZER: &str = "footnote_subword_v2";
-const SCHEMA_VERSION: u64 = 2;
+// 3: `id` is a fast field only; it was also stored and never read back from the store (#220).
+const SCHEMA_VERSION: u64 = 3;
 const META: &str = "footnote.json";
+/// Writer heap of a bulk build.
 const WRITER_HEAP: usize = 256_000_000;
+/// Smallest budget Tantivy accepts for one writer thread (`MEMORY_BUDGET_NUM_BYTES_MIN`).
+const WRITER_HEAP_MIN: usize = 15_000_000;
+/// Heap set aside per chunk to index: this many chunks fill a bulk build's heap.
+const HEAP_PER_CHUNK: usize = 16_000;
+
+/// Heap for a writer that indexes `chunks` chunks: the batch's own need, between Tantivy's floor and a bulk build's heap.
+/// `Index::writer` drops to fewer threads when the budget cannot give each the floor, so a one-chunk append gets one thread
+/// and 15 MB instead of up to eight threads and 256 MB.
+fn writer_heap(chunks: u64) -> usize {
+    usize::try_from(chunks)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(HEAP_PER_CHUNK)
+        .clamp(WRITER_HEAP_MIN, WRITER_HEAP)
+}
+
+/// Chunk ids a query keeps, built once per query and shared by the collector's per-segment copies.
+/// Ids are dense row ids in practice, so one bit per id answers with one load; negative ids, or ids spread over a range far
+/// wider than their count, fall back to a sorted list.
+enum IdFilter {
+    Bits(Vec<u64>),
+    Sorted(Vec<i64>),
+}
+impl IdFilter {
+    fn new(ids: &std::collections::HashSet<i64>) -> Self {
+        let (Some(&min), Some(&max)) = (ids.iter().min(), ids.iter().max()) else {
+            return Self::Bits(Vec::new());
+        };
+        if min >= 0 && (max as u64) < (ids.len() as u64).saturating_mul(64) + 4096 {
+            let mut words = vec![0_u64; max as usize / 64 + 1];
+            for &i in ids {
+                words[i as usize / 64] |= 1 << (i % 64);
+            }
+            Self::Bits(words)
+        } else {
+            let mut v: Vec<i64> = ids.iter().copied().collect();
+            v.sort_unstable();
+            Self::Sorted(v)
+        }
+    }
+    #[inline]
+    fn contains(&self, id: u64) -> bool {
+        match self {
+            Self::Bits(words) => words
+                .get((id / 64) as usize)
+                .is_some_and(|w| (w >> (id % 64)) & 1 == 1),
+            Self::Sorted(v) => i64::try_from(id).is_ok_and(|i| v.binary_search(&i).is_ok()),
+        }
+    }
+}
 
 struct Open {
     dir: PathBuf,
@@ -335,7 +386,7 @@ fn analyzer() -> TextAnalyzer {
 }
 fn schema() -> (Schema, Field, Field, Field) {
     let mut b = Schema::builder();
-    let id = b.add_u64_field("id", STORED | FAST);
+    let id = b.add_u64_field("id", FAST);
     let body = b.add_text_field(
         "body",
         TextOptions::default().set_indexing_options(
@@ -1067,8 +1118,18 @@ fn index_chunks_and_commit(
     after: i64,
     seq: i64,
 ) -> Result<()> {
+    let chunks: i64 = if seq > after {
+        c.query_row(
+            "SELECT count(*) FROM chunks WHERE id>?1 AND id<=?2",
+            [after, seq],
+            |r| r.get(0),
+        )
+        .unwrap_or(i64::MAX)
+    } else {
+        0
+    };
     let mut writer: IndexWriter = index
-        .writer(WRITER_HEAP)
+        .writer(writer_heap(chunks.max(0) as u64))
         .context("lexical index is locked")?;
     if let Err(err) = add_chunks(c, &mut writer, id, body, url, after, seq)
         .and_then(|()| commit_with_seq(&mut writer, seq))
@@ -1474,13 +1535,13 @@ pub(crate) fn filtered_hits(
         }
     });
     let hits = if let Some(ids) = only {
-        // FilterCollector clones its predicate per segment; share the eligible set.
-        let ids = std::sync::Arc::new(ids.clone());
+        // FilterCollector clones its predicate per segment, so the set is shared and answers with one load per document.
+        let ids = std::sync::Arc::new(IdFilter::new(ids));
         searcher.search(
             &query,
             &tantivy::collector::FilterCollector::new(
                 "id".to_owned(),
-                move |id: u64| ids.contains(&(id as i64)),
+                move |id: u64| ids.contains(id),
                 top,
             ),
         )?
@@ -2256,7 +2317,7 @@ mod tests {
         assert!(
             fs::read_to_string(dir.join(META))
                 .unwrap()
-                .contains("\"schema\":2")
+                .contains(&format!("\"schema\":{SCHEMA_VERSION}"))
         );
     }
 
@@ -2580,7 +2641,7 @@ mod tests {
         assert!(
             fs::read_to_string(dir.join(META))
                 .unwrap()
-                .contains("\"schema\":2")
+                .contains(&format!("\"schema\":{SCHEMA_VERSION}"))
         );
         let raw_index = Index::open_in_dir(&dir).unwrap();
         let raw_reader = raw_index.reader().unwrap();
@@ -2610,5 +2671,99 @@ mod tests {
             .unwrap();
         let filtered_ids: BTreeSet<i64> = filtered.iter().map(|(id, _)| *id).collect();
         assert_eq!(filtered_ids, BTreeSet::from([2, 4, 6]));
+    }
+    #[test]
+    fn writer_heap_scales_with_the_batch_between_tantivys_floor_and_the_bulk_heap() {
+        assert_eq!(writer_heap(0), WRITER_HEAP_MIN);
+        assert_eq!(writer_heap(1), WRITER_HEAP_MIN);
+        assert!(writer_heap(2_000) > WRITER_HEAP_MIN && writer_heap(2_000) < WRITER_HEAP);
+        assert_eq!(writer_heap(1_000_000), WRITER_HEAP);
+        assert_eq!(writer_heap(u64::MAX), WRITER_HEAP);
+        let sizes: Vec<usize> = (0..40_000).step_by(997).map(writer_heap).collect();
+        assert!(sizes.windows(2).all(|w| w[0] <= w[1]), "monotonic");
+        // Tantivy accepts the floor for a one-chunk writer.
+        let (schema, ..) = schema();
+        let index = Index::create_in_ram(schema);
+        let _w: IndexWriter = index.writer(writer_heap(1)).unwrap();
+    }
+    #[test]
+    fn id_filter_matches_set_membership_dense_sparse_and_negative() {
+        let cases: Vec<Vec<i64>> = vec![
+            vec![],
+            vec![0],
+            vec![1, 2, 3, 63, 64, 65, 127, 128],
+            vec![5, 10_000_000],
+            vec![-3, 4, 9],
+            (1..500).step_by(3).collect(),
+        ];
+        for ids in cases {
+            let set: std::collections::HashSet<i64> = ids.iter().copied().collect();
+            let f = IdFilter::new(&set);
+            for probe in (0_i64..10_000_100).step_by(7).chain(ids.iter().copied()) {
+                if probe >= 0 {
+                    assert_eq!(
+                        f.contains(probe as u64),
+                        set.contains(&probe),
+                        "{ids:?} {probe}"
+                    );
+                }
+            }
+            assert!(!f.contains(u64::MAX));
+        }
+        let dense: std::collections::HashSet<i64> = [1, 2, 3].into();
+        let sparse: std::collections::HashSet<i64> = [5, 10_000_000].into();
+        assert!(matches!(IdFilter::new(&dense), IdFilter::Bits(_)));
+        assert!(matches!(IdFilter::new(&sparse), IdFilter::Sorted(_)));
+    }
+    #[test]
+    fn filtered_hits_equal_the_unfiltered_hits_restricted_to_the_set() {
+        let t = tempfile::tempdir().unwrap();
+        let c = db(t.path());
+        for i in 1..=40 {
+            c.execute(
+                "INSERT INTO chunks(heading,text) VALUES(?1,?2)",
+                [
+                    format!("H{i}"),
+                    format!("{}filler {i}", "refkey ".repeat(i % 5)),
+                ],
+            )
+            .unwrap();
+        }
+        sync(&c).unwrap();
+        let all = filtered_hits(&c, "refkey", 100, None).unwrap().unwrap();
+        assert!(all.len() > 20);
+        for only in [
+            (1..=40)
+                .filter(|i| i % 3 == 0)
+                .collect::<std::collections::HashSet<i64>>(),
+            [2, 39, 1000].into_iter().collect(),
+        ] {
+            let want: Vec<(i64, f32)> = all
+                .iter()
+                .copied()
+                .filter(|(id, _)| only.contains(id))
+                .collect();
+            let got = filtered_hits(&c, "refkey", 100, Some(&only))
+                .unwrap()
+                .unwrap();
+            assert_eq!(got, want);
+        }
+    }
+    #[test]
+    fn an_index_of_the_previous_schema_is_rebuilt() {
+        let t = tempfile::tempdir().unwrap();
+        let c = db(t.path());
+        c.execute("INSERT INTO chunks(heading,text) VALUES('a','alpha')", [])
+            .unwrap();
+        sync(&c).unwrap();
+        let dir = t.path().join("k.db.tantivy");
+        let meta = fs::read_to_string(dir.join(META)).unwrap();
+        let now = format!("\"schema\":{SCHEMA_VERSION}");
+        assert!(meta.contains(&now), "{meta}");
+        fs::write(dir.join(META), meta.replace(&now, "\"schema\":2")).unwrap();
+        assert_eq!(index_state(&c).unwrap(), Some(IndexState::Stale));
+        sync(&c).unwrap();
+        assert_eq!(index_state(&c).unwrap(), Some(IndexState::Built));
+        assert_eq!(top_ids(&c, "alpha", 5).unwrap().unwrap(), vec![1]);
     }
 }
