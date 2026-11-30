@@ -24,6 +24,23 @@ Written 2026-11-11. Nothing here is a claim of superiority; it is how we find ou
 - Lab encoder reproduces published MTEB scores on Syntec for MiniLM-L12 (0.628 vs 0.655), E5-small (0.752 vs 0.735), Bekko a8m/a25m (0.812/0.823 vs 0.803/0.816). `multilingual-e5-base` int8 fails the gate (0.779 vs 0.829) and is not used as configured.
 - A stale-connection bug in the first LongMemEval smoke test produced an impossible 0.025 recall; the runners now assert that every returned id belongs to the queried corpus.
 
+## Performance benchmark (speed, not quality)
+
+`scripts/perf_bench.py` times the hot paths of the shipped binary: `code-index` (cold), `code-impact`, `pack`, `find`, `index` (library, cold), `docs add --from` (cold), `docs auto` (stack detection and offer) and `memory-recall`. Stdlib only.
+
+```
+python scripts/perf_bench.py --runs 5 --out perf.json          # all ops, 1 warm-up run each
+python scripts/perf_bench.py --binary target/release/footnote --only pack,find --out after.json
+python scripts/perf_bench.py compare before.json after.json    # median and p95 per op, change in % (negative is faster)
+```
+
+- **Pinned inputs.** The corpus is this repo at `CORPUS_COMMIT` (in the script, override with `--corpus-commit`), extracted with `git archive` into a temp dir, never the live checkout. Seed memories are fixed text. Two result files with different corpus commits are flagged as not comparable.
+- **Isolated and offline.** Each command runs with `FOOTNOTE_STATE_DIR` set to a throw-away directory (a fresh one per run for cold ops), inherited `FOOTNOTE_*` variables dropped, `LOCALAPPDATA`/`XDG_*` redirected into the sandbox, and `FOOTNOTE_NO_LIVE_FETCH=1`, `FOOTNOTE_CODE_AUTOSYNC=0`, `FOOTNOTE_EMBED_DEVICE=cpu`, `FOOTNOTE_HOOK_OFF=1`. Code graphs use the parser (`FOOTNOTE_CODE_PARSER=1`), not rust-analyzer, and indexing is lexical only (`--no-embed`), so no model is loaded and nothing touches the network. `docs auto` is run without `--yes`; with it, it would crawl.
+- **Output.** Per op: N wall-clock runs (`time.perf_counter`, process spawn included), median, p95 (nearest rank), min, max. A non-zero exit fails the run. The JSON also records the binary path and version, corpus commit, repo HEAD, OS/CPU, run counts and a timestamp.
+- **Speed claims** (`docs/DEFINITION-OF-DONE.md`): run on an idle machine (no builds, no other agents, no indexer or daemon busy), plugged in, same binary location, and quote the compare table. Repeat the same binary twice first: run-to-run noise should stay under 10% on the median; if it does not, the machine is not idle enough and the comparison proves nothing. With 5 runs the p95 is the slowest run, so read it as a worst case, not a percentile estimate.
+- **Receipts.** Pass `--binary-commit <sha>` (`--version` does not print it). Result files record the binary by file name and the sandbox as `<sandbox>`, so they can be committed: [`bench/perf/`](perf/) holds the 2026-11-30 baseline (`d4736e05`) and current main (`bf394c57`), quoted as `INF-34` in `BENCHMARKS.md`.
+- Unit tests of the statistics and the compare table: `python scripts/test_perf_bench.py`.
+
 ## Why this exists
 
 Published memory-tool scores (LoCoMo, LongMemEval) measure LLM-judged answers on English chats. They cannot be compared with
