@@ -236,3 +236,56 @@ fn encrypted_backup_excludes_uncommitted_half_transactions() {
     }
     writer.join().unwrap();
 }
+
+// The embed cache is never keyed (private scope is excluded by callers), but it runs on the
+// SQLCipher build under `--features encryption`: its mmap PRAGMA and the `json_each` batch
+// lookup must work there, and a keyed connection must accept the same batch SQL.
+#[test]
+fn embed_cache_batch_path_works_on_the_sqlcipher_build() {
+    use footnote_search::embed_cache::{CACHE_FILENAME, CacheConfig, EmbedCache};
+    use footnote_search::semantic::quantize_vector;
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join(CACHE_FILENAME);
+    // More keys than one lookup chunk (500), so the batch SQL runs several times.
+    let blobs: Vec<(String, Vec<u8>)> = (0..1200)
+        .map(|i| {
+            let mut v: Vec<f64> = (0..8).map(|d| ((i + d) % 7) as f64 - 2.5).collect();
+            let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+            v.iter_mut().for_each(|x| *x /= norm);
+            (format!("key-{i}"), quantize_vector(&v))
+        })
+        .collect();
+    let entries: Vec<(&str, &[u8])> = blobs
+        .iter()
+        .map(|(k, b)| (k.as_str(), b.as_slice()))
+        .collect();
+    let keys: Vec<&str> = blobs.iter().map(|(k, _)| k.as_str()).collect();
+
+    let cache = EmbedCache::open(&path, CacheConfig::default()).unwrap();
+    assert_eq!(
+        cache.put_batch("model", "recipe", 8, &entries).unwrap(),
+        1200
+    );
+    let hit = cache.get_batch("model", "recipe", 8, &keys);
+    assert_eq!((hit.hits.len(), hit.corrupt), (1200, 0));
+    drop(cache);
+
+    let reopened = EmbedCache::open(&path, CacheConfig::default()).unwrap();
+    let hit = reopened.get_batch("model", "recipe", 8, &keys);
+    assert_eq!((hit.hits.len(), hit.corrupt), (1200, 0));
+    for (k, b) in &blobs {
+        assert_eq!(&hit.hits[k], b);
+    }
+
+    // The same json_each batch SQL on a keyed (encrypted) connection.
+    let enc = store::open_encrypted(&temp.path().join("keyed.db"), true, &[0x11; 32]).unwrap();
+    let n: i64 = enc
+        .query_row(
+            "SELECT count(*) FROM json_each(?1)",
+            [serde_json::to_string(&keys).unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 1200);
+}
