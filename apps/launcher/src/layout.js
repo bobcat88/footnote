@@ -124,8 +124,28 @@ export function engineLevel(map) {
   const product = real.filter((b) => !aside(b.name));
   const shown = product.length ? product : real;
   const ids = new Set(shown.map((b) => b.name));
-  const pkgs = (b) => outside.filter((o) => o.used_by.includes(b) && o.class && !INBOUND[o.class] && o.class !== "standard library")
-    .slice(0, 3).map((o) => o.package);
+  // One pass over `outside`: the packages each block uses (first three, in order) and, per kind, the deduped package rows.
+  const badgesOf = new Map();
+  const rows = new Map();
+  const seenPkg = new Set();
+  for (const o of outside) {
+    const key = `${o.class}\u0000${o.package}`;
+    const first = !seenPkg.has(key);
+    seenPkg.add(key);
+    // One row per package, even when two versions of it are in the lock file: only the first of them can be a row.
+    if (first && o.used_by.some((u) => ids.has(u))) {
+      const list = rows.get(o.class);
+      if (list) list.push(o); else rows.set(o.class, [o]);
+    }
+    if (o.class && !INBOUND[o.class] && o.class !== "standard library") {
+      for (const u of new Set(o.used_by)) {
+        const list = badgesOf.get(u);
+        if (!list) badgesOf.set(u, [o.package]);
+        else if (list.length < 3) list.push(o.package);
+      }
+    }
+  }
+  const pkgs = (b) => badgesOf.get(b) ?? [];
   const nodes = shown.map((b) => ({
     id: b.name, kind: "block", title: last(b.name), path: b.name, desc: b.description ?? null, descSource: b.described_in ?? null,
     stats: { files: b.files, symbols: b.symbols }, badges: pkgs(b.name), memories: b.memories?.recent ?? [],
@@ -148,15 +168,21 @@ export function engineLevel(map) {
     for (const u of users) edges.push({ from: id, to: u, label: INBOUND[o.class][1], boundary: true });
   }
   for (const [cls, title] of Object.entries(KINDS)) {
-    // One row per package, even when two versions of it are in the lock file.
-    const pk = outside.filter((o, i, all) => o.class === cls && o.used_by.some((u) => ids.has(u))
-      && all.findIndex((x) => x.package === o.package && x.class === cls) === i);
-    if (!pk.length) continue;
+    const pk = rows.get(cls);
+    if (!pk) continue;
     const id = `out:${cls}`;
     nodes.push({ id, kind: "outside", title, packages: pk.slice(0, 4).map((o) => ({ name: o.package, refs: o.references, version: o.version })) });
-    for (const u of new Set(pk.flatMap((o) => o.used_by.filter((x) => ids.has(x))))) {
-      edges.push({ from: u, to: id, outside: true, label: pk.filter((o) => o.used_by.includes(u)).map((o) => o.package).join(", ") });
+    // Users in order of first appearance, each with the names of the packages it uses.
+    const users = new Map();
+    for (const o of pk) {
+      for (const u of o.used_by) {
+        if (!ids.has(u)) continue;
+        const names = users.get(u);
+        if (!names) users.set(u, [o]);
+        else if (names[names.length - 1] !== o) names.push(o);
+      }
     }
+    for (const [u, os] of users) edges.push({ from: u, to: id, outside: true, label: os.map((o) => o.package).join(", ") });
   }
   const languages = languageGroups(nodes.filter((n) => n.kind === "block" && n.language))
     .map((g) => ({ id: g.id, label: g.label, blocks: g.blocks.length, symbols: g.symbols }));
@@ -188,17 +214,35 @@ export function filesLevel(map, block) {
 /** Everything `id` reaches going down links ("down": what it relies on) or up them ("up": what a change to it affects),
  *  at most `hops` links away. */
 export function closure(edges, id, dir, hops = Infinity) {
+  const adj = adjacency(edges, dir);
   const seen = new Set();
   let frontier = [id];
   for (let h = 0; h < hops && frontier.length; h++) {
     const next = [];
     for (const c of frontier) {
-      for (const e of edges) {
-        const [a, b] = dir === "up" ? [e.to, e.from] : [e.from, e.to];
-        if (a === c && b !== id && !seen.has(b)) { seen.add(b); next.push(b); }
+      for (const b of adj.get(c) ?? []) {
+        if (b !== id && !seen.has(b)) { seen.add(b); next.push(b); }
       }
     }
     frontier = next;
   }
   return seen;
+}
+
+// Neighbour lists per direction, built once per edges array in O(E), so each walk costs O(V + E) instead of O(V * E).
+// Lists keep the edge order, so the walk visits nodes in the same order as scanning the edges would.
+const ADJACENCY = new WeakMap();
+function adjacency(edges, dir) {
+  let both = ADJACENCY.get(edges);
+  if (!both) {
+    both = { up: new Map(), down: new Map() };
+    for (const e of edges) {
+      for (const [m, a, b] of [[both.up, e.to, e.from], [both.down, e.from, e.to]]) {
+        const list = m.get(a);
+        if (list) list.push(b); else m.set(a, [b]);
+      }
+    }
+    ADJACENCY.set(edges, both);
+  }
+  return dir === "up" ? both.up : both.down;
 }

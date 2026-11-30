@@ -112,6 +112,83 @@ test("impact goes up to what a change affects and down to what it relies on", ()
   assert.deepEqual([...closure(edges, "b", "up", 1)].sort(), ["a", "d"]);
 });
 
+// The scan-every-edge walk `closure` replaced, kept as the reference for what the adjacency walk must return, in order.
+function closureByScan(edges, id, dir, hops = Infinity) {
+  const seen = new Set();
+  let frontier = [id];
+  for (let h = 0; h < hops && frontier.length; h++) {
+    const next = [];
+    for (const c of frontier) {
+      for (const e of edges) {
+        const [a, b] = dir === "up" ? [e.to, e.from] : [e.from, e.to];
+        if (a === c && b !== id && !seen.has(b)) { seen.add(b); next.push(b); }
+      }
+    }
+    frontier = next;
+  }
+  return seen;
+}
+
+function randomEdges(nodes, count, seed) {
+  let s = seed;
+  const rnd = (n) => ((s = (s * 1664525 + 1013904223) >>> 0), Math.floor((s / 2 ** 32) * n));
+  return Array.from({ length: count }, () => ({ from: `n${rnd(nodes)}`, to: `n${rnd(nodes)}` }));
+}
+
+test("impact walk returns what scanning every edge returned, in the same order", () => {
+  const cycle = [{ from: "a", to: "b" }, { from: "b", to: "c" }, { from: "c", to: "a" }, { from: "x", to: "y" }, { from: "a", to: "a" }];
+  const graphs = [
+    cycle, // a cycle, a self link and a disconnected pair
+    [],
+    randomEdges(30, 25, 1), // sparse: several components
+    randomEdges(30, 120, 2), // dense, many cycles
+    randomEdges(2000, 8000, 3), // large
+  ];
+  for (const edges of graphs) {
+    for (const id of ["a", "x", "n0", "n7", "n29", "n1999", "missing"]) {
+      for (const dir of ["up", "down"]) {
+        for (const hops of [undefined, 0, 1, 3]) {
+          // Twice: the second call reuses the neighbour lists built by the first.
+          for (let i = 0; i < 2; i++) assert.deepEqual([...closure(edges, id, dir, hops)], [...closureByScan(edges, id, dir, hops)]);
+        }
+      }
+    }
+  }
+});
+
+test("level 1 lists each package once per kind and caps a block's badges at three", () => {
+  const blocks = ["a", "b", "c"].map((name) => ({ name, files: 2, symbols: 5 }));
+  const outside = [
+    // Two versions of `rusqlite` in the lock file: one row, from the first; `c` only uses the second, so it gets no edge.
+    { package: "rusqlite", class: "database", references: 9, version: "0.31", used_by: ["a", "a", "b"] },
+    { package: "rusqlite", class: "database", references: 2, version: "0.30", used_by: ["c"] },
+    // The first version is used by nobody here, so the package gets no row at all (as before).
+    { package: "ghost", class: "network", references: 1, version: "1", used_by: ["elsewhere"] },
+    { package: "ghost", class: "network", references: 1, version: "2", used_by: ["a"] },
+    { package: "reqwest", class: "network", references: 3, version: "0.12", used_by: ["a"] },
+    { package: "tokio", class: "system", references: 3, version: "1", used_by: ["a", "b"] },
+    { package: "serde", class: "system", references: 3, version: "1", used_by: ["a"] },
+    { package: "std", class: "standard library", references: 50, version: "", used_by: ["a", "b", "c"] },
+    { package: "axum", class: "server", references: 4, version: "0.7", used_by: ["b"] },
+  ];
+  const L = engineLevel({ blocks, outside, links: [] });
+  const byId = Object.fromEntries(L.nodes.map((n) => [n.id, n]));
+  assert.deepEqual(byId.a.badges, ["rusqlite", "ghost", "reqwest"]); // five candidates, first three kept; no std, no axum
+  assert.deepEqual(byId.b.badges, ["rusqlite", "tokio"]);
+  assert.deepEqual(byId.c.badges, ["rusqlite"]);
+  assert.deepEqual(byId["out:database"].packages, [{ name: "rusqlite", refs: 9, version: "0.31" }]);
+  assert.equal(byId["out:network"].packages.map((p) => p.name).join(), "reqwest");
+  const out = L.edges.filter((e) => e.outside).map((e) => [e.from, e.to, e.label]);
+  assert.deepEqual(out, [
+    ["a", "out:database", "rusqlite"],
+    ["b", "out:database", "rusqlite"],
+    ["a", "out:network", "reqwest"],
+    ["a", "out:system", "tokio, serde"],
+    ["b", "out:system", "tokio"],
+  ]);
+  assert.deepEqual(L.edges.filter((e) => e.boundary).map((e) => [e.from, e.to]), [["in:axum", "b"]]);
+});
+
 test("link names list the top names and count the rest", () => {
   assert.equal(linkNames({ symbols: [{ name: "a" }, { name: "b" }], other_symbols: 28 }), "a, b +28");
   assert.equal(linkNames({ references: 4 }), "");
