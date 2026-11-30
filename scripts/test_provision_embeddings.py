@@ -35,6 +35,40 @@ class Pins(unittest.TestCase):
             fetch.assert_not_called()
             self.assertEqual(list(Path(tmp).rglob("*")), [])
 
+    def _provision_with_download(self, tmp, payload):
+        recipe = {**pe.CANDIDATES["minilm"]}
+
+        def fetch(url, target):
+            Path(target).write_bytes(payload)
+        return mock.patch.object(pe, "ROOT", Path(tmp)), mock.patch.dict(pe.CANDIDATES, {"x": recipe}),             mock.patch.object(pe.urllib.request, "urlretrieve", side_effect=fetch)
+
+    def test_wrong_digest_never_reaches_the_live_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, candidates, fetch = self._provision_with_download(tmp, b"not the pinned bytes")
+            live = []
+            real_replace = Path.replace
+
+            def spy(self, target):
+                live.append(Path(target).name)
+                return real_replace(self, target)
+            with root, candidates, fetch, mock.patch.object(Path, "replace", spy):
+                with self.assertRaises(SystemExit):
+                    pe.provision("x")
+            self.assertEqual(live, [])
+            self.assertEqual([p for p in Path(tmp).rglob("*") if p.is_file()], [])
+
+    def test_matching_digest_is_moved_to_the_live_path(self):
+        import hashlib
+        payload = b"pinned bytes"
+        digest = hashlib.sha256(payload).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            recipe = {**pe.CANDIDATES["minilm"], "sha256": {"model.onnx": digest, "tokenizer.json": digest}}
+            with mock.patch.object(pe, "ROOT", Path(tmp)), mock.patch.dict(pe.CANDIDATES, {"x": recipe}),                     mock.patch.object(pe.urllib.request, "urlretrieve", side_effect=lambda u, t: Path(t).write_bytes(payload)),                     mock.patch("builtins.print"):
+                pe.provision("x")
+            folder = Path(tmp) / "artifacts/models/x"
+            self.assertEqual((folder / "model.onnx").read_bytes(), payload)
+            self.assertFalse(list(folder.glob("*.partial")))
+
 
 if __name__ == "__main__":
     unittest.main()

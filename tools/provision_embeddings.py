@@ -49,6 +49,11 @@ CANDIDATES = {
 }
 
 
+def _sha256(path):
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
 def provision(name):
     r = CANDIDATES[name]
     for local in ("model.onnx", "tokenizer.json"):  # fail closed: never write an unverified digest into the manifest
@@ -60,15 +65,20 @@ def provision(name):
     for remote, local in [("tokenizer.json", "tokenizer.json"), (r["onnx"], "model.onnx")]:
         path = destination / local
         url = f"https://huggingface.co/{r['repo']}/resolve/{r['revision']}/{remote}"
+        pinned = r["sha256"].get(local)
         if not path.exists():
             partial = path.with_suffix(".partial")
             urllib.request.urlretrieve(url, partial)
+            digest = _sha256(partial)
+            if pinned and digest != pinned:  # verify before the file can reach the live path
+                partial.unlink()
+                raise SystemExit(f"{name}/{local}: sha256 {digest} does not match the pinned {pinned}; file removed")
             partial.replace(path)
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        pinned = r["sha256"].get(local)
-        if pinned and digest != pinned:
-            path.unlink()
-            raise SystemExit(f"{name}/{local}: sha256 {digest} does not match the pinned {pinned}; file removed")
+        else:
+            digest = _sha256(path)
+            if pinned and digest != pinned:
+                path.unlink()
+                raise SystemExit(f"{name}/{local}: sha256 {digest} does not match the pinned {pinned}; file removed")
         artifacts[local] = {"sha256": digest, "bytes": path.stat().st_size, "url": url}
     manifest = {"repository": r["repo"], "revision": r["revision"], "files": artifacts, "pooling": "attention-mask-mean-l2",
                 "query_prefix": r["query_prefix"], "passage_prefix": r["passage_prefix"], "max_length": r["max_length"],

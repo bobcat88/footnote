@@ -22,7 +22,8 @@ venv = ROOT / ".venv"
 python = venv / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
 if not python.exists():
     run(sys.executable, "-m", "venv", venv)
-run(python, "-m", "pip", "install", "-r", ROOT / "requirements-extract.lock")
+# --no-deps: the lock lists every package; without it rapidocr-onnxruntime would pull the GUI opencv-python back in.
+run(python, "-m", "pip", "install", "--no-deps", "-r", ROOT / "requirements-extract.lock")
 run(python, ROOT / "tools/provision_embeddings.py", "minilm", "e5-small", "gte-small")
 
 for tool, hint in [

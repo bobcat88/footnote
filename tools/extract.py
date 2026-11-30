@@ -119,6 +119,7 @@ def extract(path):
         result, _ = engine(np.asarray(image.convert('RGB')))
         return '\n'.join(row[1] for row in result or [] if row[2] >= 0.5)
     pages = []
+    total_chars = 0
     if path.suffix.lower() == '.pdf':
         try:
             doc = pdfium.PdfDocument(path)
@@ -154,7 +155,8 @@ def extract(path):
                         if extra.strip():
                             text += '\n[OCR transcription, may contain errors]\n' + extra
                     pages.append({'page': n + 1, 'text': text})
-                    if sum(len(p['text']) for p in pages) > MAX_CHARS:
+                    total_chars += len(text)
+                    if total_chars > MAX_CHARS:
                         raise ValueError('extracted text limit exceeded')
                 finally:
                     page.close()
