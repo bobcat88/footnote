@@ -1,0 +1,1278 @@
+//! Stale-anchor sweeping and the reversible anchor actions.
+
+use super::*;
+
+/// Reversible audit log for `--reanchor` operations (#86). Created on first write, like `memory_anchors`.
+const ANCHOR_HISTORY: &str = "CREATE TABLE IF NOT EXISTS memory_anchor_history(id INTEGER PRIMARY KEY AUTOINCREMENT,source_id INTEGER NOT NULL REFERENCES sources(id),old_anchor TEXT NOT NULL,new_anchor TEXT NOT NULL,had_new INTEGER NOT NULL DEFAULT 0,changed_at TEXT NOT NULL);CREATE INDEX IF NOT EXISTS memory_anchor_history_by_source ON memory_anchor_history(source_id,id)";
+
+/// Kind of entry stored in `memory_anchors` (#86).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnchorKind {
+    /// Repository-relative file or folder path (e.g. `src/clean.rs`, `Cargo.toml`).
+    Path,
+    /// Code symbol identifier or qualified path (e.g. `plan_merge`, `Pool::new`).
+    Symbol,
+    /// Non-code anchor never checked against files or the Code Graph (e.g. `#86`, `err:*`).
+    NonCode,
+}
+
+impl AnchorKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Path => "path",
+            Self::Symbol => "symbol",
+            Self::NonCode => "non_code",
+        }
+    }
+}
+
+/// Classify a stored `memory_anchors` value as a repo-relative path, a code symbol, or a non-code reference (#86).
+#[must_use]
+pub fn classify_anchor(raw: &str) -> AnchorKind {
+    let Some(a) = anchor(raw) else {
+        return AnchorKind::NonCode;
+    };
+    if a.starts_with("err:") || a.contains("://") {
+        return AnchorKind::NonCode;
+    }
+    if let Some(rest) = a.strip_prefix('#')
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return AnchorKind::NonCode;
+    }
+    if a.contains('/') && !a.contains("::") {
+        let trimmed = a.trim_end_matches('/');
+        if !trimmed.is_empty()
+            && !trimmed.starts_with('/')
+            && !trimmed
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+            && !(trimmed.len() >= 2
+                && trimmed.as_bytes()[0].is_ascii_alphabetic()
+                && trimmed.as_bytes()[1] == b':')
+        {
+            return AnchorKind::Path;
+        }
+        return AnchorKind::NonCode;
+    }
+    if KNOWN_ROOT_FILES.contains(&a.as_str())
+        || (is_valid_path_segment(&a) && has_known_extension(&a))
+    {
+        return AnchorKind::Path;
+    }
+    let sym = a.strip_suffix("()").unwrap_or(&a);
+    if !sym.is_empty() && sym.len() <= 200 && sym.bytes().any(|b| b.is_ascii_alphabetic()) {
+        let parts_ok = if sym.contains("::") {
+            sym.split("::").all(is_ident_part)
+        } else if sym.contains('.') {
+            sym.split('.').all(is_ident_part)
+        } else {
+            is_ident_part(sym)
+        };
+        if parts_ok {
+            return AnchorKind::Symbol;
+        }
+    }
+    AnchorKind::NonCode
+}
+
+const SWEEP_SKIP_DIRS: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    "dist",
+    "build",
+    "out",
+    ".next",
+    "vendor",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".tox",
+    ".mypy_cache",
+    ".gradle",
+    "coverage",
+];
+const SWEEP_MAX_WALK_FILES: usize = 50_000;
+const SWEEP_MAX_SHA_PROBES: usize = 200;
+const SWEEP_MAX_SUGGESTIONS: usize = 3;
+
+#[derive(Debug, Clone)]
+struct GraphSymbol {
+    path: String,
+    scip: String,
+    line: i64,
+}
+
+/// Snapshot of a repository's live file tree and optional Code Graph (`footnote-code`) database
+/// used by the deterministic stale-anchor sweeper (#86). Pure Rust; never spawns `git.exe`.
+#[derive(Debug)]
+pub struct RepoAnchorContext {
+    pub root: PathBuf,
+    pub live_files: Vec<String>,
+    live_file_set: HashSet<String>,
+    by_basename: HashMap<String, Vec<String>>,
+    pub has_code_graph: bool,
+    pub code_graph_origin: Option<String>,
+    graph_files: HashMap<String, String>,
+    symbols_by_name: HashMap<String, Vec<GraphSymbol>>,
+    symbols_by_file: HashMap<String, Vec<String>>,
+    module_files: HashMap<String, Vec<String>>,
+    disk_sha_cache: std::cell::RefCell<HashMap<String, Option<String>>>,
+    disk_text_cache: std::cell::RefCell<HashMap<String, Option<String>>>,
+}
+
+fn walk_repo_files(root: &std::path::Path) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), String::new())];
+    while let Some((dir, rel_prefix)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<(std::path::PathBuf, String, std::fs::FileType)> = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if ft.is_dir() && SWEEP_SKIP_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            children.push((entry.path(), name, ft));
+        }
+        children.sort_by(|a, b| a.1.cmp(&b.1));
+        for (path, name, ft) in children {
+            let rel = if rel_prefix.is_empty() {
+                name
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            if ft.is_dir() {
+                stack.push((path, rel));
+            } else if ft.is_file() {
+                files.push(rel);
+                if files.len() >= SWEEP_MAX_WALK_FILES {
+                    files.sort_unstable();
+                    return files;
+                }
+            }
+        }
+    }
+    files.sort_unstable();
+    files
+}
+
+fn is_safe_repo_rel_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.starts_with('\\')
+        && !path
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        && !(path.len() >= 2
+            && path.as_bytes()[0].is_ascii_alphabetic()
+            && path.as_bytes()[1] == b':')
+}
+
+fn contains_identifier_token(text: &str, ident: &str) -> bool {
+    if ident.is_empty() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let mut search_from = 0;
+    while let Some(rel) = text[search_from..].find(ident) {
+        let start = search_from + rel;
+        let end = start + ident.len();
+        let left_ok =
+            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let right_ok =
+            end >= bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if left_ok && right_ok {
+            return true;
+        }
+        search_from = end;
+    }
+    false
+}
+
+fn split_code_tokens(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = s.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if !c.is_ascii_alphanumeric() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        if c.is_ascii_uppercase() && !cur.is_empty() {
+            let prev_lower = i > 0 && chars[i - 1].is_ascii_lowercase();
+            let next_lower = chars.get(i + 1).is_some_and(char::is_ascii_lowercase);
+            if prev_lower || (i > 0 && chars[i - 1].is_ascii_uppercase() && next_lower) {
+                out.push(std::mem::take(&mut cur));
+            }
+        }
+        cur.push(c.to_ascii_lowercase());
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn char_bigrams(s: &str) -> HashSet<(char, char)> {
+    let chars: Vec<char> = s.to_ascii_lowercase().chars().collect();
+    chars.windows(2).map(|w| (w[0], w[1])).collect()
+}
+
+fn identifier_similarity(a: &str, b: &str) -> u32 {
+    if a == b {
+        return 1000;
+    }
+    let a_low = a.to_ascii_lowercase();
+    let b_low = b.to_ascii_lowercase();
+    if a_low == b_low {
+        return 950;
+    }
+    let ta: HashSet<String> = split_code_tokens(a).into_iter().collect();
+    let tb: HashSet<String> = split_code_tokens(b).into_iter().collect();
+    let tok_score = if ta.is_empty() || tb.is_empty() {
+        0
+    } else {
+        let inter = ta.intersection(&tb).count() as u32;
+        let union = ta.union(&tb).count() as u32;
+        (inter * 600) / union.max(1)
+    };
+    let ba = char_bigrams(&a_low);
+    let bb = char_bigrams(&b_low);
+    let bigram_score = if ba.is_empty() || bb.is_empty() {
+        0
+    } else {
+        let inter = ba.intersection(&bb).count() as u32;
+        let union = ba.union(&bb).count() as u32;
+        (inter * 300) / union.max(1)
+    };
+    let affix_bonus = if a_low.len() >= 4
+        && b_low.len() >= 4
+        && (a_low.starts_with(&b_low)
+            || b_low.starts_with(&a_low)
+            || a_low.ends_with(&b_low)
+            || b_low.ends_with(&a_low))
+    {
+        150
+    } else {
+        0
+    };
+    tok_score + bigram_score + affix_bonus
+}
+
+fn path_ext(p: &str) -> &str {
+    let base = p.rsplit('/').next().unwrap_or(p);
+    base.rsplit_once('.').map_or("", |(_, ext)| ext)
+}
+
+fn path_stem(p: &str) -> &str {
+    let base = p.rsplit('/').next().unwrap_or(p);
+    base.rsplit_once('.').map_or(base, |(stem, _)| stem)
+}
+
+fn path_parent(p: &str) -> &str {
+    p.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+fn scip_matches_qualifier(scip: &str, qualifier: &str) -> bool {
+    for sep_before in ['/', ' ', '#', '.', ':', '`'] {
+        for sep_after in ['/', '#', '.', ':', '`'] {
+            let needle = format!("{sep_before}{qualifier}{sep_after}");
+            if scip.contains(&needle) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn path_matches_qualifier(path: &str, qualifier: &str) -> bool {
+    let q_low = qualifier.to_ascii_lowercase();
+    if path_stem(path).eq_ignore_ascii_case(&q_low) {
+        return true;
+    }
+    path.split('/').any(|seg| {
+        seg.eq_ignore_ascii_case(&q_low) || seg.replace('-', "_").eq_ignore_ascii_case(&q_low)
+    })
+}
+
+fn parse_symbol_anchor(raw: &str) -> (Vec<&str>, &str) {
+    let sym = raw.strip_suffix("()").unwrap_or(raw);
+    let parts: Vec<&str> = if sym.contains("::") {
+        sym.split("::").collect()
+    } else if sym.contains('.') {
+        sym.split('.').collect()
+    } else {
+        vec![sym]
+    };
+    let tail = parts.last().copied().unwrap_or(sym);
+    let qualifiers = parts[..parts.len().saturating_sub(1)]
+        .iter()
+        .copied()
+        .filter(|q| !matches!(*q, "crate" | "self" | "super" | "this"))
+        .collect();
+    (qualifiers, tail)
+}
+
+#[derive(Debug, Clone)]
+enum AnchorCheck {
+    Live { resolved_paths: Vec<String> },
+    Stale { reason: &'static str },
+    SkippedNoGraph,
+}
+
+impl RepoAnchorContext {
+    /// Load a repository's live file tree and (when present) read-only Code Graph index (#86).
+    pub fn load(root: &std::path::Path, code_db: Option<&std::path::Path>) -> Result<Self> {
+        anyhow::ensure!(
+            root.is_dir(),
+            "repository folder does not exist: {}",
+            root.display()
+        );
+        let live_files = walk_repo_files(root);
+        let live_file_set: HashSet<String> = live_files.iter().cloned().collect();
+        let mut by_basename: HashMap<String, Vec<String>> = HashMap::new();
+        for p in &live_files {
+            let base = p.rsplit('/').next().unwrap_or(p).to_string();
+            by_basename.entry(base).or_default().push(p.clone());
+        }
+        let mut ctx = Self {
+            root: root.to_path_buf(),
+            live_files,
+            live_file_set,
+            by_basename,
+            has_code_graph: false,
+            code_graph_origin: None,
+            graph_files: HashMap::new(),
+            symbols_by_name: HashMap::new(),
+            symbols_by_file: HashMap::new(),
+            module_files: HashMap::new(),
+            disk_sha_cache: std::cell::RefCell::new(HashMap::new()),
+            disk_text_cache: std::cell::RefCell::new(HashMap::new()),
+        };
+        if let Some(db_path) = code_db
+            && db_path.is_file()
+        {
+            ctx.load_code_graph(db_path)?;
+        }
+        Ok(ctx)
+    }
+
+    fn load_code_graph(&mut self, db_path: &std::path::Path) -> Result<()> {
+        let c = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("cannot open code graph at {}", db_path.display()))?;
+        if !has_table(&c, "files")? || !has_table(&c, "symbols")? {
+            return Ok(());
+        }
+        if has_table(&c, "meta")? {
+            self.code_graph_origin = c
+                .query_row("SELECT value FROM meta WHERE key='origin'", [], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+        }
+        let mut file_id_to_path: HashMap<i64, String> = HashMap::new();
+        {
+            let mut stmt = c.prepare("SELECT id, path, sha256 FROM files")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, raw_path, sha) = row?;
+                let norm = raw_path.replace('\\', "/");
+                let norm = norm.trim_start_matches("./").to_string();
+                file_id_to_path.insert(id, norm.clone());
+                self.graph_files.insert(norm, sha);
+            }
+        }
+        {
+            let mut stmt = c.prepare(
+                "SELECT name, kind, scip, file_id, coalesce(line, 0)
+                 FROM symbols
+                 WHERE file_id IS NOT NULL
+                 ORDER BY name, file_id, line",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            })?;
+            for row in rows {
+                let (name, kind, scip, file_id, line) = row?;
+                let Some(path) = file_id_to_path.get(&file_id).cloned() else {
+                    continue;
+                };
+                if kind == "module" {
+                    let entry = self.module_files.entry(name).or_default();
+                    if !entry.contains(&path) {
+                        entry.push(path);
+                    }
+                    continue;
+                }
+                let syms_in_file = self.symbols_by_file.entry(path.clone()).or_default();
+                if !syms_in_file.contains(&name) {
+                    syms_in_file.push(name.clone());
+                }
+                self.symbols_by_name
+                    .entry(name)
+                    .or_default()
+                    .push(GraphSymbol { path, scip, line });
+            }
+        }
+        for syms in self.symbols_by_name.values_mut() {
+            syms.sort_by(|a, b| a.path.cmp(&b.path).then(a.line.cmp(&b.line)));
+        }
+        for names in self.symbols_by_file.values_mut() {
+            names.sort_unstable();
+            names.dedup();
+        }
+        for paths in self.module_files.values_mut() {
+            paths.sort_unstable();
+            paths.dedup();
+        }
+        self.has_code_graph = true;
+        Ok(())
+    }
+
+    fn path_exists(&self, rel: &str) -> bool {
+        if !is_safe_repo_rel_path(rel) {
+            return false;
+        }
+        if self.live_file_set.contains(rel) {
+            return true;
+        }
+        self.root.join(rel).exists()
+    }
+
+    fn disk_sha(&self, rel: &str) -> Option<String> {
+        if let Some(cached) = self.disk_sha_cache.borrow().get(rel) {
+            return cached.clone();
+        }
+        let val = is_safe_repo_rel_path(rel)
+            .then(|| std::fs::read(self.root.join(rel)).ok().map(|b| hash(&b)))
+            .flatten();
+        self.disk_sha_cache
+            .borrow_mut()
+            .insert(rel.to_string(), val.clone());
+        val
+    }
+
+    fn disk_text(&self, rel: &str) -> Option<String> {
+        if let Some(cached) = self.disk_text_cache.borrow().get(rel) {
+            return cached.clone();
+        }
+        let val = is_safe_repo_rel_path(rel)
+            .then(|| std::fs::read_to_string(self.root.join(rel)).ok())
+            .flatten();
+        self.disk_text_cache
+            .borrow_mut()
+            .insert(rel.to_string(), val.clone());
+        val
+    }
+
+    fn check_path(&self, rel: &str) -> AnchorCheck {
+        if self.path_exists(rel) {
+            AnchorCheck::Live {
+                resolved_paths: vec![rel.to_string()],
+            }
+        } else {
+            AnchorCheck::Stale {
+                reason: "missing_path",
+            }
+        }
+    }
+
+    fn symbol_candidate_matches(&self, sym: &GraphSymbol, qualifiers: &[&str]) -> bool {
+        qualifiers.iter().all(|q| {
+            scip_matches_qualifier(&sym.scip, q)
+                || path_matches_qualifier(&sym.path, q)
+                || self
+                    .symbols_by_file
+                    .get(&sym.path)
+                    .is_some_and(|names| names.iter().any(|n| n == q))
+        })
+    }
+
+    fn check_symbol(&self, raw: &str) -> AnchorCheck {
+        if !self.has_code_graph {
+            return AnchorCheck::SkippedNoGraph;
+        }
+        let (qualifiers, tail) = parse_symbol_anchor(raw);
+        let mut had_deleted_file = false;
+        let mut had_modified_miss = false;
+        let mut live_paths = Vec::new();
+
+        if let Some(defs) = self.symbols_by_name.get(tail) {
+            for sym in defs {
+                if !self.symbol_candidate_matches(sym, &qualifiers) {
+                    continue;
+                }
+                if !self.path_exists(&sym.path) {
+                    had_deleted_file = true;
+                    continue;
+                }
+                let graph_sha = self.graph_files.get(&sym.path).map(String::as_str);
+                let modified = match graph_sha {
+                    Some(gs) if gs.len() == 64 => self.disk_sha(&sym.path).as_deref() != Some(gs),
+                    _ => false,
+                };
+                if modified {
+                    let present = self
+                        .disk_text(&sym.path)
+                        .is_some_and(|t| contains_identifier_token(&t, tail));
+                    if !present {
+                        had_modified_miss = true;
+                        continue;
+                    }
+                }
+                if !live_paths.contains(&sym.path) {
+                    live_paths.push(sym.path.clone());
+                }
+            }
+        }
+
+        if live_paths.is_empty()
+            && qualifiers.is_empty()
+            && let Some(mod_paths) = self.module_files.get(tail)
+        {
+            for p in mod_paths {
+                if self.path_exists(p) && !live_paths.contains(p) {
+                    live_paths.push(p.clone());
+                }
+            }
+        }
+
+        if !live_paths.is_empty() {
+            live_paths.sort_unstable();
+            return AnchorCheck::Live {
+                resolved_paths: live_paths,
+            };
+        }
+        let reason = if had_modified_miss {
+            "symbol_removed_in_modified_file"
+        } else if had_deleted_file {
+            "symbol_file_deleted"
+        } else {
+            "missing_symbol"
+        };
+        AnchorCheck::Stale { reason }
+    }
+
+    fn push_path_suggestion(&self, out: &mut Vec<String>, missing: &str, cand: String) {
+        if cand != missing
+            && self.path_exists(&cand)
+            && !out.contains(&cand)
+            && out.len() < SWEEP_MAX_SUGGESTIONS
+        {
+            out.push(cand);
+        }
+    }
+
+    fn suggest_path_renames(&self, missing: &str, live_symbol_paths: &[String]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+
+        // 1. Code Graph bridge: files where this memory's still-live symbol anchors are defined.
+        for p in live_symbol_paths {
+            self.push_path_suggestion(&mut out, missing, p.clone());
+        }
+        if out.len() >= SWEEP_MAX_SUGGESTIONS {
+            return out;
+        }
+
+        // 2. Code Graph symbol migration: if `missing` was in the graph, find live files defining its symbols.
+        if let Some(old_syms) = self.symbols_by_file.get(missing) {
+            let mut votes: HashMap<&str, usize> = HashMap::new();
+            for name in old_syms {
+                if let Some(defs) = self.symbols_by_name.get(name) {
+                    for d in defs {
+                        if d.path != missing && self.path_exists(&d.path) {
+                            *votes.entry(d.path.as_str()).or_default() += 1;
+                        }
+                    }
+                }
+            }
+            let mut ranked: Vec<(&str, usize)> = votes.into_iter().collect();
+            ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+            for (p, _) in ranked {
+                self.push_path_suggestion(&mut out, missing, p.to_string());
+            }
+        }
+        if out.len() >= SWEEP_MAX_SUGGESTIONS {
+            return out;
+        }
+
+        // 3. Exact content move via recorded Code Graph SHA-256 (bounded to same-extension files).
+        let ext = path_ext(missing);
+        if let Some(old_sha) = self.graph_files.get(missing).filter(|s| s.len() == 64) {
+            let mut probes = 0usize;
+            for cand in &self.live_files {
+                if !ext.is_empty() && !path_ext(cand).eq_ignore_ascii_case(ext) {
+                    continue;
+                }
+                probes += 1;
+                if probes > SWEEP_MAX_SHA_PROBES {
+                    break;
+                }
+                if self.disk_sha(cand).as_deref() == Some(old_sha.as_str()) {
+                    self.push_path_suggestion(&mut out, missing, cand.clone());
+                }
+            }
+        }
+        if out.len() >= SWEEP_MAX_SUGGESTIONS {
+            return out;
+        }
+
+        // 4. Exact basename match moved to another folder.
+        let base = missing.rsplit('/').next().unwrap_or(missing);
+        if let Some(same_base) = self.by_basename.get(base) {
+            for p in same_base {
+                self.push_path_suggestion(&mut out, missing, p.clone());
+            }
+        }
+        if out.len() >= SWEEP_MAX_SUGGESTIONS {
+            return out;
+        }
+
+        // 5. Stem/directory similarity across live files of the same extension.
+        let missing_stem = path_stem(missing);
+        let missing_dir = path_parent(missing);
+        let mut scored: Vec<(u32, &String)> = Vec::new();
+        for cand in &self.live_files {
+            if cand == missing || out.contains(cand) {
+                continue;
+            }
+            if !ext.is_empty() && !path_ext(cand).eq_ignore_ascii_case(ext) {
+                continue;
+            }
+            let mut score = identifier_similarity(missing_stem, path_stem(cand));
+            if !missing_dir.is_empty() && path_parent(cand) == missing_dir {
+                score += 120;
+            }
+            if score >= 320 {
+                scored.push((score, cand));
+            }
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
+        for (_, cand) in scored {
+            self.push_path_suggestion(&mut out, missing, cand.clone());
+            if out.len() >= SWEEP_MAX_SUGGESTIONS {
+                break;
+            }
+        }
+        out
+    }
+
+    fn suggest_symbol_renames(&self, missing: &str, focus_files: &[String]) -> Vec<String> {
+        if !self.has_code_graph {
+            return vec![];
+        }
+        let (qualifiers, tail) = parse_symbol_anchor(missing);
+        let focus_set: HashSet<&str> = focus_files.iter().map(String::as_str).collect();
+        let mut candidates: HashMap<String, (u32, bool)> = HashMap::new();
+
+        for (name, defs) in &self.symbols_by_name {
+            if name == tail {
+                continue;
+            }
+            let live_defs: Vec<&GraphSymbol> =
+                defs.iter().filter(|d| self.path_exists(&d.path)).collect();
+            if live_defs.is_empty() {
+                continue;
+            }
+            let in_focus = live_defs
+                .iter()
+                .any(|d| focus_set.contains(d.path.as_str()));
+            let qual_match = !qualifiers.is_empty()
+                && live_defs
+                    .iter()
+                    .any(|d| self.symbol_candidate_matches(d, &qualifiers));
+            let base_score = identifier_similarity(tail, name);
+            let min_needed = if in_focus || qual_match { 180 } else { 360 };
+            if base_score < min_needed {
+                continue;
+            }
+            let total =
+                base_score + if in_focus { 200 } else { 0 } + if qual_match { 150 } else { 0 };
+            let label = if !qualifiers.is_empty() && qual_match {
+                format!("{}::{name}", qualifiers.join("::"))
+            } else {
+                name.clone()
+            };
+            candidates
+                .entry(label)
+                .and_modify(|prev| {
+                    if total > prev.0 {
+                        *prev = (total, in_focus);
+                    }
+                })
+                .or_insert((total, in_focus));
+        }
+        let mut ranked: Vec<(String, u32, bool)> = candidates
+            .into_iter()
+            .map(|(k, (s, f))| (k, s, f))
+            .collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0)));
+        ranked
+            .into_iter()
+            .take(SWEEP_MAX_SUGGESTIONS)
+            .map(|(name, _, _)| name)
+            .collect()
+    }
+}
+
+struct AnchoredMemoryRow {
+    id: i64,
+    kind: String,
+    scope: String,
+    observed_at: String,
+    text: String,
+    anchors: Vec<String>,
+}
+
+fn load_anchored_memories(c: &Connection, scopes: &[String]) -> Result<Vec<AnchoredMemoryRow>> {
+    if !has_anchors(c)? || scopes.is_empty() {
+        return Ok(vec![]);
+    }
+    let clean_scopes: Vec<String> = scopes
+        .iter()
+        .map(|s| normalize_scope(s))
+        .filter(|s| !s.is_empty() && s != "personal")
+        .collect();
+    if clean_scopes.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut stmt = c.prepare(&format!(
+        "SELECT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text, a.anchor
+         FROM memory_anchors a
+         JOIN sources s ON s.id=a.source_id
+         JOIN memories m ON m.source_id=s.id
+         JOIN chunks ch ON ch.source_id=s.id
+         WHERE s.status='indexed'
+           AND {PUBLIC_MEMORY}
+           AND ({MEMORY_SCOPE}='global' OR {MEMORY_SCOPE} IN (SELECT value FROM json_each(?1)))
+         ORDER BY {MEMORY_SCOPE}, ch.id, a.anchor"
+    ))?;
+    let rows = stmt.query_map([serde_json::to_string(&clean_scopes)?], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+        ))
+    })?;
+    let mut by_id: std::collections::BTreeMap<(String, i64), AnchoredMemoryRow> =
+        std::collections::BTreeMap::new();
+    for row in rows {
+        let (id, kind, sc, observed_at, text, anc) = row?;
+        let norm_sc = normalize_scope(&sc);
+        // Defense in depth: never include personal or foreign project scopes.
+        if norm_sc == "personal" || (norm_sc != "global" && !clean_scopes.contains(&norm_sc)) {
+            continue;
+        }
+        let entry = by_id
+            .entry((norm_sc.clone(), id))
+            .or_insert_with(|| AnchoredMemoryRow {
+                id,
+                kind,
+                scope: norm_sc,
+                observed_at,
+                text,
+                anchors: Vec::new(),
+            });
+        if !entry.anchors.contains(&anc) {
+            entry.anchors.push(anc);
+        }
+    }
+    Ok(by_id.into_values().collect())
+}
+
+fn format_stale_actions(id: i64, first_stale: &str, first_suggestion: Option<&str>) -> Value {
+    let target = first_suggestion.unwrap_or("<new-anchor>");
+    json!({
+        "reanchor": format!("footnote memory-clean --reanchor {id} --from {first_stale} --to {target}"),
+        "supersede": format!("footnote memory-clean --supersede {id} --text \"<updated memory>\""),
+        "archive": format!("footnote memory-clean --archive {id}"),
+    })
+}
+
+/// Cross-check live public `memory_anchors` (`project` + `global`, zero `personal` leaks)
+/// against one repository tree and its Code Graph (`footnote-code`) (#86). Read-only: never deletes or mutates memories.
+pub fn sweep_stale_anchors(
+    c: &Connection,
+    project: &str,
+    ctx: &RepoAnchorContext,
+) -> Result<Value> {
+    let norm = normalize_scope(project);
+    anyhow::ensure!(
+        !norm.is_empty() && norm != "personal",
+        "cannot sweep stale anchors for scope {project:?}"
+    );
+    sweep_stale_anchors_multi(c, &[(norm.as_str(), ctx)])
+}
+
+/// Cross-check live public `memory_anchors` across one or more registered projects and `global`
+/// scope (strictly excluding `personal` and foreign projects) (#86). Read-only: never deletes or mutates memories.
+pub fn sweep_stale_anchors_multi(
+    c: &Connection,
+    projects: &[(&str, &RepoAnchorContext)],
+) -> Result<Value> {
+    let mut normalized: Vec<(String, &RepoAnchorContext)> = projects
+        .iter()
+        .filter_map(|(name, ctx)| {
+            let norm = normalize_scope(name);
+            (!norm.is_empty() && norm != "personal" && norm != "global").then_some((norm, *ctx))
+        })
+        .collect();
+    normalized.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let projects_checked: Vec<Value> = normalized
+        .iter()
+        .map(|(name, ctx)| {
+            json!({
+                "project": name,
+                "root": ctx.root.to_string_lossy().replace('\\', "/"),
+                "code_graph": ctx.has_code_graph,
+                "code_graph_origin": ctx.code_graph_origin,
+                "live_files": ctx.live_files.len(),
+            })
+        })
+        .collect();
+
+    if normalized.is_empty() {
+        return Ok(json!({
+            "projects_checked": projects_checked,
+            "counts": {
+                "checked_memories": 0,
+                "checked_anchors": 0,
+                "stale_memories": 0,
+                "stale_anchors": 0,
+                "missing_paths": 0,
+                "missing_symbols": 0,
+                "skipped_symbols_no_graph": 0,
+                "skipped_non_code": 0,
+            },
+            "stale": [],
+            "changed": false,
+            "how": "Nothing was changed. Pass `--root <repo>` or register a project to check code anchors.",
+        }));
+    }
+
+    let scopes: Vec<String> = normalized.iter().map(|(n, _)| n.clone()).collect();
+    let rows = load_anchored_memories(c, &scopes)?;
+    let row_ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+    let tags_map = tags_for_ids(c, &row_ids)?;
+    let ctx_by_project: HashMap<&str, &RepoAnchorContext> = normalized
+        .iter()
+        .map(|(n, ctx)| (n.as_str(), *ctx))
+        .collect();
+
+    let mut checked_memories = 0usize;
+    let mut checked_anchors = 0usize;
+    let mut stale_anchors_total = 0usize;
+    let mut missing_paths = 0usize;
+    let mut missing_symbols = 0usize;
+    let mut skipped_symbols_no_graph = 0usize;
+    let mut skipped_non_code = 0usize;
+    let mut stale_entries = Vec::new();
+
+    for row in rows {
+        let targets: Vec<&RepoAnchorContext> = if row.scope == "global" {
+            normalized.iter().map(|(_, ctx)| *ctx).collect()
+        } else if let Some(&ctx) = ctx_by_project.get(row.scope.as_str()) {
+            vec![ctx]
+        } else {
+            continue;
+        };
+        if targets.is_empty() {
+            continue;
+        }
+        checked_memories += 1;
+
+        let mut live_anchors: Vec<String> = Vec::new();
+        let mut live_symbol_paths: Vec<String> = Vec::new();
+        let mut live_file_anchors: Vec<String> = Vec::new();
+        let mut stale_raw: Vec<(String, AnchorKind, &'static str)> = Vec::new();
+
+        for anc in &row.anchors {
+            let kind = classify_anchor(anc);
+            match kind {
+                AnchorKind::NonCode => {
+                    skipped_non_code += 1;
+                    continue;
+                }
+                AnchorKind::Path => {
+                    checked_anchors += 1;
+                    let mut is_live = false;
+                    for ctx in &targets {
+                        if let AnchorCheck::Live { .. } = ctx.check_path(anc) {
+                            is_live = true;
+                            break;
+                        }
+                    }
+                    if is_live {
+                        live_anchors.push(anc.clone());
+                        live_file_anchors.push(anc.clone());
+                    } else {
+                        stale_raw.push((anc.clone(), AnchorKind::Path, "missing_path"));
+                    }
+                }
+                AnchorKind::Symbol => {
+                    let mut is_live = false;
+                    let mut checked_any = false;
+                    let mut last_reason = "missing_symbol";
+                    for ctx in &targets {
+                        match ctx.check_symbol(anc) {
+                            AnchorCheck::Live { resolved_paths } => {
+                                is_live = true;
+                                checked_any = true;
+                                for p in resolved_paths {
+                                    if !live_symbol_paths.contains(&p) {
+                                        live_symbol_paths.push(p);
+                                    }
+                                }
+                                break;
+                            }
+                            AnchorCheck::Stale { reason } => {
+                                checked_any = true;
+                                last_reason = reason;
+                            }
+                            AnchorCheck::SkippedNoGraph => {}
+                        }
+                    }
+                    if !checked_any {
+                        skipped_symbols_no_graph += 1;
+                    } else {
+                        checked_anchors += 1;
+                        if is_live {
+                            live_anchors.push(anc.clone());
+                        } else {
+                            stale_raw.push((anc.clone(), AnchorKind::Symbol, last_reason));
+                        }
+                    }
+                }
+            }
+        }
+
+        if stale_raw.is_empty() {
+            continue;
+        }
+
+        let mut focus_files = live_file_anchors;
+        for p in &live_symbol_paths {
+            if !focus_files.contains(p) {
+                focus_files.push(p.clone());
+            }
+        }
+
+        let mut stale_json = Vec::with_capacity(stale_raw.len());
+        let mut first_stale: Option<(String, Option<String>)> = None;
+        for (anc, kind, reason) in stale_raw {
+            stale_anchors_total += 1;
+            let mut suggestions = Vec::new();
+            match kind {
+                AnchorKind::Path => {
+                    missing_paths += 1;
+                    for ctx in &targets {
+                        for s in ctx.suggest_path_renames(&anc, &live_symbol_paths) {
+                            if !suggestions.contains(&s)
+                                && suggestions.len() < SWEEP_MAX_SUGGESTIONS
+                            {
+                                suggestions.push(s);
+                            }
+                        }
+                    }
+                    for s in &suggestions {
+                        if !focus_files.contains(s) {
+                            focus_files.push(s.clone());
+                        }
+                    }
+                }
+                AnchorKind::Symbol => {
+                    missing_symbols += 1;
+                    for ctx in &targets {
+                        for s in ctx.suggest_symbol_renames(&anc, &focus_files) {
+                            if !suggestions.contains(&s)
+                                && suggestions.len() < SWEEP_MAX_SUGGESTIONS
+                            {
+                                suggestions.push(s);
+                            }
+                        }
+                    }
+                }
+                AnchorKind::NonCode => {}
+            }
+            if first_stale.is_none() {
+                first_stale = Some((anc.clone(), suggestions.first().cloned()));
+            }
+            stale_json.push(json!({
+                "anchor": anc,
+                "kind": kind.as_str(),
+                "reason": reason,
+                "suggestions": suggestions,
+            }));
+        }
+
+        let (first_anc, first_sug) = first_stale.unwrap_or_default();
+        stale_entries.push(json!({
+            "id": row.id,
+            "kind": row.kind,
+            "scope": row.scope,
+            "observed_at": row.observed_at,
+            "tags": tags_map.get(&row.id).cloned().unwrap_or_default(),
+            "text": row.text,
+            "live_anchors": live_anchors,
+            "stale_anchors": stale_json,
+            "actions": format_stale_actions(row.id, &first_anc, first_sug.as_deref()),
+        }));
+    }
+
+    Ok(json!({
+        "projects_checked": projects_checked,
+        "counts": {
+            "checked_memories": checked_memories,
+            "checked_anchors": checked_anchors,
+            "stale_memories": stale_entries.len(),
+            "stale_anchors": stale_anchors_total,
+            "missing_paths": missing_paths,
+            "missing_symbols": missing_symbols,
+            "skipped_symbols_no_graph": skipped_symbols_no_graph,
+            "skipped_non_code": skipped_non_code,
+        },
+        "stale": stale_entries,
+        "changed": false,
+        "how": "Nothing was changed. Re-anchor with `footnote memory-clean --reanchor <id> --from <old> --to <new>` (undo with `--undo-reanchor <id>`), replace with `--supersede <id> --text \"...\"`, or soft-archive with `--archive <id>` (`footnote memory-restore <id>` brings archived or superseded memories back).",
+    }))
+}
+
+/// Safely replace one code anchor on a live public memory with a new anchor (#86).
+/// Records history in `memory_anchor_history` so `undo_reanchor` (or swapping `from`/`to`) reverses it cleanly.
+/// Never touches `personal` memories.
+pub fn reanchor(c: &mut Connection, id: i64, from: &str, to: &str) -> Result<Value> {
+    let from = anchor(from).context("`--from` must be a valid anchor of 1 to 300 characters")?;
+    let to = anchor(to).context("`--to` must be a valid anchor of 1 to 300 characters")?;
+    anyhow::ensure!(
+        from != to,
+        "`--from` and `--to` are the same anchor ({from})"
+    );
+
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let (source, _) = memory_source(&tx, id, true)?;
+    let status = source_status(&tx, source)?;
+    anyhow::ensure!(
+        status == "indexed",
+        "memory {id} is not live (status: {status})"
+    );
+    tx.execute_batch(ANCHORS)?;
+    tx.execute_batch(ANCHOR_HISTORY)?;
+
+    let had_from: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM memory_anchors WHERE source_id=?1 AND anchor=?2)",
+        params![source, &from],
+        |r| r.get(0),
+    )?;
+    anyhow::ensure!(had_from, "memory {id} does not have anchor {from:?}");
+
+    let had_new: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM memory_anchors WHERE source_id=?1 AND anchor=?2)",
+        params![source, &to],
+        |r| r.get(0),
+    )?;
+    tx.execute(
+        "DELETE FROM memory_anchors WHERE source_id=?1 AND anchor=?2",
+        params![source, &from],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO memory_anchors(source_id, anchor) VALUES(?1, ?2)",
+        params![source, &to],
+    )?;
+    tx.execute(
+        "INSERT INTO memory_anchor_history(source_id, old_anchor, new_anchor, had_new, changed_at)
+         VALUES(?1, ?2, ?3, ?4, date('now'))",
+        params![source, &from, &to, i64::from(had_new)],
+    )?;
+    tx.execute(
+        "UPDATE sources SET revision=revision+1 WHERE id=?1",
+        [source],
+    )?;
+    tx.commit()?;
+
+    let anchors = anchors_for_ids(c, &[id])?.remove(&id).unwrap_or_default();
+    Ok(json!({
+        "action": "reanchor",
+        "id": id,
+        "from": from,
+        "to": to,
+        "anchors": anchors,
+        "reversible_by": format!("footnote memory-clean --undo-reanchor {id}"),
+    }))
+}
+
+/// Undo the most recent `reanchor` on a live public memory, restoring its exact previous anchor set (#86).
+/// Never touches `personal` memories.
+pub fn undo_reanchor(c: &mut Connection, id: i64) -> Result<Value> {
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let (source, _) = memory_source(&tx, id, true)?;
+    let status = source_status(&tx, source)?;
+    anyhow::ensure!(
+        status == "indexed",
+        "memory {id} is not live (status: {status})"
+    );
+    if !has_table(&tx, "memory_anchor_history")? {
+        bail!("memory {id} has no re-anchor change to undo");
+    }
+    let last: Option<(i64, String, String, i64)> = tx
+        .query_row(
+            "SELECT id, old_anchor, new_anchor, had_new
+             FROM memory_anchor_history
+             WHERE source_id=?1
+             ORDER BY id DESC LIMIT 1",
+            [source],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((hist_id, old_anchor, new_anchor, had_new)) = last else {
+        bail!("memory {id} has no re-anchor change to undo");
+    };
+    tx.execute_batch(ANCHORS)?;
+    if had_new == 0 {
+        tx.execute(
+            "DELETE FROM memory_anchors WHERE source_id=?1 AND anchor=?2",
+            params![source, &new_anchor],
+        )?;
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO memory_anchors(source_id, anchor) VALUES(?1, ?2)",
+        params![source, &old_anchor],
+    )?;
+    tx.execute("DELETE FROM memory_anchor_history WHERE id=?1", [hist_id])?;
+    tx.execute(
+        "UPDATE sources SET revision=revision+1 WHERE id=?1",
+        [source],
+    )?;
+    tx.commit()?;
+
+    let anchors = anchors_for_ids(c, &[id])?.remove(&id).unwrap_or_default();
+    Ok(json!({
+        "action": "undo_reanchor",
+        "id": id,
+        "restored_anchor": old_anchor,
+        "removed_anchor": if had_new == 0 { json!(new_anchor) } else { Value::Null },
+        "anchors": anchors,
+    }))
+}
+
+/// Safely replace a live public memory with updated text (and optional explicit code anchors),
+/// inheriting its kind, scope, and tags and marking the old memory `superseded` (#86).
+/// Reversible via `restore(c, old_id)`. Never touches `personal` memories.
+pub fn supersede_memory(
+    c: &mut Connection,
+    old_id: i64,
+    new_text: &str,
+    new_anchors: Option<&[String]>,
+    models: &[PathBuf],
+) -> Result<Value> {
+    let trimmed = new_text.trim();
+    anyhow::ensure!(
+        !trimmed.is_empty() && trimmed.chars().count() <= MAX_TEXT,
+        "replacement text must be 1 to {MAX_TEXT} characters"
+    );
+    let (kind, scope, old_text, tags, today) = {
+        let (source, _) = memory_source(c, old_id, true)?;
+        let status = source_status(c, source)?;
+        anyhow::ensure!(
+            status == "indexed",
+            "memory {old_id} is not live (status: {status})"
+        );
+        let (kind, scope, old_text): (String, String, String) = c.query_row(
+            &format!(
+                "SELECT m.kind, {MEMORY_SCOPE}, ch.text
+                 FROM memories m JOIN chunks ch ON ch.source_id=m.source_id
+                 WHERE m.source_id=?1 AND ch.id=?2"
+            ),
+            params![source, old_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let tags = tags_of(c, old_id)?;
+        let today: String = c.query_row("SELECT date('now')", [], |r| r.get(0))?;
+        (kind, scope, old_text, tags, today)
+    };
+    anyhow::ensure!(
+        trimmed != old_text.trim(),
+        "replacement text is identical to memory {old_id}; use `--reanchor` to update anchors without changing text"
+    );
+    let mut item = json!({
+        "text": trimmed,
+        "kind": kind,
+        "scope": scope,
+        "observed_at": today,
+        "tags": tags,
+        "supersedes": old_id,
+    });
+    if let Some(code) = new_anchors {
+        item["code"] = json!(code);
+    }
+    let report = remember(c, &json!([item]), models, "cli")?;
+    let created = report["stored"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .context("replacement memory already exists as a live duplicate; nothing superseded")?;
+    Ok(json!({
+        "action": "supersede",
+        "superseded": old_id,
+        "created": created["id"],
+        "scope": created["scope"],
+        "kind": created["kind"],
+        "tags": created["tags"],
+        "code": created.get("code").cloned().unwrap_or_else(|| json!([])),
+        "reversible_by": format!("footnote memory-restore {old_id}"),
+    }))
+}
+
+/// Safely soft-archive a live public memory (`status='deleted'`, never physically deleted) (#86).
+/// Reversible via `restore(c, id)`. Never touches `personal` memories.
+pub fn archive_memory(c: &mut Connection, id: i64) -> Result<Value> {
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let (source, _) = memory_source(&tx, id, true)?;
+    let status = source_status(&tx, source)?;
+    anyhow::ensure!(
+        status == "indexed",
+        "memory {id} is already retired (status: {status})"
+    );
+    let (kind, scope): (String, String) = tx.query_row(
+        &format!("SELECT kind, {MEMORY_SCOPE} FROM memories m WHERE source_id=?1"),
+        [source],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    retire(&tx, source, "deleted")?;
+    tx.commit()?;
+    let _ = lexical::sync(c);
+    Ok(json!({
+        "action": "archive",
+        "archived": id,
+        "kind": kind,
+        "scope": scope,
+        "reversible_by": format!("footnote memory-restore {id}"),
+    }))
+}

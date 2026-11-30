@@ -1,0 +1,241 @@
+//! Merging several memories into one, with lineage and undo.
+
+use super::*;
+
+/// Lineage of merged memories (#694): one row per source a merged memory replaced. Created on first merge, like `memory_tags`.
+const MERGES: &str = "CREATE TABLE IF NOT EXISTS memory_merges(merged_id INTEGER NOT NULL REFERENCES sources(id),source_id INTEGER NOT NULL REFERENCES sources(id),merged_at TEXT NOT NULL,PRIMARY KEY(merged_id,source_id)) WITHOUT ROWID;CREATE INDEX IF NOT EXISTS memory_merges_by_source ON memory_merges(source_id)";
+/// Most memories one merge may replace.
+pub const MAX_MERGE_GROUP: usize = 8;
+const MAX_UNDO_DEPTH: usize = 8;
+
+/// The merged memories (as source ids) that replaced `source`.
+fn merged_of(c: &Connection, source: i64) -> Result<Vec<i64>> {
+    if !has_table(c, "memory_merges")? {
+        return Ok(vec![]);
+    }
+    let mut s = c.prepare("SELECT merged_id FROM memory_merges WHERE source_id=?1 ORDER BY 1")?;
+    Ok(s.query_map([source], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn sources_of(c: &Connection, merged: i64) -> Result<Vec<i64>> {
+    let mut s = c.prepare("SELECT source_id FROM memory_merges WHERE merged_id=?1 ORDER BY 1")?;
+    Ok(s.query_map([merged], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Whether a merged memory that replaced `source` is live, directly or through later merges of it.
+fn merge_is_live(c: &Connection, source: i64, depth: usize) -> Result<bool> {
+    for m in merged_of(c, source)? {
+        match source_status(c, m)?.as_str() {
+            "indexed" => return Ok(true),
+            "superseded" if depth < MAX_UNDO_DEPTH && merge_is_live(c, m, depth + 1)? => {
+                return Ok(true);
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
+/// Undo the live merges that replaced `source`: retire each merged memory and bring back the other sources it replaced.
+/// Returns the merged memories retired and the chunk ids of the memories brought back, as ids of chunks.
+pub(crate) fn undo_merges(
+    tx: &Connection,
+    source: i64,
+    depth: usize,
+) -> Result<(Vec<i64>, Vec<i64>)> {
+    let (mut undone, mut restored) = (vec![], vec![]);
+    for m in merged_of(tx, source)? {
+        // A merged memory that a later merge replaced comes back first, so that merge is undone too.
+        if source_status(tx, m)? == "superseded"
+            && depth < MAX_UNDO_DEPTH
+            && merge_is_live(tx, m, 0)?
+        {
+            reindex(tx, m)?;
+            let (u, r) = undo_merges(tx, m, depth + 1)?;
+            undone.extend(u);
+            restored.push(chunk_of(tx, m)?);
+            restored.extend(r);
+        }
+        if source_status(tx, m)? != "indexed" {
+            continue;
+        }
+        retire(tx, m, "deleted")?;
+        undone.push(chunk_of(tx, m)?);
+        for sibling in sources_of(tx, m)? {
+            if sibling != source && source_status(tx, sibling)? == "superseded" {
+                reindex(tx, sibling)?;
+                restored.push(chunk_of(tx, sibling)?);
+            }
+        }
+    }
+    Ok((undone, restored))
+}
+
+/// What a merge of several memories would store, checked against the database (#694).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergePlan {
+    pub scope: String,
+    pub kind: String,
+    /// The newest date among the sources.
+    pub observed_at: String,
+    /// The union of the sources' tags and code anchors, both sorted.
+    pub tags: Vec<String>,
+    pub anchors: Vec<String>,
+    sources: Vec<i64>,
+}
+
+/// Check that `ids` (chunk ids) can be merged: 2 to `MAX_MERGE_GROUP` distinct live memories of one project scope and one kind.
+/// Global and personal memories are never merged, whatever the caller asks. The union of tags and anchors must fit the limits
+/// a memory has; the merge refuses rather than drop one.
+pub fn plan_merge(c: &Connection, ids: &[i64]) -> Result<MergePlan> {
+    anyhow::ensure!(
+        (2..=MAX_MERGE_GROUP).contains(&ids.len()),
+        "a merge takes 2 to {MAX_MERGE_GROUP} memories"
+    );
+    let mut seen = std::collections::HashSet::new();
+    anyhow::ensure!(
+        ids.iter().all(|i| seen.insert(*i)),
+        "a memory is listed twice"
+    );
+    let mut sources = Vec::new();
+    let mut head: Option<(String, String)> = None;
+    let mut observed = String::new();
+    for id in ids {
+        let (source, kind, scope, date) = c
+            .query_row(
+                &format!("SELECT m.source_id,m.kind,{MEMORY_SCOPE},m.observed_at FROM chunks c JOIN memories m ON m.source_id=c.source_id
+                          JOIN sources s ON s.id=m.source_id WHERE c.id=?1 AND s.status='indexed' AND {PUBLIC_MEMORY}"),
+                [id],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)),
+            )
+            .optional()?
+            .with_context(|| format!("memory {id} is not a live memory that can be merged"))?;
+        anyhow::ensure!(
+            scope != "global",
+            "memory {id} is global; only project memories are merged"
+        );
+        match &head {
+            None => head = Some((scope, kind)),
+            Some((s, k)) => {
+                anyhow::ensure!(*s == scope, "memories come from different scopes");
+                anyhow::ensure!(*k == kind, "memories are of different kinds");
+            }
+        }
+        observed = observed.max(date);
+        sources.push(source);
+    }
+    let (scope, kind) = head.context("no memory to merge")?;
+    let union = |table: &str, column: &str| -> Result<Vec<String>> {
+        if !has_table(c, table)? {
+            return Ok(vec![]);
+        }
+        let mut out = std::collections::BTreeSet::new();
+        let mut s = c.prepare(&format!("SELECT {column} FROM {table} WHERE source_id=?1"))?;
+        for source in &sources {
+            for v in s.query_map([source], |r| r.get::<_, String>(0))? {
+                out.insert(v?);
+            }
+        }
+        Ok(out.into_iter().collect())
+    };
+    let tags = union("memory_tags", "tag")?;
+    let anchors = union("memory_anchors", "anchor")?;
+    anyhow::ensure!(
+        tags.len() <= MAX_TAGS,
+        "the sources carry {} tags together; a memory holds {MAX_TAGS}",
+        tags.len()
+    );
+    anyhow::ensure!(
+        anchors.len() <= MAX_ANCHORS,
+        "the sources carry {} code anchors together; a memory holds {MAX_ANCHORS}",
+        anchors.len()
+    );
+    Ok(MergePlan {
+        scope,
+        kind,
+        observed_at: observed,
+        tags,
+        anchors,
+        sources,
+    })
+}
+
+/// Replace the memories `ids` (chunk ids) by one memory with `text`, in their scope: it carries the union of their tags and
+/// code anchors, and they are retired as `superseded` (#694). `restore` on any of them undoes the merge.
+pub fn merge(c: &mut Connection, ids: &[i64], text: &str) -> Result<Value> {
+    let text = text.trim();
+    anyhow::ensure!(
+        !text.is_empty() && text.chars().count() <= MAX_TEXT,
+        "the merged text is 1 to {MAX_TEXT} characters"
+    );
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let plan = plan_merge(&tx, ids)?;
+    tx.execute_batch(TAGS)?;
+    tx.execute_batch(ANCHORS)?;
+    tx.execute_batch(ORIGINS)?;
+    tx.execute_batch(MERGES)?;
+    let path = format!(
+        "{PREFIX}{}",
+        &hash(format!("{}\n{}\n{text}", plan.scope, plan.kind).as_bytes())[..32]
+    );
+    // New, or revived after an undone merge or a forget; a live memory with the same text means nothing to merge into.
+    let changed = tx.execute(
+        "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES(?1,?2,?3,1,'indexed','memory-v1') ON CONFLICT(path) DO UPDATE SET status='indexed',revision=sources.revision+1 WHERE sources.status IN ('deleted','superseded')",
+        params![format!("{PREFIX}{}", plan.scope), path, hash(text.as_bytes())],
+    )?;
+    anyhow::ensure!(
+        changed != 0,
+        "a memory with exactly this text already exists in `{}`; nothing merged",
+        plan.scope
+    );
+    let id: i64 = tx.query_row("SELECT id FROM sources WHERE path=?1", [&path], |r| {
+        r.get(0)
+    })?;
+    tx.execute(
+        "DELETE FROM search_fts WHERE rowid IN (SELECT id FROM chunks WHERE source_id=?1)",
+        [id],
+    )?;
+    tx.execute("DELETE FROM chunks WHERE source_id=?1", [id])?;
+    tx.execute(
+        "INSERT OR REPLACE INTO memories VALUES(?1,?2,?3,?4,NULL,NULL)",
+        params![id, plan.kind, plan.scope, plan.observed_at],
+    )?;
+    tx.execute("DELETE FROM memory_tags WHERE source_id=?1", [id])?;
+    for t in &plan.tags {
+        tx.execute("INSERT INTO memory_tags VALUES(?1,?2)", params![id, t])?;
+    }
+    tx.execute("DELETE FROM memory_anchors WHERE source_id=?1", [id])?;
+    for a in &plan.anchors {
+        tx.execute("INSERT INTO memory_anchors VALUES(?1,?2)", params![id, a])?;
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO memory_origin VALUES(?1,'clean')",
+        [id],
+    )?;
+    footnote_search::store::add_chunk(
+        &tx,
+        id,
+        &format!("{} · {} · {}", plan.kind, plan.scope, plan.observed_at),
+        None,
+        1,
+        text,
+        "",
+    )?;
+    tx.execute("DELETE FROM memory_merges WHERE merged_id=?1", [id])?;
+    for source in &plan.sources {
+        retire(&tx, *source, "superseded")?;
+        tx.execute(
+            "INSERT INTO memory_merges VALUES(?1,?2,date('now'))",
+            params![id, source],
+        )?;
+    }
+    let chunk = chunk_of(&tx, id)?;
+    tx.commit()?;
+    let _ = lexical::sync(c);
+    Ok(
+        json!({"merged": chunk, "from": ids, "scope": plan.scope, "kind": plan.kind,
+              "tags": plan.tags, "code": plan.anchors}),
+    )
+}
