@@ -1,13 +1,12 @@
 ---
-skill_hash: 265e142773475f6c
+skill_hash: 95704ffad22a97c8
 reviewed: 2026-12-01
-proof_status: unmeasured
 ---
 # chain-footnote-calls: sources
 
 Maintainer file, not synced to agents.
 
-Status: unmeasured. The A/B against a Footnote-only baseline is tracked in #374. Until it records a win, this skill is not enabled by default.
+Status: sourced-baseline (no measured win yet). The A/B against a Footnote-only baseline is tracked in #374. Until it records a win, this skill is not enabled by default.
 
 | Claim | Source |
 |---|---|

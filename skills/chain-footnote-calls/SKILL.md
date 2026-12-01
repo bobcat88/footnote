@@ -34,5 +34,5 @@ license: MIT
 - `code-impact` needs a built graph. Run `footnote code-index .` once per checkout.
 
 ## Examples
-- `examples/impact_with_tests.sh [BASE]`: `--diff` impact, then changed symbols with tests, then their callers. BASE defaults to `HEAD~30`.
-- `examples/callers_with_memories.py [SYMBOL]`: symbol, then its direct callers, then the memories the impact radius anchors.
+- `scripts/impact_with_tests.sh [BASE]`: `--diff` impact, then changed symbols with tests, then their callers. BASE defaults to `HEAD~30`.
+- `scripts/callers_with_memories.py [SYMBOL]`: symbol, then its direct callers, then the memories the impact radius anchors.
