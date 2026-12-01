@@ -42,5 +42,4 @@ Add the project's own rules, gates and decisions here. They win over the block a
 - Issues migrated from GitHub keep their GitHub number in the "Migrated from GitHub" line. Every other `#N` is a GitLab number.
 
 ## Workflow overrides
-- Triage: bugs come before performance stories.
-- After an engine change merges, rebuild and install the local binary (definition of done, item 6).
+- Docs-only pushes skip the local gate (`FOOTNOTE_SKIP_CHECK=1 git push`): docs edits do not change compiled code, and CI still checks commits and links.
