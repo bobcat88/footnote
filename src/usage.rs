@@ -333,6 +333,289 @@ fn request(model: &str, mut t: Tokens) -> Tokens {
     t
 }
 
+/// Structural session metadata kept for activity classification (never prompt or answer text).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+struct SessionMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    labels: Vec<String>,
+}
+
+const MAX_META_LABELS: usize = 16;
+const MAX_META_CWD_LEN: usize = 512;
+const MAX_META_BRANCH_LEN: usize = 128;
+const MAX_META_LABEL_LEN: usize = 64;
+
+fn clean_meta_str(raw: &str, max_bytes: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut end = trimmed.len().min(max_bytes);
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let bounded = trimmed[..end].trim();
+    (!bounded.is_empty()).then(|| bounded.to_string())
+}
+
+impl SessionMeta {
+    fn set_cwd(&mut self, raw: &str) {
+        if let Some(s) = clean_meta_str(raw, MAX_META_CWD_LEN) {
+            self.cwd = Some(s);
+        }
+    }
+
+    fn set_branch(&mut self, raw: &str) {
+        if let Some(s) = clean_meta_str(raw, MAX_META_BRANCH_LEN) {
+            self.branch = Some(s);
+        }
+    }
+
+    fn add_label(&mut self, raw: &str) {
+        if self.labels.len() >= MAX_META_LABELS {
+            return;
+        }
+        let Some(s) = clean_meta_str(raw, MAX_META_LABEL_LEN) else {
+            return;
+        };
+        if !self.labels.iter().any(|l| l.eq_ignore_ascii_case(&s)) {
+            self.labels.push(s);
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActivityRule {
+    cwd: Vec<String>,
+    branch: Vec<String>,
+    label: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActivityRules {
+    reviewing: ActivityRule,
+    experimenting: ActivityRule,
+    building: ActivityRule,
+}
+
+impl Default for ActivityRules {
+    fn default() -> Self {
+        let v = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect();
+        Self {
+            reviewing: ActivityRule {
+                label: v(&[
+                    "review",
+                    "reviewer",
+                    "code-review",
+                    "pr-review",
+                    "mr-review",
+                    "audit",
+                    "critic",
+                ]),
+                branch: v(&["review/", "pr-", "mr-", "audit/"]),
+                cwd: v(&["review", "reviews"]),
+            },
+            experimenting: ActivityRule {
+                label: v(&[
+                    "research",
+                    "experiment",
+                    "explore",
+                    "spike",
+                    "bench",
+                    "benchmark",
+                    "eval",
+                    "prototype",
+                ]),
+                branch: v(&[
+                    "exp/",
+                    "experiment/",
+                    "spike/",
+                    "research/",
+                    "bench/",
+                    "poc/",
+                    "proto/",
+                ]),
+                cwd: v(&[
+                    "scratch",
+                    "sandbox",
+                    "spike",
+                    "exp",
+                    "experiment",
+                    "experiments",
+                    "bench",
+                    "lab",
+                    "playground",
+                    "tmp",
+                    "temp",
+                ]),
+            },
+            building: ActivityRule {
+                label: v(&[
+                    "build",
+                    "builder",
+                    "implement",
+                    "implementation",
+                    "coder",
+                    "dev",
+                    "fix",
+                    "worker",
+                ]),
+                branch: v(&[
+                    "feat/",
+                    "fix/",
+                    "perf/",
+                    "refactor/",
+                    "chore/",
+                    "ci/",
+                    "build/",
+                    "docs/",
+                    "test/",
+                    "release/",
+                    "hotfix/",
+                ]),
+                cwd: v(&["wt", "worktree", "worktrees", "build"]),
+            },
+        }
+    }
+}
+
+fn cwd_matches(cwd: &str, pattern: &str) -> bool {
+    let norm_cwd = cwd.replace('\\', "/").to_ascii_lowercase();
+    let norm_pat = pattern.replace('\\', "/").to_ascii_lowercase();
+    let cwd_segs: Vec<&str> = norm_cwd.split('/').filter(|s| !s.is_empty()).collect();
+    let pat_segs: Vec<&str> = norm_pat.split('/').filter(|s| !s.is_empty()).collect();
+    if pat_segs.is_empty() || pat_segs.len() > cwd_segs.len() {
+        return false;
+    }
+    cwd_segs
+        .windows(pat_segs.len())
+        .any(|w| w == pat_segs.as_slice())
+}
+
+fn branch_matches(branch: &str, pattern: &str) -> bool {
+    let branch = branch.trim().replace('\\', "/").to_ascii_lowercase();
+    let pat = pattern.trim().replace('\\', "/").to_ascii_lowercase();
+    if branch.is_empty() || pat.is_empty() {
+        return false;
+    }
+    if pat.ends_with('/') || pat.ends_with('-') {
+        branch.starts_with(&pat)
+            || branch
+                .match_indices('/')
+                .any(|(i, _)| branch[i + 1..].starts_with(&pat))
+    } else {
+        branch == pat || branch.split('/').any(|seg| seg == pat)
+    }
+}
+
+fn label_matches(label: &str, pattern: &str) -> bool {
+    let label = label.trim().to_ascii_lowercase();
+    let pat = pattern.trim().to_ascii_lowercase();
+    if label.is_empty() || pat.is_empty() {
+        return false;
+    }
+    if label == pat {
+        return true;
+    }
+    let sep = |c: char| matches!(c, '-' | '_' | ' ' | '/' | ':');
+    let label_tokens: Vec<&str> = label.split(sep).filter(|s| !s.is_empty()).collect();
+    let pat_tokens: Vec<&str> = pat.split(sep).filter(|s| !s.is_empty()).collect();
+    if pat_tokens.is_empty() || pat_tokens.len() > label_tokens.len() {
+        return false;
+    }
+    label_tokens
+        .windows(pat_tokens.len())
+        .any(|w| w == pat_tokens.as_slice())
+}
+
+impl ActivityRule {
+    fn matches(&self, meta: &SessionMeta) -> bool {
+        if meta
+            .labels
+            .iter()
+            .any(|l| self.label.iter().any(|p| label_matches(l, p)))
+        {
+            return true;
+        }
+        if let Some(branch) = &meta.branch
+            && self.branch.iter().any(|p| branch_matches(branch, p))
+        {
+            return true;
+        }
+        if let Some(cwd) = &meta.cwd
+            && self.cwd.iter().any(|p| cwd_matches(cwd, p))
+        {
+            return true;
+        }
+        false
+    }
+
+    fn apply_override(&mut self, cfg: &Value) {
+        let Some(obj) = cfg.as_object() else {
+            return;
+        };
+        let parse_list = |key: &str| -> Option<Vec<String>> {
+            let arr = obj.get(key)?.as_array()?;
+            if !arr.iter().all(Value::is_string) {
+                return None;
+            }
+            Some(
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+            )
+        };
+        if let Some(v) = parse_list("cwd") {
+            self.cwd = v;
+        }
+        if let Some(v) = parse_list("branch") {
+            self.branch = v;
+        }
+        if let Some(v) = parse_list("label") {
+            self.label = v;
+        }
+    }
+}
+
+impl ActivityRules {
+    fn classify(&self, meta: &SessionMeta) -> &'static str {
+        if self.reviewing.matches(meta) {
+            "reviewing"
+        } else if self.experimenting.matches(meta) {
+            "experimenting"
+        } else if self.building.matches(meta) {
+            "building"
+        } else {
+            "unclassified"
+        }
+    }
+}
+
+fn load_activity_rules(state: &Path) -> ActivityRules {
+    let mut rules = ActivityRules::default();
+    let settings = footnote_core::config::product_settings(state, "usage").unwrap_or(Value::Null);
+    let Some(cfg) = settings.get("activity_rules").and_then(Value::as_object) else {
+        return rules;
+    };
+    if let Some(v) = cfg.get("reviewing") {
+        rules.reviewing.apply_override(v);
+    }
+    if let Some(v) = cfg.get("experimenting") {
+        rules.experimenting.apply_override(v);
+    }
+    if let Some(v) = cfg.get("building") {
+        rules.building.apply_override(v);
+    }
+    rules
+}
+
 /// What is kept for one session file between runs.
 #[derive(Default, Serialize, Deserialize)]
 struct FileState {
@@ -352,6 +635,9 @@ struct FileState {
     /// "agent|window" -> the newest limit seen in this file.
     #[serde(default)]
     limits: BTreeMap<String, Limit>,
+    /// Structural session metadata for activity classification (never prompt or answer text).
+    #[serde(default)]
+    meta: SessionMeta,
 }
 
 /// A usage limit as the agent wrote it: when it was seen, the share used (Claude Code writes a limit only once hit: 100) and
@@ -380,7 +666,7 @@ fn unix(ts: &str) -> Option<i64> {
 }
 
 /// Bumped when FileState gains what old indexes lack, so every file is read again once.
-const FORMAT: u32 = 3; // 3: per-bucket costs, so older indexes are recounted
+const FORMAT: u32 = 4; // 4: session metadata for by_activity classification
 
 #[derive(Default, Serialize, Deserialize)]
 struct Index {
@@ -405,11 +691,12 @@ fn has(line: &[u8], needle: &[u8]) -> bool {
     memchr::memmem::find(line, needle).is_some()
 }
 
-/// A scalar read the way `Value::as_str` / `Value::as_u64` read it: any other type counts as absent.
+/// A scalar read the way `Value::as_str` / `Value::as_u64` / `Value::as_bool` read it: any other type counts as absent.
 #[derive(Default)]
 enum Lax<'a> {
     Str(std::borrow::Cow<'a, str>),
     Num(u64),
+    Bool(bool),
     #[default]
     Other,
 }
@@ -438,8 +725,8 @@ impl<'de: 'a, 'a> Deserialize<'de> for Lax<'a> {
             fn visit_f64<E: Error>(self, _: f64) -> Result<Lax<'a>, E> {
                 Ok(Lax::Other)
             }
-            fn visit_bool<E: Error>(self, _: bool) -> Result<Lax<'a>, E> {
-                Ok(Lax::Other)
+            fn visit_bool<E: Error>(self, b: bool) -> Result<Lax<'a>, E> {
+                Ok(Lax::Bool(b))
             }
             fn visit_unit<E: Error>(self) -> Result<Lax<'a>, E> {
                 Ok(Lax::Other)
@@ -470,9 +757,15 @@ impl<'a> Lax<'a> {
             _ => 0,
         }
     }
+    fn bool(&self) -> Option<bool> {
+        match self {
+            Lax::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
 }
 
-/// The few fields of an assistant line that `claude_line` reads. Everything else (the reply's `content`, often
+/// The few fields of a Claude Code line that `claude_line` reads. Everything else (the reply's `content`, often
 /// hundreds of KB) is skipped by the parser without being built.
 #[derive(Deserialize, Default)]
 struct ClaudeLine<'a> {
@@ -482,6 +775,18 @@ struct ClaudeLine<'a> {
     timestamp: Lax<'a>,
     #[serde(borrow, rename = "requestId")]
     request_id: Lax<'a>,
+    #[serde(borrow)]
+    cwd: Lax<'a>,
+    #[serde(borrow, rename = "gitBranch")]
+    git_branch: Lax<'a>,
+    #[serde(borrow, rename = "agentId")]
+    agent_id: Lax<'a>,
+    #[serde(borrow, rename = "agentType")]
+    agent_type: Lax<'a>,
+    #[serde(borrow)]
+    subagent: Lax<'a>,
+    #[serde(borrow, rename = "isSidechain")]
+    is_sidechain: Lax<'a>,
     #[serde(borrow)]
     message: Option<ClaudeMessage<'a>>,
 }
@@ -535,35 +840,107 @@ fn claude_tokens(input: u64, output: u64, read: u64, write: u64, w1h: u64) -> To
     }
 }
 
-/// The typed reader: `None` when the line is not shaped as expected, so the `Value` reader decides it.
-fn claude_reply_typed(line: &[u8]) -> Option<ClaudeReply> {
-    let l: ClaudeLine = serde_json::from_slice(line).ok()?;
-    let m = l.message?;
-    let u = m.usage?;
-    let (kind, model, id) = (l.kind.str()?, m.model.str()?, m.id.str()?);
-    if kind != "assistant" || model.starts_with('<') {
-        return None;
+fn record_claude_meta_typed(l: &ClaudeLine<'_>, st: &mut FileState) {
+    if let Lax::Str(s) = &l.cwd {
+        st.meta.set_cwd(s);
     }
-    let w1h = u
-        .cache_creation
-        .map_or(0, |c| c.ephemeral_1h_input_tokens.num());
-    Some(ClaudeReply {
-        key: format!("{id}|{}", l.request_id.str().unwrap_or_default()),
-        model: model.into_owned(),
-        timestamp: l.timestamp.str().map(std::borrow::Cow::into_owned),
-        tokens: claude_tokens(
-            u.input_tokens.num(),
-            u.output_tokens.num(),
-            u.cache_read_input_tokens.num(),
-            u.cache_creation_input_tokens.num(),
-            w1h,
-        ),
-    })
+    if let Lax::Str(s) = &l.git_branch {
+        st.meta.set_branch(s);
+    }
+    if let Lax::Str(s) = &l.agent_type {
+        st.meta.add_label(s);
+    }
+    match &l.subagent {
+        Lax::Str(s) => {
+            st.meta.add_label("subagent");
+            st.meta.add_label(s);
+        }
+        Lax::Bool(true) => st.meta.add_label("subagent"),
+        _ => {}
+    }
+    if let Lax::Str(s) = &l.agent_id
+        && !s.trim().is_empty()
+    {
+        st.meta.add_label("subagent");
+        st.meta.add_label(s);
+    }
+    if l.is_sidechain.bool() == Some(true) {
+        st.meta.add_label("subagent");
+    }
 }
 
-/// The `Value` reader: slower, reads any shape the typed one declines (a `null` usage, a wrong type, a repeated key).
-fn claude_reply_value(line: &[u8]) -> Option<ClaudeReply> {
-    let v: Value = serde_json::from_slice(line).ok()?;
+fn record_claude_meta_value(v: &Value, st: &mut FileState) {
+    if let Some(s) = v.get("cwd").and_then(Value::as_str) {
+        st.meta.set_cwd(s);
+    }
+    if let Some(s) = v.get("gitBranch").and_then(Value::as_str) {
+        st.meta.set_branch(s);
+    }
+    if let Some(s) = v.get("agentType").and_then(Value::as_str) {
+        st.meta.add_label(s);
+    }
+    if let Some(sub) = v.get("subagent") {
+        if let Some(s) = sub.as_str() {
+            st.meta.add_label("subagent");
+            st.meta.add_label(s);
+        } else if sub.as_bool() == Some(true) {
+            st.meta.add_label("subagent");
+        }
+    }
+    if let Some(s) = v.get("agentId").and_then(Value::as_str)
+        && !s.trim().is_empty()
+    {
+        st.meta.add_label("subagent");
+        st.meta.add_label(s);
+    }
+    if v.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+        st.meta.add_label("subagent");
+    }
+}
+
+fn claude_has_meta(line: &[u8]) -> bool {
+    has(line, b"\"cwd\"")
+        || has(line, b"\"gitBranch\"")
+        || has(line, b"\"agentType\"")
+        || has(line, b"\"subagent\"")
+        || has(line, b"\"agentId\"")
+        || has(line, b"\"isSidechain\"")
+}
+
+/// The typed reader: `(reply, parsed)`. Records top-level metadata whenever the JSON parses as `ClaudeLine`;
+/// returns `None` reply when not an assistant usage line so the `Value` fallback can decide odd shapes.
+fn claude_reply_typed(line: &[u8], st: &mut FileState) -> (Option<ClaudeReply>, bool) {
+    let Ok(l) = serde_json::from_slice::<ClaudeLine>(line) else {
+        return (None, false);
+    };
+    record_claude_meta_typed(&l, st);
+    let reply = (|| {
+        let m = l.message?;
+        let u = m.usage?;
+        let (kind, model, id) = (l.kind.str()?, m.model.str()?, m.id.str()?);
+        if kind != "assistant" || model.starts_with('<') {
+            return None;
+        }
+        let w1h = u
+            .cache_creation
+            .map_or(0, |c| c.ephemeral_1h_input_tokens.num());
+        Some(ClaudeReply {
+            key: format!("{id}|{}", l.request_id.str().unwrap_or_default()),
+            model: model.into_owned(),
+            timestamp: l.timestamp.str().map(std::borrow::Cow::into_owned),
+            tokens: claude_tokens(
+                u.input_tokens.num(),
+                u.output_tokens.num(),
+                u.cache_read_input_tokens.num(),
+                u.cache_creation_input_tokens.num(),
+                w1h,
+            ),
+        })
+    })();
+    (reply, true)
+}
+
+fn claude_reply_from_value(v: &Value) -> Option<ClaudeReply> {
     let m = v.get("message")?;
     let (u, model) = (m.get("usage")?, m.get("model")?.as_str()?);
     if v.get("type")?.as_str()? != "assistant" || model.starts_with('<') {
@@ -595,11 +972,19 @@ fn claude_reply_value(line: &[u8]) -> Option<ClaudeReply> {
     })
 }
 
+/// The `Value` reader: slower, reads any shape the typed one declines (a `null` usage, a wrong type, a repeated key).
+#[cfg(test)]
+fn claude_reply_value(line: &[u8]) -> Option<ClaudeReply> {
+    let v: Value = serde_json::from_slice(line).ok()?;
+    claude_reply_from_value(&v)
+}
+
 /// Claude Code: assistant lines carry `message.usage`; one request is written once per content block, so dedupe on ids.
 fn claude_line(line: &[u8], st: &mut FileState) -> Option<(String, String, Tokens)> {
     if has(line, b"\"rate_limit_info\"") {
         // A refused request: Claude Code writes the limit that was hit and when it resets, never the share used before.
         let v: Value = serde_json::from_slice(line).ok()?;
+        record_claude_meta_value(&v, st);
         let r = &v["apiErrorParams"]["rate_limit_info"];
         let window = match r["rateLimitType"].as_str()? {
             "five_hour" => "5h",
@@ -614,10 +999,30 @@ fn claude_line(line: &[u8], st: &mut FileState) -> Option<(String, String, Token
         st.limit("claude-code", window, l);
         return None;
     }
-    if !has(line, b"\"usage\"") {
+    let has_usage = has(line, b"\"usage\"");
+    let has_meta = claude_has_meta(line);
+    if !has_usage && !has_meta {
         return None;
     }
-    let reply = claude_reply_typed(line).or_else(|| claude_reply_value(line))?;
+    if !has_usage {
+        if let Ok(l) = serde_json::from_slice::<ClaudeLine>(line) {
+            record_claude_meta_typed(&l, st);
+        } else if let Ok(v) = serde_json::from_slice::<Value>(line) {
+            record_claude_meta_value(&v, st);
+        }
+        return None;
+    }
+    let (typed_reply, parsed) = claude_reply_typed(line, st);
+    let reply = match typed_reply {
+        Some(r) => r,
+        None => {
+            let v: Value = serde_json::from_slice(line).ok()?;
+            if !parsed && has_meta {
+                record_claude_meta_value(&v, st);
+            }
+            claude_reply_from_value(&v)?
+        }
+    };
     if st.recent.contains(&reply.key) {
         return None;
     }
@@ -633,14 +1038,76 @@ fn claude_line(line: &[u8], st: &mut FileState) -> Option<(String, String, Token
     ))
 }
 
+fn record_structural_meta_obj(v: &Value, st: &mut FileState) {
+    for key in ["cwd", "workspace"] {
+        if let Some(s) = v.get(key).and_then(Value::as_str) {
+            st.meta.set_cwd(s);
+        }
+    }
+    for key in ["branch", "git_branch", "gitBranch"] {
+        if let Some(s) = v.get(key).and_then(Value::as_str) {
+            st.meta.set_branch(s);
+        }
+    }
+    if let Some(s) = v
+        .get("git")
+        .and_then(|g| g.get("branch"))
+        .and_then(Value::as_str)
+    {
+        st.meta.set_branch(s);
+    }
+    for key in ["role", "agent_role", "label", "agentType"] {
+        if let Some(s) = v.get(key).and_then(Value::as_str) {
+            st.meta.add_label(s);
+        }
+    }
+    if let Some(arr) = v.get("labels").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                st.meta.add_label(s);
+            }
+        }
+    }
+}
+
+fn antigravity_has_meta(line: &[u8]) -> bool {
+    has(line, b"\"SESSION_META\"")
+        || has(line, b"\"METADATA\"")
+        || has(line, b"\"CONTEXT\"")
+        || has(line, b"\"cwd\"")
+        || has(line, b"\"workspace\"")
+        || has(line, b"\"branch\"")
+        || has(line, b"\"git_branch\"")
+        || has(line, b"\"gitBranch\"")
+        || has(line, b"\"role\"")
+        || has(line, b"\"agent_role\"")
+        || has(line, b"\"label\"")
+}
+
 /// Antigravity (`agy` CLI / IDE / ACP / T3 Code): each `PLANNER_RESPONSE` line carries `model`, `input_tokens`
 /// (uncached input), `cache_read_tokens`, `output_tokens`, and `created_at` (RFC 3339).
-fn antigravity_line(line: &[u8], _: &mut FileState) -> Option<(String, String, Tokens)> {
-    if !has(line, b"\"PLANNER_RESPONSE\"") {
+fn antigravity_line(line: &[u8], st: &mut FileState) -> Option<(String, String, Tokens)> {
+    let is_planner = has(line, b"\"PLANNER_RESPONSE\"");
+    let has_meta = antigravity_has_meta(line);
+    if !is_planner && !has_meta {
         return None;
     }
     let v: Value = serde_json::from_slice(line).ok()?;
-    if v.get("type")?.as_str()? != "PLANNER_RESPONSE" {
+    let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
+    if matches!(kind, "USER_INPUT" | "GENERIC") {
+        return None;
+    }
+    if has_meta {
+        record_structural_meta_obj(&v, st);
+        if matches!(kind, "SESSION_META" | "METADATA" | "CONTEXT") {
+            for sub in ["metadata", "payload", "data"] {
+                if let Some(obj) = v.get(sub) {
+                    record_structural_meta_obj(obj, st);
+                }
+            }
+        }
+    }
+    if kind != "PLANNER_RESPONSE" {
         return None;
     }
     let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
@@ -666,14 +1133,38 @@ fn antigravity_line(line: &[u8], _: &mut FileState) -> Option<(String, String, T
     ))
 }
 
+fn dsh_has_meta(line: &[u8]) -> bool {
+    has(line, b"\"session/start\"")
+        || has(line, b"\"session/meta\"")
+        || has(line, b"\"cwd\"")
+        || has(line, b"\"branch\"")
+        || has(line, b"\"gitBranch\"")
+        || has(line, b"\"role\"")
+        || has(line, b"\"label\"")
+}
+
 /// DeepSeek Harness: each `assistant/message` line carries its reply's `usage` (input excludes cache reads) and the model in
 /// `message.source.model`; `time` is in milliseconds.
-fn dsh_line(line: &[u8], _: &mut FileState) -> Option<(String, String, Tokens)> {
-    if !has(line, b"\"usage\"") {
+fn dsh_line(line: &[u8], st: &mut FileState) -> Option<(String, String, Tokens)> {
+    let has_usage = has(line, b"\"usage\"");
+    let has_meta = dsh_has_meta(line);
+    if !has_usage && !has_meta {
         return None;
     }
     let v: Value = serde_json::from_slice(line).ok()?;
-    if v.get("type")?.as_str()? != "assistant/message" {
+    let kind = v.get("type")?.as_str()?;
+    if kind == "user/message" {
+        return None;
+    }
+    if has_meta {
+        record_structural_meta_obj(&v, st);
+        if matches!(kind, "session/start" | "session/meta")
+            && let Some(data) = v.get("data")
+        {
+            record_structural_meta_obj(data, st);
+        }
+    }
+    if kind != "assistant/message" {
         return None;
     }
     let d = v.get("data")?;
@@ -696,13 +1187,58 @@ fn dsh_line(line: &[u8], _: &mut FileState) -> Option<(String, String, Tokens)> 
     Some((date, model.into(), request(model, t)))
 }
 
-/// Codex: `turn_context` sets the model; each `token_usage_record` is one response, input including its cached part.
+fn record_codex_session_meta(payload: &Value, st: &mut FileState) {
+    if let Some(s) = payload.get("cwd").and_then(Value::as_str) {
+        st.meta.set_cwd(s);
+    }
+    if let Some(s) = payload
+        .get("git")
+        .and_then(|g| g.get("branch"))
+        .and_then(Value::as_str)
+    {
+        st.meta.set_branch(s);
+    }
+    if let Some(src) = payload.get("source") {
+        if let Some(s) = src.as_str() {
+            st.meta.add_label(s);
+        } else if let Some(sub) = src.get("subagent") {
+            if let Some(s) = sub.as_str() {
+                st.meta.add_label("subagent");
+                st.meta.add_label(s);
+            } else if sub.as_bool() == Some(true) {
+                st.meta.add_label("subagent");
+            } else if let Some(obj) = sub.as_object() {
+                st.meta.add_label("subagent");
+                for key in ["role", "agent_role", "kind", "type"] {
+                    if let Some(s) = obj.get(key).and_then(Value::as_str) {
+                        st.meta.add_label(s);
+                    }
+                }
+                if let Some(spawn) = obj.get("thread_spawn") {
+                    for key in ["agent_role", "role", "agent_nickname"] {
+                        if let Some(s) = spawn.get(key).and_then(Value::as_str) {
+                            st.meta.add_label(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for key in ["agent_role", "agent_nickname"] {
+        if let Some(s) = payload.get(key).and_then(Value::as_str) {
+            st.meta.add_label(s);
+        }
+    }
+}
+
+/// Codex: `session_meta` sets session metadata; `turn_context` sets the model (and cwd); each `token_usage_record` is one response, input including its cached part.
 fn codex_line(line: &[u8], st: &mut FileState) -> Option<(String, String, Tokens)> {
-    let (turn, record) = (
+    let (meta, turn, record) = (
+        has(line, b"\"session_meta\""),
         has(line, b"\"turn_context\""),
         has(line, b"\"token_usage_record\""),
     );
-    if !turn && !record {
+    if !meta && !turn && !record {
         if has(line, b"\"rate_limits\"") {
             codex_limits(line, st);
         }
@@ -710,8 +1246,17 @@ fn codex_line(line: &[u8], st: &mut FileState) -> Option<(String, String, Tokens
     }
     let v: Value = serde_json::from_slice(line).ok()?;
     let kind = v.get("type")?.as_str()?;
+    if kind == "session_meta" {
+        record_codex_session_meta(&v["payload"], st);
+        return None;
+    }
     if kind == "turn_context" {
-        st.model = v["payload"]["model"].as_str()?.to_string();
+        if let Some(cwd) = v["payload"]["cwd"].as_str() {
+            st.meta.set_cwd(cwd);
+        }
+        if let Some(model) = v["payload"]["model"].as_str() {
+            st.model = model.to_string();
+        }
         return None;
     }
     if kind != "token_usage_record" {
@@ -800,6 +1345,18 @@ fn read_zstd_session(input: impl Read, limit: u64) -> Result<Vec<u8>> {
     Ok(decoded)
 }
 
+fn record_path_meta(path: &Path, st: &mut FileState) {
+    if let Some(parent) = path.parent()
+        && parent.components().any(|c| {
+            c.as_os_str()
+                .to_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("subagents"))
+        })
+    {
+        st.meta.add_label("subagent");
+    }
+}
+
 /// Read what is new in one file. Returns `(bytes_read, state_changed)`, skipping `File::open`
 /// and `head_hash` when `len == st.offset` and `mtime` matches the cached stamp.
 fn read_file_delta(
@@ -830,6 +1387,7 @@ fn read_file_delta(
         f.seek(SeekFrom::Start(0))?;
         let data = read_zstd_session((&mut f).take(len), MAX_ZSTD_SESSION_BYTES)?;
         *st = FileState::default();
+        record_path_meta(path, st);
         for line in data.split(|&b| b == b'\n') {
             if let Some((date, model, t)) = parse(line, st) {
                 st.rows
@@ -856,6 +1414,7 @@ fn read_file_delta(
         }
         return Ok((0, changed));
     }
+    record_path_meta(path, st);
     f.seek(SeekFrom::Start(st.offset))?;
     let mut buf = Vec::with_capacity((len - st.offset) as usize);
     (&mut f).take(len - st.offset).read_to_end(&mut buf)?;
@@ -916,9 +1475,13 @@ pub fn session(path: &Path) -> Result<Value> {
             v
         })
         .collect();
+    let rules = crate::state::state_dir()
+        .map(|s| load_activity_rules(&s))
+        .unwrap_or_default();
+    let activity = rules.classify(&st.meta);
     let (fixed, floor) = fixed_overhead(path, parse, totals.requests, totals.cache_read);
     Ok(
-        json!({"file": path.display().to_string(), "agent": agent, "prices": PRICES, "totals": totals, "by_model": by_model,
+        json!({"file": path.display().to_string(), "agent": agent, "activity": activity, "prices": PRICES, "totals": totals, "by_model": by_model,
             "fixed_overhead": {"first_prompt_tokens": fixed, "share_of_cache_reads_at_least": floor,
                 "note": "the first request's whole prompt: system prompt, tool schemas, CLAUDE.md, skills, hook text and the first message; every later turn reads it again. A resumed session starts larger, so this is only a clean measure on a fresh one."}}),
     )
@@ -1124,11 +1687,14 @@ fn usage_with_sources(
         crate::atomic::write_bytes_atomic(&path, &serde_json::to_vec(&index)?)?;
     }
 
+    let rules = load_activity_rules(state);
     let first = (time::OffsetDateTime::now_utc().date()
         - time::Duration::days(i64::from(days) - 1))
     .to_string();
     let mut rows: BTreeMap<(String, String, String), Tokens> = BTreeMap::new();
+    let mut by_activity: HashMap<String, Tokens> = HashMap::new();
     for st in index.files.values() {
+        let activity = rules.classify(&st.meta);
         for (k, t) in &st.rows {
             let mut p = k.splitn(3, '|');
             let (date, agent, model) = (
@@ -1140,6 +1706,7 @@ fn usage_with_sources(
                 rows.entry((date.into(), agent.into(), model.into()))
                     .or_default()
                     .add(t);
+                by_activity.entry(activity.to_string()).or_default().add(t);
             }
         }
     }
@@ -1201,6 +1768,7 @@ fn usage_with_sources(
         "by_day_agent": day_agent_list,
         "by_agent": list(&by[1], "agent"),
         "by_model": list(&by[2], "model"),
+        "by_activity": list(&by_activity, "activity"),
         "unpriced_models": unpriced,
         "limits": limits(&index, time::OffsetDateTime::now_utc().unix_timestamp()),
         "measured_savings": measured_savings_in(state, &first),
@@ -2521,5 +3089,396 @@ mod tests {
         assert!(wrote3);
         assert_eq!(third["read"]["files"], 5);
         assert_eq!(third["totals"]["input"], 500);
+    }
+
+    #[test]
+    fn activity_matching_semantics_boundaries_and_precedence() {
+        let rules = ActivityRules::default();
+
+        // Segment-bounded cwd matching: `wt` matches `D:\wt\foo`, NOT `D:\Projets\newt`.
+        assert!(cwd_matches(r"D:\wt\foo", "wt"));
+        assert!(!cwd_matches(r"D:\Projets\newt", "wt"));
+        assert!(cwd_matches("/home/user/proj/reviews/pr-1", "proj/reviews"));
+        assert!(!cwd_matches(
+            "/home/user/myproj/reviews/pr-1",
+            "proj/reviews"
+        ));
+
+        // Branch matching: prefix (`/` or `-`), prefix after `/`, exact segment, no substring false positives.
+        assert!(branch_matches("feat/337-usage", "feat/"));
+        assert!(branch_matches("johan/feat/337", "feat/"));
+        assert!(!branch_matches("defeat/337", "feat/"));
+        assert!(branch_matches("pr-42", "pr-"));
+        assert!(branch_matches("team/pr-42", "pr-"));
+        assert!(!branch_matches("apr-42", "pr-"));
+        assert!(branch_matches("team/spike/perf", "spike"));
+        assert!(!branch_matches("team/spiked/perf", "spike"));
+
+        // Label matching: exact or tokenized on `[-_ /:]`, no substring false positives.
+        assert!(label_matches("code-reviewer", "reviewer"));
+        assert!(label_matches("code-review", "review"));
+        assert!(label_matches("my_pr_review:strict", "pr-review"));
+        assert!(!label_matches("preview", "review"));
+
+        // Precedence: reviewing > experimenting > building > unclassified.
+        let rev_over_exp_and_build = SessionMeta {
+            cwd: Some(r"D:\wt\footnote".into()),
+            branch: Some("exp/cache-test".into()),
+            labels: vec!["code-reviewer".into()],
+        };
+        assert_eq!(rules.classify(&rev_over_exp_and_build), "reviewing");
+
+        let exp_over_build = SessionMeta {
+            cwd: Some(r"D:\wt\footnote".into()),
+            branch: Some("feat/337".into()),
+            labels: vec!["research".into()],
+        };
+        assert_eq!(rules.classify(&exp_over_build), "experimenting");
+
+        let build_only = SessionMeta {
+            cwd: Some(r"D:\wt\footnote".into()),
+            branch: Some("main".into()),
+            labels: vec!["subagent".into()],
+        };
+        assert_eq!(rules.classify(&build_only), "building");
+
+        let unclassified = SessionMeta {
+            cwd: Some(r"D:\Projets\newt".into()),
+            branch: Some("main".into()),
+            labels: vec!["subagent".into(), "preview".into()],
+        };
+        assert_eq!(rules.classify(&unclassified), "unclassified");
+
+        // Label dedup and cap at MAX_META_LABELS.
+        let mut meta = SessionMeta::default();
+        meta.add_label("Review");
+        meta.add_label("review");
+        assert_eq!(meta.labels, vec!["Review"]);
+        for i in 0..32 {
+            meta.add_label(&format!("tag-{i}"));
+        }
+        assert_eq!(meta.labels.len(), MAX_META_LABELS);
+    }
+
+    #[test]
+    fn by_activity_classifies_all_four_agents_and_matches_totals_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let claude_dir = dir.path().join("claude");
+        let claude_sub = claude_dir.join("proj").join("subagents");
+        let codex_dir = dir.path().join("codex");
+        let agy_dir = dir.path().join("agy");
+        let dsh_dir = dir.path().join("dsh");
+        for d in [&claude_sub, &codex_dir, &agy_dir, &dsh_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let now = time::OffsetDateTime::now_utc();
+        let today = now.date().to_string();
+        let today_iso = format!("{today}T10:00:00Z");
+        let old_date = (now.date() - time::Duration::days(30)).to_string();
+        let old_iso = format!("{old_date}T10:00:00Z");
+        let today_ms = now.unix_timestamp() * 1000;
+
+        // 1. Claude Code (subagent path + non-usage metadata line + building branch + reviewing label -> reviewing)
+        let claude_rev = claude_sub.join("agent-rev.jsonl");
+        std::fs::write(
+            &claude_rev,
+            format!(
+                concat!(
+                    "{{\"type\":\"system\",\"cwd\":\"D:\\\\wt\\\\footnote\",\"gitBranch\":\"feat/337\",\"agentType\":\"code-reviewer\"}}\n",
+                    "{{\"type\":\"assistant\",\"timestamp\":\"{today_iso}\",\"requestId\":\"r1\",\"message\":{{\"id\":\"m1\",\"model\":\"claude-sonnet-5-5\",\"usage\":{{\"input_tokens\":1000,\"output_tokens\":200,\"cache_read_input_tokens\":5000,\"cache_creation_input_tokens\":400,\"cache_creation\":{{\"ephemeral_1h_input_tokens\":100}}}}}}}}\n",
+                    "{{\"type\":\"assistant\",\"timestamp\":\"{old_iso}\",\"requestId\":\"r-old\",\"message\":{{\"id\":\"m-old\",\"model\":\"claude-sonnet-5-5\",\"usage\":{{\"input_tokens\":9999,\"output_tokens\":999}}}}}}\n"
+                ),
+                today_iso = today_iso,
+                old_iso = old_iso
+            ),
+        )
+        .unwrap();
+
+        // Check /subagents/ path recorded "subagent" label and `session()` reports `"reviewing"`.
+        let mut st_sub = FileState::default();
+        read_file(&claude_rev, "claude-code", claude_line, &mut st_sub).unwrap();
+        assert!(st_sub.meta.labels.iter().any(|l| l == "subagent"));
+        assert!(st_sub.meta.labels.iter().any(|l| l == "code-reviewer"));
+
+        // 2. Codex (session_meta with experimenting branch & subagent source -> experimenting)
+        std::fs::write(
+            codex_dir.join("exp.jsonl"),
+            format!(
+                concat!(
+                    "{{\"timestamp\":\"{today_iso}\",\"type\":\"session_meta\",\"payload\":{{\"cwd\":\"/work/repo\",\"git\":{{\"branch\":\"spike/perf-eval\"}},\"source\":{{\"subagent\":\"explore\"}}}}}}\n",
+                    "{{\"timestamp\":\"{today_iso}\",\"type\":\"turn_context\",\"payload\":{{\"model\":\"gpt-6.1-sol\",\"cwd\":\"/work/repo\"}}}}\n",
+                    "{{\"timestamp\":\"{today_iso}\",\"type\":\"token_usage_record\",\"payload\":{{\"usage\":{{\"input_tokens\":3000,\"cached_input_tokens\":1000,\"output_tokens\":300,\"cache_write_input_tokens\":50}}}}}}\n"
+                ),
+                today_iso = today_iso
+            ),
+        )
+        .unwrap();
+
+        // 3. Antigravity (SESSION_META with worktree cwd -> building)
+        let agy_conv = agy_dir.join("conv-build");
+        std::fs::create_dir_all(&agy_conv).unwrap();
+        std::fs::write(
+            agy_conv.join("transcript.jsonl"),
+            format!(
+                concat!(
+                    "{{\"type\":\"SESSION_META\",\"workspace\":\"C:/Users/dev/worktrees/app\",\"git_branch\":\"feat/123\"}}\n",
+                    "{{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"{today_iso}\",\"model\":\"gemini-4-neon\",\"input_tokens\":2500,\"cache_read_tokens\":8000,\"output_tokens\":450}}\n"
+                ),
+                today_iso = today_iso
+            ),
+        )
+        .unwrap();
+
+        // 4. DeepSeek Harness (session/start with non-matching cwd `newt` and `main` -> unclassified, plus unpriced model)
+        std::fs::write(
+            dsh_dir.join("unclassified.jsonl"),
+            format!(
+                concat!(
+                    "{{\"type\":\"session/start\",\"time\":{today_ms},\"data\":{{\"cwd\":\"D:\\\\Projets\\\\newt\",\"branch\":\"main\"}}}}\n",
+                    "{{\"type\":\"assistant/message\",\"time\":{today_ms},\"data\":{{\"message\":{{\"source\":{{\"model\":\"unknown-custom-model\"}}}},\"usage\":{{\"inputTokens\":700,\"outputTokens\":80,\"cacheReadTokens\":200,\"cacheWriteTokens\":20}}}}}}\n"
+                ),
+                today_ms = today_ms
+            ),
+        )
+        .unwrap();
+
+        let srcs = vec![
+            ("claude-code", claude_dir.clone(), claude_line as Parse),
+            ("codex", codex_dir.clone(), codex_line as Parse),
+            ("antigravity", agy_dir.clone(), antigravity_line as Parse),
+            ("deepseek-harness", dsh_dir.clone(), dsh_line as Parse),
+        ];
+
+        let (payload, wrote) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(wrote);
+
+        let by_act = payload["by_activity"].as_array().unwrap();
+        let mut by_name: HashMap<&str, &Value> = HashMap::new();
+        for entry in by_act {
+            by_name.insert(entry["activity"].as_str().unwrap(), entry);
+        }
+        assert_eq!(by_name.len(), 4);
+        assert_eq!(by_name["reviewing"]["input"], 1000);
+        assert_eq!(by_name["experimenting"]["input"], 2000); // 3000 - 1000 cached
+        assert_eq!(by_name["building"]["input"], 2500);
+        assert_eq!(by_name["unclassified"]["input"], 700);
+        assert_eq!(by_name["unclassified"]["unpriced_requests"], 1);
+
+        // Exact totals invariant across every integer and float field for the same days window.
+        let totals = &payload["totals"];
+        for field in [
+            "input",
+            "output",
+            "cache_read",
+            "cache_write_5m",
+            "cache_write_1h",
+            "requests",
+            "unpriced_requests",
+        ] {
+            let sum: u64 = by_act.iter().map(|e| e[field].as_u64().unwrap()).sum();
+            assert_eq!(
+                sum,
+                totals[field].as_u64().unwrap(),
+                "integer field {field} mismatch"
+            );
+        }
+        for field in [
+            "api_price_usd",
+            "cost_cache_read",
+            "cost_cache_write",
+            "cost_input",
+            "cost_output",
+        ] {
+            let sum: f64 = by_act.iter().map(|e| e[field].as_f64().unwrap()).sum();
+            let want = totals[field].as_f64().unwrap();
+            assert!(
+                (sum - want).abs() < 1e-9,
+                "float field {field} mismatch: sum={sum} want={want}"
+            );
+        }
+
+        // `session()` emits `"activity"` as well.
+        let single = session(&agy_conv.join("transcript.jsonl")).unwrap();
+        assert_eq!(single["activity"], "building");
+    }
+
+    #[test]
+    fn prompt_and_reply_text_never_affect_classification_or_enter_index_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let claude_dir = dir.path().join("claude");
+        let codex_dir = dir.path().join("codex");
+        let agy_dir = dir.path().join("agy/c1");
+        let dsh_dir = dir.path().join("dsh");
+        for d in [&claude_dir, &codex_dir, &agy_dir, &dsh_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let now = time::OffsetDateTime::now_utc();
+        let today = now.date().to_string();
+        let today_iso = format!("{today}T12:00:00Z");
+        let today_ms = now.unix_timestamp() * 1000;
+
+        let secret_prompt = "SENTINEL_PROMPT_please review this experiment on feat/branch";
+        let secret_reply = "SENTINEL_REPLY_code-reviewer spike benchmark audit";
+        let secret_tool = "SENTINEL_TOOL_OUTPUT_review_experiment_build";
+
+        // Claude Code: neutral cwd/branch, sensitive prompt & reply text containing metadata keywords.
+        std::fs::write(
+            claude_dir.join("s.jsonl"),
+            format!(
+                concat!(
+                    "{{\"type\":\"user\",\"cwd\":\"D:\\\\Projets\\\\newt\",\"gitBranch\":\"main\",\"message\":{{\"role\":\"user\",\"content\":\"{prompt} \\\"agentType\\\":\\\"reviewer\\\"\"}}}}\n",
+                    "{{\"type\":\"assistant\",\"timestamp\":\"{iso}\",\"requestId\":\"r1\",\"message\":{{\"id\":\"m1\",\"model\":\"claude-sonnet-5-5\",\"content\":[{{\"type\":\"text\",\"text\":\"{reply}\"}}],\"usage\":{{\"input_tokens\":100,\"output_tokens\":20}}}}}}\n"
+                ),
+                prompt = secret_prompt,
+                reply = secret_reply,
+                iso = today_iso
+            ),
+        )
+        .unwrap();
+
+        // Codex: neutral session_meta, sensitive message payload.
+        std::fs::write(
+            codex_dir.join("s.jsonl"),
+            format!(
+                concat!(
+                    "{{\"timestamp\":\"{iso}\",\"type\":\"session_meta\",\"payload\":{{\"cwd\":\"/plain/app\",\"git\":{{\"branch\":\"main\"}}}}}}\n",
+                    "{{\"timestamp\":\"{iso}\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":\"{prompt}\"}}}}\n",
+                    "{{\"timestamp\":\"{iso}\",\"type\":\"turn_context\",\"payload\":{{\"model\":\"gpt-6.1-sol\"}}}}\n",
+                    "{{\"timestamp\":\"{iso}\",\"type\":\"token_usage_record\",\"payload\":{{\"usage\":{{\"input_tokens\":100,\"cached_input_tokens\":0,\"output_tokens\":20}}}}}}\n"
+                ),
+                prompt = secret_prompt,
+                iso = today_iso
+            ),
+        )
+        .unwrap();
+
+        // Antigravity: USER_INPUT with tempting top-level keys (must be ignored), PLANNER_RESPONSE with text & tool_calls.
+        std::fs::write(
+            agy_dir.join("transcript.jsonl"),
+            format!(
+                concat!(
+                    "{{\"type\":\"USER_INPUT\",\"role\":\"reviewer\",\"cwd\":\"/review\",\"content\":\"{prompt}\"}}\n",
+                    "{{\"type\":\"GENERIC\",\"role\":\"experiment\",\"content\":\"{tool}\"}}\n",
+                    "{{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"{iso}\",\"model\":\"gemini-4-neon\",\"text\":\"{reply}\",\"tool_calls\":[{{\"name\":\"run_command\",\"args\":{{\"command\":\"{tool}\"}}}}],\"input_tokens\":100,\"cache_read_tokens\":0,\"output_tokens\":20}}\n"
+                ),
+                prompt = secret_prompt,
+                reply = secret_reply,
+                tool = secret_tool,
+                iso = today_iso
+            ),
+        )
+        .unwrap();
+
+        // DeepSeek Harness: user/message and assistant/message with tempting text in data.message.content.
+        std::fs::write(
+            dsh_dir.join("s.jsonl"),
+            format!(
+                concat!(
+                    "{{\"type\":\"user/message\",\"time\":{ms},\"role\":\"reviewer\",\"data\":{{\"message\":{{\"content\":\"{prompt}\"}}}}}}\n",
+                    "{{\"type\":\"assistant/message\",\"time\":{ms},\"data\":{{\"message\":{{\"content\":\"{reply}\",\"source\":{{\"model\":\"deepseek-flash\"}}}},\"usage\":{{\"inputTokens\":100,\"outputTokens\":20,\"cacheReadTokens\":0,\"cacheWriteTokens\":0}}}}}}\n"
+                ),
+                ms = today_ms,
+                prompt = secret_prompt,
+                reply = secret_reply
+            ),
+        )
+        .unwrap();
+
+        let srcs = vec![
+            ("claude-code", claude_dir, claude_line as Parse),
+            ("codex", codex_dir, codex_line as Parse),
+            (
+                "antigravity",
+                dir.path().join("agy"),
+                antigravity_line as Parse,
+            ),
+            ("deepseek-harness", dsh_dir, dsh_line as Parse),
+        ];
+
+        let (payload, _) = usage_with_sources(&state, &srcs, 7).unwrap();
+        let by_act = payload["by_activity"].as_array().unwrap();
+        assert_eq!(by_act.len(), 1);
+        assert_eq!(by_act[0]["activity"], "unclassified");
+        assert_eq!(by_act[0]["requests"], 4);
+
+        let index_text = std::fs::read_to_string(state.join("usage/index.json")).unwrap();
+        for sentinel in [secret_prompt, secret_reply, secret_tool, "SENTINEL_"] {
+            assert!(
+                !index_text.contains(sentinel),
+                "index.json must never store prompt, reply, or tool text ({sentinel})"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_activity_rules_override_without_rereading_and_malformed_config_falls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let dsh_dir = dir.path().join("dsh");
+        std::fs::create_dir_all(&dsh_dir).unwrap();
+
+        let ts_ms = time::OffsetDateTime::now_utc().unix_timestamp() * 1000;
+        // Session with cwd `D:\custom\sandbox-x` and branch `feat/my-task` -> default is `building`.
+        std::fs::write(
+            dsh_dir.join("s.jsonl"),
+            format!(
+                concat!(
+                    "{{\"type\":\"session/start\",\"time\":{ts_ms},\"data\":{{\"cwd\":\"D:\\\\custom\\\\alpha\",\"branch\":\"feat/my-task\",\"label\":\"team-qa\"}}}}\n",
+                    "{{\"type\":\"assistant/message\",\"time\":{ts_ms},\"data\":{{\"message\":{{\"source\":{{\"model\":\"deepseek-flash\"}}}},\"usage\":{{\"inputTokens\":500,\"outputTokens\":50,\"cacheReadTokens\":0,\"cacheWriteTokens\":0}}}}}}\n"
+                ),
+                ts_ms = ts_ms
+            ),
+        )
+        .unwrap();
+
+        let srcs = vec![("deepseek-harness", dsh_dir, dsh_line as Parse)];
+
+        // Cold run with default rules -> building (`feat/`).
+        let (first, wrote1) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(wrote1);
+        assert_eq!(first["by_activity"][0]["activity"], "building");
+
+        // Override `activity_rules` in `<state>/usage.json`: map label `team-qa` to `reviewing` and
+        // disable `building.branch` with `[]`. Must reclassify WITHOUT re-reading session files.
+        std::fs::write(
+            state.join("usage.json"),
+            r#"{"activity_rules":{"reviewing":{"label":["team-qa"]},"building":{"branch":[]}}}"#,
+        )
+        .unwrap();
+        let (second, wrote2) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(!wrote2, "config change must not rewrite index.json");
+        assert_eq!(second["read"]["new_bytes"], 0);
+        assert_eq!(second["by_activity"][0]["activity"], "reviewing");
+
+        // Now disable reviewing label override and building branch -> falls through to unclassified.
+        std::fs::write(
+            state.join("usage.json"),
+            r#"{"activity_rules":{"reviewing":{"label":[]},"building":{"branch":[],"cwd":[],"label":[]}}}"#,
+        )
+        .unwrap();
+        let (third, wrote3) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(!wrote3);
+        assert_eq!(third["read"]["new_bytes"], 0);
+        assert_eq!(third["by_activity"][0]["activity"], "unclassified");
+
+        // Malformed field types in `usage.json` fall back safely to defaults (`building`).
+        std::fs::write(
+            state.join("usage.json"),
+            r#"{"activity_rules":{"building":{"branch":[123,null],"cwd":"not-an-array"}}}"#,
+        )
+        .unwrap();
+        let (fourth, wrote4) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(!wrote4);
+        assert_eq!(fourth["by_activity"][0]["activity"], "building");
+
+        // Corrupted JSON in `usage.json` falls back safely to defaults without failing.
+        std::fs::write(state.join("usage.json"), "{not valid json").unwrap();
+        let (fifth, wrote5) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(!wrote5);
+        assert_eq!(fifth["by_activity"][0]["activity"], "building");
     }
 }
