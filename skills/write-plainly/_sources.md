@@ -1,6 +1,6 @@
 ---
-skill_hash: 70bc5c460be8d338
-reviewed: 2026-11-21
+skill_hash: 626a20ff58665908
+reviewed: 2026-12-01
 ---
 # write-plainly: sources
 
@@ -15,3 +15,4 @@ Maintainer file, not synced to agents.
 
 ## Distilled from
 An internal writing pass checklist, and a high-install public skill on writing docs for agents (MIT, credited in NOTICE). Kept: pointer = what + when, completion check per step, one home per fact, delete default behaviour, positive phrasing.
+Also distilled patterns from a public MIT AI-writing cleanup skill (pinned commit a32f24407364, vetted 2026-12-01, manual read clean, Snyk daily limit hit, SkillSpector unavailable, credited in NOTICE), resolving overlap with the legacy unslop checklist inside write-plainly rather than adding a second skill.

@@ -698,15 +698,15 @@
       "description": "Use for any prose a person or agent will read (docs, READMEs, PR and issue text, commit messages, release notes, UI copy, emails) and for agent-facing text (skills, AGENTS.md, CLAUDE.md, prompts). Cuts machine-written tells, filler and vague claims; keeps agent docs short and pointed. Runs prose-lint.",
       "path": "skills/write-plainly",
       "skill_md": "skills/write-plainly/SKILL.md",
-      "content_sha256": "70bc5c460be8d33874c58f99002d6d669e7cc66ba53b29c646f04940b9b9f699",
-      "skill_hash": "70bc5c460be8d338",
+      "content_sha256": "626a20ff5866590865e3d1d8b27b013a6e7d726f3f1420cdca803e5fc0ee7fbf",
+      "skill_hash": "626a20ff58665908",
       "proof_status": "sourced-baseline",
       "security_review": {
         "status": "passed",
-        "reviewed": "2026-11-21",
+        "reviewed": "2026-12-01",
         "source_hash_matches": true
       },
-      "skill_md_lines": 49,
+      "skill_md_lines": 58,
       "file_count": 3,
       "has_scripts": true,
       "scripts": [
