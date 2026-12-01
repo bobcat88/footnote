@@ -69,6 +69,7 @@ NON_ENTRYPOINT_SCRIPT_DIRS: frozenset[str] = frozenset(
 SKILL_THEMES: dict[str, str] = {
     "analyze-data": "ai-and-data",
     "apple-style-ui": "ui-design",
+    "chain-footnote-calls": "engineering",
     "automate-and-scrape": "ops-and-web",
     "build-ai-features": "ai-and-data",
     "choose-visual-direction": "ui-design",
