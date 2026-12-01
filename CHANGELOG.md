@@ -9,6 +9,7 @@ section is also its GitHub release notes.
 
 ### Added
 
+- Footnote Code now indexes COBOL: programs, sections and paragraphs, with `PERFORM` (including `THRU`), `GO TO` and `CALL 'literal'` edges, in fixed and free format. A line scanner reads it, so the binary grows by about 40 KB. On the graded projects, call-edge precision is 0.98 or more and recall 0.91 or more (#289).
 - Handoffs and session notes now expire on their own. `memory.handoff_ttl_hours` (48 by default, counted from the save time) and `memory.session_ttl_days` (14) are set once and used by the save path, `memory-clean` and the session-start pack. A memory health check retires what is past its lifetime when the daemon starts and once a day; `footnote memory health [--dry-run] [--handoff-ttl <hours>]` runs it now, and the Launcher's Memory screen shows the last check, a **Run now** button and both lifetimes (#312).
 
 ### Removed

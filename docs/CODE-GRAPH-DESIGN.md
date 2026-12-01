@@ -266,7 +266,7 @@ The 16 November decision (section 9, a precise pass for JavaScript, TypeScript, 
 upgrade layer rather than the floor.
 
 **Base layer built (17 November 2026).** `crates/code/src/ts.rs`: tree-sitter 0.27.1 with the official grammars for Rust,
-TypeScript/TSX, JavaScript, Python, Java and Go (C followed on 30 November 2026, below), using each grammar's own tags query for definitions and calls plus small import
+TypeScript/TSX, JavaScript, Python, Java and Go (C followed on 30 November 2026 and COBOL on 1 December 2026, below), using each grammar's own tags query for definitions and calls plus small import
 queries. It reads the files git does not ignore. A call links to a same-file definition, through the file's imports (project
 module, or an outside package counted for the map), through `Type::f`, or to a name defined once in the project. It never links a
 method on a value of unknown type, a name the caller binds itself, or a Rust macro. `code-index` uses it whenever the precise
@@ -770,3 +770,29 @@ Measured against `scip-clang` keys of the lab (strict precision / recall, lab re
 as references from the header were worth +0.07 recall on `lua` and +0.23 on `zlib`; reading functions inside an ERROR was worth
 +0.05 recall on `zlib` (nothing on `lua`) and cost 0.06 precision there, because the key's own parser cannot see those functions and gives their calls to
 the file. Tried and dropped: calls spelled in a `#define` body (+0 recall, -0.02 precision on `lua`).
+
+### COBOL (#289, 1 December 2026)
+
+No grammar: `crates/code/src/ts/cobol.rs` is a line scanner, so the language adds no binary weight (the release binary grew by 40,448
+bytes). The one tree-sitter COBOL grammar the language study tried costs about 13 MB and still leaves error nodes on real programs. It
+reads `.cbl`, `.cob`, `.cobol`, `.cpy` and `.copy` files, in either case.
+
+- **Format:** fixed (columns 1-6 and 73 on dropped; column 7 is the indicator: `*` and `/` comment, `D` debug line, `-` continuation of a
+  literal; names start in area A) and free (`>>SOURCE FORMAT IS FREE`, or taken from the layout when a file has no directive; a label
+  is then a one-word sentence). `*>` comments are dropped in both. `EXEC .. END-EXEC` blocks are skipped, never parsed.
+- **Definitions:** each `PROGRAM-ID`, and each section and paragraph of its procedure division, as flat spans (a label runs to the
+  next one, as a cross-reference listing gives them), so a call has the paragraph that holds it as its caller and a statement before
+  the first paragraph has the program. A copybook that opens with a paragraph name (procedure division text) is read the same way; a
+  data copybook has no definitions.
+- **Calls:** `PERFORM name`, `GO TO a b c [DEPENDING ON x]` and `CALL 'literal'`. A label is linked within its own program (names are
+  not case sensitive; a name defined twice there is not linked); a `CALL` literal links to the one program of that name in the
+  project, and a literal with no program in the sources is listed by `footnote code-unresolved`. Not linked: the end of
+  `PERFORM a THRU b` (the key records it as a reference, not a call), `CALL identifier`, `ALTER .. PROCEED TO`, and `COPY`, `EXEC CICS`
+  and data items (separate stories).
+
+Measured against the lab's GnuCOBOL cross-reference keys (strict precision / recall, lab receipt `CODE-COBOL-RECEIPT-2026-12-01`):
+`CardDemo` 0.98 / 0.94 and `CICS GenApp` 1.00 / 0.91 (the two projects the scanner was tuned on; two fixes came from them: the scope
+terminator list is exact, so a paragraph named `END-PROGRAM` is a definition, and a `GO TO` takes a further name only while every name
+before it is a label), `cobol-programming-course` 1.00 / 1.00 (held out, graded once, on the code before the second fix; not
+re-run; the key has 38 edges). Most of the misses and wrong edges are the key's: names cut at 28 to 31 characters, the first spelling of a name,
+the compiler label `L$0`, `CALL` sites listed for some calls only.

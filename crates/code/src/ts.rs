@@ -11,6 +11,7 @@ use streaming_iterator::StreamingIterator;
 use tree_sitter::{Language, Node, Parser, Query, QueryCursor, Tree};
 
 mod c;
+mod cobol;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Lang {
@@ -22,6 +23,7 @@ enum Lang {
     Java,
     Go,
     C,
+    Cobol,
 }
 
 fn lang_of(path: &str) -> Option<Lang> {
@@ -35,6 +37,10 @@ fn lang_of(path: &str) -> Option<Lang> {
         "go" => Lang::Go,
         // A `.h` file is C unless a C++ source sits in its folder (checked where the project's files are listed).
         "c" | "h" => Lang::C,
+        // Copybooks too: a procedure division copybook holds paragraphs. COBOL files are often upper case (`PROG.CBL`).
+        "cbl" | "cob" | "cobol" | "cpy" | "copy" | "CBL" | "COB" | "COBOL" | "CPY" | "COPY" => {
+            Lang::Cobol
+        }
         _ => return None,
     })
 }
@@ -49,11 +55,13 @@ pub(crate) fn lang_name(path: &str) -> Option<&'static str> {
         Lang::Java => "java",
         Lang::Go => "go",
         Lang::C => "c",
+        Lang::Cobol => "cobol",
     })
 }
 
-fn grammar(l: Lang) -> (Language, &'static str, &'static str) {
-    match l {
+/// A language's tree-sitter grammar, its tags query and its import query; `None` for COBOL, which is read by a line scanner.
+fn grammar(l: Lang) -> Option<(Language, &'static str, &'static str)> {
+    Some(match l {
         Lang::Rust => (
             tree_sitter_rust::LANGUAGE.into(),
             tree_sitter_rust::TAGS_QUERY,
@@ -90,7 +98,8 @@ fn grammar(l: Lang) -> (Language, &'static str, &'static str) {
             "(import_spec) @imp",
         ),
         Lang::C => (tree_sitter_c::LANGUAGE.into(), c::TYPES, c::INCLUDES),
-    }
+        Lang::Cobol => return None,
+    })
 }
 
 const JS_IMPORTS: &str = "(import_statement) @imp";
@@ -1478,6 +1487,8 @@ fn parse(
     }
     // C: the files each file includes, directly and through its headers.
     let c_seen = c::visible(&files, &imports);
+    // COBOL: the programs and labels of the project, by upper-case name.
+    let cobol_ix = cobol::index(&defs, |f| files[f].1 == Lang::Cobol);
     for c in &calls {
         // `new X(..)` reaches a class `X` and nothing else, through the same import and same-file rules as a call.
         let cands: Vec<usize> = by_name
@@ -1511,7 +1522,11 @@ fn parse(
         // A name the calling item binds itself (a closure in a `let`, a parameter) is not a project function.
         let is_c = files[c.file].1 == Lang::C;
         // (C reads its locals from the tree, when the call is extracted.)
-        if bare && !is_c && binds_locally(&texts[c.file], &starts[c.file], &defs, &mine[c.file], c)
+        let is_cobol = files[c.file].1 == Lang::Cobol;
+        if bare
+            && !is_c
+            && !is_cobol
+            && binds_locally(&texts[c.file], &starts[c.file], &defs, &mine[c.file], c)
         {
             continue;
         }
@@ -1556,6 +1571,8 @@ fn parse(
             .flatten();
         let target: Option<(usize, &str)> = if is_c {
             c::target(c, cands, &defs, &files, &c_seen[c.file])
+        } else if files[c.file].1 == Lang::Cobol {
+            cobol::target(c, &cobol_ix)
         } else if let Some(d) = typed {
             Some((
                 d,
@@ -1757,7 +1774,7 @@ type Compiled = HashMap<Lang, (Language, Query, Query, Option<Query>)>;
 
 /// The queries of one language (see `Compiled`).
 fn compile(l: Lang) -> Option<(Language, Query, Query, Option<Query>)> {
-    let (lang, tags, imp) = grammar(l);
+    let (lang, tags, imp) = grammar(l)?;
     // The grammar's tags query plus calls it leaves out: Rust path calls (`a::f()`), measured as the biggest gap.
     // TypeScript's own query holds only TS-only items; functions, classes and calls come from the JavaScript one (#216).
     let tags = match l {
@@ -1851,11 +1868,16 @@ fn extract_files(
         loop {
             let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let Some(&k) = order.get(at) else { break };
-            let (_, l, src) = &files[work[k]];
-            done.push((
-                k,
-                extract(l, src, &mut w, &compiled, rust_fields, closure_macros),
-            ));
+            let (path, l, src) = &files[work[k]];
+            let facts = if *l == Lang::Cobol {
+                // A line scanner, no grammar.
+                let mut f = FileFacts::default();
+                cobol::extract(src, path.rsplit('.').next().unwrap_or(""), &mut f);
+                f
+            } else {
+                extract(l, src, &mut w, &compiled, rust_fields, closure_macros)
+            };
+            done.push((k, facts));
         }
         done
     };
@@ -5029,6 +5051,7 @@ fn bindings(l: Lang, text: &str) -> Vec<(String, String)> {
             };
             vec![(bound, module)]
         }
+        Lang::Cobol => vec![],
         // `#include "a/b.h"`: bound by its path as written, so a lookup by function name never meets it.
         Lang::C => {
             let path = c::include_path(text);
@@ -5104,7 +5127,8 @@ pub fn import_counts(root: &Path) -> Vec<((&'static str, String), usize)> {
     let mut files: Vec<(String, Lang, Vec<u8>)> = Vec::new();
     let mut js_stems: HashSet<String> = HashSet::new();
     for rel in &all {
-        let Some(l) = lang_of(rel).filter(|l| !matches!(l, Lang::Java | Lang::C)) else {
+        let Some(l) = lang_of(rel).filter(|l| !matches!(l, Lang::Java | Lang::C | Lang::Cobol))
+        else {
             continue;
         };
         if files.len() < MAX_FILES
@@ -5167,7 +5191,9 @@ pub fn import_counts(root: &Path) -> Vec<((&'static str, String), usize)> {
     let mut found: std::collections::BTreeMap<(&'static str, String), usize> = Default::default();
     let mut parser = Parser::new();
     for (rel, l, src) in &files {
-        let (lang, _, imp) = grammar(*l);
+        let Some((lang, _, imp)) = grammar(*l) else {
+            continue;
+        };
         let Ok(q) = Query::new(&lang, imp) else {
             continue;
         };
@@ -7925,5 +7951,58 @@ int run(struct ops *o, char *b) {
         let paths: Vec<&str> = syms.iter().map(|s| s.0.as_str()).collect();
         assert!(paths.contains(&"lib/api.h"), "{paths:?}");
         assert!(!paths.contains(&"cxx/api.h"), "{paths:?}");
+    }
+
+    #[test]
+    fn cobol_calls_link_to_labels_of_their_program_and_to_programs() {
+        let (syms, rules) = c_project(&[
+            (
+                "app/main.cbl",
+                "       IDENTIFICATION DIVISION.
+       PROGRAM-ID. MAIN.
+       PROCEDURE DIVISION.
+       Start-It.
+           PERFORM WORK THRU WORK-EXIT
+           PERFORM work
+           CALL 'SUB' USING X
+           CALL 'ELSEWHERE'
+           CALL WS-DYN
+           GO TO FINISH.
+       WORK.
+           PERFORM FINISH.
+       WORK-EXIT.
+           EXIT.
+       FINISH.
+           GOBACK.
+",
+            ),
+            (
+                "app/SUB.CBL",
+                "       PROGRAM-ID. SUB.
+       PROCEDURE DIVISION.
+       FINISH.
+           EXIT PROGRAM.
+",
+            ),
+            (
+                "app/cpy/DATA.cpy",
+                "       01  WS-REC.
+           05 A PIC X.
+",
+            ),
+        ]);
+        let m = syms.iter().find(|s| s.0 == "app/main.cbl").unwrap();
+        assert_eq!(m.1, ["MAIN", "Start-It", "WORK", "WORK-EXIT", "FINISH"]);
+        assert_eq!(
+            rules,
+            [
+                "app/main.cbl	10	FINISH	app/main.cbl	label",
+                "app/main.cbl	12	FINISH	app/main.cbl	label",
+                "app/main.cbl	5	WORK	app/main.cbl	label",
+                "app/main.cbl	6	work	app/main.cbl	label",
+                "app/main.cbl	7	SUB	app/SUB.CBL	program",
+            ],
+            "{rules:?}"
+        ); // `FINISH` of `SUB` is another program's label; 'ELSEWHERE' is outside the project; `WS-DYN` is dynamic
     }
 }
