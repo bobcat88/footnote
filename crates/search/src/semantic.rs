@@ -49,7 +49,14 @@ fn check_identity(expected: &str, encoded: &Encoded) -> Result<()> {
     }
     Ok(())
 }
+#[cfg(test)]
+thread_local! {
+    /// Model identities this thread read from disk, so a test can show a request reads each model once (#217).
+    static IDENTITY_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 pub fn identity(model: &Path) -> Result<(String, String)> {
+    #[cfg(test)]
+    IDENTITY_READS.with(|n| n.set(n.get() + 1));
     footnote_core::no_links(model)?;
     let manifest = String::from_utf8(footnote_core::bounded_read(&model.join("manifest.json"))?)?;
     let runtime = serde_json::from_str::<Value>(&manifest)?["runtime"]
@@ -2465,21 +2472,55 @@ fn fuse(cands: &[Cand], pool: usize, alpha: f64) -> Vec<(usize, f64)> {
     out
 }
 
+/// A model directory with its identity and manifest, as `identity` reads them: `(directory, identity, manifest)`.
+/// A request that searches several databases resolves its models once and passes them to each one (`embedded_among`,
+/// `search_resolved`), instead of reading every model's manifest twice per database (#217).
+pub type ResolvedModel = (PathBuf, String, String);
+
+/// Read `model`'s identity now, refusing links as `identity` does.
+pub fn resolve(model: &Path) -> Result<ResolvedModel> {
+    let (identity, manifest) = identity(model)?;
+    Ok((model.to_path_buf(), identity, manifest))
+}
+
+/// Whether this database holds vectors from the model with this identity.
+fn holds_vectors(c: &Connection, identity: &str) -> bool {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM embeddings WHERE model=?1)",
+        [identity],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(false) // a database without the embeddings table has no vectors
+}
+
 /// The model directories among `dirs` whose vectors this database holds (same manifest identity), at most three, in the given
 /// order: what hybrid search uses when the caller names no model.
 pub fn embedded_with(c: &Connection, dirs: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
-    let has = |id: &str| {
-        c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM embeddings WHERE model=?1)",
-            [id],
-            |r| r.get::<_, bool>(0),
-        )
-        .unwrap_or(false) // a database without the embeddings table has no vectors
-    };
     dirs.into_iter()
-        .filter(|d| identity(d).is_ok_and(|(id, _)| has(&id)))
+        .filter(|d| identity(d).is_ok_and(|(id, _)| holds_vectors(c, &id)))
         .take(MAX_MODELS)
         .collect()
+}
+
+/// `embedded_with` for models already resolved: the same models in the same order, without reading any file.
+#[must_use]
+pub fn embedded_among(c: &Connection, models: &[ResolvedModel]) -> Vec<ResolvedModel> {
+    models
+        .iter()
+        .filter(|(_, id, _)| holds_vectors(c, id))
+        .take(MAX_MODELS)
+        .cloned()
+        .collect()
+}
+
+fn check_request(q: &str, limit: usize, models: usize) -> Result<()> {
+    if q.len() > 512 || q.trim().is_empty() || !(1..=20).contains(&limit) {
+        bail!("query must be 1..512 bytes and limit 1..20");
+    }
+    if models == 0 || models > MAX_MODELS {
+        bail!("give 1 to {MAX_MODELS} embedding models");
+    }
+    Ok(())
 }
 
 pub fn search(
@@ -2489,27 +2530,36 @@ pub fn search(
     f: &crate::records::Filters,
     models: &[PathBuf],
 ) -> Result<Value> {
-    if q.len() > 512 || q.trim().is_empty() || !(1..=20).contains(&limit) {
-        bail!("query must be 1..512 bytes and limit 1..20");
-    }
-    if models.is_empty() || models.len() > MAX_MODELS {
-        bail!("give 1 to {MAX_MODELS} embedding models");
-    }
+    check_request(q, limit, models.len())?;
+    let models = models
+        .iter()
+        .map(|m| resolve(m))
+        .collect::<Result<Vec<_>>>()?;
+    search_resolved(c, q, limit, f, &models)
+}
+
+/// `search` with models resolved by the caller (`resolve`), so a request over many databases reads each model's files once.
+/// The encoder still checks that the model it runs has the resolved identity, so a model replaced since fails the search.
+pub fn search_resolved(
+    c: &Connection,
+    q: &str,
+    limit: usize,
+    f: &crate::records::Filters,
+    recipes: &[ResolvedModel],
+) -> Result<Value> {
+    check_request(q, limit, recipes.len())?;
     let helper = helper_hash()?;
-    let mut recipes = Vec::new();
-    for m in models {
-        let (identity, manifest) = identity(m)?;
+    for (_, identity, _) in recipes {
         let stored: String = c
             .query_row(
                 "SELECT helper_sha256 FROM embedding_models WHERE identity=?1",
-                [&identity],
+                [identity],
                 |r| r.get(0),
             )
             .context("model not indexed; run rebuild-embeddings explicitly")?;
         if stored != helper {
             bail!("embedding recipe changed; run rebuild-embeddings");
         }
-        recipes.push((m.clone(), identity, manifest));
     }
     let structured = f.technology.is_some()
         || f.project.is_some()
@@ -2538,7 +2588,7 @@ pub fn search(
         lex.insert((1, *id), *s);
     }
     // 2. query vectors, one per model (resident helpers; multiple cache misses encode in parallel)
-    let qvecs = query_vectors(&recipes, q)?;
+    let qvecs = query_vectors(recipes, q)?;
     // 3. dense scores from the stored int8 vectors. Up to SCAN_LIMIT entries every vector is scored (exact, finds paraphrases and
     //    other-language matches that share no word with the query); beyond that only the lexical shortlist is re-scored.
     let stored: i64 = c.query_row(
@@ -2571,7 +2621,7 @@ pub fn search(
                 let dense = Dense::scan(&mats, &qvecs, Some(&v), |kind, id| keep(kind, id));
                 (dense, Some(v))
             } else {
-                (Dense::shortlist(c, &recipes, &qvecs, &lex)?, None)
+                (Dense::shortlist(c, recipes, &qvecs, &lex)?, None)
             })
         })()
     )?;
@@ -4267,6 +4317,95 @@ mod resident_tests {
             &crate::records::Filters::default(),
             &[model.to_path_buf()],
         )
+    }
+
+    /// #217: a request over many databases that resolves its model once reads the model's manifest once, where picking and
+    /// searching each database by model path read it twice per database; every database answers the same.
+    #[test]
+    fn a_model_resolved_once_is_read_once_for_every_database_with_the_same_answers() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let dbs: Vec<Connection> = (0..3)
+            .map(|i| {
+                let dir = t.path().join(format!("c{i}"));
+                std::fs::create_dir(&dir).unwrap();
+                corpus(&dir, 4 + i).0
+            })
+            .collect();
+        // Every corpus folder holds the same manifest, so one model folder has the identity of all three.
+        let model = t.path().join("c0").join("model");
+        let reads = || IDENTITY_READS.with(std::cell::Cell::get);
+        let filters = crate::records::Filters::default();
+
+        let start = reads();
+        let by_path: Vec<Value> = dbs
+            .iter()
+            .map(|c| {
+                let models = embedded_with(c, [model.clone()]);
+                search(c, "alpha", 20, &filters, &models).unwrap()
+            })
+            .collect();
+        assert_eq!(reads() - start, 2 * 3, "by path: twice per database");
+
+        let start = reads();
+        let resolved = [resolve(&model).unwrap()];
+        let once: Vec<Value> = dbs
+            .iter()
+            .map(|c| {
+                let models = embedded_among(c, &resolved);
+                search_resolved(c, "alpha", 20, &filters, &models).unwrap()
+            })
+            .collect();
+        assert_eq!(reads() - start, 1, "resolved: once for the whole request");
+
+        for (a, b) in by_path.iter().zip(&once) {
+            assert_eq!(a["results"], b["results"]);
+            assert_eq!(a["strategy"], b["strategy"]);
+        }
+        assert_eq!(ids(&once[2]).len(), 6, "{}", once[2]);
+    }
+
+    /// `embedded_among` picks what `embedded_with` picks (a folder that cannot be read is left out by both), from identities
+    /// already read: removing the model's files afterwards changes `embedded_with`'s answer, not its own.
+    #[test]
+    fn embedded_among_picks_what_embedded_with_picks_without_reading_files() {
+        let t = tempfile::tempdir().unwrap();
+        let folder = |name: &str| {
+            let d = t.path().join(name);
+            std::fs::create_dir(&d).unwrap();
+            std::fs::write(
+                d.join("manifest.json"),
+                format!(r#"{{"runtime":"onnx","name":"{name}"}}"#),
+            )
+            .unwrap();
+            d
+        };
+        let (a, b) = (folder("a"), folder("b"));
+        let dirs = vec![a, t.path().join("gone"), b.clone()];
+        let c = crate::store::open(&t.path().join("x.db"), true).unwrap();
+        let (id_b, manifest_b) = identity(&b).unwrap();
+        c.execute(
+            "INSERT INTO embedding_models VALUES(?1,?2,'h',384)",
+            params![id_b, manifest_b],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO embeddings VALUES(?1,'chunk',1,'sig',X'00')",
+            [&id_b],
+        )
+        .unwrap();
+        let resolved: Vec<ResolvedModel> = dirs.iter().filter_map(|d| resolve(d).ok()).collect();
+        assert_eq!(resolved.len(), 2, "the missing folder is left out");
+        let among: Vec<PathBuf> = embedded_among(&c, &resolved)
+            .into_iter()
+            .map(|m| m.0)
+            .collect();
+        assert_eq!(among, embedded_with(&c, dirs.clone()));
+        assert_eq!(among, std::slice::from_ref(&b));
+
+        std::fs::remove_dir_all(&b).unwrap();
+        assert!(embedded_with(&c, dirs).is_empty());
+        assert_eq!(embedded_among(&c, &resolved)[0].0, b);
     }
 
     #[test]
