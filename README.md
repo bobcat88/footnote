@@ -149,7 +149,7 @@ The **Windows Desktop Launcher** (`footnote-launcher.exe`, launcher process tray
 
 ## Measured proof
 
-All numbers come from the verified scorecard in [`BENCHMARKS.md`](BENCHMARKS.md) on the shipped binary, through a resident MCP session, with both local embedding models (`bekko-a8m` multilingual + `gte-small` English, int8 quantized):
+Every result below comes from the verified scorecard in [`BENCHMARKS.md`](BENCHMARKS.md). It was measured on the shipped binary, through a resident MCP session, with both local embedding models (`bekko-a8m` multilingual + `gte-small` English, int8 quantized). Each ID names the row that holds the full table and its caveats.
 
 ### Retrieval quality (nDCG@10)
 
@@ -159,23 +159,31 @@ All numbers come from the verified scorecard in [`BENCHMARKS.md`](BENCHMARKS.md)
 | NFCorpus (323 queries) | EN | 0.325 | **0.368** |
 | Alloprof (2,316 queries) | FR | - | **0.473** |
 | Syntec (100 queries) | FR | - | **0.795** |
-| Mixed EN + FR (3,039 queries, 11,462 docs) | EN + FR | - | **0.489** |
+| Mixed EN + FR (3,039 queries) | EN + FR | - | **0.489** |
 
-- Blending two small models beat single-model hybrid by **+0.012 to +0.019 nDCG@10** on held-out sets (95% bootstrap CIs exclude zero). Rejected experiments are recorded in [`bench/DECISION.md`](bench/DECISION.md).
-- **French elision lexical analysis (`LIB-45`, 25 Nov 2026):** Stripping 13 French elision prefixes before English stemming (`footnote_subword_v2`) raised `Alloprof FR` lexical nDCG@10 **0.3261 → 0.3442** (`+0.0181`) and hybrid **0.4741 → 0.4824** (`+0.0083`), and `mix-fr-en` lexical **0.3454 → 0.3578** (`+0.0124`) / hybrid **0.4851 → 0.4890** (`+0.0039`), while shrinking Tantivy disk size and keeping English, code identifiers, and memory hooks bit-exact.
-- **Bilingual & associative Memory recall (`M1`, `MEM-25`, `MEM-31`):** LongMemEval-S reaches **0.978** `any@5` / **0.910** `all@5` / **0.941** `nDCG@10` (`25 Nov 2026`); 1-hop associative recall (`MEM-25`) raises multi-decision `all@4` **0.000 → 1.000** (`+1.58 ms`); on our frozen 150-query FR & FR/EN set (`MEM-31`), hybrid hits **0.9250** `any@5` / **0.8433** `nDCG@10` (`13.68 ms` p50, **0/150** scope or superseded leaks).
-- In a single-machine head-to-head (Nov 2026) against mem0, Cognee (chunk index), and ICM, Footnote led nDCG@10 on all 5 sets (better in 24/26 paired comparisons; 2 ties with mem0 on SciFact/NFCorpus, with 12/12 French comparisons re-verified on 25 Nov 2026). Index builds are 1.7x to 7x slower ([full caveats & tables](BENCHMARKS.md)).
-- **Docs search (`DOC-22`, 26 Nov 2026):** Adding URL path-slug Tantivy indexing raised 60-query blind sealed `nDCG@5` (`uv`, `typer`, `ratatui`; shipped CPU `bekko-a8m + gte-small`, warm `serve --mcp` `14.1 ms` p50) to **`0.8926`** (`1.0000` `Hit@3`), beating pre-change Footnote (`0.8632`, `+0.0294*`; lexical `+0.0930*` at `4.76 ms` p50), **Grounded Docs `3.4.1`** with `embeddinggemma-300M` on GPU (`0.8151` as-returned / `0.8298` page-grouped; `+0.0775*` / `+0.0628*`; `13.2 s` vs `475.1 s` crawl), and **Context7** (`/api/v2/context`: `0.7348` / `0.7479`; `+0.1579*` / `+0.1447*`). Covers 3 EN `< 200`-page sites comparing warm CPU MCP vs per-CLI `npx` / HTTPS RTT ([caveats & tables](BENCHMARKS.md), [ADR 0009](docs/adr/0009-docs-search-url-slugs-and-sealed-final.md)).
+- Blending two small models beats a single-model hybrid by 0.012 to 0.019 nDCG@10 ([embedding model comparison](BENCHMARKS.md#embedding-model-comparison)). Rejected experiments are in [`bench/DECISION.md`](bench/DECISION.md).
+- Stripping French elisions before stemming lifts Alloprof hybrid nDCG@10 from 0.4741 to 0.4824 ([`LIB-45`](BENCHMARKS.md)).
+- Memory recall on LongMemEval-S reaches 0.978 any@5 ([`M1`](BENCHMARKS.md)).
+- Associative recall lifts multi-decision all@4 from 0.000 to 1.000 ([`MEM-25`](BENCHMARKS.md)).
+- On a frozen French and French/English set, memory recall hits 0.9250 any@5 with no scope or superseded leaks ([`MEM-31`](BENCHMARKS.md)).
+- Against three other local memory tools on one machine, Footnote led nDCG@10 on all 5 sets, but its index builds are slower ([`L2`, `L5`](BENCHMARKS.md)).
+- On 60 blind docs-search queries, Footnote scores 0.8926 nDCG@5 and beats two other docs-search tools ([`DOC-22`](BENCHMARKS.md), [ADR 0009](docs/adr/0009-docs-search-url-slugs-and-sealed-final.md)).
 
 ### Speed & token compaction
 
-- **Hybrid MCP search & pooled corpora (`L3`, `INF-21`, `INF-26`, `INF-30`):** **20 ms** p50 at 5k chunks, **45 ms** at 40k chunks (exact int8 scan), and **52 ms** p50 / **79 ms** p95 at 100k chunks (BM25 shortlist of 1,000; 40k/100k rows use random vectors for speed only). Runtime-dispatched AVX2 `dot_i8` speeds `Dense::scan` by **2.78x–3.33x** (`2.10 ms` at 50k × 384d), multi-threaded scan reaches **2.23x–2.61x** at 250k vectors, and pooled multi-corpus `footnote_recall(all: true)` across 24 corpora drops from **363 ms → 100 ms** (`71 KB → 4.2 KB`).
-- **Native Office & digital PDF extraction (`LIB-44`, `LIB-46`):** Pure-Rust Office extraction handles `.docx`, `.pptx`, `.xlsx`, `.xls`, and `.ods` in **0.02 ms** p50 (`1.0000` recall vs ~74 ms Python); dynamic `pdfium-render` extracts digital PDFs in **0.529–0.707 ms** p50 (**212x–282x** faster than Python subprocesses, `0` Python spawns, automatic `rapidocr-onnxruntime` fallback on scans/diagrams).
-- **Global embedding cache & optional Vulkan GPU (`INF-32`, Launcher):** Content-addressed SQLite cache (`embed-cache.db`) cuts re-embeds by **44.2%** on typical Sphinx doc upgrades and up to **100%** across matching worktrees (`0` encoder sessions on cache hits); opt-in Vulkan GPU bulk embedding runs **5.95x** faster on an AMD Radeon RX 6800.
-- **Sub-20 ms Windows hooks & unified hook + MCP budget (`INF-22`, `HOOK-BUDGET`):** Pure-Rust `.git` reader and pipelined daemon handshakes cut warm Windows hooks to **16.4–19.3 ms** p50 with **0 `git.exe` spawns**. The unified `TurnAllocator` + shared shown-log cuts `SessionStart` injection by **57.1%** (`6,267 B → 2,688 B` in deterministic replay) with **0** hook↔MCP repeat deliveries.
-- **Graph-first reads, skill routing & Launcher tray RAM (`LEAN-C1`, `LEAN-18`, `INF-29`):** Graph-first code reads (`footnote_code(op="read")`) cut pre-edit read/search tokens by **93.5%** and turns before first edit by **63.0%** across the 8-task `LEAN-C1` suite; semantic skill suggestions reach **94.4%** accuracy (`0.0%` false triggers on plain prompts); Launcher tray idle RAM dropped **96.3%** (**306.2 MB → 11.4 MB** for the launcher process `footnote-launcher.exe` only, **0** WebView2 processes, **265 ms** reopen; the engine processes `footnote.exe` are not included and are measured in INF-35: about 280 MB once the embedding models are loaded, held once by the shared daemon).
-- **Lexical engine (Tantivy vs. SQLite FTS5) & crawler (`L4`, `L6`):** **0.38 ms** vs. 43 ms at 100k synthetic docs; **3.0 ms** vs. 423 ms at 1M docs. `html-to-markdown-rs` hits **0.9481** hybrid nDCG@5 (40/40 Hit@3) on 40 sealed Flask + Hono docs queries, 35.5% faster than our prior readability pipeline.
-- **Shell compaction (`footnote run`, `T8`):** **100.0% failure-marker recall (99 of 99)** across 6 shipped command families (`22.5%` to `88.8%` bytes saved), keeping every failure span, exit code, and reversible raw handle (`footnote output <id>`), never emitting more bytes than raw output, and refusing outputs with detected credentials. `footnote output <id> --search <text>` extracts matching error blocks (`panic`, `---- test stdout ----`, compiler diagnostics, Python tracebacks). Opt-in Lean B write-less rules (`LEAN-B`) stay off by default pending multi-turn/multi-model trials.
+- Median hybrid search time is 20 ms at 5k chunks and 52 ms at 100k chunks ([`L3`](BENCHMARKS.md)).
+- Vector scans run 2.78x to 3.33x faster with AVX2, and multi-threading adds up to 2.61x ([`INF-26`, `INF-30`](BENCHMARKS.md)).
+- Searching 24 corpora at once drops from 363 ms to 100 ms ([`INF-21`](BENCHMARKS.md)).
+- Office files are extracted in 0.02 ms and digital PDFs in under 0.71 ms, with no Python ([`LIB-44`, `LIB-46`](BENCHMARKS.md)).
+- A shared embedding cache cuts re-embedding by 44.2% on a typical docs upgrade ([`INF-32`](BENCHMARKS.md)). The optional Vulkan GPU path embeds 5.95x faster.
+- Windows hooks run in 16.4 to 19.3 ms and launch no `git.exe` ([`INF-22`](BENCHMARKS.md)).
+- Session-start injection shrinks by 57.1% with no repeat deliveries ([`HOOK-BUDGET`](BENCHMARKS.md)).
+- Graph-first code reads cut pre-edit tokens by 93.5% ([`LEAN-C1`](BENCHMARKS.md)).
+- Skill suggestions reach 94.4% accuracy with no false triggers on plain prompts ([`LEAN-18`](BENCHMARKS.md)).
+- The launcher tray process idles at 11.4 MB, down 96.3% from 306.2 MB ([`INF-29`](BENCHMARKS.md)). This is the launcher process only: the engine measures about 280 MB once the embedding models are loaded, held once by the shared daemon ([`INF-35`](BENCHMARKS.md)).
+- The lexical engine answers in 3.0 ms where SQLite FTS5 needs 423 ms, at 1M documents ([`L4`](BENCHMARKS.md)).
+- The docs crawler turns pages into Markdown 35.5% faster than the pipeline it replaced ([`L6`](BENCHMARKS.md)).
+- `footnote run` keeps 100.0% of failure markers (99 of 99) while saving 22.5% to 88.8% of bytes ([`T8`](BENCHMARKS.md)). Opt-in Lean B write-less rules (`LEAN-B`) stay off by default.
 
 ---
 
