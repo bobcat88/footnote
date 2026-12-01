@@ -3,7 +3,7 @@
     python scripts/check_wiki.py               the structure rules (scripts/check.sh, every push)
     python scripts/check_wiki.py --release     plus: no draft page and no stub (the release pipeline's plan job)
     python scripts/check_wiki.py build --ref vX.Y.Z --base-url URL --out DIR
-                                               the pages as the wiki shows them (the wiki:publish job)
+                                               the pages as the wiki shows them (scripts/publish_wiki.sh, the wiki:verify job)
 
 docs/wiki/ is the source of truth; the GitLab wiki is a copy, overwritten at each release, so it always matches the latest
 release. A page is `docs/wiki/<Slug>.md`; `home.md` is the wiki's home and `_sidebar.md` its navigation. README.md is

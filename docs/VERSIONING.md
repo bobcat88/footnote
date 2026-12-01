@@ -63,9 +63,17 @@ python scripts/next-version.py --check      # every manifest carries the same ve
 Then update CHANGELOG.md (`python scripts/changelog.py <git-cliff>`; `git cliff --bumped-version` gives the same answer as
 the script, see `[bump]` in `cliff.toml`), merge, and push the tag.
 
-The tag's pipeline refuses to start the builds unless the user wiki is complete (`python scripts/check_wiki.py --release`),
-then publishes `docs/wiki/` to the project wiki before it creates the release. That step needs `WIKI_TOKEN`, scoped to the
-`wiki` environment (see the header of `.gitlab-ci.yml`).
+The tag's pipeline refuses to start the builds unless the user wiki is complete (`python scripts/check_wiki.py --release`).
+Its `wiki:verify` job then checks that the project wiki equals the build of `docs/wiki/` at the tag, and the release waits for
+it. CI holds no token for the wiki: the maintainer publishes it, with their own SSH key, before pushing the tag:
+
+```bash
+bash scripts/publish_wiki.sh vX.Y.Z --dry-run   # the diff against the wiki; changes nothing
+bash scripts/publish_wiki.sh vX.Y.Z             # commits and pushes it (never forced)
+```
+
+Run it on the release commit, before its tag is pushed (it builds from that checkout's `docs/wiki/`). The first publication to an empty wiki may need its `home` page created once in the web
+UI. If `wiki:verify` fails with "differs from the build", publish the wiki, then retry that job.
 
 ### The GitHub mirror's releases
 

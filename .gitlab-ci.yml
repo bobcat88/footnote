@@ -3,9 +3,9 @@
 #
 # Pipelines run for:
 # - a protected release tag vX.Y.Z: plan, build (Linux, Windows), the Windows installer and its Vulkan module, dist's global
-#   artifacts (installers, checksums), then the user wiki (docs/wiki/, before the release), publish (generic package +
-#   GitLab release), the install smoke test and the Docker image (registry.gitlab.com/johanproust/footnote). Protect the pattern `v*` in Settings > Repository > Protected tags:
-#   an unprotected tag starts no pipeline at all.
+#   artifacts (installers, checksums), then the user wiki check (wiki:verify, before the release), publish (generic package +
+#   GitLab release), the install smoke test and the Docker image (registry.gitlab.com/johanproust/footnote). Protect the
+#   pattern `v*` in Settings > Repository > Protected tags: an unprotected tag starts no pipeline at all.
 # - merge requests: the commit rule; the installer build and the Docker smoke suite as manual jobs when their files change.
 # - "Run pipeline" by hand (web): the install smoke test against the latest release; installer and Docker as manual jobs.
 # - schedules (CI/CD > Schedules, weekly): the dependency report that replaces Dependabot, and the Linux install smoke test.
@@ -19,11 +19,11 @@
 # Hardening: every downloaded tool is pinned by version and SHA-256, every image by version and digest. GitLab variables reach
 # the shell as environment variables (never pasted into the script text), and the only values from a person (tag, MR title)
 # are quoted; the workflow rules only admit tags matching vX.Y.Z. Jobs use CI_JOB_TOKEN and CI_REGISTRY_PASSWORD, scoped to
-# this project and this job. Two long-lived tokens, because the job token cannot push to the wiki or to GitHub: WIKI_TOKEN, a
-# project access token (role Developer, scope write_repository only, expiry at most a year), as a masked and protected
-# CI/CD variable with the environment scope `wiki`, so only the wiki:publish job of a protected release tag sees it, not
-# the jobs that run third-party build code; and GITHUB_RELEASE_TOKEN, scoped the same way to the `github` environment of
-# the github:release job (#359). Keep the CI/CD job token allowlist empty.
+# this project and this job. CI holds no token for the wiki: the maintainer publishes it with their own SSH key
+# (scripts/publish_wiki.sh, #354), and wiki:verify reads it anonymously. One long-lived token remains, because the job token
+# cannot push to GitHub: GITHUB_RELEASE_TOKEN, a fine-grained GitHub token for bobcat88/footnote only, as a masked and
+# protected CI/CD variable with the environment scope `github`, so only the github:release job of a protected release tag
+# sees it, not the jobs that run third-party build code (#359). Keep the CI/CD job token allowlist empty.
 #
 # Runners: GitLab.com hosted. Linux: saas-linux-small-amd64 (cost factor 1). Windows: saas-windows-medium-amd64 (Windows
 # Server 2022, Windows PowerShell 5.1, VS Build Tools, CMake; no Rust, LLVM or a recent Node, so the jobs install them, pinned).
@@ -199,7 +199,7 @@ plan:
     - tar -xJf /tmp/dist.tar.xz -C /tmp && install -m 0755 /tmp/cargo-dist-x86_64-unknown-linux-gnu/dist /usr/local/bin/dist
     - git config --global --add safe.directory "$CI_PROJECT_DIR"
     - python3 scripts/next-version.py --check
-    # No release without its wiki: every page written (scripts/check_wiki.py --release); wiki:publish then needs WIKI_TOKEN.
+    # No release without its wiki pages: every page written (scripts/check_wiki.py --release). wiki:verify then checks the wiki.
     - python3 scripts/check_wiki.py --release
     - python3 scripts/dist_gitlab_hosting.py "$CI_COMMIT_TAG"
     - dist plan --tag="$CI_COMMIT_TAG" --output-format=json > plan-dist-manifest.json
@@ -444,24 +444,20 @@ build:global:
       - target/distrib/
       - dist-manifest.json
 
-# --- Release: the user wiki, before the release ------------------------------------------------------------------------------
+# --- Release: the user wiki, verified before the release ----------------------------------------------------------------------
 
-# docs/wiki/ at the tag replaces the project wiki (pages and web uploads), so the wiki matches the release last tagged; a
-# backport tag after a newer release would publish older pages. publish waits for this job, so no release exists without
-# its wiki. The token reaches git through a credential helper that reads the variable when git runs: never in a URL or a
-# file. A wiki with no page yet: create `home` once in the web UI if the first push is refused.
-wiki:publish:
+# The maintainer publishes the wiki with their own SSH key (scripts/publish_wiki.sh vX.Y.Z), so CI holds no token for it
+# (#354). This job reads the wiki anonymously and fails unless it equals the build of the tag (scripts/wiki_verify.py):
+# a wiki that differs, or one never published, stops the release before publish creates it. publish waits for this job.
+wiki:verify:
   stage: publish
   image: $ALPINE_IMAGE
   tags: [$LINUX_RUNNER]
-  environment:
-    name: wiki
   needs:
     - job: build:global
       artifacts: false
     - job: installer:windows
       artifacts: false
-  resource_group: wiki
   timeout: 10m
   rules:
     - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ && $CI_COMMIT_REF_PROTECTED == "true"
@@ -469,25 +465,10 @@ wiki:publish:
     - apk add --no-cache git python3 > /dev/null
     - |
       set -euo pipefail
-      test -n "${WIKI_TOKEN:-}" || { echo "WIKI_TOKEN is not set for the wiki environment (see the header); retry after"; exit 1; }
-      git config --global credential.helper '!f() { echo username=oauth2; echo "password=${WIKI_TOKEN}"; }; f'
-      git config --global init.defaultBranch main
-      # The wiki's history is public: a neutral author, never the email of whoever pushed the tag.
-      git config --global user.name "Footnote release"
-      git config --global user.email "noreply@${CI_SERVER_HOST}"
       WIKI_URL="${CI_SERVER_URL}/${CI_PROJECT_PATH}.wiki.git"
-      # A wiki with no page yet has no repository to clone: start one; the push creates it.
-      if ! git clone --quiet "$WIKI_URL" wiki; then
-        rm -rf wiki && git init -q wiki && git -C wiki remote add origin "$WIKI_URL"
-      fi
+      git clone --quiet "$WIKI_URL" wiki || { echo "cannot clone $WIKI_URL: publish the wiki first (scripts/publish_wiki.sh $CI_COMMIT_TAG)"; exit 1; }
       python3 scripts/check_wiki.py build --ref "$CI_COMMIT_TAG" --base-url "$CI_PROJECT_URL" --out wiki
-      cd wiki
-      git add -A
-      if git diff --cached --quiet; then echo "the wiki already matches $CI_COMMIT_TAG"; exit 0; fi
-      git commit -q -m "docs(wiki): publish $CI_COMMIT_TAG"
-      # No force: a wiki that moved on its own makes this fail rather than lose the change silently.
-      git push -q origin HEAD
-      echo "wiki published for $CI_COMMIT_TAG"
+      python3 scripts/wiki_verify.py wiki --tag "$CI_COMMIT_TAG"
 
 # --- Release: publish (generic package, then the release with one link per file) --------------------------------------------
 
@@ -495,7 +476,7 @@ publish:
   stage: publish
   image: $ALPINE_IMAGE
   tags: [$LINUX_RUNNER]
-  needs: [build:global, installer:windows, wiki:publish]
+  needs: [build:global, installer:windows, wiki:verify]
   resource_group: release
   timeout: 30m
   rules:
