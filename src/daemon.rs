@@ -6,7 +6,7 @@
 //! file, so a local process that guesses the endpoint still cannot talk to it.
 //!
 //! Agents never manage this process: their MCP entry points at `footnote
-//! mcp`, which connects to the daemon and spawns it on demand. That is what makes
+//! mcp`, which connects to the daemon and starts it when none answers (#391). That is what makes
 //! one warm corpus shared by Claude Code, Codex and Gemini at the same time.
 use crate::mcp::{Shared, session_loop};
 use anyhow::{Context, Result};
@@ -31,6 +31,10 @@ const ENDPOINT_FILE: &str = "daemon.endpoint";
 const MAX_SESSIONS: usize = 64;
 /// Maximum time a newly accepted client gets to send its initial authentication line (#256).
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long a front-end that just started the daemon waits for it to listen, and how often it retries. A release build
+/// listens in about 0.2 s (`BENCHMARKS.md` INF-35); the bound leaves room for a cold disk and antivirus scans.
+const START_WAIT: Duration = Duration::from_secs(5);
+const START_POLL: Duration = Duration::from_millis(100);
 #[cfg(windows)]
 const CONNECT_BUSY_WAIT: Duration = Duration::from_millis(250);
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
@@ -173,6 +177,12 @@ fn name_of(endpoint: &str) -> Result<Name<'static>> {
 pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
     crate::metrics::keep_fresh();
     let endpoint = endpoint_of(&shared.db);
+    // One daemon per corpus: several MCP servers may start one at the same moment. The loser leaves quietly (on Unix its
+    // listener would otherwise replace the winner's socket file and strand the winner's models).
+    let Some(_single_instance) = lock_single_instance(&endpoint)? else {
+        eprintln!("footnote daemon: another daemon already serves this corpus; exiting");
+        return Ok(());
+    };
     let options = ListenerOptions::new().name(name_of(&endpoint)?);
     // A crashed daemon leaves its socket file behind; replace it (the client connects first, so a live daemon is found).
     #[cfg(not(windows))]
@@ -300,6 +310,23 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
     Ok(())
 }
 
+/// Hold the corpus's daemon lock for the life of the process: `None` when another daemon holds it. The OS drops the lock
+/// when the process ends, however it ends.
+fn lock_single_instance(endpoint: &str) -> Result<Option<std::fs::File>> {
+    let state = crate::state::state_dir()?;
+    crate::state::ensure_private_dir(&state)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(state.join(format!("{endpoint}.lock")))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
 /// Whether the daemon has had no active sessions for at least `idle`.
 fn idle_elapsed(now_secs: u64, active: usize, last_end: u64, idle: Duration) -> bool {
     active == 0 && now_secs.saturating_sub(last_end) >= idle.as_secs()
@@ -363,11 +390,9 @@ fn connect_endpoint(endpoint: &str) -> Result<Stream> {
     Ok(Stream::connect(name_of(endpoint)?)?)
 }
 
-/// Connect to this corpus's daemon. Never spawns a child process: a daemon
-/// started by an agent would inherit the agent's stdout pipe on Windows and
-/// keep it open after this process exits, hanging the agent. `install` registers
-/// the daemon at logon instead; when it is absent, the caller serves stdio
-/// in-process.
+/// Connect to this corpus's daemon. Never spawns anything itself; `proxy` and the memory hook start one when none
+/// answers, through `hook::spawn_background`, which keeps the agent's stdout pipe out of the child (a daemon that
+/// inherited it on Windows would hold the pipe open after this process exits and hang the agent).
 pub fn connect(db: &Path) -> Result<Stream> {
     connect_endpoint(&endpoint_of(db))
 }
@@ -518,19 +543,68 @@ pub(crate) fn call_over_rw<R: BufRead, W: Write>(
         .context("missing daemon reply")?
 }
 
-/// Stdio front-end for agents: use the shared daemon when it is running,
-/// otherwise serve this session in-process.
+/// Start the resident daemon for `db` unless `memory.resident` is off or no models are configured. `Ok(false)`: nothing
+/// was started.
+fn start_resident_daemon(db: &Path) -> Result<bool> {
+    #[cfg(feature = "memory")]
+    return crate::hook::start_resident_daemon(db);
+    #[cfg(not(feature = "memory"))]
+    {
+        let _ = db;
+        Ok(false)
+    }
+}
+
+/// A connection to the daemon, starting it when none answers: `connect` once; if that fails, `start` it and retry every
+/// `poll` for up to `wait`. `None`: no daemon (switched off, failed to start, or not listening in time).
+fn connect_or_start<S>(
+    mut connect: impl FnMut() -> Result<S>,
+    start: impl FnOnce() -> Result<bool>,
+    wait: Duration,
+    poll: Duration,
+) -> Option<S> {
+    if let Ok(stream) = connect() {
+        return Some(stream);
+    }
+    match start() {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(e) => {
+            eprintln!("footnote: could not start the shared daemon: {e:#}");
+            return None;
+        }
+    }
+    let deadline = Instant::now() + wait;
+    loop {
+        std::thread::sleep(poll);
+        if let Ok(stream) = connect() {
+            return Some(stream);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+    }
+}
+
+/// Stdio front-end for agents: use the shared daemon, starting it when none runs, otherwise serve this session
+/// in-process.
 ///
 /// The agent always speaks plain MCP on its stdin/stdout; the socket and the
 /// token are invisible to it and to the user.
 pub fn proxy(shared: &Shared) -> Result<()> {
-    match connect(&shared.db) {
-        Ok(stream) => proxy_over_stream(stream, shared),
-        Err(_) => {
-            // No resident daemon: stay functional, just not shared.
+    let db = &shared.db;
+    match connect_or_start(
+        || connect(db),
+        || start_resident_daemon(db),
+        START_WAIT,
+        START_POLL,
+    ) {
+        Some(stream) => proxy_over_stream(stream, shared),
+        None => {
+            // The daemon is switched off or did not come up: stay functional, just not shared.
             eprintln!(
-                "footnote: no shared daemon for this corpus; serving in-process \
-                 (run `footnote --db <DB> serve --mcp --daemon` or re-run install to share one)"
+                "footnote: no shared daemon for this corpus; serving in-process (`memory.resident` \
+                 is off, or the daemon did not start; see `footnote options`)"
             );
             let stdin = std::io::stdin();
             let mut reader = BufReader::new(stdin.lock());
@@ -541,7 +615,58 @@ pub fn proxy(shared: &Shared) -> Result<()> {
     }
 }
 
+/// Times one session re-connects to a daemon that went away before it serves in-process for good.
+const MAX_RECONNECTS: usize = 3;
+
 fn proxy_over_stream(stream: Stream, shared: &Shared) -> Result<()> {
+    let stdin = std::io::stdin();
+    let mut reader = BufReader::new(stdin.lock());
+    let (mut stream, mut pending, mut reconnects) = (stream, Vec::new(), 0);
+    loop {
+        let lost = match relay(stream, &mut reader, std::mem::take(&mut pending))? {
+            Relay::Done => return Ok(()),
+            Relay::DaemonLost(line) => line,
+        };
+        // The daemon went away (stopped, crashed, or replaced by an install): start it again for this corpus (#391),
+        // or keep this agent's tools working in-process rather than closing its MCP connection. Either way the request
+        // that just failed is sent first.
+        // shortcut: a request already forwarded when the daemon died gets no answer (the agent sees a timeout for
+        // that one call); replaying unanswered requests would need per-id tracking, worth it only if this shows up.
+        let db = &shared.db;
+        let again = (reconnects < MAX_RECONNECTS)
+            .then(|| {
+                connect_or_start(
+                    || connect(db),
+                    || start_resident_daemon(db),
+                    START_WAIT,
+                    START_POLL,
+                )
+            })
+            .flatten();
+        reconnects += 1;
+        match again {
+            Some(next) => (stream, pending) = (next, lost),
+            None => {
+                eprintln!(
+                    "footnote: the shared daemon closed; serving in-process for the rest of this session"
+                );
+                let mut rest = std::io::Cursor::new(lost).chain(reader);
+                return session_loop(&mut rest, &mut std::io::stdout().lock(), shared, false);
+            }
+        }
+    }
+}
+
+enum Relay {
+    /// The agent closed its input.
+    Done,
+    /// A write to the daemon failed; holds the request that did not go through.
+    DaemonLost(Vec<u8>),
+}
+
+/// Pump one authenticated daemon connection to and from the agent's stdio until the agent closes its input or the daemon
+/// goes away. `first` is a request to send before reading more from the agent.
+fn relay(stream: Stream, reader: &mut impl BufRead, first: Vec<u8>) -> Result<Relay> {
     let token = crate::state::load_or_create_token()?;
     {
         // Mutual challenge-response: the token is never sent, and nothing is
@@ -582,40 +707,32 @@ fn proxy_over_stream(stream: Stream, shared: &Shared) -> Result<()> {
     });
 
     // Agent -> daemon.
-    let writer_stream = Arc::clone(&stream);
-    let sent_requests = Arc::clone(&requests);
-    let stdin = std::io::stdin();
-    let mut reader = BufReader::new(stdin.lock());
-    let mut writer = &*writer_stream;
-    let mut line = Vec::new();
+    let mut writer = &*stream;
+    let mut line = first;
+    let mut have_line = !line.is_empty();
     loop {
-        line.clear();
-        if reader.read_until(b'\n', &mut line)? == 0 {
-            break;
+        if !have_line {
+            line.clear();
+            if reader.read_until(b'\n', &mut line)? == 0 {
+                break;
+            }
         }
+        have_line = false;
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
         // Count requests (messages carrying an id) so we know when the last
         // response has been delivered before exiting on stdin EOF.
         if String::from_utf8_lossy(&line).contains("\"id\"") {
-            sent_requests.fetch_add(1, Ordering::Relaxed);
+            requests.fetch_add(1, Ordering::Relaxed);
         }
         if writer
             .write_all(&line)
             .and_then(|()| writer.flush())
             .is_err()
         {
-            // The daemon went away (stopped, crashed, or replaced by an install): keep this agent's tools working
-            // in-process instead of closing its MCP connection, starting with the request that just failed.
-            // shortcut: a request already forwarded when the daemon died gets no answer (the agent sees a timeout for
-            // that one call); replaying unanswered requests would need per-id tracking, worth it only if this shows up.
-            eprintln!(
-                "footnote: the shared daemon closed; serving in-process for the rest of this session"
-            );
             let _ = pump_out.join(); // it ends on the closed socket and releases stdout
-            let mut rest = std::io::Cursor::new(std::mem::take(&mut line)).chain(reader);
-            return session_loop(&mut rest, &mut std::io::stdout().lock(), shared, false);
+            return Ok(Relay::DaemonLost(line));
         }
     }
 
@@ -628,7 +745,7 @@ fn proxy_over_stream(stream: Stream, shared: &Shared) -> Result<()> {
     {
         std::thread::sleep(Duration::from_millis(10));
     }
-    Ok(())
+    Ok(Relay::Done)
 }
 
 #[cfg(test)]
@@ -653,6 +770,55 @@ mod tests {
         let mut out: Vec<u8> = Vec::new();
         let result = server_handshake(&mut reader, &mut out, token, SN);
         (result, String::from_utf8_lossy(&out).to_string())
+    }
+
+    #[test]
+    fn a_daemon_absent_at_start_is_started_and_then_used() {
+        let mut tries = 0;
+        let mut started = 0;
+        let got = connect_or_start(
+            || {
+                tries += 1;
+                // Absent at the first try and until the start has had two polls.
+                if tries >= 4 {
+                    Ok("daemon")
+                } else {
+                    anyhow::bail!("none")
+                }
+            },
+            || {
+                started += 1;
+                Ok(true)
+            },
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+        );
+        assert_eq!(got, Some("daemon"));
+        assert_eq!(started, 1);
+    }
+
+    #[test]
+    fn a_running_daemon_is_not_started_again() {
+        let got = connect_or_start(
+            || Ok(1),
+            || panic!("a daemon answered; none must be started"),
+            Duration::from_secs(1),
+            Duration::from_millis(1),
+        );
+        assert_eq!(got, Some(1));
+    }
+
+    #[test]
+    fn no_daemon_when_it_is_switched_off_fails_to_start_or_never_listens() {
+        let never = || -> Result<()> { anyhow::bail!("none") };
+        let tick = Duration::from_millis(1);
+        assert!(connect_or_start(never, || Ok(false), tick * 50, tick).is_none());
+        assert!(
+            connect_or_start(never, || anyhow::bail!("spawn failed"), tick * 50, tick).is_none()
+        );
+        let t = Instant::now();
+        assert!(connect_or_start(never, || Ok(true), tick * 20, tick).is_none());
+        assert!(t.elapsed() < Duration::from_secs(2), "the wait is bounded");
     }
 
     #[test]

@@ -351,7 +351,7 @@ Default `memory.db` path:
 ### F. Shared Background Daemon (Optional)
 
 - **Windows:** `footnote --db <DB> install` registers a logon task via `schtasks` automatically.
-- **Linux:** `footnote --db <DB> mcp` works out of the box in-process with zero daemon needed. To share one warm daemon across multiple agents on Linux, start:
+- **Linux:** `footnote --db <DB> mcp` starts the shared daemon itself when none runs (unless `memory.resident` is off), so several agents share one copy of the models. To start it yourself:
   ```bash
   footnote --db "$HOME/.local/state/footnote/memory.db" serve --mcp --daemon
   ```

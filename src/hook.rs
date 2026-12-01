@@ -4445,6 +4445,21 @@ fn spawn_resident_daemon(s: &Settings, db: &Path) -> Result<()> {
     )
 }
 
+/// Start the resident daemon for `db` on behalf of an MCP front-end that found none (#391), under the condition the hook
+/// uses: `memory.resident` on and models configured (with none there is nothing to keep warm). `Ok(false)`: nothing was
+/// started.
+pub(crate) fn start_resident_daemon(db: &Path) -> Result<bool> {
+    if cfg!(test) {
+        return Ok(false); // the test harness is not the footnote binary
+    }
+    let s = Settings::load(&crate::state::state_dir()?).context("settings")?;
+    if !(s.resident && !s.models.is_empty()) {
+        return Ok(false);
+    }
+    spawn_resident_daemon(&s, db)?;
+    Ok(true)
+}
+
 /// Suggest skills for a prompt: when `memory.resident` is on with configured models, ask the running
 /// daemon (`footnote_skills_suggest`) for hybrid + meaning-gated hits (`dense_cosine >= 0.65`),
 /// falling back immediately on timeout or missing daemon to local lexical ranking + `COVERAGE` gate (#469).

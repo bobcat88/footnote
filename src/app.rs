@@ -404,7 +404,7 @@ enum Action {
         #[arg(long)]
         idle_seconds: Option<u64>,
     },
-    /// Stdio MCP front-end for agents (uses shared daemon when running).
+    /// Stdio MCP front-end for agents (uses the shared daemon, starting it when none runs).
     ///
     /// Audit logging, MAC key and token are automatic.
     #[command(display_order = 101)]

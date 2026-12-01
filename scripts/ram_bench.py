@@ -9,9 +9,11 @@ name because the pipe is derived from the database path.
 States, each repeated --runs times (median reported):
   a  tray only                      the running footnote-launcher.exe --tray, read-only
   b  resident daemon                cold, warm after one recall, after the models unload on idle, and whether it exits
-  c  one MCP server, no daemon      before and after the first recall (the server loads its own models)
+  c  one MCP server, in-process     `memory.resident` off: before and after the first recall (the server loads its own models)
+  c3 one MCP server, no daemon yet  it starts the daemon itself (#391): the front-end, and the daemon it started
   c2 one MCP server, daemon up      the stdio front-end only; the daemon holds the models
-  d  three MCP servers              after a recall each, without and with the daemon
+  d  three MCP servers              after a recall each: in-process (resident off), started with no daemon (they start one,
+                                    #391), and with a daemon already up
   e  library index, small corpus    peak of `index` (keyword) and of `rebuild-embeddings` (embedding the pair)
 
     python scripts/ram_bench.py --engine target/release/footnote.exe --runs 3 --json out.json
@@ -100,7 +102,8 @@ class Bench:
         self.live = []  # every Popen we start, so cleanup never misses one
         self.state.mkdir()
         pair = [(self.models / n).as_posix() for n in PAIR]
-        (self.state / "memory.json").write_text(json.dumps({"db": self.db.as_posix(), "models": pair, "idle_seconds": idle}))
+        self.pair, self.auto = pair, []
+        self.configure(True)
         self.env = {**os.environ, "FOOTNOTE_STATE_DIR": str(self.state), "FOOTNOTE_NO_LIVE_FETCH": "1"}
         mems = [{"text": t, "kind": k, "scope": "demo", "observed_at": "2026-11-30"} for t, k in (
             ("The release pipeline runs on protected v tags and publishes the installer.", "fact"),
@@ -109,6 +112,34 @@ class Bench:
             ("The daemon leaves after an idle timeout so nothing stays resident.", "fact"),
             ("Embedding models are read from the models folder in the state directory.", "fact"))]
         self.run_cli("remember", *[a for n in PAIR for a in ("--model", str(self.models / n))], stdin=json.dumps(mems))
+
+    def configure(self, resident):
+        """`resident` off keeps an MCP server in-process (the pre-#391 behaviour, as a reference); on lets it start the daemon."""
+        (self.state / "memory.json").write_text(json.dumps(
+            {"db": self.db.as_posix(), "models": self.pair, "idle_seconds": self.idle, "resident": resident}))
+
+    def auto_daemon(self):
+        """The daemon an MCP server started by itself, found through the pid it records in the state folder."""
+        end = time.time() + 15
+        while time.time() < end:
+            try:
+                pid = int((self.state / "daemon.pid").read_text())
+            except (OSError, ValueError):
+                pid = None
+            if pid and mem(pid):
+                if pid not in self.auto:
+                    self.auto.append(pid)
+                return pid
+            time.sleep(0.1)
+        sys.exit("no daemon was started by the MCP server")
+
+    def kill_auto(self):
+        for pid in self.auto:
+            subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+        self.auto = []
+        (self.state / "daemon.pid").unlink(missing_ok=True)
+        (self.state / "daemon.endpoint").unlink(missing_ok=True)
+        time.sleep(0.5)
 
     def cmd(self, *args, db=True):
         return [str(self.engine), *(["--db", str(self.db)] if db else []), *args]
@@ -125,6 +156,7 @@ class Bench:
         return p
 
     def close(self):
+        self.kill_auto()
         for p in self.live:
             if p.poll() is None:
                 p.kill()
@@ -212,6 +244,7 @@ class Bench:
         return out
 
     def state_c(self):
+        self.configure(False)
         p = self.mcp()
         assert self.in_process(p), "a daemon was found; the run is not isolated"
         before = sample([p.pid])
@@ -220,7 +253,20 @@ class Bench:
         self.stop(p)
         return {"before": before, "after": after}
 
+    def state_c3(self):
+        self.configure(True)
+        p = self.mcp()
+        assert not self.in_process(p), "the MCP server did not use the daemon it started"
+        before = sample([p.pid])
+        self.recall(p)
+        out = {"before": before, "after": sample([p.pid]), "daemon": sample([self.auto_daemon()])}
+        out["total"] = sample([p.pid, *self.auto])
+        self.stop(p)
+        self.kill_auto()
+        return out
+
     def state_c2(self):
+        self.configure(True)
         d = self.start_daemon()
         p = self.mcp()
         before = sample([p.pid])
@@ -230,18 +276,27 @@ class Bench:
         return out
 
     def state_d(self, n=3):
+        self.configure(False)
         ps = [self.mcp() for _ in range(n)]
         for p in ps:
             self.recall(p)
         alone = sample([p.pid for p in ps])
         self.stop(*ps)
+        self.configure(True)
+        ps = [self.mcp() for _ in range(n)]  # no daemon yet: the first one starts it, the others find it
+        for p in ps:
+            assert not self.in_process(p), "an MCP server served in-process although the daemon could start"
+            self.recall(p)
+        started = sample([p.pid for p in ps] + [self.auto_daemon()])
+        self.stop(*ps)
+        self.kill_auto()
         d = self.start_daemon()
         ps = [self.mcp() for _ in range(n)]
         for p in ps:
             self.recall(p)
         shared = sample([p.pid for p in ps] + [d.pid])
         self.stop(*ps, d)
-        return {"no_daemon": alone, "daemon": shared}
+        return {"in_process": alone, "no_daemon_at_start": started, "daemon": shared}
 
     def state_e(self):
         out = {}
@@ -294,6 +349,7 @@ def main():
         sys.exit("Windows only (GetProcessMemoryInfo)")
     runs = {k: [] for k in "abc d e".replace(" ", "")}
     runs["c2"] = []
+    runs["c3"] = []
     if "a" in a.only:
         for _ in range(a.runs):
             t = tray()
@@ -305,7 +361,7 @@ def main():
     for i in range(a.runs):
         b = Bench(a.engine, a.models, a.corpus, a.idle)
         try:
-            for k, fn in (("b", b.state_b), ("c", b.state_c), ("c2", b.state_c2), ("d", b.state_d), ("e", b.state_e)):
+            for k, fn in (("b", b.state_b), ("c", b.state_c), ("c3", b.state_c3), ("c2", b.state_c2), ("d", b.state_d), ("e", b.state_e)):
                 if k[0] in a.only:
                     runs[k].append(fn())
                     print(f"run {i + 1} {k}: done", file=sys.stderr)
@@ -315,7 +371,8 @@ def main():
     if runs["a"]:
         s["a"] = {"ws": med(runs["a"], "ws"), "priv": med(runs["a"], "priv")}
     for k, keys in (("b", ("cold", "warm", "proxy", "unloaded")), ("c", ("before", "after")), ("c2", ("before", "after", "daemon")),
-                    ("d", ("no_daemon", "daemon"))):
+                    ("c3", ("before", "after", "daemon", "total")),
+                    ("d", ("in_process", "no_daemon_at_start", "daemon"))):
         if runs[k]:
             s[k] = {n: {"ws": med(runs[k], n, "ws"), "priv": med(runs[k], n, "priv")} for n in keys}
     if runs["b"]:
