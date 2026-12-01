@@ -528,8 +528,12 @@ fn discard_line(reader: &mut impl BufRead) -> Result<()> {
     }
 }
 
+/// Send one JSON-RPC message as one line. It is serialized first, so it reaches an unbuffered pipe or socket in one write,
+/// not one write per JSON token (#246), then flushed so the peer never waits on a partial line.
 fn emit(out: &mut impl Write, message: &Value) -> Result<()> {
-    writeln!(out, "{message}")?;
+    let mut line = serde_json::to_vec(message)?;
+    line.push(b'\n');
+    out.write_all(&line)?;
     out.flush()?;
     Ok(())
 }
@@ -3735,6 +3739,40 @@ mod tests {
             proof(&token, "s", &server, &client),
             "37cd021a84273fbe0418e15ac61e53b8ed53ea9ab8c2c1cebadfe302fc7896e8"
         );
+    }
+
+    /// A writer that counts the `write` calls reaching it, as each one is a syscall on the daemon's pipe or socket.
+    #[derive(Default)]
+    struct CountingWriter {
+        bytes: Vec<u8>,
+        writes: usize,
+        flushes: usize,
+    }
+
+    impl Write for CountingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.writes += 1;
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
+    /// #246: `writeln!(out, "{message}")` wrote every JSON token on its own, so one response cost hundreds of syscalls on an
+    /// unbuffered pipe. One message must now reach the writer as one write of the same line, then one flush.
+    #[test]
+    fn emit_sends_one_message_in_one_write_and_one_flush() {
+        let message = rpc_ok(
+            json!(7),
+            json!({"content": [{"type": "text", "text": "a \"quoted\" é line\n"}], "hits": (0..50).collect::<Vec<_>>()}),
+        );
+        let mut out = CountingWriter::default();
+        emit(&mut out, &message).unwrap();
+        assert_eq!(out.bytes, format!("{message}\n").into_bytes());
+        assert_eq!((out.writes, out.flushes), (1, 1));
     }
 
     /// Listed only with `memory.skill_rewrite` on, whose cost the option states; kept small all the same (#445).
