@@ -1487,8 +1487,12 @@ fn parse(
     }
     // C: the files each file includes, directly and through its headers.
     let c_seen = c::visible(&files, &imports);
-    // COBOL: the programs and labels of the project, by upper-case name.
-    let cobol_ix = cobol::index(&defs, |f| files[f].1 == Lang::Cobol);
+    // COBOL: the programs, labels and copybooks of the project, by upper-case name.
+    let cobol_ix = cobol::index(
+        &defs,
+        |f| files[f].1 == Lang::Cobol,
+        |f| files[f].0.as_str(),
+    );
     for c in &calls {
         // `new X(..)` reaches a class `X` and nothing else, through the same import and same-file rules as a call.
         let cands: Vec<usize> = by_name
@@ -1872,7 +1876,7 @@ fn extract_files(
             let facts = if *l == Lang::Cobol {
                 // A line scanner, no grammar.
                 let mut f = FileFacts::default();
-                cobol::extract(src, path.rsplit('.').next().unwrap_or(""), &mut f);
+                cobol::extract(src, path, &mut f);
                 f
             } else {
                 extract(l, src, &mut w, &compiled, rust_fields, closure_macros)
@@ -8004,5 +8008,93 @@ int run(struct ops *o, char *b) {
             ],
             "{rules:?}"
         ); // `FINISH` of `SUB` is another program's label; 'ELSEWHERE' is outside the project; `WS-DYN` is dynamic
+    }
+    /// The unresolved report of a project: (file, name) pairs.
+    fn unresolved_of(files: &[(&str, &str)]) -> Vec<(String, String)> {
+        let t = tempfile::tempdir().unwrap();
+        for (p, s) in files {
+            let at = t.path().join(p);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, s).unwrap();
+        }
+        let (docs, _, _) = parse(t.path(), "demo").unwrap();
+        let mut out: Vec<(String, String)> = docs
+            .iter()
+            .flat_map(|d| {
+                d.unresolved
+                    .iter()
+                    .map(|u| (d.path.clone(), u.name.clone()))
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn cobol_copy_and_sql_include_link_to_the_copybook_file() {
+        let prog = |name: &str, body: &str| {
+            format!(
+                "       IDENTIFICATION DIVISION.
+       PROGRAM-ID. {name}.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+{body}       PROCEDURE DIVISION.
+           GOBACK.
+"
+            )
+        };
+        let a = prog(
+            "A",
+            "       COPY custrec.
+       COPY ACCTREC OF LIB1.
+       COPY 'DUP'.
+       COPY GHOST.
+           EXEC SQL INCLUDE lgpolicy END-EXEC.
+           EXEC SQL INCLUDE SQLCA END-EXEC.
+       COPY SELF.
+",
+        );
+        let b = prog(
+            "B",
+            "       COPY CUSTREC REPLACING ==X== BY ==Y==.
+       COPY NESTED.
+",
+        );
+        let refs: Vec<(&str, &str)> = vec![
+            ("app/a.cbl", a.as_str()),
+            ("app/b.cbl", b.as_str()),
+            ("app/cpy/CUSTREC.cpy", "       01  CUST PIC X.\n"),
+            ("app/cpy/nested.CPY", "       COPY CUSTREC.\n"),
+            ("app/lgpolicy.cpy", "       01  POL PIC X.\n"),
+            ("lib1/ACCTREC.cpy", "       01  ACC PIC X.\n"),
+            ("lib2/ACCTREC.cpy", "       01  ACC2 PIC X.\n"),
+            ("one/DUP.cpy", "       01  D1 PIC X.\n"),
+            ("two/DUP.cpy", "       01  D2 PIC X.\n"),
+            ("app/self.cbl", "       COPY SELF.\n"),
+        ];
+        let (_, rules) = c_project(&refs);
+        assert_eq!(
+            rules,
+            [
+                "app/a.cbl\t11\tSELF\tapp/self.cbl\tcopybook",
+                "app/a.cbl\t5\tcustrec\tapp/cpy/CUSTREC.cpy\tcopybook",
+                "app/a.cbl\t6\tACCTREC\tlib1/ACCTREC.cpy\tcopybook",
+                "app/a.cbl\t9\tlgpolicy\tapp/lgpolicy.cpy\tcopybook",
+                "app/b.cbl\t5\tCUSTREC\tapp/cpy/CUSTREC.cpy\tcopybook",
+                "app/b.cbl\t6\tNESTED\tapp/cpy/nested.CPY\tcopybook",
+                "app/cpy/nested.CPY\t1\tCUSTREC\tapp/cpy/CUSTREC.cpy\tcopybook",
+            ],
+            "{rules:?}"
+        );
+        // Reported, not dropped nor guessed: no file (`GHOST`, `SQLCA`), two files and no library (`DUP`), a file that copies itself.
+        assert_eq!(
+            unresolved_of(&refs),
+            [
+                ("app/a.cbl".to_string(), "DUP".to_string()),
+                ("app/a.cbl".into(), "GHOST".into()),
+                ("app/a.cbl".into(), "SQLCA".into()),
+                ("app/self.cbl".into(), "SELF".into()),
+            ]
+        );
     }
 }

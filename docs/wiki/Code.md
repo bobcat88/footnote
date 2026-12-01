@@ -70,7 +70,7 @@ copied from [BENCHMARKS.md](../../BENCHMARKS.md), measured on 18 to 24 November 
 | JavaScript | No separate figure. | |
 | Go | No measured figure. | |
 | C | Precision 0.97, recall 0.98 on `lua`; precision 0.89, recall 0.89 on `zlib`; held out, `curl`: precision 0.97, recall 0.84 (strict figures, against a `clang` key; a function-like macro is a link target that the key does not hold). | COD-18 |
-| COBOL | Precision 0.98, recall 0.94 on `CardDemo`; precision 1.00, recall 0.91 on `CICS GenApp`; held out, `cobol-programming-course`: precision 1.00, recall 1.00 on 38 edges (strict figures, against a GnuCOBOL cross-reference key; `PERFORM`, `GO TO` and `CALL 'literal'` only). | COD-19 |
+| COBOL | Precision 0.98, recall 0.94 on `CardDemo`; precision 1.00, recall 0.91 on `CICS GenApp`; held out, `cobol-programming-course`: precision 1.00, recall 1.00 on 38 edges (strict figures, against a GnuCOBOL cross-reference key; `PERFORM`, `GO TO` and `CALL 'literal'` only). `COPY` and `EXEC SQL INCLUDE` link to the copybook file, so the callers of a copybook are the programs that include it: precision 1.00, recall 1.00 on `CardDemo` (248 file pairs) and `CICS GenApp` (35), against the GnuCOBOL preprocessor; a name with no file is listed as unresolved. | COD-19, COD-20 |
 
 Where recall is measured it is well below precision, so a missing caller is possible: an empty list of callers is not
 proof that there are none. `footnote code-unresolved` lists the calls that were not linked. The benchmark labels "conflict rate" (C1, C2) and

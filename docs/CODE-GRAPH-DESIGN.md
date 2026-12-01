@@ -779,16 +779,27 @@ reads `.cbl`, `.cob`, `.cobol`, `.cpy` and `.copy` files, in either case.
 
 - **Format:** fixed (columns 1-6 and 73 on dropped; column 7 is the indicator: `*` and `/` comment, `D` debug line, `-` continuation of a
   literal; names start in area A) and free (`>>SOURCE FORMAT IS FREE`, or taken from the layout when a file has no directive; a label
-  is then a one-word sentence). `*>` comments are dropped in both. `EXEC .. END-EXEC` blocks are skipped, never parsed.
+  is then a one-word sentence). `*>` comments are dropped in both. `EXEC .. END-EXEC` blocks are skipped, never parsed, except
+  `EXEC SQL INCLUDE name END-EXEC`, which reads as `COPY name`.
 - **Definitions:** each `PROGRAM-ID`, and each section and paragraph of its procedure division, as flat spans (a label runs to the
   next one, as a cross-reference listing gives them), so a call has the paragraph that holds it as its caller and a statement before
-  the first paragraph has the program. A copybook that opens with a paragraph name (procedure division text) is read the same way; a
-  data copybook has no definitions.
+  the first paragraph has the program. A copybook that opens with a paragraph name (procedure division text) is read the same way.
+  A `.cpy` or `.copy` file (or any COBOL file that defines no program) also defines one `type` named by its file stem (`CVACT01Y`,
+  signature `COPYBOOK CVACT01Y`), the target of a `COPY`; a file that defines a program is reached through its first program.
 - **Calls:** `PERFORM name`, `GO TO a b c [DEPENDING ON x]` and `CALL 'literal'`. A label is linked within its own program (names are
   not case sensitive; a name defined twice there is not linked); a `CALL` literal links to the one program of that name in the
   project, and a literal with no program in the sources is listed by `footnote code-unresolved`. Not linked: the end of
-  `PERFORM a THRU b` (the key records it as a reference, not a call), `CALL identifier`, `ALTER .. PROCEED TO`, and `COPY`, `EXEC CICS`
+  `PERFORM a THRU b` (the key records it as a reference, not a call), `CALL identifier`, `ALTER .. PROCEED TO`, and `EXEC CICS`
   and data items (separate stories).
+- **Copybooks (#290):** `COPY name [OF|IN library] [SUPPRESS] [REPLACING ..]` (name a word or a literal; the words of a `REPLACING`
+  text are skipped) and `EXEC SQL INCLUDE name END-EXEC` are calls with the qualifier `COPY`, from the paragraph or program that
+  holds them (a nested `COPY` in a copybook comes from the copybook) to the copybook's definition, rule `copybook`. So the existing
+  tools answer "who includes this copybook": `footnote code CVACT01Y` lists the including programs as callers, and
+  `file_dependents` lists their files. The name is matched to the file stem, case-insensitively, on the project's COBOL files
+  (`.cbl .cob .cobol .cpy .copy`); a library (`OF lib`) picks the file in a folder of that name. When several files share the stem
+  and the library does not tell, the `.cpy` or `.copy` ones win, and when that leaves more than one nothing is linked. A name with
+  no file (`SQLCA`, `DFHAID`, a generated map) or with several is listed by `footnote code-unresolved`, with the candidates; a
+  file that copies itself is not linked to itself. Files with no extension are not indexed, so a copybook with none is unresolved.
 
 Measured against the lab's GnuCOBOL cross-reference keys (strict precision / recall, lab receipt `CODE-COBOL-RECEIPT-2026-12-01`):
 `CardDemo` 0.98 / 0.94 and `CICS GenApp` 1.00 / 0.91 (the two projects the scanner was tuned on; two fixes came from them: the scope
@@ -796,3 +807,10 @@ terminator list is exact, so a paragraph named `END-PROGRAM` is a definition, an
 before it is a label), `cobol-programming-course` 1.00 / 1.00 (held out, graded once, on the code before the second fix; not
 re-run; the key has 38 edges). Most of the misses and wrong edges are the key's: names cut at 28 to 31 characters, the first spelling of a name,
 the compiler label `L$0`, `CALL` sites listed for some calls only.
+
+Copybook links (#290, lab receipt `CODE-COBOL-COPY-RECEIPT-2026-12-01`): no answer key holds them, so the reference is the GnuCOBOL
+preprocessor (`cobc -E`, its `#line` directives; `EXEC SQL INCLUDE` rewritten to `COPY` by a regex first). On the unique (including
+file, copybook file) pairs, `CardDemo` 248 of 248 and `CICS GenApp` 35 of 35 right, with no extra pair (precision 1.00, recall 1.00;
+rule: 0.95 / 0.90); their 71 and 13 statements of names with no file (`SQLCA`, `DFHAID`, MQ copybooks, generated maps) are all in the
+unresolved report. The held-out `cobol-programming-course` has no `COPY`, so its figure says nothing. The call-edge figures above are
+unchanged. Binary growth 12,800 bytes.
