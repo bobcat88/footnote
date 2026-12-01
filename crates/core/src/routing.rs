@@ -3,7 +3,7 @@
 //! The provider comes from the MCP `initialize` client name, then the process environment, then the manual setting
 //! `routing.provider`. The ladder (model names, cheapest to strongest) is data: `ladders` in `routing.json` in the state
 //! folder, for example `{"ladders": {"<provider>": ["<cheapest>", "<next>", "<strongest>"]}}`. No model name lives in code and
-//! none ships by default, so an unset ladder is empty. Picking a model from the ladder is #264.
+//! none ships by default, so an unset ladder is empty. [`pick`] chooses a rung (#264).
 use crate::config::product_settings;
 use serde_json::Value;
 use std::path::Path;
@@ -109,6 +109,123 @@ pub fn detect(state: &Path, client_name: Option<&str>) -> Option<Route> {
     detect_with(state, client_name, |k| std::env::var(k).ok())
 }
 
+/// Difficulty of a task, the picker's input. Classifying a task into a tier is #263.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tier {
+    /// Rote edits, formatting, lookups: the cheapest rung clears the bar.
+    Mechanical,
+    /// Well-specified implementation work: the middle of the ladder.
+    Executor,
+    /// Long-horizon or ambiguous work: the strongest rung.
+    Reasoning,
+}
+
+/// How the host takes routing advice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Host {
+    /// Footnote may choose the model.
+    Steerable,
+    /// The host runs its own governor (a fixed slot): advice only, never steered.
+    Advisory,
+}
+
+/// What the task is, beyond its tier. Each flag raises the floor.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TaskFlags {
+    pub security: bool,
+    pub destructive: bool,
+    pub review: bool,
+    /// A model the user chose for this task; it is used as is.
+    pub pinned: Option<String>,
+}
+
+/// Inputs to [`pick`].
+#[derive(Clone, Debug)]
+pub struct PickRequest<'a> {
+    pub route: &'a Route,
+    pub tier: Tier,
+    pub flags: &'a TaskFlags,
+    pub host: Host,
+    /// Seat (account or subscription) to run on; passed through. Choosing the least-loaded seat is #270.
+    pub seat: Option<&'a str>,
+}
+
+/// The picker's answer. `model` is `None` when the host must keep its own choice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pick {
+    pub provider: String,
+    pub model: Option<String>,
+    pub seat: Option<String>,
+    /// One line saying why.
+    pub reason: String,
+}
+
+/// Cheapest model in the route's ladder that clears the tier bar, subject to the guardrail floors. Pure: no I/O.
+///
+/// Assumption: the ladder is ordered cheapest to strongest and has no price field, so rung order stands for both cost
+/// and capability. The bar is a rung index over `n` rungs: `Mechanical` 0, `Executor` `n / 2`, `Reasoning` `n - 1`.
+/// Security, destructive and review work never take rung 0, so their bar is at least rung 1 (with a one-rung ladder
+/// that rung is all there is, and the reason says so). A pinned model wins over the ladder. An advisory host is never
+/// steered, not even by a pin: `model` is `None`. An empty ladder gives `None` as well.
+#[must_use]
+pub fn pick(req: &PickRequest) -> Pick {
+    let route = req.route;
+    let done = |model: Option<String>, reason: String| Pick {
+        provider: route.provider.clone(),
+        model,
+        seat: req.seat.map(str::to_string),
+        reason,
+    };
+    if req.host == Host::Advisory {
+        return done(
+            None,
+            "advisory host: it governs its own model, no override".into(),
+        );
+    }
+    if let Some(model) = req
+        .flags
+        .pinned
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        return done(Some(model.to_string()), "pinned by the user".into());
+    }
+    let n = route.ladder.len();
+    if n == 0 {
+        return done(None, format!("no ladder configured for {}", route.provider));
+    }
+    let mut bar = match req.tier {
+        Tier::Mechanical => 0,
+        Tier::Executor => n / 2,
+        Tier::Reasoning => n - 1,
+    };
+    let floors: Vec<&str> = [
+        (req.flags.security, "security"),
+        (req.flags.destructive, "destructive"),
+        (req.flags.review, "review"),
+    ]
+    .iter()
+    .filter_map(|(on, name)| on.then_some(*name))
+    .collect();
+    if !floors.is_empty() {
+        bar = bar.max(1).min(n - 1);
+    }
+    let model = route.ladder[bar].clone();
+    let reason = if floors.is_empty() {
+        format!("{:?} tier: rung {} of {n}", req.tier, bar + 1)
+    } else if n == 1 {
+        format!("{} floor, but the ladder has one rung", floors.join("+"))
+    } else {
+        format!(
+            "{} floor: never the cheapest, rung {} of {n}",
+            floors.join("+"),
+            bar + 1
+        )
+    };
+    done(Some(model), reason)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,5 +281,120 @@ mod tests {
         assert!(ladder(dir.path(), "anthropic").is_empty());
         let bad = state_with("not json");
         assert!(ladder(bad.path(), "openai").is_empty());
+    }
+
+    fn route(ladder: &[&str]) -> Route {
+        Route {
+            provider: "p".into(),
+            source: Source::Manual,
+            ladder: ladder.iter().map(|m| (*m).to_string()).collect(),
+        }
+    }
+
+    fn run(r: &Route, tier: Tier, flags: &TaskFlags, host: Host) -> Pick {
+        pick(&PickRequest {
+            route: r,
+            tier,
+            flags,
+            host,
+            seat: Some("s1"),
+        })
+    }
+
+    #[test]
+    fn routing_pick_cheapest_that_clears_the_bar() {
+        let r = route(&["lo", "mid", "hi"]);
+        let f = TaskFlags::default();
+        let m = |t| run(&r, t, &f, Host::Steerable).model.unwrap();
+        assert_eq!(m(Tier::Mechanical), "lo");
+        assert_eq!(m(Tier::Executor), "mid");
+        assert_eq!(m(Tier::Reasoning), "hi");
+        let p = run(&r, Tier::Mechanical, &f, Host::Steerable);
+        assert_eq!((p.provider.as_str(), p.seat.as_deref()), ("p", Some("s1")));
+        assert!(!p.reason.contains('\n'));
+    }
+
+    #[test]
+    fn routing_pick_security_never_cheapest() {
+        let r = route(&["lo", "mid", "hi"]);
+        let f = TaskFlags {
+            security: true,
+            ..TaskFlags::default()
+        };
+        assert_eq!(
+            run(&r, Tier::Mechanical, &f, Host::Steerable)
+                .model
+                .unwrap(),
+            "mid"
+        );
+    }
+
+    #[test]
+    fn routing_pick_destructive_never_cheapest() {
+        let r = route(&["lo", "mid", "hi"]);
+        let f = TaskFlags {
+            destructive: true,
+            ..TaskFlags::default()
+        };
+        assert_eq!(
+            run(&r, Tier::Mechanical, &f, Host::Steerable)
+                .model
+                .unwrap(),
+            "mid"
+        );
+    }
+
+    #[test]
+    fn routing_pick_review_never_cheapest() {
+        let r = route(&["lo", "mid", "hi"]);
+        let f = TaskFlags {
+            review: true,
+            ..TaskFlags::default()
+        };
+        let p = run(&r, Tier::Mechanical, &f, Host::Steerable);
+        assert_eq!(p.model.unwrap(), "mid");
+        assert!(p.reason.contains("review"));
+        // A tier above the floor is not lowered by it.
+        assert_eq!(
+            run(&r, Tier::Reasoning, &f, Host::Steerable).model.unwrap(),
+            "hi"
+        );
+    }
+
+    #[test]
+    fn routing_pick_pinned_uses_the_pinned_model() {
+        let r = route(&["lo", "mid", "hi"]);
+        let f = TaskFlags {
+            pinned: Some("mine".into()),
+            ..TaskFlags::default()
+        };
+        let p = run(&r, Tier::Mechanical, &f, Host::Steerable);
+        assert_eq!(p.model.as_deref(), Some("mine"));
+    }
+
+    #[test]
+    fn routing_pick_advisory_host_is_never_steered() {
+        let r = route(&["lo", "mid", "hi"]);
+        let f = TaskFlags {
+            pinned: Some("mine".into()),
+            security: true,
+            ..TaskFlags::default()
+        };
+        for tier in [Tier::Mechanical, Tier::Executor, Tier::Reasoning] {
+            let p = run(&r, tier, &f, Host::Advisory);
+            assert_eq!(p.model, None);
+            assert!(p.reason.contains("advisory"));
+        }
+    }
+
+    #[test]
+    fn routing_pick_empty_ladder_gives_no_override() {
+        let p = run(
+            &route(&[]),
+            Tier::Reasoning,
+            &TaskFlags::default(),
+            Host::Steerable,
+        );
+        assert_eq!(p.model, None);
     }
 }
