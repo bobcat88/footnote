@@ -1204,37 +1204,50 @@ fn not_built(product: &str) -> Value {
 /// database does, and only when it has none of those, every installed model it has vectors from. Loading each historical model
 /// of each corpus put several 200 MB encoders in the resident process at once (#670).
 #[cfg(any(feature = "memory", feature = "library"))]
-fn models_for(c: &rusqlite::Connection, configured: &[PathBuf]) -> Result<Vec<PathBuf>> {
-    let preferred = crate::semantic::embedded_with(c, configured.iter().cloned());
+fn models_for(
+    c: &rusqlite::Connection,
+    configured: &[crate::semantic::ResolvedModel],
+) -> Result<Vec<crate::semantic::ResolvedModel>> {
+    let preferred = crate::semantic::embedded_among(c, configured);
     if preferred.is_empty() {
-        crate::app::search_models(c, None, vec![])
+        crate::app::search_models(c, None, vec![])?
+            .iter()
+            .map(|m| crate::semantic::resolve(m))
+            .collect()
     } else {
         Ok(preferred)
     }
 }
 
-/// The models Memory is configured with that are installed (what `models_for` prefers), read once per search.
+/// The models Memory is configured with that are installed (what `models_for` prefers), resolved once per search: a `find`
+/// over many corpora read each model's manifest twice per corpus before #217.
 #[cfg(any(feature = "memory", feature = "library"))]
-fn configured_models(state: &Path) -> Vec<PathBuf> {
+fn configured_models(state: &Path) -> Vec<crate::semantic::ResolvedModel> {
     crate::models::in_use(state)
         .unwrap_or_default()
         .into_iter()
         .map(PathBuf::from)
         .filter(|p| p.join("manifest.json").is_file())
+        .filter_map(|p| crate::semantic::resolve(&p).ok())
         .collect()
 }
 
 /// Search one Footnote database by words and, when the database has vectors from installed models, by meaning too (what
 /// `footnote search` does by default).
 #[cfg(any(feature = "memory", feature = "library"))]
-fn search_db(db: &Path, query: &str, limit: usize, configured: &[PathBuf]) -> Result<Vec<Value>> {
+fn search_db(
+    db: &Path,
+    query: &str,
+    limit: usize,
+    configured: &[crate::semantic::ResolvedModel],
+) -> Result<Vec<Value>> {
     let c = crate::app::open(db, false)?;
     let filters = crate::records::Filters::default();
     let models = models_for(&c, configured)?;
     let hits = if models.is_empty() {
         crate::app::search(&c, query, limit, &filters)?
     } else {
-        crate::semantic::search(&c, query, limit, &filters, &models)?
+        crate::semantic::search_resolved(&c, query, limit, &filters, &models)?
     };
     Ok(hits["results"].as_array().cloned().unwrap_or_default())
 }
@@ -1880,6 +1893,31 @@ mod tests {
             assert_eq!(v["truncated"], true);
         }
         assert!(super::corpora(t.path()).is_empty());
+    }
+
+    /// #217: a corpus's models are picked from the identities resolved once for the whole request, so no model file is read
+    /// per corpus: with the model folder gone since, the configured model is still the one chosen (reading it again found none).
+    #[cfg(any(feature = "memory", feature = "library"))]
+    #[test]
+    fn models_for_picks_from_models_resolved_once_per_request() {
+        let t = tempfile::tempdir().unwrap();
+        let model = t.path().join("model");
+        std::fs::create_dir(&model).unwrap();
+        std::fs::write(model.join("manifest.json"), br#"{"runtime":"onnx"}"#).unwrap();
+        let configured = vec![crate::semantic::resolve(&model).unwrap()];
+        let c = crate::app::open(&t.path().join("c.db"), true).unwrap();
+        let id = &configured[0].1;
+        c.execute("INSERT INTO embedding_models VALUES(?1,'{}','h',384)", [id])
+            .unwrap();
+        c.execute(
+            "INSERT INTO embeddings VALUES(?1,'chunk',1,'sig',X'00')",
+            [id],
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&model).unwrap();
+        let chosen = super::models_for(&c, &configured).unwrap();
+        assert_eq!(chosen.len(), 1);
+        assert_eq!(chosen[0].0, model);
     }
 
     #[cfg(feature = "library")]
