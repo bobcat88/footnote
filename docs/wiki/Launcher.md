@@ -5,7 +5,7 @@ saved, and change settings without a terminal. The Windows Setup program install
 tray when you sign in. It is a window over the same `footnote` program: it holds no data of its own and runs the program's
 commands.
 
-In the tray it is light: 11.43 MB working set and no background WebView2 processes ([BENCHMARKS.md](../../BENCHMARKS.md)).
+In the tray the launcher process (`footnote-launcher.exe`) is light: 11.43 MB working set and no background WebView2 processes. The engine processes (`footnote.exe`: the daemon and each agent's MCP server) are not included; they are being measured in #376 ([BENCHMARKS.md](../../BENCHMARKS.md)).
 
 ## The tray icon
 
