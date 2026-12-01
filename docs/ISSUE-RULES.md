@@ -38,7 +38,9 @@ Both scripts read the GitLab REST API (public reads need no token; `--project` d
 
 ## 3. Epics & child items
 
-Attach every new issue to its parent Epic:
+GitLab's free plan has no Epics, and an issue cannot be the parent of another issue (the API answers "it's not allowed to add this type of parent item"). So an epic here is an ordinary issue, and the link to it is the **`Parent: #<epic>` footer line plus the area label**. Nothing is attached in the UI.
+
+Every new issue carries both:
 
 | Epic | GitLab Issue | Primary Area Label |
 |---|---|---|
@@ -57,13 +59,11 @@ Attach every new issue to its parent Epic:
 
 > Enterprise / Company Deployment (`E10` / `enterprise`) is tracked privately in `johanproust/footnote-enterprise`.
 
-### Attaching a child issue
+### Listing an epic's children
 
-GitLab links a child issue to its parent Epic issue through the parent's **Child items** section.
-
-1. Open the parent Epic issue and choose **Add** under **Child items**, then **Add an existing issue**.
-2. Enter the child issue's number (for example `#123`) and confirm. The child now appears in the Epic's list and shows the Epic as its parent.
-
+- `glab issue list --label <area label> --all` lists every issue of an epic.
+- `python scripts/backlog_rank.py --all` reads each `Parent: #N` line, groups by area and ranks the open children.
+- An issue without a `Parent:` line or area label is a defect in the issue; fix it by editing the description and labels.
 
 ## 4. Ownership & AI quality analysis
 
