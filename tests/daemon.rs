@@ -710,3 +710,93 @@ fn the_daemon_retires_expired_handoffs_when_it_starts() {
         .unwrap();
     assert_eq!(live, 0, "the expired handoff is out of recall");
 }
+
+/// An MCP server started with no daemon running starts one and is served by it, so the session never holds a private copy
+/// of the models (#391). The daemon is the test's own, in its own state folder, and leaves after two idle seconds.
+#[test]
+fn an_agent_started_without_a_daemon_starts_one_and_uses_it() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command as Std, Stdio};
+    let t = tmp();
+    let db = t.path().join("memory.db");
+    let state = t.path().join("state");
+    fs::create_dir(&state).unwrap();
+    // Models are only read at the first recall; the daemon starts without them.
+    fs::write(
+        state.join("memory.json"),
+        serde_json::json!({"models": [t.path().join("m").to_string_lossy()], "idle_seconds": 2})
+            .to_string(),
+    )
+    .unwrap();
+    let footnote = || {
+        let mut c = Std::new(assert_cmd::cargo::cargo_bin!("footnote"));
+        c.env("FOOTNOTE_STATE_DIR", &state).arg("--db").arg(&db);
+        c
+    };
+    bin()
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .arg("--db")
+        .arg(&db)
+        .arg("remember")
+        .write_stdin(r#"[{"text": "Started on demand.", "kind": "fact", "scope": "global", "observed_at": "2026-12-01"}]"#)
+        .assert()
+        .success();
+    let mut mcp = footnote()
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = mcp.stdin.take().unwrap();
+    let mut output = BufReader::new(mcp.stdout.take().unwrap());
+    let req = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+    writeln!(input, "{req}").unwrap();
+    input.flush().unwrap();
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    let v: Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("reply: {line:?}"));
+    assert!(v["result"]["tools"].is_array(), "{v}");
+    assert!(
+        state.join("daemon.pid").exists(),
+        "no daemon was started for this corpus"
+    );
+    drop(input);
+    let done = mcp.wait_with_output().unwrap();
+    assert!(done.status.success(), "{done:?}");
+    assert!(
+        !String::from_utf8_lossy(&done.stderr).contains("serving in-process"),
+        "the session was not served by the daemon: {done:?}"
+    );
+    // The daemon leaves after its idle time: nothing stays behind.
+    let pid = fs::read_to_string(state.join("daemon.pid")).unwrap();
+    let alive = || {
+        if cfg!(windows) {
+            let o = Std::new("tasklist")
+                .args(["/FI", &format!("PID eq {}", pid.trim()), "/NH"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&o.stdout).contains("footnote")
+        } else {
+            Std::new("kill")
+                .args(["-0", pid.trim()])
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while alive() {
+        if std::time::Instant::now() > deadline {
+            let _ = if cfg!(windows) {
+                Std::new("taskkill")
+                    .args(["/F", "/PID", pid.trim()])
+                    .status()
+            } else {
+                Std::new("kill").arg(pid.trim()).status()
+            };
+            panic!("the daemon did not leave after its idle time");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}

@@ -23,8 +23,9 @@ under `failing` any step that failed at least 3 times in the last 24 hours.
 ## The daemon does not start
 
 Memory keeps a background process (the daemon) that holds the search models in memory so recall by meaning is fast.
-`footnote status` shows `daemon_running`. The hook starts it when none is running, and it stops itself when idle
-(`memory.idle_seconds`, 1800 by default). Without it, the agent still works with the MCP server running in-process.
+`footnote status` shows `daemon_running`. The hook and the agent's MCP server start it when none is running, and it stops itself when idle
+(`memory.idle_seconds`, 1800 by default). When `memory.resident` is off, no models are set, or the daemon does not come up
+within 5 seconds, the agent still works with the MCP server running in-process, holding its own copy of the models.
 
 - On Linux you can start a shared one yourself:
   `footnote --db ~/.local/state/footnote/memory.db serve --mcp --daemon`.

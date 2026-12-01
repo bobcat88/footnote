@@ -17,6 +17,7 @@ section is also its GitHub release notes.
 ### Fixed
 
 - `footnote memory-recall` and `footnote memory-pack` now find the agent memory database without `--db`, as the MCP tools and `footnote find` do, so a script can chain them without knowing the path. An explicit `--db` still wins (#370).
+- An agent's MCP server that starts while no shared daemon runs now starts one and uses it, instead of loading its own copy of the embedding models (about 265 MB private) that stayed in memory until the session ended. It also starts the daemon again when it goes away mid-session, for instance after an update, and only falls back to serving in-process when `memory.resident` is off, no models are set, or the daemon does not come up within 5 seconds. Three sessions started with no daemon now cost about 326 MB in total instead of about 838 MB. A second daemon for the same corpus now exits at once instead of taking the first one's socket on Linux (#391).
 
 ### Removed
 
