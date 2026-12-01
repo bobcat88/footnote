@@ -18,21 +18,35 @@ elif [[ -x .venv/bin/python ]]; then PY=.venv/bin/python
 fi
 PY_SYS="$(pick_python python3 python || true)"
 
+# sccache can overflow the Windows command line (os error 206, #389); retry that step once without it.
+cargo_retry() {
+  local log status=0
+  log="$(mktemp)"
+  "$@" 2>&1 | tee "$log" || status=$?
+  if [[ $status -ne 0 ]] && grep -q 'os error 206' "$log"; then
+    rm -f "$log"
+    RUSTC_WRAPPER= "$@"
+    return
+  fi
+  rm -f "$log"
+  return "$status"
+}
+
 cargo fmt --all --check
-cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo clippy --locked --workspace --all-targets --no-default-features --features library -- -D warnings
-cargo clippy --locked --workspace --all-targets --no-default-features --features memory -- -D warnings
-cargo clippy --locked --workspace --all-targets --no-default-features --features code -- -D warnings
-cargo clippy --locked --workspace --all-targets --features encryption -- -D warnings
+cargo_retry cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo_retry cargo clippy --locked --workspace --all-targets --no-default-features --features library -- -D warnings
+cargo_retry cargo clippy --locked --workspace --all-targets --no-default-features --features memory -- -D warnings
+cargo_retry cargo clippy --locked --workspace --all-targets --no-default-features --features code -- -D warnings
+cargo_retry cargo clippy --locked --workspace --all-targets --features encryption -- -D warnings
 if [[ -f artifacts/models/gte-small/manifest.json ]]; then
-  cargo test --locked --workspace --all-targets -- --include-ignored
+  cargo_retry cargo test --locked --workspace --all-targets -- --include-ignored
 else
   printf '%s\n' 'Optional artifacts/models/gte-small missing: skipping background_embeddings_and_opt_in_resident_recall' >&2
-  cargo test --locked --workspace --all-targets -- --include-ignored --skip background_embeddings_and_opt_in_resident_recall
+  cargo_retry cargo test --locked --workspace --all-targets -- --include-ignored --skip background_embeddings_and_opt_in_resident_recall
 fi
 # SQLCipher build (docs/adr/0003-encryption-backend.md): search crate plus the root encryption tests.
-cargo test --locked -p footnote-search --features encryption
-cargo test --locked -p footnote --features encryption --test sqlcipher_rust --test personal_cli
+cargo_retry cargo test --locked -p footnote-search --features encryption
+cargo_retry cargo test --locked -p footnote --features encryption --test sqlcipher_rust --test personal_cli
 
 if command -v node >/dev/null 2>&1; then
   node --test "apps/launcher/src/**/*.test.js"
@@ -43,11 +57,11 @@ fi
 
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*)
-    cargo test --locked --manifest-path apps/launcher/src-tauri/Cargo.toml
+    cargo_retry cargo test --locked --manifest-path apps/launcher/src-tauri/Cargo.toml
     ;;
   Linux*)
     if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists webkit2gtk-4.1; then
-      cargo test --locked --manifest-path apps/launcher/src-tauri/Cargo.toml
+      cargo_retry cargo test --locked --manifest-path apps/launcher/src-tauri/Cargo.toml
     fi
     ;;
 esac
