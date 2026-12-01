@@ -27,8 +27,10 @@ pub const MEMORY_SCOPE: &str = memory_scope_sql!();
 pub const PUBLIC_MEMORY: &str = concat!(memory_scope_sql!(), "<>'personal'");
 
 pub fn personal_chunk_ids(c: &Connection) -> Result<HashSet<i64>> {
-    let mut stmt = c.prepare_cached(&format!(
-        "SELECT ch.id FROM memories m JOIN chunks ch ON ch.source_id=m.source_id WHERE NOT ({PUBLIC_MEMORY})"
+    let mut stmt = c.prepare_cached(concat!(
+        "SELECT ch.id FROM memories m JOIN chunks ch ON ch.source_id=m.source_id WHERE NOT (",
+        memory_scope_sql!(),
+        "<>'personal')"
     ))?;
     Ok(stmt
         .query_map([], |r| r.get(0))?
@@ -398,6 +400,17 @@ pub fn text_chunks(c: &Connection, id: i64, text: &str, page: Option<i64>) -> Re
         if len == 0 {
             line = n as i64 + 1;
         }
+        let line_chars = s.chars().count() + 1;
+        if len + line_chars <= if fence { MAX } else { TARGET } {
+            // No flush can occur inside this line: copy it whole.
+            chunk.push_str(s);
+            chunk.push('\n');
+            len += line_chars;
+            if fence_line {
+                fence = !fence;
+            }
+            continue;
+        }
         for ch in s.chars().chain(std::iter::once('\n')) {
             if len >= if fence { MAX } else { TARGET } {
                 add_chunk(c, id, &heading, page, line, &chunk, &title)?;
@@ -426,14 +439,16 @@ pub fn add_chunk(
     if text.trim().is_empty() {
         return Ok(());
     }
-    c.execute(
+    c.prepare_cached(
         "INSERT INTO chunks(source_id,heading,page,line,text) VALUES(?1,?2,?3,?4,?5)",
-        params![id, heading, page, line, text],
-    )?;
-    c.execute(
-        "INSERT INTO search_fts(rowid,text,heading) VALUES(?1,?2,?3)",
-        params![c.last_insert_rowid(), text, format!("{title} {heading}")],
-    )?;
+    )?
+    .execute(params![id, heading, page, line, text])?;
+    c.prepare_cached("INSERT INTO search_fts(rowid,text,heading) VALUES(?1,?2,?3)")?
+        .execute(params![
+            c.last_insert_rowid(),
+            text,
+            format!("{title} {heading}")
+        ])?;
     Ok(())
 }
 fn freshness(path: &str, sha: &str, status: &str) -> &'static str {
@@ -505,8 +520,24 @@ pub fn take_lean_bytes() -> (u64, u64) {
     )
 }
 
+/// Serialized JSON length of `v`, counted without allocating the JSON.
+fn json_len<T: serde::Serialize>(v: &T) -> u64 {
+    struct ByteCounter(u64);
+    impl std::io::Write for ByteCounter {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0 += b.len() as u64;
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut n = ByteCounter(0);
+    serde_json::to_writer(&mut n, v).map_or(0, |()| n.0)
+}
+
 pub fn lean(mut hits: Vec<Value>) -> Vec<Value> {
-    let size = |h: &Vec<Value>| serde_json::to_vec(h).map_or(0, |b| b.len() as u64);
+    let size = |h: &Vec<Value>| json_len(h);
     let before = size(&hits);
     let mut urls = Urls::new();
     for v in &mut hits {
@@ -950,5 +981,79 @@ mod chunk_tests {
                 .unwrap(),
             -16_384
         );
+    }
+}
+
+#[cfg(test)]
+mod fastpath_tests {
+    use super::*;
+
+    // Mirror of the limits local to `text_chunks`.
+    const TARGET: usize = 2000;
+    const MAX: usize = 3000;
+
+    /// The pre-optimisation character loop, for text without headings.
+    fn reference_chunks(text: &str) -> Vec<String> {
+        let (mut out, mut chunk, mut len, mut fence) = (Vec::new(), String::new(), 0usize, false);
+        for s in text.lines() {
+            let t = s.trim_start();
+            let fence_line = t.starts_with("```") || t.starts_with("~~~");
+            if !fence && len + s.chars().count() > TARGET {
+                out.push(std::mem::take(&mut chunk));
+                len = 0;
+            }
+            for ch in s.chars().chain(std::iter::once('\n')) {
+                if len >= if fence { MAX } else { TARGET } {
+                    out.push(std::mem::take(&mut chunk));
+                    len = 0;
+                }
+                chunk.push(ch);
+                len += 1;
+            }
+            if fence_line {
+                fence = !fence;
+            }
+        }
+        out.push(chunk);
+        out.retain(|c| !c.trim().is_empty());
+        out
+    }
+
+    #[test]
+    fn text_chunks_fast_path_matches_char_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = open(&dir.path().join("t.db"), true).unwrap();
+        c.execute(
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(1,'r','p','h',1,'indexed','t')",
+            [],
+        )
+        .unwrap();
+        let long = "é".repeat(2500);
+        let fenced = format!("```\n{}\n```", "x".repeat(3200));
+        let mut text = String::new();
+        for i in 0..60 {
+            text += &format!("line {i} naïve café {}\n", "w".repeat(i * 7));
+        }
+        text += &format!("{long}\n{fenced}\nafter\n\n{}\n", "z".repeat(1990));
+        text += &format!("{}\nend", "y".repeat(2999));
+        text_chunks(&c, 1, &text, None).unwrap();
+        let got: Vec<String> = c
+            .prepare("SELECT text FROM chunks ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(got.len() > 3);
+        assert_eq!(got, reference_chunks(&text));
+    }
+
+    #[test]
+    fn json_len_matches_serialized_vec() {
+        let v = vec![
+            serde_json::json!({"a": "é\"x", "n": [1, 2.5, null]}),
+            serde_json::json!("plain"),
+        ];
+        assert_eq!(json_len(&v), serde_json::to_vec(&v).unwrap().len() as u64);
     }
 }
