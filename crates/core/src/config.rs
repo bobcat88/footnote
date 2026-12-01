@@ -328,6 +328,14 @@ pub fn catalogue() -> Vec<OptionSpec> {
             cost: "Registers a global Ctrl+Shift+Space shortcut while Footnote runs in the tray; off by default so it never overrides another app's shortcut",
         },
         OptionSpec {
+            key: "routing.provider",
+            default: json!("auto"),
+            range: None,
+            choices: Some(&["auto", "anthropic", "openai", "google"]),
+            gain: "Names the model provider of your agent host when Footnote cannot tell from the host's name or environment, so its model ladder (`ladders` in routing.json) applies",
+            cost: "A host that is detected keeps its detected provider; auto means no provider for an unknown host",
+        },
+        OptionSpec {
             key: "launcher.update_check",
             default: json!(true),
             range: None,
