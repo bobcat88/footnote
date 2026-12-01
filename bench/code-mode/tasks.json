@@ -1,0 +1,148 @@
+{
+  "version": 1,
+  "fixture": {
+    "builder": "tests/lean_graph_reads.rs, fn build_fixture_repo (LEAN-C1 multi-language fixture)",
+    "state": "Rebuilt from build_fixture_repo into an empty directory, then indexed with `footnote code-index <root>`. Languages: Rust (src/billing.rs, src/auth.rs, src/invoice.rs, src/checkout.rs, src/tiny.rs), TypeScript (web/format.ts, web/router.ts, web/checkout.ts), Python (services/orders.py, api/routes.py), plus config/settings.toml, which is not indexed.",
+    "verified_with": "footnote 0.14.0, FOOTNOTE_CODE_PARSER=1 (tree-sitter graph), 2026-12-01. Every expected item was read from `footnote code` output on the rebuilt fixture.",
+    "fn_root": "<fixture-root>"
+  },
+  "answer_format": "Final answer as JSON: {\"items\": [{\"symbol\": \"<name>\", \"file\": \"<path relative to the fixture root>\", \"line\": <int>}]}. Nothing else is graded.",
+  "tasks": [
+    {
+      "id": "C0_control",
+      "kind": "control",
+      "prompt": "Where is compute_fee defined? Give the file and the line where its definition starts. Answer in the answer format.",
+      "min_dependent_steps": 1,
+      "steps": [
+        "footnote code compute_fee --root <fixture-root>: read symbols[0].path (src/billing.rs) and symbols[0].lines[0] (431)."
+      ],
+      "expected": {
+        "items": [
+          {"symbol": "compute_fee", "file": "src/billing.rs", "line": 431}
+        ]
+      },
+      "normalisation": "One item: the definition start line, which is lines[0] of the symbol entry. Line 436 (the closing brace) is not an answer."
+    },
+    {
+      "id": "C1_round_cents_upstream",
+      "kind": "chain",
+      "prompt": "Starting from round_cents in the fixture, walk up the callers three levels using only the Footnote code graph. For every call edge you traverse, report the calling function's name, the file that contains the call, and the line of the call. Answer in the answer format.",
+      "min_dependent_steps": 3,
+      "steps": [
+        "footnote code round_cents --root <fixture-root>: read the callers (compute_fee, apply_discount), their files and their call lines.",
+        "footnote code compute_fee --root <fixture-root> and footnote code apply_discount --root <fixture-root>: read the callers of each (from step 1).",
+        "footnote code checkout_total --root <fixture-root> and footnote code build_invoice --root <fixture-root>: read the callers of each (from step 2). Both return none."
+      ],
+      "expected": {
+        "items": [
+          {"symbol": "apply_discount", "file": "src/billing.rs", "line": 440},
+          {"symbol": "build_invoice", "file": "src/invoice.rs", "line": 104},
+          {"symbol": "build_invoice", "file": "src/invoice.rs", "line": 105},
+          {"symbol": "checkout_total", "file": "src/checkout.rs", "line": 104},
+          {"symbol": "compute_fee", "file": "src/billing.rs", "line": 435}
+        ]
+      },
+      "normalisation": "One item per call edge. The same caller may appear twice with different lines (build_invoice calls compute_fee at 104 and apply_discount at 105). Symbol names are case-insensitive. Paths use forward slashes."
+    },
+    {
+      "id": "C2_normalize_code_upstream",
+      "kind": "chain",
+      "prompt": "Starting from normalizeCode in the fixture, walk up the callers three levels using only the Footnote code graph. For every call edge you traverse, report the calling function's name, the file that contains the call, and the line of the call. Answer in the answer format.",
+      "min_dependent_steps": 3,
+      "steps": [
+        "footnote code normalizeCode --root <fixture-root>: read its caller (formatCurrency) and the call line in web/format.ts.",
+        "footnote code formatCurrency --root <fixture-root>: read its callers (renderReceipt, handleWebhook), their files and call lines.",
+        "footnote code renderReceipt --root <fixture-root> and footnote code handleWebhook --root <fixture-root>: read the callers of each (from step 2). renderReceipt has none. handleWebhook is called by dispatchIncoming."
+      ],
+      "expected": {
+        "items": [
+          {"symbol": "dispatchIncoming", "file": "web/router.ts", "line": 402},
+          {"symbol": "formatCurrency", "file": "web/format.ts", "line": 323},
+          {"symbol": "handleWebhook", "file": "web/router.ts", "line": 398},
+          {"symbol": "renderReceipt", "file": "web/checkout.ts", "line": 104}
+        ]
+      },
+      "normalisation": "One item per call edge, as in C1. Symbol names are case-insensitive. Paths use forward slashes."
+    },
+    {
+      "id": "C3_handle_webhook_callees_upstream",
+      "kind": "chain",
+      "prompt": "Take the direct callees of handleWebhook. For each of them, walk up its callers, then walk up the callers of those callers, using only the Footnote code graph. Report every call edge you traverse in the two caller levels (not the edges out of handleWebhook itself): the calling function's name, the file of the call, and the line of the call. Answer in the answer format.",
+      "min_dependent_steps": 3,
+      "steps": [
+        "footnote code handleWebhook --root <fixture-root>: read its callees (formatCurrency at web/router.ts:398, verifySignature at web/router.ts:395).",
+        "footnote code formatCurrency --root <fixture-root> and footnote code verifySignature --root <fixture-root>: read the callers of each (from step 1).",
+        "footnote code renderReceipt --root <fixture-root> and footnote code handleWebhook --root <fixture-root>: read the callers of each (from step 2). renderReceipt has none. handleWebhook is called by dispatchIncoming."
+      ],
+      "expected": {
+        "items": [
+          {"symbol": "dispatchIncoming", "file": "web/router.ts", "line": 402},
+          {"symbol": "handleWebhook", "file": "web/router.ts", "line": 395},
+          {"symbol": "handleWebhook", "file": "web/router.ts", "line": 398},
+          {"symbol": "renderReceipt", "file": "web/checkout.ts", "line": 104}
+        ]
+      },
+      "normalisation": "One item per call edge in the two caller levels. The two handleWebhook items are different call sites (395 calls verifySignature, 398 calls formatCurrency). Edges out of handleWebhook are not items."
+    },
+    {
+      "id": "C4_reserve_charge_upstream",
+      "kind": "chain",
+      "prompt": "Starting from reserve_stock and charge_card, walk up their callers three levels using only the Footnote code graph. For every call edge you traverse, report the calling function's name, the file that contains the call, and the line of the call. Answer in the answer format.",
+      "min_dependent_steps": 3,
+      "steps": [
+        "footnote code reserve_stock --root <fixture-root> and footnote code charge_card --root <fixture-root>: read the callers of each (process_order, services/orders.py lines 340 and 342).",
+        "footnote code process_order --root <fixture-root>: read its callers (submit_order_endpoint, api/routes.py line 79).",
+        "footnote code submit_order_endpoint --root <fixture-root>: read its callers. None."
+      ],
+      "expected": {
+        "items": [
+          {"symbol": "process_order", "file": "services/orders.py", "line": 340},
+          {"symbol": "process_order", "file": "services/orders.py", "line": 342},
+          {"symbol": "submit_order_endpoint", "file": "api/routes.py", "line": 79}
+        ]
+      },
+      "normalisation": "One item per call edge. process_order appears twice because it calls reserve_stock at 340 and charge_card at 342."
+    },
+    {
+      "id": "C5_build_invoice_downward",
+      "kind": "chain",
+      "prompt": "Starting from build_invoice, walk down its callees three levels using only the Footnote code graph. For every call edge you traverse, report the calling function's name, the file that contains the call, and the line of the call. Answer in the answer format. Use the validate defined in src/billing.rs, not the one in src/auth.rs.",
+      "min_dependent_steps": 3,
+      "steps": [
+        "footnote code build_invoice --root <fixture-root>: read its callees (compute_fee at src/invoice.rs:104, apply_discount at src/invoice.rs:105).",
+        "footnote code compute_fee --root <fixture-root> and footnote code apply_discount --root <fixture-root>: read the callees of each (from step 1). compute_fee calls validate (432) and round_cents (435); apply_discount calls round_cents (440).",
+        "footnote code validate --root <fixture-root> (pick the src/billing.rs entry) and footnote code round_cents --root <fixture-root>: read their callees (from step 2). Both return none."
+      ],
+      "expected": {
+        "items": [
+          {"symbol": "apply_discount", "file": "src/billing.rs", "line": 440},
+          {"symbol": "build_invoice", "file": "src/invoice.rs", "line": 104},
+          {"symbol": "build_invoice", "file": "src/invoice.rs", "line": 105},
+          {"symbol": "compute_fee", "file": "src/billing.rs", "line": 432},
+          {"symbol": "compute_fee", "file": "src/billing.rs", "line": 435}
+        ]
+      },
+      "normalisation": "One item per call edge, keyed by the calling function and the call line. Edges into src/auth.rs validate do not exist in this walk."
+    },
+    {
+      "id": "C6_dispatch_incoming_downward",
+      "kind": "chain",
+      "prompt": "Starting from dispatchIncoming, walk down its callees three levels using only the Footnote code graph. For every call edge you traverse, report the calling function's name, the file that contains the call, and the line of the call. Answer in the answer format.",
+      "min_dependent_steps": 3,
+      "steps": [
+        "footnote code dispatchIncoming --root <fixture-root>: read its callee (handleWebhook, call line 402 in web/router.ts).",
+        "footnote code handleWebhook --root <fixture-root>: read its callees (verifySignature at web/router.ts:395, formatCurrency at web/router.ts:398).",
+        "footnote code formatCurrency --root <fixture-root> and footnote code verifySignature --root <fixture-root>: read the callees of each (from step 2). formatCurrency calls normalizeCode (web/format.ts:323); verifySignature has none."
+      ],
+      "expected": {
+        "items": [
+          {"symbol": "dispatchIncoming", "file": "web/router.ts", "line": 402},
+          {"symbol": "formatCurrency", "file": "web/format.ts", "line": 323},
+          {"symbol": "handleWebhook", "file": "web/router.ts", "line": 395},
+          {"symbol": "handleWebhook", "file": "web/router.ts", "line": 398}
+        ]
+      },
+      "normalisation": "One item per call edge, keyed by the calling function and the call line. The file of each item is the file that contains the call, which for formatCurrency is web/format.ts."
+    }
+  ]
+}
