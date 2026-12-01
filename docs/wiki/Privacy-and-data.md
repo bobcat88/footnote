@@ -10,8 +10,9 @@ call. Footnote has no accounts and no telemetry. Search, memory, the code graph 
 - **Projects you index.** `footnote code-index` reads the source files of that project, minus the files it ignores
   (see [Footnote Code](Code.md)).
 - **Your agents' session files**, on this computer: the hooks read Claude Code, Codex and Antigravity transcripts to
-  count work and skill use, and `footnote usage` reads them to count tokens. Usage reports keep counts, not prompt or
-  answer text.
+  count work and skill use, and `footnote usage` reads Claude Code, Codex, Antigravity and DeepSeek Harness transcripts
+  to count tokens. Usage reports keep counts and structural session metadata (`cwd`, git branch and harness/subagent
+  labels) for `by_activity`, never prompt text, assistant replies, thinking text or tool output.
 - **Hook events** from the agents you connected (see [Connect your agent](Connect-your-agent.md)).
 
 ## What it stores, and where
@@ -29,10 +30,47 @@ folder in `FOOTNOTE_STATE_DIR`. Footnote gives it user-only permissions.
 | Hook logs | `memory-hook/activity.jsonl` records memory ids, projects and times, never what you asked (`memory.activity`). `skill-outcomes.jsonl` holds skill names and counts |
 | Shell output handles | Full output of commands run through `footnote run`, kept 24 hours (at most 200 handles) and never when a credential is detected |
 | Lean ledgers | Sizes and hook decisions, without commands or tool payloads (`usage.lean_log`) |
+| Usage index (`usage/index.json`) | Per-file token counts, rate limits and structural session metadata (`cwd`, branch and harness/subagent labels) used for `by_activity`; never prompt or answer text |
 | Audit log | An append-only, tamper-evident record of every MCP call, checked with `footnote audit verify` |
 | Timings (`metrics.jsonl`) | Only when you turn on `memory.metrics`; stays local |
 
 `footnote uninstall --memory --lean` removes hooks and MCP entries and keeps all of the above.
+
+### Usage activity classification (`by_activity`)
+
+`footnote usage` splits token spend under `by_activity` (and labels single sessions in `footnote usage --file <path>`
+under `activity`) into four buckets: `reviewing`, `experimenting`, `building` and `unclassified`.
+
+- **Metadata-only privacy guarantee:** Classification uses only structural session metadata: working directory (`cwd`),
+  git branch and harness or subagent role/type labels (plus a `/subagents/` path component). Footnote never reads or
+  stores prompt text, assistant replies, thinking blocks or tool output to classify activity.
+- **Precedence:** `reviewing` > `experimenting` > `building` > `unclassified`. Explicit review or experiment signals win
+  over a generic worktree path, and sessions matching none of the rules are counted under `unclassified`.
+- **Default rules** (case-insensitive; `cwd` matches path segments, `branch` matches `/` or `-` prefixes or exact
+  segments, and `label` matches exact labels or tokens split on `[-_ /:]`):
+  - `reviewing`: `label` (`review`, `reviewer`, `code-review`, `pr-review`, `mr-review`, `audit`, `critic`), `branch`
+    (`review/`, `pr-`, `mr-`, `audit/`), `cwd` (`review`, `reviews`).
+  - `experimenting`: `label` (`research`, `experiment`, `explore`, `spike`, `bench`, `benchmark`, `eval`, `prototype`),
+    `branch` (`exp/`, `experiment/`, `spike/`, `research/`, `bench/`, `poc/`, `proto/`), `cwd` (`scratch`, `sandbox`,
+    `spike`, `exp`, `experiment`, `experiments`, `bench`, `lab`, `playground`, `tmp`, `temp`).
+  - `building`: `label` (`build`, `builder`, `implement`, `implementation`, `coder`, `dev`, `fix`, `worker`), `branch`
+    (`feat/`, `fix/`, `perf/`, `refactor/`, `chore/`, `ci/`, `build/`, `docs/`, `test/`, `release/`, `hotfix/`), `cwd`
+    (`wt`, `worktree`, `worktrees`, `build`).
+  - `unclassified`: any session that does not match the rules above.
+- **Configuration:** Override any signal list per activity under `"activity_rules"` in `<state>/usage.json` (or force it
+  machine-wide under `"usage.activity_rules"` in `policy.json`). Set a field to `[]` to disable that signal; missing or
+  malformed entries fall back safely to the defaults. Rule changes apply on the next `footnote usage` run without
+  re-reading session files.
+
+```json
+{
+  "activity_rules": {
+    "reviewing": { "cwd": ["review"], "branch": ["review/", "pr-"], "label": ["reviewer"] },
+    "experimenting": { "cwd": ["scratch", "lab"], "branch": ["exp/", "spike/"], "label": ["research"] },
+    "building": { "cwd": ["wt", "worktrees"], "branch": ["feat/", "fix/"], "label": ["builder"] }
+  }
+}
+```
 
 ## What never leaves the machine
 
