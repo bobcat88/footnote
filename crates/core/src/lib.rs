@@ -13,6 +13,7 @@ pub mod config;
 pub mod jobs;
 pub mod metrics;
 pub mod path_map;
+pub mod routing;
 pub mod state;
 
 /// Resolve an executable by its path relative to the Windows system directory.

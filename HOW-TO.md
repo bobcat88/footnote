@@ -180,6 +180,13 @@ footnote memory health                       # retire now (add --handoff-ttl <ho
 footnote config set memory.handoff_ttl_hours 72
 ```
 
+**Model ladder.** Footnote can tell which provider your agent host runs under (from the MCP client name, then the host's environment) and hold that provider's ordered model ladder, cheapest to strongest. A host it cannot recognise uses `routing.provider` (`auto` by default, meaning none). You set the ladder in `routing.json` in the state folder; none ships, so an unset ladder is empty. Nothing picks a model yet.
+
+```bash
+footnote config set routing.provider openai   # anthropic, openai, google or auto
+# routing.json: {"ladders": {"openai": ["<cheapest model>", "<next>", "<strongest model>"]}}
+```
+
 **Memory cleaning.** Every 7 days, the next session start uses Claude Code with Haiku, when selected, to review stale project memories: finished work, decisions a later memory replaces, repeats. With Codex selected, cleaning uses only local rules. Those rules retire exact duplicates, handoffs older than `memory.handoff_ttl_hours` (48) and session notes older than `memory.session_ttl_days` (14). A model review costs about 40k input tokens on your subscription, and never sends conversations or global memories. A failed run (no tokens left, CLI missing) is retried the next day, up to 7 times. `footnote status` shows the next run and any warning.
 
 ```bash
