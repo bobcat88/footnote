@@ -4,13 +4,13 @@ Last reviewed: 2026-11-21 · Owner: Footnote maintainers
 ## 1. Product family & editions
 - **Footnote One (Apache-2.0, this repository):** one local Rust binary + MCP server + optional Tauri desktop Launcher covering four free products, each toggleable independently:
   - **Footnote Library:** hybrid search (Tantivy BM25 + local int8 embeddings) over local notes, documents, and crawled library documentation, with file, line, hash, and freshness on every result.
-  - **Footnote Memory:** persistent per-machine agent memory (preferences, decisions, fixes, session handoffs) with automatic hooks across Claude Code, Codex, Gemini CLI, Grok, and Antigravity.
+  - **Footnote Memory:** persistent per-machine agent memory (preferences, decisions, fixes, session handoffs) with automatic hooks across Claude Code, Codex, Grok, and Antigravity.
   - **Footnote Code:** compiler-grade (SCIP) and tree-sitter code graph for definitions, callers, callees, impact radius, file outlines, and architecture maps.
   - **Footnote Lean:** preservation-first command-output compaction (`footnote run` / `footnote hook lean`) and per-session token/cost usage accounting (`footnote usage` / `footnote gain`).
 - **Footnote Enterprise (separate private commercial repository):** company-only modules — SSO/RBAC, multi-team federated indexes, compliance kits, and Footnote Alias (local PII pseudonymization). Never bundled into the free engine.
 
 ## 2. Users and context
-- Primary user: a developer or technical lead who works daily with AI coding agents (Claude Code, Codex, Cursor, Gemini CLI, Antigravity, or any MCP host), experienced, careful about what leaves their machine.
+- Primary user: a developer or technical lead who works daily with AI coding agents (Claude Code, Codex, Cursor, Antigravity, or any MCP host), experienced, careful about what leaves their machine.
 - Context of use: CLI, MCP stdio server, desktop Launcher (`apps/launcher`), and static product site (`site/`, mobile floor 390 px, desktop 1440 x 900). English first; French and multilingual corpora are first-class cases.
 
 ## 3. Top three tasks

@@ -134,13 +134,13 @@ For any other MCP host (Cursor, Windsurf, Zed, VS Code, Cline):
 
 ## What it does
 
-Stacking separate MCP servers adds their tool schemas to your agent's context on every turn. **Footnote** packs four local, toggleable (`footnote config`) modules into one Rust binary with an **8-tool, <5 KB** MCP schema:
+Stacking separate MCP servers adds their tool schemas to your agent's context on every turn. **Footnote** packs four local, toggleable (`footnote config`) modules into one Rust binary with an **8-tool, 3,979 B** MCP schema (cap 5,000 B, [`MCP-61`](BENCHMARKS.md)):
 
 | Module | What you get |
 |---|---|
 | **Library** | Hybrid search (Tantivy BM25 + URL path-slug indexing + French elision `footnote_subword_v2` + local int8 ONNX or opt-in Vulkan GPU embeddings) over Markdown, text, Office docs (`.docx`/`.pptx`/`.xlsx`/`.xls`/`.ods`), native PDFium PDFs, local folders (`footnote corpora index`), read-only `.db`/`.fnbundle` imports, and crawled docs (`footnote docs add`, or strictly offline via `library.crawler_enabled = false`), backed by a global content-addressed embedding cache. Every hit carries file, line, SHA-256, and `current`/`stale` freshness. |
 | **Memory** | Persistent per-machine agent memory (preferences, decisions, fixes, handoffs) with 1-hop associative recall, deterministic auto-anchoring, joined cross-product lookup (`footnote_recall(all: true)`), unified hook + MCP budget & shared shown-log, branch/worktree switch cues, failed-command fix recall, stale-anchor sweeper, Skills auto-discovery & Antigravity/Claude/Codex outcome tracking, and `footnote pack`. No second LLM reads your chat. |
-| **Code** | Compiler-backed SCIP code graph (`rust-analyzer`, `scip-typescript`, `scip-python`, `scip-java` overlay) with tree-sitter fallback: definitions, callers/callees, graph-first reads (`footnote_code(op="read")`), `code-impact --diff`, the impact radius of each edit shown to the agent before it lands, `code-map`, on-demand Inputs & Outputs map (`footnote code-io`), and `footnote grep`. |
+| **Code** | Compiler-backed SCIP code graph (`rust-analyzer`, `scip-typescript`, and `scip-python`) with tree-sitter fallback: definitions, callers/callees, graph-first reads (`footnote_code(op="read")`), `code-impact --diff`, the impact radius of each edit shown to the agent before it lands, `code-map`, on-demand Inputs & Outputs map (`footnote code-io`), and `footnote grep`. |
 | **Lean** | Shell output compaction (`footnote run`, `footnote hook lean`) with reversible raw handles (`footnote output <id>`), Antigravity `read_file`/`view_file`/`grep_search` interception + unchanged re-read guard, Turn-1 prefix bloat audit (`footnote audit-prefix`), opt-in Lean B write-less rules (`memory.lean_rules`), and local usage tracking (`footnote usage` with bundled offline LiteLLM pricing, `footnote gain`). |
 
 The **Windows Desktop Launcher** (`footnote-launcher.exe`, launcher process tray idle RAM **11.4 MB**, **0** background WebView2 processes; the engine processes `footnote.exe` are not included and are measured in INF-35: about 280 MB once the embedding models are loaded, held once by the shared daemon) bundles all four modules plus an opt-in global Quick Palette (`Ctrl+Shift+Space`), Library offline crawler toggle, local folder indexer, read-only `.db`/`.fnbundle` import & safe 2-click Clear missing sweep, Skills prerequisites/sync & review workbench with diff & provenance, side-by-side Code Inputs & Outputs map, and a Usage Lean B toggle with clickable 4-bar effort pictogram.
@@ -175,7 +175,7 @@ Every result below comes from the verified scorecard in [`BENCHMARKS.md`](BENCHM
 - Vector scans run 2.78x to 3.33x faster with AVX2, and multi-threading adds up to 2.61x ([`INF-26`, `INF-30`](BENCHMARKS.md)).
 - Searching 24 corpora at once drops from 363 ms to 100 ms ([`INF-21`](BENCHMARKS.md)).
 - Office files are extracted in 0.02 ms and digital PDFs in under 0.71 ms, with no Python ([`LIB-44`, `LIB-46`](BENCHMARKS.md)).
-- A shared embedding cache cuts re-embedding by 44.2% on a typical docs upgrade ([`INF-32`](BENCHMARKS.md)). The optional Vulkan GPU path embeds 5.95x faster.
+- A shared embedding cache cuts re-embedding by 44.2% on a typical docs upgrade ([`INF-32`](BENCHMARKS.md)). The optional Vulkan GPU path is available; no speed-up is claimed until it has a [`BENCHMARKS.md`](BENCHMARKS.md) receipt.
 - Windows hooks run in 16.4 to 19.3 ms and launch no `git.exe` ([`INF-22`](BENCHMARKS.md)).
 - Session-start injection shrinks by 57.1% with no repeat deliveries ([`HOOK-BUDGET`](BENCHMARKS.md)).
 - Graph-first code reads cut pre-edit tokens by 93.5% ([`LEAN-C1`](BENCHMARKS.md)).
