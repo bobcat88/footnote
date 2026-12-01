@@ -16,10 +16,15 @@ license: MIT
 | P3 | filler: "in order to" / "due to the fact that" / "it is worth noting" / "serves as" | WARN |
 | P4 | framing: "not just X, but Y" / "plays a key role" | WARN |
 | P5 | stacked hedge: "could potentially" / "might possibly" | WARN |
-| P6 | em dash, or an en dash used as one | WARN |
+| P6 | em dash, or an en dash used as one (+ density) | WARN |
 | P7 | bold list label restated in its own line | WARN |
 | P8 | curly quotes | WARN |
 | P9 | sentence over 35 words | WARN |
+| P10 | repeated rule-of-three list | WARN |
+| P11 | shallow -ing tail (", highlighting...") | WARN |
+| P12 | vague attribution ("experts argue") | WARN |
+| P13 | knowledge-limit disclaimer | WARN |
+| P14 | decorative emoji in heading or bullet | WARN |
 
 The linter sees words, not meaning. Read the text back.
 
@@ -29,6 +34,10 @@ The linter sees words, not meaning. Read the text back.
 - One idea per sentence / active voice, name the actor / plain words: use, help, many, if
 - One term per thing, no synonym cycling
 - Cut: puffery / "experts say" / generic conclusions / adverbs propping a weak verb
+- Cut staged run-ups, dramatic one-line closers, meta-commentary about the document, and repeated headings in the first sentence
+- Drop shallow -ing tails and vague links ("associated with"); name the concrete relationship or mechanism
+- Avoid forced groups of three and fake "from X to Y" ranges; prefer concrete words over abstract metaphor nouns (substrate, flywheel, north star)
+- Never fill gaps with knowledge-limit disclaimers or guesses; state what is missing or cut
 - Could the sentence appear unchanged in another project's docs? It says nothing; cut it
 - Sentence-case headings / no decorative emoji / little bold / lists only for real lists, at their natural length
 - Commit and PR: what and why on the first line; how it was verified

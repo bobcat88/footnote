@@ -14,6 +14,10 @@ section is also its GitHub release notes.
 - Footnote Code now links COBOL `COPY name` and `EXEC SQL INCLUDE name` to the copybook file, so a copybook's callers are the programs that include it and `footnote code-unresolved` lists the names with no file in the project. On `CardDemo` and `CICS GenApp` every file pair the GnuCOBOL preprocessor finds is linked, with no extra one (#290).
 - Handoffs and session notes now expire on their own. `memory.handoff_ttl_hours` (48 by default, counted from the save time) and `memory.session_ttl_days` (14) are set once and used by the save path, `memory-clean` and the session-start pack. A memory health check retires what is past its lifetime when the daemon starts and once a day; `footnote memory health [--dry-run] [--handoff-ttl <hours>]` runs it now, and the Launcher's Memory screen shows the last check, a **Run now** button and both lifetimes (#312).
 
+### Changed
+
+- The `write-plainly` skill and its `prose-lint` checker now flag high em-dash density, repeated rule-of-three lists, shallow `-ing` participial tails, vague attributions, knowledge-limit disclaimers, decorative emojis in headings or bullets, and additional AI stock phrases.
+
 ### Fixed
 
 - `footnote memory-recall` and `footnote memory-pack` now find the agent memory database without `--db`, as the MCP tools and `footnote find` do, so a script can chain them without knowing the path. An explicit `--db` still wins (#370).
