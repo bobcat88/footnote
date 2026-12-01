@@ -25,6 +25,9 @@ pub fn status() -> Result<Value> {
         "embedding_device": embedding_device(&state),
         // Steps that failed again and again in the last 24 hours (#517), from metrics.jsonl when `memory.metrics` is on.
         "failing": failing(&state),
+        // Every Footnote process running now with its role and RAM, so the several `footnote.exe` in Task Manager can be told
+        // apart (#376).
+        "running": crate::procs::running(),
     }))
 }
 

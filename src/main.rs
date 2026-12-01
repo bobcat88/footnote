@@ -61,6 +61,7 @@ mod session_context;
 #[cfg_attr(not(feature = "memory"), allow(dead_code))]
 mod agent_skills;
 // Written by the Memory hook, read by `footnote skills stats` (Library).
+mod procs;
 #[cfg_attr(not(all(feature = "memory", feature = "library")), allow(dead_code))]
 mod skill_outcomes;
 #[cfg(feature = "library")]
