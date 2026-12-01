@@ -84,7 +84,7 @@
       <article class="tile">
         <div class="tile-top"><span class="picto" aria-hidden="true"><svg class="mk"><use href="#ic-ram"/></svg></span><span class="tag">INF-29</span></div>
         <h3>11.4 MB launcher tray idle RAM <span>−96.3 %</span></h3>
-        <p>Frees all WebView2 processes when closed to tray, holding <b>11.4 MB</b> idle working set (<b>27.4 MB</b> after close) vs <b>306.2 MB</b> previously, with <b>265.0 ms</b> median reopen. These figures cover the launcher process (<code>footnote-launcher.exe</code>) only. The engine processes (<code>footnote.exe</code>: the daemon and each agent's MCP server) are not included and are being measured in #376.</p>
+        <p>Frees all WebView2 processes when closed to tray, holding <b>11.4 MB</b> idle working set (<b>27.4 MB</b> after close) vs <b>306.2 MB</b> previously, with <b>265.0 ms</b> median reopen. These figures cover the launcher process (<code>footnote-launcher.exe</code>) only. The engine processes (<code>footnote.exe</code>: the daemon and each agent's MCP server) are not included and are measured in INF-35: about 280 MB once the embedding models are loaded, held once by the shared daemon.</p>
         <div class="meter-pair" role="img" aria-label="Launcher process working set RAM, engine not included: 11.4 MB idle in tray versus 306.2 MB with background WebView2, 96.3% reduction">
           <div class="m-row us"><span>Tray idle</span><span class="m-track"><i class="p4"></i></span><span>11.4 MB</span></div>
           <div class="m-row"><span>Prior UI</span><span class="m-track"><i class="p100"></i></span><span>306.2 MB</span></div>
