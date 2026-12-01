@@ -17,7 +17,7 @@ Written 2026-11-11. Nothing here is a claim of superiority; it is how we find ou
 | `models.lock.json` | Pinned embedding model artifacts with SHA-256 hashes |
 | `engines.py`, `run.py` | Product engines (CLI/MCP as shipped) and the receipt-writing benchmark runner |
 | `compare.py` | Paired bootstrap comparison (10,000 resamples, 95% confidence interval) |
-| `code-mode/tasks.json`, `code-mode/check.py` | Dependent-chain task set on the LEAN-C1 fixture (6 chains and 1 control, each with a checked expected answer). `check.py` grades one answer (`--task ID --answer FILE`) and self-tests every oracle (`--self-test`), stdlib only, run with `python -I` |
+| `../scripts/code_mode_bench/` (`tasks.json`, `check.py`) | Dependent-chain task set on the LEAN-C1 fixture (6 chains and 1 control, each with a checked expected answer). `check.py` grades one answer (`--task ID --answer FILE`) and self-tests every oracle (`--self-test`), stdlib only, run with `python -I` |
 
 ### Validation already done
 

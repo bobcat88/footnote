@@ -2,8 +2,8 @@
 """Grade a final answer for a code-mode bench task (stdlib only).
 
 Usage:
-  python -I bench/code-mode/check.py --task ID --answer FILE|-
-  python -I bench/code-mode/check.py --self-test
+  python -I scripts/code_mode_bench/check.py --task ID --answer FILE|-
+  python -I scripts/code_mode_bench/check.py --self-test
 
 Exit 0 when the answer matches the expected set, 1 otherwise (or for an
 unknown task id). Prints one line.
