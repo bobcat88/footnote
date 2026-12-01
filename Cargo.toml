@@ -41,7 +41,7 @@ wait-timeout = "0.2"
 time = { version = "0.3", features = ["local-offset", "parsing"] }
 interprocess = "2.4.8"
 getrandom = "0.4.3"
-tantivy = "0.27"
+tantivy = { version = "0.27", default-features = false, features = ["mmap", "stemmer", "lz4-compression"] }
 # Embeddings in-process (crates/search/src/encoder.rs): ONNX Runtime 1.31, statically linked; tokenizers 0.23.2 (same ids, type ids, masks and offsets as 0.22.2 on both default models, checked 2026-11-17). Regex backend fancy-regex (pure Rust, no C Oniguruma): ids, type ids, masks and offsets identical to onig on all four models, checked 2026-11-21 (#369).
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-rustls", "api-31"] }
 tokenizers = { version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
