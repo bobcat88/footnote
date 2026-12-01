@@ -12,6 +12,7 @@ pub mod radius;
 pub mod read;
 pub mod refactor;
 pub mod scip;
+mod stakes;
 pub mod sync;
 mod ts;
 pub use io_map::{DEFAULT_IO_LIMIT, IoMapOptions, MAX_IO_FILES, MAX_IO_LIMIT, io_map};
@@ -1720,6 +1721,7 @@ struct ImpactCaller {
     call_line: i64,
     origin: String,
     is_test: bool,
+    seed_ids: Vec<i64>,
 }
 
 impl ImpactCaller {
@@ -1754,7 +1756,8 @@ struct ImpactWalk<'c> {
     mod_q: rusqlite::Statement<'c>,
     rust_test_mod_spans: HashMap<i64, Vec<(i64, i64)>>,
     seen_syms: HashSet<i64>,
-    seen_file_refs: HashSet<(i64, String)>,
+    caller_idx: HashMap<i64, usize>,
+    file_ref_idx: HashMap<(i64, String), usize>,
     callers: Vec<ImpactCaller>,
     graded: (usize, usize),
 }
@@ -1762,13 +1765,26 @@ struct ImpactWalk<'c> {
 impl ImpactWalk<'_> {
     /// Take one caller row found at `level`: a caller not seen before joins `callers` (and `next`, the next level's
     /// frontier); file-scoped references are kept once per file and origin.
-    fn take(&mut self, level: usize, row: ImpactRow, next: &mut Vec<i64>) -> Result<()> {
+    fn take(
+        &mut self,
+        level: usize,
+        root_seed: i64,
+        row: ImpactRow,
+        next: &mut Vec<(i64, i64)>,
+    ) -> Result<()> {
         let (caller_id, cs_name, cs_kind, path, cs_line, call_line, edge_origin, file_id, cs_scip) =
             row;
         let file = path.replace('\\', "/");
+        let mut sym_key: Option<i64> = None;
+        let mut file_key: Option<(i64, String)> = None;
         let (cname, ckind, line, is_test) =
             if let (Some(cid), Some(cname), Some(ckind)) = (caller_id, cs_name, cs_kind) {
                 if !self.seen_syms.insert(cid) {
+                    if let Some(&idx) = self.caller_idx.get(&cid)
+                        && !self.callers[idx].seed_ids.contains(&root_seed)
+                    {
+                        self.callers[idx].seed_ids.push(root_seed);
+                    }
                     return Ok(());
                 }
                 let line = cs_line.unwrap_or(call_line);
@@ -1802,13 +1818,19 @@ impl ImpactWalk<'_> {
                         .iter()
                         .any(|&(start, end)| start <= line && line <= end);
                 }
-                next.push(cid);
+                next.push((cid, root_seed));
+                sym_key = Some(cid);
                 (cname, ckind, line, test)
             } else {
-                if !self.seen_file_refs.insert((file_id, edge_origin.clone())) {
+                let key = (file_id, edge_origin.clone());
+                if let Some(&idx) = self.file_ref_idx.get(&key) {
+                    if !self.callers[idx].seed_ids.contains(&root_seed) {
+                        self.callers[idx].seed_ids.push(root_seed);
+                    }
                     return Ok(());
                 }
                 let test = is_test_caller(&file, "<top-level>", "file", None);
+                file_key = Some(key);
                 (
                     "<top-level>".to_string(),
                     "file".to_string(),
@@ -1821,6 +1843,7 @@ impl ImpactWalk<'_> {
         } else {
             self.graded.1 += 1;
         }
+        let idx = self.callers.len();
         self.callers.push(ImpactCaller {
             level,
             name: cname,
@@ -1830,7 +1853,14 @@ impl ImpactWalk<'_> {
             call_line,
             origin: edge_origin,
             is_test,
+            seed_ids: vec![root_seed],
         });
+        if let Some(cid) = sym_key {
+            self.caller_idx.insert(cid, idx);
+        }
+        if let Some(key) = file_key {
+            self.file_ref_idx.insert(key, idx);
+        }
         Ok(())
     }
 }
@@ -1897,14 +1927,15 @@ fn walk_impact_callers_from(
         )?,
         rust_test_mod_spans: HashMap::new(),
         seen_syms: HashSet::new(),
-        seen_file_refs: HashSet::new(),
+        caller_idx: HashMap::new(),
+        file_ref_idx: HashMap::new(),
         callers: Vec::new(),
         graded: (0, 0),
     };
-    let mut frontier: Vec<i64> = Vec::new();
+    let mut frontier: Vec<(i64, i64)> = Vec::new();
     for &id in seeds {
         if walk.seen_syms.insert(id) {
-            frontier.push(id);
+            frontier.push((id, id));
         }
     }
     let max_walk = limit.max(1) * 4;
@@ -1915,16 +1946,16 @@ fn walk_impact_callers_from(
                 Some(q) => q,
                 None => one_q.insert(c.prepare(&level_sql("r.symbol_id = ?1", "?1", "", ""))?),
             };
-            for &id in &frontier {
+            for &(id, root_seed) in &frontier {
                 for row in q.query_map([id], |r| impact_row(r, 0))? {
-                    walk.take(level, row?, &mut next)?;
+                    walk.take(level, root_seed, row?, &mut next)?;
                 }
             }
         } else {
             // The ids are our own integers, so they go into the statement text (a bound `json_each` list was no faster).
             let list = frontier
                 .iter()
-                .map(i64::to_string)
+                .map(|(id, _)| id.to_string())
                 .collect::<Vec<_>>()
                 .join(",");
             let mut q = c.prepare(&level_sql(
@@ -1939,9 +1970,9 @@ fn walk_impact_callers_from(
                 let (symbol, row) = row?;
                 by_symbol.entry(symbol).or_default().push(row);
             }
-            for id in &frontier {
-                for row in by_symbol.remove(id).unwrap_or_default() {
-                    walk.take(level, row, &mut next)?;
+            for &(id, root_seed) in &frontier {
+                for row in by_symbol.remove(&id).unwrap_or_default() {
+                    walk.take(level, root_seed, row, &mut next)?;
                 }
             }
         }
@@ -2038,7 +2069,11 @@ pub struct DiffFile {
     pub path: String,
     pub status: DiffStatus,
     pub hunks: Vec<DiffHunk>,
+    pub(crate) hunk_lines: Vec<String>,
 }
+
+const MAX_HUNK_LINES_PER_FILE: usize = 512;
+const MAX_HUNK_LINE_BYTES: usize = 512;
 
 fn unquote_git_path(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -2119,12 +2154,14 @@ pub fn parse_unified_diff(diff: &str) -> Vec<DiffFile> {
     let mut new_path: Option<String> = None;
     let mut saw_headers = false;
     let mut hunks: Vec<DiffHunk> = Vec::new();
+    let mut hunk_lines: Vec<String> = Vec::new();
 
     let flush = |by_path: &mut std::collections::BTreeMap<String, DiffFile>,
                  old_path: &mut Option<String>,
                  new_path: &mut Option<String>,
                  saw_headers: &mut bool,
-                 hunks: &mut Vec<DiffHunk>| {
+                 hunks: &mut Vec<DiffHunk>,
+                 hunk_lines: &mut Vec<String>| {
         if *saw_headers {
             let resolved = match (old_path.take(), new_path.take()) {
                 (None, Some(new)) => Some((new, DiffStatus::Added)),
@@ -2137,15 +2174,21 @@ pub fn parse_unified_diff(diff: &str) -> Vec<DiffFile> {
                     path,
                     status,
                     hunks: Vec::new(),
+                    hunk_lines: Vec::new(),
                 });
                 entry.status = status;
                 entry.hunks.append(hunks);
+                let remaining = MAX_HUNK_LINES_PER_FILE.saturating_sub(entry.hunk_lines.len());
+                entry
+                    .hunk_lines
+                    .extend(hunk_lines.drain(..).take(remaining));
             }
         }
         *old_path = None;
         *new_path = None;
         *saw_headers = false;
         hunks.clear();
+        hunk_lines.clear();
     };
 
     for line in diff.lines() {
@@ -2156,6 +2199,7 @@ pub fn parse_unified_diff(diff: &str) -> Vec<DiffFile> {
                 &mut new_path,
                 &mut saw_headers,
                 &mut hunks,
+                &mut hunk_lines,
             );
             continue;
         }
@@ -2168,6 +2212,7 @@ pub fn parse_unified_diff(diff: &str) -> Vec<DiffFile> {
                     &mut new_path,
                     &mut saw_headers,
                     &mut hunks,
+                    &mut hunk_lines,
                 );
             }
             old_path = parse_diff_header_path(rest, "a/");
@@ -2181,6 +2226,18 @@ pub fn parse_unified_diff(diff: &str) -> Vec<DiffFile> {
         }
         if saw_headers && let Some(h) = parse_hunk_header(line) {
             hunks.push(h);
+            continue;
+        }
+        if saw_headers
+            && !hunks.is_empty()
+            && hunk_lines.len() < MAX_HUNK_LINES_PER_FILE
+            && let Some(body) = line.strip_prefix('+').or_else(|| line.strip_prefix('-'))
+        {
+            let trimmed = body.trim();
+            if !trimmed.is_empty() {
+                let end = trimmed.floor_char_boundary(MAX_HUNK_LINE_BYTES.min(trimmed.len()));
+                hunk_lines.push(trimmed[..end].to_string());
+            }
         }
     }
     flush(
@@ -2189,6 +2246,7 @@ pub fn parse_unified_diff(diff: &str) -> Vec<DiffFile> {
         &mut new_path,
         &mut saw_headers,
         &mut hunks,
+        &mut hunk_lines,
     );
     by_path.into_values().collect()
 }
@@ -2485,6 +2543,50 @@ pub fn impact_from_diff(
     let caller_count = callers.iter().filter(|c| !c.is_test).count();
     let test_count = callers.iter().filter(|c| c.is_test).count();
 
+    let sym_pkg_by_id: HashMap<i64, String> = changed_syms
+        .iter()
+        .map(|s| (s.id, stakes::package_root(&s.path)))
+        .collect();
+    let mut cross_crate_ids: HashSet<i64> = HashSet::new();
+    for caller in callers.iter().filter(|c| !c.is_test) {
+        let caller_pkg = stakes::package_root(&caller.path);
+        for &seed_id in &caller.seed_ids {
+            if let Some(sym_pkg) = sym_pkg_by_id.get(&seed_id)
+                && caller_pkg != *sym_pkg
+            {
+                cross_crate_ids.insert(seed_id);
+            }
+        }
+    }
+    let changed_symbol_infos: Vec<stakes::ChangedSymbolInfo<'_>> = changed_syms
+        .iter()
+        .map(|s| stakes::ChangedSymbolInfo {
+            name: &s.name,
+            path: &s.path,
+        })
+        .collect();
+    let cross_crate_symbols: Vec<stakes::ChangedSymbolInfo<'_>> = changed_syms
+        .iter()
+        .filter(|s| cross_crate_ids.contains(&s.id))
+        .map(|s| stakes::ChangedSymbolInfo {
+            name: &s.name,
+            path: &s.path,
+        })
+        .collect();
+    let high_stakes_all = stakes::classify_high_stakes(&stakes::StakesInput {
+        root,
+        diff_files,
+        untracked_files,
+        changed_symbols: &changed_symbol_infos,
+        cross_crate_symbols: &cross_crate_symbols,
+    });
+    let high_stakes_cap = limit.min(stakes::MAX_HIGH_STAKES_ENTRIES);
+    let high_stakes_bounded: Vec<Value> = high_stakes_all
+        .iter()
+        .take(high_stakes_cap)
+        .map(stakes::HighStakesEntry::to_bounded_json)
+        .collect();
+
     Ok(json!({
         "mode": "diff",
         "base": base,
@@ -2503,6 +2605,8 @@ pub fn impact_from_diff(
         "blocks": blocks,
         "untracked_files": untracked_files,
         "stale": stale,
+        "needs_plan_review": !high_stakes_all.is_empty(),
+        "high_stakes": high_stakes_bounded,
         "counts": {
             "changed_files": diff_files.len(),
             "changed_symbols": changed_syms.len(),
@@ -2511,6 +2615,7 @@ pub fn impact_from_diff(
             "files": files.len(),
             "compiler_links": graded.0,
             "resolved_links": graded.1,
+            "high_stakes": high_stakes_all.len(),
         },
     }))
 }
@@ -3443,6 +3548,7 @@ diff --git a/src/core.rs b/src/core.rs
                 new_start: 10,
                 new_count: 0,
             }],
+            hunk_lines: Vec::new(),
         }];
         let boundary_out = impact_from_diff(&db, None, &boundary, None, &[], 3, 50).unwrap();
         let boundary_syms: Vec<&str> = boundary_out["changed_symbols"]
@@ -4461,6 +4567,7 @@ diff --git a/src/foo.rs b/src/foo.rs
                     new_start: 2,
                     new_count: 1,
                 }],
+                hunk_lines: Vec::new(),
             })
             .collect();
         let stale = || {
@@ -4495,6 +4602,7 @@ diff --git a/src/foo.rs b/src/foo.rs
                 new_start: 1,
                 new_count: 200,
             }],
+            hunk_lines: Vec::new(),
         }];
         let out = impact_from_diff(&db, Some(&repo), &diff, None, &[], 1, 10).unwrap();
         // Not vouched for, so stale; but no hash said it changed, so its lines are this tree's (the new side).

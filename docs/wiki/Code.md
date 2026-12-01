@@ -47,6 +47,53 @@ high. `footnote grep <pattern>` is a fast search that names the enclosing symbol
 
 Each answer says when the graph was built and lists any file it does not show yet.
 
+### High-stakes edits in diffs
+
+`footnote code-impact --diff` (and `footnote_code` with `op: "impact"` on a diff) also checks changed files, untracked
+files, changed symbols, and cross-crate callers for hard-to-undo edits. When a diff matches one or more categories, the
+response sets `"needs_plan_review": true`, adds `"counts.high_stakes"`, and returns bounded entries in `"high_stakes"`,
+each carrying `"notice": "needs plan review"`, a short `"reason"`, and the matched `"paths"` and `"symbols"`.
+
+Six categories are enabled by default (pure test paths such as `tests/**`, `*_test.*`, and `*.test.*` are excluded from
+default triggers):
+
+- `storage_schema`: migration or schema paths (`*migration*`, `*schema*`, `*.sql`) and diff hunks or symbols touching
+  SQL DDL or schema versions (`CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `PRAGMA user_version`, `schema_version`,
+  `migrate`).
+- `cross_crate_public_api`: changed symbols called from another crate or package in the impact graph.
+- `wire_or_disk_format`: paths or symbols matching protocol, wire, manifest, on-disk format, or version constants
+  (`*protocol*`, `*wire*`, `*manifest*`, `*format*`, `FORMAT`, `SCHEMA_VERSION`, `WIRE_VERSION`, `PROTOCOL_VERSION`,
+  `job_file`).
+- `encryption`: paths under `crates/sqlcipher-rust/**` or paths/symbols dealing with encryption, ciphers, rekeying,
+  key derivation, or keystores.
+- `secret_handling`: paths or symbols handling secrets, tokens, credentials, passwords, OAuth, API keys, private keys,
+  or signing keys.
+- `data_deletion`: paths or symbols that delete, purge, wipe, truncate, shred, destroy, or uninstall data.
+
+To tune these rules for a repository, add a `.footnote-impact.json` file at the project root. Use `high_stakes.add` to
+define custom categories (or extend an existing category with extra path/symbol globs) and `high_stakes.remove` to
+disable default categories or suppress matching paths and symbols:
+
+```json
+{
+  "high_stakes": {
+    "add": [
+      {
+        "category": "billing",
+        "reason": "billing math requires plan review",
+        "paths": ["src/billing/**"],
+        "symbols": ["compute_fee*"]
+      }
+    ],
+    "remove": {
+      "categories": ["data_deletion"],
+      "paths": ["src/generated/**"],
+      "symbols": ["delete_temp_*"]
+    }
+  }
+}
+```
+
 ## Keeping the graph current
 
 After an agent edits a file, and before each code query, Footnote re-reads the files that changed. A one-file update runs
