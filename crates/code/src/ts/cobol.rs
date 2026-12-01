@@ -5,17 +5,29 @@
 //! What is read: fixed format (columns 1-6 and 73 on are dropped, column 7 is the indicator: `*` and `/` comment, `D` debug
 //! line, `-` continuation, paragraph and section names start in area A, columns 8-11) and free format (`>>SOURCE FORMAT IS FREE`,
 //! or taken from the layout when a file has no directive; a label is then the one-word sentence `NAME.` or `NAME SECTION.`).
-//! `EXEC .. END-EXEC` blocks (CICS, SQL, DLI) are skipped, never read. Not read: `COPY`, data items, dynamic `CALL identifier`.
+//! `EXEC .. END-EXEC` blocks (CICS, SQL, DLI) are skipped, never read, except `EXEC SQL INCLUDE name END-EXEC`, which reads as a
+//! `COPY name`. Not read: data items, dynamic `CALL identifier`.
 //!
 //! Definitions: a program (`PROGRAM-ID`), and each section and paragraph of its procedure division, as flat spans (a label runs
 //! to the next one), as a cross-reference listing gives them. Calls: `PERFORM name`, `GO TO name ..` and `CALL 'literal'`. The
 //! end of `PERFORM a THRU b` is not linked: a listing records it as a reference, not a call. The linking is `target`, called
 //! from `parse` (`ts.rs`).
+//!
+//! Copybooks (#290): `COPY name [OF|IN library] [REPLACING ..]` and `EXEC SQL INCLUDE name END-EXEC` are calls to the copybook
+//! (qualifier `COPY`, the library in `within`), and a file that is a copybook defines one `type` named by its file stem, so
+//! "who includes this copybook" is the callers of that definition and `file_dependents` lists the including files. A name with
+//! no file in the project, or with several and no way to tell, stays unresolved: never guessed.
 use super::{Call, Def, FileFacts, Link};
 use std::collections::{HashMap, HashSet};
 
 /// What a call qualifier holds for a `CALL 'literal'` (a reserved word, so no program is called that).
 const CALL: &str = "CALL";
+
+/// What a copybook call's qualifier holds (a reserved word, so no program is named that).
+const COPY: &str = "COPY";
+
+/// The signature prefix that marks the definition standing for a copybook file.
+const COPYBOOK_SIG: &str = "COPYBOOK ";
 
 /// The signature prefix that marks a program among the definitions (a label's signature is `NAME.` or `NAME SECTION.`).
 const PROGRAM_SIG: &str = "PROGRAM-ID. ";
@@ -101,7 +113,7 @@ fn tokens(text: &str) -> (Vec<Tok>, i32) {
     let mut out: Vec<Tok> = Vec::new();
     // A literal left open at a line's end, to be continued by a `-` line in fixed format.
     let mut open: Option<(char, Tok)> = None;
-    let mut in_exec = false;
+    let mut exec = Exec::default();
     for (row, l) in lines.iter().enumerate() {
         let row = row as i32;
         let line: String = l.iter().collect();
@@ -165,7 +177,7 @@ fn tokens(text: &str) -> (Vec<Tok>, i32) {
                         }
                         i += 1;
                         t.end = i as i32;
-                        push(&mut out, t, &mut in_exec);
+                        push(&mut out, t, &mut exec);
                         break;
                     }
                     t.raw.push(l[i]);
@@ -223,7 +235,7 @@ fn tokens(text: &str) -> (Vec<Tok>, i32) {
             } else {
                 i += 1;
             }
-            push(&mut out, t, &mut in_exec);
+            push(&mut out, t, &mut exec);
         }
         if let Some((q, t)) = lit.take() {
             open = Some((q, t));
@@ -235,20 +247,54 @@ fn tokens(text: &str) -> (Vec<Tok>, i32) {
     (out, lines.len() as i32)
 }
 
+/// Where the token pass is relative to an `EXEC .. END-EXEC` block, and the words read inside it.
+#[derive(Default)]
+struct Exec {
+    on: bool,
+    words: Vec<Tok>,
+}
+
 /// Keep a token unless it is inside an `EXEC .. END-EXEC` block (the block's own words are dropped, not its closing period).
-fn push(out: &mut Vec<Tok>, t: Tok, in_exec: &mut bool) {
+/// `EXEC SQL INCLUDE name END-EXEC` is kept as the two tokens `COPY name`, as the precompiler reads it.
+fn push(out: &mut Vec<Tok>, t: Tok, exec: &mut Exec) {
     if t.kind == Kind::Word {
-        if *in_exec {
+        if exec.on {
             if t.up == "END-EXEC" {
-                *in_exec = false;
+                exec.on = false;
+                let mut w = std::mem::take(&mut exec.words).into_iter();
+                if let (Some(sql), Some(inc), Some(name), None) =
+                    (w.next(), w.next(), w.next(), w.next())
+                    && sql.kind == Kind::Word
+                    && sql.up.starts_with("SQL")
+                    && inc.is("INCLUDE")
+                    && matches!(name.kind, Kind::Word | Kind::Lit)
+                {
+                    out.push(Tok {
+                        kind: Kind::Word,
+                        raw: "COPY".into(),
+                        up: "COPY".into(),
+                        row: name.row,
+                        col: name.col,
+                        end: name.col,
+                        area_a: false,
+                        free: name.free,
+                    });
+                    out.push(name);
+                }
+            } else if exec.words.len() < 4 {
+                exec.words.push(t);
             }
             return;
         }
         if t.up == "EXEC" {
-            *in_exec = true;
+            exec.on = true;
+            exec.words.clear();
             return;
         }
-    } else if *in_exec {
+    } else if exec.on {
+        if t.kind == Kind::Lit && exec.words.len() < 4 {
+            exec.words.push(t);
+        }
         return;
     }
     out.push(t);
@@ -352,11 +398,20 @@ fn procedure_copybook(path_ext: &str, toks: &[Tok]) -> bool {
         })
 }
 
-/// Everything a COBOL file defines or calls, into `out`. `ext` is the file's extension, in any case.
-pub(super) fn extract(src: &[u8], ext: &str, out: &mut FileFacts) {
+/// A file name's stem and its extension in lower case, from a path with `/` or `\` (`app/cpy/CVACT01Y.CPY` is `CVACT01Y`, `cpy`).
+fn stem_ext(path: &str) -> (&str, String) {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, ext.to_ascii_lowercase()),
+        _ => (name, String::new()),
+    }
+}
+
+/// Everything a COBOL file defines or calls, into `out`. `path` is the file's path, for its copybook name and its extension.
+pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
     let text = String::from_utf8_lossy(src);
     let (toks, nlines) = tokens(&text);
-    let ext = ext.to_ascii_lowercase();
+    let (stem, ext) = stem_ext(path);
     let mut progs: Vec<Prog> = vec![Prog {
         name: String::new(),
         def: None,
@@ -424,6 +479,48 @@ pub(super) fn extract(src: &[u8], ext: &str, out: &mut FileFacts) {
                     }
                     i += 2;
                     continue;
+                }
+                "COPY" => {
+                    // `COPY name [OF|IN library] [SUPPRESS] [REPLACING ..] .`: the name, then up to the period when text
+                    // follows that is replaced (its words are the copybook's, not statements of this file).
+                    if let Some(n) = next
+                        .filter(|n| matches!(n.kind, Kind::Word | Kind::Lit))
+                        .filter(|n| !n.raw.trim().is_empty())
+                    {
+                        let mut j = i + 2;
+                        let mut within = Vec::new();
+                        if toks.get(j).is_some_and(|x| x.is("OF") || x.is("IN"))
+                            && let Some(l) = toks
+                                .get(j + 1)
+                                .filter(|l| matches!(l.kind, Kind::Word | Kind::Lit))
+                        {
+                            within.push(l.raw.trim().to_uppercase());
+                            j += 2;
+                        }
+                        if toks
+                            .get(j)
+                            .is_some_and(|x| x.is("SUPPRESS") || x.is("REPLACING"))
+                        {
+                            while toks.get(j).is_some_and(|x| x.kind != Kind::Period) {
+                                j += 1;
+                            }
+                        }
+                        out.calls.push(Call {
+                            name: n.raw.trim().to_string(),
+                            qualifier: COPY.into(),
+                            member: false,
+                            recv: None,
+                            args: None,
+                            within,
+                            file: 0,
+                            range: [n.row, n.col, n.row, n.end],
+                            in_macro: false,
+                            is_new: false,
+                            module_alias: None,
+                        });
+                        i = j;
+                        continue;
+                    }
                 }
                 "PROCEDURE" if next.is_some_and(|n| n.is("DIVISION")) => {
                     progs[top].in_proc = true;
@@ -513,6 +610,28 @@ pub(super) fn extract(src: &[u8], ext: &str, out: &mut FileFacts) {
     for p in progs.into_iter().rev() {
         close(&mut out.defs, p.label, last_row);
     }
+    // The file as a copybook: a definition by its stem, so a `COPY` of it has something to reach. A copybook extension always
+    // has one; a program file (`.cbl`) only when it defines no program (a fragment copied whole), else its program stands in.
+    let has_program = out
+        .defs
+        .iter()
+        .any(|d| d.signature.starts_with(PROGRAM_SIG));
+    if !stem.is_empty() && (matches!(ext.as_str(), "cpy" | "copy") || !has_program) {
+        let at = Tok {
+            kind: Kind::Word,
+            raw: stem.to_string(),
+            up: stem.to_uppercase(),
+            row: 0,
+            col: 0,
+            end: stem.chars().count() as i32,
+            area_a: false,
+            free: false,
+        };
+        let mut d = new_def(stem, format!("{COPYBOOK_SIG}{stem}"), &at, None);
+        d.kind = "type";
+        d.span = [0, 0, last_row, 1000];
+        out.defs.push(d);
+    }
     let mut cut: HashSet<usize> = HashSet::new();
     for c in pending {
         // A label of that program (not a verb, not a data name); a name a program defines twice is left to `target`.
@@ -563,18 +682,36 @@ fn label_kind(toks: &[Tok]) -> Option<usize> {
     None
 }
 
-/// The programs and labels of a project, by upper-case name.
+/// The programs, labels and copybooks of a project, by upper-case name.
 pub(super) struct Index {
     programs: HashMap<String, Vec<usize>>,
     /// (file, program, label) -> definitions.
     labels: HashMap<(usize, String, String), Vec<usize>>,
+    /// File stem -> the files of that name: their copybook definition (or first program), folders and extension kind.
+    copybooks: HashMap<String, Vec<Copybook>>,
 }
 
-pub(super) fn index(defs: &[Def], is_cobol: impl Fn(usize) -> bool) -> Index {
+struct Copybook {
+    def: usize,
+    file: usize,
+    /// The folders of the file's path, upper case, for `COPY name OF library`.
+    dirs: Vec<String>,
+    /// A `.cpy` or `.copy` file: what a compiler tries first.
+    ext: bool,
+}
+
+pub(super) fn index<'a>(
+    defs: &[Def],
+    is_cobol: impl Fn(usize) -> bool,
+    path_of: impl Fn(usize) -> &'a str,
+) -> Index {
     let mut ix = Index {
         programs: HashMap::new(),
         labels: HashMap::new(),
+        copybooks: HashMap::new(),
     };
+    // Per file, the definition a `COPY` of it reaches: its copybook definition, else its first program.
+    let mut stands: HashMap<usize, (usize, bool)> = HashMap::new();
     for (i, d) in defs.iter().enumerate() {
         if !is_cobol(d.file) {
             continue;
@@ -585,6 +722,10 @@ pub(super) fn index(defs: &[Def], is_cobol: impl Fn(usize) -> bool) -> Index {
                     .entry(d.name.to_uppercase())
                     .or_default()
                     .push(i);
+                stands.entry(d.file).or_insert((i, false));
+            }
+            None if d.signature.starts_with(COPYBOOK_SIG) => {
+                stands.insert(d.file, (i, true));
             }
             Some(p) => ix
                 .labels
@@ -594,12 +735,67 @@ pub(super) fn index(defs: &[Def], is_cobol: impl Fn(usize) -> bool) -> Index {
             None => {}
         }
     }
+    for (file, (def, _)) in stands {
+        let path = path_of(file);
+        let (stem, ext) = stem_ext(path);
+        let mut dirs: Vec<String> = path.split(['/', '\\']).map(str::to_uppercase).collect();
+        dirs.pop();
+        ix.copybooks
+            .entry(stem.to_uppercase())
+            .or_default()
+            .push(Copybook {
+                def,
+                file,
+                dirs,
+                ext: matches!(ext.as_str(), "cpy" | "copy"),
+            });
+    }
     ix
 }
 
+/// The file of a copybook name written as `COPY name`: a plain name, or a literal that may carry folders and an extension.
+fn copybook_files<'a>(name: &str, ix: &'a Index) -> &'a [Copybook] {
+    let up = name.trim().to_uppercase();
+    let base = up.rsplit(['/', '\\']).next().unwrap_or(&up);
+    if let Some(v) = ix.copybooks.get(base) {
+        return v;
+    }
+    match base.rsplit_once('.') {
+        Some((stem, _)) => ix.copybooks.get(stem).map_or(&[][..], |v| v),
+        None => &[],
+    }
+}
+
 /// The definition a COBOL call reaches: a label of its own program (names are not case sensitive; one definition of the name,
-/// or no link), or the one program of that name in the project for `CALL 'literal'`.
+/// or no link), the one program of that name in the project for `CALL 'literal'`, or the one file that `COPY name` names. A
+/// name shared by several files is told by the library (`OF lib` is a folder of the path), then by the extension a compiler
+/// tries first (`.cpy`); when that does not leave one file, nothing is linked.
 pub(super) fn target(c: &Call, ix: &Index) -> Option<(usize, &'static str)> {
+    if c.qualifier == COPY {
+        let all = copybook_files(&c.name, ix);
+        let mut found: Vec<&Copybook> = all.iter().filter(|x| x.file != c.file).collect();
+        if let Some(lib) = c.within.first() {
+            let lib = lib.rsplit(['/', '\\']).next().unwrap_or(lib);
+            let named: Vec<&Copybook> = found
+                .iter()
+                .copied()
+                .filter(|x| x.dirs.iter().any(|d| d == lib))
+                .collect();
+            if !named.is_empty() {
+                found = named;
+            }
+        }
+        if found.len() > 1 {
+            let by_ext: Vec<&Copybook> = found.iter().copied().filter(|x| x.ext).collect();
+            if !by_ext.is_empty() {
+                found = by_ext;
+            }
+        }
+        return match found.as_slice() {
+            [one] => Some((one.def, "copybook")),
+            _ => None,
+        };
+    }
     let name = c.name.to_uppercase();
     let found = if c.qualifier == CALL {
         ix.programs.get(&name)
@@ -625,12 +821,17 @@ mod tests {
 
     fn scan(src: &str, ext: &str) -> FileFacts {
         let mut f = FileFacts::default();
-        extract(src.as_bytes(), ext, &mut f);
+        extract(src.as_bytes(), &format!("src/demo.{ext}"), &mut f);
         f
     }
 
+    /// The program, section and paragraph definitions (the copybook definition of a file is `copybook_def`).
     fn names(f: &FileFacts) -> Vec<String> {
-        f.defs.iter().map(|d| d.name.clone()).collect()
+        f.defs
+            .iter()
+            .filter(|d| !d.signature.starts_with(COPYBOOK_SIG))
+            .map(|d| d.name.clone())
+            .collect()
     }
 
     fn calls(f: &FileFacts) -> Vec<(String, i32)> {
@@ -900,6 +1101,124 @@ HELPER.
         let proc = "      * date checks\n       EDIT-DATE.\n           EXIT.\n       EDIT-DATE-EXIT.\n           EXIT.\n";
         assert_eq!(names(&scan(proc, "CPY")), ["EDIT-DATE", "EDIT-DATE-EXIT"]);
         let data = "       01  WS-REC.\n           05 A PIC X.\n";
-        assert!(scan(data, "cpy").defs.is_empty());
+        let d = scan(data, "cpy");
+        assert!(names(&d).is_empty());
+        // The file stands for a copybook by its stem, whatever its case.
+        assert_eq!(d.defs.len(), 1);
+        assert_eq!(d.defs[0].name, "demo");
+        assert_eq!(d.defs[0].kind, "type");
+    }
+
+    /// (name, qualifier, library, line) of each copybook call.
+    fn copies(f: &FileFacts) -> Vec<(String, String, Vec<String>, i32)> {
+        f.calls
+            .iter()
+            .filter(|c| c.qualifier == COPY)
+            .map(|c| {
+                (
+                    c.name.clone(),
+                    c.qualifier.clone(),
+                    c.within.clone(),
+                    c.range[0] + 1,
+                )
+            })
+            .collect()
+    }
+
+    fn copy_names(f: &FileFacts) -> Vec<String> {
+        copies(f).into_iter().map(|c| c.0).collect()
+    }
+
+    #[test]
+    fn copy_forms_name_a_copybook_with_library_quotes_and_replacing_ignored() {
+        let src = "\
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. DEMO.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       COPY CUSTREC.
+       COPY ACCTREC OF MYLIB.
+       COPY 'QUOTED' IN \"lib2\".
+       COPY \"DQUOTE\".
+       COPY Mixed-Case
+           REPLACING ==:TAG:== BY ==WS==
+                     ==COPY INNER== BY ==X==.
+       COPY AFTERREP.
+       01  COPYRIGHT PIC X.
+      * COPY COMMENTED.
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           PERFORM MAIN-PARA.
+";
+        let f = scan(src, "cbl");
+        assert_eq!(
+            copies(&f),
+            [
+                ("CUSTREC".to_string(), "COPY".to_string(), vec![], 5),
+                ("ACCTREC".into(), "COPY".into(), vec!["MYLIB".into()], 6),
+                ("QUOTED".into(), "COPY".into(), vec!["LIB2".into()], 7),
+                ("DQUOTE".into(), "COPY".into(), vec![], 8),
+                ("Mixed-Case".into(), "COPY".into(), vec![], 9),
+                ("AFTERREP".into(), "COPY".into(), vec![], 12),
+            ]
+        );
+        // The words of a `REPLACING` text are no statements, and a copy does not disturb the labels and calls around it.
+        assert_eq!(names(&f), ["DEMO", "MAIN-PARA"]);
+        assert_eq!(calls(&f).len(), 7);
+        assert_eq!(f.calls.iter().filter(|c| c.qualifier == "DEMO").count(), 1);
+    }
+
+    #[test]
+    fn exec_sql_include_is_a_copy_and_other_exec_blocks_are_not() {
+        let src = "\
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. DEMO.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+           EXEC SQL INCLUDE SQLCA END-EXEC.
+           EXEC SQL
+               INCLUDE lgpolicy
+           END-EXEC.
+           EXEC SQL DECLARE C1 CURSOR FOR SELECT A FROM T END-EXEC.
+           EXEC CICS INCLUDE NOTSQL END-EXEC.
+           EXEC SQL INCLUDE A B END-EXEC.
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           EXEC SQL SELECT 1 INTO :X FROM SYSIBM.SYSDUMMY1 END-EXEC.
+           PERFORM MAIN-PARA.
+";
+        let f = scan(src, "cbl");
+        assert_eq!(
+            copies(&f)
+                .into_iter()
+                .map(|c| (c.0, c.3))
+                .collect::<Vec<_>>(),
+            [("SQLCA".to_string(), 5), ("lgpolicy".into(), 7)]
+        );
+        assert_eq!(names(&f), ["DEMO", "MAIN-PARA"]);
+    }
+
+    #[test]
+    fn copy_in_free_format_and_in_a_procedure_copybook() {
+        let free = ">>SOURCE FORMAT IS FREE\nidentification division.\nprogram-id. DEMO.\ndata division.\nworking-storage section.\ncopy custrec.\ncopy \"acct\" of lib.\n";
+        assert_eq!(copy_names(&scan(free, "cbl")), ["custrec", "acct"]);
+        // A procedure copybook that copies another one.
+        let proc = "       EDIT-DATE.\n           COPY EDITBODY.\n       EDIT-DATE-EXIT.\n           EXIT.\n";
+        let f = scan(proc, "cpy");
+        assert_eq!(copy_names(&f), ["EDITBODY"]);
+        assert_eq!(names(&f), ["EDIT-DATE", "EDIT-DATE-EXIT"]);
+    }
+
+    #[test]
+    fn a_program_file_defines_a_copybook_only_when_it_has_no_program() {
+        let with_prog = scan("       PROGRAM-ID. DEMO.\n", "cbl");
+        assert!(
+            with_prog
+                .defs
+                .iter()
+                .all(|d| !d.signature.starts_with(COPYBOOK_SIG))
+        );
+        let fragment = scan("           MOVE 1 TO X.\n", "cob");
+        assert!(fragment.defs.iter().any(|d| d.signature == "COPYBOOK demo"));
     }
 }
