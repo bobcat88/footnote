@@ -6,11 +6,11 @@
   "repository": "https://gitlab.com/johanproust/footnote",
   "curation_policy": "docs/SKILLS-CURATION.md",
   "corpus_cap": 100,
-  "skill_count": 24,
+  "skill_count": 25,
   "themes": {
     "ai-and-data": 4,
     "docs-and-process": 5,
-    "engineering": 6,
+    "engineering": 7,
     "ops-and-web": 5,
     "ui-design": 4
   },
@@ -119,6 +119,34 @@
       "has_scripts": true,
       "scripts": [
         "scripts/ir-score/ir-score.mjs"
+      ],
+      "has_references": false,
+      "references": [],
+      "has_assets": false,
+      "assets": []
+    },
+    {
+      "name": "chain-footnote-calls",
+      "theme": "engineering",
+      "version": "1.0.0",
+      "license": "MIT",
+      "description": "Use when answering a question needs three or more dependent Footnote CLI lookups in a row, such as diff impact then tests then callers, or a symbol then its callers then the memories on those files. Write one short read-only script over the footnote CLI that filters the JSON itself and prints only the final answer with path:line citations. Worked examples: impact_with_tests.sh and callers_with_memories.py. Not for independent lookups, a single lookup, or any write.",
+      "path": "skills/chain-footnote-calls",
+      "skill_md": "skills/chain-footnote-calls/SKILL.md",
+      "content_sha256": "95704ffad22a97c88540220d5c152fb1d500ba4f485d804f643197f76dcc42c9",
+      "skill_hash": "95704ffad22a97c8",
+      "proof_status": "sourced-baseline",
+      "security_review": {
+        "status": "passed",
+        "reviewed": "2026-12-01",
+        "source_hash_matches": true
+      },
+      "skill_md_lines": 38,
+      "file_count": 3,
+      "has_scripts": true,
+      "scripts": [
+        "scripts/callers_with_memories.py",
+        "scripts/impact_with_tests.sh"
       ],
       "has_references": false,
       "references": [],
