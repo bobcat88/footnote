@@ -64,7 +64,7 @@ curl --proto '=https' --tlsv1.2 -LsSf https://gitlab.com/johanproust/footnote/-/
 
 ### Option B: Build from source
 
-Requires **Rust 1.100+** (Office formats and digital PDFs extract natively; Python 3.11+ is optional and only used for scanned/diagram PDF OCR fallback).
+Requires **Rust 1.100+** to build the engine (the Tauri launcher in `apps/launcher` is a separate build and needs 1.92+). Office formats and digital PDFs extract natively; Python 3.11+ is optional and only used for scanned/diagram PDF OCR fallback.
 
 ```bash
 git clone https://gitlab.com/johanproust/footnote && cd footnote
