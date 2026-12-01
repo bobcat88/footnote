@@ -1196,3 +1196,52 @@ fn session_start_surfaces_workspace_capabilities_and_omits_unindexed() {
     );
     assert!(tight_ctx.contains("Binding guardrail"), "{tight_ctx}");
 }
+
+#[test]
+fn memory_recall_without_db_uses_the_default_memory_database() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path().join("state");
+    fs::create_dir(&state).unwrap();
+    let default_db = state.join("memory.db");
+    run(
+        &default_db,
+        &["remember"],
+        Some(json!([mem(
+            "pack bounded context for agents",
+            "fact",
+            "global",
+            "2026-11-20"
+        )])),
+    );
+    let recall = |db: Option<&Path>| -> Value {
+        let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+        if let Some(db) = db {
+            c.arg("--db").arg(db);
+        }
+        c.args(["memory-recall", "bounded context", "--limit", "3"])
+            .env("FOOTNOTE_STATE_DIR", &state);
+        serde_json::from_slice(&c.assert().success().get_output().stdout).unwrap()
+    };
+    let found = recall(None);
+    assert!(
+        texts(&found).iter().any(|x| x.contains("bounded context")),
+        "{found}"
+    );
+    // An explicit --db wins over the default.
+    let other = t.path().join("other.db");
+    run(
+        &other,
+        &["remember"],
+        Some(json!([mem(
+            "unrelated note about bounded context",
+            "fact",
+            "global",
+            "2026-11-20"
+        )])),
+    );
+    let found = recall(Some(&other));
+    assert!(
+        texts(&found).iter().all(|x| x.contains("unrelated note")),
+        "{found}"
+    );
+}
