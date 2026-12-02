@@ -1822,7 +1822,10 @@ impl Client {
             let fetched = fetch(agent, &u, allow_loopback, pinned.as_deref());
             last_req_done = Some(std::time::Instant::now());
             let FetchedPage {
-                body, last, kind, ..
+                body,
+                last,
+                kind,
+                validators,
             } = match fetched {
                 Fetch::Page(p) => {
                     consecutive_slowdowns = 0;
@@ -1852,10 +1855,10 @@ impl Client {
                 }
             };
             let last = normalize(last);
-            if !in_scope(&last, scope, &None) || (last != u && !seen.insert(page_key(&last))) {
+            let last_key = page_key(&last);
+            if !in_scope(&last, scope, &None) || (last_key != key && !seen.insert(last_key)) {
                 continue;
             }
-            let hash = footnote_core::hash(body.as_bytes());
             if let Some((text, found)) = text_of(body, &last, &kind) {
                 if expand {
                     queue.extend(found);
@@ -1863,11 +1866,7 @@ impl Client {
                 out.push(Found {
                     url: last,
                     text,
-                    validators: Validators {
-                        hash,
-                        fetched_at: now_unix(),
-                        ..Validators::default()
-                    },
+                    validators,
                 });
             } else {
                 empty.push(key);
@@ -3247,5 +3246,106 @@ mod tests {
         assert_eq!(urls["3.md"], format!("http://127.0.0.1:{port}/docs/b"));
         assert_eq!(urls["4.md"], format!("http://127.0.0.1:{port}/docs/c"));
         let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn fetch_new_keeps_same_page_key_redirect_and_validators() {
+        use std::io::{Read, Write};
+        let body = format!(
+            "<html><body><main><h1>Page</h1><p>{}</p></main></body></html>",
+            "Detailed documentation content that exceeds the fifty character minimum. ".repeat(3)
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for mut c in listener.incoming().flatten() {
+                let mut buf = [0u8; 2048];
+                let n = c.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let reply = match path.as_str() {
+                    "/robots.txt" => {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    }
+                    "/docs/page" => {
+                        "HTTP/1.1 301 Moved Permanently\r\nLocation: /docs/page/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    }
+                    "/docs/page/" => format!(
+                        "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    ),
+                    _ => {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    }
+                };
+                let _ = c.write_all(reply.as_bytes());
+            }
+        });
+
+        let client = Client::default();
+        let scope = Url::parse(&format!("http://127.0.0.1:{port}/docs/")).unwrap();
+        let mut seeds = VecDeque::new();
+        seeds.push_back(scope.join("page").unwrap());
+        let (found, _) = client.fetch_new(&scope, &HashSet::new(), seeds, 5, false, true);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0].url.as_str(),
+            format!("http://127.0.0.1:{port}/docs/page/")
+        );
+        assert_eq!(found[0].validators.etag.as_deref(), Some("\"v1\""));
+        assert_eq!(
+            found[0].validators.last_modified.as_deref(),
+            Some("Wed, 21 Oct 2015 07:28:00 GMT")
+        );
+    }
+
+    #[test]
+    fn fetch_new_skips_redirect_to_already_seen_different_page_key() {
+        use std::io::{Read, Write};
+        let body = format!(
+            "<html><body><main><h1>Target</h1><p>{}</p></main></body></html>",
+            "Detailed documentation content that exceeds the fifty character minimum. ".repeat(3)
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for mut c in listener.incoming().flatten() {
+                let mut buf = [0u8; 2048];
+                let n = c.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let reply = match path.as_str() {
+                    "/robots.txt" => {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    }
+                    "/docs/alias" => {
+                        "HTTP/1.1 302 Found\r\nLocation: /docs/target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    }
+                    "/docs/target" => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    ),
+                    _ => {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    }
+                };
+                let _ = c.write_all(reply.as_bytes());
+            }
+        });
+
+        let client = Client::default();
+        let scope = Url::parse(&format!("http://127.0.0.1:{port}/docs/")).unwrap();
+        let mut known = HashSet::new();
+        known.insert(page_key(&scope.join("target").unwrap()));
+        let mut seeds = VecDeque::new();
+        seeds.push_back(scope.join("alias").unwrap());
+        let (found, _) = client.fetch_new(&scope, &known, seeds, 5, false, true);
+        assert!(found.is_empty());
     }
 }
