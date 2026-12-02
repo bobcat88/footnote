@@ -16,6 +16,7 @@ section is also its GitHub release notes.
 
 ### Changed
 
+- Added a labeled `2×2`/`2×3` contact-sheet option for secondary UI states in `skills/review-ui-quality` while keeping full `1920×1080` captures for pass-1 primary screens, final passes, and defect close-ups (#393).
 - The `write-plainly` skill and its `prose-lint` checker now flag high em-dash density, repeated rule-of-three lists, shallow `-ing` participial tails, vague attributions, knowledge-limit disclaimers, decorative emojis in headings or bullets, and additional AI stock phrases.
 
 ### Fixed

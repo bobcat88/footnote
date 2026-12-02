@@ -9,6 +9,13 @@
 
 `deviceScaleFactor` emulates pixel density in the browser; it says nothing about native Windows DPI behaviour (see [windows-native.md](windows-native.md)).
 
+## Full-res captures vs. contact sheets for secondary states
+
+On vision models with fixed per-image token cost (`~1,188` tokens/image regardless of resolution; `LEAN-19`), downscaling single screenshots saves `0%` tokens while blurring `1px` borders and small text. Save tokens by **reducing image count** instead:
+
+- **Keep full `1920×1080` single captures** for pass-1 primary states (`normal`, `heavy`), final-pass confirmation, and cropped defect close-ups where hairline/type legibility matters.
+- **Pack secondary states (`hover`, `focus`, `pressed`, `disabled`, `empty`, `error`)** into labeled `2×2` or `2×3` contact sheets (`<screen>__states__<theme>.png`) or crop only the affected control/region into a single labeled sheet, never shrinking text or `1px` borders beyond legibility. Each tile still needs its state label and provenance metadata in the manifest.
+
 ## Capture and gate script (Playwright Test)
 Adapt routes, states and themes. The size stays 1920×1080 unless the acceptance plan names more.
 

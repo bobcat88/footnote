@@ -1,6 +1,6 @@
 ---
-skill_hash: 553c5f013890e5f4
-reviewed: 2026-11-25
+skill_hash: 817087e577bac1d4
+reviewed: 2026-12-02
 ---
 # review-ui-quality: sources
 
