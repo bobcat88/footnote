@@ -103,25 +103,38 @@ ADVISORY_MODELS: dict[str, dict[str, str]] = {
         "reasoning": "gpt (reasoning)",
     },
 }
-FLOOR_CUES = (
+FLOOR_LABELS = frozenset({"security", "encryption"})
+TITLE_FLOOR_CUES = (
     "security", "vulnerability", "exploit", "auth", "authentication",
     "secret", "secrets", "credential", "credentials", "encryption",
-    "review", "audit", "destructive", "force-push", "rm -rf",
-    "drop table", "delete data", "data loss", "production",
+    "encrypted", "destructive", "force-push", "rm -rf", "drop table",
+    "delete data", "data loss", "security review", "independent review",
+    "security audit", "key-derived", "wipe",
 )
-REASONING_CUES = (
-    "design", "architecture", "investigate", "root cause", "why", "debug",
-    "race", "deadlock", "flaky", "plan", "research", "benchmark",
-    "trade-off", "tradeoff", "refactor", "performance", "regression",
-    "epic", "migrate", "migration", "concurrency", "leak", "intermittent",
+BODY_FLOOR_CUES = (
+    "vulnerability", "exploit", "destructive", "force-push", "rm -rf",
+    "drop table", "delete data", "data loss", "independent review",
+    "threat model", "key-derived", "cipher", "sqlcipher",
+)
+TITLE_REASONING_CUES = (
+    "design", "architecture", "investigate", "root cause", "debug",
+    "race", "deadlock", "flaky", "research", "benchmark", "bench",
+    "trade-off", "tradeoff", "refactor", "regression", "epic",
+    "migrate", "migration", "concurrency", "leak", "intermittent",
+    "evaluate", "explore", "split", "classifier", "audit",
+)
+SCOPE_REASONING_CUES = (
+    "architecture", "root cause", "deadlock", "race condition",
+    "trade-off", "tradeoff", "concurrency", "memory leak",
+    "intermittent", "paired bootstrap",
 )
 MECHANICAL_CUES = (
     "rename", "typo", "typos", "bump", "format", "formatting", "fmt",
     "lint", "clippy", "comment", "comments", "docstring", "readme",
     "label", "labels", "changelog", "spelling", "reword", "wording",
-    "whitespace", "link", "links",
+    "whitespace", "link", "links", "docs",
 )
-LONG_TASK_CHARS = 1500
+LONG_SCOPE_CHARS = 3500
 SHORT_TASK_CHARS = 300
 
 
@@ -173,16 +186,64 @@ def _hit_cue(cues: tuple[str, ...], lower: str, words: set[str]) -> str | None:
     return None
 
 
-def _has_open_questions(lower: str) -> bool:
-    if "open question" in lower:
-        return True
-    in_scope = False
-    for line in lower.splitlines():
+def _strip_issue_boilerplate(body: str) -> str:
+    """Remove migrated footers, verification/non-goal sections, and metadata lines."""
+    if not body:
+        return ""
+    truncated = re.split(r"(?m)^---\s*$", body, maxsplit=1)[0]
+    out: list[str] = []
+    skip_section = False
+    for line in truncated.splitlines():
         stripped = line.strip()
-        if stripped.startswith("#"):
-            in_scope = any(k in stripped for k in ("scope", "decision", "question"))
+        lower = stripped.lower()
+        if re.match(r"^#{1,6}\s+", stripped):
+            heading = re.sub(r"^#{1,6}\s+", "", lower).strip()
+            skip_section = heading.startswith("verification") or heading.startswith("non-goal")
+            if skip_section:
+                continue
+        if skip_section:
             continue
-        if in_scope and "?" in stripped:
+        if lower.startswith((
+            "parent:",
+            "related:",
+            "migrated from",
+            "_migrated from",
+            "_peer review",
+            "definition of done",
+        )):
+            continue
+        if re.match(r"^(?:[-*]\s+)?(?:\*\*)?non-goals?:\*\*", lower) or re.match(r"^(?:[-*]\s+)?non-goals?:", lower):
+            continue
+        out.append(line)
+    return "\n".join(out).strip()
+
+
+def _section_text(cleaned: str, names: tuple[str, ...]) -> str:
+    """Extract markdown sections whose heading contains any substring in names."""
+    if not cleaned:
+        return ""
+    collected: list[str] = []
+    in_match = False
+    for line in cleaned.splitlines():
+        stripped = line.strip()
+        if re.match(r"^#{1,6}\s+", stripped):
+            heading = re.sub(r"^#{1,6}\s+", "", stripped).lower()
+            in_match = any(name in heading for name in names)
+            continue
+        if in_match:
+            collected.append(line)
+    return "\n".join(collected).strip()
+
+
+def _has_open_questions(cleaned: str) -> bool:
+    in_question_section = False
+    for line in cleaned.splitlines():
+        stripped = line.strip()
+        if re.match(r"^#{1,6}\s+", stripped):
+            heading = re.sub(r"^#{1,6}\s+", "", stripped).lower()
+            in_question_section = any(k in heading for k in ("question", "decision"))
+            continue
+        if in_question_section and stripped and stripped.endswith("?"):
             return True
     return False
 
@@ -215,35 +276,53 @@ def propose_tier(issue: ScoredIssue, body: str = "", ladders: dict | None = None
     """Propose a difficulty tier and advisory provider/model for an issue (shadow mode)."""
     active_ladders = ladders if ladders is not None else load_ladders()
     text_body = body if body else issue.body
-    text = f"{issue.title}\n{text_body}".strip()
-    lower = text.lower()
-    words = set(re.findall(r"[a-z0-9-]+", lower))
+    cleaned = _strip_issue_boilerplate(text_body)
+    scope_prob = _section_text(cleaned, ("problem", "scope")) or cleaned
+    labels_set = set(issue.labels)
+    title_lower = issue.title.lower()
+    title_words = set(re.findall(r"[a-z0-9-]+", title_lower))
+    scope_lower = scope_prob.lower()
+    scope_words = set(re.findall(r"[a-z0-9-]+", scope_lower))
+    is_docs = "docs" in labels_set or title_lower.startswith("docs")
 
     def _finish(tier: str, floor: bool, reason: str) -> TierProposal:
         provider, model = _select_provider_model(issue.labels, tier, active_ladders)
         return TierProposal(tier=tier, floor=floor, reason=reason, provider=provider, model=model)
 
-    if cue := _hit_cue(FLOOR_CUES, lower, words):
+    for lbl in issue.labels:
+        if lbl in FLOOR_LABELS:
+            return _finish("reasoning", True, f"guardrail floor: label `{lbl}`")
+    if cue := _hit_cue(TITLE_FLOOR_CUES, title_lower, title_words):
         return _finish("reasoning", True, f"guardrail floor: `{cue}`")
+    if not is_docs:
+        if cue := _hit_cue(BODY_FLOOR_CUES, scope_lower, scope_words):
+            return _finish("reasoning", True, f"guardrail floor: `{cue}`")
+        if ("long-lived token" in title_lower or "secret" in scope_words) and "ci" in title_words:
+            return _finish("reasoning", True, "guardrail floor: `secret`")
+
     if issue.conf == "low":
         return _finish("reasoning", False, "low confidence (conf:low)")
     if issue.spd in (1, 2):
         return _finish("reasoning", False, f"low speed (spd:{issue.spd})")
-    if issue.lane in ("research", "epic") or any(lbl in ("lane:research", "lane:epic") for lbl in issue.labels):
+    if issue.lane in ("research", "epic") or "lane:research" in labels_set or "lane:epic" in labels_set:
         return _finish("reasoning", False, f"lane:{issue.lane or 'research'}")
-    if _has_open_questions(lower):
+    if _has_open_questions(cleaned):
         return _finish("reasoning", False, "open questions")
-    if len(text) > LONG_TASK_CHARS:
-        return _finish("reasoning", False, f"long task ({len(text)} chars)")
-    if cue := _hit_cue(REASONING_CUES, lower, words):
-        return _finish("reasoning", False, f"reasoning cue: `{cue}`")
 
-    mech_cue = _hit_cue(MECHANICAL_CUES, lower, words)
-    is_docs = "docs" in issue.labels or "docs" in words
-    if (issue.spd or 0) >= 4 and issue.conf == "high" and (mech_cue or is_docs or len(text) < SHORT_TASK_CHARS):
+    if cue := _hit_cue(TITLE_REASONING_CUES, title_lower, title_words):
+        return _finish("reasoning", False, f"reasoning cue: `{cue}`")
+    if cue := _hit_cue(SCOPE_REASONING_CUES, scope_lower, scope_words):
+        return _finish("reasoning", False, f"reasoning cue: `{cue}`")
+    if len(scope_prob) > LONG_SCOPE_CHARS:
+        return _finish("reasoning", False, f"large scope ({len(scope_prob)} chars)")
+
+    mech_cue = _hit_cue(MECHANICAL_CUES, title_lower, title_words)
+    if (issue.spd or 0) >= 4 and issue.conf == "high" and (mech_cue or is_docs or len(scope_prob) < 500):
         why = f"mechanical cue: `{mech_cue}`" if mech_cue else ("quick-win docs" if is_docs else f"quick-win (spd:{issue.spd}, conf:high)")
         return _finish("mechanical", False, why)
-    if mech_cue and len(text) < SHORT_TASK_CHARS:
+    if (issue.spd or 0) >= 5 and issue.conf == "high":
+        return _finish("mechanical", False, f"trivial (spd:{issue.spd}, conf:high)")
+    if mech_cue and len(scope_prob) < 300 and (issue.spd or 0) >= 3:
         return _finish("mechanical", False, f"mechanical cue: `{mech_cue}`")
 
     return _finish("executor", False, "standard implementation")

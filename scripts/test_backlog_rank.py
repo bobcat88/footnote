@@ -230,6 +230,91 @@ class TierProposalTests(unittest.TestCase):
                     self.assertIn("Tier", out)
                     self.assertIn("Model", out)
 
+    def test_wave5_calibration_regressions(self) -> None:
+        # 1) Docs issue warning about Windows credentials in body -> mechanical (floor=False)
+        docs_cred = make_issue(
+            401,
+            "docs(wsl): run Claude Code natively inside WSL",
+            ["story", "docs", "val:4", "spd:4", "conf:high"],
+            body="## Problem\nWindows credentials are not shared with WSL.\n",
+        )
+        # 2) Standard 2,500-char feature story mentioning review in footer/DoD -> executor (floor=False)
+        long_footer_body = (
+            "## Problem\nAdd a standard feature flag.\n"
+            + ("Detail line with enough context for a standard feature story.\n" * 40)
+            + "\n---\n_Peer review: checked_\nDefinition of done: code review passed.\n"
+        )
+        feat_story = make_issue(
+            402,
+            "feat(cli): add output mode flag",
+            ["story", "engineering", "val:4", "spd:4", "conf:high"],
+            body=long_footer_body,
+        )
+        # 3) Prose mentioning "open questions" vs explicit ## Open questions section with '?'
+        prose_oq = make_issue(
+            403,
+            "feat(routing): tune tier weights",
+            ["story", "engineering", "val:4", "spd:4", "conf:med"],
+            body="## Problem\nNote that open questions are strong difficulty cues in prose.\n",
+        )
+        real_oq = make_issue(
+            404,
+            "feat(routing): tune tier weights",
+            ["story", "engineering", "val:4", "spd:4", "conf:med"],
+            body="## Open questions\n- Which model should be the default?\n",
+        )
+        # 4) DoD "security review" in Acceptance criteria vs encryption label / Independent security review title
+        dod_sec = make_issue(
+            405,
+            "test(launcher): add component tests",
+            ["story", "launcher", "val:4", "spd:3", "conf:high"],
+            body="## Problem\nRender React screens.\n## Acceptance criteria\n- Pass security review\n",
+        )
+        enc_lbl = make_issue(
+            406,
+            "feat(store): add key helper",
+            ["story", "encryption", "val:4", "spd:4", "conf:high"],
+        )
+        indep_sec = make_issue(
+            407,
+            "Independent security review",
+            ["story", "val:4", "spd:4", "conf:high"],
+        )
+        # 5) research(skills): audit ... (floor=False), ci long-lived token (floor=True), refactor(hooks): split ... (floor=False)
+        res_audit = make_issue(
+            408,
+            "research(skills): audit Baseline web guidance",
+            ["story", "engineering", "val:4", "spd:4", "conf:med"],
+        )
+        ci_token = make_issue(
+            409,
+            "ci: publish the wiki without a long-lived token",
+            ["story", "engineering", "val:4", "spd:3", "conf:med"],
+        )
+        ref_split = make_issue(
+            410,
+            "refactor(hooks): split src/hook.rs into per-event modules",
+            ["story", "hooks", "val:4", "spd:3", "conf:high"],
+        )
+
+        scored, _ = compute_scores([
+            docs_cred, feat_story, prose_oq, real_oq,
+            dod_sec, enc_lbl, indep_sec, res_audit, ci_token, ref_split,
+        ])
+        by_num = {it.number: propose_tier(it) for it in scored}
+
+        self.assertEqual((by_num[401].tier, by_num[401].floor), ("mechanical", False))
+        self.assertEqual((by_num[402].tier, by_num[402].floor), ("executor", False))
+        self.assertEqual((by_num[403].tier, by_num[403].floor), ("executor", False))
+        self.assertEqual((by_num[404].tier, by_num[404].floor), ("reasoning", False))
+        self.assertEqual(by_num[404].reason, "open questions")
+        self.assertEqual((by_num[405].tier, by_num[405].floor), ("executor", False))
+        self.assertEqual((by_num[406].tier, by_num[406].floor), ("reasoning", True))
+        self.assertEqual((by_num[407].tier, by_num[407].floor), ("reasoning", True))
+        self.assertEqual((by_num[408].tier, by_num[408].floor), ("reasoning", False))
+        self.assertEqual((by_num[409].tier, by_num[409].floor), ("reasoning", True))
+        self.assertEqual((by_num[410].tier, by_num[410].floor), ("reasoning", False))
+
 
 if __name__ == "__main__":
     unittest.main()
