@@ -10,6 +10,7 @@ type Rule = &'static str;
 fn rule<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Rule, D::Error> {
     Ok(match String::deserialize(d)?.as_str() {
         "guess_receiver_name" => "guess_receiver_name",
+        "propagated_literal" => "propagated_literal",
         _ => "",
     })
 }
@@ -59,6 +60,8 @@ pub const MACRO_ARG: i32 = 1 << 30;
 pub const GUESS: i32 = 1 << 29;
 /// Footnote's own flag: a test definition (e.g., Rust `#[test]` / `#[cfg(test)]` function), stored as `kind = 'test'`.
 pub const TEST: i32 = 1 << 28;
+/// Footnote's own flag: a dynamic COBOL call resolved from intra-program literal assignments (#292), stored as `origin = 'propagated_literal'`.
+pub const PROPAGATED_LITERAL: i32 = 1 << 27;
 
 enum Value<'a> {
     Int(u64),

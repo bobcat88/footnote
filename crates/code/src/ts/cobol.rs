@@ -26,6 +26,12 @@ const CALL: &str = "CALL";
 /// What a call qualifier holds for `EXEC CICS LINK|XCTL|START PROGRAM('literal')` (a reserved word, not a program name).
 const CICS_CALL: &str = "CICS_CALL";
 
+/// What a dynamic COBOL call resolved from intra-program literal assignments holds in `Call.qualifier` (#292).
+const PROPAGATED_CALL: &str = "PROPAGATED_CALL";
+
+/// What an unresolved dynamic COBOL `CALL var` or `EXEC CICS LINK|XCTL|START PROGRAM(var)` holds in `Call.qualifier` (#292).
+const DYNAMIC_UNRESOLVED: &str = "DYNAMIC_UNRESOLVED";
+
 /// What a copybook call's qualifier holds (a reserved word, so no program is named that).
 const COPY: &str = "COPY";
 
@@ -40,6 +46,7 @@ enum Kind {
     Word,
     Lit,
     CicsProgLit,
+    CicsProgVar,
     Period,
     Other,
 }
@@ -418,6 +425,24 @@ fn finish_exec(
                                 free: lit.free,
                             });
                         }
+                    } else if let (Some(first), Some(last)) = (inner.first(), inner.last()) {
+                        let var = expr_text(inner);
+                        if !var.is_empty() {
+                            out.push(Tok {
+                                kind: Kind::CicsProgVar,
+                                raw: var.clone(),
+                                up: var,
+                                row: first.row,
+                                col: first.col,
+                                end: if first.row == last.row {
+                                    last.end
+                                } else {
+                                    first.end
+                                },
+                                area_a: false,
+                                free: first.free,
+                            });
+                        }
                     }
                     k = end_idx + 1;
                     continue;
@@ -426,6 +451,34 @@ fn finish_exec(
             k += 1;
         }
     }
+}
+
+/// Whether a literal looks like a valid COBOL program name rather than a message string.
+fn is_prog_lit(raw: &str) -> bool {
+    let t = raw.trim();
+    !t.is_empty() && t.len() <= 32 && t.chars().all(is_word_char)
+}
+
+/// Reconstruct an uppercase COBOL expression inside balanced `PROGRAM(...)` parentheses (#292).
+fn expr_text(toks: &[Tok]) -> String {
+    let mut out = String::new();
+    for t in toks {
+        let s = if t.kind == Kind::Lit {
+            t.raw.trim().to_uppercase()
+        } else {
+            t.up.trim().to_string()
+        };
+        if s.is_empty() {
+            continue;
+        }
+        if t.kind == Kind::Other || out.ends_with('(') || out.ends_with('.') || out.is_empty() {
+            out.push_str(&s);
+        } else {
+            out.push(' ');
+            out.push_str(&s);
+        }
+    }
+    out
 }
 
 /// Keep tokens outside `EXEC ... END-EXEC` blocks; inside them extract `EXEC SQL INCLUDE` copybooks and `EXEC CICS` program transfers.
@@ -506,6 +559,198 @@ fn perform_clause(up: &str) -> bool {
     ) || up.chars().all(|c| c.is_ascii_digit())
 }
 
+fn is_figurative_or_nonvar(up: &str) -> bool {
+    matches!(
+        up,
+        "SPACE"
+            | "SPACES"
+            | "ZERO"
+            | "ZEROS"
+            | "ZEROES"
+            | "HIGH-VALUE"
+            | "HIGH-VALUES"
+            | "LOW-VALUE"
+            | "LOW-VALUES"
+            | "QUOTE"
+            | "QUOTES"
+            | "NULL"
+            | "NULLS"
+            | "ALL"
+            | "FUNCTION"
+    )
+}
+
+fn is_move_stop_word(up: &str) -> bool {
+    statement_word(up)
+        || matches!(
+            up,
+            "IF" | "THEN"
+                | "EVALUATE"
+                | "WHEN"
+                | "OTHER"
+                | "PERFORM"
+                | "MOVE"
+                | "CALL"
+                | "GO"
+                | "SET"
+                | "EXEC"
+                | "ADD"
+                | "SUBTRACT"
+                | "MULTIPLY"
+                | "DIVIDE"
+                | "COMPUTE"
+                | "INITIALIZE"
+                | "DISPLAY"
+                | "ACCEPT"
+                | "RETURN"
+                | "READ"
+                | "WRITE"
+                | "REWRITE"
+                | "DELETE"
+                | "START"
+                | "OPEN"
+                | "CLOSE"
+                | "INSPECT"
+                | "STRING"
+                | "UNSTRING"
+                | "SEARCH"
+                | "COPY"
+                | "REDEFINES"
+        )
+}
+
+fn is_call_keyword(up: &str) -> bool {
+    matches!(
+        up,
+        "PROGRAM"
+            | "USING"
+            | "RETURNING"
+            | "GIVING"
+            | "ON"
+            | "NOT"
+            | "END-CALL"
+            | "OVERFLOW"
+            | "EXCEPTION"
+    )
+}
+
+#[derive(Default)]
+struct ProgState {
+    data_item: Option<String>,
+    lits: HashMap<String, HashSet<String>>,
+    var_moves: Vec<(String, String)>,
+}
+
+struct DynPending {
+    state_idx: usize,
+    var: String,
+    row: i32,
+    col: i32,
+    end: i32,
+}
+
+fn skip_qualification(toks: &[Tok], mut j: usize) -> usize {
+    while toks.get(j).is_some_and(|x| x.is("OF") || x.is("IN"))
+        && toks.get(j + 1).is_some_and(|x| x.kind == Kind::Word)
+    {
+        j += 2;
+    }
+    j
+}
+
+fn balanced_parens_end(toks: &[Tok], open_idx: usize) -> Option<usize> {
+    if !toks
+        .get(open_idx)
+        .is_some_and(|t| t.kind == Kind::Other && t.raw == "(")
+    {
+        return None;
+    }
+    let mut depth = 1usize;
+    for (idx, tok) in toks.iter().enumerate().skip(open_idx + 1) {
+        if tok.kind == Kind::Other {
+            if tok.raw == "(" {
+                depth += 1;
+            } else if tok.raw == ")" {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+        }
+    }
+    None
+}
+
+enum MoveSrc {
+    Lit(String),
+    Var(String),
+}
+
+fn collect_move(toks: &[Tok], st: &mut ProgState) {
+    let Some(first) = toks.get(1) else {
+        return;
+    };
+    if first.is("CORR") || first.is("CORRESPONDING") {
+        return;
+    }
+    let (src, mut j) = if first.kind == Kind::Lit {
+        if !is_prog_lit(&first.raw) {
+            return;
+        }
+        (MoveSrc::Lit(first.raw.trim().to_uppercase()), 2)
+    } else if first.kind == Kind::Word
+        && !is_figurative_or_nonvar(&first.up)
+        && !is_move_stop_word(&first.up)
+    {
+        let mut j = skip_qualification(toks, 2);
+        if toks
+            .get(j)
+            .is_some_and(|x| x.kind == Kind::Other && x.raw == "(")
+        {
+            return;
+        }
+        j = skip_qualification(toks, j);
+        (MoveSrc::Var(first.up.clone()), j)
+    } else {
+        return;
+    };
+    if !toks.get(j).is_some_and(|x| x.is("TO")) {
+        return;
+    }
+    j += 1;
+    while let Some(dst) = toks.get(j) {
+        if dst.kind == Kind::Period {
+            break;
+        }
+        if dst.kind == Kind::Other && dst.raw == "," {
+            j += 1;
+            continue;
+        }
+        if dst.kind != Kind::Word {
+            break;
+        }
+        if (dst.area_a && label_kind(&toks[j..]).is_some()) || is_move_stop_word(&dst.up) {
+            break;
+        }
+        j = skip_qualification(toks, j + 1);
+        if let Some(close_idx) = balanced_parens_end(toks, j) {
+            j = close_idx + 1;
+            continue;
+        }
+        match &src {
+            MoveSrc::Lit(lit) => {
+                st.lits
+                    .entry(dst.up.clone())
+                    .or_default()
+                    .insert(lit.clone());
+            }
+            MoveSrc::Var(src_var) => {
+                st.var_moves.push((src_var.clone(), dst.up.clone()));
+            }
+        }
+    }
+}
+
 struct Prog {
     /// The upper-case `PROGRAM-ID`, empty before the first one (a copybook, or text with no header).
     name: String,
@@ -513,6 +758,7 @@ struct Prog {
     in_proc: bool,
     /// The label that is open (its index in `defs`), until the next label or the end of the program closes it.
     label: Option<usize>,
+    state_idx: usize,
 }
 
 /// A call found on the way, resolved to a label of its program (when `to_label`) once every label is known.
@@ -574,13 +820,16 @@ pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
     let text = String::from_utf8_lossy(src);
     let (toks, nlines) = tokens(&text);
     let (stem, ext) = stem_ext(path);
+    let mut states: Vec<ProgState> = vec![ProgState::default()];
     let mut progs: Vec<Prog> = vec![Prog {
         name: String::new(),
         def: None,
         in_proc: procedure_copybook(&ext, &toks),
         label: None,
+        state_idx: 0,
     }];
     let mut pending: Vec<Pending> = Vec::new();
+    let mut dyn_pending: Vec<DynPending> = Vec::new();
     // The label names of each program, as written, to tell a paragraph from a data name or a clause.
     let mut known: HashMap<(String, String), usize> = HashMap::new();
     let mut header = false;
@@ -615,11 +864,14 @@ pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
                         close(&mut out.defs, at, t.row - 1);
                         out.defs
                             .push(new_def(&name, format!("{PROGRAM_SIG}{name}"), n, None));
+                        let state_idx = states.len();
+                        states.push(ProgState::default());
                         progs.push(Prog {
                             name,
                             def: Some(out.defs.len() - 1),
                             in_proc: false,
                             label: None,
+                            state_idx,
                         });
                         // The program starts at its `PROGRAM-ID` line.
                         let d = progs.last().and_then(|p| p.def).unwrap_or(0);
@@ -694,6 +946,38 @@ pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
             }
         }
         if !progs[top].in_proc {
+            let st = &mut states[progs[top].state_idx];
+            if t.kind == Kind::Period {
+                st.data_item = None;
+            } else if at_start && t.kind == Kind::Word {
+                if let Ok(lvl) = t.up.parse::<u8>()
+                    && matches!(lvl, 1..=49 | 77)
+                    && let Some(n) = next.filter(|n| n.kind == Kind::Word)
+                    && !n.is("FILLER")
+                    && !n.is("PIC")
+                    && !n.is("PICTURE")
+                    && !n.is("VALUE")
+                {
+                    st.data_item = Some(n.up.clone());
+                } else {
+                    st.data_item = None;
+                }
+            } else if (t.is("VALUE") || t.is("VALUES"))
+                && let Some(item) = st.data_item.clone()
+            {
+                let mut k = i + 1;
+                if toks.get(k).is_some_and(|x| x.is("IS") || x.is("ARE")) {
+                    k += 1;
+                }
+                if let Some(lit) = toks.get(k).filter(|x| x.kind == Kind::Lit)
+                    && is_prog_lit(&lit.raw)
+                {
+                    st.lits
+                        .entry(item)
+                        .or_default()
+                        .insert(lit.raw.trim().to_uppercase());
+                }
+            }
             i += 1;
             continue;
         }
@@ -766,13 +1050,44 @@ pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
                 call(n, prog.clone(), true, n.raw.clone(), i + 1, j > i + 2);
                 j += 1;
             }
-        } else if t.is("CALL")
-            && let Some(n) = next.filter(|n| n.kind == Kind::Lit)
-            && !n.raw.trim().is_empty()
-        {
-            call(n, CALL.into(), false, n.raw.trim().to_uppercase(), 0, false);
+        } else if t.is("MOVE") {
+            collect_move(&toks[i..], &mut states[progs[top].state_idx]);
+        } else if t.is("CALL") {
+            if let Some(n) = next.filter(|n| n.kind == Kind::Lit)
+                && !n.raw.trim().is_empty()
+            {
+                call(n, CALL.into(), false, n.raw.trim().to_uppercase(), 0, false);
+            } else if let Some(n) = next.filter(|n| n.kind == Kind::Word && !is_call_keyword(&n.up))
+            {
+                let (var, end) = if let Some(close_idx) = balanced_parens_end(&toks, i + 2) {
+                    let last = &toks[close_idx];
+                    (
+                        expr_text(&toks[i + 1..=close_idx]),
+                        if last.row == n.row { last.end } else { n.end },
+                    )
+                } else {
+                    (n.up.clone(), n.end)
+                };
+                if !var.is_empty() {
+                    dyn_pending.push(DynPending {
+                        state_idx: progs[top].state_idx,
+                        var,
+                        row: n.row,
+                        col: n.col,
+                        end,
+                    });
+                }
+            }
         } else if t.kind == Kind::CicsProgLit {
             call(t, CICS_CALL.into(), false, t.up.clone(), 0, false);
+        } else if t.kind == Kind::CicsProgVar {
+            dyn_pending.push(DynPending {
+                state_idx: progs[top].state_idx,
+                var: t.up.clone(),
+                row: t.row,
+                col: t.col,
+                end: t.end,
+            });
         }
         i += 1;
     }
@@ -826,6 +1141,62 @@ pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
             is_new: false,
             module_alias: None,
         });
+    }
+    for st in &mut states {
+        for _ in 0..3 {
+            let mut changed = false;
+            for (src_var, dst_var) in &st.var_moves {
+                if let Some(vals) = st.lits.get(src_var).cloned() {
+                    let entry = st.lits.entry(dst_var.clone()).or_default();
+                    let before = entry.len();
+                    entry.extend(vals);
+                    if entry.len() > before {
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+    for dc in dyn_pending {
+        let vals = states[dc.state_idx].lits.get(&dc.var);
+        if let Some(set) = vals
+            && !set.is_empty()
+        {
+            let mut targets: Vec<String> = set.iter().cloned().collect();
+            targets.sort();
+            for tgt in targets {
+                out.calls.push(Call {
+                    name: tgt,
+                    qualifier: PROPAGATED_CALL.into(),
+                    member: false,
+                    recv: None,
+                    args: None,
+                    within: Vec::new(),
+                    file: 0,
+                    range: [dc.row, dc.col, dc.row, dc.end],
+                    in_macro: false,
+                    is_new: false,
+                    module_alias: None,
+                });
+            }
+        } else {
+            out.calls.push(Call {
+                name: format!("dynamic:{}", dc.var),
+                qualifier: DYNAMIC_UNRESOLVED.into(),
+                member: false,
+                recv: None,
+                args: None,
+                within: Vec::new(),
+                file: 0,
+                range: [dc.row, dc.col, dc.row, dc.end],
+                in_macro: false,
+                is_new: false,
+                module_alias: None,
+            });
+        }
     }
 }
 
@@ -965,12 +1336,15 @@ pub(super) fn target(c: &Call, ix: &Index) -> Option<(usize, &'static str)> {
             _ => None,
         };
     }
+    if c.qualifier == DYNAMIC_UNRESOLVED {
+        return None;
+    }
     let name = c.name.to_uppercase();
-    if c.qualifier == CALL || c.qualifier == CICS_CALL {
-        let rule = if c.qualifier == CICS_CALL {
-            "cics_program"
-        } else {
-            "program"
+    if c.qualifier == CALL || c.qualifier == CICS_CALL || c.qualifier == PROPAGATED_CALL {
+        let rule = match c.qualifier.as_str() {
+            CICS_CALL => "cics_program",
+            PROPAGATED_CALL => "propagated_literal",
+            _ => "program",
         };
         return match ix.programs.get(&name)?.as_slice() {
             [one] => Some((*one, rule)),
@@ -1161,7 +1535,7 @@ mod tests {
     }
 
     #[test]
-    fn call_literal_is_a_call_and_call_identifier_is_not() {
+    fn call_literal_is_a_call_and_dynamic_identifier_is_tagged_unresolved() {
         let src = "\
        PROGRAM-ID. DEMO.
        PROCEDURE DIVISION.
@@ -1175,7 +1549,11 @@ mod tests {
                 .iter()
                 .map(|c| (c.name.as_str(), c.qualifier.as_str()))
                 .collect::<Vec<_>>(),
-            [("SUB-PROG", "CALL"), ("OTHER", "CALL")]
+            [
+                ("SUB-PROG", "CALL"),
+                ("OTHER", "CALL"),
+                ("dynamic:WS-NAME", DYNAMIC_UNRESOLVED),
+            ]
         );
     }
 
@@ -1224,6 +1602,48 @@ mod tests {
                 ("LGSTSQ", CICS_CALL, 4),
                 ("COADM01C", CICS_CALL, 5),
                 ("NEXTPGM", CICS_CALL, 6),
+                ("dynamic:WS-DYN", DYNAMIC_UNRESOLVED, 7),
+            ]
+        );
+    }
+
+    #[test]
+    fn dynamic_calls_resolve_from_data_value_and_move_propagation() {
+        let src = "       IDENTIFICATION DIVISION.
+       PROGRAM-ID. DEMO.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       05  LIT-MENU PIC X(8)
+           VALUE 'COMEN01C'.
+       77  WS-CICS  PIC X(8) VALUE 'LGACVS01'.
+       01  WS-NEXT  PIC X(8).
+       01  WS-OTHER PIC X(8).
+       01  WS-FLAG  PIC X VALUE 'N'.
+           88 FLAG-OK VALUE 'OKPGM'.
+       PROCEDURE DIVISION.
+       MAIN.
+           EXEC CICS XCTL PROGRAM(WS-NEXT) END-EXEC.
+           EXEC CICS LINK PROGRAM(WS-CICS) END-EXEC.
+           CALL WS-OTHER USING X.
+           CALL TBL(WS-IDX) USING X.
+           GOBACK.
+       ROUTING.
+           MOVE LIT-MENU TO WS-NEXT.
+           MOVE 'COSGN00C' TO WS-NEXT WS-OTHER.
+           MOVE SPACES TO WS-NEXT.
+";
+        let f = scan(src, "cbl");
+        assert_eq!(
+            f.calls
+                .iter()
+                .map(|c| (c.name.as_str(), c.qualifier.as_str(), c.range[0] + 1))
+                .collect::<Vec<_>>(),
+            [
+                ("COMEN01C", PROPAGATED_CALL, 14),
+                ("COSGN00C", PROPAGATED_CALL, 14),
+                ("LGACVS01", PROPAGATED_CALL, 15),
+                ("COSGN00C", PROPAGATED_CALL, 16),
+                ("dynamic:TBL(WS-IDX)", DYNAMIC_UNRESOLVED, 17),
             ]
         );
     }
