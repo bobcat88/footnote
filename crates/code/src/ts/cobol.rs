@@ -23,6 +23,9 @@ use std::collections::{HashMap, HashSet};
 /// What a call qualifier holds for a `CALL 'literal'` (a reserved word, so no program is called that).
 const CALL: &str = "CALL";
 
+/// What a call qualifier holds for `EXEC CICS LINK|XCTL|START PROGRAM('literal')` (a reserved word, not a program name).
+const CICS_CALL: &str = "CICS_CALL";
+
 /// What a copybook call's qualifier holds (a reserved word, so no program is named that).
 const COPY: &str = "COPY";
 
@@ -36,6 +39,7 @@ const PROGRAM_SIG: &str = "PROGRAM-ID. ";
 enum Kind {
     Word,
     Lit,
+    CicsProgLit,
     Period,
     Other,
 }
@@ -106,8 +110,42 @@ fn starts_free(lines: &[Vec<char>]) -> bool {
     broken >= 2 && broken * 10 > seen
 }
 
+/// One `EXEC CICS ... END-EXEC` or `EXEC SQL ... END-EXEC` block extracted for I/O mapping.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExecKind {
+    Cics,
+    Sql,
+}
+
+/// Token inside an `EXEC ... END-EXEC` block (`io_map` consumer).
+pub(crate) struct ExecTok {
+    pub(crate) is_word: bool,
+    pub(crate) is_other: bool,
+    pub(crate) raw: String,
+    pub(crate) up: String,
+}
+
+/// Tokens and 1-based line span of one `EXEC CICS` / `EXEC SQL` block.
+pub(crate) struct ExecBlock {
+    pub(crate) kind: ExecKind,
+    pub(crate) start_line: usize,
+    pub(crate) end_line: usize,
+    pub(crate) toks: Vec<ExecTok>,
+}
+
+/// Extract all `EXEC CICS` and `EXEC SQL` blocks from a COBOL source file using the lexer's fixed/free rules.
+pub(crate) fn exec_blocks(text: &str) -> Vec<ExecBlock> {
+    let mut blocks = Vec::new();
+    let _ = tokens_inner(text, Some(&mut blocks));
+    blocks
+}
+
 /// The tokens of a source file, comments, `EXEC` blocks and continuation lines handled.
 fn tokens(text: &str) -> (Vec<Tok>, i32) {
+    tokens_inner(text, None)
+}
+
+fn tokens_inner(text: &str, mut blocks: Option<&mut Vec<ExecBlock>>) -> (Vec<Tok>, i32) {
     let lines: Vec<Vec<char>> = text.lines().map(expand).collect();
     let mut free = starts_free(&lines);
     let mut out: Vec<Tok> = Vec::new();
@@ -153,11 +191,11 @@ fn tokens(text: &str) -> (Vec<Tok>, i32) {
                     i += 1;
                     lit = Some((q, t));
                 } else {
-                    out.push(t);
+                    push(&mut out, t, &mut exec, blocks.as_deref_mut());
                 }
             }
         } else if let Some((_, t)) = open.take() {
-            out.push(t);
+            push(&mut out, t, &mut exec, blocks.as_deref_mut());
         }
         let mut first = !cont && lit.is_none();
         while i < end {
@@ -177,7 +215,7 @@ fn tokens(text: &str) -> (Vec<Tok>, i32) {
                         }
                         i += 1;
                         t.end = i as i32;
-                        push(&mut out, t, &mut exec);
+                        push(&mut out, t, &mut exec, blocks.as_deref_mut());
                         break;
                     }
                     t.raw.push(l[i]);
@@ -192,6 +230,15 @@ fn tokens(text: &str) -> (Vec<Tok>, i32) {
             }
             // `*>` starts a comment that runs to the end of the line, in either format.
             if c == '*' && i + 1 < end && l[i + 1] == '>' {
+                break;
+            }
+            // `--` starts an inline DB2 comment inside `EXEC SQL ... END-EXEC`.
+            if exec.on
+                && exec.words.first().is_some_and(|w| w.up.starts_with("SQL"))
+                && c == '-'
+                && i + 1 < end
+                && l[i + 1] == '-'
+            {
                 break;
             }
             let area_a = first && !free && (7..=10).contains(&i);
@@ -231,11 +278,15 @@ fn tokens(text: &str) -> (Vec<Tok>, i32) {
                 t.end = i as i32;
             } else if c == '.' && (i + 1 >= end || l[i + 1] == ' ') {
                 t.kind = Kind::Period;
+                t.raw = ".".into();
+                t.up = ".".into();
                 i += 1;
             } else {
+                t.raw = c.to_string();
+                t.up = t.raw.clone();
                 i += 1;
             }
-            push(&mut out, t, &mut exec);
+            push(&mut out, t, &mut exec, blocks.as_deref_mut());
         }
         if let Some((q, t)) = lit.take() {
             open = Some((q, t));
@@ -247,52 +298,163 @@ fn tokens(text: &str) -> (Vec<Tok>, i32) {
     (out, lines.len() as i32)
 }
 
-/// Where the token pass is relative to an `EXEC .. END-EXEC` block, and the words read inside it.
+/// Where the token pass is relative to an `EXEC .. END-EXEC` block, and the tokens read inside it.
 #[derive(Default)]
 struct Exec {
     on: bool,
+    start_row: i32,
     words: Vec<Tok>,
 }
 
-/// Keep a token unless it is inside an `EXEC .. END-EXEC` block (the block's own words are dropped, not its closing period).
-/// `EXEC SQL INCLUDE name END-EXEC` is kept as the two tokens `COPY name`, as the precompiler reads it.
-fn push(out: &mut Vec<Tok>, t: Tok, exec: &mut Exec) {
+/// Emit calls or copybooks implied by one `EXEC ... END-EXEC` block and optionally record it for `io_map`.
+fn finish_exec(
+    out: &mut Vec<Tok>,
+    exec: &mut Exec,
+    blocks: Option<&mut Vec<ExecBlock>>,
+    end_row: i32,
+) {
+    let words = std::mem::take(&mut exec.words);
+    if let Some(dest) = blocks
+        && let Some(first) = words.first().filter(|w| w.kind == Kind::Word)
+    {
+        let kind = if first.up == "CICS" {
+            Some(ExecKind::Cics)
+        } else if first.up.starts_with("SQL") {
+            Some(ExecKind::Sql)
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
+            let toks = words
+                .iter()
+                .skip(1)
+                .map(|w| ExecTok {
+                    is_word: w.kind == Kind::Word,
+                    is_other: matches!(w.kind, Kind::Other | Kind::Period),
+                    raw: w.raw.clone(),
+                    up: if w.kind == Kind::Lit {
+                        w.raw.trim().to_uppercase()
+                    } else {
+                        w.up.clone()
+                    },
+                })
+                .collect();
+            dest.push(ExecBlock {
+                kind,
+                start_line: (exec.start_row.max(0) as usize) + 1,
+                end_line: (end_row.max(exec.start_row).max(0) as usize) + 1,
+                toks,
+            });
+        }
+    }
+    if let [sql, inc, name] = words.as_slice()
+        && sql.kind == Kind::Word
+        && sql.up.starts_with("SQL")
+        && inc.is("INCLUDE")
+        && matches!(name.kind, Kind::Word | Kind::Lit)
+    {
+        out.push(Tok {
+            kind: Kind::Word,
+            raw: COPY.into(),
+            up: COPY.into(),
+            row: name.row,
+            col: name.col,
+            end: name.col,
+            area_a: false,
+            free: name.free,
+        });
+        out.push(Tok {
+            kind: name.kind,
+            raw: name.raw.clone(),
+            up: name.up.clone(),
+            row: name.row,
+            col: name.col,
+            end: name.end,
+            area_a: name.area_a,
+            free: name.free,
+        });
+        return;
+    }
+    // `EXEC CICS LINK|XCTL|START ... PROGRAM('TARGET')`: literal program transfer (#291).
+    if words.first().is_some_and(|w| w.is("CICS"))
+        && words.get(1).is_some_and(|w| {
+            w.kind == Kind::Word && matches!(w.up.as_str(), "LINK" | "XCTL" | "START")
+        })
+    {
+        let mut k = 2;
+        while k + 2 < words.len() {
+            if words[k].is("PROGRAM") && words[k + 1].kind == Kind::Other && words[k + 1].raw == "("
+            {
+                let mut depth = 1usize;
+                let mut close = None;
+                for (m, tok) in words.iter().enumerate().skip(k + 2) {
+                    if tok.kind == Kind::Other {
+                        if tok.raw == "(" {
+                            depth += 1;
+                        } else if tok.raw == ")" {
+                            depth -= 1;
+                            if depth == 0 {
+                                close = Some(m);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(end_idx) = close {
+                    let inner = &words[k + 2..end_idx];
+                    if let [lit] = inner
+                        && lit.kind == Kind::Lit
+                    {
+                        let name = lit.raw.trim().to_uppercase();
+                        if !name.is_empty() {
+                            out.push(Tok {
+                                kind: Kind::CicsProgLit,
+                                raw: name.clone(),
+                                up: name,
+                                row: lit.row,
+                                col: lit.col,
+                                end: lit.end,
+                                area_a: false,
+                                free: lit.free,
+                            });
+                        }
+                    }
+                    k = end_idx + 1;
+                    continue;
+                }
+            }
+            k += 1;
+        }
+    }
+}
+
+/// Keep tokens outside `EXEC ... END-EXEC` blocks; inside them extract `EXEC SQL INCLUDE` copybooks and `EXEC CICS` program transfers.
+fn push(out: &mut Vec<Tok>, t: Tok, exec: &mut Exec, blocks: Option<&mut Vec<ExecBlock>>) {
+    let cap = if blocks.is_some() { 1024 } else { 128 };
     if t.kind == Kind::Word {
         if exec.on {
             if t.up == "END-EXEC" {
                 exec.on = false;
-                let mut w = std::mem::take(&mut exec.words).into_iter();
-                if let (Some(sql), Some(inc), Some(name), None) =
-                    (w.next(), w.next(), w.next(), w.next())
-                    && sql.kind == Kind::Word
-                    && sql.up.starts_with("SQL")
-                    && inc.is("INCLUDE")
-                    && matches!(name.kind, Kind::Word | Kind::Lit)
-                {
-                    out.push(Tok {
-                        kind: Kind::Word,
-                        raw: "COPY".into(),
-                        up: "COPY".into(),
-                        row: name.row,
-                        col: name.col,
-                        end: name.col,
-                        area_a: false,
-                        free: name.free,
-                    });
-                    out.push(name);
-                }
-            } else if exec.words.len() < 4 {
+                let end_row = t.row;
+                finish_exec(out, exec, blocks, end_row);
+            } else if exec.words.len() < cap {
                 exec.words.push(t);
             }
             return;
         }
         if t.up == "EXEC" {
             exec.on = true;
+            exec.start_row = t.row;
             exec.words.clear();
             return;
         }
     } else if exec.on {
-        if t.kind == Kind::Lit && exec.words.len() < 4 {
+        let keep = if blocks.is_some() {
+            matches!(t.kind, Kind::Lit | Kind::Other | Kind::Period)
+        } else {
+            t.kind == Kind::Lit || (t.kind == Kind::Other && matches!(t.raw.as_str(), "(" | ")"))
+        };
+        if keep && exec.words.len() < cap {
             exec.words.push(t);
         }
         return;
@@ -353,10 +515,10 @@ struct Prog {
     label: Option<usize>,
 }
 
-/// A call found on the way, resolved to a label of its program once every label is known.
+/// A call found on the way, resolved to a label of its program (when `to_label`) once every label is known.
 struct Pending {
     name: String,
-    prog: String,
+    qualifier: String,
     row: i32,
     col: i32,
     end: i32,
@@ -568,10 +730,15 @@ pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
             continue;
         }
         let prog = progs[top].name.clone();
-        let mut call = |tok: &Tok, to_label: bool, name: String, chain: usize, follow: bool| {
+        let mut call = |tok: &Tok,
+                        qualifier: String,
+                        to_label: bool,
+                        name: String,
+                        chain: usize,
+                        follow: bool| {
             pending.push(Pending {
                 name,
-                prog: prog.clone(),
+                qualifier,
                 row: tok.row,
                 col: tok.col,
                 end: tok.end,
@@ -586,7 +753,7 @@ pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
             if let Some(n) = next.filter(|n| n.kind == Kind::Word && !perform_clause(&n.up))
                 && !toks.get(i + 2).is_some_and(|x| x.is("TIMES"))
             {
-                call(n, true, n.raw.clone(), 0, false);
+                call(n, prog.clone(), true, n.raw.clone(), 0, false);
             }
         } else if t.is("GO") && next.is_some_and(|n| n.is("TO")) {
             // `GO TO a [b c] [DEPENDING ON x]`: the first name is a target, and so is each name that follows it
@@ -596,14 +763,16 @@ pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
                 if n.is("DEPENDING") || (j > i + 2 && (n.area_a || n.is("ON"))) {
                     break;
                 }
-                call(n, true, n.raw.clone(), i + 1, j > i + 2);
+                call(n, prog.clone(), true, n.raw.clone(), i + 1, j > i + 2);
                 j += 1;
             }
         } else if t.is("CALL")
             && let Some(n) = next.filter(|n| n.kind == Kind::Lit)
             && !n.raw.trim().is_empty()
         {
-            call(n, false, n.raw.trim().to_uppercase(), 0, false);
+            call(n, CALL.into(), false, n.raw.trim().to_uppercase(), 0, false);
+        } else if t.kind == Kind::CicsProgLit {
+            call(t, CICS_CALL.into(), false, t.up.clone(), 0, false);
         }
         i += 1;
     }
@@ -636,7 +805,7 @@ pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
     for c in pending {
         // A label of that program (not a verb, not a data name); a name a program defines twice is left to `target`.
         if c.to_label {
-            let label = known.contains_key(&(c.prog.clone(), c.name.to_uppercase()));
+            let label = known.contains_key(&(c.qualifier.clone(), c.name.to_uppercase()));
             if !label || (c.follow && cut.contains(&c.chain)) {
                 if c.chain != 0 {
                     cut.insert(c.chain);
@@ -646,7 +815,7 @@ pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
         }
         out.calls.push(Call {
             name: c.name,
-            qualifier: if c.to_label { c.prog } else { CALL.into() },
+            qualifier: c.qualifier,
             member: false,
             recv: None,
             args: None,
@@ -797,20 +966,20 @@ pub(super) fn target(c: &Call, ix: &Index) -> Option<(usize, &'static str)> {
         };
     }
     let name = c.name.to_uppercase();
-    let found = if c.qualifier == CALL {
-        ix.programs.get(&name)
-    } else {
-        ix.labels.get(&(c.file, c.qualifier.clone(), name))
-    };
+    if c.qualifier == CALL || c.qualifier == CICS_CALL {
+        let rule = if c.qualifier == CICS_CALL {
+            "cics_program"
+        } else {
+            "program"
+        };
+        return match ix.programs.get(&name)?.as_slice() {
+            [one] => Some((*one, rule)),
+            _ => None,
+        };
+    }
+    let found = ix.labels.get(&(c.file, c.qualifier.clone(), name));
     match found?.as_slice() {
-        [one] => Some((
-            *one,
-            if c.qualifier == CALL {
-                "program"
-            } else {
-                "label"
-            },
-        )),
+        [one] => Some((*one, "label")),
         _ => None,
     }
 }
@@ -1027,7 +1196,36 @@ mod tests {
            EXIT.
 ";
         let f = scan(src, "cbl");
-        assert_eq!(calls(&f), [("REAL".to_string(), 10)]);
+        assert_eq!(
+            calls(&f),
+            [("GHOST".to_string(), 4), ("REAL".to_string(), 10)]
+        );
+        assert_eq!(f.calls[0].qualifier, CICS_CALL);
+    }
+
+    #[test]
+    fn exec_cics_link_xctl_start_extracts_program_literals() {
+        let src = "       PROGRAM-ID. DEMO.
+       PROCEDURE DIVISION.
+       MAIN.
+           EXEC CICS LINK PROGRAM('LGSTSQ') COMMAREA(X) END-EXEC.
+           EXEC CICS XCTL PROGRAM ('CoAdm01c') END-EXEC.
+           EXEC CICS START TRANSID('TRN1') PROGRAM(\"NEXTPGM\") END-EXEC.
+           EXEC CICS LINK PROGRAM(WS-DYN) END-EXEC.
+           EXEC CICS SEND MAP('M1') END-EXEC.
+";
+        let f = scan(src, "cbl");
+        assert_eq!(
+            f.calls
+                .iter()
+                .map(|c| (c.name.as_str(), c.qualifier.as_str(), c.range[0] + 1))
+                .collect::<Vec<_>>(),
+            [
+                ("LGSTSQ", CICS_CALL, 4),
+                ("COADM01C", CICS_CALL, 5),
+                ("NEXTPGM", CICS_CALL, 6),
+            ]
+        );
     }
 
     #[test]
