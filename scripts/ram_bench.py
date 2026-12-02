@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""RAM per Footnote process and per state (#376, BENCHMARKS.md INF-35). Windows, standard library only.
+"""RAM per Footnote process and per state (#376, BENCHMARKS.md INF-35). Windows & Linux, standard library only.
 
 It runs its own copies of the engine against an isolated state folder (FOOTNOTE_STATE_DIR in a temp dir, a few memories, the shipped
-embedding pair read from your models folder) and reads working set and private bytes with GetProcessMemoryInfo. It never touches a
-running Footnote: the tray is only read (its single-instance guard forbids a second one), and the daemon it starts has its own pipe
-name because the pipe is derived from the database path.
+embedding pair read from your models folder) and reads working set / private bytes via GetProcessMemoryInfo (Windows) or RSS /
+Private_Dirty / RssAnon via /proc/<pid>/{smaps_rollup,status} (Linux). It never touches a running Footnote: on Windows the tray is
+only read (its single-instance guard forbids a second one), and the daemon it starts derives its IPC endpoint from the database path.
 
 States, each repeated --runs times (median reported):
-  a  tray only                      the running footnote-launcher.exe --tray, read-only
+  a  tray only                      the running footnote-launcher.exe --tray, read-only (Windows)
   b  resident daemon                cold, warm after one recall, after the models unload on idle, and whether it exits
   c  one MCP server, in-process     `memory.resident` off: before and after the first recall (the server loads its own models)
   c3 one MCP server, no daemon yet  it starts the daemon itself (#391): the front-end, and the daemon it started
@@ -20,9 +20,11 @@ States, each repeated --runs times (median reported):
 """
 import argparse
 import ctypes
+import hashlib
 import json
 import os
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -51,8 +53,8 @@ if _k32:
     _k32.CloseHandle.argtypes = [wintypes.HANDLE]
 
 
-def mem(pid):
-    """(working set, private bytes) in bytes, or None when the process is gone."""
+def _mem_windows(pid):
+    """(working set, private bytes) in bytes on Windows, or None when unavailable."""
     h = _k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
     if not h:
         return None
@@ -64,6 +66,99 @@ def mem(pid):
         return c.WorkingSetSize, c.PrivateUsage
     finally:
         _k32.CloseHandle(h)
+
+
+def _parse_proc_kib(text, keys):
+    out = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 2 or not parts[0].endswith(":"):
+            continue
+        k = parts[0][:-1]
+        if k in keys:
+            try:
+                out[k] = int(parts[1])
+            except ValueError:
+                continue
+    return out
+
+
+def parse_proc_status(text):
+    """Parse /proc/<pid>/status -> (VmRSS_bytes, RssAnon_bytes), or None if VmRSS is missing."""
+    vals = _parse_proc_kib(text, ("VmRSS", "RssAnon"))
+    if "VmRSS" not in vals:
+        return None
+    return vals["VmRSS"] * 1024, vals.get("RssAnon", 0) * 1024
+
+
+def parse_proc_smaps_rollup(text):
+    """Parse /proc/<pid>/smaps_rollup -> (Rss_bytes, Private_Dirty_bytes), or None if either is missing."""
+    vals = _parse_proc_kib(text, ("Rss", "Private_Dirty"))
+    if "Rss" not in vals or "Private_Dirty" not in vals:
+        return None
+    return vals["Rss"] * 1024, vals["Private_Dirty"] * 1024
+
+
+def mem_linux(pid, proc_root=Path("/proc")):
+    """Read Linux RSS and private bytes via smaps_rollup first, falling back to /proc/<pid>/status."""
+    base = Path(proc_root) / str(pid)
+    try:
+        rollup = (base / "smaps_rollup").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        rollup = None
+    if rollup:
+        parsed = parse_proc_smaps_rollup(rollup)
+        if parsed is not None:
+            return parsed
+    try:
+        status = (base / "status").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    return parse_proc_status(status)
+
+
+def mem(pid):
+    """(rss/working-set, private) in bytes, or None when the process is gone."""
+    if os.name == "nt":
+        return _mem_windows(pid)
+    if sys.platform.startswith("linux"):
+        return mem_linux(pid)
+    return None
+
+
+def sha256_file(path):
+    """Return (hex_sha256, size_bytes) for `path` using 1 MiB streaming reads."""
+    p = Path(path)
+    h = hashlib.sha256()
+    size = 0
+    with p.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+            size += len(chunk)
+    return h.hexdigest(), size
+
+
+def check_engine_binary(path, assert_not_sha256=None):
+    """Verify engine exists, hash it, and reject matching `--assert-not-sha256`."""
+    p = Path(path)
+    if not p.is_file():
+        sys.exit(f"engine binary not found: {p}")
+    digest, size = sha256_file(p)
+    if assert_not_sha256 and digest.lower() == assert_not_sha256.strip().lower():
+        sys.exit(f"engine binary sha256 matches excluded digest: {digest}")
+    return digest, size
+
+
+def _default_engine():
+    if os.name == "nt":
+        return str(Path(os.environ.get("LOCALAPPDATA", "")) / "Programs/footnote/footnote.exe")
+    return str(Path.home() / ".local/bin/footnote")
+
+
+def _default_models():
+    if os.name == "nt":
+        return str(Path(os.environ.get("LOCALAPPDATA", "")) / "footnote/models")
+    return str(Path.home() / ".local/share/footnote/models")
 
 
 def mb(x):
@@ -135,7 +230,21 @@ class Bench:
 
     def kill_auto(self):
         for pid in self.auto:
-            subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+            else:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    continue
+                deadline = time.time() + 2.0
+                while time.time() < deadline and mem(pid):
+                    time.sleep(0.05)
+                if mem(pid) and hasattr(signal, "SIGKILL"):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
         self.auto = []
         (self.state / "daemon.pid").unlink(missing_ok=True)
         (self.state / "daemon.endpoint").unlink(missing_ok=True)
@@ -241,6 +350,8 @@ class Bench:
             time.sleep(0.5)
         out["exited_after_s"] = round(time.time() - t0, 1) if d.poll() is not None else None
         self.stop(d)
+        (self.state / "daemon.pid").unlink(missing_ok=True)
+        (self.state / "daemon.endpoint").unlink(missing_ok=True)
         return out
 
     def state_c(self):
@@ -321,6 +432,8 @@ class Bench:
 
 
 def tray():
+    if os.name != "nt":
+        return None
     ps = subprocess.run(["powershell", "-NoProfile", "-Command",
                          "(Get-CimInstance Win32_Process -Filter \"Name='footnote-launcher.exe'\" | "
                          "Where-Object { $_.CommandLine -match '--tray' }).ProcessId"], capture_output=True, text=True).stdout.split()
@@ -335,18 +448,20 @@ def med(rows, *path):
     return round(statistics.median(get(r) for r in rows), 1)
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--engine", default=str(Path(os.environ.get("LOCALAPPDATA", "")) / "Programs/footnote/footnote.exe"))
-    ap.add_argument("--models", default=str(Path(os.environ.get("LOCALAPPDATA", "")) / "footnote/models"))
+    ap.add_argument("--engine", default=_default_engine())
+    ap.add_argument("--models", default=_default_models())
     ap.add_argument("--corpus", default=str(Path(__file__).resolve().parent.parent / "docs"), help="folder to index for state e")
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--idle", type=int, default=10, help="daemon idle seconds used for the test (the default is 1800)")
     ap.add_argument("--only", default="abcde", help="states to run, e.g. 'bc'")
     ap.add_argument("--json", help="write every run and the medians here")
-    a = ap.parse_args()
-    if os.name != "nt":
-        sys.exit("Windows only (GetProcessMemoryInfo)")
+    ap.add_argument("--assert-not-sha256", help="fail if the engine binary SHA-256 equals this digest")
+    a = ap.parse_args(argv)
+    if os.name != "nt" and not sys.platform.startswith("linux"):
+        sys.exit("Windows or Linux only")
+    engine_sha256, engine_bytes = check_engine_binary(a.engine, a.assert_not_sha256)
     runs = {k: [] for k in "abc d e".replace(" ", "")}
     runs["c2"] = []
     runs["c3"] = []
@@ -379,11 +494,19 @@ def main():
         exits = [r["exited_after_s"] for r in runs["b"]]
         s["b"]["exited_after_s"] = None if None in exits else statistics.median(exits)
     if runs["e"]:
-        s["e"] = {n: {"ws": med(runs["e"], n, "ws"), "priv": med(runs["e"], n, "priv"), "seconds": med(runs["e"], n, "seconds")}
-                  for n in ("index", "embed")}
-    print(json.dumps({"medians_mb": s, "runs": a.runs, "idle_seconds": a.idle}, indent=1))
+        s["e"] = {n: {"ws": med(runs[k], n, "ws"), "priv": med(runs[k], n, "priv"), "seconds": med(runs[k], n, "seconds")}
+                  for k, n in (("e", "index"), ("e", "embed"))}
+    payload = {
+        "platform": sys.platform,
+        "engine_bytes": engine_bytes,
+        "engine_sha256": engine_sha256,
+        "medians_mb": s,
+        "runs": a.runs,
+        "idle_seconds": a.idle,
+    }
+    print(json.dumps(payload, indent=1))
     if a.json:
-        Path(a.json).write_text(json.dumps({"medians_mb": s, "runs": runs, "idle_seconds": a.idle}, indent=1))
+        Path(a.json).write_text(json.dumps({**payload, "runs": runs}, indent=1))
 
 
 if __name__ == "__main__":
