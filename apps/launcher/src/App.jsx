@@ -118,7 +118,7 @@ export default function App() {
       try {
         localStorage.setItem(SIDEBAR_KEY, next ? "1" : "0");
       } catch {
-        /* ignore storage errors */
+        /* ignore: localStorage unavailable */
       }
       return next;
     });
@@ -580,7 +580,7 @@ function BrandMenu({ version }) {
       try {
         navigator.clipboard?.writeText(version).catch(() => {});
       } catch {
-        /* clipboard unavailable */
+        /* ignore: clipboard unavailable */
       }
       toast(`Footnote ${version}`);
     }
@@ -641,7 +641,7 @@ function RailKpiBubble({ status, projects }) {
     try {
       localStorage.setItem(RAIL_KPI_KEY, next);
     } catch {
-      /* ignore storage errors */
+      /* ignore: localStorage unavailable */
     }
   };
   return (

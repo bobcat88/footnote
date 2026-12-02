@@ -10,7 +10,10 @@
 //! handoff saved before this table existed counts as saved at the end of that day: it is never retired earlier than its
 //! lifetime, at most one day later. A handoff is expired when its age is strictly more than the lifetime (48 h kept, 48 h and
 //! a second retired). Session notes keep the day rule: expired when `observed_at` is older than the lifetime in days.
-use super::*;
+use super::{
+    Connection, MEMORY_SCOPE, PUBLIC_MEMORY, Result, Value, has_table, has_tags, json,
+    normalize_scope, recall, retire,
+};
 pub use footnote_core::config::MemoryTtl;
 
 /// Created on first write, like `memory_tags`: older databases need no migration and fall back to the date rule.

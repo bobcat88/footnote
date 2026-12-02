@@ -1,6 +1,10 @@
 //! Recall: activation scoring and associative (PPR) neighbours.
 
-use super::*;
+use super::{
+    Connection, HYDRATE_CHUNK, HashMap, HashSet, MEMORY_SCOPE, MemoryMeta, OptionalExtension,
+    PUBLIC_MEMORY, PathBuf, Result, ToSql, Value, anchors_for_ids, candidates, in_placeholders,
+    json, metadata_for_ids, normalize_scope, origins_for_ids, records, semantic, tag, tags_for_ids,
+};
 
 /// Weights for the unified activation score in [`recall_with_config`] (#667, #668).
 #[derive(Clone, Copy, Debug)]

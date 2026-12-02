@@ -152,7 +152,7 @@ pub use pack::*;
 pub use recall::*;
 pub use recurrence::*;
 pub use rescope::*;
-use sensitive::*;
+use sensitive::sensitive_content_reason;
 pub use supersedes::*;
 pub use sweep::*;
 pub use text_extract::*;

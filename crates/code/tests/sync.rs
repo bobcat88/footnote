@@ -1,6 +1,7 @@
 //! Freshness parity (#416): after each change of the seven-change protocol, a synced graph equals a fresh parser build of
 //! the same tree (symbols, links, unresolved calls and outside packages: 0 missing, 0 extra). And #415: an out-of-date graph
 //! says so in every answer, even when no changed file is in it.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 use rusqlite::Connection;
 use serde_json::Value;
 use std::path::{Path, PathBuf};

@@ -1,6 +1,6 @@
 //! Deterministic local detector for secrets and personal data in non-personal writes.
 
-use super::*;
+use super::has_ascii_word;
 
 /// Credential prefixes, in the order of the match indices used by `secret_prefix_matches`.
 const SECRET_PREFIXES: [&str; 10] = [
@@ -16,6 +16,10 @@ const SECRET_PREFIXES: [&str; 10] = [
     "eyJ",
 ];
 
+#[expect(
+    clippy::expect_used,
+    reason = "static credential prefix list is infallible"
+)]
 fn secret_prefix_automaton() -> &'static aho_corasick::AhoCorasick {
     static AC: std::sync::OnceLock<aho_corasick::AhoCorasick> = std::sync::OnceLock::new();
     AC.get_or_init(|| {

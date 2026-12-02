@@ -18,7 +18,7 @@ export function Tip({ tip, children, side = "top", className = "" }) {
   const [mounted, setMounted] = useState(false);
   useLayoutEffect(() => {
     if (mounted && wantOpen.current && tip) {
-      try { ref.current?.showPopover(); } catch { /* already open, or detached */ }
+      try { ref.current?.showPopover(); } catch { /* ignore: already open or detached */ }
     }
   }, [mounted, tip]);
   if (!tip) return children;
@@ -28,11 +28,11 @@ export function Tip({ tip, children, side = "top", className = "" }) {
       setMounted(true);
       return;
     }
-    try { ref.current?.showPopover(); } catch { /* already open, or detached */ }
+    try { ref.current?.showPopover(); } catch { /* ignore: already open or detached */ }
   };
   const hide = () => {
     wantOpen.current = false;
-    try { ref.current?.hidePopover(); } catch { /* already closed */ }
+    try { ref.current?.hidePopover(); } catch { /* ignore: already closed */ }
   };
   const child = mounted && isValidElement(children) ? cloneElement(children, { "aria-describedby": id }) : children;
   return (
@@ -502,7 +502,7 @@ export function usePalette() {
     try {
       localStorage.setItem(KEY, id);
     } catch {
-      /* private mode: the choice lasts this session */
+      /* ignore: private mode, choice lasts this session */
     }
     set(id);
   };

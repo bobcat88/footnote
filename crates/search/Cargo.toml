@@ -41,3 +41,6 @@ windows-sys = { workspace = true, optional = true, features = ["Win32_System_Dia
 [[example]]
 name = "embed_bench"
 required-features = ["llama"]
+
+[lints]
+workspace = true

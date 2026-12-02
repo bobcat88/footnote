@@ -76,7 +76,7 @@ export default function Mini() {
   const to = useCallback((i, smooth = true) => {
     const k = ((i % n) + n) % n;
     setAt(k);
-    try { localStorage.setItem(KEY, String(k)); } catch { /* the slide is a convenience */ }
+    try { localStorage.setItem(KEY, String(k)); } catch { /* ignore: slide persistence is a convenience */ }
     track.current?.scrollTo({ left: k * track.current.clientWidth, behavior: smooth ? "smooth" : "instant" });
   }, [n]);
   useEffect(() => { to(at, false); }, []); // eslint-disable-line react-hooks/exhaustive-deps
@@ -84,7 +84,7 @@ export default function Mini() {
     const k = Math.round(e.currentTarget.scrollLeft / e.currentTarget.clientWidth);
     if (k !== at) {
       setAt(k);
-      try { localStorage.setItem(KEY, String(k)); } catch { /* convenience */ }
+      try { localStorage.setItem(KEY, String(k)); } catch { /* ignore: slide persistence is a convenience */ }
     }
   };
   const win = useCallback(async (what) => {

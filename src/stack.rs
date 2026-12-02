@@ -10,16 +10,19 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::OnceLock;
 
+#[expect(clippy::expect_used, reason = "static regex literal is infallible")]
 fn version_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r#"\bversion\s*=\s*"([^"]*)""#).expect("valid version regex"))
 }
 
+#[expect(clippy::expect_used, reason = "static regex literal is infallible")]
 fn package_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r#"\bpackage\s*=\s*"([^"]*)""#).expect("valid package regex"))
 }
 
+#[expect(clippy::expect_used, reason = "static regex literal is infallible")]
 fn string_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r#""([^"]+)""#).expect("valid quoted-string regex"))

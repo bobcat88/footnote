@@ -5046,15 +5046,18 @@ fn parse_rust_imports(text: &str, out: &mut std::collections::BTreeSet<(String, 
     static BRACE_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static EXTERN_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
 
+    #[expect(clippy::expect_used, reason = "static regex literal is infallible")]
     let use_re = USE_RE.get_or_init(|| {
         regex::Regex::new(
             r"^(?:pub(?:\([^)]*\))?\s+)?use\s+(?:::\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:::|;)",
         )
         .expect("valid rust use regex")
     });
+    #[expect(clippy::expect_used, reason = "static regex literal is infallible")]
     let brace_re = BRACE_RE.get_or_init(|| {
         regex::Regex::new(r"([A-Za-z_][A-Za-z0-9_]*)\s*::").expect("valid rust brace regex")
     });
+    #[expect(clippy::expect_used, reason = "static regex literal is infallible")]
     let extern_re = EXTERN_RE.get_or_init(|| {
         regex::Regex::new(r"^(?:pub(?:\([^)]*\))?\s+)?extern\s+crate\s+([A-Za-z_][A-Za-z0-9_]*)")
             .expect("valid rust extern regex")
@@ -5111,6 +5114,7 @@ fn parse_rust_imports(text: &str, out: &mut std::collections::BTreeSet<(String, 
 }
 
 #[cfg(feature = "library")]
+#[expect(clippy::expect_used, reason = "static regex literal is infallible")]
 fn parse_python_imports(text: &str, out: &mut std::collections::BTreeSet<(String, String)>) {
     static FROM_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let from_re = FROM_RE.get_or_init(|| {
@@ -5222,6 +5226,7 @@ fn parse_python_imports(text: &str, out: &mut std::collections::BTreeSet<(String
 }
 
 #[cfg(feature = "library")]
+#[expect(clippy::expect_used, reason = "static regex literals are infallible")]
 fn parse_js_imports(text: &str, out: &mut std::collections::BTreeSet<(String, String)>) {
     static FROM_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static SIDE_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
@@ -5248,6 +5253,7 @@ fn parse_js_imports(text: &str, out: &mut std::collections::BTreeSet<(String, St
 }
 
 #[cfg(feature = "library")]
+#[expect(clippy::expect_used, reason = "static regex literal is infallible")]
 fn parse_go_imports(text: &str, out: &mut std::collections::BTreeSet<(String, String)>) {
     static STR_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let str_re = STR_RE
@@ -7828,22 +7834,22 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
             };
             #[cfg(not(feature = "library"))]
             let skills_on_alloc = |_st: &mut Session, _allocated: &AllocatedTurn| {};
-            let allocated = sync
-                .take()
-                .expect("sync opened for prompt event")
-                .allocate_and_commit(
-                    &dir,
-                    &path,
-                    &mut st,
-                    &db,
-                    &intent,
-                    ceiling,
-                    ceiling,
-                    alloc,
-                    &[],
-                    true,
-                    skills_on_alloc,
-                )?;
+            let Some(sync_handle) = sync.take() else {
+                anyhow::bail!("sync not opened for prompt event");
+            };
+            let allocated = sync_handle.allocate_and_commit(
+                &dir,
+                &path,
+                &mut st,
+                &db,
+                &intent,
+                ceiling,
+                ceiling,
+                alloc,
+                &[],
+                true,
+                skills_on_alloc,
+            )?;
             session_saved = true;
             let mut recalled_ids: Vec<Value> = Vec::new();
             let mut recalled_anchor_hits = 0usize;

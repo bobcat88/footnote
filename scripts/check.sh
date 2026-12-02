@@ -49,10 +49,12 @@ cargo_retry cargo test --locked -p footnote-search --features encryption
 cargo_retry cargo test --locked -p footnote --features encryption --test sqlcipher_rust --test personal_cli
 
 if command -v node >/dev/null 2>&1; then
+  node scripts/lint_launcher.mjs
+  node --test scripts/lint_launcher.test.mjs
   node --test "apps/launcher/src/**/*.test.js"
   node site/build.mjs
 else
-  printf '%s\n' 'node not found: skipped Launcher JS tests and site build' >&2
+  printf '%s\n' 'node not found: skipped Launcher JS lint, tests and site build' >&2
 fi
 
 case "$(uname -s)" in

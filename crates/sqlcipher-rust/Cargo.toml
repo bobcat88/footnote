@@ -13,3 +13,6 @@ cbc.workspace = true
 getrandom.workspace = true
 ring.workspace = true
 zeroize = "1"
+
+[lints]
+workspace = true

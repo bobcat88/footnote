@@ -1,6 +1,6 @@
 //! Text extraction: code anchors, error signatures and command tools.
 
-use super::*;
+use super::{HashSet, MAX_AUTO_ANCHORS, anchor};
 
 const MAX_ERROR_SIGNATURES: usize = 12;
 pub(crate) const MAX_ERROR_SCAN_BYTES: usize = 65_536;
