@@ -124,6 +124,8 @@ struct Settings {
     idle_handoff_minutes: u64,
     /// Minimum context tokens before idle-expiry handoff triggers (#379).
     idle_handoff_min_tokens: u64,
+    /// Once per session, suggest checking and committing when uncommitted diff lines reach this threshold (#330); 0 disables.
+    diff_slice_lines: u64,
     /// Agents may change skills (#445), and Stop asks once per session for an edit when a skill they read had a script
     /// fail (#446). Off by default: it spends agent tokens (`footnote options`).
     skill_rewrite: bool,
@@ -174,6 +176,7 @@ impl Default for Settings {
             handoff_tokens: 140_000,
             idle_handoff_minutes: 55,
             idle_handoff_min_tokens: 60_000,
+            diff_slice_lines: 400,
             cos_floor: None,
             inject_floor: None,
             pointer_packing: false,
@@ -210,6 +213,10 @@ impl Settings {
         ensure!(
             s.turn_budget_chars == 0 || (128..=32_768).contains(&s.turn_budget_chars),
             "turn_budget_chars must be 0 (default) or between 128 and 32768"
+        );
+        ensure!(
+            s.diff_slice_lines <= 50_000,
+            "diff_slice_lines must be between 0 and 50000"
         );
         ensure!(
             matches!(s.subagent_context.as_str(), "full" | "binding"),
@@ -318,6 +325,9 @@ struct Session {
     taint_scan_from: u64,
     /// Whether this session was already asked for a handoff (#250).
     handoff_asked: bool,
+    /// Whether the large-diff slice cue was already shown in this session (#330).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    diff_slice_shown: bool,
     /// Whether this session was already asked for a skill edit (#446): at most once.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     skill_edit_asked: bool,
@@ -733,6 +743,7 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
             // Best effort: a cleaning that cannot start must not cost the agent its memory pack.
             let _ = crate::clean::start_if_due(state, s.clean_days);
             st.handoff_asked = false; // after a compaction the context is small again
+            st.diff_slice_shown = false;
             st.idle_handoff_due = None;
             st.turn_prompt_hash = None;
             st.turn_key = None;
@@ -1271,8 +1282,29 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
                     }
                 }
             }
-            #[cfg(feature = "library")]
-            let skills_on_alloc = |st: &mut Session, allocated: &AllocatedTurn| {
+            if !same_turn
+                && s.diff_slice_lines > 0
+                && !st.diff_slice_shown
+                && !trimmed_prompt.starts_with('/')
+                && matches!(repo, Repo::Read(_))
+                && let Some(lines) = git::uncommitted_diff_lines(&e.cwd)
+                && lines >= s.diff_slice_lines
+            {
+                alloc.push_block(
+                    TurnSection::DiffSliceCue,
+                    0.78,
+                    0,
+                    format!(
+                        "Footnote: uncommitted diff is {lines} lines (threshold {}). Consider checking and committing this slice before continuing.",
+                        s.diff_slice_lines
+                    ),
+                );
+            }
+            let prompt_on_alloc = |st: &mut Session, allocated: &AllocatedTurn| {
+                if allocated.diff_slice_selected {
+                    st.diff_slice_shown = true;
+                }
+                #[cfg(feature = "library")]
                 if !allocated.skills.is_empty() {
                     st.skills_shown.extend(
                         allocated
@@ -1285,8 +1317,6 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
                     }
                 }
             };
-            #[cfg(not(feature = "library"))]
-            let skills_on_alloc = |_st: &mut Session, _allocated: &AllocatedTurn| {};
             let Some(sync_handle) = sync.take() else {
                 anyhow::bail!("sync not opened for prompt event");
             };
@@ -1301,7 +1331,7 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
                 alloc,
                 &[],
                 true,
-                skills_on_alloc,
+                prompt_on_alloc,
             )?;
             session_saved = true;
             let mut recalled_ids: Vec<Value> = Vec::new();

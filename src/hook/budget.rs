@@ -547,6 +547,7 @@ pub(super) enum TurnSection {
     #[cfg(feature = "code")]
     WorkspaceCapabilities,
     IdleNotice,
+    DiffSliceCue,
     KeywordOnlyNotice,
     ReviewNotice,
     #[cfg(feature = "library")]
@@ -679,6 +680,7 @@ pub(super) struct AllocatedTurn {
     pub(super) skills: Vec<Value>,
     #[cfg(feature = "library")]
     pub(super) doc_hints_selected: bool,
+    pub(super) diff_slice_selected: bool,
 }
 
 impl AllocatedTurn {
@@ -692,6 +694,7 @@ impl AllocatedTurn {
             skills: Vec::new(),
             #[cfg(feature = "library")]
             doc_hints_selected: false,
+            diff_slice_selected: false,
         }
     }
 }
@@ -1027,6 +1030,9 @@ impl TurnAllocator {
         let doc_hints_selected = selected
             .get(&TurnSection::DocHints)
             .is_some_and(|items| !items.is_empty());
+        let diff_slice_selected = selected
+            .get(&TurnSection::DiffSliceCue)
+            .is_some_and(|items| !items.is_empty());
 
         let mut memories = Vec::new();
         #[cfg(feature = "library")]
@@ -1053,6 +1059,7 @@ impl TurnAllocator {
             skills,
             #[cfg(feature = "library")]
             doc_hints_selected,
+            diff_slice_selected,
         }
     }
 }
