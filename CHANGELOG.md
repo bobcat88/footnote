@@ -18,6 +18,7 @@ section is also its GitHub release notes.
 
 ### Changed
 
+- Gated out English-only encoders (`gte-small`) on non-English/French queries in dense hybrid blending while keeping exact `0.50/0.50` weighting on English queries and preserving the unweighted cross-model `dense_cosine` mean for `cos_floor` calibration (`fr_cross_lingual_en_mem` `nDCG@10` `0.5026 -> 0.6627`, overall `fr_en_memory_eval_v1` `0.8493 -> 0.8874`, `0.0000` English delta; `MEM-35`, #398).
 - Documented the calibrated opt-in `cos_floor` range (`0.62–0.65` in `memory.json`, `0 ms` / `0 B` RAM, default `null`) for stricter prompt-recall abstention in `HOW-TO.md` and `docs/HOOK-MCP-BUDGET.md` (#394).
 - Added a labeled `2×2`/`2×3` contact-sheet option for secondary UI states in `skills/review-ui-quality` while keeping full `1920×1080` captures for pass-1 primary screens, final passes, and defect close-ups (#393).
 - The `write-plainly` skill and its `prose-lint` checker now flag high em-dash density, repeated rule-of-three lists, shallow `-ing` participial tails, vague attributions, knowledge-limit disclaimers, decorative emojis in headings or bullets, and additional AI stock phrases.
