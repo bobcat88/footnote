@@ -5,7 +5,7 @@
 //! folder, for example `{"ladders": {"<provider>": ["<cheapest>", "<next>", "<strongest>"]}}`. No model name lives in code and
 //! none ships by default, so an unset ladder is empty. [`pick`] chooses a rung (#264).
 use crate::config::product_settings;
-use anyhow::Result;
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
@@ -279,6 +279,251 @@ pub fn append_decision(path: &Path, record: &DecisionRecord) -> Result<()> {
     Ok(())
 }
 
+/// Trust-ordered signal explaining how an outcome's `resolved` status was determined (#267).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolvedSignal {
+    TestsGreen,
+    BuildGreen,
+    NoReprompt,
+    NoEscalation,
+    TestsFailed,
+    BuildFailed,
+    Escalated,
+    Reprompted,
+}
+
+/// Confidence level of an outcome signal (#267).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Confidence {
+    High,
+    Low,
+}
+
+/// Inputs used to derive [`OutcomeSignal`] in trust order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SignalInputs {
+    pub tests_passed: Option<bool>,
+    pub build_passed: Option<bool>,
+    pub user_reprompted: Option<bool>,
+    pub escalated: bool,
+}
+
+/// Resolved status and its provenance signal/confidence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutcomeSignal {
+    pub resolved: bool,
+    pub signal: ResolvedSignal,
+    pub confidence: Confidence,
+    pub low_confidence: bool,
+}
+
+/// Derive [`OutcomeSignal`] in trust order: tests > build > escalation/reprompt.
+/// Classes without a test or build signal are always marked low confidence.
+#[must_use]
+pub fn resolve_outcome(inputs: &SignalInputs) -> OutcomeSignal {
+    if let Some(passed) = inputs.tests_passed {
+        return OutcomeSignal {
+            resolved: passed,
+            signal: if passed {
+                ResolvedSignal::TestsGreen
+            } else {
+                ResolvedSignal::TestsFailed
+            },
+            confidence: Confidence::High,
+            low_confidence: false,
+        };
+    }
+    if let Some(passed) = inputs.build_passed {
+        return OutcomeSignal {
+            resolved: passed,
+            signal: if passed {
+                ResolvedSignal::BuildGreen
+            } else {
+                ResolvedSignal::BuildFailed
+            },
+            confidence: Confidence::High,
+            low_confidence: false,
+        };
+    }
+    let (resolved, signal) = if inputs.escalated {
+        (false, ResolvedSignal::Escalated)
+    } else if inputs.user_reprompted == Some(true) {
+        (false, ResolvedSignal::Reprompted)
+    } else if inputs.user_reprompted == Some(false) {
+        (true, ResolvedSignal::NoReprompt)
+    } else {
+        (true, ResolvedSignal::NoEscalation)
+    };
+    OutcomeSignal {
+        resolved,
+        signal,
+        confidence: Confidence::Low,
+        low_confidence: true,
+    }
+}
+
+/// Billed cost and token usage reported by the host/provider. Never estimated or synthesized.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BilledCost {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub billed_cost_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub billed_input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub billed_output_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub billed_cache_read_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub billed_cache_write_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_burn: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_unit: Option<String>,
+}
+
+impl BilledCost {
+    /// Validate billed cost and quota fields without synthesizing or estimating values.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(c) = self.billed_cost_usd {
+            ensure!(
+                c.is_finite() && c >= 0.0,
+                "billed_cost_usd must be finite and non-negative"
+            );
+        }
+        if let Some(q) = self.quota_burn {
+            ensure!(
+                q.is_finite() && q >= 0.0,
+                "quota_burn must be finite and non-negative"
+            );
+        }
+        if let Some(unit) = self.quota_unit.as_deref() {
+            let trimmed = unit.trim();
+            ensure!(
+                !trimmed.is_empty() && trimmed.chars().count() <= 64,
+                "quota_unit must be non-empty and at most 64 characters"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Outcome log record linked to a [`DecisionRecord`] by `decision_id` (#267).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OutcomeRecord {
+    pub kind: String,
+    pub decision_id: String,
+    pub ts_ms: u64,
+    pub model_used: Option<String>,
+    pub task_class: Option<String>,
+    pub turns: u32,
+    pub retries: u32,
+    pub escalations: u32,
+    pub escalated_to: Option<String>,
+    pub billed: BilledCost,
+    pub cost_source: String,
+    pub resolved: bool,
+    pub signal: ResolvedSignal,
+    pub confidence: Confidence,
+    pub low_confidence: bool,
+}
+
+/// Return `true` if `path` contains a `"decision"` record with `decision_id`.
+pub fn decision_exists(path: &Path, decision_id: &str) -> Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let raw = std::fs::read_to_string(path)?;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if v["kind"].as_str() == Some("decision") && v["decision_id"].as_str() == Some(decision_id)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Append an [`OutcomeRecord`] to `path`, failing closed if `decision_id` is not present.
+pub fn append_outcome(path: &Path, record: &OutcomeRecord) -> Result<()> {
+    ensure!(
+        !record.decision_id.trim().is_empty(),
+        "decision_id must not be empty"
+    );
+    ensure!(
+        record.kind == "outcome",
+        "outcome record kind must be 'outcome'"
+    );
+    ensure!(
+        record.cost_source == "billed",
+        "outcome record cost_source must be 'billed'"
+    );
+    record.billed.validate()?;
+    if !decision_exists(path, &record.decision_id)? {
+        bail!(
+            "unknown decision_id `{}`; no matching decision in routing log",
+            record.decision_id
+        );
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        crate::state::ensure_private_dir(parent)?;
+    }
+    let line = serde_json::to_string(record)?;
+    crate::state::append_line(path, &line)?;
+    Ok(())
+}
+
+/// Read `routing.jsonl` and join each [`DecisionRecord`] with its linked [`OutcomeRecord`]s.
+pub fn read_linked_outcomes(path: &Path) -> Result<Vec<(DecisionRecord, Vec<OutcomeRecord>)>> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = std::fs::read_to_string(path)?;
+    let mut decisions: Vec<DecisionRecord> = Vec::new();
+    let mut outcomes: Vec<OutcomeRecord> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        match v["kind"].as_str() {
+            Some("decision") => {
+                if let Ok(d) = serde_json::from_value::<DecisionRecord>(v) {
+                    decisions.push(d);
+                }
+            }
+            Some("outcome") => {
+                if let Ok(o) = serde_json::from_value::<OutcomeRecord>(v) {
+                    outcomes.push(o);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut joined = Vec::with_capacity(decisions.len());
+    for d in decisions {
+        let matched: Vec<OutcomeRecord> = outcomes
+            .iter()
+            .filter(|o| o.decision_id == d.decision_id)
+            .cloned()
+            .collect();
+        joined.push((d, matched));
+    }
+    Ok(joined)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -482,5 +727,259 @@ mod tests {
         assert_eq!(parsed, rec);
         assert!(raw.contains("\"tier\":\"mechanical\""));
         assert!(raw.contains("\"provider_source\":\"clientname\""));
+    }
+
+    #[test]
+    fn routing_outcome_signal_trust_order_and_low_confidence() {
+        let s1 = resolve_outcome(&SignalInputs {
+            tests_passed: Some(true),
+            build_passed: Some(false),
+            user_reprompted: Some(true),
+            escalated: true,
+        });
+        assert_eq!(
+            s1,
+            OutcomeSignal {
+                resolved: true,
+                signal: ResolvedSignal::TestsGreen,
+                confidence: Confidence::High,
+                low_confidence: false,
+            }
+        );
+
+        let s2 = resolve_outcome(&SignalInputs {
+            tests_passed: Some(false),
+            build_passed: Some(true),
+            user_reprompted: Some(false),
+            escalated: false,
+        });
+        assert_eq!(
+            s2,
+            OutcomeSignal {
+                resolved: false,
+                signal: ResolvedSignal::TestsFailed,
+                confidence: Confidence::High,
+                low_confidence: false,
+            }
+        );
+
+        let s3 = resolve_outcome(&SignalInputs {
+            tests_passed: None,
+            build_passed: Some(true),
+            user_reprompted: Some(true),
+            escalated: true,
+        });
+        assert_eq!(
+            s3,
+            OutcomeSignal {
+                resolved: true,
+                signal: ResolvedSignal::BuildGreen,
+                confidence: Confidence::High,
+                low_confidence: false,
+            }
+        );
+
+        let s4 = resolve_outcome(&SignalInputs {
+            tests_passed: None,
+            build_passed: Some(false),
+            user_reprompted: Some(false),
+            escalated: false,
+        });
+        assert_eq!(
+            s4,
+            OutcomeSignal {
+                resolved: false,
+                signal: ResolvedSignal::BuildFailed,
+                confidence: Confidence::High,
+                low_confidence: false,
+            }
+        );
+
+        let s5 = resolve_outcome(&SignalInputs {
+            tests_passed: None,
+            build_passed: None,
+            user_reprompted: Some(false),
+            escalated: true,
+        });
+        assert_eq!(
+            s5,
+            OutcomeSignal {
+                resolved: false,
+                signal: ResolvedSignal::Escalated,
+                confidence: Confidence::Low,
+                low_confidence: true,
+            }
+        );
+
+        let s6 = resolve_outcome(&SignalInputs {
+            tests_passed: None,
+            build_passed: None,
+            user_reprompted: Some(true),
+            escalated: false,
+        });
+        assert_eq!(
+            s6,
+            OutcomeSignal {
+                resolved: false,
+                signal: ResolvedSignal::Reprompted,
+                confidence: Confidence::Low,
+                low_confidence: true,
+            }
+        );
+
+        let s7 = resolve_outcome(&SignalInputs {
+            tests_passed: None,
+            build_passed: None,
+            user_reprompted: Some(false),
+            escalated: false,
+        });
+        assert_eq!(
+            s7,
+            OutcomeSignal {
+                resolved: true,
+                signal: ResolvedSignal::NoReprompt,
+                confidence: Confidence::Low,
+                low_confidence: true,
+            }
+        );
+
+        let s8 = resolve_outcome(&SignalInputs::default());
+        assert_eq!(
+            s8,
+            OutcomeSignal {
+                resolved: true,
+                signal: ResolvedSignal::NoEscalation,
+                confidence: Confidence::Low,
+                low_confidence: true,
+            }
+        );
+    }
+
+    #[test]
+    fn routing_outcome_billed_cost_validation() {
+        let valid = BilledCost {
+            billed_cost_usd: Some(0.042),
+            billed_input_tokens: Some(1200),
+            billed_output_tokens: Some(350),
+            billed_cache_read_tokens: Some(500),
+            billed_cache_write_tokens: Some(100),
+            quota_burn: Some(1.5),
+            quota_unit: Some("credits".into()),
+        };
+        assert!(valid.validate().is_ok());
+
+        // Tokens alone never synthesize billed_cost_usd.
+        let tokens_only = BilledCost {
+            billed_input_tokens: Some(1000),
+            billed_output_tokens: Some(500),
+            ..Default::default()
+        };
+        assert!(tokens_only.validate().is_ok());
+        assert_eq!(tokens_only.billed_cost_usd, None);
+
+        let neg_cost = BilledCost {
+            billed_cost_usd: Some(-0.01),
+            ..Default::default()
+        };
+        assert!(neg_cost.validate().is_err());
+
+        let nan_cost = BilledCost {
+            billed_cost_usd: Some(f64::NAN),
+            ..Default::default()
+        };
+        assert!(nan_cost.validate().is_err());
+
+        let neg_quota = BilledCost {
+            quota_burn: Some(-1.0),
+            ..Default::default()
+        };
+        assert!(neg_quota.validate().is_err());
+
+        let empty_unit = BilledCost {
+            quota_unit: Some("   ".into()),
+            ..Default::default()
+        };
+        assert!(empty_unit.validate().is_err());
+    }
+
+    #[test]
+    fn routing_outcome_links_to_decision_and_fails_on_unknown_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("routing.jsonl");
+        let id = new_decision_id().unwrap();
+        let rec = DecisionRecord {
+            kind: "decision".into(),
+            decision_id: id.clone(),
+            ts_ms: 1_700_000_000_000,
+            session: Some("s1".into()),
+            client: Some("claude-code".into()),
+            task_sha256: "abc".into(),
+            task_len: 10,
+            provider: Some("anthropic".into()),
+            provider_source: Some(Source::ClientName),
+            tier: Tier::Mechanical,
+            floor: false,
+            advisory: false,
+            chosen_model: Some("claude-haiku-4-5".into()),
+            used_model: None,
+            seat: Some("work".into()),
+            reason: "Mechanical tier".into(),
+            shadow: true,
+        };
+        append_decision(&path, &rec).unwrap();
+
+        let unknown = OutcomeRecord {
+            kind: "outcome".into(),
+            decision_id: "unknown-id".into(),
+            ts_ms: 1_700_000_001_000,
+            model_used: Some("claude-haiku-4-5".into()),
+            task_class: Some("mechanical".into()),
+            turns: 1,
+            retries: 0,
+            escalations: 0,
+            escalated_to: None,
+            billed: BilledCost::default(),
+            cost_source: "billed".into(),
+            resolved: true,
+            signal: ResolvedSignal::TestsGreen,
+            confidence: Confidence::High,
+            low_confidence: false,
+        };
+        assert!(append_outcome(&path, &unknown).is_err());
+
+        let retry_outcome = OutcomeRecord {
+            decision_id: id.clone(),
+            turns: 1,
+            retries: 1,
+            resolved: false,
+            signal: ResolvedSignal::TestsFailed,
+            confidence: Confidence::High,
+            low_confidence: false,
+            ..unknown.clone()
+        };
+        let resolved_outcome = OutcomeRecord {
+            decision_id: id.clone(),
+            ts_ms: 1_700_000_002_000,
+            turns: 2,
+            retries: 1,
+            billed: BilledCost {
+                billed_cost_usd: Some(0.015),
+                ..Default::default()
+            },
+            resolved: true,
+            signal: ResolvedSignal::TestsGreen,
+            confidence: Confidence::High,
+            low_confidence: false,
+            ..unknown
+        };
+        append_outcome(&path, &retry_outcome).unwrap();
+        append_outcome(&path, &resolved_outcome).unwrap();
+
+        let linked = read_linked_outcomes(&path).unwrap();
+        assert_eq!(linked.len(), 1);
+        assert_eq!(linked[0].0.decision_id, id);
+        assert_eq!(linked[0].1.len(), 2);
+        assert_eq!(linked[0].1[0], retry_outcome);
+        assert_eq!(linked[0].1[1], resolved_outcome);
     }
 }

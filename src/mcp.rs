@@ -981,7 +981,7 @@ fn db_has_files_checked(db: &Path) -> Result<bool> {
 fn product_of_known(db_is_corpus: bool, name: &str) -> &'static str {
     match name {
         "footnote_code" => "code",
-        "footnote_route" => "routing",
+        "footnote_route" | "footnote_route_outcome" => "routing",
         "footnote_remember"
         | "footnote_forget"
         | "footnote_tag"
@@ -997,7 +997,7 @@ fn product_of_known(db_is_corpus: bool, name: &str) -> &'static str {
 fn product_of(db: &Path, name: &str) -> &'static str {
     match name {
         "footnote_code" => "code",
-        "footnote_route" => "routing",
+        "footnote_route" | "footnote_route_outcome" => "routing",
         "footnote_remember"
         | "footnote_forget"
         | "footnote_tag"
@@ -1283,6 +1283,7 @@ fn dispatch(
     );
     match name {
         "footnote_route" => route_tool(shared, args, session_meta),
+        "footnote_route_outcome" => route_outcome_tool(shared, args),
         "footnote_recall" => {
             #[allow(unused_mut)]
             let mut results = recall(db, args, session_meta)?;
@@ -3767,6 +3768,178 @@ fn route_tool(shared: &Shared, args: &Value, session_meta: &SessionMeta) -> Resu
     }))
 }
 
+fn route_outcome_tool(shared: &Shared, args: &Value) -> Result<Value> {
+    use footnote_core::routing::{
+        BilledCost, OutcomeRecord, SignalInputs, append_outcome, resolve_outcome,
+    };
+
+    if args.get("estimated_cost_usd").is_some() || args.get("estimated").is_some() {
+        bail!("estimated cost cannot be stored; pass billed_cost_usd or quota_burn");
+    }
+
+    const ALLOWED: &[&str] = &[
+        "decision_id",
+        "model_used",
+        "task_class",
+        "turns",
+        "retries",
+        "escalations",
+        "escalated_to",
+        "tests_passed",
+        "build_passed",
+        "user_reprompted",
+        "escalated",
+        "billed_cost_usd",
+        "billed_input_tokens",
+        "billed_output_tokens",
+        "billed_cache_read_tokens",
+        "billed_cache_write_tokens",
+        "quota_burn",
+        "quota_unit",
+    ];
+    if let Some(obj) = args.as_object() {
+        for key in obj.keys() {
+            ensure!(
+                ALLOWED.contains(&key.as_str()),
+                "unknown argument `{key}` for footnote_route_outcome"
+            );
+        }
+    }
+
+    let decision_id = args["decision_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("decision_id is required"))?;
+    ensure!(
+        decision_id.chars().count() <= 64,
+        "decision_id must be at most 64 characters"
+    );
+
+    let opt_str = |key: &str| -> Result<Option<String>> {
+        let Some(v) = args.get(key) else {
+            return Ok(None);
+        };
+        if v.is_null() {
+            return Ok(None);
+        }
+        let s = v
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("{key} must be a non-empty string"))?;
+        Ok(Some(s.to_string()))
+    };
+    let opt_u32 = |key: &str, default: u32| -> Result<u32> {
+        let Some(v) = args.get(key) else {
+            return Ok(default);
+        };
+        let n = v
+            .as_u64()
+            .and_then(|x| u32::try_from(x).ok())
+            .ok_or_else(|| anyhow::anyhow!("{key} must be a non-negative integer"))?;
+        Ok(n)
+    };
+    let opt_u64 = |key: &str| -> Result<Option<u64>> {
+        let Some(v) = args.get(key) else {
+            return Ok(None);
+        };
+        if v.is_null() {
+            return Ok(None);
+        }
+        let n = v
+            .as_u64()
+            .ok_or_else(|| anyhow::anyhow!("{key} must be a non-negative integer"))?;
+        Ok(Some(n))
+    };
+    let opt_f64 = |key: &str| -> Result<Option<f64>> {
+        let Some(v) = args.get(key) else {
+            return Ok(None);
+        };
+        if v.is_null() {
+            return Ok(None);
+        }
+        let n = v
+            .as_f64()
+            .ok_or_else(|| anyhow::anyhow!("{key} must be a number"))?;
+        Ok(Some(n))
+    };
+    let opt_bool = |key: &str| -> Result<Option<bool>> {
+        let Some(v) = args.get(key) else {
+            return Ok(None);
+        };
+        if v.is_null() {
+            return Ok(None);
+        }
+        let b = v
+            .as_bool()
+            .ok_or_else(|| anyhow::anyhow!("{key} must be a boolean"))?;
+        Ok(Some(b))
+    };
+
+    let turns = opt_u32("turns", 1)?;
+    let retries = opt_u32("retries", 0)?;
+    let escalations = opt_u32("escalations", 0)?;
+    let escalated = opt_bool("escalated")?.unwrap_or(escalations > 0);
+    let signal = resolve_outcome(&SignalInputs {
+        tests_passed: opt_bool("tests_passed")?,
+        build_passed: opt_bool("build_passed")?,
+        user_reprompted: opt_bool("user_reprompted")?,
+        escalated,
+    });
+
+    let billed = BilledCost {
+        billed_cost_usd: opt_f64("billed_cost_usd")?,
+        billed_input_tokens: opt_u64("billed_input_tokens")?,
+        billed_output_tokens: opt_u64("billed_output_tokens")?,
+        billed_cache_read_tokens: opt_u64("billed_cache_read_tokens")?,
+        billed_cache_write_tokens: opt_u64("billed_cache_write_tokens")?,
+        quota_burn: opt_f64("quota_burn")?,
+        quota_unit: opt_str("quota_unit")?,
+    };
+    billed.validate()?;
+
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+
+    let record = OutcomeRecord {
+        kind: "outcome".to_string(),
+        decision_id: decision_id.to_string(),
+        ts_ms,
+        model_used: opt_str("model_used")?,
+        task_class: opt_str("task_class")?,
+        turns,
+        retries,
+        escalations,
+        escalated_to: opt_str("escalated_to")?,
+        billed: billed.clone(),
+        cost_source: "billed".to_string(),
+        resolved: signal.resolved,
+        signal: signal.signal,
+        confidence: signal.confidence,
+        low_confidence: signal.low_confidence,
+    };
+
+    let log_path = shared.routing_log_path()?;
+    append_outcome(&log_path, &record)?;
+
+    Ok(json!({
+        "decision_id": decision_id,
+        "linked": true,
+        "resolved": signal.resolved,
+        "signal": signal.signal,
+        "confidence": signal.confidence,
+        "low_confidence": signal.low_confidence,
+        "cost_source": "billed",
+        "billed": billed,
+        "turns": turns,
+        "retries": retries,
+        "escalations": escalations,
+    }))
+}
+
 fn tool_definitions() -> Value {
     #[allow(unused_mut)]
     let mut tools = json!([
@@ -4762,5 +4935,99 @@ mod tests {
             .map(str::to_string)
             .collect();
         assert_eq!(lines.len(), 3);
+    }
+
+    #[test]
+    fn routing_outcome_mcp_tool_links_to_footnote_route_decision() {
+        let t = tempfile::tempdir().unwrap();
+        let audit_path = t.path().join("audit.jsonl");
+        let shared = Shared::new_lazy_audit(&t.path().join("docs.db"), Some(audit_path), None);
+        let meta = SessionMeta {
+            project: None,
+            agent: None,
+            model: None,
+            session: Some("sess-outcome".into()),
+            client_agent: Some("claude-code".into()),
+            #[cfg(feature = "memory")]
+            context_binding: None,
+            window: false,
+        };
+
+        let decision = dispatch(
+            &shared,
+            "footnote_route",
+            &json!({"task": "rename local variable", "provider": "anthropic"}),
+            &meta,
+        )
+        .unwrap();
+        let decision_id = decision["decision_id"].as_str().unwrap().to_string();
+
+        // Reject estimated cost arguments.
+        let est_err = dispatch(
+            &shared,
+            "footnote_route_outcome",
+            &json!({
+                "decision_id": decision_id,
+                "estimated_cost_usd": 0.05,
+                "tests_passed": true
+            }),
+            &meta,
+        );
+        assert!(est_err.is_err());
+
+        // Reject unknown decision_id.
+        let unknown_err = dispatch(
+            &shared,
+            "footnote_route_outcome",
+            &json!({
+                "decision_id": "nonexistent-decision-id",
+                "tests_passed": true
+            }),
+            &meta,
+        );
+        assert!(unknown_err.is_err());
+
+        // Record valid outcome with billed cost and tests_passed: true.
+        let outcome = dispatch(
+            &shared,
+            "footnote_route_outcome",
+            &json!({
+                "decision_id": decision_id,
+                "model_used": "claude-haiku-4-5",
+                "task_class": "mechanical",
+                "turns": 2,
+                "retries": 1,
+                "escalations": 0,
+                "tests_passed": true,
+                "billed_cost_usd": 0.0123,
+                "billed_input_tokens": 800,
+                "billed_output_tokens": 200
+            }),
+            &meta,
+        )
+        .unwrap();
+        assert_eq!(outcome["linked"], true);
+        assert_eq!(outcome["resolved"], true);
+        assert_eq!(outcome["signal"], "tests_green");
+        assert_eq!(outcome["confidence"], "high");
+        assert_eq!(outcome["low_confidence"], false);
+        assert_eq!(outcome["cost_source"], "billed");
+        assert_eq!(outcome["billed"]["billed_cost_usd"], 0.0123);
+
+        // Verify routing.jsonl has the decision and linked outcome.
+        let linked =
+            footnote_core::routing::read_linked_outcomes(&t.path().join("routing.jsonl")).unwrap();
+        assert_eq!(linked.len(), 1);
+        assert_eq!(linked[0].0.decision_id, decision_id);
+        assert_eq!(linked[0].1.len(), 1);
+        assert_eq!(linked[0].1[0].billed.billed_cost_usd, Some(0.0123));
+
+        // Confirm footnote_route_outcome is not in tools/list.
+        let tools = tool_definitions();
+        let arr = tools.as_array().unwrap();
+        assert!(
+            !arr.iter()
+                .any(|tool| tool["name"] == "footnote_route_outcome")
+        );
     }
 }
