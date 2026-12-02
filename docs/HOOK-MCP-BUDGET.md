@@ -14,7 +14,7 @@ Before `#60`, every Footnote hook channel injected into the agent context under 
   - Prompt turns stacked `branch_cue` (up to 900 chars) + `recalled` (~1,150 chars) + `skills` (~560 chars) + `idle_note` (~150 chars) with no single cap.
   - Claude Code, Antigravity (`agy`), and daemon-proxied `footnote mcp` sessions had no shared shown-log, causing MCP `footnote_recall` and `footnote_get` to repeat memories the hook had already injected in full (and hooks to re-inject memories fetched via MCP).
 - **Calibrated retrieval operating points in the codebase (`BENCHMARKS.md`):**
-  - `MEM-31` (150-query FR/EN eval): hybrid `top1_cosine` AUROC = `0.9136`; `cos >= 0.65` yields `86.7%` negative abstention (`13.3%` FTR) and `0.875` `any@5`; `cos >= 0.60` yields `40.0%` abstention and `0.925` `any@5`.
+  - `MEM-31` (150-query FR/EN eval): hybrid `top1_cosine` AUROC = `0.9136`; `cos >= 0.65` yields `86.7%` negative abstention (`13.3%` FTR) and `0.875` `any@5`; `cos >= 0.60` yields `40.0%` abstention and `0.925` `any@5`. Opt-in preset (`ADR 0006`): set `"cos_floor": 0.62`–`0.65` in `<state>/memory.json` (`default: null`, `0.00 ms` latency, `0 B` RAM) for stricter prompt-recall gating without loading a cross-encoder.
   - `LEAN-18` (100-skill routing): `dense_cosine >= 0.65` yields `94.4%` precision, `2.8%` wrong triggers, and `0.0%` plain-prompt false triggers.
   - `MEM-28` (`#513` compact startup): compact startup averages `810` bytes (`~203` tokens); tool-moment hooks inject `195–295` bytes (`~49–74` tokens).
   - `#456` / `#242` cache economics: prompt-cache reads represent `~87%` of session cost, and one extra model round trip re-reads `~1×` session context.
