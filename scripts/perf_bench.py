@@ -52,6 +52,21 @@ SEED_TEXTS = [
 ]
 SEED_MEMORIES = [{"kind": "fact", "scope": "user", "observed_at": "2026-11-01", "text": f"Benchmark memory {i}: {t}"} for i, t in enumerate(SEED_TEXTS)]
 ALL_OPS = ["code-index", "code-impact", "pack", "find", "library-index", "docs-add", "docs-auto", "memory-recall"]
+REAL_OPS = ["find-cold", "find", "hook-prompt", "daemon-mcp"]
+PROFILES = ("small", "real")
+REAL_CORPORA_COUNT = 24
+REAL_EMBEDDED_CORPORA = 4
+HOOK_PROMPT_EVENT = {
+    "hook_event_name": "UserPromptSubmit",
+    "session_id": "bench-real-session",
+    "prompt": "Why did we choose sqlite for lexical search?",
+}
+MCP_INIT_AND_STATS = (
+    json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
+    + "\n"
+    + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "footnote_stats", "arguments": {}}})
+    + "\n"
+)
 
 # Inherited FOOTNOTE_* variables are dropped, then these are pinned: offline, no
 # GPU probe, no hooks, parser code graph (no rust-analyzer build, deterministic).
@@ -179,23 +194,38 @@ class Sandbox:
         d.mkdir()
         return d
 
-    def env(self, state: Path) -> dict:
+    def env(self, state: Path, extra: dict | None = None, drop: tuple[str, ...] = ()) -> dict:
         env = {k: v for k, v in os.environ.items() if not k.startswith("FOOTNOTE_")}
         # Belt and braces: if the state override were ever ignored, files land in the sandbox.
         env.update(LOCALAPPDATA=str(self.home / "local"), APPDATA=str(self.home / "roaming"),
                    XDG_STATE_HOME=str(self.home / "xdg"), XDG_CONFIG_HOME=str(self.home / "xdg"))
         env.update(SANDBOX_ENV)
         env["FOOTNOTE_STATE_DIR"] = str(state)
+        for k in drop:
+            env.pop(k, None)
+        if extra:
+            env.update(extra)
         return env
 
-    def run(self, state: Path, args: list[str], stdin: str | None = None) -> float:
+    def run_capture(
+        self,
+        state: Path,
+        args: list[str],
+        stdin: str | None = None,
+        extra_env: dict | None = None,
+        drop_env: tuple[str, ...] = (),
+    ) -> tuple[float, str, str]:
         cmd = [self.binary, *args]
         t0 = time.perf_counter()
-        p = subprocess.run(cmd, env=self.env(state), input=stdin, text=True, capture_output=True,
-                           encoding="utf-8", errors="replace")
+        p = subprocess.run(cmd, env=self.env(state, extra=extra_env, drop=drop_env), input=stdin, text=True,
+                           capture_output=True, encoding="utf-8", errors="replace")
         dt = time.perf_counter() - t0
         if p.returncode != 0:
             raise BenchError(f"exit {p.returncode}: {' '.join(cmd)}\n{p.stderr.strip() or p.stdout.strip()}")
+        return dt, p.stdout, p.stderr
+
+    def run(self, state: Path, args: list[str], stdin: str | None = None) -> float:
+        dt, _, _ = self.run_capture(state, args, stdin=stdin)
         return dt
 
 
@@ -249,10 +279,197 @@ def run_ops(sb: Sandbox, names: list[str], runs: int, warmup: int, log=print) ->
     return results
 
 
-def collect_meta(binary: str, corpus_commit: str, runs: int, warmup: int, binary_commit: str | None = None) -> dict:
+def extract_find_result_keys(stdout: str) -> list[str]:
+    """Deterministic, path-free result keys from `footnote find` JSON output for parity checks."""
+    try:
+        data = json.loads(stdout)
+    except json.JSONDecodeError:
+        return []
+    keys: list[str] = []
+    for prod in data.get("products", []):
+        pname = prod.get("product", "unknown")
+        for item in prod.get("results", []):
+            src = Path(str(item.get("source", ""))).name if item.get("source") else ""
+            ident = item.get("id")
+            if ident is None:
+                ident = item.get("detail") or item.get("title") or ""
+            keys.append(f"{pname}:{src}:{ident}")
+    return keys
+
+
+def detect_local_models() -> list[Path]:
+    """Find installed Footnote embedding model dirs on this machine (empty in CI or offline)."""
+    if os.environ.get("CI"):
+        return []
+    candidates: list[Path] = []
+    if sys.platform == "win32":
+        local = os.environ.get("LOCALAPPDATA")
+        if local:
+            candidates.append(Path(local) / "footnote" / "models")
+    else:
+        xdg = os.environ.get("XDG_STATE_HOME")
+        if xdg:
+            candidates.append(Path(xdg) / "footnote" / "models")
+        candidates.append(Path.home() / ".local" / "state" / "footnote" / "models")
+    for base in candidates:
+        if base.is_dir():
+            found = sorted(p for p in base.iterdir() if p.is_dir() and (p / "manifest.json").is_file())
+            if found:
+                return found
+    return []
+
+
+def _copy_model_dir(src: Path, dst: Path) -> None:
+    """Copy a model directory without symlinks (hardlink when possible, else copy2)."""
+    dst.mkdir(parents=True, exist_ok=True)
+    for item in src.iterdir():
+        target = dst / item.name
+        if item.is_dir():
+            _copy_model_dir(item, target)
+        elif item.is_file():
+            try:
+                os.link(item, target)
+            except OSError:
+                shutil.copy2(item, target)
+
+
+def seed_real_state(sb: Sandbox, use_models: bool = True) -> tuple[Path, dict]:
+    """Build a deterministic 24-corpus + memory sandbox state for `--profile real` (#384)."""
+    s = sb.fresh_state()
+    docs_root = sb.corpus / "docs"
+    md_files = sorted(p for p in docs_root.rglob("*.md") if p.is_file())
+    if not md_files:
+        raise BenchError(f"no markdown files found under {docs_root}")
+
+    local_models = detect_local_models()[:2] if use_models else []
+    models_used: list[str] = []
+    if local_models:
+        models_dir = s / "models"
+        for m in local_models:
+            _copy_model_dir(m, models_dir / m.name)
+            models_used.append(m.name)
+
+    corpora_src = sb.root / "real-corpora"
+    corpora_src.mkdir(parents=True, exist_ok=True)
+    embedded_count = 0
+    for i in range(REAL_CORPORA_COUNT):
+        folder = corpora_src / f"corpus-{i + 1:02d}"
+        folder.mkdir(parents=True, exist_ok=True)
+        for j in range(3):
+            src_file = md_files[(i * 3 + j) % len(md_files)]
+            dst_file = folder / f"{j:02d}-{src_file.name}"
+            shutil.copy2(src_file, dst_file)
+        site = f"corpus-{i + 1:02d}"
+        args = ["docs", "add", "--from", str(folder), "--site", site]
+        if models_used and i < REAL_EMBEDDED_CORPORA:
+            embedded_count += 1
+        else:
+            args.append("--no-embed")
+        sb.run(s, args)
+
+    sb.run(s, ["--db", str(s / "memory.db"), "remember"], stdin=json.dumps(SEED_MEMORIES))
+    sb.run(s, ["code-index", str(sb.corpus)])
+
+    info = {
+        "corpora": REAL_CORPORA_COUNT,
+        "embedded_corpora": embedded_count,
+        "embeddings_enabled": embedded_count > 0,
+        "models_used": models_used,
+    }
+    return s, info
+
+
+def run_real_ops(sb: Sandbox, names: list[str], runs: int, warmup: int, use_models: bool = True, log=print) -> tuple[dict, dict]:
+    """Run the `--profile real` benchmark suite in a self-contained sandbox."""
+    state, real_info = seed_real_state(sb, use_models=use_models)
+    results: dict = {}
+    root = str(sb.root)
+
+    if "find-cold" in names:
+        dt, stdout, _ = sb.run_capture(state, ["find", FIND_QUERY])
+        res = summarize([dt])
+        res["cold"] = True
+        res["command"] = ["footnote", "find", FIND_QUERY]
+        res["result_keys"] = extract_find_result_keys(stdout)
+        results["find-cold"] = res
+        log(f"  find-cold: median {_ms(res['median'])} ms")
+
+    if "find" in names:
+        samples: list[float] = []
+        result_keys: list[str] = []
+        for i in range(warmup + runs):
+            dt, stdout, _ = sb.run_capture(state, ["find", FIND_QUERY])
+            if i >= warmup:
+                samples.append(dt)
+                if not result_keys:
+                    result_keys = extract_find_result_keys(stdout)
+        res = summarize(samples)
+        res["cold"] = False
+        res["command"] = ["footnote", "find", FIND_QUERY]
+        res["result_keys"] = result_keys
+        results["find"] = res
+        log(f"  find: median {_ms(res['median'])} ms (p95 {_ms(res['p95'])} ms)")
+
+    if "hook-prompt" in names:
+        hook_payload = json.dumps({**HOOK_PROMPT_EVENT, "cwd": str(sb.corpus)})
+        samples = []
+        for i in range(warmup + runs):
+            dt, _, _ = sb.run_capture(state, ["hook"], stdin=hook_payload, drop_env=("FOOTNOTE_HOOK_OFF",))
+            if i >= warmup:
+                samples.append(dt)
+        res = summarize(samples)
+        res["cold"] = False
+        res["command"] = ["footnote", "hook"]
+        results["hook-prompt"] = res
+        log(f"  hook-prompt: median {_ms(res['median'])} ms")
+
+    if "daemon-mcp" in names:
+        db_path = str(state / "memory.db")
+        daemon_proc = subprocess.Popen(
+            [sb.binary, "--db", db_path, "daemon"],
+            env=sb.env(state),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            time.sleep(0.2)
+            samples = []
+            for i in range(warmup + runs):
+                dt, stdout, _ = sb.run_capture(state, ["--db", db_path, "mcp"], stdin=MCP_INIT_AND_STATS)
+                if "serverInfo" not in stdout:
+                    raise BenchError(f"daemon-mcp response missing serverInfo: {stdout[:200]}")
+                if i >= warmup:
+                    samples.append(dt)
+            res = summarize(samples)
+            res["cold"] = False
+            res["command"] = ["footnote", "--db", db_path.replace(root, "<sandbox>"), "mcp"]
+            results["daemon-mcp"] = res
+            log(f"  daemon-mcp: median {_ms(res['median'])} ms")
+        finally:
+            daemon_proc.terminate()
+            try:
+                daemon_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                daemon_proc.kill()
+                daemon_proc.wait(timeout=5)
+
+    return results, real_info
+
+
+def collect_meta(
+    binary: str,
+    corpus_commit: str,
+    runs: int,
+    warmup: int,
+    binary_commit: str | None = None,
+    profile: str = "small",
+    real_profile: dict | None = None,
+) -> dict:
     version = subprocess.run([binary, "--version"], capture_output=True, text=True).stdout.strip()
-    return {
+    meta = {
         "schema": SCHEMA,
+        "profile": profile,
         # File name only: the full path names the user's folders. `--version` has no commit, so it is given by hand.
         "binary": Path(shutil.which(binary) or binary).name,
         "version": version,
@@ -269,15 +486,20 @@ def collect_meta(binary: str, corpus_commit: str, runs: int, warmup: int, binary
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "env": SANDBOX_ENV,
     }
+    if real_profile is not None:
+        meta["real_profile"] = real_profile
+    return meta
 
 
 def cmd_run(args) -> int:
-    names = list(ALL_OPS)
+    profile = args.profile
+    valid_ops = REAL_OPS if profile == "real" else ALL_OPS
+    names = list(valid_ops)
     if args.only:
         names = [n.strip() for n in args.only.split(",") if n.strip()]
-        bad = [n for n in names if n not in ALL_OPS]
+        bad = [n for n in names if n not in valid_ops]
         if bad or not names:
-            print(f"unknown op(s): {', '.join(bad)}; known: {', '.join(ALL_OPS)}", file=sys.stderr)
+            print(f"unknown op(s) for profile {profile}: {', '.join(bad)}; known: {', '.join(valid_ops)}", file=sys.stderr)
             return 2
     if args.runs < 1 or args.warmup < 0:
         print("--runs must be >= 1 and --warmup >= 0", file=sys.stderr)
@@ -285,18 +507,27 @@ def cmd_run(args) -> int:
     if shutil.which(args.binary) is None:
         print(f"binary not found: {args.binary}", file=sys.stderr)
         return 2
-    meta = collect_meta(args.binary, args.corpus_commit, args.runs, args.warmup, args.binary_commit)
-    print(f"{meta['version']} | corpus {args.corpus_commit[:10]} | {args.runs} runs, {args.warmup} warmup")
+    real_info: dict | None = None
     with tempfile.TemporaryDirectory(prefix="fn-perf-", ignore_cleanup_errors=True) as tmp:
         root = Path(tmp)
         corpus = root / "corpus"
         corpus.mkdir()
         materialise_corpus(args.corpus_commit, corpus)
-        results = run_ops(Sandbox(args.binary, root, corpus), names, args.runs, args.warmup)
+        sb = Sandbox(args.binary, root, corpus)
+        version = subprocess.run([args.binary, "--version"], capture_output=True, text=True).stdout.strip()
+        print(f"{version} | profile {profile} | corpus {args.corpus_commit[:10]} | {args.runs} runs, {args.warmup} warmup")
+        if profile == "real":
+            results, real_info = run_real_ops(sb, names, args.runs, args.warmup, use_models=not args.no_embed)
+        else:
+            results = run_ops(sb, names, args.runs, args.warmup)
+    meta = collect_meta(args.binary, args.corpus_commit, args.runs, args.warmup, args.binary_commit,
+                        profile=profile, real_profile=real_info)
     print()
     print(format_table(results))
     if args.out:
-        Path(args.out).write_text(json.dumps({"meta": meta, "ops": results}, indent=2) + "\n", encoding="utf-8")
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps({"meta": meta, "ops": results}, indent=2) + "\n", encoding="utf-8")
         print(f"\nwrote {args.out}")
     return 0
 
@@ -307,11 +538,17 @@ def cmd_compare(args) -> int:
     for tag, d in (("A", a), ("B", b)):
         m = d["meta"]
         built = (m.get("binary_commit") or "commit ?")[:10]
-        print(f"{tag}: {m['version']} ({built}) {m['binary']} corpus {m['corpus_commit'][:10]} {m['timestamp']}")
+        prof = m.get("profile", "small")
+        print(f"{tag}: {m['version']} ({built}) {m['binary']} profile={prof} corpus {m['corpus_commit'][:10]} {m['timestamp']}")
     if a["meta"]["corpus_commit"] != b["meta"]["corpus_commit"]:
         print("warning: the corpus commits differ; the numbers are not comparable", file=sys.stderr)
     print()
     print(compare_table(a, b))
+    for name in a["ops"]:
+        if name in b["ops"] and "result_keys" in a["ops"][name] and "result_keys" in b["ops"][name]:
+            ka, kb = a["ops"][name]["result_keys"], b["ops"][name]["result_keys"]
+            status = f"MATCH ({len(ka)} results)" if ka == kb else f"MISMATCH (A={len(ka)}, B={len(kb)})"
+            print(f"parity [{name}]: {status}")
     return 0
 
 
@@ -327,10 +564,12 @@ def main(argv: list[str] | None = None) -> int:
         description="Repeatable speed benchmark for Footnote hot paths. "
                     "Use `perf_bench.py compare A.json B.json` to compare two result files.")
     p.add_argument("--binary", default="footnote", help="footnote binary (default: footnote on PATH)")
+    p.add_argument("--profile", choices=PROFILES, default="small", help="benchmark profile: small (default) or real")
+    p.add_argument("--no-embed", action="store_true", help="disable auto-detected local embedding models in --profile real")
     p.add_argument("--runs", type=int, default=5, help="timed runs per op (default 5)")
     p.add_argument("--warmup", type=int, default=1, help="untimed runs per op (default 1)")
     p.add_argument("--out", help="write results as JSON to this path")
-    p.add_argument("--only", help=f"comma-separated ops (default all): {', '.join(ALL_OPS)}")
+    p.add_argument("--only", help=f"comma-separated ops (default all for profile)")
     p.add_argument("--corpus-commit", default=CORPUS_COMMIT, help="repo commit used as the corpus (default: pinned)")
     p.add_argument("--binary-commit", help="commit the binary was built from, recorded in the result")
     try:

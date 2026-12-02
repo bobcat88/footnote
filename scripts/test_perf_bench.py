@@ -75,6 +75,79 @@ class SandboxTests(unittest.TestCase):
         self.assertNotIn("FOOTNOTE_MODELS_DIR", env)
         self.assertEqual(env["FOOTNOTE_NO_LIVE_FETCH"], "1")
 
+    def test_env_drop_and_extra(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sb = pb.Sandbox("footnote", Path(tmp), Path(tmp))
+            state = sb.fresh_state()
+            env = sb.env(state, extra={"FOOTNOTE_FIND_TIMING": "1"}, drop=("FOOTNOTE_HOOK_OFF",))
+        self.assertNotIn("FOOTNOTE_HOOK_OFF", env)
+        self.assertEqual(env["FOOTNOTE_FIND_TIMING"], "1")
+
+
+class RealProfileTests(unittest.TestCase):
+    def test_extract_find_result_keys_strips_paths_and_preserves_order(self):
+        import json
+
+        payload = json.dumps({
+            "query": "daemon",
+            "products": [
+                {"product": "memory", "results": [{"id": 12, "title": "Daemon"}]},
+                {"product": "library", "results": [
+                    {"id": 5, "source": "C:/Users/alice/tmp/corpus-01/latest.db"},
+                    {"id": 9, "source": "/tmp/bench/corpus-02/latest.db"},
+                ]},
+            ],
+        })
+        self.assertEqual(
+            pb.extract_find_result_keys(payload),
+            ["memory::12", "library:latest.db:5", "library:latest.db:9"],
+        )
+        self.assertEqual(pb.extract_find_result_keys("not json"), [])
+
+    def test_compare_reports_parity_match_and_mismatch(self):
+        import io
+        import json
+        import tempfile
+        from contextlib import redirect_stdout
+        from pathlib import Path
+
+        base_meta = {
+            "version": "footnote 0.14.0",
+            "binary": "footnote.exe",
+            "binary_commit": "abcdef1234",
+            "corpus_commit": pb.CORPUS_COMMIT,
+            "timestamp": "2026-12-02T00:00:00+00:00",
+            "profile": "real",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            a_path = Path(tmp) / "a.json"
+            b_path = Path(tmp) / "b.json"
+            a_res = {**result(0.200, 0.220), "result_keys": ["library:latest.db:1", "memory::2"]}
+            b_res = {**result(0.080, 0.090), "result_keys": ["library:latest.db:1", "memory::2"]}
+            a_path.write_text(json.dumps({"meta": base_meta, "ops": {"find": a_res}}), encoding="utf-8")
+            b_path.write_text(json.dumps({"meta": base_meta, "ops": {"find": b_res}}), encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = pb.main(["compare", str(a_path), str(b_path)])
+            self.assertEqual(rc, 0)
+            self.assertIn("parity [find]: MATCH (2 results)", buf.getvalue())
+            self.assertIn("-60.0%", buf.getvalue())
+
+            b_res["result_keys"] = ["library:latest.db:99"]
+            b_path.write_text(json.dumps({"meta": base_meta, "ops": {"find": b_res}}), encoding="utf-8")
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = pb.main(["compare", str(a_path), str(b_path)])
+            self.assertEqual(rc2, 0)
+            self.assertIn("parity [find]: MISMATCH", buf2.getvalue())
+
+    def test_profile_cli_validation(self):
+        rc = pb.main(["--profile", "real", "--only", "code-index", "--binary", "footnote"])
+        self.assertEqual(rc, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
