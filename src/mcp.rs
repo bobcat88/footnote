@@ -68,6 +68,7 @@ enum AuditSlot {
 pub struct Shared {
     pub db: std::path::PathBuf,
     audit: std::sync::Mutex<AuditSlot>,
+    audit_dir: Option<PathBuf>,
     pub token: Option<String>,
 }
 
@@ -76,6 +77,7 @@ impl Shared {
         Self {
             db: db.to_path_buf(),
             audit: std::sync::Mutex::new(audit.map_or(AuditSlot::Disabled, AuditSlot::Open)),
+            audit_dir: None,
             token,
         }
     }
@@ -85,6 +87,9 @@ impl Shared {
         audit_path: Option<PathBuf>,
         mac_key: Option<PathBuf>,
     ) -> Self {
+        let audit_dir = audit_path
+            .as_ref()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
         let slot = match audit_path {
             Some(path) => AuditSlot::Lazy { path, mac_key },
             None => AuditSlot::Disabled,
@@ -92,8 +97,16 @@ impl Shared {
         Self {
             db: db.to_path_buf(),
             audit: std::sync::Mutex::new(slot),
+            audit_dir,
             token: None,
         }
+    }
+
+    pub(crate) fn routing_log_path(&self) -> Result<PathBuf> {
+        if let Some(dir) = &self.audit_dir {
+            return Ok(crate::state::routing_log_path_in(dir));
+        }
+        crate::state::routing_log_path()
     }
 
     fn resolve_audit_slot(slot: &mut AuditSlot) -> Result<Option<&mut crate::audit::Audit>> {
@@ -968,6 +981,7 @@ fn db_has_files_checked(db: &Path) -> Result<bool> {
 fn product_of_known(db_is_corpus: bool, name: &str) -> &'static str {
     match name {
         "footnote_code" => "code",
+        "footnote_route" => "routing",
         "footnote_remember"
         | "footnote_forget"
         | "footnote_tag"
@@ -983,6 +997,7 @@ fn product_of_known(db_is_corpus: bool, name: &str) -> &'static str {
 fn product_of(db: &Path, name: &str) -> &'static str {
     match name {
         "footnote_code" => "code",
+        "footnote_route" => "routing",
         "footnote_remember"
         | "footnote_forget"
         | "footnote_tag"
@@ -1044,6 +1059,7 @@ fn tools_list(db: &Path, state: Option<&Path>) -> Value {
         .is_none_or(|v| v["enabled"].as_bool().unwrap_or(true));
     let lib_on = switched_on_in(state, "library");
     let code_on = switched_on_in(state, "code");
+    let routing_on = switched_on_in(state, "routing");
     let db_is_corpus = db_has_files(db);
     #[cfg(not(feature = "memory"))]
     let _ = db_is_corpus;
@@ -1061,6 +1077,7 @@ fn tools_list(db: &Path, state: Option<&Path>) -> Value {
             "memory" => mem_on,
             "library" => lib_on,
             "code" => code_on,
+            "routing" => routing_on,
             _ => true,
         },
     );
@@ -1260,10 +1277,12 @@ fn dispatch(
         match product {
             "code" => "Code",
             "library" => "Library",
+            "routing" => "Routing",
             _ => "Memory",
         }
     );
     match name {
+        "footnote_route" => route_tool(shared, args, session_meta),
         "footnote_recall" => {
             #[allow(unused_mut)]
             let mut results = recall(db, args, session_meta)?;
@@ -3581,6 +3600,173 @@ fn filters_arg(args: &Value) -> Result<crate::records::Filters> {
 
 /// The listed schemas carry names, types and enums only (#532): bounds, lengths and unknown arguments are enforced by the
 /// server (`known_args` and each tool's own checks), and the untrusted-data warning is stated once in `initialize`.
+fn route_tool(shared: &Shared, args: &Value, session_meta: &SessionMeta) -> Result<Value> {
+    use footnote_core::routing::{
+        DecisionRecord, Host, PickRequest, Route, Source, TaskFlags, Tier, advisory_only,
+        append_decision, detect, ladder, new_decision_id, pick,
+    };
+
+    let task = args["task"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("`task` must be a non-empty string"))?;
+    ensure!(
+        task.len() <= 8192,
+        "`task` exceeds 8192 bytes ({})",
+        task.len()
+    );
+
+    let cls = footnote_fellowship::classify(task);
+    let tier = match optional_text(args, "tier", 32)?.as_deref() {
+        Some("mechanical") => Tier::Mechanical,
+        Some("executor") => Tier::Executor,
+        Some("reasoning") => Tier::Reasoning,
+        Some(other) => bail!("invalid `tier`: {other}"),
+        None => match cls.tier {
+            footnote_fellowship::Tier::Mechanical => Tier::Mechanical,
+            footnote_fellowship::Tier::Executor => Tier::Executor,
+            footnote_fellowship::Tier::Reasoning => Tier::Reasoning,
+        },
+    };
+
+    let security = args["security"].as_bool().unwrap_or(false) || cls.floor;
+    let destructive = args["destructive"].as_bool().unwrap_or(false);
+    let review = args["review"].as_bool().unwrap_or(false);
+    let floor = security || destructive || review;
+    let pinned = optional_text(args, "pinned", 120)?;
+    let seat = optional_text(args, "seat", 120)?;
+    let used_model = optional_text(args, "used_model", 120)?.or_else(|| session_meta.model.clone());
+    let explicit_provider = optional_text(args, "provider", 120)?;
+
+    let state = crate::state::state_dir().ok();
+    let builtin = footnote_fellowship::Ladders::builtin();
+    let client_name = session_meta.client_agent.as_deref().unwrap_or("");
+
+    let detected_route: Option<Route> = if let Some(provider) = explicit_provider {
+        let user_ladder = state
+            .as_deref()
+            .map(|s| ladder(s, &provider))
+            .unwrap_or_default();
+        let models = if !user_ladder.is_empty() {
+            user_ladder
+        } else if let Some((_, b)) = builtin.detect(client_name, Some(&provider)) {
+            b.models.iter().map(|m| m.id.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        Some(Route {
+            provider,
+            source: Source::Manual,
+            ladder: models,
+        })
+    } else if let Some(mut r) = state
+        .as_deref()
+        .and_then(|s| detect(s, session_meta.client_agent.as_deref()))
+    {
+        if r.ladder.is_empty()
+            && let Some((_, b)) = builtin.detect(client_name, Some(&r.provider))
+        {
+            r.ladder = b.models.iter().map(|m| m.id.clone()).collect();
+        }
+        Some(r)
+    } else {
+        builtin
+            .detect(client_name, None)
+            .map(|(provider, b)| Route {
+                provider: provider.to_string(),
+                source: Source::ClientName,
+                ladder: b.models.iter().map(|m| m.id.clone()).collect(),
+            })
+    };
+
+    let decision_id = new_decision_id()?;
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let task_sha256 = footnote_core::hash(task.as_bytes());
+
+    let (provider, provider_source, chosen_model, out_seat, advisory, reason) =
+        if let Some(route) = detected_route {
+            let is_advisory = builtin
+                .detect(client_name, Some(&route.provider))
+                .is_some_and(|(_, b)| b.advisory_only)
+                || state
+                    .as_deref()
+                    .is_some_and(|s| advisory_only(s, &route.provider));
+            let host = if is_advisory {
+                Host::Advisory
+            } else {
+                Host::Steerable
+            };
+            let flags = TaskFlags {
+                security,
+                destructive,
+                review,
+                pinned,
+            };
+            let picked = pick(&PickRequest {
+                route: &route,
+                tier,
+                flags: &flags,
+                host,
+                seat: seat.as_deref(),
+            });
+            (
+                Some(picked.provider),
+                Some(route.source),
+                picked.model,
+                picked.seat,
+                is_advisory,
+                picked.reason,
+            )
+        } else {
+            (
+                None,
+                None,
+                None,
+                seat,
+                false,
+                "no provider detected; set provider or routing.provider".to_string(),
+            )
+        };
+
+    let record = DecisionRecord {
+        kind: "decision".to_string(),
+        decision_id: decision_id.clone(),
+        ts_ms,
+        session: session_meta.session.clone(),
+        client: session_meta.client_agent.clone(),
+        task_sha256,
+        task_len: task.len(),
+        provider: provider.clone(),
+        provider_source,
+        tier,
+        floor,
+        advisory,
+        chosen_model: chosen_model.clone(),
+        used_model,
+        seat: out_seat.clone(),
+        reason: reason.clone(),
+        shadow: true,
+    };
+    let log_path = shared.routing_log_path()?;
+    append_decision(&log_path, &record)?;
+
+    Ok(json!({
+        "decision_id": decision_id,
+        "provider": provider,
+        "model": chosen_model,
+        "seat": out_seat,
+        "tier": tier,
+        "floor": floor,
+        "advisory": advisory,
+        "reason": reason,
+        "shadow": true,
+    }))
+}
+
 fn tool_definitions() -> Value {
     #[allow(unused_mut)]
     let mut tools = json!([
@@ -3687,6 +3873,25 @@ fn tool_definitions() -> Value {
                     "remove": {"type": "array", "items": {"type": "string"}}
                 },
                 "required": ["id"]
+            }
+        },
+        {
+            "name": "footnote_route",
+            "description": "Shadow model router: classify task tier and return advisory model/provider without enforcing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task": {"type": "string"},
+                    "provider": {"type": "string"},
+                    "tier": {"type": "string", "enum": ["mechanical", "executor", "reasoning"]},
+                    "seat": {"type": "string"},
+                    "used_model": {"type": "string"},
+                    "pinned": {"type": "string"},
+                    "security": {"type": "boolean"},
+                    "destructive": {"type": "boolean"},
+                    "review": {"type": "boolean"}
+                },
+                "required": ["task"]
             }
         }
     ]);
@@ -4463,5 +4668,99 @@ mod tests {
             &probe,
             &rpc_error(json!(1), -32603, "internal error")
         ));
+    }
+
+    #[test]
+    fn footnote_route_returns_advisory_and_logs_without_raw_task() {
+        let t = tempfile::tempdir().unwrap();
+        let audit_path = t.path().join("audit.jsonl");
+        let shared = Shared::new_lazy_audit(&t.path().join("docs.db"), Some(audit_path), None);
+        let meta = SessionMeta {
+            project: None,
+            agent: None,
+            model: Some("claude-sonnet-4-5".into()),
+            session: Some("sess-route-1".into()),
+            client_agent: Some("claude-code".into()),
+            #[cfg(feature = "memory")]
+            context_binding: None,
+            window: false,
+        };
+
+        let task = "rename variable foo to bar in src/lib.rs";
+        let res = route_tool(
+            &shared,
+            &json!({"task": task, "provider": "anthropic", "seat": "work"}),
+            &meta,
+        )
+        .unwrap();
+        assert_eq!(res["provider"], "anthropic");
+        assert_eq!(res["tier"], "mechanical");
+        assert_eq!(res["floor"], false);
+        assert_eq!(res["advisory"], false);
+        assert_eq!(res["shadow"], true);
+        assert_eq!(res["seat"], "work");
+        assert!(res["model"].as_str().is_some());
+        assert!(res["decision_id"].as_str().is_some());
+
+        let log_raw = std::fs::read_to_string(t.path().join("routing.jsonl")).unwrap();
+        assert!(!log_raw.contains(task), "raw task must never be logged");
+        let rec: footnote_core::routing::DecisionRecord =
+            serde_json::from_str(log_raw.trim()).unwrap();
+        assert_eq!(rec.kind, "decision");
+        assert_eq!(rec.task_len, task.len());
+        assert_eq!(rec.chosen_model.as_deref(), res["model"].as_str());
+        assert_eq!(rec.used_model.as_deref(), Some("claude-sonnet-4-5"));
+        assert!(rec.shadow);
+    }
+
+    #[test]
+    fn footnote_route_advisory_host_and_unknown_provider() {
+        let t = tempfile::tempdir().unwrap();
+        let audit_path = t.path().join("audit.jsonl");
+        let shared = Shared::new_lazy_audit(&t.path().join("docs.db"), Some(audit_path), None);
+        let meta = SessionMeta {
+            project: None,
+            agent: None,
+            model: None,
+            session: None,
+            client_agent: None,
+            #[cfg(feature = "memory")]
+            context_binding: None,
+            window: false,
+        };
+
+        let adv = route_tool(
+            &shared,
+            &json!({"task": "audit auth middleware", "provider": "google"}),
+            &meta,
+        )
+        .unwrap();
+        assert_eq!(adv["provider"], "google");
+        assert_eq!(adv["advisory"], true);
+        assert_eq!(adv["floor"], true);
+        assert!(adv["model"].is_null());
+        assert_eq!(adv["shadow"], true);
+
+        let unk = route_tool(
+            &shared,
+            &json!({"task": "format Cargo.toml", "provider": "unknown-provider"}),
+            &meta,
+        )
+        .unwrap();
+        assert_eq!(unk["provider"], "unknown-provider");
+        assert!(unk["model"].is_null());
+        assert_eq!(unk["shadow"], true);
+
+        let none = route_tool(&shared, &json!({"task": "format Cargo.toml"}), &meta).unwrap();
+        assert!(none["provider"].is_null());
+        assert!(none["model"].is_null());
+        assert_eq!(none["shadow"], true);
+
+        let lines: Vec<String> = std::fs::read_to_string(t.path().join("routing.jsonl"))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(lines.len(), 3);
     }
 }

@@ -22,6 +22,7 @@ footnote-search = { path = "crates/search" }
 footnote-library = { path = "crates/library" }
 footnote-memory = { path = "crates/memory" }
 footnote-code = { path = "crates/code" }
+footnote-fellowship = { path = "crates/fellowship" }
 aes = { version = "0.8", features = ["zeroize"] }
 cbc = { version = "0.1", default-features = false, features = ["zeroize"] }
 anyhow = "1"
@@ -105,6 +106,7 @@ vulkan = ["gpu-module", "footnote-search/vulkan"]
 
 [dependencies]
 footnote-core.workspace = true
+footnote-fellowship.workspace = true
 footnote-search.workspace = true
 footnote-library = { workspace = true, optional = true }
 footnote-memory = { workspace = true, optional = true }

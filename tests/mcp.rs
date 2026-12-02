@@ -180,7 +180,7 @@ fn tools_list_returns_compact_tools_with_valid_input_schemas_and_within_budget()
         "tools/list serialized schema is {bytes} bytes, exceeding budget of {BUDGET} bytes"
     );
     let tools = rs[0]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), if cfg!(feature = "code") { 8 } else { 7 });
+    assert_eq!(tools.len(), if cfg!(feature = "code") { 9 } else { 8 });
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for expected in [
         "footnote_recall",
@@ -2731,4 +2731,54 @@ fn footnote_code_refactor_over_mcp_is_read_only_and_detects_conflicts() {
         fs::read_to_string(repo.join("src/lib.rs")).unwrap(),
         orig_lib
     );
+}
+
+#[test]
+fn footnote_route_mcp_roundtrip_and_shadow_log() {
+    let t = tmp();
+    let db = fixture(&t);
+    let state_dir = t.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"claude-code","version":"1.0"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"footnote_route","arguments":{"task":"security audit of auth token","provider":"anthropic","used_model":"claude-sonnet-4-5"}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"footnote_route","arguments":{"task":"rename local variable","provider":"google"}}}),
+    ];
+    let body = reqs
+        .iter()
+        .map(|r| serde_json::to_string(r).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let out = cmd(&db)
+        .env("FOOTNOTE_STATE_DIR", &state_dir)
+        .arg("mcp")
+        .write_stdin(body)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let replies = responses(&String::from_utf8_lossy(&out));
+    assert_eq!(replies.len(), 3);
+
+    let r1: Value =
+        serde_json::from_str(replies[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(r1["provider"], "anthropic");
+    assert_eq!(r1["tier"], "reasoning");
+    assert_eq!(r1["floor"], true);
+    assert_eq!(r1["advisory"], false);
+    assert_eq!(r1["shadow"], true);
+    assert!(r1["model"].as_str().is_some());
+
+    let r2: Value =
+        serde_json::from_str(replies[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(r2["provider"], "google");
+    assert_eq!(r2["advisory"], true);
+    assert!(r2["model"].is_null());
+    assert_eq!(r2["shadow"], true);
+
+    let log_raw = fs::read_to_string(state_dir.join("routing.jsonl")).unwrap();
+    assert!(!log_raw.contains("security audit of auth token"));
+    assert_eq!(log_raw.lines().count(), 2);
 }

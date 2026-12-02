@@ -5,6 +5,8 @@
 //! folder, for example `{"ladders": {"<provider>": ["<cheapest>", "<next>", "<strongest>"]}}`. No model name lives in code and
 //! none ships by default, so an unset ladder is empty. [`pick`] chooses a rung (#264).
 use crate::config::product_settings;
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
 
@@ -25,7 +27,8 @@ const HOST_ENV: &[(&str, &str)] = &[
 ];
 
 /// Where the provider came from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Source {
     ClientName,
     Env,
@@ -110,7 +113,8 @@ pub fn detect(state: &Path, client_name: Option<&str>) -> Option<Route> {
 }
 
 /// Difficulty of a task, the picker's input. Classifying a task into a tier is #263.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Tier {
     /// Rote edits, formatting, lookups: the cheapest rung clears the bar.
     Mechanical,
@@ -121,7 +125,8 @@ pub enum Tier {
 }
 
 /// How the host takes routing advice.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Host {
     /// Footnote may choose the model.
     Steerable,
@@ -224,6 +229,54 @@ pub fn pick(req: &PickRequest) -> Pick {
         )
     };
     done(Some(model), reason)
+}
+
+/// Whether `routing.json` marks `provider` (or all routing) as `advisory_only: true`.
+#[must_use]
+pub fn advisory_only(state: &Path, provider: &str) -> bool {
+    let settings = product_settings(state, "routing").unwrap_or(Value::Null);
+    if settings["advisory_only"].as_bool() == Some(true) {
+        return true;
+    }
+    settings["providers"][provider]["advisory_only"].as_bool() == Some(true)
+}
+
+/// One shadow-routing decision row in `routing.jsonl` (#266).
+/// Never stores raw task text; only `task_sha256` and `task_len`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionRecord {
+    pub kind: String,
+    pub decision_id: String,
+    pub ts_ms: u64,
+    pub session: Option<String>,
+    pub client: Option<String>,
+    pub task_sha256: String,
+    pub task_len: usize,
+    pub provider: Option<String>,
+    pub provider_source: Option<Source>,
+    pub tier: Tier,
+    pub floor: bool,
+    pub advisory: bool,
+    pub chosen_model: Option<String>,
+    pub used_model: Option<String>,
+    pub seat: Option<String>,
+    pub reason: String,
+    pub shadow: bool,
+}
+
+pub fn new_decision_id() -> Result<String> {
+    crate::state::random_hex(8)
+}
+
+pub fn append_decision(path: &Path, record: &DecisionRecord) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        crate::state::ensure_private_dir(parent)?;
+    }
+    let line = serde_json::to_string(record)?;
+    crate::state::append_line(path, &line)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -396,5 +449,38 @@ mod tests {
             Host::Steerable,
         );
         assert_eq!(p.model, None);
+    }
+
+    #[test]
+    fn routing_decision_record_roundtrips_and_appends() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = crate::state::routing_log_path_in(tmp.path());
+        let id = new_decision_id().unwrap();
+        assert_eq!(id.len(), 16);
+        let rec = DecisionRecord {
+            kind: "decision".into(),
+            decision_id: id,
+            ts_ms: 1_700_000_000_000,
+            session: Some("sess-1".into()),
+            client: Some("claude-code".into()),
+            task_sha256: "abc".into(),
+            task_len: 12,
+            provider: Some("anthropic".into()),
+            provider_source: Some(Source::ClientName),
+            tier: Tier::Mechanical,
+            floor: false,
+            advisory: false,
+            chosen_model: Some("claude-haiku-4-5".into()),
+            used_model: Some("claude-sonnet-4-5".into()),
+            seat: Some("work".into()),
+            reason: "Mechanical tier: rung 1 of 3".into(),
+            shadow: true,
+        };
+        append_decision(&path, &rec).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let parsed: DecisionRecord = serde_json::from_str(raw.trim()).unwrap();
+        assert_eq!(parsed, rec);
+        assert!(raw.contains("\"tier\":\"mechanical\""));
+        assert!(raw.contains("\"provider_source\":\"clientname\""));
     }
 }
