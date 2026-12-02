@@ -752,7 +752,8 @@ pub(super) fn handle_post_tool_failure(
         },
     )?;
     list.retain(|m| {
-        is_non_personal_in_scope(m, &project) && passes_floors(m, s.cos_floor, s.inject_floor)
+        is_non_personal_in_scope(m, &project)
+            && passes_floors(m, s.effective_cos_floor(), s.inject_floor)
     });
     let raw_count = list.len();
     list.retain(|m| m["id"].as_i64().is_some_and(|id| !st.shown.contains(&id)));

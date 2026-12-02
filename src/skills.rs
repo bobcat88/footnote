@@ -423,9 +423,20 @@ fn coverage(query: &str, text: &str) -> f64 {
 
 /// Gate for a skill hit: uses `MEANING_COSINE_GATE` on `dense_cosine` when hybrid search ran, else falls back to
 /// `COVERAGE` (40% topic-word coverage) on the whole description (#469).
+#[cfg(test)]
 pub(crate) fn passes_gate(query: &str, desc: &str, dense_cosine: Option<f64>) -> Option<f64> {
+    passes_gate_with(query, desc, dense_cosine, MEANING_COSINE_GATE)
+}
+
+/// Gate for a skill hit with an explicit model-calibrated `cosine_gate` (#402).
+pub(crate) fn passes_gate_with(
+    query: &str,
+    desc: &str,
+    dense_cosine: Option<f64>,
+    cosine_gate: f64,
+) -> Option<f64> {
     if let Some(cos) = dense_cosine {
-        (cos >= MEANING_COSINE_GATE).then_some(cos)
+        (cos >= cosine_gate).then_some(cos)
     } else {
         let c = coverage(query, desc);
         (c >= COVERAGE).then_some(c)
@@ -684,6 +695,7 @@ pub(crate) fn suggest_with_models(
         return vec![];
     }
     let filters = crate::records::Filters::default();
+    let cosine_gate = crate::models::calibrated_skill_gate(models);
     let mut picks: Vec<(f64, Value)> = vec![];
     let muted = mutes(state);
     for (theme, map) in themes_on(state) {
@@ -723,7 +735,8 @@ pub(crate) fn suggest_with_models(
         };
         let desc = skill["description"].as_str().unwrap_or_default();
         let name = skill["name"].as_str().unwrap_or_default().to_string();
-        if let Some(score) = passes_gate(query, desc, hit["dense_cosine"].as_f64())
+        if let Some(score) =
+            passes_gate_with(query, desc, hit["dense_cosine"].as_f64(), cosine_gate)
             && !seen.contains(&name)
             && !picks.iter().any(|(_, p)| p["name"] == name)
         {
@@ -878,6 +891,14 @@ mod tests {
             Some(1.0)
         );
         assert_eq!(passes_gate("fix login bug", "CSS transitions", None), None);
+        assert_eq!(
+            passes_gate_with("anything", "unrelated", Some(0.52), 0.52),
+            Some(0.52)
+        );
+        assert_eq!(
+            passes_gate_with("anything", "unrelated", Some(0.51), 0.52),
+            None
+        );
     }
 
     #[test]

@@ -554,6 +554,54 @@ fn dual_relevance_floors_filter_weak_hits_without_dropping_lexical_only() {
 }
 
 #[test]
+fn cos_floor_setting_parses_off_auto_fixed_and_resolves_per_model() {
+    let t = tempfile::tempdir().unwrap();
+    let bekko = t.path().join("models/bekko-a8m");
+    let gte = t.path().join("models/gte-small");
+    let jina = t.path().join("models/jina-v5-nano");
+    for d in [&bekko, &gte, &jina] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let load_cfg = |mem: Value| -> anyhow::Result<Settings> {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("memory.json"),
+            serde_json::to_string(&mem).unwrap(),
+        )
+        .unwrap();
+        Settings::load(dir.path())
+    };
+
+    // Omitted / null -> Off -> None
+    let s = load_cfg(json!({})).unwrap();
+    assert_eq!(s.cos_floor, CosFloorSetting::Off);
+    assert_eq!(s.effective_cos_floor(), None);
+
+    let s = load_cfg(json!({"cos_floor": null})).unwrap();
+    assert_eq!(s.cos_floor, CosFloorSetting::Off);
+    assert_eq!(s.effective_cos_floor(), None);
+
+    // Fixed valid number -> Fixed(0.62)
+    let s = load_cfg(json!({"cos_floor": 0.62})).unwrap();
+    assert_eq!(s.cos_floor, CosFloorSetting::Fixed(0.62));
+    assert_eq!(s.effective_cos_floor(), Some(0.62));
+
+    // Auto with default pair -> 0.65
+    let s = load_cfg(json!({"cos_floor": "auto", "models": [bekko, gte]})).unwrap();
+    assert_eq!(s.cos_floor, CosFloorSetting::Auto);
+    assert_eq!(s.effective_cos_floor(), Some(0.65));
+
+    // Auto with jina-v5-nano -> 0.48
+    let s = load_cfg(json!({"cos_floor": "auto", "models": [jina]})).unwrap();
+    assert_eq!(s.cos_floor, CosFloorSetting::Auto);
+    assert_eq!(s.effective_cos_floor(), Some(0.48));
+
+    // Invalid string / out-of-range number rejected
+    assert!(load_cfg(json!({"cos_floor": "bad"})).is_err());
+    assert!(load_cfg(json!({"cos_floor": 2.0})).is_err());
+}
+
+#[test]
 fn pointer_packing_keeps_top_k_full_and_packs_secondary_hits_inside_budget() {
     let long_a = "A".repeat(180);
     let long_b = "B".repeat(180);
