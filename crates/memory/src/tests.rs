@@ -2655,3 +2655,52 @@ fn meta_tags_and_meta_tags_sql_stay_in_sync() {
         .join(",");
     assert_eq!(crate::metadata::META_TAGS_SQL, expected);
 }
+
+#[test]
+fn global_recall_ignores_foreign_project_recency_and_ppr_edges() {
+    let (_dir_clean, mut c_clean) = test_db();
+    let (_dir_dirty, mut c_dirty) = test_db();
+
+    let global_items = serde_json::json!([
+        {
+            "text": "Global memory about zeta_signal_alpha.",
+            "kind": "fact",
+            "scope": "global",
+            "observed_at": "2025-01-01",
+            "session": "shared-sess",
+            "tags": ["shared-tag"]
+        },
+        {
+            "text": "Global companion memory in same session.",
+            "kind": "fact",
+            "scope": "global",
+            "observed_at": "2025-01-01",
+            "session": "shared-sess",
+            "tags": ["shared-tag"]
+        }
+    ]);
+    save_test(&mut c_clean, global_items.clone());
+    save_test(&mut c_dirty, global_items);
+
+    // Add foreign-project memories with newer observed_at and >8 shared session/tag edges.
+    let mut foreign = Vec::new();
+    for i in 0..10 {
+        foreign.push(serde_json::json!({
+            "text": format!("Foreign project memory {i}"),
+            "kind": "fact",
+            "scope": "beta",
+            "observed_at": "2026-12-01",
+            "session": "shared-sess",
+            "tags": ["shared-tag"]
+        }));
+    }
+    save_test(&mut c_dirty, serde_json::Value::Array(foreign));
+
+    let clean_res = super::recall(&c_clean, "zeta_signal_alpha", None, 10, &[], &[]).unwrap();
+    let dirty_res = super::recall(&c_dirty, "zeta_signal_alpha", None, 10, &[], &[]).unwrap();
+
+    assert_eq!(
+        clean_res["memories"], dirty_res["memories"],
+        "global recall (project=None) must not be skewed by foreign-project recency or PPR edges"
+    );
+}
