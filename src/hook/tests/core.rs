@@ -288,6 +288,7 @@ fn the_save_request_offers_changed_files_as_anchors() {
 #[cfg(unix)]
 #[test]
 fn git_queries_never_run_programs_named_by_the_repository() {
+    use std::process::Stdio;
     let t = tempfile::tempdir().unwrap();
     let repo = t.path().join("repo");
     fs::create_dir(&repo).unwrap();
