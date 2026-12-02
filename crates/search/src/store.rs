@@ -264,7 +264,7 @@ pub fn copy_encrypted(source: &Path, output: &Path, key: &[u8; 32]) -> Result<()
     Ok(())
 }
 
-fn is_encrypted_conn(c: &Connection) -> bool {
+pub(crate) fn is_encrypted_conn(c: &Connection) -> bool {
     #[cfg(feature = "encryption")]
     {
         c.pragma_query_value(None, "cipher_status", |r| r.get::<_, String>(0))
@@ -953,6 +953,19 @@ mod chunk_tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn is_encrypted_conn_distinguishes_plain_and_encrypted() {
+        let plain = Connection::open_in_memory().unwrap();
+        assert!(!is_encrypted_conn(&plain));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("enc_check.db");
+        let key = [0x61; 32];
+        let enc = open_encrypted(&path, true, &key).unwrap();
+        assert!(is_encrypted_conn(&enc));
     }
 
     #[cfg(feature = "encryption")]

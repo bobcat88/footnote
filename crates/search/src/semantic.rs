@@ -1623,19 +1623,6 @@ fn scan_chunks(c: &Connection, mut each: impl FnMut(ScannedChunk)) -> Result<()>
     Ok(())
 }
 
-fn is_encrypted_db(c: &Connection) -> bool {
-    #[cfg(feature = "encryption")]
-    {
-        c.pragma_query_value(None, "cipher_status", |r| r.get::<_, String>(0))
-            .is_ok_and(|s| s == "1")
-    }
-    #[cfg(not(feature = "encryption"))]
-    {
-        let _ = c;
-        false
-    }
-}
-
 fn personal_chunk_set(c: &Connection) -> Result<HashSet<i64>> {
     let has_memories: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories')",
@@ -1784,7 +1771,7 @@ fn rebuild_batches_with_encoder(
     }
     let helper = helper_hash()?;
     let db_path = c.path().unwrap_or("").to_string();
-    let db_encrypted = is_encrypted_db(c);
+    let db_encrypted = crate::store::is_encrypted_conn(c);
     let personal_ids = personal_chunk_set(c)?;
     let mut owned_cache: Option<Option<crate::embed_cache::EmbedCache>> = None;
     let mut batches = 0usize;

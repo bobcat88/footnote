@@ -47,18 +47,34 @@ pub fn pick(devices: &[Candidate]) -> Result<&Candidate, String> {
         .ok_or_else(|| "the GPU has less than 1 GiB of free memory".into())
 }
 
+fn policy_gpu_disabled_reason() -> Option<&'static str> {
+    match footnote_core::config::policy() {
+        Err(_) => Some("disabled by company policy (unreadable)"),
+        Ok(policy)
+            if policy
+                .get("library.embed_gpu")
+                .is_some_and(|f| f["value"].as_bool() == Some(false)) =>
+        {
+            Some("disabled by company policy")
+        }
+        Ok(_) => None,
+    }
+}
+
 /// `FOOTNOTE_EMBED_DEVICE=cpu` or `library.embed_gpu = false` keeps document embedding on the CPU even in a build and on a
 /// machine that could use a GPU. Anything else (unset, `auto`, `gpu`) lets a GPU be used when one is found.
 pub fn gpu_disabled_by_setting() -> bool {
     disabled(std::env::var("FOOTNOTE_EMBED_DEVICE").ok().as_deref())
+        || policy_gpu_disabled_reason().is_some()
         || footnote_core::state::state_dir()
             .ok()
             .is_some_and(|s| gpu_disabled_in_settings(&s))
 }
 
-/// Whether GPU embedding is disabled by environment variable or by `library.embed_gpu = false` in `state`.
+/// Whether GPU embedding is disabled by environment variable, company policy, or `library.embed_gpu = false` in `state`.
 pub fn gpu_disabled_in(state: &Path) -> bool {
     disabled(std::env::var("FOOTNOTE_EMBED_DEVICE").ok().as_deref())
+        || policy_gpu_disabled_reason().is_some()
         || gpu_disabled_in_settings(state)
 }
 
@@ -73,12 +89,8 @@ pub fn disabled_reason(state: &Path) -> Option<String> {
     if disabled(std::env::var("FOOTNOTE_EMBED_DEVICE").ok().as_deref()) {
         return Some("FOOTNOTE_EMBED_DEVICE=cpu".into());
     }
-    if footnote_core::config::policy()
-        .ok()
-        .and_then(|p| p.get("library.embed_gpu").cloned())
-        .is_some_and(|f| f["value"].as_bool() == Some(false))
-    {
-        return Some("disabled by company policy".into());
+    if let Some(reason) = policy_gpu_disabled_reason() {
+        return Some(reason.into());
     }
     if gpu_disabled_in_settings(state) {
         return Some("library.embed_gpu is off".into());
@@ -422,5 +434,70 @@ mod tests {
         std::os::unix::fs::symlink(&target, &module).unwrap();
         assert!(module.is_file());
         assert_eq!(gpu_backend_in(&state), None);
+    }
+
+    struct PolicyEnvGuard {
+        prev: Option<std::ffi::OsString>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl PolicyEnvGuard {
+        fn set(path: &Path) -> Self {
+            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = std::env::var_os("FOOTNOTE_POLICY_FILE");
+            // SAFETY: serialized by `LOCK` across tests in this module.
+            unsafe {
+                std::env::set_var("FOOTNOTE_POLICY_FILE", path);
+            }
+            Self { prev, _lock: lock }
+        }
+    }
+
+    impl Drop for PolicyEnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: serialized by `LOCK` across tests in this module.
+            unsafe {
+                match &self.prev {
+                    Some(v) => std::env::set_var("FOOTNOTE_POLICY_FILE", v),
+                    None => std::env::remove_var("FOOTNOTE_POLICY_FILE"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_policy_lock_overrides_malformed_library_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("library.json"), "[").unwrap();
+
+        let policy_path = temp.path().join("policy.json");
+        std::fs::write(
+            &policy_path,
+            r#"{"library.embed_gpu": {"value": false, "reason": "managed"}}"#,
+        )
+        .unwrap();
+        let _guard = PolicyEnvGuard::set(&policy_path);
+
+        assert!(gpu_disabled_in(&state));
+        let reason = disabled_reason(&state).expect("expected policy reason");
+        assert!(reason.contains("policy"), "unexpected reason: {reason}");
+    }
+
+    #[test]
+    fn malformed_policy_file_fails_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+
+        let policy_path = temp.path().join("policy.json");
+        std::fs::write(&policy_path, "{not json").unwrap();
+        let _guard = PolicyEnvGuard::set(&policy_path);
+
+        assert!(gpu_disabled_in(&state));
+        let reason = disabled_reason(&state).expect("expected policy reason");
+        assert!(reason.contains("policy"), "unexpected reason: {reason}");
     }
 }
