@@ -23,9 +23,15 @@ const GENERIC_THRESHOLD_BYTES: usize = 12 * 1024;
 /// Test-runner output this small is shown as printed (#328).
 const TEST_RUNNER_PASSTHROUGH_BYTES: usize = 200;
 /// Minimum stdout size for uniform JSON-array compaction (#381).
-const JSON_ARRAY_MIN_BYTES: usize = 2 * 1024;
+const JSON_ARRAY_MIN_BYTES: usize = 1024;
 /// Minimum object count for uniform JSON-array compaction (#381).
 const JSON_ARRAY_MIN_ITEMS: usize = 8;
+/// Maximum middle anomaly rows retained inline inside a compacted JSON array.
+const JSON_ARRAY_MAX_ANOMALIES: usize = 15;
+/// Maximum serialized byte size allowed for any non-candidate sibling field in a JSON envelope.
+const JSON_ENVELOPE_MAX_SIBLING_BYTES: usize = 512;
+/// Maximum number of uniform object arrays unwrapped in a single JSON envelope.
+const JSON_ENVELOPE_MAX_ARRAYS: usize = 4;
 /// Session window (seconds) during which identical consecutive failures collapse to a 3-line repeat delta (#381).
 const REPEAT_WINDOW_SECS: u64 = 30 * 60;
 /// Maximum number of `(cwd, command)` repeat-run entries retained on disk (#381).
@@ -1585,20 +1591,544 @@ fn human_size(bytes: u64) -> String {
     }
 }
 
-/// Compact a uniform JSON array of >= 8 objects (> 2 KB) with zero detected secrets into a schema-preserving
-/// summary + key distributions + sample rows (#381). Returns `None` if criteria do not match.
+/// Compact a uniform JSON array (objects, strings, or finite numbers) or 1-level JSON envelope
+/// (`{..., "<k>": [...]}` with 1..=4 candidate arrays) of >= 8 items (> 1 KB) with zero detected secrets
+/// into a schema-preserving summary + distributions + head/tail/anomaly rows (#381, #404).
+/// Returns `None` if criteria do not match (e.g. mixed arrays or unsafe sibling subtrees).
 #[must_use]
 pub fn filter_json_array(raw: &str) -> Option<String> {
     if raw.len() <= JSON_ARRAY_MIN_BYTES || contains_secrets(raw) {
         return None;
     }
     let trimmed = raw.trim();
-    if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
+    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        let Value::Array(items) = serde_json::from_str::<Value>(trimmed).ok()? else {
+            return None;
+        };
+        let sec = compact_json_array_section(&items, JSON_ARRAY_MAX_ANOMALIES)?;
+        let mut out = Vec::with_capacity(sec.lines.len() + 1);
+        out.push(format!("json array: {}", sec.descriptor));
+        out.extend(sec.lines);
+        let rendered = out.join("\n");
+        return (rendered.len() < raw.len()).then_some(rendered);
+    }
+
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        let env = extract_json_envelope(trimmed)?;
+        let mut out = Vec::new();
+        if env.sections.len() == 1 {
+            let (ek, items) = env.sections.into_iter().next()?;
+            let sec = compact_json_array_section(&items, JSON_ARRAY_MAX_ANOMALIES)?;
+            out.push(format!("json envelope ({ek}): {}", sec.descriptor));
+            if !env.meta.is_empty() {
+                out.push(format!("envelope: {}", env.meta.join(" | ")));
+            }
+            out.extend(sec.lines);
+        } else {
+            let per_sec_anomalies = (JSON_ARRAY_MAX_ANOMALIES / env.sections.len()).max(4);
+            let mut compacted: Vec<(String, CompactedArray)> =
+                Vec::with_capacity(env.sections.len());
+            let mut total_items = 0usize;
+            for (sk, items) in &env.sections {
+                // Fail closed if any sibling candidate array is malformed or heterogeneous.
+                let sec = compact_json_array_section(items, per_sec_anomalies)?;
+                total_items += sec.item_count;
+                compacted.push((sk.clone(), sec));
+            }
+            let key_list: Vec<&str> = compacted.iter().map(|(k, _)| k.as_str()).collect();
+            out.push(format!(
+                "json envelope ({}): {total_items} items across {} arrays",
+                key_list.join(", "),
+                compacted.len()
+            ));
+            if !env.meta.is_empty() {
+                out.push(format!("envelope: {}", env.meta.join(" | ")));
+            }
+            for (sk, sec) in compacted {
+                out.push(format!("section {sk}: {}", sec.descriptor));
+                out.extend(sec.lines);
+            }
+        }
+        let rendered = out.join("\n");
+        return (rendered.len() < raw.len()).then_some(rendered);
+    }
+
+    None
+}
+
+struct JsonEnvelope {
+    meta: Vec<String>,
+    sections: Vec<(String, Vec<Value>)>,
+}
+
+struct CompactedArray {
+    item_count: usize,
+    descriptor: String,
+    lines: Vec<String>,
+}
+
+struct NumericStats {
+    min: f64,
+    median: f64,
+    mean: f64,
+    max: f64,
+    outliers: Vec<usize>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct KeyStats {
+    count: usize,
+    numeric_count: usize,
+}
+
+#[derive(Clone, Copy)]
+enum TokenScope {
+    Level,
+    Message,
+}
+
+#[derive(Clone, Copy)]
+enum AnomalyKeyRole {
+    ErrorValue,
+    BoolExpectTrue,
+    BoolExpectFalse,
+    Status,
+    ExitCode,
+    LevelToken,
+    MessageToken,
+}
+
+struct JsonAnomaly<'a> {
+    priority: u8,
+    diag_keys: Vec<&'a str>,
+}
+
+/// Bounded byte-counting writer that aborts serialization once a sibling subtree exceeds `limit`
+/// while retaining up to `preview_cap` bytes for inline display without intermediate allocations.
+struct BoundedCountWriter {
+    limit: usize,
+    count: usize,
+    preview: Vec<u8>,
+    preview_cap: usize,
+}
+
+impl BoundedCountWriter {
+    #[must_use]
+    fn new(limit: usize, preview_cap: usize) -> Self {
+        Self {
+            limit,
+            count: 0,
+            preview: Vec::with_capacity(preview_cap.min(limit)),
+            preview_cap,
+        }
+    }
+
+    #[must_use]
+    const fn count(&self) -> usize {
+        self.count
+    }
+
+    #[must_use]
+    fn into_preview(self) -> Vec<u8> {
+        self.preview
+    }
+}
+
+impl Write for BoundedCountWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self.count.saturating_add(buf.len());
+        if next > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "envelope sibling limit exceeded",
+            ));
+        }
+        if self.preview.len() < self.preview_cap {
+            let take = (self.preview_cap - self.preview.len()).min(buf.len());
+            self.preview.extend_from_slice(&buf[..take]);
+        }
+        self.count = next;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[must_use]
+fn is_blob_key(k: &str) -> bool {
+    [
+        "body",
+        "description",
+        "content",
+        "diff",
+        "raw",
+        "html",
+        "patch",
+        "stack",
+        "stack_trace",
+        "traceback",
+    ]
+    .iter()
+    .any(|&b| k.eq_ignore_ascii_case(b))
+}
+
+#[must_use]
+fn is_non_empty_scalar(v: &Value) -> bool {
+    match v {
+        Value::Bool(_) | Value::Number(_) => true,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Null | Value::Array(_) | Value::Object(_) => false,
+    }
+}
+
+fn lower_ascii_tok<'a>(raw: &str, buf: &'a mut [u8; 20]) -> Option<&'a str> {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > buf.len() || !bytes.is_ascii() {
         return None;
     }
-    let Value::Array(items) = serde_json::from_str::<Value>(trimmed).ok()? else {
-        return None;
+    for (dst, &src) in buf.iter_mut().zip(bytes) {
+        *dst = src.to_ascii_lowercase();
+    }
+    std::str::from_utf8(&buf[..bytes.len()]).ok()
+}
+
+fn classify_anomaly_key(k: &str) -> Option<AnomalyKeyRole> {
+    let mut buf = [0u8; 20];
+    let kl = lower_ascii_tok(k, &mut buf)?;
+    match kl {
+        "error" | "err" | "errors" | "error_code" | "error_message" | "errmsg" | "stack"
+        | "stack_trace" | "traceback" | "exception" | "failure" | "failure_reason" | "failures" => {
+            Some(AnomalyKeyRole::ErrorValue)
+        }
+        "ok" | "success" | "succeeded" | "passed" | "healthy" | "valid" => {
+            Some(AnomalyKeyRole::BoolExpectTrue)
+        }
+        "failed" | "is_error" | "has_error" | "crashed" | "timed_out" | "timeout" => {
+            Some(AnomalyKeyRole::BoolExpectFalse)
+        }
+        "status" | "status_code" | "http_status" => Some(AnomalyKeyRole::Status),
+        "exit_code" | "returncode" => Some(AnomalyKeyRole::ExitCode),
+        "level" | "severity" | "lvl" | "state" | "conclusion" | "outcome" | "result" | "phase"
+        | "health" | "verdict" => Some(AnomalyKeyRole::LevelToken),
+        "message" | "msg" | "detail" | "details" | "reason" | "summary" | "description"
+        | "output" | "text" | "log" | "note" => Some(AnomalyKeyRole::MessageToken),
+        _ => None,
+    }
+}
+
+fn is_numeric_skip_key(k: &str) -> bool {
+    let mut buf = [0u8; 20];
+    let Some(kl) = lower_ascii_tok(k, &mut buf) else {
+        return false;
     };
+    matches!(
+        kl,
+        "id" | "seq"
+            | "index"
+            | "idx"
+            | "line"
+            | "lineno"
+            | "number"
+            | "row"
+            | "offset"
+            | "ts"
+            | "timestamp"
+            | "time"
+            | "created_at"
+            | "updated_at"
+    )
+}
+
+fn count_nested_tree_entries(objs: &[&serde_json::Map<String, Value>]) -> usize {
+    const MAX_NODES: usize = 4096;
+    const MAX_DEPTH: usize = 8;
+    let mut stack: Vec<(&serde_json::Map<String, Value>, usize)> = Vec::new();
+    for &obj in objs {
+        if let Some(Value::Array(kids)) = obj.get("children") {
+            for kid in kids {
+                if let Some(kmap) = kid.as_object() {
+                    stack.push((kmap, 1));
+                }
+            }
+        }
+    }
+    let mut total = 0usize;
+    while let Some((node, depth)) = stack.pop() {
+        total += 1;
+        if total >= MAX_NODES {
+            break;
+        }
+        if depth < MAX_DEPTH
+            && let Some(Value::Array(kids)) = node.get("children")
+        {
+            for kid in kids {
+                if let Some(kmap) = kid.as_object() {
+                    stack.push((kmap, depth + 1));
+                }
+            }
+        }
+    }
+    total
+}
+
+#[must_use]
+fn format_tree_children(kids: &[Value]) -> String {
+    if kids.is_empty() {
+        return "[]".into();
+    }
+    let mut items = Vec::with_capacity(kids.len().min(4));
+    for kid in kids.iter().take(4) {
+        if let Some(obj) = kid.as_object() {
+            let label = ["name", "path", "id", "title"]
+                .into_iter()
+                .find_map(|k| obj.get(k).and_then(Value::as_str))
+                .unwrap_or("node");
+            if let Some(Value::Array(grandkids)) = obj.get("children")
+                && !grandkids.is_empty()
+            {
+                items.push(format!("{label}/ ({})", grandkids.len()));
+            } else {
+                items.push(label.to_string());
+            }
+        } else {
+            let compact = compact_json_val_with_cap(kid, 24);
+            if !compact.is_empty() {
+                items.push(compact);
+            }
+        }
+    }
+    if items.is_empty() {
+        format!("[{} items]", kids.len())
+    } else if kids.len() > 4 {
+        format!("[{}, +{}]", items.join(","), kids.len() - 4)
+    } else {
+        format!("[{}]", items.join(","))
+    }
+}
+
+/// Emit head (`<= 3`), up to `max_anomalies` priority-selected middle rows (`[anomaly]`),
+/// elision gap counts (`... N more items ...`), and tail (`<= 2`) uniformly for object, string,
+/// and numeric JSON arrays.
+fn push_head_mid_tail<F>(
+    lines: &mut Vec<String>,
+    len: usize,
+    max_anomalies: usize,
+    priorities: &[u8],
+    mut format_item: F,
+) where
+    F: FnMut(usize, bool) -> String,
+{
+    let head = 3usize.min(len);
+    for i in 0..head {
+        lines.push(format_item(i, priorities.get(i).copied().unwrap_or(0) > 0));
+    }
+    if len > 5 {
+        let tail_start = len - 2;
+        let mut mid_anomalies: Vec<(usize, u8)> = (head..tail_start)
+            .filter_map(|i| {
+                let p = priorities.get(i).copied().unwrap_or(0);
+                (p > 0).then_some((i, p))
+            })
+            .collect();
+        let total_mid_anomalies = mid_anomalies.len();
+        mid_anomalies.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        mid_anomalies.truncate(max_anomalies);
+        let mut selected_mid: Vec<usize> = mid_anomalies.into_iter().map(|(i, _)| i).collect();
+        selected_mid.sort_unstable();
+
+        let mut cursor = head;
+        for &mid_idx in &selected_mid {
+            if mid_idx > cursor {
+                lines.push(format!("  ... {} more items ...", mid_idx - cursor));
+            }
+            lines.push(format_item(mid_idx, true));
+            cursor = mid_idx + 1;
+        }
+        if tail_start > cursor {
+            lines.push(format!("  ... {} more items ...", tail_start - cursor));
+        }
+        for idx in tail_start..len {
+            lines.push(format_item(
+                idx,
+                priorities.get(idx).copied().unwrap_or(0) > 0,
+            ));
+        }
+        if total_mid_anomalies > selected_mid.len() {
+            lines.push(format!(
+                "note: {} of {total_mid_anomalies} middle anomalous items shown",
+                selected_mid.len()
+            ));
+        }
+    } else if len > head {
+        for idx in head..len {
+            lines.push(format_item(
+                idx,
+                priorities.get(idx).copied().unwrap_or(0) > 0,
+            ));
+        }
+    }
+}
+
+fn detect_numeric_outliers(points: &[(usize, f64)]) -> Option<NumericStats> {
+    if points.len() < JSON_ARRAY_MIN_ITEMS {
+        return None;
+    }
+    let mut sorted: Vec<f64> = Vec::with_capacity(points.len());
+    sorted.extend(points.iter().map(|(_, v)| *v));
+    sorted.sort_by(f64::total_cmp);
+    let n = sorted.len();
+    let trim = (n / 10).max(1);
+    let (core_mean, core_std) = mean_and_std(&sorted[trim..n - trim]);
+    let (full_mean, full_std) = mean_and_std(&sorted);
+    let min = sorted[0];
+    let median = sorted[n / 2];
+    let max = sorted[n - 1];
+
+    let mut outliers: Vec<usize> = Vec::new();
+    for &(idx, val) in points {
+        let core_hit = if core_std > 1e-9 {
+            (val - core_mean).abs() > 4.0 * core_std
+        } else {
+            (val - median).abs() >= median.abs() * 0.5 + 1.0
+        };
+        let full_hit = full_std > 1e-9 && (val - full_mean).abs() > 3.0 * full_std;
+        if core_hit || full_hit {
+            outliers.push(idx);
+        }
+    }
+    // Only flag rare spikes (< 25% of rows) as anomalies so uniform/bimodal distributions stay calm.
+    if outliers.len() * 4 >= n {
+        outliers.clear();
+    }
+    Some(NumericStats {
+        min,
+        median,
+        mean: full_mean,
+        max,
+        outliers,
+    })
+}
+
+#[must_use]
+fn format_summary_float(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-9 && v.abs() < 1e12 {
+        format!("{:.0}", v)
+    } else {
+        format!("{v:.2}")
+    }
+}
+
+#[must_use]
+fn is_supported_homogeneous_array(arr: &[Value]) -> bool {
+    if arr.len() < JSON_ARRAY_MIN_ITEMS {
+        return false;
+    }
+    arr.iter()
+        .all(|it| it.as_object().is_some_and(|o| !o.is_empty()))
+        || arr.iter().all(Value::is_string)
+        || arr.iter().all(|it| it.as_f64().is_some_and(f64::is_finite))
+}
+
+fn compact_json_array_section(items: &[Value], max_anomalies: usize) -> Option<CompactedArray> {
+    if items.len() < JSON_ARRAY_MIN_ITEMS {
+        return None;
+    }
+    if items
+        .iter()
+        .all(|v| v.as_object().is_some_and(|o| !o.is_empty()))
+    {
+        return compact_object_array(items, max_anomalies);
+    }
+    if items.iter().all(Value::is_string) {
+        return compact_string_array(items, max_anomalies);
+    }
+    if items.iter().all(|v| v.as_f64().is_some_and(f64::is_finite)) {
+        return compact_number_array(items, max_anomalies);
+    }
+    None
+}
+
+fn compact_string_array(items: &[Value], max_anomalies: usize) -> Option<CompactedArray> {
+    let strs: Vec<&str> = items
+        .iter()
+        .map(Value::as_str)
+        .collect::<Option<Vec<_>>>()?;
+    let mut priorities = Vec::with_capacity(strs.len());
+    for &s in &strs {
+        priorities.push(if has_unnegated_token(s, TokenScope::Message) {
+            2
+        } else {
+            0
+        });
+    }
+    let mut lines = Vec::new();
+    push_head_mid_tail(
+        &mut lines,
+        items.len(),
+        max_anomalies,
+        &priorities,
+        |idx, is_anom| {
+            let cap = if is_anom { 220 } else { 80 };
+            let rendered = compact_json_val_with_cap(&items[idx], cap);
+            if is_anom {
+                format!("  [{idx}] {rendered} [anomaly]")
+            } else {
+                format!("  [{idx}] {rendered}")
+            }
+        },
+    );
+    Some(CompactedArray {
+        item_count: items.len(),
+        descriptor: format!("{} strings", items.len()),
+        lines,
+    })
+}
+
+fn compact_number_array(items: &[Value], max_anomalies: usize) -> Option<CompactedArray> {
+    let mut points: Vec<(usize, f64)> = Vec::with_capacity(items.len());
+    for (idx, val) in items.iter().enumerate() {
+        let num = val.as_f64().filter(|x| x.is_finite())?;
+        points.push((idx, num));
+    }
+    let stats = detect_numeric_outliers(&points)?;
+    let mut priorities = vec![0u8; items.len()];
+    for &idx in &stats.outliers {
+        if let Some(slot) = priorities.get_mut(idx) {
+            *slot = 1;
+        }
+    }
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "summary: min={}, median={}, mean={}, max={}",
+        format_summary_float(stats.min),
+        format_summary_float(stats.median),
+        format_summary_float(stats.mean),
+        format_summary_float(stats.max)
+    ));
+    push_head_mid_tail(
+        &mut lines,
+        items.len(),
+        max_anomalies,
+        &priorities,
+        |idx, is_anom| {
+            let rendered = &items[idx];
+            if is_anom {
+                format!("  [{idx}] {rendered} [anomaly]")
+            } else {
+                format!("  [{idx}] {rendered}")
+            }
+        },
+    );
+    Some(CompactedArray {
+        item_count: items.len(),
+        descriptor: format!("{} numbers", items.len()),
+        lines,
+    })
+}
+
+fn compact_object_array(items: &[Value], max_anomalies: usize) -> Option<CompactedArray> {
     if items.len() < JSON_ARRAY_MIN_ITEMS {
         return None;
     }
@@ -1610,18 +2140,21 @@ pub fn filter_json_array(raw: &str) -> Option<String> {
         return None;
     }
 
-    // Check schema uniformity: keys present in >= 50% of items form the core schema; every item must have
-    // >= 60% of its keys in that core set.
-    let mut key_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    // Single pass: collect key occurrence counts and finite numeric counts for schema check & outlier prefilter.
+    let mut key_stats: BTreeMap<&str, KeyStats> = BTreeMap::new();
     for obj in &objs {
-        for k in obj.keys() {
-            *key_counts.entry(k.as_str()).or_default() += 1;
+        for (k, v) in *obj {
+            let entry = key_stats.entry(k.as_str()).or_default();
+            entry.count += 1;
+            if v.as_f64().is_some_and(f64::is_finite) {
+                entry.numeric_count += 1;
+            }
         }
     }
     let min_common = objs.len().div_ceil(2);
-    let core_keys: std::collections::HashSet<&str> = key_counts
+    let core_keys: std::collections::HashSet<&str> = key_stats
         .iter()
-        .filter(|(_, c)| **c >= min_common)
+        .filter(|(_, s)| s.count >= min_common)
         .map(|(k, _)| *k)
         .collect();
     if core_keys.is_empty() {
@@ -1638,15 +2171,38 @@ pub fn filter_json_array(raw: &str) -> Option<String> {
     }
 
     const PRIORITY_KEYS: &[&str] = &[
-        "number", "id", "key", "name", "title", "state", "status", "kind", "type", "url",
+        "number",
+        "id",
+        "key",
+        "name",
+        "title",
+        "full_name",
+        "level",
+        "severity",
+        "state",
+        "status",
+        "kind",
+        "type",
+        "error",
+        "error_code",
+        "message",
+        "msg",
+        "service",
+        "server",
+        "host",
+        "hostname",
+        "node",
+        "pod",
+        "url",
+        "path",
     ];
-    let mut ordered_keys: Vec<&str> = Vec::with_capacity(key_counts.len());
+    let mut ordered_keys: Vec<&str> = Vec::with_capacity(key_stats.len());
     for &pk in PRIORITY_KEYS {
-        if key_counts.contains_key(pk) {
+        if key_stats.contains_key(pk) {
             ordered_keys.push(pk);
         }
     }
-    for &k in key_counts.keys() {
+    for &k in key_stats.keys() {
         if !ordered_keys.contains(&k) {
             ordered_keys.push(k);
         }
@@ -1662,17 +2218,20 @@ pub fn filter_json_array(raw: &str) -> Option<String> {
         ordered_keys.join(", ")
     };
 
-    let mut out = Vec::new();
-    out.push(format!(
-        "json array: {} items, {} keys ({listed_keys})",
-        objs.len(),
-        ordered_keys.len()
-    ));
+    let mut lines = Vec::new();
 
-    // Summarize low-cardinality categorical fields (e.g. `state: OPEN=12, CLOSED=3`).
+    // Summarize low-cardinality categorical fields (e.g. `level: ERROR=2, INFO=98 | state: OPEN=12`).
     let mut dists = Vec::new();
-    for &field in &["state", "status", "kind", "type", "conclusion"] {
-        if !key_counts.contains_key(field) {
+    for &field in &[
+        "level",
+        "severity",
+        "state",
+        "status",
+        "kind",
+        "type",
+        "conclusion",
+    ] {
+        if !key_stats.contains_key(field) {
             continue;
         }
         let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
@@ -1690,68 +2249,418 @@ pub fn filter_json_array(raw: &str) -> Option<String> {
         }
     }
     if !dists.is_empty() {
-        out.push(format!("summary: {}", dists.join(" | ")));
+        lines.push(format!("summary: {}", dists.join(" | ")));
     }
 
-    // Pick up to 4 most informative non-blob keys for compact one-line sample rows.
-    let display_keys: Vec<&str> = ordered_keys
+    let nested_tree_entries = if key_stats.contains_key("children") {
+        count_nested_tree_entries(&objs)
+    } else {
+        0
+    };
+    if nested_tree_entries > 0 {
+        lines.push(format!(
+            "tree: {nested_tree_entries} nested entries (depth-2 preview; full tree in handle)"
+        ));
+    }
+
+    let anomalies = detect_json_anomalies(&objs, &key_stats);
+    let priorities: Vec<u8> = anomalies
+        .iter()
+        .map(|a| a.as_ref().map_or(0, |x| x.priority))
+        .collect();
+
+    // Pick up to 4 most informative core non-blob keys first, filling from sparse non-blob keys if needed.
+    let mut display_keys: Vec<&str> = ordered_keys
         .iter()
         .copied()
-        .filter(|k| !matches!(*k, "body" | "description" | "content" | "diff" | "raw"))
+        .filter(|k| core_keys.contains(k) && !is_blob_key(k))
         .take(4)
         .collect();
-    let display_keys = if display_keys.is_empty() {
-        ordered_keys.iter().copied().take(3).collect()
-    } else {
-        display_keys
-    };
+    if display_keys.len() < 4 {
+        for &k in &ordered_keys {
+            if display_keys.len() >= 4 {
+                break;
+            }
+            if !display_keys.contains(&k) && !is_blob_key(k) {
+                display_keys.push(k);
+            }
+        }
+    }
+    if display_keys.is_empty() {
+        display_keys.extend(ordered_keys.iter().copied().take(3));
+    }
 
-    let format_row = |idx: usize, obj: &serde_json::Map<String, Value>| -> String {
-        let mut parts = Vec::new();
-        for &k in &display_keys {
-            if let Some(v) = obj.get(k) {
-                let rendered = compact_json_val(v);
-                if !rendered.is_empty() {
-                    parts.push(format!("{k}={rendered}"));
+    push_head_mid_tail(
+        &mut lines,
+        objs.len(),
+        max_anomalies,
+        &priorities,
+        |idx, _is_anom| {
+            let obj = objs[idx];
+            let anomaly = anomalies[idx].as_ref();
+            let mut row_keys: Vec<&str> = Vec::with_capacity(display_keys.len() + 6);
+            row_keys.extend_from_slice(&display_keys);
+            if nested_tree_entries > 0
+                && obj
+                    .get("children")
+                    .and_then(Value::as_array)
+                    .is_some_and(|kids| !kids.is_empty())
+                && !row_keys.contains(&"children")
+            {
+                row_keys.push("children");
+            }
+            if let Some(a) = anomaly {
+                let diag_cap = row_keys.len() + 4;
+                for &dk in &a.diag_keys {
+                    if !row_keys.contains(&dk) && row_keys.len() < diag_cap {
+                        row_keys.push(dk);
+                    }
+                }
+                let anomaly_cap = display_keys.len() + 6;
+                for &k in &ordered_keys {
+                    if row_keys.len() >= anomaly_cap {
+                        break;
+                    }
+                    if !row_keys.contains(&k)
+                        && !is_blob_key(k)
+                        && let Some(val) = obj.get(k)
+                        && is_non_empty_scalar(val)
+                    {
+                        row_keys.push(k);
+                    }
+                }
+            }
+            let str_cap = if anomaly.is_some() { 220 } else { 64 };
+            let mut parts = Vec::with_capacity(row_keys.len());
+            for &k in &row_keys {
+                if let Some(v) = obj.get(k) {
+                    let rendered = if k == "children"
+                        && let Some(kids) = v.as_array()
+                        && !kids.is_empty()
+                    {
+                        format_tree_children(kids)
+                    } else {
+                        compact_json_val_with_cap(v, str_cap)
+                    };
+                    if !rendered.is_empty() {
+                        parts.push(format!("{k}={rendered}"));
+                    }
+                }
+            }
+            if anomaly.is_some() {
+                format!("  [{idx}] {} [anomaly]", parts.join(" "))
+            } else {
+                format!("  [{idx}] {}", parts.join(" "))
+            }
+        },
+    );
+
+    Some(CompactedArray {
+        item_count: objs.len(),
+        descriptor: format!(
+            "{} items, {} keys ({listed_keys})",
+            objs.len(),
+            ordered_keys.len()
+        ),
+        lines,
+    })
+}
+
+/// Extract 1..=4 homogeneous arrays (objects, strings, or finite numbers) from a 1-level JSON
+/// envelope (`{..., "<k>": [...]}`). Refuses > 4 candidate arrays and any non-candidate sibling
+/// exceeding `JSON_ENVELOPE_MAX_SIBLING_BYTES`.
+fn extract_json_envelope(trimmed: &str) -> Option<JsonEnvelope> {
+    let Value::Object(mut root) = serde_json::from_str::<Value>(trimmed).ok()? else {
+        return None;
+    };
+    let mut candidate_keys: Vec<String> = Vec::new();
+    for (k, v) in &root {
+        if let Value::Array(arr) = v
+            && is_supported_homogeneous_array(arr)
+        {
+            candidate_keys.push(k.clone());
+            if candidate_keys.len() > JSON_ENVELOPE_MAX_ARRAYS {
+                return None;
+            }
+        }
+    }
+    if candidate_keys.is_empty() {
+        return None;
+    }
+
+    let mut total_sibling_bytes = 0usize;
+    let mut meta = Vec::new();
+    for (k, v) in &root {
+        if candidate_keys.contains(k) {
+            continue;
+        }
+        let mut writer = BoundedCountWriter::new(JSON_ENVELOPE_MAX_SIBLING_BYTES, 160);
+        if serde_json::to_writer(&mut writer, v).is_err() {
+            return None;
+        }
+        let sibling_len = writer.count();
+        total_sibling_bytes += sibling_len;
+        if total_sibling_bytes > JSON_ENVELOPE_MAX_SIBLING_BYTES * 4 {
+            return None;
+        }
+        let rendered = match v {
+            Value::Null => "null".to_string(),
+            Value::Array(_) | Value::Object(_) if sibling_len <= 160 => {
+                String::from_utf8(writer.into_preview()).ok()?
+            }
+            _ => compact_json_val_with_cap(v, 96),
+        };
+        if !rendered.is_empty() {
+            meta.push(format!("{k}={rendered}"));
+        }
+    }
+
+    let mut sections = Vec::with_capacity(candidate_keys.len());
+    for key in candidate_keys {
+        let Some(Value::Array(items)) = root.remove(&key) else {
+            return None;
+        };
+        sections.push((key, items));
+    }
+    Some(JsonEnvelope { meta, sections })
+}
+
+/// Scan object rows for explicit error/failure markers and statistical numeric outliers so anomalous
+/// middle rows survive array elision.
+fn detect_json_anomalies<'a>(
+    objs: &[&'a serde_json::Map<String, Value>],
+    key_stats: &BTreeMap<&'a str, KeyStats>,
+) -> Vec<Option<JsonAnomaly<'a>>> {
+    let mut flags: Vec<Option<JsonAnomaly<'a>>> = (0..objs.len()).map(|_| None).collect();
+
+    // Classify unique keys once before scanning rows to avoid O(N * K) lowercasing allocations.
+    let role_keys: Vec<(&'a str, AnomalyKeyRole)> = key_stats
+        .keys()
+        .filter_map(|&k| classify_anomaly_key(k).map(|role| (k, role)))
+        .collect();
+
+    if !role_keys.is_empty() {
+        for (idx, &obj) in objs.iter().enumerate() {
+            for &(k, role) in &role_keys {
+                let Some(v) = obj.get(k) else {
+                    continue;
+                };
+                let hit = match role {
+                    AnomalyKeyRole::ErrorValue => value_is_active_error(v),
+                    AnomalyKeyRole::BoolExpectTrue => matches!(v, Value::Bool(false)),
+                    AnomalyKeyRole::BoolExpectFalse => matches!(v, Value::Bool(true)),
+                    AnomalyKeyRole::Status => {
+                        v.as_i64().is_some_and(|c| (500..=599).contains(&c))
+                            || v.as_str()
+                                .is_some_and(|s| has_unnegated_token(s, TokenScope::Level))
+                    }
+                    AnomalyKeyRole::ExitCode => v.as_i64().is_some_and(|c| c != 0),
+                    AnomalyKeyRole::LevelToken => v
+                        .as_str()
+                        .is_some_and(|s| has_unnegated_token(s, TokenScope::Level)),
+                    AnomalyKeyRole::MessageToken => v
+                        .as_str()
+                        .is_some_and(|s| has_unnegated_token(s, TokenScope::Message)),
+                };
+                if hit {
+                    record_anomaly(&mut flags[idx], 2, k);
                 }
             }
         }
-        format!("  [{idx}] {}", parts.join(" "))
-    };
-
-    let head = 3usize.min(objs.len());
-    for (i, obj) in objs.iter().take(head).enumerate() {
-        out.push(format_row(i, obj));
-    }
-    if objs.len() > 5 {
-        out.push(format!("  ... {} more items ...", objs.len() - 5));
-        let start = objs.len() - 2;
-        for (offset, obj) in objs[start..].iter().enumerate() {
-            out.push(format_row(start + offset, obj));
-        }
-    } else if objs.len() > head {
-        for (offset, obj) in objs[head..].iter().enumerate() {
-            out.push(format_row(head + offset, obj));
-        }
     }
 
-    let rendered = out.join("\n");
-    (rendered.len() < raw.len()).then_some(rendered)
+    for (&k, &stats) in key_stats {
+        if stats.numeric_count < JSON_ARRAY_MIN_ITEMS || is_numeric_skip_key(k) {
+            continue;
+        }
+        let mut points: Vec<(usize, f64)> = Vec::with_capacity(stats.numeric_count);
+        for (idx, obj) in objs.iter().enumerate() {
+            if let Some(num) = obj.get(k).and_then(Value::as_f64)
+                && num.is_finite()
+            {
+                points.push((idx, num));
+            }
+        }
+        if let Some(num_stats) = detect_numeric_outliers(&points) {
+            for idx in num_stats.outliers {
+                record_anomaly(&mut flags[idx], 1, k);
+            }
+        }
+    }
+
+    flags
 }
 
-fn compact_json_val(v: &Value) -> String {
+fn record_anomaly<'a>(slot: &mut Option<JsonAnomaly<'a>>, priority: u8, key: &'a str) {
+    match slot {
+        Some(existing) => {
+            existing.priority = existing.priority.max(priority);
+            if !existing.diag_keys.contains(&key) {
+                existing.diag_keys.push(key);
+            }
+        }
+        None => {
+            *slot = Some(JsonAnomaly {
+                priority,
+                diag_keys: vec![key],
+            });
+        }
+    }
+}
+
+#[must_use]
+fn value_is_active_error(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|x| x != 0.0),
+        Value::String(s) => {
+            let st = s.trim();
+            !st.is_empty()
+                && !["none", "null", "ok", "false", "0", "na", "n/a", "-"]
+                    .iter()
+                    .any(|&ign| st.eq_ignore_ascii_case(ign))
+        }
+        Value::Array(arr) => !arr.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+    }
+}
+
+#[must_use]
+fn has_unnegated_token(raw: &str, scope: TokenScope) -> bool {
+    let mut prev: Option<&str> = None;
+    let mut iter = raw
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .peekable();
+    let mut buf = [0u8; 20];
+    while let Some(tok) = iter.next() {
+        let is_hit = lower_ascii_tok(tok, &mut buf).is_some_and(|tl| match scope {
+            TokenScope::Message => matches!(
+                tl,
+                "error"
+                    | "fatal"
+                    | "critical"
+                    | "panic"
+                    | "exception"
+                    | "timeout"
+                    | "oom"
+                    | "traceback"
+                    | "failed"
+                    | "failure"
+            ),
+            TokenScope::Level => matches!(
+                tl,
+                "error"
+                    | "err"
+                    | "fatal"
+                    | "critical"
+                    | "crit"
+                    | "alert"
+                    | "emerg"
+                    | "fail"
+                    | "failed"
+                    | "failure"
+                    | "exception"
+                    | "timeout"
+                    | "panic"
+                    | "crash"
+                    | "crashed"
+                    | "killed"
+                    | "oom"
+                    | "unhealthy"
+                    | "degraded"
+                    | "rejected"
+                    | "denied"
+                    | "aborted"
+                    | "500"
+                    | "502"
+                    | "503"
+                    | "504"
+            ),
+        });
+        if is_hit {
+            let next = iter.peek().copied();
+            let negated = prev.is_some_and(|p| {
+                ["0", "no", "zero", "without", "non"]
+                    .iter()
+                    .any(|&w| p.eq_ignore_ascii_case(w))
+            }) || next.is_some_and(|n| {
+                ["0", "none", "false"]
+                    .iter()
+                    .any(|&w| n.eq_ignore_ascii_case(w))
+            });
+            if !negated {
+                return true;
+            }
+        }
+        prev = Some(tok);
+    }
+    false
+}
+
+fn mean_and_std(vals: &[f64]) -> (f64, f64) {
+    if vals.is_empty() {
+        return (0.0, 0.0);
+    }
+    let count = vals.len() as f64;
+    let mean = vals.iter().sum::<f64>() / count;
+    let var = vals
+        .iter()
+        .map(|v| {
+            let d = *v - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / count;
+    (mean, var.sqrt())
+}
+
+#[must_use]
+fn compact_json_val_with_cap(v: &Value, max_str_chars: usize) -> String {
     match v {
         Value::Null => String::new(),
         Value::Bool(b) => b.to_string(),
         Value::Number(n) => n.to_string(),
         Value::String(s) => {
-            let one_line: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
-            if one_line.chars().count() > 64 {
-                let cut: String = one_line.chars().take(61).collect();
-                format!("\"{cut}...\"")
-            } else {
-                format!("\"{one_line}\"")
+            let mut out = String::with_capacity(max_str_chars.min(s.len()) + 5);
+            out.push('"');
+            let mut char_count = 0usize;
+            let mut truncated = false;
+            let take = max_str_chars.saturating_sub(3);
+            let mut prefix_end_byte = 1usize;
+            let mut first_word = true;
+            'words: for word in s.split_whitespace() {
+                if !first_word {
+                    if char_count == take {
+                        prefix_end_byte = out.len();
+                    }
+                    char_count += 1;
+                    if char_count > max_str_chars {
+                        truncated = true;
+                        break;
+                    }
+                    out.push(' ');
+                }
+                first_word = false;
+                for ch in word.chars() {
+                    if char_count == take {
+                        prefix_end_byte = out.len();
+                    }
+                    char_count += 1;
+                    if char_count > max_str_chars {
+                        truncated = true;
+                        break 'words;
+                    }
+                    out.push(ch);
+                }
             }
+            if truncated {
+                out.truncate(prefix_end_byte);
+                out.push_str("...");
+            }
+            out.push('"');
+            out
         }
         Value::Array(arr) => {
             if arr.is_empty() {
@@ -1776,7 +2685,7 @@ fn compact_json_val(v: &Value) -> String {
             }
         }
         Value::Object(map) => {
-            for k in ["login", "name", "id", "title"] {
+            for k in ["login", "full_name", "name", "id", "title"] {
                 if let Some(s) = map.get(k).and_then(Value::as_str) {
                     return s.to_string();
                 }
@@ -4849,5 +5758,139 @@ PASS
     fn passes_without_a_printed_count_omit_the_count() {
         assert_eq!(filter_test_runner(DOTS_ONLY), "tests: ok");
         assert_eq!(filter_test_runner(GO_V_NO_COUNT), "tests: ok");
+    }
+
+    #[test]
+    fn json_anomaly_fast_paths_match_reference_semantics() {
+        // has_unnegated_token: case-insensitivity, punctuation splits, negations, and long tokens.
+        for (raw, scope, want) in [
+            ("ERROR", TokenScope::Level, true),
+            ("Critical Timeout", TokenScope::Message, true),
+            ("ERR-500", TokenScope::Level, true),
+            ("0 errors", TokenScope::Message, false),
+            ("failed=0", TokenScope::Level, false),
+            ("no failure recorded", TokenScope::Message, false),
+            ("error: false", TokenScope::Message, false),
+            ("supercalifragilisticerror", TokenScope::Level, false),
+            ("healthy", TokenScope::Level, false),
+        ] {
+            assert_eq!(has_unnegated_token(raw, scope), want, "{raw:?}");
+        }
+
+        // value_is_active_error
+        for (val, want) in [
+            (json!(null), false),
+            (json!(false), false),
+            (json!(true), true),
+            (json!(0), false),
+            (json!(1), true),
+            (json!(""), false),
+            (json!("  None "), false),
+            (json!("N/A"), false),
+            (json!("FALSE"), false),
+            (json!("ERR-1000"), true),
+        ] {
+            assert_eq!(value_is_active_error(&val), want, "{val:?}");
+        }
+
+        // compact_json_val_with_cap equivalence against reference whitespace collapse + char cut.
+        for (raw, cap) in [
+            ("  hello   world  ", 11usize),
+            ("  hello   world  ", 10usize),
+            ("café   crème   brûlée", 12usize),
+            ("   \n\t  ", 8usize),
+            ("abcdef", 2usize),
+        ] {
+            let expected = {
+                let one: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+                if one.chars().count() > cap {
+                    let cut: String = one.chars().take(cap.saturating_sub(3)).collect();
+                    format!("\"{cut}...\"")
+                } else {
+                    format!("\"{one}\"")
+                }
+            };
+            assert_eq!(
+                compact_json_val_with_cap(&json!(raw), cap),
+                expected,
+                "{raw:?} cap={cap}"
+            );
+        }
+
+        // BoundedCountWriter accepts small siblings and aborts early beyond 512 bytes.
+        let small = json!({"env": "prod", "page": 1});
+        let mut w_ok = BoundedCountWriter::new(JSON_ENVELOPE_MAX_SIBLING_BYTES, 160);
+        serde_json::to_writer(&mut w_ok, &small).unwrap();
+        let ok_str = serde_json::to_string(&small).unwrap();
+        assert_eq!(w_ok.count(), ok_str.len());
+        assert_eq!(String::from_utf8(w_ok.into_preview()).unwrap(), ok_str);
+
+        let large = json!({"blob": "x".repeat(600)});
+        let mut w_fail = BoundedCountWriter::new(JSON_ENVELOPE_MAX_SIBLING_BYTES, 160);
+        assert!(serde_json::to_writer(&mut w_fail, &large).is_err());
+    }
+
+    /// Release in-process microbenchmark harness for LEAN-21 (driven dynamically by `FOOTNOTE_INPROC_BENCH_MANIFEST`).
+    #[test]
+    #[ignore = "opt-in in-process microbenchmark driven by FOOTNOTE_INPROC_BENCH_MANIFEST"]
+    fn bench_filter_inproc_lean21() {
+        let Some(manifest_path) = std::env::var_os("FOOTNOTE_INPROC_BENCH_MANIFEST") else {
+            return;
+        };
+        let manifest_raw = std::fs::read_to_string(&manifest_path)
+            .expect("FOOTNOTE_INPROC_BENCH_MANIFEST unreadable");
+        let entries: Vec<Value> =
+            serde_json::from_str(&manifest_raw).expect("valid JSON manifest array");
+        let warmup: usize = std::env::var("FOOTNOTE_INPROC_WARMUP")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(3);
+        let iters: usize = std::env::var("FOOTNOTE_INPROC_ITERS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(20);
+
+        for entry in entries {
+            let name = entry["name"].as_str().expect("entry name");
+            let family_str = entry["family"].as_str().unwrap_or("generic");
+            let subcmd = entry["subcommand"].as_str();
+            let payload_path = entry["path"].as_str().expect("entry path");
+            let raw = std::fs::read_to_string(payload_path).expect("payload file");
+            let family =
+                CommandFamily::parse_override(family_str).unwrap_or(CommandFamily::Generic);
+
+            for _ in 0..warmup {
+                std::hint::black_box(filter_output(family, subcmd, &raw));
+            }
+            let mut times_ms = Vec::with_capacity(iters);
+            let mut out_len = 0usize;
+            for _ in 0..iters {
+                let t0 = std::time::Instant::now();
+                let out = filter_output(family, subcmd, &raw);
+                let dt = t0.elapsed().as_secs_f64() * 1000.0;
+                out_len = out.len();
+                std::hint::black_box(out);
+                times_ms.push(dt);
+            }
+            times_ms.sort_by(f64::total_cmp);
+            let median_ms = times_ms[iters / 2];
+            let p95_idx = ((iters as f64) * 0.95).ceil() as usize;
+            let p95_ms = times_ms[p95_idx.saturating_sub(1).min(iters - 1)];
+            let min_ms = times_ms[0];
+            let max_ms = times_ms[iters - 1];
+            let row = serde_json::json!({
+                "name": name,
+                "family": family_str,
+                "warmup": warmup,
+                "iters": iters,
+                "raw_bytes": raw.len(),
+                "out_bytes": out_len,
+                "median_ms": median_ms,
+                "p95_ms": p95_ms,
+                "min_ms": min_ms,
+                "max_ms": max_ms,
+            });
+            println!("LEAN21_INPROC:{row}");
+        }
     }
 }
