@@ -1054,3 +1054,30 @@ fn planned_edits_read_claude_antigravity_and_codex_inputs() {
         ]
     );
 }
+
+#[test]
+fn diff_path_exclusion_and_numstat_counting() {
+    assert!(is_excluded_diff_path("Cargo.lock"));
+    assert!(is_excluded_diff_path("web\\package-lock.json"));
+    assert!(is_excluded_diff_path("app/yarn.lock"));
+    assert!(is_excluded_diff_path("static/bundle.min.js"));
+    assert!(is_excluded_diff_path("assets/style.min.css"));
+    assert!(is_excluded_diff_path("generated/schema.rs"));
+    assert!(is_excluded_diff_path("packages/ui/dist/index.js"));
+    assert!(is_excluded_diff_path("src/{old.rs => Cargo.lock}"));
+    assert!(is_excluded_diff_path("old.rs => dist/out.js"));
+
+    assert!(!is_excluded_diff_path("src/hook/mod.rs"));
+    assert!(!is_excluded_diff_path("src/{a.rs => b.rs}"));
+
+    let numstat = "\
+120\t30\tsrc/hook/mod.rs
+5000\t0\tCargo.lock
+300\t50\tweb/package-lock.json
+-\t-\tassets/logo.png
+800\t200\tstatic/app.min.js
+10\t5\tsrc/{old.rs => new.rs}
+malformed_line
+";
+    assert_eq!(count_numstat_lines(numstat), 165);
+}

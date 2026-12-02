@@ -280,6 +280,14 @@ pub fn catalogue() -> Vec<OptionSpec> {
             cost: "Higher: larger resumed sessions pay a cold cache write before handing off",
         },
         OptionSpec {
+            key: "memory.diff_slice_lines",
+            default: json!(400),
+            range: Some((0, 50_000)),
+            choices: None,
+            gain: "Once per session, when the uncommitted diff exceeds this line count (excluding lockfiles and generated files), suggests checking and committing the slice before continuing (0: off)",
+            cost: "Adds one short reminder line on the prompt that crosses the threshold",
+        },
+        OptionSpec {
             key: "memory.activity",
             default: json!(true),
             range: None,

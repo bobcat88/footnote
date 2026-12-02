@@ -4342,3 +4342,131 @@ fn cross_event_host_turn_budget_and_session_isolation_cli() {
     assert_eq!(fb_next_p_bytes, 0);
     assert!(read(&fb_path).get("turn_emitted_bytes").is_none());
 }
+
+#[test]
+fn diff_slice_cue_thresholds_lockfiles_budget_and_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let ctx_of = |raw: &str| -> (String, usize) {
+        if raw.trim().is_empty() {
+            return (String::new(), 0);
+        }
+        let v: Value = serde_json::from_str(raw).unwrap();
+        let ctx = v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        let len = ctx.len();
+        (ctx, len)
+    };
+
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    git(&["init", "-q"]);
+    fs::write(repo.join("src.rs"), "fn main() {}\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "--no-gpg-sign", "-qm", "init"]);
+
+    let write_cfg = |diff_slice_lines: u64, turn_budget_chars: usize| {
+        fs::create_dir_all(&state).unwrap();
+        fs::write(
+            state.join("memory.json"),
+            serde_json::to_string_pretty(&json!({
+                "diff_slice_lines": diff_slice_lines,
+                "turn_budget_chars": turn_budget_chars,
+                "startup_pack": "off"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+    let lines = |n: usize| {
+        (0..n)
+            .map(|i| format!("let x{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    };
+
+    // 1. Diff below threshold + large lockfile diff -> no cue.
+    write_cfg(50, 0);
+    fs::write(repo.join("src.rs"), lines(10)).unwrap();
+    fs::write(repo.join("Cargo.lock"), lines(500)).unwrap();
+    fs::write(repo.join("package-lock.json"), lines(500)).unwrap();
+    git(&["add", "src.rs", "Cargo.lock", "package-lock.json"]);
+
+    let _ = hook(
+        &state,
+        json!({ "hook_event_name": "SessionStart", "session_id": "s1", "cwd": repo }),
+    );
+    let (ctx1, _) = ctx_of(&hook(
+        &state,
+        json!({ "hook_event_name": "UserPromptSubmit", "session_id": "s1", "cwd": repo, "prompt": "hello" }),
+    ));
+    assert!(
+        !ctx1.contains("uncommitted diff is"),
+        "lockfiles should not trigger cue: {ctx1}"
+    );
+
+    // 2. Above threshold -> emits once, does not repeat on next prompt.
+    fs::write(repo.join("src.rs"), lines(60)).unwrap();
+    write_cfg(50, 0);
+    let (ctx2, _) = ctx_of(&hook(
+        &state,
+        json!({ "hook_event_name": "UserPromptSubmit", "session_id": "s1", "cwd": repo, "prompt": "normal budget" }),
+    ));
+    assert!(
+        ctx2.contains("uncommitted diff is"),
+        "expected diff slice cue: {ctx2}"
+    );
+
+    let (ctx3, _) = ctx_of(&hook(
+        &state,
+        json!({ "hook_event_name": "UserPromptSubmit", "session_id": "s1", "cwd": repo, "prompt": "follow up" }),
+    ));
+    assert!(
+        !ctx3.contains("uncommitted diff is"),
+        "cue must not repeat in same session: {ctx3}"
+    );
+
+    // 4. Commit and start a new session -> clean diff does not fire.
+    git(&["add", "."]);
+    git(&["commit", "--no-gpg-sign", "-qm", "slice"]);
+    let _ = hook(
+        &state,
+        json!({ "hook_event_name": "SessionStart", "session_id": "s1", "cwd": repo }),
+    );
+    let (ctx4, _) = ctx_of(&hook(
+        &state,
+        json!({ "hook_event_name": "UserPromptSubmit", "session_id": "s1", "cwd": repo, "prompt": "after commit" }),
+    ));
+    assert!(
+        !ctx4.contains("uncommitted diff is"),
+        "clean repo should not fire: {ctx4}"
+    );
+
+    // 5. diff_slice_lines: 0 disables the cue even with a large diff.
+    fs::write(repo.join("src.rs"), lines(100)).unwrap();
+    write_cfg(0, 0);
+    let _ = hook(
+        &state,
+        json!({ "hook_event_name": "SessionStart", "session_id": "s2", "cwd": repo }),
+    );
+    let (ctx5, _) = ctx_of(&hook(
+        &state,
+        json!({ "hook_event_name": "UserPromptSubmit", "session_id": "s2", "cwd": repo, "prompt": "disabled" }),
+    ));
+    assert!(
+        !ctx5.contains("uncommitted diff is"),
+        "0 should disable cue: {ctx5}"
+    );
+}

@@ -115,6 +115,107 @@ pub(super) fn changed_hint(status: &str, touched: &[String]) -> String {
     )
 }
 
+fn dest_diff_path(raw: &str) -> String {
+    let normalized = raw.trim().replace('\\', "/");
+    if let (Some(open), Some(close)) = (normalized.find('{'), normalized.rfind('}'))
+        && open < close
+        && let Some((_, rhs)) = normalized[open + 1..close].split_once(" => ")
+    {
+        let mut out = String::with_capacity(normalized.len());
+        out.push_str(&normalized[..open]);
+        out.push_str(rhs);
+        out.push_str(&normalized[close + 1..]);
+        return out.to_ascii_lowercase();
+    }
+    if let Some((_, rhs)) = normalized.split_once(" => ") {
+        return rhs.trim().to_ascii_lowercase();
+    }
+    normalized.to_ascii_lowercase()
+}
+
+/// Whether a `git diff --numstat` path is a lockfile or generated artifact excluded from diff-slice sizing (#330).
+pub(super) fn is_excluded_diff_path(path: &str) -> bool {
+    let norm = dest_diff_path(path);
+    if norm.is_empty() {
+        return false;
+    }
+    if norm.starts_with("generated/")
+        || norm.contains("/generated/")
+        || norm.starts_with("dist/")
+        || norm.contains("/dist/")
+    {
+        return true;
+    }
+    let file_name = norm.rsplit('/').next().unwrap_or(&norm);
+    if file_name.ends_with(".lock")
+        || file_name.ends_with(".lockb")
+        || matches!(
+            file_name,
+            "package-lock.json"
+                | "npm-shrinkwrap.json"
+                | "pnpm-lock.yaml"
+                | "go.sum"
+                | "package.resolved"
+                | "packages.lock.json"
+                | "gradle.lockfile"
+        )
+    {
+        return true;
+    }
+    file_name.ends_with(".min.js")
+        || file_name.ends_with(".min.css")
+        || file_name.ends_with(".js.map")
+        || file_name.ends_with(".css.map")
+        || file_name.ends_with(".pb.go")
+        || file_name.ends_with(".pb.rs")
+        || file_name.ends_with("_pb2.py")
+        || file_name.ends_with(".g.dart")
+        || file_name.contains(".generated.")
+        || file_name.ends_with(".gen.go")
+        || file_name.ends_with(".snap")
+}
+
+/// Sum added + deleted lines from `git diff --numstat`, skipping binary entries and excluded paths (#330).
+pub(super) fn count_numstat_lines(numstat: &str) -> u64 {
+    let mut total = 0u64;
+    for line in numstat.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let (Some(added), Some(deleted), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if added == "-" || deleted == "-" || is_excluded_diff_path(path) {
+            continue;
+        }
+        let (Ok(a), Ok(d)) = (added.parse::<u64>(), deleted.parse::<u64>()) else {
+            continue;
+        };
+        total = total.saturating_add(a.saturating_add(d));
+    }
+    total
+}
+
+/// Total uncommitted added + deleted lines in `cwd`, excluding lockfiles and generated files (#330).
+pub(super) fn uncommitted_diff_lines(cwd: &str) -> Option<u64> {
+    let timeout = Duration::from_millis(500);
+    let (code, out) = git_run(cwd, &["diff", "--numstat", "HEAD"], timeout)?;
+    if code == Some(0) {
+        return Some(count_numstat_lines(&out));
+    }
+    let cached = git_run(cwd, &["diff", "--cached", "--numstat"], timeout)
+        .filter(|(c, _)| *c == Some(0))
+        .map(|(_, o)| count_numstat_lines(&o));
+    let unstaged = git_run(cwd, &["diff", "--numstat"], timeout)
+        .filter(|(c, _)| *c == Some(0))
+        .map(|(_, o)| count_numstat_lines(&o));
+    match (cached, unstaged) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 /// Parsed `HEAD` state of a checkout or linked worktree, read directly from `<git_dir>/HEAD` (#88).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum HeadState {
