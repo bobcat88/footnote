@@ -101,6 +101,9 @@ pub fn unload() -> usize {
     if let Some(mut cache) = QUERY_VECTORS.get().and_then(|c| c.lock().ok()) {
         cache.clear();
     }
+    if let Some(mut gates) = QUERY_VECTOR_GATES.get().and_then(|g| g.lock().ok()) {
+        gates.clear();
+    }
     crate::lexical::unload();
     ENCODERS
         .get()
@@ -693,11 +696,12 @@ fn matrix(c: &Connection, identity: &str) -> Result<Arc<Matrix>> {
         entry.used = next_tick();
         return Ok(entry.matrix.clone());
     }
+    let cap = usize::try_from(fingerprint.0).unwrap_or(0);
     let mut m = Matrix {
         dim: 0,
-        keys: Vec::new(),
-        sigs: SigStore::with_capacity(usize::try_from(fingerprint.0).unwrap_or(0)),
-        scale: Vec::new(),
+        keys: Vec::with_capacity(cap),
+        sigs: SigStore::with_capacity(cap),
+        scale: Vec::with_capacity(cap),
         q: Vec::new(),
     };
     let mut s = c.prepare(
@@ -705,16 +709,19 @@ fn matrix(c: &Connection, identity: &str) -> Result<Arc<Matrix>> {
     )?;
     let mut rows = s.query([identity])?;
     while let Some(r) = rows.next()? {
-        let (kind, id, sig, blob): (String, i64, String, Vec<u8>) =
-            (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
-        let scale = check_blob(&blob)?;
+        let kind = r.get_ref(0)?.as_str()?;
+        let id: i64 = r.get(1)?;
+        let sig = r.get_ref(2)?.as_str()?;
+        let blob = r.get_ref(3)?.as_blob()?;
+        let scale = check_blob(blob)?;
         if m.dim == 0 {
             m.dim = blob.len() - 4;
+            m.q.reserve(cap.saturating_mul(m.dim));
         } else if blob.len() - 4 != m.dim {
             bail!("corrupt derived vector; rebuild embeddings");
         }
         m.keys.push((u8::from(kind == "record"), id));
-        m.sigs.push(&sig);
+        m.sigs.push(sig);
         m.scale.push(scale);
         m.q.extend(blob[4..].iter().map(|b| *b as i8));
     }
@@ -827,6 +834,46 @@ fn verify(c: &Connection, m: &Matrix) -> Result<Verified> {
     }
     Ok(v)
 }
+fn verified_from_clean_state(
+    c: &Connection,
+    identity: &str,
+    m: &Matrix,
+) -> Result<Option<Verified>> {
+    if !has_embedding_state_table(c) {
+        return Ok(None);
+    }
+    let fp = rebuild_fingerprint(c, identity)?;
+    let helper = helper_hash()?;
+    if !is_embedding_state_clean(c, identity, &helper, &fp) {
+        return Ok(None);
+    }
+    if fp.live_chunks != fp.emb_chunks
+        || fp.record_count != fp.emb_records
+        || fp.max_chunk_id != fp.max_emb_chunk_id
+        || fp.max_record_id != fp.max_emb_record_id
+        || usize::try_from(fp.emb_chunks + fp.emb_records).ok() != Some(m.keys.len())
+    {
+        return Ok(None);
+    }
+    if !crate::store::personal_chunk_ids(c)?.is_empty() {
+        return Ok(None);
+    }
+    let mut chunks = HashSet::with_capacity(usize::try_from(fp.emb_chunks).unwrap_or(0));
+    let mut records = HashSet::with_capacity(usize::try_from(fp.emb_records).unwrap_or(0));
+    for &(k, id) in &m.keys {
+        if k == 0 {
+            chunks.insert(id);
+        } else {
+            records.insert(id);
+        }
+    }
+    Ok(Some(Verified {
+        current: vec![true; m.keys.len()],
+        chunks,
+        records,
+    }))
+}
+
 /// The check of `m` for the current state of `c`: cached while the connection state or vectors/corpus are unchanged.
 fn verified(c: &Connection, identity: &str, m: &Matrix) -> Result<Arc<Verified>> {
     let key = (c.path().unwrap_or("").to_string(), identity.to_string());
@@ -863,7 +910,12 @@ fn verified(c: &Connection, identity: &str, m: &Matrix) -> Result<Arc<Verified>>
         record_conn_check(&mut entry.conn_checks, check);
         return Ok(entry.verified.clone());
     }
-    let v = Arc::new(crate::metrics::timed!("search.verify", verify(c, m))?);
+    let v = Arc::new(crate::metrics::timed!("search.verify", {
+        match verified_from_clean_state(c, identity, m) {
+            Ok(Some(fast)) => Ok(fast),
+            _ => verify(c, m),
+        }
+    })?);
     if !key.0.is_empty() {
         let check = conn_state_key(c)?;
         cache
@@ -886,9 +938,15 @@ fn verified(c: &Connection, identity: &str, m: &Matrix) -> Result<Arc<Verified>>
 const QUERY_VECTORS_KEPT: usize = 16;
 type QueryVectors = Vec<((String, String), Arc<Vec<f64>>)>;
 static QUERY_VECTORS: OnceLock<Mutex<QueryVectors>> = OnceLock::new();
-fn query_vector(model: &Path, identity: &str, q: &str) -> Result<Arc<Vec<f64>>> {
+type QueryVectorGates = Mutex<HashMap<(String, String), Arc<Mutex<()>>>>;
+static QUERY_VECTOR_GATES: OnceLock<QueryVectorGates> = OnceLock::new();
+fn query_vector_with(
+    identity: &str,
+    q: &str,
+    encode: impl FnOnce() -> Result<Vec<f64>>,
+) -> Result<Arc<Vec<f64>>> {
     let cache = QUERY_VECTORS.get_or_init(Default::default);
-    {
+    let lookup = || -> Result<Option<Arc<Vec<f64>>>> {
         let mut kept = cache
             .lock()
             .map_err(|_| anyhow::anyhow!("query vector cache poisoned"))?;
@@ -899,11 +957,25 @@ fn query_vector(model: &Path, identity: &str, q: &str) -> Result<Arc<Vec<f64>>> 
             let hit = kept.remove(i);
             let v = hit.1.clone();
             kept.push(hit);
-            return Ok(v);
+            return Ok(Some(v));
         }
+        Ok(None)
+    };
+    if let Some(v) = lookup()? {
+        return Ok(v);
     }
-    let e = encode_with_identity(model, identity, &[q.to_string()], "query")?;
-    let v = Arc::new(e.vectors.row(0).to_vec());
+    let gates = QUERY_VECTOR_GATES.get_or_init(Default::default);
+    let gate = gates
+        .lock()
+        .map_err(|_| anyhow::anyhow!("query vector gates poisoned"))?
+        .entry((identity.to_string(), q.to_string()))
+        .or_default()
+        .clone();
+    let _encoding = gate.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = lookup()? {
+        return Ok(v);
+    }
+    let v = Arc::new(encode()?);
     let mut kept = cache
         .lock()
         .map_err(|_| anyhow::anyhow!("query vector cache poisoned"))?;
@@ -912,6 +984,13 @@ fn query_vector(model: &Path, identity: &str, q: &str) -> Result<Arc<Vec<f64>>> 
         kept.remove(0);
     }
     Ok(v)
+}
+
+fn query_vector(model: &Path, identity: &str, q: &str) -> Result<Arc<Vec<f64>>> {
+    query_vector_with(identity, q, || {
+        let e = encode_with_identity(model, identity, &[q.to_string()], "query")?;
+        Ok(e.vectors.row(0).to_vec())
+    })
 }
 
 /// Encode query vectors for all `recipes`, using `QUERY_VECTORS` cache first and running multiple cache misses in parallel (#206).
@@ -5884,6 +5963,140 @@ mod embed_cache_tests {
         let seq1 = query_vector(&recipes[1].0, &recipes[1].1, q).unwrap();
         assert_eq!(par[0], *seq0);
         assert_eq!(par[1], *seq1);
+    }
+
+    #[test]
+    fn query_vector_single_flight_encodes_once_under_concurrency() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        unload();
+        let id = "single-flight-test-model";
+        let q = "single flight concurrent query encoding";
+        let calls = AtomicUsize::new(0);
+        let barrier = std::sync::Barrier::new(6);
+        let vecs: Vec<Arc<Vec<f64>>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..6)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        query_vector_with(id, q, || {
+                            std::thread::sleep(std::time::Duration::from_millis(30));
+                            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                            Ok(vec![n as f64, 0.5, -0.25])
+                        })
+                        .unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "concurrent misses for the same (identity, query) must encode once"
+        );
+        for v in &vecs {
+            assert_eq!(v.as_slice(), &[1.0, 0.5, -0.25]);
+        }
+    }
+
+    #[test]
+    fn verified_from_clean_state_matches_full_verify_and_fails_closed() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        unload();
+        let t = tempfile::tempdir().unwrap();
+        let model = make_synthetic_model(t.path(), "m1", DIM);
+        let (id, _) = identity(&model).unwrap();
+        let cache =
+            EmbedCache::open(&t.path().join(CACHE_FILENAME), CacheConfig::default()).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut fake = make_fake_encoder(Arc::clone(&calls));
+
+        let mut c = seed_doc_chunks(
+            &t.path().join("clean_verify.db"),
+            &[
+                ("H0", "First chunk body text."),
+                ("H1", "Second chunk body text."),
+            ],
+        );
+        let mut rebuild = |c: &mut Connection| {
+            rebuild_batches_with_encoder(
+                c,
+                std::slice::from_ref(&model),
+                CacheTarget::Explicit(&cache),
+                &mut |_, _| true,
+                usize::MAX,
+                &mut fake,
+            )
+            .unwrap();
+        };
+        rebuild(&mut c);
+
+        let m = matrix(&c, &id).unwrap();
+        let fast = verified_from_clean_state(&c, &id, &m)
+            .unwrap()
+            .expect("clean corpus must use fast verify");
+        let full = verify(&c, &m).unwrap();
+        assert_eq!(fast.current, full.current);
+        assert_eq!(fast.chunks, full.chunks);
+        assert_eq!(fast.records, full.records);
+
+        // 1. Modifying a chunk invalidates fast verify.
+        c.execute("UPDATE chunks SET text='mutated' WHERE id=1", [])
+            .unwrap();
+        assert!(verified_from_clean_state(&c, &id, &m).unwrap().is_none());
+        rebuild(&mut c);
+        let m = matrix(&c, &id).unwrap();
+        assert!(verified_from_clean_state(&c, &id, &m).unwrap().is_some());
+
+        // 2. Modifying source revision invalidates fast verify.
+        c.execute("UPDATE sources SET revision=revision+1", [])
+            .unwrap();
+        assert!(verified_from_clean_state(&c, &id, &m).unwrap().is_none());
+        rebuild(&mut c);
+        let m = matrix(&c, &id).unwrap();
+        assert!(verified_from_clean_state(&c, &id, &m).unwrap().is_some());
+
+        // 3. Inserting a record invalidates fast verify.
+        c.execute(
+            "INSERT INTO records(fingerprint,payload,payload_sha256,status,revision) VALUES('fp1','{}','sha','validated',1)",
+            [],
+        )
+        .unwrap();
+        assert!(verified_from_clean_state(&c, &id, &m).unwrap().is_none());
+        rebuild(&mut c);
+        let m = matrix(&c, &id).unwrap();
+        assert!(verified_from_clean_state(&c, &id, &m).unwrap().is_some());
+
+        // 4. Dirtying embedding_state invalidates fast verify.
+        c.execute("UPDATE embedding_state SET dirty=1 WHERE model=?1", [&id])
+            .unwrap();
+        assert!(verified_from_clean_state(&c, &id, &m).unwrap().is_none());
+        rebuild(&mut c);
+        let m = matrix(&c, &id).unwrap();
+        assert!(verified_from_clean_state(&c, &id, &m).unwrap().is_some());
+
+        // 5. Adding a personal memory invalidates fast verify.
+        c.execute(
+            "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('','memory:99','s99',1,'indexed','memory')",
+            [],
+        )
+        .unwrap();
+        let src_id = c.last_insert_rowid();
+        c.execute(
+            "INSERT INTO chunks(source_id,heading,page,line,text) VALUES(?1,'',NULL,1,'secret')",
+            [src_id],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO memories(source_id,kind,scope,observed_at) VALUES(?1,'fact','personal','2026-01-01')",
+            [src_id],
+        )
+        .unwrap();
+        assert!(verified_from_clean_state(&c, &id, &m).unwrap().is_none());
+
+        // 6. Legacy DB without embedding_state falls back to full verify.
+        c.execute("DROP TABLE embedding_state", []).unwrap();
+        assert!(verified_from_clean_state(&c, &id, &m).unwrap().is_none());
     }
 
     #[test]
