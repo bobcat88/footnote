@@ -52,12 +52,12 @@ documents embed on the CPU (`#657`; see `BENCHMARKS.md`).
   CPU, with one line on stderr and the reason in `footnote models list` (`embedding_device`) and `footnote status`
   (`embedding_device.last_run`). `FOOTNOTE_EMBED_DEVICE=cpu` forces the CPU.
 - **Build:** `--features vulkan` (implies `gpu-module`) builds the engine and the Vulkan module from one ggml, as the installer
-  job does (`installer:windows` in `.gitlab-ci.yml`). It needs the Vulkan SDK (`glslc`, headers, `vulkan-1.lib`; set `VULKAN_SDK`) on top of the prerequisites above, and a short
-  target folder. The first build may fail with `not a CMake build directory (missing CMakeCache.txt)`, a race between steps
-  of llama.cpp's shader generator under MSBuild; run it again (up to three times).
+  job does (`installer:windows` in `.gitlab-ci.yml`). It needs the Vulkan SDK (`glslc`, headers, `vulkan-1.lib`; set `VULKAN_SDK`),
+  Ninja (`CMAKE_GENERATOR=Ninja`), and a short target folder. Ninja avoids MSBuild's `.tlog` path-length crash (`MSB6003`) and
+  shader-generator race inside `llama.cpp`'s nested `vulkan-shaders-gen` build.
 
   ```powershell
-  $env:VULKAN_SDK = "C:\VulkanSDK\1.4.363.0"; $env:CARGO_TARGET_DIR = "C:\t\fn"
+  $env:VULKAN_SDK = "C:\VulkanSDK\1.4.363.1"; $env:CARGO_TARGET_DIR = "C:\t\fn"; $env:CMAKE_GENERATOR = "Ninja"
   cargo build --release --features vulkan
   ```
 
