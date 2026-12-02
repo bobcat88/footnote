@@ -252,6 +252,440 @@ fn uniform_json_array_compacts_over_40_percent_and_keeps_full_handle() {
 }
 
 #[test]
+fn json_array_preserves_middle_anomalies_and_numeric_outliers() {
+    let items: Vec<Value> = (0..60)
+        .map(|i| {
+            if i == 25 {
+                serde_json::json!({
+                    "id": i + 1,
+                    "service": "auth-api",
+                    "level": "ERROR",
+                    "latency_ms": 14.0,
+                    "error_code": "ERR-DB-TIMEOUT",
+                    "message": "upstream pool exhausted while verifying session ERR-DB-TIMEOUT"
+                })
+            } else if i == 45 {
+                serde_json::json!({
+                    "id": i + 1,
+                    "service": "billing-api",
+                    "level": "INFO",
+                    "latency_ms": 999.99,
+                    "error_code": "",
+                    "message": "processed invoice cleanly with elevated upstream wait"
+                })
+            } else {
+                serde_json::json!({
+                    "id": i + 1,
+                    "service": "web-edge",
+                    "level": "INFO",
+                    "latency_ms": 11.5 + (i % 4) as f64 * 0.25,
+                    "error_code": "",
+                    "message": "request completed cleanly"
+                })
+            }
+        })
+        .collect();
+    let raw = serde_json::to_string(&items).unwrap();
+    let state = TempDir::new().unwrap();
+    let out = cargo_bin_cmd!("footnote")
+        .env("FOOTNOTE_STATE_DIR", state.path())
+        .args(["run", "--stdin"])
+        .write_stdin(raw.clone())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.len() * 2 < raw.len(),
+        "expected >50% reduction: {text}"
+    );
+    assert!(text.contains("json array: 60 items"), "{text}");
+    assert!(text.contains("level: ERROR=1, INFO=59"), "{text}");
+    assert!(text.contains("[25]"), "{text}");
+    assert!(text.contains("ERR-DB-TIMEOUT"), "{text}");
+    assert!(text.contains("[45]"), "{text}");
+    assert!(text.contains("999.99"), "{text}");
+
+    // Arrays below JSON_ARRAY_MIN_BYTES (< 1024 B) pass through byte-identical without persisting outputs/.
+    let tiny: Vec<Value> = (0..8)
+        .map(|i| serde_json::json!({"id": i, "ok": true}))
+        .collect();
+    let tiny_raw = serde_json::to_string(&tiny).unwrap();
+    assert!(tiny_raw.len() < 1024, "len={}", tiny_raw.len());
+    let state_tiny = TempDir::new().unwrap();
+    let out_tiny = cargo_bin_cmd!("footnote")
+        .env("FOOTNOTE_STATE_DIR", state_tiny.path())
+        .args(["run", "--stdin"])
+        .write_stdin(tiny_raw.clone())
+        .output()
+        .unwrap();
+    assert!(out_tiny.status.success());
+    let tiny_text = String::from_utf8_lossy(&out_tiny.stdout);
+    assert_eq!(tiny_text.trim(), tiny_raw.trim());
+    assert!(!state_tiny.path().join("outputs").exists());
+}
+
+#[test]
+fn json_envelope_unwraps_single_array_keeps_metadata_and_guards_secrets() {
+    let items: Vec<Value> = (0..40)
+        .map(|i| {
+            serde_json::json!({
+                "id": i + 1,
+                "severity": if i == 20 { "FATAL" } else { "INFO" },
+                "error": if i == 20 { "E-FAIL-9" } else { "" },
+                "message": "background worker tick completed cleanly"
+            })
+        })
+        .collect();
+    let envelope = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "List",
+        "total_count": 40,
+        "incomplete_results": false,
+        "columns": ["id", "severity", "message"],
+        "items": items
+    });
+    let raw = serde_json::to_string(&envelope).unwrap();
+    let state = TempDir::new().unwrap();
+    let out = cargo_bin_cmd!("footnote")
+        .env("FOOTNOTE_STATE_DIR", state.path())
+        .args(["run", "--stdin"])
+        .write_stdin(raw.clone())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.len() * 2 < raw.len(),
+        "expected >50% reduction: {text}"
+    );
+    assert!(text.contains("json envelope (items): 40 items"), "{text}");
+    assert!(text.contains("total_count=40"), "{text}");
+    assert!(text.contains("incomplete_results=false"), "{text}");
+    assert!(text.contains("[20]"), "{text}");
+    assert!(text.contains("E-FAIL-9"), "{text}");
+    assert!(text.contains("json-array"), "{text}");
+
+    // Refuse wrappers containing large sibling structures (> 512 bytes) cleanly.
+    let large_sibling = "x".repeat(600);
+    let multi_heavy = serde_json::json!({
+        "large_context": large_sibling,
+        "items": items
+    });
+    let raw_multi = serde_json::to_string(&multi_heavy).unwrap();
+    let state_multi = TempDir::new().unwrap();
+    let out_multi = cargo_bin_cmd!("footnote")
+        .env("FOOTNOTE_STATE_DIR", state_multi.path())
+        .args(["run", "--stdin"])
+        .write_stdin(raw_multi.clone())
+        .output()
+        .unwrap();
+    assert!(out_multi.status.success());
+    let multi_text = String::from_utf8_lossy(&out_multi.stdout);
+    assert!(!multi_text.contains("json envelope"), "{multi_text}");
+    assert!(!multi_text.contains("json array"), "{multi_text}");
+    assert_eq!(multi_text.trim(), raw_multi.trim());
+
+    // Fail-closed secret guard on JSON envelope payloads: never compacts or stores outputs/.
+    let secret_raw = raw.replace(
+        "background worker tick completed cleanly",
+        "token=ghp_1234567890abcdef1234567890abcdef",
+    );
+    let state_sec = TempDir::new().unwrap();
+    let out_sec = cargo_bin_cmd!("footnote")
+        .env("FOOTNOTE_STATE_DIR", state_sec.path())
+        .args(["run", "--stdin"])
+        .write_stdin(secret_raw)
+        .output()
+        .unwrap();
+    assert!(out_sec.status.success());
+    let sec_text = String::from_utf8_lossy(&out_sec.stdout);
+    assert!(!sec_text.contains("json envelope"), "{sec_text}");
+    assert!(!state_sec.path().join("outputs").exists());
+}
+
+#[test]
+fn json_array_anomaly_keeps_non_blob_scalar_keys_and_excludes_blobs() {
+    let items: Vec<Value> = (0..24)
+        .map(|i| {
+            if i == 11 {
+                serde_json::json!({
+                    "status": "critical",
+                    "cpu": 98.7,
+                    "memory": 95.3,
+                    "latency_ms": 42.0,
+                    "server": "prod-server-011",
+                    "error": "ERR-1000",
+                    "metric": 99.4,
+                    "body": "BLOB_SHOULD_STAY_OUT ".repeat(25)
+                })
+            } else {
+                serde_json::json!({
+                    "status": "healthy",
+                    "cpu": 22.0 + (i % 4) as f64,
+                    "memory": 51.0 + (i % 3) as f64,
+                    "latency_ms": 10.0,
+                    "server": format!("prod-server-{i:03}")
+                })
+            }
+        })
+        .collect();
+    let raw = serde_json::to_string(&items).unwrap();
+    let state = TempDir::new().unwrap();
+    let out = cargo_bin_cmd!("footnote")
+        .env("FOOTNOTE_STATE_DIR", state.path())
+        .args(["run", "--stdin"])
+        .write_stdin(raw.clone())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.len() < raw.len(), "expected smaller: {text}");
+    assert!(text.contains("[11]"), "{text}");
+    assert!(text.contains("prod-server-011"), "{text}");
+    assert!(text.contains("ERR-1000"), "{text}");
+    assert!(text.contains("metric=99.4"), "{text}");
+    assert!(!text.contains("BLOB_SHOULD_STAY_OUT"), "{text}");
+}
+
+#[test]
+fn json_envelope_compacts_multi_array_and_shallow_tree_safely() {
+    let mk_rows = |prefix: &str, err_idx: Option<usize>| -> Vec<Value> {
+        (0..20)
+            .map(|i| {
+                let is_err = err_idx == Some(i);
+                serde_json::json!({
+                    "id": format!("{prefix}-{i:02}"),
+                    "level": if is_err { "ERROR" } else { "INFO" },
+                    "message": if is_err {
+                        format!("{prefix} critical failure at row {i}")
+                    } else {
+                        format!("{prefix} steady background step {i} completed ok")
+                    }
+                })
+            })
+            .collect()
+    };
+    let multi = serde_json::json!({
+        "meta": {"env": "prod", "region": "eu-west-1"},
+        "pods": mk_rows("pod", None),
+        "events": mk_rows("evt", Some(10)),
+        "nodes": mk_rows("node", None),
+    });
+    let raw = serde_json::to_string(&multi).unwrap();
+    let state = TempDir::new().unwrap();
+    let out = cargo_bin_cmd!("footnote")
+        .env("FOOTNOTE_STATE_DIR", state.path())
+        .args(["run", "--stdin"])
+        .write_stdin(raw.clone())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.len() * 2 < raw.len(),
+        "expected >50% reduction: {text}"
+    );
+    assert!(
+        text.contains("json envelope (events, nodes, pods): 60 items across 3 arrays"),
+        "{text}"
+    );
+    assert!(text.contains("envelope: meta={\"env\":\"prod\""), "{text}");
+    assert!(text.contains("evt critical failure at row 10"), "{text}");
+
+    // Fail closed if one sibling array in a multi-array wrapper fails uniformity.
+    let mut mixed_multi = multi.clone();
+    mixed_multi["events"].as_array_mut().unwrap()[5] =
+        serde_json::json!({"unrelated_alpha": 1, "unrelated_beta": 2, "unrelated_gamma": 3});
+    let mixed_raw = serde_json::to_string(&mixed_multi).unwrap();
+    let state_mix = TempDir::new().unwrap();
+    let out_mix = cargo_bin_cmd!("footnote")
+        .env("FOOTNOTE_STATE_DIR", state_mix.path())
+        .args(["run", "--stdin"])
+        .write_stdin(mixed_raw.clone())
+        .output()
+        .unwrap();
+    assert!(out_mix.status.success());
+    let mix_text = String::from_utf8_lossy(&out_mix.stdout);
+    assert!(!mix_text.contains("json envelope"), "{mix_text}");
+
+    // Fail closed on secrets inside a multi-array envelope.
+    let secret_raw = raw.replace(
+        "evt steady background step 1 completed ok",
+        "ghp_1234567890abcdef1234567890abcdef",
+    );
+    let state_sec = TempDir::new().unwrap();
+    let out_sec = cargo_bin_cmd!("footnote")
+        .env("FOOTNOTE_STATE_DIR", state_sec.path())
+        .args(["run", "--stdin"])
+        .write_stdin(secret_raw)
+        .output()
+        .unwrap();
+    assert!(out_sec.status.success());
+    assert!(!String::from_utf8_lossy(&out_sec.stdout).contains("json envelope"));
+    assert!(!state_sec.path().join("outputs").exists());
+
+    // Shallow children tree renders nested entry count and depth-2 child counts.
+    let tree_children: Vec<Value> = (0..24)
+        .map(|i| {
+            if i == 0 {
+                serde_json::json!({
+                    "name": "src",
+                    "path": "repo/src",
+                    "type": "directory",
+                    "children": [
+                        {"name": "core", "path": "repo/src/core", "type": "directory", "children": [
+                            {"name": "lib.rs", "path": "repo/src/core/lib.rs", "type": "file"},
+                            {"name": "run.rs", "path": "repo/src/core/run.rs", "type": "file"}
+                        ]},
+                        {"name": "main.rs", "path": "repo/src/main.rs", "type": "file"}
+                    ]
+                })
+            } else {
+                serde_json::json!({
+                    "name": format!("mod_{i}"),
+                    "path": format!("repo/mod_{i}"),
+                    "type": "file"
+                })
+            }
+        })
+        .collect();
+    let tree = serde_json::json!({
+        "root": "repo",
+        "children": tree_children
+    });
+    let tree_raw = serde_json::to_string(&tree).unwrap();
+    let state_tree = TempDir::new().unwrap();
+    let out_tree = cargo_bin_cmd!("footnote")
+        .env("FOOTNOTE_STATE_DIR", state_tree.path())
+        .args(["run", "--stdin"])
+        .write_stdin(tree_raw.clone())
+        .output()
+        .unwrap();
+    assert!(out_tree.status.success());
+    let tree_text = String::from_utf8_lossy(&out_tree.stdout);
+    assert!(tree_text.len() * 2 < tree_raw.len(), "{tree_text}");
+    assert!(tree_text.contains("tree: 4 nested entries"), "{tree_text}");
+    assert!(
+        tree_text.contains("children=[core/ (2),main.rs]"),
+        "{tree_text}"
+    );
+}
+
+#[test]
+fn json_primitive_arrays_and_mixed_3_array_envelope_compact_safely() {
+    // 1. Top-level string array (100 strings with injected middle error lines).
+    let strings: Vec<String> = (0..100)
+        .map(|i| {
+            if i == 40 || i == 80 {
+                format!("GET /api/endpoint_{i} 500 error: internal server error")
+            } else {
+                format!("GET /api/endpoint_{i} 200 OK")
+            }
+        })
+        .collect();
+    let s_raw = serde_json::to_string(&strings).unwrap();
+    let st_s = TempDir::new().unwrap();
+    let out_s = cargo_bin_cmd!("footnote")
+        .env("FOOTNOTE_STATE_DIR", st_s.path())
+        .args(["run", "--stdin"])
+        .write_stdin(s_raw.clone())
+        .output()
+        .unwrap();
+    assert!(out_s.status.success());
+    let s_txt = String::from_utf8_lossy(&out_s.stdout);
+    assert!(
+        s_txt.len() * 2 < s_raw.len(),
+        "expected >50% reduction: {s_txt}"
+    );
+    assert!(s_txt.contains("json array: 100 strings"), "{s_txt}");
+    assert!(s_txt.contains("/api/endpoint_40 500 error"), "{s_txt}");
+    assert!(s_txt.contains("/api/endpoint_80 500 error"), "{s_txt}");
+
+    // 2. Top-level number array (200 finite numbers with extreme spikes).
+    let mut nums: Vec<f64> = (0..200).map(|i| 40.12345 + (i % 7) as f64).collect();
+    nums[50] = 999.9;
+    nums[150] = -500.0;
+    let n_raw = serde_json::to_string(&nums).unwrap();
+    let st_n = TempDir::new().unwrap();
+    let out_n = cargo_bin_cmd!("footnote")
+        .env("FOOTNOTE_STATE_DIR", st_n.path())
+        .args(["run", "--stdin"])
+        .write_stdin(n_raw.clone())
+        .output()
+        .unwrap();
+    assert!(out_n.status.success());
+    let n_txt = String::from_utf8_lossy(&out_n.stdout);
+    assert!(
+        n_txt.len() * 2 < n_raw.len(),
+        "expected >50% reduction: {n_txt}"
+    );
+    assert!(n_txt.contains("json array: 200 numbers"), "{n_txt}");
+    assert!(n_txt.contains("summary: min=-500"), "{n_txt}");
+    assert!(n_txt.contains("999.9"), "{n_txt}");
+    assert!(n_txt.contains("-500"), "{n_txt}");
+
+    // 3. Multi-type 3-array envelope (objects + strings + numbers + small metadata).
+    let obj_rows: Vec<Value> = (0..25)
+        .map(|i| {
+            serde_json::json!({
+                "id": i,
+                "score": 0.9,
+                "path": format!("src/mod_{i}.rs"),
+                "status": if i == 12 { "error" } else { "ok" }
+            })
+        })
+        .collect();
+    let multi_mixed_types = serde_json::json!({
+        "metadata": {"total": 325, "query": "benchmark test"},
+        "search_results": obj_rows,
+        "log_entries": strings,
+        "metrics": nums,
+    });
+    let m_raw = serde_json::to_string(&multi_mixed_types).unwrap();
+    let st_m = TempDir::new().unwrap();
+    let out_m = cargo_bin_cmd!("footnote")
+        .env("FOOTNOTE_STATE_DIR", st_m.path())
+        .args(["run", "--stdin"])
+        .write_stdin(m_raw.clone())
+        .output()
+        .unwrap();
+    assert!(out_m.status.success());
+    let m_txt = String::from_utf8_lossy(&out_m.stdout);
+    assert!(
+        m_txt.len() * 2 < m_raw.len(),
+        "expected >50% reduction: {m_txt}"
+    );
+    assert!(
+        m_txt.contains(
+            "json envelope (log_entries, metrics, search_results): 325 items across 3 arrays"
+        ),
+        "{m_txt}"
+    );
+    assert!(m_txt.contains("/api/endpoint_40 500 error"), "{m_txt}");
+    assert!(m_txt.contains("999.9"), "{m_txt}");
+
+    // 4. Heterogeneous single mixed array (objects + strings + numbers) must fail closed.
+    let mut hetero: Vec<Value> = (0..20)
+        .map(|i| serde_json::json!({"id": i, "status": "ok"}))
+        .collect();
+    hetero.extend((0..20).map(|i| Value::String(format!("log line {i} ok"))));
+    hetero.extend((0..20).map(|i| serde_json::json!(10.0 + i as f64)));
+    let h_raw = serde_json::to_string(&hetero).unwrap();
+    let st_h = TempDir::new().unwrap();
+    let out_h = cargo_bin_cmd!("footnote")
+        .env("FOOTNOTE_STATE_DIR", st_h.path())
+        .args(["run", "--stdin"])
+        .write_stdin(h_raw.clone())
+        .output()
+        .unwrap();
+    assert!(out_h.status.success());
+    let h_txt = String::from_utf8_lossy(&out_h.stdout);
+    assert!(!h_txt.contains("json array:"), "{h_txt}");
+    assert_eq!(h_txt.trim(), h_raw.trim());
+}
+
+#[test]
 fn repeat_run_delta_collapses_identical_failures_and_resets_on_change_or_pass() {
     let state = TempDir::new().unwrap();
     let proj = TempDir::new().unwrap();

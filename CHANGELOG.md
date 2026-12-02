@@ -5,6 +5,12 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## [Unreleased]
+
+### Changed
+
+- Enhanced `footnote run` JSON compaction with anomaly-aware row retention, homogeneous string/number array support, sparse non-blob scalar field preservation on flagged rows, 1-to-4 array envelope unwrapping, bounded depth-2 `children` tree previews, 1 KB array threshold, and zero-allocation anomaly scanning (#404).
+
 ## 0.15.0 - 2026-12-02
 
 **v0.15.0** · 155 MRs since v0.14.0
