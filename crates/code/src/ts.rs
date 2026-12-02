@@ -11,7 +11,7 @@ use streaming_iterator::StreamingIterator;
 use tree_sitter::{Language, Node, Parser, Query, QueryCursor, Tree};
 
 mod c;
-mod cobol;
+pub(crate) mod cobol;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Lang {
@@ -8095,6 +8095,51 @@ int run(struct ops *o, char *b) {
                 ("app/a.cbl".into(), "SQLCA".into()),
                 ("app/self.cbl".into(), "SELF".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn cobol_exec_cics_links_literal_programs_and_keeps_missing_unresolved() {
+        let caller = "       IDENTIFICATION DIVISION.
+       PROGRAM-ID. CALLER.
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           EXEC CICS LINK PROGRAM('CALLEE') COMMAREA(WS-A) END-EXEC.
+           EXEC CICS XCTL PROGRAM ('FREEPROG') END-EXEC.
+           EXEC CICS START TRANSID('T1') PROGRAM('CALLEE') END-EXEC.
+           EXEC CICS LINK PROGRAM('MISSING') END-EXEC.
+           EXEC CICS SEND MAP('M1') END-EXEC.
+           GOBACK.
+";
+        let callee = "       IDENTIFICATION DIVISION.
+       PROGRAM-ID. CALLEE.
+       PROCEDURE DIVISION.
+           GOBACK.
+";
+        let free = ">>SOURCE FORMAT IS FREE
+identification division.
+program-id. freeprog.
+procedure division.
+    goback.
+";
+        let refs = [
+            ("app/caller.cbl", caller),
+            ("app/callee.cbl", callee),
+            ("app/free.cob", free),
+        ];
+        let (_, rules) = c_project(&refs);
+        assert_eq!(
+            rules,
+            [
+                "app/caller.cbl\t5\tCALLEE\tapp/callee.cbl\tcics_program",
+                "app/caller.cbl\t6\tFREEPROG\tapp/free.cob\tcics_program",
+                "app/caller.cbl\t7\tCALLEE\tapp/callee.cbl\tcics_program",
+            ],
+            "{rules:?}"
+        );
+        assert_eq!(
+            unresolved_of(&refs),
+            [("app/caller.cbl".to_string(), "MISSING".to_string())]
         );
     }
 }
