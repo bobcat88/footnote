@@ -5,35 +5,59 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
-## Unreleased
+## 0.15.0 - 2026-12-02
 
-### Added
+**v0.15.0** · 155 MRs since v0.14.0
 
-- Extended `scripts/ram_bench.py` with Linux `/proc/<pid>/{smaps_rollup,status}` RAM measurement, POSIX `kill_auto` cleanup, binary provenance (`platform`, `engine_bytes`, `engine_sha256`), `--assert-not-sha256` A/B rebuild guard, and unit tests in `scripts/test_ram_bench.py` (#400).
-- `footnote status` now lists every running Footnote process with its role (tray, launcher, daemon, agent MCP server, indexer, hook) and its memory use, so Task Manager's several `footnote.exe` entries can be told apart. The published launcher RAM figure now gives the engine total next to it: about 280 MB once the embedding models are loaded, held once by the shared daemon (#376).
-- Footnote Code now indexes COBOL: programs, sections and paragraphs, with `PERFORM` (including `THRU`), `GO TO` and `CALL 'literal'` edges, in fixed and free format. A line scanner reads it, so the binary grows by about 40 KB. On the graded projects, call-edge precision is 0.98 or more and recall 0.91 or more (#289).
-- Footnote Code now links COBOL `COPY name` and `EXEC SQL INCLUDE name` to the copybook file, so a copybook's callers are the programs that include it and `footnote code-unresolved` lists the names with no file in the project. On `CardDemo` and `CICS GenApp` every file pair the GnuCOBOL preprocessor finds is linked, with no extra one (#290).
-- Footnote Code now extracts `EXEC CICS` (`LINK`, `XCTL` and `START` with literal `PROGRAM(...)` targets as `cics_program` edges, plus `FILE`, `DATASET`, `MAP`, `QUEUE` and `TRANSID` with their verb into `code-io`) and `EXEC SQL` tables into `code-io`. On `CardDemo` and `CICS GenApp`, all `2/2` and `38/38` in-repo literal `EXEC CICS` program edges resolve with `1.000` precision and `1.000` recall, all `7` GenApp DB2 tables and `2` CICS files map with zero false positives, and #289/#290 call and copybook edges are unchanged (#291).
-- Footnote Code now resolves dynamic COBOL `CALL var` and `EXEC CICS LINK|XCTL|START PROGRAM(var)` targets from intra-program Data Division `VALUE 'LIT'` declarations and `MOVE` assignment chains, tagging resolved edges as `origin = 'propagated_literal'` (`rules`: `propagated_literal`) and unpropagated or subscripted targets as `dynamic:<VAR>` in `unresolved` without guessing. On `CICS GenApp` all `13/13` dynamic call sites resolve (`1.000` precision/recall, `0` unresolved), and on `CardDemo` `28/32` dynamic sites (`21/24` in `app/cbl`, `71` edges total) resolve with `0` invalid targets while keeping the `3` subscripted menu lookups and `1` copybook constant unresolved (#292).
-- Handoffs and session notes now expire on their own. `memory.handoff_ttl_hours` (48 by default, counted from the save time) and `memory.session_ttl_days` (14) are set once and used by the save path, `memory-clean` and the session-start pack. A memory health check retires what is past its lifetime when the daemon starts and once a day; `footnote memory health [--dry-run] [--handoff-ttl <hours>]` runs it now, and the Launcher's Memory screen shows the last check, a **Run now** button and both lifetimes (#312).
+- **COBOL & C code graphs, plus sharper JS/Python/Rust indexing.** Indexes COBOL (`PERFORM`, `GO TO`, `CALL`, `COPY`, `EXEC CICS`/`SQL`, dynamic literal calls) and C (`COD-18`), lifts TS/Python/Rust parser recall by +0.36 (`COD-24`), and warns on high-stakes diffs with auto-fresh `code-sync`.
+- **Multilingual memory gating & model-calibrated cosine floors.** Extends non-English query gating to non-Latin scripts and DE/ES/PT (`+0.1759` `nDCG@10`), keeps FR->EN gains (`0.6627`), and adds `"cos_floor": "auto"` so `jina-v5-nano` uses calibrated thresholds (`0.48`/`0.52`) instead of `0.65`.
+- **Smarter memory lifecycle & slice reminders.** Automatically expires stale handoffs (`48h`) and session notes (`14d`), adds `footnote memory health`, surfaces recurring-fix guardrails, and reminds agents once per session past 400 uncommitted diff lines.
+- **Lower daemon RAM & faster multi-corpus searches.** Agents auto-start and share one daemon (3 sessions cut from ~838 MB to ~326 MB), glibc Linux releases unloaded arenas (`-72.7%` RSS), `footnote status` lists per-role process RAM, and warm search/crawling run faster.
+- **Shadow model routing & outcome capture.** Adds provider/ladder routing, `footnote_route` advisory decisions in `routing.jsonl`, and billed-cost outcome logging (`tests_green`/`build_green` signals) without forcing model overrides.
+- **GitLab home, release-gated user wiki & Windows hardening.** Moves project links and updates to GitLab (`v0.14` upgrades bridge smoothly from GitHub), ships a 10-page user wiki, hardens audit HMACs and Windows/file safety, and splits hook modules with React component tests.
+
+### Plus 78 bug fixes, 41 performance improvements, and workspace lint/component test gates.
+
+<details>
+<summary>Full changelog</summary>
+
+### New
+
+- **Multilingual non-Latin & DE/ES/PT query gate** (#401): extended `is_non_english_query` in `crates/search/src/semantic.rs` to CJK/Kana, Hangul, Cyrillic, Arabic, Hebrew, Armenian, Indic, Thai/Lao, Myanmar/Georgian, Ethiopic, and Khmer plus vetted DE/ES/PT stopwords (`nDCG@10` `0.5221 -> 0.6979`, `+0.1759`, `0.0000` English delta on `SciFact` EN, `LongMemEval-S`, and `memory-hook-prompts`).
+- **Model-aware cosine floor calibration** (#402): added `"cos_floor": "auto"` (`calibrated_cos_floor`) and `calibrated_skill_gate` (`src/models.rs`, `src/hook/`, `src/skills.rs`) so opt-in `jina-v5-nano` calibrates at `0.48` memory (`0.9250` `gated_any@5`, `80.0%` abstention) and `0.52` skill routing (`94.4%` right / `0.0%` plain false triggers on `LEAN-18`) while keeping `bekko-a8m + gte-small` bit-identical (`0.65`).
+- **Session diff-slice closing cue** (#330): added configurable `memory.diff_slice_lines` (default `400`, ignoring lockfiles and generated files, `0` disables) emitting one non-blocking check/commit reminder per session inside the hook byte budget.
+- **Task-aware model routing shadow tool & outcome capture** (#262–#267): added `footnote-fellowship`, `routing.json` provider ladders, `footnote_route` MCP tool logging `routing.jsonl` decisions, and `footnote_route_outcome` recording billed cost and trust-ordered `"resolved"` signals (`tests_green` / `build_green` > `no_reprompt` / `no_escalation`, `low_confidence` without test/build signals).
+- **COBOL & C indexing in Footnote Code** (#289, #290, #291, #292, #297): added C call-edge indexing (`COD-18`: `lua` `0.97/0.98`, `zlib` `0.89/0.89`, `curl` `0.97/0.84`) and full COBOL coverage (`PERFORM`/`GO TO`/`CALL`, `COPY`/`EXEC SQL INCLUDE`, `EXEC CICS`/`EXEC SQL` I/O, and intra-program dynamic literal propagation).
+- **Pre-edit impact radius, high-stakes diff warnings & incremental freshness** (#408–#419): added TS/Python/Rust parser upgrades (`0.872/0.405/0.551 -> 0.925/0.764/0.836` mean P/R/F1, `COD-24`), automatic `code-sync`, and high-stakes edit flags in `code-impact --diff`.
+- **Automatic handoff/session expiry & `footnote memory health`** (#312): retires stale handoffs (`48h`, `memory.handoff_ttl_hours`) and session notes (`14d`, `memory.session_ttl_days`), checks health daily and on daemon start, and adds Launcher **Memory** controls.
+- **Recurring-fix guardrails & outcome tracking** (#326, #332): surfaces fix memories as recurring guardrails across hooks and adds `footnote memory-recurrences`.
+- **Process-level RAM breakdown in `footnote status`** (#376): lists every running Footnote process by role (tray, launcher, daemon, MCP, indexer, hook) and memory usage.
+- **User wiki & release verification** (#343, #354): added the 10-page `docs/wiki/` suite, `scripts/publish_wiki.sh`, tokenless `wiki:verify`, and `launcher.update_check` opt-out (`#346`).
+- **Workspace lint, Launcher JS & React component gates** (#319, #325, #400): enforced strict Rust Clippy lints across all feature sets, added `scripts/lint_launcher.mjs`, added Vitest + Testing Library tests in `apps/launcher/src/Skills.test.jsx`, and extended `scripts/ram_bench.py` with Linux `/proc` metrics and binary provenance.
 
 ### Changed
 
-- Synced `BENCHMARKS.md`, `HOW-TO.md`, and `docs/HOOK-MCP-BUDGET.md` with completed `L1`/`L2` BEIR & mixed re-checks (`24/26` `L2` wins across `5/5` corpora; closing #69), `MEM-32`/`#398` (`MEM-35`) multilingual weighting results, `COD-24` parser/freshness re-grade, Linux/WSL2 `#397` parity and idle-unload metrics, model-specific `cos_floor` guidance (`0.62–0.65` for `bekko-a8m + gte-small`, `~0.50` for opt-in `jina-v5-nano`), and rejected dead ends (`INF-27`/`INF-32` PGO, `MEM-33`, `MEM-34`; #399).
-- Gated out English-only encoders (`gte-small`) on non-English/French queries in dense hybrid blending while keeping exact `0.50/0.50` weighting on English queries and preserving the unweighted cross-model `dense_cosine` mean for `cos_floor` calibration (`fr_cross_lingual_en_mem` `nDCG@10` `0.5026 -> 0.6627`, overall `fr_en_memory_eval_v1` `0.8493 -> 0.8874`, `0.0000` English delta; `MEM-35`, #398).
-- Documented the calibrated opt-in `cos_floor` range (`0.62–0.65` in `memory.json`, `0 ms` / `0 B` RAM, default `null`) for stricter prompt-recall abstention in `HOW-TO.md` and `docs/HOOK-MCP-BUDGET.md` (#394).
-- Added a labeled `2×2`/`2×3` contact-sheet option for secondary UI states in `skills/review-ui-quality` while keeping full `1920×1080` captures for pass-1 primary screens, final passes, and defect close-ups (#393).
-- The `write-plainly` skill and its `prose-lint` checker now flag high em-dash density, repeated rule-of-three lists, shallow `-ing` participial tails, vague attributions, knowledge-limit disclaimers, decorative emojis in headings or bullets, and additional AI stock phrases.
+- **Query-language-aware dense hybrid weighting** (#398, `MEM-35`): gated out English-only `gte-small` on non-English queries (`fr_cross_lingual_en_mem` `nDCG@10` `0.5026 -> 0.6627`, overall `0.8493 -> 0.8874`, `0.0000` English delta) while preserving unweighted cross-model `dense_cosine` means.
+- **Hook architecture split & calibrated shadow backlog tiers** (#272, #385): split 13,750-line `src/hook.rs` into 14 focused modules (`src/hook/`, max 1,790 lines) and calibrated shadow difficulty tiers in `scripts/backlog_rank.py`.
+- **Documentation & benchmarks sync** (#393, #394, #399, #373, #374): synced `BENCHMARKS.md`, `HOW-TO.md`, and `docs/HOOK-MCP-BUDGET.md` (`L1`/`L2` 24/26 wins, `CODE-MODE` `ADR 0015` rejection of scripted chains, `write-plainly` / `prose-lint` rules, `review-ui-quality` contact sheets).
+
+### Performance
+
+- **Shared daemon auto-start across MCP sessions** (#391): MCP front-ends now start and share one resident daemon instead of loading private ~265 MB model copies (~326 MB vs ~838 MB for three sessions) and prevent duplicate daemon socket hijacks on Linux.
+- **Linux glibc idle arena trimming** (#397): calls `malloc_trim(0)` on idle model unload (`WSL2 Debian` unloaded daemon `VmRSS` `245.8 MB -> 67.2 MB`, `Private_Dirty` `232.06 MB -> 53.89 MB`, `-72.66%`).
+- **Faster search, warm find, crawling, MCP & process checks** (#321, #392, #395, #396): added single-flight query encoding, warm multi-corpus `footnote find` model-identity caching, persistent crawl workers with URL bitflags, single-write MCP serialization, native Unix `libc::kill(pid, 0)` job checks, and in-process window reads.
 
 ### Fixed
 
-- On glibc Linux, dropping loaded embedding models after idle timeout now calls `malloc_trim(0)` to release freed ONNX/heap arenas back to the OS (`WSL2 Debian` `state_b` 3-round median unloaded daemon `VmRSS`: `245.8 MB` -> `67.2 MB`, `RssAnon`: `213.7 MB` -> `35.7 MB`, `Private_Dirty`: `232.06 MB` -> `53.89 MB`, `-178.6 MB` / `-72.66%`; #397).
-- `footnote memory-recall` and `footnote memory-pack` now find the agent memory database without `--db`, as the MCP tools and `footnote find` do, so a script can chain them without knowing the path. An explicit `--db` still wins (#370).
-- An agent's MCP server that starts while no shared daemon runs now starts one and uses it, instead of loading its own copy of the embedding models (about 265 MB private) that stayed in memory until the session ended. It also starts the daemon again when it goes away mid-session, for instance after an update, and only falls back to serving in-process when `memory.resident` is off, no models are set, or the daemon does not come up within 5 seconds. Three sessions started with no daemon now cost about 326 MB in total instead of about 838 MB. A second daemon for the same corpus now exits at once instead of taking the first one's socket on Linux (#391).
+- **CLI default DB & project indexing** (#370, #396): `footnote memory-recall` and `footnote memory-pack` resolve the default memory DB without `--db`, and the Launcher indexes missing Library/Code graphs on demand (`#425`/`#426`).
+- **GitLab migration & update bridge** (#304, #305): pointed updater/links at `gitlab.com/johanproust/footnote` while publishing the Windows installer on the GitHub mirror so `v0.14.0` installs upgrade smoothly to `v0.15.0` and future updates check GitLab.
+- **Security, filesystem & platform hardening**: added v2 full-entry HMAC audit chains, Windows System32/absolute-path tool resolution, junction/symlink rejection across settings and refactors, crawler special-IP SSRF blocking, bounded GGUF headers / sparse Office sheets / zstd session reads, pinned model SHA-256 verification, and 70+ targeted bug fixes across hooks, search, indexer, and launcher.
 
 ### Removed
 
 - Removed a retired agent host from the supported hosts list.
+
+</details>
 
 ## 0.14.0 - 2026-11-27
 
