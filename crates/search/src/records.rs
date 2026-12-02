@@ -231,6 +231,10 @@ pub struct Filters {
     /// Only these chunk ids may be ranked (None: every chunk); a pre-filter, applied before ranking, not after.
     pub only: Option<std::collections::HashSet<i64>>,
 }
+fn has_records(c: &Connection) -> Result<bool> {
+    let mut s = c.prepare_cached("SELECT EXISTS(SELECT 1 FROM records LIMIT 1)")?;
+    Ok(s.query_row([], |r| r.get::<_, bool>(0))?)
+}
 pub fn eligible(c: &Connection, f: &Filters) -> Result<std::collections::HashSet<i64>> {
     let version = f
         .tested_version
@@ -240,6 +244,9 @@ pub fn eligible(c: &Connection, f: &Filters) -> Result<std::collections::HashSet
                 .context("tested-version requires component=exact-version")
         })
         .transpose()?;
+    if !has_records(c)? {
+        return Ok(std::collections::HashSet::new());
+    }
     let mut s=c.prepare_cached("SELECT r.id FROM records r WHERE (?1 IS NULL OR json_extract(r.payload,'$.technology')=?1) AND (?2 IS NULL OR json_extract(r.payload,'$.project')=?2) AND (?3 IS NULL OR r.status=?3) AND (?4 IS NULL OR EXISTS(SELECT 1 FROM json_each(r.payload,'$.tested_versions') WHERE key=?4 AND value=?5))")?;
     Ok(s.query_map(
         params![
@@ -271,6 +278,9 @@ pub fn lexical_hits(
                 .context("tested-version requires component=exact-version")
         })
         .transpose()?;
+    if !has_records(c)? {
+        return Ok(vec![]);
+    }
     let mut s=c.prepare_cached("SELECT r.id,-bm25(records_fts) FROM records r JOIN records_fts f ON f.rowid=r.id WHERE records_fts MATCH ?1 AND (?2 IS NULL OR json_extract(r.payload,'$.technology')=?2) AND (?3 IS NULL OR json_extract(r.payload,'$.project')=?3) AND (?4 IS NULL OR r.status=?4) AND (?5 IS NULL OR EXISTS(SELECT 1 FROM json_each(r.payload,'$.tested_versions') WHERE key=?5 AND value=?6)) ORDER BY bm25(records_fts),r.id LIMIT ?7")?;
     Ok(s.query_map(
         params![
@@ -298,6 +308,9 @@ pub fn search(c: &Connection, query: &str, limit: usize, f: &Filters) -> Result<
                 .context("tested-version requires component=exact-version")
         })
         .transpose()?;
+    if !has_records(c)? {
+        return Ok(vec![]);
+    }
     let mut s=c.prepare_cached("SELECT r.id FROM records r JOIN records_fts f ON f.rowid=r.id WHERE records_fts MATCH ?1 AND (?2 IS NULL OR json_extract(r.payload,'$.technology')=?2) AND (?3 IS NULL OR json_extract(r.payload,'$.project')=?3) AND (?4 IS NULL OR r.status=?4) AND (?5 IS NULL OR EXISTS(SELECT 1 FROM json_each(r.payload,'$.tested_versions') WHERE key=?5 AND value=?6)) ORDER BY bm25(records_fts),r.id LIMIT ?7")?;
     let ids: Vec<i64> = s
         .query_map(

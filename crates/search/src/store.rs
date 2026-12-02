@@ -27,6 +27,12 @@ pub const MEMORY_SCOPE: &str = memory_scope_sql!();
 pub const PUBLIC_MEMORY: &str = concat!(memory_scope_sql!(), "<>'personal'");
 
 pub fn personal_chunk_ids(c: &Connection) -> Result<HashSet<i64>> {
+    let has_memories: bool = c
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM memories LIMIT 1)")?
+        .query_row([], |r| r.get(0))?;
+    if !has_memories {
+        return Ok(HashSet::new());
+    }
     let mut stmt = c.prepare_cached(concat!(
         "SELECT ch.id FROM memories m JOIN chunks ch ON ch.source_id=m.source_id WHERE NOT (",
         memory_scope_sql!(),
@@ -286,15 +292,16 @@ fn finish_open(mut c: Connection, write: bool) -> Result<Connection> {
         }
         let _ = c.pragma_update(None, "synchronous", "NORMAL");
     }
-    c.pragma_update(None, "temp_store", "MEMORY")?;
-    c.pragma_update(None, "cache_size", -16_384_i64)?;
     if encrypted {
         // Keep mmap disabled on encrypted SQLCipher connections (#227).
-        c.pragma_update(None, "mmap_size", 0_i64)?;
+        c.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16384; PRAGMA mmap_size=0;")?;
     } else {
+        c.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16384;")?;
         let _ = c.pragma_update(None, "mmap_size", 67_108_864_i64);
     }
-    c.pragma_update(None, "foreign_keys", true)?;
+    if writable {
+        c.pragma_update(None, "foreign_keys", true)?;
+    }
     let version: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version > SCHEMA {
         bail!("unsupported future schema");
@@ -686,15 +693,17 @@ pub fn search(
         "search.keywords",
         crate::lexical::filtered_hits(c, q, (limit * 30).max(100), only)
     )? {
-        let mut s = c.prepare(&format!(
-            "{HIT} WHERE c.id=?1 AND {public} AND s.status='indexed' AND c.id=(SELECT min(c2.id) FROM chunks c2 JOIN sources s2 ON s2.id=c2.source_id WHERE s2.sha256=s.sha256 AND s2.status='indexed' AND c2.heading=c.heading AND c2.page IS c.page AND c2.line=c.line AND c2.text=c.text)"
-        ))?;
-        for (id, _) in ids {
-            if results.len() >= text_limit {
-                break;
+        if !ids.is_empty() {
+            let mut s = c.prepare(&format!(
+                "{HIT} WHERE c.id=?1 AND {public} AND s.status='indexed' AND c.id=(SELECT min(c2.id) FROM chunks c2 JOIN sources s2 ON s2.id=c2.source_id WHERE s2.sha256=s.sha256 AND s2.status='indexed' AND c2.heading=c.heading AND c2.page IS c.page AND c2.line=c.line AND c2.text=c.text)"
+            ))?;
+            for (id, _) in ids {
+                if results.len() >= text_limit {
+                    break;
+                }
+                s.query_row([id], |row| accept(row, &mut results))
+                    .optional()?;
             }
-            s.query_row([id], |row| accept(row, &mut results))
-                .optional()?;
         }
         return Ok(
             json!({"mode":"lexical_bm25","results":lean(results),"records":records,"trust":TRUST}),

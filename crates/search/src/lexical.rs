@@ -86,7 +86,6 @@ struct Open {
     dir: PathBuf,
     built_seq: i64,
     cipher_salt: Option<String>,
-    index: Index,
     reader: IndexReader,
     body: Field,
     url: Field,
@@ -377,33 +376,43 @@ impl TokenStream for SubwordStream<'_> {
     }
 }
 fn analyzer() -> TextAnalyzer {
-    TextAnalyzer::builder(SubwordTokenizer::default())
-        .filter(RemoveLongFilter::limit(40))
-        .filter(LowerCaser)
-        .filter(AsciiFoldingFilter)
-        .filter(Stemmer::new(Language::English))
-        .build()
+    static ANALYZER_CACHE: OnceLock<TextAnalyzer> = OnceLock::new();
+    ANALYZER_CACHE
+        .get_or_init(|| {
+            TextAnalyzer::builder(SubwordTokenizer::default())
+                .filter(RemoveLongFilter::limit(40))
+                .filter(LowerCaser)
+                .filter(AsciiFoldingFilter)
+                .filter(Stemmer::new(Language::English))
+                .build()
+        })
+        .clone()
 }
 fn schema() -> (Schema, Field, Field, Field) {
-    let mut b = Schema::builder();
-    let id = b.add_u64_field("id", FAST);
-    let body = b.add_text_field(
-        "body",
-        TextOptions::default().set_indexing_options(
-            TextFieldIndexing::default()
-                .set_tokenizer(ANALYZER)
-                .set_index_option(IndexRecordOption::WithFreqs),
-        ),
-    );
-    let url = b.add_text_field(
-        "url",
-        TextOptions::default().set_indexing_options(
-            TextFieldIndexing::default()
-                .set_tokenizer(ANALYZER)
-                .set_index_option(IndexRecordOption::Basic),
-        ),
-    );
-    (b.build(), id, body, url)
+    static SCHEMA_CACHE: OnceLock<(Schema, Field, Field, Field)> = OnceLock::new();
+    SCHEMA_CACHE
+        .get_or_init(|| {
+            let mut b = Schema::builder();
+            let id = b.add_u64_field("id", FAST);
+            let body = b.add_text_field(
+                "body",
+                TextOptions::default().set_indexing_options(
+                    TextFieldIndexing::default()
+                        .set_tokenizer(ANALYZER)
+                        .set_index_option(IndexRecordOption::WithFreqs),
+                ),
+            );
+            let url = b.add_text_field(
+                "url",
+                TextOptions::default().set_indexing_options(
+                    TextFieldIndexing::default()
+                        .set_tokenizer(ANALYZER)
+                        .set_index_option(IndexRecordOption::Basic),
+                ),
+            );
+            (b.build(), id, body, url)
+        })
+        .clone()
 }
 /// Folder of the derived index: `<database file>.tantivy`. None for in-memory databases.
 fn dir_of(c: &Connection) -> Option<PathBuf> {
@@ -694,10 +703,18 @@ pub fn sweep_orphans(dir: &Path, min_age: std::time::Duration, dry_run: bool) ->
     (count, bytes)
 }
 
+fn leaf_no_link(p: &Path) -> Result<()> {
+    anyhow::ensure!(
+        !footnote_core::is_link(p),
+        "symlinks/reparse points are not allowed"
+    );
+    Ok(())
+}
+
 fn acquire_dir_lock(dir: &Path, seq: i64, id: Option<i64>) -> Result<DirLock> {
     let in_proc = acquire_in_proc_lock(dir)?;
     let lock_path = lock_path_of(dir);
-    footnote_core::no_links(&lock_path)?;
+    leaf_no_link(&lock_path)?;
     let file = match fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -1173,27 +1190,45 @@ fn build_fresh_in_staging(
 /// Open the derived index, creating it or appending the chunks it has not seen yet.
 /// Caller holds `DirLock` when `cipher_salt.is_none()`.
 fn open_locked(c: &Connection, dir: PathBuf, cipher_salt: Option<String>) -> Result<Option<Open>> {
-    OPENED.with(|n| n.set(n.get() + 1));
     let seq = sequence(c)?;
+    open_with_state(c, dir, cipher_salt, seq, None)
+}
+
+fn open_with_state(
+    c: &Connection,
+    dir: PathBuf,
+    cipher_salt: Option<String>,
+    seq: i64,
+    prechecked: Option<(Option<i64>, MetaState, bool)>,
+) -> Result<Option<Open>> {
+    OPENED.with(|n| n.set(n.get() + 1));
     let (schema, id, body, url) = schema();
     if cipher_salt.is_some() {
         let index = Index::create_in_ram(schema);
         index.tokenizers().register(ANALYZER, analyzer());
         index_chunks_and_commit(c, &index, id, body, url, 0, seq)?;
-        let reader = index.reader()?;
+        let reader = index
+            .reader_builder()
+            .reload_policy(tantivy::ReloadPolicy::Manual)
+            .try_into()?;
         return Ok(Some(Open {
             dir,
             built_seq: seq,
             cipher_salt,
-            index,
             reader,
             body,
             url,
         }));
     }
 
-    let db_id = db_identity(c)?;
-    let state = read_built(&dir, db_id)?;
+    let (db_id, state, locked) = match prechecked {
+        Some(p) => p,
+        None => {
+            let db_id = db_identity(c)?;
+            let state = read_built(&dir, db_id)?;
+            (db_id, state, true)
+        }
+    };
     let built = match state {
         MetaState::Absent => None,
         MetaState::Ready(meta_seq) => Some(meta_seq),
@@ -1230,34 +1265,38 @@ fn open_locked(c: &Connection, dir: PathBuf, cipher_salt: Option<String>) -> Res
                     dir.display()
                 )
             })?;
-            index.tokenizers().register(ANALYZER, analyzer());
-            let metas = index.load_metas().with_context(|| {
-                format!(
-                    "corrupt derived lexical index at {} (remove {} and re-index)",
-                    dir.display(),
-                    dir.display()
-                )
-            })?;
-            // Commit payload advances atomically with Tantivy's `meta.json`; prefer it over a lagging `footnote.json`
-            // after a crash between `commit()` and `write_built()` so chunks are never appended twice (#189).
-            let committed_seq = match payload_seq(&metas, &dir)? {
-                Some(p) => meta_seq.max(p),
-                None => meta_seq,
-            };
-            if seq > committed_seq {
-                // The database grew since the caller checked (#286): a search that must not write leaves it for the next build.
-                if is_ready_only() {
-                    return Ok(None);
-                }
-                evict_cached(&dir, &cipher_salt);
-                index_chunks_and_commit(c, &index, id, body, url, committed_seq, seq)?;
-                write_built(&dir, seq, db_id)?;
-                (index, seq)
+            if !locked && meta_seq >= seq {
+                (index, meta_seq)
             } else {
-                if committed_seq > meta_seq && !is_ready_only() {
-                    write_built(&dir, committed_seq, db_id)?;
+                index.tokenizers().register(ANALYZER, analyzer());
+                let metas = index.load_metas().with_context(|| {
+                    format!(
+                        "corrupt derived lexical index at {} (remove {} and re-index)",
+                        dir.display(),
+                        dir.display()
+                    )
+                })?;
+                // Commit payload advances atomically with Tantivy's `meta.json`; prefer it over a lagging `footnote.json`
+                // after a crash between `commit()` and `write_built()` so chunks are never appended twice (#189).
+                let committed_seq = match payload_seq(&metas, &dir)? {
+                    Some(p) => meta_seq.max(p),
+                    None => meta_seq,
+                };
+                if seq > committed_seq {
+                    // The database grew since the caller checked (#286): a search that must not write leaves it for the next build.
+                    if is_ready_only() {
+                        return Ok(None);
+                    }
+                    evict_cached(&dir, &cipher_salt);
+                    index_chunks_and_commit(c, &index, id, body, url, committed_seq, seq)?;
+                    write_built(&dir, seq, db_id)?;
+                    (index, seq)
+                } else {
+                    if committed_seq > meta_seq && locked && !is_ready_only() {
+                        write_built(&dir, committed_seq, db_id)?;
+                    }
+                    (index, committed_seq)
                 }
-                (index, committed_seq)
             }
         }
         None => {
@@ -1273,12 +1312,14 @@ fn open_locked(c: &Connection, dir: PathBuf, cipher_salt: Option<String>) -> Res
             (index, seq)
         }
     };
-    let reader = index.reader()?;
+    let reader = index
+        .reader_builder()
+        .reload_policy(tantivy::ReloadPolicy::Manual)
+        .try_into()?;
     Ok(Some(Open {
         dir,
         built_seq: seq.max(built_seq),
         cipher_salt,
-        index,
         reader,
         body,
         url,
@@ -1435,7 +1476,7 @@ pub(crate) fn filtered_hits(
             if cipher_salt.is_none() {
                 footnote_core::no_links(&dir)?;
             }
-            let _lock = if is_ready_only() {
+            let (_lock, seq, prechecked) = if is_ready_only() {
                 // Never build, extend or wait (#421): only an index that is current and free is opened.
                 if cipher_salt.is_some() {
                     return Ok(None);
@@ -1444,22 +1485,30 @@ pub(crate) fn filtered_hits(
                     return Ok(None);
                 };
                 // The one reading of the sequence this search acts on (#286): `open_locked` never extends under `ready_only`.
-                if !matches!(read_built(&dir, db_identity(c)?)?, MetaState::Ready(built) if built >= seq)
-                {
+                let db_id = db_identity(c)?;
+                let state = read_built_with(&dir, leaf_no_link, db_id)?;
+                if !matches!(state, MetaState::Ready(built) if built >= seq) {
                     return Ok(None);
                 }
-                Some(lock)
+                (Some(lock), sequence(c)?, Some((db_id, state, true)))
             } else if cipher_salt.is_none() {
-                Some(acquire_dir_lock(&dir, seq, db_identity(c)?)?)
+                let db_id = db_identity(c)?;
+                let state = read_built_with(&dir, leaf_no_link, db_id)?;
+                if matches!(state, MetaState::Ready(built) if built >= seq) {
+                    (None, seq, Some((db_id, state, false)))
+                } else {
+                    let lock = acquire_dir_lock(&dir, seq, db_id)?;
+                    (Some(lock), sequence(c)?, None)
+                }
             } else {
-                None
+                (None, seq, None)
             };
-            let seq = sequence(c)?;
             match take_current_cached(cell, &dir, &cipher_salt, seq)? {
                 Some(o) => o,
                 None => {
                     let Some(o) =
-                        open_locked(c, dir.clone(), cipher_salt.clone())?.map(std::sync::Arc::new)
+                        open_with_state(c, dir.clone(), cipher_salt.clone(), seq, prechecked)?
+                            .map(std::sync::Arc::new)
                     else {
                         return Ok(None);
                     };
@@ -1485,11 +1534,7 @@ pub(crate) fn filtered_hits(
             }
         }
     };
-    let mut analyzer = o
-        .index
-        .tokenizers()
-        .get(ANALYZER)
-        .context("analyzer missing")?;
+    let mut analyzer = analyzer();
     let mut terms = BTreeSet::new();
     let mut stream = analyzer.token_stream(query);
     while stream.advance() {

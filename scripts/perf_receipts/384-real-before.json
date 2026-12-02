@@ -1,0 +1,127 @@
+{
+  "meta": {
+    "schema": 1,
+    "profile": "real",
+    "binary": "footnote.exe",
+    "version": "footnote 0.14.0",
+    "binary_commit": "fb64bd79",
+    "corpus_commit": "b48a7b64f31816ad4a5d88db040c01ed81ad11f0",
+    "repo_head": "fb64bd79c05e3511d17cbbaa5d636823bfee43de",
+    "os": "Windows 11 10.0.28000",
+    "machine": "AMD64",
+    "cpu": "Intel64 Family 6 Model 198 Stepping 2, GenuineIntel",
+    "cpu_count": 24,
+    "python": "3.12.10",
+    "runs": 5,
+    "warmup": 1,
+    "timestamp": "2026-12-02T06:01:28+00:00",
+    "env": {
+      "FOOTNOTE_NO_LIVE_FETCH": "1",
+      "FOOTNOTE_CODE_AUTOSYNC": "0",
+      "FOOTNOTE_CODE_PARSER": "1",
+      "FOOTNOTE_EMBED_DEVICE": "cpu",
+      "FOOTNOTE_HOOK_OFF": "1"
+    },
+    "real_profile": {
+      "corpora": 24,
+      "embedded_corpora": 4,
+      "embeddings_enabled": true,
+      "models_used": [
+        "bekko-a8m",
+        "gte-small"
+      ]
+    }
+  },
+  "ops": {
+    "find-cold": {
+      "runs": [
+        0.154771
+      ],
+      "median": 0.154771,
+      "p95": 0.154771,
+      "min": 0.154771,
+      "max": 0.154771,
+      "cold": true,
+      "command": [
+        "footnote",
+        "find",
+        "daemon"
+      ],
+      "result_keys": [
+        "memory::2",
+        "memory::6",
+        "library:latest.db:3",
+        "library:latest.db:61",
+        "library:latest.db:8",
+        "library:latest.db:41",
+        "library:latest.db:7"
+      ]
+    },
+    "find": {
+      "runs": [
+        0.055602,
+        0.055669,
+        0.125705,
+        0.058795,
+        0.14437
+      ],
+      "median": 0.058795,
+      "p95": 0.14437,
+      "min": 0.055602,
+      "max": 0.14437,
+      "cold": false,
+      "command": [
+        "footnote",
+        "find",
+        "daemon"
+      ],
+      "result_keys": [
+        "memory::2",
+        "memory::6",
+        "library:latest.db:3",
+        "library:latest.db:61",
+        "library:latest.db:8",
+        "library:latest.db:41",
+        "library:latest.db:7"
+      ]
+    },
+    "hook-prompt": {
+      "runs": [
+        0.096788,
+        0.029862,
+        0.109416,
+        0.105456,
+        0.089377
+      ],
+      "median": 0.096788,
+      "p95": 0.109416,
+      "min": 0.029862,
+      "max": 0.109416,
+      "cold": false,
+      "command": [
+        "footnote",
+        "hook"
+      ]
+    },
+    "daemon-mcp": {
+      "runs": [
+        0.027403,
+        0.025821,
+        0.08888,
+        0.022246,
+        0.021924
+      ],
+      "median": 0.025821,
+      "p95": 0.08888,
+      "min": 0.021924,
+      "max": 0.08888,
+      "cold": false,
+      "command": [
+        "footnote",
+        "--db",
+        "<sandbox>\\state-1\\memory.db",
+        "mcp"
+      ]
+    }
+  }
+}
