@@ -113,6 +113,15 @@ footnote config set memory.session_ttl_days 30
 In the Launcher, the Memory screen has a **Memory health** card: the last check and what it retired, **Run now**, and both
 lifetimes as number fields. `footnote memory-clean` uses the same two lifetimes.
 
+### Recurring fix guardrails
+
+When a `fix` memory is needed across two or more distinct sessions (surfaced after a failed command or hit by `possible_supersedes` on a new fix save), Footnote adds a one-line guardrail cue under it suggesting a lint rule, test, or gate check, and to tag the memory `guarded` (`footnote memory-tag <id> --add guarded`). Tagging it `guarded` silences the suggestion; if it recurs again in a later session, the cue notes that the guard did not hold.
+
+```bash
+footnote memory recurrences                   # list fix memories by distinct-session recurrence count
+footnote memory recurrences --project Footnote --limit 10
+```
+
 ## Keeping memory tidy
 
 Every 7 days (`memory.clean_days`), the next session start reviews stale project memories with an agent you already use

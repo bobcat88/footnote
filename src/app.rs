@@ -1029,6 +1029,15 @@ enum MemoryAction {
         #[arg(long, conflicts_with_all = ["handoff_ttl", "dry_run"])]
         last: bool,
     },
+    /// List fix memories by distinct-session recurrence count for guardrail triage.
+    Recurrences {
+        /// Filter to a project scope (plus global memories).
+        #[arg(long)]
+        project: Option<String>,
+        /// Maximum number of fix memories to return.
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u16).range(1..=500))]
+        limit: u16,
+    },
 }
 
 #[cfg(feature = "library")]
@@ -2415,6 +2424,10 @@ fn execute(cli: Cli) -> Result<Value> {
         Action::Forget { id } => crate::memory::forget(&mut c, id),
         #[cfg(feature = "memory")]
         Action::MemoryRestore { id } => crate::memory::restore(&mut c, id),
+        #[cfg(feature = "memory")]
+        Action::Memory {
+            action: MemoryAction::Recurrences { project, limit },
+        } => crate::memory::recurrences(&c, project.as_deref(), usize::from(limit)),
         #[cfg(feature = "memory")]
         Action::MemoryTag { id, add, remove } => {
             crate::memory::retag(&mut c, id, &add, &remove, false)

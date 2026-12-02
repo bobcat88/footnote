@@ -350,6 +350,9 @@ struct Session {
     /// Memories already in this context (#242): each one is re-read by every later call, so it is never shown twice.
     /// Reset at SessionStart, which also follows a compaction that dropped them.
     shown: Vec<i64>,
+    /// Fix memories that already emitted a guardrail cue in this session (#326).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    guardrail_shown: Vec<i64>,
     /// Digests of complete project memory rendered for a bound MCP session.
     #[serde(skip_serializing_if = "Option::is_none")]
     delivery: Option<Delivery>,
@@ -2548,11 +2551,14 @@ impl SharedDeliverySync {
                 });
             #[cfg(not(feature = "library"))]
             let skip_doc_hints = false;
+            let skip_guardrail = !st.guardrail_shown.is_empty()
+                || disk.as_ref().is_some_and(|d| !d.guardrail_shown.is_empty());
 
             let allocated = alloc.allocate_with_budget_excluding(
                 resolved.effective_budget,
                 &exclude_ids,
                 skip_doc_hints,
+                skip_guardrail,
             );
             if allocated.text.is_empty() && !save_on_empty {
                 return Ok(allocated);
@@ -2580,6 +2586,11 @@ impl SharedDeliverySync {
                 }
             }
             on_allocated(st, &allocated);
+            for &id in &allocated.guardrail_cued_ids {
+                if !st.guardrail_shown.contains(&id) {
+                    st.guardrail_shown.push(id);
+                }
+            }
 
             st.turn_key = resolved.next_key;
             st.turn_epoch = resolved.next_turn_epoch;
@@ -2595,6 +2606,11 @@ impl SharedDeliverySync {
                     }
                 }
                 merge_impact_shown(&mut st.impact_shown, &disk_st.impact_shown);
+                for &id in &disk_st.guardrail_shown {
+                    if !st.guardrail_shown.contains(&id) {
+                        st.guardrail_shown.push(id);
+                    }
+                }
                 st.turns = st.turns.max(disk_st.turns);
                 st.steps = st.steps.max(disk_st.steps);
                 st.reset_epoch = st.reset_epoch.max(current_reset_epoch);
@@ -3426,6 +3442,7 @@ enum CandidatePayload {
         full_delivered: String,
         pointer_line: Option<(String, String)>,
         fit: MemoryFitPolicy,
+        guardrail_cue: Option<String>,
     },
     #[cfg(feature = "library")]
     Skill {
@@ -3475,6 +3492,7 @@ impl SelectedItem {
 struct AllocatedTurn {
     text: String,
     memories: Vec<(TurnSection, Value, String)>,
+    guardrail_cued_ids: Vec<i64>,
     #[cfg(feature = "library")]
     skills: Vec<Value>,
     #[cfg(feature = "library")]
@@ -3487,6 +3505,7 @@ impl AllocatedTurn {
         Self {
             text: String::new(),
             memories: Vec::new(),
+            guardrail_cued_ids: Vec::new(),
             #[cfg(feature = "library")]
             skills: Vec::new(),
             #[cfg(feature = "library")]
@@ -3534,6 +3553,20 @@ impl TurnAllocator {
         style: MemoryLineStyle,
         fit: MemoryFitPolicy,
     ) {
+        self.push_memory_with_guardrail(section, score, tie_rank, value, style, fit, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_memory_with_guardrail(
+        &mut self,
+        section: TurnSection,
+        score: f64,
+        tie_rank: usize,
+        value: Value,
+        style: MemoryLineStyle,
+        fit: MemoryFitPolicy,
+        guardrail_cue: Option<String>,
+    ) {
         let full_cap = match style {
             MemoryLineStyle::FullPack => None,
             MemoryLineStyle::ShortRecall => Some(FULL_RECALL_CHARS),
@@ -3557,6 +3590,7 @@ impl TurnAllocator {
                 full_delivered,
                 pointer_line,
                 fit,
+                guardrail_cue,
             },
         });
     }
@@ -3643,7 +3677,7 @@ impl TurnAllocator {
     #[must_use]
     fn allocate(self) -> AllocatedTurn {
         let budget = self.budget_bytes;
-        self.allocate_with_budget_excluding(budget, &[], false)
+        self.allocate_with_budget_excluding(budget, &[], false, false)
     }
 
     #[cfg_attr(not(feature = "library"), allow(unused_variables))]
@@ -3653,6 +3687,7 @@ impl TurnAllocator {
         budget_bytes: usize,
         exclude_memory_ids: &[i64],
         skip_doc_hints: bool,
+        skip_guardrail: bool,
     ) -> AllocatedTurn {
         if budget_bytes == 0 {
             return AllocatedTurn::empty();
@@ -3671,6 +3706,8 @@ impl TurnAllocator {
             exclude_memory_ids.iter().copied().collect();
         let mut capped_sections: std::collections::BTreeSet<TurnSection> =
             std::collections::BTreeSet::new();
+        let mut guardrail_emitted = skip_guardrail;
+        let mut guardrail_cued_ids = Vec::new();
 
         for cand in &self.candidates {
             #[cfg(feature = "library")]
@@ -3684,6 +3721,7 @@ impl TurnAllocator {
                     full_delivered,
                     pointer_line,
                     fit,
+                    guardrail_cue,
                 } => {
                     if capped_sections.contains(&cand.section) {
                         continue;
@@ -3722,6 +3760,26 @@ impl TurnAllocator {
                             delivered: delivered.clone(),
                         });
                         if self.render_selected(&selected).len() <= self.budget_bytes {
+                            if !guardrail_emitted
+                                && let Some(cue) = guardrail_cue.as_deref()
+                                && let Some(list) = selected.get_mut(&cand.section)
+                                && let Some(SelectedItem::Memory { line: sel_line, .. }) =
+                                    list.last_mut()
+                            {
+                                let orig = sel_line.clone();
+                                *sel_line = format!("{orig}\n  {cue}");
+                                if self.render_selected(&selected).len() <= self.budget_bytes {
+                                    guardrail_emitted = true;
+                                    if let Some(id) = value["id"].as_i64() {
+                                        guardrail_cued_ids.push(id);
+                                    }
+                                } else if let Some(list) = selected.get_mut(&cand.section)
+                                    && let Some(SelectedItem::Memory { line: sel_line, .. }) =
+                                        list.last_mut()
+                                {
+                                    *sel_line = orig;
+                                }
+                            }
                             if let Some(id) = value["id"].as_i64() {
                                 seen_memory_ids.insert(id);
                             }
@@ -3802,6 +3860,7 @@ impl TurnAllocator {
         AllocatedTurn {
             text,
             memories,
+            guardrail_cued_ids,
             #[cfg(feature = "library")]
             skills,
             #[cfg(feature = "library")]
@@ -7001,6 +7060,32 @@ fn handle_post_tool_failure(
     } else {
         TOOL_MOMENT_LIMIT
     };
+    let mut guardrail_cues: std::collections::HashMap<i64, String> =
+        std::collections::HashMap::new();
+    if st.guardrail_shown.is_empty()
+        && let Ok(conn) = crate::app::open(&db, false)
+    {
+        for m in &fixes {
+            if m["kind"].as_str() == Some("fix")
+                && let Some(id) = m["id"].as_i64()
+                && let Ok(state) =
+                    crate::memory::guardrail_state_for_session(&conn, id, &session_id)
+            {
+                let cue = match state {
+                    crate::memory::GuardrailState::None => None,
+                    crate::memory::GuardrailState::Suggest { sessions } => Some(format!(
+                        "Guardrail: fix #{id} recurred across {sessions} sessions — add a lint rule, test, or gate check, then run `footnote memory-tag {id} --add guarded`."
+                    )),
+                    crate::memory::GuardrailState::Broken { sessions } => Some(format!(
+                        "Guardrail notice: fix #{id} is tagged `guarded` but recurred again ({sessions} sessions) — the guard did not hold; tighten the check."
+                    )),
+                };
+                if let Some(cue) = cue {
+                    guardrail_cues.insert(id, cue);
+                }
+            }
+        }
+    }
     for (idx, m) in fixes.into_iter().enumerate() {
         let score = if m["kind"].as_str() == Some("fix") {
             0.94 - (idx as f64) * 0.03
@@ -7012,13 +7097,15 @@ fn handle_post_tool_failure(
         } else {
             MemoryFitPolicy::FullOrPointer
         };
-        alloc.push_memory(
+        let cue = m["id"].as_i64().and_then(|id| guardrail_cues.remove(&id));
+        alloc.push_memory_with_guardrail(
             TurnSection::ToolMemories,
             score,
             idx,
             m,
             MemoryLineStyle::ShortRecall,
             fit,
+            cue,
         );
     }
     let allocated = sync.allocate_and_commit(
@@ -7046,6 +7133,19 @@ fn handle_post_tool_failure(
             0,
         );
         return Ok(None);
+    }
+    let surfaced_fix_ids: Vec<i64> = allocated
+        .memories
+        .iter()
+        .filter(|(_, m, _)| m["kind"].as_str() == Some("fix"))
+        .filter_map(|(_, m, _)| m["id"].as_i64())
+        .collect();
+    if !surfaced_fix_ids.is_empty()
+        && let Ok(mut wconn) = crate::app::open(&db, true)
+    {
+        for id in surfaced_fix_ids {
+            let _ = crate::memory::record_recurrence(&mut wconn, id, &session_id, "failed_command");
+        }
     }
     let hit_ids: Vec<Value> = allocated
         .memories
@@ -7182,6 +7282,7 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
             st.skills_shown.clear();
             st.docs_shown.clear();
             st.impact_shown.clear();
+            st.guardrail_shown.clear();
             st.shown.clear();
             let binding = s.subagent_context == "binding" || st.subagent;
             let mut alloc = TurnAllocator::new(s.session_start_budget(binding));
@@ -11145,6 +11246,12 @@ mod tests {
         };
 
         let (ma_txt, ma_bytes, ma_t2, ma_shown) = run_multi_session("multi-a");
+        if let Ok(c) = crate::app::open(&multi_db, true) {
+            let _ = c.execute(
+                "DELETE FROM memory_recurrences WHERE session_id = 'multi-a'",
+                [],
+            );
+        }
         let (mb_txt, mb_bytes, mb_t2, mb_shown) = run_multi_session("multi-b");
         assert_eq!(
             ma_txt, mb_txt,
@@ -13541,5 +13648,90 @@ mod tests {
             super::git_status_with(cwd, Some(LOADED_MACHINE_TIMEOUT)),
             None
         );
+    }
+
+    #[test]
+    fn turn_allocator_guardrail_cue_respects_budget_and_max_once_per_session() {
+        let m1 = serde_json::json!({
+            "id": 101,
+            "kind": "fix",
+            "scope": "alpha",
+            "observed_at": "2026-12-02",
+            "text": "Fix: always check exit code."
+        });
+        let m2 = serde_json::json!({
+            "id": 102,
+            "kind": "fix",
+            "scope": "alpha",
+            "observed_at": "2026-12-02",
+            "text": "Fix: close file handles."
+        });
+        let cue1 = "Guardrail: fix #101 recurred across 2 sessions — add a lint rule, test, or gate check, then run `footnote memory-tag 101 --add guarded`.";
+        let cue2 = "Guardrail: fix #102 recurred across 2 sessions — add a lint rule, test, or gate check, then run `footnote memory-tag 102 --add guarded`.";
+
+        // Tight budget: memory fits without cue, but cue would bust budget -> memory still delivered without cue.
+        let mut base_alloc = TurnAllocator::new(2048);
+        base_alloc.set_title(
+            TurnSection::ToolMemories,
+            "Matching fixes for failed command",
+        );
+        base_alloc.push_memory(
+            TurnSection::ToolMemories,
+            0.94,
+            0,
+            m1.clone(),
+            MemoryLineStyle::ShortRecall,
+            MemoryFitPolicy::FullOnly,
+        );
+        let tight_budget = base_alloc.allocate().text.len();
+
+        let mut tight_alloc = TurnAllocator::new(tight_budget);
+        tight_alloc.set_title(
+            TurnSection::ToolMemories,
+            "Matching fixes for failed command",
+        );
+        tight_alloc.push_memory_with_guardrail(
+            TurnSection::ToolMemories,
+            0.94,
+            0,
+            m1.clone(),
+            MemoryLineStyle::ShortRecall,
+            MemoryFitPolicy::FullOnly,
+            Some(cue1.to_string()),
+        );
+        let tight_res = tight_alloc.allocate();
+        assert_eq!(tight_res.memories.len(), 1);
+        assert!(tight_res.guardrail_cued_ids.is_empty());
+        assert!(!tight_res.text.contains("Guardrail:"));
+
+        // Generous budget with two cued memories: only the first emits a cue.
+        let mut wide_alloc = TurnAllocator::new(4096);
+        wide_alloc.set_title(
+            TurnSection::ToolMemories,
+            "Matching fixes for failed command",
+        );
+        wide_alloc.push_memory_with_guardrail(
+            TurnSection::ToolMemories,
+            0.94,
+            0,
+            m1,
+            MemoryLineStyle::ShortRecall,
+            MemoryFitPolicy::FullOnly,
+            Some(cue1.to_string()),
+        );
+        wide_alloc.push_memory_with_guardrail(
+            TurnSection::ToolMemories,
+            0.91,
+            1,
+            m2,
+            MemoryLineStyle::ShortRecall,
+            MemoryFitPolicy::FullOnly,
+            Some(cue2.to_string()),
+        );
+        let wide_res = wide_alloc.allocate();
+        assert_eq!(wide_res.memories.len(), 2);
+        assert_eq!(wide_res.guardrail_cued_ids, vec![101]);
+        assert!(wide_res.text.contains(cue1));
+        assert!(!wide_res.text.contains(cue2));
     }
 }

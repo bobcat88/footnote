@@ -388,6 +388,9 @@ pub fn remember_in_project(
         for t in &tags {
             tx.execute("INSERT INTO memory_tags VALUES(?1,?2)", params![id, t])?;
         }
+        if tags.contains(&"guarded") {
+            crate::recurrence::sync_guarded_marker(&tx, id, true)?;
+        }
         tx.execute("DELETE FROM memory_anchors WHERE source_id=?1", [id])?;
         for a in &anchors {
             tx.execute("INSERT INTO memory_anchors VALUES(?1,?2)", params![id, a])?;
@@ -516,6 +519,40 @@ pub fn remember_in_project(
                 &model_ids,
                 SUPERSESSION_COSINE_THRESHOLD,
             );
+            for item in &stored {
+                if item["kind"] != "fix" {
+                    continue;
+                }
+                let Some(hits) = item["possible_supersedes"].as_array() else {
+                    continue;
+                };
+                if hits.is_empty() {
+                    continue;
+                }
+                let Some(saved_id) = item["id"].as_i64() else {
+                    continue;
+                };
+                let session_key = c
+                    .query_row(
+                        "SELECT m.session FROM memories m JOIN chunks c ON c.source_id=m.source_id WHERE c.id=?1",
+                        [saved_id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("save:{saved_id}"));
+                for hit in hits {
+                    if let Some(hit_id) = hit["id"].as_i64() {
+                        let _ = crate::recurrence::record_recurrence(
+                            c,
+                            hit_id,
+                            &session_key,
+                            "possible_supersedes",
+                        );
+                    }
+                }
+            }
         }
         embeddings_report = Some(emb);
     }
