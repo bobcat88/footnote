@@ -1814,6 +1814,20 @@ fn execute(cli: Cli) -> Result<Value> {
             return crate::memory_health::run(cli.db.as_deref(), *handoff_ttl, *dry_run, *last);
         }
         #[cfg(feature = "memory")]
+        Action::Memory {
+            action: MemoryAction::Recurrences { project, limit },
+        } => {
+            let db = match cli.db.as_deref() {
+                Some(p) => p.to_path_buf(),
+                None => crate::status::memory_db(&crate::state::state_dir()?)?,
+            };
+            if !db.exists() {
+                return Ok(json!({"recurrences": [], "total": 0}));
+            }
+            let c = open(&db, false)?;
+            return crate::memory::recurrences(&c, project.as_deref(), usize::from(*limit));
+        }
+        #[cfg(feature = "memory")]
         Action::MemoryClean {
             dry_run,
             merge,
@@ -2424,10 +2438,6 @@ fn execute(cli: Cli) -> Result<Value> {
         Action::Forget { id } => crate::memory::forget(&mut c, id),
         #[cfg(feature = "memory")]
         Action::MemoryRestore { id } => crate::memory::restore(&mut c, id),
-        #[cfg(feature = "memory")]
-        Action::Memory {
-            action: MemoryAction::Recurrences { project, limit },
-        } => crate::memory::recurrences(&c, project.as_deref(), usize::from(limit)),
         #[cfg(feature = "memory")]
         Action::MemoryTag { id, add, remove } => {
             crate::memory::retag(&mut c, id, &add, &remove, false)

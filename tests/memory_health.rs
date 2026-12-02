@@ -129,3 +129,26 @@ fn the_last_run_is_null_before_any_run() {
     assert_eq!(r["last"], Value::Null);
     assert_eq!(r["session_ttl_days"], 14);
 }
+
+#[test]
+fn recurrences_defaults_to_state_memory_db_without_db_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ok, r) = run(dir.path(), &["memory", "recurrences"], None);
+    assert!(ok, "{r}");
+    assert_eq!(r, json!({"recurrences": [], "total": 0}));
+
+    let db = dir.path().join("memory.db");
+    let (ok, r) = run(
+        dir.path(),
+        &["--db", db.to_str().unwrap(), "remember"],
+        Some(
+            json!([{"text": "init", "kind": "fact", "scope": "alpha", "observed_at": "2026-12-02"}]),
+        ),
+    );
+    assert!(ok, "{r}");
+
+    let (ok, r) = run(dir.path(), &["memory", "recurrences"], None);
+    assert!(ok, "{r}");
+    assert_eq!(r["total"], 0, "{r}");
+    assert_eq!(r["recurrences"], json!([]));
+}
