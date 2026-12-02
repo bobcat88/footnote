@@ -73,7 +73,8 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--tools") + 1], "Bash")
         self.assertIn("--strict-mcp-config", argv)
         self.assertIn("--no-session-persistence", argv)
-        self.assertEqual(argv[argv.index("--output-format") + 1], "json")
+        self.assertEqual(argv[argv.index("--output-format") + 1], "stream-json")
+        self.assertIn("--verbose", argv)
         self.assertEqual(plan["timeout"], 60)
 
     def test_arm_b_appends_the_skill(self) -> None:
@@ -95,6 +96,19 @@ class CommandTests(unittest.TestCase):
         config = json.loads(run_arms.prepare(spec(), Path("/w"), opts())["files"][mcp])
         self.assertEqual(list(config["mcpServers"]), ["footnote"])
         self.assertIn("--db", config["mcpServers"]["footnote"]["args"])
+
+    def test_prepare_isolates_state_dir_policy_and_parser(self) -> None:
+        work = Path("/w")
+        plan = run_arms.prepare(spec(), work, opts())
+        expected_env = {
+            "FOOTNOTE_STATE_DIR": str(work / "state"),
+            "FOOTNOTE_POLICY_FILE": str(work / "no-policy.json"),
+            "FOOTNOTE_CODE_PARSER": "1",
+        }
+        self.assertEqual(plan["env"], expected_env)
+        mcp = next(iter(plan["files"]))
+        config = json.loads(plan["files"][mcp])
+        self.assertEqual(config["mcpServers"]["footnote"]["env"], expected_env)
 
 
 class ParseAndGradeTests(unittest.TestCase):
@@ -120,11 +134,40 @@ class ParseAndGradeTests(unittest.TestCase):
         self.assertFalse(wrong["accepted"])
         self.assertIn("missing", wrong["reason"])
 
+    def test_fenced_json_is_parsed_with_symbols_and_still_rejects_wrong_items(self) -> None:
+        task = check.resolve(DOC, "C0_control")
+        fenced_ok = f"Here is the lookup result:\n```json\n{C0_CORRECT}\n```\n"
+        fenced_bad = f"```json\n{C0_WRONG}\n```"
+        ok, _ = check.grade(task, fenced_ok)
+        bad, reason = check.grade(task, fenced_bad)
+        self.assertTrue(ok)
+        self.assertFalse(bad)
+        self.assertIn("missing", reason)
+
     def test_tool_calls_counted_from_messages_when_present(self) -> None:
         data = {"messages": [{"role": "assistant", "content": [
             {"type": "tool_use"}, {"type": "text"}, {"type": "tool_use"}]}]}
         self.assertEqual(run_arms.count_tool_calls(data), 2)
         self.assertIsNone(run_arms.count_tool_calls({}))
+
+    def test_stream_json_parses_result_and_dedupes_tool_calls(self) -> None:
+        stream = "\n".join([
+            json.dumps({"type": "system", "subtype": "init"}),
+            json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {}},
+                {"type": "tool_use", "id": "t2", "name": "Bash", "input": {}},
+            ]}}),
+            json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {}},
+                {"type": "text", "text": "done"},
+            ]}}),
+            canned(C0_CORRECT),
+        ])
+        parsed = run_arms.parse_result(stream)
+        self.assertEqual(parsed["tool_calls"], 2)
+        self.assertEqual(parsed["turns"], 4)
+        self.assertAlmostEqual(parsed["cost_usd"], 0.0021)
+        self.assertEqual(parsed["result"], C0_CORRECT)
 
     def test_error_result_is_not_accepted(self) -> None:
         rec = run_arms.run_one(spec(), lambda *a: canned(C0_CORRECT, is_error=True), opts())
