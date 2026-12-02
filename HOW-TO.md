@@ -184,7 +184,7 @@ footnote memory health                       # retire now (add --handoff-ttl <ho
 footnote config set memory.handoff_ttl_hours 72
 ```
 
-**Model ladder.** Footnote can tell which provider your agent host runs under (from the MCP client name, then the host's environment) and hold that provider's ordered model ladder, cheapest to strongest. A host it cannot recognise uses `routing.provider` (`auto` by default, meaning none). You set the ladder in `routing.json` in the state folder; none ships, so an unset ladder is empty. Nothing picks a model yet.
+**Model ladder.** Footnote can tell which provider your agent host runs under (from the MCP client name, then the host's environment) and hold that provider's ordered model ladder, cheapest to strongest. A host it cannot recognise uses `routing.provider` (`auto` by default, meaning none). You set the ladder in `routing.json` in the state folder; none ships, so an unset ladder is empty. The `footnote_route` MCP tool runs in shadow mode: it classifies a task's tier, returns an advisory model/provider without enforcing, and logs the decision to `routing.jsonl`.
 
 ```bash
 footnote config set routing.provider openai   # anthropic, openai, google or auto

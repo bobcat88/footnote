@@ -1053,6 +1053,7 @@ dependencies = [
  "clap",
  "footnote-code",
  "footnote-core",
+ "footnote-fellowship",
  "footnote-library",
  "footnote-memory",
  "footnote-search",

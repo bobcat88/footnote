@@ -44,6 +44,14 @@ pub fn audit_path() -> Result<PathBuf> {
     Ok(state_dir()?.join("audit.jsonl"))
 }
 
+pub fn routing_log_path_in(state: &Path) -> PathBuf {
+    state.join("routing.jsonl")
+}
+
+pub fn routing_log_path() -> Result<PathBuf> {
+    Ok(routing_log_path_in(&state_dir()?))
+}
+
 pub fn key_path() -> Result<PathBuf> {
     Ok(state_dir()?.join("audit.key"))
 }
