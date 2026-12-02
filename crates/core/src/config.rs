@@ -525,7 +525,20 @@ fn policy_at(path: Option<PathBuf>) -> Result<Map<String, Value>> {
     } else {
         let v: Value = serde_json::from_slice(&crate::bounded_read(&path)?)
             .with_context(|| format!("company policy {}", path.display()))?;
-        v["options"].as_object().cloned().unwrap_or_default()
+        let Some(root) = v.as_object() else {
+            bail!("company policy {}: expected a JSON object", path.display());
+        };
+        if root.is_empty() {
+            Map::new()
+        } else {
+            let Some(opts) = root.get("options").and_then(Value::as_object) else {
+                bail!(
+                    "company policy {}: expected an \"options\" JSON object",
+                    path.display()
+                );
+            };
+            opts.clone()
+        }
     };
     if !stamp.exists || stamp.modified.is_some() {
         let mut guard = match policy_cache().lock() {
@@ -1021,5 +1034,45 @@ mod tests {
 
         std::fs::remove_file(&policy_path).unwrap();
         assert!(super::policy_at(Some(policy_path)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn policy_at_fails_closed_on_malformed_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join("policy.json");
+
+        for bad in [
+            "[]",
+            "null",
+            "\"str\"",
+            r#"{"options": []}"#,
+            r#"{"options": null}"#,
+            r#"{"memory.metrics": {"value": false}}"#,
+        ] {
+            std::fs::write(&policy_path, bad).unwrap();
+            assert!(
+                super::policy_at(Some(policy_path.clone())).is_err(),
+                "expected Err for malformed policy: {bad}"
+            );
+        }
+
+        for empty_ok in ["{}", r#"{"options": {}}"#] {
+            std::fs::write(&policy_path, empty_ok).unwrap();
+            assert!(
+                super::policy_at(Some(policy_path.clone()))
+                    .unwrap()
+                    .is_empty(),
+                "expected empty Ok for: {empty_ok}"
+            );
+        }
+
+        std::fs::write(
+            &policy_path,
+            r#"{"options": {"memory.metrics": {"value": false, "reason": "managed"}}}"#,
+        )
+        .unwrap();
+        let parsed = super::policy_at(Some(policy_path)).unwrap();
+        assert_eq!(parsed["memory.metrics"]["value"], false);
+        assert_eq!(parsed["memory.metrics"]["reason"], "managed");
     }
 }
