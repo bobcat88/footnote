@@ -1,11 +1,23 @@
 #!/usr/bin/env python3
 """Unit tests for scripts/backlog_rank.py."""
 
+import io
+import json
+import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
-from backlog_rank import build_html_report, compute_scores, normalize_issue, parse_dependencies, pick_wave
+from backlog_rank import (
+    build_html_report,
+    compute_scores,
+    main as backlog_main,
+    normalize_issue,
+    parse_dependencies,
+    pick_wave,
+    propose_tier,
+)
 
 
 def make_issue(
@@ -140,6 +152,83 @@ class NormalizeIssueTests(unittest.TestCase):
         self.assertEqual(scored[0].deps, [3])
         self.assertEqual(scored[0].url, row["web_url"])
         self.assertEqual(scored[0].status, "runnable")
+
+
+class TierProposalTests(unittest.TestCase):
+    def test_floor_forces_reasoning_despite_mechanical_cues(self) -> None:
+        issues = [
+            make_issue(
+                101,
+                "Fix typo in authentication secret handling",
+                ["story", "security", "val:3", "spd:5", "conf:high", "agent:claude"],
+            )
+        ]
+        scored, _ = compute_scores(issues)
+        prop = propose_tier(scored[0])
+        self.assertEqual(prop.tier, "reasoning")
+        self.assertTrue(prop.floor)
+        self.assertEqual(prop.provider, "anthropic")
+        self.assertEqual(prop.model, "claude-opus-5-5")
+
+    def test_mechanical_executor_reasoning_classification(self) -> None:
+        issues = [
+            make_issue(201, "Fix typo in README", ["story", "docs", "val:2", "spd:5", "conf:high", "agent:claude"]),
+            make_issue(202, "Add --tiers flag", ["story", "engineering", "val:3", "spd:4", "conf:med", "agent:gemini"]),
+            make_issue(203, "Investigate flaky test", ["story", "search", "val:4", "spd:2", "conf:low", "agent:gpt"]),
+            make_issue(204, "Research new index", ["story", "search", "val:4", "spd:3", "conf:med", "lane:research"]),
+        ]
+        scored, _ = compute_scores(issues)
+        by_num = {it.number: propose_tier(it) for it in scored}
+
+        self.assertEqual(by_num[201].tier, "mechanical")
+        self.assertEqual(by_num[201].model, "claude-haiku-5-5")
+
+        self.assertEqual(by_num[202].tier, "executor")
+        self.assertEqual(by_num[202].provider, "google")
+        self.assertEqual(by_num[202].model, "gemini-4-hydrogen (low)")
+
+        self.assertEqual(by_num[203].tier, "reasoning")
+        self.assertEqual(by_num[203].provider, "openai")
+
+        self.assertEqual(by_num[204].tier, "reasoning")
+        self.assertEqual(by_num[204].model, "claude-opus-5-5")
+
+    def test_cli_tiers_and_pick_outputs(self) -> None:
+        issues = [
+            make_issue(301, "Fix typo in docs", ["story", "docs", "val:4", "spd:5", "conf:high", "agent:claude"]),
+            make_issue(302, "Add wave routing", ["story", "engineering", "val:4", "spd:4", "conf:med", "agent:gemini"]),
+            make_issue(303, "Audit auth token", ["story", "hooks", "val:5", "spd:3", "conf:high", "agent:claude"]),
+            make_issue(304, "Refactor search", ["story", "search", "val:4", "spd:4", "conf:high"]),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = Path(tmp) / "issues.json"
+            snap.write_text(json.dumps(issues), encoding="utf-8")
+
+            for argv in (
+                ["backlog_rank.py", "--input", str(snap), "--tiers"],
+                ["backlog_rank.py", "--input", str(snap), "--tiers", "--format", "json"],
+                ["backlog_rank.py", "--input", str(snap), "--pick", "4", "--mix", "3+1"],
+                ["backlog_rank.py", "--input", str(snap), "--pick", "4", "--mix", "3+1", "--format", "json"],
+            ):
+                buf = io.StringIO()
+                old_argv = sys.argv
+                try:
+                    sys.argv = argv
+                    with redirect_stdout(buf):
+                        rc = backlog_main()
+                finally:
+                    sys.argv = old_argv
+                self.assertEqual(rc, 0)
+                out = buf.getvalue()
+                if "json" in argv:
+                    data = json.loads(out)
+                    self.assertTrue(all("tier" in row and "proposed_model" in row for row in data))
+                elif "--tiers" in argv:
+                    self.assertIn("Provider / Model", out)
+                    self.assertIn("claude-opus-5-5", out)
+                else:
+                    self.assertIn("Tier", out)
+                    self.assertIn("Model", out)
 
 
 if __name__ == "__main__":

@@ -78,6 +78,52 @@ DEP_CLAUSE_RE = re.compile(
 )
 ISSUE_NUM_RE = re.compile(r"#(\d+)")
 
+LADDERS_PATH = Path(__file__).resolve().parent.parent / "crates" / "fellowship" / "src" / "ladders.json"
+DEFAULT_LADDERS: dict = {
+    "anthropic": {
+        "clients": ["claude-code", "claude"],
+        "models": [
+            {"id": "claude-haiku-5-5", "tier": "mechanical"},
+            {"id": "claude-sonnet-5-5", "tier": "executor"},
+            {"id": "claude-opus-5-5", "tier": "reasoning"},
+        ],
+    },
+    "openai": {"clients": ["codex"], "models": []},
+    "google": {"clients": ["antigravity", "gemini"], "advisory_only": True, "models": []},
+}
+ADVISORY_MODELS: dict[str, dict[str, str]] = {
+    "google": {
+        "mechanical": "gemini-4-hydrogen (low)",
+        "executor": "gemini-4-hydrogen (low)",
+        "reasoning": "gemini-4-neon (low)",
+    },
+    "openai": {
+        "mechanical": "gpt (mechanical)",
+        "executor": "gpt (executor)",
+        "reasoning": "gpt (reasoning)",
+    },
+}
+FLOOR_CUES = (
+    "security", "vulnerability", "exploit", "auth", "authentication",
+    "secret", "secrets", "credential", "credentials", "encryption",
+    "review", "audit", "destructive", "force-push", "rm -rf",
+    "drop table", "delete data", "data loss", "production",
+)
+REASONING_CUES = (
+    "design", "architecture", "investigate", "root cause", "why", "debug",
+    "race", "deadlock", "flaky", "plan", "research", "benchmark",
+    "trade-off", "tradeoff", "refactor", "performance", "regression",
+    "epic", "migrate", "migration", "concurrency", "leak", "intermittent",
+)
+MECHANICAL_CUES = (
+    "rename", "typo", "typos", "bump", "format", "formatting", "fmt",
+    "lint", "clippy", "comment", "comments", "docstring", "readme",
+    "label", "labels", "changelog", "spelling", "reword", "wording",
+    "whitespace", "link", "links",
+)
+LONG_TASK_CHARS = 1500
+SHORT_TASK_CHARS = 300
+
 
 @dataclass
 class ScoredIssue:
@@ -97,6 +143,110 @@ class ScoredIssue:
     unblock_mult: float = 1.0
     score: float = 0.0
     status: str = "untriaged"  # runnable | untriaged | blocked | dep-blocked | manual | deferred
+    body: str = field(default="", repr=False)
+
+
+@dataclass
+class TierProposal:
+    tier: str  # mechanical | executor | reasoning
+    floor: bool
+    reason: str
+    provider: str
+    model: str
+
+
+def load_ladders(path: Path | None = None) -> dict:
+    target = path or LADDERS_PATH
+    try:
+        return json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return DEFAULT_LADDERS
+
+
+def _hit_cue(cues: tuple[str, ...], lower: str, words: set[str]) -> str | None:
+    for cue in cues:
+        if " " in cue:
+            if cue in lower:
+                return cue
+        elif cue in words:
+            return cue
+    return None
+
+
+def _has_open_questions(lower: str) -> bool:
+    if "open question" in lower:
+        return True
+    in_scope = False
+    for line in lower.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            in_scope = any(k in stripped for k in ("scope", "decision", "question"))
+            continue
+        if in_scope and "?" in stripped:
+            return True
+    return False
+
+
+def _select_provider_model(labels: list[str], tier: str, ladders: dict) -> tuple[str, str]:
+    agent_labels = [lbl for lbl in labels if lbl.startswith("agent:")]
+    provider = "anthropic"
+    if len(agent_labels) == 1:
+        agent = agent_labels[0].split(":", 1)[1]
+        if agent == "gemini":
+            provider = "google"
+        elif agent == "gpt":
+            provider = "openai"
+        elif agent == "claude":
+            provider = "anthropic"
+
+    if provider in ADVISORY_MODELS and not ladders.get(provider, {}).get("models"):
+        return provider, ADVISORY_MODELS[provider].get(tier, tier)
+
+    models = ladders.get(provider, {}).get("models", [])
+    for m in models:
+        if m.get("tier") == tier:
+            return provider, m["id"]
+    if models:
+        return provider, models[-1]["id"]
+    return provider, tier
+
+
+def propose_tier(issue: ScoredIssue, body: str = "", ladders: dict | None = None) -> TierProposal:
+    """Propose a difficulty tier and advisory provider/model for an issue (shadow mode)."""
+    active_ladders = ladders if ladders is not None else load_ladders()
+    text_body = body if body else issue.body
+    text = f"{issue.title}\n{text_body}".strip()
+    lower = text.lower()
+    words = set(re.findall(r"[a-z0-9-]+", lower))
+
+    def _finish(tier: str, floor: bool, reason: str) -> TierProposal:
+        provider, model = _select_provider_model(issue.labels, tier, active_ladders)
+        return TierProposal(tier=tier, floor=floor, reason=reason, provider=provider, model=model)
+
+    if cue := _hit_cue(FLOOR_CUES, lower, words):
+        return _finish("reasoning", True, f"guardrail floor: `{cue}`")
+    if issue.conf == "low":
+        return _finish("reasoning", False, "low confidence (conf:low)")
+    if issue.spd in (1, 2):
+        return _finish("reasoning", False, f"low speed (spd:{issue.spd})")
+    if issue.lane in ("research", "epic") or any(lbl in ("lane:research", "lane:epic") for lbl in issue.labels):
+        return _finish("reasoning", False, f"lane:{issue.lane or 'research'}")
+    if _has_open_questions(lower):
+        return _finish("reasoning", False, "open questions")
+    if len(text) > LONG_TASK_CHARS:
+        return _finish("reasoning", False, f"long task ({len(text)} chars)")
+    if cue := _hit_cue(REASONING_CUES, lower, words):
+        return _finish("reasoning", False, f"reasoning cue: `{cue}`")
+
+    mech_cue = _hit_cue(MECHANICAL_CUES, lower, words)
+    is_docs = "docs" in issue.labels or "docs" in words
+    if (issue.spd or 0) >= 4 and issue.conf == "high" and (mech_cue or is_docs or len(text) < SHORT_TASK_CHARS):
+        why = f"mechanical cue: `{mech_cue}`" if mech_cue else ("quick-win docs" if is_docs else f"quick-win (spd:{issue.spd}, conf:high)")
+        return _finish("mechanical", False, why)
+    if mech_cue and len(text) < SHORT_TASK_CHARS:
+        return _finish("mechanical", False, f"mechanical cue: `{mech_cue}`")
+
+    return _finish("executor", False, "standard implementation")
 
 
 def parse_dependencies(body: str, self_number: int | None = None) -> list[int]:
@@ -223,6 +373,7 @@ def compute_scores(raw_issues: list[dict]) -> tuple[list[ScoredIssue], list[Scor
                 unblock_mult=unblock_mult,
                 score=score,
                 status=status,
+                body=row.get("body") or "",
             )
         )
 
@@ -299,6 +450,15 @@ def pick_wave(items: list[ScoredIssue], n: int, mix: str | None = None) -> list[
     if len(picked) < min(n, len(runnable)):
         fallback = [it for it in runnable if it.number not in picked_nums]
         _take_disjoint(fallback, min(n, len(runnable)) - len(picked), "Quick Win")
+
+    ladders = load_ladders()
+    for entry in picked:
+        prop = propose_tier(entry["issue"], ladders=ladders)
+        entry["tier"] = prop.tier
+        entry["tier_floor"] = prop.floor
+        entry["tier_reason"] = prop.reason
+        entry["proposed_provider"] = prop.provider
+        entry["proposed_model"] = prop.model
 
     return picked
 
@@ -420,13 +580,40 @@ def format_issue_table(items: list[ScoredIssue], include_status: bool = False) -
 def format_wave_table(wave: list[dict]) -> str:
     if not wave:
         return "No runnable issues available for a wave."
-    header = f"{'Slot':9}  {'#':>4}  {'Score':>5}  {'Val':>3} {'Spd':>3} {'Conf':4}  {'Area':15}  Title"
+    header = (
+        f"{'Slot':9}  {'#':>4}  {'Score':>5}  {'Val':>3} {'Spd':>3} {'Conf':4}  "
+        f"{'Area':15}  {'Tier':10}  {'Model':24}  Title"
+    )
     lines = [header, "-" * len(header)]
     for entry in wave:
         it: ScoredIssue = entry["issue"]
+        tier_s = entry.get("tier") or "-"
+        model_s = entry.get("proposed_model") or "-"
         lines.append(
             f"{entry['slot']:9}  #{it.number:<4} {it.score:>5.2f}  {it.val:>3} {it.spd:>3} "
-            f"{(it.conf or '-'):4}  {it.area:15}  {it.title}"
+            f"{(it.conf or '-'):4}  {it.area:15}  {tier_s:10}  {model_s:24}  {it.title}"
+        )
+    return "\n".join(lines)
+
+
+def format_tiers_table(items: list[ScoredIssue], ladders: dict | None = None) -> str:
+    if not items:
+        return "No matching issues."
+    active_ladders = ladders if ladders is not None else load_ladders()
+    header = (
+        f"{'#':>4}  {'Tier':10}  {'Floor':5}  {'Spd':>3} {'Conf':4}  {'Area':15}  "
+        f"{'Provider / Model':32}  {'Reason':28}  Title"
+    )
+    lines = [header, "-" * len(header)]
+    for it in items:
+        prop = propose_tier(it, ladders=active_ladders)
+        spd_s = str(it.spd) if it.spd is not None else "-"
+        conf_s = (it.conf or "-")[:4]
+        floor_s = "yes" if prop.floor else "-"
+        pm_s = f"{prop.provider}/{prop.model}"
+        lines.append(
+            f"#{it.number:<4} {prop.tier:10}  {floor_s:5}  {spd_s:>3} {conf_s:4}  {it.area:15}  "
+            f"{pm_s:32}  {prop.reason[:28]:28}  {it.title}"
         )
     return "\n".join(lines)
 
@@ -704,6 +891,7 @@ def main() -> int:
     parser.add_argument("--include-inactive", action="store_true", help="Include blocked/dep-blocked/manual/deferred items")
     parser.add_argument("--pick", type=int, default=None, metavar="N", help="Pick an execution wave of N runnable issues")
     parser.add_argument("--mix", default=None, help="Wave mix rule: 'pure' or 'Q+B' (default: '3+1' when --pick 4)")
+    parser.add_argument("--tiers", action="store_true", help="Print shadow-mode tier proposals for all open non-epic issues")
     parser.add_argument("--html", type=Path, default=None, help="Write standalone 2D Value x Speed HTML matrix report")
     parser.add_argument("--format", choices=("table", "json"), default="table", help="Output format")
     args = parser.parse_args()
@@ -745,10 +933,45 @@ def main() -> int:
         args.html.write_text(build_html_report(repo, scored, wave_for_html), encoding="utf-8")
         print(f"Wrote HTML matrix to {args.html}")
 
+    if args.tiers:
+        ladders = load_ladders()
+        if args.format == "json":
+            rows = []
+            for it in scored:
+                prop = propose_tier(it, ladders=ladders)
+                rows.append({
+                    **asdict(it),
+                    "tier": prop.tier,
+                    "tier_floor": prop.floor,
+                    "tier_reason": prop.reason,
+                    "proposed_provider": prop.provider,
+                    "proposed_model": prop.model,
+                })
+            print(json.dumps(rows, indent=2))
+        else:
+            print(format_tiers_table(scored, ladders=ladders))
+        return 0
+
     if args.pick is not None:
         wave = pick_wave(scored, args.pick, args.mix)
         if args.format == "json":
-            print(json.dumps([{"slot": e["slot"], **asdict(e["issue"])} for e in wave], indent=2))
+            print(
+                json.dumps(
+                    [
+                        {
+                            "slot": e["slot"],
+                            "tier": e["tier"],
+                            "tier_floor": e["tier_floor"],
+                            "tier_reason": e["tier_reason"],
+                            "proposed_provider": e["proposed_provider"],
+                            "proposed_model": e["proposed_model"],
+                            **asdict(e["issue"]),
+                        }
+                        for e in wave
+                    ],
+                    indent=2,
+                )
+            )
         else:
             print(format_wave_table(wave))
         return 0
