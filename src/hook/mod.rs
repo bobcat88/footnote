@@ -92,6 +92,71 @@ const IDLE_HANDOFF: &str = r#"Footnote: this session was idle for {idle_min} min
 const LEAN_B_RULES: &str = include_str!("../../rules/lean/LEAN-B.md");
 const MAX_EVENT: u64 = 2 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum CosFloorSetting {
+    #[default]
+    Off,
+    Auto,
+    Fixed(f64),
+}
+
+impl<'de> Deserialize<'de> for CosFloorSetting {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = CosFloorSetting;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("null, \"auto\", or a number in [-1.0, 1.0]")
+            }
+
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(CosFloorSetting::Off)
+            }
+
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(CosFloorSetting::Off)
+            }
+
+            fn visit_some<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                CosFloorSetting::deserialize(deserializer)
+            }
+
+            fn visit_str<E: serde::de::Error>(
+                self,
+                v: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                if v == "auto" {
+                    Ok(CosFloorSetting::Auto)
+                } else {
+                    Err(E::custom(
+                        "expected null, \"auto\", or a number in [-1.0, 1.0]",
+                    ))
+                }
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
+                Ok(CosFloorSetting::Fixed(v))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                Ok(CosFloorSetting::Fixed(v as f64))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                Ok(CosFloorSetting::Fixed(v as f64))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
 /// `<state dir>/memory.json` (state dir: FOOTNOTE_STATE_DIR, else %LOCALAPPDATA%/footnote or ~/.local/state/footnote).
 /// db: memory database (default memory.db in the state dir); models: embedding model folders, so memories are found by meaning;
 /// every_turns: prompts between save requests (10); every_steps: completed tool calls between save requests (25, 0 off); recall_limit: memories per prompt (4); metrics: timings to metrics.jsonl;
@@ -133,8 +198,9 @@ struct Settings {
     skill_trial_uses: u64,
     /// Days between scheduled memory cleanings (#437); 0 turns them off.
     clean_days: u64,
-    /// Optional minimum mean raw dense cosine similarity required to inject a recalled memory (#356). Off by default.
-    cos_floor: Option<f64>,
+    /// Optional minimum mean raw dense cosine similarity required to inject a recalled memory (#356, #402).
+    /// Accepts `null` (off, default), `"auto"` (model-calibrated floor), or a fixed number in `[-1.0, 1.0]`.
+    cos_floor: CosFloorSetting,
     /// Optional minimum hybrid fusion score required to inject a recalled memory (#356). Off by default.
     inject_floor: Option<f64>,
     /// Pointer packing (#356): full snippet for top-K hits, compact one-line pointers for secondary hits inside `recall_max_chars`.
@@ -177,7 +243,7 @@ impl Default for Settings {
             idle_handoff_minutes: 55,
             idle_handoff_min_tokens: 60_000,
             diff_slice_lines: 400,
-            cos_floor: None,
+            cos_floor: CosFloorSetting::Off,
             inject_floor: None,
             pointer_packing: false,
             recall_full_top_k: 2,
@@ -226,7 +292,7 @@ impl Settings {
             matches!(s.lean_prose.as_str(), "off" | "lite" | "full" | "ultra"),
             "lean_prose must be \"off\", \"lite\", \"full\", or \"ultra\""
         );
-        if let Some(cf) = s.cos_floor {
+        if let CosFloorSetting::Fixed(cf) = s.cos_floor {
             ensure!(
                 cf.is_finite() && (-1.0..=1.0).contains(&cf),
                 "cos_floor must be in [-1.0, 1.0]"
@@ -239,6 +305,15 @@ impl Settings {
     }
     fn db(&self, state: &Path) -> PathBuf {
         self.db.clone().unwrap_or_else(|| state.join("memory.db"))
+    }
+
+    #[must_use]
+    pub(super) fn effective_cos_floor(&self) -> Option<f64> {
+        match self.cos_floor {
+            CosFloorSetting::Off => None,
+            CosFloorSetting::Auto => crate::models::calibrated_cos_floor(&self.models),
+            CosFloorSetting::Fixed(v) => Some(v),
+        }
     }
 
     #[must_use]
@@ -1159,7 +1234,7 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
                     let (mut raw_total, mut after_floors) = (0usize, 0usize);
                     if let Some(list) = hits["memories"].as_array_mut() {
                         raw_total = list.len();
-                        list.retain(|m| passes_floors(m, s.cos_floor, s.inject_floor));
+                        list.retain(|m| passes_floors(m, s.effective_cos_floor(), s.inject_floor));
                         after_floors = list.len();
                         list.retain(|m| {
                             m["id"].as_i64().is_none_or(|id| {

@@ -29,6 +29,11 @@ struct Recipe {
     role: &'static str,
     /// Written into the manifest and shown on install when it restricts use; empty for the permissive ONNX models.
     license: &'static str,
+    /// Calibrated memory prompt-recall `cos_floor` for this model used standalone (#402).
+    cos_floor: Option<f64>,
+    /// Calibrated `LEAN-18` skill meaning cosine gate for this model used standalone (#402).
+    #[cfg_attr(not(feature = "library"), allow(dead_code))]
+    skill_cosine_gate: Option<f64>,
 }
 
 impl Recipe {
@@ -61,6 +66,8 @@ const RECIPES: &[Recipe] = &[
         ],
         role: "default pair, multilingual half",
         license: "MIT",
+        cos_floor: None,
+        skill_cosine_gate: None,
     },
     Recipe {
         name: "gte-small",
@@ -85,6 +92,8 @@ const RECIPES: &[Recipe] = &[
         ],
         role: "default pair, English half",
         license: "MIT",
+        cos_floor: None,
+        skill_cosine_gate: None,
     },
     Recipe {
         name: "e5-small",
@@ -109,6 +118,8 @@ const RECIPES: &[Recipe] = &[
         ],
         role: "earlier model, tests and comparison",
         license: "MIT",
+        cos_floor: None,
+        skill_cosine_gate: None,
     },
     Recipe {
         name: "minilm",
@@ -133,6 +144,8 @@ const RECIPES: &[Recipe] = &[
         ],
         role: "earlier model, tests and comparison",
         license: "Apache-2.0",
+        cos_floor: None,
+        skill_cosine_gate: None,
     },
     Recipe {
         name: "jina-v5-nano",
@@ -151,9 +164,102 @@ const RECIPES: &[Recipe] = &[
         )],
         role: "French or mixed corpora, opt-in",
         license: "CC-BY-NC-4.0 (no commercial use)",
+        cos_floor: Some(0.48),
+        skill_cosine_gate: Some(0.52),
     },
 ];
 const DEFAULT_PAIR: [&str; 2] = ["bekko-a8m", "gte-small"];
+const DEFAULT_PAIR_COS_FLOOR: f64 = 0.65;
+
+fn read_manifest(dir: &Path) -> Option<Value> {
+    let raw = fs::read(dir.join("manifest.json")).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+fn manifest_unit_f64(manifest: Option<&Value>, key: &str) -> Option<f64> {
+    manifest?
+        .get(key)?
+        .as_f64()
+        .filter(|v| v.is_finite() && (-1.0..=1.0).contains(v))
+}
+
+fn recipe_for_dir(dir: &Path, manifest: Option<&Value>) -> Option<&'static Recipe> {
+    if let Some(repo) = manifest
+        .and_then(|m| m.get("repository"))
+        .and_then(Value::as_str)
+        && let Some(r) = RECIPES.iter().find(|r| r.repo == repo)
+    {
+        return Some(r);
+    }
+    let name = dir.file_name()?.to_str()?;
+    RECIPES.iter().find(|r| r.name == name)
+}
+
+fn is_default_pair(models: &[PathBuf], manifests: &[Option<Value>]) -> bool {
+    if models.len() != 2 {
+        return false;
+    }
+    let r0 = recipe_for_dir(&models[0], manifests[0].as_ref()).map(|r| r.name);
+    let r1 = recipe_for_dir(&models[1], manifests[1].as_ref()).map(|r| r.name);
+    matches!(
+        (r0, r1),
+        (Some("bekko-a8m"), Some("gte-small")) | (Some("gte-small"), Some("bekko-a8m"))
+    )
+}
+
+/// Calibrated memory prompt-recall `cos_floor` for the configured model folders (#402).
+///
+/// Returns `None` when no models are configured or any model is uncalibrated (fail safe: do not blind-prune).
+#[cfg_attr(not(feature = "memory"), allow(dead_code))]
+pub(crate) fn calibrated_cos_floor(models: &[PathBuf]) -> Option<f64> {
+    if models.is_empty() {
+        return None;
+    }
+    let manifests: Vec<Option<Value>> = models.iter().map(|d| read_manifest(d)).collect();
+    if is_default_pair(models, &manifests)
+        && manifests
+            .iter()
+            .all(|m| manifest_unit_f64(m.as_ref(), "cos_floor").is_none())
+    {
+        return Some(DEFAULT_PAIR_COS_FLOOR);
+    }
+    let mut sum = 0.0;
+    for (dir, manifest) in models.iter().zip(manifests.iter()) {
+        let floor = manifest_unit_f64(manifest.as_ref(), "cos_floor")
+            .or_else(|| recipe_for_dir(dir, manifest.as_ref()).and_then(|r| r.cos_floor))?;
+        sum += floor;
+    }
+    Some(sum / models.len() as f64)
+}
+
+/// Calibrated `LEAN-18` skill meaning cosine gate for the configured model folders (#402).
+///
+/// Falls back to `crate::skills::MEANING_COSINE_GATE` (`0.65`) when empty, default pair, or uncalibrated.
+#[cfg(feature = "library")]
+pub(crate) fn calibrated_skill_gate(models: &[PathBuf]) -> f64 {
+    let default_gate = crate::skills::MEANING_COSINE_GATE;
+    if models.is_empty() {
+        return default_gate;
+    }
+    let manifests: Vec<Option<Value>> = models.iter().map(|d| read_manifest(d)).collect();
+    if is_default_pair(models, &manifests)
+        && manifests
+            .iter()
+            .all(|m| manifest_unit_f64(m.as_ref(), "skill_cosine_gate").is_none())
+    {
+        return default_gate;
+    }
+    let mut sum = 0.0;
+    for (dir, manifest) in models.iter().zip(manifests.iter()) {
+        let Some(gate) = manifest_unit_f64(manifest.as_ref(), "skill_cosine_gate")
+            .or_else(|| recipe_for_dir(dir, manifest.as_ref()).and_then(|r| r.skill_cosine_gate))
+        else {
+            return default_gate;
+        };
+        sum += gate;
+    }
+    sum / models.len() as f64
+}
 
 fn recipe(name: &str) -> Result<&'static Recipe> {
     RECIPES
@@ -1380,5 +1486,80 @@ mod tests {
                 .any(|j| j["kind"] == "models.install" && j["state"] == "done")
         );
         let _ = srv.join();
+    }
+
+    #[test]
+    fn calibrated_floors_resolve_default_pair_jina_manifest_and_uncalibrated() {
+        let t = tempfile::tempdir().unwrap();
+        let bekko = t.path().join("bekko-a8m");
+        let gte = t.path().join("gte-small");
+        let jina = t.path().join("jina-v5-nano");
+        let custom_calibrated = t.path().join("custom-cal");
+        let custom_uncalibrated = t.path().join("custom-raw");
+        for d in [
+            &bekko,
+            &gte,
+            &jina,
+            &custom_calibrated,
+            &custom_uncalibrated,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(
+            custom_calibrated.join("manifest.json"),
+            r#"{"cos_floor": 0.44, "skill_cosine_gate": 0.51}"#,
+        )
+        .unwrap();
+        std::fs::write(custom_uncalibrated.join("manifest.json"), r#"{}"#).unwrap();
+
+        // Empty -> None / default skill gate
+        assert_eq!(super::calibrated_cos_floor(&[]), None);
+        // Default MIT pair in either order -> 0.65
+        assert_eq!(
+            super::calibrated_cos_floor(&[bekko.clone(), gte.clone()]),
+            Some(0.65)
+        );
+        assert_eq!(
+            super::calibrated_cos_floor(&[gte.clone(), bekko.clone()]),
+            Some(0.65)
+        );
+        // Opt-in jina-v5-nano -> 0.48
+        assert_eq!(
+            super::calibrated_cos_floor(std::slice::from_ref(&jina)),
+            Some(0.48)
+        );
+        // Custom manifest override -> 0.44
+        assert_eq!(
+            super::calibrated_cos_floor(std::slice::from_ref(&custom_calibrated)),
+            Some(0.44)
+        );
+        // Uncalibrated custom model -> None (fail safe)
+        assert_eq!(
+            super::calibrated_cos_floor(std::slice::from_ref(&custom_uncalibrated)),
+            None
+        );
+        assert_eq!(
+            super::calibrated_cos_floor(&[jina.clone(), custom_uncalibrated.clone()]),
+            None
+        );
+
+        #[cfg(feature = "library")]
+        {
+            assert_eq!(super::calibrated_skill_gate(&[]), 0.65);
+            assert_eq!(super::calibrated_skill_gate(&[bekko, gte]), 0.65);
+            assert_eq!(
+                super::calibrated_skill_gate(std::slice::from_ref(&jina)),
+                0.52
+            );
+            assert_eq!(super::calibrated_skill_gate(&[custom_calibrated]), 0.51);
+            assert_eq!(
+                super::calibrated_skill_gate(std::slice::from_ref(&custom_uncalibrated)),
+                0.65
+            );
+            assert_eq!(
+                super::calibrated_skill_gate(&[jina, custom_uncalibrated]),
+                0.65
+            );
+        }
     }
 }

@@ -1240,7 +1240,7 @@ pub(super) fn handle_pre_tool_use(
         if let Some(list) = hits["memories"].as_array_mut() {
             list.retain(|m| {
                 is_non_personal_in_scope(m, &project)
-                    && passes_floors(m, s.cos_floor, s.inject_floor)
+                    && passes_floors(m, s.effective_cos_floor(), s.inject_floor)
             });
             raw_count = list.len();
             list.retain(|m| m["id"].as_i64().is_some_and(|id| !st.shown.contains(&id)));
