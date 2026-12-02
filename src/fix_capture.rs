@@ -105,6 +105,16 @@ impl Capture {
     }
 
     fn events(&mut self, bytes: &[u8], cwd: &Path, root: &Path) -> Scan {
+        self.events_into(bytes, cwd, root, &mut Vec::new())
+    }
+
+    fn events_into(
+        &mut self,
+        bytes: &[u8],
+        cwd: &Path,
+        root: &Path,
+        recoveries: &mut Vec<i64>,
+    ) -> Scan {
         let mut running = HashMap::new();
         let mut scan = Scan::default();
         let needles = [
@@ -146,7 +156,7 @@ impl Capture {
                                 Some(at)
                             };
                             if let Some(event_time) = event_time {
-                                self.test(key, ok, event_time, &mut scan.offer);
+                                self.test(key, ok, event_time, &mut scan.offer, recoveries);
                             }
                         }
                     }
@@ -198,6 +208,7 @@ impl Capture {
                                         ok,
                                         if ok { started_at } else { at },
                                         &mut scan.offer,
+                                        recoveries,
                                     );
                                 }
                             }
@@ -217,13 +228,23 @@ impl Capture {
         scan
     }
 
-    fn test(&mut self, key: String, ok: bool, at: i64, offer: &mut Option<Vec<String>>) {
+    fn test(
+        &mut self,
+        key: String,
+        ok: bool,
+        at: i64,
+        offer: &mut Option<Vec<String>>,
+        recoveries: &mut Vec<i64>,
+    ) {
         let previous = self.failed.iter().position(|test| test.key == key);
         if let Some(index) = previous {
             let before = self.failed.remove(index);
             // A parallel test may complete after an edit even though it started before it.
-            if ok && !before.files.is_empty() && at >= before.last_edit_at && offer.is_none() {
-                *offer = Some(before.files);
+            if ok && !before.files.is_empty() && at >= before.last_edit_at {
+                recoveries.push(to_unix_ms(at));
+                if offer.is_none() {
+                    *offer = Some(before.files);
+                }
             }
         }
         if !ok {
@@ -254,6 +275,32 @@ impl Capture {
             }
         }
     }
+}
+
+fn to_unix_ms(ts: i64) -> i64 {
+    if ts >= 1_000_000_000_000_000 {
+        ts / 1_000
+    } else if ts < 1_000_000_000_000 {
+        ts * 1_000
+    } else {
+        ts
+    }
+}
+
+/// Scans `transcript` for test recoveries in `cwd`'s checkout and returns their Unix-millisecond timestamps.
+pub(crate) fn scan_recovery_timestamps(transcript: &Path, cwd: &Path) -> Vec<i64> {
+    let Ok(bytes) = fs::read(transcript) else {
+        return Vec::new();
+    };
+    let Ok(cwd) = fs::canonicalize(cwd) else {
+        return Vec::new();
+    };
+    let Some(root) = checkout_of(&cwd) else {
+        return Vec::new();
+    };
+    let mut recoveries = Vec::new();
+    Capture::default().events_into(&bytes, &cwd, root, &mut recoveries);
+    recoveries
 }
 
 /// The repo-relative path (forward slashes) of an existing file inside `root`, or `None` for anything else: outside the

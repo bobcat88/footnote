@@ -27,7 +27,7 @@ folder in `FOOTNOTE_STATE_DIR`. Footnote gives it user-only permissions.
 | Models (`models/`) | The local embedding models |
 | Code graphs | One per indexed project |
 | Agent skill copies (`skills/agent/`) | Only if you turn on `memory.skill_rewrite`; every revision is kept |
-| Hook logs | `memory-hook/activity.jsonl` records memory ids, projects and times, never what you asked (`memory.activity`). `skill-outcomes.jsonl` holds skill names and counts |
+| Hook logs | `memory-hook/activity.jsonl` records memory ids, projects, sessions, `fix_recovery` timestamps and times, never commands, tool output, file paths or what you asked (`memory.activity`). `skill-outcomes.jsonl` holds skill names and counts |
 | Shell output handles | Full output of commands run through `footnote run`, kept 24 hours (at most 200 handles) and never when a credential is detected |
 | Lean ledgers | Sizes and hook decisions, without commands or tool payloads (`usage.lean_log`) |
 | Usage index (`usage/index.json`) | Per-file token counts, rate limits and structural session metadata (`cwd`, branch and harness/subagent labels) used for `by_activity`; never prompt or answer text |
@@ -39,7 +39,9 @@ folder in `FOOTNOTE_STATE_DIR`. Footnote gives it user-only permissions.
 ### Usage activity classification (`by_activity`)
 
 `footnote usage` splits token spend under `by_activity` (and labels single sessions in `footnote usage --file <path>`
-under `activity`) into four buckets: `reviewing`, `experimenting`, `building` and `unclassified`.
+under `activity`) into four buckets: `reviewing`, `experimenting`, `building` and `unclassified`. It also computes
+`fix_recall_helpfulness` locally from `memory-hook/activity.jsonl` (joining `tool_moment` recalls with `fix_recovery`
+events in the same session and project, with no command/output/prompt text and no network call).
 
 - **Metadata-only privacy guarantee:** Classification uses only structural session metadata: working directory (`cwd`),
   git branch and harness or subagent role/type labels (plus a `/subagents/` path component). Footnote never reads or
