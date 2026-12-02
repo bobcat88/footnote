@@ -2481,3 +2481,99 @@ fn saving_a_memory_applies_the_same_lifetimes_to_older_handoffs() {
     );
     assert_ne!(status_by_chunk(&c, old), "indexed");
 }
+
+#[test]
+fn recurrence_counts_distinct_sessions_and_dedups_same_session() {
+    let (_dir, mut c) = test_db();
+    let res = save_test(
+        &mut c,
+        serde_json::json!([{"text": "Fix: never use unwrap in prod.", "kind": "fix", "scope": "alpha", "observed_at": "2026-12-02"}]),
+    );
+    let id = res[0];
+    assert_eq!(
+        super::guardrail_state_for_session(&c, id, "s1").unwrap(),
+        super::GuardrailState::None
+    );
+    assert_eq!(
+        super::record_recurrence(&mut c, id, "s1", "failed_command").unwrap(),
+        1
+    );
+    assert_eq!(
+        super::record_recurrence(&mut c, id, "s1", "failed_command").unwrap(),
+        1
+    );
+    assert_eq!(
+        super::guardrail_state_for_session(&c, id, "s1").unwrap(),
+        super::GuardrailState::None
+    );
+    assert_eq!(
+        super::guardrail_state_for_session(&c, id, "s2").unwrap(),
+        super::GuardrailState::Suggest { sessions: 2 }
+    );
+    assert_eq!(
+        super::record_recurrence(&mut c, id, "s2", "possible_supersedes").unwrap(),
+        2
+    );
+}
+
+#[test]
+fn guarded_tag_silences_until_later_session_and_stays_hidden_from_prompt_tags() {
+    let (_dir, mut c) = test_db();
+    let res = save_test(
+        &mut c,
+        serde_json::json!([{"text": "Fix: check lockfile before build.", "kind": "fix", "scope": "alpha", "observed_at": "2026-12-02"}]),
+    );
+    let id = res[0];
+    super::record_recurrence(&mut c, id, "s1", "failed_command").unwrap();
+    super::record_recurrence(&mut c, id, "s2", "failed_command").unwrap();
+
+    super::retag(&mut c, id, &["guarded".into()], &[], false).unwrap();
+    assert!(super::prompt_tags(&c, "guarded").unwrap().is_empty());
+    assert!(
+        super::candidates(&c, Some("alpha"), &["rust".into()])
+            .unwrap()
+            .contains(&id)
+    );
+    assert_eq!(
+        super::guardrail_state_for_session(&c, id, "s2").unwrap(),
+        super::GuardrailState::None
+    );
+    assert_eq!(
+        super::guardrail_state_for_session(&c, id, "s3").unwrap(),
+        super::GuardrailState::Broken { sessions: 3 }
+    );
+    super::record_recurrence(&mut c, id, "s3", "failed_command").unwrap();
+    let rep = super::recurrences(&c, Some("alpha"), 10).unwrap();
+    assert_eq!(rep["total"], 1);
+    assert_eq!(rep["recurrences"][0]["guarded"], true);
+    assert_eq!(rep["recurrences"][0]["guard_broken"], true);
+    assert_eq!(rep["recurrences"][0]["sessions"], 3);
+}
+
+#[test]
+fn recurrences_report_orders_by_sessions_and_handles_legacy_db() {
+    let (_dir, mut c) = test_db();
+    let empty = super::recurrences(&c, None, 10).unwrap();
+    assert_eq!(empty["total"], 0);
+    assert_eq!(empty["recurrences"].as_array().unwrap().len(), 0);
+
+    let r1 = save_test(
+        &mut c,
+        serde_json::json!([
+            {"text": "Fix: first issue.", "kind": "fix", "scope": "alpha", "observed_at": "2026-12-02"},
+            {"text": "Fix: second issue.", "kind": "fix", "scope": "alpha", "observed_at": "2026-12-02"}
+        ]),
+    );
+    let id1 = r1[0];
+    let id2 = r1[1];
+    super::record_recurrence(&mut c, id1, "s1", "failed_command").unwrap();
+    super::record_recurrence(&mut c, id2, "s1", "failed_command").unwrap();
+    super::record_recurrence(&mut c, id2, "s2", "failed_command").unwrap();
+
+    let rep = super::recurrences(&c, None, 10).unwrap();
+    assert_eq!(rep["total"], 2);
+    assert_eq!(rep["recurrences"][0]["id"], id2);
+    assert_eq!(rep["recurrences"][0]["sessions"], 2);
+    assert_eq!(rep["recurrences"][1]["id"], id1);
+    assert_eq!(rep["recurrences"][1]["sessions"], 1);
+}
