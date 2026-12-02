@@ -241,15 +241,25 @@ fn alive(pid: u32) -> bool {
             ok && code == STILL_ACTIVE as u32
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        // Signal 0 checks existence without touching the process.
-        std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: `pid` is a positive `pid_t` and signal `0` performs only an existence/permission check.
+        let rc = unsafe { libc::kill(pid, 0) };
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        kill_result_is_alive(rc, errno)
     }
+    #[cfg(not(any(windows, unix)))]
+    {
+        false
+    }
+}
+
+#[cfg(unix)]
+fn kill_result_is_alive(rc: i32, errno: i32) -> bool {
+    rc == 0 || errno == libc::EPERM
 }
 
 #[cfg(test)]
@@ -346,6 +356,7 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(windows)]
     fn leftover_tmp(dir: &Path) -> Vec<PathBuf> {
         std::fs::read_dir(dir.join("jobs"))
             .unwrap()
@@ -436,5 +447,47 @@ mod tests {
             (&v["state"], &v["error"]),
             (&json!("failed"), &json!("boom"))
         );
+    }
+
+    #[test]
+    fn alive_reports_current_process_as_live() {
+        assert!(alive(std::process::id()));
+    }
+
+    #[test]
+    fn alive_rejects_zero_and_pid_overflow() {
+        assert!(!alive(0));
+        assert!(!alive(u32::MAX));
+    }
+
+    #[test]
+    fn alive_reports_exited_child_as_dead() {
+        #[cfg(windows)]
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .spawn()
+            .unwrap();
+        #[cfg(not(windows))]
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+
+        let child_pid = child.id();
+        let status = child.wait().unwrap();
+        assert!(status.success());
+        assert!(!alive(child_pid));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_result_is_alive_treats_zero_and_eperm_as_alive() {
+        assert!(kill_result_is_alive(0, 0));
+        assert!(kill_result_is_alive(-1, libc::EPERM));
+        assert!(!kill_result_is_alive(-1, libc::ESRCH));
+        // SAFETY: `geteuid` is always safe to call and has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(alive(1));
+        }
     }
 }
