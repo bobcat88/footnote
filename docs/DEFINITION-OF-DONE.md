@@ -14,7 +14,7 @@ story's own acceptance criteria both hold. A story that cannot meet a line says 
    checked) and passes `python scripts/third_party.py --check`.
 5. **Docs follow the code:** README and the user wiki ([`docs/wiki/`](wiki/README.md)) for anything a user sees, the roadmap entry,
    design notes for a decision. A release tag fails while a wiki page is a draft or a stub.
-6. **Installed:** the engine binary is rebuilt and installed (old one renamed `footnote.exe.replaced-<time>`) when the engine changed.
+6. **Installed:** the engine binary is rebuilt and installed (old one renamed `footnote.exe.replaced-<time>`) when the engine changed. On Windows, use `python scripts/install_local.py` so `--features gpu-module` and post-install `footnote status` verification are preserved.
 7. **The issue is closed by its MR** ("Closes #N"), with what is left as new issues, never as silent leftovers.
 
 ## Extra, by kind of story
