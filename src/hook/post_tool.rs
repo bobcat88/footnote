@@ -1,0 +1,896 @@
+#[cfg(feature = "code")]
+use super::pre_tool::is_edit_tool;
+#[cfg(feature = "library")]
+use super::untrusted::untrusted_source_in_event;
+#[cfg(feature = "code")]
+use super::workspace::product_enabled;
+use super::{
+    Event, Settings, SpanStart,
+    budget::{
+        MemoryFitPolicy, MemoryLineStyle, TurnAllocator, TurnSection, branch_cue_score,
+        extract_task_signals, passes_floors,
+    },
+    context,
+    delivery::{
+        SharedDeliverySync, TurnIntent, load_session, resolve_turn_state, safe_session_id,
+        save_session_preserving_delivery, session_path,
+    },
+    git::{
+        HeadState, Repo, RepoFacts, git_run_raw, is_valid_oid, project_of, project_of_repo,
+        read_repo,
+    },
+    note_recall_outcome,
+    pre_tool::{
+        TOOL_MOMENT_LIMIT, hook_tool_input, hook_tool_name, is_non_personal_in_scope,
+        is_shell_tool, shell_tokens,
+    },
+    timed,
+};
+use anyhow::Result;
+use serde_json::Value;
+#[cfg(feature = "code")]
+use std::path::PathBuf;
+use std::{path::Path, time::Duration};
+
+pub(super) fn exit_code_of(v: &Value) -> Option<i64> {
+    let keys = [
+        "exit_code",
+        "exitCode",
+        "status",
+        "returnCode",
+        "returncode",
+    ];
+    for obj in [
+        v,
+        &v["tool_response"],
+        &v["tool_result"],
+        &v["toolOutput"],
+        &v["tool_output"],
+    ] {
+        for k in keys {
+            if let Some(n) = obj.get(k).and_then(Value::as_i64) {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn is_failed_command(event: &Value, event_name: &str) -> bool {
+    if event_name == "PostToolUseFailure" {
+        return true;
+    }
+    if event["is_error"] == true
+        || event["isError"] == true
+        || event["tool_response"]["is_error"] == true
+        || event["tool_response"]["isError"] == true
+        || event["tool_result"]["is_error"] == true
+        || event["tool_result"]["isError"] == true
+    {
+        return true;
+    }
+    if exit_code_of(event).is_some_and(|code| code != 0) {
+        return true;
+    }
+    event["error"]
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty())
+        || event["error"].is_object()
+        || event["tool_response"]["error"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+pub(super) fn value_text(v: &Value, out: &mut String) {
+    match v {
+        Value::String(s) if !s.trim().is_empty() => {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(s.trim());
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(t) = item.get("text").and_then(Value::as_str) {
+                    value_text(&Value::String(t.to_string()), out);
+                } else {
+                    value_text(item, out);
+                }
+            }
+        }
+        Value::Object(map) => {
+            for k in ["error", "stderr", "stdout", "output", "message", "content"] {
+                if let Some(val) = map.get(k) {
+                    value_text(val, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn extract_failed_command_line(event: &Value) -> &str {
+    hook_tool_input(event)
+        .and_then(|input| {
+            input
+                .get("command")
+                .or_else(|| input.get("CommandLine"))
+                .or_else(|| input.get("cmd"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .unwrap_or("")
+}
+
+pub(super) fn extract_failed_command_output(event: &Value) -> String {
+    let mut text = String::new();
+    for key in [
+        "error",
+        "stderr",
+        "stdout",
+        "output",
+        "tool_response",
+        "tool_result",
+        "tool_output",
+        "toolOutput",
+    ] {
+        if let Some(val) = event.get(key) {
+            value_text(val, &mut text);
+        }
+    }
+    text
+}
+
+pub(super) fn extract_failed_command_text(event: &Value) -> String {
+    let mut text = String::new();
+    let cmd = extract_failed_command_line(event);
+    if !cmd.is_empty() {
+        text.push_str(cmd);
+    }
+    let out = extract_failed_command_output(event);
+    if !out.is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&out);
+    }
+    text
+}
+
+pub(super) const BRANCH_CUE_LIMIT: usize = 4;
+pub(super) const BRANCH_CUE_MAX_CHARS: usize = 900;
+pub(super) const BRANCH_CUE_MAX_ANCHORS: usize = 64;
+
+pub(super) fn has_memory_tag(m: &Value, tag: &str) -> bool {
+    m["tags"]
+        .as_array()
+        .is_some_and(|tags| tags.iter().any(|t| t.as_str() == Some(tag)))
+}
+
+/// Extract `#NNN` issue anchors (2-6 digits) from a branch name (e.g. `feat/branch-cue-88` -> `#88`),
+/// skipping `YYYY-MM-DD` date triplets so release/date branches inject zero false positives (#88).
+pub(super) fn branch_issue_anchors(head: &HeadState) -> Vec<String> {
+    let HeadState::Branch(branch) = head else {
+        return vec![];
+    };
+    let parts: Vec<&str> = branch
+        .split(['/', '-', '_'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    let is_num = |s: &str, lo: u32, hi: u32| -> bool {
+        s.bytes().all(|b| b.is_ascii_digit())
+            && s.parse::<u32>().is_ok_and(|n| (lo..=hi).contains(&n))
+    };
+    let mut skip = vec![false; parts.len()];
+    for i in 0..parts.len().saturating_sub(2) {
+        if parts[i].len() == 4
+            && parts[i + 1].len() == 2
+            && parts[i + 2].len() == 2
+            && is_num(parts[i], 1900, 2100)
+            && is_num(parts[i + 1], 1, 12)
+            && is_num(parts[i + 2], 1, 31)
+        {
+            skip[i] = true;
+            skip[i + 1] = true;
+            skip[i + 2] = true;
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    for (idx, part) in parts.iter().enumerate() {
+        if skip[idx] {
+            continue;
+        }
+        let digits = part.strip_prefix('#').unwrap_or(part);
+        if (2..=6).contains(&digits.len())
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && digits.bytes().any(|b| b != b'0')
+            && let Some(a) = footnote_memory::anchor(&format!("#{digits}"))
+        {
+            out.insert(a);
+            if out.len() >= 8 {
+                break;
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// Parse `git status --porcelain=v1 -z` NUL-delimited records into repo-relative file paths.
+pub(super) fn parse_porcelain_z(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut iter = raw.split('\0');
+    while let Some(entry) = iter.next() {
+        let bytes = entry.as_bytes();
+        if bytes.len() <= 3 || bytes[2] != b' ' {
+            continue;
+        }
+        let (x, y) = (bytes[0], bytes[1]);
+        let path = &entry[3..];
+        if !path.is_empty() && !path.ends_with('/') {
+            out.push(path.to_string());
+        }
+        if (matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C'))
+            && let Some(orig) = iter.next()
+            && !orig.is_empty()
+            && !orig.ends_with('/')
+        {
+            out.push(orig.to_string());
+        }
+    }
+    out
+}
+
+/// Collect normalized file paths changed on the current branch relative to its base (plus working-tree diff)
+/// and any `#NNN` issue anchors in the branch name (#88).
+pub(super) fn branch_changed_anchors(repo: &RepoFacts) -> Vec<String> {
+    let mut anchors = std::collections::BTreeSet::new();
+    for issue in branch_issue_anchors(&repo.head) {
+        anchors.insert(issue);
+    }
+    let worktree = repo.worktree_root.to_string_lossy();
+    // 1. Committed branch diff vs merge-base with detected base branch (skipped when HEAD == base).
+    if let (Some(base), Some(head)) = (repo.base_oid.as_deref(), repo.head_oid.as_deref())
+        && base != head
+        && is_valid_oid(base)
+        && is_valid_oid(head)
+    {
+        let range = format!("{base}...{head}");
+        if let Some((Some(0), out)) = git_run_raw(
+            &worktree,
+            &[
+                "-c",
+                "diff.relative=false",
+                "diff",
+                "--name-only",
+                "-z",
+                "--no-ext-diff",
+                "--no-textconv",
+                &range,
+            ],
+            Duration::from_millis(800),
+        ) {
+            for raw in out.split('\0') {
+                if !raw.is_empty()
+                    && !raw.ends_with('/')
+                    && let Some(a) = footnote_memory::anchor(raw)
+                {
+                    anchors.insert(a);
+                }
+            }
+        }
+    }
+    // 2. Working-tree diff (staged + unstaged + untracked). Fail closed for working-tree status when
+    // the repository defines its own `[filter ...]` driver (#392), falling back to staged tree diff only.
+    if !repo.has_repo_filter {
+        if let Some((Some(0), out)) = git_run_raw(
+            &worktree,
+            &[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--ignore-submodules=all",
+                "--untracked-files=normal",
+            ],
+            Duration::from_millis(500),
+        ) {
+            for raw in parse_porcelain_z(&out) {
+                if let Some(a) = footnote_memory::anchor(&raw) {
+                    anchors.insert(a);
+                }
+            }
+        }
+    } else if repo.head_oid.is_some()
+        && let Some((Some(0), out)) = git_run_raw(
+            &worktree,
+            &[
+                "-c",
+                "diff.relative=false",
+                "diff",
+                "--cached",
+                "--name-only",
+                "-z",
+                "--no-ext-diff",
+                "--no-textconv",
+                "HEAD",
+            ],
+            Duration::from_millis(500),
+        )
+    {
+        for raw in out.split('\0') {
+            if !raw.is_empty()
+                && !raw.ends_with('/')
+                && let Some(a) = footnote_memory::anchor(raw)
+            {
+                anchors.insert(a);
+            }
+        }
+    }
+    anchors.into_iter().take(BRANCH_CUE_MAX_ANCHORS).collect()
+}
+
+pub(super) fn branch_cue_rank(m: &Value) -> u8 {
+    if has_memory_tag(m, "locked") {
+        0
+    } else if has_memory_tag(m, "decision") {
+        1
+    } else if m["kind"].as_str() == Some("fix") {
+        2
+    } else {
+        3
+    }
+}
+
+/// Collect ranked, scoped, deduplicated branch context cue candidates (`(title, hits)`)
+/// without rendering them, so they compete directly in the unified `TurnAllocator` (#60, #88).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn collect_branch_cue_candidates(
+    state: &Path,
+    dir: &Path,
+    s: &Settings,
+    db: &Path,
+    existing_conn: Option<&rusqlite::Connection>,
+    project: &str,
+    session_id: &str,
+    repo: &RepoFacts,
+    shown: &[i64],
+) -> Result<Option<(String, Vec<Value>)>> {
+    if project.is_empty() || project == "personal" || !db.exists() {
+        return Ok(None);
+    }
+    let anchors = branch_changed_anchors(repo);
+    if anchors.is_empty() {
+        return Ok(None);
+    }
+    let mut hits = timed(state, s.metrics, "hook.branch_cue", SpanStart::Skip, || {
+        if let Some(conn) = existing_conn {
+            crate::memory::anchored_in_scope(conn, &anchors, Some(project), 64)
+        } else {
+            let conn = crate::app::open(db, false)?;
+            crate::memory::anchored_in_scope(&conn, &anchors, Some(project), 64)
+        }
+    })?;
+    // Defense in depth: strict project + global scope, zero personal leaks, exclude plain session summaries.
+    hits.retain(|m| {
+        is_non_personal_in_scope(m, project)
+            && (m["kind"].as_str() != Some("session")
+                || has_memory_tag(m, "locked")
+                || has_memory_tag(m, "decision"))
+    });
+    let raw_count = hits.len();
+    hits.retain(|m| m["id"].as_i64().is_some_and(|id| !shown.contains(&id)));
+    if hits.is_empty() {
+        note_recall_outcome(
+            s,
+            dir,
+            "branch_cue_skip",
+            project,
+            session_id,
+            &[],
+            Some(if raw_count > 0 {
+                "already_shown"
+            } else {
+                "no_match"
+            }),
+            0,
+        );
+        return Ok(None);
+    }
+    hits.sort_by(|a, b| {
+        branch_cue_rank(a)
+            .cmp(&branch_cue_rank(b))
+            .then_with(|| {
+                b["observed_at"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .cmp(a["observed_at"].as_str().unwrap_or_default())
+            })
+            .then_with(|| {
+                b["id"]
+                    .as_i64()
+                    .unwrap_or(0)
+                    .cmp(&a["id"].as_i64().unwrap_or(0))
+            })
+    });
+    hits.truncate(BRANCH_CUE_LIMIT);
+    let title = match repo.head.display_name() {
+        Some(branch) => format!("Branch context memories ({branch})"),
+        None => "Branch context memories".to_string(),
+    };
+    Ok(Some((title, hits)))
+}
+
+pub(super) fn is_branch_switch_command(cmd: &str) -> bool {
+    let tokens = shell_tokens(cmd);
+    let mut i = 0;
+    while i < tokens.len() {
+        let bin = tokens[i]
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if bin == "git" || bin == "git.exe" {
+            let mut j = i + 1;
+            while j < tokens.len() {
+                let t = tokens[j].as_str();
+                if matches!(t, "&&" | "||" | ";" | "|") {
+                    break;
+                }
+                if matches!(t, "-C" | "-c" | "--git-dir" | "--work-tree") {
+                    j += 2;
+                    continue;
+                }
+                if t.starts_with('-') {
+                    j += 1;
+                    continue;
+                }
+                if matches!(t, "checkout" | "switch") {
+                    return true;
+                }
+                break;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+pub(super) fn handle_post_tool_branch_switch(
+    state: &Path,
+    s: &Settings,
+    e: &Event,
+    event: &Value,
+) -> Result<Option<Value>> {
+    if e.name != "PostToolUse" {
+        return Ok(None);
+    }
+    let cmd = extract_failed_command_line(event);
+    if !is_branch_switch_command(cmd) {
+        return Ok(None);
+    }
+    let db = s.db(state);
+    if !db.exists() {
+        return Ok(None);
+    }
+    let repo = read_repo(&e.cwd);
+    let Repo::Read(facts) = &repo else {
+        return Ok(None);
+    };
+    let project = project_of_repo(&e.cwd, &repo);
+    if project.is_empty() || project == "personal" {
+        return Ok(None);
+    }
+    let dir = state.join("memory-hook");
+    crate::state::ensure_private_dir(&dir)?;
+    let session_id = safe_session_id(&e.session);
+    let path = session_path(&dir, &e.session);
+    let mut st = load_session(&path);
+    let current_hash = facts.branch_context_hash();
+    let switched = st
+        .branch_hash
+        .as_deref()
+        .is_some_and(|prev| prev != current_hash);
+    if !switched {
+        if st.branch_hash.is_none() {
+            st.branch_hash = Some(current_hash);
+            save_session_preserving_delivery(&dir, &path, &mut st)?;
+        }
+        return Ok(None);
+    }
+    st.branch_hash = Some(current_hash);
+    let ceiling = s.host_turn_budget();
+    let cue_budget = if s.turn_budget_chars > 0 {
+        s.turn_budget_chars
+    } else if s.pointer_packing && s.recall_max_chars > 0 {
+        s.recall_max_chars.min(BRANCH_CUE_MAX_CHARS)
+    } else {
+        BRANCH_CUE_MAX_CHARS
+    }
+    .min(ceiling);
+    let intent = TurnIntent::from_tool_event(e, &st);
+    if resolve_turn_state(Some(&st), &intent, ceiling, cue_budget).effective_budget == 0 {
+        save_session_preserving_delivery(&dir, &path, &mut st)?;
+        note_recall_outcome(
+            s,
+            &dir,
+            "branch_cue_skip",
+            &project,
+            &session_id,
+            &[],
+            Some("budget_full"),
+            0,
+        );
+        return Ok(None);
+    }
+    let sync = SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false);
+    let Some((title, hits)) = collect_branch_cue_candidates(
+        state,
+        &dir,
+        s,
+        &db,
+        None,
+        &project,
+        &session_id,
+        facts,
+        &st.shown,
+    )?
+    else {
+        save_session_preserving_delivery(&dir, &path, &mut st)?;
+        return Ok(None);
+    };
+    let mut alloc = TurnAllocator::new(cue_budget);
+    alloc.set_title(TurnSection::BranchCue, title);
+    let full_top_k = if s.pointer_packing {
+        s.recall_full_top_k.min(2)
+    } else {
+        BRANCH_CUE_LIMIT
+    };
+    for (idx, m) in hits.into_iter().enumerate() {
+        let fit = if idx >= full_top_k {
+            MemoryFitPolicy::PointerOnly
+        } else {
+            MemoryFitPolicy::FullOrPointer
+        };
+        alloc.push_memory(
+            TurnSection::BranchCue,
+            branch_cue_score(&m, idx),
+            idx,
+            m,
+            MemoryLineStyle::ShortRecall,
+            fit,
+        );
+    }
+    let allocated = sync.allocate_and_commit(
+        &dir,
+        &path,
+        &mut st,
+        &db,
+        &intent,
+        ceiling,
+        cue_budget,
+        alloc,
+        &[],
+        true,
+        |_, _| {},
+    )?;
+    if allocated.memories.is_empty() {
+        note_recall_outcome(
+            s,
+            &dir,
+            "branch_cue_skip",
+            &project,
+            &session_id,
+            &[],
+            Some("budget_full"),
+            0,
+        );
+        return Ok(None);
+    }
+    let hit_vals: Vec<Value> = allocated
+        .memories
+        .iter()
+        .map(|(_, m, _)| m["id"].clone())
+        .collect();
+    note_recall_outcome(
+        s,
+        &dir,
+        "branch_cue",
+        &project,
+        &session_id,
+        &hit_vals,
+        Some("branch_switch"),
+        hit_vals.len(),
+    );
+    Ok(context(e, allocated.text))
+}
+
+/// After a tool that may have changed files (an edit of a source file, any shell command), bring the project's code graph up
+/// to date (#416). A one-file sync costs more than a hook may (0.3 s and up), so it runs in one detached
+/// `footnote code-sync --queued`; the agent never waits for it, and a query that arrives first waits up to two seconds or
+/// says the graph is updating. Best effort: nothing here can fail the hook.
+#[cfg(feature = "code")]
+pub(super) fn code_sync_after_tool(state: &Path, e: &Event, event: &Value) {
+    let tool = hook_tool_name(event);
+    let edited: Option<PathBuf> = if is_edit_tool(tool) && e.name == "PostToolUse" {
+        let Some(raw) = hook_tool_input(event).and_then(|input| {
+            [
+                "file_path",
+                "filePath",
+                "path",
+                "Path",
+                "TargetFile",
+                "target_file",
+            ]
+            .into_iter()
+            .find_map(|k| input.get(k).and_then(Value::as_str))
+        }) else {
+            return;
+        };
+        if !footnote_code::sync::is_tracked_path(raw) {
+            return;
+        }
+        let p = Path::new(raw.trim());
+        Some(if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            Path::new(&e.cwd).join(p)
+        })
+    } else if is_shell_tool(tool) {
+        None
+    } else {
+        return;
+    };
+    if e.cwd.is_empty()
+        || !footnote_code::sync::autosync_enabled()
+        || !product_enabled(state, "code")
+    {
+        return;
+    }
+    let mut roots: Vec<PathBuf> = Vec::with_capacity(3);
+    if let Repo::Read(facts) = read_repo(&e.cwd) {
+        roots.push(facts.worktree_root.clone());
+        roots.push(facts.main_root.clone());
+    }
+    roots.push(PathBuf::from(&e.cwd));
+    for root in roots {
+        if edited.as_ref().is_some_and(|p| !p.starts_with(&root)) {
+            continue;
+        }
+        let Ok(db) = crate::app::code_db_in(state, &root) else {
+            continue;
+        };
+        if db.is_file() {
+            footnote_code::sync::forget_check(&db);
+            let _ = crate::app::spawn_code_sync(&root);
+            return;
+        }
+    }
+}
+
+pub(super) fn handle_post_tool_failure(
+    state: &Path,
+    s: &Settings,
+    e: &Event,
+    event: &Value,
+) -> Result<Option<Value>> {
+    #[cfg(feature = "library")]
+    if let Some(src) = untrusted_source_in_event(event) {
+        let project = project_of(&e.cwd);
+        let _ = crate::agent_skills::mark_session_untrusted(state, &e.session, &project, &src);
+    }
+    let tool = hook_tool_name(event);
+    if !is_shell_tool(tool) {
+        return Ok(None);
+    }
+    if !is_failed_command(event, &e.name) {
+        return handle_post_tool_branch_switch(state, s, e, event);
+    }
+    let project = project_of(&e.cwd);
+    if project.is_empty() || project == "personal" {
+        return Ok(None);
+    }
+    let db = s.db(state);
+    if !db.exists() {
+        return Ok(None);
+    }
+    let command = extract_failed_command_line(event);
+    let output = extract_failed_command_output(event);
+    let combined = extract_failed_command_text(event);
+    if combined.trim().is_empty() {
+        return Ok(None);
+    }
+    let exit_code = exit_code_of(event);
+    let signatures = crate::memory::extract_command_failure_signatures(command, &output, exit_code);
+    let dir = state.join("memory-hook");
+    crate::state::ensure_private_dir(&dir)?;
+    let session_id = safe_session_id(&e.session);
+    let path = session_path(&dir, &e.session);
+    if signatures.is_empty() {
+        note_recall_outcome(
+            s,
+            &dir,
+            "tool_moment_skip",
+            &project,
+            &session_id,
+            &[],
+            Some("no_signature"),
+            0,
+        );
+        return Ok(None);
+    }
+    let mut st = load_session(&path);
+    let ceiling = s.host_turn_budget();
+    let intent = TurnIntent::from_tool_event(e, &st);
+    if resolve_turn_state(Some(&st), &intent, ceiling, ceiling).effective_budget == 0 {
+        note_recall_outcome(
+            s,
+            &dir,
+            "tool_moment_skip",
+            &project,
+            &session_id,
+            &[],
+            Some("budget_full"),
+            0,
+        );
+        return Ok(None);
+    }
+    let sync = SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false);
+    let signals = extract_task_signals(&combined, &e.cwd);
+    let mut list = timed(
+        state,
+        s.metrics,
+        "hook.failed_command",
+        SpanStart::Skip,
+        || {
+            let conn = crate::app::open(&db, false)?;
+            crate::memory::match_error_signatures(
+                &conn,
+                &signatures,
+                &signals.anchors,
+                Some(&project),
+                TOOL_MOMENT_LIMIT * 4,
+            )
+        },
+    )?;
+    list.retain(|m| {
+        is_non_personal_in_scope(m, &project) && passes_floors(m, s.cos_floor, s.inject_floor)
+    });
+    let raw_count = list.len();
+    list.retain(|m| m["id"].as_i64().is_some_and(|id| !st.shown.contains(&id)));
+    list.truncate(TOOL_MOMENT_LIMIT);
+    let fixes = list;
+    if fixes.is_empty() {
+        note_recall_outcome(
+            s,
+            &dir,
+            "tool_moment_skip",
+            &project,
+            &session_id,
+            &[],
+            Some(if raw_count > 0 {
+                "already_shown"
+            } else {
+                "no_match"
+            }),
+            0,
+        );
+        return Ok(None);
+    }
+    let mut alloc = TurnAllocator::new(ceiling);
+    alloc.set_title(
+        TurnSection::ToolMemories,
+        "Matching fixes for failed command",
+    );
+    let full_top_k = if s.pointer_packing {
+        s.recall_full_top_k.min(TOOL_MOMENT_LIMIT)
+    } else {
+        TOOL_MOMENT_LIMIT
+    };
+    let mut guardrail_cues: std::collections::HashMap<i64, String> =
+        std::collections::HashMap::new();
+    if st.guardrail_shown.is_empty()
+        && let Ok(conn) = crate::app::open(&db, false)
+    {
+        for m in &fixes {
+            if m["kind"].as_str() == Some("fix")
+                && let Some(id) = m["id"].as_i64()
+                && let Ok(state) =
+                    crate::memory::guardrail_state_for_session(&conn, id, &session_id)
+            {
+                let cue = match state {
+                    crate::memory::GuardrailState::None => None,
+                    crate::memory::GuardrailState::Suggest { sessions } => Some(format!(
+                        "Guardrail: fix #{id} recurred across {sessions} sessions — add a lint rule, test, or gate check, then run `footnote memory-tag {id} --add guarded`."
+                    )),
+                    crate::memory::GuardrailState::Broken { sessions } => Some(format!(
+                        "Guardrail notice: fix #{id} is tagged `guarded` but recurred again ({sessions} sessions) — the guard did not hold; tighten the check."
+                    )),
+                };
+                if let Some(cue) = cue {
+                    guardrail_cues.insert(id, cue);
+                }
+            }
+        }
+    }
+    for (idx, m) in fixes.into_iter().enumerate() {
+        let score = if m["kind"].as_str() == Some("fix") {
+            0.94 - (idx as f64) * 0.03
+        } else {
+            0.80 - (idx as f64) * 0.03
+        };
+        let fit = if idx >= full_top_k {
+            MemoryFitPolicy::PointerOnly
+        } else {
+            MemoryFitPolicy::FullOrPointer
+        };
+        let cue = m["id"].as_i64().and_then(|id| guardrail_cues.remove(&id));
+        alloc.push_memory_with_guardrail(
+            TurnSection::ToolMemories,
+            score,
+            idx,
+            m,
+            MemoryLineStyle::ShortRecall,
+            fit,
+            cue,
+        );
+    }
+    let allocated = sync.allocate_and_commit(
+        &dir,
+        &path,
+        &mut st,
+        &db,
+        &intent,
+        ceiling,
+        ceiling,
+        alloc,
+        &[],
+        false,
+        |_, _| {},
+    )?;
+    if allocated.memories.is_empty() {
+        note_recall_outcome(
+            s,
+            &dir,
+            "tool_moment_skip",
+            &project,
+            &session_id,
+            &[],
+            Some("budget_full"),
+            0,
+        );
+        return Ok(None);
+    }
+    let surfaced_fix_ids: Vec<i64> = allocated
+        .memories
+        .iter()
+        .filter(|(_, m, _)| m["kind"].as_str() == Some("fix"))
+        .filter_map(|(_, m, _)| m["id"].as_i64())
+        .collect();
+    if !surfaced_fix_ids.is_empty()
+        && let Ok(mut wconn) = crate::app::open(&db, true)
+    {
+        for id in surfaced_fix_ids {
+            let _ = crate::memory::record_recurrence(&mut wconn, id, &session_id, "failed_command");
+        }
+    }
+    let hit_ids: Vec<Value> = allocated
+        .memories
+        .iter()
+        .map(|(_, m, _)| m["id"].clone())
+        .collect();
+    let anchor_hits = allocated
+        .memories
+        .iter()
+        .filter(|(_, m, _)| matches!(m["match"].as_str(), Some("anchor" | "error_signature")))
+        .count();
+    note_recall_outcome(
+        s,
+        &dir,
+        "tool_moment",
+        &project,
+        &session_id,
+        &hit_ids,
+        Some("failed_command"),
+        anchor_hits,
+    );
+    Ok(context(e, allocated.text))
+}

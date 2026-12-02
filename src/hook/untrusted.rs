@@ -1,0 +1,819 @@
+#[cfg(feature = "library")]
+use super::pre_tool::{hook_tool_input, hook_tool_name, is_shell_tool};
+use super::{Event, Session, Settings};
+use serde_json::Value;
+use std::{fs, io::Read, path::Path};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TranscriptTail {
+    pub(super) tokens: u64,
+    pub(super) last_ts_unix: Option<i64>,
+}
+
+/// The prompt size and last assistant timestamp from the tail of a Claude Code or Antigravity session file.
+/// Only the tail is read, and only numbers/timestamps are kept.
+pub(super) fn transcript_tail(transcript: &Path) -> Option<TranscriptTail> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = fs::File::open(transcript).ok()?;
+    let len = f.metadata().ok()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(512 * 1024)))
+        .ok()?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).ok()?;
+    buf.split(|&b| b == b'\n').rev().find_map(|line| {
+        if line.windows(18).any(|w| w == b"\"PLANNER_RESPONSE\"") {
+            let v: Value = serde_json::from_slice(line).ok()?;
+            if v["type"] != "PLANNER_RESPONSE" {
+                return None;
+            }
+            let tokens = v["input_tokens"].as_u64().unwrap_or(0)
+                + v["cache_read_tokens"].as_u64().unwrap_or(0);
+            if tokens == 0 {
+                return None;
+            }
+            let last_ts_unix = v["created_at"]
+                .as_str()
+                .and_then(|ts| {
+                    time::OffsetDateTime::parse(ts, &time::format_description::well_known::Rfc3339)
+                        .ok()
+                })
+                .map(|dt| dt.unix_timestamp());
+            return Some(TranscriptTail {
+                tokens,
+                last_ts_unix,
+            });
+        }
+        if !line.windows(7).any(|w| w == b"\"usage\"") {
+            return None;
+        }
+        let v: Value = serde_json::from_slice(line).ok()?;
+        let u = v["message"].get("usage")?;
+        let n = |k: &str| u[k].as_u64().unwrap_or(0);
+        if v["type"] != "assistant" {
+            return None;
+        }
+        let tokens =
+            n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
+        let last_ts_unix = v["timestamp"]
+            .as_str()
+            .and_then(|ts| {
+                time::OffsetDateTime::parse(ts, &time::format_description::well_known::Rfc3339).ok()
+            })
+            .map(|dt| dt.unix_timestamp());
+        Some(TranscriptTail {
+            tokens,
+            last_ts_unix,
+        })
+    })
+}
+
+/// Newest model identifier reported in the tail of a Claude Code, Codex, Antigravity or DeepSeek Harness transcript (#59).
+pub(super) fn transcript_model(transcript: &Path) -> Option<String> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = fs::File::open(transcript).ok()?;
+    let len = f.metadata().ok()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(256 * 1024)))
+        .ok()?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).ok()?;
+    buf.split(|&b| b == b'\n').rev().find_map(|line| {
+        if !line.windows(7).any(|w| w == b"\"model\"") {
+            return None;
+        }
+        let v: Value = serde_json::from_slice(line).ok()?;
+        let found = match v["type"].as_str() {
+            Some("assistant") => v["message"]["model"].as_str(),
+            Some("PLANNER_RESPONSE") => v["model"].as_str(),
+            Some("assistant/message") => v["data"]["message"]["source"]["model"].as_str(),
+            _ => v["payload"]["model"]
+                .as_str()
+                .or_else(|| v["model"].as_str()),
+        }?;
+        let trimmed = found.trim();
+        (!trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("unknown"))
+            .then(|| trimmed.to_string())
+    })
+}
+
+/// Returns idle minutes when the session exceeded the idle-cache-expiry threshold and minimum context size (#379).
+pub(super) fn idle_handoff_minutes_hit(
+    s: &Settings,
+    tail: TranscriptTail,
+    now_unix: i64,
+) -> Option<u64> {
+    if s.idle_handoff_minutes == 0 || tail.tokens < s.idle_handoff_min_tokens {
+        return None;
+    }
+    let last = tail.last_ts_unix?;
+    let idle_secs = now_unix.saturating_sub(last).max(0) as u64;
+    let idle_mins = idle_secs / 60;
+    (idle_mins >= s.idle_handoff_minutes).then_some(idle_mins)
+}
+
+/// Most of a session file one Stop scans for skill outcomes; past it, only the newest part is read.
+pub(super) const MAX_SCAN: u64 = 8 * 1024 * 1024;
+
+/// Watches the skills just suggested (#443): logs the suggestion, and on the first watch starts the scan at the end of the
+/// session file, since only what follows a suggestion matters.
+#[cfg(feature = "library")]
+pub(super) fn watch_skills(
+    state: &Path,
+    st: &mut Session,
+    e: &Event,
+    project: &str,
+    picked: &[Value],
+) {
+    for p in picked {
+        let name = p["name"].as_str().unwrap_or_default();
+        let dir = Path::new(p["path"].as_str().unwrap_or_default())
+            .parent()
+            .map(|d| d.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if name.is_empty() || dir.is_empty() {
+            continue;
+        }
+        if st.skill_watch.is_empty() && st.scan_from == 0 && !e.transcript.is_empty() {
+            st.scan_from = fs::metadata(&e.transcript).map_or(0, |m| m.len());
+        }
+        let w = crate::skill_outcomes::Watch {
+            name: name.into(),
+            theme: p["theme"].as_str().unwrap_or_default().into(),
+            dir,
+            scope: p["scope"].as_str().map(String::from),
+            rev: p["revision"].as_u64(),
+            ..Default::default()
+        };
+        crate::skill_outcomes::append(state, project, &w, "suggested", None);
+        match st.skill_watch.iter_mut().find(|x| x.name == w.name) {
+            Some(x) => *x = w, // suggested again: a new read counts again
+            None => st.skill_watch.push(w),
+        }
+    }
+}
+
+/// Scans the session file written since the last scan for reads and script runs of watched skills (#443). Best effort.
+pub(super) fn scan_skills(state: &Path, st: &mut Session, e: &Event, project: &str) {
+    use std::io::{Seek, SeekFrom};
+    if st.skill_watch.is_empty() || e.transcript.is_empty() {
+        return;
+    }
+    let Ok(mut f) = fs::File::open(&e.transcript) else {
+        return;
+    };
+    let len = f.metadata().map_or(0, |m| m.len());
+    let from = if st.scan_from > len {
+        0 // a new file at the same path
+    } else {
+        st.scan_from.max(len.saturating_sub(MAX_SCAN))
+    };
+    let mut buf = Vec::new();
+    if f.seek(SeekFrom::Start(from)).is_err() || f.take(len - from).read_to_end(&mut buf).is_err() {
+        return;
+    }
+    // Only whole lines: a line still being written is scanned next time.
+    let Some(end) = buf.iter().rposition(|&b| b == b'\n').map(|i| i + 1) else {
+        return;
+    };
+    for (i, seen) in crate::skill_outcomes::scan(&buf[..end], &st.skill_watch) {
+        let w = &mut st.skill_watch[i];
+        match seen {
+            crate::skill_outcomes::Seen::Read if !w.read => {
+                w.read = true;
+                crate::skill_outcomes::append(state, project, w, "read", None);
+            }
+            crate::skill_outcomes::Seen::Read => {}
+            crate::skill_outcomes::Seen::Run { ok, script } => {
+                if !ok {
+                    w.failed = true;
+                    w.failed_script = (!script.is_empty()).then_some(script);
+                }
+                crate::skill_outcomes::append(state, project, w, "run", Some(ok));
+            }
+        }
+    }
+    // Once per suggestion, when this agent's file is one the scan reads: the suggestion then counts for muting (#448).
+    if crate::skill_outcomes::readable(&buf[..end]) {
+        for w in st.skill_watch.iter_mut().filter(|w| !w.checked) {
+            w.checked = true;
+            crate::skill_outcomes::append(state, project, w, "checked", None);
+        }
+    }
+    st.scan_from = from + end as u64;
+}
+
+#[cfg(feature = "library")]
+pub(super) fn is_footnote_mcp_server(server: &str) -> bool {
+    server == "footnote" || server.starts_with("footnote-") || server.starts_with("footnote_")
+}
+
+#[cfg(feature = "library")]
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum ShellSyntax {
+    Posix,
+    PowerShell,
+    Cmd,
+}
+
+#[cfg(feature = "library")]
+#[derive(Default)]
+pub(super) struct ShellFrame {
+    pub(super) end: Option<char>,
+    pub(super) quote: Option<char>,
+    pub(super) literal_group: bool,
+    pub(super) word: Option<String>,
+    pub(super) args: Vec<String>,
+    pub(super) here_docs: Vec<(String, bool)>,
+}
+
+#[cfg(feature = "library")]
+impl ShellFrame {
+    pub(super) fn flush_word(&mut self) {
+        self.args.extend(self.word.take());
+    }
+
+    pub(super) fn flush_command(&mut self, commands: &mut Vec<Vec<String>>) {
+        self.flush_word();
+        if !self.literal_group && !self.args.is_empty() {
+            commands.push(std::mem::take(&mut self.args));
+        }
+    }
+}
+
+#[cfg(feature = "library")]
+pub(super) fn shell_here_doc(tail: &str) -> Option<(&str, bool, &str)> {
+    let tail = tail.strip_prefix('<')?;
+    if tail.starts_with('<') {
+        return None;
+    }
+    let (strip_tabs, tail) = tail.strip_prefix('-').map_or((false, tail), |s| (true, s));
+    let tail = tail.trim_start_matches([' ', '\t']);
+    let (quote, tail) = tail
+        .strip_prefix('\'')
+        .map(|s| (Some('\''), s))
+        .or_else(|| tail.strip_prefix('"').map(|s| (Some('"'), s)))
+        .unwrap_or((None, tail));
+    let end = tail
+        .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '-'))
+        .unwrap_or(tail.len());
+    let (delimiter, rest) = tail.split_at(end);
+    let rest = if let Some(quote) = quote {
+        rest.strip_prefix(quote)?
+    } else {
+        rest
+    };
+    (!delimiter.is_empty()
+        && rest.starts_with(|c: char| c.is_whitespace() || ";|&<>()".contains(c)))
+    .then_some((delimiter, strip_tabs, rest))
+}
+
+#[cfg(feature = "library")]
+pub(super) fn split_shell_commands(cmd: &str, syntax: ShellSyntax) -> Vec<Vec<String>> {
+    // shortcut: scan at most 64 KiB of literal shell text, revisit if hooks need to classify bulk scripts.
+    const MAX_SHELL_BYTES: usize = 64 * 1024;
+    let mut commands = Vec::new();
+    // A substitution can open its own quotes without changing the surrounding word.
+    let mut frames = vec![ShellFrame::default()];
+    let mut chars = cmd[..cmd.floor_char_boundary(MAX_SHELL_BYTES)].chars();
+    while let Some(c) = chars.next()
+        && let Some(frame) = frames.last_mut()
+    {
+        let quote = frame.quote;
+        let next = chars.clone().next();
+        if quote.is_none() && frame.end == Some(c) {
+            frame.flush_command(&mut commands);
+            frames.pop();
+        } else if quote == Some(c) {
+            frame.quote = None;
+        } else if quote.is_none() && (c == '"' || (c == '\'' && syntax != ShellSyntax::Cmd)) {
+            frame.word.get_or_insert_with(String::new);
+            frame.quote = Some(c);
+        } else if quote != Some('\'')
+            && ((syntax == ShellSyntax::PowerShell && c == '`')
+                || (syntax == ShellSyntax::Cmd && quote.is_none() && c == '^')
+                || (syntax == ShellSyntax::Posix
+                    && c == '\\'
+                    && if quote == Some('"') {
+                        matches!(next, Some('$' | '`' | '"' | '\\' | '\n' | '\r'))
+                    } else {
+                        !frame.word.as_deref().is_some_and(|word| {
+                            matches!(word, "." | "..")
+                                || word.starts_with("\\\\")
+                                || word.as_bytes().get(1) == Some(&b':')
+                        }) && !(frame.word.is_none() && next == Some('\\'))
+                    }))
+            && let Some(escaped) = chars.next()
+        {
+            if escaped == '\r' && chars.as_str().starts_with('\n') {
+                chars.next();
+            }
+            if !matches!(escaped, '\n' | '\r') {
+                frame.word.get_or_insert_with(String::new).push(escaped);
+            }
+        } else if quote != Some('\'')
+            && syntax != ShellSyntax::Cmd
+            && ((c == '$' && next == Some('(')) || (syntax == ShellSyntax::Posix && c == '`'))
+        {
+            frame.word.get_or_insert_with(String::new).push('$');
+            let mut nested = ShellFrame {
+                end: Some(if c == '`' { '`' } else { ')' }),
+                ..ShellFrame::default()
+            };
+            if c == '$' {
+                chars.next();
+                nested.literal_group =
+                    syntax == ShellSyntax::Posix && chars.as_str().starts_with('(');
+            }
+            frames.push(nested);
+        } else if quote.is_some() {
+            frame.word.get_or_insert_with(String::new).push(c);
+        } else if c == '('
+            || (syntax == ShellSyntax::Posix && matches!(c, '<' | '>') && next == Some('('))
+        {
+            let literal_group = frame.literal_group
+                || (c == '('
+                    && syntax == ShellSyntax::Posix
+                    && frame
+                        .word
+                        .as_deref()
+                        .is_some_and(|word| word.ends_with('=')));
+            if c != '(' {
+                chars.next();
+                frame.word.get_or_insert_with(String::new).push('$');
+            } else {
+                frame.flush_command(&mut commands);
+            }
+            frames.push(ShellFrame {
+                end: Some(')'),
+                literal_group,
+                ..ShellFrame::default()
+            });
+        } else if c == '<'
+            && syntax == ShellSyntax::Posix
+            && !frame.literal_group
+            && let Some((delimiter, strip_tabs, tail)) = shell_here_doc(chars.as_str())
+        {
+            frame.flush_word();
+            frame.here_docs.push((delimiter.to_owned(), strip_tabs));
+            chars = tail.chars();
+        } else if matches!(c, '\n' | '\r') {
+            frame.flush_command(&mut commands);
+            if c == '\r' && next == Some('\n') {
+                chars.next();
+            }
+            let mut tail = chars.as_str();
+            for (delimiter, strip_tabs) in frame.here_docs.drain(..) {
+                while !tail.is_empty() {
+                    let (line, rest) = tail.split_once('\n').unwrap_or((tail, ""));
+                    tail = rest;
+                    let line = line.trim_end_matches('\r');
+                    let line = if strip_tabs {
+                        line.trim_start_matches('\t')
+                    } else {
+                        line
+                    };
+                    if line == delimiter {
+                        break;
+                    }
+                }
+            }
+            chars = tail.chars();
+        } else if matches!(c, '|' | '&') || (c == ';' && syntax != ShellSyntax::Cmd) {
+            frame.flush_command(&mut commands);
+        } else if c == '#' && syntax != ShellSyntax::Cmd && frame.word.is_none() {
+            let tail = chars.as_str();
+            chars = tail[tail.find(['\n', '\r']).unwrap_or(tail.len())..].chars();
+        } else if c.is_whitespace() {
+            frame.flush_word();
+        } else {
+            frame.word.get_or_insert_with(String::new).push(c);
+        }
+    }
+    if cmd.len() > MAX_SHELL_BYTES {
+        // The last word may be truncated. The earlier words still identify a command.
+        for frame in frames.iter_mut().rev() {
+            frame.word = None;
+            frame.flush_command(&mut commands);
+        }
+    } else if frames.len() == 1 && frames[0].quote.is_none() {
+        frames[0].flush_command(&mut commands);
+    }
+    commands
+}
+
+#[cfg(feature = "library")]
+pub(super) fn after_shell_options<'a>(bin: &str, mut args: &'a [String]) -> Option<&'a [String]> {
+    while let Some((arg, rest)) = args.split_first() {
+        let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
+        if flag == "--" {
+            return Some(rest);
+        }
+        if !flag.starts_with('-') || flag == "-" {
+            break;
+        }
+        args = match (bin, flag) {
+            (_, "--help" | "--version")
+            | ("command", "-v" | "-V")
+            | ("sudo", "-l" | "--list" | "-v" | "--validate")
+            | ("wsl", "-l" | "--list" | "--status" | "--shutdown") => return None,
+            ("env", "-u" | "--unset" | "-C" | "--chdir")
+            | ("exec", "-a")
+            | ("sudo", "-u" | "--user" | "-g" | "--group" | "-h" | "--host")
+            | ("time", "-f" | "--format" | "-o" | "--output")
+            | ("timeout", "-k" | "--kill-after" | "-s" | "--signal")
+            | ("nice", "-n" | "--adjustment")
+            | (
+                "xargs",
+                "-a" | "--arg-file" | "-d" | "--delimiter" | "-E" | "-I" | "-L" | "-n" | "-P"
+                | "-s" | "--eof" | "--replace" | "--max-lines" | "--max-args" | "--max-procs"
+                | "--max-chars",
+            )
+            | ("wsl", "-d" | "--distribution" | "-u" | "--user" | "--cd" | "--shell-type")
+            | ("git", "-c" | "-C" | "--git-dir" | "--work-tree" | "--namespace")
+            | ("gh", "-R" | "--repo" | "-H" | "--hostname")
+                if flag == arg =>
+            {
+                rest.get(1..)?
+            }
+            _ => rest,
+        };
+    }
+    Some(args)
+}
+
+#[cfg(feature = "library")]
+pub(super) fn shell_command_script(syntax: ShellSyntax, mut args: &[String]) -> Option<&[String]> {
+    while let Some((arg, rest)) = args.split_first() {
+        match syntax {
+            ShellSyntax::Posix => {
+                if let Some(short) = arg.strip_prefix('-')
+                    && short.bytes().all(|c| c.is_ascii_alphabetic())
+                    && short.contains('c')
+                {
+                    return Some(rest);
+                }
+                if matches!(arg.as_str(), "-o" | "+o" | "-O" | "+O") {
+                    args = rest.get(1..)?;
+                    continue;
+                }
+                if !arg.starts_with(['-', '+']) || matches!(arg.as_str(), "--" | "-") {
+                    return None;
+                }
+            }
+            ShellSyntax::PowerShell => match arg.to_ascii_lowercase().as_str() {
+                "-c" | "-command" => return Some(rest),
+                "-f" | "-file" | "-e" | "-ec" | "-encodedcommand" => return None,
+                "-executionpolicy" | "-inputformat" | "-outputformat" | "-windowstyle"
+                | "-workingdirectory" | "-configurationname" => {
+                    args = rest.get(1..)?;
+                    continue;
+                }
+                _ if !arg.starts_with('-') => return None,
+                _ => {}
+            },
+            ShellSyntax::Cmd => match arg.to_ascii_lowercase().as_str() {
+                "/c" | "/k" => return Some(rest),
+                _ if !arg.starts_with('/') => return None,
+                _ => {}
+            },
+        }
+        args = rest;
+    }
+    None
+}
+
+#[cfg(feature = "library")]
+pub(super) fn inline_network_code(bin: &str, args: &[String]) -> bool {
+    const JS_MARKERS: &[&str] = &[
+        "fetch(",
+        "axios",
+        "http.request(",
+        "https.request(",
+        "http.get(",
+        "https.get(",
+        "node:http",
+    ];
+    let (flags, markers): (&[&str], &[&str]) = match bin {
+        "python" | "python3" | "py" => (
+            &["-c"],
+            &[
+                "urllib.request",
+                "urlopen(",
+                "http.client",
+                "requests.",
+                "httpx.",
+                "aiohttp.",
+            ],
+        ),
+        "node" => (&["-e", "--eval", "-p", "--print"], JS_MARKERS),
+        "deno" | "bun" => (&["eval", "-e", "--eval"], JS_MARKERS),
+        "ruby" => (&["-e"], &["net/http", "net::http", "open-uri"]),
+        "perl" => (&["-e", "-E"], &["lwp::", "http::tiny", "www::curl"]),
+        "php" => (&["-r"], &["curl_", "fsockopen("]),
+        _ => return false,
+    };
+    for (index, arg) in args.iter().enumerate() {
+        let (flag, value) = arg.split_once('=').unwrap_or((arg, ""));
+        if flags.contains(&flag) {
+            let code = if flag == arg {
+                args.get(index + 1).map(String::as_str).unwrap_or_default()
+            } else {
+                value
+            }
+            .to_ascii_lowercase();
+            return code.contains("http://")
+                || code.contains("https://")
+                || markers.iter().any(|marker| code.contains(marker));
+        }
+        if arg == "--" || !arg.starts_with('-') {
+            break;
+        }
+    }
+    false
+}
+
+#[cfg(feature = "library")]
+pub(super) fn shell_network_source(mut args: &[String], depth: u8) -> Option<String> {
+    while let Some((word, rest)) = args.split_first() {
+        if word.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        }) {
+            args = rest;
+            continue;
+        }
+        let bin = word.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+        let name = bin.strip_suffix(".exe").unwrap_or(&bin);
+        match name {
+            "env" | "sudo" | "command" | "nohup" | "time" | "timeout" | "xargs" | "exec"
+            | "nice" | "wsl" => {
+                args = after_shell_options(name, rest)?;
+                if name == "timeout" {
+                    args = args.get(1..)?;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        let syntax = match name {
+            "sh" | "bash" | "dash" | "zsh" | "ksh" => Some(ShellSyntax::Posix),
+            "pwsh" | "powershell" => Some(ShellSyntax::PowerShell),
+            "cmd" => Some(ShellSyntax::Cmd),
+            _ => None,
+        };
+        if let Some(syntax) = syntax {
+            if depth >= 4 {
+                return None;
+            }
+            let script = shell_command_script(syntax, rest)?;
+            return shell_network_downloader(script.first()?, syntax, depth + 1).or_else(|| {
+                if syntax != ShellSyntax::Posix && script.len() > 1 {
+                    shell_network_source(script, depth + 1)
+                } else {
+                    None
+                }
+            });
+        }
+        let external = match name {
+            "curl" | "wget" | "invoke-webrequest" | "invoke-restmethod" | "iwr" | "irm"
+            | "lynx" | "w3m" | "start-bitstransfer" | "http" | "https" | "aria2c" => true,
+            "bitsadmin" => rest.iter().any(|arg| arg.eq_ignore_ascii_case("/transfer")),
+            "certutil" => {
+                rest.iter().any(|arg| arg.eq_ignore_ascii_case("-urlcache"))
+                    && rest.iter().any(|arg| {
+                        let arg = arg.to_ascii_lowercase();
+                        arg.starts_with("http://") || arg.starts_with("https://")
+                    })
+            }
+            "gh" => {
+                let (verb, rest) = after_shell_options(name, rest)?.split_first()?;
+                verb == "api"
+                    || (matches!(verb.as_str(), "pr" | "issue")
+                        && after_shell_options(name, rest)?
+                            .first()
+                            .is_some_and(|arg| arg == "view"))
+            }
+            "git" => after_shell_options(name, rest)?.first().is_some_and(|arg| {
+                matches!(arg.as_str(), "fetch" | "pull" | "clone" | "ls-remote")
+            }),
+            _ => inline_network_code(name, rest),
+        };
+        return external.then(|| format!("shell:{bin}"));
+    }
+    None
+}
+
+#[cfg(feature = "library")]
+pub(super) fn shell_network_downloader(
+    cmd: &str,
+    syntax: ShellSyntax,
+    depth: u8,
+) -> Option<String> {
+    split_shell_commands(cmd, syntax)
+        .iter()
+        .find_map(|args| shell_network_source(args, depth))
+}
+
+#[cfg(feature = "library")]
+pub(super) fn untrusted_tool_source(tool: &str, cmd: Option<&str>) -> Option<String> {
+    let trimmed = tool.trim();
+    let low = trimmed.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "webfetch"
+            | "web_fetch"
+            | "websearch"
+            | "web_search"
+            | "search_web"
+            | "read_url_content"
+            | "fetch"
+            | "fetch_url"
+            | "open_url"
+            | "read_url"
+            | "internet_search"
+            | "browser_navigate"
+            | "browser_subagent"
+            | "preview_navigate"
+            | "preview_open"
+            | "browse"
+    ) {
+        return Some(trimmed.to_string());
+    }
+    for (prefix, sep) in [("mcp__", "__"), ("mcp.", "."), ("mcp:", ":")] {
+        if let Some(rest) = low.strip_prefix(prefix) {
+            let server = rest.split(sep).next().unwrap_or("");
+            if !server.is_empty() && !is_footnote_mcp_server(server) {
+                return Some(trimmed.to_string());
+            }
+            return None;
+        }
+    }
+    if let Some(rest) = low.strip_prefix("mcp_") {
+        let (server, name) = rest.split_once('_')?;
+        return (!server.is_empty() && !name.is_empty() && !is_footnote_mcp_server(server))
+            .then(|| trimmed.to_string());
+    }
+    if (trimmed.is_empty()
+        || matches!(low.as_str(), "exec_command" | "pwsh" | "cmd")
+        || is_shell_tool(trimmed))
+        && let Some(c) = cmd
+    {
+        let syntax = match low.as_str() {
+            "powershell" | "pwsh" => ShellSyntax::PowerShell,
+            "cmd" => ShellSyntax::Cmd,
+            _ => ShellSyntax::Posix,
+        };
+        return shell_network_downloader(c, syntax, 0);
+    }
+    None
+}
+
+#[cfg(feature = "library")]
+pub(super) fn command_from_input(input: &serde_json::Map<String, Value>) -> Option<&str> {
+    ["command", "CommandLine", "cmd", "script"]
+        .into_iter()
+        .find_map(|k| input.get(k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(feature = "library")]
+pub(super) fn untrusted_source_in_event(event: &Value) -> Option<String> {
+    let tool = hook_tool_name(event);
+    let cmd = hook_tool_input(event).and_then(command_from_input);
+    untrusted_tool_source(tool, cmd)
+}
+
+#[cfg(feature = "library")]
+pub(super) fn unwrap_transcript_arg(v: &Value) -> Option<String> {
+    let raw = v.as_str()?;
+    let trimmed = raw.trim();
+    if trimmed.starts_with('"')
+        && trimmed.ends_with('"')
+        && let Ok(inner) = serde_json::from_str::<String>(trimmed)
+    {
+        return Some(inner);
+    }
+    Some(raw.to_string())
+}
+
+#[cfg(feature = "library")]
+pub(super) fn has_bytes(line: &[u8], needle: &[u8]) -> bool {
+    line.windows(needle.len()).any(|w| w == needle)
+}
+
+#[cfg(feature = "library")]
+pub(super) fn untrusted_command_value(command: &Value) -> Option<String> {
+    match command {
+        Value::String(s) => untrusted_tool_source("", Some(s)),
+        Value::Array(argv) => {
+            // Keep the embedded script in one argument and ordinary arguments as data.
+            let args = argv
+                .iter()
+                .map(|arg| arg.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()?;
+            shell_network_source(&args, 0)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(feature = "library")]
+pub(super) fn scan_untrusted_transcript(state: &Path, st: &mut Session, e: &Event, project: &str) {
+    use std::io::{Seek, SeekFrom};
+    if e.transcript.is_empty() {
+        return;
+    }
+    let Ok(mut f) = fs::File::open(&e.transcript) else {
+        return;
+    };
+    let len = f.metadata().map_or(0, |m| m.len());
+    let from = if st.taint_scan_from > len {
+        0
+    } else {
+        st.taint_scan_from.max(len.saturating_sub(MAX_SCAN))
+    };
+    if from >= len {
+        return;
+    }
+    let mut buf = Vec::new();
+    if f.seek(SeekFrom::Start(from)).is_err() || f.take(len - from).read_to_end(&mut buf).is_err() {
+        return;
+    }
+    let Some(end) = buf.iter().rposition(|&b| b == b'\n').map(|i| i + 1) else {
+        return;
+    };
+    let mut first_source: Option<String> = None;
+    for line in buf[..end].split(|&b| b == b'\n') {
+        let interesting = has_bytes(line, b"\"tool_use\"")
+            || has_bytes(line, b"\"PLANNER_RESPONSE\"")
+            || has_bytes(line, b"\"CommandExecution\"")
+            || has_bytes(line, b"\"function_call\"")
+            || has_bytes(line, b"\"custom_tool_call\"")
+            || has_bytes(line, b"\"mcp_tool_call\"");
+        if !interesting {
+            continue;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        if v["type"] == "event_msg" && v["payload"]["type"] == "item_completed" {
+            let item = &v["payload"]["item"];
+            if item["type"] == "CommandExecution" {
+                first_source = untrusted_command_value(&item["command"]);
+            } else if item["type"] == "mcp_tool_call" {
+                let server = item["server"].as_str().unwrap_or_default();
+                let tool = item["tool"].as_str().unwrap_or_default();
+                if !server.is_empty() && !is_footnote_mcp_server(&server.to_ascii_lowercase()) {
+                    first_source = Some(format!("mcp__{server}__{tool}"));
+                }
+            }
+        } else if matches!(
+            v["payload"]["type"].as_str(),
+            Some("function_call" | "custom_tool_call")
+        ) {
+            let name = v["payload"]["name"].as_str().unwrap_or_default();
+            let args_cmd = v["payload"]["arguments"]
+                .as_str()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .and_then(|a| {
+                    a.as_object()
+                        .and_then(command_from_input)
+                        .map(str::to_string)
+                });
+            if let Some(src) = untrusted_tool_source(name, args_cmd.as_deref()) {
+                first_source = Some(src);
+            }
+        } else if v["type"] == "PLANNER_RESPONSE" {
+            if let Some(calls) = v["tool_calls"].as_array() {
+                for tc in calls {
+                    let name = tc["name"].as_str().unwrap_or_default();
+                    let cmd = tc["args"]["CommandLine"]
+                        .as_str()
+                        .and_then(|_| unwrap_transcript_arg(&tc["args"]["CommandLine"]))
+                        .or_else(|| unwrap_transcript_arg(&tc["args"]["command"]));
+                    if let Some(src) = untrusted_tool_source(name, cmd.as_deref()) {
+                        first_source = Some(src);
+                        break;
+                    }
+                }
+            }
+        } else if let Some(parts) = v["message"]["content"].as_array() {
+            for p in parts {
+                if p["type"] == "tool_use" {
+                    let name = p["name"].as_str().unwrap_or_default();
+                    let cmd = p["input"].as_object().and_then(command_from_input);
+                    if let Some(src) = untrusted_tool_source(name, cmd) {
+                        first_source = Some(src);
+                        break;
+                    }
+                }
+            }
+        }
+        if first_source.is_some() {
+            break;
+        }
+    }
+    if let Some(src) = first_source {
+        let _ = crate::agent_skills::mark_session_untrusted(state, &e.session, project, &src);
+    }
+    st.taint_scan_from = from + end as u64;
+}

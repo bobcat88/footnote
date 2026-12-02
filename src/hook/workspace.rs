@@ -1,0 +1,279 @@
+#[cfg(any(feature = "code", feature = "library"))]
+use std::path::Path;
+#[cfg(feature = "code")]
+use std::time::Duration;
+
+#[cfg(feature = "code")]
+pub(super) const WORKSPACE_CAPABILITIES_SCORE: f64 = 0.74;
+#[cfg(feature = "code")]
+pub(super) const MAX_WORKSPACE_CAPABILITY_BYTES: usize = 260;
+#[cfg(feature = "code")]
+pub(super) const MAX_WORKSPACE_DOC_SITES: usize = 6;
+#[cfg(any(feature = "code", feature = "library"))]
+pub(super) const MAX_WORKSPACE_DOC_SITE_CHARS: usize = 32;
+
+#[cfg(any(feature = "code", feature = "library"))]
+#[must_use]
+pub(super) fn product_enabled(state: &Path, product: &str) -> bool {
+    footnote_core::config::product_settings(state, product)
+        .ok()
+        .and_then(|v| v["enabled"].as_bool())
+        .unwrap_or(true)
+}
+
+#[cfg(feature = "code")]
+pub(super) struct CodeGraphSummary {
+    pub(super) origin: String,
+    pub(super) files: usize,
+    pub(super) blocks: usize,
+    pub(super) symbols: usize,
+}
+
+#[cfg(feature = "code")]
+#[must_use]
+pub(super) fn code_block_depth2(path: &str) -> String {
+    let parts: Vec<&str> = path.split(['/', '\\']).collect();
+    let dirs = &parts[..parts.len().saturating_sub(1)];
+    if dirs.is_empty() {
+        ".".to_string()
+    } else {
+        dirs[..2.min(dirs.len())].join("/")
+    }
+}
+
+#[cfg(feature = "code")]
+#[must_use]
+pub(super) fn noun_count(n: usize, singular: &str, plural: &str) -> String {
+    if n == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{n} {plural}")
+    }
+}
+
+#[cfg(feature = "code")]
+#[must_use]
+pub(super) fn probe_code_graph(
+    state: &Path,
+    main_root: &Path,
+    cwd: &Path,
+) -> Option<CodeGraphSummary> {
+    if !product_enabled(state, "code") {
+        return None;
+    }
+    let mut roots: Vec<&Path> = Vec::with_capacity(2);
+    if !main_root.as_os_str().is_empty() && main_root.is_dir() {
+        roots.push(main_root);
+    }
+    if cwd != main_root && !cwd.as_os_str().is_empty() && cwd.is_dir() {
+        roots.push(cwd);
+    }
+    for root in roots {
+        let Ok(db_path) = crate::app::code_db_in(state, root) else {
+            continue;
+        };
+        if !db_path.is_file() || footnote_core::no_links(&db_path).is_err() {
+            continue;
+        }
+        let Ok(conn) = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) else {
+            continue;
+        };
+        let _ = conn.busy_timeout(Duration::from_millis(50));
+        let Ok(mut stmt) = conn.prepare("SELECT path FROM files") else {
+            continue;
+        };
+        let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
+            continue;
+        };
+        let mut files = 0usize;
+        let mut blocks = std::collections::BTreeSet::new();
+        let mut failed = false;
+        for row in rows {
+            match row {
+                Ok(path) => {
+                    files += 1;
+                    blocks.insert(code_block_depth2(&path));
+                }
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        if failed || files == 0 {
+            continue;
+        }
+        let Ok(sym_count) = conn.query_row(
+            "SELECT count(*) FROM symbols WHERE kind != 'module'",
+            [],
+            |r| r.get::<_, i64>(0),
+        ) else {
+            continue;
+        };
+        let symbols = usize::try_from(sym_count).unwrap_or(0);
+        let origin = conn
+            .query_row("SELECT value FROM meta WHERE key = 'origin'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 24
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            })
+            .unwrap_or_else(|| "compiler".to_string());
+        return Some(CodeGraphSummary {
+            origin,
+            files,
+            blocks: blocks.len(),
+            symbols,
+        });
+    }
+    None
+}
+
+#[cfg(all(feature = "code", feature = "library"))]
+#[must_use]
+pub(super) fn probe_cached_docs(state: &Path, main_root: &Path) -> Vec<String> {
+    if !product_enabled(state, "library") || main_root.as_os_str().is_empty() || !main_root.is_dir()
+    {
+        return Vec::new();
+    }
+    let entries = crate::docs::entries(state);
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let libs = crate::stack::manifest_libs(main_root);
+    if libs.is_empty() {
+        return Vec::new();
+    }
+    crate::docs::ready_matching_sites_from(state, &entries, &libs)
+}
+
+#[cfg(any(feature = "code", feature = "library"))]
+#[must_use]
+pub(super) fn sanitize_doc_site(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, ';' | '(' | ')'))
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() > MAX_WORKSPACE_DOC_SITE_CHARS {
+        let mut s: String = trimmed
+            .chars()
+            .take(MAX_WORKSPACE_DOC_SITE_CHARS.saturating_sub(1))
+            .collect();
+        s.push('…');
+        Some(s)
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+#[cfg(feature = "code")]
+#[must_use]
+pub(super) fn format_workspace_capabilities(
+    code: Option<&CodeGraphSummary>,
+    docs_sites: &[String],
+) -> Option<String> {
+    let code_part = code.map(|cg| {
+        format!(
+            "Code Graph ({}, {}, {}, {}; use footnote_code)",
+            cg.origin,
+            noun_count(cg.files, "file", "files"),
+            noun_count(cg.blocks, "block", "blocks"),
+            noun_count(cg.symbols, "symbol", "symbols"),
+        )
+    });
+
+    let unique_sites: Vec<String> = docs_sites
+        .iter()
+        .filter_map(|s| sanitize_doc_site(s))
+        .collect::<std::collections::BTreeSet<String>>()
+        .into_iter()
+        .collect();
+
+    let prefix = "Footnote workspace: ";
+    let suffix = ".";
+    let code_overhead = code_part.as_ref().map_or(0, |c| c.len() + 2);
+    let docs_wrapper_len = "cached Library docs (; use footnote_recall(all=true))".len();
+    let max_inner_bytes = MAX_WORKSPACE_CAPABILITY_BYTES
+        .saturating_sub(prefix.len() + code_overhead + docs_wrapper_len + suffix.len());
+
+    let docs_part = if unique_sites.is_empty() {
+        None
+    } else {
+        let total = unique_sites.len();
+        let mut shown: Vec<&str> = Vec::new();
+        let mut cur_len = 0usize;
+        for (idx, site) in unique_sites
+            .iter()
+            .take(MAX_WORKSPACE_DOC_SITES)
+            .enumerate()
+        {
+            let omitted_after = total - (idx + 1);
+            let tail_len = if omitted_after > 0 {
+                format!(" +{omitted_after} more").len()
+            } else {
+                0
+            };
+            let sep_len = if shown.is_empty() { 0 } else { 2 };
+            if cur_len + sep_len + site.len() + tail_len <= max_inner_bytes {
+                cur_len += sep_len + site.len();
+                shown.push(site.as_str());
+            } else {
+                break;
+            }
+        }
+        let inner = if shown.is_empty() {
+            let summary = format!("{total} sites");
+            (summary.len() <= max_inner_bytes).then_some(summary)
+        } else if shown.len() < total {
+            let omitted = total - shown.len();
+            Some(format!("{} +{omitted} more", shown.join(", ")))
+        } else {
+            Some(shown.join(", "))
+        };
+        inner.map(|list| format!("cached Library docs ({list}; use footnote_recall(all=true))"))
+    };
+
+    let mut parts: Vec<String> = Vec::with_capacity(2);
+    if let Some(c) = code_part {
+        parts.push(c);
+    }
+    if let Some(d) = docs_part {
+        parts.push(d);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let line = format!("{prefix}{}{suffix}", parts.join("; "));
+    if line.len() > MAX_WORKSPACE_CAPABILITY_BYTES {
+        return None;
+    }
+    debug_assert!(!line.contains('\n') && !line.contains('\r'));
+    Some(line)
+}
+
+#[cfg(feature = "code")]
+#[must_use]
+pub(super) fn probe_workspace_capabilities(
+    state: &Path,
+    main_root: &Path,
+    cwd: &Path,
+) -> Option<String> {
+    let code = probe_code_graph(state, main_root, cwd);
+    #[cfg(feature = "library")]
+    let docs = probe_cached_docs(state, main_root);
+    #[cfg(not(feature = "library"))]
+    let docs: Vec<String> = Vec::new();
+    format_workspace_capabilities(code.as_ref(), &docs)
+}

@@ -1,0 +1,1722 @@
+//! Agent memory event orchestration. The agent itself writes memories through MCP.
+mod budget;
+mod daemon;
+mod delivery;
+mod git;
+mod post_tool;
+mod pre_tool;
+mod untrusted;
+mod workspace;
+
+#[cfg(test)]
+mod tests;
+
+pub(crate) use self::daemon::{spawn_background, start_resident_daemon};
+pub(crate) use self::delivery::{load_shared_delivery, record_mcp_shown};
+#[cfg(all(test, unix))]
+pub(crate) use self::git::git_status;
+pub(crate) use self::git::{RepoCheck, check_repo, git, git_has_untrusted_filter, project_of};
+
+use self::budget::{
+    AllocatedTurn, FULL_RECALL_CHARS, MemoryFitPolicy, MemoryLineStyle, POINTER_RECALL_CHARS,
+    PROMPT_TURN_BUDGET_BYTES, PushDecision, PushOrPullContext, SESSION_START_BINDING_BUDGET_BYTES,
+    SESSION_START_BUDGET_BYTES, TurnAllocator, TurnSection, branch_cue_score, build_recall_query,
+    extract_task_signals, passes_floors, recall_relevance_prob, render_lean_rules,
+    startup_memory_score,
+};
+use self::daemon::{embed_in_background, follow_up_hits, recall};
+#[cfg(feature = "library")]
+use self::daemon::{recall_and_skills_pipelined, suggest_skills};
+use self::delivery::{
+    SharedDeliverySync, TurnIntent, load_session, safe_session_id, save_session_ending_turn,
+    save_session_preserving_delivery, session_path,
+};
+use self::git::{
+    Repo, changed_hint, fix_commits_since, primary_root_of_repo, project_of_repo, read_repo,
+    stop_git_status,
+};
+#[cfg(feature = "code")]
+use self::post_tool::code_sync_after_tool;
+use self::post_tool::{BRANCH_CUE_LIMIT, collect_branch_cue_candidates, handle_post_tool_failure};
+use self::pre_tool::handle_pre_tool_use;
+use self::untrusted::{idle_handoff_minutes_hit, scan_skills, transcript_model, transcript_tail};
+#[cfg(feature = "library")]
+use self::untrusted::{scan_untrusted_transcript, watch_skills};
+#[cfg(feature = "code")]
+use self::workspace::{WORKSPACE_CAPABILITIES_SCORE, probe_workspace_capabilities};
+
+use crate::session_context::Delivery;
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
+
+const SAVE: &str = r#"Footnote memory: before you stop, save what is worth remembering from the recent conversation with the footnote_remember tool (MCP server footnote-memory). Keep each memory concise (<= 450 characters, since recall clips past 500): one self-contained sentence that makes sense alone in a year, with absolute dates (today is {today}).
+- kind: "preference" (how the user likes to work or be answered), "fact" (a decision, convention, constraint, release or date), or "fix" (a problem, its cause and what fixed it, in one sentence). Avoid "session" recaps here unless explicitly handing off unfinished multi-session work.
+- scope: "{project}" by default (anything about this project, including project preferences); "user" only when it would still hold in an unrelated project; "personal" only for private-life data (money, employment, health — owner-only, waits for review). observed_at: "{today}".
+- Name the subject (person, project or component) explicitly. Include only the stack, platform/version, triggering condition or exception needed to interpret the fact, and only when supported by the conversation. "Tested on Linux" does not mean "Linux only"; leave unknown details out. Prefer a short self-contained fact over copied context or keyword lists.
+- Keep exceptions explicit ("usually X; for Y prefers Z"). To correct an outdated memory, pass its id in "supersedes".
+- tags: 1 to 5 short lowercase words for the stack, platform, component or state ("rust", "windows", "daemon", "bugfix", "resolved"), only when the conversation supports them; footnote_tag adds or removes tags on an existing memory.
+- Skip git-log style recaps, commit/PR summaries, file-change lists, what is already remembered or readable in code/git history, and temporary task state.
+Then tell the user in one short line what you saved (count and ids), or that nothing was worth keeping. Then stop."#;
+/// At this many memories waiting for review (#207), the session start reminds the user, so the queue is never missed.
+const REVIEW_AT: i64 = 5;
+/// Asked once per session when the agent read a suggested skill and one of its steps or scripts failed (#446).
+/// `{target}` names the failing step/script (#470) so the fix stays scoped cleanly.
+const SKILL_EDIT: &str = r#"Footnote: you read the skill "{name}" ({path}) and {failure} failed. Decide whether the skill itself was wrong or missed a step, not your own code or input. If it was, fix it with footnote_skill_edit (MCP server footnote-memory): change only {target}, and add nothing unrelated to this failure; name "{name}", scope "{project}" if the fix only holds for this project or "global", the full new text of each file you change, and one paragraph on what failed and why. Script changes, and rewrites of more than that step, wait for the user's review. If the skill was right, change nothing. Tell the user in one short line what you did. Then stop."#;
+#[cfg(feature = "library")]
+const SKILLS_REVIEW: &str = "Footnote: {n} change(s) an agent made to skill scripts are waiting for the user's review and are not used until then. Tell the user in one line, and that `footnote memory-review` lists them (`footnote skills approve <name>` serves one, `footnote skills reject <name>` refuses it).";
+const REVIEW: &str = "Footnote: {n} global preferences that agents saved are waiting for the user's review, and no agent sees them until then. Tell the user in one line, and that `footnote memory-review` lists them (`footnote memory-restore <id>` approves one, `footnote forget <id>` rejects it).";
+const KEYWORD_ONLY: &str = "Footnote: recall is keyword only, because the configured model {model} needs a Footnote build with llama.cpp (`--features llama`), and new memories get no vectors. Tell the user in one line, and that reinstalling a release build (or a local build with `--features llama`) then `footnote rebuild-embeddings` fixes it.";
+
+/// The first configured model this build cannot load (#515): a GGUF model needs the `llama` feature. Without it recall
+/// silently ranks by keyword and new memories get no vectors, so the hook and `footnote status` say so.
+pub(crate) fn unloadable_model(models: &[PathBuf]) -> Option<&Path> {
+    if cfg!(feature = "llama") {
+        return None;
+    }
+    models
+        .iter()
+        .find(|m| m.join("model.gguf").exists())
+        .map(PathBuf::as_path)
+}
+const VISIBLE: &str = "Footnote memory: when one of these memories, or one recalled later in this session, shapes your answer, say so in a few words (for example \"from memory: ...\"). Do not mention memories that played no part.";
+const HANDOFF: &str = r#"Footnote: this session's context is {tokens} tokens, and every call re-reads all of it. Before you stop, save one concise handoff memory (<= 450 characters) with the footnote_remember tool (MCP server footnote-memory): kind "session", scope "{project}", observed_at "{today}", tags ["handoff"], stating only unfinished state not readable from code or git history (active goal, open decisions/blockers, exact next step, and key files/issues — skip git-log recaps or committed-change lists). Then tell the user in one short line that you saved the handoff (its id); the next compaction or /clear picks it up, as Footnote brings it back first. Then stop."#;
+const IDLE_HANDOFF: &str = r#"Footnote: this session was idle for {idle_min} min (1h prompt cache expired) with {tokens} tokens in context; continuing pays repeated cold cache writes. Before you stop, save one concise handoff memory (<= 450 characters) with the footnote_remember tool (MCP server footnote-memory): kind "session", scope "{project}", observed_at "{today}", tags ["handoff"], stating only unfinished state not readable from code or git history (active goal, open decisions/blockers, exact next step, and key files/issues — skip git-log recaps or committed-change lists). Then tell the user in one short line that you saved the handoff (its id) so they can /clear cleanly. Then stop."#;
+const LEAN_B_RULES: &str = include_str!("../../rules/lean/LEAN-B.md");
+const MAX_EVENT: u64 = 2 * 1024 * 1024;
+
+/// `<state dir>/memory.json` (state dir: FOOTNOTE_STATE_DIR, else %LOCALAPPDATA%/footnote or ~/.local/state/footnote).
+/// db: memory database (default memory.db in the state dir); models: embedding model folders, so memories are found by meaning;
+/// every_turns: prompts between save requests (10); every_steps: completed tool calls between save requests (25, 0 off); recall_limit: memories per prompt (4); metrics: timings to metrics.jsonl;
+/// resident: recall by meaning through a daemon started on demand, gone after idle_seconds (1800). On by default; keyword answers when no daemon is ready.
+/// infer_tags: recall only among memories sharing a tag named in the prompt, plus untagged ones.
+/// enabled: false makes the hook do nothing (the launcher's switch). A company policy file overrides any of these
+/// (footnote_core::config); `footnote options` explains each one.
+#[derive(Deserialize)]
+#[serde(default)]
+struct Settings {
+    enabled: bool,
+    activity: bool,
+    db: Option<PathBuf>,
+    models: Vec<PathBuf>,
+    every_turns: u64,
+    /// Completed tool calls (steps) since the last save request that make Stop ask even before `every_turns` prompts, so a
+    /// single-prompt session that does a lot of work is asked (#693); 0 asks by prompts only.
+    every_steps: u64,
+    recall_limit: usize,
+    metrics: bool,
+    resident: bool,
+    idle_seconds: u64,
+    infer_tags: bool,
+    follow_up_recall: bool,
+    /// Suggest skills from the themes indexed with `footnote skills index` (#280); off until more prompts are measured.
+    skills: bool,
+    /// Context size, in tokens, past which Stop asks once for a handoff and a fresh session (#250, #379); 0 never asks.
+    handoff_tokens: u64,
+    /// Idle minutes past which a resumed session with >= `idle_handoff_min_tokens` asks for a handoff (#379); 0 disables.
+    idle_handoff_minutes: u64,
+    /// Minimum context tokens before idle-expiry handoff triggers (#379).
+    idle_handoff_min_tokens: u64,
+    /// Agents may change skills (#445), and Stop asks once per session for an edit when a skill they read had a script
+    /// fail (#446). Off by default: it spends agent tokens (`footnote options`).
+    skill_rewrite: bool,
+    /// Suggestions an agent's skill edit is on trial for before it is kept or rolled back (#447).
+    skill_trial_uses: u64,
+    /// Days between scheduled memory cleanings (#437); 0 turns them off.
+    clean_days: u64,
+    /// Optional minimum mean raw dense cosine similarity required to inject a recalled memory (#356). Off by default.
+    cos_floor: Option<f64>,
+    /// Optional minimum hybrid fusion score required to inject a recalled memory (#356). Off by default.
+    inject_floor: Option<f64>,
+    /// Pointer packing (#356): full snippet for top-K hits, compact one-line pointers for secondary hits inside `recall_max_chars`.
+    pointer_packing: bool,
+    /// Number of top hits that keep full 200-char snippets when `pointer_packing` is enabled (#356).
+    recall_full_top_k: usize,
+    /// Character budget across recalled memory lines when `pointer_packing` is enabled (0 = default 600 chars) (#356).
+    recall_max_chars: usize,
+    /// Hard per-turn UTF-8 byte budget shared across all hook injections (0 = calibrated event defaults:
+    /// 3400 SessionStart, 900 binding subagent, 1200 prompt/tool turns) (#60).
+    turn_budget_chars: usize,
+    startup_pack: String,
+    /// Legacy subagent switch. `"binding"` selects only preferences tagged binding.
+    subagent_context: String,
+    /// Opt-in Lean B rules injected once at SessionStart (#45 / #239); off by default until benchmarked.
+    lean_rules: bool,
+    /// Reply prose level when `lean_rules` is on: `"off"`, `"lite"`, `"full"`, or `"ultra"` (#45 / #239).
+    lean_prose: String,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            activity: true,
+            db: None,
+            models: vec![],
+            every_turns: 10,
+            every_steps: 25,
+            recall_limit: 4, // short lines (#242) leave room for one more
+            metrics: false,
+            resident: true,
+            idle_seconds: 1800,
+            infer_tags: false,
+            follow_up_recall: false,
+            skills: false,
+            skill_rewrite: false,
+            skill_trial_uses: 5,
+            clean_days: 7,
+            handoff_tokens: 140_000,
+            idle_handoff_minutes: 55,
+            idle_handoff_min_tokens: 60_000,
+            cos_floor: None,
+            inject_floor: None,
+            pointer_packing: false,
+            recall_full_top_k: 2,
+            recall_max_chars: 0,
+            turn_budget_chars: 0,
+            startup_pack: "compact".into(),
+            subagent_context: "full".into(),
+            lean_rules: false,
+            lean_prose: "full".into(),
+        }
+    }
+}
+impl Settings {
+    fn load(state: &Path) -> Result<Self> {
+        let s: Self =
+            serde_json::from_value(footnote_core::config::product_settings(state, "memory")?)?;
+        ensure!(
+            (1..=20).contains(&s.recall_limit),
+            "recall_limit must be between 1 and 20"
+        );
+        ensure!(
+            s.every_turns > 0 && s.idle_seconds > 0,
+            "turn and idle intervals must be positive"
+        );
+        ensure!(
+            (2..=50).contains(&s.skill_trial_uses),
+            "skill_trial_uses must be between 2 and 50"
+        );
+        ensure!(
+            (1..=20).contains(&s.recall_full_top_k),
+            "recall_full_top_k must be between 1 and 20"
+        );
+        ensure!(
+            s.turn_budget_chars == 0 || (128..=32_768).contains(&s.turn_budget_chars),
+            "turn_budget_chars must be 0 (default) or between 128 and 32768"
+        );
+        ensure!(
+            matches!(s.subagent_context.as_str(), "full" | "binding"),
+            "subagent_context must be \"full\" or \"binding\""
+        );
+        ensure!(
+            matches!(s.lean_prose.as_str(), "off" | "lite" | "full" | "ultra"),
+            "lean_prose must be \"off\", \"lite\", \"full\", or \"ultra\""
+        );
+        if let Some(cf) = s.cos_floor {
+            ensure!(
+                cf.is_finite() && (-1.0..=1.0).contains(&cf),
+                "cos_floor must be in [-1.0, 1.0]"
+            );
+        }
+        if let Some(sf) = s.inject_floor {
+            ensure!(sf.is_finite(), "inject_floor must be finite");
+        }
+        Ok(s)
+    }
+    fn db(&self, state: &Path) -> PathBuf {
+        self.db.clone().unwrap_or_else(|| state.join("memory.db"))
+    }
+
+    #[must_use]
+    fn session_start_budget(&self, binding: bool) -> usize {
+        if self.turn_budget_chars > 0 {
+            self.turn_budget_chars
+        } else if binding {
+            SESSION_START_BINDING_BUDGET_BYTES
+        } else {
+            SESSION_START_BUDGET_BYTES
+        }
+    }
+
+    #[must_use]
+    fn host_turn_budget(&self) -> usize {
+        if self.turn_budget_chars > 0 {
+            self.turn_budget_chars
+        } else if self.pointer_packing && self.recall_max_chars > 0 {
+            self.recall_max_chars
+                .saturating_add(180)
+                .min(PROMPT_TURN_BUDGET_BYTES)
+        } else {
+            PROMPT_TURN_BUDGET_BYTES
+        }
+    }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+struct Session {
+    turns: u64,
+    asked_at: u64,
+    /// Work seen so far: tool calls completed in the host's transcript, plus Antigravity model steps (#693).
+    #[serde(skip_serializing_if = "is_zero")]
+    steps: u64,
+    /// `steps` when a save, handoff or fix request was last made.
+    #[serde(skip_serializing_if = "is_zero")]
+    asked_steps: u64,
+    /// Repo-relative files this session edited (completed edits in the transcript), newest last, at most 12 (#693).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    touched: Vec<String>,
+    /// Unix time of the first event of this session; fix commits older than it are not this session's.
+    #[serde(skip_serializing_if = "is_zero")]
+    started_at: u64,
+    /// A `git commit` completed since the last check of the repository for a `fix:` commit.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    commit_seen: bool,
+    /// Fix commits already asked about, or skipped because the test recovery had asked for them: once per SHA.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    fix_commits: Vec<String>,
+    /// Files a test-recovery request offered, so the `fix:` commit that lands them is not asked about again.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    recovered: Vec<String>,
+    embed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fix_capture: Option<crate::fix_capture::Capture>,
+    /// Memories already in this context (#242): each one is re-read by every later call, so it is never shown twice.
+    /// Reset at SessionStart, which also follows a compaction that dropped them.
+    shown: Vec<i64>,
+    /// Fix memories that already emitted a guardrail cue in this session (#326).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    guardrail_shown: Vec<i64>,
+    /// Digests of complete project memory rendered for a bound MCP session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delivery: Option<Delivery>,
+    /// Skills already suggested in this context, by name; reset at SessionStart.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    skills_shown: Vec<String>,
+    /// Cached Library doc site keys already hinted in this context; reset at SessionStart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    docs_shown: Vec<String>,
+    /// Edit impact lines already in this context (#417), by 16-hex hash of the line: a symbol's summary comes back only
+    /// when it changed. Newest last, at most `IMPACT_SHOWN_CAP`; reset at SessionStart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    impact_shown: Vec<String>,
+    /// Suggested skills watched in the session file for reads and script runs (#443); kept across compactions.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    skill_watch: Vec<crate::skill_outcomes::Watch>,
+    /// Session-file offset the skill scan has reached (#443).
+    #[serde(skip_serializing_if = "is_zero")]
+    scan_from: u64,
+    /// Session-file offset scanned for untrusted external content tools (#58).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    taint_scan_from: u64,
+    /// Whether this session was already asked for a handoff (#250).
+    handoff_asked: bool,
+    /// Whether this session was already asked for a skill edit (#446): at most once.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    skill_edit_asked: bool,
+    /// Whether this session belongs to a disposable subagent/sidechain worker (#222).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    subagent: bool,
+    /// Recorded at UserPromptSubmit when resuming after idle cache expiry: `(idle_minutes, tokens)` (#379).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    idle_handoff_due: Option<(u64, u64)>,
+    /// Antigravity `PreInvocation` fires before every model step in a turn: keep a short SHA-256 prefix of the active
+    /// turn's prompt so tool-loop steps only count and recall once; cleared when the turn finishes. Hash only, never text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_prompt_hash: Option<String>,
+    /// Short SHA-256 prefix of the last seen git worktree/branch/base state (#88). Hash only, never branch names or paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branch_hash: Option<String>,
+    /// Monotonic counter incremented on `SessionStart` resets so stale pre-reset hooks
+    /// cannot resurrect cleared `shown`/`docs_shown` entries in `<session>.json` (#165).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    reset_epoch: u64,
+    /// Short SHA-256 prefix of the active host turn identifier (`turn_id` / `turnId`), when supplied (#164).
+    /// Hash only, never raw host or prompt text; cleared on `SessionStart` and turn-ending `Stop`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_key: Option<String>,
+    /// Cumulative UTF-8 bytes emitted across prompt and tool hooks in the active host turn (#164).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    turn_emitted_bytes: u64,
+    /// Monotonic counter incremented whenever a non-empty host turn resets or switches, so stale concurrent
+    /// hooks cannot add bytes back into a newer turn (#164).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    turn_epoch: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+impl Session {
+    /// Any save, handoff or fix request stands in for the others: neither prompts nor work are counted again from here.
+    fn mark_asked(&mut self) {
+        self.asked_at = self.turns;
+        self.asked_steps = self.steps;
+    }
+
+    /// Whether the work since the last request reached `every_steps` tool calls.
+    fn work_due(&self, every_steps: u64) -> bool {
+        every_steps > 0 && self.steps.saturating_sub(self.asked_steps) >= every_steps
+    }
+}
+
+fn prompt_hash(prompt: &str) -> String {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let hex = footnote_core::hash(trimmed.as_bytes());
+    hex[..16].to_string()
+}
+
+fn turn_id_hash(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let hex = footnote_core::hash(format!("turn\0{trimmed}").as_bytes());
+    hex[..16].to_string()
+}
+
+fn extract_turn_key(v: &Value) -> Option<String> {
+    for key in ["turn_id", "turnId"] {
+        let raw = match &v[key] {
+            Value::String(s) => s.trim().to_string(),
+            Value::Number(n) => n.to_string(),
+            _ => continue,
+        };
+        if !raw.is_empty() {
+            return Some(turn_id_hash(&raw));
+        }
+    }
+    None
+}
+
+struct Event {
+    name: String,
+    session: String,
+    cwd: String,
+    prompt: String,
+    /// Short SHA-256 prefix of explicit host turn ID (`turn_id` / `turnId`), when supplied (#164).
+    turn_key: Option<String>,
+    /// Local transcript used for token counts and opt-in follow-up recall.
+    transcript: String,
+    stop_active: bool,
+    /// True for Antigravity (`agy` CLI / IDE / ACP) payloads: `injectSteps` output and `decision: "continue"` on Stop.
+    agy: bool,
+    /// Antigravity `Stop` terminationReason (e.g. "NO_TOOL_CALL", "USER_CANCELED", "ERROR").
+    termination_reason: String,
+    /// SessionStart cause from Claude Code (`startup`, `resume`, `clear`, `compact`); empty elsewhere.
+    source: String,
+    /// Model identifier when the host hook payload supplies one; empty elsewhere.
+    model: String,
+}
+impl Event {
+    fn normalize(v: &Value) -> Self {
+        Self::normalize_with(v, footnote_core::path_map::map_host_path)
+    }
+
+    fn normalize_with(v: &Value, map: impl Fn(&str) -> String) -> Self {
+        let text = |keys: &[&str], fallback: &str| {
+            keys.iter()
+                .filter_map(|k| v[k].as_str())
+                .find(|s| !s.is_empty())
+                .unwrap_or(fallback)
+                .to_string()
+        };
+        let name = text(&["hook_event_name", "hookEventName"], "");
+        let agy = v.get("conversationId").is_some()
+            || v.get("toolCall").is_some()
+            || v.get("workspacePaths").is_some()
+            || v.get("continuationActive").is_some()
+            || v.get("lastUserInput").is_some()
+            || v.get("terminationReason").is_some();
+        let workspace_first = v["workspacePaths"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let cwd = ["cwd", "workspaceRoot"]
+            .into_iter()
+            .filter_map(|k| v[k].as_str())
+            .find(|s| !s.is_empty())
+            .or(workspace_first)
+            .unwrap_or(".")
+            .to_string();
+        let cwd = map(&cwd);
+        Self {
+            name,
+            session: text(&["session_id", "sessionId", "conversationId"], "unknown"),
+            cwd,
+            prompt: text(&["prompt", "userPrompt", "lastUserInput"], ""),
+            turn_key: extract_turn_key(v),
+            transcript: text(&["transcript_path", "transcriptPath"], ""),
+            stop_active: v["stop_hook_active"] == true
+                || v["stopHookActive"] == true
+                || v["continuationActive"] == true,
+            agy,
+            termination_reason: text(&["terminationReason"], ""),
+            source: text(&["source"], ""),
+            model: text(&["model", "model_id", "modelId"], ""),
+        }
+    }
+}
+
+fn context(event: &Event, text: String) -> Option<Value> {
+    if text.is_empty() {
+        None
+    } else if event.agy {
+        Some(json!({"injectSteps": [{"systemMessage": {"systemMessage": text}}]}))
+    } else {
+        Some(
+            json!({"hookSpecificOutput": {"hookEventName": event.name, "additionalContext": text}}),
+        )
+    }
+}
+
+/// Add `text` to the context a start-of-turn hook already gives, in either agent's shape.
+fn with_context(event: &Event, out: Option<Value>, text: String) -> Option<Value> {
+    let Some(mut v) = out else {
+        return context(event, text);
+    };
+    if let Some(given) = v["hookSpecificOutput"]["additionalContext"].as_str() {
+        let joined = format!("{given}\n\n{text}");
+        v["hookSpecificOutput"]["additionalContext"] = json!(joined);
+    } else if let Some(steps) = v["injectSteps"].as_array_mut() {
+        steps.push(json!({"systemMessage": {"systemMessage": text}}));
+    }
+    Some(v)
+}
+
+/// Which agent a hook event comes from, for the launcher's commit button and the request it sends: Claude Code and Codex
+/// keep their session files under `.claude` and `.codex`; empty when it cannot tell.
+fn agent_of(e: &Event) -> &'static str {
+    if e.agy {
+        "antigravity"
+    } else if e.transcript.contains(".codex") {
+        "codex"
+    } else if e.transcript.contains(".claude") {
+        "claude"
+    } else {
+        ""
+    }
+}
+
+fn stop_ask(event: &Event, reason: String) -> Value {
+    let decision = if event.agy { "continue" } else { "block" };
+    json!({"decision": decision, "reason": reason})
+}
+
+fn metric(state: &Path, on: bool, mut row: Value) {
+    if on {
+        row["t"] = json!(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64
+        );
+        row["pid"] = json!(std::process::id());
+        let _ = crate::state::append_line(&state.join("metrics.jsonl"), &row.to_string());
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpanStart {
+    Skip,
+    Emit,
+}
+
+fn timed<T>(
+    state: &Path,
+    on: bool,
+    name: &str,
+    start: SpanStart,
+    body: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if start == SpanStart::Emit {
+        metric(state, on, json!({"start": name}));
+    }
+    let at = Instant::now();
+    let result = body();
+    metric(
+        state,
+        on,
+        json!({"span": name, "ms": (at.elapsed().as_secs_f64() * 1e6).round() / 1e3, "ok": result.is_ok()}),
+    );
+    result
+}
+
+/// The Activity screen's source: which memories reached the agent, when, for which project, plus recall skips/misses (#241).
+/// Ids and static reasons only, never prompt or memory text. Best effort, capped: past 512 KB the older half is dropped.
+fn write_activity_row(s: &Settings, dir: &Path, row: &Value) {
+    if !s.activity {
+        return;
+    }
+    append_activity(dir, row);
+}
+
+/// Append one entry to `<dir>/activity.jsonl` (the hook's [`note`] and MCP recalls). Best effort, capped: past 512 KB the
+/// older half is dropped.
+pub(crate) fn append_activity(dir: &Path, entry: &Value) {
+    let path = dir.join("activity.jsonl");
+    if fs::metadata(&path).is_ok_and(|m| m.len() > 512 * 1024)
+        && let Ok(text) = fs::read_to_string(&path)
+    {
+        let lines: Vec<&str> = text.lines().collect();
+        let _ = fs::write(&path, lines[lines.len() / 2..].join("\n") + "\n");
+    }
+    let _ = crate::state::append_line(&path, &entry.to_string());
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn note(s: &Settings, dir: &Path, event: &str, project: &str, session: &str, v: &Value) {
+    let ids: Vec<&Value> = v["memories"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|m| &m["id"])
+        .collect();
+    if !s.activity || ids.is_empty() {
+        return;
+    }
+    write_activity_row(
+        s,
+        dir,
+        &json!({"t": now_unix_ms(), "event": event, "project": project, "session": session, "ids": ids}),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn note_recall_outcome(
+    s: &Settings,
+    dir: &Path,
+    event: &str,
+    project: &str,
+    session: &str,
+    ids: &[Value],
+    reason: Option<&str>,
+    anchor_hits: usize,
+) {
+    if !s.activity {
+        return;
+    }
+    let mut row = json!({
+        "t": now_unix_ms(),
+        "event": event,
+        "project": project,
+        "session": session,
+        "ids": ids,
+    });
+    if let Some(r) = reason {
+        row["reason"] = json!(r);
+    }
+    if anchor_hits > 0 {
+        row["anchor_hits"] = json!(anchor_hits);
+    }
+    write_activity_row(s, dir, &row);
+}
+
+fn is_subagent_event(event: &Value, e: &Event) -> bool {
+    let has_nonempty = |keys: &[&str]| {
+        keys.iter()
+            .any(|k| event[k].as_str().is_some_and(|s| !s.trim().is_empty()))
+    };
+    let transcript_subagent = !e.transcript.is_empty()
+        && e.transcript
+            .replace('\\', "/")
+            .to_ascii_lowercase()
+            .contains("/subagents/");
+    event["subagent"] == true
+        || event["is_sidechain"] == true
+        || event["isSidechain"] == true
+        || has_nonempty(&[
+            "parent_session_id",
+            "parentSessionId",
+            "subagent_type",
+            "subagentType",
+            "agent_id",
+            "agentId",
+        ])
+        || transcript_subagent
+        || std::env::var_os("FOOTNOTE_SUBAGENT").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
+    let e = Event::normalize(event);
+    if e.name == "PreToolUse" {
+        return handle_pre_tool_use(state, s, &e, event);
+    }
+    if matches!(e.name.as_str(), "PostToolUse" | "PostToolUseFailure") {
+        #[cfg(feature = "code")]
+        code_sync_after_tool(state, &e, event);
+        return handle_post_tool_failure(state, s, &e, event);
+    }
+    let repo = read_repo(&e.cwd);
+    let project = project_of_repo(&e.cwd, &repo);
+    let dir = state.join("memory-hook");
+    crate::state::ensure_private_dir(&dir)?;
+    let path = session_path(&dir, &e.session);
+    let session_id = safe_session_id(&e.session);
+    // Serialize reported recoveries when the host delivers overlapping Stop events.
+    let _stop_lock =
+        if e.name == "Stop" && !e.agy && !e.transcript.is_empty() && e.session != "unknown" {
+            let lock = fs::File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path.with_extension("stop.lock"))?;
+            match lock.try_lock() {
+                Ok(()) => Some(lock),
+                Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+                Err(err) => return Err(std::io::Error::from(err).into()),
+            }
+        } else {
+            None
+        };
+    let mut st = load_session(&path);
+    st.subagent |= is_subagent_event(event, &e);
+    let (observed_reset_epoch, observed_turn_epoch, observed_turns) =
+        (st.reset_epoch, st.turn_epoch, st.turns);
+    let mut session_saved = false;
+    if st.started_at == 0 {
+        st.started_at = time::OffsetDateTime::now_utc()
+            .unix_timestamp()
+            .try_into()
+            .unwrap_or(0);
+    }
+    let db = s.db(state);
+    let mut sync = if matches!(
+        e.name.as_str(),
+        "SessionStart" | "UserPromptSubmit" | "PreInvocation"
+    ) {
+        if !e.agy && !e.transcript.is_empty() && e.session != "unknown" {
+            st.fix_capture
+                .get_or_insert_with(Default::default)
+                .start(&e.transcript, &e.cwd);
+        }
+        Some(SharedDeliverySync::open(
+            &dir,
+            &mut st,
+            &e,
+            &project,
+            &db,
+            e.name == "SessionStart",
+        ))
+    } else {
+        None
+    };
+    let mut out = None;
+    match e.name.as_str() {
+        "SessionStart" => {
+            // Best effort, once per session (#209): a failure must not cost the agent its memory pack.
+            let _ = crate::state::fix_private_dir(state);
+            let main_root = primary_root_of_repo(&e.cwd, &repo);
+            // Best effort: the project list must never cost the agent its memory pack.
+            if !matches!(project.as_str(), "" | "global" | "personal") {
+                let _ = crate::projects::seen(state, &project, &main_root, agent_of(&e));
+            }
+            embed_in_background(s, &db)?;
+            // Best effort: a cleaning that cannot start must not cost the agent its memory pack.
+            let _ = crate::clean::start_if_due(state, s.clean_days);
+            st.handoff_asked = false; // after a compaction the context is small again
+            st.idle_handoff_due = None;
+            st.turn_prompt_hash = None;
+            st.turn_key = None;
+            st.turn_emitted_bytes = 0;
+            st.turn_epoch = 0;
+            st.skills_shown.clear();
+            st.docs_shown.clear();
+            st.impact_shown.clear();
+            st.guardrail_shown.clear();
+            st.shown.clear();
+            let binding = s.subagent_context == "binding" || st.subagent;
+            let mut alloc = TurnAllocator::new(s.session_start_budget(binding));
+            let mut delivered_handoff: Option<i64> = None;
+            let mut had_branch_candidates = false;
+            if db.exists() {
+                let conn = crate::app::open(&db, false)?;
+                use crate::memory::PackMode;
+                let (mode, max_chars) = if binding {
+                    (PackMode::Binding, 800)
+                } else if s.startup_pack == "full" {
+                    (PackMode::Full, 3000)
+                } else {
+                    (PackMode::Compact, 3000)
+                };
+                let (memories, handoff_id) = crate::app::startup_memory_pack(
+                    &conn,
+                    Some(&project),
+                    max_chars,
+                    usize::MAX,
+                    mode,
+                )?;
+                delivered_handoff = handoff_id;
+                let pack_title = if binding {
+                    "Binding rules for this user and project"
+                } else {
+                    "What you remember about this user and project"
+                };
+                alloc.set_title(TurnSection::StartupPack, pack_title);
+                let pack_style = if binding {
+                    MemoryLineStyle::ShortRecall
+                } else {
+                    MemoryLineStyle::FullPack
+                };
+                let mut pack_ids: Vec<i64> = Vec::new();
+                for (idx, m) in memories["memories"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                {
+                    if let Some(id) = m["id"].as_i64() {
+                        pack_ids.push(id);
+                    }
+                    alloc.push_memory(
+                        TurnSection::StartupPack,
+                        startup_memory_score(m, idx, mode, delivered_handoff),
+                        idx,
+                        m.clone(),
+                        pack_style,
+                        if binding {
+                            MemoryFitPolicy::FullOrPointer
+                        } else {
+                            MemoryFitPolicy::FullOnly
+                        },
+                    );
+                }
+                if let Repo::Read(facts) = &repo {
+                    st.branch_hash = Some(facts.branch_context_hash());
+                    if !binding
+                        && let Some((title, branch_hits)) = collect_branch_cue_candidates(
+                            state,
+                            &dir,
+                            s,
+                            &db,
+                            Some(&conn),
+                            &project,
+                            &session_id,
+                            facts,
+                            &pack_ids,
+                        )?
+                    {
+                        had_branch_candidates = !branch_hits.is_empty();
+                        alloc.set_title(TurnSection::BranchCue, title);
+                        let full_top_k = if s.pointer_packing {
+                            s.recall_full_top_k.min(2)
+                        } else {
+                            BRANCH_CUE_LIMIT
+                        };
+                        for (idx, m) in branch_hits.into_iter().enumerate() {
+                            let fit = if idx >= full_top_k {
+                                MemoryFitPolicy::PointerOnly
+                            } else {
+                                MemoryFitPolicy::FullOrPointer
+                            };
+                            alloc.push_memory(
+                                TurnSection::BranchCue,
+                                branch_cue_score(&m, idx),
+                                idx,
+                                m,
+                                MemoryLineStyle::ShortRecall,
+                                fit,
+                            );
+                        }
+                    }
+                }
+                if !binding && (!pack_ids.is_empty() || had_branch_candidates) {
+                    alloc.push_block(TurnSection::VisibilityNote, 0.91, 0, VISIBLE.to_string());
+                }
+                if !binding {
+                    let waiting = crate::memory::public_pending_count(&conn).unwrap_or(0);
+                    if waiting >= REVIEW_AT {
+                        alloc.push_block(
+                            TurnSection::ReviewNotice,
+                            0.89,
+                            0,
+                            REVIEW.replace("{n}", &waiting.to_string()),
+                        );
+                    }
+                    // An agent's change to a skill's scripts waits for the user (#445): every one is worth a line.
+                    #[cfg(feature = "library")]
+                    {
+                        let skills = crate::agent_skills::pending(state).len();
+                        if skills > 0 {
+                            alloc.push_block(
+                                TurnSection::SkillsReviewNotice,
+                                0.88,
+                                0,
+                                SKILLS_REVIEW.replace("{n}", &skills.to_string()),
+                            );
+                        }
+                    }
+                }
+            } else if let Repo::Read(facts) = &repo {
+                st.branch_hash = Some(facts.branch_context_hash());
+            }
+            if let Some(model) = unloadable_model(&s.models) {
+                alloc.push_block(
+                    TurnSection::KeywordOnlyNotice,
+                    0.94,
+                    0,
+                    KEYWORD_ONLY.replace("{model}", &model.display().to_string()),
+                );
+            }
+            if !binding && s.lean_rules {
+                alloc.push_block(
+                    TurnSection::LeanRules,
+                    0.86,
+                    0,
+                    render_lean_rules(&s.lean_prose),
+                );
+            }
+            #[cfg(feature = "code")]
+            if !binding
+                && let Some(cap_line) =
+                    probe_workspace_capabilities(state, Path::new(&main_root), Path::new(&e.cwd))
+            {
+                alloc.push_block(
+                    TurnSection::WorkspaceCapabilities,
+                    WORKSPACE_CAPABILITIES_SCORE,
+                    0,
+                    cap_line,
+                );
+            }
+            let allocated = alloc.allocate();
+            let mut pack_selected_vals: Vec<Value> = Vec::new();
+            let mut branch_selected_vals: Vec<Value> = Vec::new();
+            for (section, m, delivered) in &allocated.memories {
+                if let Some(id) = m["id"].as_i64()
+                    && !st.shown.contains(&id)
+                {
+                    st.shown.push(id);
+                }
+                if let Some(sync) = sync.as_mut() {
+                    sync.note(m, delivered);
+                }
+                match section {
+                    TurnSection::StartupPack => pack_selected_vals.push(m.clone()),
+                    TurnSection::BranchCue => branch_selected_vals.push(m["id"].clone()),
+                    _ => {}
+                }
+            }
+            if !pack_selected_vals.is_empty() {
+                note(
+                    s,
+                    &dir,
+                    "pack",
+                    &project,
+                    &session_id,
+                    &json!({"memories": pack_selected_vals}),
+                );
+            }
+            if !branch_selected_vals.is_empty() {
+                note_recall_outcome(
+                    s,
+                    &dir,
+                    "branch_cue",
+                    &project,
+                    &session_id,
+                    &branch_selected_vals,
+                    Some("session_start"),
+                    branch_selected_vals.len(),
+                );
+            } else if had_branch_candidates {
+                note_recall_outcome(
+                    s,
+                    &dir,
+                    "branch_cue_skip",
+                    &project,
+                    &session_id,
+                    &[],
+                    Some("budget_full"),
+                    0,
+                );
+            }
+            // Compaction can replay the handoff this session just saved for the next one.
+            if let Some(id) = delivered_handoff
+                && e.source != "compact"
+                && st.shown.contains(&id)
+            {
+                let _ = crate::app::open(&db, true)
+                    .and_then(|mut w| crate::memory::consume_handoffs(&mut w, &project, id));
+            }
+            out = context(&e, allocated.text);
+        }
+        "UserPromptSubmit" | "PreInvocation" => {
+            if e.name == "PreInvocation" {
+                // Antigravity runs no transcript scan: each model step of a turn is a unit of work (#693).
+                st.steps = st.steps.saturating_add(1);
+            }
+            let trimmed_prompt = e.prompt.trim();
+            let h = prompt_hash(&e.prompt);
+            let same_turn = if e.name == "PreInvocation" {
+                if let Some(ref k) = e.turn_key {
+                    if st.turn_key.as_deref() == Some(k.as_str())
+                        || (st.turn_key.is_none()
+                            && !h.is_empty()
+                            && st.turn_prompt_hash.as_deref() == Some(h.as_str()))
+                    {
+                        true
+                    } else {
+                        st.turn_prompt_hash = (!h.is_empty()).then_some(h);
+                        false
+                    }
+                } else if h.is_empty() || st.turn_prompt_hash.as_deref() == Some(h.as_str()) {
+                    true
+                } else {
+                    st.turn_prompt_hash = Some(h);
+                    false
+                }
+            } else {
+                if !h.is_empty() && !trimmed_prompt.starts_with('/') && db.exists() {
+                    // Record the prompt hash so an immediately following `PreInvocation` on the
+                    // same turn does not double-count `st.turns` or duplicate recall (#60).
+                    st.turn_prompt_hash = Some(h);
+                }
+                false
+            };
+            let ceiling = s.host_turn_budget();
+            let intent = if !same_turn {
+                TurnIntent::PromptStart {
+                    key: e.turn_key.clone(),
+                    observed_reset_epoch,
+                    observed_turns,
+                }
+            } else {
+                TurnIntent::TurnEvent {
+                    key: e.turn_key.clone(),
+                    observed_reset_epoch,
+                    observed_turn_epoch,
+                    observed_turns,
+                }
+            };
+            let mut alloc = TurnAllocator::new(ceiling);
+            let mut had_branch_candidates = false;
+            let mut branch_candidate_ids: Vec<i64> = Vec::new();
+            if db.exists()
+                && !trimmed_prompt.starts_with('/')
+                && let Repo::Read(facts) = &repo
+            {
+                let current_hash = facts.branch_context_hash();
+                let switched = st
+                    .branch_hash
+                    .as_deref()
+                    .is_some_and(|prev| prev != current_hash);
+                st.branch_hash = Some(current_hash);
+                if switched
+                    && let Some((title, branch_hits)) = collect_branch_cue_candidates(
+                        state,
+                        &dir,
+                        s,
+                        &db,
+                        None,
+                        &project,
+                        &session_id,
+                        facts,
+                        &st.shown,
+                    )?
+                {
+                    had_branch_candidates = !branch_hits.is_empty();
+                    alloc.set_title(TurnSection::BranchCue, title);
+                    let full_top_k = if s.pointer_packing {
+                        s.recall_full_top_k.min(2)
+                    } else {
+                        BRANCH_CUE_LIMIT
+                    };
+                    for (idx, m) in branch_hits.into_iter().enumerate() {
+                        if let Some(id) = m["id"].as_i64() {
+                            branch_candidate_ids.push(id);
+                        }
+                        let fit = if idx >= full_top_k {
+                            MemoryFitPolicy::PointerOnly
+                        } else {
+                            MemoryFitPolicy::FullOrPointer
+                        };
+                        alloc.push_memory(
+                            TurnSection::BranchCue,
+                            branch_cue_score(&m, idx),
+                            idx,
+                            m,
+                            MemoryLineStyle::ShortRecall,
+                            fit,
+                        );
+                    }
+                }
+            }
+            let mut recall_reason: Option<&'static str> = None;
+            let mut recall_candidates_present = false;
+            if !same_turn {
+                st.turns = st.turns.saturating_add(1);
+                st.embed |= trimmed_prompt.to_lowercase().starts_with("/remember");
+                let tail = (!e.transcript.is_empty())
+                    .then(|| transcript_tail(Path::new(&e.transcript)))
+                    .flatten();
+                let push_ctx = PushOrPullContext::from_session(st.turns, tail.map(|t| t.tokens));
+                if !st.handoff_asked
+                    && let Some(tail) = tail
+                    && let Some(idle_min) = idle_handoff_minutes_hit(
+                        s,
+                        tail,
+                        time::OffsetDateTime::now_utc().unix_timestamp(),
+                    )
+                {
+                    st.idle_handoff_due = Some((idle_min, tail.tokens));
+                    alloc.push_block(
+                        TurnSection::IdleNotice,
+                        0.93,
+                        0,
+                        format!(
+                            "Footnote: prompt cache expired ({idle_min} min idle, {}k context). Finish concisely so Stop can save a handoff and let the user /clear.",
+                            tail.tokens / 1000
+                        ),
+                    );
+                }
+                #[cfg(feature = "library")]
+                let mut prefetched_skills: Option<Vec<Value>> = None;
+                if !db.exists() {
+                    note_recall_outcome(
+                        s,
+                        &dir,
+                        "recall_skip",
+                        &project,
+                        &session_id,
+                        &[],
+                        Some("no_db"),
+                        0,
+                    );
+                } else if trimmed_prompt.is_empty() {
+                    note_recall_outcome(
+                        s,
+                        &dir,
+                        "recall_skip",
+                        &project,
+                        &session_id,
+                        &[],
+                        Some("empty_prompt"),
+                        0,
+                    );
+                } else if trimmed_prompt.starts_with('/') {
+                    note_recall_outcome(
+                        s,
+                        &dir,
+                        "recall_skip",
+                        &project,
+                        &session_id,
+                        &[],
+                        Some("slash_command"),
+                        0,
+                    );
+                } else {
+                    let signals = extract_task_signals(&e.prompt, &e.cwd);
+                    let query = build_recall_query(&e.prompt, &signals);
+                    let recall_limit = (s.recall_limit * 2).min(20);
+                    // Twice the limit, so memories already shown in this session do not leave the prompt short.
+                    let mut hits = timed(state, s.metrics, "hook.recall", SpanStart::Skip, || {
+                        #[cfg(feature = "library")]
+                        if s.skills && s.resident && !s.models.is_empty() {
+                            let (hits, skills) = recall_and_skills_pipelined(
+                                state,
+                                &db,
+                                s,
+                                &project,
+                                &query,
+                                &signals.anchors,
+                                recall_limit,
+                                &e.prompt,
+                                &st.skills_shown,
+                            )?;
+                            prefetched_skills = Some(skills);
+                            return Ok(hits);
+                        }
+                        recall(s, &db, &project, &query, &signals.anchors, recall_limit)
+                    })?;
+                    let (mut raw_total, mut after_floors) = (0usize, 0usize);
+                    if let Some(list) = hits["memories"].as_array_mut() {
+                        raw_total = list.len();
+                        list.retain(|m| passes_floors(m, s.cos_floor, s.inject_floor));
+                        after_floors = list.len();
+                        list.retain(|m| {
+                            m["id"].as_i64().is_none_or(|id| {
+                                !st.shown.contains(&id) && !branch_candidate_ids.contains(&id)
+                            })
+                        });
+                        list.truncate(s.recall_limit);
+                        if s.follow_up_recall
+                            && e.name == "UserPromptSubmit"
+                            && signals.anchors.is_empty()
+                            && list.iter().filter(|m| m["scope"] == project).count()
+                                < s.recall_limit
+                            && let Some(mut contextual) =
+                                follow_up_hits(s, &e, &db, &project, &st.shown)
+                        {
+                            contextual.retain(|m| !list.iter().any(|old| old["id"] == m["id"]));
+                            if !contextual.is_empty() {
+                                list.retain(|m| m["scope"] == project);
+                                list.extend(contextual);
+                                list.truncate(s.recall_limit);
+                                recall_reason = Some("previous_reply");
+                            }
+                        }
+                    }
+                    let mut kept_after_push_or_pull = 0usize;
+                    alloc.set_title(TurnSection::RecalledMemories, "Possibly relevant memories");
+                    for (idx, m) in hits["memories"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .enumerate()
+                    {
+                        let p_need = recall_relevance_prob(m, idx);
+                        let text = m["text"].as_str().unwrap_or_default();
+                        let full_cut = text
+                            .char_indices()
+                            .nth(FULL_RECALL_CHARS)
+                            .map_or(text.len(), |(i, _)| i);
+                        let ptr_cut = text
+                            .char_indices()
+                            .nth(POINTER_RECALL_CHARS)
+                            .map_or(text.len(), |(i, _)| i);
+                        let decision = push_ctx.decide(p_need, full_cut, ptr_cut);
+                        if decision == PushDecision::Omit {
+                            continue;
+                        }
+                        kept_after_push_or_pull += 1;
+                        let fit = if decision == PushDecision::Pointer
+                            || (s.pointer_packing && idx >= s.recall_full_top_k)
+                        {
+                            MemoryFitPolicy::PointerOnly
+                        } else {
+                            MemoryFitPolicy::FullOrPointer
+                        };
+                        alloc.push_memory(
+                            TurnSection::RecalledMemories,
+                            p_need,
+                            idx,
+                            m.clone(),
+                            MemoryLineStyle::ShortRecall,
+                            fit,
+                        );
+                    }
+                    recall_candidates_present = kept_after_push_or_pull > 0;
+                    if !recall_candidates_present {
+                        if raw_total == 0 {
+                            note_recall_outcome(
+                                s,
+                                &dir,
+                                "recall_miss",
+                                &project,
+                                &session_id,
+                                &[],
+                                Some("no_match"),
+                                0,
+                            );
+                        } else if after_floors == 0
+                            || kept_after_push_or_pull == 0
+                                && after_floors > 0
+                                && hits["memories"].as_array().is_some_and(|a| !a.is_empty())
+                        {
+                            note_recall_outcome(
+                                s,
+                                &dir,
+                                "recall_miss",
+                                &project,
+                                &session_id,
+                                &[],
+                                Some("below_floor"),
+                                0,
+                            );
+                        } else {
+                            note_recall_outcome(
+                                s,
+                                &dir,
+                                "recall_skip",
+                                &project,
+                                &session_id,
+                                &[],
+                                Some("already_shown"),
+                                0,
+                            );
+                        }
+                    }
+                }
+                #[cfg(feature = "library")]
+                if s.skills && !trimmed_prompt.is_empty() && !trimmed_prompt.starts_with('/') {
+                    let picked = match prefetched_skills.take() {
+                        Some(list) => list,
+                        None => {
+                            suggest_skills(state, &db, s, &e.prompt, &project, &st.skills_shown)
+                        }
+                    };
+                    alloc.set_title(
+                        TurnSection::Skills,
+                        "Skills that may fit this prompt (load one only if it does):",
+                    );
+                    for (idx, skill) in picked.into_iter().enumerate() {
+                        alloc.push_skill((0.84 - (idx as f64) * 0.06).max(0.50), idx, skill);
+                    }
+                }
+            }
+            #[cfg(feature = "library")]
+            let skills_on_alloc = |st: &mut Session, allocated: &AllocatedTurn| {
+                if !allocated.skills.is_empty() {
+                    st.skills_shown.extend(
+                        allocated
+                            .skills
+                            .iter()
+                            .filter_map(|v| v["name"].as_str().map(String::from)),
+                    );
+                    if s.activity {
+                        watch_skills(state, st, &e, &project, &allocated.skills);
+                    }
+                }
+            };
+            #[cfg(not(feature = "library"))]
+            let skills_on_alloc = |_st: &mut Session, _allocated: &AllocatedTurn| {};
+            let Some(sync_handle) = sync.take() else {
+                anyhow::bail!("sync not opened for prompt event");
+            };
+            let allocated = sync_handle.allocate_and_commit(
+                &dir,
+                &path,
+                &mut st,
+                &db,
+                &intent,
+                ceiling,
+                ceiling,
+                alloc,
+                &[],
+                true,
+                skills_on_alloc,
+            )?;
+            session_saved = true;
+            let mut recalled_ids: Vec<Value> = Vec::new();
+            let mut recalled_anchor_hits = 0usize;
+            let mut branch_ids: Vec<Value> = Vec::new();
+            for (section, m, _) in &allocated.memories {
+                match section {
+                    TurnSection::RecalledMemories => {
+                        if m["match"] == "anchor" {
+                            recalled_anchor_hits += 1;
+                        }
+                        recalled_ids.push(m["id"].clone());
+                    }
+                    TurnSection::BranchCue => {
+                        branch_ids.push(m["id"].clone());
+                    }
+                    _ => {}
+                }
+            }
+            if !branch_ids.is_empty() {
+                note_recall_outcome(
+                    s,
+                    &dir,
+                    "branch_cue",
+                    &project,
+                    &session_id,
+                    &branch_ids,
+                    Some("branch_switch"),
+                    branch_ids.len(),
+                );
+            } else if had_branch_candidates {
+                note_recall_outcome(
+                    s,
+                    &dir,
+                    "branch_cue_skip",
+                    &project,
+                    &session_id,
+                    &[],
+                    Some("budget_full"),
+                    0,
+                );
+            }
+            if !recalled_ids.is_empty() {
+                note_recall_outcome(
+                    s,
+                    &dir,
+                    "recall",
+                    &project,
+                    &session_id,
+                    &recalled_ids,
+                    recall_reason,
+                    recalled_anchor_hits,
+                );
+            } else if recall_candidates_present {
+                note_recall_outcome(
+                    s,
+                    &dir,
+                    "recall_skip",
+                    &project,
+                    &session_id,
+                    &[],
+                    Some("budget_full"),
+                    0,
+                );
+            }
+            out = context(&e, allocated.text);
+        }
+        "Stop" => {
+            #[cfg(feature = "library")]
+            scan_untrusted_transcript(state, &mut st, &e, &project);
+            if s.activity {
+                scan_skills(state, &mut st, &e, &project);
+            }
+            // Trials of agents' skill edits end here, from the outcome log (#447). Off with `skill_rewrite`. Best effort.
+            #[cfg(feature = "library")]
+            if s.skill_rewrite {
+                let _ = crate::agent_skills::end_trials(state, s.skill_trial_uses);
+            }
+            // Skills this session watched that are never read stop being suggested (#448). Free; best effort.
+            #[cfg(feature = "library")]
+            if s.activity && !st.skill_watch.is_empty() {
+                let names: Vec<String> = st.skill_watch.iter().map(|w| w.name.clone()).collect();
+                let _ = crate::skills::mute_unread(state, &names);
+            }
+            // What the transcript shows since the last Stop: finished tool calls, edited files, a commit, and a test that
+            // failed and then passed after an edit (#693). A Stop that continues for a hook request does not read it, so
+            // the agent's reply to a request is counted at the next one.
+            let mut recovery = None;
+            if !e.stop_active
+                && !st.embed
+                && !e.agy
+                && let Some(capture) = st.fix_capture.as_mut()
+            {
+                let scan = capture.scan(&e.transcript, &e.cwd);
+                recovery = scan.offer;
+                if recovery.is_some() {
+                    write_activity_row(
+                        s,
+                        &dir,
+                        &json!({"t": now_unix_ms(), "event": "fix_recovery", "project": project, "session": session_id}),
+                    );
+                }
+                st.steps = st.steps.saturating_add(scan.steps);
+                if scan.gap {
+                    // Too much happened since the last Stop to read it all: that counts as a full interval of work.
+                    st.steps = st.steps.saturating_add(s.every_steps);
+                }
+                for file in &scan.touched {
+                    crate::fix_capture::remember_recent(&mut st.touched, file);
+                }
+                st.commit_seen |= scan.commit;
+            }
+            let agy_non_normal =
+                e.agy && !e.termination_reason.is_empty() && e.termination_reason != "NO_TOOL_CALL";
+            let disposable_subagent = st.subagent;
+            let allow_handoff = !disposable_subagent;
+            let tail = (allow_handoff && !st.handoff_asked && !e.transcript.is_empty())
+                .then(|| transcript_tail(Path::new(&e.transcript)))
+                .flatten();
+            let size_handoff = (allow_handoff && s.handoff_tokens > 0 && !st.handoff_asked)
+                .then(|| tail.map(|t| t.tokens))
+                .flatten()
+                .filter(|&n| n >= s.handoff_tokens);
+            let idle_handoff = if allow_handoff && !st.handoff_asked {
+                st.idle_handoff_due.or_else(|| {
+                    let t = tail?;
+                    let mins = idle_handoff_minutes_hit(
+                        s,
+                        t,
+                        time::OffsetDateTime::now_utc().unix_timestamp(),
+                    )?;
+                    Some((mins, t.tokens))
+                })
+            } else {
+                None
+            };
+            if e.stop_active || st.embed {
+                st.embed = false;
+                st.turn_prompt_hash = None;
+                embed_in_background(s, &db)?;
+            } else if agy_non_normal {
+                st.turn_prompt_hash = None;
+            } else if let Some(tokens) = size_handoff {
+                // A long session: every call re-reads all of it (83% of a week's cost was on calls past 200k, #238).
+                st.handoff_asked = true;
+                st.idle_handoff_due = None;
+                st.mark_asked(); // the handoff stands in for the periodic save
+                let today = time::OffsetDateTime::now_local()?.date().to_string();
+                let reason = HANDOFF
+                    .replace("{tokens}", &format!("{}k", tokens / 1000))
+                    .replace("{today}", &today)
+                    .replace("{project}", &project)
+                    + &changed_hint(&stop_git_status(&e.cwd).unwrap_or_default(), &st.touched);
+                out = Some(stop_ask(&e, reason));
+            } else if let Some((idle_min, tokens)) = idle_handoff {
+                // Resumed after 1h cache expiry with a large context (#379): hand off before paying repeated cold cache writes.
+                st.handoff_asked = true;
+                st.idle_handoff_due = None;
+                st.mark_asked();
+                let today = time::OffsetDateTime::now_local()?.date().to_string();
+                let reason = IDLE_HANDOFF
+                    .replace("{idle_min}", &idle_min.to_string())
+                    .replace("{tokens}", &format!("{}k", tokens / 1000))
+                    .replace("{today}", &today)
+                    .replace("{project}", &project)
+                    + &changed_hint(&stop_git_status(&e.cwd).unwrap_or_default(), &st.touched);
+                out = Some(stop_ask(&e, reason));
+            } else if let Some(w) = (s.skill_rewrite && !st.skill_edit_asked)
+                .then(|| st.skill_watch.iter().find(|w| w.read && w.failed))
+                .flatten()
+            {
+                // Evidence only (#446): the agent read the skill and one of its scripts failed. Once per session, never
+                // with another request. It goes before the periodic save, while the failure is fresh; the save waits one
+                // Stop (the agent's own Stop after a request is `stop_active`, so a save first could starve it).
+                st.skill_edit_asked = true;
+                let path = Path::new(&w.dir).join("SKILL.md");
+                let (failure, target) = w.failed_script.as_deref().map_or_else(
+                    || {
+                        (
+                            "a command using it".to_string(),
+                            "the failing step".to_string(),
+                        )
+                    },
+                    |s| {
+                        (
+                            format!("its script scripts/{s}"),
+                            format!("the step that runs scripts/{s}"),
+                        )
+                    },
+                );
+                let reason = SKILL_EDIT
+                    .replace("{failure}", &failure)
+                    .replace("{target}", &target)
+                    .replace("{name}", &w.name)
+                    .replace("{path}", &path.to_string_lossy())
+                    .replace("{project}", &project);
+                out = Some(stop_ask(&e, reason));
+            } else if let Some(files) = recovery {
+                st.mark_asked();
+                for file in &files {
+                    if !st.recovered.contains(file) {
+                        st.recovered.push(file.clone());
+                    }
+                }
+                let today = time::OffsetDateTime::now_local()?.date();
+                let reason = format!(
+                    "Footnote memory: a test failed, files were edited, and the same test passed. If you learned a durable fix that is not already remembered, use footnote_remember once with kind \"fix\", project scope {project:?}, and observed_at \"{today}\". Describe the problem, cause, and fix in one sentence. These are candidate repo-relative paths from completed edits. Keep only the paths the fix actually concerns in \"code\": {}. Skip routine retries or uncertain causes, then finish the turn.",
+                    json!(files)
+                );
+                out = Some(stop_ask(&e, reason));
+            } else if let Some((shas, files)) = std::mem::take(&mut st.commit_seen)
+                .then(|| fix_commits_since(&e.cwd, st.started_at, &st.fix_commits))
+                .flatten()
+            {
+                // A `fix:` commit of this session (#693): once per SHA, and not when the test recovery already asked for the
+                // files it landed.
+                for sha in shas {
+                    if st.fix_commits.len() == 32 {
+                        st.fix_commits.remove(0);
+                    }
+                    st.fix_commits.push(sha);
+                }
+                if files.iter().any(|f| st.recovered.contains(f)) {
+                    st.turn_prompt_hash = None;
+                } else {
+                    st.mark_asked();
+                    let today = time::OffsetDateTime::now_local()?.date();
+                    let reason = format!(
+                        "Footnote memory: this session committed a fix. If you learned a durable fix that is not already remembered, use footnote_remember once with kind \"fix\", project scope {project:?}, and observed_at \"{today}\". Describe the problem, cause, and fix in one sentence. These are the repo-relative files of the commit. Keep only the paths the fix actually concerns in \"code\": {}. Skip a routine or uncertain change, then finish the turn.",
+                        json!(files)
+                    );
+                    out = Some(stop_ask(&e, reason));
+                }
+            } else if !disposable_subagent
+                && (st.turns.saturating_sub(st.asked_at) >= s.every_turns
+                    || st.work_due(s.every_steps))
+            {
+                st.mark_asked();
+                let today = time::OffsetDateTime::now_local()?.date().to_string();
+                let reason = SAVE
+                    .replace("{today}", &today)
+                    .replace("{project}", &project)
+                    + &changed_hint(&stop_git_status(&e.cwd).unwrap_or_default(), &st.touched);
+                out = Some(stop_ask(&e, reason));
+            } else {
+                st.turn_prompt_hash = None;
+            }
+        }
+        _ => {}
+    }
+    // A request the user queued from the window for this project (`footnote agent-ask`) goes to the project's last session
+    // (the one that started a turn there last, recorded here): with a session start or a prompt, beside what else is
+    // given; at the end of a turn, as the reason to continue, but only when nothing else was asked and the agent is not
+    // already continuing for a hook. Another session ending its turn there does not take it.
+    let ends_turn = e.name == "Stop";
+    let starts_turn = matches!(
+        e.name.as_str(),
+        "SessionStart" | "UserPromptSubmit" | "PreInvocation"
+    );
+    let session_model = || {
+        (!e.model.is_empty()).then(|| e.model.clone()).or_else(|| {
+            (!e.transcript.is_empty())
+                .then(|| transcript_model(Path::new(&e.transcript)))
+                .flatten()
+        })
+    };
+    if (starts_turn || (ends_turn && st.skill_edit_asked && out.is_some()))
+        && !matches!(project.as_str(), "" | "global" | "personal")
+    {
+        // Best effort: the record must never cost the agent its turn.
+        let model = session_model();
+        let _ = crate::projects::turn_with_model(
+            state,
+            &project,
+            &e.session,
+            agent_of(&e),
+            model.as_deref(),
+        );
+    }
+    let via = match e.name.as_str() {
+        "SessionStart" => "session start",
+        "Stop" => "end of turn",
+        _ => "prompt",
+    };
+    if (starts_turn || (ends_turn && out.is_none() && !e.stop_active))
+        && let Some(text) = crate::projects::take(state, &project, &e.session, via)
+    {
+        out = if ends_turn {
+            Some(stop_ask(&e, text))
+        } else {
+            with_context(&e, out, text)
+        };
+    }
+    if !session_saved {
+        if let Some(sync) = sync {
+            sync.commit_and_save(&dir, &path, &mut st, &db)?;
+        } else if e.name == "Stop" && !e.stop_active && out.is_none() {
+            save_session_ending_turn(
+                &dir,
+                &path,
+                &mut st,
+                observed_reset_epoch,
+                observed_turn_epoch,
+                observed_turns,
+            )?;
+        } else {
+            save_session_preserving_delivery(&dir, &path, &mut st)?;
+        }
+    }
+    Ok(out)
+}
+
+fn run_hook_embed(s: &Settings, state: &Path) -> Result<()> {
+    if !s.enabled || s.models.is_empty() {
+        return Ok(());
+    }
+    let db_path = s.db(state);
+    if !db_path.exists() {
+        return Ok(());
+    }
+    if let Ok(ro) = crate::app::open(&db_path, false)
+        && matches!(crate::semantic::needs_rebuild(&ro, &s.models), Ok(false))
+    {
+        return Ok(());
+    }
+    let mut c = crate::app::open(&db_path, true)?;
+    if !crate::semantic::needs_rebuild(&c, &s.models)? {
+        return Ok(());
+    }
+    crate::semantic::rebuild(&mut c, &s.models)?;
+    Ok(())
+}
+
+fn format_hook_stdout(norm: &Event, enabled: bool, out: Option<Value>) -> Option<String> {
+    if norm.agy && norm.name == "PreToolUse" {
+        if !enabled {
+            return Some(json!({"decision": "allow"}).to_string());
+        }
+        let val = match out {
+            Some(mut v) => {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.entry("decision").or_insert_with(|| json!("allow"));
+                }
+                v
+            }
+            None => json!({"decision": "allow"}),
+        };
+        return Some(val.to_string());
+    }
+    if !enabled {
+        return norm.agy.then(|| "{}".to_string());
+    }
+    match out {
+        Some(v) => Some(v.to_string()),
+        None => norm.agy.then(|| "{}".to_string()),
+    }
+}
+
+fn run_inner(state: &Path, embed: bool) -> Result<()> {
+    let s = Settings::load(state).context("settings")?;
+    if embed {
+        if !s.enabled {
+            return Ok(());
+        }
+        return timed(state, s.metrics, "hook.embed", SpanStart::Emit, || {
+            run_hook_embed(&s, state)
+        })
+        .context("embedding");
+    }
+    let mut input = String::new();
+    std::io::stdin()
+        .take(MAX_EVENT + 1)
+        .read_to_string(&mut input)
+        .context("event read")?;
+    ensure!(input.len() as u64 <= MAX_EVENT, "event too large");
+    let event = if input.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(&input).context("event JSON")?
+    };
+    ensure!(event.is_object(), "event must be an object");
+    let norm = Event::normalize(&event);
+    let out = if s.enabled {
+        handle(state, &s, &event).context("event handling")?
+    } else {
+        None
+    };
+    if let Some(line) = format_hook_stdout(&norm, s.enabled, out) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+pub fn run(embed: bool) {
+    // Set by `footnote memory-clean` on the agent it runs, so that session neither recalls nor saves memories.
+    if std::env::var_os("FOOTNOTE_HOOK_OFF").is_some() {
+        return;
+    }
+    let Ok(state) = crate::state::state_dir() else {
+        return;
+    };
+    if let Err(e) = run_inner(&state, embed) {
+        // Keep only the outer stage, never the error chain: SQLite/parser errors can quote user text or paths.
+        let dir = state.join("memory-hook");
+        if crate::state::ensure_private_dir(&dir).is_ok() {
+            let _ = crate::state::append_line(&dir.join("hook.log"), &log_line(&e));
+        }
+    }
+}
+
+/// The hook.log line for a failure: the time and the outer stage only (`{e}`, never `{e:#}`), so nothing the user typed or
+/// remembered reaches this plain-text file (#172).
+fn log_line(e: &anyhow::Error) -> String {
+    format!(
+        "{} hook failed: {e}",
+        time::OffsetDateTime::now_utc().unix_timestamp()
+    )
+}
