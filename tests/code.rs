@@ -1127,6 +1127,36 @@ fn a_large_whole_file_read_gets_the_outline_first() {
         ""
     );
     assert_eq!(hook(serde_json::json!({"file_path": path("small.py")})), "");
+
+    // Medium indexed file (>=200 lines AND >=6 KiB) also receives an outline (#405), while <6 KiB
+    // with 250 lines or <200 lines stays passthrough.
+    let mid_heavy = format!(
+        "def mid_entry():\n    mid_helper()\n{}\ndef mid_helper():\n    pass\n",
+        "# detailed documentation comment line padding past six kilobytes\n".repeat(210)
+    );
+    assert!(mid_heavy.len() > 6 * 1024 && mid_heavy.lines().count() < 500);
+    let mid_light = format!("def light_only():\n    pass\n{}", "# x\n".repeat(250));
+    assert!(mid_light.len() < 6 * 1024 && mid_light.lines().count() < 500);
+    fs::write(project.join("mid_heavy.py"), mid_heavy).unwrap();
+    fs::write(project.join("mid_light.py"), mid_light).unwrap();
+    footnote(&state, &["code-index", root]);
+
+    let mid_out: Value = serde_json::from_str(&hook(
+        serde_json::json!({"file_path": path("mid_heavy.py")}),
+    ))
+    .unwrap();
+    assert_eq!(mid_out["hookSpecificOutput"]["permissionDecision"], "deny");
+    let mid_reason = mid_out["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap();
+    assert!(
+        mid_reason.contains("function mid_entry") && mid_reason.contains("outline"),
+        "{mid_reason}"
+    );
+    assert_eq!(
+        hook(serde_json::json!({"file_path": path("mid_light.py")})),
+        ""
+    );
 }
 
 /// Capped reads (#645): a whole-file Read of a large file the graph does not index is answered with its size, edges and a

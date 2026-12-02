@@ -1474,7 +1474,10 @@ pub fn filter_output(family: CommandFamily, subcommand: Option<&str>, raw: &str)
         CommandFamily::Linter => filter_linter(raw),
         CommandFamily::JsonArray => filter_json_array(raw).unwrap_or_else(|| filter_generic(raw)),
         CommandFamily::Listing => filter_listing(raw, subcommand == Some("time")),
-        CommandFamily::Generic => filter_json_array(raw).unwrap_or_else(|| filter_generic(raw)),
+        CommandFamily::Generic => filter_json_array(raw)
+            .or_else(|| filter_tabular(raw))
+            .or_else(|| filter_structured_config(raw))
+            .unwrap_or_else(|| filter_generic(raw)),
     }
 }
 
@@ -1783,7 +1786,7 @@ fn is_non_empty_scalar(v: &Value) -> bool {
     }
 }
 
-fn lower_ascii_tok<'a>(raw: &str, buf: &'a mut [u8; 20]) -> Option<&'a str> {
+fn lower_ascii_tok<'a>(raw: &str, buf: &'a mut [u8]) -> Option<&'a str> {
     let bytes = raw.as_bytes();
     if bytes.is_empty() || bytes.len() > buf.len() || !bytes.is_ascii() {
         return None;
@@ -2533,7 +2536,7 @@ fn has_unnegated_token(raw: &str, scope: TokenScope) -> bool {
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|t| !t.is_empty())
         .peekable();
-    let mut buf = [0u8; 20];
+    let mut buf = [0u8; 32];
     while let Some(tok) = iter.next() {
         let is_hit = lower_ascii_tok(tok, &mut buf).is_some_and(|tl| match scope {
             TokenScope::Message => matches!(
@@ -2566,6 +2569,13 @@ fn has_unnegated_token(raw: &str, scope: TokenScope) -> bool {
                     | "panic"
                     | "crash"
                     | "crashed"
+                    | "crashloopbackoff"
+                    | "oomkilled"
+                    | "imagepullbackoff"
+                    | "errimagepull"
+                    | "createcontainerconfigerror"
+                    | "evicted"
+                    | "terminated"
                     | "killed"
                     | "oom"
                     | "unhealthy"
@@ -3576,9 +3586,9 @@ fn filter_search(raw: &str) -> String {
     let mut out = Vec::new();
     for path in &order {
         if let Some(hits) = groups.get(path) {
-            out.push(format!("{path}:"));
+            out.push(path.clone());
             for hit in hits {
-                out.push(format!("  {hit}"));
+                out.push(hit.clone());
             }
         }
     }
@@ -3718,6 +3728,7 @@ fn filter_generic(raw: &str) -> String {
     out.join("\n")
 }
 
+#[must_use]
 fn is_important_line(line: &str) -> bool {
     let low = line.to_ascii_lowercase();
     low.contains("error")
@@ -3727,8 +3738,1010 @@ fn is_important_line(line: &str) -> bool {
         || low.contains("traceback")
         || low.contains("assertion")
         || low.contains("warning:")
+        || low.contains(" err!")
+        || low.starts_with("err!")
+        || low.contains("eresolve")
+        || low.contains("fatal")
+        || low.contains("critical")
+        || low.contains("timeout")
+        || low.contains("timed out")
+        || low.contains("crashloopbackoff")
+        || low.contains("oomkilled")
+        || low.contains("imagepullbackoff")
+        || low.contains("errimagepull")
+        || low.contains("createcontainerconfigerror")
+        || low.contains("evicted")
+        || low.contains("permission denied")
+        || low.contains("access denied")
+        || low.contains("connection refused")
+        || low.contains("econnrefused")
+        || low.contains("eacces")
+        || low.contains("status=500")
+        || low.contains("status=502")
+        || low.contains("status=503")
+        || low.contains("status=504")
+        || low.contains("http/1.1 5")
+        || low.contains("http/2 5")
+        || low
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == "fail")
         || line.contains("--> ")
         || line.starts_with("<<<<<<<")
+}
+
+/// Compact uniform CSV, TSV, Markdown pipe tables, or fixed-width CLI tables through the same
+/// anomaly-preserving path as uniform JSON object arrays (`compact_json_array_section`, #405).
+#[must_use]
+pub fn filter_tabular(raw: &str) -> Option<String> {
+    if raw.len() <= JSON_ARRAY_MIN_BYTES || contains_secrets(raw) {
+        return None;
+    }
+    let non_empty: Vec<&str> = raw
+        .lines()
+        .map(|l| l.trim_end_matches('\r').trim_end())
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if non_empty.len() < 11 {
+        return None;
+    }
+    let first = non_empty[0].trim_start_matches('\u{feff}').trim_start();
+    if first.starts_with("diff --git ")
+        || first.starts_with("commit ")
+        || first.starts_with('{')
+        || first.starts_with('[')
+    {
+        return None;
+    }
+    let (fmt, rows) = parse_markdown_table(&non_empty)
+        .or_else(|| parse_delimited_table(&non_empty, '\t', "tsv"))
+        .or_else(|| parse_delimited_table(&non_empty, ',', "csv"))
+        .or_else(|| parse_fixed_width_table(&non_empty))?;
+    let sec = compact_json_array_section(&rows, JSON_ARRAY_MAX_ANOMALIES)?;
+    let mut out = Vec::with_capacity(sec.lines.len() + 1);
+    out.push(format!("table ({fmt}): {}", sec.descriptor));
+    out.extend(sec.lines);
+    let rendered = out.join("\n");
+    (rendered.len() < raw.len()).then_some(rendered)
+}
+
+fn normalize_table_keys(headers: &[String]) -> Option<Vec<String>> {
+    if !(2..=32).contains(&headers.len()) {
+        return None;
+    }
+    let mut keys = Vec::with_capacity(headers.len());
+    for (idx, h) in headers.iter().enumerate() {
+        let mut norm = String::with_capacity(h.len());
+        let mut prev_us = false;
+        for ch in h.trim().chars() {
+            if ch.is_ascii_alphanumeric() {
+                norm.push(ch.to_ascii_lowercase());
+                prev_us = false;
+            } else if !prev_us && !norm.is_empty() {
+                norm.push('_');
+                prev_us = true;
+            }
+        }
+        while norm.ends_with('_') {
+            norm.pop();
+        }
+        if norm.is_empty() {
+            norm = format!("col_{idx}");
+        }
+        if keys.contains(&norm) {
+            norm = format!("{norm}_{idx}");
+        }
+        keys.push(norm);
+    }
+    Some(keys)
+}
+
+#[must_use]
+fn tabular_cell_to_json(raw: &str) -> Value {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Value::String(String::new());
+    }
+    let leading_zero = s.len() > 1 && s.starts_with('0') && !s.starts_with("0.");
+    if !leading_zero {
+        if let Ok(n) = s.parse::<i64>() {
+            return Value::Number(n.into());
+        }
+        if let Ok(f) = s.parse::<f64>()
+            && f.is_finite()
+            && let Some(num) = serde_json::Number::from_f64(f)
+        {
+            return Value::Number(num);
+        }
+    }
+    Value::String(s.to_string())
+}
+
+fn build_tabular_rows(keys: &[String], raw_rows: Vec<Vec<String>>) -> Vec<Value> {
+    raw_rows
+        .into_iter()
+        .map(|cells| {
+            let mut map = serde_json::Map::with_capacity(keys.len());
+            for (k, v) in keys.iter().zip(cells) {
+                map.insert(k.clone(), tabular_cell_to_json(&v));
+            }
+            Value::Object(map)
+        })
+        .collect()
+}
+
+fn is_valid_table_header(h: &str, reject_colon: bool) -> bool {
+    let t = h.trim();
+    !t.is_empty()
+        && t.len() <= 40
+        && !t.contains(['{', '}', ';', '(', ')', '|'])
+        && !t.contains("=>")
+        && (!reject_colon || !t.contains(':'))
+}
+
+fn split_markdown_pipe_cells(line: &str) -> Option<Vec<String>> {
+    let t = line.trim();
+    if !t.contains('|') {
+        return None;
+    }
+    let inner = t.strip_prefix('|').unwrap_or(t);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    let cells: Vec<String> = inner.split('|').map(|c| c.trim().to_string()).collect();
+    (cells.len() >= 2).then_some(cells)
+}
+
+fn is_markdown_separator(cells: &[String]) -> bool {
+    cells.iter().all(|c| {
+        let t = c.trim();
+        !t.is_empty() && t.contains('-') && t.chars().all(|ch| matches!(ch, '-' | ':' | ' '))
+    })
+}
+
+fn parse_markdown_table(lines: &[&str]) -> Option<(&'static str, Vec<Value>)> {
+    if lines.len() < 12 {
+        return None;
+    }
+    let headers = split_markdown_pipe_cells(lines[0].trim_start_matches('\u{feff}'))?;
+    if !headers.iter().all(|h| is_valid_table_header(h, true)) {
+        return None;
+    }
+    let sep = split_markdown_pipe_cells(lines[1])?;
+    if sep.len() != headers.len() || !is_markdown_separator(&sep) {
+        return None;
+    }
+    let keys = normalize_table_keys(&headers)?;
+    let mut parsed = Vec::with_capacity(lines.len() - 2);
+    for &line in &lines[2..] {
+        let row = split_markdown_pipe_cells(line)?;
+        if row.len() != keys.len() {
+            return None;
+        }
+        parsed.push(row);
+    }
+    (parsed.len() >= 10).then(|| ("markdown", build_tabular_rows(&keys, parsed)))
+}
+
+fn parse_delimited_row(line: &str, delim: char) -> Vec<String> {
+    if delim == '\t' || !line.contains('"') {
+        return line.split(delim).map(|c| c.trim().to_string()).collect();
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' if in_quotes && chars.peek() == Some(&'"') => {
+                let _ = chars.next();
+                cur.push('"');
+            }
+            '"' => in_quotes = !in_quotes,
+            c if c == delim && !in_quotes => {
+                out.push(cur.trim().to_string());
+                cur.clear();
+            }
+            c => cur.push(c),
+        }
+    }
+    out.push(cur.trim().to_string());
+    out
+}
+
+fn parse_delimited_table(
+    lines: &[&str],
+    delim: char,
+    fmt: &'static str,
+) -> Option<(&'static str, Vec<Value>)> {
+    if lines.len() < 13 {
+        return None;
+    }
+    let head = lines[0].trim_start_matches('\u{feff}');
+    if !head.contains(delim) || head.contains(['|', '{', '}', ';']) {
+        return None;
+    }
+    let headers = parse_delimited_row(head, delim);
+    if !headers
+        .iter()
+        .all(|h| is_valid_table_header(h, delim == ','))
+    {
+        return None;
+    }
+    let keys = normalize_table_keys(&headers)?;
+    let mut parsed = Vec::with_capacity(lines.len() - 1);
+    for &line in &lines[1..] {
+        let row = parse_delimited_row(line, delim);
+        if row.len() != keys.len() {
+            return None;
+        }
+        parsed.push(row);
+    }
+    (parsed.len() >= 12).then(|| (fmt, build_tabular_rows(&keys, parsed)))
+}
+
+fn split_ws_runs(line: &str) -> Vec<(usize, &str)> {
+    let mut runs = Vec::new();
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i] == b' ' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        while i < bytes.len() {
+            if bytes[i] == b' ' && i + 1 < bytes.len() && bytes[i + 1] == b' ' {
+                break;
+            }
+            i += 1;
+        }
+        let slice = line[start..i].trim_end();
+        if !slice.is_empty() {
+            runs.push((start, slice));
+        }
+    }
+    runs
+}
+
+fn slice_fixed_width_by_starts(line: &str, starts: &[usize]) -> Option<Vec<String>> {
+    if starts.len() < 3 || !line.is_ascii() {
+        return None;
+    }
+    let len = line.len();
+    if len <= *starts.last()? {
+        return None;
+    }
+    let mut out = Vec::with_capacity(starts.len());
+    for idx in 0..starts.len() {
+        let s = starts[idx].min(len);
+        let e = starts.get(idx + 1).copied().unwrap_or(len).min(len);
+        let cell = line[s..e].trim();
+        if cell.is_empty() {
+            return None;
+        }
+        out.push(cell.to_string());
+    }
+    Some(out)
+}
+
+fn parse_fixed_width_table(lines: &[&str]) -> Option<(&'static str, Vec<Value>)> {
+    if lines.len() < 13 {
+        return None;
+    }
+    let head = lines[0].trim_start_matches('\u{feff}');
+    if head.contains([':', ';', '{', '}', '(', ')', '=', '"', '\'', ',', '|']) {
+        return None;
+    }
+    let hdr_runs = split_ws_runs(head);
+    if !(3..=20).contains(&hdr_runs.len()) {
+        return None;
+    }
+    let upper_cli = hdr_runs
+        .iter()
+        .filter(|(_, h)| {
+            h.len() <= 28
+                && h.bytes().any(|b| b.is_ascii_uppercase())
+                && h.bytes().all(|b| {
+                    b.is_ascii_uppercase()
+                        || b.is_ascii_digit()
+                        || matches!(b, b'_' | b'-' | b'/' | b'%' | b'#' | b' ')
+                })
+        })
+        .count();
+    if upper_cli * 4 < hdr_runs.len() * 3 {
+        return None;
+    }
+    let starts: Vec<usize> = hdr_runs.iter().map(|(s, _)| *s).collect();
+    let headers: Vec<String> = hdr_runs.iter().map(|(_, h)| (*h).to_string()).collect();
+    let keys = normalize_table_keys(&headers)?;
+
+    let mut parsed = Vec::with_capacity(lines.len() - 1);
+    let mut mismatches = 0usize;
+    for &line in &lines[1..] {
+        let runs = split_ws_runs(line);
+        if runs.len() == keys.len() {
+            parsed.push(runs.into_iter().map(|(_, v)| v.to_string()).collect());
+        } else if let Some(sliced) = slice_fixed_width_by_starts(line, &starts) {
+            parsed.push(sliced);
+        } else {
+            mismatches += 1;
+            if mismatches * 10 > lines.len() {
+                return None;
+            }
+        }
+    }
+    (parsed.len() >= 12 && mismatches * 10 <= parsed.len())
+        .then(|| ("fixed-width", build_tabular_rows(&keys, parsed)))
+}
+
+/// Lossless-preserving structured configuration compactor for multi-document YAML (`---`),
+/// INI/TOML sections, and large single-document YAML (#405). Fails closed on code, diffs, and secrets.
+#[must_use]
+pub fn filter_structured_config(raw: &str) -> Option<String> {
+    if raw.len() <= JSON_ARRAY_MIN_BYTES || contains_secrets(raw) {
+        return None;
+    }
+    let trimmed_start = raw.trim_start();
+    let first_non_empty = trimmed_start.lines().next().unwrap_or("").trim();
+    if trimmed_start.starts_with("<!doctype")
+        || trimmed_start.starts_with("<!DOCTYPE")
+        || trimmed_start.starts_with("<html")
+        || trimmed_start.starts_with('{')
+        || (trimmed_start.starts_with('[') && parse_section_header(first_non_empty).is_none())
+        || raw.contains("diff --git ")
+    {
+        return None;
+    }
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(|l| l.trim_end_matches('\r').trim_end())
+        .collect();
+    let non_empty: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if non_empty.len() < 12 || looks_like_source_code_or_diff(&non_empty) {
+        return None;
+    }
+    let rendered = fold_multidoc_yaml(&lines)
+        .or_else(|| fold_ini_or_toml(&lines))
+        .or_else(|| fold_large_yaml(raw.len(), &lines, &non_empty))?;
+    (rendered.len() < raw.len()).then_some(rendered)
+}
+
+fn looks_like_source_code_or_diff(non_empty: &[&str]) -> bool {
+    if non_empty
+        .iter()
+        .take(25)
+        .any(|l| l.starts_with("@@ ") || l.starts_with("<<<<<<<") || l.starts_with("======="))
+    {
+        return true;
+    }
+    let mut top_decls = 0usize;
+    let mut code_punct = 0usize;
+    let mut search_hits = 0usize;
+    for &l in non_empty {
+        let t = l.trim();
+        if !l.starts_with(' ')
+            && !l.starts_with('\t')
+            && [
+                "fn ",
+                "pub fn ",
+                "pub struct ",
+                "struct ",
+                "enum ",
+                "impl ",
+                "use ",
+                "def ",
+                "class ",
+                "function ",
+                "export ",
+                "import ",
+                "package ",
+                "interface ",
+            ]
+            .iter()
+            .any(|kw| t.starts_with(kw))
+        {
+            top_decls += 1;
+        }
+        if t.ends_with('{') || t.ends_with("};") || t.ends_with(");") {
+            code_punct += 1;
+        }
+        if split_path_line(t).is_some() {
+            search_hits += 1;
+        }
+    }
+    top_decls >= 3 || code_punct * 5 >= non_empty.len() || search_hits * 4 >= non_empty.len()
+}
+
+#[must_use]
+fn yaml_key_value(line: &str) -> Option<(usize, &str, &str)> {
+    let indent = line.bytes().take_while(|&b| b == b' ').count();
+    let trimmed = line[indent..].trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let body = trimmed
+        .strip_prefix("- ")
+        .map(str::trim_start)
+        .unwrap_or(trimmed);
+    let colon = body.find(':')?;
+    let key = body[..colon].trim();
+    if key.is_empty() || key.contains([' ', '\t', '{', '}', '[', ']']) || key.starts_with("http") {
+        return None;
+    }
+    let after = &body[colon + 1..];
+    if !after.is_empty() && !after.starts_with(' ') {
+        return None;
+    }
+    let val = after.trim();
+    Some((indent, key, val))
+}
+
+struct YamlDoc<'a> {
+    stripped: Vec<&'a str>,
+    leaves: Vec<(String, String)>,
+    kind: String,
+    label: String,
+    has_marker: bool,
+}
+
+fn is_identifier_leaf(path: &str, distinct_count: usize, group_len: usize) -> bool {
+    let last = path.rsplit('.').next().unwrap_or(path);
+    matches!(last, "name" | "id" | "uid" | "hostname") && distinct_count * 5 >= group_len * 4
+}
+
+fn fold_multidoc_yaml(lines: &[&str]) -> Option<String> {
+    let mut raw_docs: Vec<&[&str]> = Vec::new();
+    let mut start = 0usize;
+    for (idx, &l) in lines.iter().enumerate() {
+        if l.trim() == "---" {
+            if idx > start {
+                raw_docs.push(&lines[start..idx]);
+            }
+            start = idx + 1;
+        }
+    }
+    if start < lines.len() {
+        raw_docs.push(&lines[start..]);
+    }
+    let docs: Vec<YamlDoc<'_>> = raw_docs
+        .into_iter()
+        .filter_map(|chunk| {
+            let stripped: Vec<&str> = chunk
+                .iter()
+                .copied()
+                .filter(|l| {
+                    let t = l.trim();
+                    !t.is_empty() && !t.starts_with('#')
+                })
+                .collect();
+            if stripped.len() < 3 {
+                return None;
+            }
+            let mut stack: Vec<(usize, String)> = Vec::new();
+            let mut leaves: Vec<(String, String)> = Vec::new();
+            let mut api_version = "";
+            let mut kind = "";
+            let mut meta_name = "";
+            let mut has_marker = false;
+            for &l in &stripped {
+                if is_important_line(l) {
+                    has_marker = true;
+                }
+                if let Some((indent, k, v)) = yaml_key_value(l) {
+                    while let Some((top_ind, _)) = stack.last() {
+                        if *top_ind >= indent {
+                            stack.pop();
+                        } else {
+                            break;
+                        }
+                    }
+                    stack.push((indent, k.to_string()));
+                    let full_path: String = stack
+                        .iter()
+                        .map(|(_, seg)| seg.as_str())
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    if full_path == "apiVersion" {
+                        api_version = v;
+                    } else if full_path == "kind" {
+                        kind = v;
+                    } else if full_path == "metadata.name" || (meta_name.is_empty() && k == "name")
+                    {
+                        meta_name = v;
+                    }
+                    if !v.is_empty() && !matches!(v, "|" | ">" | "|-" | ">-") {
+                        leaves.push((full_path, v.to_string()));
+                    }
+                }
+            }
+            if leaves.len() < 2 {
+                return None;
+            }
+            let doc_kind = if !kind.is_empty() {
+                if api_version.is_empty() {
+                    kind.to_string()
+                } else {
+                    format!("{api_version}/{kind}")
+                }
+            } else {
+                leaves[0].0.clone()
+            };
+            let label = if !meta_name.is_empty() {
+                meta_name.to_string()
+            } else {
+                format!("doc-{}", leaves.len())
+            };
+            Some(YamlDoc {
+                stripped,
+                leaves,
+                kind: doc_kind,
+                label,
+                has_marker,
+            })
+        })
+        .collect();
+
+    if docs.len() < 6 {
+        return None;
+    }
+
+    let mut groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (i, d) in docs.iter().enumerate() {
+        groups.entry(d.kind.as_str()).or_default().push(i);
+    }
+    let mut keep = vec![false; docs.len()];
+    let mut has_foldable_group = false;
+    let mut omission_note: BTreeMap<usize, String> = BTreeMap::new();
+
+    for (gk, idxs) in &groups {
+        if idxs.len() < 6 {
+            for &i in idxs {
+                keep[i] = true;
+            }
+            continue;
+        }
+        has_foldable_group = true;
+        let mut counts: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+        let mut distinct: BTreeMap<&str, std::collections::BTreeSet<&str>> = BTreeMap::new();
+        for &di in idxs {
+            for (p, v) in &docs[di].leaves {
+                *counts.entry((p.as_str(), v.as_str())).or_default() += 1;
+                distinct.entry(p.as_str()).or_default().insert(v.as_str());
+            }
+        }
+        let mut anom_flags = Vec::new();
+        for (pos, &di) in idxs.iter().enumerate() {
+            if pos < 2 || pos + 1 >= idxs.len() {
+                keep[di] = true;
+                continue;
+            }
+            let is_anom = docs[di].has_marker
+                || docs[di].leaves.iter().any(|(p, v)| {
+                    let dist_n = distinct
+                        .get(p.as_str())
+                        .map_or(0, std::collections::BTreeSet::len);
+                    let cnt = counts.get(&(p.as_str(), v.as_str())).copied().unwrap_or(0);
+                    !is_identifier_leaf(p.as_str(), dist_n, idxs.len()) && cnt * 4 < idxs.len()
+                });
+            if is_anom {
+                anom_flags.push(di);
+            }
+        }
+        for di in anom_flags.into_iter().take(JSON_ARRAY_MAX_ANOMALIES) {
+            keep[di] = true;
+        }
+        let mut pos = 0usize;
+        while pos < idxs.len() {
+            if keep[idxs[pos]] {
+                pos += 1;
+                continue;
+            }
+            let start_pos = pos;
+            while pos < idxs.len() && !keep[idxs[pos]] {
+                pos += 1;
+            }
+            let omitted = pos - start_pos;
+            let first_lbl = &docs[idxs[start_pos]].label;
+            let last_lbl = &docs[idxs[pos - 1]].label;
+            omission_note.insert(
+                idxs[start_pos],
+                format!("# [... {omitted} similar {gk} docs omitted: {first_lbl}..{last_lbl} ...]"),
+            );
+        }
+    }
+
+    if !has_foldable_group {
+        return None;
+    }
+
+    let mut out = Vec::new();
+    for (i, d) in docs.iter().enumerate() {
+        if keep[i] {
+            out.push("---".to_string());
+            for &l in &d.stripped {
+                out.push(l.to_string());
+            }
+        } else if let Some(note) = omission_note.get(&i) {
+            out.push(note.clone());
+        }
+    }
+    Some(out.join("\n"))
+}
+
+fn parse_section_header(trimmed: &str) -> Option<&str> {
+    if trimmed.starts_with("#[") || trimmed.contains(['=', ';']) {
+        return None;
+    }
+    if trimmed.starts_with("[[") && trimmed.ends_with("]]") && trimmed.len() > 4 {
+        let inner = trimmed[2..trimmed.len() - 2].trim();
+        return (!inner.is_empty()).then_some(trimmed);
+    }
+    if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() > 2 {
+        let inner = trimmed[1..trimmed.len() - 1].trim();
+        if !inner.is_empty() && !inner.contains(['[', ']']) {
+            return Some(trimmed);
+        }
+    }
+    None
+}
+
+fn compact_toml_multiline_arrays(lines: &[&str]) -> Vec<String> {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut i = 0usize;
+    while i < lines.len() {
+        let cur = lines[i];
+        let trimmed = cur.trim();
+        if let Some((lhs, rhs)) = trimmed.split_once('=')
+            && rhs.trim() == "["
+        {
+            let indent_len = cur.bytes().take_while(|&b| b == b' ').count();
+            let mut j = i + 1;
+            let mut elems = Vec::new();
+            let mut ok = true;
+            while j < lines.len() {
+                let lt = lines[j].trim();
+                if lt == "]" {
+                    break;
+                }
+                if lt.is_empty() || lt.starts_with('#') {
+                    j += 1;
+                    continue;
+                }
+                if lt.contains(['{', '}', '=']) {
+                    ok = false;
+                    break;
+                }
+                let item = lt.trim_end_matches(',').trim();
+                if !item.is_empty() {
+                    elems.push(item);
+                }
+                j += 1;
+            }
+            if ok && j < lines.len() && lines[j].trim() == "]" && elems.len() >= 3 {
+                let joined = format!(
+                    "{}{} = [{}]",
+                    &cur[..indent_len],
+                    lhs.trim(),
+                    elems.join(", ")
+                );
+                if joined.len() <= 180 {
+                    out.push(joined);
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(cur.to_string());
+        i += 1;
+    }
+    out
+}
+
+struct IniSection {
+    header: String,
+    lines: Vec<String>,
+    kvs: Vec<(String, String)>,
+    sorted_keys: Vec<String>,
+    has_marker: bool,
+}
+
+fn fold_ini_or_toml(lines: &[&str]) -> Option<String> {
+    let non_empty: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let mut hdr_count = 0usize;
+    let mut cfg_like = 0usize;
+    for &l in &non_empty {
+        let t = l.trim();
+        if parse_section_header(t).is_some() {
+            hdr_count += 1;
+            cfg_like += 1;
+        } else if t.starts_with('#')
+            || t.starts_with(';')
+            || t.contains('=')
+            || t.starts_with(['"', '\'', ']', '}'])
+        {
+            cfg_like += 1;
+        }
+    }
+    if hdr_count < 2 || cfg_like * 100 < non_empty.len() * 45 {
+        return None;
+    }
+
+    let mut preamble: Vec<&str> = Vec::new();
+    let mut raw_sections: Vec<(&str, Vec<&str>)> = Vec::new();
+    let mut cur_hdr: Option<&str> = None;
+    let mut cur_body: Vec<&str> = Vec::new();
+
+    for &l in lines {
+        let t = l.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
+            continue;
+        }
+        if let Some(hdr) = parse_section_header(t) {
+            if let Some(prev) = cur_hdr {
+                raw_sections.push((prev, std::mem::take(&mut cur_body)));
+            }
+            cur_hdr = Some(hdr);
+        } else if cur_hdr.is_some() {
+            cur_body.push(l);
+        } else {
+            preamble.push(l);
+        }
+    }
+    if let Some(prev) = cur_hdr {
+        raw_sections.push((prev, cur_body));
+    }
+
+    let sections: Vec<IniSection> = raw_sections
+        .into_iter()
+        .map(|(hdr, body)| {
+            let compacted = compact_toml_multiline_arrays(&body);
+            let mut kvs = Vec::new();
+            let mut keys = Vec::new();
+            let mut has_marker = false;
+            for line in &compacted {
+                if is_important_line(line) {
+                    has_marker = true;
+                }
+                if let Some((k, v)) = line.trim().split_once('=') {
+                    let ks = k.trim().to_string();
+                    let vs = v.trim().to_string();
+                    if !ks.is_empty() && !keys.contains(&ks) {
+                        keys.push(ks.clone());
+                    }
+                    kvs.push((ks, vs));
+                }
+            }
+            keys.sort();
+            IniSection {
+                header: hdr.to_string(),
+                lines: compacted,
+                kvs,
+                sorted_keys: keys,
+                has_marker,
+            }
+        })
+        .collect();
+
+    let mut groups: BTreeMap<&[String], Vec<usize>> = BTreeMap::new();
+    for (idx, sec) in sections.iter().enumerate() {
+        if !sec.sorted_keys.is_empty() && !sec.header.starts_with("[[") {
+            groups
+                .entry(sec.sorted_keys.as_slice())
+                .or_default()
+                .push(idx);
+        }
+    }
+
+    let mut keep = vec![true; sections.len()];
+    let mut omission_note: BTreeMap<usize, String> = BTreeMap::new();
+
+    for (key_sig, idxs) in groups {
+        if idxs.len() < 6 {
+            continue;
+        }
+        let mut modal_defaults: Vec<(String, String)> = Vec::new();
+        for k in key_sig {
+            let mut freq: BTreeMap<&str, usize> = BTreeMap::new();
+            for &si in &idxs {
+                if let Some((_, val)) = sections[si].kvs.iter().find(|(kk, _)| kk == k) {
+                    *freq.entry(val.as_str()).or_default() += 1;
+                }
+            }
+            if let Some((best_v, best_cnt)) = freq.into_iter().max_by_key(|(_, c)| *c)
+                && best_cnt * 4 >= idxs.len() * 3
+            {
+                modal_defaults.push((k.clone(), best_v.to_string()));
+            }
+        }
+        if modal_defaults.is_empty() {
+            continue;
+        }
+        for &si in &idxs {
+            keep[si] = false;
+        }
+        let mut anoms = Vec::new();
+        for (pos, &si) in idxs.iter().enumerate() {
+            if pos < 2 || pos + 1 >= idxs.len() {
+                keep[si] = true;
+                continue;
+            }
+            let dev = sections[si].has_marker
+                || modal_defaults.iter().any(|(dk, dv)| {
+                    sections[si]
+                        .kvs
+                        .iter()
+                        .find(|(kk, _)| kk == dk)
+                        .is_some_and(|(_, sv)| sv != dv)
+                });
+            if dev {
+                anoms.push(si);
+            }
+        }
+        for si in anoms.into_iter().take(JSON_ARRAY_MAX_ANOMALIES) {
+            keep[si] = true;
+        }
+        let defaults_str: String = modal_defaults
+            .iter()
+            .take(5)
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut pos = 0usize;
+        while pos < idxs.len() {
+            if keep[idxs[pos]] {
+                pos += 1;
+                continue;
+            }
+            let start_pos = pos;
+            while pos < idxs.len() && !keep[idxs[pos]] {
+                pos += 1;
+            }
+            let omitted = pos - start_pos;
+            omission_note.insert(
+                idxs[start_pos],
+                format!(
+                    "# [... {omitted} similar sections omitted: {}..{} ({defaults_str}) ...]",
+                    sections[idxs[start_pos]].header,
+                    sections[idxs[pos - 1]].header
+                ),
+            );
+        }
+    }
+
+    let mut out = Vec::new();
+    for p in preamble {
+        out.push(p.to_string());
+    }
+    for (idx, sec) in sections.iter().enumerate() {
+        if keep[idx] {
+            out.push(sec.header.clone());
+            out.extend(sec.lines.iter().cloned());
+        } else if let Some(note) = omission_note.get(&idx) {
+            out.push(note.clone());
+        }
+    }
+    Some(out.join("\n"))
+}
+
+fn is_yaml_structural_key(trimmed: &str) -> bool {
+    const KEEP_KEYS: &[&str] = &[
+        "stage:",
+        "stages:",
+        "image:",
+        "needs:",
+        "extends:",
+        "rules:",
+        "only:",
+        "except:",
+        "when:",
+        "allow_failure:",
+        "variables:",
+        "artifacts:",
+        "cache:",
+        "services:",
+        "tags:",
+        "environment:",
+        "script:",
+        "before_script:",
+        "after_script:",
+        "trigger:",
+        "timeout:",
+        "retry:",
+    ];
+    KEEP_KEYS.iter().any(|k| trimmed.starts_with(k))
+}
+
+fn fold_large_yaml(raw_len: usize, lines: &[&str], non_empty: &[&str]) -> Option<String> {
+    if raw_len <= 6 * 1024 || non_empty.len() <= 60 {
+        return None;
+    }
+    let mut top_keys = 0usize;
+    let mut yaml_lines = 0usize;
+    let mut toml_hdrs = 0usize;
+    for &l in non_empty {
+        let t = l.trim();
+        if parse_section_header(t).is_some() {
+            toml_hdrs += 1;
+        }
+        if l.starts_with(' ') || l.starts_with('#') || t.starts_with("- ") {
+            yaml_lines += 1;
+        } else if let Some((indent, _, _)) = yaml_key_value(l) {
+            yaml_lines += 1;
+            if indent == 0 {
+                top_keys += 1;
+            }
+        }
+    }
+    if toml_hdrs >= 2 || top_keys < 4 || yaml_lines * 2 < non_empty.len() {
+        return None;
+    }
+
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            i += 1;
+            continue;
+        }
+        let indent = line.bytes().take_while(|&b| b == b' ').count();
+        if indent == 0
+            || is_yaml_structural_key(trimmed)
+            || yaml_key_value(line).is_some()
+            || is_important_line(line)
+        {
+            out.push(line.to_string());
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        let mut run = Vec::new();
+        while j < lines.len() {
+            let lj = lines[j];
+            let tj = lj.trim();
+            if tj.is_empty() || tj.starts_with('#') {
+                j += 1;
+                continue;
+            }
+            let ind_j = lj.bytes().take_while(|&b| b == b' ').count();
+            if ind_j == 0 || is_yaml_structural_key(tj) || yaml_key_value(lj).is_some() {
+                break;
+            }
+            run.push(lj);
+            j += 1;
+        }
+        if run.len() <= 5 {
+            for r in run {
+                out.push(r.to_string());
+            }
+        } else {
+            let pad = &run[0][..run[0].bytes().take_while(|&b| b == b' ').count()];
+            let mut omitted = 0usize;
+            for (k, r) in run.iter().enumerate() {
+                if k < 2 || k + 1 == run.len() || is_important_line(r) {
+                    out.push((*r).to_string());
+                } else {
+                    omitted += 1;
+                }
+            }
+            if omitted > 0 {
+                out.push(format!(
+                    "{pad}# [... {omitted} script/body lines omitted ...]"
+                ));
+            }
+        }
+        i = j;
+    }
+    Some(out.join("\n"))
 }
 
 #[cfg(feature = "code")]
@@ -4285,9 +5298,15 @@ fn logged_program(command: &str) -> Option<&'static str> {
         .find(|name| stem.eq_ignore_ascii_case(name))
 }
 
-/// Lines past which a whole-file Read is answered with the file's outline (#240).
+/// Lines and minimum size past which a whole-file Read of an indexed file returns its outline (#240, #405).
 #[cfg(feature = "code")]
-const OUTLINE_LINES: usize = 500;
+const OUTLINE_LINES: usize = 200;
+/// Minimum byte size required before outlining files between 200 and 499 lines (#405).
+#[cfg(feature = "code")]
+const OUTLINE_MIN_BYTES: u64 = 6 * 1024;
+/// Unconditional line threshold preserving existing >=500-line outline tests (#240).
+#[cfg(feature = "code")]
+const OUTLINE_UNCONDITIONAL_LINES: usize = 500;
 /// Most outline entries listed; past it the agent still has offset and limit.
 #[cfg(feature = "code")]
 const OUTLINE_MAX: usize = 150;
@@ -4730,7 +5749,9 @@ fn outline_instead(event: &Value, agent: &str) -> Option<String> {
         .iter()
         .filter(|&&b| b == b'\n')
         .count();
-    if lines < OUTLINE_LINES {
+    let eligible = lines >= OUTLINE_UNCONDITIONAL_LINES
+        || (lines >= OUTLINE_LINES && meta.len() >= OUTLINE_MIN_BYTES);
+    if !eligible {
         return None;
     }
     let (db, rel) = find_indexed_root_for_file(event, &file)?;
@@ -5574,8 +6595,25 @@ no changes added to commit (use \"git add\" and/or \"git commit -a\")
         let raw = "crates/search/src/semantic.rs:10:fn alpha() {}\ncrates/search/src/semantic.rs:20:fn beta() {}\ncrates/search/src/semantic.rs:30:fn gamma() {}\ncrates/search/src/store.rs:5:fn open() {}\n";
         let out = filter_output(CommandFamily::Search, None, raw);
         assert!(out.len() < raw.len());
-        assert!(out.contains("crates/search/src/semantic.rs:\n  10:fn alpha() {}\n  20:fn beta() {}\n  30:fn gamma() {}"));
-        assert!(out.contains("crates/search/src/store.rs:\n  5:fn open() {}"));
+        assert!(out.contains(
+            "crates/search/src/semantic.rs\n10:fn alpha() {}\n20:fn beta() {}\n30:fn gamma() {}"
+        ));
+        assert!(out.contains("crates/search/src/store.rs\n5:fn open() {}"));
+        assert!(!out.contains("crates/search/src/semantic.rs:\n  10:"));
+
+        let win_raw = (0..16)
+            .map(|i| {
+                format!(
+                    r"D:\Projets\footnote\src\mod_{}.rs:{}:pub fn helper_{i}() {{}}",
+                    i / 4,
+                    10 + i
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let win_out = filter_output(CommandFamily::Search, None, &win_raw);
+        assert!(win_out.len() < win_raw.len(), "{win_out}");
+        assert!(win_out.contains("D:\\Projets\\footnote\\src\\mod_0.rs\n10:pub fn helper_0()"));
     }
 
     #[test]
@@ -5758,6 +6796,105 @@ PASS
     fn passes_without_a_printed_count_omit_the_count() {
         assert_eq!(filter_test_runner(DOTS_ONLY), "tests: ok");
         assert_eq!(filter_test_runner(GO_V_NO_COUNT), "tests: ok");
+    }
+
+    #[test]
+    fn important_line_catches_npm_k8s_http_and_bounded_fail() {
+        for pos in [
+            "npm ERR! code ERESOLVE",
+            "api-pod-88 0/1 CrashLoopBackOff 14 2m",
+            "pod/worker OOMKilled exit 137",
+            "2026-12-02T21:00:00Z WARN upstream status=502 req_id=err_1",
+            "| 112 | idx-112 | FAIL | 4200 |",
+            "EACCES: permission denied, open '/etc/secret'",
+            "connect ECONNREFUSED 127.0.0.1:5432",
+        ] {
+            assert!(is_important_line(pos), "expected important: {pos}");
+        }
+        for neg in [
+            "2026-12-02T21:00:00Z INFO failover cluster healthy",
+            "all unfailing health checks status=200 ok",
+            "added 42 packages in 1.2s",
+        ] {
+            assert!(!is_important_line(neg), "unexpected false hit: {neg}");
+        }
+        assert!(has_unnegated_token("CrashLoopBackOff", TokenScope::Level));
+        assert!(has_unnegated_token(
+            "CreateContainerConfigError",
+            TokenScope::Level
+        ));
+    }
+
+    #[test]
+    fn tabular_and_structured_config_preserve_anomalies_and_exclude_code_diffs() {
+        let rs_code = (0..60)
+            .map(|i| format!("pub fn fn_{i}(x: i64) -> i64 {{\n    x + {i}\n}}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(filter_tabular(&rs_code).is_none());
+        assert!(filter_structured_config(&rs_code).is_none());
+
+        let git_diff = "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1,5 +1,5 @@\n".to_string()
+            + &(0..80)
+                .map(|i| format!("+    step_{i}();"))
+                .collect::<Vec<_>>()
+                .join("\n");
+        assert!(filter_tabular(&git_diff).is_none());
+        assert!(filter_structured_config(&git_diff).is_none());
+        // TOML starting cleanly at line 1 with `[workspace]` must pass (not be confused with JSON array).
+        let toml_manifest = "[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.dependencies]\n"
+            .to_string()
+            + &(0..40)
+                .map(|i| {
+                    format!(
+                        "# Detailed dependency audit note #{i} explaining licensing, platform build flags, and verification details.\ncrate_{i} = \"1.0.{i}\""
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+        let toml_out = filter_structured_config(&toml_manifest).expect("toml should compact");
+        assert!(toml_out.contains("[workspace]"));
+        assert!(toml_out.contains("crate_39 = \"1.0.39\""));
+        assert!(
+            filter_structured_config(
+                &("[{\"id\": 1},\n".to_string() + &"{\"id\": 2},\n".repeat(120) + "]")
+            )
+            .is_none()
+        );
+
+        // YAML keeps 5-line lists/scripts intact while folding longer >5-line scripts (keeping head 2 + tail 1 + error lines).
+        let yaml_cfg = "workflow:\n  name: ci\nstages:\n  - plan\n  - build\n  - test\n  - package\n  - publish\nmr:\n  stage: plan\n  script:\n    - line_a\n    - line_b\n    - line_c\n    - line_d\n    - check-commits\nlong_job:\n  stage: build\n  script:\n"
+            .to_string()
+            + &(0..12)
+                .map(|i| {
+                    if i == 7 {
+                        "    - fatal_step_marker".to_string()
+                    } else {
+                        format!(
+                            "    - echo \"step number {i} running lengthy command line padding text for yaml compaction\""
+                        )
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+            + "\ntail_key: ok\nother_key: ok\n";
+        assert!(yaml_cfg.len() < 6 * 1024);
+        let padded_yaml = yaml_cfg
+            + &(0..120)
+                .map(|i| format!("# filler comment line {i} padding beyond 6 KiB\n"))
+                .collect::<String>();
+        let yaml_out = filter_structured_config(&padded_yaml).expect("large yaml should compact");
+        for keep in [
+            "publish",
+            "check-commits",
+            "step number 0",
+            "step number 1",
+            "fatal_step_marker",
+            "step number 11",
+        ] {
+            assert!(yaml_out.contains(keep), "missing {keep} in yaml_out");
+        }
+        assert!(yaml_out.contains("script/body lines omitted"));
     }
 
     #[test]
