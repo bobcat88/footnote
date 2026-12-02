@@ -204,6 +204,14 @@ pub(crate) fn tags_of(c: &Connection, chunk: i64) -> Result<Vec<String>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
+pub(crate) const META_TAGS: &[&str] =
+    &["locked", "binding", "project-context", "handoff", "guarded"];
+pub(crate) const META_TAGS_SQL: &str = "'locked','binding','project-context','handoff','guarded'";
+
+pub(crate) fn is_meta_tag(t: &str) -> bool {
+    META_TAGS.contains(&t)
+}
+
 /// Tag engine: the existing tags that appear as whole words in a prompt (`t3-code` matches "T3 Code"). No tag word, no filter.
 /// shortcut: exact English words only (a French prompt saying "démon" does not name `daemon`); add per-tag synonyms if the
 /// review shows French prompts lose the filter's benefit.
@@ -215,7 +223,7 @@ pub fn prompt_tags(c: &Connection, prompt: &str) -> Result<Vec<String>> {
     let mut s = c.prepare_cached(&format!(
         "SELECT DISTINCT t.tag FROM memory_tags t JOIN memories m ON m.source_id=t.source_id
          JOIN sources s ON s.id=m.source_id WHERE s.status='indexed' AND {PUBLIC_MEMORY}
-         AND t.tag NOT IN ('binding','project-context','handoff','guarded') ORDER BY t.tag"
+         AND t.tag NOT IN ({META_TAGS_SQL}) ORDER BY t.tag"
     ))?;
     let tags = s
         .query_map([], |r| r.get::<_, String>(0))?
@@ -243,10 +251,12 @@ pub fn candidates(
     tags: &[String],
 ) -> Result<std::collections::HashSet<i64>> {
     let by_tag = if !tags.is_empty() && has_tags(c)? {
-        " AND (NOT EXISTS(SELECT 1 FROM memory_tags t WHERE t.source_id=m.source_id AND t.tag NOT IN ('binding','project-context','handoff','guarded'))
+        format!(
+            " AND (NOT EXISTS(SELECT 1 FROM memory_tags t WHERE t.source_id=m.source_id AND t.tag NOT IN ({META_TAGS_SQL}))
                OR EXISTS(SELECT 1 FROM memory_tags t WHERE t.source_id=m.source_id AND t.tag IN (SELECT value FROM json_each(?2))))"
+        )
     } else {
-        " AND ?2 IS NOT NULL"
+        " AND ?2 IS NOT NULL".to_string()
     };
     let mut s = c.prepare(&format!(
         "SELECT c.id FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND (?1 IS NULL OR {MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}=?1){by_tag}"

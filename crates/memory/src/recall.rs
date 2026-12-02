@@ -64,10 +64,6 @@ fn tag_matches_query(tag: &str, q_tok: &std::collections::HashSet<String>) -> bo
                 .all(|part| !part.is_empty() && q_tok.contains(part)))
 }
 
-fn is_meta_tag(t: &str) -> bool {
-    matches!(t, "locked" | "binding" | "project-context" | "handoff")
-}
-
 fn soft_tag_boost(tags: &[String], q_tok: &HashSet<String>, w_tag: f64) -> f64 {
     if w_tag == 0.0 || q_tok.is_empty() {
         return 0.0;
@@ -75,7 +71,7 @@ fn soft_tag_boost(tags: &[String], q_tok: &HashSet<String>, w_tag: f64) -> f64 {
     let non_meta: Vec<&str> = tags
         .iter()
         .map(String::as_str)
-        .filter(|t| !is_meta_tag(t))
+        .filter(|t| !crate::metadata::is_meta_tag(t))
         .collect();
     if non_meta.is_empty() {
         return 0.0;
@@ -302,7 +298,7 @@ fn associative_neighbors(
         }
         if let Some(tags) = tags_map.get(&s.id) {
             for t in tags {
-                if !is_meta_tag(t) {
+                if !crate::metadata::is_meta_tag(t) {
                     tag_seeds
                         .entry(t.clone())
                         .or_default()

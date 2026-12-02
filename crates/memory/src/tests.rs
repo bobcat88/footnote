@@ -2577,3 +2577,81 @@ fn recurrences_report_orders_by_sessions_and_handles_legacy_db() {
     assert_eq!(rep["recurrences"][1]["id"], id1);
     assert_eq!(rep["recurrences"][1]["sessions"], 1);
 }
+
+#[test]
+fn prompt_tags_ignores_locked_meta_tag() {
+    let (_dir, mut c) = test_db();
+    let res = save_test(
+        &mut c,
+        serde_json::json!([{"text": "Fix: retry on busy.", "kind": "fix", "scope": "alpha", "observed_at": "2026-12-02"}]),
+    );
+    super::retag(&mut c, res[0], &["locked".into()], &[], false).unwrap();
+    assert!(
+        super::prompt_tags(&c, "database is locked")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn candidates_keeps_locked_only_memory_eligible_when_filtering_by_topic_tag() {
+    let (_dir, mut c) = test_db();
+    let res = save_test(
+        &mut c,
+        serde_json::json!([{"text": "Fix: retry on busy.", "kind": "fix", "scope": "alpha", "observed_at": "2026-12-02"}]),
+    );
+    let id = res[0];
+    super::retag(&mut c, id, &["locked".into()], &[], false).unwrap();
+    assert!(
+        super::candidates(&c, Some("alpha"), &["rust".into()])
+            .unwrap()
+            .contains(&id)
+    );
+}
+
+#[test]
+fn guarded_meta_tag_does_not_spread_ppr_activation_between_unrelated_memories() {
+    let (_dir, mut c) = test_db();
+    let res = save_test(
+        &mut c,
+        serde_json::json!([
+            {"text": "Fix: check lockfile before build.", "kind": "fix", "scope": "alpha", "observed_at": "2026-12-02"},
+            {"text": "Fix: use pooled connections for postgres.", "kind": "fix", "scope": "alpha", "observed_at": "2026-12-02"}
+        ]),
+    );
+    let id1 = res[0];
+    let id2 = res[1];
+    super::retag(&mut c, id1, &["guarded".into()], &[], false).unwrap();
+    super::retag(&mut c, id2, &["guarded".into()], &[], false).unwrap();
+
+    let rep = super::recall(
+        &c,
+        "check lockfile before build",
+        Some("alpha"),
+        10,
+        &[],
+        &[],
+    )
+    .unwrap();
+    let ids: Vec<i64> = rep["memories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_i64())
+        .collect();
+    assert!(ids.contains(&id1));
+    assert!(
+        !ids.contains(&id2),
+        "guarded meta-tag should not spread PPR activation to unrelated memory"
+    );
+}
+
+#[test]
+fn meta_tags_and_meta_tags_sql_stay_in_sync() {
+    let expected = crate::metadata::META_TAGS
+        .iter()
+        .map(|t| format!("'{t}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(crate::metadata::META_TAGS_SQL, expected);
+}
