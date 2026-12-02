@@ -16,6 +16,7 @@ section is also its GitHub release notes.
 
 ### Changed
 
+- Documented the calibrated opt-in `cos_floor` range (`0.62–0.65` in `memory.json`, `0 ms` / `0 B` RAM, default `null`) for stricter prompt-recall abstention in `HOW-TO.md` and `docs/HOOK-MCP-BUDGET.md` (#394).
 - Added a labeled `2×2`/`2×3` contact-sheet option for secondary UI states in `skills/review-ui-quality` while keeping full `1920×1080` captures for pass-1 primary screens, final passes, and defect close-ups (#393).
 - The `write-plainly` skill and its `prose-lint` checker now flag high em-dash density, repeated rule-of-three lists, shallow `-ing` participial tails, vague attributions, knowledge-limit disclaimers, decorative emojis in headings or bullets, and additional AI stock phrases.
 
