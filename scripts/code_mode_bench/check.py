@@ -29,6 +29,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 TASKS_PATH = os.path.join(HERE, "tasks.json")
 CITE = re.compile(r"(?P<file>[A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+):(?P<line>\d+)")
+FENCE_JSON = re.compile(r"```(?:json)?\s*([\[{].*?[\]}])\s*```", re.DOTALL | re.IGNORECASE)
 
 
 def norm_file(path):
@@ -53,6 +54,10 @@ def resolve(doc, task_id):
 def parse_answer(text):
     """Return (items, has_symbols). Raises ValueError on a malformed JSON answer."""
     stripped = text.strip()
+    if stripped[:1] not in ("[", "{"):
+        fenced = FENCE_JSON.search(stripped)
+        if fenced:
+            stripped = fenced.group(1).strip()
     if stripped[:1] in ("[", "{"):
         data = json.loads(stripped)
         items = data.get("items") if isinstance(data, dict) else data

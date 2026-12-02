@@ -78,12 +78,19 @@ def prepare(spec: dict, work: Path, opts: dict) -> dict:
     """
     fixture = work / "fixture"
     mcp_path = work / "mcp.json"
+    isolated_env = {
+        "FOOTNOTE_STATE_DIR": str(work / "state"),
+        "FOOTNOTE_POLICY_FILE": str(work / "no-policy.json"),
+        "FOOTNOTE_CODE_PARSER": "1",
+    }
     config = {"mcpServers": {MCP_SERVER: {
         "command": opts["bin"],
         "args": ["--db", str(work / "state" / "memory.db"), "mcp"],
+        "env": isolated_env,
     }}}
     argv = [
-        opts["claude"], "-p", "--output-format", "json", "--model", opts["model"],
+        opts["claude"], "-p", "--output-format", "stream-json", "--verbose",
+        "--model", opts["model"],
         "--tools", "Bash",
         "--allowedTools", "Bash", f"mcp__{MCP_SERVER}",
         "--setting-sources", "",
@@ -97,36 +104,85 @@ def prepare(spec: dict, work: Path, opts: dict) -> dict:
     if spec["arm"] == "Bp":
         files[fixture / ".claude" / "skills" / SKILL_NAME / "SKILL.md"] = opts["skill_text"]
     return {"argv": argv, "stdin": spec["prompt"], "cwd": fixture,
-            "timeout": opts["max_seconds"], "files": files}
+            "timeout": opts["max_seconds"], "files": files, "env": isolated_env}
+
+
+def _extract_content(msg: dict):
+    content = msg.get("content")
+    if isinstance(content, list):
+        return content
+    inner = msg.get("message")
+    if isinstance(inner, dict) and isinstance(inner.get("content"), list):
+        return inner["content"]
+    return None
 
 
 def count_tool_calls(data: dict):
-    """Count tool_use blocks in a `messages` list if the result carries one. Else None."""
+    """Count unique tool_use blocks in a `messages` list if the result carries one. Else None."""
     messages = data.get("messages")
     if not isinstance(messages, list):
         return None
-    total = 0
+    seen_ids: set[str] = set()
+    unnamed = 0
     for msg in messages:
-        content = msg.get("content") if isinstance(msg, dict) else None
-        if isinstance(content, list):
-            total += sum(1 for block in content if isinstance(block, dict) and block.get("type") == "tool_use")
-    return total
+        if not isinstance(msg, dict):
+            continue
+        content = _extract_content(msg)
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not (isinstance(block, dict) and block.get("type") == "tool_use"):
+                continue
+            tid = block.get("id")
+            if isinstance(tid, str) and tid:
+                seen_ids.add(tid)
+            else:
+                unnamed += 1
+    return len(seen_ids) + unnamed
+
+
+def _parse_ndjson(stdout: str):
+    """Parse `--output-format stream-json` NDJSON output into (result_dict, assistant_msgs)."""
+    events = []
+    for raw in stdout.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            return None, [], "output is not JSON"
+        if isinstance(obj, dict):
+            events.append(obj)
+    if not events:
+        return None, [], "output is not JSON"
+    assistants = [ev for ev in events if ev.get("type") == "assistant"]
+    results = [ev for ev in events if ev.get("type") == "result"]
+    if not results:
+        return None, assistants, "output is not a JSON object"
+    return results[-1], assistants, None
 
 
 def parse_result(stdout: str) -> dict:
-    """Read one `claude -p --output-format json` result object."""
+    """Read one `claude -p --output-format json|stream-json` output."""
+    assistants = None
     try:
         data = json.loads(stdout)
     except ValueError:
-        return {"error": "output is not JSON"}
+        data, assistants, err = _parse_ndjson(stdout)
+        if err:
+            return {"error": err}
     if not isinstance(data, dict):
         return {"error": "output is not a JSON object"}
     usage = data.get("usage") or {}
+    tool_calls = count_tool_calls(data)
+    if tool_calls is None and assistants is not None:
+        tool_calls = count_tool_calls({"messages": assistants})
     return {
         "result": str(data.get("result") or ""),
         "is_error": bool(data.get("is_error")),
         "turns": data.get("num_turns"),
-        "tool_calls": count_tool_calls(data),
+        "tool_calls": tool_calls,
         "input_tokens": int(usage.get("input_tokens") or 0),
         "cache_read_tokens": int(usage.get("cache_read_input_tokens") or 0),
         "cache_write_tokens": int(usage.get("cache_creation_input_tokens") or 0),
@@ -156,9 +212,24 @@ def run_one(spec: dict, runner, opts: dict) -> dict:
         for path, text in plan["files"].items():
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding="utf-8")
+        run_env = {**os.environ, **plan["env"]}
+        if opts.get("fixture"):
+            subprocess.run(
+                [opts["bin"], "code-index", str(fixture)],
+                cwd=str(fixture),
+                env=run_env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=60,
+                check=True,
+            )
         started = time.monotonic()
         try:
-            stdout = runner(plan["argv"], str(plan["cwd"]), plan["timeout"], plan["stdin"])
+            if runner is subprocess_runner:
+                stdout = runner(plan["argv"], str(plan["cwd"]), plan["timeout"], plan["stdin"], env=run_env)
+            else:
+                stdout = runner(plan["argv"], str(plan["cwd"]), plan["timeout"], plan["stdin"])
         except subprocess.TimeoutExpired:
             stdout, record["error"] = "", f"timeout after {plan['timeout']}s"
         except Exception as exc:  # runner failure: record and keep going
@@ -268,10 +339,10 @@ def estimate_range(model: str, max_turns: int, max_usd: float, skill_chars: int,
     return min(low, max_usd), min(high, max_usd)
 
 
-def subprocess_runner(argv, cwd, timeout, stdin_text):
+def subprocess_runner(argv, cwd, timeout, stdin_text, env=None):
     """The real runner. Used only after the approval guard passes."""
     proc = subprocess.run(argv, cwd=cwd, input=stdin_text, capture_output=True, text=True,
-                          encoding="utf-8", timeout=timeout, check=False)
+                          encoding="utf-8", timeout=timeout, env=env, check=False)
     return proc.stdout
 
 
