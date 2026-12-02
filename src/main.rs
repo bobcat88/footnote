@@ -24,6 +24,8 @@ mod docs_auto;
 mod find;
 #[cfg(feature = "memory")]
 mod fix_capture;
+#[cfg(feature = "memory")]
+mod fix_help;
 #[cfg(feature = "code")]
 mod frame;
 mod gguf;

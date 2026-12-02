@@ -7938,6 +7938,13 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
             {
                 let scan = capture.scan(&e.transcript, &e.cwd);
                 recovery = scan.offer;
+                if recovery.is_some() {
+                    write_activity_row(
+                        s,
+                        &dir,
+                        &json!({"t": now_unix_ms(), "event": "fix_recovery", "project": project, "session": session_id}),
+                    );
+                }
                 st.steps = st.steps.saturating_add(scan.steps);
                 if scan.gap {
                     // Too much happened since the last Stop to read it all: that counts as a full interval of work.

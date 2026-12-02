@@ -1749,7 +1749,8 @@ fn usage_with_sources(
         .filter(|(_, t)| t.unpriced_requests > 0)
         .map(|((_, _, m), _)| m.as_str())
         .collect();
-    let payload = json!({
+    #[cfg_attr(not(feature = "memory"), allow(unused_mut))]
+    let mut payload = json!({
         "days": days,
         "agents_not_measured": [
             "grok: keeps no token counts on this computer (only a general log)"
@@ -1774,6 +1775,10 @@ fn usage_with_sources(
         "measured_savings": measured_savings_in(state, &first),
         "read": {"files": files, "new_bytes": new_bytes, "ms": started.elapsed().as_millis()},
     });
+    #[cfg(feature = "memory")]
+    {
+        payload["fix_recall_helpfulness"] = crate::fix_help::report(state, &first);
+    }
     Ok((payload, dirty))
 }
 
