@@ -9,6 +9,7 @@ section is also its GitHub release notes.
 
 ### Added
 
+- Extended `scripts/ram_bench.py` with Linux `/proc/<pid>/{smaps_rollup,status}` RAM measurement, POSIX `kill_auto` cleanup, binary provenance (`platform`, `engine_bytes`, `engine_sha256`), `--assert-not-sha256` A/B rebuild guard, and unit tests in `scripts/test_ram_bench.py` (#400).
 - `footnote status` now lists every running Footnote process with its role (tray, launcher, daemon, agent MCP server, indexer, hook) and its memory use, so Task Manager's several `footnote.exe` entries can be told apart. The published launcher RAM figure now gives the engine total next to it: about 280 MB once the embedding models are loaded, held once by the shared daemon (#376).
 - Footnote Code now indexes COBOL: programs, sections and paragraphs, with `PERFORM` (including `THRU`), `GO TO` and `CALL 'literal'` edges, in fixed and free format. A line scanner reads it, so the binary grows by about 40 KB. On the graded projects, call-edge precision is 0.98 or more and recall 0.91 or more (#289).
 - Footnote Code now links COBOL `COPY name` and `EXEC SQL INCLUDE name` to the copybook file, so a copybook's callers are the programs that include it and `footnote code-unresolved` lists the names with no file in the project. On `CardDemo` and `CICS GenApp` every file pair the GnuCOBOL preprocessor finds is linked, with no extra one (#290).
