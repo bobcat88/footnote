@@ -24,6 +24,7 @@ section is also its GitHub release notes.
 
 ### Fixed
 
+- On glibc Linux, dropping loaded embedding models after idle timeout now calls `malloc_trim(0)` to release freed ONNX/heap arenas back to the OS (`WSL2 Debian` `state_b` 3-round median unloaded daemon `VmRSS`: `245.8 MB` -> `67.2 MB`, `RssAnon`: `213.7 MB` -> `35.7 MB`, `Private_Dirty`: `232.06 MB` -> `53.89 MB`, `-178.6 MB` / `-72.66%`; #397).
 - `footnote memory-recall` and `footnote memory-pack` now find the agent memory database without `--db`, as the MCP tools and `footnote find` do, so a script can chain them without knowing the path. An explicit `--db` still wins (#370).
 - An agent's MCP server that starts while no shared daemon runs now starts one and uses it, instead of loading its own copy of the embedding models (about 265 MB private) that stayed in memory until the session ended. It also starts the daemon again when it goes away mid-session, for instance after an update, and only falls back to serving in-process when `memory.resident` is off, no models are set, or the daemon does not come up within 5 seconds. Three sessions started with no daemon now cost about 326 MB in total instead of about 838 MB. A second daemon for the same corpus now exits at once instead of taking the first one's socket on Linux (#391).
 

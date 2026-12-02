@@ -105,10 +105,24 @@ pub fn unload() -> usize {
         gates.clear();
     }
     crate::lexical::unload();
-    ENCODERS
+    let unloaded = ENCODERS
         .get()
         .and_then(|pool| pool.lock().ok())
-        .map_or(0, |mut pool| std::mem::take(&mut *pool).len())
+        .map_or(0, |mut pool| std::mem::take(&mut *pool).len());
+    trim_allocator_heap();
+    unloaded
+}
+
+/// Return freed heap arenas to the OS on glibc Linux after dropping ONNX sessions and matrices (#397).
+fn trim_allocator_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: `malloc_trim(0)` is a thread-safe glibc call taking a scalar pad size and no pointers.
+        let _ = unsafe { malloc_trim(0) };
+    }
 }
 
 /// Which ONNX sessions `(query, bulk)` are currently allocated for `model` in the resident pool, or `None` if `model` is not loaded.
@@ -4680,6 +4694,14 @@ mod resident_tests {
         assert_eq!(crate::lexical::unload(), 0, "no index left open");
         // The cached query vector went too: this search would have to load the (absent) model.
         assert!(go(&c, &model).is_err());
+    }
+
+    #[test]
+    fn unload_when_already_empty_returns_zero_and_trims_safely() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = unload();
+        assert_eq!(unload(), 0);
+        assert_eq!(unload(), 0);
     }
 
     #[test]
