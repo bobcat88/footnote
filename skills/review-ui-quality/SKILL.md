@@ -38,7 +38,7 @@ Gate that can't run = `NOT RUN` + reason, caps at 85.
 ## Loop
 1. Build with DESIGN.md tokens only
 2. Gates → `qloop-ui/pass-N/gates.json`
-3. Evidence: screen × state × theme (dark first) at 1920×1080, 100% scale + hover / focus / pressed / disabled / overlays / transition frames → `qloop-ui/pass-N/screens/<screen>__<state>__<size>__<theme>.png`. Pass 1 + final = everything; between = what changed + one regression shot per screen
+3. Evidence: screen × state × theme (dark first) at 1920×1080, 100% scale + hover / focus / pressed / disabled / overlays / transition frames → `qloop-ui/pass-N/screens/<screen>__<state>__<size>__<theme>.png`. Pass 1 + final = full-res primary states and defect crops; secondary states (`hover`, `focus`, `pressed`, `disabled`, `empty`, `error`) may be grouped into labeled `2×2` or `2×3` contact sheets without downscaling text or `1px` borders (see [capture](references/capture.md)); between = what changed + one regression shot per screen
 4. Critic: separate agent, fresh context, only screenshots + DESIGN.md + [rubric](references/rubric.md) + gates.json + reference + `qloop-ui/DEFECT-MEMORY.md` → [prompt + JSON](references/critic-prompt.md)
    - Dual critic when asked / client delivery or release / pass 1 ≥ 90: two model families, blind to each other. Merge: lower score per category / union of defects / gap ≥ 2 = disagreement, lower stands
 5. Score: `final = min(round(mean × 10), lowest gate cap)`
