@@ -950,17 +950,18 @@ fn analyze_source_file(
             continue;
         }
 
-        extract_env_vars(
-            trimmed, is_rust, is_js, is_py, is_go, is_java, path, line_no, collector,
-        );
-        extract_file_io(
-            trimmed, is_rust, is_js, is_py, is_go, is_java, path, line_no, collector,
-        );
+        let lang = LangFlags {
+            rust: is_rust,
+            js: is_js,
+            py: is_py,
+            go: is_go,
+            java: is_java,
+        };
+        extract_env_vars(trimmed, lang, path, line_no, collector);
+        extract_file_io(trimmed, lang, path, line_no, collector);
         extract_config_refs(trimmed, path, line_no, collector);
         extract_sql_tables(trimmed, false, path, line_no, collector);
-        extract_routes(
-            trimmed, is_rust, is_js, is_py, is_go, is_java, path, line_no, collector,
-        );
+        extract_routes(trimmed, lang, path, line_no, collector);
     }
 }
 
@@ -1575,18 +1576,33 @@ fn is_valid_env_name(s: &str) -> bool {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct LangFlags {
+    rust: bool,
+    js: bool,
+    py: bool,
+    go: bool,
+    java: bool,
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "static Aho-Corasick patterns are infallible"
+)]
 fn extract_env_vars(
     line: &str,
-    is_rust: bool,
-    is_js: bool,
-    is_py: bool,
-    is_go: bool,
-    is_java: bool,
+    lang: LangFlags,
     path: &str,
     line_no: usize,
     collector: &mut Collector,
 ) {
+    let LangFlags {
+        rust: is_rust,
+        js: is_js,
+        py: is_py,
+        go: is_go,
+        java: is_java,
+    } = lang;
     // One pass over the line rules out every env marker below (all languages) for most lines.
     static ENV_MARKERS: OnceLock<AhoCorasick> = OnceLock::new();
     let has_marker = ENV_MARKERS
@@ -1857,18 +1873,24 @@ fn check_file_calls(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::expect_used,
+    reason = "static Aho-Corasick patterns are infallible"
+)]
 fn extract_file_io(
     line: &str,
-    is_rust: bool,
-    is_js: bool,
-    is_py: bool,
-    is_go: bool,
-    is_java: bool,
+    lang: LangFlags,
     path: &str,
     line_no: usize,
     collector: &mut Collector,
 ) {
+    let LangFlags {
+        rust: is_rust,
+        js: is_js,
+        py: is_py,
+        go: is_go,
+        java: is_java,
+    } = lang;
     // One pass over the line rules out every file call marker below (all languages) for most lines.
     static FILE_MARKERS: OnceLock<AhoCorasick> = OnceLock::new();
     let has_marker = FILE_MARKERS
@@ -2123,6 +2145,10 @@ const CONFIG_WRITE_CALLS: [&str; 4] = ["config.set(", "settings.set(", "set_conf
 fn extract_config_refs(line: &str, path: &str, line_no: usize, collector: &mut Collector) {
     // One pass over the line rules out the 15 call prefixes below, which almost no line contains.
     static CONFIG_CALLS: OnceLock<AhoCorasick> = OnceLock::new();
+    #[expect(
+        clippy::expect_used,
+        reason = "static Aho-Corasick patterns are infallible"
+    )]
     let has_call = CONFIG_CALLS
         .get_or_init(|| {
             AhoCorasick::new(CONFIG_READ_CALLS.iter().chain(&CONFIG_WRITE_CALLS))
@@ -2157,6 +2183,10 @@ fn extract_config_refs(line: &str, path: &str, line_no: usize, collector: &mut C
     }
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "static Aho-Corasick patterns are infallible"
+)]
 fn looks_like_sql_context(text: &str) -> bool {
     static SQL_KEYWORDS: OnceLock<AhoCorasick> = OnceLock::new();
     SQL_KEYWORDS
@@ -2490,18 +2520,24 @@ fn record_http_route(
     collector.add(IoCategory::Routes, &name, dir, &detail, path, line_no);
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::expect_used,
+    reason = "static Aho-Corasick patterns are infallible"
+)]
 fn extract_routes(
     line: &str,
-    is_rust: bool,
-    is_js: bool,
-    is_py: bool,
-    is_go: bool,
-    is_java: bool,
+    lang: LangFlags,
     path: &str,
     line_no: usize,
     collector: &mut Collector,
 ) {
+    let LangFlags {
+        rust: is_rust,
+        js: is_js,
+        py: is_py,
+        go: is_go,
+        java: is_java,
+    } = lang;
     // One pass over the line rules out every route marker below (all languages) for most lines.
     static ROUTE_MARKERS: OnceLock<AhoCorasick> = OnceLock::new();
     let has_marker = ROUTE_MARKERS

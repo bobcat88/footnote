@@ -526,6 +526,7 @@ fn page_key(u: &Url) -> String {
 }
 
 /// Links of an HTML page or of an llms.txt (Markdown links), resolved against `base`.
+#[expect(clippy::expect_used, reason = "static regex literal is infallible")]
 fn links(text: &str, base: &Url) -> Vec<Url> {
     static HREF: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = HREF.get_or_init(|| {
@@ -556,6 +557,7 @@ fn next_url(
 }
 
 /// Page URLs listed by the sitemap (`<loc>` entries; nested same-host sitemap indexes are followed once, capped).
+#[expect(clippy::expect_used, reason = "static regex literal is infallible")]
 fn sitemap(
     agent: &ureq::Agent,
     root: &Url,
@@ -971,6 +973,7 @@ pub fn sanitize_text(s: &str) -> String {
 }
 
 /// Detect only clear imperative override, role-spoofing, or secret-exfiltration signals across visible and hidden text.
+#[expect(clippy::expect_used, reason = "static regex literals are infallible")]
 fn quarantine_reason(visible: &str, hidden: &[String]) -> Option<&'static str> {
     static OVERRIDE_RE: OnceLock<regex::Regex> = OnceLock::new();
     static ROLE_RE: OnceLock<regex::Regex> = OnceLock::new();

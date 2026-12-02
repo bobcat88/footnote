@@ -1,5 +1,6 @@
 //! Benchmark of #670 (`BENCHMARKS.md` `INF-21`): single-database search, memory and a corpus searched in
 //! turn, a `find`-like pass over every corpus, and the memory the process holds after `unload()`.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //!
 //! `multi_corpus_bench <state-dir> <single|alternate|find> [corpus]` with `BENCH_MODELS=configured|installed` (default
 //! `configured`: the models `memory.json` names first, as `footnote find` does since #670; `installed`: every installed model the

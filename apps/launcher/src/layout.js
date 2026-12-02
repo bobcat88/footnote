@@ -40,7 +40,7 @@ export function saveLangLayout(mode, storage = typeof localStorage !== "undefine
   try {
     storage?.setItem?.(LANG_LAYOUT_KEY, normalized);
   } catch {
-    /* ignore storage write errors */
+    /* ignore: storage write unavailable */
   }
   return normalized;
 }

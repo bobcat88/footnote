@@ -90,6 +90,7 @@ struct Group {
     last: (usize, usize),
 }
 
+#[expect(clippy::expect_used, reason = "static regex literal is infallible")]
 fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pattern).expect("static pattern"))
 }

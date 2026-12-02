@@ -43,6 +43,6 @@ export function saveLastRoute(routeStr, storage = typeof localStorage !== "undef
   try {
     storage?.setItem(LAST_ROUTE_KEY, routeStr);
   } catch {
-    /* ignore storage errors */
+    /* ignore: storage write unavailable */
   }
 }

@@ -265,7 +265,10 @@ impl Audit {
             self.known_len = None;
             self.file = Some(file);
         }
-        let file = self.file.as_mut().expect("cached audit file handle");
+        let file = self
+            .file
+            .as_mut()
+            .context("cached audit file handle missing")?;
         file.lock()
             .with_context(|| format!("lock audit log {}", self.path.display()))?;
         let locked = UnlockGuard(file);

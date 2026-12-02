@@ -381,7 +381,11 @@ fn dot_i8_scalar(a: &[i8], b: &[i8]) -> i32 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn dot_i8_avx2(a: &[i8], b: &[i8]) -> i32 {
-    use std::arch::x86_64::*;
+    use std::arch::x86_64::{
+        __m128i, _mm_add_epi32, _mm_cvtsi128_si32, _mm_loadu_si128, _mm_shuffle_epi32,
+        _mm_unpackhi_epi64, _mm256_add_epi32, _mm256_castsi256_si128, _mm256_cvtepi8_epi16,
+        _mm256_extracti128_si256, _mm256_madd_epi16, _mm256_setzero_si256,
+    };
 
     let len = a.len().min(b.len());
     let a_ptr = a.as_ptr();
@@ -439,7 +443,12 @@ unsafe fn dot_i8_avx2(a: &[i8], b: &[i8]) -> i32 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,avxvnni")]
 unsafe fn dot_i8_vnni(a: &[i8], b: &[i8]) -> i32 {
-    use std::arch::x86_64::*;
+    use std::arch::x86_64::{
+        __m256i, _mm_add_epi32, _mm_cvtsi128_si32, _mm_shuffle_epi32, _mm_unpackhi_epi64,
+        _mm256_add_epi32, _mm256_castsi256_si128, _mm256_dpbusd_avx_epi32,
+        _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_set1_epi8, _mm256_setzero_si256,
+        _mm256_slli_epi32, _mm256_sub_epi32, _mm256_xor_si256,
+    };
 
     let len = a.len().min(b.len());
     let a_ptr = a.as_ptr();
@@ -2739,7 +2748,7 @@ pub fn search_resolved(
             let live = if kind == 1 {
                 record_row
                     .as_mut()
-                    .expect("prepared without a verified matrix")
+                    .context("prepared without a verified matrix")?
                     .query_row([id], |r| {
                         Ok(format!(
                             "{}:{}",
@@ -2751,7 +2760,7 @@ pub fn search_resolved(
             } else {
                 chunk_row
                     .as_mut()
-                    .expect("prepared without a verified matrix")
+                    .context("prepared without a verified matrix")?
                     .query_row([id], |r| {
                         let text = chunk_text(&r.get::<_, String>(2)?, &r.get::<_, String>(3)?);
                         // Both forms: a database not yet rebuilt since the signature change keeps its vectors in use.

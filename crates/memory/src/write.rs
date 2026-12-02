@@ -1,6 +1,14 @@
 //! Writing memories: near-duplicate checks, remember, backfill, forget and restore.
 
-use super::*;
+use super::{
+    ANCHORS, Connection, Context, HashMap, HashSet, KINDS, MAX_ANCHORS, MAX_BATCH, MAX_TEXT,
+    MEMORY_SCOPE, MemoryTtl, ORIGINS, PREFIX, PUBLIC_MEMORY, PathBuf, RECALL_SNIPPET_LIMIT, Result,
+    SAVED_AT, SUPERSESSION_COSINE_THRESHOLD, TAGS, Value, anchor_list, attach_possible_supersedes,
+    bail, current_utc_date, date, expired_sessions, extract_text_anchors, field, has_files,
+    has_tags, hash, json, lexical, memory_source, mentions_project, normalize_scope, now_secs,
+    params, project_scope, recall, retire, retire_status, semantic, sensitive_content_reason,
+    tag_list, undo_merges,
+};
 
 fn norm_tokens(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric())

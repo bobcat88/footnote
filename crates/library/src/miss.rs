@@ -79,6 +79,7 @@ pub fn parse(bytes: &[u8]) -> Option<Vec<Object>> {
         .read_to_string(&mut text)
         .ok()?;
     static LINE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    #[expect(clippy::expect_used, reason = "static regex literal is infallible")]
     let re = LINE.get_or_init(|| {
         regex::Regex::new(r"^(.+?)\s+(\S+)\s+(-?\d+)\s+(\S*)\s+(.*)$").expect("valid pattern")
     });
@@ -196,6 +197,7 @@ pub fn rank_urls(urls: &[Url], query: &str, cap: usize) -> Vec<Url> {
 }
 
 /// An `objects.inv` as a test fixture.
+#[expect(clippy::expect_used, reason = "in-memory zlib test fixture")]
 pub fn inventory_fixture(lines: &str) -> Vec<u8> {
     use std::io::Write;
     let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());

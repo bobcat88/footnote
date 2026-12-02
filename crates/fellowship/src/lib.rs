@@ -43,6 +43,10 @@ pub struct Ladders(BTreeMap<String, Ladder>);
 
 impl Ladders {
     /// Defaults shipped with Footnote; model names live in data, not code.
+    #[expect(
+        clippy::expect_used,
+        reason = "built-in ladders.json is embedded at compile time and tested"
+    )]
     pub fn builtin() -> Self {
         Self::from_json(include_str!("ladders.json")).expect("built-in ladders.json is valid")
     }

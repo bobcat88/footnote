@@ -1,6 +1,10 @@
 //! Anchor lookups and error-signature matching against stored memories.
 
-use super::*;
+use super::{
+    Connection, Context, HashMap, HashSet, MAX_ANCHORS, MEMORY_SCOPE, PUBLIC_MEMORY, Result, Value,
+    anchors_for_ids, bail, extract_error_signatures, fts_probe_tokens_for_tier1, has_anchors,
+    has_table, json, normalize_scope, origins_for_ids, params, sig_specificity, tags_for_ids,
+};
 
 /// One anchor: a path or a symbol, at most 300 characters on one line; `\` becomes `/` and a leading `./` is dropped, so
 /// `src\usage.rs` and `./src/usage.rs` are the same anchor.

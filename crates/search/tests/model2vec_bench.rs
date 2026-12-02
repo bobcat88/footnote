@@ -1,4 +1,5 @@
 //! Pure-Rust Model2Vec static lookup embedding benchmark & parity tests (Issue #52).
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //!
 //! Uses only existing `footnote-search` dependencies (`tokenizers`, `tantivy`, `rusqlite`,
 //! `serde`, `serde_json`, `footnote_core`, `tempfile`, `anyhow`) with zero `Cargo.toml` changes.

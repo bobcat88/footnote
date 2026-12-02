@@ -1,6 +1,9 @@
 //! Pending and handoff reads and the startup pack.
 
-use super::*;
+use super::{
+    Connection, Context, MEMORY_SCOPE, PUBLIC_MEMORY, Result, Value, has_tags, json,
+    normalize_scope, origins_for_ids, params, retire,
+};
 
 pub(crate) fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     Ok(

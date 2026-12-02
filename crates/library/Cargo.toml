@@ -31,3 +31,6 @@ zip.workspace = true
 quick-xml.workspace = true
 calamine.workspace = true
 pdfium-render.workspace = true
+
+[lints]
+workspace = true

@@ -1,4 +1,5 @@
 //! Pre-registered A/B benchmark harness for French and bilingual lexical stemming (#79).
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //!
 //! Compares four frozen analyzer arms built on top of `#681` (`SubwordTokenizer`) across
 //! `Syntec FR`, `Alloprof FR`, `SciFact EN`, `NFCorpus EN`, and `mix-fr-en` in both lexical

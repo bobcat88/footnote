@@ -27,3 +27,6 @@ windows-sys = { workspace = true, optional = true, features = ["Win32_Security_C
 [dev-dependencies]
 tempfile.workspace = true
 quircs = "0.10.3"
+
+[lints]
+workspace = true

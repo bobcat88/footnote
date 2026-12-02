@@ -1,6 +1,9 @@
 //! Tags, origins and anchors loaded in batches, and tag-driven recall candidates.
 
-use super::*;
+use super::{
+    Connection, Context, HashMap, MAX_TAGS, MEMORY_SCOPE, PUBLIC_MEMORY, Result, TAGS, ToSql,
+    Value, bail, json, memory_source, normalize_padded, normalize_scope, params,
+};
 
 /// A tag is one short lowercase word or hyphenated phrase: `rust`, `windows`, `bugfix`, `daemon`, `resolved`.
 pub(crate) fn tag(t: &str) -> Result<&str> {

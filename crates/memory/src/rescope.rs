@@ -1,6 +1,9 @@
 //! Moving memories between scopes, and browsing.
 
-use super::*;
+use super::{
+    Connection, Context, LIVE, MEMORY_SCOPE, OptionalExtension, PREFIX, PUBLIC_MEMORY, Result,
+    Value, bail, hash, json, normalize_scope, origins_for_ids, params, row, tags_for_ids,
+};
 
 struct RescopeRow {
     source_id: i64,

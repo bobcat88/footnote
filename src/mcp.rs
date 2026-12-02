@@ -771,14 +771,16 @@ fn log_lean(tool: &str) {
             .to_string()
             + "
 ";
-    let _ = std::fs::create_dir_all(path.parent().expect("usage folder"))
-        .and_then(|()| {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-        })
-        .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent)
+            .and_then(|()| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+            })
+            .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+    }
 }
 
 /// Privacy-safe Lean C1 telemetry for `footnote_code` reads (#46): writes byte/token counts and

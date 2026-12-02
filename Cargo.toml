@@ -2,6 +2,12 @@
 members = ["crates/*"]
 resolver = "3"
 
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+wildcard_imports = "warn"
+fn_params_excessive_bools = "warn"
+
 [workspace.package]
 version = "0.14.0"
 edition = "2024"
@@ -72,6 +78,9 @@ description = "Local, read-only memory and document retrieval for AI coding agen
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+
+[lints]
+workspace = true
 
 [features]
 # Products (ADR 0001): a build can leave out a product it does not need. Default: all three free products.

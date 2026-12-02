@@ -1,6 +1,12 @@
 //! Stale-anchor sweeping and the reversible anchor actions.
 
-use super::*;
+use super::{
+    ANCHORS, Connection, Context, HashMap, HashSet, KNOWN_ROOT_FILES, MAX_TEXT, MEMORY_SCOPE,
+    OptionalExtension, PUBLIC_MEMORY, PathBuf, Result, Value, anchor, anchors_for_ids, bail,
+    has_anchors, has_known_extension, has_table, hash, is_ident_part, is_valid_path_segment, json,
+    lexical, memory_source, normalize_scope, params, remember, retire, source_status, tags_for_ids,
+    tags_of,
+};
 
 /// Reversible audit log for `--reanchor` operations (#86). Created on first write, like `memory_anchors`.
 const ANCHOR_HISTORY: &str = "CREATE TABLE IF NOT EXISTS memory_anchor_history(id INTEGER PRIMARY KEY AUTOINCREMENT,source_id INTEGER NOT NULL REFERENCES sources(id),old_anchor TEXT NOT NULL,new_anchor TEXT NOT NULL,had_new INTEGER NOT NULL DEFAULT 0,changed_at TEXT NOT NULL);CREATE INDEX IF NOT EXISTS memory_anchor_history_by_source ON memory_anchor_history(source_id,id)";

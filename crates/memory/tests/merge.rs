@@ -1,4 +1,5 @@
 //! Merging near-duplicate memories (#694): storage rules, the union of tags and anchors, and `restore` as the undo.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 use footnote_memory::{MAX_MERGE_GROUP, MAX_TAGS, merge, plan_merge, recall, remember, restore};
 use footnote_search::store;
 use rusqlite::Connection;

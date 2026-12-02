@@ -1,6 +1,10 @@
 //! Merging several memories into one, with lineage and undo.
 
-use super::*;
+use super::{
+    ANCHORS, Connection, Context, MAX_ANCHORS, MAX_TAGS, MAX_TEXT, MEMORY_SCOPE, ORIGINS,
+    OptionalExtension, PREFIX, PUBLIC_MEMORY, Result, TAGS, Value, chunk_of, has_table, hash, json,
+    lexical, params, reindex, retire, source_status,
+};
 
 /// Lineage of merged memories (#694): one row per source a merged memory replaced. Created on first merge, like `memory_tags`.
 const MERGES: &str = "CREATE TABLE IF NOT EXISTS memory_merges(merged_id INTEGER NOT NULL REFERENCES sources(id),source_id INTEGER NOT NULL REFERENCES sources(id),merged_at TEXT NOT NULL,PRIMARY KEY(merged_id,source_id)) WITHOUT ROWID;CREATE INDEX IF NOT EXISTS memory_merges_by_source ON memory_merges(source_id)";

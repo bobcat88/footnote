@@ -1077,7 +1077,10 @@ fn review_merges(state: &Path, settings: &Value, picks: &[String]) -> Result<Val
         slice
             .iter()
             .map(|g| {
-                let number = all.iter().position(|p| p.ids == g.proposal.ids).unwrap() + 1;
+                let number = all
+                    .iter()
+                    .position(|p| p.ids == g.proposal.ids)
+                    .map_or(0, |idx| idx + 1);
                 g.describe(number, &by_id)
             })
             .collect::<Vec<_>>()
