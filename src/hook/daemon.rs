@@ -1,5 +1,5 @@
 use super::{Event, Settings};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::{fs, io::Read, path::Path, process::Command, time::Duration};
 
@@ -44,7 +44,7 @@ pub(crate) fn spawn_background(command: &mut Command) -> Result<()> {
         line.push(b' ' as u16);
         line.extend(windows_arg(arg));
     }
-    ensure!(!line.contains(&0), "background command contains NUL");
+    anyhow::ensure!(!line.contains(&0), "background command contains NUL");
     line.push(0);
     let startup = STARTUPINFOW {
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,
@@ -81,6 +81,7 @@ pub(crate) fn spawn_background(command: &mut Command) -> Result<()> {
 
 #[cfg(not(windows))]
 pub(crate) fn spawn_background(command: &mut Command) -> Result<()> {
+    use std::process::Stdio;
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())

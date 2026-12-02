@@ -13,8 +13,6 @@ mod tests;
 
 pub(crate) use self::daemon::{spawn_background, start_resident_daemon};
 pub(crate) use self::delivery::{load_shared_delivery, record_mcp_shown};
-#[cfg(all(test, unix))]
-pub(crate) use self::git::git_status;
 pub(crate) use self::git::{RepoCheck, check_repo, git, git_has_untrusted_filter, project_of};
 
 use self::budget::{

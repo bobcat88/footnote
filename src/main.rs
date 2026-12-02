@@ -62,8 +62,10 @@ mod session_context;
 #[cfg(feature = "library")]
 #[cfg_attr(not(feature = "memory"), allow(dead_code))]
 mod agent_skills;
-// Written by the Memory hook, read by `footnote skills stats` (Library).
+// Process listing is Windows-only for now; the role parser stays compiled and tested everywhere (#376).
+#[cfg_attr(not(windows), allow(dead_code))]
 mod procs;
+// Written by the Memory hook, read by `footnote skills stats` (Library).
 #[cfg_attr(not(all(feature = "memory", feature = "library")), allow(dead_code))]
 mod skill_outcomes;
 #[cfg(feature = "library")]
@@ -95,10 +97,16 @@ fn main() {
 /// process with its code.
 #[cfg(not(all(windows, target_env = "msvc")))]
 fn main() {
-    let worker = std::thread::Builder::new()
+    let worker = match std::thread::Builder::new()
         .stack_size(8 << 20)
         .spawn(app::run)
-        .expect("start the command thread");
+    {
+        Ok(worker) => worker,
+        Err(e) => {
+            eprintln!("footnote: start the command thread: {e}");
+            std::process::exit(101);
+        }
+    };
     if worker.join().is_err() {
         std::process::exit(101); // a panic, already reported by the default hook
     }

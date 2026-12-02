@@ -952,7 +952,7 @@ pub(super) fn git_has_untrusted_filter_with(cwd: &str, timeout: Duration) -> boo
 }
 
 #[cfg(all(test, unix))]
-pub(crate) fn git_status(cwd: &str) -> Option<String> {
+pub(super) fn git_status(cwd: &str) -> Option<String> {
     git_status_with(cwd, None)
 }
 
