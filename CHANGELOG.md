@@ -9,6 +9,7 @@ section is also its GitHub release notes.
 
 ### Changed
 
+- Added anomaly-aware `filter_tabular` (CSV, TSV, Markdown pipe, fixed-width CLI tables) and lossless-preserving `filter_structured_config` (multi-doc YAML, INI/TOML sections, large YAML), expanded `is_important_line`/`has_unnegated_token` failure markers (`npm ERR!`, `ERESOLVE`, Kubernetes pod states, HTTP 5xx, timeouts, bounded `fail`), trimmed `filter_search` colon/indent overhead, and lowered indexed whole-file `outline_instead` cutoff to `>= 200` lines and `>= 6 KiB` (#405; kept default `cos_floor` `Off` after the `memory-hook-prompts` pre-gate).
 - Enhanced `footnote run` JSON compaction with anomaly-aware row retention, homogeneous string/number array support, sparse non-blob scalar field preservation on flagged rows, 1-to-4 array envelope unwrapping, bounded depth-2 `children` tree previews, 1 KB array threshold, and zero-allocation anomaly scanning (#404).
 
 ## 0.15.0 - 2026-12-02

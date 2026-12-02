@@ -874,3 +874,170 @@ fn a_blocked_cargo_build_ends_the_run_and_the_chain_after_it() {
         .unwrap();
     assert_eq!(fs::read_to_string(&runs).unwrap(), "build\ncheck\n");
 }
+
+#[test]
+fn tabular_csv_markdown_and_fixed_width_preserve_anomalies_and_guard_secrets() {
+    let csv = "id,service,region,status,latency_ms\n".to_string()
+        + &(0..120)
+            .map(|i| {
+                let st = if i == 60 { "ERROR_TIMEOUT" } else { "ok" };
+                let lat = if i == 75 { 9850 } else { 12 + (i % 5) };
+                format!("{i},billing-api,eu-west-1,{st},{lat}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+    let st_csv = TempDir::new().unwrap();
+    let out_csv = cargo_bin_cmd!("footnote")
+        .env("FOOTNOTE_STATE_DIR", st_csv.path())
+        .args(["run", "--stdin"])
+        .write_stdin(csv.clone())
+        .output()
+        .unwrap();
+    assert!(out_csv.status.success());
+    let csv_txt = String::from_utf8_lossy(&out_csv.stdout);
+    assert!(csv_txt.len() < csv.len(), "{csv_txt}");
+    assert!(csv_txt.contains("table (csv): 120 items"), "{csv_txt}");
+    assert!(csv_txt.contains("ERROR_TIMEOUT"), "{csv_txt}");
+    assert!(csv_txt.contains("9850"), "{csv_txt}");
+
+    let md = "| id | worker | status | latency |\n|---|---|---|---|\n".to_string()
+        + &(0..100)
+            .map(|i| {
+                let st = if i == 45 { "FAIL" } else { "pass" };
+                let lat = if i == 65 { 4200 } else { 20 + (i % 4) };
+                format!("| {i} | idx-{i} | {st} | {lat} |")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+    let st_md = TempDir::new().unwrap();
+    let out_md = cargo_bin_cmd!("footnote")
+        .env("FOOTNOTE_STATE_DIR", st_md.path())
+        .args(["run", "--stdin"])
+        .write_stdin(md.clone())
+        .output()
+        .unwrap();
+    assert!(out_md.status.success());
+    let md_txt = String::from_utf8_lossy(&out_md.stdout);
+    assert!(md_txt.len() < md.len(), "{md_txt}");
+    assert!(md_txt.contains("table (markdown): 100 items"), "{md_txt}");
+    assert!(md_txt.contains("FAIL"), "{md_txt}");
+    assert!(md_txt.contains("4200"), "{md_txt}");
+
+    let kubectl = "NAME                            READY   STATUS             RESTARTS   AGE\n"
+        .to_string()
+        + &(0..120)
+            .map(|i| {
+                if i == 88 {
+                    format!(
+                        "{:<32}0/1     CrashLoopBackOff   14         2m",
+                        format!("api-pod-{i}")
+                    )
+                } else {
+                    format!(
+                        "{:<32}1/1     Running            0          14d",
+                        format!("api-pod-{i}")
+                    )
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+    let st_k = TempDir::new().unwrap();
+    let out_k = cargo_bin_cmd!("footnote")
+        .env("FOOTNOTE_STATE_DIR", st_k.path())
+        .args(["run", "--stdin"])
+        .write_stdin(kubectl.clone())
+        .output()
+        .unwrap();
+    assert!(out_k.status.success());
+    let k_txt = String::from_utf8_lossy(&out_k.stdout);
+    assert!(k_txt.len() < kubectl.len(), "{k_txt}");
+    assert!(k_txt.contains("table (fixed-width): 120 items"), "{k_txt}");
+    assert!(k_txt.contains("CrashLoopBackOff"), "{k_txt}");
+    assert!(k_txt.contains("api-pod-88"), "{k_txt}");
+
+    // Fail-closed secret guard on tabular payloads: never compacts to disk handles.
+    let sec_csv = csv.replace("eu-west-1", "token=ghp_1234567890abcdef1234567890abcdef");
+    let st_sec = TempDir::new().unwrap();
+    let out_sec = cargo_bin_cmd!("footnote")
+        .env("FOOTNOTE_STATE_DIR", st_sec.path())
+        .args(["run", "--stdin"])
+        .write_stdin(sec_csv)
+        .output()
+        .unwrap();
+    assert!(out_sec.status.success());
+    assert!(!String::from_utf8_lossy(&out_sec.stdout).contains("table (csv):"));
+    assert!(!st_sec.path().join("outputs").exists());
+}
+
+#[test]
+fn structured_configs_fold_repetitive_blocks_and_guard_secrets() {
+    let mut k8s = String::new();
+    for i in 0..18 {
+        let img = if i == 11 {
+            "ghcr.io/org/svc:BROKEN_DIGEST_999"
+        } else {
+            "ghcr.io/org/svc:v1.2.3"
+        };
+        let reps = if i == 11 { 0 } else { 3 };
+        k8s.push_str(&format!(
+            "---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: svc-{i}\n# comment line\nspec:\n  replicas: {reps}\n  template:\n    spec:\n      containers:\n      - name: app\n        image: {img}\n"
+        ));
+    }
+    let st_k8s = TempDir::new().unwrap();
+    let out_k8s = cargo_bin_cmd!("footnote")
+        .env("FOOTNOTE_STATE_DIR", st_k8s.path())
+        .args(["run", "--stdin"])
+        .write_stdin(k8s.clone())
+        .output()
+        .unwrap();
+    assert!(out_k8s.status.success());
+    let k8s_txt = String::from_utf8_lossy(&out_k8s.stdout);
+    assert!(k8s_txt.len() < k8s.len(), "{k8s_txt}");
+    assert!(k8s_txt.contains("BROKEN_DIGEST_999"), "{k8s_txt}");
+    assert!(
+        k8s_txt.contains("svc-0") && k8s_txt.contains("svc-17"),
+        "{k8s_txt}"
+    );
+
+    let ini = (0..45)
+        .map(|i| {
+            let q = if i == 14 {
+                "deadletter_error_queue"
+            } else {
+                "default"
+            };
+            format!("# worker {i}\n[worker_{i}]\nthreads = 4\ntimeout_ms = 2500\nqueue = {q}\n")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let st_ini = TempDir::new().unwrap();
+    let out_ini = cargo_bin_cmd!("footnote")
+        .env("FOOTNOTE_STATE_DIR", st_ini.path())
+        .args(["run", "--stdin"])
+        .write_stdin(ini.clone())
+        .output()
+        .unwrap();
+    assert!(out_ini.status.success());
+    let ini_txt = String::from_utf8_lossy(&out_ini.stdout);
+    assert!(ini_txt.len() < ini.len(), "{ini_txt}");
+    assert!(ini_txt.contains("deadletter_error_queue"), "{ini_txt}");
+    assert!(
+        ini_txt.contains("[worker_0]") && ini_txt.contains("[worker_44]"),
+        "{ini_txt}"
+    );
+
+    // Fail-closed secret guard on INI config: no handle written to disk.
+    let sec_ini = ini.replace(
+        "default",
+        "Authorization: Bearer sk-ant-secret1234567890abcdef",
+    );
+    let st_sec = TempDir::new().unwrap();
+    let out_sec = cargo_bin_cmd!("footnote")
+        .env("FOOTNOTE_STATE_DIR", st_sec.path())
+        .args(["run", "--stdin"])
+        .write_stdin(sec_ini)
+        .output()
+        .unwrap();
+    assert!(out_sec.status.success());
+    assert!(!st_sec.path().join("outputs").exists());
+}
