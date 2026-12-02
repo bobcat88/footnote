@@ -8,4 +8,8 @@ export default defineConfig({
   server: { port: 5173, strictPort: true },
   // Every asset as a file: the window's policy (tauri.conf.json) allows fonts from the app itself, not data: URLs.
   build: { target: "es2022", assetsInlineLimit: 0 },
+  test: {
+    environment: "happy-dom",
+    include: ["src/**/*.test.jsx"],
+  },
 });
