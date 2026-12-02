@@ -3,7 +3,10 @@
 //! the same file, through the file's imports (a project module or an outside package), or to a name defined once in the
 //! project. An ambiguous call gets no link: precision over recall. Links made here are graded `resolved`, not `compiler`.
 //! The output has the same shape as a SCIP index, so the graph, lookups and the map need nothing new.
-use crate::scip::{DEFINITION, Document, GUESS, MACRO_ARG, Occurrence, Symbol, TEST, Unresolved};
+use crate::scip::{
+    DEFINITION, Document, GUESS, MACRO_ARG, Occurrence, PROPAGATED_LITERAL, Symbol, TEST,
+    Unresolved,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -1680,12 +1683,19 @@ fn parse(
             None
         };
         if let Some((t, rule)) = target {
+            let mut roles = if c.in_macro { MACRO_ARG } else { 0 };
+            let occ_rule = if rule == "propagated_literal" {
+                roles |= PROPAGATED_LITERAL;
+                "propagated_literal"
+            } else {
+                ""
+            };
             docs[c.file].occurrences.push(Occurrence {
                 range: c.range,
                 symbol: sym(&defs[t]),
-                roles: if c.in_macro { MACRO_ARG } else { 0 },
+                roles,
                 enclosing: None,
-                ..Default::default()
+                rule: occ_rule,
             });
             rules.push(format!(
                 "{}\t{}\t{}\t{}\t{rule}",
@@ -8140,6 +8150,57 @@ procedure division.
         assert_eq!(
             unresolved_of(&refs),
             [("app/caller.cbl".to_string(), "MISSING".to_string())]
+        );
+    }
+
+    #[test]
+    fn cobol_dynamic_calls_resolve_from_literal_assignments_and_keep_unknown_dynamic() {
+        let caller = "       IDENTIFICATION DIVISION.
+       PROGRAM-ID. MAINPGM.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       05 LIT-SUB      PIC X(8)
+          VALUE 'SUBPROG'.
+       77 WS-CICS-PGM  PIC X(8) VALUE 'CICSPGM'.
+       01 WS-CALL-PGM  PIC X(8).
+       01 WS-UNK-PGM   PIC X(8).
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           MOVE LIT-SUB TO WS-CALL-PGM
+           CALL WS-CALL-PGM USING WS-ARG
+           EXEC CICS LINK PROGRAM(WS-CICS-PGM) END-EXEC.
+           EXEC CICS XCTL PROGRAM(WS-UNK-PGM) END-EXEC.
+           EXEC CICS XCTL PROGRAM(TBL(IDX)) END-EXEC.
+           GOBACK.
+";
+        let sub = "       PROGRAM-ID. SUBPROG.
+       PROCEDURE DIVISION.
+           GOBACK.
+";
+        let cics = "       PROGRAM-ID. CICSPGM.
+       PROCEDURE DIVISION.
+           GOBACK.
+";
+        let refs = [
+            ("app/main.cbl", caller),
+            ("app/sub.cbl", sub),
+            ("app/cics.cbl", cics),
+        ];
+        let (_, rules) = c_project(&refs);
+        assert_eq!(
+            rules,
+            [
+                "app/main.cbl\t13\tSUBPROG\tapp/sub.cbl\tpropagated_literal",
+                "app/main.cbl\t14\tCICSPGM\tapp/cics.cbl\tpropagated_literal",
+            ],
+            "{rules:?}"
+        );
+        assert_eq!(
+            unresolved_of(&refs),
+            [
+                ("app/main.cbl".to_string(), "dynamic:TBL(IDX)".to_string()),
+                ("app/main.cbl".to_string(), "dynamic:WS-UNK-PGM".to_string()),
+            ]
         );
     }
 }

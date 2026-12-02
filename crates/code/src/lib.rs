@@ -1269,9 +1269,12 @@ fn write_known(
                     guess.execute(params![target, file, line_of(o.range[0]), caller, o.rule])?;
                     continue;
                 }
-                // A call inside macro arguments came from the parser: graded `resolved` even in a compiler file (#197).
+                // A call inside macro arguments came from the parser: graded `resolved` even in a compiler file (#197);
+                // a dynamic COBOL literal assignment keeps its `propagated_literal` tag (#292).
                 let origin = if o.roles & scip::MACRO_ARG != 0 {
                     "resolved"
+                } else if o.roles & scip::PROPAGATED_LITERAL != 0 {
+                    "propagated_literal"
                 } else {
                     origin
                 };
@@ -4773,5 +4776,52 @@ diff --git a/src/foo.rs b/src/foo.rs
         // Unknown (`""`, the column's existing convention), never read whole.
         assert_eq!(sha("huge.rs"), "");
         assert_eq!(sha("small.rs"), footnote_core::hash(b"fn s() {}\n"));
+    }
+
+    #[test]
+    fn cobol_dynamic_literal_edges_keep_propagated_origin_and_dynamic_unresolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            repo.join("caller.cbl"),
+            "       IDENTIFICATION DIVISION.
+       PROGRAM-ID. MAINPGM.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       77 WS-TGT PIC X(8) VALUE 'SUBPGM'.
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           CALL WS-TGT USING X.
+           CALL WS-UNKNOWN USING X.
+           GOBACK.
+",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("sub.cbl"),
+            "       IDENTIFICATION DIVISION.
+       PROGRAM-ID. SUBPGM.
+       PROCEDURE DIVISION.
+           GOBACK.
+",
+        )
+        .unwrap();
+        let db = dir.path().join("graph.db");
+        index(&repo, &db).unwrap();
+        let c = Connection::open(&db).unwrap();
+        let origins: Vec<(String, String)> = c
+            .prepare("SELECT s.name, r.origin FROM refs r JOIN symbols s ON s.id = r.symbol_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            origins,
+            vec![("SUBPGM".to_string(), "propagated_literal".to_string())]
+        );
+        let unr = unresolved(&db, "caller.cbl", 10).unwrap();
+        assert_eq!(unr["unresolved"][0]["name"], "dynamic:WS-UNKNOWN", "{unr}");
     }
 }
