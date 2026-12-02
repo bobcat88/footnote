@@ -2173,12 +2173,30 @@ struct Dense {
     cos: Vec<f64>,
 }
 impl Dense {
+    #[allow(dead_code)]
     fn blend(meta: DenseMeta, cos: Vec<Vec<f32>>) -> Dense {
+        let equal = vec![1.0 / cos.len().max(1) as f64; cos.len()];
+        Self::blend_weighted(meta, cos, &equal)
+    }
+
+    /// Blend per-model cosines using `z_weights` for standardized ranking while keeping `Dense::cos`
+    /// as the unweighted cross-model mean so configured cosine floors stay calibrated (#398).
+    fn blend_weighted(meta: DenseMeta, cos: Vec<Vec<f32>>, z_weights: &[f64]) -> Dense {
         let len = meta.keys().len();
         let mut z = vec![0.0; len];
         let mut mean_cos = vec![0.0; len];
         let inv_models = 1.0 / cos.len().max(1) as f64;
-        for per_model in &cos {
+        for (mi, per_model) in cos.iter().enumerate() {
+            let w = z_weights.get(mi).copied().unwrap_or(inv_models);
+            if w == 0.0 {
+                for ((zi, ci), &c) in z.iter_mut().zip(&mut mean_cos).zip(per_model) {
+                    if c.is_nan() {
+                        *zi = f64::NAN;
+                    }
+                    *ci += c as f64 * inv_models; // NaN stays NaN
+                }
+                continue;
+            }
             // Two-pass mean/variance avoids allocating an up-to-SCAN_LIMIT Vec<f64> per model per query (#355).
             let (mut count, mut sum) = (0usize, 0.0f64);
             for &c in per_model {
@@ -2199,7 +2217,7 @@ impl Dense {
             let var = var_sum / n;
             let sd = if var > 0.0 { var.sqrt() } else { 1.0 };
             for ((zi, ci), &c) in z.iter_mut().zip(&mut mean_cos).zip(per_model) {
-                *zi += (c as f64 - mean) / sd * inv_models; // NaN stays NaN
+                *zi += (c as f64 - mean) / sd * w; // NaN stays NaN
                 *ci += c as f64 * inv_models; // NaN stays NaN
             }
         }
@@ -2212,6 +2230,7 @@ impl Dense {
     /// Exact: score every stored vector of every model (eligible entries only).
     /// With `verified`, only entries that are live and whose vector matches their text are scored; the other models must then
     /// carry the same signature, so they match the text too.
+    #[allow(dead_code)]
     fn scan(
         mats: &[Arc<Matrix>],
         qvecs: &[Vec<f64>],
@@ -2221,6 +2240,26 @@ impl Dense {
         Self::scan_with_dot(mats, qvecs, verified, keep, dot_kernel())
     }
 
+    fn scan_weighted(
+        mats: &[Arc<Matrix>],
+        qvecs: &[Vec<f64>],
+        verified: Option<&Verified>,
+        keep: impl Fn(&str, i64) -> bool,
+        z_weights: &[f64],
+    ) -> Dense {
+        Self::scan_with_options_weighted(
+            mats,
+            qvecs,
+            verified,
+            keep,
+            dot_kernel(),
+            PARALLEL_SCAN_THRESHOLD,
+            PARALLEL_SCAN_MAX_THREADS,
+            Some(z_weights),
+        )
+    }
+
+    #[allow(dead_code)]
     fn scan_with_dot(
         mats: &[Arc<Matrix>],
         qvecs: &[Vec<f64>],
@@ -2239,7 +2278,7 @@ impl Dense {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     fn scan_with_options(
         mats: &[Arc<Matrix>],
         qvecs: &[Vec<f64>],
@@ -2248,6 +2287,29 @@ impl Dense {
         dot: fn(&[i8], &[i8]) -> i32,
         parallel_threshold: usize,
         max_threads: usize,
+    ) -> Dense {
+        Self::scan_with_options_weighted(
+            mats,
+            qvecs,
+            verified,
+            keep,
+            dot,
+            parallel_threshold,
+            max_threads,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_with_options_weighted(
+        mats: &[Arc<Matrix>],
+        qvecs: &[Vec<f64>],
+        verified: Option<&Verified>,
+        keep: impl Fn(&str, i64) -> bool,
+        dot: fn(&[i8], &[i8]) -> i32,
+        parallel_threshold: usize,
+        max_threads: usize,
+        z_weights: Option<&[f64]>,
     ) -> Dense {
         let m0 = &mats[0];
         let n = m0.keys.len();
@@ -2355,14 +2417,29 @@ impl Dense {
                 }
             }
         }
-        Dense::blend(DenseMeta::Matrix(Arc::clone(m0)), cos)
+        match z_weights {
+            Some(w) => Dense::blend_weighted(DenseMeta::Matrix(Arc::clone(m0)), cos, w),
+            None => Dense::blend(DenseMeta::Matrix(Arc::clone(m0)), cos),
+        }
     }
     /// Large corpora: only the lexical shortlist is scored, from vectors fetched in batched `IN (...)` queries (#207).
+    #[allow(dead_code)]
     fn shortlist(
         c: &Connection,
         recipes: &[(PathBuf, String, String)],
         qvecs: &[Vec<f64>],
         lex: &HashMap<(u8, i64), f64>,
+    ) -> Result<Dense> {
+        let equal = vec![1.0 / recipes.len().max(1) as f64; recipes.len()];
+        Self::shortlist_weighted(c, recipes, qvecs, lex, &equal)
+    }
+
+    fn shortlist_weighted(
+        c: &Connection,
+        recipes: &[(PathBuf, String, String)],
+        qvecs: &[Vec<f64>],
+        lex: &HashMap<(u8, i64), f64>,
+        z_weights: &[f64],
     ) -> Result<Dense> {
         const SHORTLIST_BATCH: usize = 250;
         let mut keys: Vec<(u8, i64)> = lex.keys().cloned().collect();
@@ -2437,9 +2514,10 @@ impl Dense {
                 }
             }
         }
-        Ok(Dense::blend(
+        Ok(Dense::blend_weighted(
             DenseMeta::Owned(Box::new(OwnedMeta { keys, sigs })),
             cos,
+            z_weights,
         ))
     }
     fn get(&self, key: &(u8, i64)) -> Option<(f64, f64, &str)> {
@@ -2615,6 +2693,127 @@ pub fn embedded_among(c: &Connection, models: &[ResolvedModel]) -> Vec<ResolvedM
         .collect()
 }
 
+// Sorted French stop words from MEM-35 for binary-search lookup without heap allocation (#398).
+const FR_STOPS: &[&str] = &[
+    "apres", "au", "aussi", "aux", "avant", "avec", "avoir", "car", "ce", "ces", "cette", "chez",
+    "comme", "comment", "contre", "dans", "de", "depuis", "des", "donc", "dont", "du", "elle",
+    "elles", "en", "entre", "est", "et", "etre", "fait", "il", "ils", "la", "le", "les", "leur",
+    "leurs", "ma", "mais", "mes", "mon", "ne", "notre", "nous", "ou", "pas", "pendant", "peut",
+    "plus", "pour", "pourquoi", "quand", "que", "quel", "quelle", "quelles", "quels", "qui", "sa",
+    "sans", "se", "ses", "sont", "sous", "sur", "tous", "tout", "toute", "toutes", "tres", "un",
+    "une", "vers", "votre", "vous",
+];
+
+/// Deterministic MEM-35 French/non-English query detector (#398): matches non-ASCII Latin
+/// diacritics (`U+00C0..=U+00D6`, `U+00D8..=U+00F6`, `U+00F8..=U+017F`) or `>= 2` French
+/// function-word / elision tokens, leaving English prompts untouched (`0.50/0.50`).
+#[must_use]
+fn is_non_english_query(query: &str) -> bool {
+    if query
+        .chars()
+        .any(|c| matches!(c, '\u{00C0}'..='\u{00D6}' | '\u{00D8}'..='\u{00F6}' | '\u{00F8}'..='\u{017F}'))
+    {
+        return true;
+    }
+    let bytes = query.as_bytes();
+    let mut i = 0usize;
+    let mut count = 0usize;
+    let mut buf = [0u8; 8];
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let len = i - start;
+        if len <= buf.len() {
+            for (dst, &src) in buf[..len].iter_mut().zip(&bytes[start..i]) {
+                *dst = src.to_ascii_lowercase();
+            }
+            if let Ok(tok) = std::str::from_utf8(&buf[..len]) {
+                let rest = &bytes[i..];
+                let has_elision_next = match rest {
+                    [b'\'', next, ..] => next.is_ascii_alphabetic(),
+                    [0xE2, 0x80, 0x99, next, ..] => next.is_ascii_alphabetic(),
+                    _ => false,
+                };
+                if has_elision_next
+                    && matches!(tok, "l" | "d" | "c" | "j" | "m" | "n" | "s" | "t" | "qu")
+                {
+                    count += 1;
+                }
+                if FR_STOPS.binary_search(&tok).is_ok() {
+                    count += 1;
+                }
+                if count >= 2 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Return `true` when `manifest.json` identifies an English-only encoder (such as `Xenova/gte-small`).
+#[must_use]
+fn is_english_only_model(manifest_json: &str) -> bool {
+    let Some(v) = serde_json::from_str::<Value>(manifest_json).ok() else {
+        return false;
+    };
+    if let Some(langs) = v.get("languages").and_then(Value::as_array)
+        && !langs.is_empty()
+        && langs
+            .iter()
+            .all(|x| x.as_str().is_some_and(|s| s.eq_ignore_ascii_case("en")))
+    {
+        return true;
+    }
+    if v.get("language")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("en"))
+    {
+        return true;
+    }
+    v.get("repository")
+        .and_then(Value::as_str)
+        .is_some_and(|repo| {
+            repo.eq_ignore_ascii_case("Xenova/gte-small")
+                || repo
+                    .rsplit_once('/')
+                    .is_some_and(|(_, name)| name.eq_ignore_ascii_case("gte-small"))
+        })
+}
+
+/// Compute per-model z-score blend weights (#398): non-English queries gate out English-only
+/// encoders when both multilingual and English-only models are present; English queries stay uniform.
+#[must_use]
+fn model_z_weights(recipes: &[ResolvedModel], query: &str) -> Vec<f64> {
+    let n = recipes.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let equal = vec![1.0 / n as f64; n];
+    if n == 1 || !is_non_english_query(query) {
+        return equal;
+    }
+    let en_flags: Vec<bool> = recipes
+        .iter()
+        .map(|(_, _, manifest)| is_english_only_model(manifest))
+        .collect();
+    let non_en = en_flags.iter().filter(|&&is_en| !is_en).count();
+    if non_en == 0 || non_en == n {
+        return equal;
+    }
+    let w_multi = 1.0 / non_en as f64;
+    en_flags
+        .into_iter()
+        .map(|is_en| if is_en { 0.0 } else { w_multi })
+        .collect()
+}
+
 fn check_request(q: &str, limit: usize, models: usize) -> Result<()> {
     if q.len() > 512 || q.trim().is_empty() || !(1..=20).contains(&limit) {
         bail!("query must be 1..512 bytes and limit 1..20");
@@ -2703,6 +2902,7 @@ pub fn search_resolved(
         "record" => eligible.contains(&id),
         _ => !structured && allowed(&id),
     };
+    let z_weights = model_z_weights(recipes, q);
     let (dense, verified) = crate::metrics::timed!(
         "search.vectors",
         (|| -> Result<_> {
@@ -2720,10 +2920,19 @@ pub fn search_resolved(
                 }
                 // Liveness and signatures are checked once per corpus state, not per candidate per search (#670).
                 let v = verified(c, &recipes[0].1, &mats[0])?;
-                let dense = Dense::scan(&mats, &qvecs, Some(&v), |kind, id| keep(kind, id));
+                let dense = Dense::scan_weighted(
+                    &mats,
+                    &qvecs,
+                    Some(&v),
+                    |kind, id| keep(kind, id),
+                    &z_weights,
+                );
                 (dense, Some(v))
             } else {
-                (Dense::shortlist(c, recipes, &qvecs, &lex)?, None)
+                (
+                    Dense::shortlist_weighted(c, recipes, &qvecs, &lex, &z_weights)?,
+                    None,
+                )
             })
         })()
     )?;
@@ -5962,6 +6171,178 @@ mod embed_cache_tests {
                 assert_eq!(sigs, sigh);
                 assert!((zs - zh).abs() < 1e-6 && (cs - ch).abs() < 1e-6);
             }
+        }
+    }
+
+    #[test]
+    fn fr_stops_list_is_sorted_and_unique() {
+        assert_eq!(FR_STOPS.len(), 75);
+        for w in FR_STOPS.windows(2) {
+            assert!(w[0] < w[1], "FR_STOPS must be strictly sorted: {:?}", w);
+        }
+    }
+
+    #[test]
+    fn non_english_query_detector_matches_mem35_rules() {
+        assert!(is_non_english_query("système de cache mémoire"));
+        assert!(is_non_english_query("À propos du modèle"));
+        assert!(is_non_english_query("Œuvre et cœur"));
+        assert!(is_non_english_query(
+            "comment configurer le filtre sans casser"
+        ));
+        assert!(is_non_english_query("C'est un test pour la memoire"));
+        assert!(is_non_english_query("l’API et les erreurs"));
+        assert!(is_non_english_query("qu'on garde le seuil"));
+        assert!(is_non_english_query("d'une session"));
+
+        assert!(!is_non_english_query("don't fail on it's path"));
+        assert!(!is_non_english_query("user's hook recall latency"));
+        assert!(!is_non_english_query(
+            "how does resident daemon unload work"
+        ));
+        assert!(!is_non_english_query(
+            "β-cells produce α × β insulin ÷ glucose"
+        ));
+        assert!(!is_non_english_query("l'API"));
+    }
+
+    #[test]
+    fn model_z_weights_gates_english_only_model_in_any_order_and_falls_back_safely() {
+        let bekko = (
+            PathBuf::from("bekko-a8m"),
+            "id-bekko".to_string(),
+            r#"{"repository":"hotchpotch/bekko-embedding-v1-a8m","dimension":384}"#.to_string(),
+        );
+        let gte = (
+            PathBuf::from("gte-small"),
+            "id-gte".to_string(),
+            r#"{"repository":"Xenova/gte-small","dimension":384}"#.to_string(),
+        );
+        let minilm = (
+            PathBuf::from("minilm"),
+            "id-minilm".to_string(),
+            r#"{"repository":"Xenova/paraphrase-multilingual-MiniLM-L12-v2","languages":["en","fr"],"dimension":384}"#.to_string(),
+        );
+        let custom_en = (
+            PathBuf::from("custom-en"),
+            "id-custom-en".to_string(),
+            r#"{"language":"en","dimension":384}"#.to_string(),
+        );
+
+        assert_eq!(
+            model_z_weights(&[bekko.clone(), gte.clone()], "resident daemon unload"),
+            vec![0.5, 0.5]
+        );
+        assert_eq!(
+            model_z_weights(
+                &[bekko.clone(), gte.clone()],
+                "mémoire interlingue du projet"
+            ),
+            vec![1.0, 0.0]
+        );
+        assert_eq!(
+            model_z_weights(
+                &[gte.clone(), bekko.clone()],
+                "comment garde-t-on le filtre sans casser"
+            ),
+            vec![0.0, 1.0]
+        );
+        assert_eq!(
+            model_z_weights(
+                &[bekko.clone(), minilm.clone(), custom_en.clone()],
+                "requête de test"
+            ),
+            vec![0.5, 0.5, 0.0]
+        );
+        assert_eq!(
+            model_z_weights(std::slice::from_ref(&gte), "mémoire du projet"),
+            vec![1.0]
+        );
+        assert_eq!(
+            model_z_weights(&[bekko.clone(), minilm.clone()], "mémoire du projet"),
+            vec![0.5, 0.5]
+        );
+        assert_eq!(
+            model_z_weights(&[gte, custom_en], "mémoire du projet"),
+            vec![0.5, 0.5]
+        );
+    }
+
+    #[test]
+    fn weighted_dense_scan_and_shortlist_match_bit_for_bit() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let c = crate::store::open(&t.path().join("weighted_shortlist.db"), true).unwrap();
+        for m in ["m1", "m2"] {
+            c.execute("INSERT INTO embedding_models VALUES(?1,'{}','h',384)", [m])
+                .unwrap();
+        }
+        let mut lex: HashMap<(u8, i64), f64> = HashMap::new();
+        let tx = c.unchecked_transaction().unwrap();
+        for i in 1..=280i64 {
+            let kind_u8 = u8::from(i > 260);
+            let kname = if kind_u8 == 1 { "record" } else { "chunk" };
+            let id = if kind_u8 == 1 { i - 260 } else { i };
+            let v1 = deterministic_vec("m1", &format!("v1-{i}"), DIM);
+            let v2 = deterministic_vec("m2", &format!("v2-{i}"), DIM);
+            let sig = format!("sig-{i}");
+            tx.execute(
+                "INSERT INTO embeddings VALUES('m1',?1,?2,?3,?4)",
+                params![kname, id, sig, quantize(&v1)],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO embeddings VALUES('m2',?1,?2,?3,?4)",
+                params![kname, id, sig, quantize(&v2)],
+            )
+            .unwrap();
+            lex.insert((kind_u8, id), (i as f64) * 0.25);
+        }
+        tx.commit().unwrap();
+
+        let qvecs = vec![
+            deterministic_vec("m1", "query-1", DIM),
+            deterministic_vec("m2", "query-2", DIM),
+        ];
+        let mats = vec![matrix(&c, "m1").unwrap(), matrix(&c, "m2").unwrap()];
+        let recipes = vec![
+            (PathBuf::from("m1"), "m1".to_string(), "{}".to_string()),
+            (PathBuf::from("m2"), "m2".to_string(), "{}".to_string()),
+        ];
+        let weights = [1.0, 0.0];
+        let scan_w = Dense::scan_weighted(&mats, &qvecs, None, |_, _| true, &weights);
+        let short_w = Dense::shortlist_weighted(&c, &recipes, &qvecs, &lex, &weights).unwrap();
+        let scan_m1_only = Dense::scan(&mats[..1], &qvecs[..1], None, |_, _| true);
+        let scan_equal = Dense::scan(&mats, &qvecs, None, |_, _| true);
+
+        assert_eq!(scan_w.top(50), short_w.top(50));
+        assert_eq!(scan_w.top(50), scan_m1_only.top(50));
+        for &(k, id) in lex.keys() {
+            let (zw, cw, sigw) = scan_w.get(&(k, id)).unwrap();
+            let (zh, ch, sigh) = short_w.get(&(k, id)).unwrap();
+            let (zm1, _, _) = scan_m1_only.get(&(k, id)).unwrap();
+            let (_, ceq, _) = scan_equal.get(&(k, id)).unwrap();
+            assert_eq!(sigw, sigh);
+            assert_eq!(
+                zw.to_bits(),
+                zh.to_bits(),
+                "scan/shortlist weighted z mismatch on ({k},{id})"
+            );
+            assert_eq!(
+                cw.to_bits(),
+                ch.to_bits(),
+                "scan/shortlist cos mismatch on ({k},{id})"
+            );
+            assert_eq!(
+                zw.to_bits(),
+                zm1.to_bits(),
+                "z must match model 0 alone when w=[1,0]"
+            );
+            assert_eq!(
+                cw.to_bits(),
+                ceq.to_bits(),
+                "dense_cosine must retain unweighted 50/50 mean"
+            );
         }
     }
 
