@@ -52,6 +52,10 @@ if command -v node >/dev/null 2>&1; then
   node scripts/lint_launcher.mjs
   node --test scripts/lint_launcher.test.mjs
   node --test "apps/launcher/src/**/*.test.js"
+  if [[ ! -x apps/launcher/node_modules/.bin/vitest ]]; then
+    npm --prefix apps/launcher ci --ignore-scripts --no-audit --no-fund
+  fi
+  npm --prefix apps/launcher run test:components
   node site/build.mjs
 else
   printf '%s\n' 'node not found: skipped Launcher JS lint, tests and site build' >&2
