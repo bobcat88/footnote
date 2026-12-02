@@ -1,6 +1,6 @@
 # Footnote Lean B Benchmark & Rule Verification (`#45`)
 
-Verification report and multi-arm comparison for **Footnote Lean B: write less** ([`rules/lean/LEAN-B.md`](../rules/lean/LEAN-B.md), wired in [`src/hook.rs`](../src/hook.rs) and tested in [`tests/lean_b.rs`](../tests/lean_b.rs)).
+Verification report and multi-arm comparison for **Footnote Lean B: write less** ([`rules/lean/LEAN-B.md`](../rules/lean/LEAN-B.md), wired in [`src/hook/mod.rs`](../src/hook/mod.rs) and tested in [`tests/lean_b.rs`](../tests/lean_b.rs)).
 
 - **Evidence grade:** `C` (state with caveats: single model `claude-haiku-5-5`, 6 single-turn tasks × 3 runs = 18 runs per arm, 126 live calls total, `$0.0894` list spend, measured on 2026-11-25).
 - **Default-on verdict:** **`memory.lean_rules` stays `false` (opt-in by default).** On this single-turn benchmark, `lean_b_lite` achieved the lowest cost per accepted task (`$0.000803`, beating Control, Ponytail-style, and Caveman-style) and `off`/`lite`/`full` all scored `6/6` (`100%`) on durable-prose exclusions, but paired cost 95% CIs vs Control and Ponytail cross zero, `lean_b_full` did not beat Ponytail on single-turn cost per accepted task, and full multi-turn/multi-model session trials remain required before turning Lean B on by default.

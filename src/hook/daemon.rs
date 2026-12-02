@@ -1,0 +1,479 @@
+use super::{Event, Settings};
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::{fs, io::Read, path::Path, process::Command, time::Duration};
+
+#[cfg(windows)]
+pub(super) fn windows_arg(arg: &std::ffi::OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let (mut out, mut slashes) = (vec![b'"' as u16], 0);
+    for c in arg.encode_wide() {
+        if c == b'\\' as u16 {
+            slashes += 1;
+            continue;
+        }
+        out.extend(std::iter::repeat_n(
+            b'\\' as u16,
+            if c == b'"' as u16 {
+                slashes * 2 + 1
+            } else {
+                slashes
+            },
+        ));
+        slashes = 0;
+        out.push(c);
+    }
+    out.extend(std::iter::repeat_n(b'\\' as u16, slashes * 2));
+    out.push(b'"' as u16);
+    out
+}
+
+#[cfg(windows)]
+pub(crate) fn spawn_background(command: &mut Command) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{
+            CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CreateProcessW, PROCESS_INFORMATION,
+            STARTUPINFOW,
+        },
+    };
+    let exe: Vec<u16> = command.get_program().encode_wide().chain(Some(0)).collect();
+    let mut line = windows_arg(command.get_program());
+    for arg in command.get_args() {
+        line.push(b' ' as u16);
+        line.extend(windows_arg(arg));
+    }
+    ensure!(!line.contains(&0), "background command contains NUL");
+    line.push(0);
+    let startup = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut process = PROCESS_INFORMATION::default();
+    // Command::spawn still let the surrounding agent's inheritable pipes reach this child on Windows.
+    // CreateProcessW with bInheritHandles=FALSE prevents that, including handles other than stdin/out/err.
+    // SAFETY: UTF-16 buffers are NUL-terminated and live through the call; both structs are initialized.
+    let created = unsafe {
+        CreateProcessW(
+            exe.as_ptr(),
+            line.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
+            std::ptr::null(),
+            std::ptr::null(),
+            &startup,
+            &mut process,
+        )
+    };
+    if created == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: a successful CreateProcessW returned these two owned handles. The child owns its own lifetime.
+    unsafe {
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn spawn_background(command: &mut Command) -> Result<()> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn()?;
+    // A long-lived caller (the MCP server) would keep each finished child as a zombie: a thread reaps it. When the caller
+    // exits first, the child is re-parented to init, which reaps it.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+pub(super) fn embed_in_background(s: &Settings, db: &Path) -> Result<()> {
+    if s.models.is_empty() || !db.exists() {
+        return Ok(());
+    }
+    if let Ok(ro) = crate::app::open(db, false)
+        && matches!(crate::semantic::needs_rebuild(&ro, &s.models), Ok(false))
+    {
+        return Ok(());
+    }
+    spawn_background(Command::new(std::env::current_exe()?).args(["hook", "embed"]))?;
+    Ok(())
+}
+
+pub(super) fn recall_args(
+    s: &Settings,
+    project: &str,
+    query: &str,
+    anchors: &[String],
+    limit: usize,
+) -> Value {
+    json!({
+        "query": query,
+        "project": project,
+        "limit": limit,
+        "model": s.models,
+        "infer_tags": s.infer_tags,
+        "anchors": anchors,
+    })
+}
+
+pub(super) fn recall_local(
+    db: &Path,
+    s: &Settings,
+    project: &str,
+    query: &str,
+    anchors: &[String],
+    limit: usize,
+) -> Result<Value> {
+    let c = crate::app::open(db, false)?;
+    let tags = if s.infer_tags {
+        crate::memory::prompt_tags(&c, query)?
+    } else {
+        vec![]
+    };
+    let mut v = crate::memory::recall(&c, query, Some(project), limit, &[], &tags)?;
+    if !anchors.is_empty() {
+        let anchored = crate::memory::anchored_in_scope(&c, anchors, Some(project), limit)?;
+        crate::mcp::merge_anchored(&mut v, anchored);
+    }
+    Ok(v)
+}
+
+pub(super) fn spawn_resident_daemon(s: &Settings, db: &Path) -> Result<()> {
+    spawn_background(
+        Command::new(std::env::current_exe()?)
+            .arg("--db")
+            .arg(db)
+            .args(["serve", "--mcp", "--daemon", "--idle-seconds"])
+            .arg(s.idle_seconds.to_string()),
+    )
+}
+
+/// Start the resident daemon for `db` on behalf of an MCP front-end that found none (#391), under the condition the hook
+/// uses: `memory.resident` on and models configured (with none there is nothing to keep warm). `Ok(false)`: nothing was
+/// started.
+pub(crate) fn start_resident_daemon(db: &Path) -> Result<bool> {
+    if cfg!(test) {
+        return Ok(false); // the test harness is not the footnote binary
+    }
+    let s = Settings::load(&crate::state::state_dir()?).context("settings")?;
+    if !(s.resident && !s.models.is_empty()) {
+        return Ok(false);
+    }
+    spawn_resident_daemon(&s, db)?;
+    Ok(true)
+}
+
+/// Suggest skills for a prompt: when `memory.resident` is on with configured models, ask the running
+/// daemon (`footnote_skills_suggest`) for hybrid + meaning-gated hits (`dense_cosine >= 0.65`),
+/// falling back immediately on timeout or missing daemon to local lexical ranking + `COVERAGE` gate (#469).
+#[cfg(feature = "library")]
+pub(super) fn suggest_skills(
+    state: &Path,
+    db: &Path,
+    s: &Settings,
+    prompt: &str,
+    project: &str,
+    seen: &[String],
+) -> Vec<Value> {
+    if s.resident && !s.models.is_empty() {
+        let (send, recv) = std::sync::mpsc::channel();
+        let (resident_db, args) = (
+            db.to_path_buf(),
+            json!({
+                "query": prompt,
+                "project": project,
+                "seen": seen,
+                "model": s.models,
+            }),
+        );
+        std::thread::spawn(move || {
+            let _ =
+                send.send(crate::daemon::connect(&resident_db).ok().map(|stream| {
+                    crate::daemon::call_over(&stream, "footnote_skills_suggest", &args)
+                }));
+        });
+        if let Ok(Some(Ok(v))) = recv.recv_timeout(Duration::from_secs(2))
+            && let Some(list) = v["skills"].as_array()
+        {
+            return list.clone();
+        }
+    }
+    crate::skills::suggest(state, prompt, project, seen)
+}
+
+#[cfg(feature = "library")]
+pub(super) fn decode_pipelined_prompt_replies(
+    replies: Vec<Result<Value>>,
+) -> (Option<Value>, Option<Vec<Value>>) {
+    let mut iter = replies.into_iter();
+    let recall_val = iter.next().and_then(Result::ok);
+    let skills_val = iter
+        .next()
+        .and_then(Result::ok)
+        .and_then(|v| v["skills"].as_array().cloned());
+    (recall_val, skills_val)
+}
+
+#[cfg(all(test, feature = "library"))]
+pub(super) fn pipeline_recall_and_skills_rw<R: std::io::BufRead, W: std::io::Write>(
+    reader: &mut R,
+    writer: &mut W,
+    token: &str,
+    nonce: &str,
+    recall_args: &Value,
+    skills_args: &Value,
+) -> Result<(Option<Value>, Option<Vec<Value>>)> {
+    let replies = crate::daemon::call_many_over_rw(
+        reader,
+        writer,
+        token,
+        nonce,
+        &[
+            ("footnote_memory_recall", recall_args),
+            ("footnote_skills_suggest", skills_args),
+        ],
+    )?;
+    Ok(decode_pipelined_prompt_replies(replies))
+}
+
+#[cfg(feature = "library")]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn recall_and_skills_pipelined(
+    state: &Path,
+    db: &Path,
+    s: &Settings,
+    project: &str,
+    recall_query: &str,
+    anchors: &[String],
+    recall_limit: usize,
+    prompt: &str,
+    seen: &[String],
+) -> Result<(Value, Vec<Value>)> {
+    let (send, recv) = std::sync::mpsc::channel();
+    let resident_db = db.to_path_buf();
+    let r_args = recall_args(s, project, recall_query, anchors, recall_limit);
+    let s_args = json!({
+        "query": prompt,
+        "project": project,
+        "seen": seen,
+        "model": s.models,
+    });
+    std::thread::spawn(move || {
+        let _ = send.send(crate::daemon::connect(&resident_db).ok().map(|stream| {
+            crate::daemon::call_many_over(
+                &stream,
+                &[
+                    ("footnote_memory_recall", &r_args),
+                    ("footnote_skills_suggest", &s_args),
+                ],
+            )
+        }));
+    });
+    let (daemon_recall, daemon_skills) = match recv.recv_timeout(Duration::from_secs(2)) {
+        Ok(Some(Ok(replies))) => decode_pipelined_prompt_replies(replies),
+        Ok(None) => {
+            spawn_resident_daemon(s, db)?;
+            (None, None)
+        }
+        Ok(Some(Err(_))) | Err(_) => (None, None),
+    };
+    let hits = match daemon_recall {
+        Some(v) => v,
+        None => recall_local(db, s, project, recall_query, anchors, recall_limit)?,
+    };
+    let skills = match daemon_skills {
+        Some(list) => list,
+        None => crate::skills::suggest(state, prompt, project, seen),
+    };
+    Ok((hits, skills))
+}
+
+pub(super) fn recall(
+    s: &Settings,
+    db: &Path,
+    project: &str,
+    query: &str,
+    anchors: &[String],
+    limit: usize,
+) -> Result<Value> {
+    if s.resident && !s.models.is_empty() {
+        let (send, recv) = std::sync::mpsc::channel();
+        let (resident_db, args) = (
+            db.to_path_buf(),
+            recall_args(s, project, query, anchors, limit),
+        );
+        // `None`: no daemon accepted the connection. Connecting happens in the worker too, so nothing can hold up the prompt.
+        std::thread::spawn(move || {
+            let _ =
+                send.send(crate::daemon::connect(&resident_db).ok().map(|stream| {
+                    crate::daemon::call_over(&stream, "footnote_memory_recall", &args)
+                }));
+        });
+        // A stalled daemon must not hold up the user's prompt. Its worker ends when this hook process exits.
+        match recv.recv_timeout(Duration::from_secs(2)) {
+            Ok(Some(Ok(value))) => return Ok(value),
+            // No daemon: start one for the next prompts; this one is answered by keyword.
+            Ok(None) => spawn_resident_daemon(s, db)?,
+            // A daemon is there but late (still loading its models after a start, or busy) or it failed this call: answer
+            // by keyword and leave it alone. Another daemon would take its socket over (on Unix the new listener replaces
+            // the socket file) and leave this one holding its models with no new connection.
+            Ok(Some(Err(_))) | Err(_) => {}
+        }
+    }
+    recall_local(db, s, project, query, anchors, limit)
+}
+
+pub(super) fn follow_up_topic(e: &Event, project: &str) -> Option<String> {
+    use std::io::{Seek, SeekFrom};
+    let prompt = e.prompt.trim();
+    if matches!(project, "" | "global" | "personal")
+        || prompt.len() > 500
+        || !prompt
+            .to_lowercase()
+            .split(|c: char| !c.is_alphabetic())
+            .any(|word| {
+                matches!(
+                    word,
+                    "it" | "this"
+                        | "that"
+                        | "these"
+                        | "those"
+                        | "them"
+                        | "continue"
+                        | "same"
+                        | "ça"
+                        | "cela"
+                        | "suite"
+                        | "poursuis"
+                )
+            })
+    {
+        return None;
+    }
+    let path = Path::new(&e.transcript);
+    if path.extension()?.to_str()? != "jsonl" || path.file_stem()?.to_str()? != e.session {
+        return None;
+    }
+    const TAIL_BYTES: u64 = 512 * 1024;
+    let mut file = fs::File::open(path).ok()?;
+    let start = file.metadata().ok()?.len().saturating_sub(TAIL_BYTES);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(TAIL_BYTES).read_to_end(&mut bytes).ok()?;
+    let mut current_prompt_seen = false;
+    for line in bytes.split(|&b| b == b'\n').rev() {
+        let Ok(row) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        if row["sessionId"] != e.session || row["isSidechain"] == true || row["isMeta"] == true {
+            continue;
+        }
+        let content = &row["message"]["content"];
+        if row["type"] == "user" {
+            let user = content.as_str().or_else(|| {
+                content.as_array()?.iter().find_map(|block| {
+                    (block["type"] == "text")
+                        .then(|| block["text"].as_str())
+                        .flatten()
+                })
+            });
+            if let Some(user) = user {
+                if !current_prompt_seen && user.trim() == prompt {
+                    current_prompt_seen = true;
+                    continue;
+                }
+                return None;
+            }
+        }
+        if row["type"] != "assistant" || row["message"]["stop_reason"] != "end_turn" {
+            continue;
+        }
+        let cwd = row["cwd"]
+            .as_str()
+            .map(footnote_core::path_map::map_host_path)?;
+        if Path::new(&cwd) != Path::new(&e.cwd) {
+            return None;
+        }
+        // Only unambiguous, explicit project commands. Surrounding prose is never searched.
+        let mut topics = std::collections::BTreeSet::new();
+        for text in content
+            .as_array()?
+            .iter()
+            .filter(|block| block["type"] == "text")
+            .filter_map(|block| block["text"].as_str())
+        {
+            for inline in text.split('`').skip(1).step_by(2) {
+                let Some((command, action)) = inline.split_once(' ') else {
+                    continue;
+                };
+                if command.eq_ignore_ascii_case(project)
+                    && action.len() <= 64
+                    && action.contains('-')
+                    && action.split('-').all(|part| {
+                        part.len() >= 2 && part.bytes().all(|b| b.is_ascii_alphanumeric())
+                    })
+                {
+                    topics.insert(action.to_ascii_lowercase().replace('-', " "));
+                }
+            }
+        }
+        return (topics.len() == 1)
+            .then(|| topics.into_iter().next())
+            .flatten();
+    }
+    None
+}
+
+pub(super) fn follow_up_hits(
+    s: &Settings,
+    e: &Event,
+    db: &Path,
+    project: &str,
+    shown: &[i64],
+) -> Option<Vec<Value>> {
+    let topic = follow_up_topic(e, project)?;
+    let c = crate::app::open(db, false).ok()?;
+    let tags = if s.infer_tags {
+        crate::memory::prompt_tags(&c, &topic).ok()?
+    } else {
+        vec![]
+    };
+    let results = crate::memory::recall(&c, &topic, Some(project), 20, &[], &tags).ok()?;
+    let mut matches: Vec<_> = results["memories"]
+        .as_array()?
+        .iter()
+        .filter(|m| {
+            m["scope"] == project
+                && m["id"].as_i64().is_some_and(|id| !shown.contains(&id))
+                && m["text"].as_str().is_some_and(|body| {
+                    topic.split_whitespace().all(|term| {
+                        body.split(|c: char| !c.is_ascii_alphanumeric())
+                            .any(|word| word.eq_ignore_ascii_case(term))
+                    })
+                })
+        })
+        .cloned()
+        .collect();
+    if let Some(index) = matches.iter().position(|m| {
+        m["tags"]
+            .as_array()
+            .is_some_and(|tags| tags.iter().any(|tag| tag == "locked"))
+    }) {
+        // Keep one matching locked decision ahead of regular topical hits.
+        matches[..=index].rotate_right(1);
+    }
+    (!matches.is_empty()).then_some(matches)
+}

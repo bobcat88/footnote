@@ -1,0 +1,1200 @@
+use super::super::{delivery::*, git::*, post_tool::*, pre_tool::*, untrusted::*};
+use super::*;
+use std::process::Command;
+
+#[cfg(feature = "code")]
+#[test]
+fn already_shown_impact_lines_do_not_hide_the_next_ones() {
+    let symbol = |name: &str| footnote_code::SymbolImpact {
+        name: name.into(),
+        kind: "function".into(),
+        path: "src/lib.rs".into(),
+        lines: [1, 2],
+        counts: footnote_code::ImpactCounts::default(),
+        capped: false,
+        is_test: false,
+    };
+    let symbols: Vec<_> = ["a", "b", "c", "d", "e"].into_iter().map(symbol).collect();
+    let first = unshown_impact_lines(&symbols, &[]);
+    assert_eq!(first.len(), TOOL_MOMENT_IMPACT_LIMIT);
+    let shown: Vec<String> = first.iter().map(|(_, key)| key.clone()).collect();
+    // The three shown ones are skipped before the limit, so `d` and `e` come through.
+    let next: Vec<String> = unshown_impact_lines(&symbols, &shown)
+        .into_iter()
+        .map(|(line, _)| line)
+        .collect();
+    assert_eq!(next.len(), 2);
+    assert!(next[0].starts_with("Impact of editing d "), "{next:?}");
+    assert!(next[1].starts_with("Impact of editing e "), "{next:?}");
+}
+
+#[cfg(feature = "code")]
+#[test]
+fn pre_tool_use_edit_shows_the_impact_radius_once_and_falls_back_to_dependents() {
+    let t = tempfile::tempdir().unwrap();
+    let (state, repo, _) = impact_fixture(t.path());
+    let settings = Settings {
+        resident: false,
+        ..Default::default()
+    };
+    let helper_line = "Impact of editing helper (src/lib.rs): 3 callers in 2 files, depth 1, 1 test reaches it, public: radius low";
+    let edit = |session: &str| {
+        pre_edit(
+            &repo,
+            session,
+            "Edit",
+            json!({"file_path": repo.join("src/lib.rs").to_string_lossy(),
+                   "old_string": "    x\n}", "new_string": "    x + 1\n}"}),
+        )
+    };
+    let ctx = hook_context(handle(&state, &settings, &edit("s1")).unwrap());
+    assert_eq!(
+        ctx, helper_line,
+        "the symbol line replaces the dependents line"
+    );
+    // Deterministic: another session gets the same bytes.
+    let other = hook_context(handle(&state, &settings, &edit("s2")).unwrap());
+    assert_eq!(other, ctx);
+    // The same summary is not repeated in the same session.
+    assert!(handle(&state, &settings, &edit("s1")).unwrap().is_none());
+
+    // No callers and no tests: said so, radius low (MultiEdit).
+    let multi = pre_edit(
+        &repo,
+        "s1",
+        "MultiEdit",
+        json!({"file_path": "src/lib.rs", "edits": [
+            {"old_string": "    let y = 2;", "new_string": "    let y = 3;"}
+        ]}),
+    );
+    assert_eq!(
+        hook_context(handle(&state, &settings, &multi).unwrap()),
+        "Impact of editing lonely (src/lib.rs): no callers, no tests reach it: radius low"
+    );
+
+    // Lines outside any definition: the file-level dependents line, as before.
+    let blank = pre_edit(
+        &repo,
+        "s3",
+        "Edit",
+        json!({"file_path": "src/lib.rs", "old_string": "// lib\n", "new_string": "// lib!\n"}),
+    );
+    let ctx = hook_context(handle(&state, &settings, &blank).unwrap());
+    assert!(
+        ctx.starts_with("Code-graph dependents of src/lib.rs: "),
+        "{ctx}"
+    );
+    assert!(!ctx.contains("Impact of editing"));
+}
+
+#[cfg(feature = "code")]
+#[test]
+fn pre_tool_use_write_patch_and_antigravity_edits_report_changed_symbols() {
+    let t = tempfile::tempdir().unwrap();
+    let (state, repo, lib) = impact_fixture(t.path());
+    let settings = Settings {
+        resident: false,
+        ..Default::default()
+    };
+    // Write to an existing file: only the definitions whose lines change.
+    let write = pre_edit(
+        &repo,
+        "w1",
+        "Write",
+        json!({"file_path": "src/lib.rs", "content": lib.replace("let y = 2;", "let y = 4;")}),
+    );
+    assert_eq!(
+        hook_context(handle(&state, &settings, &write).unwrap()),
+        "Impact of editing lonely (src/lib.rs): no callers, no tests reach it: radius low"
+    );
+    // Write to a new file: nothing.
+    let new_file = pre_edit(
+        &repo,
+        "w2",
+        "Write",
+        json!({"file_path": "src/new.rs", "content": "pub fn n() {}\n"}),
+    );
+    assert!(handle(&state, &settings, &new_file).unwrap().is_none());
+
+    // Codex apply_patch.
+    let patch = pre_edit(
+        &repo,
+        "p1",
+        "apply_patch",
+        json!({"command": "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n pub fn helper() -> u32 {\n-    let x = 1;\n+    let x = 9;\n*** End Patch\n"}),
+    );
+    let ctx = hook_context(handle(&state, &settings, &patch).unwrap());
+    assert!(
+        ctx.starts_with("Impact of editing helper (src/lib.rs): 3 callers"),
+        "{ctx}"
+    );
+
+    // Antigravity edit_file.
+    let agy = json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": "agy-1",
+        "workspaceRoot": repo.to_string_lossy(),
+        "toolCall": {"name": "edit_file", "args": {
+            "Path": repo.join("src/lib.rs").to_string_lossy(),
+            "Target": "    y;\n",
+            "Replacement": "    y + 1;\n"
+        }}
+    });
+    let out = handle(&state, &settings, &agy).unwrap().unwrap();
+    assert_eq!(out["decision"], "allow");
+    assert_eq!(
+        out["injectSteps"][0]["systemMessage"]["systemMessage"],
+        "Impact of editing lonely (src/lib.rs): no callers, no tests reach it: radius low"
+    );
+
+    // A tight turn budget: the line is left out rather than cut.
+    let tight = Settings {
+        resident: false,
+        turn_budget_chars: 128,
+        ..Default::default()
+    };
+    let ctx = hook_context(
+        handle(
+            &state,
+            &tight,
+            &pre_edit(
+                &repo,
+                "b1",
+                "Edit",
+                json!({"file_path": "src/lib.rs", "old_string": "    x\n}", "new_string": "    0\n}"}),
+            ),
+        )
+        .unwrap(),
+    );
+    assert!(ctx.len() <= 128, "{ctx}");
+}
+
+#[test]
+fn tool_moment_failed_command_surfaces_fix_only_and_skips_success() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path().join("state");
+    let repo = t.path().join("beta");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+    let db = state.join("memory.db");
+    {
+        let mut c = crate::app::open(&db, true).unwrap();
+        crate::memory::remember(
+            &mut c,
+            &json!([
+                {
+                    "text": "When cargo test fails with E0433 unresolved crate, pass --locked to cargo.",
+                    "kind": "fix",
+                    "scope": "beta",
+                    "observed_at": "2026-11-25"
+                },
+                {
+                    "text": "E0433 unresolved crate is a general Rust fact, not a fix.",
+                    "kind": "fact",
+                    "scope": "beta",
+                    "observed_at": "2026-11-25"
+                },
+                {
+                    "text": "Personal fix for E0433 unresolved crate.",
+                    "kind": "fix",
+                    "scope": "personal",
+                    "observed_at": "2026-11-25"
+                }
+            ]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+    }
+    let settings = Settings {
+        resident: false,
+        ..Default::default()
+    };
+
+    // Zero exit code skips silently.
+    let ok_ev = json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": "sess-cmd-1",
+        "cwd": repo.to_string_lossy(),
+        "tool_name": "Bash",
+        "tool_input": {"command": "cargo test"},
+        "tool_response": {"exit_code": 0, "stdout": "ok"}
+    });
+    assert!(handle(&state, &settings, &ok_ev).unwrap().is_none());
+
+    // Non-zero exit code surfaces matching fix memory (excluding fact & personal).
+    let fail_ev = json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": "sess-cmd-1",
+        "cwd": repo.to_string_lossy(),
+        "tool_name": "Bash",
+        "tool_input": {"command": "cargo test"},
+        "tool_response": {"exit_code": 101, "stderr": "error[E0433]: unresolved crate"}
+    });
+    let resp = handle(&state, &settings, &fail_ev).unwrap().unwrap();
+    let ctx = resp["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(ctx.contains("pass --locked to cargo"));
+    assert!(!ctx.contains("general Rust fact"));
+    assert!(!ctx.contains("Personal fix"));
+
+    // Repeated failure in same session is deduplicated.
+    assert!(handle(&state, &settings, &fail_ev).unwrap().is_none());
+
+    // Unmatched failure skips silently.
+    let miss_ev = json!({
+        "hook_event_name": "PostToolUseFailure",
+        "session_id": "sess-cmd-1",
+        "cwd": repo.to_string_lossy(),
+        "tool_name": "run_command",
+        "tool_input": {"CommandLine": "python completely_unrelated_script.py"},
+        "error": "ModuleNotFoundError: xyzzy_nonexistent"
+    });
+    assert!(handle(&state, &settings, &miss_ev).unwrap().is_none());
+}
+
+#[test]
+fn tool_moment_issue_create_surfaces_locked_decisions_and_excludes_personal() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path().join("state");
+    let repo = t.path().join("gamma");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+    let db = state.join("memory.db");
+    {
+        let mut c = crate::app::open(&db, true).unwrap();
+        crate::memory::remember(
+            &mut c,
+            &json!([
+                {
+                    "text": "Code-map decision: keep startup pack compact and surface decisions at tool moments.",
+                    "kind": "fact",
+                    "scope": "gamma",
+                    "observed_at": "2026-11-25",
+                    "tags": ["locked"]
+                },
+                {
+                    "text": "Private personal code-map note that must never appear.",
+                    "kind": "fact",
+                    "scope": "personal",
+                    "observed_at": "2026-11-25",
+                    "tags": ["locked"]
+                }
+            ]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+    }
+    let settings = Settings {
+        resident: false,
+        ..Default::default()
+    };
+
+    // gh issue create via Bash
+    let gh_ev = json!({
+        "hook_event_name": "PreToolUse",
+        "session_id": "sess-issue-1",
+        "cwd": repo.to_string_lossy(),
+        "tool_name": "Bash",
+        "tool_input": {"command": "gh issue create --title \"Code-map startup pack\" --body \"Check tool moments\""}
+    });
+    let resp = handle(&state, &settings, &gh_ev).unwrap().unwrap();
+    let ctx = resp["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(ctx.contains("keep startup pack compact"));
+    assert!(!ctx.contains("Private personal code-map note"));
+
+    // Second call (MCP create_issue) in same session is deduplicated.
+    let mcp_ev = json!({
+        "hook_event_name": "PreToolUse",
+        "session_id": "sess-issue-1",
+        "cwd": repo.to_string_lossy(),
+        "tool_name": "mcp__t3-code__create_issue",
+        "tool_input": {"title": "Code-map startup pack"}
+    });
+    assert!(handle(&state, &settings, &mcp_ev).unwrap().is_none());
+
+    // Unrelated issue skips silently.
+    let miss_ev = json!({
+        "hook_event_name": "PreToolUse",
+        "session_id": "sess-issue-1",
+        "cwd": repo.to_string_lossy(),
+        "tool_name": "mcp__t3-code__create_issue",
+        "tool_input": {"title": "Unrelated astronomical ephemeris"}
+    });
+    assert!(handle(&state, &settings, &miss_ev).unwrap().is_none());
+}
+
+#[test]
+fn shell_tokens_keep_escapes_and_a_trailing_backslash() {
+    assert_eq!(
+        shell_tokens(r#"gh issue create --title "say \"hi\"" --body 'a\b'"#),
+        [
+            "gh",
+            "issue",
+            "create",
+            "--title",
+            r#"say "hi""#,
+            "--body",
+            r"a\b"
+        ]
+    );
+    // A backslash that ends the line inside double quotes has nothing to escape: it stays.
+    assert_eq!(shell_tokens(r#"echo "abc\"#), ["echo", r"abc\"]);
+}
+
+#[test]
+fn antigravity_pre_tool_use_passthrough_and_edit_path_allow() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path().join("state");
+    let repo = t.path().join("agy-repo");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    init_git_repo(&repo);
+    let db = state.join("memory.db");
+    {
+        let mut c = crate::app::open(&db, true).unwrap();
+        crate::memory::remember(
+            &mut c,
+            &json!([
+                {
+                    "text": "Antigravity edit note anchored on src/hook.rs.",
+                    "kind": "fact",
+                    "scope": "agy-repo",
+                    "observed_at": "2026-11-25",
+                    "code": ["src/hook.rs"]
+                }
+            ]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+    }
+    let settings = Settings {
+        resident: false,
+        ..Default::default()
+    };
+
+    let edit_ev = json!({
+        "hookEventName": "PreToolUse",
+        "sessionId": "agy-s1",
+        "workspaceRoot": repo.to_string_lossy(),
+        "toolCall": {
+            "name": "edit_file",
+            "args": {"Path": repo.join("src/hook.rs").to_string_lossy()}
+        }
+    });
+    let norm_edit = Event::normalize(&edit_ev);
+    assert!(norm_edit.agy);
+    let resp = handle(&state, &settings, &edit_ev).unwrap().unwrap();
+    assert_eq!(resp["decision"], "allow");
+    let msg = resp["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(msg.contains("Antigravity edit note"));
+
+    let stdout_on = format_hook_stdout(&norm_edit, true, Some(resp)).unwrap();
+    let v_on: Value = serde_json::from_str(&stdout_on).unwrap();
+    assert_eq!(v_on["decision"], "allow");
+
+    let miss_ev = json!({
+        "hookEventName": "PreToolUse",
+        "sessionId": "agy-s1",
+        "workspaceRoot": repo.to_string_lossy(),
+        "toolCall": {
+            "name": "edit_file",
+            "args": {"Path": repo.join("src/unmatched.rs").to_string_lossy()}
+        }
+    });
+    let norm_miss = Event::normalize(&miss_ev);
+    assert!(norm_miss.agy);
+    let miss_out = handle(&state, &settings, &miss_ev).unwrap();
+    assert!(miss_out.is_none());
+    assert_eq!(
+        format_hook_stdout(&norm_miss, true, None).as_deref(),
+        Some("{\"decision\":\"allow\"}")
+    );
+    assert_eq!(
+        format_hook_stdout(&norm_miss, false, None).as_deref(),
+        Some("{\"decision\":\"allow\"}")
+    );
+}
+
+#[cfg(feature = "library")]
+#[test]
+fn antigravity_stop_asks_skill_edit_after_read_and_failure() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path().join("state");
+    fs::create_dir_all(&state).unwrap();
+    let skill_dir = t.path().join("deploy-cf");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::write(skill_dir.join("SKILL.md"), "---\nname: deploy-cf\n---\n").unwrap();
+    let transcript = t.path().join("transcript.jsonl");
+    let lines = [
+        json!({
+            "type": "PLANNER_RESPONSE",
+            "model": "gemini-4-neon",
+            "tool_calls": [
+                {"name": "read_file", "args": {"Path": serde_json::to_string(&skill_dir.join("SKILL.md").to_string_lossy().as_ref()).unwrap()}},
+                {"name": "run_command", "args": {"CommandLine": "\"deploy-cf --dry-run\""}}
+            ]
+        })
+        .to_string(),
+        json!({"type": "GENERIC", "content": "ok"}).to_string(),
+        json!({"type": "GENERIC", "content": "Command exited with code 1\nboom"}).to_string(),
+    ]
+    .join("\n")
+        + "\n";
+    fs::write(&transcript, lines).unwrap();
+
+    let mut st = Session::default();
+    st.skill_watch.push(crate::skill_outcomes::Watch {
+        name: "deploy-cf".into(),
+        theme: "agents".into(),
+        dir: skill_dir.to_string_lossy().into_owned(),
+        ..Default::default()
+    });
+    let e = Event::normalize(&json!({
+        "hookEventName": "Stop",
+        "sessionId": "agy-s2",
+        "workspaceRoot": t.path().to_string_lossy(),
+        "transcriptPath": transcript.to_string_lossy(),
+    }));
+    scan_skills(&state, &mut st, &e, "proj");
+    assert!(st.skill_watch[0].read);
+    assert!(st.skill_watch[0].failed);
+    assert!(st.skill_watch[0].failed_script.is_none());
+
+    let path = Path::new(&st.skill_watch[0].dir).join("SKILL.md");
+    let reason = SKILL_EDIT
+        .replace("{failure}", "a command using it")
+        .replace("{target}", "the failing step")
+        .replace("{name}", &st.skill_watch[0].name)
+        .replace("{path}", &path.to_string_lossy())
+        .replace("{project}", "proj");
+    assert!(reason.contains("a command using it failed"));
+    assert!(reason.contains("change only the failing step"));
+}
+
+#[test]
+fn failed_command_fingerprint_recall_covers_python_js_cmd_exit_gotcha_and_pointer_budget() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path().join("state");
+    let repo = t.path().join("delta");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+    let db = state.join("memory.db");
+    {
+        let mut c = crate::app::open(&db, true).unwrap();
+        crate::memory::remember(
+            &mut c,
+            &json!([
+                {
+                    "text": "Fixed KeyError in parse_config by defaulting missing timeout keys with .get().",
+                    "kind": "fix",
+                    "scope": "delta",
+                    "observed_at": "2026-11-25"
+                },
+                {
+                    "text": "Fixed TypeError in validateSession when req.session is absent on public endpoints.",
+                    "kind": "fix",
+                    "scope": "delta",
+                    "observed_at": "2026-11-25"
+                },
+                {
+                    "text": "When cargo build fails with exit code 101 on Windows Vulkan builds, point CARGO_TARGET_DIR to a short path.",
+                    "kind": "fix",
+                    "scope": "global",
+                    "observed_at": "2026-11-25"
+                },
+                {
+                    "text": "Fixed E0597 lifetime borrow error by storing an owned PathBuf before returning. ".to_string() + &"extra context ".repeat(14),
+                    "kind": "fix",
+                    "scope": "delta",
+                    "observed_at": "2026-11-24"
+                },
+                {
+                    "text": "Gotcha for E0597: temporary slices dropped at semicolon fail borrow check. ".to_string() + &"more details ".repeat(14),
+                    "kind": "fact",
+                    "scope": "global",
+                    "observed_at": "2026-11-25",
+                    "tags": ["gotcha"]
+                },
+                {
+                    "text": "Personal KeyError fix in parse_config that must never leak.",
+                    "kind": "fix",
+                    "scope": "personal",
+                    "observed_at": "2026-11-25"
+                },
+                {
+                    "text": "Other-repo KeyError fix in parse_config that must stay isolated.",
+                    "kind": "fix",
+                    "scope": "other-repo",
+                    "observed_at": "2026-11-25"
+                }
+            ]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+    }
+    let settings = Settings {
+        resident: false,
+        pointer_packing: true,
+        recall_full_top_k: 1,
+        recall_max_chars: 360,
+        activity: true,
+        ..Default::default()
+    };
+
+    // 1. Python traceback matches composite KeyError:parse_config and excludes personal/other-repo.
+    let py_ev = json!({
+        "hook_event_name": "PostToolUseFailure",
+        "session_id": "sess-fp-1",
+        "turn_id": "fp-py",
+        "cwd": repo.to_string_lossy(),
+        "tool_name": "Bash",
+        "tool_input": {"command": "pytest -q tests/test_cfg.py"},
+        "error": "Traceback (most recent call last):\n  File \"src/cfg.py\", line 14, in parse_config\n    return cfg['timeout']\nKeyError: 'timeout'"
+    });
+    let py_resp = handle(&state, &settings, &py_ev).unwrap().unwrap();
+    let py_ctx = py_resp["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        py_ctx.contains("defaulting missing timeout keys"),
+        "{py_ctx}"
+    );
+    assert!(!py_ctx.contains("Personal KeyError"), "{py_ctx}");
+    assert!(!py_ctx.contains("Other-repo KeyError"), "{py_ctx}");
+    // Second identical failure is strictly deduplicated.
+    assert!(handle(&state, &settings, &py_ev).unwrap().is_none());
+
+    // 2. JS stack trace matches TypeError:validateSession.
+    let js_ev = json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": "sess-fp-1",
+        "turn_id": "fp-js",
+        "cwd": repo.to_string_lossy(),
+        "tool_name": "Bash",
+        "tool_input": {"command": "npm test"},
+        "tool_response": {
+            "exit_code": 1,
+            "stderr": "TypeError: Cannot read properties of undefined\n    at validateSession (/app/src/auth.js:22:7)"
+        }
+    });
+    let js_resp = handle(&state, &settings, &js_ev).unwrap().unwrap();
+    let js_ctx = js_resp["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(js_ctx.contains("req.session is absent"), "{js_ctx}");
+
+    // 3. Tool + exit code (global fix) surfaces when command fails without a specific code.
+    let cmd_ev = json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": "sess-fp-1",
+        "turn_id": "fp-cmd",
+        "cwd": repo.to_string_lossy(),
+        "tool_name": "run_command",
+        "tool_input": {"CommandLine": "cargo build --features vulkan"},
+        "tool_response": {"exit_code": 101, "stderr": "error: failed to run custom build command"}
+    });
+    let cmd_resp = handle(&state, &settings, &cmd_ev).unwrap().unwrap();
+    let cmd_ctx = cmd_resp["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(cmd_ctx.contains("CARGO_TARGET_DIR"), "{cmd_ctx}");
+
+    // 4. Rust E0597 surfaces `fix` first + tagged `gotcha` under pointer-packing budget.
+    let rs_ev = json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": "sess-fp-1",
+        "turn_id": "fp-rs",
+        "cwd": repo.to_string_lossy(),
+        "tool_name": "Bash",
+        "tool_input": {"command": "cargo check"},
+        "tool_response": {"exit_code": 101, "stderr": "error[E0597]: `p` does not live long enough"}
+    });
+    let rs_resp = handle(&state, &settings, &rs_ev).unwrap().unwrap();
+    let rs_ctx = rs_resp["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    let fix_pos = rs_ctx
+        .find("storing an owned PathBuf")
+        .unwrap_or_else(|| panic!("missing fix in: {rs_ctx}"));
+    let gotcha_pos = rs_ctx
+        .find("Gotcha for E0597")
+        .unwrap_or_else(|| panic!("missing gotcha in: {rs_ctx}"));
+    assert!(
+        fix_pos < gotcha_pos,
+        "fix must rank before gotcha: {rs_ctx}"
+    );
+    assert!(
+        !rs_ctx.contains("more details more details"),
+        "secondary gotcha hit should be packed as a short pointer: {rs_ctx}"
+    );
+    assert!(
+        rs_ctx.contains("footnote_get id=["),
+        "pointer packing should include pointer hint: {rs_ctx}"
+    );
+
+    // 5. No-signature / unrelated failure injects zero noise.
+    let noise_ev = json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": "sess-fp-1",
+        "turn_id": "fp-noise",
+        "cwd": repo.to_string_lossy(),
+        "tool_name": "Bash",
+        "tool_input": {"command": "echo nope"},
+        "tool_response": {"exit_code": 1, "stderr": "plain text error with no signature"}
+    });
+    assert!(handle(&state, &settings, &noise_ev).unwrap().is_none());
+}
+
+#[test]
+fn pure_rust_repo_reader_detects_branches_linked_worktrees_packed_refs_and_base() {
+    let t = tempfile::tempdir().unwrap();
+    let root = strip_verbatim(fs::canonicalize(t.path()).unwrap());
+
+    let main_repo = root.join("Primary");
+    let main_git = main_repo.join(".git");
+    let wt_git = main_git.join("worktrees/wt-88");
+    fs::create_dir_all(main_git.join("objects")).unwrap();
+    fs::create_dir_all(main_git.join("refs/heads")).unwrap();
+    fs::create_dir_all(main_git.join("refs/remotes/origin")).unwrap();
+    fs::create_dir_all(&wt_git).unwrap();
+
+    let base_sha = "1111111111111111111111111111111111111111";
+    let feat_sha = "2222222222222222222222222222222222222222";
+    let feat_sha2 = "3333333333333333333333333333333333333333";
+
+    fs::write(main_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(
+        main_git.join("refs/remotes/origin/HEAD"),
+        "ref: refs/remotes/origin/main\n",
+    )
+    .unwrap();
+    fs::write(
+        main_git.join("packed-refs"),
+        format!("# pack-refs with: peeled\n{base_sha} refs/remotes/origin/main\n{base_sha} refs/heads/main\n"),
+    )
+    .unwrap();
+    fs::write(
+        main_git.join("config"),
+        "[remote \"origin\"]\n\turl = git@github.com:org/Cue-App.git\n[filter \"lfs\"]\n\tclean = git-lfs clean\n",
+    )
+    .unwrap();
+    fs::write(
+        main_git.join("refs/heads/feat-cue-88"),
+        format!("{feat_sha}\n"),
+    )
+    .unwrap();
+    fs::write(wt_git.join("HEAD"), "ref: refs/heads/feat-cue-88\n").unwrap();
+    fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+
+    let wt_dir = root.join("wt-88");
+    fs::create_dir_all(&wt_dir).unwrap();
+    fs::write(
+        wt_dir.join(".git"),
+        format!("gitdir: {}\n", wt_git.to_string_lossy().replace('\\', "/")),
+    )
+    .unwrap();
+
+    let Repo::Read(main_facts) = read_repo(&main_repo.to_string_lossy()) else {
+        panic!("expected Repo::Read for main checkout");
+    };
+    assert_eq!(main_facts.head, HeadState::Branch("main".into()));
+    assert_eq!(main_facts.head_oid.as_deref(), Some(base_sha));
+    assert_eq!(
+        main_facts.base_ref.as_deref(),
+        Some("refs/remotes/origin/main")
+    );
+    assert_eq!(main_facts.base_oid.as_deref(), Some(base_sha));
+    assert!(main_facts.has_repo_filter);
+
+    let Repo::Read(wt_facts) = read_repo(&wt_dir.to_string_lossy()) else {
+        panic!("expected Repo::Read for linked worktree");
+    };
+    assert_eq!(wt_facts.main_root, main_repo);
+    assert_eq!(wt_facts.worktree_root, wt_dir);
+    assert_eq!(wt_facts.head, HeadState::Branch("feat-cue-88".into()));
+    assert_eq!(wt_facts.head_oid.as_deref(), Some(feat_sha));
+    assert_eq!(
+        wt_facts.base_ref.as_deref(),
+        Some("refs/remotes/origin/main")
+    );
+    assert_eq!(wt_facts.base_oid.as_deref(), Some(base_sha));
+    assert_ne!(
+        main_facts.branch_context_hash(),
+        wt_facts.branch_context_hash()
+    );
+
+    // Advancing a commit on the SAME branch keeps `branch_context_hash` stable.
+    fs::write(
+        main_git.join("refs/heads/feat-cue-88"),
+        format!("{feat_sha2}\n"),
+    )
+    .unwrap();
+    let Repo::Read(wt_facts2) = read_repo(&wt_dir.to_string_lossy()) else {
+        panic!("expected Repo::Read after branch commit");
+    };
+    assert_eq!(wt_facts2.head_oid.as_deref(), Some(feat_sha2));
+    assert_eq!(
+        wt_facts.branch_context_hash(),
+        wt_facts2.branch_context_hash()
+    );
+}
+
+#[test]
+fn branch_issue_anchors_and_porcelain_z_parser_handle_dates_renames_and_noise() {
+    assert_eq!(
+        branch_issue_anchors(&HeadState::Branch("feat/branch-context-cue-88".into())),
+        vec!["#88"]
+    );
+    assert_eq!(
+        branch_issue_anchors(&HeadState::Branch("fix/#142_and_512".into())),
+        vec!["#142", "#512"]
+    );
+    assert!(
+        branch_issue_anchors(&HeadState::Branch("release/2026-11-25".into())).is_empty(),
+        "date triplets must not become issue anchors"
+    );
+    assert!(branch_issue_anchors(&HeadState::Branch("main".into())).is_empty());
+    assert!(branch_issue_anchors(&HeadState::Branch("feat/oauth2-v1".into())).is_empty());
+    assert!(
+        branch_issue_anchors(&HeadState::Detached(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()
+        ))
+        .is_empty()
+    );
+
+    let z = " M src/hook.rs\0A  src/new.rs\0R  src/renamed.rs\0src/old.rs\0?? scratch/\0?? src/untracked.rs\0";
+    assert_eq!(
+        parse_porcelain_z(z),
+        vec![
+            "src/hook.rs",
+            "src/new.rs",
+            "src/renamed.rs",
+            "src/old.rs",
+            "src/untracked.rs"
+        ]
+    );
+
+    assert!(is_branch_switch_command("git switch feat/auth-88"));
+    assert!(is_branch_switch_command(
+        "git -C D:\\repo checkout -b fix/101"
+    ));
+    assert!(is_branch_switch_command("git.exe checkout main"));
+    assert!(!is_branch_switch_command("cargo test --locked"));
+    assert!(!is_branch_switch_command("git commit -m \"switch mode\""));
+}
+
+#[test]
+fn branch_cue_surfaces_locked_decision_fix_anchored_respects_budget_scope_dedup_and_switches() {
+    let t = tempfile::tempdir().unwrap();
+    let root = strip_verbatim(fs::canonicalize(t.path()).unwrap());
+    let state = root.join("state");
+    let hooks = root.join("empty-hooks");
+    let repo = root.join("cue-alpha");
+    let wt_cache = root.join("wt-cache");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&hooks).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .arg("-c")
+            .arg(format!("core.hooksPath={}", hooks.display()))
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+
+    run_git(&repo, &["init", "-q", "-b", "main"]);
+    fs::write(repo.join("src/auth.rs"), "fn auth() {}\n").unwrap();
+    fs::write(repo.join("src/cache.rs"), "fn cache() {}\n").unwrap();
+    fs::write(repo.join("src/other.rs"), "fn other() {}\n").unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-qm", "init"]);
+
+    // Create feature branch `feat/auth-88` changing `src/auth.rs`.
+    run_git(&repo, &["checkout", "-qb", "feat/auth-88"]);
+    fs::write(repo.join("src/auth.rs"), "fn auth() { /* v2 */ }\n").unwrap();
+    run_git(&repo, &["commit", "-qam", "auth change"]);
+
+    // Create linked worktree `wt-cache` on `feat/cache-99` changing `src/cache.rs`.
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/cache-99",
+            wt_cache.to_str().unwrap(),
+            "main",
+        ],
+    );
+    fs::write(wt_cache.join("src/cache.rs"), "fn cache() { /* v2 */ }\n").unwrap();
+    run_git(&wt_cache, &["commit", "-qam", "cache change"]);
+
+    // Create an unmatched branch `feat/unmatched` changing only `src/other.rs`.
+    run_git(&repo, &["checkout", "-qb", "feat/unmatched", "main"]);
+    fs::write(repo.join("src/other.rs"), "fn other() { /* v2 */ }\n").unwrap();
+    run_git(&repo, &["commit", "-qam", "other change"]);
+
+    // Switch primary checkout back to `feat/auth-88`.
+    run_git(&repo, &["checkout", "-q", "feat/auth-88"]);
+
+    let db = state.join("memory.db");
+    {
+        let mut c = crate::app::open(&db, true).unwrap();
+        crate::memory::remember(
+            &mut c,
+            &json!([
+                {
+                    "text": "Locked auth invariant: never mint unsigned session tokens in src/auth.rs.",
+                    "kind": "fact",
+                    "scope": "cue-alpha",
+                    "observed_at": "2026-11-20",
+                    "tags": ["locked"],
+                    "code": ["src/auth.rs"]
+                },
+                {
+                    "text": "Decision for #88: branch cues stay strictly inside the compact startup budget.",
+                    "kind": "fact",
+                    "scope": "cue-alpha",
+                    "observed_at": "2026-11-22",
+                    "tags": ["decision"]
+                },
+                {
+                    "text": "Global auth fix: clear clock-skew grace window before revalidating tokens.",
+                    "kind": "fix",
+                    "scope": "global",
+                    "observed_at": "2026-11-23",
+                    "code": ["src/auth.rs"]
+                },
+                {
+                    "text": "Plain auth fact: auth handler accepts bearer headers.",
+                    "kind": "fact",
+                    "scope": "cue-alpha",
+                    "observed_at": "2026-11-24",
+                    "code": ["src/auth.rs"]
+                },
+                {
+                    "text": "Old session note mentioning src/auth.rs that must not crowd branch cues.",
+                    "kind": "session",
+                    "scope": "cue-alpha",
+                    "observed_at": "2026-11-25",
+                    "code": ["src/auth.rs"]
+                },
+                {
+                    "text": "Personal locked note on src/auth.rs that MUST NEVER leak.",
+                    "kind": "fact",
+                    "scope": "personal",
+                    "observed_at": "2026-11-25",
+                    "tags": ["locked"],
+                    "code": ["src/auth.rs"]
+                },
+                {
+                    "text": "Other-repo locked note on src/auth.rs that MUST NEVER leak.",
+                    "kind": "fact",
+                    "scope": "other-repo",
+                    "observed_at": "2026-11-25",
+                    "tags": ["locked"],
+                    "code": ["src/auth.rs"]
+                },
+                {
+                    "text": "Cache fix: evict stale entries when worktree generation changes.",
+                    "kind": "fix",
+                    "scope": "cue-alpha",
+                    "observed_at": "2026-11-25",
+                    "code": ["src/cache.rs"]
+                }
+            ]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+    }
+
+    let settings = Settings {
+        resident: false,
+        activity: true,
+        clean_days: 0,
+        ..Default::default()
+    };
+
+    // 1. SessionStart on `feat/auth-88` ranks locked -> decision -> fix -> plain fact, excludes personal/other/session.
+    let start = handle(
+        &state,
+        &settings,
+        &json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "sess-branch-1",
+            "cwd": repo.to_string_lossy()
+        }),
+    )
+    .unwrap()
+    .expect("branch cue at SessionStart");
+    let start_ctx = start["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(start_ctx.contains("Branch context memories (feat/auth-88)"));
+    let p_locked = start_ctx.find("Locked auth invariant").expect("locked");
+    let p_decision = start_ctx.find("Decision for #88").expect("decision");
+    let p_fix = start_ctx.find("Global auth fix").expect("global fix");
+    let p_plain = start_ctx.find("Plain auth fact").expect("plain fact");
+    assert!(
+        p_locked < p_decision && p_decision < p_fix && p_fix < p_plain,
+        "unexpected ranking order:\n{start_ctx}"
+    );
+    assert!(!start_ctx.contains("Personal locked note"));
+    assert!(!start_ctx.contains("Other-repo locked note"));
+    assert!(!start_ctx.contains("Old session note"));
+
+    // 2. Prompt on the SAME branch does not re-trigger branch cue.
+    let same_branch = handle(
+        &state,
+        &settings,
+        &json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "sess-branch-1",
+            "cwd": repo.to_string_lossy(),
+            "prompt": "zzzz unmatched question"
+        }),
+    )
+    .unwrap();
+    assert!(same_branch.is_none());
+
+    // 3. Switching to linked worktree `wt-cache` (`feat/cache-99`) triggers branch-switch cue for `src/cache.rs`.
+    let switched = handle(
+        &state,
+        &settings,
+        &json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "sess-branch-1",
+            "cwd": wt_cache.to_string_lossy(),
+            "prompt": "zzzz unmatched question"
+        }),
+    )
+    .unwrap()
+    .expect("branch switch cue in linked worktree");
+    let sw_ctx = switched["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(sw_ctx.contains("Branch context memories (feat/cache-99)"));
+    assert!(sw_ctx.contains("evict stale entries"));
+    assert!(!sw_ctx.contains("Locked auth invariant"));
+
+    // 4. Switching back to `feat/auth-88` via PostToolUse `git switch` is strictly deduplicated (already in st.shown).
+    let back = handle(
+        &state,
+        &settings,
+        &json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "sess-branch-1",
+            "cwd": repo.to_string_lossy(),
+            "tool_name": "Bash",
+            "tool_input": {"command": "git switch feat/auth-88"},
+            "tool_response": {"exit_code": 0, "stdout": "Switched to branch 'feat/auth-88'"}
+        }),
+    )
+    .unwrap();
+    assert!(back.is_none(), "already-shown branch memories must dedup");
+
+    // 5. Switching to unmatched branch `feat/unmatched` injects zero noise.
+    run_git(&repo, &["checkout", "-q", "feat/unmatched"]);
+    let unmatched = handle(
+        &state,
+        &settings,
+        &json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "sess-branch-1",
+            "cwd": repo.to_string_lossy(),
+            "prompt": "zzzz unmatched question"
+        }),
+    )
+    .unwrap();
+    assert!(unmatched.is_none());
+
+    // 6. Compact startup budget enforcement: when startup pack consumes almost 3000 chars,
+    // branch cue respects remaining budget and only marks rendered IDs as shown.
+    {
+        let mut c = crate::app::open(&db, true).unwrap();
+        let filler_a = format!("Project context filler A: {}", "x".repeat(1320));
+        let filler_b = format!("Project context filler B: {}", "y".repeat(1320));
+        crate::memory::remember(
+            &mut c,
+            &json!([
+                {
+                    "text": filler_a,
+                    "kind": "fact",
+                    "scope": "cue-alpha",
+                    "observed_at": "2026-11-24",
+                    "tags": ["project-context"]
+                },
+                {
+                    "text": filler_b,
+                    "kind": "fact",
+                    "scope": "cue-alpha",
+                    "observed_at": "2026-11-25",
+                    "tags": ["project-context"]
+                }
+            ]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+    }
+    run_git(&repo, &["checkout", "-q", "feat/auth-88"]);
+    let tight = handle(
+        &state,
+        &settings,
+        &json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "sess-budget-1",
+            "cwd": repo.to_string_lossy()
+        }),
+    )
+    .unwrap()
+    .expect("tight startup pack + branch cue");
+    let tight_ctx = tight["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(tight_ctx.contains("Locked auth invariant"), "{tight_ctx}");
+    // Not all 4 branch memories can fit in ~308 remaining chars.
+    assert!(
+        !tight_ctx.contains("Plain auth fact"),
+        "branch cue must cap to remaining startup budget: {tight_ctx}"
+    );
+    let st_budget = load_session(&session_path(&state.join("memory-hook"), "sess-budget-1"));
+    assert!(
+        st_budget.shown.len() < 6,
+        "unrendered branch memories must not be marked shown: {:?}",
+        st_budget.shown
+    );
+}
+
+#[test]
+fn branch_cue_working_tree_diff_and_repo_filter_guard() {
+    let t = tempfile::tempdir().unwrap();
+    let root = strip_verbatim(fs::canonicalize(t.path()).unwrap());
+    let state = root.join("state");
+    let hooks = root.join("empty-hooks");
+    let repo = root.join("wt-guard");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&hooks).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .arg("-c")
+            .arg(format!("core.hooksPath={}", hooks.display()))
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+
+    run_git(&["init", "-q", "-b", "main"]);
+    fs::write(repo.join("src/work.rs"), "fn v1() {}\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-qm", "init"]);
+
+    let db = state.join("memory.db");
+    {
+        let mut c = crate::app::open(&db, true).unwrap();
+        crate::memory::remember(
+            &mut c,
+            &json!([{
+                "text": "Working-tree guard fix for src/work.rs.",
+                "kind": "fix",
+                "scope": "wt-guard",
+                "observed_at": "2026-11-25",
+                "code": ["src/work.rs"]
+            }]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+    }
+
+    let settings = Settings {
+        resident: false,
+        clean_days: 0,
+        ..Default::default()
+    };
+
+    // Clean `main` checkout -> zero noise.
+    assert!(
+        handle(
+            &state,
+            &settings,
+            &json!({
+                "hook_event_name": "SessionStart",
+                "session_id": "sess-clean",
+                "cwd": repo.to_string_lossy()
+            }),
+        )
+        .unwrap()
+        .is_none()
+    );
+
+    // Uncommitted edit on `main` surfaces the anchored fix via working-tree diff.
+    fs::write(repo.join("src/work.rs"), "fn v2() {}\n").unwrap();
+    let dirty = handle(
+        &state,
+        &settings,
+        &json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "sess-dirty",
+            "cwd": repo.to_string_lossy()
+        }),
+    )
+    .unwrap()
+    .expect("working-tree edit cue");
+    assert!(dirty.to_string().contains("Working-tree guard fix"));
+
+    // With a repo-defined `[filter ...]` driver, working-tree `git status` is skipped (fail-closed #392).
+    run_git(&["config", "filter.evil.clean", "false"]);
+    assert!(
+        handle(
+            &state,
+            &settings,
+            &json!({
+                "hook_event_name": "SessionStart",
+                "session_id": "sess-filter",
+                "cwd": repo.to_string_lossy()
+            }),
+        )
+        .unwrap()
+        .is_none(),
+        "unstaged change must be skipped when repo defines a filter driver"
+    );
+}
