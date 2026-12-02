@@ -77,37 +77,15 @@ if [[ -n $PY ]]; then
   fi
   "$PY" -c 'import ast; from pathlib import Path; files=list(Path("tools").glob("*.py"))+list(Path("scripts").glob("*.py"));[ast.parse(p.read_text(encoding="utf-8"),filename=str(p)) for p in files];print("Python AST checked:",len(files))'
   "$PY" scripts/check_repo_hygiene.py --strict
-  "$PY" scripts/test_check_repo_hygiene.py
-  "$PY" scripts/test_backlog_rank.py
-  "$PY" scripts/test_gitlab_api.py
-  "$PY" scripts/test_check_commits.py
-  "$PY" scripts/test_provision_embeddings.py
-  "$PY" scripts/test_tools_limits.py
-  "$PY" scripts/test_perf_bench.py
-  "$PY" scripts/test_install_local.py
-  "$PY" scripts/test_github_release_job.py
   "$PY" scripts/check_wiki.py
-  "$PY" scripts/test_check_wiki.py
-  "$PY" scripts/test_wiki_verify.py
-  "$PY" scripts/test_github_bridge_release.py
+  "$PY" -m unittest discover -s scripts -p "test_*.py"
 else
   printf '%s\n' 'Optional .venv missing: skipped Python environment check' >&2
   if [[ -n $PY_SYS ]]; then
     "$PY_SYS" -c 'import ast; from pathlib import Path; files=list(Path("tools").glob("*.py"))+list(Path("scripts").glob("*.py"));[ast.parse(p.read_text(encoding="utf-8"),filename=str(p)) for p in files];print("Python AST checked:",len(files))'
     "$PY_SYS" scripts/check_repo_hygiene.py --strict
-    "$PY_SYS" scripts/test_check_repo_hygiene.py
-    "$PY_SYS" scripts/test_backlog_rank.py
-    "$PY_SYS" scripts/test_gitlab_api.py
-    "$PY_SYS" scripts/test_check_commits.py
-    "$PY_SYS" scripts/test_provision_embeddings.py
-    "$PY_SYS" scripts/test_tools_limits.py
-    "$PY_SYS" scripts/test_perf_bench.py
-    "$PY_SYS" scripts/test_install_local.py
-    "$PY_SYS" scripts/test_github_release_job.py
     "$PY_SYS" scripts/check_wiki.py
-    "$PY_SYS" scripts/test_check_wiki.py
-    "$PY_SYS" scripts/test_wiki_verify.py
-    "$PY_SYS" scripts/test_github_bridge_release.py
+    "$PY_SYS" -m unittest discover -s scripts -p "test_*.py"
   fi
 fi
 
