@@ -60,12 +60,37 @@ pub fn token_path() -> Result<PathBuf> {
     Ok(state_dir()?.join("daemon.token"))
 }
 
-fn ensure_parent(path: &Path) -> Result<()> {
+pub(crate) fn ensure_parent(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         ensure_private_dir(parent)?;
     }
+    Ok(())
+}
+
+pub(crate) fn append_record<T: serde::Serialize>(path: &Path, record: &T) -> Result<()> {
+    crate::no_links(path)?;
+    ensure_parent(path)?;
+    use std::fs::OpenOptions;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(path)?;
+    file.lock()?;
+    append_record_locked(&mut file, record)?;
+    Ok(())
+}
+
+pub(crate) fn append_record_locked<T: serde::Serialize>(
+    file: &mut std::fs::File,
+    record: &T,
+) -> Result<()> {
+    use std::io::Write;
+    let mut line = serde_json::to_vec(record)?;
+    line.push(b'\n');
+    file.write_all(&line)?;
     Ok(())
 }
 

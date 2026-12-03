@@ -8,7 +8,28 @@ use crate::config::product_settings;
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::Path;
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    fs::{File, OpenOptions},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    path::Path,
+};
+
+#[derive(Deserialize)]
+struct DecisionLookup<'a> {
+    #[serde(borrow)]
+    kind: Cow<'a, str>,
+    #[serde(borrow)]
+    decision_id: Cow<'a, str>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RoutingRecord {
+    Decision(DecisionRecord),
+    Outcome(OutcomeRecord),
+}
 
 /// Client-name fragments (lowercase) and the provider each one means.
 const HOST_NAMES: &[(&str, &str)] = &[
@@ -277,14 +298,7 @@ pub fn new_decision_id() -> Result<String> {
 }
 
 pub fn append_decision(path: &Path, record: &DecisionRecord) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        crate::state::ensure_private_dir(parent)?;
-    }
-    let line = serde_json::to_string(record)?;
-    crate::state::append_line(path, &line)?;
-    Ok(())
+    crate::state::append_record(path, record)
 }
 
 /// Trust-ordered signal explaining how an outcome's `resolved` status was determined (#267).
@@ -439,24 +453,48 @@ pub struct OutcomeRecord {
 
 /// Return `true` if `path` contains a `"decision"` record with `decision_id`.
 pub fn decision_exists(path: &Path, decision_id: &str) -> Result<bool> {
+    crate::no_links(path)?;
     if !path.exists() {
         return Ok(false);
     }
-    let raw = std::fs::read_to_string(path)?;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+    let mut file = File::open(path)?;
+    file.lock_shared()?;
+    decision_exists_locked(&mut file, decision_id)
+}
+
+fn decision_exists_locked(file: &mut File, decision_id: &str) -> Result<bool> {
+    let mut pos = file.metadata()?.len();
+    let mut reversed_line = Vec::new();
+    let mut window = [0_u8; 8192];
+    while pos > 0 {
+        let start = pos.saturating_sub(window.len() as u64);
+        let len = (pos - start) as usize;
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut window[..len])?;
+        for &byte in window[..len].iter().rev() {
+            if byte == b'\n' {
+                reversed_line.reverse();
+                if matches_lookup(&reversed_line, decision_id) {
+                    return Ok(true);
+                }
+                reversed_line.clear();
+            } else {
+                reversed_line.push(byte);
+            }
         }
-        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        if v["kind"].as_str() == Some("decision") && v["decision_id"].as_str() == Some(decision_id)
-        {
-            return Ok(true);
-        }
+        pos = start;
     }
-    Ok(false)
+    reversed_line.reverse();
+    Ok(matches_lookup(&reversed_line, decision_id))
+}
+
+fn matches_lookup(line: &[u8], decision_id: &str) -> bool {
+    let Ok(line) = std::str::from_utf8(line) else {
+        return false;
+    };
+    serde_json::from_str::<DecisionLookup<'_>>(line)
+        .ok()
+        .is_some_and(|v| v.kind == "decision" && v.decision_id == decision_id)
 }
 
 /// Append an [`OutcomeRecord`] to `path`, failing closed if `decision_id` is not present.
@@ -474,59 +512,58 @@ pub fn append_outcome(path: &Path, record: &OutcomeRecord) -> Result<()> {
         "outcome record cost_source must be 'billed'"
     );
     record.billed.validate()?;
-    if !decision_exists(path, &record.decision_id)? {
+    crate::no_links(path)?;
+    let mut file = match OpenOptions::new().read(true).append(true).open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            bail!(
+                "unknown decision_id `{}`; no matching decision in routing log",
+                record.decision_id
+            )
+        }
+        Err(err) => return Err(err.into()),
+    };
+    file.lock()?;
+    if !decision_exists_locked(&mut file, &record.decision_id)? {
         bail!(
             "unknown decision_id `{}`; no matching decision in routing log",
             record.decision_id
         );
     }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        crate::state::ensure_private_dir(parent)?;
-    }
-    let line = serde_json::to_string(record)?;
-    crate::state::append_line(path, &line)?;
-    Ok(())
+    crate::state::append_record_locked(&mut file, record)
 }
 
 /// Read `routing.jsonl` and join each [`DecisionRecord`] with its linked [`OutcomeRecord`]s.
 pub fn read_linked_outcomes(path: &Path) -> Result<Vec<(DecisionRecord, Vec<OutcomeRecord>)>> {
+    crate::no_links(path)?;
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let raw = std::fs::read_to_string(path)?;
+    let file = File::open(path)?;
+    file.lock_shared()?;
+    let reader = BufReader::new(file);
     let mut decisions: Vec<DecisionRecord> = Vec::new();
-    let mut outcomes: Vec<OutcomeRecord> = Vec::new();
-    for line in raw.lines() {
+    let mut outcomes: HashMap<String, Vec<OutcomeRecord>> = HashMap::new();
+    for line in reader.lines() {
+        let line = line?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+        let Ok(record) = serde_json::from_str::<RoutingRecord>(trimmed) else {
             continue;
         };
-        match v["kind"].as_str() {
-            Some("decision") => {
-                if let Ok(d) = serde_json::from_value::<DecisionRecord>(v) {
-                    decisions.push(d);
-                }
-            }
-            Some("outcome") => {
-                if let Ok(o) = serde_json::from_value::<OutcomeRecord>(v) {
-                    outcomes.push(o);
-                }
+        match record {
+            RoutingRecord::Decision(d) if d.kind == "decision" => decisions.push(d),
+            RoutingRecord::Outcome(o) if o.kind == "outcome" => {
+                outcomes.entry(o.decision_id.clone()).or_default().push(o);
             }
             _ => {}
         }
     }
     let mut joined = Vec::with_capacity(decisions.len());
     for d in decisions {
-        let matched: Vec<OutcomeRecord> = outcomes
-            .iter()
-            .filter(|o| o.decision_id == d.decision_id)
-            .cloned()
-            .collect();
+        let matched = outcomes.get(&d.decision_id).cloned().unwrap_or_default();
         joined.push((d, matched));
     }
     Ok(joined)
@@ -980,6 +1017,10 @@ mod tests {
             low_confidence: false,
             ..unknown
         };
+        let missing = path.with_file_name("missing.jsonl");
+        assert!(append_outcome(&missing, &retry_outcome).is_err());
+        assert!(!missing.exists());
+
         append_outcome(&path, &retry_outcome).unwrap();
         append_outcome(&path, &resolved_outcome).unwrap();
 
@@ -989,6 +1030,35 @@ mod tests {
         assert_eq!(linked[0].1.len(), 2);
         assert_eq!(linked[0].1[0], retry_outcome);
         assert_eq!(linked[0].1[1], resolved_outcome);
+        append_decision(&path, &rec).unwrap();
+        let linked = read_linked_outcomes(&path).unwrap();
+        assert_eq!(linked.len(), 2);
+        assert!(linked.iter().all(|(_, outcomes)| outcomes.len() == 2));
+    }
+
+    #[test]
+    fn routing_decision_exists_scans_large_tail_across_utf8_window_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("routing.jsonl");
+        let target = r#"{"kind":"decision","decision_id":"tail"}"#;
+        let mut prefix = r#"{"kind":"other","pad":""#.to_string();
+        prefix.push_str(&"a".repeat(128));
+        let utf8_start = prefix.len();
+        prefix.push('é');
+        prefix.push_str(r#""}"#);
+        prefix.push('\n');
+        prefix.push_str(&"x\n".repeat(32_000));
+        let remaining_mod = (prefix.len() - (utf8_start + 1) + target.len() + 2) % 8192;
+        prefix.push_str(&"p".repeat((8192 - remaining_mod) % 8192));
+        prefix.push('\n');
+        prefix.push_str(target);
+        prefix.push('\n');
+        assert!(prefix.len() > 64 * 1024);
+        assert_eq!((prefix.len() - (utf8_start + 1)) % 8192, 0);
+        std::fs::write(&path, prefix).unwrap();
+
+        assert!(decision_exists(&path, "tail").unwrap());
+        assert!(!decision_exists(&path, "missing").unwrap());
     }
 
     #[test]
