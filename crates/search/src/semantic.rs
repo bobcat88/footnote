@@ -632,6 +632,7 @@ const MAX_CONN_CHECKS: usize = 8;
 const MAX_MATRICES: usize = 8;
 /// Remembered clean `(database, model)` pairs: a few bytes each, bounded so the map cannot grow with every database ever opened.
 const MAX_CLEAN_ENTRIES: usize = 64;
+const MAX_VERIFIED: usize = 64;
 static CACHE_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// A monotonic use stamp for least-recently-used eviction.
 fn next_tick() -> u64 {
@@ -822,6 +823,7 @@ struct VerifiedEntry {
     state: ((i64, i64), CorpusState),
     conn_checks: Vec<ConnStateKey>,
     verified: Arc<Verified>,
+    used: u64,
 }
 static VERIFIED: OnceLock<Mutex<HashMap<MatrixKey, VerifiedEntry>>> = OnceLock::new();
 
@@ -908,9 +910,10 @@ fn verified(c: &Connection, identity: &str, m: &Matrix) -> Result<Arc<Verified>>
         if let Some(entry) = cache
             .lock()
             .map_err(|_| anyhow::anyhow!("vector cache poisoned"))?
-            .get(&key)
+            .get_mut(&key)
             && entry.conn_checks.contains(&check)
         {
+            entry.used = next_tick();
             return Ok(entry.verified.clone());
         }
         Some(check)
@@ -930,6 +933,7 @@ fn verified(c: &Connection, identity: &str, m: &Matrix) -> Result<Arc<Verified>>
             .get_mut(&key)
         && entry.state == state
     {
+        entry.used = next_tick();
         record_conn_check(&mut entry.conn_checks, check);
         return Ok(entry.verified.clone());
     }
@@ -941,17 +945,21 @@ fn verified(c: &Connection, identity: &str, m: &Matrix) -> Result<Arc<Verified>>
     })?);
     if !key.0.is_empty() {
         let check = conn_state_key(c)?;
-        cache
+        let mut map = cache
             .lock()
-            .map_err(|_| anyhow::anyhow!("vector cache poisoned"))?
-            .insert(
-                key,
-                VerifiedEntry {
-                    state,
-                    conn_checks: vec![check],
-                    verified: v.clone(),
-                },
-            );
+            .map_err(|_| anyhow::anyhow!("vector cache poisoned"))?;
+        if !map.contains_key(&key) {
+            evict_lru(&mut map, MAX_VERIFIED, |e| e.used);
+        }
+        map.insert(
+            key,
+            VerifiedEntry {
+                state,
+                conn_checks: vec![check],
+                verified: v.clone(),
+                used: next_tick(),
+            },
+        );
     }
     Ok(v)
 }
@@ -961,8 +969,24 @@ fn verified(c: &Connection, identity: &str, m: &Matrix) -> Result<Arc<Verified>>
 const QUERY_VECTORS_KEPT: usize = 16;
 type QueryVectors = Vec<((String, String), Arc<Vec<f64>>)>;
 static QUERY_VECTORS: OnceLock<Mutex<QueryVectors>> = OnceLock::new();
-type QueryVectorGates = Mutex<HashMap<(String, String), Arc<Mutex<()>>>>;
+type QueryVectorGates = Mutex<HashMap<(String, String), std::sync::Weak<Mutex<()>>>>;
 static QUERY_VECTOR_GATES: OnceLock<QueryVectorGates> = OnceLock::new();
+struct QueryGateCleanup<'a> {
+    gates: &'a QueryVectorGates,
+    key: (String, String),
+    gate: Option<Arc<Mutex<()>>>,
+}
+impl Drop for QueryGateCleanup<'_> {
+    fn drop(&mut self) {
+        drop(self.gate.take());
+        if let Ok(mut guard) = self.gates.lock() {
+            if guard.get(&self.key).is_some_and(|w| w.strong_count() == 0) {
+                guard.remove(&self.key);
+            }
+            guard.retain(|_, w| w.strong_count() > 0);
+        }
+    }
+}
 fn query_vector_with(
     identity: &str,
     q: &str,
@@ -988,13 +1012,31 @@ fn query_vector_with(
         return Ok(v);
     }
     let gates = QUERY_VECTOR_GATES.get_or_init(Default::default);
-    let gate = gates
+    let key = (identity.to_string(), q.to_string());
+    let gate = {
+        let mut guard = gates
+            .lock()
+            .map_err(|_| anyhow::anyhow!("query vector gates poisoned"))?;
+        guard.retain(|_, w| w.strong_count() > 0);
+        if let Some(existing) = guard.get(&key).and_then(std::sync::Weak::upgrade) {
+            existing
+        } else {
+            let created = Arc::new(Mutex::new(()));
+            guard.insert(key.clone(), Arc::downgrade(&created));
+            created
+        }
+    };
+    let cleanup = QueryGateCleanup {
+        gates,
+        key,
+        gate: Some(gate),
+    };
+    let _encoding = cleanup
+        .gate
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing query vector gate"))?
         .lock()
-        .map_err(|_| anyhow::anyhow!("query vector gates poisoned"))?
-        .entry((identity.to_string(), q.to_string()))
-        .or_default()
-        .clone();
-    let _encoding = gate.lock().unwrap_or_else(|e| e.into_inner());
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(v) = lookup()? {
         return Ok(v);
     }
@@ -7106,5 +7148,105 @@ mod encoder_pool_tests {
         assert_eq!(get_or_load(&pool, &gates, m, "s1", || Ok(1)).unwrap(), 1);
         assert_eq!(get_or_load(&pool, &gates, m, "s1", || Ok(9)).unwrap(), 1);
         assert_eq!(get_or_load(&pool, &gates, m, "s2", || Ok(2)).unwrap(), 2);
+    }
+
+    #[test]
+    fn verified_cache_stays_bounded_by_lru() {
+        let _cache_guard = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        unload();
+        let dir = tempfile::tempdir().unwrap();
+        let identity = "test-verified-lru";
+        let mut conns = Vec::new();
+        let mut keys = Vec::new();
+        for i in 0..MAX_VERIFIED {
+            let db_path = dir.path().join(format!("db_{i}.sqlite"));
+            let c = crate::store::open(&db_path, true).unwrap();
+            let m = matrix(&c, identity).unwrap();
+            verified(&c, identity, &m).unwrap();
+            keys.push((c.path().unwrap_or("").to_string(), identity.to_string()));
+            conns.push((c, m));
+        }
+        assert!(
+            VERIFIED
+                .get()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .contains_key(&keys[0]),
+            "oldest key must still be present before re-touching"
+        );
+        // Re-touch the first DB on hit so it becomes most-recently-used.
+        verified(&conns[0].0, identity, &conns[0].1).unwrap();
+        // Trigger one more insertion to evict the least-recently-used entry (keys[1]).
+        let extra_path = dir.path().join("db_extra.sqlite");
+        let extra_c = crate::store::open(&extra_path, true).unwrap();
+        let extra_m = matrix(&extra_c, identity).unwrap();
+        verified(&extra_c, identity, &extra_m).unwrap();
+
+        let guard = VERIFIED.get().unwrap().lock().unwrap();
+        assert!(
+            guard.len() <= MAX_VERIFIED,
+            "VERIFIED len {} exceeded {MAX_VERIFIED}",
+            guard.len()
+        );
+        assert!(guard.contains_key(&keys[0]), "re-touched key should remain");
+        assert!(!guard.contains_key(&keys[1]), "LRU key should be evicted");
+    }
+
+    #[test]
+    fn query_vector_gates_drop_to_zero_after_completion() {
+        let prefix = "test-query-gate-cleanup";
+        for i in 0..105 {
+            let q = format!("{prefix}-q-{i}");
+            let v = query_vector_with(prefix, &q, || Ok(vec![i as f64])).unwrap();
+            assert_eq!(v.as_slice(), &[i as f64]);
+        }
+        let err = query_vector_with(prefix, "err-q", || anyhow::bail!("encode failed"));
+        assert!(err.is_err());
+
+        let gates_len = QUERY_VECTOR_GATES.get().map_or(0, |g| {
+            g.lock()
+                .unwrap()
+                .keys()
+                .filter(|(id, _)| id == prefix)
+                .count()
+        });
+        assert_eq!(
+            gates_len, 0,
+            "QUERY_VECTOR_GATES should drop test keys after completion"
+        );
+
+        // Concurrent callers on the same (identity, q) serialize and call encode only once.
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let barrier = std::sync::Barrier::new(4);
+        let q_conc = format!("{prefix}-concurrent");
+        let results: Vec<_> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        query_vector_with(prefix, &q_conc, || {
+                            std::thread::sleep(Duration::from_millis(30));
+                            let n = calls.fetch_add(1, Ordering::SeqCst);
+                            Ok(vec![42.0 + n as f64])
+                        })
+                        .unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        for r in results {
+            assert_eq!(r.as_slice(), &[42.0]);
+        }
+        let gates_len_after = QUERY_VECTOR_GATES.get().map_or(0, |g| {
+            g.lock()
+                .unwrap()
+                .keys()
+                .filter(|(id, _)| id == prefix)
+                .count()
+        });
+        assert_eq!(gates_len_after, 0);
     }
 }
