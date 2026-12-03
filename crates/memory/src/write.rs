@@ -125,9 +125,22 @@ fn shares_inflection_stem(a: &str, b: &str) -> bool {
 
 /// Whether `candidate` and `existing` are normalized or 1-inflection/stopword near-duplicates (#223),
 /// while strictly preserving distinct numbers, code anchors, polarity words, and ordinals.
-fn is_near_duplicate(candidate: &str, existing: &str) -> bool {
-    let tok_a = norm_tokens(candidate);
-    let tok_b = norm_tokens(existing);
+#[derive(Clone)]
+struct DedupCandidate {
+    source_id: i64,
+    chunk_id: i64,
+    text: String,
+    tokens: Vec<String>,
+    anchors: Option<Vec<String>>,
+}
+
+fn is_near_duplicate(
+    candidate: &str,
+    tok_a: &[String],
+    candidate_anchors: &mut Option<Vec<String>>,
+    existing: &mut DedupCandidate,
+) -> bool {
+    let tok_b = &existing.tokens;
     if tok_a.is_empty() || tok_b.is_empty() {
         return false;
     }
@@ -147,9 +160,6 @@ fn is_near_duplicate(candidate: &str, existing: &str) -> bool {
     if nums_a != nums_b {
         return false;
     }
-    if extract_text_anchors(candidate) != extract_text_anchors(existing) {
-        return false;
-    }
     let content_a: Vec<&str> = tok_a
         .iter()
         .map(String::as_str)
@@ -161,6 +171,13 @@ fn is_near_duplicate(candidate: &str, existing: &str) -> bool {
         .filter(|w| !is_stopword_for_dedup(w))
         .collect();
     if content_a.len() < 3 || content_b.len() < 3 {
+        return false;
+    }
+    let anchors = candidate_anchors.get_or_insert_with(|| extract_text_anchors(candidate));
+    let existing_anchors = existing
+        .anchors
+        .get_or_insert_with(|| extract_text_anchors(&existing.text));
+    if *anchors != *existing_anchors {
         return false;
     }
     if content_a == content_b {
@@ -191,42 +208,64 @@ fn near_duplicate_existing(
     scope: &str,
     kind: &str,
     text: &str,
-    exclude_chunk_id: Option<i64>,
+    cache: &mut HashMap<(String, String), Vec<DedupCandidate>>,
 ) -> Result<Option<i64>> {
     if scope == "personal" {
         return Ok(None);
     }
-    let sql = format!(
-        "SELECT c.id, c.text FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id
-         WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND {MEMORY_SCOPE}=?1 AND m.kind=?2
-         ORDER BY c.id DESC"
-    );
-    let mut stmt = tx.prepare(&sql)?;
-    let mut rows = stmt.query(params![scope, kind])?;
-    while let Some(r) = rows.next()? {
-        let id: i64 = r.get(0)?;
-        if exclude_chunk_id == Some(id) {
-            continue;
-        }
-        let existing: String = r.get(1)?;
-        if is_near_duplicate(text, &existing) {
-            return Ok(Some(id));
+    let key = (scope.to_owned(), kind.to_owned());
+    if !cache.contains_key(&key) {
+        let sql = format!(
+            "SELECT s.id, c.id, c.text FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id
+             WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND {MEMORY_SCOPE}=?1 AND m.kind=?2
+             ORDER BY c.id DESC"
+        );
+        let mut stmt = tx.prepare_cached(&sql)?;
+        let candidates = stmt
+            .query_map(params![scope, kind], |r| {
+                let text: String = r.get(2)?;
+                Ok(DedupCandidate {
+                    source_id: r.get(0)?,
+                    chunk_id: r.get(1)?,
+                    tokens: norm_tokens(&text),
+                    text,
+                    anchors: None,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        cache.insert(key.clone(), candidates);
+    }
+    let tokens = norm_tokens(text);
+    let mut anchors = None;
+    for existing in cache.get_mut(&key).into_iter().flatten() {
+        if is_near_duplicate(text, &tokens, &mut anchors, existing) {
+            return Ok(Some(existing.chunk_id));
         }
     }
     Ok(None)
 }
 
-/// Retire older same-scope handoffs a new one supersedes, and handoffs and session notes past `ttl` at `now` in `tx` (#222, #312).
-fn retire_stale_sessions_in_tx(
+fn remove_dedup_candidates(
+    cache: &mut HashMap<(String, String), Vec<DedupCandidate>>,
+    sources: &[i64],
+) {
+    if sources.is_empty() {
+        return;
+    }
+    for candidates in cache.values_mut() {
+        candidates.retain(|candidate| !sources.contains(&candidate.source_id));
+    }
+}
+
+/// Retire same-scope handoffs observed no later than the new handoff.
+fn retire_older_handoffs_in_tx(
     tx: &Connection,
-    scope: Option<&str>,
-    ttl: &MemoryTtl,
-    now: i64,
-    supersede_handoff: Option<(i64, &str, &str)>,
+    keep_source_id: i64,
+    scope: &str,
+    observed_at: &str,
 ) -> Result<Vec<i64>> {
     let mut retired = Vec::new();
-    let tagged = has_tags(tx)?;
-    if tagged && let Some((keep_source_id, h_scope, h_observed)) = supersede_handoff {
+    if has_tags(tx)? {
         let mut stmt = tx.prepare(&format!(
             "SELECT m.source_id FROM memories m JOIN sources s ON s.id=m.source_id
              WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND {MEMORY_SCOPE}=?1 AND m.kind='session'
@@ -234,13 +273,24 @@ fn retire_stale_sessions_in_tx(
                AND s.id IN (SELECT source_id FROM memory_tags WHERE tag='handoff')"
         ))?;
         let ids: Vec<i64> = stmt
-            .query_map(params![h_scope, keep_source_id, h_observed], |r| r.get(0))?
+            .query_map(params![scope, keep_source_id, observed_at], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         for sid in ids {
             retire(tx, sid, "superseded")?;
             retired.push(sid);
         }
     }
+    Ok(retired)
+}
+
+/// Retire handoffs and session notes past `ttl` at `now` in `tx` (#222, #312).
+fn retire_stale_sessions_in_tx(
+    tx: &Connection,
+    scope: Option<&str>,
+    ttl: &MemoryTtl,
+    now: i64,
+) -> Result<Vec<i64>> {
+    let mut retired = Vec::new();
     for e in expired_sessions(tx, scope, ttl, now)? {
         retire(tx, e.source_id, retire_status(&e))?;
         retired.push(e.source_id);
@@ -303,6 +353,9 @@ pub fn remember_in_project(
     let mut active_saved: Vec<(usize, i64, String)> = Vec::new();
     let mut active_sources: HashMap<i64, i64> = HashMap::new();
     let mut exclude_ids: HashSet<i64> = HashSet::new();
+    let mut dedup_candidates = HashMap::new();
+    let mut expired_checks = HashSet::new();
+    let mut indexed_changed = false;
     for m in items {
         let text = field(m, "text", MAX_TEXT)?
             .context("`text` is required")?
@@ -361,7 +414,8 @@ pub fn remember_in_project(
         if !personal_proposal
             && origin == "mcp"
             && supersedes.is_none()
-            && let Some(existing_id) = near_duplicate_existing(&tx, &scope, kind, text, None)?
+            && let Some(existing_id) =
+                near_duplicate_existing(&tx, &scope, kind, text, &mut dedup_candidates)?
         {
             duplicates += 1;
             deduplicated.push(json!({
@@ -399,16 +453,20 @@ pub fn remember_in_project(
             params![id, kind, scope, observed, session, link_supersedes],
         )?;
         tx.execute("DELETE FROM memory_tags WHERE source_id=?1", [id])?;
+        let mut insert_tag = tx.prepare_cached("INSERT INTO memory_tags VALUES(?1,?2)")?;
         for t in &tags {
-            tx.execute("INSERT INTO memory_tags VALUES(?1,?2)", params![id, t])?;
+            insert_tag.execute(params![id, t])?;
         }
+        drop(insert_tag);
         if tags.contains(&"guarded") {
             crate::recurrence::sync_guarded_marker(&tx, id, true)?;
         }
         tx.execute("DELETE FROM memory_anchors WHERE source_id=?1", [id])?;
+        let mut insert_anchor = tx.prepare_cached("INSERT INTO memory_anchors VALUES(?1,?2)")?;
         for a in &anchors {
-            tx.execute("INSERT INTO memory_anchors VALUES(?1,?2)", params![id, a])?;
+            insert_anchor.execute(params![id, a])?;
         }
+        drop(insert_anchor);
         tx.execute(
             "INSERT OR REPLACE INTO memory_origin VALUES(?1,?2)",
             params![id, origin],
@@ -441,6 +499,8 @@ pub fn remember_in_project(
             retire(&tx, id, "pending")?; // what it supersedes stays live until the user approves it
         } else if let Some(old) = supersedes.filter(|&old| old != id) {
             retire(&tx, old, "superseded")?;
+            indexed_changed = true;
+            remove_dedup_candidates(&mut dedup_candidates, &[old]);
             if let Some(old_chunk) = superseded_chunk {
                 exclude_ids.insert(old_chunk);
             }
@@ -459,15 +519,27 @@ pub fn remember_in_project(
             && observed <= current_utc_date().as_str()
         {
             let is_handoff = tags.contains(&"handoff");
-            let supersede = is_handoff.then_some((id, scope.as_str(), observed));
             // Relative to the memory's own date: a backdated save retires what was already stale on that day.
             let at = if observed == current_utc_date().as_str() {
                 saved_now
             } else {
                 recall::parse_days(observed).map_or(saved_now, |d| d * 86_400 + 86_399)
             };
-            let retired_sources =
-                retire_stale_sessions_in_tx(&tx, Some(&scope), &ttl, at, supersede)?;
+            let mut retired_sources = if is_handoff {
+                retire_older_handoffs_in_tx(&tx, id, &scope, observed)?
+            } else {
+                Vec::new()
+            };
+            let check_key = (scope.clone(), at);
+            if expired_checks.insert(check_key) {
+                for source in retire_stale_sessions_in_tx(&tx, Some(&scope), &ttl, at)? {
+                    if !retired_sources.contains(&source) {
+                        retired_sources.push(source);
+                    }
+                }
+            }
+            indexed_changed |= !retired_sources.is_empty();
+            remove_dedup_candidates(&mut dedup_candidates, &retired_sources);
             for rs in retired_sources {
                 if let Some(rc) = active_sources.remove(&rs) {
                     active_saved.retain(|(_, cid, _)| *cid != rc);
@@ -500,18 +572,36 @@ pub fn remember_in_project(
         let row_idx = stored.len();
         stored.push(row);
         if !pending && scope != "personal" {
+            indexed_changed = true;
             active_sources.insert(id, chunk);
+            let key = (scope.clone(), kind.to_string());
+            if let Some(candidates) = dedup_candidates.get_mut(&key) {
+                candidates.insert(
+                    0,
+                    DedupCandidate {
+                        source_id: id,
+                        chunk_id: chunk,
+                        text: text.to_owned(),
+                        tokens: norm_tokens(text),
+                        anchors: None,
+                    },
+                );
+            }
             active_saved.push((row_idx, chunk, scope));
         }
     }
     tx.commit()?;
-    let lexical_index = match lexical::sync(c) {
-        Ok(Some(_)) => "ready",
-        Ok(None) => "not_applicable",
-        Err(_) => "unavailable",
+    let lexical_index = if indexed_changed {
+        match lexical::sync(c) {
+            Ok(Some(_)) => "ready",
+            Ok(None) => "not_applicable",
+            Err(_) => "unavailable",
+        }
+    } else {
+        "not_applicable"
     };
     let mut embeddings_report = None;
-    if !models.is_empty() {
+    if indexed_changed && !models.is_empty() {
         // Only new or changed memories are encoded; the rest are reused. The memories are already committed, so a model
         // that cannot load leaves them lexical-only and goes in the report, never fails the save (#357).
         let emb = match semantic::rebuild(c, models) {
@@ -627,14 +717,13 @@ pub fn backfill_anchors(c: &mut Connection) -> Result<Value> {
     let mut scanned_sources = HashSet::new();
     let mut memories_newly_anchored: usize = 0;
     let mut anchors_added: usize = 0;
+    let mut insert_anchor =
+        tx.prepare_cached("INSERT OR IGNORE INTO memory_anchors(source_id, anchor) VALUES(?1,?2)")?;
 
     for (source_id, text) in &active {
         scanned_sources.insert(*source_id);
         for a in extract_text_anchors(text) {
-            let changed = tx.execute(
-                "INSERT OR IGNORE INTO memory_anchors(source_id, anchor) VALUES(?1,?2)",
-                params![source_id, a],
-            )?;
+            let changed = insert_anchor.execute(params![source_id, a])?;
             if changed > 0 {
                 anchors_added += 1;
                 if already_anchored.insert(*source_id) {
@@ -643,6 +732,7 @@ pub fn backfill_anchors(c: &mut Connection) -> Result<Value> {
             }
         }
     }
+    drop(insert_anchor);
 
     let total_anchored_memories: i64 = tx.query_row(
         "SELECT COUNT(DISTINCT a.source_id)

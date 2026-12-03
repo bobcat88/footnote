@@ -101,14 +101,20 @@ pub fn plan_merge(c: &Connection, ids: &[i64]) -> Result<MergePlan> {
     let mut sources = Vec::new();
     let mut head: Option<(String, String)> = None;
     let mut observed = String::new();
+    let mut memory = c.prepare_cached(&format!(
+        "SELECT m.source_id,m.kind,{MEMORY_SCOPE},m.observed_at FROM chunks c JOIN memories m ON m.source_id=c.source_id
+         JOIN sources s ON s.id=m.source_id WHERE c.id=?1 AND s.status='indexed' AND {PUBLIC_MEMORY}"
+    ))?;
     for id in ids {
-        let (source, kind, scope, date) = c
-            .query_row(
-                &format!("SELECT m.source_id,m.kind,{MEMORY_SCOPE},m.observed_at FROM chunks c JOIN memories m ON m.source_id=c.source_id
-                          JOIN sources s ON s.id=m.source_id WHERE c.id=?1 AND s.status='indexed' AND {PUBLIC_MEMORY}"),
-                [id],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)),
-            )
+        let (source, kind, scope, date) = memory
+            .query_row([id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
             .optional()?
             .with_context(|| format!("memory {id} is not a live memory that can be merged"))?;
         anyhow::ensure!(
@@ -125,13 +131,15 @@ pub fn plan_merge(c: &Connection, ids: &[i64]) -> Result<MergePlan> {
         observed = observed.max(date);
         sources.push(source);
     }
+    drop(memory);
     let (scope, kind) = head.context("no memory to merge")?;
     let union = |table: &str, column: &str| -> Result<Vec<String>> {
         if !has_table(c, table)? {
             return Ok(vec![]);
         }
         let mut out = std::collections::BTreeSet::new();
-        let mut s = c.prepare(&format!("SELECT {column} FROM {table} WHERE source_id=?1"))?;
+        let mut s =
+            c.prepare_cached(&format!("SELECT {column} FROM {table} WHERE source_id=?1"))?;
         for source in &sources {
             for v in s.query_map([source], |r| r.get::<_, String>(0))? {
                 out.insert(v?);
