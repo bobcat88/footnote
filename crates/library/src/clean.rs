@@ -18,14 +18,61 @@ pub fn search_markdown(md: &str) -> String {
             out.push_str(line);
         } else if fence {
             out.push_str(line);
-        } else {
-            // no `[` means no link: skip the char buffer and the copies on the common line
-            if line.contains('[') || line.contains(COPY_PATH) {
-                let chars: Vec<_> = line.chars().collect();
-                let l = strip_links(&chars, MAX_LINK_NESTING);
-                out.push_str(l.replace(COPY_PATH, "").trim_end());
+        } else if !line.contains("](") {
+            if line.contains(COPY_PATH) {
+                out.push_str(line.replace(COPY_PATH, "").trim_end());
             } else {
                 out.push_str(line.trim_end());
+            }
+        } else {
+            let bytes = line.as_bytes();
+            let mut close_bracket = vec![usize::MAX; bytes.len()];
+            let mut bracket_stack = Vec::new();
+            for (idx, &b) in bytes.iter().enumerate() {
+                match b {
+                    b'[' => bracket_stack.push(idx),
+                    b']' => {
+                        if let Some(open) = bracket_stack.pop() {
+                            close_bracket[open] = idx;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut close_paren = vec![usize::MAX; bytes.len()];
+            let mut quote_parity = false;
+            let mut paren_stacks = [Vec::new(), Vec::new()];
+            for (idx, &b) in bytes.iter().enumerate() {
+                match b {
+                    b'"' => quote_parity = !quote_parity,
+                    b'(' => paren_stacks[usize::from(quote_parity)].push(idx),
+                    b')' => {
+                        if let Some(open) = paren_stacks[usize::from(quote_parity)].pop() {
+                            close_paren[open] = idx;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let line_start = out.len();
+            strip_links_into(
+                line,
+                0,
+                bytes.len(),
+                MAX_LINK_NESTING,
+                &close_bracket,
+                &close_paren,
+                &mut out,
+            );
+            if out[line_start..].contains(COPY_PATH) {
+                let stripped = out[line_start..].replace(COPY_PATH, "");
+                out.truncate(line_start);
+                out.push_str(stripped.trim_end());
+            } else {
+                let trimmed_len = out[line_start..].trim_end().len();
+                out.truncate(line_start + trimmed_len);
             }
         }
         out.push('\n');
@@ -34,90 +81,99 @@ pub fn search_markdown(md: &str) -> String {
 }
 
 /// `[text](target "title")` -> `text`, `![alt](src)` -> `alt`. Inline code spans are copied untouched.
-fn strip_links(b: &[char], remaining: usize) -> String {
+fn strip_links_into(
+    line: &str,
+    start: usize,
+    end: usize,
+    remaining: usize,
+    close_bracket: &[usize],
+    close_paren: &[usize],
+    out: &mut String,
+) {
     // shortcut: keep deeper labels verbatim; parse iteratively if deeper simplification is needed.
     if remaining == 0 {
-        return b.iter().collect();
+        out.push_str(&line[start..end]);
+        return;
     }
-    let mut out = String::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            '`' => {
+    let bytes = line.as_bytes();
+    let mut i = start;
+    let mut span_start = start;
+    while i < end {
+        match bytes[i] {
+            b'`' => {
                 // copy a code span whole so `a[i](x)` in code is not read as a link
-                let ticks = b[i..].iter().take_while(|&&c| c == '`').count();
-                let close = (i + ticks..b.len())
-                    .find(|&j| b[j..].iter().take_while(|&&c| c == '`').count() == ticks);
-                let end = close.map_or(b.len(), |j| j + ticks);
-                out.extend(&b[i..end]);
-                i = end;
-            }
-            '[' | '!' => {
-                let open = if b[i] == '!' { i + 1 } else { i };
-                if let Some((text, next)) = link_at(b, open) {
-                    let text = strip_links(text, remaining - 1);
-                    if !CHROME_LINKS.contains(&text.trim()) {
-                        out.push_str(&text);
+                out.push_str(&line[span_start..i]);
+                let mut ticks = 0;
+                while i + ticks < end && bytes[i + ticks] == b'`' {
+                    ticks += 1;
+                }
+                let mut j = i + ticks;
+                let mut close = None;
+                while j < end {
+                    if bytes[j] == b'`' {
+                        let mut run = 0;
+                        while j + run < end && bytes[j + run] == b'`' {
+                            run += 1;
+                        }
+                        if run == ticks {
+                            close = Some(j);
+                            break;
+                        }
+                        j += run;
+                    } else {
+                        j += 1;
                     }
-                    i = next;
+                }
+                let span_end = close.map_or(end, |pos| pos + ticks);
+                out.push_str(&line[i..span_end]);
+                i = span_end;
+                span_start = i;
+            }
+            b'[' | b'!' => {
+                let open = if bytes[i] == b'!' { i + 1 } else { i };
+                let close = if open < end && bytes[open] == b'[' {
+                    close_bracket[open]
                 } else {
-                    out.push(b[i]);
+                    usize::MAX
+                };
+                let paren_close = if close < end && close + 1 < end && bytes[close + 1] == b'(' {
+                    close_paren[close + 1]
+                } else {
+                    usize::MAX
+                };
+                if paren_close < end {
+                    out.push_str(&line[span_start..i]);
+                    let before = out.len();
+                    strip_links_into(
+                        line,
+                        open + 1,
+                        close,
+                        remaining - 1,
+                        close_bracket,
+                        close_paren,
+                        out,
+                    );
+                    if CHROME_LINKS.contains(&out[before..].trim()) {
+                        out.truncate(before);
+                    }
+                    i = paren_close + 1;
+                    span_start = i;
+                } else {
                     i += 1;
                 }
             }
-            c => {
-                out.push(c);
+            _ => {
                 i += 1;
             }
         }
     }
-    out
-}
-
-/// At `[`: the link text and the index after the closing `)`, when a `[...](...)` link starts here.
-fn link_at(b: &[char], open: usize) -> Option<(&[char], usize)> {
-    if b.get(open) != Some(&'[') {
-        return None;
-    }
-    let mut depth = 0;
-    let mut close = None;
-    for (j, &c) in b.iter().enumerate().skip(open) {
-        match c {
-            '[' => depth += 1,
-            ']' => {
-                depth -= 1;
-                if depth == 0 {
-                    close = Some(j);
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    let close = close?;
-    if b.get(close + 1) != Some(&'(') {
-        return None;
-    }
-    // the target ends at the `)` that balances, outside a quoted title
-    let (mut depth, mut quoted) = (0, false);
-    for (j, &c) in b.iter().enumerate().skip(close + 1) {
-        match c {
-            '"' => quoted = !quoted,
-            '(' if !quoted => depth += 1,
-            ')' if !quoted => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some((&b[open + 1..close], j + 1));
-                }
-            }
-            _ => {}
-        }
-    }
-    None
+    out.push_str(&line[span_start..end]);
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::{MAX_LINK_NESTING, search_markdown};
 
     #[test]
@@ -172,6 +228,36 @@ Use `push_back` then logo.\n\
 ## Implementations\n\
 `a[i](x)` stays, [ref][1] stays, [no target] stays\n\
 ```\nlet v = [x](y);\n```\n"
+        );
+    }
+
+    #[test]
+    fn unclosed_brackets_and_parens_scale_linearly() {
+        for input in [
+            "[".repeat(50_000),
+            "[a](".repeat(30_000),
+            "[a](\"".repeat(30_000),
+            format!("[a](b){}", " Copy item path".repeat(20_000)),
+        ] {
+            let start = Instant::now();
+            let cleaned = search_markdown(&input);
+            assert!(!cleaned.is_empty());
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "search_markdown took {:?} on {} bytes",
+                start.elapsed(),
+                input.len()
+            );
+        }
+    }
+
+    #[test]
+    fn edge_cases_preserve_semantics_and_utf8() {
+        assert_eq!(search_markdown("[a](b [c](d)"), "[a](b c\n");
+        assert_eq!(search_markdown(r#"[x](url "a ( b") [y](z)"#), "x y\n");
+        assert_eq!(
+            search_markdown("héllo [🦀](url) Copy item path 中文"),
+            "héllo 🦀 中文\n"
         );
     }
 }
