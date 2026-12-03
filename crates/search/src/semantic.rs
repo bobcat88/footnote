@@ -14,7 +14,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-pub const MIGRATION: &str = "CREATE TABLE embedding_models(identity TEXT PRIMARY KEY,manifest TEXT NOT NULL,helper_sha256 TEXT NOT NULL,dimension INTEGER NOT NULL); CREATE TABLE embeddings(model TEXT NOT NULL REFERENCES embedding_models(identity),kind TEXT NOT NULL,id INTEGER NOT NULL,signature TEXT NOT NULL,vector TEXT NOT NULL,PRIMARY KEY(model,kind,id));";
+pub const MIGRATION: &str = "CREATE TABLE embedding_models(identity TEXT PRIMARY KEY,manifest TEXT NOT NULL,helper_sha256 TEXT NOT NULL,dimension INTEGER NOT NULL); CREATE TABLE embeddings(model TEXT NOT NULL REFERENCES embedding_models(identity),kind TEXT NOT NULL,id INTEGER NOT NULL,signature TEXT NOT NULL,vector TEXT NOT NULL,PRIMARY KEY(model,kind,id)); CREATE TABLE IF NOT EXISTS embedding_generation(model TEXT PRIMARY KEY,gen INTEGER NOT NULL DEFAULT 0); CREATE TRIGGER IF NOT EXISTS embedding_generation_i AFTER INSERT ON embeddings BEGIN INSERT INTO embedding_generation(model,gen) VALUES(NEW.model,1) ON CONFLICT(model) DO UPDATE SET gen=gen+1; END; CREATE TRIGGER IF NOT EXISTS embedding_generation_u AFTER UPDATE OF signature,vector ON embeddings BEGIN INSERT INTO embedding_generation(model,gen) VALUES(NEW.model,1) ON CONFLICT(model) DO UPDATE SET gen=gen+1; END; CREATE TRIGGER IF NOT EXISTS embedding_generation_d AFTER DELETE ON embeddings BEGIN INSERT INTO embedding_generation(model,gen) VALUES(OLD.model,1) ON CONFLICT(model) DO UPDATE SET gen=gen+1; END;";
 /// The shipped models' width; every model's own width comes from its manifest and is stored in `embedding_models.dimension`.
 #[cfg(test)]
 const DIM: usize = 384;
@@ -675,19 +675,101 @@ fn record_conn_check(checks: &mut Vec<ConnStateKey>, check: ConnStateKey) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct EmbeddingFingerprint {
+    total: i64,
+    max_rowid: i64,
+    chunk_count: i64,
+    max_chunk_id: i64,
+    sum_chunk_id: i64,
+    record_count: i64,
+    max_record_id: i64,
+    sum_record_id: i64,
+    generation: i64,
+}
+
+fn has_embedding_generation_table(c: &Connection) -> bool {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='embedding_generation')",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap_or(false)
+}
+
+fn embedding_fingerprint(c: &Connection, identity: &str) -> Result<EmbeddingFingerprint> {
+    let (
+        total,
+        max_rowid,
+        chunk_count,
+        max_chunk_id,
+        sum_chunk_id,
+        record_count,
+        max_record_id,
+        sum_record_id,
+    ): (i64, i64, i64, i64, i64, i64, i64, i64) = c.query_row(
+        "SELECT count(*),COALESCE(max(rowid),0),COALESCE(sum(CASE WHEN kind='chunk' THEN 1 ELSE 0 END),0),COALESCE(max(CASE WHEN kind='chunk' THEN id END),0),COALESCE(sum(CASE WHEN kind='chunk' THEN id ELSE 0 END),0),COALESCE(sum(CASE WHEN kind='record' THEN 1 ELSE 0 END),0),COALESCE(max(CASE WHEN kind='record' THEN id END),0),COALESCE(sum(CASE WHEN kind='record' THEN id ELSE 0 END),0) FROM embeddings WHERE model=?1",
+        [identity],
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+            ))
+        },
+    )?;
+    let generation = if has_embedding_generation_table(c) {
+        c.query_row(
+            "SELECT COALESCE((SELECT gen FROM embedding_generation WHERE model=?1),0)",
+            [identity],
+            |r| r.get(0),
+        )?
+    } else {
+        0
+    };
+    Ok(EmbeddingFingerprint {
+        total,
+        max_rowid,
+        chunk_count,
+        max_chunk_id,
+        sum_chunk_id,
+        record_count,
+        max_record_id,
+        sum_record_id,
+        generation,
+    })
+}
+
+fn db_application_id(c: &Connection) -> Result<i64> {
+    Ok(c.query_row("PRAGMA application_id", [], |r| r.get(0))?)
+}
+
+fn matrix_key(c: &Connection, identity: &str) -> Result<MatrixKey> {
+    Ok((
+        c.path().unwrap_or("").to_string(),
+        db_application_id(c)?,
+        identity.to_string(),
+    ))
+}
+
 struct MatrixEntry {
     used: u64,
-    fingerprint: (i64, i64),
+    fingerprint: EmbeddingFingerprint,
     conn_checks: Vec<ConnStateKey>,
     matrix: Arc<Matrix>,
 }
-type MatrixKey = (String, String);
+type MatrixKey = (String, i64, String);
 static MATRICES: OnceLock<Mutex<HashMap<MatrixKey, MatrixEntry>>> = OnceLock::new();
 
-/// The vectors of `identity`, from the cache when its connection state or fingerprint (row count, highest rowid) still matches.
+/// The vectors of `identity`, from the cache when its connection state or embedding fingerprint still matches.
 /// Every rebuild that adds, replaces or removes a vector changes one of the two; damaged vectors are refused while loading, never ranked.
 fn matrix(c: &Connection, identity: &str) -> Result<Arc<Matrix>> {
-    let key = (c.path().unwrap_or("").to_string(), identity.to_string());
+    let key = matrix_key(c, identity)?;
     let cache = MATRICES.get_or_init(|| Mutex::new(HashMap::new()));
     let conn_check = if key.0.is_empty() {
         None
@@ -704,11 +786,7 @@ fn matrix(c: &Connection, identity: &str) -> Result<Arc<Matrix>> {
         }
         Some(check)
     };
-    let fingerprint: (i64, i64) = c.query_row(
-        "SELECT count(*),COALESCE(max(rowid),0) FROM embeddings WHERE model=?1",
-        [identity],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+    let fingerprint = embedding_fingerprint(c, identity)?;
     if let Some(check) = conn_check
         && let Some(entry) = cache
             .lock()
@@ -720,7 +798,7 @@ fn matrix(c: &Connection, identity: &str) -> Result<Arc<Matrix>> {
         entry.used = next_tick();
         return Ok(entry.matrix.clone());
     }
-    let cap = usize::try_from(fingerprint.0).unwrap_or(0);
+    let cap = usize::try_from(fingerprint.total).unwrap_or(0);
     let mut m = Matrix {
         dim: 0,
         keys: Vec::with_capacity(cap),
@@ -820,7 +898,7 @@ fn corpus_state(c: &Connection) -> Result<CorpusState> {
     ))
 }
 struct VerifiedEntry {
-    state: ((i64, i64), CorpusState),
+    state: (EmbeddingFingerprint, CorpusState),
     conn_checks: Vec<ConnStateKey>,
     verified: Arc<Verified>,
     used: u64,
@@ -885,12 +963,23 @@ fn verified_from_clean_state(
     }
     let mut chunks = HashSet::with_capacity(usize::try_from(fp.emb_chunks).unwrap_or(0));
     let mut records = HashSet::with_capacity(usize::try_from(fp.emb_records).unwrap_or(0));
+    let mut max_chunk_id = 0i64;
+    let mut max_record_id = 0i64;
     for &(k, id) in &m.keys {
         if k == 0 {
             chunks.insert(id);
+            max_chunk_id = max_chunk_id.max(id);
         } else {
             records.insert(id);
+            max_record_id = max_record_id.max(id);
         }
+    }
+    if i64::try_from(chunks.len()).ok() != Some(fp.emb_chunks)
+        || i64::try_from(records.len()).ok() != Some(fp.emb_records)
+        || max_chunk_id != fp.max_emb_chunk_id
+        || max_record_id != fp.max_emb_record_id
+    {
+        return Ok(None);
     }
     Ok(Some(Verified {
         current: vec![true; m.keys.len()],
@@ -901,7 +990,7 @@ fn verified_from_clean_state(
 
 /// The check of `m` for the current state of `c`: cached while the connection state or vectors/corpus are unchanged.
 fn verified(c: &Connection, identity: &str, m: &Matrix) -> Result<Arc<Verified>> {
-    let key = (c.path().unwrap_or("").to_string(), identity.to_string());
+    let key = matrix_key(c, identity)?;
     let cache = VERIFIED.get_or_init(Default::default);
     let conn_check = if key.0.is_empty() {
         None
@@ -918,14 +1007,7 @@ fn verified(c: &Connection, identity: &str, m: &Matrix) -> Result<Arc<Verified>>
         }
         Some(check)
     };
-    let state = (
-        c.query_row(
-            "SELECT count(*),COALESCE(max(rowid),0) FROM embeddings WHERE model=?1",
-            [identity],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?,
-        corpus_state(c)?,
-    );
+    let state = (embedding_fingerprint(c, identity)?, corpus_state(c)?);
     if let Some(check) = conn_check
         && let Some(entry) = cache
             .lock()
@@ -1235,6 +1317,28 @@ AFTER DELETE ON embeddings
 BEGIN
     UPDATE embedding_state SET dirty=dirty+1 WHERE model=OLD.model;
 END;
+CREATE TABLE IF NOT EXISTS embedding_generation(
+    model TEXT PRIMARY KEY,
+    gen INTEGER NOT NULL DEFAULT 0
+);
+CREATE TRIGGER IF NOT EXISTS embedding_generation_i
+AFTER INSERT ON embeddings
+BEGIN
+    INSERT INTO embedding_generation(model,gen) VALUES(NEW.model,1)
+    ON CONFLICT(model) DO UPDATE SET gen=gen+1;
+END;
+CREATE TRIGGER IF NOT EXISTS embedding_generation_u
+AFTER UPDATE OF signature,vector ON embeddings
+BEGIN
+    INSERT INTO embedding_generation(model,gen) VALUES(NEW.model,1)
+    ON CONFLICT(model) DO UPDATE SET gen=gen+1;
+END;
+CREATE TRIGGER IF NOT EXISTS embedding_generation_d
+AFTER DELETE ON embeddings
+BEGIN
+    INSERT INTO embedding_generation(model,gen) VALUES(OLD.model,1)
+    ON CONFLICT(model) DO UPDATE SET gen=gen+1;
+END;
 ";
 
 fn rebuild_fingerprint(c: &Connection, identity: &str) -> Result<RebuildFingerprint> {
@@ -1366,10 +1470,10 @@ fn record_needs_rebuild_clean(c: &Connection, db_path: &str, identity: &str) {
     if db_path.is_empty() {
         return;
     }
-    if let Ok(check) = conn_state_key(c)
+    if let Ok(key) = matrix_key(c, identity)
+        && let Ok(check) = conn_state_key(c)
         && let Ok(mut map) = NEEDS_REBUILD_CLEAN.get_or_init(Default::default).lock()
     {
-        let key = (db_path.to_string(), identity.to_string());
         if !map.contains_key(&key) {
             evict_lru(&mut map, MAX_CLEAN_ENTRIES, |e| e.0);
         }
@@ -1386,7 +1490,7 @@ fn invalidate_needs_rebuild_clean(db_path: &str, identity: &str) {
     if let Some(map) = NEEDS_REBUILD_CLEAN.get()
         && let Ok(mut map) = map.lock()
     {
-        map.remove(&(db_path.to_string(), identity.to_string()));
+        map.retain(|k, _| !(k.0 == db_path && k.2 == identity));
     }
 }
 
@@ -1445,12 +1549,13 @@ pub fn needs_rebuild(c: &Connection, models: &[PathBuf]) -> Result<bool> {
 
         // O(1) per-connection fast path when the DB has not changed on this or another connection (#210).
         if !db_path.is_empty()
+            && let Ok(key) = matrix_key(c, &identity)
             && let Ok(check) = conn_state_key(c)
             && let Some(map) = NEEDS_REBUILD_CLEAN.get()
             && map
                 .lock()
                 .map_err(|_| anyhow::anyhow!("needs_rebuild cache poisoned"))?
-                .get_mut(&(db_path.to_string(), identity.clone()))
+                .get_mut(&key)
                 .is_some_and(|(used, checks)| {
                     *used = next_tick();
                     checks.contains(&check)
@@ -4958,7 +5063,7 @@ mod resident_tests {
                 .lock()
                 .unwrap()
                 .keys()
-                .map(|k| k.1.clone())
+                .map(|k| k.2.clone())
                 .collect()
         };
         for i in 0..MAX_MATRICES {
@@ -4991,7 +5096,7 @@ mod resident_tests {
         assert_eq!(map.len(), MAX_CLEAN_ENTRIES);
         let newest = format!("m{}", 3 * MAX_CLEAN_ENTRIES - 1);
         assert!(
-            map.contains_key(&(db_path, newest)),
+            map.contains_key(&(db_path, db_application_id(&c).unwrap(), newest)),
             "the newest entry stays"
         );
     }
@@ -7163,7 +7268,7 @@ mod encoder_pool_tests {
             let c = crate::store::open(&db_path, true).unwrap();
             let m = matrix(&c, identity).unwrap();
             verified(&c, identity, &m).unwrap();
-            keys.push((c.path().unwrap_or("").to_string(), identity.to_string()));
+            keys.push(matrix_key(&c, identity).unwrap());
             conns.push((c, m));
         }
         assert!(
@@ -7248,5 +7353,216 @@ mod encoder_pool_tests {
                 .count()
         });
         assert_eq!(gates_len_after, 0);
+    }
+
+    #[test]
+    fn matrix_cache_reloads_on_rowid_reuse() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        unload();
+        let t = tempfile::tempdir().unwrap();
+        let db_path = t.path().join("rowid_reuse.sqlite");
+        let c = crate::store::open(&db_path, true).unwrap();
+        let identity = "test-rowid-reuse";
+        c.execute(
+            "INSERT INTO embedding_models(identity,manifest,helper_sha256,dimension) VALUES (?1,'{}','h',2)",
+            [identity],
+        )
+        .unwrap();
+        let v1 = quantize(&[1.0, 0.0]);
+        let v2 = quantize(&[0.0, 1.0]);
+        let v3 = quantize(&[0.0, 1.0]);
+        c.execute(
+            "INSERT INTO embeddings(model,kind,id,signature,vector) VALUES (?1,'chunk',1,'sig1',?2)",
+            rusqlite::params![identity, v1],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO embeddings(model,kind,id,signature,vector) VALUES (?1,'chunk',2,'sig2',?2)",
+            rusqlite::params![identity, v2],
+        )
+        .unwrap();
+
+        let m1 = matrix(&c, identity).unwrap();
+        assert_eq!(m1.keys, vec![(0, 1), (0, 2)]);
+
+        // Delete tail row (rowid=2) and insert chunk 3 (SQLite reuses rowid=2).
+        c.execute(
+            "DELETE FROM embeddings WHERE model=?1 AND kind='chunk' AND id=2",
+            [identity],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO embeddings(model,kind,id,signature,vector) VALUES (?1,'chunk',3,'sig3',?2)",
+            rusqlite::params![identity, v3],
+        )
+        .unwrap();
+
+        let m2 = matrix(&c, identity).unwrap();
+        assert_eq!(
+            m2.keys,
+            vec![(0, 1), (0, 3)],
+            "matrix() must reload when rowid is reused for a new chunk id"
+        );
+    }
+
+    #[test]
+    fn matrix_cache_invalidates_on_same_path_db_swap() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        unload();
+        let t = tempfile::tempdir().unwrap();
+        let db_path = t.path().join("swap.sqlite");
+        let identity = "test-db-swap";
+        let va = quantize(&[1.0, 0.0]);
+        let vb = quantize(&[0.0, 1.0]);
+
+        {
+            let ca = crate::store::open(&db_path, true).unwrap();
+            ca.execute_batch("PRAGMA application_id = 101;").unwrap();
+            ca.execute(
+                "INSERT INTO embedding_models(identity,manifest,helper_sha256,dimension) VALUES (?1,'{}','h',2)",
+                [identity],
+            )
+            .unwrap();
+            ca.execute(
+                "INSERT INTO embeddings(model,kind,id,signature,vector) VALUES (?1,'chunk',1,'sigA',?2)",
+                rusqlite::params![identity, va],
+            )
+            .unwrap();
+            let ma = matrix(&ca, identity).unwrap();
+            assert_eq!(&ma.sigs[0], "sigA");
+            verified(&ca, identity, &ma).unwrap();
+        }
+
+        // Overwrite the same path with a fresh DB having a different application_id
+        // but identical (count, max_rowid, ids).
+        let swap_tmp = t.path().join("swap_b.sqlite");
+        {
+            let cb = crate::store::open(&swap_tmp, true).unwrap();
+            cb.execute_batch("PRAGMA application_id = 202;").unwrap();
+            cb.execute(
+                "INSERT INTO embedding_models(identity,manifest,helper_sha256,dimension) VALUES (?1,'{}','h',2)",
+                [identity],
+            )
+            .unwrap();
+            cb.execute(
+                "INSERT INTO embeddings(model,kind,id,signature,vector) VALUES (?1,'chunk',1,'sigB',?2)",
+                rusqlite::params![identity, vb],
+            )
+            .unwrap();
+        }
+        std::fs::rename(&swap_tmp, &db_path).unwrap();
+
+        let cb = crate::store::open(&db_path, true).unwrap();
+        let mb = matrix(&cb, identity).unwrap();
+        assert_eq!(
+            &mb.sigs[0], "sigB",
+            "matrix() must not serve DB A's cached vector after same-path DB swap"
+        );
+    }
+
+    #[test]
+    fn matrix_cache_invalidates_on_inplace_embedding_update() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        unload();
+        let t = tempfile::tempdir().unwrap();
+        let db_path = t.path().join("inplace_update.sqlite");
+        let c = crate::store::open(&db_path, true).unwrap();
+        let identity = "test-inplace-update";
+        let v1 = quantize(&[1.0, 0.0]);
+        let v2 = quantize(&[0.0, 1.0]);
+        c.execute(
+            "INSERT INTO embedding_models(identity,manifest,helper_sha256,dimension) VALUES (?1,'{}','h',2)",
+            [identity],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO embeddings(model,kind,id,signature,vector) VALUES (?1,'chunk',1,'sig_old',?2)",
+            rusqlite::params![identity, v1],
+        )
+        .unwrap();
+
+        let m1 = matrix(&c, identity).unwrap();
+        assert_eq!(&m1.sigs[0], "sig_old");
+
+        c.execute(
+            "UPDATE embeddings SET signature='sig_new', vector=?2 WHERE model=?1 AND kind='chunk' AND id=1",
+            rusqlite::params![identity, v2],
+        )
+        .unwrap();
+
+        let m2 = matrix(&c, identity).unwrap();
+        assert_eq!(
+            &m2.sigs[0], "sig_new",
+            "matrix() must reload after in-place UPDATE of signature/vector"
+        );
+    }
+
+    #[test]
+    fn verified_from_clean_state_rejects_stale_matrix_with_mismatched_max_chunk_id() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        unload();
+        let t = tempfile::tempdir().unwrap();
+        let db_path = t.path().join("clean_state_mismatch.sqlite");
+        let c = crate::store::open(&db_path, true).unwrap();
+        let identity = "test-clean-mismatch";
+        c.execute_batch(EMBEDDING_STATE_SCHEMA).unwrap();
+        c.execute(
+            "INSERT INTO sources(root,path,extractor,sha256,revision,status) VALUES ('r','a.md','md','s',1,'indexed')",
+            [],
+        )
+        .unwrap();
+        let sid: i64 = c.last_insert_rowid();
+        c.execute(
+            "INSERT INTO chunks(id,source_id,heading,text,line) VALUES (1,?1,'h','one',1),(3,?1,'h','three',2)",
+            [sid],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO embedding_models(identity,manifest,helper_sha256,dimension) VALUES (?1,'{}','h',2)",
+            [identity],
+        )
+        .unwrap();
+        let v = quantize(&[1.0, 0.0]);
+        c.execute(
+            "INSERT INTO embeddings(model,kind,id,signature,vector) VALUES (?1,'chunk',1,'s1',?2),(?1,'chunk',3,'s3',?2)",
+            rusqlite::params![identity, v],
+        )
+        .unwrap();
+        let fp = rebuild_fingerprint(&c, identity).unwrap();
+        let helper = helper_hash().unwrap();
+        c.execute(
+            "INSERT INTO embedding_state(model,helper_sha256,live_chunks,max_chunk_id,chunk_seq,source_count,source_rev,record_count,max_record_id,record_rev,emb_chunks,max_emb_chunk_id,emb_records,max_emb_record_id,dirty) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,0)",
+            rusqlite::params![
+                identity,
+                helper,
+                fp.live_chunks,
+                fp.max_chunk_id,
+                fp.chunk_seq,
+                fp.source_count,
+                fp.source_rev,
+                fp.record_count,
+                fp.max_record_id,
+                fp.record_rev,
+                fp.emb_chunks,
+                fp.max_emb_chunk_id,
+                fp.emb_records,
+                fp.max_emb_record_id,
+            ],
+        )
+        .unwrap();
+
+        // Stale matrix has 2 keys (1, 2) instead of (1, 3).
+        let stale = Matrix {
+            dim: 2,
+            keys: vec![(0, 1), (0, 2)],
+            sigs: SigStore::with_capacity(2),
+            scale: vec![1.0, 1.0],
+            q: vec![0, 0, 0, 0],
+        };
+        let res = verified_from_clean_state(&c, identity, &stale).unwrap();
+        assert!(
+            res.is_none(),
+            "verified_from_clean_state must return Ok(None) when matrix max_chunk_id mismatches"
+        );
     }
 }
