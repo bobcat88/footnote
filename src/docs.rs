@@ -823,6 +823,11 @@ fn embed_one(
     let mut paused = false;
     let mut cancelled = false;
     let r = (|| {
+        anyhow::ensure!(
+            db.is_file(),
+            "docs database no longer exists: {}",
+            db.display()
+        );
         let mut c = crate::app::open(db, true)?;
         footnote_search::semantic::rebuild_while_in_state(&mut c, models, state, &mut |d, t| {
             total = t as u64;
@@ -908,7 +913,7 @@ fn add_keyword_with_pin(state: &Path, a: &Add, pin_host: bool) -> Result<Value> 
         }
         // Crawl/build beside the final paths and swap at the end, so a failed run (including `--force`) leaves existing data intact.
         let part = db.with_extension("db.part");
-        let _ = std::fs::remove_file(&part);
+        remove_sqlite_files(&part);
         // An index an earlier run left at the `.part` name describes another database (#422): removed under its lock.
         let _ = crate::lexical::remove_orphan(&part);
         // The crawled pages stay beside the database: `docs refresh` re-checks them and re-indexes only what changed.
@@ -1002,6 +1007,7 @@ fn add_keyword_with_pin(state: &Path, a: &Add, pin_host: bool) -> Result<Value> 
             )?;
             // A failure only means searches fall back to FTS5, as for `index`.
             let _ = crate::lexical::sync(&c);
+            c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")?;
             Ok::<_, anyhow::Error>(report)
         })();
         // An unreachable site or empty folder must not be cached as an empty corpus that later reads as ready.
@@ -1015,22 +1021,19 @@ fn add_keyword_with_pin(state: &Path, a: &Add, pin_host: bool) -> Result<Value> 
         let report = match built {
             Ok(r) => r,
             Err(e) => {
-                let _ = std::fs::remove_file(&part);
-                if a.url.is_some() {
-                    let _ = std::fs::remove_dir_all(&pages);
-                    if had_pages {
-                        let _ = std::fs::rename(&pages_old, &pages);
-                    }
-                }
+                rollback_part_and_pages(&part, &pages, &pages_old, a.url.is_some(), had_pages);
                 return Err(e);
             }
         };
+        // The lexical index was built beside `<db>.part` and moves with it, or the next search would build it inline (#421,
+        // #422). The earlier version's index goes first, and the swap stops if it cannot (#286).
+        if let Err(e) = crate::lexical::swap_in(&part, &db) {
+            rollback_part_and_pages(&part, &pages, &pages_old, a.url.is_some(), had_pages);
+            return Err(e);
+        }
         if a.url.is_some() {
             let _ = std::fs::remove_dir_all(&pages_old);
         }
-        // The lexical index was built beside `<db>.part` and moves with it, or the next search would build it inline (#421,
-        // #422). The earlier version's index goes first, and the swap stops if it cannot (#286).
-        crate::lexical::swap_in(&part, &db)?;
         find::register(state, &db)?;
         let mut out = json!({
             "site": site,
@@ -1391,10 +1394,32 @@ pub fn reindex(state: &Path, site: &str, version: Option<&str>) -> Result<Value>
     Ok(json!({"built": out}))
 }
 
-fn remove_db_files(db: &Path) {
+fn remove_sqlite_files(db: &Path) {
     for ext in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{ext}", db.display()));
     }
+}
+
+fn rollback_part_and_pages(
+    part: &Path,
+    pages: &Path,
+    pages_old: &Path,
+    clean_pages: bool,
+    had_pages: bool,
+) {
+    remove_sqlite_files(part);
+    let _ = crate::lexical::remove_orphan(part);
+    if clean_pages {
+        let _ = std::fs::remove_dir_all(pages);
+        if had_pages {
+            let _ = std::fs::rename(pages_old, pages);
+        }
+    }
+}
+
+fn remove_db_files(db: &Path) {
+    remove_sqlite_files(db);
+    let _ = crate::lexical::remove_orphan(db);
     let _ = std::fs::remove_file(db.with_extension("licence.json"));
     let _ = std::fs::remove_dir_all(db.with_extension("pages"));
 }
@@ -1410,6 +1435,9 @@ pub fn prune(state: &Path) -> Result<Value> {
             dropped.push(db.clone());
             removed.push(json!({"site": site, "version": version}));
         }
+    }
+    if !dropped.is_empty() {
+        let _ = with_queue(state, |q| q.retain(|e| !dropped.contains(&e.1)));
     }
     // Under the corpora lock, and only when a version left: a broken list is reported, never replaced by `[]`.
     find::unregister(state, &dropped)?;
@@ -1971,5 +1999,89 @@ mod tests {
         assert_eq!(q[0]["chunks"], 5);
         assert_eq!(q[1]["site"], "beta");
         assert_eq!(q[1]["chunks"], 20);
+    }
+
+    #[test]
+    fn remove_and_prune_clean_tantivy_and_empty_site_dir() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let site_dir = root(state).join("site");
+        std::fs::create_dir_all(&site_dir).unwrap();
+        let db1 = site_dir.join("1.0.db");
+        let db2 = site_dir.join("2.0.db");
+        std::fs::write(&db1, b"").unwrap();
+        std::fs::write(&db2, b"").unwrap();
+        let t1 = PathBuf::from(format!("{}.tantivy", db1.display()));
+        let l1 = PathBuf::from(format!("{}.tantivy.lock", db1.display()));
+        std::fs::create_dir_all(&t1).unwrap();
+        std::fs::write(t1.join("meta.json"), b"{}").unwrap();
+        std::fs::write(&l1, b"").unwrap();
+        let t2 = PathBuf::from(format!("{}.tantivy", db2.display()));
+        let l2 = PathBuf::from(format!("{}.tantivy.lock", db2.display()));
+        std::fs::create_dir_all(&t2).unwrap();
+        std::fs::write(t2.join("meta.json"), b"{}").unwrap();
+        std::fs::write(&l2, b"").unwrap();
+
+        prune(state).unwrap();
+        assert!(!t1.exists(), "prune leaked tantivy dir");
+        assert!(!l1.exists(), "prune leaked tantivy lock");
+
+        remove(state, "site", None).unwrap();
+        assert!(!t2.exists(), "remove leaked tantivy dir");
+        assert!(!l2.exists(), "remove leaked tantivy lock");
+        assert!(!site_dir.exists(), "empty site dir was not removed");
+    }
+
+    #[test]
+    fn prune_strips_embed_queue_and_embed_one_skips_missing_db() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let site_dir = root(state).join("site");
+        std::fs::create_dir_all(&site_dir).unwrap();
+        let db1 = site_dir.join("1.0.db");
+        let db2 = site_dir.join("2.0.db");
+        std::fs::write(&db1, b"").unwrap();
+        std::fs::write(&db2, b"").unwrap();
+        with_queue(state, |q| q.push((0, db1.clone()))).unwrap();
+
+        prune(state).unwrap();
+        let left = with_queue(state, |q| q.clone()).unwrap();
+        assert!(
+            left.iter().all(|e| e.1 != db1),
+            "pruned db remained in embed-queue: {left:?}"
+        );
+
+        let missing = site_dir.join("gone.db");
+        let mut eff = None;
+        let out = embed_one(state, &missing, &[], &mut eff);
+        assert_eq!(out["ok"], false);
+        assert!(!missing.exists(), "embed_one created a ghost db file");
+    }
+
+    #[test]
+    fn rollback_swap_failure_restores_pages_old_and_cleans_part_sidecars() {
+        let t = tempfile::tempdir().unwrap();
+        let part = t.path().join("site.db.part");
+        let pages = t.path().join("site.pages");
+        let pages_old = t.path().join("site.pages.old");
+        std::fs::write(&part, b"part").unwrap();
+        std::fs::write(format!("{}-wal", part.display()), b"wal").unwrap();
+        std::fs::write(format!("{}-shm", part.display()), b"shm").unwrap();
+        let part_tantivy = PathBuf::from(format!("{}.tantivy", part.display()));
+        std::fs::create_dir_all(&part_tantivy).unwrap();
+        std::fs::create_dir_all(&pages).unwrap();
+        std::fs::write(pages.join("new.html"), b"new").unwrap();
+        std::fs::create_dir_all(&pages_old).unwrap();
+        std::fs::write(pages_old.join("old.html"), b"old").unwrap();
+
+        rollback_part_and_pages(&part, &pages, &pages_old, true, true);
+
+        assert!(!part.exists());
+        assert!(!PathBuf::from(format!("{}-wal", part.display())).exists());
+        assert!(!PathBuf::from(format!("{}-shm", part.display())).exists());
+        assert!(!part_tantivy.exists());
+        assert!(!pages_old.exists());
+        assert!(pages.join("old.html").exists());
+        assert!(!pages.join("new.html").exists());
     }
 }
