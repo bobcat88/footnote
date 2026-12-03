@@ -44,11 +44,10 @@ pub(crate) fn tag_list(v: &Value) -> Result<Vec<&str>> {
 pub(crate) const HYDRATE_CHUNK: usize = 200;
 
 pub(crate) fn has_table(c: &Connection, name: &str) -> Result<bool> {
-    Ok(c.query_row(
+    let mut s = c.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-        [name],
-        |r| r.get(0),
-    )?)
+    )?;
+    Ok(s.query_row([name], |r| r.get(0))?)
 }
 
 pub(crate) fn has_tags(c: &Connection) -> Result<bool> {
@@ -85,7 +84,7 @@ pub(crate) fn tags_for_ids(c: &Connection, ids: &[i64]) -> Result<HashMap<i64, V
         let sql = format!(
             "SELECT c.id, t.tag FROM memory_tags t JOIN chunks c ON c.source_id=t.source_id WHERE c.id IN ({ph}) ORDER BY c.id, t.tag"
         );
-        let mut s = c.prepare(&sql)?;
+        let mut s = c.prepare_cached(&sql)?;
         let params: Vec<&dyn ToSql> = chunk.iter().map(|id| id as &dyn ToSql).collect();
         let rows = s.query_map(params.as_slice(), |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
@@ -109,7 +108,7 @@ pub(crate) fn anchors_for_ids(c: &Connection, ids: &[i64]) -> Result<HashMap<i64
         let sql = format!(
             "SELECT c.id, a.anchor FROM memory_anchors a JOIN chunks c ON c.source_id=a.source_id WHERE c.id IN ({ph}) ORDER BY c.id, a.anchor"
         );
-        let mut s = c.prepare(&sql)?;
+        let mut s = c.prepare_cached(&sql)?;
         let params: Vec<&dyn ToSql> = chunk.iter().map(|id| id as &dyn ToSql).collect();
         let rows = s.query_map(params.as_slice(), |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
@@ -133,7 +132,7 @@ pub(crate) fn origins_for_ids(c: &Connection, ids: &[i64]) -> Result<HashMap<i64
         let sql = format!(
             "SELECT c.id, o.origin FROM memory_origin o JOIN chunks c ON c.source_id=o.source_id WHERE c.id IN ({ph})"
         );
-        let mut s = c.prepare(&sql)?;
+        let mut s = c.prepare_cached(&sql)?;
         let params: Vec<&dyn ToSql> = chunk.iter().map(|id| id as &dyn ToSql).collect();
         let rows = s.query_map(params.as_slice(), |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
@@ -170,7 +169,7 @@ pub(crate) fn metadata_for_ids(c: &Connection, ids: &[i64]) -> Result<HashMap<i6
              JOIN chunks c ON c.source_id=m.source_id
              WHERE c.id IN ({ph}) AND s.status='indexed' AND {PUBLIC_MEMORY}"
         );
-        let mut s = c.prepare(&sql)?;
+        let mut s = c.prepare_cached(&sql)?;
         let params: Vec<&dyn ToSql> = chunk.iter().map(|id| id as &dyn ToSql).collect();
         let rows = s.query_map(params.as_slice(), |r| {
             Ok((
@@ -258,7 +257,7 @@ pub fn candidates(
     } else {
         " AND ?2 IS NOT NULL".to_string()
     };
-    let mut s = c.prepare(&format!(
+    let mut s = c.prepare_cached(&format!(
         "SELECT c.id FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND (?1 IS NULL OR {MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}=?1){by_tag}"
     ))?;
     Ok(s.query_map(

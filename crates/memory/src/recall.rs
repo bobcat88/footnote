@@ -185,7 +185,7 @@ fn neighbors_for_ids(c: &Connection, ids: &[i64]) -> Result<HashMap<i64, Neighbo
              JOIN chunks c ON c.source_id=s.id
              WHERE c.id IN ({ph}) AND s.status='indexed' AND {PUBLIC_MEMORY}"
         );
-        let mut s = c.prepare(&sql)?;
+        let mut s = c.prepare_cached(&sql)?;
         let params: Vec<&dyn ToSql> = chunk.iter().map(|id| id as &dyn ToSql).collect();
         let rows = s.query_map(params.as_slice(), |r| {
             Ok((
@@ -220,7 +220,7 @@ fn query_feature_ids(
         let sql = sql_template
             .replace("{PH}", &ph)
             .replace("{PROJ}", &format!("?{proj_idx}"));
-        let mut s = c.prepare(&sql)?;
+        let mut s = c.prepare_cached(&sql)?;
         let mut params: Vec<&dyn ToSql> = chunk.iter().map(|f| f as &dyn ToSql).collect();
         let proj_owned = project.to_string();
         params.push(&proj_owned);
@@ -230,7 +230,7 @@ fn query_feature_ids(
         for row in rows {
             let (id, feat) = row?;
             let list = by_feature.entry(feat).or_default();
-            if !list.contains(&id) {
+            if list.last() != Some(&id) {
                 list.push(id);
             }
         }
@@ -268,10 +268,13 @@ fn spread_feature(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn associative_neighbors(
     c: &Connection,
     project: &str,
     only: &HashSet<i64>,
+    pool: usize,
+    tags_empty: bool,
     seeds: &[SeedInfo],
     tags_map: &HashMap<i64, Vec<String>>,
     meta_map: &HashMap<i64, MemoryMeta>,
@@ -350,15 +353,16 @@ fn associative_neighbors(
     }
 
     if !tag_seeds.is_empty() {
-        let n_mem: i64 = c.query_row(
-            &format!(
+        let n_mem: i64 = if tags_empty {
+            pool as i64
+        } else {
+            c.prepare_cached(&format!(
                 "SELECT count(*) FROM memories m JOIN sources s ON s.id=m.source_id
                  WHERE s.status='indexed' AND {PUBLIC_MEMORY}
                    AND ({MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}=?1)"
-            ),
-            [project],
-            |r| r.get(0),
-        )?;
+            ))?
+            .query_row([project], |r| r.get(0))?
+        };
         let mut features: Vec<String> = tag_seeds.keys().cloned().collect();
         features.sort_unstable();
         let sql = format!(
@@ -448,15 +452,12 @@ pub fn recall_with_config(
         semantic::search(c, query, 20, &filters, models)?
     };
     let t_ref: Option<String> = c
-        .query_row(
-            &format!(
-                "SELECT max(m.observed_at) FROM memories m JOIN sources s ON s.id=m.source_id
-                 WHERE s.status='indexed' AND {PUBLIC_MEMORY}
-                   AND ({MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}=?1)"
-            ),
-            [&project],
-            |r| r.get(0),
-        )
+        .prepare_cached(&format!(
+            "SELECT max(m.observed_at) FROM memories m JOIN sources s ON s.id=m.source_id
+             WHERE s.status='indexed' AND {PUBLIC_MEMORY}
+               AND ({MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}=?1)"
+        ))?
+        .query_row([&project], |r| r.get(0))
         .optional()?
         .flatten();
     let t_ref_days = t_ref.as_deref().and_then(parse_days);
@@ -539,6 +540,8 @@ pub fn recall_with_config(
         c,
         &project,
         &only,
+        pool,
+        tags.is_empty(),
         &seed_candidates,
         &tags_map,
         &meta_map,
