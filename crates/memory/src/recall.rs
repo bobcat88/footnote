@@ -336,7 +336,7 @@ fn associative_neighbors(
              JOIN sources s ON s.id=m.source_id
              JOIN chunks c ON c.source_id=s.id
              WHERE a.anchor IN ({{PH}}) AND s.status='indexed' AND {PUBLIC_MEMORY}
-               AND ({{PROJ}}='' OR {MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}={{PROJ}})
+               AND ({MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}={{PROJ}})
              ORDER BY c.id"
         );
         let by_feat = query_feature_ids(c, &sql, &features, project)?;
@@ -354,7 +354,7 @@ fn associative_neighbors(
             &format!(
                 "SELECT count(*) FROM memories m JOIN sources s ON s.id=m.source_id
                  WHERE s.status='indexed' AND {PUBLIC_MEMORY}
-                   AND (?1='' OR {MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}=?1)"
+                   AND ({MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}=?1)"
             ),
             [project],
             |r| r.get(0),
@@ -368,7 +368,7 @@ fn associative_neighbors(
              JOIN sources s ON s.id=m.source_id
              JOIN chunks c ON c.source_id=s.id
              WHERE t.tag IN ({{PH}}) AND s.status='indexed' AND {PUBLIC_MEMORY}
-               AND ({{PROJ}}='' OR {MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}={{PROJ}})
+               AND ({MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}={{PROJ}})
              ORDER BY c.id"
         );
         let by_feat = query_feature_ids(c, &sql, &features, project)?;
@@ -396,7 +396,7 @@ fn associative_neighbors(
              JOIN sources s ON s.id=m.source_id
              JOIN chunks c ON c.source_id=s.id
              WHERE m.session IN ({{PH}}) AND s.status='indexed' AND {PUBLIC_MEMORY}
-               AND ({{PROJ}}='' OR {MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}={{PROJ}})
+               AND ({MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}={{PROJ}})
              ORDER BY c.id"
         );
         let by_feat = query_feature_ids(c, &sql, &features, project)?;
@@ -452,7 +452,7 @@ pub fn recall_with_config(
             &format!(
                 "SELECT max(m.observed_at) FROM memories m JOIN sources s ON s.id=m.source_id
                  WHERE s.status='indexed' AND {PUBLIC_MEMORY}
-                   AND (?1='' OR {MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}=?1)"
+                   AND ({MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}=?1)"
             ),
             [&project],
             |r| r.get(0),
