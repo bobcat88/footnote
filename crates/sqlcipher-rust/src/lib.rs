@@ -14,15 +14,18 @@
 //! `in == out` or buffers overlap, zeroizes sensitive key/IV temporaries on drop, and catches any
 //! unexpected Rust panic at the FFI boundary.
 
-use aes::Aes256;
-use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, consts::U16, inout::InOutBuf};
+use aes::cipher::{
+    BlockDecryptMut, BlockEncryptMut, InnerIvInit, KeyInit, consts::U16, inout::InOutBuf,
+};
+use aes::{Aes256Dec, Aes256Enc};
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::num::NonZeroU32;
 use core::ptr;
 use core::slice;
 use ring::{hmac, pbkdf2};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use zeroize::{Zeroize, Zeroizing};
+use std::sync::Mutex;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// SQLite success return code (`SQLITE_OK`).
 pub const SQLITE_OK: c_int = 0;
@@ -221,14 +224,48 @@ unsafe extern "C" fn provider_fips_status(_ctx: *mut c_void) -> c_int {
     0
 }
 
+struct ProviderCache {
+    enc: Option<(Zeroizing<[u8; AES256_KEY_SZ]>, Aes256Enc)>,
+    dec: Option<(Zeroizing<[u8; AES256_KEY_SZ]>, Aes256Dec)>,
+    hmac: Option<(c_int, Zeroizing<Vec<u8>>, hmac::Key)>,
+}
+
+impl Drop for ProviderCache {
+    fn drop(&mut self) {
+        self.enc = None;
+        self.dec = None;
+        self.hmac = None;
+    }
+}
+
+impl ZeroizeOnDrop for ProviderCache {}
+
+struct ProviderContext(Mutex<ProviderCache>);
+
+impl ProviderContext {
+    fn new() -> Self {
+        Self(Mutex::new(ProviderCache {
+            enc: None,
+            dec: None,
+            hmac: None,
+        }))
+    }
+
+    unsafe fn from_raw<'a>(ctx: *mut c_void) -> Option<&'a Self> {
+        // SAFETY: Caller guarantees `ctx` is either null or a live pointer created by `provider_ctx_init`.
+        unsafe { ctx.cast::<Self>().as_ref() }
+    }
+}
+
 unsafe extern "C" fn provider_ctx_init(ctx: *mut *mut c_void) -> c_int {
     ffi_guard(|| {
         if ctx.is_null() {
             return SQLITE_ERROR;
         }
+        let boxed = Box::new(ProviderContext::new());
         // SAFETY: Caller passed a valid out-pointer for the opaque provider context.
         unsafe {
-            *ctx = ptr::null_mut();
+            *ctx = Box::into_raw(boxed).cast::<c_void>();
         }
         SQLITE_OK
     })
@@ -238,8 +275,14 @@ unsafe extern "C" fn provider_ctx_free(ctx: *mut *mut c_void) -> c_int {
     ffi_guard(|| {
         if !ctx.is_null() {
             // SAFETY: Caller passed a valid out-pointer for the opaque provider context.
-            unsafe {
+            let raw = unsafe {
+                let p = *ctx;
                 *ctx = ptr::null_mut();
+                p
+            };
+            if !raw.is_null() {
+                // SAFETY: `raw` was allocated with `Box::into_raw` in `provider_ctx_init`.
+                drop(unsafe { Box::from_raw(raw.cast::<ProviderContext>()) });
             }
         }
         SQLITE_OK
@@ -281,7 +324,7 @@ unsafe extern "C" fn provider_random(
 }
 
 unsafe extern "C" fn provider_hmac(
-    _ctx: *mut c_void,
+    ctx: *mut c_void,
     algorithm: c_int,
     hmac_key: *const u8,
     key_sz: c_int,
@@ -323,13 +366,29 @@ unsafe extern "C" fn provider_hmac(
                 Some(slice2)
             };
 
-            let key = hmac::Key::new(alg, key_bytes);
-            let mut ctx = hmac::Context::with_key(&key);
-            ctx.update(in1);
+            let mut hmac_ctx = if let Some(provider_ctx) = unsafe { ProviderContext::from_raw(ctx) }
+            {
+                let mut cache = provider_ctx.0.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((cached_alg, cached_key, cached_hmac)) = &cache.hmac
+                    && *cached_alg == algorithm
+                    && cached_key.as_slice() == key_bytes
+                {
+                    hmac::Context::with_key(cached_hmac)
+                } else {
+                    let key = hmac::Key::new(alg, key_bytes);
+                    let hmac_ctx = hmac::Context::with_key(&key);
+                    cache.hmac = Some((algorithm, Zeroizing::new(key_bytes.to_vec()), key));
+                    hmac_ctx
+                }
+            } else {
+                let key = hmac::Key::new(alg, key_bytes);
+                hmac::Context::with_key(&key)
+            };
+            hmac_ctx.update(in1);
             if let Some(in2) = in2 {
-                ctx.update(in2);
+                hmac_ctx.update(in2);
             }
-            ctx.sign()
+            hmac_ctx.sign()
         };
 
         let tag_bytes = tag.as_ref();
@@ -414,7 +473,7 @@ unsafe extern "C" fn provider_kdf(
 }
 
 unsafe extern "C" fn provider_cipher(
-    _ctx: *mut c_void,
+    ctx: *mut c_void,
     mode: c_int,
     key: *const u8,
     key_sz: c_int,
@@ -450,24 +509,79 @@ unsafe extern "C" fn provider_cipher(
         unsafe {
             ptr::copy_nonoverlapping(key, key_copy.as_mut_ptr(), AES256_KEY_SZ);
             ptr::copy_nonoverlapping(iv, iv_copy.as_mut_ptr(), AES_IV_SZ);
-            if in_buf != out.cast_const() {
-                // `ptr::copy` (memmove semantics) is sound for both disjoint and overlapping buffers.
-                ptr::copy(in_buf, out, len);
-            }
         }
 
-        // SAFETY: `out` is non-null, valid for `len` bytes, and no other Rust references alias it.
-        let out_slice = unsafe { slice::from_raw_parts_mut(out, len) };
-        let (blocks, remainder) = InOutBuf::from(out_slice).into_chunks::<U16>();
-        debug_assert!(remainder.is_empty());
+        let in_addr = in_buf as usize;
+        let out_addr = out as usize;
+        let disjoint = matches!(
+            (in_addr.checked_add(len), out_addr.checked_add(len)),
+            (Some(in_end), Some(out_end)) if in_end <= out_addr || out_end <= in_addr
+        );
 
+        let blocks = if disjoint {
+            // SAFETY: `in_buf` and `out` are non-null, valid for `len` bytes, and their byte ranges are disjoint.
+            let (in_slice, out_slice) = unsafe {
+                (
+                    slice::from_raw_parts(in_buf, len),
+                    slice::from_raw_parts_mut(out, len),
+                )
+            };
+            let Ok(inout) = InOutBuf::new(in_slice, out_slice) else {
+                return SQLITE_ERROR;
+            };
+            let (blocks, remainder) = inout.into_chunks::<U16>();
+            debug_assert!(remainder.is_empty());
+            blocks
+        } else {
+            if in_buf != out.cast_const() {
+                // SAFETY: `in_buf` and `out` are valid for `len` bytes; `ptr::copy` handles overlap.
+                unsafe {
+                    ptr::copy(in_buf, out, len);
+                }
+            }
+            // SAFETY: `out` is non-null, valid for `len` bytes, and no other Rust references alias it.
+            let out_slice = unsafe { slice::from_raw_parts_mut(out, len) };
+            let (blocks, remainder) = InOutBuf::from(out_slice).into_chunks::<U16>();
+            debug_assert!(remainder.is_empty());
+            blocks
+        };
+
+        let provider_ctx = unsafe { ProviderContext::from_raw(ctx) };
         if mode == SQLCIPHER_ENCRYPT {
+            let cipher = if let Some(provider_ctx) = provider_ctx {
+                let mut cache = provider_ctx.0.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((cached_key, cached_cipher)) = &cache.enc
+                    && cached_key.as_slice() == key_copy.as_slice()
+                {
+                    cached_cipher.clone()
+                } else {
+                    let cipher = Aes256Enc::new(key_copy.as_ref().into());
+                    cache.enc = Some((Zeroizing::new(*key_copy), cipher.clone()));
+                    cipher
+                }
+            } else {
+                Aes256Enc::new(key_copy.as_ref().into())
+            };
             let mut enc =
-                cbc::Encryptor::<Aes256>::new(key_copy.as_ref().into(), iv_copy.as_ref().into());
+                cbc::Encryptor::<Aes256Enc>::inner_iv_init(cipher, iv_copy.as_ref().into());
             enc.encrypt_blocks_inout_mut(blocks);
         } else {
+            let cipher = if let Some(provider_ctx) = provider_ctx {
+                let mut cache = provider_ctx.0.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((cached_key, cached_cipher)) = &cache.dec
+                    && cached_key.as_slice() == key_copy.as_slice()
+                {
+                    cached_cipher.clone()
+                } else {
+                    let cipher = Aes256Dec::new(key_copy.as_ref().into());
+                    cache.dec = Some((Zeroizing::new(*key_copy), cipher.clone()));
+                    cipher
+                }
+            } else {
+                Aes256Dec::new(key_copy.as_ref().into())
+            };
             let mut dec =
-                cbc::Decryptor::<Aes256>::new(key_copy.as_ref().into(), iv_copy.as_ref().into());
+                cbc::Decryptor::<Aes256Dec>::inner_iv_init(cipher, iv_copy.as_ref().into());
             dec.decrypt_blocks_inout_mut(blocks);
         }
 
@@ -508,9 +622,9 @@ mod tests {
         assert!(p.shutdown.is_none());
         assert!(p.next.is_null());
 
-        let mut ctx: *mut c_void = 0x1234 as *mut c_void;
+        let mut ctx: *mut c_void = ptr::null_mut();
         assert_eq!(unsafe { (p.ctx_init.unwrap())(&mut ctx) }, SQLITE_OK);
-        assert!(ctx.is_null());
+        assert!(!ctx.is_null());
         assert_eq!(
             unsafe { (p.ctx_init.unwrap())(ptr::null_mut()) },
             SQLITE_ERROR
@@ -1184,13 +1298,428 @@ mod tests {
     #[test]
     fn cipher_types_implement_zeroize_on_drop_and_buffers_zeroize() {
         fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
-        assert_zeroize_on_drop::<Aes256>();
-        assert_zeroize_on_drop::<cbc::Encryptor<Aes256>>();
-        assert_zeroize_on_drop::<cbc::Decryptor<Aes256>>();
+        assert_zeroize_on_drop::<aes::Aes256>();
+        assert_zeroize_on_drop::<cbc::Encryptor<aes::Aes256>>();
+        assert_zeroize_on_drop::<cbc::Decryptor<aes::Aes256>>();
 
         // Verify explicit buffer zeroization overwrites every byte.
         let mut sensitive = [0xA5u8; 64];
         sensitive.zeroize();
         assert_eq!(sensitive, [0u8; 64]);
+    }
+
+    #[test]
+    fn cached_ctx_matches_null_ctx_across_modes_and_buffer_layouts() {
+        let p = setup_provider();
+        let mut ctx: *mut c_void = ptr::null_mut();
+        assert_eq!(unsafe { (p.ctx_init.unwrap())(&mut ctx) }, SQLITE_OK);
+        assert!(!ctx.is_null());
+
+        let key = [0x11u8; AES256_KEY_SZ];
+        let iv = [0x22u8; AES_IV_SZ];
+        let hmac_key = [0x33u8; 32];
+        let plain: Vec<u8> = (0..128).map(|i| (i * 7 + 3) as u8).collect();
+
+        // Disjoint encrypt/decrypt with cached ctx vs null ctx.
+        let mut expected_ct = vec![0u8; plain.len()];
+        let mut cached_ct = vec![0u8; plain.len()];
+        assert_eq!(
+            unsafe {
+                (p.cipher.unwrap())(
+                    ptr::null_mut(),
+                    SQLCIPHER_ENCRYPT,
+                    key.as_ptr(),
+                    AES256_KEY_SZ as c_int,
+                    iv.as_ptr(),
+                    plain.as_ptr(),
+                    plain.len() as c_int,
+                    expected_ct.as_mut_ptr(),
+                )
+            },
+            SQLITE_OK
+        );
+        assert_eq!(
+            unsafe {
+                (p.cipher.unwrap())(
+                    ctx,
+                    SQLCIPHER_ENCRYPT,
+                    key.as_ptr(),
+                    AES256_KEY_SZ as c_int,
+                    iv.as_ptr(),
+                    plain.as_ptr(),
+                    plain.len() as c_int,
+                    cached_ct.as_mut_ptr(),
+                )
+            },
+            SQLITE_OK
+        );
+        assert_eq!(cached_ct, expected_ct);
+
+        let mut cached_pt = vec![0u8; plain.len()];
+        assert_eq!(
+            unsafe {
+                (p.cipher.unwrap())(
+                    ctx,
+                    SQLCIPHER_DECRYPT,
+                    key.as_ptr(),
+                    AES256_KEY_SZ as c_int,
+                    iv.as_ptr(),
+                    cached_ct.as_ptr(),
+                    cached_ct.len() as c_int,
+                    cached_pt.as_mut_ptr(),
+                )
+            },
+            SQLITE_OK
+        );
+        assert_eq!(cached_pt, plain);
+
+        // In-place (in == out).
+        let mut inplace = plain.clone();
+        assert_eq!(
+            unsafe {
+                (p.cipher.unwrap())(
+                    ctx,
+                    SQLCIPHER_ENCRYPT,
+                    key.as_ptr(),
+                    AES256_KEY_SZ as c_int,
+                    iv.as_ptr(),
+                    inplace.as_ptr(),
+                    inplace.len() as c_int,
+                    inplace.as_mut_ptr(),
+                )
+            },
+            SQLITE_OK
+        );
+        assert_eq!(inplace, expected_ct);
+
+        // Overlapping forward (out > in) and backward (out < in).
+        let mut overlap_fwd = vec![0u8; plain.len() + 16];
+        overlap_fwd[..plain.len()].copy_from_slice(&plain);
+        assert_eq!(
+            unsafe {
+                (p.cipher.unwrap())(
+                    ctx,
+                    SQLCIPHER_ENCRYPT,
+                    key.as_ptr(),
+                    AES256_KEY_SZ as c_int,
+                    iv.as_ptr(),
+                    overlap_fwd.as_ptr(),
+                    plain.len() as c_int,
+                    overlap_fwd.as_mut_ptr().add(16),
+                )
+            },
+            SQLITE_OK
+        );
+        assert_eq!(&overlap_fwd[16..], expected_ct.as_slice());
+
+        let mut overlap_bwd = vec![0u8; plain.len() + 16];
+        overlap_bwd[16..].copy_from_slice(&plain);
+        assert_eq!(
+            unsafe {
+                (p.cipher.unwrap())(
+                    ctx,
+                    SQLCIPHER_ENCRYPT,
+                    key.as_ptr(),
+                    AES256_KEY_SZ as c_int,
+                    iv.as_ptr(),
+                    overlap_bwd.as_ptr().add(16),
+                    plain.len() as c_int,
+                    overlap_bwd.as_mut_ptr(),
+                )
+            },
+            SQLITE_OK
+        );
+        assert_eq!(&overlap_bwd[..plain.len()], expected_ct.as_slice());
+
+        // HMAC with cached ctx vs null ctx.
+        let mut expected_tag = [0u8; 32];
+        let mut cached_tag = [0u8; 32];
+        assert_eq!(
+            unsafe {
+                (p.hmac.unwrap())(
+                    ptr::null_mut(),
+                    SQLCIPHER_HMAC_SHA256,
+                    hmac_key.as_ptr(),
+                    hmac_key.len() as c_int,
+                    plain.as_ptr(),
+                    64,
+                    plain.as_ptr().add(64),
+                    64,
+                    expected_tag.as_mut_ptr(),
+                )
+            },
+            SQLITE_OK
+        );
+        assert_eq!(
+            unsafe {
+                (p.hmac.unwrap())(
+                    ctx,
+                    SQLCIPHER_HMAC_SHA256,
+                    hmac_key.as_ptr(),
+                    hmac_key.len() as c_int,
+                    plain.as_ptr(),
+                    64,
+                    plain.as_ptr().add(64),
+                    64,
+                    cached_tag.as_mut_ptr(),
+                )
+            },
+            SQLITE_OK
+        );
+        assert_eq!(cached_tag, expected_tag);
+
+        assert_eq!(unsafe { (p.ctx_free.unwrap())(&mut ctx) }, SQLITE_OK);
+        assert!(ctx.is_null());
+        assert_eq!(unsafe { (p.ctx_free.unwrap())(&mut ctx) }, SQLITE_OK);
+    }
+
+    #[test]
+    fn rekey_and_hmac_algorithm_switch_invalidate_cache() {
+        let p = setup_provider();
+        let mut ctx: *mut c_void = ptr::null_mut();
+        assert_eq!(unsafe { (p.ctx_init.unwrap())(&mut ctx) }, SQLITE_OK);
+
+        let key_a = [0xAAu8; AES256_KEY_SZ];
+        let key_b = [0xBBu8; AES256_KEY_SZ];
+        let iv = [0x01u8; AES_IV_SZ];
+        let plain = [0x55u8; 64];
+
+        let mut out_a = [0u8; 64];
+        let mut out_b = [0u8; 64];
+        let mut expected_b = [0u8; 64];
+
+        assert_eq!(
+            unsafe {
+                (p.cipher.unwrap())(
+                    ctx,
+                    SQLCIPHER_ENCRYPT,
+                    key_a.as_ptr(),
+                    AES256_KEY_SZ as c_int,
+                    iv.as_ptr(),
+                    plain.as_ptr(),
+                    64,
+                    out_a.as_mut_ptr(),
+                )
+            },
+            SQLITE_OK
+        );
+        assert_eq!(
+            unsafe {
+                (p.cipher.unwrap())(
+                    ctx,
+                    SQLCIPHER_ENCRYPT,
+                    key_b.as_ptr(),
+                    AES256_KEY_SZ as c_int,
+                    iv.as_ptr(),
+                    plain.as_ptr(),
+                    64,
+                    out_b.as_mut_ptr(),
+                )
+            },
+            SQLITE_OK
+        );
+        assert_eq!(
+            unsafe {
+                (p.cipher.unwrap())(
+                    ptr::null_mut(),
+                    SQLCIPHER_ENCRYPT,
+                    key_b.as_ptr(),
+                    AES256_KEY_SZ as c_int,
+                    iv.as_ptr(),
+                    plain.as_ptr(),
+                    64,
+                    expected_b.as_mut_ptr(),
+                )
+            },
+            SQLITE_OK
+        );
+        assert_ne!(out_a, out_b);
+        assert_eq!(out_b, expected_b);
+
+        // Switch HMAC algorithm from SHA256 to SHA512 on the same key.
+        let mut tag256 = [0u8; 32];
+        let mut tag512 = [0u8; 64];
+        let mut expected512 = [0u8; 64];
+        assert_eq!(
+            unsafe {
+                (p.hmac.unwrap())(
+                    ctx,
+                    SQLCIPHER_HMAC_SHA256,
+                    key_a.as_ptr(),
+                    AES256_KEY_SZ as c_int,
+                    plain.as_ptr(),
+                    64,
+                    ptr::null(),
+                    0,
+                    tag256.as_mut_ptr(),
+                )
+            },
+            SQLITE_OK
+        );
+        assert_eq!(
+            unsafe {
+                (p.hmac.unwrap())(
+                    ctx,
+                    SQLCIPHER_HMAC_SHA512,
+                    key_a.as_ptr(),
+                    AES256_KEY_SZ as c_int,
+                    plain.as_ptr(),
+                    64,
+                    ptr::null(),
+                    0,
+                    tag512.as_mut_ptr(),
+                )
+            },
+            SQLITE_OK
+        );
+        assert_eq!(
+            unsafe {
+                (p.hmac.unwrap())(
+                    ptr::null_mut(),
+                    SQLCIPHER_HMAC_SHA512,
+                    key_a.as_ptr(),
+                    AES256_KEY_SZ as c_int,
+                    plain.as_ptr(),
+                    64,
+                    ptr::null(),
+                    0,
+                    expected512.as_mut_ptr(),
+                )
+            },
+            SQLITE_OK
+        );
+        assert_eq!(tag512, expected512);
+
+        assert_eq!(unsafe { (p.ctx_free.unwrap())(&mut ctx) }, SQLITE_OK);
+    }
+
+    #[test]
+    fn shared_ctx_is_safe_across_concurrent_threads() {
+        let p = setup_provider();
+        let mut ctx: *mut c_void = ptr::null_mut();
+        assert_eq!(unsafe { (p.ctx_init.unwrap())(&mut ctx) }, SQLITE_OK);
+        let ctx_addr = ctx as usize;
+
+        let key = [0x42u8; AES256_KEY_SZ];
+        let iv = [0x24u8; AES_IV_SZ];
+        let plain = [0x7Eu8; 64];
+
+        let mut expected_ct = [0u8; 64];
+        assert_eq!(
+            unsafe {
+                (p.cipher.unwrap())(
+                    ptr::null_mut(),
+                    SQLCIPHER_ENCRYPT,
+                    key.as_ptr(),
+                    AES256_KEY_SZ as c_int,
+                    iv.as_ptr(),
+                    plain.as_ptr(),
+                    64,
+                    expected_ct.as_mut_ptr(),
+                )
+            },
+            SQLITE_OK
+        );
+
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    let p = setup_provider();
+                    let ctx = ctx_addr as *mut c_void;
+                    for _ in 0..32 {
+                        let mut ct = [0u8; 64];
+                        assert_eq!(
+                            unsafe {
+                                (p.cipher.unwrap())(
+                                    ctx,
+                                    SQLCIPHER_ENCRYPT,
+                                    key.as_ptr(),
+                                    AES256_KEY_SZ as c_int,
+                                    iv.as_ptr(),
+                                    plain.as_ptr(),
+                                    64,
+                                    ct.as_mut_ptr(),
+                                )
+                            },
+                            SQLITE_OK
+                        );
+                        assert_eq!(ct, expected_ct);
+
+                        let mut tag = [0u8; 32];
+                        assert_eq!(
+                            unsafe {
+                                (p.hmac.unwrap())(
+                                    ctx,
+                                    SQLCIPHER_HMAC_SHA256,
+                                    key.as_ptr(),
+                                    AES256_KEY_SZ as c_int,
+                                    ct.as_ptr(),
+                                    64,
+                                    ptr::null(),
+                                    0,
+                                    tag.as_mut_ptr(),
+                                )
+                            },
+                            SQLITE_OK
+                        );
+                    }
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        assert_eq!(unsafe { (p.ctx_free.unwrap())(&mut ctx) }, SQLITE_OK);
+    }
+
+    #[test]
+    fn cached_ctx_4k_page_loop_sanity() {
+        let p = setup_provider();
+        let mut ctx: *mut c_void = ptr::null_mut();
+        assert_eq!(unsafe { (p.ctx_init.unwrap())(&mut ctx) }, SQLITE_OK);
+
+        let key = [0x99u8; AES256_KEY_SZ];
+        let iv = [0x12u8; AES_IV_SZ];
+        let page = vec![0x3Cu8; 4096];
+        let mut out = vec![0u8; 4096];
+        let mut tag = [0u8; 32];
+
+        for _ in 0..250 {
+            assert_eq!(
+                unsafe {
+                    (p.cipher.unwrap())(
+                        ctx,
+                        SQLCIPHER_ENCRYPT,
+                        key.as_ptr(),
+                        AES256_KEY_SZ as c_int,
+                        iv.as_ptr(),
+                        page.as_ptr(),
+                        page.len() as c_int,
+                        out.as_mut_ptr(),
+                    )
+                },
+                SQLITE_OK
+            );
+            assert_eq!(
+                unsafe {
+                    (p.hmac.unwrap())(
+                        ctx,
+                        SQLCIPHER_HMAC_SHA256,
+                        key.as_ptr(),
+                        AES256_KEY_SZ as c_int,
+                        out.as_ptr(),
+                        out.len() as c_int,
+                        iv.as_ptr(),
+                        iv.len() as c_int,
+                        tag.as_mut_ptr(),
+                    )
+                },
+                SQLITE_OK
+            );
+        }
+
+        assert_eq!(unsafe { (p.ctx_free.unwrap())(&mut ctx) }, SQLITE_OK);
     }
 }
