@@ -7,14 +7,14 @@ section is also its GitHub release notes.
 
 ## [Unreleased]
 
-### Changed
+## 0.16.0 - 2026-12-03
 
-- Added anomaly-aware `filter_tabular` (CSV, TSV, Markdown pipe, fixed-width CLI tables) and lossless-preserving `filter_structured_config` (multi-doc YAML, INI/TOML sections, large YAML), expanded `is_important_line`/`has_unnegated_token` failure markers (`npm ERR!`, `ERESOLVE`, Kubernetes pod states, HTTP 5xx, timeouts, bounded `fail`), trimmed `filter_search` colon/indent overhead, and lowered indexed whole-file `outline_instead` cutoff to `>= 200` lines and `>= 6 KiB` (#405; kept default `cos_floor` `Off` after the `memory-hook-prompts` pre-gate).
-- Enhanced `footnote run` JSON compaction with anomaly-aware row retention, homogeneous string/number array support, sparse non-blob scalar field preservation on flagged rows, 1-to-4 array envelope unwrapping, bounded depth-2 `children` tree previews, 1 KB array threshold, and zero-allocation anomaly scanning (#404).
+This release includes the changes prepared for v0.15.0, whose build failed before publication. If you are updating from v0.14.0 on Windows, the GitHub mirror supplies the installer and later updates come from GitLab.
 
-## 0.15.0 - 2026-12-02
-
-**v0.15.0** · 155 MRs since v0.14.0
+- **More readable command output.** `footnote run` compacts tables, configuration files and nested JSON while preserving failure rows. Indexed files can switch to an outline from 200 lines and 6 KiB (#404, #405).
+- **Working Linux builds and Windows installers.** The Linux release builds compile again. The Windows engine starts without DirectML installed, and the installer packages the required Visual C++ runtimes.
+- **Safer local state and memory.** Footnote enforces private file permissions on Windows, rejects malformed policy files, and checks encrypted storage settings before opening them. Memory repair preserves supersession history and scopes global recall signals to global entries.
+- **More reliable document indexing.** Word text nested inside other document elements is retained, and PowerPoint slides follow the presentation's declared order. Archive and spreadsheet size checks bound work on unusually large inputs.
 
 - **COBOL & C code graphs, plus sharper JS/Python/Rust indexing.** Indexes COBOL (`PERFORM`, `GO TO`, `CALL`, `COPY`, `EXEC CICS`/`SQL`, dynamic literal calls) and C (`COD-18`), lifts TS/Python/Rust parser recall by +0.36 (`COD-24`), and warns on high-stakes diffs with auto-fresh `code-sync`.
 - **Multilingual memory gating & model-calibrated cosine floors.** Extends non-English query gating to non-Latin scripts and DE/ES/PT (`+0.1759` `nDCG@10`), keeps FR->EN gains (`0.6627`), and adds `"cos_floor": "auto"` so `jina-v5-nano` uses calibrated thresholds (`0.48`/`0.52`) instead of `0.65`.
@@ -23,7 +23,7 @@ section is also its GitHub release notes.
 - **Shadow model routing & outcome capture.** Adds provider/ladder routing, `footnote_route` advisory decisions in `routing.jsonl`, and billed-cost outcome logging (`tests_green`/`build_green` signals) without forcing model overrides.
 - **GitLab home, release-gated user wiki & Windows hardening.** Moves project links and updates to GitLab (`v0.14` upgrades bridge smoothly from GitHub), ships a 10-page user wiki, hardens audit HMACs and Windows/file safety, and splits hook modules with React component tests.
 
-### Plus 78 bug fixes, 41 performance improvements, and workspace lint/component test gates.
+### Detailed changes prepared for v0.15.0
 
 <details>
 <summary>Full changelog</summary>
@@ -57,7 +57,7 @@ section is also its GitHub release notes.
 ### Fixed
 
 - **CLI default DB & project indexing** (#370, #396): `footnote memory-recall` and `footnote memory-pack` resolve the default memory DB without `--db`, and the Launcher indexes missing Library/Code graphs on demand (`#425`/`#426`).
-- **GitLab migration & update bridge** (#304, #305): pointed updater/links at `gitlab.com/johanproust/footnote` while publishing the Windows installer on the GitHub mirror so `v0.14.0` installs upgrade smoothly to `v0.15.0` and future updates check GitLab.
+- **GitLab migration & update bridge** (#304, #305): pointed updater/links at `gitlab.com/johanproust/footnote` while publishing the Windows installer on the GitHub mirror so `v0.14.0` installs can move to `v0.16.0` and future updates check GitLab.
 - **Security, filesystem & platform hardening**: added v2 full-entry HMAC audit chains, Windows System32/absolute-path tool resolution, junction/symlink rejection across settings and refactors, crawler special-IP SSRF blocking, bounded GGUF headers / sparse Office sheets / zstd session reads, pinned model SHA-256 verification, and 70+ targeted bug fixes across hooks, search, indexer, and launcher.
 
 ### Removed
