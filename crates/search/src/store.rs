@@ -306,40 +306,34 @@ fn finish_open(mut c: Connection, write: bool) -> Result<Connection> {
     if version > SCHEMA {
         bail!("unsupported future schema");
     }
-    if version == 0 && write {
-        let tx = c.transaction()?;
-        tx.execute_batch("CREATE TABLE sources(id INTEGER PRIMARY KEY,root TEXT NOT NULL,path TEXT NOT NULL UNIQUE,sha256 TEXT NOT NULL,revision INTEGER NOT NULL,status TEXT NOT NULL,extractor TEXT NOT NULL);
-            CREATE TABLE chunks(id INTEGER PRIMARY KEY AUTOINCREMENT,source_id INTEGER NOT NULL REFERENCES sources(id),heading TEXT NOT NULL,page INTEGER,line INTEGER NOT NULL,text TEXT NOT NULL);
-            CREATE VIRTUAL TABLE search_fts USING fts5(text,heading, tokenize='unicode61 remove_diacritics 2');
-            PRAGMA user_version=1;")?;
-        tx.commit()?;
-    }
-    if write {
+    if write && version < SCHEMA {
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version > SCHEMA {
+            bail!("unsupported future schema");
+        }
+        if version == 0 {
+            tx.execute_batch("CREATE TABLE sources(id INTEGER PRIMARY KEY,root TEXT NOT NULL,path TEXT NOT NULL UNIQUE,sha256 TEXT NOT NULL,revision INTEGER NOT NULL,status TEXT NOT NULL,extractor TEXT NOT NULL);
+                CREATE TABLE chunks(id INTEGER PRIMARY KEY AUTOINCREMENT,source_id INTEGER NOT NULL REFERENCES sources(id),heading TEXT NOT NULL,page INTEGER,line INTEGER NOT NULL,text TEXT NOT NULL);
+                CREATE VIRTUAL TABLE search_fts USING fts5(text,heading, tokenize='unicode61 remove_diacritics 2');")?;
+        }
         if version < 2 {
-            let tx = c.transaction()?;
             tx.execute_batch(crate::records::MIGRATION)?;
-            tx.pragma_update(None, "user_version", 2)?;
-            tx.commit()?;
         }
         if version < 3 {
-            let tx = c.transaction()?;
             tx.execute_batch("CREATE INDEX source_hash ON sources(sha256,status); CREATE INDEX chunk_source ON chunks(source_id);")?;
-            tx.pragma_update(None, "user_version", 3)?;
-            tx.commit()?;
         }
         if version < 4 {
-            let tx = c.transaction()?;
             tx.execute_batch(crate::semantic::MIGRATION)?;
-            tx.pragma_update(None, "user_version", 4)?;
-            tx.commit()?;
         }
         if version < 5 {
-            let tx = c.transaction()?;
             tx.execute_batch(MEMORY_MIGRATION)?;
-            tx.pragma_update(None, "user_version", 5)?;
-            tx.commit()?;
         }
-    } else if version != SCHEMA {
+        if version < SCHEMA {
+            tx.pragma_update(None, "user_version", SCHEMA)?;
+        }
+        tx.commit()?;
+    } else if !write && version != SCHEMA {
         bail!("schema migration required; run a write command");
     }
     Ok(c)
@@ -1077,5 +1071,67 @@ mod fastpath_tests {
             serde_json::json!("plain"),
         ];
         assert_eq!(json_len(&v), serde_json::to_vec(&v).unwrap().len() as u64);
+    }
+
+    #[test]
+    fn concurrent_open_serializes_schema_init_on_fresh_db() {
+        for _ in 0..10 {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("fresh.db");
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+            let handles: Vec<_> = (0..6)
+                .map(|_| {
+                    let db_path = db_path.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        let conn = open(&db_path, true).unwrap();
+                        let version: i64 = conn
+                            .pragma_query_value(None, "user_version", |r| r.get(0))
+                            .unwrap();
+                        assert_eq!(version, SCHEMA);
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_open_serializes_migrations_from_v1_db() {
+        for _ in 0..10 {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("v1.db");
+            {
+                let conn = Connection::open(&db_path).unwrap();
+                conn.execute_batch(
+                    "CREATE TABLE sources(id INTEGER PRIMARY KEY,root TEXT NOT NULL,path TEXT NOT NULL UNIQUE,sha256 TEXT NOT NULL,revision INTEGER NOT NULL,status TEXT NOT NULL,extractor TEXT NOT NULL);
+                    CREATE TABLE chunks(id INTEGER PRIMARY KEY AUTOINCREMENT,source_id INTEGER NOT NULL REFERENCES sources(id),heading TEXT NOT NULL,page INTEGER,line INTEGER NOT NULL,text TEXT NOT NULL);
+                    CREATE VIRTUAL TABLE search_fts USING fts5(text,heading, tokenize='unicode61 remove_diacritics 2');
+                    PRAGMA user_version=1;",
+                )
+                .unwrap();
+            }
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+            let handles: Vec<_> = (0..6)
+                .map(|_| {
+                    let db_path = db_path.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        let conn = open(&db_path, true).unwrap();
+                        let version: i64 = conn
+                            .pragma_query_value(None, "user_version", |r| r.get(0))
+                            .unwrap();
+                        assert_eq!(version, SCHEMA);
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        }
     }
 }
