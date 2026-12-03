@@ -243,7 +243,14 @@ pub fn git_command(cwd: &Path) -> std::io::Result<std::process::Command> {
         let here = std::env::current_dir()?.canonicalize()?;
         let checkout = cwd.canonicalize()?;
         let git = std::env::var_os("PATH")
-            .and_then(|path| git_on_windows_path(&path, &here, &checkout))
+            .and_then(|path| {
+                resolve_on_path(
+                    "git",
+                    &path,
+                    Some(std::ffi::OsStr::new(".exe")),
+                    &[&here, &checkout],
+                )
+            })
             .ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::NotFound, "git.exe not found on PATH")
             })?;
@@ -265,26 +272,6 @@ pub fn git_command(cwd: &Path) -> std::io::Result<std::process::Command> {
     Ok(cmd)
 }
 
-#[cfg(windows)]
-fn git_on_windows_path(
-    path: &std::ffi::OsStr,
-    here: &Path,
-    checkout: &Path,
-) -> Option<std::path::PathBuf> {
-    // An absolute executable bypasses the implicit Windows search of both working dirs.
-    std::env::split_paths(path)
-        .filter(|dir| dir.is_absolute())
-        .filter_map(|dir| {
-            let exe = dir.join("git.exe").canonicalize().ok()?;
-            let dir = dir.canonicalize().ok()?;
-            (dir != here && dir != checkout).then_some(exe)
-        })
-        .find(|exe| {
-            exe.parent()
-                .is_some_and(|dir| dir != here && dir != checkout)
-                && exe.is_file()
-        })
-}
 #[must_use]
 pub fn is_link(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok_and(|m| is_link_meta(&m))
@@ -324,9 +311,51 @@ pub fn scratch_dir() -> Result<std::path::PathBuf> {
 }
 
 pub fn no_links(p: &Path) -> Result<()> {
-    let abs = std::path::absolute(p)?;
-    if abs.ancestors().any(is_link) {
-        bail!("symlinks/reparse points are not allowed");
+    use std::path::{Component, PathBuf};
+
+    if p.as_os_str().is_empty() {
+        let _ = std::path::absolute(p)?;
+    }
+
+    let walk_components =
+        |cur: &mut PathBuf, components: std::path::Components<'_>| -> Result<()> {
+            for comp in components {
+                match comp {
+                    Component::Prefix(pr) => cur.push(pr.as_os_str()),
+                    Component::RootDir => cur.push(Component::RootDir),
+                    Component::CurDir => {}
+                    Component::Normal(seg) => {
+                        cur.push(seg);
+                        if is_link(cur) {
+                            bail!("symlinks/reparse points are not allowed");
+                        }
+                    }
+                    Component::ParentDir => {
+                        cur.pop();
+                    }
+                }
+            }
+            Ok(())
+        };
+
+    let mut cur = PathBuf::new();
+    let mut comps = p.components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Prefix(_)), Some(Component::RootDir)) => {
+            walk_components(&mut cur, p.components())?;
+        }
+        (Some(Component::RootDir), _) if !cfg!(windows) => {
+            walk_components(&mut cur, p.components())?;
+        }
+        (Some(Component::Prefix(_)), _) | (Some(Component::RootDir), _) => {
+            let abs = std::path::absolute(p)?;
+            walk_components(&mut cur, abs.components())?;
+        }
+        _ => {
+            let cwd = std::env::current_dir()?;
+            walk_components(&mut cur, cwd.components())?;
+            walk_components(&mut cur, p.components())?;
+        }
     }
     Ok(())
 }
@@ -462,7 +491,69 @@ mod bounded_read_tests {
 }
 
 #[cfg(test)]
+mod no_links_tests {
+    use super::no_links;
+    use std::path::PathBuf;
+
+    #[cfg(windows)]
+    #[test]
+    fn no_links_rejects_trailing_slash_and_parent_traversal_through_junction() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        let junc = temp.path().join("junc");
+        std::fs::create_dir(&target).unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junc)
+            .arg(&target)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+
+        let trailing = format!("{}\\", junc.display());
+        assert!(
+            no_links(&PathBuf::from(&trailing)).is_err(),
+            "no_links should reject trailing backslash on junction: {trailing}"
+        );
+        assert!(
+            no_links(&junc.join("..").join("target")).is_err(),
+            "no_links should reject .. traversal through junction"
+        );
+        assert!(
+            crate::config::validate_dir_option("library.corpora_dir", &trailing).is_err(),
+            "validate_dir_option should reject trailing backslash on junction: {trailing}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_links_rejects_trailing_slash_and_parent_traversal_through_symlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        let link = temp.path().join("link");
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let trailing = format!("{}/", link.display());
+        assert!(
+            no_links(&PathBuf::from(&trailing)).is_err(),
+            "no_links should reject trailing slash on symlink: {trailing}"
+        );
+        assert!(
+            no_links(&link.join("..").join("target")).is_err(),
+            "no_links should reject .. traversal through symlink"
+        );
+        assert!(
+            crate::config::validate_dir_option("library.corpora_dir", &trailing).is_err(),
+            "validate_dir_option should reject trailing slash on symlink: {trailing}"
+        );
+    }
+}
+
+#[cfg(test)]
 mod helper_env_tests {
+    #[cfg(windows)]
+    static PATH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     #[cfg(windows)]
     #[test]
     fn windows_tools_are_resolved_under_system32() {
@@ -488,9 +579,44 @@ mod helper_env_tests {
     #[cfg(windows)]
     #[test]
     fn git_command_uses_an_absolute_executable() {
+        let _guard = PATH_LOCK.lock().unwrap();
         let checkout = tempfile::tempdir().unwrap();
         let cmd = crate::git_command(checkout.path()).unwrap();
         assert!(std::path::Path::new(cmd.get_program()).is_absolute());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn git_command_skips_checkout_bin_on_path() {
+        let _guard = PATH_LOCK.lock().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let checkout = temp.path().join("checkout");
+        let checkout_bin = checkout.join("bin");
+        std::fs::create_dir_all(&checkout_bin).unwrap();
+        std::fs::write(checkout_bin.join("git.exe"), b"").unwrap();
+
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let new_path = std::env::join_paths(
+            std::iter::once(checkout_bin.clone()).chain(std::env::split_paths(&old_path)),
+        )
+        .unwrap();
+        unsafe {
+            std::env::set_var("PATH", &new_path);
+        }
+        let cmd = crate::git_command(&checkout);
+        unsafe {
+            std::env::set_var("PATH", &old_path);
+        }
+
+        let cmd = cmd.unwrap();
+        let resolved = std::path::PathBuf::from(cmd.get_program())
+            .canonicalize()
+            .unwrap();
+        assert_ne!(
+            resolved,
+            checkout_bin.join("git.exe").canonicalize().unwrap(),
+            "git_command must skip <checkout>\\bin\\git.exe"
+        );
     }
 
     #[cfg(windows)]
@@ -499,18 +625,26 @@ mod helper_env_tests {
         let temp = tempfile::tempdir().unwrap();
         let here = temp.path().join("here");
         let checkout = temp.path().join("checkout");
+        let checkout_bin = checkout.join("bin");
         let bin = temp.path().join("bin");
-        for dir in [&here, &checkout, &bin] {
-            std::fs::create_dir(dir).unwrap();
+        for dir in [&here, &checkout, &checkout_bin, &bin] {
+            std::fs::create_dir_all(dir).unwrap();
             std::fs::write(dir.join("git.exe"), b"").unwrap();
         }
-        let path =
-            std::env::join_paths([std::path::Path::new("."), &here, &checkout, &bin]).unwrap();
+        let path = std::env::join_paths([
+            std::path::Path::new("."),
+            &here,
+            &checkout,
+            &checkout_bin,
+            &bin,
+        ])
+        .unwrap();
         assert_eq!(
-            crate::git_on_windows_path(
+            crate::resolve_on_path(
+                "git",
                 &path,
-                &here.canonicalize().unwrap(),
-                &checkout.canonicalize().unwrap()
+                Some(std::ffi::OsStr::new(".exe")),
+                &[&here, &checkout],
             ),
             Some(bin.join("git.exe").canonicalize().unwrap())
         );
