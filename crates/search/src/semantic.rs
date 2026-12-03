@@ -1873,8 +1873,8 @@ fn in_placeholders(n: usize) -> String {
 }
 
 /// The shortlist vector lookup for `n` ids: parameters are `model`, `kind`, then the `n` ids.
-fn prepare_shortlist(c: &Connection, n: usize) -> Result<rusqlite::Statement<'_>> {
-    Ok(c.prepare(&format!(
+fn prepare_shortlist(c: &Connection, n: usize) -> Result<rusqlite::CachedStatement<'_>> {
+    Ok(c.prepare_cached(&format!(
         "SELECT id,signature,vector FROM embeddings WHERE model=?1 AND kind=?2 AND id IN ({})",
         in_placeholders(n)
     ))?)
@@ -2582,14 +2582,14 @@ impl Dense {
         let mut cos: Vec<Vec<f32>> = vec![vec![f32::NAN; keys.len()]; recipes.len()];
         let mut ok = vec![true; keys.len()];
         let chunk_end = keys.partition_point(|&(k, _)| k == 0);
-        let mut full_stmt: Option<rusqlite::Statement<'_>> = None;
+        let mut full_stmt: Option<rusqlite::CachedStatement<'_>> = None;
         for (mi, ((_, identity, _), qv)) in recipes.iter().zip(qvecs).enumerate() {
             let (qi, q_scale) = quantize_query(qv);
             for (kind_name, range) in [("chunk", 0..chunk_end), ("record", chunk_end..keys.len())] {
                 let active: Vec<usize> = range.filter(|&i| ok[i]).collect();
                 for batch in active.chunks(SHORTLIST_BATCH) {
                     let mut matched = vec![false; batch.len()];
-                    let mut process_row = |id: i64, sig: String, blob: Vec<u8>| -> Result<()> {
+                    let mut process_row = |id: i64, sig: &str, blob: &[u8]| -> Result<()> {
                         let Ok(pos) = batch.binary_search_by_key(&id, |&idx| keys[idx].1) else {
                             return Ok(());
                         };
@@ -2598,19 +2598,19 @@ impl Dense {
                             ok[i] = false;
                             return Ok(());
                         }
-                        let scale = check_blob(&blob)?;
+                        let scale = check_blob(blob)?;
                         if blob.len() != 4 + qi.len() {
                             bail!("query vector has the wrong dimension");
                         }
                         if mi == 0 {
-                            sigs[i] = sig.into_boxed_str();
+                            sigs[i] = sig.into();
                         }
                         matched[pos] = true;
-                        let dot = dot_i8(blob_i8(&blob), &qi);
+                        let dot = dot_i8(blob_i8(blob), &qi);
                         cos[mi][i] = (dot as f32) * (scale * q_scale);
                         Ok(())
                     };
-                    let mut query_batch = |stmt: &mut rusqlite::Statement<'_>| -> Result<()> {
+                    let mut query_batch = |stmt: &mut rusqlite::CachedStatement<'_>| -> Result<()> {
                         let mut params_vec: Vec<&dyn rusqlite::ToSql> =
                             Vec::with_capacity(2 + batch.len());
                         params_vec.push(identity);
@@ -2620,7 +2620,11 @@ impl Dense {
                         }
                         let mut rows = stmt.query(rusqlite::params_from_iter(params_vec))?;
                         while let Some(r) = rows.next()? {
-                            process_row(r.get(0)?, r.get(1)?, r.get(2)?)?;
+                            process_row(
+                                r.get(0)?,
+                                r.get_ref(1)?.as_str()?,
+                                r.get_ref(2)?.as_blob()?,
+                            )?;
                         }
                         Ok(())
                     };
@@ -3080,13 +3084,14 @@ pub fn search_resolved(
     let expr = crate::store::match_expr(q);
     let visible = crate::store::public_chunk_filter(c, f.only.as_ref())?;
     let only = visible.as_ref().or(f.only.as_ref());
-    let allowed = |id: &i64| only.is_none_or(|o| o.contains(id));
+    let private = crate::store::personal_chunk_ids(c)?;
+    let allowed = |id: &i64| only.is_none_or(|o| o.contains(id)) && !private.contains(id);
     let chunk_lex: Vec<(i64, f64)> = if structured {
         vec![]
     } else {
         crate::metrics::timed!(
             "search.keywords",
-            crate::store::filtered_lexical_chunks(c, q, SHORTLIST, only)
+            crate::store::filtered_lexical_chunks(c, q, SHORTLIST, only, Some(&private))
         )?
     };
     let record_lex = crate::records::lexical_hits(c, &expr, POOL, f)?;
@@ -3108,7 +3113,7 @@ pub fn search_resolved(
     )?;
     let scan = stored as usize <= scan_limit();
     let keep = |kind: &str, id: i64| match kind {
-        "record" => eligible.contains(&id),
+        "record" => eligible.as_ref().is_none_or(|ids| ids.contains(&id)),
         _ => !structured && allowed(&id),
     };
     let z_weights = model_z_weights(recipes, q);
@@ -3157,65 +3162,84 @@ pub fn search_resolved(
     let mut cands: Vec<Cand> = Vec::new();
     let public = crate::store::public_chunk_sql();
     let mut with_vectors = 0usize;
-    // A full scan has the live ids and the signature check in `verified`: no query and no hash here. Only the shortlist of a
-    // very large corpus (no resident matrix) still reads each candidate to check it.
-    let mut chunk_row = None;
-    let mut record_row = None;
-    if verified.is_none() {
-        chunk_row = Some(c.prepare(&format!("SELECT s.sha256,s.revision,c.heading,c.text FROM chunks c JOIN sources s ON s.id=c.source_id WHERE c.id=?1 AND s.status='indexed' AND {public}"))?);
-        record_row = Some(c.prepare("SELECT payload_sha256,revision FROM records WHERE id=?1")?);
+    // Validate all shortlist entries in bounded queries and retain chunk columns for winner construction.
+    let chunk_ids: Vec<i64> = wanted
+        .iter()
+        .filter(|(kind, _)| *kind == 0)
+        .map(|(_, id)| *id)
+        .collect();
+    let mut candidate_hits = HashMap::with_capacity(chunk_ids.len());
+    let mut stale_vectors = HashSet::new();
+    for batch in chunk_ids.chunks(250) {
+        let placeholders = std::iter::repeat_n("?", batch.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut stmt = c.prepare(&format!(
+            "{} WHERE c.id IN ({placeholders}) AND s.status='indexed' AND {public}",
+            crate::store::HIT
+        ))?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(batch.iter()))?;
+        while let Some(row) = rows.next()? {
+            let hit = crate::store::HitFields::from_row(row)?;
+            if verified
+                .as_ref()
+                .is_some_and(|v| !v.chunks.contains(&hit.id))
+            {
+                continue;
+            }
+            if verified.is_none()
+                && let Some((_, _, sig)) = dense.get(&(0, hit.id))
+            {
+                let text = chunk_text(&hit.heading, &hit.text);
+                if chunk_signature(&text) != sig
+                    && old_chunk_signature(&hit.sha, hit.revision, &text) != sig
+                {
+                    stale_vectors.insert((0, hit.id));
+                }
+            }
+            candidate_hits.insert(hit.id, hit);
+        }
+    }
+    let record_ids: Vec<i64> = wanted
+        .iter()
+        .filter(|(kind, _)| *kind == 1)
+        .map(|(_, id)| *id)
+        .collect();
+    let mut live_records = HashSet::with_capacity(record_ids.len());
+    for batch in record_ids.chunks(250) {
+        let placeholders = std::iter::repeat_n("?", batch.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut stmt = c.prepare(&format!(
+            "SELECT id,payload_sha256,revision FROM records WHERE id IN ({placeholders})"
+        ))?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(batch.iter()))?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            if verified.as_ref().is_some_and(|v| !v.records.contains(&id)) {
+                continue;
+            }
+            if verified.is_none()
+                && let Some((_, _, sig)) = dense.get(&(1, id))
+            {
+                let signature = format!("{}:{}", row.get::<_, String>(1)?, row.get::<_, i64>(2)?);
+                if sig != signature {
+                    stale_vectors.insert((1, id));
+                }
+            }
+            live_records.insert(id);
+        }
     }
     for (kind, id) in wanted {
-        let d_entry = if let Some(v) = &verified {
-            let live = if kind == 1 {
-                v.records.contains(&id)
-            } else {
-                v.chunks.contains(&id)
-            };
-            if !live {
-                continue; // deleted, or its source is no longer indexed
-            }
-            dense.get(&(kind, id)).map(|(z, cos, _)| (z, cos))
-        } else {
-            let live = if kind == 1 {
-                record_row
-                    .as_mut()
-                    .context("prepared without a verified matrix")?
-                    .query_row([id], |r| {
-                        Ok(format!(
-                            "{}:{}",
-                            r.get::<_, String>(0)?,
-                            r.get::<_, i64>(1)?
-                        ))
-                    })
-                    .optional()?
-            } else {
-                chunk_row
-                    .as_mut()
-                    .context("prepared without a verified matrix")?
-                    .query_row([id], |r| {
-                        let text = chunk_text(&r.get::<_, String>(2)?, &r.get::<_, String>(3)?);
-                        // Both forms: a database not yet rebuilt since the signature change keeps its vectors in use.
-                        Ok(format!(
-                            "{}|{}",
-                            chunk_signature(&text),
-                            old_chunk_signature(
-                                &r.get::<_, String>(0)?,
-                                r.get::<_, i64>(1)?,
-                                &text
-                            )
-                        ))
-                    })
-                    .optional()?
-            };
-            let Some(signature) = live else {
-                continue; // deleted, or its source is no longer indexed
-            };
-            dense
-                .get(&(kind, id))
-                .filter(|(_, _, sig)| signature.split('|').any(|s| *s == **sig))
-                .map(|(z, cos, _)| (z, cos))
-        };
+        if (kind == 0 && !candidate_hits.contains_key(&id))
+            || (kind == 1 && !live_records.contains(&id))
+        {
+            continue;
+        }
+        let d_entry = dense
+            .get(&(kind, id))
+            .filter(|_| !stale_vectors.contains(&(kind, id)))
+            .map(|(z, cos, _)| (z, cos));
         let d = d_entry.map(|(b, _)| b);
         let d_cos = d_entry.map(|(_, c)| c);
         with_vectors += usize::from(d.is_some());
@@ -3234,10 +3258,6 @@ pub fn search_resolved(
     let mut seen = HashSet::new();
     let mut cap = crate::store::PerSource::new(f.per_source);
     let mut fresh = crate::store::FreshnessCache::new();
-    let mut chunk = c.prepare(&format!(
-        "{} WHERE c.id=?1 AND s.status='indexed' AND {public}",
-        crate::store::HIT
-    ))?;
     for (i, score) in &ranked {
         if results.len() + records.len() >= limit {
             break;
@@ -3246,21 +3266,20 @@ pub fn search_resolved(
         let mut v = if cand.kind == 1 {
             crate::records::get(c, cand.id, false)?
         } else {
-            let mut rows = chunk.query([cand.id])?;
-            let Some(row) = rows.next()? else {
+            let Some(fields) = candidate_hits.remove(&cand.id) else {
                 continue;
             };
-            let key: (String, String, Option<i64>, i64, String) = (
-                row.get(2)?,
-                row.get(6)?,
-                row.get(7)?,
-                row.get(8)?,
-                row.get(9)?,
+            let key = (
+                fields.sha.clone(),
+                fields.heading.clone(),
+                fields.page,
+                fields.line,
+                fields.text.clone(),
             );
-            if !seen.insert(key) || !cap.allow(row.get_ref(1)?.as_str()?) {
+            if !seen.insert(key) || !cap.allow(&fields.path) {
                 continue;
             }
-            crate::store::cached_hit(row, false, &mut fresh)?
+            crate::store::cached_hit_fields(fields, false, &mut fresh)?
         };
         v["fusion_score"] = json!(score);
         if let Some(c) = cand.dense_cos
