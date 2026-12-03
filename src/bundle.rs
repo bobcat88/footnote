@@ -121,14 +121,12 @@ fn models_differ(manifest: &str, machine: &[String]) -> bool {
 pub fn keygen(file: &Path) -> Result<Value> {
     let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
         .map_err(|_| anyhow::anyhow!("no randomness"))?;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(file)
-        .with_context(|| format!("create {}", file.display()))?;
-    // Restricted before the key is written, so it is never readable by others.
-    footnote_core::state::make_file_private(file)?;
-    f.write_all(hex(pkcs8.as_ref()).as_bytes())?;
+    let mut f = footnote_core::state::create_private_file_new(file)?;
+    if let Err(err) = f.write_all(hex(pkcs8.as_ref()).as_bytes()) {
+        drop(f);
+        let _ = std::fs::remove_file(file);
+        return Err(err.into());
+    }
     let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(
         json!({"private_key_file": file, "public_key": hex(pair.public_key().as_ref()), "key_id": key_id(pair.public_key().as_ref()),
@@ -526,5 +524,83 @@ mod tests {
         );
         assert!(stalled.is_err());
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn keygen_rejects_symlink_or_junction_and_leaves_target_empty() {
+        let t = tempfile::tempdir().unwrap();
+        let target = t.path().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let link = t.path().join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&target)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed: {status}");
+        }
+        let key_path = link.join("signing.key");
+        assert!(keygen(&key_path).is_err());
+        assert!(
+            std::fs::read_dir(&target).unwrap().next().is_none(),
+            "target directory must remain empty"
+        );
+    }
+
+    #[test]
+    fn keygen_creates_owner_only_key_and_refuses_overwrite() {
+        let t = tempfile::tempdir().unwrap();
+        let parent = t.path().join("loose-parent");
+        std::fs::create_dir_all(&parent).unwrap();
+        #[cfg(windows)]
+        {
+            let grant = std::process::Command::new("icacls")
+                .arg(&parent)
+                .args(["/grant", "*S-1-1-0:(OI)(CI)R"])
+                .output()
+                .unwrap();
+            assert!(grant.status.success(), "{grant:?}");
+        }
+
+        let key_path = parent.join("signing.key");
+        keygen(&key_path).unwrap();
+        assert!(key_path.is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&key_path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("icacls")
+                .arg(&key_path)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let listing = String::from_utf8_lossy(&out.stdout).to_lowercase();
+            let user = std::env::var("USERNAME").unwrap().to_lowercase();
+            assert!(
+                !listing.contains("(i)"),
+                "inherited ACE survived: {listing}"
+            );
+            assert!(
+                !listing.contains("everyone"),
+                "Everyone survived: {listing}"
+            );
+            assert!(
+                listing.contains(&format!("\\{user}:")),
+                "user missing: {listing}"
+            );
+            assert!(listing.contains("system:"), "SYSTEM missing: {listing}");
+        }
+
+        assert!(keygen(&key_path).is_err(), "keygen must refuse overwrite");
     }
 }
