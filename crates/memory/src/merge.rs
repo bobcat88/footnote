@@ -2,8 +2,8 @@
 
 use super::{
     ANCHORS, Connection, Context, MAX_ANCHORS, MAX_TAGS, MAX_TEXT, MEMORY_SCOPE, ORIGINS,
-    OptionalExtension, PREFIX, PUBLIC_MEMORY, Result, TAGS, Value, chunk_of, has_table, hash, json,
-    lexical, params, reindex, retire, source_status,
+    OptionalExtension, PREFIX, PUBLIC_MEMORY, Result, SAVED_AT, TAGS, Value, chunk_of, has_table,
+    hash, json, lexical, now_secs, params, reindex, retire, source_status,
 };
 
 /// Lineage of merged memories (#694): one row per source a merged memory replaced. Created on first merge, like `memory_tags`.
@@ -52,17 +52,12 @@ pub(crate) fn undo_merges(
     let (mut undone, mut restored) = (vec![], vec![]);
     for m in merged_of(tx, source)? {
         // A merged memory that a later merge replaced comes back first, so that merge is undone too.
-        if source_status(tx, m)? == "superseded"
-            && depth < MAX_UNDO_DEPTH
-            && merge_is_live(tx, m, 0)?
-        {
-            reindex(tx, m)?;
+        let status = source_status(tx, m)?;
+        if status == "superseded" && depth < MAX_UNDO_DEPTH && merge_is_live(tx, m, depth)? {
             let (u, r) = undo_merges(tx, m, depth + 1)?;
             undone.extend(u);
-            restored.push(chunk_of(tx, m)?);
             restored.extend(r);
-        }
-        if source_status(tx, m)? != "indexed" {
+        } else if status != "indexed" {
             continue;
         }
         retire(tx, m, "deleted")?;
@@ -180,13 +175,14 @@ pub fn merge(c: &mut Connection, ids: &[i64], text: &str) -> Result<Value> {
     tx.execute_batch(ANCHORS)?;
     tx.execute_batch(ORIGINS)?;
     tx.execute_batch(MERGES)?;
+    tx.execute_batch(SAVED_AT)?;
     let path = format!(
         "{PREFIX}{}",
         &hash(format!("{}\n{}\n{text}", plan.scope, plan.kind).as_bytes())[..32]
     );
     // New, or revived after an undone merge or a forget; a live memory with the same text means nothing to merge into.
     let changed = tx.execute(
-        "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES(?1,?2,?3,1,'indexed','memory-v1') ON CONFLICT(path) DO UPDATE SET status='indexed',revision=sources.revision+1 WHERE sources.status IN ('deleted','superseded')",
+        "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES(?1,?2,?3,1,'indexed','memory-v1') ON CONFLICT(path) DO UPDATE SET status='indexed',revision=sources.revision+1 WHERE sources.status NOT IN ('indexed','pending')",
         params![format!("{PREFIX}{}", plan.scope), path, hash(text.as_bytes())],
     )?;
     anyhow::ensure!(
@@ -210,6 +206,13 @@ pub fn merge(c: &mut Connection, ids: &[i64], text: &str) -> Result<Value> {
     for t in &plan.tags {
         tx.execute("INSERT INTO memory_tags VALUES(?1,?2)", params![id, t])?;
     }
+    if has_table(&tx, "memory_recurrences")? {
+        tx.execute("DELETE FROM memory_recurrences WHERE source_id=?1", [id])?;
+    }
+    if has_table(&tx, "memory_guarded_at")? {
+        tx.execute("DELETE FROM memory_guarded_at WHERE source_id=?1", [id])?;
+    }
+    crate::recurrence::sync_guarded_marker(&tx, id, plan.tags.iter().any(|t| t == "guarded"))?;
     tx.execute("DELETE FROM memory_anchors WHERE source_id=?1", [id])?;
     for a in &plan.anchors {
         tx.execute("INSERT INTO memory_anchors VALUES(?1,?2)", params![id, a])?;
@@ -217,6 +220,10 @@ pub fn merge(c: &mut Connection, ids: &[i64], text: &str) -> Result<Value> {
     tx.execute(
         "INSERT OR REPLACE INTO memory_origin VALUES(?1,'clean')",
         [id],
+    )?;
+    tx.execute(
+        "INSERT OR REPLACE INTO memory_saved_at VALUES(?1,?2)",
+        params![id, now_secs()],
     )?;
     footnote_search::store::add_chunk(
         &tx,
