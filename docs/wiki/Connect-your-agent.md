@@ -59,6 +59,9 @@ warm prompt-time hook answers in 16.41 ms at the median ([BENCHMARKS.md](../../B
 
 Memory and its hooks are described in [Footnote Memory](Memory.md); code lookups in [Footnote Code](Code.md).
 
+Use `footnote run --stdin --family git` to replay saved `git diff` or `git show` output with its edits visible.
+For numbered, path-prefixed ripgrep context, Footnote keeps match lines intact and shortens the paths on nearby lines.
+
 ## What they cost in tokens
 
 Everything Footnote adds to a turn goes through one shared budget, and the same memory is never delivered twice by hook

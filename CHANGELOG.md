@@ -7,6 +7,10 @@ section is also its GitHub release notes.
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserve added and deleted lines when replaying Git patches through stdin, and shorten ripgrep context prefixes while keeping match lines and context text intact (#455).
+
 ## 0.16.0 - 2026-12-03
 
 This release includes the changes prepared for v0.15.0, whose build failed before publication. If you are updating from v0.14.0 on Windows, the GitHub mirror supplies the installer and later updates come from GitLab.

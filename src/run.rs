@@ -3307,6 +3307,14 @@ fn filter_git(subcommand: Option<&str>, raw: &str) -> String {
         Some("status") => filter_git_status(raw),
         Some("log") => filter_git_log(raw),
         Some("diff" | "show") => filter_git_diff(raw),
+        None if (raw.starts_with("diff --git ") || raw.starts_with("commit "))
+            && raw
+                .lines()
+                .skip_while(|line| !line.starts_with("diff --git "))
+                .any(|line| line.starts_with("@@ ")) =>
+        {
+            filter_git_diff(raw)
+        }
         _ => filter_generic(raw),
     }
 }
@@ -3507,9 +3515,13 @@ fn filter_git_log(raw: &str) -> String {
 fn filter_git_diff(raw: &str) -> String {
     let lines: Vec<&str> = raw.lines().collect();
     let mut out = Vec::new();
+    let mut in_patch = !raw.starts_with("commit ");
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
+        if line.starts_with("diff --") {
+            in_patch = true;
+        }
         if line.starts_with("index ")
             || line.starts_with("old mode ")
             || line.starts_with("new mode ")
@@ -3535,7 +3547,7 @@ fn filter_git_diff(raw: &str) -> String {
 
         if is_header || is_change {
             out.push(line);
-        } else if line.starts_with(' ') {
+        } else if in_patch && line.starts_with(' ') {
             // Preserve 1 line of adjacent unchanged context around any edit as byte-exact anchor.
             let prev_change = i > 0 && is_diff_edit_line(lines[i - 1]);
             let next_change = i + 1 < lines.len() && is_diff_edit_line(lines[i + 1]);
@@ -3561,6 +3573,15 @@ fn is_diff_edit_line(line: &str) -> bool {
 
 fn filter_search(raw: &str) -> String {
     let clean = strip_ansi(raw);
+    if clean.lines().any(|line| {
+        line == "--" || split_search_record(line).is_some_and(|(_, separator, _)| separator == '-')
+    }) && clean
+        .lines()
+        .any(|line| split_search_record(line).is_some_and(|(_, separator, _)| separator == ':'))
+    {
+        return compact_search_context(&clean).unwrap_or_else(|| raw.to_string());
+    }
+
     let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
     let mut ungrouped: Vec<String> = Vec::new();
@@ -3596,6 +3617,55 @@ fn filter_search(raw: &str) -> String {
         out.push(u);
     }
     out.join("\n")
+}
+
+/// Path-prefixed grep context blocks have one path, consecutive line numbers,
+/// and at least one match. Match rows supply the path for the shortened context rows.
+fn compact_search_context(raw: &str) -> Option<String> {
+    let lines: Vec<_> = raw.lines().collect();
+    let mut output = Vec::with_capacity(lines.len());
+    let mut shortened = false;
+    for (index, block) in lines.split(|line| *line == "--").enumerate() {
+        let (block_path, _, _) = split_search_record(block.first()?)?;
+        let mut previous: Option<u64> = None;
+        let mut has_match = false;
+        if index != 0 {
+            output.push("--");
+        }
+        for line in block {
+            let (path, separator, rest) = split_search_record(line)?;
+            let number: u64 = rest.split_once(separator)?.0.parse().ok()?;
+            if path != block_path
+                || previous.is_some_and(|prev| prev.checked_add(1) != Some(number))
+            {
+                return None;
+            }
+            previous = Some(number);
+            if separator == ':' {
+                has_match = true;
+                output.push(line);
+            } else {
+                shortened = true;
+                output.push(rest);
+            }
+        }
+        if !has_match {
+            return None;
+        }
+    }
+    shortened.then(|| output.join("\n"))
+}
+
+fn split_search_record(line: &str) -> Option<(&str, char, &str)> {
+    for (index, separator) in line.match_indices([':', '-']) {
+        let separator = separator.as_bytes()[0];
+        let rest = &line[index + 1..];
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if index > 0 && digits > 0 && rest.as_bytes().get(digits) == Some(&separator) {
+            return Some((&line[..index], char::from(separator), rest));
+        }
+    }
+    None
 }
 
 /// Split `path:line:rest` or `C:\path:line:rest` into `(&str path, &str "line:rest")`.
@@ -6628,6 +6698,65 @@ no changes added to commit (use \"git add\" and/or \"git commit -a\")
         assert!(out.contains(" anchor_after"));
         assert!(!out.contains("index 1111111..2222222"));
         assert!(!out.contains("ctx1"));
+    }
+
+    #[test]
+    fn git_stdin_patch_preserves_all_edits() {
+        use std::fmt::Write as _;
+
+        let mut raw = String::from(
+            "diff --git a/src/lib.rs b/src/lib.rs\nindex abc..def 100644\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,100 +1,101 @@\n",
+        );
+        let padding = "x".repeat(120);
+        for i in 1..=100 {
+            writeln!(raw, " unchanged context {i} {padding}").unwrap();
+            if i == 50 {
+                raw.push_str("+        let added_in_the_middle = 1;\n");
+            }
+        }
+        let out = filter_output(CommandFamily::Git, None, &raw);
+        assert_eq!(
+            out,
+            format!(
+                "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,100 +1,101 @@\n unchanged context 50 {padding}\n+        let added_in_the_middle = 1;\n unchanged context 51 {padding}"
+            )
+        );
+        let preamble =
+            "commit 0123456789abcdef\nAuthor: Dev <dev@example.com>\n\n    Add a binding\n";
+        assert_eq!(
+            filter_output(CommandFamily::Git, None, &format!("{preamble}\n{raw}")),
+            format!(
+                "commit 0123456789abcdef\nAuthor: Dev <dev@example.com>\n    Add a binding\n{out}"
+            )
+        );
+    }
+
+    #[test]
+    fn search_context_compacts_prefixes_and_keeps_match_lines() {
+        let raw = concat!(
+            "C:\\work tree\\a.rs-10- before\r\n",
+            "C:\\work tree\\a.rs:11: match\r\n",
+            "C:\\work tree\\a.rs-12- after:20: still context\r\n",
+            "--\r\n",
+            "src/b.rs:15: next match\r\n",
+            "src/b.rs-16- more context\r\n",
+        );
+        assert_eq!(
+            filter_output(CommandFamily::Search, None, raw),
+            concat!(
+                "10- before\n",
+                "C:\\work tree\\a.rs:11: match\n",
+                "12- after:20: still context\n",
+                "--\n",
+                "src/b.rs:15: next match\n",
+                "16- more context"
+            )
+        );
+        let ambiguous = "src/a.rs-1-before\nsrc/a.rs:2:match\nwarning: output truncated\n";
+        assert_eq!(
+            filter_output(CommandFamily::Search, None, ambiguous),
+            ambiguous
+        );
     }
 
     #[test]
