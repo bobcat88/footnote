@@ -311,64 +311,91 @@ pub fn scratch_dir() -> Result<std::path::PathBuf> {
 }
 
 pub fn no_links(p: &Path) -> Result<()> {
+    no_links_with_leaf_meta(p).map(|_| ())
+}
+
+fn no_links_with_leaf_meta(p: &Path) -> Result<Option<fs::Metadata>> {
     use std::path::{Component, PathBuf};
 
     if p.as_os_str().is_empty() {
         let _ = std::path::absolute(p)?;
     }
 
-    let walk_components =
-        |cur: &mut PathBuf, components: std::path::Components<'_>| -> Result<()> {
-            for comp in components {
-                match comp {
-                    Component::Prefix(pr) => cur.push(pr.as_os_str()),
-                    Component::RootDir => cur.push(Component::RootDir),
-                    Component::CurDir => {}
-                    Component::Normal(seg) => {
-                        cur.push(seg);
-                        if is_link(cur) {
-                            bail!("symlinks/reparse points are not allowed");
+    let walk_components = |cur: &mut PathBuf,
+                           components: std::path::Components<'_>,
+                           last_meta: &mut Option<fs::Metadata>|
+     -> Result<()> {
+        for comp in components {
+            match comp {
+                Component::Prefix(pr) => {
+                    cur.push(pr.as_os_str());
+                    *last_meta = None;
+                }
+                Component::RootDir => {
+                    cur.push(Component::RootDir);
+                    *last_meta = None;
+                }
+                Component::CurDir => {}
+                Component::Normal(seg) => {
+                    cur.push(seg);
+                    match fs::symlink_metadata(&*cur) {
+                        Ok(m) => {
+                            if is_link_meta(&m) {
+                                bail!("symlinks/reparse points are not allowed");
+                            }
+                            *last_meta = Some(m);
+                        }
+                        Err(_) => {
+                            *last_meta = None;
                         }
                     }
-                    Component::ParentDir => {
-                        cur.pop();
-                    }
+                }
+                Component::ParentDir => {
+                    cur.pop();
+                    *last_meta = None;
                 }
             }
-            Ok(())
-        };
+        }
+        Ok(())
+    };
 
     let mut cur = PathBuf::new();
+    let mut last_meta = None;
     let mut comps = p.components();
     match (comps.next(), comps.next()) {
         (Some(Component::Prefix(_)), Some(Component::RootDir)) => {
-            walk_components(&mut cur, p.components())?;
+            walk_components(&mut cur, p.components(), &mut last_meta)?;
         }
         (Some(Component::RootDir), _) if !cfg!(windows) => {
-            walk_components(&mut cur, p.components())?;
+            walk_components(&mut cur, p.components(), &mut last_meta)?;
         }
         (Some(Component::Prefix(_)), _) | (Some(Component::RootDir), _) => {
             let abs = std::path::absolute(p)?;
-            walk_components(&mut cur, abs.components())?;
+            walk_components(&mut cur, abs.components(), &mut last_meta)?;
         }
         _ => {
             let cwd = std::env::current_dir()?;
-            walk_components(&mut cur, cwd.components())?;
-            walk_components(&mut cur, p.components())?;
+            walk_components(&mut cur, cwd.components(), &mut last_meta)?;
+            walk_components(&mut cur, p.components(), &mut last_meta)?;
         }
     }
-    Ok(())
+    Ok(last_meta)
 }
 /// Reads a regular file of at most `MAX_FILE` bytes. The size and type are checked
 /// on the opened handle and the read itself is capped, so a file that grows or is
 /// swapped after the check cannot push more than `MAX_FILE + 1` bytes into memory.
 pub fn bounded_read(p: &Path) -> Result<Vec<u8>> {
-    use std::io::Read;
-    no_links(p)?;
-    // Cheap pre-check so opening a FIFO or device never blocks; the handle is authoritative.
-    if !fs::metadata(p)?.is_file() {
+    // Cheap pre-check from leaf metadata so opening a FIFO or device never blocks; the handle is authoritative.
+    if let Some(leaf_meta) = no_links_with_leaf_meta(p)?
+        && !leaf_meta.is_file()
+    {
         bail!("source must be a regular file");
     }
+    bounded_read_checked(p)
+}
+
+pub(crate) fn bounded_read_checked(p: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
     let file = fs::File::open(p)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
@@ -377,7 +404,7 @@ pub fn bounded_read(p: &Path) -> Result<Vec<u8>> {
     if meta.len() > MAX_FILE {
         bail!("source exceeds 16 MiB");
     }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    let mut bytes = Vec::with_capacity((meta.len() as usize).saturating_add(1));
     file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_FILE {
         bail!("source grew beyond bound");
@@ -547,6 +574,25 @@ mod no_links_tests {
             crate::config::validate_dir_option("library.corpora_dir", &trailing).is_err(),
             "validate_dir_option should reject trailing slash on symlink: {trailing}"
         );
+    }
+
+    #[test]
+    fn bounded_read_preallocates_eof_slack_and_checks_file_type() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("sample.txt");
+        let payload = b"hello footnote";
+        std::fs::write(&file, payload).unwrap();
+
+        let bytes = crate::bounded_read(&file).unwrap();
+        assert_eq!(bytes, payload);
+        assert!(
+            bytes.capacity() > bytes.len(),
+            "expected capacity > len to avoid EOF reallocation, got {} vs {}",
+            bytes.capacity(),
+            bytes.len()
+        );
+        assert!(crate::bounded_read(temp.path()).is_err());
+        assert!(crate::bounded_read(&temp.path().join("missing.txt")).is_err());
     }
 }
 

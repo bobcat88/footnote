@@ -62,10 +62,7 @@ pub fn provider_for_env(get: impl Fn(&str) -> Option<String>) -> Option<&'static
         .map(|(_, p)| *p)
 }
 
-/// The ordered ladder (cheapest to strongest) configured for a provider; empty when none is set.
-#[must_use]
-pub fn ladder(state: &Path, provider: &str) -> Vec<String> {
-    let settings = product_settings(state, "routing").unwrap_or(Value::Null);
+fn ladder_from_settings(settings: &Value, provider: &str) -> Vec<String> {
     settings["ladders"][provider]
         .as_array()
         .map(|models| {
@@ -79,6 +76,13 @@ pub fn ladder(state: &Path, provider: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The ordered ladder (cheapest to strongest) configured for a provider; empty when none is set.
+#[must_use]
+pub fn ladder(state: &Path, provider: &str) -> Vec<String> {
+    let settings = product_settings(state, "routing").unwrap_or(Value::Null);
+    ladder_from_settings(&settings, provider)
+}
+
 /// Provider and ladder for a host: client name, then `env`, then the manual `routing.provider` (`auto` means none).
 #[must_use]
 pub fn detect_with(
@@ -86,19 +90,23 @@ pub fn detect_with(
     client_name: Option<&str>,
     env: impl Fn(&str) -> Option<String>,
 ) -> Option<Route> {
+    let mut settings: Option<Value> = None;
     let (provider, source) = if let Some(p) = client_name.and_then(provider_for_client) {
         (p.to_string(), Source::ClientName)
     } else if let Some(p) = provider_for_env(env) {
         (p.to_string(), Source::Env)
     } else {
-        let settings = product_settings(state, "routing").unwrap_or(Value::Null);
-        let manual = settings["provider"].as_str().unwrap_or("auto");
+        let s = product_settings(state, "routing").unwrap_or(Value::Null);
+        let manual = s["provider"].as_str().unwrap_or("auto");
         if manual == "auto" || manual.is_empty() {
             return None;
         }
-        (manual.to_string(), Source::Manual)
+        let p = manual.to_string();
+        settings = Some(s);
+        (p, Source::Manual)
     };
-    let ladder = ladder(state, &provider);
+    let s = settings.unwrap_or_else(|| product_settings(state, "routing").unwrap_or(Value::Null));
+    let ladder = ladder_from_settings(&s, &provider);
     Some(Route {
         provider,
         source,
@@ -981,5 +989,21 @@ mod tests {
         assert_eq!(linked[0].1.len(), 2);
         assert_eq!(linked[0].1[0], retry_outcome);
         assert_eq!(linked[0].1[1], resolved_outcome);
+    }
+
+    #[test]
+    fn detect_with_manual_provider_and_ladder() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path();
+        std::fs::write(
+            state.join("routing.json"),
+            r#"{"provider": "anthropic", "ladders": {"anthropic": ["haiku", "sonnet", "opus"]}}"#,
+        )
+        .unwrap();
+
+        let route = detect_with(state, None, |_| None).expect("manual route");
+        assert_eq!(route.provider, "anthropic");
+        assert_eq!(route.source, Source::Manual);
+        assert_eq!(route.ladder, vec!["haiku", "sonnet", "opus"]);
     }
 }
