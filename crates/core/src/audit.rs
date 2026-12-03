@@ -50,7 +50,7 @@ pub fn load_key(path: &Path) -> Result<Vec<u8>> {
         }
         out
     } else {
-        trimmed
+        raw
     };
     if key.len() < 32 {
         bail!(
@@ -145,6 +145,26 @@ pub struct Audit {
     known_len: Option<u64>,
     #[cfg(unix)]
     known_id: Option<(u64, u64)>,
+    #[cfg(windows)]
+    known_id: Option<(u32, u32, u32)>,
+}
+
+#[cfg(windows)]
+fn file_id(file: &File) -> Option<(u32, u32, u32)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a plain Win32 struct of integers/timestamps
+    // and `GetFileInformationByHandle` initializes it when it returns non-zero.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    (ok != 0).then_some((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
 }
 
 struct AuditHead {
@@ -208,13 +228,15 @@ impl Audit {
         let known_len = (file_len == verified_len).then_some(file_len);
         #[cfg(unix)]
         let known_id = Some((meta.dev(), meta.ino()));
+        #[cfg(windows)]
+        let known_id = file_id(&file);
         Ok(Self {
             path: path.to_path_buf(),
             key,
             head,
             file: Some(file),
             known_len,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             known_id,
         })
     }
@@ -232,17 +254,22 @@ impl Audit {
         // really last, not from the one this process saw: otherwise two sessions both write the next number and the chain forks.
         crate::no_links(&self.path)?;
         if self.file.is_some() {
+            #[cfg(unix)]
             let reusable = match std::fs::symlink_metadata(&self.path) {
-                #[cfg(unix)]
                 Ok(meta) => self.known_id == Some((meta.dev(), meta.ino())),
-                #[cfg(not(unix))]
-                Ok(_) => true,
                 Err(_) => false,
             };
+            #[cfg(windows)]
+            let reusable = match OpenOptions::new().read(true).open(&self.path) {
+                Ok(probe) => self.known_id.is_some() && file_id(&probe) == self.known_id,
+                Err(_) => false,
+            };
+            #[cfg(not(any(unix, windows)))]
+            let reusable = std::fs::symlink_metadata(&self.path).is_ok();
             if !reusable {
                 self.file = None;
                 self.known_len = None;
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 {
                     self.known_id = None;
                 }
@@ -261,6 +288,10 @@ impl Audit {
                     .metadata()
                     .with_context(|| format!("stat audit log {}", self.path.display()))?;
                 self.known_id = Some((meta.dev(), meta.ino()));
+            }
+            #[cfg(windows)]
+            {
+                self.known_id = file_id(&file);
             }
             self.known_len = None;
             self.file = Some(file);
@@ -1029,5 +1060,58 @@ mod tests {
         let (count, head) = verify(&path, Some(&key)).unwrap();
         assert_eq!(count, 1);
         assert_eq!(head, audit.head.hash);
+    }
+
+    #[test]
+    fn load_key_preserves_raw_whitespace_and_trims_hex() {
+        let (_t, root) = clean_tempdir();
+
+        let raw_path = root.join("raw.key");
+        let mut raw_key = vec![0xab; 28];
+        raw_key.extend_from_slice(&[0x09, 0x0a, 0x0d, 0x20]);
+        assert_eq!(raw_key.len(), 32);
+        std::fs::write(&raw_path, &raw_key).unwrap();
+        assert_eq!(load_key(&raw_path).unwrap(), raw_key);
+
+        let hex_path = root.join("hex.key");
+        let hex_with_ws = format!("  {}\n\t{}\r\n", "ab".repeat(16), "cd".repeat(16));
+        std::fs::write(&hex_path, hex_with_ws).unwrap();
+        let mut expected_hex = vec![0xab; 16];
+        expected_hex.extend_from_slice(&[0xcd; 16]);
+        assert_eq!(load_key(&hex_path).unwrap(), expected_hex);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cached_append_detects_windows_rotation() {
+        let (_t, root) = clean_tempdir();
+        let path = root.join("audit.jsonl");
+        let rotated = root.join("audit.jsonl.1");
+        let key = vec![0x5a; 32];
+
+        let mut first = Audit::open(&path, Some(key.clone())).unwrap();
+        let e1 = first
+            .append("s1", "tool_1", &json!({}), true, &json!({}), 1)
+            .unwrap();
+        assert_eq!(e1.seq, 1);
+
+        std::fs::rename(&path, &rotated).unwrap();
+
+        let mut second = Audit::open(&path, Some(key.clone())).unwrap();
+        let e_new = second
+            .append("s2", "tool_2", &json!({}), true, &json!({}), 1)
+            .unwrap();
+        assert_eq!(e_new.seq, 1);
+
+        let e2 = first
+            .append("s1", "tool_3", &json!({}), true, &json!({}), 1)
+            .unwrap();
+        assert_eq!(e2.seq, 2);
+
+        let (rotated_count, _) = verify(&rotated, Some(&key)).unwrap();
+        assert_eq!(rotated_count, 1);
+        let (current_count, current_head) = verify(&path, Some(&key)).unwrap();
+        assert_eq!(current_count, 2);
+        assert_eq!(current_head, first.head.hash);
     }
 }
