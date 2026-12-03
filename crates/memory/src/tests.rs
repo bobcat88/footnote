@@ -2704,3 +2704,112 @@ fn global_recall_ignores_foreign_project_recency_and_ppr_edges() {
         "global recall (project=None) must not be skewed by foreign-project recency or PPR edges"
     );
 }
+
+#[test]
+fn remember_rejects_superseding_retired_memory() {
+    let (_dir, mut c) = test_db();
+    let item = serde_json::json!({
+        "text": "Unique retired memory for issue 431.",
+        "kind": "fact",
+        "scope": "global",
+        "observed_at": "2026-01-01"
+    });
+    let saved = save_test(&mut c, serde_json::json!([item]));
+    let id1 = saved[0];
+
+    super::forget(&mut c, id1).unwrap();
+
+    let err = super::remember(
+        &mut c,
+        &serde_json::json!([{
+            "text": "Unique retired memory for issue 431.",
+            "kind": "fact",
+            "scope": "global",
+            "observed_at": "2026-01-01",
+            "supersedes": id1
+        }]),
+        &[],
+        "mcp",
+    )
+    .expect_err("superseding a retired memory must be rejected");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("deleted") || msg.contains("supersede"),
+        "unexpected error: {msg}"
+    );
+}
+
+#[test]
+fn remember_overwriting_same_active_path_never_self_supersedes() {
+    let (_dir, mut c) = test_db();
+    let item = serde_json::json!({
+        "text": "Active unique memory for issue 431 same-path check.",
+        "kind": "fact",
+        "scope": "global",
+        "observed_at": "2026-01-01"
+    });
+    let saved = save_test(&mut c, serde_json::json!([item]));
+    let id1 = saved[0];
+
+    let overwrite = super::remember(
+        &mut c,
+        &serde_json::json!([{
+            "text": "Active unique memory for issue 431 same-path check.",
+            "kind": "fact",
+            "scope": "global",
+            "observed_at": "2026-01-01",
+            "supersedes": id1
+        }]),
+        &[],
+        "mcp",
+    )
+    .unwrap();
+    assert_eq!(overwrite["duplicates"], 1);
+    assert!(overwrite["stored"].as_array().unwrap().is_empty());
+
+    let (status, supersedes): (String, Option<i64>) = c
+        .query_row(
+            "SELECT s.status, m.supersedes FROM sources s JOIN memories m ON m.source_id=s.id JOIN chunks c ON c.source_id=s.id WHERE c.id=?1",
+            [id1],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        status, "indexed",
+        "same-path overwrite must keep row indexed"
+    );
+    assert_eq!(
+        supersedes, None,
+        "same-path overwrite must not set self-supersedes"
+    );
+
+    let replacement = save_test(
+        &mut c,
+        serde_json::json!([{
+            "text": "Replacement memory for issue 431.",
+            "kind": "fact",
+            "scope": "global",
+            "observed_at": "2026-01-02",
+            "supersedes": id1
+        }]),
+    );
+    assert_eq!(replacement.len(), 1);
+
+    let err = super::remember(
+        &mut c,
+        &serde_json::json!([{
+            "text": "Third attempt superseding already-superseded memory.",
+            "kind": "fact",
+            "scope": "global",
+            "observed_at": "2026-01-03",
+            "supersedes": id1
+        }]),
+        &[],
+        "mcp",
+    )
+    .expect_err("superseding an already-superseded memory must be rejected");
+    assert!(
+        err.to_string().contains("superseded"),
+        "unexpected error: {err:#}"
+    );
+}
