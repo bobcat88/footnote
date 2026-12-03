@@ -235,14 +235,7 @@ fn load_modules() -> Result<()> {
         .ok()
         .and_then(|exe| Some(exe.parent()?.to_path_buf()))
         .filter(|dir| has_cpu_module(dir));
-    #[cfg(windows)]
-    load_windows_cpu_modules(beside_exe.as_deref())?;
-    #[cfg(not(windows))]
-    match beside_exe {
-        Some(dir) => llama_cpp_2::llama_backend::load_backends_from_path(&dir),
-        // shortcut: a `--features vulkan` dev build loads its Vulkan module here in every process; a release ships the CPU ones only.
-        None => llama_cpp_2::llama_backend::load_backends(),
-    }
+    load_cpu_modules(beside_exe.as_deref())?;
     // SAFETY: a NUL-terminated name; ggml returns null when no backend has it.
     let registered =
         !unsafe { llama_cpp_sys_2::ggml_backend_reg_by_name(c"Vulkan".as_ptr()) }.is_null();
@@ -279,21 +272,37 @@ fn restrict_dll_search() -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(all(windows, feature = "gpu-module"))]
-fn load_windows_cpu_modules(beside_exe: Option<&Path>) -> Result<()> {
+#[cfg(feature = "gpu-module")]
+fn check_ggml_backend_path(val: Option<&std::ffi::OsStr>) -> Result<()> {
+    anyhow::ensure!(
+        val.is_none(),
+        "unset GGML_BACKEND_PATH to load Footnote's bundled backends"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "gpu-module")]
+fn select_backend_dir<'a>(
+    beside_exe: Option<&'a Path>,
+    build_dir: Option<&'a Path>,
+    allow_build_dir: bool,
+) -> Result<&'a Path> {
+    beside_exe
+        .or_else(|| allow_build_dir.then_some(build_dir).flatten())
+        .filter(|d| d.is_absolute() && d.is_dir())
+        .context("no trusted ggml backend directory found")
+}
+
+#[cfg(feature = "gpu-module")]
+fn load_cpu_modules(beside_exe: Option<&Path>) -> Result<()> {
+    #[cfg(windows)]
     restrict_dll_search()
         .context("restrict DLL search to the application directory and System32")?;
 
     // Even ggml's directory-specific loader reads this separate module override.
-    anyhow::ensure!(
-        std::env::var_os("GGML_BACKEND_PATH").is_none(),
-        "unset GGML_BACKEND_PATH to load Footnote's bundled backends"
-    );
+    check_ggml_backend_path(std::env::var_os("GGML_BACKEND_PATH").as_deref())?;
     let build_dir = llama_cpp_sys_2::BACKENDS_DIR.map(Path::new);
-    let dir = beside_exe
-        .or(build_dir)
-        .filter(|d| d.is_absolute() && d.is_dir())
-        .context("no trusted ggml backend directory found")?;
+    let dir = select_backend_dir(beside_exe, build_dir, cfg!(debug_assertions))?;
     let path = std::ffi::CString::new(
         dir.to_str()
             .context("ggml backend directory is not UTF-8")?,
@@ -374,6 +383,23 @@ fn load_vulkan_module(path: &Path) -> bool {
 }
 
 #[cfg(feature = "gpu-module")]
+fn is_cpu_module_name(name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        name == "ggml-cpu.dll" || (name.starts_with("ggml-cpu-") && name.ends_with(".dll"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        name == "libggml-cpu.dylib"
+            || (name.starts_with("libggml-cpu-") && name.ends_with(".dylib"))
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        name == "libggml-cpu.so" || (name.starts_with("libggml-cpu-") && name.ends_with(".so"))
+    }
+}
+
+#[cfg(feature = "gpu-module")]
 fn has_cpu_module(dir: &Path) -> bool {
     std::fs::read_dir(dir)
         .into_iter()
@@ -382,16 +408,7 @@ fn has_cpu_module(dir: &Path) -> bool {
         .any(|e| {
             let file = e.file_name();
             let name = file.to_string_lossy();
-            #[cfg(windows)]
-            {
-                (name == "ggml-cpu.dll"
-                    || (name.starts_with("ggml-cpu-") && name.ends_with(".dll")))
-                    && e.path().is_file()
-            }
-            #[cfg(not(windows))]
-            {
-                name.contains("ggml-cpu")
-            }
+            is_cpu_module_name(&name) && e.path().is_file()
         })
 }
 
@@ -604,7 +621,7 @@ mod tests {
         if std::env::var_os(CHILD).is_some() {
             let cwd = std::env::current_dir().unwrap();
             let trusted = cwd.join("trusted");
-            let error = load_windows_cpu_modules(Some(&trusted)).unwrap_err();
+            let error = load_cpu_modules(Some(&trusted)).unwrap_err();
             let expected = if std::env::var_os("GGML_BACKEND_PATH").is_some() {
                 "unset GGML_BACKEND_PATH"
             } else {
@@ -648,6 +665,72 @@ mod tests {
             assert!(output.status.success(), "{output:?}");
             assert!(String::from_utf8_lossy(&output.stdout).contains(CHECKED));
         }
+    }
+
+    #[cfg(feature = "gpu-module")]
+    #[test]
+    fn check_ggml_backend_path_rejects_set_var() {
+        assert!(check_ggml_backend_path(None).is_ok());
+        let err = check_ggml_backend_path(Some(std::ffi::OsStr::new("/tmp/evil"))).unwrap_err();
+        assert!(
+            err.to_string().contains("unset GGML_BACKEND_PATH"),
+            "{err:#}"
+        );
+    }
+
+    #[cfg(feature = "gpu-module")]
+    #[test]
+    fn select_backend_dir_gates_build_dir_on_debug_and_validates_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let build_dir = dir.path();
+
+        // Release mode (allow_build_dir == false) rejects build_dir fallback.
+        let err = select_backend_dir(None, Some(build_dir), false).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("no trusted ggml backend directory found"),
+            "{err:#}"
+        );
+
+        // Debug mode (allow_build_dir == true) accepts build_dir fallback.
+        assert_eq!(
+            select_backend_dir(None, Some(build_dir), true).unwrap(),
+            build_dir
+        );
+
+        // Rejects relative and non-directory paths.
+        assert!(select_backend_dir(Some(Path::new("relative/dir")), None, true).is_err());
+        let file = build_dir.join("not-a-dir");
+        std::fs::File::create(&file).unwrap();
+        assert!(select_backend_dir(Some(&file), None, true).is_err());
+    }
+
+    #[cfg(feature = "gpu-module")]
+    #[test]
+    fn has_cpu_module_requires_platform_shared_library_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        #[cfg(windows)]
+        let valid_name = "ggml-cpu-x64.dll";
+        #[cfg(target_os = "macos")]
+        let valid_name = "libggml-cpu-apple.dylib";
+        #[cfg(all(not(windows), not(target_os = "macos")))]
+        let valid_name = "libggml-cpu-x86_64.so";
+
+        // Directory named like a CPU module must be rejected.
+        std::fs::create_dir(root.join(valid_name)).unwrap();
+        assert!(!has_cpu_module(root));
+        std::fs::remove_dir(root.join(valid_name)).unwrap();
+
+        // Non-matching extensions must be rejected.
+        std::fs::File::create(root.join("ggml-cpu.pdb")).unwrap();
+        std::fs::File::create(root.join("ggml-cpu.txt")).unwrap();
+        assert!(!has_cpu_module(root));
+
+        // Real platform-named file must be accepted.
+        std::fs::File::create(root.join(valid_name)).unwrap();
+        assert!(has_cpu_module(root));
     }
 
     #[test]
