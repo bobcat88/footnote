@@ -367,43 +367,48 @@ fn settings_file(state: &Path, product: &str) -> PathBuf {
 
 #[cfg(windows)]
 fn windows_program_data() -> Option<PathBuf> {
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::System::Com::CoTaskMemFree;
-    use windows_sys::Win32::UI::Shell::{
-        FOLDERID_ProgramData, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
-    };
-    use windows_sys::core::PWSTR;
+    static PROGRAM_DATA: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PROGRAM_DATA
+        .get_or_init(|| {
+            use std::ffi::OsString;
+            use std::os::windows::ffi::OsStringExt;
+            use windows_sys::Win32::System::Com::CoTaskMemFree;
+            use windows_sys::Win32::UI::Shell::{
+                FOLDERID_ProgramData, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+            };
+            use windows_sys::core::PWSTR;
 
-    let mut raw: PWSTR = std::ptr::null_mut();
-    // SAFETY: `FOLDERID_ProgramData` is a valid static GUID and `raw` is a valid out-pointer;
-    // any non-null buffer returned by `SHGetKnownFolderPath` is freed with `CoTaskMemFree`.
-    let hr = unsafe {
-        SHGetKnownFolderPath(
-            &FOLDERID_ProgramData,
-            KF_FLAG_DEFAULT as u32,
-            std::ptr::null_mut(),
-            &raw mut raw,
-        )
-    };
-    let path = if hr >= 0 && !raw.is_null() {
-        let mut len = 0usize;
-        // SAFETY: `SHGetKnownFolderPath` succeeded and promises a NUL-terminated UTF-16 string.
-        while unsafe { *raw.add(len) } != 0 {
-            len += 1;
-        }
-        // SAFETY: `raw` points to `len` initialized `u16` units within the allocated buffer.
-        let slice = unsafe { std::slice::from_raw_parts(raw, len) };
-        let os = OsString::from_wide(slice);
-        (!os.is_empty()).then(|| PathBuf::from(os))
-    } else {
-        None
-    };
-    if !raw.is_null() {
-        // SAFETY: `raw` was allocated by Shell/COM per the `SHGetKnownFolderPath` contract.
-        unsafe { CoTaskMemFree(raw.cast()) };
-    }
-    path
+            let mut raw: PWSTR = std::ptr::null_mut();
+            // SAFETY: `FOLDERID_ProgramData` is a valid static GUID and `raw` is a valid out-pointer;
+            // any non-null buffer returned by `SHGetKnownFolderPath` is freed with `CoTaskMemFree`.
+            let hr = unsafe {
+                SHGetKnownFolderPath(
+                    &FOLDERID_ProgramData,
+                    KF_FLAG_DEFAULT as u32,
+                    std::ptr::null_mut(),
+                    &raw mut raw,
+                )
+            };
+            let path = if hr >= 0 && !raw.is_null() {
+                let mut len = 0usize;
+                // SAFETY: `SHGetKnownFolderPath` succeeded and promises a NUL-terminated UTF-16 string.
+                while unsafe { *raw.add(len) } != 0 {
+                    len += 1;
+                }
+                // SAFETY: `raw` points to `len` initialized `u16` units within the allocated buffer.
+                let slice = unsafe { std::slice::from_raw_parts(raw, len) };
+                let os = OsString::from_wide(slice);
+                (!os.is_empty()).then(|| PathBuf::from(os))
+            } else {
+                None
+            };
+            if !raw.is_null() {
+                // SAFETY: `raw` was allocated by Shell/COM per the `SHGetKnownFolderPath` contract.
+                unsafe { CoTaskMemFree(raw.cast()) };
+            }
+            path
+        })
+        .clone()
 }
 
 fn default_policy_path() -> Option<PathBuf> {
@@ -445,7 +450,7 @@ struct FileStamp {
 fn file_stamp(path: &Path) -> Result<FileStamp> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
-            if crate::is_link(path) {
+            if crate::is_link_meta(&meta) {
                 bail!("symlinks/reparse points are not allowed");
             }
             #[cfg(unix)]
@@ -479,9 +484,9 @@ fn file_stamp(path: &Path) -> Result<FileStamp> {
     }
 }
 
-type PolicyCacheEntry = (PathBuf, FileStamp, Map<String, Value>);
+type PolicyCacheEntry = (PathBuf, FileStamp, std::sync::Arc<Map<String, Value>>);
 static POLICY_CACHE: OnceLock<Mutex<Option<PolicyCacheEntry>>> = OnceLock::new();
-type UserCacheMap = HashMap<PathBuf, (FileStamp, Map<String, Value>)>;
+type UserCacheMap = HashMap<PathBuf, (FileStamp, std::sync::Arc<Map<String, Value>>)>;
 static USER_CACHE: OnceLock<Mutex<UserCacheMap>> = OnceLock::new();
 
 fn policy_cache() -> &'static Mutex<Option<PolicyCacheEntry>> {
@@ -503,10 +508,15 @@ fn invalidate_user_cache(path: &Path) {
 /// Options forced by the company: key -> {value, reason}. No file: nothing forced. An unreadable or unresolvable policy
 /// path is an error, so a broken policy never silently unlocks everything.
 pub fn policy() -> Result<Map<String, Value>> {
-    policy_at(policy_path())
+    policy_at_arc(policy_path()).map(|m| (*m).clone())
 }
 
+#[cfg(test)]
 fn policy_at(path: Option<PathBuf>) -> Result<Map<String, Value>> {
+    policy_at_arc(path).map(|m| (*m).clone())
+}
+
+fn policy_at_arc(path: Option<PathBuf>) -> Result<std::sync::Arc<Map<String, Value>>> {
     let path = path.context("cannot determine system company policy path")?;
     let stamp = file_stamp(&path)?;
     if stamp.exists {
@@ -518,12 +528,12 @@ fn policy_at(path: Option<PathBuf>) -> Result<Map<String, Value>> {
         && *cached_path == path
         && *cached_stamp == stamp
     {
-        return Ok(cached_map.clone());
+        return Ok(std::sync::Arc::clone(cached_map));
     }
-    let map = if !stamp.exists {
+    let map = std::sync::Arc::new(if !stamp.exists {
         Map::new()
     } else {
-        let v: Value = serde_json::from_slice(&crate::bounded_read(&path)?)
+        let v: Value = serde_json::from_slice(&crate::bounded_read_checked(&path)?)
             .with_context(|| format!("company policy {}", path.display()))?;
         let Some(root) = v.as_object() else {
             bail!("company policy {}: expected a JSON object", path.display());
@@ -539,22 +549,22 @@ fn policy_at(path: Option<PathBuf>) -> Result<Map<String, Value>> {
             };
             opts.clone()
         }
-    };
+    });
     if !stamp.exists || stamp.modified.is_some() {
         let mut guard = match policy_cache().lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        *guard = Some((path, stamp, map.clone()));
+        *guard = Some((path, stamp, std::sync::Arc::clone(&map)));
     }
     Ok(map)
 }
 
 /// A product's settings as its code sees them: the user's file, then the policy on top.
 pub fn product_settings(state: &Path, product: &str) -> Result<Value> {
-    let mut obj = read_user(state, product)?;
+    let mut obj = (*read_user_arc(state, product)?).clone();
     let prefix = format!("{product}.");
-    for (key, forced) in policy()? {
+    for (key, forced) in policy_at_arc(policy_path())?.iter() {
         if let Some(name) = key.strip_prefix(&prefix) {
             obj.insert(name.to_string(), forced["value"].clone());
         }
@@ -564,14 +574,15 @@ pub fn product_settings(state: &Path, product: &str) -> Result<Value> {
 
 /// `footnote options`: every option with its value, where the value comes from, gain and cost.
 pub fn options(state: &Path) -> Result<Value> {
-    let policy = policy()?;
+    let policy = policy_at_arc(policy_path())?;
     let mut out = Vec::new();
     // One read per product, not per option: the catalogue has ~25 keys over a few products.
-    let mut users: std::collections::HashMap<&str, Map<String, Value>> = Default::default();
+    let mut users: std::collections::HashMap<&str, std::sync::Arc<Map<String, Value>>> =
+        Default::default();
     for o in catalogue() {
         let (product, name) = o.key.split_once('.').unwrap_or(("", o.key));
         if !users.contains_key(product) {
-            users.insert(product, read_user(state, product)?);
+            users.insert(product, read_user_arc(state, product)?);
         }
         let user = &users[product];
         let (value, source, reason) = match policy.get(o.key) {
@@ -600,12 +611,12 @@ pub fn options(state: &Path) -> Result<Value> {
     Ok(json!({"options": out, "policy_file": policy_path()}))
 }
 
-fn read_user(state: &Path, product: &str) -> Result<Map<String, Value>> {
+fn read_user_arc(state: &Path, product: &str) -> Result<std::sync::Arc<Map<String, Value>>> {
     let path = settings_file(state, product);
     let stamp = file_stamp(&path)?;
     if !stamp.exists {
         invalidate_user_cache(&path);
-        return Ok(Map::new());
+        return Ok(std::sync::Arc::new(Map::new()));
     }
     crate::no_links(&path)?;
     if stamp.modified.is_some()
@@ -613,13 +624,14 @@ fn read_user(state: &Path, product: &str) -> Result<Map<String, Value>> {
         && let Some((cached_stamp, cached_map)) = guard.get(&path)
         && *cached_stamp == stamp
     {
-        return Ok(cached_map.clone());
+        return Ok(std::sync::Arc::clone(cached_map));
     }
-    let v: Value = serde_json::from_slice(&crate::bounded_read(&path)?)?;
-    let map = v
-        .as_object()
-        .cloned()
-        .with_context(|| format!("{} must hold a JSON object", path.display()))?;
+    let v: Value = serde_json::from_slice(&crate::bounded_read_checked(&path)?)?;
+    let map = std::sync::Arc::new(
+        v.as_object()
+            .cloned()
+            .with_context(|| format!("{} must hold a JSON object", path.display()))?,
+    );
     if stamp.modified.is_some() {
         let mut guard = match user_cache().lock() {
             Ok(g) => g,
@@ -628,7 +640,7 @@ fn read_user(state: &Path, product: &str) -> Result<Map<String, Value>> {
         if guard.len() >= MAX_CONFIG_CACHE && !guard.contains_key(&path) {
             guard.clear();
         }
-        guard.insert(path, (stamp, map.clone()));
+        guard.insert(path, (stamp, std::sync::Arc::clone(&map)));
     }
     Ok(map)
 }
@@ -705,7 +717,7 @@ pub fn set_value(state: &Path, product: &str, name: &str, value: Value) -> Resul
     }
     let dest = settings_file(state, product);
     crate::no_links(&dest)?;
-    let mut user = read_user(state, product)?;
+    let mut user = (*read_user_arc(state, product)?).clone();
     user.insert(name.to_string(), value);
     crate::state::ensure_private_dir(state)?;
     // Write beside, then rename over: a crash never leaves a half-written settings file for the hook to read.
@@ -1074,5 +1086,53 @@ mod tests {
         let parsed = super::policy_at(Some(policy_path)).unwrap();
         assert_eq!(parsed["memory.metrics"]["value"], false);
         assert_eq!(parsed["memory.metrics"]["reason"], "managed");
+    }
+
+    #[test]
+    fn warm_cache_hits_return_identical_settings_and_reject_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let settings_path = super::settings_file(&state, "memory");
+        std::fs::write(&settings_path, r#"{"metrics": true}"#).unwrap();
+
+        let first = super::product_settings(&state, "memory").unwrap();
+        let second = super::product_settings(&state, "memory").unwrap();
+        assert_eq!(first, second);
+        assert_eq!(second["metrics"], true);
+
+        #[cfg(windows)]
+        {
+            let target = temp.path().join("target_state");
+            std::fs::create_dir_all(&target).unwrap();
+            std::fs::write(
+                super::settings_file(&target, "memory"),
+                r#"{"metrics": false}"#,
+            )
+            .unwrap();
+            let junc_state = temp.path().join("junc_state");
+            let junc_str = junc_state.to_string_lossy().to_string();
+            let target_str = target.to_string_lossy().to_string();
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J", &junc_str, &target_str])
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+            assert!(super::product_settings(&junc_state, "memory").is_err());
+        }
+
+        #[cfg(unix)]
+        {
+            let target = temp.path().join("target_state");
+            std::fs::create_dir_all(&target).unwrap();
+            std::fs::write(
+                super::settings_file(&target, "memory"),
+                r#"{"metrics": false}"#,
+            )
+            .unwrap();
+            let link_state = temp.path().join("link_state");
+            std::os::unix::fs::symlink(&target, &link_state).unwrap();
+            assert!(super::product_settings(&link_state, "memory").is_err());
+        }
     }
 }
