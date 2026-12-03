@@ -606,8 +606,8 @@ pub fn remove_orphan(part_db: &Path) -> Result<bool> {
         fs::remove_dir_all(&dir)
             .with_context(|| format!("remove the orphan lexical index {}", dir.display()))?;
     }
-    let _ = fs::remove_file(&lock_path);
     drop(lock);
+    let _ = fs::remove_file(&lock_path);
     Ok(true)
 }
 
@@ -641,6 +641,14 @@ fn swap_in_with(
         let _ = remove(&dst);
     }
     fs::rename(from, to).with_context(|| format!("move {} to {}", from.display(), to.display()))?;
+    for sidecar in [
+        format!("{}-wal", to.display()),
+        format!("{}-shm", to.display()),
+        format!("{}-wal", from.display()),
+        format!("{}-shm", from.display()),
+    ] {
+        let _ = fs::remove_file(sidecar);
+    }
     if fs::symlink_metadata(&dst).is_err() {
         if src.is_dir() {
             let _ = fs::rename(&src, &dst);
@@ -2810,5 +2818,33 @@ mod tests {
         sync(&c).unwrap();
         assert_eq!(index_state(&c).unwrap(), Some(IndexState::Built));
         assert_eq!(top_ids(&c, "alpha", 5).unwrap().unwrap(), vec![1]);
+    }
+
+    #[test]
+    fn swap_in_removes_stale_wal_and_shm_sidecars() {
+        let t = tempfile::tempdir().unwrap();
+        let from = t.path().join("k.db.part");
+        let to = t.path().join("k.db");
+        fs::write(&from, b"new").unwrap();
+        fs::write(&to, b"old").unwrap();
+        for p in [
+            format!("{}-wal", to.display()),
+            format!("{}-shm", to.display()),
+            format!("{}-wal", from.display()),
+            format!("{}-shm", from.display()),
+        ] {
+            fs::write(p, b"stale").unwrap();
+        }
+        swap_in(&from, &to).unwrap();
+        assert!(!from.exists());
+        assert_eq!(fs::read(&to).unwrap(), b"new");
+        for p in [
+            format!("{}-wal", to.display()),
+            format!("{}-shm", to.display()),
+            format!("{}-wal", from.display()),
+            format!("{}-shm", from.display()),
+        ] {
+            assert!(!Path::new(&p).exists(), "stale sidecar remains: {p}");
+        }
     }
 }
