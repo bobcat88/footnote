@@ -1429,7 +1429,7 @@ pub fn sync(c: &Connection) -> Result<Option<i64>> {
 }
 /// Chunk ids and BM25 scores matching any of the query's words, best first. `Ok(None)`: no derived index here, use FTS5.
 pub fn top_hits(c: &Connection, query: &str, n: usize) -> Result<Option<Vec<(i64, f32)>>> {
-    filtered_hits(c, query, n, None)
+    filtered_hits(c, query, n, None, None)
 }
 
 fn take_current_cached(
@@ -1469,6 +1469,7 @@ pub(crate) fn filtered_hits(
     query: &str,
     n: usize,
     only: Option<&std::collections::HashSet<i64>>,
+    except: Option<&std::collections::HashSet<i64>>,
 ) -> Result<Option<Vec<(i64, f32)>>> {
     #[cfg(test)]
     let _shared = shared_cache();
@@ -1587,14 +1588,18 @@ pub(crate) fn filtered_hits(
             (score, std::cmp::Reverse(id))
         }
     });
-    let hits = if let Some(ids) = only {
+    let hits = if only.is_some() || except.is_some_and(|ids| !ids.is_empty()) {
         // FilterCollector clones its predicate per segment, so the set is shared and answers with one load per document.
-        let ids = std::sync::Arc::new(IdFilter::new(ids));
+        let only = only.map(|ids| std::sync::Arc::new(IdFilter::new(ids)));
+        let except = except.map(|ids| std::sync::Arc::new(IdFilter::new(ids)));
         searcher.search(
             &query,
             &tantivy::collector::FilterCollector::new(
                 "id".to_owned(),
-                move |id: u64| ids.contains(id),
+                move |id: u64| {
+                    only.as_ref().is_none_or(|ids| ids.contains(id))
+                        && except.as_ref().is_none_or(|ids| !ids.contains(id))
+                },
                 top,
             ),
         )?
@@ -2719,7 +2724,7 @@ mod tests {
         assert_eq!(all_ids, BTreeSet::from([1, 2, 3, 4, 5, 6]));
 
         let only: std::collections::HashSet<i64> = [2, 4, 6].into_iter().collect();
-        let filtered = filtered_hits(&c, "fastfield", 10, Some(&only))
+        let filtered = filtered_hits(&c, "fastfield", 10, Some(&only), None)
             .unwrap()
             .unwrap();
         let filtered_ids: BTreeSet<i64> = filtered.iter().map(|(id, _)| *id).collect();
@@ -2783,7 +2788,16 @@ mod tests {
             .unwrap();
         }
         sync(&c).unwrap();
-        let all = filtered_hits(&c, "refkey", 100, None).unwrap().unwrap();
+        let all = filtered_hits(&c, "refkey", 100, None, None)
+            .unwrap()
+            .unwrap();
+        let first = all.first().unwrap().0;
+        let except = [first].into_iter().collect();
+        let actual = filtered_hits(&c, "refkey", 1, None, Some(&except))
+            .unwrap()
+            .unwrap();
+        assert_eq!(actual, all[1..2]);
+
         assert!(all.len() > 20);
         for only in [
             (1..=40)
@@ -2796,7 +2810,7 @@ mod tests {
                 .copied()
                 .filter(|(id, _)| only.contains(id))
                 .collect();
-            let got = filtered_hits(&c, "refkey", 100, Some(&only))
+            let got = filtered_hits(&c, "refkey", 100, Some(&only), None)
                 .unwrap()
                 .unwrap();
             assert_eq!(got, want);

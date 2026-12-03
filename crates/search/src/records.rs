@@ -235,7 +235,7 @@ fn has_records(c: &Connection) -> Result<bool> {
     let mut s = c.prepare_cached("SELECT EXISTS(SELECT 1 FROM records LIMIT 1)")?;
     Ok(s.query_row([], |r| r.get::<_, bool>(0))?)
 }
-pub fn eligible(c: &Connection, f: &Filters) -> Result<std::collections::HashSet<i64>> {
+pub fn eligible(c: &Connection, f: &Filters) -> Result<Option<std::collections::HashSet<i64>>> {
     let version = f
         .tested_version
         .as_deref()
@@ -244,21 +244,26 @@ pub fn eligible(c: &Connection, f: &Filters) -> Result<std::collections::HashSet
                 .context("tested-version requires component=exact-version")
         })
         .transpose()?;
+    if f.technology.is_none() && f.project.is_none() && f.status.is_none() && version.is_none() {
+        return Ok(None);
+    }
     if !has_records(c)? {
-        return Ok(std::collections::HashSet::new());
+        return Ok(Some(std::collections::HashSet::new()));
     }
     let mut s=c.prepare_cached("SELECT r.id FROM records r WHERE (?1 IS NULL OR json_extract(r.payload,'$.technology')=?1) AND (?2 IS NULL OR json_extract(r.payload,'$.project')=?2) AND (?3 IS NULL OR r.status=?3) AND (?4 IS NULL OR EXISTS(SELECT 1 FROM json_each(r.payload,'$.tested_versions') WHERE key=?4 AND value=?5))")?;
-    Ok(s.query_map(
-        params![
-            f.technology,
-            f.project,
-            f.status,
-            version.map(|(k, _)| k),
-            version.map(|(_, v)| v)
-        ],
-        |r| r.get(0),
-    )?
-    .collect::<rusqlite::Result<_>>()?)
+    Ok(Some(
+        s.query_map(
+            params![
+                f.technology,
+                f.project,
+                f.status,
+                version.map(|(k, _)| k),
+                version.map(|(_, v)| v)
+            ],
+            |r| r.get(0),
+        )?
+        .collect::<rusqlite::Result<_>>()?,
+    ))
 }
 /// Record ids and BM25 scores (higher is better) for the hybrid shortlist.
 pub fn lexical_hits(
@@ -327,4 +332,34 @@ pub fn search(c: &Connection, query: &str, limit: usize, f: &Filters) -> Result<
         )?
         .collect::<rusqlite::Result<_>>()?;
     ids.into_iter().map(|id| get(c, id, false)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unfiltered_search_keeps_records_eligible_without_scanning_them() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(MIGRATION).unwrap();
+        c.execute(
+            "INSERT INTO records(fingerprint,payload,payload_sha256,status,revision) VALUES('f','{}','s','validated',1)",
+            [],
+        )
+        .unwrap();
+
+        assert!(eligible(&c, &Filters::default()).unwrap().is_none());
+        assert!(
+            eligible(
+                &c,
+                &Filters {
+                    status: Some("validated".into()),
+                    ..Filters::default()
+                }
+            )
+            .unwrap()
+            .unwrap()
+            .contains(&1)
+        );
+    }
 }
