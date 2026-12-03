@@ -460,11 +460,35 @@ fn page(r: &mut ureq::http::Response<ureq::Body>, url: &Url) -> Option<FetchedPa
     })
 }
 
+fn is_doc_file(segment: &str) -> bool {
+    let Some((_, ext)) = segment.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "html"
+            | "htm"
+            | "xhtml"
+            | "md"
+            | "markdown"
+            | "txt"
+            | "rst"
+            | "adoc"
+            | "php"
+            | "asp"
+            | "aspx"
+            | "jsp"
+            | "xml"
+            | "json"
+            | "pdf"
+    )
+}
+
 /// The start URL's folder: "/3/" and "/docs" keep theirs; "/guide/index.html" keeps "/guide".
 fn scope_dir(start: &Url) -> &str {
     let p = start.path();
     let last = p.rsplit('/').next().unwrap_or("");
-    if p.ends_with('/') || !last.contains('.') {
+    if p.ends_with('/') || !is_doc_file(last) {
         p.trim_end_matches('/')
     } else {
         p.rsplit_once('/').map_or("", |(d, _)| d)
@@ -478,6 +502,16 @@ fn scope_dir(start: &Url) -> &str {
 /// original folder does not appear there.
 fn redirect_scope(start: &Url, last: &Url) -> Url {
     if last.host_str() == start.host_str() {
+        let trimmed = start.path().trim_end_matches('/');
+        if !start.path().ends_with('/')
+            && !trimmed.is_empty()
+            && (last.path() == format!("{trimmed}/")
+                || (scope_dir(start) != trimmed && last.path().starts_with(&format!("{trimmed}/"))))
+        {
+            let mut scope = start.clone();
+            scope.set_path(&format!("{trimmed}/"));
+            return scope;
+        }
         return start.clone();
     }
     let dir = scope_dir(start);
@@ -1962,6 +1996,59 @@ mod tests {
             ),
             "https://tailwindcss.com/docs"
         );
+        // same site canonical directory slash redirect preserves trailing slash
+        assert_eq!(
+            r(
+                "https://docs.python.org/3.12",
+                "https://docs.python.org/3.12/"
+            ),
+            "https://docs.python.org/3.12/"
+        );
+        assert_eq!(
+            r(
+                "https://docs.rs/serde/1.0.210",
+                "https://docs.rs/serde/1.0.210/"
+            ),
+            "https://docs.rs/serde/1.0.210/"
+        );
+        // same site: file start URL redirecting under its trimmed path keeps trailing slash
+        assert_eq!(
+            r(
+                "https://example.com/guide.html",
+                "https://example.com/guide.html/intro"
+            ),
+            "https://example.com/guide.html/"
+        );
+    }
+
+    #[test]
+    fn scope_dir_and_in_scope_treat_dotted_versions_as_directories() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        assert_eq!(
+            scope_dir(&u("https://docs.rs/serde/1.0.210")),
+            "/serde/1.0.210"
+        );
+        assert_eq!(scope_dir(&u("https://docs.python.org/3.12")), "/3.12");
+        assert_eq!(
+            scope_dir(&u("https://pkg.go.dev/gopkg.in/yaml.v3")),
+            "/gopkg.in/yaml.v3"
+        );
+        assert_eq!(
+            scope_dir(&u("https://example.com/guide/index.HTML")),
+            "/guide"
+        );
+
+        let start = u("https://docs.rs/serde/1.0.210");
+        assert!(in_scope(
+            &u("https://docs.rs/serde/1.0.210/serde/index.html"),
+            &start,
+            &None
+        ));
+        assert!(!in_scope(
+            &u("https://docs.rs/serde/1.0.211/serde/index.html"),
+            &start,
+            &None
+        ));
     }
 
     /// The start page answers from another host (localhost to 127.0.0.1) with a redirect to a child page; its siblings are crawled.
