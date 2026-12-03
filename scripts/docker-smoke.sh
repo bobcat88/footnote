@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # End-to-end smoke verification for the official Footnote Docker image.
 # Runs completely isolated with a temporary named Docker volume and cleans up on exit.
-# Linux, macOS, and Git Bash on Windows; python3 is optional.
+# Linux, macOS, and Git Bash on Windows; python3 is required for agent registration checks.
 set -euo pipefail
+python3 -c 'import json' || { echo 'Docker smoke checks require a working python3 with JSON support.' >&2; exit 1; }
 
 IMAGE="${1:-footnote:local}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -11,6 +12,7 @@ WORKSPACE_DIR=/workspace
 WORKSPACES_DIR=/workspaces
 DB_PATH="${STATE_DIR}/memory.db"
 EXPECTED_UID=10001
+EXPECTED_TOOLS=9 # The official image includes the default `code` feature.
 HOST_PREFIX='C:\work\repos'
 HOST_REPO="${HOST_PREFIX}\\footnote"
 HOST_TRANSCRIPT='C:\Users\smoke\.claude\projects\footnote\smoke.jsonl'
@@ -89,7 +91,7 @@ docker run --rm "${HARDENED_ARGS[@]}" \
   -v "${REPO_MOUNT}:${WORKSPACE_DIR}:ro" \
   "${IMAGE}" grep "map_host_path" "${WORKSPACE_DIR}" --glob "*.rs" >/dev/null
 
-echo "[4/10] Verify MCP tools/list byte budget (<= 5,000 B, 8 tools) over serve --mcp"
+echo "[4/10] Verify MCP tools/list byte budget (<= 5,000 B, ${EXPECTED_TOOLS} tools) over serve --mcp"
 mcp_out="$(printf '%s\n%s\n' "${INIT}" "${TOOLS_LIST}" \
   | docker run --rm -i "${HARDENED_ARGS[@]}" \
       -v "${STATE_VOL}:${STATE_DIR}" \
@@ -101,7 +103,7 @@ tools="$(printf '%s' "${tools_reply}" | { grep -o '"inputSchema"' || true; } | w
 # The reply is compact JSON: the result is the line minus the envelope's keys and the closing brace.
 envelope='{"jsonrpc":"2.0","id":2,"result":'
 size=$(($(printf '%s' "${tools_reply}" | LC_ALL=C wc -c | tr -d ' ') - ${#envelope} - 1))
-[ "${tools}" = 8 ] || { echo "expected 8 tools, got ${tools}" >&2; exit 1; }
+[ "${tools}" = "${EXPECTED_TOOLS}" ] || { echo "expected ${EXPECTED_TOOLS} tools, got ${tools}" >&2; exit 1; }
 [ "${size}" -le 5000 ] || { echo "tools/list exceeded 5000 B: ${size}" >&2; exit 1; }
 echo "MCP tools/list OK: ${tools} tools, ${size} B <= 5000 B"
 
@@ -285,7 +287,7 @@ agents() {
     bash "${REPO_ROOT}/scripts/docker-agents.sh" --container "${DAEMON_NAME}" "$@"
 }
 agents_out="$(agents)"
-echo "${agents_out}" | grep -q "answers over MCP with 8 tools" || {
+echo "${agents_out}" | grep -Fq "answers over MCP with ${EXPECTED_TOOLS} tools" || {
   echo "docker-agents.sh did not verify the daemon: ${agents_out}" >&2
   exit 1
 }
@@ -296,7 +298,7 @@ grep -q '^\[mcp_servers.footnote-memory\]$' "${codex_toml}" || { echo "Codex ent
 registered_docker="$(sed -n 's/^command = "\(.*\)"$/\1/p' "${codex_toml}")"
 agent_reply="$(printf '%s\n%s\n' "${INIT}" "${TOOLS_LIST}" \
   | "${registered_docker}" exec -i "${DAEMON_NAME}" footnote --db "${DB_PATH}" mcp | tail -n 1)"
-[ "$(printf '%s' "${agent_reply}" | { grep -o '"inputSchema"' || true; } | wc -l | tr -d ' ')" = 8 ] || {
+[ "$(printf '%s' "${agent_reply}" | { grep -o '"inputSchema"' || true; } | wc -l | tr -d ' ')" = "${EXPECTED_TOOLS}" ] || {
   echo "The registered command did not reach the daemon: ${agent_reply}" >&2
   exit 1
 }

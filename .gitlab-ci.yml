@@ -766,7 +766,7 @@ docker:image:
       when: manual
       allow_failure: true
   script:
-    - apk add --no-cache bash > /dev/null
+    - apk add --no-cache bash python3 > /dev/null
     - docker build -t footnote:local .
     # Every service, the `net` profile's included, with the shipped .env.example as the settings.
     - cp .env.example .env
