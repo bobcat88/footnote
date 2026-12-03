@@ -69,7 +69,7 @@ and MCP in one session. From [BENCHMARKS.md](../../BENCHMARKS.md) (deterministic
 
 - The session-start injection is capped at 3,400 bytes. In the replay it fell from 6,267 to 2,688 bytes (-57.1%).
 - A prompt turn is capped at 1,200 bytes; the replayed turns used 982 and 734 bytes.
-- The MCP tool list is 8 tools in 3,979 bytes, under a 5,000-byte cap.
+- The default MCP tool list contains nine tools, including `footnote_code`, and stays under a 5,000-byte cap.
 
 Two things do cost extra turns: save requests (`memory.every_turns`, `memory.every_steps`) and agent-written skill
 changes (`memory.skill_rewrite`, off by default). `footnote options` lists every option with its benefit and its cost.
