@@ -105,6 +105,11 @@ Held-out hybrid `nDCG@10` and latency comparison across Footnote's shipped defau
 
 ## 4. Lean & Skill Routing (`T1`, `T8`, `LEAN-18`, `LEAN-B`, `LEAN-C1`, `CODE-MODE`, `HOOK-BUDGET`, `MCP-61`)
 
+On the LEAN-23 fixtures pinned to `9b52e2cb`, Git stdin replay with `--family git` retained all 2,495 edits and
+saved 4.56% of tokens (#455). The previous generic replay saved 93.53% and retained two of three markers.
+Ripgrep context folding saved 7.93% of tokens while retaining four literal match rows and all 13 context lines.
+These are fixture results. [Method and receipts](https://gitlab.com/johanproust/footnote-lab/-/work_items/46).
+
 | Claim | Grade | Verified measurement | Date | Caveat / Scope |
 |---|---|---|---|---|
 | **T8** Lean D (`footnote run`) | `C` | **100.0% failure-marker recall (99 of 99)** across 6 shipped command families, 13 cases; bytes saved **22.5%** (`search`) to **88.8%** (`cargo-test`), **0** bloat, **0** credential leaks. | 2026-11-20 | 13 cases; pre-registered gate against RTK 1.2.0, not a broad field test. |
