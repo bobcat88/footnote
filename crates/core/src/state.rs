@@ -283,6 +283,61 @@ fn private_security_descriptor(is_dir: bool) -> Result<OwnedLocalAlloc> {
     Ok(owned)
 }
 
+/// Create a new file at `path` (`create_new`) with owner-only permissions applied atomically.
+/// Rejects any symlink or Windows junction along `path` before creation.
+pub fn create_private_file_new(path: &Path) -> Result<std::fs::File> {
+    crate::no_links(path)?;
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .with_context(|| format!("create {}", path.display()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+        use windows_sys::Win32::Storage::FileSystem::{
+            CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+
+        let sd = private_security_descriptor(false)?;
+        let wide = to_wide_os(path.as_os_str())?;
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: 0,
+        };
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `sa` points to `sd.0`, which stays alive
+        // for the entire `CreateFileW` call.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_WRITE,
+                0,
+                &raw const sa,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            let err = std::io::Error::last_os_error();
+            drop(sd);
+            return Err(err).with_context(|| format!("create {}", path.display()));
+        }
+        drop(sd);
+        // SAFETY: `handle` is a valid, newly created file handle owned exclusively by this caller.
+        let file = unsafe { std::fs::File::from_raw_handle(handle as _) };
+        Ok(file)
+    }
+}
+
 #[cfg(windows)]
 fn create_private_dir_win(dir: &Path) -> Result<()> {
     use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
@@ -686,6 +741,47 @@ mod tests {
             "user missing: {after}"
         );
         assert!(after.contains("system:"), "SYSTEM missing: {after}");
+    }
+
+    #[test]
+    fn create_private_file_new_sets_owner_only_acl_and_rejects_existing_or_links() {
+        let t = tempfile::tempdir().unwrap();
+        let parent = t.path().join("loose-parent");
+        std::fs::create_dir_all(&parent).unwrap();
+        let grant = std::process::Command::new("icacls")
+            .arg(&parent)
+            .args(["/grant", "*S-1-1-0:(OI)(CI)R"])
+            .output()
+            .unwrap();
+        assert!(grant.status.success(), "{grant:?}");
+
+        let secret = parent.join("atomic.key");
+        let file = create_private_file_new(&secret).unwrap();
+        drop(file);
+        assert!(
+            !dir_needs_acl_restriction(&secret).unwrap(),
+            "expected atomic owner-only DACL without inherited ACEs"
+        );
+
+        let existing = create_private_file_new(&secret).unwrap_err();
+        assert_eq!(
+            existing
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::AlreadyExists)
+        );
+
+        let target = t.path().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let link = t.path().join("link");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed: {status}");
+        assert!(create_private_file_new(&link.join("bad.key")).is_err());
     }
 
     #[test]
