@@ -1,6 +1,9 @@
 //! Merging near-duplicate memories (#694): storage rules, the union of tags and anchors, and `restore` as the undo.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-use footnote_memory::{MAX_MERGE_GROUP, MAX_TAGS, merge, plan_merge, recall, remember, restore};
+use footnote_memory::{
+    GuardrailState, MAX_MERGE_GROUP, MAX_TAGS, guardrail_state_for_session, merge, plan_merge,
+    recall, remember, restore,
+};
 use footnote_search::store;
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -258,4 +261,183 @@ fn a_merge_that_would_lose_a_tag_or_text_is_refused_not_trimmed() {
     let err = merge(&mut c, &ids, "Three.").unwrap_err().to_string();
     assert!(err.contains("already exists"), "{err}");
     assert_eq!(live(&c).len(), 4);
+}
+
+#[test]
+fn restore_through_chained_merges_omits_retired_intermediate_from_also_restored() {
+    let (_d, mut c) = db();
+    let ids = save(
+        &mut c,
+        json!([
+            item("Alpha fact.", "alpha", &[], &[]),
+            item("Beta fact.", "alpha", &[], &[]),
+            item("Gamma fact.", "alpha", &[], &[]),
+        ]),
+    );
+    let (a, b, g) = (ids[0], ids[1], ids[2]);
+    let m1 = merge(&mut c, &[a, b], "Merged AB.").unwrap()["merged"]
+        .as_i64()
+        .unwrap();
+    let m2 = merge(&mut c, &[m1, g], "Merged ABG.").unwrap()["merged"]
+        .as_i64()
+        .unwrap();
+
+    let res = restore(&mut c, a).unwrap();
+    let undone: Vec<i64> = res["undid_merge"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_i64().unwrap())
+        .collect();
+    let also: Vec<i64> = res["also_restored"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_i64().unwrap())
+        .collect();
+
+    assert!(
+        undone.contains(&m1),
+        "expected M1 ({m1}) in undid_merge: {undone:?}"
+    );
+    assert!(
+        undone.contains(&m2),
+        "expected M2 ({m2}) in undid_merge: {undone:?}"
+    );
+    assert!(
+        also.contains(&b),
+        "expected B ({b}) in also_restored: {also:?}"
+    );
+    assert!(
+        also.contains(&g),
+        "expected C ({g}) in also_restored: {also:?}"
+    );
+    assert!(
+        !also.contains(&m1),
+        "retired intermediate M1 ({m1}) must NOT be in also_restored: {also:?}"
+    );
+}
+
+#[test]
+fn merge_revives_recalled_row_and_clears_stale_recurrences_and_updates_saved_at() {
+    let (_d, mut c) = db();
+    let target_text = "Revived merged target.";
+    let old_id = save(&mut c, json!([item(target_text, "alpha", &[], &[])]))[0];
+    let old_source_id: i64 = c
+        .query_row("SELECT source_id FROM chunks WHERE id=?1", [old_id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    c.execute(
+        "UPDATE sources SET status='recalled' WHERE id=?1",
+        [old_source_id],
+    )
+    .unwrap();
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS memory_recurrences(source_id INTEGER NOT NULL,session_id TEXT NOT NULL,seen_at INTEGER NOT NULL,PRIMARY KEY(source_id,session_id)) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS memory_guarded_at(source_id INTEGER PRIMARY KEY,sessions_at_guard INTEGER NOT NULL,guarded_at INTEGER NOT NULL);",
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO memory_recurrences VALUES(?1,'old-sess',100)",
+        [old_source_id],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO memory_guarded_at VALUES(?1,3,100)",
+        [old_source_id],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT OR REPLACE INTO memory_saved_at VALUES(?1,100)",
+        [old_source_id],
+    )
+    .unwrap();
+
+    let pair = save(
+        &mut c,
+        json!([
+            item("First live.", "alpha", &[], &[]),
+            item("Second live.", "alpha", &[], &[]),
+        ]),
+    );
+    let merged = merge(&mut c, &pair, target_text).unwrap();
+    let merged_chunk = merged["merged"].as_i64().unwrap();
+    let (status, merged_source_id): (String, i64) = c
+        .query_row(
+            "SELECT s.status, s.id FROM sources s JOIN chunks ch ON ch.source_id=s.id WHERE ch.id=?1",
+            [merged_chunk],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(status, "indexed");
+    assert_eq!(merged_source_id, old_source_id);
+
+    let rec_count: i64 = c
+        .query_row(
+            "SELECT count(*) FROM memory_recurrences WHERE source_id=?1",
+            [old_source_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rec_count, 0, "stale memory_recurrences should be cleared");
+
+    let guard_count: i64 = c
+        .query_row(
+            "SELECT count(*) FROM memory_guarded_at WHERE source_id=?1",
+            [old_source_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(guard_count, 0, "stale memory_guarded_at should be cleared");
+
+    let saved_at: i64 = c
+        .query_row(
+            "SELECT saved_at FROM memory_saved_at WHERE source_id=?1",
+            [old_source_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        saved_at > 100,
+        "memory_saved_at should be updated, got {saved_at}"
+    );
+}
+
+#[test]
+fn merge_with_guarded_tag_syncs_guarded_marker() {
+    let (_d, mut c) = db();
+    let ids = save(
+        &mut c,
+        json!([
+            {"text": "Fix one.", "kind": "fix", "scope": "alpha", "observed_at": "2026-11-20", "tags": ["guarded"], "code": []},
+            {"text": "Fix two.", "kind": "fix", "scope": "alpha", "observed_at": "2026-11-20", "tags": [], "code": []},
+        ]),
+    );
+    let merged_id = merge(&mut c, &ids, "Merged fix.").unwrap()["merged"]
+        .as_i64()
+        .unwrap();
+    let source_id: i64 = c
+        .query_row(
+            "SELECT source_id FROM chunks WHERE id=?1",
+            [merged_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let sessions_at_guard: i64 = c
+        .query_row(
+            "SELECT sessions_at_guard FROM memory_guarded_at WHERE source_id=?1",
+            [source_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(sessions_at_guard, 0);
+    assert_eq!(
+        guardrail_state_for_session(&c, merged_id, "").unwrap(),
+        GuardrailState::None
+    );
+    assert_eq!(
+        guardrail_state_for_session(&c, merged_id, "s1").unwrap(),
+        GuardrailState::Broken { sessions: 1 }
+    );
 }
