@@ -106,14 +106,14 @@ fn ensure_text_budget(
     out: &str,
     row_chars: usize,
     cell_buf: &str,
-    para_buf: &str,
+    para_chars: usize,
     extra: usize,
 ) -> Result<()> {
     let total = out
         .len()
         .saturating_add(row_chars)
         .saturating_add(cell_buf.len())
-        .saturating_add(para_buf.len())
+        .saturating_add(para_chars)
         .saturating_add(extra);
     if total > MAX_CHARS {
         bail!("extracted text limit exceeded");
@@ -126,10 +126,12 @@ fn push_para_str(
     row_chars: usize,
     cell_buf: &str,
     para_buf: &mut String,
+    para_bytes: &mut usize,
     text: &str,
 ) -> Result<()> {
-    ensure_text_budget(out, row_chars, cell_buf, para_buf, text.len())?;
+    ensure_text_budget(out, row_chars, cell_buf, *para_bytes, text.len())?;
     para_buf.push_str(text);
+    *para_bytes = para_bytes.saturating_add(text.len());
     Ok(())
 }
 
@@ -138,10 +140,13 @@ fn push_para_char(
     row_chars: usize,
     cell_buf: &str,
     para_buf: &mut String,
+    para_bytes: &mut usize,
     ch: char,
 ) -> Result<()> {
-    ensure_text_budget(out, row_chars, cell_buf, para_buf, ch.len_utf8())?;
+    let len = ch.len_utf8();
+    ensure_text_budget(out, row_chars, cell_buf, *para_bytes, len)?;
     para_buf.push(ch);
+    *para_bytes = para_bytes.saturating_add(len);
     Ok(())
 }
 
@@ -205,6 +210,14 @@ fn placeholder_heading_level(e: &quick_xml::events::BytesStart<'_>) -> Option<Op
     })
 }
 
+const MAX_PARA_DEPTH: usize = 64;
+
+struct ParaFrame {
+    buf: String,
+    heading_lvl: Option<usize>,
+    in_cell: bool,
+}
+
 fn parse_ooxml(xml: &str, mode: OoxmlMode) -> Result<String> {
     let docx = mode.is_docx();
     let mut reader = XmlReader::from_str(xml);
@@ -214,17 +227,17 @@ fn parse_ooxml(xml: &str, mode: OoxmlMode) -> Result<String> {
     let mut in_table: usize = 0;
     let mut in_row = false;
     let mut in_cell = false;
-    let mut in_para = false;
     let mut in_text = false;
-    let mut para_buf = String::new();
+    let mut para_stack: Vec<ParaFrame> = Vec::new();
+    let mut para_bytes: usize = 0;
     let mut cell_buf = String::new();
     // The current table row, cells joined by " | ". Its length is the row's
     // contribution to the text budget.
     let mut row_buf = String::new();
     let mut row_has_cells = false;
     let mut row_has_text = false;
-    // docx: the paragraph's own style. pptx: the enclosing shape's placeholder.
-    let mut heading_lvl: Option<usize> = None;
+    // pptx: the enclosing shape's placeholder heading level.
+    let mut shape_heading_lvl: Option<usize> = None;
     let mut in_shape = false;
     let mut shape_emitted_heading = false;
 
@@ -236,28 +249,57 @@ fn parse_ooxml(xml: &str, mode: OoxmlMode) -> Result<String> {
                     unreachable!("matched Start or Empty above");
                 };
                 match e.local_name().as_ref() {
-                    "pStyle" if docx && in_para && in_table == 0 => {
-                        if let Some(val) = attr_value(&e, "val") {
-                            heading_lvl = heading_level_from_style(&val);
+                    "pStyle" if docx && !para_stack.is_empty() && in_table == 0 => {
+                        if let Some(val) = attr_value(&e, "val")
+                            && let Some(frame) = para_stack.last_mut()
+                        {
+                            frame.heading_lvl = heading_level_from_style(&val);
                         }
                     }
                     "ph" if in_shape && mode.reads_placeholders() => {
                         if let Some(lvl) = placeholder_heading_level(&e) {
-                            heading_lvl = lvl;
+                            shape_heading_lvl = lvl;
                         }
                     }
-                    "tab" if docx && in_para => {
-                        push_para_char(&out, row_buf.len(), &cell_buf, &mut para_buf, '\t')?;
+                    "tab" if docx && !para_stack.is_empty() => {
+                        if let Some(frame) = para_stack.last_mut() {
+                            push_para_char(
+                                &out,
+                                row_buf.len(),
+                                &cell_buf,
+                                &mut frame.buf,
+                                &mut para_bytes,
+                                '\t',
+                            )?;
+                        }
                     }
-                    "br" if in_para => {
-                        push_para_char(&out, row_buf.len(), &cell_buf, &mut para_buf, '\n')?;
+                    "br" if !para_stack.is_empty() => {
+                        if let Some(frame) = para_stack.last_mut() {
+                            push_para_char(
+                                &out,
+                                row_buf.len(),
+                                &cell_buf,
+                                &mut frame.buf,
+                                &mut para_bytes,
+                                '\n',
+                            )?;
+                        }
                     }
-                    "cr" if docx && in_para => {
-                        push_para_char(&out, row_buf.len(), &cell_buf, &mut para_buf, '\n')?;
+                    "cr" if docx && !para_stack.is_empty() => {
+                        if let Some(frame) = para_stack.last_mut() {
+                            push_para_char(
+                                &out,
+                                row_buf.len(),
+                                &cell_buf,
+                                &mut frame.buf,
+                                &mut para_bytes,
+                                '\n',
+                            )?;
+                        }
                     }
                     "sp" if !docx && is_start => {
                         in_shape = true;
-                        heading_lvl = None;
+                        shape_heading_lvl = None;
                         shape_emitted_heading = false;
                     }
                     "tbl" if is_start => in_table += 1,
@@ -272,52 +314,79 @@ fn parse_ooxml(xml: &str, mode: OoxmlMode) -> Result<String> {
                         cell_buf.clear();
                     }
                     "p" if is_start => {
-                        in_para = true;
-                        para_buf.clear();
-                        if docx {
-                            heading_lvl = None;
+                        if para_stack.len() >= MAX_PARA_DEPTH {
+                            bail!("OOXML paragraph nesting exceeds {MAX_PARA_DEPTH}");
                         }
+                        para_stack.push(ParaFrame {
+                            buf: String::new(),
+                            heading_lvl: None,
+                            in_cell,
+                        });
                     }
-                    "t" if is_start && in_para => in_text = true,
+                    "t" if is_start && !para_stack.is_empty() => in_text = true,
                     _ => {}
                 }
             }
             Ok(Event::Text(e)) if in_text => {
-                push_para_str(&out, row_buf.len(), &cell_buf, &mut para_buf, e.as_ref())?;
+                if let Some(frame) = para_stack.last_mut() {
+                    push_para_str(
+                        &out,
+                        row_buf.len(),
+                        &cell_buf,
+                        &mut frame.buf,
+                        &mut para_bytes,
+                        e.as_ref(),
+                    )?;
+                }
             }
             Ok(Event::GeneralRef(e)) if in_text => {
-                if let Some(ch) = resolve_general_ref(&e) {
-                    push_para_char(&out, row_buf.len(), &cell_buf, &mut para_buf, ch)?;
+                if let Some(ch) = resolve_general_ref(&e)
+                    && let Some(frame) = para_stack.last_mut()
+                {
+                    push_para_char(
+                        &out,
+                        row_buf.len(),
+                        &cell_buf,
+                        &mut frame.buf,
+                        &mut para_bytes,
+                        ch,
+                    )?;
                 }
             }
             Ok(Event::End(e)) => match e.local_name().as_ref() {
                 "t" => in_text = false,
-                "p" if in_para => {
-                    in_para = false;
-                    let trimmed = para_buf.trim();
-                    if !trimmed.is_empty() {
-                        if in_cell {
-                            if !cell_buf.is_empty() {
-                                cell_buf.push(' ');
+                "p" => {
+                    if let Some(frame) = para_stack.pop() {
+                        para_bytes = para_bytes.saturating_sub(frame.buf.len());
+                        let trimmed = frame.buf.trim();
+                        if !trimmed.is_empty() {
+                            let lvl = if docx {
+                                frame.heading_lvl
+                            } else {
+                                shape_heading_lvl
+                            };
+                            if frame.in_cell {
+                                if !cell_buf.is_empty() {
+                                    cell_buf.push(' ');
+                                }
+                                cell_buf.push_str(trimmed);
+                            } else if let Some(lvl) = lvl
+                                && (docx || !shape_emitted_heading)
+                            {
+                                shape_emitted_heading = true;
+                                for _ in 0..lvl {
+                                    out.push('#');
+                                }
+                                out.push(' ');
+                                out.push_str(trimmed);
+                                out.push('\n');
+                            } else {
+                                out.push_str(trimmed);
+                                out.push('\n');
                             }
-                            cell_buf.push_str(trimmed);
-                        } else if let Some(lvl) = heading_lvl
-                            && (docx || !shape_emitted_heading)
-                        {
-                            shape_emitted_heading = true;
-                            for _ in 0..lvl {
-                                out.push('#');
-                            }
-                            out.push(' ');
-                            out.push_str(trimmed);
-                            out.push('\n');
-                        } else {
-                            out.push_str(trimmed);
-                            out.push('\n');
                         }
+                        ensure_text_budget(&out, row_buf.len(), &cell_buf, para_bytes, 0)?;
                     }
-                    para_buf.clear();
-                    ensure_text_budget(&out, row_buf.len(), &cell_buf, &para_buf, 0)?;
                 }
                 "tc" if in_table == 1 && in_cell => {
                     in_cell = false;
@@ -329,7 +398,7 @@ fn parse_ooxml(xml: &str, mode: OoxmlMode) -> Result<String> {
                     row_has_text |= !cell.is_empty();
                     row_buf.push_str(cell);
                     cell_buf.clear();
-                    ensure_text_budget(&out, row_buf.len(), &cell_buf, &para_buf, 0)?;
+                    ensure_text_budget(&out, row_buf.len(), &cell_buf, para_bytes, 0)?;
                 }
                 "tr" if in_table == 1 && in_row => {
                     in_row = false;
@@ -340,12 +409,12 @@ fn parse_ooxml(xml: &str, mode: OoxmlMode) -> Result<String> {
                     row_buf.clear();
                     row_has_cells = false;
                     row_has_text = false;
-                    ensure_text_budget(&out, row_buf.len(), &cell_buf, &para_buf, 0)?;
+                    ensure_text_budget(&out, row_buf.len(), &cell_buf, para_bytes, 0)?;
                 }
                 "tbl" => in_table = in_table.saturating_sub(1),
                 "sp" if !docx => {
                     in_shape = false;
-                    heading_lvl = None;
+                    shape_heading_lvl = None;
                 }
                 _ => {}
             },
@@ -355,6 +424,59 @@ fn parse_ooxml(xml: &str, mode: OoxmlMode) -> Result<String> {
         }
     }
     Ok(out)
+}
+
+fn normalize_pptx_target(target: &str) -> Result<String> {
+    if target.contains('\\') || target.contains('\0') {
+        bail!("invalid pptx relationship target: {target}");
+    }
+    let (mut parts, rest) = if let Some(rest) = target.strip_prefix('/') {
+        (Vec::new(), rest.trim_start_matches('/'))
+    } else {
+        (vec!["ppt", "slides"], target)
+    };
+    for seg in rest.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    bail!("invalid pptx relationship target: {target}");
+                }
+            }
+            s => parts.push(s),
+        }
+    }
+    let normalized = parts.join("/");
+    if !normalized.starts_with("ppt/") || !normalized.ends_with(".xml") {
+        bail!("invalid pptx relationship target: {target}");
+    }
+    Ok(normalized)
+}
+
+fn resolve_pptx_notes_target(rels_xml: &str) -> Result<Option<String>> {
+    let mut reader = XmlReader::from_str(rels_xml);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e) | Event::Empty(e)) if e.local_name().as_ref() == "Relationship" => {
+                let is_notes = attr_value(&e, "Type")
+                    .as_deref()
+                    .is_some_and(|t| t.ends_with("/notesSlide"));
+                let is_external = attr_value(&e, "TargetMode")
+                    .as_deref()
+                    .is_some_and(|m| m.eq_ignore_ascii_case("external"));
+                if is_notes
+                    && !is_external
+                    && let Some(target) = attr_value(&e, "Target")
+                {
+                    return Ok(Some(normalize_pptx_target(&target)?));
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => bail!("XML parse error in pptx .rels: {e}"),
+            _ => {}
+        }
+    }
+    Ok(None)
 }
 
 fn extract_pptx(bytes: &[u8]) -> Result<Vec<Page>> {
@@ -385,8 +507,14 @@ fn extract_pptx(bytes: &[u8]) -> Result<Vec<Page>> {
             continue;
         };
         let mut text = parse_pptx_xml(&xml, true)?;
-        let notes_path = format!("ppt/notesSlides/notesSlide{num}.xml");
-        if let Some(notes_xml) = read_zip_entry(&mut archive, &notes_path)? {
+        let rels_path = format!("ppt/slides/_rels/slide{num}.xml.rels");
+        let notes_path = match read_zip_entry(&mut archive, &rels_path)? {
+            Some(rels_xml) => resolve_pptx_notes_target(&rels_xml)?,
+            None => Some(format!("ppt/notesSlides/notesSlide{num}.xml")),
+        };
+        if let Some(notes_path) = notes_path
+            && let Some(notes_xml) = read_zip_entry(&mut archive, &notes_path)?
+        {
             let notes = parse_pptx_xml(&notes_xml, false)?;
             if !notes.trim().is_empty() {
                 text.push_str("\n[Notes]\n");
@@ -2302,5 +2430,105 @@ mod tests {
         let bytes = build_ods_from_content_xml(xml);
         let ex = extract_office(&bytes, "ods").unwrap();
         assert!(ex.pages[0].text.contains("ok"));
+    }
+
+    #[test]
+    fn docx_nested_paragraph_preserves_outer_heading_and_trailing_text() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+  <w:body>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+      <w:r><w:t>Before </w:t></w:r>
+      <w:drawing>
+        <wps:txbx>
+          <w:txbxContent>
+            <w:p><w:r><w:t>Inner textbox</w:t></w:r></w:p>
+          </w:txbxContent>
+        </wps:txbx>
+      </w:drawing>
+      <w:r><w:t>After</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let bytes = build_zip(&[("word/document.xml", xml)]);
+        let ex = extract_office(&bytes, "docx").unwrap();
+        let text = &ex.pages[0].text;
+        assert!(
+            text.contains("Inner textbox"),
+            "missing inner text: {text:?}"
+        );
+        assert!(
+            text.contains("# Before After"),
+            "outer heading before+after clobbered: {text:?}"
+        );
+    }
+
+    #[test]
+    fn docx_excessive_paragraph_nesting_is_rejected() {
+        let mut xml = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+        );
+        for _ in 0..=64 {
+            xml.push_str("<w:p>");
+        }
+        xml.push_str("<w:r><w:t>deep</w:t></w:r>");
+        for _ in 0..=64 {
+            xml.push_str("</w:p>");
+        }
+        xml.push_str("</w:body></w:document>");
+        let bytes = build_zip(&[("word/document.xml", &xml)]);
+        assert!(extract_office(&bytes, "docx").is_err());
+    }
+
+    #[test]
+    fn pptx_resolves_notes_via_slide_rels() {
+        let slide1 = r#"<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Slide 1</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+        let slide1_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/></Relationships>"#;
+        let slide2 = r#"<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Slide 2</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+        let slide2_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/></Relationships>"#;
+        let notes1 = r#"<?xml version="1.0" encoding="UTF-8"?><p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Speaker note for slide 2</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>"#;
+
+        let bytes = build_zip(&[
+            ("ppt/slides/slide1.xml", slide1),
+            ("ppt/slides/_rels/slide1.xml.rels", slide1_rels),
+            ("ppt/slides/slide2.xml", slide2),
+            ("ppt/slides/_rels/slide2.xml.rels", slide2_rels),
+            ("ppt/notesSlides/notesSlide1.xml", notes1),
+        ]);
+        let ex = extract_office(&bytes, "pptx").unwrap();
+        assert_eq!(ex.pages.len(), 2);
+        assert!(
+            !ex.pages[0].text.contains("Speaker note for slide 2"),
+            "slide 1 should not receive notesSlide1.xml: {:?}",
+            ex.pages[0].text
+        );
+        assert!(
+            ex.pages[1].text.contains("Speaker note for slide 2"),
+            "slide 2 should receive notesSlide1.xml via .rels: {:?}",
+            ex.pages[1].text
+        );
+    }
+
+    #[test]
+    fn pptx_rels_rejects_traversal_and_external_targets() {
+        let slide1 = r#"<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Slide 1</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+        let traversal_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../../outside.xml"/></Relationships>"#;
+        let bytes_traversal = build_zip(&[
+            ("ppt/slides/slide1.xml", slide1),
+            ("ppt/slides/_rels/slide1.xml.rels", traversal_rels),
+        ]);
+        assert!(extract_office(&bytes_traversal, "pptx").is_err());
+
+        let external_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml" TargetMode="External"/></Relationships>"#;
+        let notes1 = r#"<?xml version="1.0" encoding="UTF-8"?><p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Should not load</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>"#;
+        let bytes_external = build_zip(&[
+            ("ppt/slides/slide1.xml", slide1),
+            ("ppt/slides/_rels/slide1.xml.rels", external_rels),
+            ("ppt/notesSlides/notesSlide1.xml", notes1),
+        ]);
+        let ex = extract_office(&bytes_external, "pptx").unwrap();
+        assert!(!ex.pages[0].text.contains("Should not load"));
     }
 }
