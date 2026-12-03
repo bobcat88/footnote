@@ -345,6 +345,11 @@ pub fn remember_in_project(
             v => {
                 let target_chunk = v.as_i64().context("`supersedes` must be a memory id")?;
                 let (source, private) = memory_source(&tx, target_chunk, origin == "mcp")?;
+                let status = source_status(&tx, source)?;
+                anyhow::ensure!(
+                    status == "indexed",
+                    "cannot supersede memory {target_chunk} with status `{status}`"
+                );
                 anyhow::ensure!(
                     private == (scope == "personal"),
                     "supersession crosses the personal scope boundary"
@@ -388,9 +393,10 @@ pub fn remember_in_project(
             [id],
         )?;
         tx.execute("DELETE FROM chunks WHERE source_id=?1", [id])?;
+        let link_supersedes = supersedes.filter(|&old| old != id);
         tx.execute(
             "INSERT OR REPLACE INTO memories VALUES(?1,?2,?3,?4,?5,?6)",
-            params![id, kind, scope, observed, session, supersedes],
+            params![id, kind, scope, observed, session, link_supersedes],
         )?;
         tx.execute("DELETE FROM memory_tags WHERE source_id=?1", [id])?;
         for t in &tags {
@@ -433,7 +439,7 @@ pub fn remember_in_project(
                 && (scope == "global" || tags.contains(&"binding")));
         if pending {
             retire(&tx, id, "pending")?; // what it supersedes stays live until the user approves it
-        } else if let Some(old) = supersedes {
+        } else if let Some(old) = supersedes.filter(|&old| old != id) {
             retire(&tx, old, "superseded")?;
             if let Some(old_chunk) = superseded_chunk {
                 exclude_ids.insert(old_chunk);
