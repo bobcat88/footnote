@@ -2,7 +2,7 @@
 //! Replaces Python `.venv` delegation for Office documents (#370).
 use crate::extract::{Extraction, Page};
 use anyhow::{Context, Result, bail};
-use calamine::{Data, DataRef, Reader, Sheets, Xlsx, XlsxError, open_workbook_auto_from_rs};
+use calamine::{Data, DataRef, Ods, Reader, Xls, Xlsx, XlsxError};
 use quick_xml::{Reader as XmlReader, events::Event};
 use std::io::{Cursor, Read};
 use zip::ZipArchive;
@@ -27,7 +27,7 @@ pub fn extract_office(bytes: &[u8], ext: &str) -> Result<Extraction> {
     let pages = match ext.as_str() {
         "docx" => extract_docx(bytes)?,
         "pptx" => extract_pptx(bytes)?,
-        "xlsx" | "xls" | "ods" => extract_spreadsheet(bytes)?,
+        "xlsx" | "xls" | "ods" => extract_spreadsheet(bytes, &ext)?,
         _ => bail!("unsupported office extension: {ext}"),
     };
     let total_chars: usize = pages.iter().map(|p| p.text.len()).sum();
@@ -146,7 +146,7 @@ fn push_para_char(
 }
 
 fn extract_docx(bytes: &[u8]) -> Result<Vec<Page>> {
-    let mut archive = ZipArchive::new(Cursor::new(bytes)).context("opening .docx zip")?;
+    let mut archive = open_bounded_zip(bytes, ".docx")?;
     let Some(xml) = read_zip_entry(&mut archive, "word/document.xml")? else {
         bail!("missing word/document.xml");
     };
@@ -358,7 +358,7 @@ fn parse_ooxml(xml: &str, mode: OoxmlMode) -> Result<String> {
 }
 
 fn extract_pptx(bytes: &[u8]) -> Result<Vec<Page>> {
-    let mut archive = ZipArchive::new(Cursor::new(bytes)).context("opening .pptx zip")?;
+    let mut archive = open_bounded_zip(bytes, ".pptx")?;
     let mut slides: Vec<(u32, String)> = Vec::new();
     for i in 0..archive.len() {
         let Some(Ok(name)) = archive.name_for_index(i) else {
@@ -425,28 +425,17 @@ fn format_cell(cell: &Data) -> String {
     }
 }
 
-fn is_zip_magic(bytes: &[u8]) -> bool {
-    matches!(
-        bytes.get(..4),
-        Some(b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08")
-    )
+fn open_bounded_zip<'a>(bytes: &'a [u8], label: &str) -> Result<ZipArchive<Cursor<&'a [u8]>>> {
+    let mut archive =
+        ZipArchive::new(Cursor::new(bytes)).with_context(|| format!("opening {label} zip"))?;
+    validate_zip_bounds(&mut archive, label)?;
+    Ok(archive)
 }
 
-fn validate_spreadsheet_zip(bytes: &[u8]) -> Result<()> {
-    let mut archive = if is_zip_magic(bytes) {
-        ZipArchive::new(Cursor::new(bytes)).context("opening spreadsheet zip")?
-    } else if let Ok(archive) = ZipArchive::new(Cursor::new(bytes)) {
-        archive
-    } else {
-        return Ok(());
-    };
-    validate_zip_bounds(&mut archive)
-}
-
-fn validate_zip_bounds(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<()> {
+fn validate_zip_bounds(archive: &mut ZipArchive<Cursor<&[u8]>>, label: &str) -> Result<()> {
     let entry_count = archive.len();
     if entry_count > MAX_ZIP_ENTRIES {
-        bail!("spreadsheet zip exceeds {MAX_ZIP_ENTRIES} entries");
+        bail!("{label} zip exceeds {MAX_ZIP_ENTRIES} entries");
     }
 
     // Pass 1: fail closed on declared header sizes before decompressing any bytes.
@@ -454,18 +443,18 @@ fn validate_zip_bounds(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<()> {
     for i in 0..entry_count {
         let entry = archive
             .by_index(i)
-            .with_context(|| format!("inspecting spreadsheet zip entry #{i}"))?;
-        let label = entry
+            .with_context(|| format!("inspecting {label} zip entry #{i}"))?;
+        let entry_name = entry
             .name()
             .map(std::borrow::Cow::into_owned)
             .unwrap_or_else(|_| format!("#{i}"));
         let declared = entry.size();
         if declared > MAX_XML_BYTES {
-            bail!("spreadsheet zip entry {label} exceeds size limit");
+            bail!("{label} zip entry {entry_name} exceeds size limit");
         }
         declared_total = declared_total.saturating_add(declared);
         if declared_total > MAX_ZIP_TOTAL_BYTES {
-            bail!("spreadsheet zip total decompressed size exceeds limit");
+            bail!("{label} zip total decompressed size exceeds limit");
         }
     }
 
@@ -475,8 +464,8 @@ fn validate_zip_bounds(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<()> {
     for i in 0..entry_count {
         let entry = archive
             .by_index(i)
-            .with_context(|| format!("reading spreadsheet zip entry #{i}"))?;
-        let label = entry
+            .with_context(|| format!("reading {label} zip entry #{i}"))?;
+        let entry_name = entry
             .name()
             .map(std::borrow::Cow::into_owned)
             .unwrap_or_else(|_| format!("#{i}"));
@@ -484,17 +473,23 @@ fn validate_zip_bounds(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<()> {
         let entry_limit = MAX_XML_BYTES.min(remaining_total);
         let mut limited = entry.take(entry_limit.saturating_add(1));
         let written = std::io::copy(&mut limited, &mut std::io::sink())
-            .with_context(|| format!("decompressing spreadsheet zip entry {label}"))?;
+            .with_context(|| format!("decompressing {label} zip entry {entry_name}"))?;
         if written > MAX_XML_BYTES {
-            bail!("spreadsheet zip entry {label} exceeded decompressed size limit");
+            bail!("{label} zip entry {entry_name} exceeded decompressed size limit");
         }
         actual_total = actual_total.saturating_add(written);
         if actual_total > MAX_ZIP_TOTAL_BYTES {
-            bail!("spreadsheet zip total decompressed size exceeded limit");
+            bail!("{label} zip total decompressed size exceeded limit");
         }
     }
 
     Ok(())
+}
+
+fn sheet_area(rows: (u32, u32), cols: (u32, u32)) -> u64 {
+    let height = u64::from(rows.1.saturating_sub(rows.0)).saturating_add(1);
+    let width = u64::from(cols.1.saturating_sub(cols.0)).saturating_add(1);
+    height.saturating_mul(width)
 }
 
 /// Streams the populated cells of an xlsx sheet and fails once their bounding box
@@ -522,7 +517,7 @@ fn ensure_sheet_bounds(xlsx: &mut Xlsx<Cursor<&[u8]>>, name: &str) -> Result<()>
             cols.0.min(cell.get_position().1),
             cols.1.max(cell.get_position().1),
         );
-        let area = u64::from(rows.1 - rows.0 + 1) * u64::from(cols.1 - cols.0 + 1);
+        let area = sheet_area(rows, cols);
         if area > MAX_SHEET_CELLS {
             bail!("sheet {name} is too sparse or large (over {MAX_SHEET_CELLS} cells spanned)");
         }
@@ -530,21 +525,563 @@ fn ensure_sheet_bounds(xlsx: &mut Xlsx<Cursor<&[u8]>>, name: &str) -> Result<()>
     Ok(())
 }
 
-fn extract_spreadsheet(bytes: &[u8]) -> Result<Vec<Page>> {
-    validate_spreadsheet_zip(bytes)?;
-    let mut workbook =
-        open_workbook_auto_from_rs(Cursor::new(bytes)).context("opening spreadsheet workbook")?;
-    let names = workbook.sheet_names();
-    if names.len() > MAX_PAGES {
-        bail!("workbook exceeds {MAX_PAGES} sheets");
+fn ods_exact_attr(e: &quick_xml::events::BytesStart<'_>, target: &str) -> Option<String> {
+    for attr in e.attributes().flatten() {
+        if attr.key.as_ref() == target {
+            return Some(attr.value.as_ref().to_string());
+        }
+    }
+    None
+}
+
+fn ods_parse_repeat(e: &quick_xml::events::BytesStart<'_>, target: &str) -> Result<u64> {
+    let Some(val) = ods_exact_attr(e, target) else {
+        return Ok(1);
+    };
+    val.trim()
+        .parse::<u64>()
+        .with_context(|| format!("invalid ODS repeat count {val:?}"))
+}
+
+fn ods_cell_has_nonempty_attr(e: &quick_xml::events::BytesStart<'_>) -> bool {
+    const NON_EMPTY_ATTRS: &[&str] = &[
+        "office:value",
+        "office:string-value",
+        "office:date-value",
+        "office:time-value",
+        "office:boolean-value",
+        "table:formula",
+        "calcext:value-type",
+    ];
+    e.attributes()
+        .flatten()
+        .any(|attr| NON_EMPTY_ATTRS.contains(&attr.key.as_ref()))
+}
+
+fn ensure_ods_bounds(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<()> {
+    let Some(xml) = read_zip_entry(archive, "content.xml")? else {
+        bail!("missing content.xml in .ods archive");
+    };
+    let mut reader = XmlReader::from_str(&xml);
+    reader.config_mut().trim_text(false);
+
+    let mut table_count = 0usize;
+    let mut in_table = false;
+    let mut in_row = false;
+    let mut row_cursor: u64 = 0;
+    let mut row_repeats: u64 = 1;
+    let mut col_cursor: u64 = 0;
+    let mut pending_empty_cols: u64 = 0;
+    let mut row_has_non_empty = false;
+    let mut pushed_cells: u64 = 0;
+    type GridBounds = ((u64, u64), (u64, u64));
+    let mut bounds: Option<GridBounds> = None;
+
+    let mut in_cell = false;
+    let mut cell_repeats: u64 = 1;
+    let mut cell_non_empty = false;
+
+    let record_non_empty = |row_cursor: u64,
+                            row_repeats: u64,
+                            col_cursor: u64,
+                            cell_repeats: u64,
+                            pending_empty_cols: &mut u64,
+                            row_has_non_empty: &mut bool,
+                            pushed_cells: &mut u64,
+                            bounds: &mut Option<GridBounds>|
+     -> Result<()> {
+        if row_repeats == 0 || cell_repeats == 0 {
+            return Ok(());
+        }
+        *row_has_non_empty = true;
+        if row_repeats > MAX_SHEET_CELLS {
+            bail!("ODS sheet row repeat exceeds {MAX_SHEET_CELLS} cells");
+        }
+        *pushed_cells = pushed_cells
+            .saturating_add(*pending_empty_cols)
+            .saturating_add(cell_repeats);
+        *pending_empty_cols = 0;
+        if *pushed_cells > MAX_SHEET_CELLS {
+            bail!("ODS sheet exceeds {MAX_SHEET_CELLS} cells");
+        }
+        let r0 = row_cursor;
+        let r1 = row_cursor.saturating_add(row_repeats - 1);
+        let c0 = col_cursor;
+        let c1 = col_cursor.saturating_add(cell_repeats - 1);
+        let next = match *bounds {
+            Some(((min_r, max_r), (min_c, max_c))) => (
+                (min_r.min(r0), max_r.max(r1)),
+                (min_c.min(c0), max_c.max(c1)),
+            ),
+            None => ((r0, r1), (c0, c1)),
+        };
+        *bounds = Some(next);
+        let height = next.0.1.saturating_sub(next.0.0).saturating_add(1);
+        let width = next.1.1.saturating_sub(next.1.0).saturating_add(1);
+        if height.saturating_mul(width) > MAX_SHEET_CELLS {
+            bail!("ODS sheet bounding box exceeds {MAX_SHEET_CELLS} cells");
+        }
+        Ok(())
+    };
+
+    loop {
+        match reader.read_event() {
+            Ok(ev @ (Event::Start(_) | Event::Empty(_))) => {
+                let is_start = matches!(ev, Event::Start(_));
+                let (Event::Start(e) | Event::Empty(e)) = ev else {
+                    unreachable!("matched Start or Empty above");
+                };
+                match e.name().as_ref() {
+                    "table:table" => {
+                        table_count += 1;
+                        if table_count > MAX_PAGES {
+                            bail!("workbook exceeds {MAX_PAGES} sheets");
+                        }
+                        if is_start {
+                            in_table = true;
+                            row_cursor = 0;
+                            pushed_cells = 0;
+                            bounds = None;
+                        }
+                    }
+                    "table:table-row" if in_table => {
+                        let rep = ods_parse_repeat(&e, "table:number-rows-repeated")?;
+                        if is_start {
+                            in_row = true;
+                            row_repeats = rep;
+                            col_cursor = 0;
+                            pending_empty_cols = 0;
+                            row_has_non_empty = false;
+                        } else {
+                            row_cursor = row_cursor.saturating_add(rep);
+                        }
+                    }
+                    "table:table-cell" | "table:covered-table-cell" if in_table && in_row => {
+                        let rep = ods_parse_repeat(&e, "table:number-columns-repeated")?;
+                        let non_empty = ods_cell_has_nonempty_attr(&e);
+                        if is_start {
+                            in_cell = true;
+                            cell_repeats = rep;
+                            cell_non_empty = non_empty;
+                        } else if rep > 0 {
+                            if non_empty {
+                                record_non_empty(
+                                    row_cursor,
+                                    row_repeats,
+                                    col_cursor,
+                                    rep,
+                                    &mut pending_empty_cols,
+                                    &mut row_has_non_empty,
+                                    &mut pushed_cells,
+                                    &mut bounds,
+                                )?;
+                            } else {
+                                pending_empty_cols = pending_empty_cols.saturating_add(rep);
+                            }
+                            col_cursor = col_cursor.saturating_add(rep);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(e)) if in_cell && !cell_non_empty => {
+                if !e.as_ref().trim().is_empty() {
+                    cell_non_empty = true;
+                }
+            }
+            Ok(Event::GeneralRef(_)) if in_cell => {
+                cell_non_empty = true;
+            }
+            Ok(Event::End(e)) => match e.name().as_ref() {
+                "table:table-cell" | "table:covered-table-cell" if in_cell => {
+                    in_cell = false;
+                    if cell_repeats > 0 {
+                        if cell_non_empty {
+                            record_non_empty(
+                                row_cursor,
+                                row_repeats,
+                                col_cursor,
+                                cell_repeats,
+                                &mut pending_empty_cols,
+                                &mut row_has_non_empty,
+                                &mut pushed_cells,
+                                &mut bounds,
+                            )?;
+                        } else {
+                            pending_empty_cols = pending_empty_cols.saturating_add(cell_repeats);
+                        }
+                        col_cursor = col_cursor.saturating_add(cell_repeats);
+                    }
+                }
+                "table:table-row" if in_row => {
+                    in_row = false;
+                    if row_has_non_empty && row_repeats > 1 {
+                        // calamine clones non-empty rows for each repeat.
+                        let extra_rows = row_repeats - 1;
+                        let active_cols = col_cursor.saturating_sub(pending_empty_cols);
+                        if extra_rows.saturating_mul(active_cols) > MAX_SHEET_CELLS {
+                            bail!("ODS sheet repeated rows exceed {MAX_SHEET_CELLS} cells");
+                        }
+                    }
+                    row_cursor = row_cursor.saturating_add(row_repeats);
+                }
+                "table:table" if in_table => {
+                    in_table = false;
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) => break,
+            Err(e) => bail!("XML parse error in ods: {e}"),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn cfb_read_u16(bytes: &[u8], off: usize) -> Result<u16> {
+    let slice = bytes
+        .get(off..off + 2)
+        .context("unexpected EOF reading CFB u16")?;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn cfb_read_u32(bytes: &[u8], off: usize) -> Result<u32> {
+    let slice = bytes
+        .get(off..off + 4)
+        .context("unexpected EOF reading CFB u32")?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn cfb_read_chain(
+    data: &[u8],
+    fat: &[u32],
+    start: u32,
+    sector_size: usize,
+    max_steps: usize,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut cur = start;
+    let mut steps = 0usize;
+    while cur < 0xFFFF_FFFA {
+        if steps >= max_steps {
+            bail!("CFB FAT chain exceeded maximum step count");
+        }
+        steps += 1;
+        let idx = cur as usize;
+        let start_off = idx
+            .checked_mul(sector_size)
+            .context("CFB sector offset overflow")?;
+        if start_off >= data.len() {
+            bail!("CFB sector {cur} out of bounds");
+        }
+        let end_off = start_off.saturating_add(sector_size).min(data.len());
+        let slice = &data[start_off..end_off];
+        if out.len().saturating_add(slice.len()) > max_bytes {
+            bail!("CFB stream exceeded size limit");
+        }
+        out.extend_from_slice(slice);
+        cur = *fat.get(idx).unwrap_or(&0xFFFF_FFFE);
+    }
+    Ok(out)
+}
+
+fn cfb_extract_workbook_stream(bytes: &[u8]) -> Result<Vec<u8>> {
+    if bytes.len() < 512 || &bytes[..8] != b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1" {
+        bail!("not a valid OLE2/CFB .xls file");
+    }
+    let sector_shift = cfb_read_u16(bytes, 30)?;
+    let sector_size: usize = match sector_shift {
+        0x0009 => 512,
+        0x000C => 4096,
+        _ => bail!("unsupported CFB sector shift {sector_shift:#x}"),
+    };
+    let mini_sector_shift = cfb_read_u16(bytes, 32)?;
+    if mini_sector_shift != 0x0006 {
+        bail!("unsupported CFB mini sector shift {mini_sector_shift:#x}");
+    }
+    if bytes.len() < sector_size {
+        bail!("truncated CFB header");
+    }
+    let dir_start = cfb_read_u32(bytes, 48)?;
+    let mini_fat_start = cfb_read_u32(bytes, 60)?;
+    let mini_fat_len = cfb_read_u32(bytes, 64)?;
+    let difat_start = cfb_read_u32(bytes, 68)?;
+
+    let data = &bytes[sector_size..];
+    let max_sectors = data.len().div_ceil(sector_size);
+    let cap_bytes = bytes.len().min(MAX_ZIP_TOTAL_BYTES as usize);
+
+    let mut fat_sectors = Vec::new();
+    for i in 0..109 {
+        let s = cfb_read_u32(bytes, 76 + i * 4)?;
+        if s < 0xFFFF_FFFC {
+            fat_sectors.push(s);
+        }
+    }
+    let mut cur_difat = difat_start;
+    let mut difat_steps = 0usize;
+    let slots_per_sector = sector_size / 4 - 1;
+    while cur_difat < 0xFFFF_FFFA {
+        if difat_steps > max_sectors {
+            bail!("CFB DIFAT chain exceeded maximum steps");
+        }
+        difat_steps += 1;
+        let off = (cur_difat as usize)
+            .checked_mul(sector_size)
+            .context("CFB DIFAT offset overflow")?;
+        let sec = data
+            .get(off..off + sector_size)
+            .context("CFB DIFAT sector out of bounds")?;
+        for i in 0..slots_per_sector {
+            let s = cfb_read_u32(sec, i * 4)?;
+            if s < 0xFFFF_FFFC {
+                fat_sectors.push(s);
+            }
+        }
+        cur_difat = cfb_read_u32(sec, slots_per_sector * 4)?;
     }
 
+    let mut fat = Vec::new();
+    for s in fat_sectors.into_iter().take(max_sectors + 1) {
+        let off = (s as usize)
+            .checked_mul(sector_size)
+            .context("CFB FAT sector offset overflow")?;
+        if off >= data.len() {
+            bail!("CFB FAT sector {s} out of bounds");
+        }
+        let end = off.saturating_add(sector_size).min(data.len());
+        let sec = &data[off..end];
+        for chunk in sec.as_chunks::<4>().0 {
+            fat.push(u32::from_le_bytes(*chunk));
+        }
+    }
+
+    let dir_bytes = cfb_read_chain(data, &fat, dir_start, sector_size, max_sectors, cap_bytes)?;
+    let mut root_start = None;
+    let mut wb_entry: Option<(u32, usize)> = None;
+    let mut book_entry: Option<(u32, usize)> = None;
+
+    for (idx, entry) in dir_bytes.as_chunks::<128>().0.iter().enumerate() {
+        let name_len = cfb_read_u16(entry, 64)? as usize;
+        if !(2..=64).contains(&name_len) {
+            continue;
+        }
+        let name_u16: Vec<u16> = entry[..name_len - 2]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        let mut name = String::from_utf16_lossy(&name_u16);
+        if let Some(nul) = name.find('\0') {
+            name.truncate(nul);
+        }
+        let start_sec = cfb_read_u32(entry, 116)?;
+        let stream_len_u64 = if sector_size == 512 {
+            u64::from(cfb_read_u32(entry, 120)?)
+        } else {
+            u64::from_le_bytes([
+                entry[120], entry[121], entry[122], entry[123], entry[124], entry[125], entry[126],
+                entry[127],
+            ])
+        };
+        if stream_len_u64 > cap_bytes as u64 {
+            bail!("CFB Workbook stream size exceeds limit");
+        }
+        let stream_len = stream_len_u64 as usize;
+        if idx == 0 {
+            root_start = Some(start_sec);
+        }
+        if name.eq_ignore_ascii_case("Workbook") {
+            wb_entry = Some((start_sec, stream_len));
+            break;
+        } else if name.eq_ignore_ascii_case("Book") && book_entry.is_none() {
+            book_entry = Some((start_sec, stream_len));
+        }
+    }
+
+    let (start_sec, stream_len) = wb_entry
+        .or(book_entry)
+        .context("missing Workbook stream in .xls CFB")?;
+
+    let mut stream = if stream_len < 4096 {
+        if mini_fat_len == 0 {
+            bail!("CFB MiniStream required for small Workbook stream");
+        }
+        let root_sec = root_start.context("missing CFB root entry for MiniStream")?;
+        let mini_stream =
+            cfb_read_chain(data, &fat, root_sec, sector_size, max_sectors, cap_bytes)?;
+        let mini_fat_bytes = cfb_read_chain(
+            data,
+            &fat,
+            mini_fat_start,
+            sector_size,
+            max_sectors,
+            cap_bytes,
+        )?;
+        let mini_fat: Vec<u32> = mini_fat_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        cfb_read_chain(
+            &mini_stream,
+            &mini_fat,
+            start_sec,
+            64,
+            max_sectors.saturating_mul(8),
+            cap_bytes,
+        )?
+    } else {
+        cfb_read_chain(data, &fat, start_sec, sector_size, max_sectors, cap_bytes)?
+    };
+    stream.truncate(stream_len);
+    Ok(stream)
+}
+
+fn ensure_xls_bounds(bytes: &[u8]) -> Result<()> {
+    let stream = cfb_extract_workbook_stream(bytes)?;
+    let mut sheet_offsets = Vec::new();
+    let mut pos = 0usize;
+    while pos + 4 <= stream.len() {
+        let typ = u16::from_le_bytes([stream[pos], stream[pos + 1]]);
+        let len = u16::from_le_bytes([stream[pos + 2], stream[pos + 3]]) as usize;
+        pos += 4;
+        let Some(rec) = stream.get(pos..pos + len) else {
+            break;
+        };
+        pos += len;
+        if typ == 0x0085 && rec.len() >= 4 {
+            let offset = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
+            sheet_offsets.push(offset);
+            if sheet_offsets.len() > MAX_PAGES {
+                bail!("workbook exceeds {MAX_PAGES} sheets");
+            }
+        } else if typ == 0x000A {
+            break;
+        }
+    }
+
+    for sheet_off in sheet_offsets {
+        let mut p = sheet_off as usize;
+        if p >= stream.len() {
+            bail!("XLS sheet offset {sheet_off} out of bounds");
+        }
+        let mut substream_depth = 0usize;
+        let mut first_bof = true;
+        let mut bounds: Option<((u32, u32), (u32, u32))> = None;
+
+        while p + 4 <= stream.len() {
+            let typ = u16::from_le_bytes([stream[p], stream[p + 1]]);
+            let len = u16::from_le_bytes([stream[p + 2], stream[p + 3]]) as usize;
+            p += 4;
+            let Some(rec) = stream.get(p..p + len) else {
+                break;
+            };
+            p += len;
+
+            if typ == 0x0809 {
+                if first_bof {
+                    first_bof = false;
+                } else {
+                    substream_depth += 1;
+                }
+                continue;
+            }
+            if typ == 0x000A {
+                if substream_depth == 0 {
+                    break;
+                }
+                substream_depth -= 1;
+                continue;
+            }
+            if substream_depth > 0 {
+                continue;
+            }
+
+            match typ {
+                0x0200 if len == 10 || len == 14 || len == 16 => {
+                    let (rf, rl, mut cf, cl) = if len == 10 {
+                        (
+                            u32::from(u16::from_le_bytes([rec[0], rec[1]])),
+                            u32::from(u16::from_le_bytes([rec[2], rec[3]])),
+                            u32::from(u16::from_le_bytes([rec[4], rec[5]])),
+                            u32::from(u16::from_le_bytes([rec[6], rec[7]])),
+                        )
+                    } else {
+                        (
+                            u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]),
+                            u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]),
+                            u32::from(u16::from_le_bytes([rec[8], rec[9]])),
+                            u32::from(u16::from_le_bytes([rec[10], rec[11]])),
+                        )
+                    };
+                    if 0xFF < cf || cl < cf {
+                        cf = 0;
+                    }
+                    if 1 <= rl && 1 <= cl {
+                        if rl - 1 < rf || cl - 1 < cf {
+                            bail!("XLS sheet has invalid dimensions");
+                        }
+                        if sheet_area((rf, rl - 1), (cf, cl - 1)) > MAX_SHEET_CELLS {
+                            bail!("XLS sheet dimensions exceed {MAX_SHEET_CELLS} cells");
+                        }
+                    }
+                }
+                0x0203 | 0x0204 | 0x00D6 | 0x0205 | 0x027E | 0x00FD | 0x0006 if len >= 4 => {
+                    let row = u32::from(u16::from_le_bytes([rec[0], rec[1]]));
+                    let col = u32::from(u16::from_le_bytes([rec[2], rec[3]]));
+                    let next = match bounds {
+                        Some(((r0, r1), (c0, c1))) => {
+                            ((r0.min(row), r1.max(row)), (c0.min(col), c1.max(col)))
+                        }
+                        None => ((row, row), (col, col)),
+                    };
+                    bounds = Some(next);
+                    if sheet_area(next.0, next.1) > MAX_SHEET_CELLS {
+                        bail!(
+                            "XLS sheet is too sparse or large (over {MAX_SHEET_CELLS} cells spanned)"
+                        );
+                    }
+                }
+                0x00BD if len >= 6 => {
+                    let row = u32::from(u16::from_le_bytes([rec[0], rec[1]]));
+                    let first_col = u32::from(u16::from_le_bytes([rec[2], rec[3]]));
+                    let last_col = u32::from(u16::from_le_bytes([rec[len - 2], rec[len - 1]]));
+                    let c_min = first_col.min(last_col);
+                    let c_max = first_col.max(last_col);
+                    let next = match bounds {
+                        Some(((r0, r1), (c0, c1))) => {
+                            ((r0.min(row), r1.max(row)), (c0.min(c_min), c1.max(c_max)))
+                        }
+                        None => ((row, row), (c_min, c_max)),
+                    };
+                    bounds = Some(next);
+                    if sheet_area(next.0, next.1) > MAX_SHEET_CELLS {
+                        bail!(
+                            "XLS sheet is too sparse or large (over {MAX_SHEET_CELLS} cells spanned)"
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn render_workbook_sheets<'a, R: Reader<Cursor<&'a [u8]>>>(
+    workbook: &mut R,
+    names: &[String],
+) -> Result<Vec<Page>>
+where
+    R::Error: std::error::Error + Send + Sync + 'static,
+{
     let mut pages = Vec::with_capacity(names.len());
     let mut total = 0usize;
     for (idx, name) in names.iter().enumerate() {
-        if let Sheets::Xlsx(xlsx) = &mut workbook {
-            ensure_sheet_bounds(xlsx, name)?;
-        }
         let range = workbook
             .worksheet_range(name)
             .with_context(|| format!("reading sheet {name}"))?;
@@ -577,6 +1114,43 @@ fn extract_spreadsheet(bytes: &[u8]) -> Result<Vec<Page>> {
         });
     }
     Ok(pages)
+}
+
+fn extract_spreadsheet(bytes: &[u8], ext: &str) -> Result<Vec<Page>> {
+    match ext {
+        "xlsx" => {
+            open_bounded_zip(bytes, ".xlsx")?;
+            let mut wb = Xlsx::new(Cursor::new(bytes)).context("opening .xlsx workbook")?;
+            let names = wb.sheet_names();
+            if names.len() > MAX_PAGES {
+                bail!("workbook exceeds {MAX_PAGES} sheets");
+            }
+            for name in &names {
+                ensure_sheet_bounds(&mut wb, name)?;
+            }
+            render_workbook_sheets(&mut wb, &names)
+        }
+        "ods" => {
+            let mut archive = open_bounded_zip(bytes, ".ods")?;
+            ensure_ods_bounds(&mut archive)?;
+            let mut wb = Ods::new(Cursor::new(bytes)).context("opening .ods workbook")?;
+            let names = wb.sheet_names();
+            if names.len() > MAX_PAGES {
+                bail!("workbook exceeds {MAX_PAGES} sheets");
+            }
+            render_workbook_sheets(&mut wb, &names)
+        }
+        "xls" => {
+            ensure_xls_bounds(bytes)?;
+            let mut wb = Xls::new(Cursor::new(bytes)).context("opening .xls workbook")?;
+            let names = wb.sheet_names();
+            if names.len() > MAX_PAGES {
+                bail!("workbook exceeds {MAX_PAGES} sheets");
+            }
+            render_workbook_sheets(&mut wb, &names)
+        }
+        _ => bail!("unsupported office extension: {ext}"),
+    }
 }
 
 #[cfg(test)]
@@ -1009,7 +1583,7 @@ mod tests {
 <row r="1048576"><c r="XFD1048576" t="inlineStr"><is><t>b</t></is></c></row>"#,
         );
         assert!(bytes.len() < 4_000);
-        let err = extract_spreadsheet(&bytes).unwrap_err();
+        let err = extract_spreadsheet(&bytes, "xlsx").unwrap_err();
         let msg = format!("{err:#}");
         assert!(
             msg.contains("sparse") && msg.contains("Résumé"),
@@ -1023,14 +1597,14 @@ mod tests {
             r#"<row r="1"><c r="A1" t="inlineStr"><is><t>a</t></is></c></row>
 <row r="1000"><c r="Z1000" t="inlineStr"><is><t>b</t></is></c></row>"#,
         );
-        let pages = extract_spreadsheet(&bytes).unwrap();
+        let pages = extract_spreadsheet(&bytes, "xlsx").unwrap();
         assert!(pages[0].text.contains('a') && pages[0].text.contains('b'));
     }
 
     #[test]
     fn xlsx_zip_bomb_entry_exceeding_limit_is_rejected() {
         let bytes = build_xlsx_with_extra_entries(MAX_XML_BYTES as usize + 64_000, &[]);
-        let err = extract_spreadsheet(&bytes).unwrap_err();
+        let err = extract_spreadsheet(&bytes, "xlsx").unwrap_err();
         let msg = format!("{err:#}");
         assert!(
             msg.contains("size limit"),
@@ -1041,7 +1615,7 @@ mod tests {
     #[test]
     fn ods_zip_bomb_entry_exceeding_limit_is_rejected() {
         let bytes = sample_ods_bytes(MAX_XML_BYTES as usize + 64_000);
-        let err = extract_spreadsheet(&bytes).unwrap_err();
+        let err = extract_spreadsheet(&bytes, "ods").unwrap_err();
         let msg = format!("{err:#}");
         assert!(
             msg.contains("size limit"),
@@ -1059,7 +1633,7 @@ mod tests {
             ("xl/pad4.xml", 14_000_000usize),
         ];
         let bytes = build_xlsx_with_extra_entries(0, &extras);
-        let err = extract_spreadsheet(&bytes).unwrap_err();
+        let err = extract_spreadsheet(&bytes, "xlsx").unwrap_err();
         let msg = format!("{err:#}");
         assert!(
             msg.contains("total decompressed size"),
@@ -1072,7 +1646,7 @@ mod tests {
         let names: Vec<String> = (0..1_001).map(|i| format!("xl/extra/e{i}")).collect();
         let extras: Vec<(&str, usize)> = names.iter().map(|s| (s.as_str(), 0)).collect();
         let bytes = build_xlsx_with_extra_entries(0, &extras);
-        let err = extract_spreadsheet(&bytes).unwrap_err();
+        let err = extract_spreadsheet(&bytes, "xlsx").unwrap_err();
         let msg = format!("{err:#}");
         assert!(
             msg.contains("entries"),
@@ -1093,7 +1667,7 @@ mod tests {
                 .size(),
             16
         );
-        let err = extract_spreadsheet(&bytes).unwrap_err();
+        let err = extract_spreadsheet(&bytes, "xlsx").unwrap_err();
         let msg = format!("{err:#}");
         assert!(
             msg.contains("exceeded decompressed size limit")
@@ -1107,7 +1681,7 @@ mod tests {
         let bomb = build_xlsx_with_extra_entries(MAX_XML_BYTES as usize + 64_000, &[]);
         let mut bytes = b"JUNK".to_vec();
         bytes.extend_from_slice(&bomb);
-        let err = extract_spreadsheet(&bytes).unwrap_err();
+        let err = extract_spreadsheet(&bytes, "xlsx").unwrap_err();
         let msg = format!("{err:#}");
         assert!(
             msg.contains("size limit"),
@@ -1184,16 +1758,20 @@ mod tests {
 
     #[test]
     fn validate_spreadsheet_zip_ignores_non_zip_legacy_xls_bytes() {
-        validate_spreadsheet_zip(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1legacy-xls-stub").unwrap();
-        let err = extract_spreadsheet(b"not a spreadsheet").unwrap_err();
+        let err = extract_spreadsheet(b"not a spreadsheet", "xls").unwrap_err();
         assert!(
-            format!("{err:#}").contains("opening spreadsheet workbook"),
+            format!("{err:#}").contains("not a valid OLE2/CFB .xls file"),
             "unexpected error: {err:#}"
         );
-        let ods_pages = extract_spreadsheet(&sample_ods_bytes(0)).unwrap();
+        let ods_pages = extract_spreadsheet(&sample_ods_bytes(0), "ods").unwrap();
         assert_eq!(ods_pages.len(), 1);
         assert!(ods_pages[0].text.contains("# Feuille1"));
         assert!(ods_pages[0].text.contains("ok"));
+    }
+
+    #[test]
+    fn sheet_area_handles_u32_max_without_overflow() {
+        assert_eq!(sheet_area((0, u32::MAX), (0, 0)), 4_294_967_296);
     }
 
     #[test]
@@ -1322,5 +1900,407 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(p.starts_with("XML parse error in pptx"), "{p}");
+    }
+
+    fn build_docx_with_extra_entries(extra_space_entries: &[(&str, usize)]) -> Vec<u8> {
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            let opts =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("word/document.xml", opts).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>ok</w:t></w:r></w:p></w:body></w:document>"#,
+            )
+            .unwrap();
+            for (name, spaces) in extra_space_entries {
+                zw.start_file(*name, opts).unwrap();
+                write_spaces(&mut zw, *spaces);
+            }
+            zw.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    fn build_pptx_with_extra_entries(extra_space_entries: &[(&str, usize)]) -> Vec<u8> {
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            let opts =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("ppt/slides/slide1.xml", opts).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>ok</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+            )
+            .unwrap();
+            for (name, spaces) in extra_space_entries {
+                zw.start_file(*name, opts).unwrap();
+                write_spaces(&mut zw, *spaces);
+            }
+            zw.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    fn build_ods_from_content_xml(content_xml: &str) -> Vec<u8> {
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            let stored =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("mimetype", stored).unwrap();
+            zw.write_all(b"application/vnd.oasis.opendocument.spreadsheet")
+                .unwrap();
+
+            let deflated =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            let manifest = r#"<?xml version="1.0" encoding="UTF-8"?>
+<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0">
+  <manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.spreadsheet"/>
+  <manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>
+</manifest:manifest>"#;
+            zw.start_file("META-INF/manifest.xml", deflated).unwrap();
+            zw.write_all(manifest.as_bytes()).unwrap();
+
+            zw.start_file("content.xml", deflated).unwrap();
+            zw.write_all(content_xml.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    fn biff_record(typ: u16, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + data.len());
+        out.extend_from_slice(&typ.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u16).to_le_bytes());
+        out.extend_from_slice(data);
+        out
+    }
+
+    fn build_minimal_cfb(workbook_stream: &[u8]) -> Vec<u8> {
+        // Minimal 512-byte sector CFB with 1 FAT sector (sector 0), 1 dir sector (sector 1),
+        // and workbook_stream starting at sector 2.
+        let sector_size = 512usize;
+        let wb_sectors = workbook_stream.len().div_ceil(sector_size).max(1);
+        let total_sectors = 2 + wb_sectors;
+        let mut out = vec![0u8; (1 + total_sectors) * sector_size];
+
+        // Header
+        out[0..8].copy_from_slice(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1");
+        out[24..26].copy_from_slice(&0x003Eu16.to_le_bytes());
+        out[26..28].copy_from_slice(&0x0003u16.to_le_bytes());
+        out[28..30].copy_from_slice(&0xFFFEu16.to_le_bytes());
+        out[30..32].copy_from_slice(&0x0009u16.to_le_bytes()); // sector_shift = 512
+        out[32..34].copy_from_slice(&0x0006u16.to_le_bytes()); // mini_sector_shift = 64
+        out[44..48].copy_from_slice(&1u32.to_le_bytes()); // fat_len = 1
+        out[48..52].copy_from_slice(&1u32.to_le_bytes()); // dir_start = 1
+        out[56..60].copy_from_slice(&4096u32.to_le_bytes()); // mini_stream_cutoff
+        out[60..64].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes()); // mini_fat_start = ENDOFCHAIN
+        out[64..68].copy_from_slice(&0u32.to_le_bytes()); // mini_fat_len = 0
+        out[68..72].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes()); // difat_start = ENDOFCHAIN
+        out[72..76].copy_from_slice(&0u32.to_le_bytes()); // difat_len = 0
+        for i in 0..109 {
+            let val = if i == 0 { 0u32 } else { 0xFFFF_FFFFu32 };
+            out[76 + i * 4..76 + (i + 1) * 4].copy_from_slice(&val.to_le_bytes());
+        }
+
+        // Sector 0: FAT
+        let fat_off = sector_size;
+        let mut fat = vec![0xFFFF_FFFFu32; sector_size / 4];
+        fat[0] = 0xFFFF_FFFD; // FATSECT
+        fat[1] = 0xFFFF_FFFE; // ENDOFCHAIN (dir)
+        for i in 0..wb_sectors {
+            let s = 2 + i;
+            fat[s] = if i + 1 < wb_sectors {
+                (s + 1) as u32
+            } else {
+                0xFFFF_FFFE
+            };
+        }
+        for (i, v) in fat.iter().enumerate() {
+            out[fat_off + i * 4..fat_off + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+
+        // Sector 1: Directory (entry 0 = Root Entry, entry 1 = Workbook)
+        let dir_off = 2 * sector_size;
+        let root_name: Vec<u16> = "Root Entry\0".encode_utf16().collect();
+        for (i, ch) in root_name.iter().enumerate() {
+            out[dir_off + i * 2..dir_off + (i + 1) * 2].copy_from_slice(&ch.to_le_bytes());
+        }
+        out[dir_off + 64..dir_off + 66]
+            .copy_from_slice(&((root_name.len() * 2) as u16).to_le_bytes());
+        out[dir_off + 66] = 5; // Root Storage
+        out[dir_off + 76..dir_off + 80].copy_from_slice(&1u32.to_le_bytes()); // child = 1
+        out[dir_off + 116..dir_off + 120].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+
+        let wb_dir_off = dir_off + 128;
+        let wb_name: Vec<u16> = "Workbook\0".encode_utf16().collect();
+        for (i, ch) in wb_name.iter().enumerate() {
+            out[wb_dir_off + i * 2..wb_dir_off + (i + 1) * 2].copy_from_slice(&ch.to_le_bytes());
+        }
+        out[wb_dir_off + 64..wb_dir_off + 66]
+            .copy_from_slice(&((wb_name.len() * 2) as u16).to_le_bytes());
+        out[wb_dir_off + 66] = 2; // Stream
+        out[wb_dir_off + 68..wb_dir_off + 72].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        out[wb_dir_off + 72..wb_dir_off + 76].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        out[wb_dir_off + 76..wb_dir_off + 80].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        out[wb_dir_off + 116..wb_dir_off + 120].copy_from_slice(&2u32.to_le_bytes()); // start sector = 2
+        out[wb_dir_off + 120..wb_dir_off + 124]
+            .copy_from_slice(&(workbook_stream.len() as u32).to_le_bytes());
+
+        // Sector 2+: Workbook stream
+        let wb_off = 3 * sector_size;
+        out[wb_off..wb_off + workbook_stream.len()].copy_from_slice(workbook_stream);
+        out
+    }
+
+    fn build_minimal_biff8_xls(sheet_records: &[u8]) -> Vec<u8> {
+        let mut bof_globals = vec![0u8; 16];
+        bof_globals[0..2].copy_from_slice(&0x0600u16.to_le_bytes()); // BIFF8
+        bof_globals[2..4].copy_from_slice(&0x0005u16.to_le_bytes()); // Workbook globals
+
+        let mut bof_sheet = vec![0u8; 16];
+        bof_sheet[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+        bof_sheet[2..4].copy_from_slice(&0x0010u16.to_le_bytes()); // Worksheet
+
+        let mut sheet_stream = Vec::new();
+        sheet_stream.extend_from_slice(&biff_record(0x0809, &bof_sheet));
+        sheet_stream.extend_from_slice(sheet_records);
+        sheet_stream.extend_from_slice(&biff_record(0x000A, &[]));
+
+        let globals_prefix = biff_record(0x0809, &bof_globals);
+        let eof_rec = biff_record(0x000A, &[]);
+        // BoundSheet8: 4-byte pos + 2-byte flags + 1-byte len + 1-byte utf8 flag + name
+        let sheet_name = b"Sheet1";
+        let mut bs_data = Vec::new();
+        let placeholder_pos = 0u32;
+        bs_data.extend_from_slice(&placeholder_pos.to_le_bytes());
+        bs_data.extend_from_slice(&0u16.to_le_bytes());
+        bs_data.push(sheet_name.len() as u8);
+        bs_data.push(0u8); // compressed 8-bit
+        bs_data.extend_from_slice(sheet_name);
+        let bs_rec_len = 4 + bs_data.len();
+
+        let sheet_offset = (globals_prefix.len() + bs_rec_len + eof_rec.len()) as u32;
+        bs_data[0..4].copy_from_slice(&sheet_offset.to_le_bytes());
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&globals_prefix);
+        stream.extend_from_slice(&biff_record(0x0085, &bs_data));
+        stream.extend_from_slice(&eof_rec);
+        stream.extend_from_slice(&sheet_stream);
+
+        // Pad to >= 4096 bytes so calamine/CFB treats it as a regular FAT stream.
+        if stream.len() < 4096 {
+            stream.resize(4096, 0);
+        }
+        build_minimal_cfb(&stream)
+    }
+
+    #[test]
+    fn docx_zip_exceeding_entry_count_is_rejected() {
+        let names: Vec<String> = (0..1_001).map(|i| format!("word/extra/e{i}")).collect();
+        let extras: Vec<(&str, usize)> = names.iter().map(|s| (s.as_str(), 0)).collect();
+        let bytes = build_docx_with_extra_entries(&extras);
+        let err = extract_office(&bytes, "docx").unwrap_err();
+        assert!(format!("{err:#}").contains("entries"), "{err:#}");
+    }
+
+    #[test]
+    fn docx_zip_bomb_total_decompressed_size_is_rejected() {
+        let extras = [
+            ("word/pad0.xml", 14_000_000usize),
+            ("word/pad1.xml", 14_000_000usize),
+            ("word/pad2.xml", 14_000_000usize),
+            ("word/pad3.xml", 14_000_000usize),
+            ("word/pad4.xml", 14_000_000usize),
+        ];
+        let bytes = build_docx_with_extra_entries(&extras);
+        let err = extract_office(&bytes, "docx").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("total decompressed size"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn pptx_zip_exceeding_entry_count_is_rejected() {
+        let names: Vec<String> = (0..1_001).map(|i| format!("ppt/extra/e{i}")).collect();
+        let extras: Vec<(&str, usize)> = names.iter().map(|s| (s.as_str(), 0)).collect();
+        let bytes = build_pptx_with_extra_entries(&extras);
+        let err = extract_office(&bytes, "pptx").unwrap_err();
+        assert!(format!("{err:#}").contains("entries"), "{err:#}");
+    }
+
+    #[test]
+    fn pptx_zip_bomb_total_decompressed_size_is_rejected() {
+        let extras = [
+            ("ppt/pad0.xml", 14_000_000usize),
+            ("ppt/pad1.xml", 14_000_000usize),
+            ("ppt/pad2.xml", 14_000_000usize),
+            ("ppt/pad3.xml", 14_000_000usize),
+            ("ppt/pad4.xml", 14_000_000usize),
+        ];
+        let bytes = build_pptx_with_extra_entries(&extras);
+        let err = extract_office(&bytes, "pptx").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("total decompressed size"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn ods_with_trailing_empty_repeated_rows_and_cols_passes() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:spreadsheet><table:table table:name="Feuille1"><table:table-row><table:table-cell office:value-type="string"><text:p>ok</text:p></table:table-cell><table:table-cell table:number-columns-repeated="1024"/></table:table-row><table:table-row table:number-rows-repeated="1048570"><table:table-cell table:number-columns-repeated="1025"/></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#;
+        let bytes = build_ods_from_content_xml(xml);
+        let ex = extract_office(&bytes, "ods").unwrap();
+        assert!(ex.pages[0].text.contains("ok"));
+    }
+
+    #[test]
+    fn ods_exceeding_max_pages_is_rejected() {
+        let mut tables = String::new();
+        for i in 0..=MAX_PAGES {
+            tables.push_str(&format!(
+                r#"<table:table table:name="S{i}"><table:table-row><table:table-cell office:value-type="string"><text:p>x</text:p></table:table-cell></table:table-row></table:table>"#
+            ));
+        }
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:spreadsheet>{tables}</office:spreadsheet></office:body></office:document-content>"#
+        );
+        let bytes = build_ods_from_content_xml(&xml);
+        let err = extract_office(&bytes, "ods").unwrap_err();
+        assert!(format!("{err:#}").contains("sheets"), "{err:#}");
+    }
+
+    #[test]
+    fn ods_massive_non_empty_row_repeat_is_rejected() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+  <office:body><office:spreadsheet>
+    <table:table table:name="Bomb">
+      <table:table-row table:number-rows-repeated="5000000">
+        <table:table-cell office:value-type="string"><text:p>x</text:p></table:table-cell>
+      </table:table-row>
+    </table:table>
+  </office:spreadsheet></office:body>
+</office:document-content>"#;
+        let bytes = build_ods_from_content_xml(xml);
+        assert!(extract_office(&bytes, "ods").is_err());
+    }
+
+    #[test]
+    fn ods_massive_non_empty_col_repeat_is_rejected() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+  <office:body><office:spreadsheet>
+    <table:table table:name="Bomb">
+      <table:table-row>
+        <table:table-cell table:number-columns-repeated="5000000" office:value-type="string"><text:p>x</text:p></table:table-cell>
+      </table:table-row>
+    </table:table>
+  </office:spreadsheet></office:body>
+</office:document-content>"#;
+        let bytes = build_ods_from_content_xml(xml);
+        assert!(extract_office(&bytes, "ods").is_err());
+    }
+
+    #[test]
+    fn xls_valid_minimal_biff8_extracts_cleanly() {
+        let mut label = Vec::new();
+        label.extend_from_slice(&0u16.to_le_bytes()); // row 0
+        label.extend_from_slice(&0u16.to_le_bytes()); // col 0
+        label.extend_from_slice(&0u16.to_le_bytes()); // xf
+        label.extend_from_slice(&2u16.to_le_bytes()); // len = 2
+        label.push(0); // compressed 8-bit
+        label.extend_from_slice(b"hi");
+        let bytes = build_minimal_biff8_xls(&biff_record(0x0204, &label));
+        let ex = extract_office(&bytes, "xls").unwrap();
+        assert_eq!(ex.status, "indexed");
+        assert!(ex.pages[0].text.contains("hi"));
+    }
+
+    #[test]
+    fn xls_inflated_dimensions_is_rejected() {
+        let mut dim = [0u8; 14];
+        dim[0..4].copy_from_slice(&0u32.to_le_bytes());
+        dim[4..8].copy_from_slice(&500_000u32.to_le_bytes());
+        dim[8..10].copy_from_slice(&0u16.to_le_bytes());
+        dim[10..12].copy_from_slice(&100u16.to_le_bytes());
+        let bytes = build_minimal_biff8_xls(&biff_record(0x0200, &dim));
+        assert!(extract_office(&bytes, "xls").is_err());
+    }
+
+    #[test]
+    fn xls_sparse_coordinates_is_rejected() {
+        let mut num1 = [0u8; 14];
+        num1[0..2].copy_from_slice(&0u16.to_le_bytes());
+        num1[2..4].copy_from_slice(&0u16.to_le_bytes());
+        let mut num2 = [0u8; 14];
+        num2[0..2].copy_from_slice(&60_000u16.to_le_bytes());
+        num2[2..4].copy_from_slice(&200u16.to_le_bytes());
+        let mut recs = biff_record(0x0203, &num1);
+        recs.extend_from_slice(&biff_record(0x0203, &num2));
+        let bytes = build_minimal_biff8_xls(&recs);
+        assert!(extract_office(&bytes, "xls").is_err());
+    }
+
+    #[test]
+    fn format_confusion_payloads_are_rejected() {
+        let ods = sample_ods_bytes(0);
+        let xlsx = sample_xlsx_bytes();
+        assert!(extract_office(&ods, "xlsx").is_err());
+        assert!(extract_office(&xlsx, "ods").is_err());
+        assert!(extract_office(&xlsx, "xls").is_err());
+        let fake_xlsb = build_zip(&[("xl/workbook.bin", "binary")]);
+        assert!(extract_office(&fake_xlsb, "xlsx").is_err());
+    }
+
+    #[test]
+    fn xls_fat_len_zero_header_still_rejects_inflated_dimensions() {
+        let mut recs = Vec::new();
+        for row in 0..40u16 {
+            let mut num = [0u8; 14];
+            num[0..2].copy_from_slice(&row.to_le_bytes());
+            num[2..4].copy_from_slice(&0u16.to_le_bytes());
+            recs.extend_from_slice(&biff_record(0x0203, &num));
+        }
+        let mut dim = [0u8; 14];
+        dim[0..4].copy_from_slice(&0u32.to_le_bytes());
+        dim[4..8].copy_from_slice(&500_000u32.to_le_bytes());
+        dim[8..10].copy_from_slice(&0u16.to_le_bytes());
+        dim[10..12].copy_from_slice(&100u16.to_le_bytes());
+        recs.extend_from_slice(&biff_record(0x0200, &dim));
+        let mut bytes = build_minimal_biff8_xls(&recs);
+        bytes[44..48].copy_from_slice(&0u32.to_le_bytes());
+        assert!(extract_office(&bytes, "xls").is_err());
+    }
+
+    #[test]
+    fn xls_uppercase_workbook_directory_name_extracts_cleanly() {
+        let mut label = Vec::new();
+        label.extend_from_slice(&0u16.to_le_bytes());
+        label.extend_from_slice(&0u16.to_le_bytes());
+        label.extend_from_slice(&0u16.to_le_bytes());
+        label.extend_from_slice(&2u16.to_le_bytes());
+        label.push(0);
+        label.extend_from_slice(b"hi");
+        let mut bytes = build_minimal_biff8_xls(&biff_record(0x0204, &label));
+        let dir_off = 2 * 512;
+        let wb_dir_off = dir_off + 128;
+        let upper: Vec<u16> = "WORKBOOK\0".encode_utf16().collect();
+        for (i, ch) in upper.iter().enumerate() {
+            bytes[wb_dir_off + i * 2..wb_dir_off + (i + 1) * 2].copy_from_slice(&ch.to_le_bytes());
+        }
+        let ex = extract_office(&bytes, "xls").unwrap();
+        assert!(ex.pages[0].text.contains("hi"));
+    }
+
+    #[test]
+    fn ods_repeated_non_empty_row_with_trailing_empty_cols_passes() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:spreadsheet><table:table table:name="Feuille1"><table:table-row table:number-rows-repeated="2500"><table:table-cell office:value-type="string"><text:p>ok</text:p></table:table-cell><table:table-cell table:number-columns-repeated="1024"/></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#;
+        let bytes = build_ods_from_content_xml(xml);
+        let ex = extract_office(&bytes, "ods").unwrap();
+        assert!(ex.pages[0].text.contains("ok"));
     }
 }
