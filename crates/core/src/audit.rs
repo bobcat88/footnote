@@ -212,7 +212,7 @@ impl Audit {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent)
+            crate::state::ensure_private_dir(parent)
                 .with_context(|| format!("create audit directory {}", parent.display()))?;
         }
         let file = OpenOptions::new()

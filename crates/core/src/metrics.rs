@@ -128,7 +128,7 @@ fn write(mut v: Value) {
             return None;
         }
         let dir = crate::state::state_dir().ok()?;
-        std::fs::create_dir_all(&dir).ok()?;
+        crate::state::ensure_private_dir(&dir).ok()?;
         let f = OpenOptions::new()
             .create(true)
             .append(true)

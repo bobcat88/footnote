@@ -75,27 +75,30 @@ fn ensure_parent(path: &Path) -> Result<()> {
 /// the token and the MAC key to sandboxed agents. Inheritance is removed and only
 /// the user and SYSTEM keep access; files created inside inherit that.
 pub fn ensure_private_dir(dir: &Path) -> Result<()> {
-    #[cfg(windows)]
-    {
-        if dir.is_dir() {
-            return Ok(());
+    crate::no_links(dir)?;
+    let mut missing = Vec::new();
+    let mut cur = dir;
+    while !cur.as_os_str().is_empty() && !cur.exists() {
+        missing.push(cur);
+        match cur.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => cur = parent,
+            _ => break,
         }
-        if let Some(parent) = dir.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("create parent directory {}", parent.display()))?;
-        }
-        create_private_dir_win(dir)?;
     }
-    #[cfg(not(windows))]
-    {
-        let existed = dir.exists();
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("create state directory {}", dir.display()))?;
-        if !existed {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    for ancestor in missing.into_iter().rev() {
+        #[cfg(windows)]
+        create_private_dir_win(ancestor)?;
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            match std::fs::DirBuilder::new().mode(0o700).create(ancestor) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && ancestor.is_dir() => {}
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("create state directory {}", ancestor.display()));
+                }
+            }
         }
     }
     Ok(())
@@ -118,6 +121,7 @@ pub fn make_file_private(path: &Path) -> Result<()> {
 /// Called at session and daemon start, not on every write. Windows: a restricted folder keeps `SE_DACL_PROTECTED` and no
 /// inherited ACEs (`INHERITED_ACE`).
 pub fn fix_private_dir(dir: &Path) -> Result<()> {
+    crate::no_links(dir)?;
     if !dir.is_dir() {
         return Ok(());
     }
@@ -357,6 +361,9 @@ fn create_private_dir_win(dir: &Path) -> Result<()> {
         // SAFETY: `GetLastError` reads the error from the immediately preceding `CreateDirectoryW`.
         let err = unsafe { GetLastError() };
         if err == ERROR_ALREADY_EXISTS && dir.is_dir() {
+            if dir_needs_acl_restriction(dir)? {
+                restrict_to_current_user(dir, true)?;
+            }
             return Ok(());
         }
         return Err(std::io::Error::from_raw_os_error(err as i32))
@@ -368,12 +375,16 @@ fn create_private_dir_win(dir: &Path) -> Result<()> {
 #[cfg(windows)]
 fn dir_needs_acl_restriction(dir: &Path) -> Result<bool> {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
-    use windows_sys::Win32::Security::{
-        ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION,
-        GetAce, GetAclInformation, GetSecurityDescriptorControl, INHERITED_ACE,
-        PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
     };
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION,
+        AclSizeInformation, DACL_SECURITY_INFORMATION, GetAce, GetAclInformation,
+        GetSecurityDescriptorControl, INHERITED_ACE, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
+    };
+    const ACCESS_ALLOWED_ACE_TYPE: u32 = 0;
+    const ACCESS_DENIED_ACE_TYPE: u32 = 1;
 
     let wide = to_wide_os(dir.as_os_str())?;
     let mut dacl: *mut ACL = std::ptr::null_mut();
@@ -430,6 +441,7 @@ fn dir_needs_acl_restriction(dir: &Path) -> Result<bool> {
         return Err(std::io::Error::last_os_error())
             .with_context(|| format!("inspect ACL size on {}", dir.display()));
     }
+    let owner_sid = current_user_sid_string()?;
     for idx in 0..size_info.AceCount {
         let mut ace_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
         // SAFETY: `idx < size_info.AceCount` and `dacl` remains valid through `_sd`.
@@ -440,6 +452,43 @@ fn dir_needs_acl_restriction(dir: &Path) -> Result<bool> {
         // SAFETY: Every ACE in a Win32 ACL is DWORD-aligned and begins with `ACE_HEADER`.
         let header = unsafe { &*ace_ptr.cast::<ACE_HEADER>() };
         if u32::from(header.AceFlags) & INHERITED_ACE != 0 {
+            return Ok(true);
+        }
+        let sid_ptr: PSID = match u32::from(header.AceType) {
+            ACCESS_ALLOWED_ACE_TYPE => {
+                // SAFETY: `AceType == ACCESS_ALLOWED_ACE_TYPE` means `ace_ptr` is an `ACCESS_ALLOWED_ACE`
+                // whose `SidStart` field is the start of the inline `SID`.
+                unsafe {
+                    (&raw const (*ace_ptr.cast::<ACCESS_ALLOWED_ACE>()).SidStart)
+                        .cast::<core::ffi::c_void>()
+                        .cast_mut()
+                }
+            }
+            ACCESS_DENIED_ACE_TYPE => {
+                // SAFETY: `AceType == ACCESS_DENIED_ACE_TYPE` means `ace_ptr` is an `ACCESS_DENIED_ACE`
+                // whose `SidStart` field is the start of the inline `SID`.
+                unsafe {
+                    (&raw const (*ace_ptr.cast::<ACCESS_DENIED_ACE>()).SidStart)
+                        .cast::<core::ffi::c_void>()
+                        .cast_mut()
+                }
+            }
+            _ => return Ok(true),
+        };
+        let mut sid_wstr: *mut u16 = std::ptr::null_mut();
+        // SAFETY: `sid_ptr` points to the inline SID inside `_sd` and `sid_wstr` is freed by `OwnedLocalAlloc`.
+        let sid_ok = unsafe { ConvertSidToStringSidW(sid_ptr, &raw mut sid_wstr) };
+        let _sid_guard = OwnedLocalAlloc(sid_wstr.cast());
+        if sid_ok == 0 || sid_wstr.is_null() {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("format ACL entry {idx} SID on {}", dir.display()));
+        }
+        // SAFETY: `ConvertSidToStringSidW` succeeded and promises a NUL-terminated UTF-16 string.
+        let sid_len = unsafe { (0..).take_while(|&i| *sid_wstr.add(i) != 0).count() };
+        // SAFETY: `sid_wstr` is valid for `sid_len` u16 elements.
+        let sid_str =
+            String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(sid_wstr, sid_len) });
+        if sid_str != owner_sid && sid_str != "S-1-5-18" {
             return Ok(true);
         }
     }
@@ -500,14 +549,7 @@ pub(crate) fn write_unique_temp(
     crate::no_links(dir)?;
     for _ in 0..16 {
         let temp = dir.join(format!("{prefix}.{}", random_hex(8)?));
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&temp) {
+        match create_private_file_new(&temp) {
             Ok(mut file) => {
                 let write_res = (|| -> std::io::Result<()> {
                     file.write_all(bytes)?;
@@ -523,8 +565,13 @@ pub(crate) fn write_unique_temp(
                 }
                 return Ok(temp);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e).with_context(|| format!("create {}", temp.display())),
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::AlreadyExists) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
         }
     }
     bail!(
@@ -546,6 +593,12 @@ fn write_private_lazy<'a>(
     crate::no_links(path)?;
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() => {
+            #[cfg(windows)]
+            {
+                if dir_needs_acl_restriction(path)? {
+                    restrict_to_current_user(path, false)?;
+                }
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -993,5 +1046,129 @@ mod write_private_tests {
             let mode = std::fs::metadata(&existing).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn ensure_private_dir_secures_all_missing_ancestors() {
+        let t = tempfile::tempdir().unwrap();
+        let a = t.path().join("a");
+        let b = a.join("b");
+        let leaf = b.join("state");
+        ensure_private_dir(&leaf).unwrap();
+
+        for dir in [&a, &b, &leaf] {
+            assert!(dir.is_dir(), "{} should exist", dir.display());
+            #[cfg(windows)]
+            assert!(
+                !dir_needs_acl_restriction(dir).unwrap(),
+                "{} should have private owner-only ACL",
+                dir.display()
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(dir).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o700, "{} should be 0700", dir.display());
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_private_secures_and_tightens_inside_loose_parent_dir() {
+        let t = tempfile::tempdir().unwrap();
+        let loose_dir = t.path().join("loose");
+        std::fs::create_dir_all(&loose_dir).unwrap();
+        let grant = std::process::Command::new("icacls")
+            .arg(&loose_dir)
+            .args(["/grant", "*S-1-1-0:(OI)(CI)R"])
+            .output()
+            .unwrap();
+        assert!(
+            grant.status.success(),
+            "icacls grant failed: {}",
+            String::from_utf8_lossy(&grant.stderr)
+        );
+
+        let secret = loose_dir.join("daemon.token");
+        assert!(write_private(&secret, b"tok1").unwrap());
+        assert!(
+            !dir_needs_acl_restriction(&secret).unwrap(),
+            "newly created secret file must have owner-only ACL even in loose parent"
+        );
+
+        // Pre-existing loose file is tightened by write_private_lazy fast path.
+        let pre_existing = loose_dir.join("audit.key");
+        std::fs::write(&pre_existing, b"key1").unwrap();
+        assert!(
+            dir_needs_acl_restriction(&pre_existing).unwrap(),
+            "pre-existing file in loose parent should initially need restriction"
+        );
+        let created = write_private_lazy(&pre_existing, || {
+            panic!("payload generator must not run when file already exists")
+        })
+        .unwrap();
+        assert!(!created);
+        assert!(
+            !dir_needs_acl_restriction(&pre_existing).unwrap(),
+            "pre-existing loose secret file must be tightened"
+        );
+    }
+
+    #[test]
+    fn fix_private_dir_rejects_links() {
+        let t = tempfile::tempdir().unwrap();
+        let real_dir = t.path().join("real");
+        ensure_private_dir(&real_dir).unwrap();
+        let link_dir = t.path().join("link");
+        let linked = {
+            #[cfg(windows)]
+            {
+                std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&link_dir)
+                    .arg(&real_dir)
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&real_dir, &link_dir).is_ok()
+            }
+        };
+        assert!(linked, "creating directory link failed");
+        assert!(fix_private_dir(&link_dir).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fix_private_dir_tightens_protected_dacl_with_explicit_non_owner_ace() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("protected_loose");
+        ensure_private_dir(&dir).unwrap();
+        assert!(!dir_needs_acl_restriction(&dir).unwrap());
+
+        let inh = std::process::Command::new("icacls")
+            .arg(&dir)
+            .arg("/inheritance:d")
+            .output()
+            .unwrap();
+        assert!(inh.status.success());
+        let grant = std::process::Command::new("icacls")
+            .arg(&dir)
+            .args(["/grant", "*S-1-1-0:R"])
+            .output()
+            .unwrap();
+        assert!(grant.status.success());
+
+        assert!(
+            dir_needs_acl_restriction(&dir).unwrap(),
+            "protected DACL with explicit Everyone ACE must be detected"
+        );
+        fix_private_dir(&dir).unwrap();
+        assert!(
+            !dir_needs_acl_restriction(&dir).unwrap(),
+            "fix_private_dir must remove explicit Everyone ACE"
+        );
     }
 }
