@@ -308,9 +308,6 @@ pub fn lexical_hits(
     .collect::<rusqlite::Result<_>>()?)
 }
 pub fn search(c: &Connection, query: &str, limit: usize, f: &Filters) -> Result<Vec<Value>> {
-    if limit == 0 {
-        return Ok(vec![]);
-    }
     lexical_hits(c, query, limit, f)?
         .into_iter()
         .map(|(id, _)| get(c, id, false))
