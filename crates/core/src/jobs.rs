@@ -355,6 +355,11 @@ pub fn process_identity_matches(pid: u32, start: u64) -> bool {
     alive_identity(pid, Some(start))
 }
 
+/// Whether `pid` currently names a live process, including for legacy records without an identity.
+pub fn process_is_alive(pid: u32) -> bool {
+    alive_identity(pid, None)
+}
+
 #[cfg(windows)]
 fn windows_alive_identity(pid: u32, recorded_start: Option<u64>) -> bool {
     use windows_sys::Win32::{

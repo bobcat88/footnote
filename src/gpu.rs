@@ -384,14 +384,22 @@ fn handle_image_name(h: windows_sys::Win32::Foundation::HANDLE) -> Option<String
 
 #[cfg(windows)]
 fn process_image_name(pid: u32) -> Option<String> {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
     unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        let h = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        );
         if h.is_null() {
             return None;
         }
-        let name = handle_image_name(h);
+        let name = (WaitForSingleObject(h, 0) == WAIT_TIMEOUT)
+            .then(|| handle_image_name(h))
+            .flatten();
         CloseHandle(h);
         name
     }
@@ -448,12 +456,17 @@ fn stop_pid_if(pid: u32, expected_start: u64, accept: impl FnOnce(&str) -> bool)
 
 #[cfg(not(windows))]
 fn is_footnote_pid(pid: u32) -> bool {
-    let ok = std::process::Command::new("kill")
+    #[cfg(target_os = "linux")]
+    if !footnote_core::jobs::process_is_alive(pid) {
+        return false;
+    }
+    #[cfg(not(target_os = "linux"))]
+    if !std::process::Command::new("kill")
         .args(["-0", &pid.to_string()])
         .stderr(std::process::Stdio::null())
         .status()
-        .is_ok_and(|s| s.success());
-    if !ok {
+        .is_ok_and(|s| s.success())
+    {
         return false;
     }
     std::fs::read_to_string(format!("/proc/{pid}/comm"))
@@ -655,6 +668,53 @@ mod tests {
             blocked,
             "a live PID-only worker is visible but cannot be stopped"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn finished_footnote_worker_no_longer_blocks_a_restart() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let t = tempfile::tempdir().unwrap();
+        let executable = t.path().join("footnote-test");
+        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &executable).unwrap();
+        let mut child = Command::new(executable)
+            .arg("--list")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let stat_path = format!("/proc/{pid}/stat");
+        let is_exited = || {
+            std::fs::read_to_string(&stat_path)
+                .ok()
+                .is_some_and(|stat| {
+                    stat.rsplit_once(')')
+                        .is_some_and(|(_, fields)| fields.starts_with(" Z "))
+                })
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !is_exited() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            is_exited(),
+            "expected the exited child to remain until wait"
+        );
+        assert!(!is_footnote_pid(pid));
+        child.wait().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_image_name_ignores_an_exited_child_with_a_held_handle() {
+        let mut child = spawn_sleeper();
+        let pid = child.id();
+        assert_eq!(process_image_name(pid).as_deref(), Some("ping.exe"));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(process_image_name(pid), None);
     }
 
     #[test]
