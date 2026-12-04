@@ -246,14 +246,22 @@ fn write_tx<T>(c: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Resu
 }
 
 fn read_meta(tx: &Connection) -> Result<(i64, usize, u64)> {
-    let get = |k: &str| -> Result<Option<i64>> {
-        Ok(tx
-            .query_row("SELECT value FROM cache_meta WHERE key=?1", [k], |r| {
-                r.get(0)
-            })
-            .optional()?)
-    };
-    let seq = match get("seq")? {
+    let (mut seq, mut entry_count, mut total_bytes) = (None, None, None);
+    let mut stmt = tx.prepare_cached(
+        "SELECT key, value FROM cache_meta WHERE key IN ('seq', 'entry_count', 'total_bytes')",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let key = row.get_ref(0)?.as_str()?;
+        let value = row.get(1)?;
+        match key {
+            "seq" => seq = Some(value),
+            "entry_count" => entry_count = Some(value),
+            "total_bytes" => total_bytes = Some(value),
+            _ => {}
+        }
+    }
+    let seq = match seq {
         Some(v) if v >= 0 => v,
         _ => tx.query_row(
             "SELECT COALESCE(MAX(last_used), 0) FROM embed_cache",
@@ -261,7 +269,7 @@ fn read_meta(tx: &Connection) -> Result<(i64, usize, u64)> {
             |r| r.get(0),
         )?,
     };
-    let (count, bytes) = match (get("entry_count")?, get("total_bytes")?) {
+    let (count, bytes) = match (entry_count, total_bytes) {
         (Some(c), Some(b)) if c >= 0 && b >= 0 => (c as usize, b as u64),
         _ => tx.query_row(
             "SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM embed_cache",
@@ -306,7 +314,9 @@ fn open_inner(path: &Path, config: CacheConfig) -> Result<EmbedCache> {
     if uv == 0 && av == 0 {
         let _ = conn.pragma_update(None, "auto_vacuum", "INCREMENTAL");
     }
-    conn.pragma_update(None, "journal_mode", "WAL")?;
+    if uv != CACHE_SCHEMA_VERSION {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+    }
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     // Map up to 64 MiB of the file read-only so lookups skip the page-cache copy (cold open +
@@ -316,20 +326,22 @@ fn open_inner(path: &Path, config: CacheConfig) -> Result<EmbedCache> {
     // callers), so the SQLCipher mmap restriction in store.rs does not apply. A larger
     // `cache_size` was measured and gave nothing on top of mmap, so it is left at the default.
     let _ = conn.pragma_update(None, "mmap_size", 67_108_864_i64);
-    write_tx(&conn, |tx| {
-        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if version != CACHE_SCHEMA_VERSION {
-            if version != 0 {
-                tx.execute_batch(
-                    "DROP TABLE IF EXISTS embed_cache; DROP TABLE IF EXISTS cache_meta;",
-                )?;
+    if uv != CACHE_SCHEMA_VERSION {
+        write_tx(&conn, |tx| {
+            let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            if version != CACHE_SCHEMA_VERSION {
+                if version != 0 {
+                    tx.execute_batch(
+                        "DROP TABLE IF EXISTS embed_cache; DROP TABLE IF EXISTS cache_meta;",
+                    )?;
+                }
+                tx.execute_batch(SCHEMA_SQL)?;
+                write_meta(tx, 0, 0, 0)?;
+                tx.pragma_update(None, "user_version", CACHE_SCHEMA_VERSION)?;
             }
-            tx.execute_batch(SCHEMA_SQL)?;
-            write_meta(tx, 0, 0, 0)?;
-            tx.pragma_update(None, "user_version", CACHE_SCHEMA_VERSION)?;
-        }
-        Ok(())
-    })?;
+            Ok(())
+        })?;
+    }
     Ok(EmbedCache {
         path: path.to_path_buf(),
         conn,
@@ -443,27 +455,31 @@ impl EmbedCache {
             };
             while let Ok(Some(row)) = rows.next() {
                 let (Ok(key), Ok(row_recipe), Ok(row_dim), Ok(blob), Ok(stored_checksum)) = (
-                    row.get::<_, String>(0),
-                    row.get::<_, String>(1),
+                    row.get_ref(0)
+                        .and_then(|value| value.as_str().map_err(Into::into)),
+                    row.get_ref(1)
+                        .and_then(|value| value.as_str().map_err(Into::into)),
                     row.get::<_, i64>(2),
-                    row.get::<_, Vec<u8>>(3),
-                    row.get::<_, Vec<u8>>(4),
+                    row.get_ref(3)
+                        .and_then(|value| value.as_blob().map_err(Into::into)),
+                    row.get_ref(4)
+                        .and_then(|value| value.as_blob().map_err(Into::into)),
                 ) else {
                     out.corrupt += 1;
                     continue;
                 };
                 let checksum_ok = stored_checksum.len() == 8
-                    && stored_checksum.as_slice() == entry_checksum(model_sha256, &key, &blob);
+                    && stored_checksum == entry_checksum(model_sha256, key, blob).as_slice();
                 let valid = row_recipe == recipe
                     && row_dim == expected_dim as i64
                     && checksum_ok
-                    && validate_vector_blob(&blob, expected_dim).is_ok();
+                    && validate_vector_blob(blob, expected_dim).is_ok();
                 if valid {
-                    touched.push(key.clone());
-                    out.hits.insert(key, blob);
+                    touched.push(key.to_owned());
+                    out.hits.insert(key.to_owned(), blob.to_vec());
                 } else {
                     out.corrupt += 1;
-                    corrupt_keys.push(key);
+                    corrupt_keys.push(key.to_owned());
                 }
             }
         }
@@ -795,6 +811,37 @@ mod tests {
         let blob = unit_blob(384, 3);
         assert_eq!(cache.put_batch("m", "r", 384, &[("k1", &blob)]).unwrap(), 1);
         assert_eq!(cache.get_batch("m", "r", 384, &["k1"]).hits["k1"], blob);
+    }
+
+    #[test]
+    fn current_schema_open_skips_wal_switch_and_migration_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("current.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(SCHEMA_SQL).unwrap();
+        write_meta(&conn, 0, 0, 0).unwrap();
+        conn.pragma_update(None, "user_version", CACHE_SCHEMA_VERSION)
+            .unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER forbid_cache_meta_insert BEFORE INSERT ON cache_meta
+             BEGIN SELECT RAISE(ABORT, 'unexpected open write'); END;
+             CREATE TRIGGER forbid_cache_meta_update BEFORE UPDATE ON cache_meta
+             BEGIN SELECT RAISE(ABORT, 'unexpected open write'); END;",
+        )
+        .unwrap();
+        let journal_mode: String = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        assert_eq!(journal_mode, "delete");
+        drop(conn);
+
+        let cache = EmbedCache::open(&path, CacheConfig::default()).unwrap();
+        assert_eq!(cache.stats().unwrap().entries, 0);
+        let journal_mode: String = cache
+            .conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        assert_eq!(journal_mode, "delete");
     }
 
     #[test]

@@ -536,9 +536,13 @@ pub(crate) fn source_url(path: &str, cache: &mut Urls) -> Option<String> {
     if path.starts_with(MEMORY_PREFIX) || dir.as_os_str().is_empty() {
         return None;
     }
-    let urls = cache.entry(dir.to_path_buf()).or_insert_with(|| {
-        serde_json::from_slice(&bounded_read(&dir.join("urls.json")).ok()?).ok()
-    });
+    let urls = if let Some(urls) = cache.get(dir) {
+        urls
+    } else {
+        cache.entry(dir.to_path_buf()).or_insert_with(|| {
+            serde_json::from_slice(&bounded_read(&dir.join("urls.json")).ok()?).ok()
+        })
+    };
     let u = urls.as_ref()?.get(name)?.as_str()?;
     (u.starts_with("https://") || u.starts_with("http://")).then(|| u.to_string())
 }
