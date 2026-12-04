@@ -1,0 +1,148 @@
+use super::{Deserialize, Duration, Serialize, SystemTime, UNIX_EPOCH, Url};
+use crate::http;
+pub(super) use crate::http::{
+    call_validated, host_matches, is_loopback_host, pinned_host_for, validate_target,
+};
+#[cfg(test)]
+pub(super) use crate::http::{is_private_or_special_ip, loopback_name, validate_hop_url};
+
+pub(super) const AGENT: &str =
+    "FootnoteDocs/0.1 (+https://gitlab.com/johanproust/footnote; local documentation index)";
+pub(super) const MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// Most nested sub-sitemaps fetched from a sitemap index.
+pub(super) const MAX_SUB_SITEMAPS: usize = 16;
+
+pub struct Options<'a> {
+    pub start: &'a str,
+    pub max_pages: usize,
+    /// Pages whose URL matches are skipped (for example translated mirrors).
+    pub exclude: Option<regex::Regex>,
+    /// Requests in flight at the start (1 to MAX_CONCURRENCY), for example the level this host reached last time.
+    pub concurrency: usize,
+    /// When true (and `allowed_hosts` is `None`), refuse redirects to any host differing from the start URL's host.
+    pub pin_host: bool,
+    /// Explicit host allowlist (case-insensitive; `host` or `host:port`). When set, refuses any hop outside it.
+    pub allowed_hosts: Option<Vec<String>>,
+}
+
+pub(super) fn agent_for(allow_loopback: bool) -> ureq::Agent {
+    http::pinned_agent_with_loopback(Duration::from_secs(30), AGENT, allow_loopback)
+}
+
+pub(super) fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// What a page looked like when it was fetched: the cheap change check of `docs refresh` compares against it.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Debug)]
+pub struct Validators {
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    /// sha256 of the fetched body, for servers that send neither header.
+    pub hash: String,
+    /// Unix timestamp in seconds when the page was fetched.
+    #[serde(default)]
+    pub fetched_at: u64,
+}
+
+/// Record for a page skipped during crawl/ingest due to clear imperative override or exfiltration cues.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuarantinedPage {
+    pub url: String,
+    pub sha256: String,
+    pub fetched_at: u64,
+    pub reason: String,
+}
+
+pub(super) struct FetchedPage {
+    pub(super) body: String,
+    pub(super) last: Url,
+    pub(super) kind: String,
+    pub(super) validators: Validators,
+}
+
+pub(super) enum Fetch {
+    /// Body, final URL after redirects, content type, validators.
+    Page(Box<FetchedPage>),
+    /// The site asks us to slow down (429, 503) or did not answer in time; wait at least this long.
+    SlowDown(Duration),
+    Failed,
+}
+
+pub(super) fn fetch(
+    agent: &ureq::Agent,
+    url: &Url,
+    allow_loopback: bool,
+    allowed_hosts: Option<&[String]>,
+) -> Fetch {
+    let (mut r, last) = match call_validated(agent, url, allow_loopback, allowed_hosts, None, None)
+    {
+        Ok(pair) => pair,
+        Err(ureq::Error::Timeout(_)) => return Fetch::SlowDown(Duration::from_secs(2)),
+        Err(_) => return Fetch::Failed,
+    };
+    let status = r.status().as_u16();
+    if status == 429 || status == 503 {
+        let wait = r
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(2)
+            .clamp(1, 60);
+        return Fetch::SlowDown(Duration::from_secs(wait));
+    }
+    match page(&mut r, &last) {
+        Some(p) => Fetch::Page(Box::new(p)),
+        None => Fetch::Failed,
+    }
+}
+
+/// Body and final URL (after redirects) of a successful text response.
+pub(super) fn get(
+    agent: &ureq::Agent,
+    url: &Url,
+    allow_loopback: bool,
+    allowed_hosts: Option<&[String]>,
+) -> Option<(String, Url, String)> {
+    match fetch(agent, url, allow_loopback, allowed_hosts) {
+        Fetch::Page(p) => Some((p.body, p.last, p.kind)),
+        _ => None,
+    }
+}
+
+pub(super) fn page(r: &mut ureq::http::Response<ureq::Body>, url: &Url) -> Option<FetchedPage> {
+    if !r.status().is_success() {
+        return None;
+    }
+    let header = |r: &ureq::http::Response<ureq::Body>, k: &str| {
+        r.headers()
+            .get(k)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
+    let (etag, last_modified) = (header(r, "etag"), header(r, "last-modified"));
+    let kind = r
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let last = url.clone();
+    let body = crate::http::read_text(r.body_mut(), MAX_BYTES).ok()?;
+    let hash = footnote_core::hash(body.as_bytes());
+    let fetched_at = now_unix();
+    Some(FetchedPage {
+        body,
+        last,
+        kind,
+        validators: Validators {
+            etag,
+            last_modified,
+            hash,
+            fetched_at,
+        },
+    })
+}

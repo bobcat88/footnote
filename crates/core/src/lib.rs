@@ -5,6 +5,7 @@
 //! Footnote's shared foundations: state folder, keys, audit log, metrics, safe file access (ADR 0001).
 use anyhow::{Result, bail};
 use std::ffi::OsStr;
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::{fs, path::Path};
 
@@ -158,6 +159,26 @@ pub fn hex_lower(bytes: &[u8]) -> String {
 #[must_use]
 pub fn hash(data: &[u8]) -> String {
     hex_lower(&Sha256::digest(data))
+}
+
+/// Hash bytes as they are read, optionally copying them to a writer.
+pub fn hash_copy<R: Read, W: Write>(mut reader: R, mut writer: W) -> io::Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; 1 << 20];
+    loop {
+        let n = reader.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+        writer.write_all(&buffer[..n])?;
+    }
+    Ok(hex_lower(&hasher.finalize()))
+}
+
+/// Hash a reader without retaining its contents.
+pub fn hash_reader(reader: impl Read) -> io::Result<String> {
+    hash_copy(reader, io::sink())
 }
 
 /// Streaming SHA-256 over `ring` (BoringSSL assembly, hardware accelerated): the one hasher the workspace uses.
@@ -458,6 +479,16 @@ mod sha256_tests {
         let one_shot: [u8; 32] = Sha256::digest(b"abc");
         assert_eq!(streamed, one_shot);
         assert_eq!(hex_lower(&one_shot), ABC);
+    }
+
+    #[test]
+    fn hash_copy_hashes_and_copies_the_same_stream() {
+        let input = vec![b'x'; (1 << 20) + 17];
+        let mut output = Vec::new();
+        let digest = hash_copy(input.as_slice(), &mut output).unwrap();
+        assert_eq!(output, input);
+        assert_eq!(digest, hash(&output));
+        assert_eq!(hash_reader(input.as_slice()).unwrap(), digest);
     }
 
     /// The `write!("{b:02x}")` loop `hex_lower` replaced.
