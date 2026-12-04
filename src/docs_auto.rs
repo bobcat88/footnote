@@ -199,6 +199,13 @@ fn status_str(consent: Option<bool>) -> &'static str {
     }
 }
 
+fn prompt_for_library_count(count: usize) -> String {
+    format!(
+        "Fetch docs for {count} {}?",
+        if count == 1 { "library" } else { "libraries" }
+    )
+}
+
 /// Called right after a successful `footnote code-index`:
 /// - When `library.auto_docs == false`: returns `{"status": "disabled"}` with zero network calls.
 /// - Runs offline `stack` detection (`src/stack.rs`).
@@ -245,7 +252,7 @@ pub(crate) fn on_code_index(state: &Path, root: &Path) -> Result<Value> {
                 "project": key,
                 "name": project_name(&root),
                 "count": libs.len(),
-                "prompt": format!("Fetch docs for {} {}?", libs.len(), if libs.len() == 1 { "library" } else { "libraries" }),
+                "prompt": prompt_for_library_count(libs.len()),
                 "libraries": lib_values,
                 "hosts": hosts,
                 "next": format!("footnote docs auto --yes {}", key),
@@ -394,7 +401,7 @@ pub fn run(state: &Path, project: Option<&str>, yes: bool, no: bool, a: &Add) ->
         "project": key,
         "name": project_name(&root),
         "count": libs.len(),
-        "prompt": format!("Fetch docs for {} {}?", libs.len(), if libs.len() == 1 { "library" } else { "libraries" }),
+        "prompt": prompt_for_library_count(libs.len()),
         "libraries": lib_values,
         "hosts": hosts,
         "last_run": existing.and_then(|p| p.last_run.clone()),
@@ -509,6 +516,13 @@ mod tests {
     use super::registry::*;
     use super::*;
     use url::Url;
+
+    #[test]
+    fn prompt_for_library_count_uses_singular_only_for_one() {
+        assert_eq!(prompt_for_library_count(1), "Fetch docs for 1 library?");
+        assert_eq!(prompt_for_library_count(0), "Fetch docs for 0 libraries?");
+        assert_eq!(prompt_for_library_count(2), "Fetch docs for 2 libraries?");
+    }
 
     #[test]
     fn get_json_refuses_cross_host_redirect_off_registry() {

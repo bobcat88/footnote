@@ -6,12 +6,8 @@ use std::time::Duration;
 use url::Url;
 
 pub(super) fn registry_base(eco: &str) -> String {
-    let (env_var, default) = match eco {
-        "cargo" => ("FOOTNOTE_CRATES_IO_URL", "https://crates.io"),
-        "pypi" => ("FOOTNOTE_PYPI_URL", "https://pypi.org"),
-        "npm" => ("FOOTNOTE_NPM_URL", "https://registry.npmjs.org"),
-        "go" => ("FOOTNOTE_GO_DOCS_URL", "https://pkg.go.dev"),
-        _ => return String::new(),
+    let Some((env_var, default)) = registry_config(eco) else {
+        return String::new();
     };
     std::env::var(env_var)
         .ok()
@@ -19,6 +15,16 @@ pub(super) fn registry_base(eco: &str) -> String {
         .unwrap_or_else(|| default.to_string())
         .trim_end_matches('/')
         .to_string()
+}
+
+fn registry_config(eco: &str) -> Option<(&'static str, &'static str)> {
+    match eco {
+        "cargo" => Some(("FOOTNOTE_CRATES_IO_URL", "https://crates.io")),
+        "pypi" => Some(("FOOTNOTE_PYPI_URL", "https://pypi.org")),
+        "npm" => Some(("FOOTNOTE_NPM_URL", "https://registry.npmjs.org")),
+        "go" => Some(("FOOTNOTE_GO_DOCS_URL", "https://pkg.go.dev")),
+        _ => None,
+    }
 }
 
 pub(super) fn host_of(raw_url: &str) -> Option<String> {
@@ -73,12 +79,8 @@ pub(super) fn http_agent(allow_loopback: bool) -> ureq::Agent {
 }
 
 pub(super) fn registry_allows_loopback(eco: &str, base: &Url) -> bool {
-    let env_var = match eco {
-        "cargo" => "FOOTNOTE_CRATES_IO_URL",
-        "pypi" => "FOOTNOTE_PYPI_URL",
-        "npm" => "FOOTNOTE_NPM_URL",
-        "go" => "FOOTNOTE_GO_DOCS_URL",
-        _ => return false,
+    let Some((env_var, _)) = registry_config(eco) else {
+        return false;
     };
     std::env::var_os(env_var).is_some() && footnote_library::http::is_loopback_url(base)
 }
@@ -351,4 +353,30 @@ pub(super) fn resolve_npm(
     };
     npm_packument_homepage(&json, exact_ver)
         .ok_or_else(|| "no homepage URL in npm metadata".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::registry_config;
+
+    #[test]
+    fn registry_configuration_covers_supported_ecosystems() {
+        assert_eq!(
+            registry_config("cargo"),
+            Some(("FOOTNOTE_CRATES_IO_URL", "https://crates.io"))
+        );
+        assert_eq!(
+            registry_config("pypi"),
+            Some(("FOOTNOTE_PYPI_URL", "https://pypi.org"))
+        );
+        assert_eq!(
+            registry_config("npm"),
+            Some(("FOOTNOTE_NPM_URL", "https://registry.npmjs.org"))
+        );
+        assert_eq!(
+            registry_config("go"),
+            Some(("FOOTNOTE_GO_DOCS_URL", "https://pkg.go.dev"))
+        );
+        assert_eq!(registry_config("other"), None);
+    }
 }
