@@ -9,13 +9,12 @@
 //! pays for the passage session, and a process that only embeds passages never pays for the query one.
 //!
 //! A manifest with `"runtime": "llama.cpp"` holds `model.gguf` instead (llama.rs, builds with `--features llama` only).
+use crate::manifest::ModelManifest;
 use anyhow::{Context, Result, anyhow, bail};
 use ort::session::{Session, SessionInputValue};
 use ort::value::Tensor;
-use serde::Deserialize;
 use std::{
     borrow::Cow,
-    collections::HashMap,
     path::{Path, PathBuf},
     sync::OnceLock,
 };
@@ -26,26 +25,6 @@ const MAX_TEXT_BYTES: usize = 64_000;
 const MAX_TEXTS: usize = 10_000;
 /// Texts per inference call. The int8 model quantizes activations per batch, so this is part of the recipe: changing it changes vectors.
 const ONNX_BATCH: usize = 8;
-
-#[derive(Deserialize)]
-struct FileEntry {
-    sha256: String,
-}
-#[derive(Deserialize)]
-struct Manifest {
-    files: HashMap<String, FileEntry>,
-    pooling: String,
-    query_prefix: String,
-    passage_prefix: String,
-    max_length: usize,
-    dimension: usize,
-    pad_token: Option<String>,
-    #[serde(default = "onnx")]
-    runtime: String,
-}
-fn onnx() -> String {
-    "onnx".into()
-}
 
 /// Equal-width vectors in one buffer (`len() * dim()` values): one allocation per batch instead of one per text.
 #[derive(Debug, Default, Clone)]
@@ -117,7 +96,7 @@ enum Input {
 }
 
 pub struct Encoder {
-    m: Manifest,
+    m: ModelManifest,
     /// SHA-256 of `manifest.json`: the model identity stored next to every vector.
     pub model_sha256: String,
     backend: Backend,
@@ -179,7 +158,7 @@ pub(crate) fn verify_file_hash(path: &Path, expected: &str, name: &str) -> Resul
 
 /// Verify one model file against the manifest by streaming without allocating the entire file into RAM (#226).
 #[cfg(any(feature = "llama", test))]
-fn verify_file_streaming(model: &Path, m: &Manifest, name: &str) -> Result<()> {
+fn verify_file_streaming(model: &Path, m: &ModelManifest, name: &str) -> Result<()> {
     let expected = &m
         .files
         .get(name)
@@ -189,7 +168,7 @@ fn verify_file_streaming(model: &Path, m: &Manifest, name: &str) -> Result<()> {
 }
 
 /// One model file, hashed against the manifest; the bytes that were hashed.
-fn verified_file(model: &Path, m: &Manifest, name: &str) -> Result<Vec<u8>> {
+fn verified_file(model: &Path, m: &ModelManifest, name: &str) -> Result<Vec<u8>> {
     let path = model.join(name);
     footnote_core::no_links(&path)?;
     let bytes = std::fs::read(&path).with_context(|| format!("read {name}"))?;
@@ -216,7 +195,7 @@ pub fn bulk_threads() -> usize {
 }
 
 #[cfg(feature = "llama")]
-fn load_cpu(file: &Path, m: &Manifest) -> Result<crate::llama::Gguf> {
+fn load_cpu(file: &Path, m: &ModelManifest) -> Result<crate::llama::Gguf> {
     let g = crate::llama::Gguf::load(file, &m.pooling, m.max_length)?;
     if g.dimension != m.dimension {
         bail!("unsupported embedding recipe");
@@ -244,7 +223,7 @@ impl LlamaSlots {
 
     /// The documents on the GPU, or `None` to send them to the CPU: the process may not use the GPU, there is no usable device, or
     /// the GPU failed (a message goes to stderr once, and the CPU takes over for good).
-    fn on_gpu(&mut self, texts: &[String], m: &Manifest) -> Option<Encoded> {
+    fn on_gpu(&mut self, texts: &[String], m: &ModelManifest) -> Option<Encoded> {
         if !crate::device::gpu_allowed()
             || (self.gpu.is_untried() && texts.len() < crate::device::MIN_FIRST_BATCH)
         {
@@ -287,7 +266,7 @@ impl LlamaSlots {
 }
 
 /// An ONNX session over `model.onnx`, loaded from the very bytes that were hashed (no window to swap the file).
-fn onnx_session(model: &Path, m: &Manifest, threads: usize) -> Result<OnnxSession> {
+fn onnx_session(model: &Path, m: &ModelManifest, threads: usize) -> Result<OnnxSession> {
     // ONNX Runtime allows one environment per process, shared by every model.
     static ENV: OnceLock<Result<ort::environment::Environment, String>> = OnceLock::new();
     let env = ENV
@@ -331,19 +310,15 @@ fn err(e: impl std::fmt::Display) -> anyhow::Error {
 impl Encoder {
     pub fn load(model: &Path) -> Result<Self> {
         let manifest_bytes = footnote_core::bounded_read(&model.join("manifest.json"))?;
-        let m: Manifest = serde_json::from_slice(&manifest_bytes).context("embedding manifest")?;
+        let m: ModelManifest =
+            serde_json::from_slice(&manifest_bytes).context("embedding manifest")?;
         if m.runtime == "llama.cpp" {
             return Self::load_gguf(model, m, &manifest_bytes);
         }
         if m.runtime != "onnx" {
             bail!("unsupported embedding runtime: {}", m.runtime);
         }
-        if m.pooling != "attention-mask-mean-l2"
-            || !(1..=512).contains(&m.max_length)
-            || m.dimension != DIM
-        {
-            bail!("unsupported embedding recipe");
-        }
+        m.validate_onnx()?;
         let mut tokenizer =
             Tokenizer::from_bytes(verified_file(model, &m, "tokenizer.json")?).map_err(err)?;
         tokenizer
@@ -374,7 +349,7 @@ impl Encoder {
     }
 
     #[cfg(feature = "llama")]
-    fn load_gguf(model: &Path, m: Manifest, manifest_bytes: &[u8]) -> Result<Self> {
+    fn load_gguf(model: &Path, m: ModelManifest, manifest_bytes: &[u8]) -> Result<Self> {
         verify_file_streaming(model, &m, "model.gguf")?;
         // shortcut: llama.cpp reads the file again after the hash check (it takes a path, not bytes), so a file swapped in that
         // window is not caught; the model directory is the user's own. Upgrade by loading from a verified copy if that changes.
@@ -396,7 +371,7 @@ impl Encoder {
         })
     }
     #[cfg(not(feature = "llama"))]
-    fn load_gguf(_: &Path, _: Manifest, _: &[u8]) -> Result<Self> {
+    fn load_gguf(_: &Path, _: ModelManifest, _: &[u8]) -> Result<Self> {
         bail!("this build has no llama.cpp support; rebuild with --features llama")
     }
 
@@ -617,7 +592,7 @@ mod tests {
         std::fs::write(&file_path, &payload).unwrap();
 
         let digest = footnote_core::hash(&payload);
-        let manifest: Manifest = serde_json::from_value(serde_json::json!({
+        let manifest: ModelManifest = serde_json::from_value(serde_json::json!({
             "files": { "model.gguf": { "sha256": digest } },
             "pooling": "mean",
             "query_prefix": "",
@@ -630,7 +605,7 @@ mod tests {
 
         verify_file_streaming(dir.path(), &manifest, "model.gguf").unwrap();
 
-        let bad_manifest: Manifest = serde_json::from_value(serde_json::json!({
+        let bad_manifest: ModelManifest = serde_json::from_value(serde_json::json!({
             "files": { "model.gguf": { "sha256": "0".repeat(64) } },
             "pooling": "mean",
             "query_prefix": "",
@@ -653,7 +628,7 @@ mod tests {
         std::fs::create_dir(&real_dir).unwrap();
         let payload = b"gguf-bytes";
         std::fs::write(real_dir.join("model.gguf"), payload).unwrap();
-        let manifest: Manifest = serde_json::from_value(serde_json::json!({
+        let manifest: ModelManifest = serde_json::from_value(serde_json::json!({
             "files": { "model.gguf": { "sha256": footnote_core::hash(payload) } },
             "pooling": "mean",
             "query_prefix": "",

@@ -9,6 +9,7 @@ pub mod encoder;
 pub mod lexical;
 #[cfg(feature = "llama")]
 pub mod llama;
+pub mod manifest;
 pub mod records;
 pub mod semantic;
 pub mod store;
