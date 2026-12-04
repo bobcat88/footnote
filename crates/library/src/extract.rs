@@ -10,7 +10,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::mpsc,
     time::Duration,
 };
@@ -54,7 +54,7 @@ import json, sys
 from pathlib import Path
 
 ns = {'__name__': 'footnote_extract'}
-exec(json.loads(sys.stdin.readline()), ns)
+exec(sys.argv[1], ns)
 extract_fn = ns['extract']
 
 for raw_line in sys.stdin:
@@ -97,7 +97,7 @@ impl Drop for WarmOcrScope {
 
 struct WarmWorker {
     child: Child,
-    stdin: ChildStdin,
+    request_tx: mpsc::Sender<String>,
     stdout_rx: mpsc::Receiver<std::io::Result<String>>,
     docs_processed: usize,
 }
@@ -109,75 +109,81 @@ impl WarmWorker {
 
     fn spawn_with_helper(python: &Path, helper: &str) -> Result<Self> {
         let mut cmd = Command::new(python);
-        cmd.args(["-I", "-c", WARM_DRIVER])
+        cmd.args(["-I", "-c", WARM_DRIVER, helper])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         footnote_core::helper_env(&mut cmd);
         let mut child = cmd.spawn().context("spawning warm OCR worker")?;
-        let mut stdin = child.stdin.take().context("warm worker stdin")?;
-        let stdout = child.stdout.take().context("warm worker stdout")?;
+        let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("missing warm worker pipes");
+        };
 
-        // Send the helper script as a single JSON-encoded line.
-        let encoded_helper = serde_json::to_string(helper)?;
-        writeln!(stdin, "{encoded_helper}")?;
-        stdin.flush()?;
-
-        let (tx, rx) = mpsc::sync_channel(1);
+        let (request_tx, request_rx) = mpsc::channel::<String>();
+        let (response_tx, stdout_rx) = mpsc::sync_channel(1);
+        // Both pipe operations are covered by the caller's timeout.
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
-            loop {
-                let mut line = String::new();
-                match (&mut reader)
-                    .take((MAX_OUTPUT_BYTES + 1) as u64)
-                    .read_line(&mut line)
-                {
-                    Ok(0) => break,
-                    Ok(_) if line.len() > MAX_OUTPUT_BYTES => {
-                        let _ = tx.send(Err(std::io::Error::new(
+            while let Ok(path) = request_rx.recv() {
+                let result = (|| {
+                    writeln!(stdin, "{path}")?;
+                    stdin.flush()?;
+                    let mut line = String::new();
+                    let read = (&mut reader)
+                        .take((MAX_OUTPUT_BYTES + 1) as u64)
+                        .read_line(&mut line)?;
+                    if read == 0 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "warm OCR worker exited",
+                        ));
+                    }
+                    if line.len() > MAX_OUTPUT_BYTES {
+                        return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
-                            "extractor failed or exceeded output limit",
-                        )));
-                        break;
+                            "extractor exceeded output limit",
+                        ));
                     }
-                    Ok(_) => {
-                        if tx.send(Ok(line)).is_err() {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Err(e));
-                        break;
-                    }
+                    Ok(line)
+                })();
+                let failed = result.is_err();
+                if response_tx.send(result).is_err() || failed {
+                    break;
                 }
             }
         });
 
         Ok(Self {
             child,
-            stdin,
-            stdout_rx: rx,
+            request_tx,
+            stdout_rx,
             docs_processed: 0,
         })
     }
 
     fn extract_path(&mut self, source: &Path) -> Result<Extraction> {
+        self.extract_path_with_timeout(source, EXTRACT_TIMEOUT)
+    }
+
+    fn extract_path_with_timeout(
+        &mut self,
+        source: &Path,
+        timeout: Duration,
+    ) -> Result<Extraction> {
         let path_str = source.to_str().context("non-UTF-8 snapshot path")?;
         let encoded_path = serde_json::to_string(path_str)?;
-        writeln!(self.stdin, "{encoded_path}").context("writing path to warm OCR worker")?;
-        self.stdin
-            .flush()
-            .context("flushing warm OCR worker stdin")?;
+        self.request_tx
+            .send(encoded_path)
+            .context("sending path to warm OCR worker")?;
 
-        let line = match self.stdout_rx.recv_timeout(EXTRACT_TIMEOUT) {
+        let line = match self.stdout_rx.recv_timeout(timeout) {
             Ok(Ok(line)) => line,
             Ok(Err(e)) => return Err(e).context("reading from warm OCR worker"),
             Err(mpsc::RecvTimeoutError::Timeout) => bail!("extractor timed out"),
             Err(mpsc::RecvTimeoutError::Disconnected) => bail!("warm OCR worker exited"),
         };
-        if line.len() > MAX_OUTPUT_BYTES {
-            bail!("extractor failed or exceeded output limit");
-        }
         self.docs_processed += 1;
         let result: Extraction = serde_json::from_str(&line)?;
         finalize_extraction(result)
@@ -408,6 +414,22 @@ def extract(path):
         let next = worker.extract_path(next_fixture.path()).unwrap();
         assert_eq!(next.pages[0].text, "second fixture:1");
         assert!(extraction.extractor.contains("fixture-ocr-v1"));
+    }
+
+    #[test]
+    fn warm_worker_deadline_covers_a_stalled_helper() {
+        let Ok(python) = python_interpreter() else {
+            return;
+        };
+        if !python.is_file() {
+            return;
+        }
+        let helper = "import time\ndef extract(path):\n    time.sleep(60)\n";
+        let mut worker = WarmWorker::spawn_with_helper(&python, helper).unwrap();
+        let err = worker
+            .extract_path_with_timeout(Path::new("fixture.png"), Duration::from_millis(100))
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err:#}");
     }
 
     #[test]

@@ -1334,10 +1334,10 @@ fn stream_xlsx_sheet(
     };
     let (mut rows, mut cols) = ((u32::MAX, 0u32), (u32::MAX, 0u32));
     let mut text = format!("# {name}\n");
-    let mut has_data = false;
-    let mut cur_row: Option<u32> = None;
-    let mut cur_col: u32 = 0;
-    let mut row_buf = String::new();
+    let mut last_position = None;
+    let mut last_written = None;
+    // The global left edge may move as new rows arrive. Record row starts before adding leading cells.
+    let mut row_starts = Vec::new();
 
     while let Some(cell) = reader
         .next_cell()
@@ -1353,73 +1353,60 @@ fn stream_xlsx_sheet(
         if sheet_area(rows, cols) > MAX_SHEET_CELLS {
             bail!("sheet {name} is too sparse or large (over {MAX_SHEET_CELLS} cells spanned)");
         }
+        if last_position.is_some_and(|position| (r, c) <= position) {
+            return Ok(None);
+        }
+        last_position = Some((r, c));
         if is_cell_ref_empty(val) {
             continue;
         }
-        match cur_row {
-            Some(prev_r) if r < prev_r => return Ok(None),
-            Some(prev_r) if r > prev_r => {
-                if !row_buf.is_empty() {
-                    has_data = true;
-                    text.push_str(&row_buf);
-                    text.push('\n');
-                    if total + text.len() > MAX_UTF8_BYTES {
-                        if cols.0 > 0 {
-                            return Ok(None);
-                        }
-                        bail!("extracted text limit exceeded");
-                    }
-                    row_buf.clear();
-                }
-                cur_row = Some(r);
-                cur_col = 0;
+        if let Some((prev_row, prev_col)) = last_written
+            && prev_row == r
+        {
+            let separators = (c - prev_col) as usize;
+            if (total + text.len()).saturating_add(separators.saturating_mul(3)) > MAX_UTF8_BYTES {
+                bail!("extracted text limit exceeded");
             }
-            Some(_) => {
-                if c < cur_col {
-                    return Ok(None);
-                }
+            for _ in 0..separators {
+                text.push_str(" | ");
             }
-            None => {
-                cur_row = Some(r);
-                cur_col = 0;
+        } else {
+            if last_written.is_some() {
+                text.push('\n');
             }
+            row_starts.push((text.len(), c));
         }
-        while cur_col < c {
-            if cur_col > 0 {
-                row_buf.push_str(" | ");
-            }
-            cur_col += 1;
-        }
-        if cur_col > 0 {
-            row_buf.push_str(" | ");
-        }
-        write_formatted_cell_ref(val, &mut row_buf);
-        cur_col = c + 1;
-        if total + text.len() + row_buf.len() > MAX_UTF8_BYTES {
-            if cols.0 > 0 {
-                return Ok(None);
-            }
-            bail!("extracted text limit exceeded");
+        write_formatted_cell_ref(val, &mut text);
+        last_written = Some((r, c));
+        if total + text.len() >= MAX_UTF8_BYTES {
+            bail!("extracted text limit exceeded"); // reserve the last newline
         }
     }
-    if !row_buf.is_empty() {
-        has_data = true;
-        text.push_str(&row_buf);
-        text.push('\n');
-        if total + text.len() > MAX_UTF8_BYTES {
-            if cols.0 > 0 {
-                return Ok(None);
-            }
-            bail!("extracted text limit exceeded");
+    if row_starts.is_empty() {
+        return Ok(Some(String::new()));
+    }
+    text.push('\n');
+    let padding = row_starts
+        .iter()
+        .map(|&(_, col)| u64::from(col - cols.0) * 3)
+        .sum::<u64>();
+    if (total + text.len()) as u64 + padding > MAX_UTF8_BYTES as u64 {
+        bail!("extracted text limit exceeded");
+    }
+    if padding == 0 {
+        return Ok(Some(text));
+    }
+    let mut aligned = String::with_capacity(text.len() + padding as usize);
+    let mut start = 0;
+    for (offset, col) in row_starts {
+        aligned.push_str(&text[start..offset]);
+        for _ in cols.0..col {
+            aligned.push_str(" | ");
         }
+        start = offset;
     }
-    if !has_data {
-        text.clear();
-    } else if cols.0 > 0 {
-        // Range extraction starts at the leftmost non-empty column; fall back so leading empty columns align.
-        return Ok(None);
-    }
-    Ok(Some(text))
+    aligned.push_str(&text[start..]);
+    Ok(Some(aligned))
 }
 
 fn stream_xlsx_sheets(xlsx: &mut Xlsx<Cursor<&[u8]>>, names: &[String]) -> Result<Vec<Page>> {
@@ -2759,10 +2746,15 @@ mod tests {
 
     #[test]
     fn xlsx_streaming_matches_range_when_first_columns_are_empty() {
-        let cells = r#"<row r="1"><c r="C1" t="inlineStr"><is><t>val1</t></is></c><c r="D1" t="inlineStr"><is><t>val2</t></is></c></row>"#;
+        let cells = r#"<row r="1"><c r="C1" t="inlineStr"><is><t>val1</t></is></c><c r="E1" t="inlineStr"><is><t>val2</t></is></c></row>
+            <row r="3"><c r="B3" t="inlineStr"><is><t>left</t></is></c></row>"#;
         let bytes = sparse_xlsx_bytes(cells);
-        let ex = extract_office(&bytes, "xlsx").unwrap();
-        assert_eq!(ex.status, "indexed");
-        assert_eq!(ex.pages[0].text, "# Résumé\nval1 | val2\n");
+        let mut workbook = Xlsx::new(Cursor::new(bytes.as_slice())).unwrap();
+        let streamed = stream_xlsx_sheet(&mut workbook, "Résumé", 0)
+            .unwrap()
+            .unwrap();
+        let dense = render_workbook_sheets(&mut workbook, &["Résumé".to_string()]).unwrap();
+        assert_eq!(streamed, "# Résumé\n | val1 |  | val2\nleft\n");
+        assert_eq!(streamed, dense[0].text);
     }
 }

@@ -31,11 +31,6 @@ mod scan_tests;
 
 use footnote_core::metrics;
 
-const SUPPORTED_EXTS: &[&str] = &[
-    "md", "txt", "pdf", "docx", "pptx", "xlsx", "xls", "ods", "png", "jpg", "jpeg", "webp", "tiff",
-    "bmp",
-];
-
 fn contains_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
@@ -438,10 +433,7 @@ fn collect_work_items(
         let Some(ext_str) = e.path().extension().and_then(|s| s.to_str()) else {
             continue;
         };
-        if !SUPPORTED_EXTS
-            .iter()
-            .any(|supported| ext_str.eq_ignore_ascii_case(supported))
-        {
+        if !extract::is_supported_ext(ext_str) {
             continue;
         }
         let ext = ext_str.to_ascii_lowercase();
@@ -820,12 +812,8 @@ never via link
         assert!(excluded_name(OsStr::new("my_Secrets_dir")));
         assert!(excluded_name(OsStr::new("credentials.json")));
         assert!(!excluded_name(OsStr::new("docs")));
-        assert!(
-            SUPPORTED_EXTS
-                .iter()
-                .any(|s| "Xlsx".eq_ignore_ascii_case(s))
-        );
-        assert!(SUPPORTED_EXTS.iter().any(|s| "MD".eq_ignore_ascii_case(s)));
-        assert!(!SUPPORTED_EXTS.iter().any(|s| "exe".eq_ignore_ascii_case(s)));
+        assert!(extract::is_supported_ext("Xlsx"));
+        assert!(extract::is_supported_ext("MD"));
+        assert!(!extract::is_supported_ext("exe"));
     }
 }
