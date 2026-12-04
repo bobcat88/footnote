@@ -613,12 +613,13 @@ pub fn options(state: &Path) -> Result<Value> {
 
 fn read_user_arc(state: &Path, product: &str) -> Result<std::sync::Arc<Map<String, Value>>> {
     let path = settings_file(state, product);
-    let stamp = file_stamp(&path)?;
+    let stamp =
+        file_stamp(&path).with_context(|| format!("inspect settings file {}", path.display()))?;
     if !stamp.exists {
         invalidate_user_cache(&path);
         return Ok(std::sync::Arc::new(Map::new()));
     }
-    crate::no_links(&path)?;
+    crate::no_links(&path).with_context(|| format!("check settings file {}", path.display()))?;
     if stamp.modified.is_some()
         && let Ok(guard) = user_cache().lock()
         && let Some((cached_stamp, cached_map)) = guard.get(&path)
@@ -626,7 +627,12 @@ fn read_user_arc(state: &Path, product: &str) -> Result<std::sync::Arc<Map<Strin
     {
         return Ok(std::sync::Arc::clone(cached_map));
     }
-    let v: Value = serde_json::from_slice(&crate::bounded_read_checked(&path)?)?;
+    #[cfg(windows)]
+    let bytes = retry_permission_denied(|| crate::bounded_read_checked(&path));
+    #[cfg(not(windows))]
+    let bytes = crate::bounded_read_checked(&path);
+    let bytes = bytes.with_context(|| format!("read settings file {}", path.display()))?;
+    let v: Value = serde_json::from_slice(&bytes)?;
     let map = std::sync::Arc::new(
         v.as_object()
             .cloned()
@@ -643,6 +649,22 @@ fn read_user_arc(state: &Path, product: &str) -> Result<std::sync::Arc<Map<Strin
         guard.insert(path, (stamp, std::sync::Arc::clone(&map)));
     }
     Ok(map)
+}
+
+#[cfg(windows)]
+fn retry_permission_denied<T>(mut read: impl FnMut() -> Result<T>) -> Result<T> {
+    for delay_ms in [5u64, 10, 15, 20] {
+        match read() {
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            result => return result,
+        }
+    }
+    read()
 }
 
 /// Validate a directory-path option (empty resets to the default location; non-empty must be an absolute directory
@@ -717,7 +739,9 @@ pub fn set_value(state: &Path, product: &str, name: &str, value: Value) -> Resul
     }
     let dest = settings_file(state, product);
     crate::no_links(&dest)?;
-    let mut user = (*read_user_arc(state, product)?).clone();
+    let mut user = (*read_user_arc(state, product)
+        .with_context(|| format!("read existing {product} settings"))?)
+    .clone();
     user.insert(name.to_string(), value);
     crate::state::ensure_private_dir(state)?;
     // Write beside, then rename over: a crash never leaves a half-written settings file for the hook to read.
@@ -899,7 +923,7 @@ mod tests {
                             "every_turns",
                             serde_json::json!(i * 10 + iter + 1),
                         )
-                        .unwrap();
+                        .unwrap_or_else(|e| panic!("writer {i} iteration {iter}: {e:#}"));
                     }
                 })
             })
@@ -916,6 +940,24 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["memory.json".to_string()]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn retries_transient_permission_denied_settings_reads() {
+        let mut attempts = 0;
+        let result = super::retry_permission_denied(|| {
+            attempts += 1;
+            if attempts == 1 {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into())
+            } else {
+                Ok(7)
+            }
+        })
+        .unwrap();
+
+        assert_eq!(result, 7);
+        assert_eq!(attempts, 2);
     }
 
     #[test]
