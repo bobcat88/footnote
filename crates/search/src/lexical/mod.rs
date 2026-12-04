@@ -24,9 +24,13 @@ use tantivy::{
 };
 
 mod analyzer;
+mod lock;
 #[cfg(test)]
 use analyzer::SubwordTokenizer;
 use analyzer::{ANALYZER, analyzer, schema};
+#[cfg(test)]
+use lock::acquire_in_proc_lock;
+use lock::{acquire_dir_lock, is_locked_in_process, lock_path_of, try_acquire_dir_lock};
 #[cfg(test)]
 use tantivy::tokenizer::Tokenizer;
 // 3: `id` is a fast field only; it was also stored and never read back from the store (#220).
@@ -220,125 +224,12 @@ pub fn assign_identity(c: &Connection) -> Result<()> {
     }
     Ok(())
 }
-type DirGate = (Mutex<bool>, std::sync::Condvar);
-type DirLockMap = Mutex<std::collections::HashMap<PathBuf, std::sync::Weak<DirGate>>>;
-
-/// Per-directory in-process gates so threads synchronize before taking the OS `.tantivy.lock`.
-static DIR_LOCKS: OnceLock<DirLockMap> = OnceLock::new();
 static STAGING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-struct InProcDirLock {
-    gate: std::sync::Arc<DirGate>,
-}
-
-impl Drop for InProcDirLock {
-    fn drop(&mut self) {
-        let (lock, cv) = &*self.gate;
-        let mut busy = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *busy = false;
-        cv.notify_one();
-    }
-}
-
-struct DirLock {
-    _in_proc: InProcDirLock,
-    // OS lock sits beside `dir` (`<db>.tantivy.lock`) rather than inside it so Windows can remove/rename `dir` while locked.
-    _file: Option<fs::File>,
-}
-
-fn lock_path_of(dir: &Path) -> PathBuf {
-    let mut os = dir.as_os_str().to_os_string();
-    os.push(".lock");
-    PathBuf::from(os)
-}
 
 fn parent_dir(path: &Path) -> &Path {
     path.parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
-}
-
-fn acquire_in_proc_lock(dir: &Path) -> Result<InProcDirLock> {
-    let key = std::path::absolute(dir)?;
-    let map = DIR_LOCKS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
-    let gate = {
-        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, w| w.strong_count() > 0);
-        if let Some(existing) = guard.get(&key).and_then(std::sync::Weak::upgrade) {
-            existing
-        } else {
-            let created = std::sync::Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-            guard.insert(key, std::sync::Arc::downgrade(&created));
-            created
-        }
-    };
-    let (lock, cv) = &*gate;
-    let mut busy = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while *busy {
-        busy = cv.wait(busy).unwrap_or_else(|e| e.into_inner());
-    }
-    *busy = true;
-    drop(busy);
-    Ok(InProcDirLock { gate })
-}
-
-/// `acquire_dir_lock` without waiting: `None` while another thread or process holds the directory (a build or extension).
-fn try_acquire_dir_lock(dir: &Path) -> Result<Option<DirLock>> {
-    let key = std::path::absolute(dir)?;
-    let map = DIR_LOCKS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
-    let gate = {
-        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, w| w.strong_count() > 0);
-        if let Some(existing) = guard.get(&key).and_then(std::sync::Weak::upgrade) {
-            existing
-        } else {
-            let created = std::sync::Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-            guard.insert(key, std::sync::Arc::downgrade(&created));
-            created
-        }
-    };
-    {
-        let mut busy = gate.0.lock().unwrap_or_else(|e| e.into_inner());
-        if *busy {
-            return Ok(None);
-        }
-        *busy = true;
-    }
-    let in_proc = InProcDirLock { gate };
-    let lock_path = lock_path_of(dir);
-    footnote_core::no_links(&lock_path)?;
-    let file = match fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
-    {
-        Ok(f) => f,
-        // A read-only state folder: nobody can be building here either.
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
-            ) =>
-        {
-            return Ok(Some(DirLock {
-                _in_proc: in_proc,
-                _file: None,
-            }));
-        }
-        Err(e) => return Err(e).with_context(|| format!("open lock {}", lock_path.display())),
-    };
-    match file.try_lock() {
-        Ok(()) => Ok(Some(DirLock {
-            _in_proc: in_proc,
-            _file: Some(file),
-        })),
-        Err(fs::TryLockError::WouldBlock) => Ok(None),
-        Err(fs::TryLockError::Error(e)) => {
-            Err(e).with_context(|| format!("lock {}", lock_path.display()))
-        }
-    }
 }
 
 /// Remove the index an interrupted build left beside `part_db` (a `<db>.part` that no longer exists, #421, #425), under
@@ -474,40 +365,6 @@ fn leaf_no_link(p: &Path) -> Result<()> {
         "symlinks/reparse points are not allowed"
     );
     Ok(())
-}
-
-fn acquire_dir_lock(dir: &Path, seq: i64, id: Option<i64>) -> Result<DirLock> {
-    let in_proc = acquire_in_proc_lock(dir)?;
-    let lock_path = lock_path_of(dir);
-    leaf_no_link(&lock_path)?;
-    let file = match fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
-    {
-        Ok(f) => {
-            f.lock()
-                .with_context(|| format!("lock {}", lock_path.display()))?;
-            Some(f)
-        }
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
-            ) && matches!(read_built(dir, id), Ok(MetaState::Ready(b)) if seq <= b) =>
-        {
-            None
-        }
-        Err(e) => {
-            return Err(e).with_context(|| format!("open lock {}", lock_path.display()));
-        }
-    };
-    Ok(DirLock {
-        _in_proc: in_proc,
-        _file: file,
-    })
 }
 
 /// State of the derived Tantivy directory on disk.
@@ -1123,15 +980,7 @@ impl IndexState {
 
 /// Whether a build or an extension holds `dir`'s lock, in this process or another, read without taking or creating it.
 fn is_building(dir: &Path) -> bool {
-    let in_proc = DIR_LOCKS.get().is_some_and(|map| {
-        std::path::absolute(dir).ok().is_some_and(|key| {
-            map.lock()
-                .ok()
-                .and_then(|m| m.get(&key)?.upgrade())
-                .is_some_and(|gate| *gate.0.lock().unwrap_or_else(|e| e.into_inner()))
-        })
-    });
-    if in_proc {
+    if is_locked_in_process(dir) {
         return true;
     }
     // A shared lock for an instant: it fails only while a holder has the exclusive one. A missing lock file: nobody built.
