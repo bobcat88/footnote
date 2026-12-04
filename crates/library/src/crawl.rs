@@ -69,6 +69,8 @@ pub fn pinned_agent_with_loopback(
                 .root_certs(RootCerts::PlatformVerifier)
                 .build(),
         )
+        .max_idle_connections_per_host(MAX_CONCURRENCY)
+        .max_idle_connections(MAX_CONCURRENCY * 2)
         .timeout_global(Some(timeout))
         .max_redirects(0)
         .user_agent(user_agent)
@@ -598,34 +600,80 @@ fn sitemap(
     root: &Url,
     allow_loopback: bool,
     allowed_hosts: Option<&[String]>,
+    max_concurrency: usize,
+    delay: Option<Duration>,
 ) -> Vec<Url> {
+    let get_sitemap = |url: &Url| {
+        if let Some(delay) = delay {
+            thread::sleep(delay);
+        }
+        get(agent, url, allow_loopback, allowed_hosts)
+    };
     static LOC: OnceLock<regex::Regex> = OnceLock::new();
     let loc = LOC
         .get_or_init(|| regex::Regex::new(r"<loc>\s*([^<\s]+)\s*</loc>").expect("valid pattern"));
     let mut out = Vec::new();
-    let Some((xml, _, _)) = root
-        .join("/sitemap.xml")
-        .ok()
-        .and_then(|u| get(agent, &u, allow_loopback, allowed_hosts))
-    else {
+    let Some((xml, _, _)) = root.join("/sitemap.xml").ok().and_then(|u| get_sitemap(&u)) else {
         return out;
     };
-    let mut sub_sitemaps = 0usize;
+    enum SitemapEntry {
+        Direct(Url),
+        Sub(usize),
+    }
+    let mut entries = Vec::new();
+    let mut sub_urls = Vec::new();
     for c in loc.captures_iter(&xml) {
         let Ok(u) = Url::parse(&c[1]) else { continue };
         if u.path().ends_with(".xml") {
-            if u.host_str() != root.host_str() || sub_sitemaps >= MAX_SUB_SITEMAPS {
+            if u.host_str() != root.host_str() || sub_urls.len() >= MAX_SUB_SITEMAPS {
                 continue;
             }
-            sub_sitemaps += 1;
-            if let Some((inner, _, _)) = get(agent, &u, allow_loopback, allowed_hosts) {
-                out.extend(
-                    loc.captures_iter(&inner)
-                        .filter_map(|c| Url::parse(&c[1]).ok()),
-                );
-            }
+            let idx = sub_urls.len();
+            sub_urls.push(u);
+            entries.push(SitemapEntry::Sub(idx));
         } else {
-            out.push(u);
+            entries.push(SitemapEntry::Direct(u));
+        }
+    }
+    let mut sub_results: Vec<Vec<Url>> = vec![Vec::new(); sub_urls.len()];
+    if !sub_urls.is_empty() {
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let workers = max_concurrency.min(sub_urls.len());
+        let results = thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(u) = sub_urls.get(idx) else {
+                                break;
+                            };
+                            if let Some((inner, _, _)) = get_sitemap(u) {
+                                let urls = loc
+                                    .captures_iter(&inner)
+                                    .filter_map(|c| Url::parse(&c[1]).ok())
+                                    .collect();
+                                local.push((idx, urls));
+                            }
+                        }
+                        local
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|handle| handle.join().unwrap_or_default())
+                .collect::<Vec<_>>()
+        });
+        for (idx, urls) in results {
+            sub_results[idx] = urls;
+        }
+    }
+    for entry in entries {
+        match entry {
+            SitemapEntry::Direct(url) => out.push(url),
+            SitemapEntry::Sub(idx) => out.extend(std::mem::take(&mut sub_results[idx])),
         }
     }
     out.into_iter().map(normalize).collect()
@@ -1246,39 +1294,80 @@ fn discover_seeds(
     landing: Option<Url>,
     allow_loopback: bool,
     pinned_ref: Option<&[String]>,
+    delay: Option<Duration>,
+    concurrency: usize,
 ) -> SeedDiscovery {
     let mut quarantined: Vec<QuarantinedPage> = Vec::new();
     let mut seeds = Vec::new();
-    let mut via_llms = 0;
-    for llms in [start.join("llms.txt"), start.join("/llms.txt")]
+    let mut llms_urls = HashSet::new();
+    let llms_urls: Vec<_> = [start.join("llms.txt"), start.join("/llms.txt")]
         .into_iter()
         .flatten()
-    {
-        if let Fetch::Page(page) = fetch(agent, &llms, allow_loopback, pinned_ref)
-            && !page.kind.contains("html")
-        {
-            let (clean_txt, hidden) = sanitize_raw_markdown(&page.body);
-            if let Some(reason) = quarantine_reason(&clean_txt, &hidden) {
-                quarantined.push(QuarantinedPage {
+        .filter(|url| llms_urls.insert(url.clone()))
+        .collect();
+    let load_llms = |llms: Url| {
+        if let Some(delay) = delay {
+            thread::sleep(delay);
+        }
+        let Fetch::Page(page) = fetch(agent, &llms, allow_loopback, pinned_ref) else {
+            return None;
+        };
+        if page.kind.contains("html") {
+            return None;
+        }
+        let (clean_txt, hidden) = sanitize_raw_markdown(&page.body);
+        if let Some(reason) = quarantine_reason(&clean_txt, &hidden) {
+            return Some((
+                Vec::new(),
+                Some(QuarantinedPage {
                     url: page.last.as_str().to_string(),
                     sha256: page.validators.hash,
                     fetched_at: page.validators.fetched_at,
                     reason: reason.to_string(),
-                });
-                continue;
-            }
-            let found = links(&clean_txt, &llms);
-            via_llms += found.len();
-            seeds.extend(found);
+                }),
+            ));
         }
+        Some((links(&clean_txt, &llms), None))
+    };
+    let load_sitemap = |workers| sitemap(agent, start, allow_loopback, pinned_ref, workers, delay);
+    let load_inventory = || {
+        if let Some(delay) = delay {
+            thread::sleep(delay);
+        }
+        inventory(agent, start, allow_loopback, pinned_ref)
+    };
+    let load_llms_batch = || {
+        llms_urls
+            .into_iter()
+            .filter_map(load_llms)
+            .collect::<Vec<_>>()
+    };
+    // Reserve one slot for both kinds of hints so sitemap workers cannot exceed the initial level.
+    let (llms_results, from_sitemap, inv_result) = if concurrency > 1 {
+        thread::scope(|scope| {
+            let hints = scope.spawn(|| (load_llms_batch(), load_inventory()));
+            let from_sitemap = load_sitemap(concurrency - 1);
+            let (llms_results, inv_result) = hints.join().unwrap_or_default();
+            (llms_results, from_sitemap, inv_result)
+        })
+    } else {
+        (load_llms_batch(), load_sitemap(1), load_inventory())
+    };
+    let mut via_llms = 0;
+    for (found, quarantine) in llms_results {
+        if let Some(quarantine) = quarantine {
+            quarantined.push(quarantine);
+            continue;
+        }
+        via_llms += found.len();
+        seeds.extend(found);
     }
-    let from_sitemap = sitemap(agent, start, allow_loopback, pinned_ref);
     let via_sitemap = from_sitemap.len();
     seeds.extend(landing);
     seeds.push(start.clone());
     seeds.extend(from_sitemap);
     // Sphinx: every documented object's page, so API pages nothing links to are still crawled.
-    if let Some((objects, base)) = inventory(agent, start, allow_loopback, pinned_ref) {
+    if let Some((objects, base)) = inv_result {
         seeds.extend(crate::miss::pages(
             objects.iter().map(|o| o.uri.as_str()),
             &base,
@@ -1322,6 +1411,7 @@ fn write_crawl_manifests(
 struct CrawlTask {
     seq: u64,
     url: Url,
+    prefetched: Option<FetchedPage>,
 }
 
 struct ProcessedPage {
@@ -1393,21 +1483,28 @@ fn fetch_and_process(
     pinned_ref: Option<&[String]>,
 ) -> WorkerOutcome {
     match fetch(agent, url, allow_loopback, pinned_ref) {
-        Fetch::Page(mut page) => {
-            page.last = normalize(page.last);
-            if page.last != *url && !in_scope(&page.last, start, exclude) {
-                return WorkerOutcome::Ignored;
-            }
-            if !is_indexable_content_type(&page.kind) {
-                return WorkerOutcome::Ignored;
-            }
-            match execute_isolated(std::panic::AssertUnwindSafe(|| process_page(*page))) {
-                Some(processed) => WorkerOutcome::Processed(Box::new(processed)),
-                None => WorkerOutcome::Failed,
-            }
-        }
+        Fetch::Page(page) => process_fetched_page(*page, url, start, exclude),
         Fetch::SlowDown(w) => WorkerOutcome::SlowDown(w),
         Fetch::Failed => WorkerOutcome::Failed,
+    }
+}
+
+fn process_fetched_page(
+    mut page: FetchedPage,
+    url: &Url,
+    start: &Url,
+    exclude: &Option<regex::Regex>,
+) -> WorkerOutcome {
+    page.last = normalize(page.last);
+    if page.last != *url && !in_scope(&page.last, start, exclude) {
+        return WorkerOutcome::Ignored;
+    }
+    if !is_indexable_content_type(&page.kind) {
+        return WorkerOutcome::Ignored;
+    }
+    match execute_isolated(std::panic::AssertUnwindSafe(|| process_page(page))) {
+        Some(processed) => WorkerOutcome::Processed(Box::new(processed)),
+        None => WorkerOutcome::Failed,
     }
 }
 
@@ -1435,6 +1532,7 @@ pub fn crawl(out: &Path, o: &Options, progress: &mut dyn FnMut(u64, u64)) -> Res
     fs::create_dir_all(out)?;
     let agent = agent_for(allow_loopback);
     let mut landing = None; // the page the start URL redirected to: it may sit outside a folder that has no page of its own
+    let mut initial_page = None;
     let start = match call_validated(
         &agent,
         &start,
@@ -1444,9 +1542,11 @@ pub fn crawl(out: &Path, o: &Options, progress: &mut dyn FnMut(u64, u64)) -> Res
         None,
     ) {
         Ok((mut r, last)) => match page(&mut r, &last) {
-            Some(_) => {
-                let last = normalize(last);
+            Some(mut fetched) => {
+                fetched.last = normalize(fetched.last);
+                let last = fetched.last.clone();
                 landing = Some(last.clone());
+                initial_page = Some(fetched);
                 redirect_scope(&start, &last)
             }
             None => start,
@@ -1459,13 +1559,31 @@ pub fn crawl(out: &Path, o: &Options, progress: &mut dyn FnMut(u64, u64)) -> Res
     let pinned_ref = pinned.as_deref();
     let robots = robots(&agent, &start, allow_loopback, pinned_ref);
     let allowed = |u: &Url| robots.as_ref().is_none_or(|r| r.allowed(u.as_str()));
+    // robots.txt Crawl-delay means one request at a time with that pause between them.
+    let delay = robots
+        .as_ref()
+        .and_then(|r| r.delay)
+        .map(|d| Duration::from_secs_f32(d.clamp(0.0, 60.0)));
+    let mut level = if delay.is_some() {
+        1
+    } else {
+        o.concurrency.clamp(1, MAX_CONCURRENCY)
+    };
 
     let SeedDiscovery {
         seeds,
         via_llms,
         via_sitemap,
         mut quarantined,
-    } = discover_seeds(&agent, &start, landing, allow_loopback, pinned_ref);
+    } = discover_seeds(
+        &agent,
+        &start,
+        landing,
+        allow_loopback,
+        pinned_ref,
+        delay,
+        level,
+    );
 
     let mut queue: VecDeque<Url> = VecDeque::new();
     let mut linked: VecDeque<Url> = VecDeque::new(); // links found on fetched pages
@@ -1481,17 +1599,6 @@ pub fn crawl(out: &Path, o: &Options, progress: &mut dyn FnMut(u64, u64)) -> Res
         (0usize, 0u64, 0usize, 0usize, 0usize);
     let mut urls = serde_json::Map::new();
     let mut meta = serde_json::Map::new(); // file -> fetched URL, provenance, and validators, for `docs refresh`
-    // robots.txt Crawl-delay means one request at a time with that pause between them.
-    let delay = robots
-        .as_ref()
-        .and_then(|r| r.delay)
-        .map(|d| Duration::from_secs_f32(d.clamp(0.0, 60.0)));
-    let mut level = if delay.is_some() {
-        1
-    } else {
-        o.concurrency.clamp(1, MAX_CONCURRENCY)
-    };
-
     if o.max_pages > 0 {
         let worker_count = if delay.is_some() {
             1
@@ -1520,14 +1627,18 @@ pub fn crawl(out: &Path, o: &Options, progress: &mut dyn FnMut(u64, u64)) -> Res
                             break;
                         };
                         let outcome = execute_isolated(std::panic::AssertUnwindSafe(|| {
-                            fetch_and_process(
-                                agent,
-                                &task.url,
-                                start,
-                                exclude,
-                                allow_loopback,
-                                pinned_ref,
-                            )
+                            if let Some(page) = task.prefetched {
+                                process_fetched_page(page, &task.url, start, exclude)
+                            } else {
+                                fetch_and_process(
+                                    agent,
+                                    &task.url,
+                                    start,
+                                    exclude,
+                                    allow_loopback,
+                                    pinned_ref,
+                                )
+                            }
                         }))
                         .unwrap_or(WorkerOutcome::Failed);
                         if res_tx
@@ -1552,6 +1663,9 @@ pub fn crawl(out: &Path, o: &Options, progress: &mut dyn FnMut(u64, u64)) -> Res
             let mut ready: BTreeMap<u64, WorkerResult> = BTreeMap::new();
             let mut ready_usable = 0usize;
             let mut draining_wait: Option<Duration> = None;
+            if let Some(delay) = delay {
+                thread::sleep(delay);
+            }
             let mut clean_since_ramp = 0usize;
 
             loop {
@@ -1573,9 +1687,21 @@ pub fn crawl(out: &Path, o: &Options, progress: &mut dyn FnMut(u64, u64)) -> Res
                         skipped += 1;
                         continue;
                     }
+                    let prefetched = initial_page
+                        .as_ref()
+                        .is_some_and(|page| page.last == u)
+                        .then(|| initial_page.take())
+                        .flatten();
                     let seq = next_seq;
                     next_seq += 1;
-                    if task_tx.send(CrawlTask { seq, url: u }).is_err() {
+                    if task_tx
+                        .send(CrawlTask {
+                            seq,
+                            url: u,
+                            prefetched,
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                     in_flight += 1;
@@ -1741,6 +1867,15 @@ pub struct Client {
     loopback: OnceLock<ureq::Agent>,
 }
 
+struct FetchPlan<'a> {
+    scope: &'a Url,
+    known: &'a HashSet<String>,
+    queue: VecDeque<Url>,
+    room: usize,
+    expand: bool,
+    allow_loopback: bool,
+}
+
 impl Default for Client {
     fn default() -> Self {
         Client {
@@ -1837,6 +1972,8 @@ impl Client {
                 &scope,
                 allow_loopback,
                 None,
+                1,
+                None,
             ))
             .collect();
         self.fetch_new(&scope, known, queue, room, true, allow_loopback)
@@ -1861,27 +1998,69 @@ impl Client {
         if let Some((objects, base)) = inventory(agent, &scope, allow_loopback, None) {
             queue.extend(crate::miss::resolve(&objects, query, &base, cap * 4));
         }
-        queue.extend(crate::miss::rank_urls(
-            &sitemap(agent, &scope, allow_loopback, None),
-            query,
-            cap * 4,
-        ));
-        self.fetch_new(&scope, known, queue, cap, false, allow_loopback)
-            .0
+        self.fetch_new_with_fallback(
+            FetchPlan {
+                scope: &scope,
+                known,
+                queue,
+                room: cap,
+                expand: false,
+                allow_loopback,
+            },
+            || {
+                crate::miss::rank_urls(
+                    &sitemap(agent, &scope, allow_loopback, None, 1, None),
+                    query,
+                    cap * 4,
+                )
+                .into_iter()
+                .collect()
+            },
+        )
+        .0
     }
 
     fn fetch_new(
         &self,
         scope: &Url,
         known: &HashSet<String>,
-        mut queue: VecDeque<Url>,
+        queue: VecDeque<Url>,
         room: usize,
         expand: bool,
         allow_loopback: bool,
     ) -> (Vec<Found>, Vec<String>) {
+        self.fetch_new_with_fallback(
+            FetchPlan {
+                scope,
+                known,
+                queue,
+                room,
+                expand,
+                allow_loopback,
+            },
+            VecDeque::new,
+        )
+    }
+
+    fn fetch_new_with_fallback<F>(
+        &self,
+        plan: FetchPlan<'_>,
+        fallback: F,
+    ) -> (Vec<Found>, Vec<String>)
+    where
+        F: FnOnce() -> VecDeque<Url>,
+    {
         const REQUEST_MULTIPLIER: usize = 4;
         const MAX_CONSECUTIVE_SLOWDOWNS: usize = 3;
         const MAX_SLOWDOWNS: usize = 6;
+        let FetchPlan {
+            scope,
+            known,
+            mut queue,
+            room,
+            expand,
+            allow_loopback,
+        } = plan;
         if room == 0 {
             return (Vec::new(), Vec::new());
         }
@@ -1900,10 +2079,15 @@ impl Client {
         let mut slowed = 0usize;
         let mut consecutive_slowdowns = 0usize;
         let mut last_req_done: Option<std::time::Instant> = None;
-        while out.len() < room
-            && requests < max_requests
-            && let Some(u) = queue.pop_front()
-        {
+        let mut fallback = Some(fallback);
+        while out.len() < room && requests < max_requests {
+            if queue.is_empty() {
+                let Some(load_fallback) = fallback.take() else {
+                    break;
+                };
+                queue = load_fallback();
+            }
+            let Some(u) = queue.pop_front() else { break };
             let u = normalize(u);
             let key = page_key(&u);
             if !in_scope(&u, scope, &None)
@@ -3573,5 +3757,200 @@ mod tests {
         seeds.push_back(scope.join("alias").unwrap());
         let (found, _) = client.fetch_new(&scope, &known, seeds, 5, false, true);
         assert!(found.is_empty());
+    }
+
+    #[test]
+    fn crawl_reuses_start_response_and_deduplicates_llms_probe() {
+        use std::io::{Read, Write};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let crawl_delay = Arc::new(AtomicBool::new(false));
+        let crawl_delay_srv = Arc::clone(&crawl_delay);
+        let root_hits = Arc::new(AtomicUsize::new(0));
+        let llms_hits = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let (root_srv, llms_srv, active_srv, max_active_srv) = (
+            Arc::clone(&root_hits),
+            Arc::clone(&llms_hits),
+            Arc::clone(&active),
+            Arc::clone(&max_active),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for mut conn in listener.incoming().flatten() {
+                let root_hits = Arc::clone(&root_srv);
+                let llms_hits = Arc::clone(&llms_srv);
+                let active = Arc::clone(&active_srv);
+                let max_active = Arc::clone(&max_active_srv);
+                let crawl_delay = Arc::clone(&crawl_delay_srv);
+                thread::spawn(move || {
+                    let mut buf = [0u8; 2048];
+                    let n = conn.read(&mut buf).unwrap_or(0);
+                    let path = String::from_utf8_lossy(&buf[..n])
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .to_string();
+                    let is_discovery = path == "/llms.txt"
+                        || path == "/objects.inv"
+                        || path.starts_with("/sitemap");
+                    if is_discovery {
+                        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_active.fetch_max(now, Ordering::SeqCst);
+                        thread::sleep(Duration::from_millis(60));
+                        active.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    let reply = match path.as_str() {
+                        "/robots.txt" if crawl_delay.load(Ordering::SeqCst) => {
+                            let body = "User-agent: *\nCrawl-delay: 0.02\n";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        "/" => {
+                            root_hits.fetch_add(1, Ordering::SeqCst);
+                            let body = format!(
+                                "<html><body><main><h1>Home</h1><p>{}</p></main></body></html>",
+                                "Documentation content that is longer than the page threshold. ".repeat(3)
+                            );
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        "/llms.txt" => {
+                            llms_hits.fetch_add(1, Ordering::SeqCst);
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                        }
+                        "/sitemap.xml" => {
+                            let entries = (0..12)
+                                .map(|index| {
+                                    format!("<loc>http://127.0.0.1:{port}/sitemap-{index}.xml</loc>")
+                                })
+                                .collect::<String>();
+                            let body = format!("<urlset>{entries}</urlset>");
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        path if path.starts_with("/sitemap-") => {
+                            let page = path.trim_start_matches("/sitemap-").trim_end_matches(".xml");
+                            let body = format!("<urlset><loc>http://127.0.0.1:{port}/page-{page}</loc></urlset>");
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    };
+                    let _ = conn.write_all(reply.as_bytes());
+                });
+            }
+        });
+
+        let out = tempfile::tempdir().unwrap();
+        let start = format!("http://127.0.0.1:{port}/");
+        let mut options = Options {
+            start: &start,
+            max_pages: 1,
+            exclude: None,
+            concurrency: 2,
+            pin_host: false,
+            allowed_hosts: None,
+        };
+        let result = crawl(out.path(), &options, &mut |_, _| {}).unwrap();
+        assert_eq!(result["pages"], 1, "{result}");
+        assert_eq!(root_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(llms_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(max_active.load(Ordering::SeqCst), 2);
+        options.concurrency = 1;
+        max_active.store(0, Ordering::SeqCst);
+        let result = crawl(out.path(), &options, &mut |_, _| {}).unwrap();
+        assert_eq!(result["pages"], 1, "{result}");
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+        options.concurrency = MAX_CONCURRENCY;
+        crawl_delay.store(true, Ordering::SeqCst);
+        max_active.store(0, Ordering::SeqCst);
+        let result = crawl(out.path(), &options, &mut |_, _| {}).unwrap();
+        assert_eq!(result["pages"], 1, "{result}");
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn crawl_agent_idle_pool_matches_worker_capacity() {
+        let agent = pinned_agent_with_loopback(Duration::from_secs(5), AGENT, true);
+        assert_eq!(
+            agent.config().max_idle_connections_per_host(),
+            MAX_CONCURRENCY
+        );
+        assert_eq!(agent.config().max_idle_connections(), MAX_CONCURRENCY * 2);
+    }
+
+    #[test]
+    fn fetch_on_miss_skips_sitemap_after_inventory_fills_cap() {
+        use flate2::{Compression, write::ZlibEncoder};
+        use std::io::{Read, Write};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sitemap_hits = Arc::new(AtomicUsize::new(0));
+        let sitemap_hits_srv = Arc::clone(&sitemap_hits);
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder
+            .write_all(b"foo.bar py:function 1 foo.html#foo.bar -\n")
+            .unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut inventory_body = b"# Sphinx inventory version 2\n# Project: demo\n# Version: 1\n# The remainder of this file is compressed using zlib.\n".to_vec();
+        inventory_body.extend_from_slice(&compressed);
+        let page_body = format!(
+            "<html><body><main><h1>foo.bar</h1><p>{}</p></main></body></html>",
+            "Detailed documentation for foo.bar exceeding fifty characters. ".repeat(3)
+        );
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for mut conn in listener.incoming().flatten() {
+                let mut buf = [0u8; 2048];
+                let n = conn.read(&mut buf).unwrap_or(0);
+                let path = String::from_utf8_lossy(&buf[..n])
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+                let reply = match path.as_str() {
+                    "/objects.inv" => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        inventory_body.len()
+                    ),
+                    "/foo.html" => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page_body}",
+                        page_body.len()
+                    ),
+                    "/sitemap.xml" => {
+                        sitemap_hits_srv.fetch_add(1, Ordering::SeqCst);
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    }
+                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string(),
+                };
+                let _ = conn.write_all(reply.as_bytes());
+                if path == "/objects.inv" {
+                    let _ = conn.write_all(&inventory_body);
+                }
+            }
+        });
+
+        let client = Client::default();
+        let scope = format!("http://127.0.0.1:{port}/");
+        let found = client.fetch_on_miss(&scope, "foo.bar", &HashSet::new(), 1);
+        assert_eq!(found.len(), 1);
+        assert_eq!(sitemap_hits.load(Ordering::SeqCst), 0);
     }
 }
