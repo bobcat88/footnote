@@ -432,21 +432,29 @@ fn status_with_conn(
     };
     let (chunks, embedded, total): (i64, i64, i64) = c
         .query_row(
-            if want_total {
-                "SELECT \
-                    (SELECT count(*) FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed'), \
-                    (SELECT coalesce(max(n),0) FROM (SELECT count(*) n FROM embeddings WHERE kind='chunk' GROUP BY model)), \
-                    (SELECT count(*) FROM chunks)"
-            } else {
-                "SELECT \
-                    (SELECT count(*) FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed'), \
-                    (SELECT coalesce(max(n),0) FROM (SELECT count(*) n FROM embeddings WHERE kind='chunk' GROUP BY model)), \
-                    0"
-            },
-            [],
+            "SELECT
+                (SELECT count(*) FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed'),
+                (SELECT coalesce(max(n),0) FROM (SELECT count(*) n FROM embeddings WHERE kind='chunk' GROUP BY model)),
+                CASE WHEN ?1 THEN (SELECT count(*) FROM chunks) ELSE 0 END",
+            [want_total],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
-        .unwrap_or((0, 0, 0));
+        .unwrap_or_else(|_| {
+            // Older corpora may lack embeddings. Keep counts available from the remaining tables.
+            let count = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
+            let chunks = count(
+                "SELECT count(*) FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed'",
+            );
+            let embedded = count(
+                "SELECT coalesce(max(n),0) FROM (SELECT count(*) n FROM embeddings WHERE kind='chunk' GROUP BY model)",
+            );
+            let total = if want_total {
+                count("SELECT count(*) FROM chunks")
+            } else {
+                0
+            };
+            (chunks, embedded, total)
+        });
     let state = if embedded >= chunks {
         ("ready", None)
     } else if embedded > 0 {
@@ -1238,7 +1246,7 @@ impl SiteMatcher {
     }
 
     #[must_use]
-    fn direct_eco_tokens<'a>(&self, libs: &'a [(&str, Vec<String>)]) -> Option<&'a str> {
+    fn direct_eco<'a>(&self, libs: &'a [(&str, Vec<String>)]) -> Option<&'a str> {
         libs.iter()
             .find(|(e, lib_t)| {
                 self.keyword.is_none_or(|k| k == *e)
@@ -1248,40 +1256,29 @@ impl SiteMatcher {
     }
 
     #[must_use]
-    fn matches_generic_tokens(&self, libs: &[(&str, Vec<String>)]) -> bool {
+    fn matches_generic(&self, libs: &[(&str, Vec<String>)]) -> bool {
         self.generic_lang_doc
             && self
                 .keyword
                 .is_some_and(|k| libs.iter().any(|(e, _)| *e == k))
     }
-
-    #[must_use]
-    fn direct_eco<'a>(&self, libs: &'a [(String, String)]) -> Option<&'a str> {
-        libs.iter()
-            .find(|(e, n)| {
-                let lib_t = site_tokens(n);
-                self.keyword.is_none_or(|k| k == e)
-                    && (within(&lib_t, &self.site_t) || within(&self.site_t, &lib_t))
-            })
-            .map(|(e, _)| e.as_str())
-    }
-
-    #[must_use]
-    fn matches_generic(&self, libs: &[(String, String)]) -> bool {
-        self.generic_lang_doc
-            && self
-                .keyword
-                .is_some_and(|k| libs.iter().any(|(e, _)| e == k))
-    }
 }
 
 type TokenizedProject<'a> = (&'a str, Vec<(&'a str, Vec<String>)>);
 
-fn usage_tokenized(site: &str, projects: &[TokenizedProject<'_>]) -> (Option<String>, Vec<String>) {
+fn tokenize_libraries(libs: &[(String, String)]) -> Vec<(&str, Vec<String>)> {
+    libs.iter()
+        .map(|(ecosystem, name)| (ecosystem.as_str(), site_tokens(name)))
+        .collect()
+}
+
+/// A docs site's ecosystem and the projects whose manifests name it. Language docs count as used
+/// by every project in that language. shortcut: uses name tokens, upgrade when #305 stores library URLs.
+fn usage(site: &str, projects: &[TokenizedProject<'_>]) -> (Option<String>, Vec<String>) {
     let matcher = SiteMatcher::new(site);
     let (mut eco, mut users) = (matcher.keyword.map(str::to_string), Vec::new());
     for (name, libs) in projects {
-        if let Some(e) = matcher.direct_eco_tokens(libs) {
+        if let Some(e) = matcher.direct_eco(libs) {
             eco.get_or_insert_with(|| e.to_string());
             users.push((*name).to_string());
         }
@@ -1289,34 +1286,8 @@ fn usage_tokenized(site: &str, projects: &[TokenizedProject<'_>]) -> (Option<Str
     if users.is_empty() && matcher.generic_lang_doc {
         users = projects
             .iter()
-            .filter(|(_, libs)| matcher.matches_generic_tokens(libs))
-            .map(|(n, _)| (*n).to_string())
-            .collect();
-    }
-    (eco, users)
-}
-
-/// A docs site's ecosystem (`cargo`, `npm`, `pypi`, `go`) and the projects whose manifests name it. Language docs
-/// (`rust-book`, `python`) count as used by every project in that language. shortcut: matched on name tokens, not on
-/// the site's URL; upgrade when #305 stores the URL per library.
-#[cfg_attr(not(test), allow(dead_code))]
-fn usage(
-    site: &str,
-    projects: &[(String, Vec<(String, String)>)],
-) -> (Option<String>, Vec<String>) {
-    let matcher = SiteMatcher::new(site);
-    let (mut eco, mut users) = (matcher.keyword.map(str::to_string), Vec::new());
-    for (name, libs) in projects {
-        if let Some(e) = matcher.direct_eco(libs) {
-            eco.get_or_insert_with(|| e.to_string());
-            users.push(name.clone());
-        }
-    }
-    if users.is_empty() && matcher.generic_lang_doc {
-        users = projects
-            .iter()
             .filter(|(_, libs)| matcher.matches_generic(libs))
-            .map(|(n, _)| n.clone())
+            .map(|(n, _)| (*n).to_string())
             .collect();
     }
     (eco, users)
@@ -1337,10 +1308,7 @@ fn ready_sites_from(
     if entries.is_empty() || libs.is_empty() {
         return Vec::new();
     }
-    let lib_tokens: Vec<(&str, Vec<String>)> = libs
-        .iter()
-        .map(|(e, n)| (e.as_str(), site_tokens(n)))
-        .collect();
+    let lib_tokens = tokenize_libraries(libs);
     let mut matched: std::collections::BTreeMap<&str, Vec<&Path>> =
         std::collections::BTreeMap::new();
     let mut last_checked: Option<(&str, bool)> = None;
@@ -1349,8 +1317,8 @@ fn ready_sites_from(
             Some((prev, m)) if prev == site.as_str() => m,
             _ => {
                 let matcher = SiteMatcher::new(site);
-                let m = matcher.direct_eco_tokens(&lib_tokens).is_some()
-                    || (include_generic && matcher.matches_generic_tokens(&lib_tokens));
+                let m = matcher.direct_eco(&lib_tokens).is_some()
+                    || (include_generic && matcher.matches_generic(&lib_tokens));
                 last_checked = Some((site.as_str(), m));
                 m
             }
@@ -1405,14 +1373,7 @@ pub fn list(state: &Path) -> Result<Value> {
     let projects = project_libs(state);
     let tokenized_projects: Option<Vec<TokenizedProject<'_>>> = projects.as_ref().map(|ps| {
         ps.iter()
-            .map(|(name, libs)| {
-                (
-                    name.as_str(),
-                    libs.iter()
-                        .map(|(e, n)| (e.as_str(), site_tokens(n)))
-                        .collect(),
-                )
-            })
+            .map(|(name, libs)| (name.as_str(), tokenize_libraries(libs)))
             .collect()
     });
     let mut usage_cache: std::collections::HashMap<String, (Option<String>, Vec<String>)> =
@@ -1466,7 +1427,7 @@ pub fn list(state: &Path) -> Result<Value> {
             if let Some(tp) = &tokenized_projects {
                 let (eco, users) = usage_cache
                     .entry(site.clone())
-                    .or_insert_with(|| usage_tokenized(&site, tp));
+                    .or_insert_with(|| usage(&site, tp));
                 v["ecosystem"] = json!(eco);
                 v["used_by"] = json!(users);
             }
@@ -1639,7 +1600,11 @@ mod tests {
                 vec![lib("pypi", "numpy"), lib("pypi", "pandas")],
             ),
         ];
-        let u = |site: &str| usage(site, &projects);
+        let tokenized: Vec<_> = projects
+            .iter()
+            .map(|(name, libs)| (name.as_str(), tokenize_libraries(libs)))
+            .collect();
+        let u = |site: &str| usage(site, &tokenized);
         assert_eq!(u("nextjs"), (Some("npm".into()), vec!["web".into()]));
         assert_eq!(
             u("tanstack-table"),
@@ -2253,41 +2218,6 @@ mod tests {
     }
 
     #[test]
-    fn usage_tokenized_matches_usage_parity() {
-        let projects = vec![
-            (
-                "app-a".to_string(),
-                vec![
-                    ("cargo".to_string(), "tokio".to_string()),
-                    ("npm".to_string(), "next".to_string()),
-                ],
-            ),
-            (
-                "app-b".to_string(),
-                vec![("pypi".to_string(), "requests".to_string())],
-            ),
-        ];
-        let tokenized: Vec<TokenizedProject<'_>> = projects
-            .iter()
-            .map(|(n, libs)| {
-                (
-                    n.as_str(),
-                    libs.iter()
-                        .map(|(e, lib)| (e.as_str(), site_tokens(lib)))
-                        .collect(),
-                )
-            })
-            .collect();
-        for site in ["docsrs-tokio", "nextjs", "rust-book", "python", "unknown"] {
-            assert_eq!(
-                usage_tokenized(site, &tokenized),
-                usage(site, &projects),
-                "parity mismatch for {site}"
-            );
-        }
-    }
-
-    #[test]
     fn status_with_conn_reuses_connection_and_matches_status() {
         let t = tempfile::tempdir().unwrap();
         let state = t.path();
@@ -2309,6 +2239,26 @@ mod tests {
         std::fs::write(&db, b"not a sqlite database").unwrap();
 
         assert_eq!(status(&db, &now(t.path())), ("keyword-only", None));
+    }
+
+    #[test]
+    fn corpus_missing_embeddings_keeps_chunk_counts_and_keyword_status() {
+        let t = tempfile::tempdir().unwrap();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sources(id INTEGER PRIMARY KEY, status TEXT);
+             CREATE TABLE chunks(source_id INTEGER);
+             INSERT INTO sources VALUES (1, 'indexed');
+             INSERT INTO chunks VALUES (1);",
+        )
+        .unwrap();
+
+        let current = now(t.path());
+        let db = t.path().join("legacy.db");
+        assert_eq!(
+            status_with_conn(&db, &current, Some(&conn), true),
+            (("keyword-only", None), 1)
+        );
     }
 
     #[test]
