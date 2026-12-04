@@ -25,6 +25,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn write_startup_record(state: &Path) -> Result<()> {
+    let pid = std::process::id();
+    let identity = serde_json::json!({
+        "pid": pid,
+        "process_start": footnote_core::jobs::current_process_start(),
+    });
+    crate::atomic::write_bytes_atomic(&state.join("daemon.pid"), pid.to_string().as_bytes())?;
+    crate::atomic::write_bytes_atomic(
+        &state.join("daemon.identity"),
+        &serde_json::to_vec(&identity)?,
+    )
+}
+
 /// The state-folder file that names the running daemon's endpoint (#258).
 const ENDPOINT_FILE: &str = "daemon.endpoint";
 /// Sessions served at once. A handful of agents is normal; this only stops floods.
@@ -216,7 +229,9 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
         if let Err(e) = crate::state::fix_private_dir(&state) {
             eprintln!("footnote: the state folder may be readable by others: {e:#}");
         }
-        let _ = std::fs::write(state.join("daemon.pid"), std::process::id().to_string());
+        if let Err(e) = write_startup_record(&state) {
+            eprintln!("footnote: could not safely record daemon identity: {e:#}");
+        }
         // Where the desktop window finds a daemon without knowing which corpus it serves (#258); it still has to prove it
         // holds the token, so a stale or squatted name gets nothing.
         let _ = std::fs::write(state.join(ENDPOINT_FILE), &endpoint);
@@ -751,6 +766,32 @@ fn relay(stream: Stream, reader: &mut impl BufRead, first: Vec<u8>) -> Result<Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_identity_is_atomic_bounded_and_pid_bound() {
+        let t = tempfile::tempdir().unwrap();
+        write_startup_record(t.path()).unwrap();
+        let pid: u32 = std::fs::read_to_string(t.path().join("daemon.pid"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let identity: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(t.path().join("daemon.identity")).unwrap())
+                .unwrap();
+        assert_eq!(identity["pid"].as_u64(), Some(u64::from(pid)));
+        assert_eq!(
+            identity["process_start"].as_u64(),
+            footnote_core::jobs::current_process_start()
+        );
+        assert_eq!(identity.as_object().unwrap().len(), 2);
+        assert!(std::fs::read_dir(t.path()).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        }));
+    }
     use std::io::BufReader;
 
     use crate::mcp::{client_handshake, proof, server_handshake};

@@ -199,10 +199,13 @@ pub fn disable(state: &Path) -> Result<Value> {
     let _lock = lock_change(state)?;
     footnote_core::config::set_value(state, "library", "embed_gpu", json!(false))?;
     let to = footnote_search::device::gpu_module_path(state);
-    if let Some(dir) = to.parent() {
+    let active_worker = workers_running(state);
+    if !active_worker && let Some(dir) = to.parent() {
         let _ = std::fs::remove_file(dir.join(format!("{}.part", asset_name())));
     }
-    let removed = if to.exists() {
+    let removed = if active_worker {
+        false
+    } else if to.exists() {
         match std::fs::remove_file(&to) {
             Ok(()) => {
                 if let Some(dir) = to.parent() {
@@ -219,45 +222,98 @@ pub fn disable(state: &Path) -> Result<Value> {
         "enabled": false,
         "removed": removed,
         "restart_required": !removed,
+        "live_worker_blocks_removal": active_worker,
     }))
 }
 
 /// Whether a Footnote resident daemon or background worker (`docs.embed`, `hook.embed`, `memory.clean`) is running in `state`.
 pub fn workers_running(state: &Path) -> bool {
-    if daemon_pid(state).is_some_and(is_footnote_pid) {
+    if daemon_candidate(state).is_some_and(|(pid, _)| is_footnote_pid(pid)) {
         return true;
     }
     worker_pids(state)
         .into_iter()
-        .any(|(_, pid)| is_footnote_pid(pid))
+        .any(|(_, pid, _)| is_footnote_pid(pid))
 }
 
-fn daemon_pid(state: &Path) -> Option<u32> {
-    std::fs::read_to_string(state.join("daemon.pid"))
+const MAX_IDENTITY_BYTES: u64 = 512;
+
+fn read_bounded(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    footnote_core::no_links(path).ok()?;
+    if !std::fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_IDENTITY_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_IDENTITY_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= MAX_IDENTITY_BYTES).then_some(bytes)
+}
+
+fn daemon_candidate(state: &Path) -> Option<(u32, Option<u64>)> {
+    let pid = std::str::from_utf8(&read_bounded(&state.join("daemon.pid"))?)
         .ok()?
         .trim()
-        .parse::<u32>()
-        .ok()
+        .parse()
+        .ok()?;
+    let Some(identity) = read_bounded(&state.join("daemon.identity"))
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    else {
+        return Some((pid, None));
+    };
+    if identity["pid"].as_u64() != Some(u64::from(pid)) {
+        return Some((pid, None));
+    }
+    Some((pid, identity["process_start"].as_u64()))
 }
 
-fn worker_pids(state: &Path) -> Vec<(String, u32)> {
-    let Ok(list) = footnote_core::jobs::list(state) else {
-        return Vec::new();
-    };
-    list["jobs"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|j| j["state"] == "running")
-        .filter_map(|j| {
-            let kind = j["kind"].as_str()?;
-            if matches!(kind, "docs.embed" | "hook.embed") {
-                Some((kind.to_string(), j["pid"].as_u64()? as u32))
-            } else {
-                None
+fn worker_pids(state: &Path) -> Vec<(String, u32, Option<u64>)> {
+    footnote_core::jobs::running_records(state)
+        .filter_map(|job| {
+            let kind = job["kind"].as_str()?;
+            if !matches!(kind, "docs.embed" | "hook.embed") {
+                return None;
             }
+            let pid = u32::try_from(job["pid"].as_u64()?).ok()?;
+            Some((kind.to_string(), pid, job["process_start"].as_u64()))
         })
         .collect()
+}
+
+fn restart_plan(
+    workers: &[(String, u32, Option<u64>)],
+    daemon: Option<(u32, Option<u64>)>,
+    mut is_live: impl FnMut(u32) -> bool,
+    mut identity_matches: impl FnMut(u32, u64) -> bool,
+) -> (Vec<(u32, u64)>, bool) {
+    let mut targets = Vec::new();
+    let mut blocked = false;
+    for (_, pid, start) in workers {
+        if !is_live(*pid) {
+            continue;
+        }
+        if let Some(start) = start.filter(|start| identity_matches(*pid, *start)) {
+            targets.push((*pid, start));
+        } else {
+            blocked = true;
+        }
+    }
+    if let Some((pid, start)) = daemon.filter(|(pid, _)| is_live(*pid)) {
+        if let Some(start) = start.filter(|start| identity_matches(pid, *start)) {
+            targets.push((pid, start));
+        } else {
+            blocked = true;
+        }
+    }
+    targets.sort_unstable();
+    targets.dedup_by_key(|(pid, _)| *pid);
+    (targets, blocked)
 }
 
 /// Cleanly stop any Footnote daemon or background worker for `state`, finish any pending GPU add-on removal, and wake
@@ -266,25 +322,26 @@ pub fn restart_workers(state: &Path) -> Result<Value> {
     let _lock = lock_change(state)?;
     let workers = worker_pids(state);
     #[cfg(feature = "library")]
-    let was_docs_embedding = workers.iter().any(|(k, _)| k == "docs.embed");
-    let mut pids: Vec<u32> = workers.into_iter().map(|(_, p)| p).collect();
-    if let Some(dpid) = daemon_pid(state)
-        && !pids.contains(&dpid)
-    {
-        pids.push(dpid);
-    }
+    let was_docs_embedding = workers
+        .iter()
+        .any(|(k, pid, _)| k == "docs.embed" && is_footnote_pid(*pid));
+    let daemon = daemon_candidate(state);
+    let (targets, initially_blocked) = restart_plan(
+        &workers,
+        daemon,
+        is_footnote_pid,
+        footnote_core::jobs::process_identity_matches,
+    );
     let me = std::process::id();
     let mut stopped = 0usize;
-    for pid in pids {
-        if pid != me && stop_footnote_pid(pid) {
+    for (pid, start) in targets {
+        if pid != me && stop_footnote_pid(pid, start) {
             stopped += 1;
         }
     }
-    if daemon_pid(state).is_some_and(|p| !is_footnote_pid(p)) {
-        let _ = std::fs::remove_file(state.join("daemon.pid"));
-    }
+    let blocked = initially_blocked || workers_running(state);
     let mut removed_pending = false;
-    if footnote_search::device::gpu_disabled_in(state) {
+    if !blocked && footnote_search::device::gpu_disabled_in(state) {
         let to = footnote_search::device::gpu_module_path(state);
         if to.is_file() && std::fs::remove_file(&to).is_ok() {
             removed_pending = true;
@@ -294,8 +351,10 @@ pub fn restart_workers(state: &Path) -> Result<Value> {
         }
     }
     #[cfg(feature = "library")]
-    let resumed_docs =
-        was_docs_embedding && !crate::docs::is_paused(state) && crate::docs::wake(state).is_ok();
+    let resumed_docs = !blocked
+        && was_docs_embedding
+        && !crate::docs::is_paused(state)
+        && crate::docs::wake(state).is_ok();
     #[cfg(not(feature = "library"))]
     let resumed_docs = false;
 
@@ -303,6 +362,7 @@ pub fn restart_workers(state: &Path) -> Result<Value> {
         "stopped": stopped,
         "removed_pending_addon": removed_pending,
         "resumed_docs": resumed_docs,
+        "live_worker_blocks_restart": blocked,
     }))
 }
 
@@ -343,31 +403,41 @@ fn is_footnote_pid(pid: u32) -> bool {
 }
 
 #[cfg(windows)]
-fn stop_footnote_pid(pid: u32) -> bool {
-    stop_pid_if(pid, |name| name == "footnote.exe")
+fn stop_footnote_pid(pid: u32, start: u64) -> bool {
+    stop_pid_if(pid, start, |name| name == "footnote.exe")
 }
 
 /// Terminate `pid` only if `accept` approves the image name read from the same handle that is then terminated.
 /// One `OpenProcess` pins the process object, so the PID cannot be recycled between the check and the kill (CWE-367, #202).
 #[cfg(windows)]
-fn stop_pid_if(pid: u32, accept: impl FnOnce(&str) -> bool) -> bool {
+fn stop_pid_if(pid: u32, expected_start: u64, accept: impl FnOnce(&str) -> bool) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
-        WaitForSingleObject,
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
     };
-    const SYNCHRONIZE: u32 = 0x0010_0000;
     unsafe {
         let h = OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
             0,
             pid,
         );
         if h.is_null() {
             return false;
         }
-        let killed =
-            handle_image_name(h).is_some_and(|n| accept(&n)) && TerminateProcess(h, 0) != 0;
+        let (mut created, mut exit, mut kernel, mut user) = (
+            std::mem::zeroed(),
+            std::mem::zeroed(),
+            std::mem::zeroed(),
+            std::mem::zeroed(),
+        );
+        let identity_matches = GetProcessTimes(h, &mut created, &mut exit, &mut kernel, &mut user)
+            != 0
+            && (((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64)
+                == expected_start;
+        let killed = identity_matches
+            && handle_image_name(h).is_some_and(|n| accept(&n))
+            && TerminateProcess(h, 0) != 0;
         if killed {
             let _ = WaitForSingleObject(h, 2000);
         }
@@ -398,25 +468,62 @@ fn is_footnote_pid(pid: u32) -> bool {
         })
 }
 
-#[cfg(not(windows))]
-fn stop_footnote_pid(pid: u32) -> bool {
-    if !is_footnote_pid(pid) {
+#[cfg(target_os = "linux")]
+fn stop_footnote_pid(pid: u32, expected_start: u64) -> bool {
+    if !stop_linux_pid_if(pid, expected_start, is_footnote_pid) {
         return false;
     }
-    let sent = std::process::Command::new("kill")
-        .args(["-TERM", &pid.to_string()])
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn stop_linux_pid_if(pid: u32, expected_start: u64, accept: impl FnOnce(u32) -> bool) -> bool {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: pidfd_open only observes a positive PID; the descriptor pins that process object.
+    let raw_fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    let Ok(fd) = i32::try_from(raw_fd) else {
+        return false;
+    };
+    if fd < 0 {
+        return false;
+    }
+    // SAFETY: pidfd_open returned a new owned descriptor.
+    let pidfd = unsafe { std::fs::File::from_raw_fd(fd) };
+    let Ok(pid) = u32::try_from(pid) else {
+        return false;
+    };
+    if !footnote_core::jobs::process_identity_matches(pid, expected_start) || !accept(pid) {
+        return false;
+    }
+    // SAFETY: pidfd pins the validated process, so PID reuse cannot redirect this signal.
+    let sent = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            libc::SIGTERM,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        ) == 0
+    };
     if sent {
-        for _ in 0..20 {
-            if !is_footnote_pid(pid) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
+        let mut pollfd = libc::pollfd {
+            fd: pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll reads this initialized descriptor record and waits at most two seconds.
+        let _ = unsafe { libc::poll(&mut pollfd, 1, 2000) };
     }
     sent
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn stop_footnote_pid(_pid: u32, _expected_start: u64) -> bool {
+    // No stable process identity or pidfd is available here; restart fails closed.
+    false
 }
 
 #[cfg(test)]
@@ -427,6 +534,138 @@ mod tests {
 
     fn sha256_hex(bytes: &[u8]) -> String {
         footnote_core::hash(bytes)
+    }
+
+    #[test]
+    fn restart_targets_require_a_matching_process_identity() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let pid = std::process::id();
+        let start = footnote_core::jobs::current_process_start();
+        std::fs::create_dir(state.join("jobs")).unwrap();
+        let now = 1_800_000_000_000_u64;
+        let record = |id: &str, process_start: Option<u64>| {
+            let mut value = json!({
+                "id": id, "kind": "docs.embed", "label": "db", "unit": "files",
+                "pid": pid, "state": "running", "done": 0, "total": null,
+                "started": now, "updated": now
+            });
+            if let Some(start) = process_start {
+                value["process_start"] = json!(start);
+            }
+            std::fs::write(
+                state.join("jobs").join(format!("{id}.json")),
+                value.to_string(),
+            )
+            .unwrap();
+        };
+        record("legacy", None);
+        record("stale", start.map(|s| s.wrapping_add(1)));
+        record("current", start);
+
+        let targets = worker_pids(state);
+        assert_eq!(
+            targets.len(),
+            3,
+            "legacy and stale running records stay visible"
+        );
+        assert!(targets.iter().any(|(kind, target, recorded)| {
+            kind == "docs.embed" && *target == pid && *recorded == start
+        }));
+        assert!(
+            targets
+                .iter()
+                .any(|(_, target, recorded)| *target == pid && recorded.is_none())
+        );
+        assert!(targets.iter().any(|(_, target, recorded)| {
+            *target == pid && recorded == &start.map(|value| value.wrapping_add(1))
+        }));
+        let listed = footnote_core::jobs::list(state).unwrap();
+        assert!(
+            listed["jobs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|job| { job["id"] == "legacy" && job["state"] == "running" })
+        );
+
+        std::fs::write(state.join("daemon.pid"), pid.to_string()).unwrap();
+        assert!(
+            daemon_candidate(state).is_some_and(|(target, start)| target == pid && start.is_none()),
+            "legacy PID-only daemon state remains readable"
+        );
+        if let Some(start) = start {
+            std::fs::write(
+                state.join("daemon.identity"),
+                json!({"pid": pid, "process_start": start}).to_string(),
+            )
+            .unwrap();
+            assert_eq!(daemon_candidate(state), Some((pid, Some(start))));
+            std::fs::write(
+                state.join("daemon.identity"),
+                json!({"pid": pid.wrapping_add(1), "process_start": start}).to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                daemon_candidate(state),
+                Some((pid, None)),
+                "an identity never authorizes a different PID"
+            );
+        }
+    }
+
+    #[test]
+    fn daemon_identity_reads_are_bounded_and_reject_links() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let identity = state.join("daemon.identity");
+        std::fs::write(&identity, vec![b'x'; MAX_IDENTITY_BYTES as usize + 1]).unwrap();
+        assert!(read_bounded(&identity).is_none());
+        std::fs::remove_file(&identity).unwrap();
+        let target = state.join("outside");
+        std::fs::write(&target, b"1234").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &identity).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&target, &identity).unwrap();
+        assert!(read_bounded(&identity).is_none());
+    }
+
+    #[test]
+    fn restart_plan_fails_closed_for_live_legacy_or_mismatched_workers() {
+        let workers = vec![
+            ("docs.embed".to_string(), 101, None),
+            ("hook.embed".to_string(), 102, Some(20)),
+            ("docs.embed".to_string(), 103, Some(30)),
+        ];
+        let (targets, blocked) = restart_plan(
+            &workers,
+            Some((104, None)),
+            |pid| matches!(pid, 101..=104),
+            |pid, start| (pid == 102 && start == 20) || (pid == 103 && start == 31),
+        );
+        assert_eq!(targets, vec![(102, 20)]);
+        assert!(
+            blocked,
+            "unverified live PIDs must block restart side effects"
+        );
+
+        let (_, blocked) = restart_plan(&workers, None, |pid| pid == 101, |_, _| true);
+        assert!(
+            blocked,
+            "a live PID-only worker is visible but cannot be stopped"
+        );
+    }
+
+    #[test]
+    fn restart_refuses_a_pid_with_a_stale_start_identity() {
+        let pid = std::process::id();
+        let Some(start) = footnote_core::jobs::current_process_start() else {
+            assert!(!stop_footnote_pid(pid, 1));
+            return;
+        };
+        assert!(!stop_footnote_pid(pid, start.wrapping_add(1)));
+        assert!(footnote_core::jobs::process_identity_matches(pid, start));
     }
 
     fn spawn_mock_release_server(
@@ -744,8 +983,9 @@ mod tests {
     #[test]
     fn stop_refuses_a_non_footnote_process_and_leaves_it_running() {
         let mut child = spawn_sleeper();
-        assert!(!stop_footnote_pid(child.id()));
-        assert!(!stop_pid_if(child.id(), |name| name == "footnote.exe"));
+        let start = footnote_core::jobs::process_start_identity(child.id()).unwrap();
+        assert!(!stop_footnote_pid(child.id(), start));
+        assert!(!stop_pid_if(child.id(), start, |name| name == "footnote.exe"));
         assert!(child.try_wait().unwrap().is_none(), "child must survive");
         let _ = child.kill();
         let _ = child.wait();
@@ -755,8 +995,9 @@ mod tests {
     #[test]
     fn stop_terminates_only_after_the_held_handle_passes_the_check() {
         let mut child = spawn_sleeper();
+        let start = footnote_core::jobs::process_start_identity(child.id()).unwrap();
         let mut seen = None;
-        assert!(stop_pid_if(child.id(), |name| {
+        assert!(stop_pid_if(child.id(), start, |name| {
             seen = Some(name.to_string());
             name == "ping.exe"
         }));

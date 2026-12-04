@@ -4,7 +4,9 @@
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::{
+    io::Read,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -15,6 +17,8 @@ const SHOW_FINISHED: usize = 50;
 const BEST_EFFORT_WRITE: Duration = Duration::from_secs(1);
 /// The same for the final write (done, failed, cancelled).
 const TERMINAL_WRITE: Duration = Duration::from_secs(5);
+const MAX_RECORD_BYTES: u64 = 1024 * 1024;
+static NEXT_JOB: AtomicU64 = AtomicU64::new(0);
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -29,6 +33,7 @@ pub struct Job {
     label: String,
     unit: String,
     pid: u32,
+    process_start: Option<u64>,
     state: &'static str,
     done: u64,
     total: Option<u64>,
@@ -43,10 +48,20 @@ impl Job {
         let dir = state.join("jobs");
         crate::state::ensure_private_dir(&dir)?;
         let started = now_ms();
+        let process_start = process_start(std::process::id());
+        let sequence = NEXT_JOB.fetch_add(1, Ordering::Relaxed);
+        let safe_label: String = label
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(24)
+            .collect();
+        let label_hash = crate::hash(label.as_bytes());
         let id = format!(
-            "{started}-{}-{}",
+            "{started}-{}-{}-{sequence}-{}-{}",
             std::process::id(),
-            label.replace(|c: char| !c.is_ascii_alphanumeric(), "-")
+            process_start.unwrap_or(0),
+            &label_hash[..12],
+            safe_label
         );
         let mut job = Self {
             path: dir.join(format!("{id}.json")),
@@ -55,6 +70,7 @@ impl Job {
             label: label.to_string(),
             unit: unit.to_string(),
             pid: std::process::id(),
+            process_start,
             state: "running",
             done: 0,
             total: None,
@@ -100,6 +116,9 @@ impl Job {
     fn record(&self) -> Value {
         let mut v = json!({"id": self.id, "kind": self.kind, "label": self.label, "unit": self.unit, "pid": self.pid,
             "state": self.state, "done": self.done, "total": self.total, "started": self.started, "updated": now_ms()});
+        if let Some(process_start) = self.process_start {
+            v["process_start"] = json!(process_start);
+        }
         if let Some(error) = &self.error {
             v["error"] = json!(error);
         }
@@ -119,38 +138,24 @@ impl Job {
     /// Beside, then rename: a reader never sees half a file. Returns whether the file landed; a failed write never leaves
     /// its `.tmp` behind and never fails the job itself.
     fn write_within(&mut self, budget: Duration) -> bool {
-        let tmp = self.path.with_extension("tmp");
-        let landed = std::fs::write(&tmp, self.record().to_string()).is_ok()
-            && rename_retrying(&tmp, &self.path, budget).is_ok();
+        let Some(dir) = self.path.parent() else {
+            return false;
+        };
+        if crate::no_links(&self.path).is_err() || crate::state::ensure_private_dir(dir).is_err() {
+            return false;
+        }
+        let bytes = self.record().to_string();
+        let Ok(tmp) = crate::state::write_unique_temp(dir, ".job.tmp", bytes.as_bytes(), false)
+        else {
+            return false;
+        };
+        let landed = crate::state::rename_retrying(&tmp, &self.path, budget).is_ok();
         if !landed {
-            let _ = std::fs::remove_file(&tmp);
+            // `write_unique_temp` exclusively created this path, so cleanup cannot remove another writer's file.
+            let _ = std::fs::remove_file(tmp);
         }
         landed
     }
-}
-
-/// On Windows a reader holding the destination open (`jobs::list`) makes the rename fail with access denied until it lets
-/// go, so retry for up to `budget`: 5 ms, doubling to 100 ms.
-#[cfg(windows)]
-fn rename_retrying(from: &Path, to: &Path, budget: Duration) -> std::io::Result<()> {
-    let mut delay = Duration::from_millis(5);
-    let mut waited = Duration::ZERO;
-    loop {
-        match std::fs::rename(from, to) {
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && waited < budget => {
-                let pause = delay.min(budget - waited);
-                std::thread::sleep(pause);
-                waited += pause;
-                delay = (delay * 2).min(Duration::from_millis(100));
-            }
-            result => return result,
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn rename_retrying(from: &Path, to: &Path, _budget: Duration) -> std::io::Result<()> {
-    std::fs::rename(from, to)
 }
 
 fn valid_id(id: &str) -> bool {
@@ -178,24 +183,14 @@ pub fn clear_cancel(state: &Path, id: &str) {
 
 /// `footnote jobs`: running and recent jobs, newest first; finished ones older than a week are removed.
 pub fn list(state: &Path) -> Result<Value> {
-    let dir = state.join("jobs");
     let mut jobs = Vec::new();
-    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-        let path = entry.path();
-        if path.extension().is_none_or(|e| e != "json") {
-            continue;
-        }
-        let Ok(mut v) = std::fs::read(&path)
-            .map_err(anyhow::Error::from)
-            .and_then(|b| Ok(serde_json::from_slice::<Value>(&b)?))
-        else {
-            continue;
-        };
+    for (path, mut v) in read_records(state) {
         let pid = v["pid"]
             .as_u64()
             .and_then(|p| u32::try_from(p).ok())
             .unwrap_or(0);
-        if v["state"] == "running" && !alive(pid) {
+        let recorded_start = v["process_start"].as_u64();
+        if v["state"] == "running" && !alive_identity(pid, recorded_start) {
             v["state"] = json!("interrupted");
         }
         if v["state"] != "running"
@@ -219,6 +214,44 @@ pub fn list(state: &Path) -> Result<Value> {
     Ok(json!({"jobs": jobs, "total": total, "hidden": total - jobs.len()}))
 }
 
+/// Recorded running jobs. Callers must verify OS process identity before acting.
+pub fn running_records(state: &Path) -> impl Iterator<Item = Value> {
+    read_records(state)
+        .map(|(_, record)| record)
+        .filter(|record| record["state"] == "running")
+}
+
+fn read_records(state: &Path) -> impl Iterator<Item = (PathBuf, Value)> {
+    std::fs::read_dir(state.join("jobs"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                return None;
+            }
+            crate::no_links(&path).ok()?;
+            if !entry.file_type().ok()?.is_file() {
+                return None;
+            }
+            let file = std::fs::File::open(&path).ok()?;
+            let metadata = file.metadata().ok()?;
+            if !metadata.is_file() || metadata.len() > MAX_RECORD_BYTES {
+                return None;
+            }
+            let mut bytes = Vec::with_capacity(metadata.len() as usize);
+            file.take(MAX_RECORD_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            if bytes.len() as u64 > MAX_RECORD_BYTES {
+                return None;
+            }
+            Some((path, serde_json::from_slice(&bytes).ok()?))
+        })
+}
+
+#[cfg(any(test, all(unix, not(target_os = "linux"))))]
 fn alive(pid: u32) -> bool {
     // PID 0 on Unix makes `kill -0 0` signal the caller's own process group and succeed.
     if pid == 0 {
@@ -257,9 +290,178 @@ fn alive(pid: u32) -> bool {
     }
 }
 
+fn alive_identity(pid: u32, recorded_start: Option<u64>) -> bool {
+    #[cfg(windows)]
+    {
+        windows_alive_identity(pid, recorded_start)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if pid == 0 {
+            return false;
+        }
+        let Ok(pid_t) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: positive pid and signal 0 only probes process existence.
+        let rc = unsafe { libc::kill(pid_t, 0) };
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if !kill_result_is_alive(rc, errno) {
+            return false;
+        }
+        let Some((state, start)) = linux_process_identity(pid) else {
+            return false;
+        };
+        state != 'Z' && state != 'X' && recorded_start.is_none_or(|expected| expected == start)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if pid == 0 {
+            return false;
+        }
+        let Some(start) = process_start(pid) else {
+            return false;
+        };
+        recorded_start.is_none_or(|expected| expected == start)
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    {
+        if !alive(pid) {
+            return false;
+        }
+        // Legacy PID-only records remain readable on Unix platforms without a start-time API.
+        recorded_start.is_none()
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (pid, recorded_start);
+        false
+    }
+}
+
+/// Start identity for the current process, when the platform exposes one.
+pub fn current_process_start() -> Option<u64> {
+    process_start(std::process::id())
+}
+
+/// Start identity for a live process (Windows creation time and Linux `/proc` start time).
+/// Returns `None` on platforms without a supported identity source.
+pub fn process_start_identity(pid: u32) -> Option<u64> {
+    process_start(pid)
+}
+
+/// Whether `pid` still names a live process with the persisted start identity.
+pub fn process_identity_matches(pid: u32, start: u64) -> bool {
+    alive_identity(pid, Some(start))
+}
+
+#[cfg(windows)]
+fn windows_alive_identity(pid: u32, recorded_start: Option<u64>) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, WAIT_TIMEOUT},
+        System::Threading::{
+            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            WaitForSingleObject,
+        },
+    };
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let handle = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        );
+        if handle.is_null() {
+            return false;
+        }
+        let alive = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+        let (mut created, mut exit, mut kernel, mut user) = (
+            std::mem::zeroed(),
+            std::mem::zeroed(),
+            std::mem::zeroed(),
+            std::mem::zeroed(),
+        );
+        let ok = GetProcessTimes(handle, &mut created, &mut exit, &mut kernel, &mut user) != 0;
+        let identity =
+            ok.then_some(((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64);
+        CloseHandle(handle);
+        alive && recorded_start.is_none_or(|expected| identity == Some(expected))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn process_start(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let (mut created, mut exit, mut kernel, mut user) = (
+            std::mem::zeroed(),
+            std::mem::zeroed(),
+            std::mem::zeroed(),
+            std::mem::zeroed(),
+        );
+        let ok = GetProcessTimes(handle, &mut created, &mut exit, &mut kernel, &mut user) != 0;
+        CloseHandle(handle);
+        ok.then_some(((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_identity(pid: u32) -> Option<(char, u64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let fields = stat.rsplit_once(')')?.1.split_whitespace();
+    let mut fields = fields;
+    let state = fields.next()?.chars().next()?;
+    let start = fields.nth(18)?.parse().ok()?;
+    Some((state, start))
+}
+
+#[cfg(target_os = "linux")]
+fn process_start(pid: u32) -> Option<u64> {
+    linux_process_identity(pid).map(|(_, start)| start)
+}
+
+#[cfg(target_os = "macos")]
+fn process_start(pid: u32) -> Option<u64> {
+    let pid = libc::c_int::try_from(pid).ok()?;
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+    // SAFETY: proc_pidinfo writes one proc_bsdinfo into this correctly sized buffer for the positive PID.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    };
+    if read != size || info.pbi_pid != pid as u32 || info.pbi_status == 5 {
+        return None;
+    }
+    (info.pbi_start_tvsec > 0).then_some(
+        info.pbi_start_tvsec
+            .saturating_mul(1_000_000)
+            .saturating_add(info.pbi_start_tvusec),
+    )
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn process_start(_pid: u32) -> Option<u64> {
+    None
+}
+
 #[cfg(unix)]
-fn kill_result_is_alive(rc: i32, errno: i32) -> bool {
-    rc == 0 || errno == libc::EPERM
+fn kill_result_is_alive(rc: i32, _errno: i32) -> bool {
+    rc == 0
 }
 
 #[cfg(test)]
@@ -288,6 +490,26 @@ mod tests {
             jobs.iter().any(|j| j["state"] == "running"),
             "the oldest job still shows while it runs"
         );
+    }
+
+    #[test]
+    fn list_skips_records_larger_than_the_read_bound() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("jobs");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join("oversized.json"),
+            vec![b' '; (MAX_RECORD_BYTES + 1) as usize],
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("valid.json"),
+            json!({"state":"done", "started":1, "updated":now_ms()}).to_string(),
+        )
+        .unwrap();
+        let listed = list(t.path()).unwrap();
+        assert_eq!(listed["total"], 1);
+        assert_eq!(listed["jobs"].as_array().unwrap().len(), 1);
     }
 
     #[test]
@@ -343,6 +565,58 @@ mod tests {
             jobs.iter().all(|j| j["state"] == "interrupted"),
             "jobs with pid 0, missing pid, or out-of-range pid must be marked interrupted: {listed}"
         );
+    }
+
+    #[test]
+    fn stale_process_identity_is_interrupted_but_legacy_pid_records_still_work() {
+        let pid = std::process::id();
+        assert!(
+            alive_identity(pid, None),
+            "legacy PID-only records remain compatible"
+        );
+        assert!(!alive_identity(
+            pid,
+            Some(process_start(pid).unwrap_or(1).wrapping_add(1))
+        ));
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("jobs");
+        std::fs::create_dir(&dir).unwrap();
+        let now = now_ms();
+        std::fs::write(dir.join("stale.json"), json!({"state":"running","pid":pid,"process_start":process_start(pid).unwrap_or(1).wrapping_add(1),"started":now,"updated":now}).to_string()).unwrap();
+        std::fs::write(
+            dir.join("legacy.json"),
+            json!({"state":"running","pid":pid,"started":now,"updated":now}).to_string(),
+        )
+        .unwrap();
+        let jobs = list(t.path()).unwrap()["jobs"].as_array().unwrap().clone();
+        assert!(jobs.iter().any(|j| j["state"] == "interrupted"));
+        assert!(jobs.iter().any(|j| j["state"] == "running"));
+    }
+
+    #[test]
+    fn same_label_jobs_get_distinct_bounded_filenames() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().to_path_buf();
+        let label = "same label / ".repeat(500);
+        let start = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let a_state = state.clone();
+        let a_label = label.clone();
+        let a_start = start.clone();
+        let a = std::thread::spawn(move || {
+            a_start.wait();
+            Job::start(&a_state, "test", &a_label, "items").unwrap()
+        });
+        let b_start = start.clone();
+        let b = std::thread::spawn(move || {
+            b_start.wait();
+            Job::start(&state, "test", &label, "items").unwrap()
+        });
+        start.wait();
+        let (a, b) = (a.join().unwrap(), b.join().unwrap());
+        assert_ne!(a.id(), b.id());
+        assert!(a.path.file_name().unwrap().len() <= 100);
+        assert!(b.path.file_name().unwrap().len() <= 100);
+        assert!(a.path.is_file() && b.path.is_file());
     }
 
     /// Opens `path` so that replacing it fails with access denied (no `FILE_SHARE_DELETE`), like a concurrent `jobs::list`.
@@ -408,14 +682,18 @@ mod tests {
             v
         };
         let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
-        let base = [
+        let mut base = vec![
             "done", "id", "kind", "label", "pid", "started", "state", "total", "unit", "updated",
         ];
+        if job.process_start.is_some() {
+            base.push("process_start");
+            base.sort_unstable();
+        }
 
         let v = read(&job);
         assert_eq!(keys(&v), base);
         assert_eq!(v["id"], job.id());
-        assert!(v["id"].as_str().unwrap().ends_with("-my-db-1"));
+        assert!(v["id"].as_str().unwrap().ends_with("-mydb1"));
         assert_eq!(
             (&v["kind"], &v["label"], &v["unit"], &v["state"]),
             (
@@ -440,7 +718,10 @@ mod tests {
         job.finish::<()>(&Err(anyhow::anyhow!("boom")));
         let raw = std::fs::read_to_string(path).unwrap();
         let v: Value = serde_json::from_str(&raw).unwrap();
-        let mut with_error = base.map(String::from).to_vec();
+        let mut with_error = base
+            .iter()
+            .map(|key| (*key).to_string())
+            .collect::<Vec<_>>();
         with_error.insert(1, "error".into());
         assert_eq!(keys(&v), with_error);
         assert_eq!(
@@ -481,13 +762,9 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn kill_result_is_alive_treats_zero_and_eperm_as_alive() {
+    fn kill_result_is_alive_rejects_failed_probes_including_eperm() {
         assert!(kill_result_is_alive(0, 0));
-        assert!(kill_result_is_alive(-1, libc::EPERM));
+        assert!(!kill_result_is_alive(-1, libc::EPERM));
         assert!(!kill_result_is_alive(-1, libc::ESRCH));
-        // SAFETY: `geteuid` is always safe to call and has no preconditions.
-        if unsafe { libc::geteuid() } != 0 {
-            assert!(alive(1));
-        }
     }
 }

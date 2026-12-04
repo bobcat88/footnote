@@ -588,6 +588,7 @@ pub(crate) fn write_unique_temp(
                     let _ = std::fs::remove_file(&temp);
                     return Err(e).with_context(|| format!("write {}", temp.display()));
                 }
+                drop(file);
                 return Ok(temp);
             }
             Err(e)
@@ -603,6 +604,35 @@ pub(crate) fn write_unique_temp(
         "could not create unique temporary file in {}",
         dir.display()
     )
+}
+
+/// Rename a state temp file into place, retrying Windows sharing violations for a bounded time.
+pub(crate) fn rename_retrying(
+    from: &Path,
+    to: &Path,
+    budget: std::time::Duration,
+) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let mut delay = std::time::Duration::from_millis(5);
+        let mut waited = std::time::Duration::ZERO;
+        loop {
+            match std::fs::rename(from, to) {
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && waited < budget => {
+                    let pause = delay.min(budget - waited);
+                    std::thread::sleep(pause);
+                    waited += pause;
+                    delay = (delay * 2).min(std::time::Duration::from_millis(100));
+                }
+                result => return result,
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = budget;
+        std::fs::rename(from, to)
+    }
 }
 
 /// Create `path` with `make_bytes()` unless it already exists, and never expose a partial
