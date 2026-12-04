@@ -29,6 +29,7 @@ Content that can be read in the code, the documents or the git history is not me
 
 If an agent saves a `user` memory whose text names the current project, Footnote stores it in that project and says so
 in the save result. Move memories later with `footnote memory-rescope`.
+Project names in this command are case insensitive. The `user` and `global` aliases also match older memories.
 
 ## When the agent saves
 
