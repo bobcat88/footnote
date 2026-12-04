@@ -1,0 +1,302 @@
+use super::{
+    Path, PathBuf, Result, Value, effort, entries, is_paused, json, now, now_with_queue, status,
+    status_with_conn,
+};
+use footnote_library::crawl;
+
+pub(crate) type ProjectLibs = Vec<(String, Vec<(String, String)>)>;
+
+/// Each registered project's name and manifest libraries, read in parallel.
+#[cfg(all(feature = "memory", feature = "code"))]
+pub(crate) fn project_libs(state: &Path) -> Option<ProjectLibs> {
+    let list = crate::projects::list(state, true).ok()?;
+    let roots: Vec<(String, PathBuf)> = list["projects"]
+        .as_array()?
+        .iter()
+        .filter_map(|p| {
+            Some((
+                p["name"].as_str()?.to_string(),
+                PathBuf::from(p["path"].as_str()?),
+            ))
+        })
+        .collect();
+    Some(std::thread::scope(|s| {
+        let runs: Vec<_> = roots
+            .iter()
+            .map(|(name, root)| s.spawn(move || (name.clone(), crate::stack::manifest_libs(root))))
+            .collect();
+        runs.into_iter().filter_map(|h| h.join().ok()).collect()
+    }))
+}
+
+#[cfg(not(all(feature = "memory", feature = "code")))]
+pub(crate) fn project_libs(_: &Path) -> Option<ProjectLibs> {
+    None
+}
+
+pub(crate) const GENERIC_DOC_TOKENS: &[&str] = &[
+    "book",
+    "perf",
+    "style",
+    "google",
+    "guide",
+    "std",
+    "docs",
+    "reference",
+    "tutorial",
+];
+
+pub(crate) fn site_tokens(s: &str) -> Vec<String> {
+    s.to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty() && *t != "docsrs")
+        .map(|t| {
+            if t.len() > 4 {
+                t.strip_suffix("js").unwrap_or(t)
+            } else {
+                t
+            }
+            .to_string()
+        }) // nextjs ~ next
+        .collect()
+}
+
+type TokenizedProject<'a> = (&'a str, Vec<(&'a str, Vec<String>)>);
+
+pub(crate) fn tokenize_libraries(libs: &[(String, String)]) -> Vec<(&str, Vec<String>)> {
+    libs.iter()
+        .map(|(ecosystem, name)| (ecosystem.as_str(), site_tokens(name)))
+        .collect()
+}
+
+pub(crate) fn lang_ecosystem(t: &str) -> Option<&'static str> {
+    match t {
+        "rust" => Some("cargo"),
+        "python" => Some("pypi"),
+        "go" | "golang" => Some("go"),
+        "node" | "javascript" | "typescript" => Some("npm"),
+        _ => None,
+    }
+}
+
+pub(crate) fn within(a: &[String], b: &[String]) -> bool {
+    !a.is_empty() && a.iter().all(|t| b.contains(t))
+}
+
+pub(crate) struct SiteMatcher {
+    site_t: Vec<String>,
+    keyword: Option<&'static str>,
+    generic_lang_doc: bool,
+}
+
+impl SiteMatcher {
+    #[must_use]
+    fn new(site: &str) -> Self {
+        let site_t = site_tokens(site);
+        let keyword = if site.starts_with("docsrs-") {
+            Some("cargo")
+        } else {
+            site_t.iter().find_map(|t| lang_ecosystem(t))
+        };
+        let generic_lang_doc = keyword.is_some()
+            && site_t
+                .iter()
+                .all(|t| lang_ecosystem(t).is_some() || GENERIC_DOC_TOKENS.contains(&t.as_str()));
+        Self {
+            site_t,
+            keyword,
+            generic_lang_doc,
+        }
+    }
+
+    #[must_use]
+    fn direct_eco<'a>(&self, libs: &'a [(&str, Vec<String>)]) -> Option<&'a str> {
+        libs.iter()
+            .find(|(e, lib_t)| {
+                self.keyword.is_none_or(|k| k == *e)
+                    && (within(lib_t, &self.site_t) || within(&self.site_t, lib_t))
+            })
+            .map(|(e, _)| *e)
+    }
+
+    #[must_use]
+    fn matches_generic(&self, libs: &[(&str, Vec<String>)]) -> bool {
+        self.generic_lang_doc
+            && self
+                .keyword
+                .is_some_and(|k| libs.iter().any(|(e, _)| *e == k))
+    }
+}
+
+/// A docs site's ecosystem (`cargo`, `npm`, `pypi`, `go`) and the projects whose manifests name it. Language docs
+/// (`rust-book`, `python`) count as used by every project in that language. shortcut: matched on name tokens, not on
+/// the site's URL; upgrade when #305 stores the URL per library.
+pub(crate) fn usage(
+    site: &str,
+    projects: &[TokenizedProject<'_>],
+) -> (Option<String>, Vec<String>) {
+    let matcher = SiteMatcher::new(site);
+    let (mut eco, mut users) = (matcher.keyword.map(str::to_string), Vec::new());
+    for (name, libs) in projects {
+        if let Some(e) = matcher.direct_eco(libs) {
+            eco.get_or_insert_with(|| e.to_string());
+            users.push((*name).to_string());
+        }
+    }
+    if users.is_empty() && matcher.generic_lang_doc {
+        users = projects
+            .iter()
+            .filter(|(_, libs)| matcher.matches_generic(libs))
+            .map(|(n, _)| (*n).to_string())
+            .collect();
+    }
+    (eco, users)
+}
+
+// shortcut: probes at most 32 matching doc sites at SessionStart/PreToolUse to stay under 15 ms; raise if a project caches >32 matching sites
+#[cfg(feature = "memory")]
+pub(crate) const MAX_DOCS_READY_PROBES: usize = 32;
+
+#[cfg(feature = "memory")]
+#[must_use]
+pub(crate) fn ready_sites_from(
+    state: &Path,
+    entries: &[(String, String, PathBuf)],
+    libs: &[(String, String)],
+    include_generic: bool,
+) -> Vec<String> {
+    if entries.is_empty() || libs.is_empty() {
+        return Vec::new();
+    }
+    let lib_tokens = tokenize_libraries(libs);
+    let mut matched: std::collections::BTreeMap<&str, Vec<&Path>> =
+        std::collections::BTreeMap::new();
+    let mut last_checked: Option<(&str, bool)> = None;
+    for (site, _version, db) in entries {
+        let is_match = match last_checked {
+            Some((prev, m)) if prev == site.as_str() => m,
+            _ => {
+                let matcher = SiteMatcher::new(site);
+                let m = matcher.direct_eco(&lib_tokens).is_some()
+                    || (include_generic && matcher.matches_generic(&lib_tokens));
+                last_checked = Some((site.as_str(), m));
+                m
+            }
+        };
+        if is_match {
+            matched.entry(site.as_str()).or_default().push(db.as_path());
+        }
+    }
+    if matched.is_empty() {
+        return Vec::new();
+    }
+    let current = now_with_queue(state, false);
+    let mut ready = Vec::new();
+    for (site, dbs) in matched.into_iter().take(MAX_DOCS_READY_PROBES) {
+        if dbs
+            .into_iter()
+            .rev()
+            .any(|db| status(db, &current).0 == "ready")
+        {
+            ready.push(site.to_string());
+        }
+    }
+    ready
+}
+
+/// Sorted, deduplicated cached doc site names that match `libs` (direct or language-generic) and
+/// have at least one ready corpus database on disk.
+#[cfg(all(feature = "memory", feature = "code"))]
+#[must_use]
+pub(crate) fn ready_matching_sites_from(
+    state: &Path,
+    entries: &[(String, String, PathBuf)],
+    libs: &[(String, String)],
+) -> Vec<String> {
+    ready_sites_from(state, entries, libs, true)
+}
+
+/// Sorted, deduplicated cached doc site names directly matching one of the imported libraries in
+/// `libs` (excluding generic language books) that have at least one ready corpus database on disk.
+#[cfg(feature = "memory")]
+#[must_use]
+pub(crate) fn ready_direct_sites_from(
+    state: &Path,
+    entries: &[(String, String, PathBuf)],
+    libs: &[(String, String)],
+) -> Vec<String> {
+    ready_sites_from(state, entries, libs, false)
+}
+
+pub fn list(state: &Path) -> Result<Value> {
+    let now = now(state);
+    let projects = project_libs(state);
+    let tokenized_projects: Option<Vec<TokenizedProject<'_>>> = projects.as_ref().map(|ps| {
+        ps.iter()
+            .map(|(name, libs)| (name.as_str(), tokenize_libraries(libs)))
+            .collect()
+    });
+    let mut usage_cache: std::collections::HashMap<String, (Option<String>, Vec<String>)> =
+        std::collections::HashMap::new();
+    let rows: Vec<Value> = entries(state)
+        .into_iter()
+        .map(|(site, version, db)| {
+            let conn = crate::app::open(&db, false).ok();
+            let pages: Option<i64> = conn.as_ref().and_then(|c| {
+                c.query_row("SELECT count(*) FROM sources WHERE status='indexed'", [], |r| r.get(0))
+                    .ok()
+            });
+            // The keyword index, read without building it (#425): `null` when the database cannot be read.
+            let index = conn
+                .as_ref()
+                .and_then(|c| crate::lexical::index_state(c).ok().flatten())
+                .map(crate::lexical::IndexState::as_str);
+            let progress = status_with_conn(&db, &now, conn.as_ref(), false).0;
+            drop(conn);
+            let meta = std::fs::metadata(&db).ok();
+            let date = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs());
+            let state_text = match progress {
+                ("queued", _) => "queued".to_string(),
+                (s, Some((d, t))) => format!("{s} {d}/{t}"),
+                (s, None) => s.to_string(),
+            };
+            let mut v = json!({"site": site, "version": version, "state": state_text, "pages": pages, "bytes": meta.map(|m| m.len()), "modified_unix": date, "db": db, "index": index});
+            let quarantined_list: Vec<crawl::QuarantinedPage> =
+                std::fs::read(db.with_extension("pages").join("quarantined.json"))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+                    .unwrap_or_default();
+            v["quarantined"] = json!(quarantined_list.len());
+            if !quarantined_list.is_empty() {
+                v["quarantined_pages"] = json!(quarantined_list);
+            }
+            if let Some((d, t)) = progress.1 {
+                if progress.0 == "queued" {
+                    v["queue_position"] = json!(d);
+                    v["queue_total"] = json!(t);
+                } else {
+                    v["done"] = json!(d);
+                    v["total"] = json!(t);
+                }
+            }
+            // Absent, not empty, when the build cannot read projects: the launcher then shows no usage at all.
+            if let Some(tp) = &tokenized_projects {
+                let (eco, users) = usage_cache
+                    .entry(site.clone())
+                    .or_insert_with(|| usage(&site, tp));
+                v["ecosystem"] = json!(eco);
+                v["used_by"] = json!(users);
+            }
+            v
+        })
+        .collect();
+    Ok(json!({
+        "docs": rows,
+        "paused": is_paused(state),
+        "effort": effort(state).as_str(),
+    }))
+}

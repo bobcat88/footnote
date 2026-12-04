@@ -1,0 +1,170 @@
+use super::{
+    Context, Ordering, Path, PathBuf, Result, Value, bail, ensure, find, json, with_queue,
+};
+
+/// A path component made of `[a-z0-9._-]` only and never starting with a dot, so it cannot climb out of the docs folder.
+pub(crate) fn safe(what: &str, raw: &str) -> Result<String> {
+    let s: String = raw
+        .trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let s = s.trim_start_matches('.').to_string();
+    ensure!(!s.is_empty(), "{what} {raw:?} has no usable characters");
+    Ok(s)
+}
+
+/// Path of the licence record kept beside a cached database.
+pub(crate) fn licence_sidecar(db: &Path) -> PathBuf {
+    db.with_extension("licence.json")
+}
+
+/// Numeric parts sort before text parts, each by value.
+pub(crate) fn parts(v: &str) -> Vec<(bool, u64, String)> {
+    v.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|p| !p.is_empty())
+        .map(|p| match p.parse::<u64>() {
+            Ok(n) => (false, n, String::new()),
+            Err(_) => (true, 0, p.to_string()),
+        })
+        .collect()
+}
+
+pub(crate) fn compare(a: &str, b: &str) -> Ordering {
+    parts(a).cmp(&parts(b))
+}
+
+pub(crate) fn root(state: &Path) -> PathBuf {
+    state.join("docs")
+}
+
+/// Every `(site, version, db)` in the cache, oldest version first within a site.
+pub(crate) fn entries(state: &Path) -> Vec<(String, String, PathBuf)> {
+    let mut out: Vec<(String, String, PathBuf)> = Vec::new();
+    for site in std::fs::read_dir(root(state))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        for f in std::fs::read_dir(site.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let p = f.path();
+            if let Some(v) = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".db"))
+            {
+                out.push((site.file_name().to_string_lossy().into(), v.to_string(), p));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| compare(&a.1, &b.1)));
+    out
+}
+
+/// The cache entry for a library (site) and an optional version, else its newest.
+pub fn find_entry(
+    state: &Path,
+    library: &str,
+    version: Option<&str>,
+) -> Result<(String, String, PathBuf)> {
+    let site = safe("library", library)?;
+    let version = version.map(|v| safe("version", v)).transpose()?;
+    entries(state)
+        .into_iter()
+        .rfind(|e| e.0 == site && version.as_ref().is_none_or(|v| &e.1 == v))
+        .with_context(|| format!("{library} is not in the docs cache (see `footnote docs list`)"))
+}
+
+/// Cache path for a site and version that the caller has already validated.
+pub(crate) fn cache_db_path(state: &Path, site: &str, version: &str) -> PathBuf {
+    root(state).join(site).join(format!("{version}.db"))
+}
+
+pub(crate) fn remove_sqlite_files(db: &Path) {
+    for ext in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{ext}", db.display()));
+    }
+}
+
+pub(crate) fn rollback_part_and_pages(
+    part: &Path,
+    pages: &Path,
+    pages_old: &Path,
+    clean_pages: bool,
+    had_pages: bool,
+) {
+    remove_sqlite_files(part);
+    let _ = crate::lexical::remove_orphan(part);
+    if clean_pages {
+        let _ = std::fs::remove_dir_all(pages);
+        if had_pages {
+            let _ = std::fs::rename(pages_old, pages);
+        }
+    }
+}
+
+pub(crate) fn remove_db_files(db: &Path) {
+    remove_sqlite_files(db);
+    let _ = crate::lexical::remove_orphan(db);
+    let _ = std::fs::remove_file(licence_sidecar(db));
+    let _ = std::fs::remove_dir_all(db.with_extension("pages"));
+}
+
+/// Delete every version older than the newest of its site, and drop it from the corpora list.
+pub fn prune(state: &Path) -> Result<Value> {
+    let all = entries(state);
+    let mut removed = Vec::new();
+    let mut dropped = Vec::new();
+    for (i, (site, version, db)) in all.iter().enumerate() {
+        if all.get(i + 1).is_some_and(|n| &n.0 == site) {
+            remove_db_files(db);
+            dropped.push(db.clone());
+            removed.push(json!({"site": site, "version": version}));
+        }
+    }
+    if !dropped.is_empty() {
+        let _ = with_queue(state, |q| q.retain(|e| !dropped.contains(&e.1)));
+    }
+    // Under the corpora lock, and only when a version left: a broken list is reported, never replaced by `[]`.
+    find::unregister(state, &dropped)?;
+    Ok(json!({"removed": removed}))
+}
+
+/// Delete one cached doc site (all versions, or only `--version`) and unregister it from `corpora`.
+pub fn remove(state: &Path, site: &str, version: Option<&str>) -> Result<Value> {
+    let site_safe = safe("site", site)?;
+    let ver_safe = version.map(|v| safe("version", v)).transpose()?;
+    let all = entries(state);
+    let mut removed = Vec::new();
+    let mut dropped = Vec::new();
+    for (s, v, db) in all {
+        if s == site_safe && ver_safe.as_ref().is_none_or(|want| v == *want) {
+            dropped.push(db);
+            removed.push(json!({"site": s, "version": v}));
+        }
+    }
+    if dropped.is_empty() {
+        match ver_safe {
+            Some(v) => bail!("{site_safe}@{v} is not in the docs cache (see `footnote docs list`)"),
+            None => bail!("{site_safe} is not in the docs cache (see `footnote docs list`)"),
+        }
+    }
+    let _ = with_queue(state, |q| q.retain(|e| !dropped.contains(&e.1)));
+    for db in &dropped {
+        remove_db_files(db);
+    }
+    let _ = std::fs::remove_dir(root(state).join(&site_safe));
+    find::unregister(state, &dropped)?;
+    Ok(json!({"removed": removed, "count": removed.len()}))
+}

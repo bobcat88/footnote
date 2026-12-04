@@ -1,0 +1,701 @@
+use super::{Add, Context, Job, Path, PathBuf, Result, Value, bail, entries, jobs, json, root};
+
+/// Whether background document embedding is paused (`library.embed_paused`, #632).
+pub fn is_paused(state: &Path) -> bool {
+    footnote_core::config::product_settings(state, "library")
+        .ok()
+        .and_then(|v| v["embed_paused"].as_bool())
+        .unwrap_or(false)
+}
+
+/// Configured CPU effort for background document embedding (`library.embed_effort`, default `medium`, #632).
+pub(crate) fn effort(state: &Path) -> crate::cores::Effort {
+    let raw = footnote_core::config::product_settings(state, "library")
+        .ok()
+        .and_then(|v| v["embed_effort"].as_str().map(String::from))
+        .unwrap_or_else(|| "medium".to_string());
+    crate::cores::Effort::parse(&raw)
+}
+
+/// `footnote docs pause`: stop background document embedding after the batch in flight (#632).
+pub fn pause(state: &Path) -> Result<Value> {
+    footnote_core::config::set(state, "library.embed_paused", "true")?;
+    Ok(json!({"paused": true}))
+}
+
+/// `footnote docs resume`: clear `library.embed_paused` and wake the background worker for queued or unfinished libraries (#632).
+pub fn resume(state: &Path, models: &[PathBuf]) -> Result<Value> {
+    footnote_core::config::set(state, "library.embed_paused", "false")?;
+    let embedding = wake_with(state, models)?;
+    Ok(json!({"paused": false, "embedding": embedding}))
+}
+
+/// Wake a background embedding worker for any queued or keyword-only cached doc sites when not paused.
+pub fn wake(state: &Path) -> Result<Value> {
+    wake_with(state, &[])
+}
+
+pub(crate) fn wake_with(state: &Path, models: &[PathBuf]) -> Result<Value> {
+    if is_paused(state) {
+        return Ok(json!("paused"));
+    }
+    let cur = now_with_queue(state, false);
+    let mut seen = std::collections::HashSet::new();
+    let mut candidates: Vec<(usize, PathBuf)> = Vec::new();
+    for (rank, db) in read_queue(state) {
+        if seen.insert(db.clone()) {
+            candidates.push((rank, db));
+        }
+    }
+    for (_, _, db) in entries(state) {
+        if seen.insert(db.clone()) {
+            candidates.push((0, db));
+        }
+    }
+    let todo: Vec<(std::cmp::Reverse<usize>, i64, PathBuf)> = candidates
+        .into_iter()
+        .filter_map(|(rank, db)| {
+            let (st, chunks) = status_with_total(&db, &cur, true);
+            (st.0 == "keyword-only").then_some((std::cmp::Reverse(rank), chunks, db))
+        })
+        .collect();
+    if todo.is_empty() {
+        return Ok(json!("nothing to embed"));
+    }
+    embed_todo(
+        state,
+        todo,
+        &Add {
+            url: None,
+            from: None,
+            site: None,
+            version: None,
+            max_pages: 0,
+            models,
+            no_embed: false,
+            force: false,
+        },
+    )
+}
+
+/// A library's state with its `(done, total)` or `(position, total)` detail.
+pub(crate) type Status = (&'static str, Option<(u64, u64)>);
+
+/// The jobs and the embedding queue, read once per command.
+pub(crate) struct Now {
+    jobs: Vec<Value>,
+    pub(crate) queue: Vec<PathBuf>,
+}
+
+pub(crate) fn now_with_queue(state: &Path, order_queue: bool) -> Now {
+    let jobs = jobs::list(state)
+        .ok()
+        .and_then(|v| v["jobs"].as_array().cloned())
+        .unwrap_or_default();
+    let running_dbs: Vec<PathBuf> = jobs
+        .iter()
+        .filter(|j| j["kind"] == "docs.embed" && j["state"] == "running")
+        .filter_map(|j| j["label"].as_str().map(PathBuf::from))
+        .collect();
+    let queue = if running_dbs.is_empty() {
+        Vec::new()
+    } else if order_queue {
+        ordered_queue(state)
+            .into_iter()
+            .filter(|db| !running_dbs.iter().any(|r| r == db))
+            .collect()
+    } else {
+        read_queue(state)
+            .into_iter()
+            .map(|(_, db)| db)
+            .filter(|db| !running_dbs.iter().any(|r| r == db))
+            .collect()
+    };
+    Now { jobs, queue }
+}
+
+pub(crate) fn now(state: &Path) -> Now {
+    now_with_queue(state, true)
+}
+
+/// "embedding" with `(done, total)` while a live `docs.embed` job holds the database, "queued" with `(position, total)`
+/// while it waits for the live worker, "ready" once every chunk has a vector, otherwise "keyword-only" (a corpus whose worker
+/// died is keyword-only again, with the n/m already committed; its job shows as interrupted).
+pub(crate) fn status(db: &Path, now: &Now) -> Status {
+    status_with_total(db, now, false).0
+}
+
+/// `status`, and with `want_total` the number of chunks in the database (as `chunk_count`, 0 when the database was not opened),
+/// read in the same open.
+pub(crate) fn status_with_total(db: &Path, now: &Now, want_total: bool) -> (Status, i64) {
+    status_with_conn(db, now, None, want_total)
+}
+
+pub(crate) fn status_with_conn(
+    db: &Path,
+    now: &Now,
+    conn: Option<&rusqlite::Connection>,
+    want_total: bool,
+) -> (Status, i64) {
+    let label = db.to_string_lossy();
+    let running = |j: &&Value| j["kind"] == "docs.embed" && j["state"] == "running";
+    if let Some(j) = now
+        .jobs
+        .iter()
+        .filter(running)
+        .find(|j| j["label"] == label.as_ref())
+    {
+        let n = |k: &str| j[k].as_u64().unwrap_or(0);
+        return (("embedding", Some((n("done"), n("total")))), 0);
+    }
+    // shortcut: "a docs.embed job is running" stands for "the worker is alive"; between two libraries this reads
+    // keyword-only for an instant. Upgrade if the Library list ever flickers.
+    if let Some(pos) = now.queue.iter().position(|q| q == db)
+        && now.jobs.iter().any(|j| running(&j))
+    {
+        return (
+            ("queued", Some((pos as u64 + 1, now.queue.len() as u64))),
+            0,
+        );
+    }
+    let opened;
+    let c = match conn {
+        Some(c) => c,
+        None => {
+            let Ok(c) = crate::app::open(db, false) else {
+                return (("keyword-only", None), 0);
+            };
+            opened = c;
+            &opened
+        }
+    };
+    let (chunks, embedded, total): (i64, i64, i64) = c
+        .query_row(
+            "SELECT
+                (SELECT count(*) FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed'),
+                (SELECT coalesce(max(n),0) FROM (SELECT count(*) n FROM embeddings WHERE kind='chunk' GROUP BY model)),
+                CASE WHEN ?1 THEN (SELECT count(*) FROM chunks) ELSE 0 END",
+            [want_total],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap_or_else(|_| {
+            // Older corpora may lack embeddings. Keep counts available from the remaining tables.
+            let count = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
+            let chunks = count(
+                "SELECT count(*) FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed'",
+            );
+            let embedded = count(
+                "SELECT coalesce(max(n),0) FROM (SELECT count(*) n FROM embeddings WHERE kind='chunk' GROUP BY model)",
+            );
+            let total = if want_total { count("SELECT count(*) FROM chunks") } else { 0 };
+            (chunks, embedded, total)
+        });
+    let state = if embedded >= chunks {
+        ("ready", None)
+    } else if embedded > 0 {
+        // A killed worker's batches are committed: show the real n/m, the next run resumes there.
+        ("keyword-only", Some((embedded as u64, chunks as u64)))
+    } else {
+        ("keyword-only", None)
+    };
+    (state, total)
+}
+
+/// Whether the cached corpus at `db` has every vector.
+#[cfg(feature = "code")]
+pub(crate) fn is_ready(state: &Path, db: &Path) -> bool {
+    status(db, &now(state)).0 == "ready"
+}
+
+pub(crate) fn chunk_count(db: &Path) -> i64 {
+    crate::app::open(db, false)
+        .ok()
+        .and_then(|c| {
+            c.query_row("SELECT count(*) FROM chunks", [], |r| r.get(0))
+                .ok()
+        })
+        .unwrap_or(0)
+}
+
+/// Start one detached worker for the keyword-only corpora among `dbs`, smallest first so a big one never holds up the rest.
+pub(crate) fn embed_missing(state: &Path, dbs: &[PathBuf], a: &Add) -> Result<Value> {
+    let ranked: Vec<(usize, PathBuf)> = dbs.iter().map(|d| (0, d.clone())).collect();
+    embed_ranked(state, &ranked, a)
+}
+
+/// Like `embed_missing`, most-imported library first, smallest first among equals.
+pub(crate) fn embed_ranked(state: &Path, dbs: &[(usize, PathBuf)], a: &Add) -> Result<Value> {
+    if a.no_embed {
+        return Ok(json!("skipped (--no-embed)"));
+    }
+    let cur = now_with_queue(state, false);
+    let todo: Vec<(std::cmp::Reverse<usize>, i64, PathBuf)> = dbs
+        .iter()
+        .filter_map(|(n, d)| {
+            let (st, chunks) = status_with_total(d, &cur, true);
+            (st.0 == "keyword-only").then_some((std::cmp::Reverse(*n), chunks, d.clone()))
+        })
+        .collect();
+    embed_todo(state, todo, a)
+}
+
+pub(crate) fn embed_todo(
+    state: &Path,
+    mut todo: Vec<(std::cmp::Reverse<usize>, i64, PathBuf)>,
+    a: &Add,
+) -> Result<Value> {
+    if a.no_embed {
+        return Ok(json!("skipped (--no-embed)"));
+    }
+    if todo.is_empty() {
+        return Ok(json!("nothing to embed"));
+    }
+    let models: Vec<PathBuf> = if a.models.is_empty() {
+        crate::models::in_use(state)?
+            .into_iter()
+            .map(PathBuf::from)
+            .collect()
+    } else {
+        a.models.to_vec()
+    };
+    if models.is_empty() {
+        return Ok(json!(
+            "no embedding models selected: keyword search only (`footnote models install`, `footnote models use`)"
+        ));
+    }
+    todo.sort();
+    // The live worker, if any, picks these up; otherwise the one started here drains the whole queue.
+    enqueue(state, todo.iter().map(|(n, _, d)| (n.0, d.clone())))?;
+    if is_paused(state) {
+        return Ok(
+            json!({"queued": todo.len(), "paused": true, "note": "embedding is paused (`footnote docs resume` continues where it stopped)"}),
+        );
+    }
+    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    cmd.args(["docs", "embed"]);
+    for m in &models {
+        cmd.arg("--model").arg(m);
+    }
+    #[cfg(feature = "memory")]
+    crate::hook::spawn_background(&mut cmd)?;
+    #[cfg(not(feature = "memory"))]
+    {
+        use std::process::Stdio;
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+    }
+    Ok(
+        json!({"started": todo.len(), "note": "search answers by keywords now and upgrades to hybrid as each library finishes; progress in `footnote jobs`"}),
+    )
+}
+
+/// The machine-wide embedding queue (#628): one `<import rank>TAB<db>` line per library waiting for vectors.
+pub(crate) fn with_queue<T>(
+    state: &Path,
+    f: impl FnOnce(&mut Vec<(usize, PathBuf)>) -> T,
+) -> Result<T> {
+    use std::io::{Read, Seek, Write};
+    std::fs::create_dir_all(root(state))?;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root(state).join("embed-queue"))?;
+    file.lock()?; // released when `file` drops
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    let mut q: Vec<(usize, PathBuf)> = text
+        .lines()
+        .filter_map(|l| {
+            let (rank, db) = l.split_once('\t')?;
+            Some((rank.parse().ok()?, PathBuf::from(db)))
+        })
+        .collect();
+    let before = q.clone();
+    let out = f(&mut q);
+    if q != before {
+        let body: String = q
+            .iter()
+            .map(|(r, d)| format!("{r}\t{}\n", d.display()))
+            .collect();
+        file.set_len(0)?;
+        file.rewind()?;
+        file.write_all(body.as_bytes())?;
+    }
+    Ok(out)
+}
+
+pub(crate) fn enqueue(state: &Path, dbs: impl IntoIterator<Item = (usize, PathBuf)>) -> Result<()> {
+    with_queue(state, |q| {
+        for (rank, db) in dbs {
+            if !q.iter().any(|e| e.1 == db) {
+                q.push((rank, db));
+            }
+        }
+    })
+}
+
+pub(crate) fn read_queue(state: &Path) -> Vec<(usize, PathBuf)> {
+    with_queue(state, |q| q.clone()).unwrap_or_default()
+}
+
+/// The next library to embed: most-imported first, then the fewest chunks.
+pub(crate) fn pick(q: &[(usize, PathBuf)], mut size: impl FnMut(&Path) -> i64) -> Option<PathBuf> {
+    q.iter()
+        .min_by_key(|(rank, db)| (std::cmp::Reverse(*rank), size(db)))
+        .map(|e| e.1.clone())
+}
+
+/// Open `db` once to read both total chunks (for queue sort) and remaining unembedded chunks (for ETA).
+pub(crate) fn queue_counts(db: &Path) -> (i64, u64) {
+    let Ok(c) = crate::app::open(db, false) else {
+        return (0, 0);
+    };
+    c.query_row(
+        "SELECT \
+            (SELECT count(*) FROM chunks), \
+            (SELECT count(*) FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed'), \
+            (SELECT coalesce(max(n),0) FROM (SELECT count(*) n FROM embeddings WHERE kind='chunk' GROUP BY model))",
+        [],
+        |r| {
+            let total: i64 = r.get(0)?;
+            let indexed: i64 = r.get(1)?;
+            let embedded: i64 = r.get(2)?;
+            Ok((total, (indexed - embedded).max(0) as u64))
+        },
+    )
+    .unwrap_or((0, 0))
+}
+
+pub(crate) fn ordered_queue_with(state: &Path, size: impl Fn(&Path) -> i64) -> Vec<PathBuf> {
+    let q = read_queue(state);
+    let mut items: Vec<(usize, i64, PathBuf)> = q
+        .into_iter()
+        .map(|(rank, db)| (rank, size(&db), db))
+        .collect();
+    items.sort_by_key(|(rank, chunks, _)| (std::cmp::Reverse(*rank), *chunks));
+    items.into_iter().map(|(_, _, db)| db).collect()
+}
+
+/// The embedding queue in the exact order `pick` will drain it, releasing the queue lock before SQLite opens.
+pub(crate) fn ordered_queue(state: &Path) -> Vec<PathBuf> {
+    ordered_queue_with(state, chunk_count)
+}
+
+pub(crate) fn format_eta(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+pub(crate) fn site_version(state: &Path, db: &Path) -> (String, String) {
+    if let Ok(rel) = db.strip_prefix(root(state)) {
+        let mut comps = rel.components();
+        let site = comps
+            .next()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let version = comps
+            .next()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let version = version.strip_suffix(".db").unwrap_or(&version).to_string();
+        if !site.is_empty() && !version.is_empty() {
+            return (site, version);
+        }
+    }
+    let name = db
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    (name, String::new())
+}
+
+pub(crate) fn measured_rate(jobs: &[Value]) -> Option<f64> {
+    let rate_of = |j: &Value| -> Option<f64> {
+        let done = j["done"].as_u64()?;
+        let started = j["started"].as_u64()?;
+        let updated = j["updated"].as_u64()?;
+        if done == 0 || updated <= started {
+            return None;
+        }
+        let secs = (updated - started) as f64 / 1000.0;
+        (secs > 0.0).then_some(done as f64 / secs)
+    };
+    jobs.iter()
+        .filter(|j| j["kind"] == "docs.embed" && j["state"] == "running")
+        .find_map(rate_of)
+        .or_else(|| {
+            jobs.iter()
+                .filter(|j| {
+                    j["kind"] == "docs.embed"
+                        && matches!(j["state"].as_str(), Some("done" | "cancelled"))
+                })
+                .find_map(rate_of)
+        })
+}
+
+/// Add measured `chunks_per_sec`, ETA, and `embed_queue` positions/ETAs to `footnote jobs` output.
+pub fn attach_embed_queue(state: &Path, jobs_out: &mut Value) {
+    attach_embed_queue_with(state, jobs_out, queue_counts);
+}
+
+pub(crate) fn attach_embed_queue_with(
+    state: &Path,
+    jobs_out: &mut Value,
+    counts: impl Fn(&Path) -> (i64, u64),
+) {
+    let rate = jobs_out["jobs"].as_array().and_then(|j| measured_rate(j));
+    let mut running_dbs = Vec::new();
+    let mut running_remaining = 0u64;
+    if let Some(jobs) = jobs_out["jobs"].as_array_mut() {
+        for j in jobs.iter_mut() {
+            if j["kind"] == "docs.embed" && j["state"] == "running" {
+                if let Some(label) = j["label"].as_str() {
+                    running_dbs.push(PathBuf::from(label));
+                }
+                let done = j["done"].as_u64().unwrap_or(0);
+                let total = j["total"].as_u64().unwrap_or(0);
+                let rem = total.saturating_sub(done);
+                running_remaining += rem;
+                if let Some(r) = rate
+                    && r > 0.0
+                    && total > 0
+                {
+                    let eta_s = (rem as f64 / r).ceil() as u64;
+                    j["chunks_per_sec"] = json!((r * 10.0).round() / 10.0);
+                    j["eta_seconds"] = json!(eta_s);
+                    j["eta"] = json!(format_eta(eta_s));
+                }
+            }
+        }
+    }
+    let mut waiting: Vec<(usize, i64, u64, PathBuf)> = read_queue(state)
+        .into_iter()
+        .filter(|(_, db)| !running_dbs.iter().any(|r| r == db))
+        .map(|(rank, db)| {
+            let (total, unembedded) = counts(&db);
+            (rank, total, unembedded, db)
+        })
+        .collect();
+    waiting.sort_by_key(|(rank, total, _, _)| (std::cmp::Reverse(*rank), *total));
+    let queue_total = waiting.len();
+    let mut cum_chunks = running_remaining;
+    let queue_rows: Vec<Value> = waiting
+        .into_iter()
+        .enumerate()
+        .map(|(i, (_, _, chunks, db))| {
+            let pos = i + 1;
+            cum_chunks += chunks;
+            let (site, version) = site_version(state, &db);
+            let mut row = json!({
+                "id": if version.is_empty() { site.clone() } else { format!("{site}/{version}") },
+                "site": site,
+                "version": version,
+                "db": db,
+                "status": format!("queued {pos}/{queue_total}"),
+                "queue_position": pos,
+                "queue_total": queue_total,
+                "chunks": chunks,
+            });
+            if let Some(r) = rate
+                && r > 0.0
+            {
+                let eta_s = (cum_chunks as f64 / r).ceil() as u64;
+                row["eta_seconds"] = json!(eta_s);
+                row["eta"] = json!(format_eta(eta_s));
+            }
+            row
+        })
+        .collect();
+    if let Some(r) = rate
+        && r > 0.0
+    {
+        jobs_out["chunks_per_sec"] = json!((r * 10.0).round() / 10.0);
+    }
+    jobs_out["embed_queue"] = json!(queue_rows);
+}
+
+pub(crate) fn matches_target(state: &Path, db: &Path, target: &str) -> bool {
+    if db.to_string_lossy() == target {
+        return true;
+    }
+    let (site, version) = site_version(state, db);
+    target == site || (!version.is_empty() && target == format!("{site}/{version}"))
+}
+
+/// Cancel a running `docs.embed` job or drop a queued library from `embed-queue`, keeping its keyword index intact.
+pub fn cancel_job(state: &Path, id: &str) -> Result<Value> {
+    let jobs = jobs::list(state)
+        .ok()
+        .and_then(|v| v["jobs"].as_array().cloned())
+        .unwrap_or_default();
+    if let Some(j) = jobs.iter().find(|j| {
+        j["kind"] == "docs.embed"
+            && j["state"] == "running"
+            && (j["id"].as_str() == Some(id)
+                || j["label"]
+                    .as_str()
+                    .is_some_and(|l| matches_target(state, Path::new(l), id)))
+    }) {
+        let job_id = j["id"].as_str().unwrap_or_default();
+        let db = PathBuf::from(j["label"].as_str().unwrap_or_default());
+        crate::state::ensure_private_dir(&state.join("jobs"))?;
+        let cancel = jobs::cancel_path(state, job_id).context("invalid job id")?;
+        std::fs::write(cancel, b"1")?;
+        with_queue(state, |q| q.retain(|e| e.1 != db))?;
+        return Ok(json!({"cancelled": true, "id": job_id, "db": db, "was": "running"}));
+    }
+    let removed = with_queue(state, |q| {
+        let before = q.len();
+        let mut dropped = Vec::new();
+        q.retain(|e| {
+            if matches_target(state, &e.1, id) {
+                dropped.push(e.1.clone());
+                false
+            } else {
+                true
+            }
+        });
+        (before - q.len(), dropped)
+    })?;
+    if removed.0 > 0 {
+        return Ok(
+            json!({"cancelled": true, "db": removed.1.first(), "removed": removed.1, "was": "queued"}),
+        );
+    }
+    bail!("no running or queued embedding job matching '{id}'")
+}
+
+/// Drop one or more libraries from the embedding queue (or cancel them if running), keeping keyword search working.
+pub fn skip_embed(state: &Path, names: &[String]) -> Result<Value> {
+    let mut skipped = Vec::new();
+    for name in names {
+        skipped.push(cancel_job(state, name)?);
+    }
+    Ok(json!({"skipped": skipped}))
+}
+
+/// The detached worker: `dbs` join the queue, then whichever worker holds `embed.lock` drains it one library at a time,
+/// applying the configured CPU effort (`low`, `medium`, `high`). A library leaves the queue once its run ends, so a crash
+/// or `docs pause` resumes from the committed batches on the next run. A worker that finds the lock taken exits: the holder
+/// takes its libraries.
+pub fn embed(state: &Path, dbs: &[PathBuf], models: &[PathBuf]) -> Result<Value> {
+    enqueue(state, dbs.iter().map(|d| (0, d.clone())))?;
+    if is_paused(state) {
+        return Ok(json!({"paused": true, "embedded": []}));
+    }
+    // This process embeds documents in bulk: a build with a GPU backend may use it (#657); the CPU path is the fallback.
+    footnote_search::device::allow_gpu_for_bulk();
+    let lock = std::fs::File::create(root(state).join("embed.lock"))?;
+    let mut done = Vec::new();
+    let mut current_effort = None;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => break,
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+        let mut paused = false;
+        let mut chunk_counts: std::collections::HashMap<PathBuf, i64> =
+            std::collections::HashMap::new();
+        while let Some(db) = pick(&read_queue(state), |p| {
+            *chunk_counts
+                .entry(p.to_path_buf())
+                .or_insert_with(|| chunk_count(p))
+        }) {
+            if is_paused(state) {
+                paused = true;
+                break;
+            }
+            let out = embed_one(state, &db, models, &mut current_effort);
+            let stopped_for_pause = out["paused"] == true;
+            done.push(out);
+            if stopped_for_pause {
+                paused = true;
+                break;
+            }
+            with_queue(state, |q| q.retain(|e| e.1 != db))?;
+        }
+        lock.unlock()?;
+        if paused || is_paused(state) {
+            return Ok(json!({"paused": true, "embedded": done}));
+        }
+        // A library queued after the last pick found the lock taken and its worker left: take it now.
+        if with_queue(state, |q| q.is_empty())? {
+            break;
+        }
+    }
+    Ok(json!({"embedded": done}))
+}
+
+pub(crate) fn embed_one(
+    state: &Path,
+    db: &Path,
+    models: &[PathBuf],
+    current_effort: &mut Option<crate::cores::Effort>,
+) -> Value {
+    let Ok(mut job) = Job::start(state, "docs.embed", &db.to_string_lossy(), "chunks") else {
+        return json!({"db": db, "ok": false});
+    };
+    let job_id = job.id().to_string();
+    let mut total = 0;
+    let mut paused = false;
+    let mut cancelled = false;
+    let r = (|| {
+        anyhow::ensure!(
+            db.is_file(),
+            "docs database no longer exists: {}",
+            db.display()
+        );
+        let mut c = crate::app::open(db, true)?;
+        footnote_search::semantic::rebuild_while_in_state(&mut c, models, state, &mut |d, t| {
+            total = t as u64;
+            job.progress(d as u64, Some(total));
+            let want = effort(state);
+            if *current_effort != Some(want) {
+                let prev = current_effort.replace(want);
+                crate::cores::apply(want);
+                if prev.is_some() {
+                    footnote_search::semantic::unload();
+                }
+            }
+            if jobs::is_cancelled(state, &job_id) {
+                cancelled = true;
+                return false;
+            }
+            if is_paused(state) {
+                paused = true;
+                return false;
+            }
+            true
+        })
+    })();
+    if cancelled {
+        job.cancel();
+        jobs::clear_cancel(state, &job_id);
+        return json!({"db": db, "ok": false, "cancelled": true});
+    }
+    if r.is_ok() && !paused {
+        job.progress(total, Some(total)); // the throttled writes may stop short of the end
+    }
+    job.finish(&r);
+    crate::status::note_embed_device(state);
+    let mut out = json!({"db": db, "ok": r.is_ok(), "device": footnote_search::device::used()});
+    if let Ok(ref rep) = r {
+        out["embedded"] = rep["embedded"].clone();
+        out["cache_hits"] = rep["cache_hits"].clone();
+        out["cache_misses"] = rep["cache_misses"].clone();
+    }
+    if paused {
+        out["paused"] = json!(true);
+    }
+    out
+}
