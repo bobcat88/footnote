@@ -979,12 +979,14 @@ fn add_chunks(
         )?;
         let mut rows = s.query([after, up_to])?;
         while let Some(r) = rows.next()? {
-            let (cid, heading, text, path): (i64, String, String, String) =
-                (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+            let cid = r.get::<_, i64>(0)?;
+            let heading = r.get_ref(1)?.as_str()?;
+            let text = r.get_ref(2)?.as_str()?;
+            let path = r.get_ref(3)?.as_str()?;
             let slug = if path.is_empty() {
                 String::new()
             } else {
-                crate::store::source_url(&path, &mut urls)
+                crate::store::source_url(path, &mut urls)
                     .map(|u| url_slug(&u))
                     .unwrap_or_default()
             };
@@ -999,7 +1001,9 @@ fn add_chunks(
             c.prepare("SELECT id,heading,text FROM chunks WHERE id>?1 AND id<=?2 ORDER BY id")?;
         let mut rows = s.query([after, up_to])?;
         while let Some(r) = rows.next()? {
-            let (cid, heading, text): (i64, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+            let cid = r.get::<_, i64>(0)?;
+            let heading = r.get_ref(1)?.as_str()?;
+            let text = r.get_ref(2)?.as_str()?;
             writer.add_document(
                 doc!(id => cid as u64, body => format!("{heading}\n{text}"), url => ""),
             )?;
@@ -1235,7 +1239,7 @@ fn open_with_state(
         Some(p) => p,
         None => {
             let db_id = db_identity(c)?;
-            let state = read_built(&dir, db_id)?;
+            let state = read_built_with(&dir, leaf_no_link, db_id)?;
             (db_id, state, true)
         }
     };
@@ -1275,7 +1279,7 @@ fn open_with_state(
                     dir.display()
                 )
             })?;
-            if !locked && meta_seq >= seq {
+            if meta_seq >= seq && (!locked || is_ready_only()) {
                 (index, meta_seq)
             } else {
                 index.tokenizers().register(ANALYZER, analyzer());
@@ -1442,31 +1446,39 @@ fn take_current_cached(
     seq: i64,
     db_id: Option<i64>,
 ) -> Result<Option<std::sync::Arc<Open>>> {
-    let stale = {
-        let mut cache = cell
+    let cached = {
+        let cache = cell
             .lock()
             .map_err(|_| anyhow::anyhow!("lexical cache poisoned"))?;
-        let Some(i) = cache
+        cache
             .iter()
-            .position(|o| o.dir == dir && &o.cipher_salt == cipher_salt)
-        else {
-            return Ok(None);
-        };
-        let o = cache.remove(i);
-        // Current when nothing was added since it was opened and its folder is still there. Chunks only ever come in
-        // through `open_locked`, which moves `built_seq`, so a reader of a current index needs no `reload()`.
-        let current = o.built_seq == seq
-            && o.db_id == db_id
-            && (o.cipher_salt.is_some()
-                || matches!(read_built(dir, db_id), Ok(MetaState::Ready(built)) if built >= seq));
-        if current {
-            cache.push(o.clone());
-            return Ok(Some(o));
-        }
-        Some(o)
+            .find(|o| o.dir == dir && &o.cipher_salt == cipher_salt && o.db_id == db_id)
+            .cloned()
     };
-    drop(stale);
-    Ok(None)
+    let Some(cached) = cached else {
+        return Ok(None);
+    };
+    // Validate on-disk identity and metadata without holding OPEN: searches for other corpora
+    // must not wait on filesystem reads. The caller checked the index directory and its ancestors.
+    let current = cached.built_seq == seq
+        && (cached.cipher_salt.is_some()
+            || matches!(
+                read_built_with(dir, leaf_no_link, db_id),
+                Ok(MetaState::Ready(built)) if built >= seq
+            ));
+    let mut cache = cell
+        .lock()
+        .map_err(|_| anyhow::anyhow!("lexical cache poisoned"))?;
+    if let Some(i) = cache
+        .iter()
+        .position(|o| std::sync::Arc::ptr_eq(o, &cached))
+    {
+        cache.remove(i);
+        if current {
+            cache.push(cached.clone());
+        }
+    }
+    Ok(current.then_some(cached))
 }
 
 pub(crate) fn filtered_hits(
@@ -1484,6 +1496,8 @@ pub(crate) fn filtered_hits(
     };
     let cipher_salt = cipher_salt(c)?;
     let db_id = if cipher_salt.is_none() {
+        // This API also accepts SQLite connections opened outside store::open.
+        footnote_core::no_links(&dir)?;
         db_identity(c)?
     } else {
         None
@@ -1492,9 +1506,6 @@ pub(crate) fn filtered_hits(
     let o = match take_current_cached(cell, &dir, &cipher_salt, seq, db_id)? {
         Some(o) => o,
         None => {
-            if cipher_salt.is_none() {
-                footnote_core::no_links(&dir)?;
-            }
             let (_lock, seq, prechecked) = if is_ready_only() {
                 // Never build, extend or wait (#421): only an index that is current and free is opened.
                 if cipher_salt.is_some() {
