@@ -9,24 +9,20 @@
 use anyhow::{Context, Result};
 use rusqlite::Connection;
 use std::{
-    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
 };
 use tantivy::{
-    Index, IndexReader, IndexWriter, Term,
-    collector::TopDocs,
-    doc,
-    query::{BooleanQuery, Occur, Query, TermQuery},
-    schema::{Field, IndexRecordOption, Schema},
-    tokenizer::TokenStream,
+    Index, IndexReader, IndexWriter, doc,
+    schema::{Field, Schema},
 };
 
 mod analyzer;
 #[path = "fs.rs"]
 mod filesystem;
 mod lock;
+mod search;
 #[cfg(test)]
 use analyzer::SubwordTokenizer;
 use analyzer::{ANALYZER, analyzer, schema};
@@ -34,6 +30,12 @@ use filesystem::{MetaState, leaf_no_link, read_built, read_built_with, write_bui
 #[cfg(test)]
 use lock::acquire_in_proc_lock;
 use lock::{acquire_dir_lock, is_locked_in_process, lock_path_of, try_acquire_dir_lock};
+#[cfg(test)]
+use search::IdFilter;
+#[cfg(test)]
+use std::collections::BTreeSet;
+#[cfg(test)]
+use tantivy::tokenizer::TokenStream;
 #[cfg(test)]
 use tantivy::tokenizer::Tokenizer;
 // 3: `id` is a fast field only; it was also stored and never read back from the store (#220).
@@ -54,41 +56,6 @@ fn writer_heap(chunks: u64) -> usize {
         .unwrap_or(usize::MAX)
         .saturating_mul(HEAP_PER_CHUNK)
         .clamp(WRITER_HEAP_MIN, WRITER_HEAP)
-}
-
-/// Chunk ids a query keeps, built once per query and shared by the collector's per-segment copies.
-/// Ids are dense row ids in practice, so one bit per id answers with one load; negative ids, or ids spread over a range far
-/// wider than their count, fall back to a sorted list.
-enum IdFilter {
-    Bits(Vec<u64>),
-    Sorted(Vec<i64>),
-}
-impl IdFilter {
-    fn new(ids: &std::collections::HashSet<i64>) -> Self {
-        let (Some(&min), Some(&max)) = (ids.iter().min(), ids.iter().max()) else {
-            return Self::Bits(Vec::new());
-        };
-        if min >= 0 && (max as u64) < (ids.len() as u64).saturating_mul(64) + 4096 {
-            let mut words = vec![0_u64; max as usize / 64 + 1];
-            for &i in ids {
-                words[i as usize / 64] |= 1 << (i % 64);
-            }
-            Self::Bits(words)
-        } else {
-            let mut v: Vec<i64> = ids.iter().copied().collect();
-            v.sort_unstable();
-            Self::Sorted(v)
-        }
-    }
-    #[inline]
-    fn contains(&self, id: u64) -> bool {
-        match self {
-            Self::Bits(words) => words
-                .get((id / 64) as usize)
-                .is_some_and(|w| (w >> (id % 64)) & 1 == 1),
-            Self::Sorted(v) => i64::try_from(id).is_ok_and(|i| v.binary_search(&i).is_ok()),
-        }
-    }
 }
 
 struct Open {
@@ -1037,76 +1004,7 @@ pub(crate) fn filtered_hits(
             }
         }
     };
-    let mut analyzer = analyzer();
-    let mut terms = BTreeSet::new();
-    let mut stream = analyzer.token_stream(query);
-    while stream.advance() {
-        terms.insert(stream.token().text.clone());
-    }
-    if terms.is_empty() {
-        return Ok(Some(vec![]));
-    }
-    let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(terms.len() * 2);
-    for t in &terms {
-        clauses.push((
-            Occur::Should,
-            Box::new(TermQuery::new(
-                Term::from_field_text(o.body, t),
-                IndexRecordOption::WithFreqs,
-            )) as Box<dyn Query>,
-        ));
-        // Unweighted URL-slug signal (#48): matches crawled documentation URL segments without affecting repos or memory.
-        clauses.push((
-            Occur::Should,
-            Box::new(TermQuery::new(
-                Term::from_field_text(o.url, t),
-                IndexRecordOption::Basic,
-            )) as Box<dyn Query>,
-        ));
-    }
-    let searcher = o.reader.searcher();
-    let query = BooleanQuery::new(clauses);
-    // A segment without the `id` column is an error, as it was before the tie-break below; it cannot fail inside the collector.
-    for segment in searcher.segment_readers() {
-        segment.fast_fields().u64("id")?;
-    }
-    // Equal scores order by chunk id, never by `DocAddress`: the writer's threads and merges give the same chunks different
-    // addresses in every build of the derived index, so ties came back in a different order in each process (#361).
-    let top = TopDocs::with_limit(n.max(1)).tweak_score(|segment: &tantivy::SegmentReader| {
-        let ids = segment
-            .fast_fields()
-            .u64("id")
-            .map(|col| col.first_or_default_col(u64::MAX));
-        move |doc: tantivy::DocId, score: tantivy::Score| {
-            let id = ids.as_ref().map_or(u64::MAX, |col| col.get_val(doc));
-            (score, std::cmp::Reverse(id))
-        }
-    });
-    let hits = if only.is_some() || except.is_some_and(|ids| !ids.is_empty()) {
-        // FilterCollector clones its predicate per segment, so the set is shared and answers with one load per document.
-        let only = only.map(|ids| std::sync::Arc::new(IdFilter::new(ids)));
-        let except = except.map(|ids| std::sync::Arc::new(IdFilter::new(ids)));
-        searcher.search(
-            &query,
-            &tantivy::collector::FilterCollector::new(
-                "id".to_owned(),
-                move |id: u64| {
-                    only.as_ref().is_none_or(|ids| ids.contains(id))
-                        && except.as_ref().is_none_or(|ids| !ids.contains(id))
-                },
-                top,
-            ),
-        )?
-    } else {
-        searcher.search(&query, &top)?
-    };
-    let ids: Vec<(i64, f32)> = hits
-        .into_iter()
-        // A chunk without an id gets `u64::MAX`; it is skipped, as before.
-        .filter(|((_, std::cmp::Reverse(id)), _)| *id != u64::MAX)
-        .map(|((score, std::cmp::Reverse(id)), _)| (id as i64, score))
-        .collect();
-    Ok(Some(ids))
+    search::query_hits(&o, query, n, only, except).map(Some)
 }
 
 /// Same as `top_hits`, ids only.
