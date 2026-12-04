@@ -1,0 +1,131 @@
+use super::{Url, VecDeque};
+
+pub(super) fn is_doc_file(segment: &str) -> bool {
+    let Some((_, ext)) = segment.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "html"
+            | "htm"
+            | "xhtml"
+            | "md"
+            | "markdown"
+            | "txt"
+            | "rst"
+            | "adoc"
+            | "php"
+            | "asp"
+            | "aspx"
+            | "jsp"
+            | "xml"
+            | "json"
+            | "pdf"
+    )
+}
+
+/// The start URL's folder: "/3/" and "/docs" keep theirs; "/guide/index.html" keeps "/guide".
+pub(super) fn scope_dir(start: &Url) -> &str {
+    let p = start.path();
+    let last = p.rsplit('/').next().unwrap_or("");
+    if p.ends_with('/') || !is_doc_file(last) {
+        p.trim_end_matches('/')
+    } else {
+        p.rsplit_once('/').map_or("", |(d, _)| d)
+    }
+}
+
+/// Scope of a crawl whose start URL answered from `last`. Within the site the original URL stays the scope (tailwindcss.com/docs
+/// redirects to one page, /docs/installation/using-vite, and the scope must stay /docs). Another host is a move of the site
+/// (vitejs.dev/guide/ to vite.dev/guide/; docs.pydantic.dev/latest/ to pydantic.dev/docs/validation/latest/get-started/): the
+/// scope is the original folder as it sits in the target's path (/docs/validation/latest), or the target's own folder when the
+/// original folder does not appear there.
+pub(super) fn redirect_scope(start: &Url, last: &Url) -> Url {
+    if last.host_str() == start.host_str() {
+        let trimmed = start.path().trim_end_matches('/');
+        if !start.path().ends_with('/')
+            && !trimmed.is_empty()
+            && (last.path() == format!("{trimmed}/")
+                || (scope_dir(start) != trimmed && last.path().starts_with(&format!("{trimmed}/"))))
+        {
+            let mut scope = start.clone();
+            scope.set_path(&format!("{trimmed}/"));
+            return scope;
+        }
+        return start.clone();
+    }
+    let dir = scope_dir(start);
+    let mut scope = last.clone();
+    if let Some(at) = last.path().find(&format!("{dir}/")) {
+        scope.set_path(&format!("{}/", &last.path()[..at + dir.len()]).replace("//", "/"));
+    }
+    scope
+}
+
+/// Same host, under the start path, http(s), no fragment, not excluded.
+pub(super) fn in_scope(u: &Url, start: &Url, exclude: &Option<regex::Regex>) -> bool {
+    let dir = scope_dir(start);
+    matches!(u.scheme(), "http" | "https")
+        && u.host_str() == start.host_str()
+        && (u.path() == dir || u.path().strip_prefix(dir).is_some_and(|tail| tail.starts_with('/'))) // "/3" must not take "/3.11/"
+        && !exclude.as_ref().is_some_and(|re| re.is_match(u.as_str()))
+}
+
+pub(super) fn normalize(mut u: Url) -> Url {
+    u.set_fragment(None);
+    u.set_query(None);
+    u
+}
+
+/// The address a reader would cite: a Markdown copy listed by llms.txt (`/guide/features.md`, `/concepts/config/index.md`)
+/// stands for its HTML page (`/guide/features`, `/concepts/config/`).
+pub(super) fn page_url(u: &Url) -> String {
+    let s = u.as_str();
+    match s.strip_suffix(".md") {
+        Some(page) => page
+            .strip_suffix("/index")
+            .map_or(page.to_string(), |dir| format!("{dir}/")),
+        None => s.to_string(),
+    }
+}
+
+/// One key per page whatever its form: `/guide/features`, `/guide/features/`, `.md`, `.html` and `/index.html` are the same page.
+pub(super) fn page_key(u: &Url) -> String {
+    let s = u.as_str().trim_end_matches('/');
+    let s = s
+        .strip_suffix(".md")
+        .or_else(|| s.strip_suffix(".html"))
+        .unwrap_or(s);
+    s.strip_suffix("/index").unwrap_or(s).to_string()
+}
+
+/// Links of an HTML page or of an llms.txt (Markdown links), resolved against `base`.
+#[expect(clippy::expect_used, reason = "static regex literal is infallible")]
+pub(super) fn links(text: &str, base: &Url) -> Vec<Url> {
+    static HREF: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = HREF.get_or_init(|| {
+        regex::Regex::new(r#"(?:href=["']([^"'#][^"']*)["']|\]\((https?://[^)\s]+|/[^)\s]*)\))"#)
+            .expect("valid pattern")
+    });
+    re.captures_iter(text)
+        .filter_map(|c| c.get(1).or_else(|| c.get(2)))
+        .filter_map(|m| base.join(m.as_str()).ok())
+        .map(normalize)
+        .collect()
+}
+
+/// Next page to fetch: the sitemap's order and the links found on fetched pages take turns, so a page cap is spent on both. The
+/// sitemap alone can fill it with an alphabetical corner of a big site (Django: 0.435 of the judged pages in 200); links alone
+/// miss pages nothing links to (DOCS-SPHINX-CRAWL-2026-11-19.md).
+pub(super) fn next_url(
+    listed: &mut VecDeque<Url>,
+    linked: &mut VecDeque<Url>,
+    turn: &mut usize,
+) -> Option<Url> {
+    *turn += 1;
+    if (*turn).is_multiple_of(2) {
+        linked.pop_front().or_else(|| listed.pop_front())
+    } else {
+        listed.pop_front().or_else(|| linked.pop_front())
+    }
+}

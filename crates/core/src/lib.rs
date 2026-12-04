@@ -5,6 +5,7 @@
 //! Footnote's shared foundations: state folder, keys, audit log, metrics, safe file access (ADR 0001).
 use anyhow::{Result, bail};
 use std::ffi::OsStr;
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::{fs, path::Path};
 
@@ -160,6 +161,26 @@ pub fn hash(data: &[u8]) -> String {
     hex_lower(&Sha256::digest(data))
 }
 
+/// Hash bytes as they are read, optionally copying them to a writer.
+pub fn hash_copy<R: Read, W: Write>(mut reader: R, mut writer: W) -> io::Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; 1 << 20];
+    loop {
+        let n = reader.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+        writer.write_all(&buffer[..n])?;
+    }
+    Ok(hex_lower(&hasher.finalize()))
+}
+
+/// Hash a reader without retaining its contents.
+pub fn hash_reader(reader: impl Read) -> io::Result<String> {
+    hash_copy(reader, io::sink())
+}
+
 /// Streaming SHA-256 over `ring` (BoringSSL assembly, hardware accelerated): the one hasher the workspace uses.
 #[derive(Clone)]
 pub struct Sha256(ring::digest::Context);
@@ -294,20 +315,30 @@ pub fn is_link_meta(m: &fs::Metadata) -> bool {
 /// folder (`%LOCALAPPDATA%` on Windows, `~/.cache` elsewhere). Created on demand,
 /// never behind a link.
 pub fn scratch_dir() -> Result<std::path::PathBuf> {
-    let scratch = std::env::var_os("TMPDIR")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("LOCALAPPDATA")
-                .map(|p| std::path::PathBuf::from(p).join("Footnote/scratch"))
-        })
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(|p| std::path::PathBuf::from(p).join(".cache/Footnote/scratch"))
-        })
-        .ok_or_else(|| anyhow::anyhow!("configure TMPDIR for helper scratch space"))?;
+    let scratch = scratch_dir_with(|k| std::env::var_os(k))?;
     no_links(&scratch)?;
     std::fs::create_dir_all(&scratch)?;
     Ok(scratch)
+}
+
+fn scratch_dir_with<F>(mut get_env: F) -> Result<std::path::PathBuf>
+where
+    F: FnMut(&str) -> Option<std::ffi::OsString>,
+{
+    get_env("TMPDIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            get_env("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(|p| std::path::PathBuf::from(p).join("Footnote/scratch"))
+        })
+        .or_else(|| {
+            get_env("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|p| std::path::PathBuf::from(p).join(".cache/Footnote/scratch"))
+        })
+        .ok_or_else(|| anyhow::anyhow!("configure TMPDIR for helper scratch space"))
 }
 
 pub fn no_links(p: &Path) -> Result<()> {
@@ -458,6 +489,16 @@ mod sha256_tests {
         let one_shot: [u8; 32] = Sha256::digest(b"abc");
         assert_eq!(streamed, one_shot);
         assert_eq!(hex_lower(&one_shot), ABC);
+    }
+
+    #[test]
+    fn hash_copy_hashes_and_copies_the_same_stream() {
+        let input = vec![b'x'; (1 << 20) + 17];
+        let mut output = Vec::new();
+        let digest = hash_copy(input.as_slice(), &mut output).unwrap();
+        assert_eq!(output, input);
+        assert_eq!(digest, hash(&output));
+        assert_eq!(hash_reader(input.as_slice()).unwrap(), digest);
     }
 
     /// The `write!("{b:02x}")` loop `hex_lower` replaced.
@@ -721,5 +762,26 @@ mod helper_env_tests {
             "helper inherited the agent/cargo environment"
         );
         assert!(text.contains("path"), "helper lost PATH");
+    }
+
+    #[test]
+    fn scratch_dir_ignores_empty_env_vars() {
+        let got = crate::scratch_dir_with(|k| match k {
+            "TMPDIR" => Some(std::ffi::OsString::from("")),
+            "LOCALAPPDATA" => Some(std::ffi::OsString::from("")),
+            "HOME" => Some(std::ffi::OsString::from("/home/user")),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            got,
+            std::path::PathBuf::from("/home/user").join(".cache/Footnote/scratch")
+        );
+
+        let err = crate::scratch_dir_with(|k| match k {
+            "TMPDIR" | "LOCALAPPDATA" | "HOME" => Some(std::ffi::OsString::from("")),
+            _ => None,
+        });
+        assert!(err.is_err());
     }
 }

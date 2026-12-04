@@ -8,7 +8,7 @@
 //! Signing: the private key is never in the repository; `docs keygen <file>` makes one and `docs bundle --key <file>` signs.
 use crate::{docs, find};
 use anyhow::{Context, Result, ensure};
-use footnote_core::Sha256;
+use footnote_core::hex_lower;
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -49,10 +49,6 @@ struct Licence {
     url: String,
 }
 
-fn sidecar(db: &Path) -> PathBuf {
-    db.with_extension("licence.json")
-}
-
 fn unhex(s: &str) -> Result<Vec<u8>> {
     let s = s.trim();
     ensure!(
@@ -65,13 +61,9 @@ fn unhex(s: &str) -> Result<Vec<u8>> {
         .collect()
 }
 
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
 /// A key's id: the first 8 bytes of the sha256 of its public key, in hex.
 fn key_id(public: &[u8]) -> String {
-    hex(&Sha256::digest(public)[..8])
+    hex_lower(&footnote_core::Sha256::digest(public)[..8])
 }
 
 /// Check the manifest signature against the pinned and user-trusted keys: the manifest's `key_id` picks the key, a revoked id is refused.
@@ -122,14 +114,14 @@ pub fn keygen(file: &Path) -> Result<Value> {
     let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
         .map_err(|_| anyhow::anyhow!("no randomness"))?;
     let mut f = footnote_core::state::create_private_file_new(file)?;
-    if let Err(err) = f.write_all(hex(pkcs8.as_ref()).as_bytes()) {
+    if let Err(err) = f.write_all(hex_lower(pkcs8.as_ref()).as_bytes()) {
         drop(f);
         let _ = std::fs::remove_file(file);
         return Err(err.into());
     }
     let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(
-        json!({"private_key_file": file, "public_key": hex(pair.public_key().as_ref()), "key_id": key_id(pair.public_key().as_ref()),
+        json!({"private_key_file": file, "public_key": hex_lower(pair.public_key().as_ref()), "key_id": key_id(pair.public_key().as_ref()),
         "note": "keep the private key file out of any repository"}),
     )
 }
@@ -150,7 +142,7 @@ pub fn licence(
         redistributable,
         url: url.trim().into(),
     };
-    std::fs::write(sidecar(&db), serde_json::to_vec_pretty(&rec)?)?;
+    std::fs::write(docs::licence_sidecar(&db), serde_json::to_vec_pretty(&rec)?)?;
     Ok(json!({"library": library, "licence": rec.name, "redistributable": redistributable}))
 }
 
@@ -163,7 +155,7 @@ pub fn bundle(
     out: Option<&Path>,
 ) -> Result<Value> {
     let (site, version, db) = docs::find_entry(state, library, version)?;
-    let lic: Licence = std::fs::read(sidecar(&db))
+    let lic: Licence = std::fs::read(docs::licence_sidecar(&db))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .filter(|l: &Licence| !l.name.trim().is_empty())
@@ -257,20 +249,21 @@ const FETCH_USER_AGENT: &str = "FootnoteDocs/0.1 (+https://gitlab.com/johanprous
 
 /// Pinned HTTP client for bundle downloads: rustls + OS roots, no proxy, no auto-redirects, global timeout, SSRF blocking.
 fn fetch_agent() -> ureq::Agent {
-    footnote_library::crawl::pinned_agent(FETCH_TIMEOUT, FETCH_USER_AGENT)
+    footnote_library::http::pinned_agent(FETCH_TIMEOUT, FETCH_USER_AGENT)
 }
 
 fn fetch_with(agent: &ureq::Agent, url: &str, to: &Path, allow_loopback: bool) -> Result<()> {
     let parsed = url::Url::parse(url).with_context(|| format!("invalid bundle URL {url}"))?;
     ensure!(parsed.scheme() == "https", "only https URLs are allowed");
     let (resp, _final_url) =
-        footnote_library::crawl::get_validated_https(agent, &parsed, allow_loopback, None)
-            .map_err(|e| match e {
+        footnote_library::http::get_validated_https(agent, &parsed, allow_loopback, None).map_err(
+            |e| match e {
                 ureq::Error::StatusCode(403) => {
                     anyhow::anyhow!("download {url}: refused unsafe or non-https redirect")
                 }
                 other => anyhow::anyhow!("download {url}: {other}"),
-            })?;
+            },
+        )?;
     let status = resp.status().as_u16();
     ensure!(resp.status().is_success(), "download {url}: HTTP {status}");
     let mut body = resp.into_body();
@@ -334,11 +327,11 @@ fn install_file(state: &Path, file: &Path, trust: &[String]) -> Result<Value> {
             "manifest {what} {v:?} is not a plain cache name"
         );
     }
-    let dir = state.join("docs").join(&m.library);
-    let db = dir.join(format!("{}.db", m.version));
+    let db = docs::cache_db_path(state, &m.library, &m.version);
+    let dir = db.parent().context("bundle cache path has no parent")?;
     let lock_path = db.with_extension("install.lock");
     footnote_core::no_links(&lock_path)?;
-    footnote_core::state::ensure_private_dir(&dir)?;
+    footnote_core::state::ensure_private_dir(dir)?;
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -353,7 +346,7 @@ fn install_file(state: &Path, file: &Path, trust: &[String]) -> Result<Value> {
     );
     let staging = tempfile::Builder::new()
         .prefix(".bundle-")
-        .tempdir_in(&dir)?;
+        .tempdir_in(dir)?;
     let part = staging.path().join("corpus.db");
     // Never mix vectors from another model into this machine's search: keep the keyword index only.
     let machine: Vec<String> = crate::models::in_use(state)?
@@ -363,20 +356,11 @@ fn install_file(state: &Path, file: &Path, trust: &[String]) -> Result<Value> {
         .collect();
     let stripped = models_differ(&m.embedding_model, &machine);
     {
-        let mut h = Sha256::new();
         let mut out = std::fs::File::create(&part)?;
-        let mut buf = vec![0u8; 1 << 20];
-        loop {
-            let n = f.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            h.update(&buf[..n]);
-            out.write_all(&buf[..n])?;
-        }
+        let digest = footnote_core::hash_copy(&mut f, &mut out)?;
         drop(out);
         ensure!(
-            hex(&h.finalize()) == m.db_sha256,
+            digest == m.db_sha256,
             "database hash does not match the manifest: bundle rejected"
         );
         let pages: i64 = crate::app::open(&part, false)?.query_row(
@@ -396,7 +380,7 @@ fn install_file(state: &Path, file: &Path, trust: &[String]) -> Result<Value> {
             drop(c);
         }
     }
-    let licence_path = sidecar(&db);
+    let licence_path = docs::licence_sidecar(&db);
     let licence = serde_json::to_vec_pretty(&Licence {
         name: m.licence.clone(),
         redistributable: true,
@@ -447,6 +431,7 @@ fn install_file(state: &Path, file: &Path, trust: &[String]) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use footnote_core::Sha256;
 
     #[test]
     fn key_id_is_the_first_8_bytes_of_the_public_key_sha256() {
@@ -461,7 +446,7 @@ mod tests {
                 .as_ref(),
         )
         .unwrap();
-        let h = hex(p.public_key().as_ref());
+        let h = hex_lower(p.public_key().as_ref());
         (p, h)
     }
     fn signed(p: &Ed25519KeyPair, id: &str) -> (Vec<u8>, Vec<u8>) {
@@ -557,7 +542,7 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 0);
 
         // Stalled server must fail fast under bounded timeout instead of hanging.
-        let fast_agent = footnote_library::crawl::pinned_agent_with_loopback(
+        let fast_agent = footnote_library::http::pinned_agent_with_loopback(
             std::time::Duration::from_millis(150),
             FETCH_USER_AGENT,
             true,
@@ -673,7 +658,7 @@ mod tests {
         let db_bytes = std::fs::read(&src_db).unwrap();
         let mut h = Sha256::new();
         h.update(&db_bytes);
-        let db_sha256 = hex(&h.finalize());
+        let db_sha256 = hex_lower(&h.finalize());
 
         let (kp, pk_hex) = pair();
         let manifest = Manifest {
@@ -686,7 +671,7 @@ mod tests {
             redistributable: true,
             site_url: "https://example.com".into(),
             indexed_unix: 1,
-            key_id: hex(&Sha256::digest(kp.public_key().as_ref())[..8]),
+            key_id: hex_lower(&Sha256::digest(kp.public_key().as_ref())[..8]),
         };
         let mj = serde_json::to_vec(&manifest).unwrap();
         let sig = kp.sign(&mj);
@@ -714,12 +699,12 @@ mod tests {
             !bad_db.exists(),
             "db must be removed on post-rename failure"
         );
-        assert!(!sidecar(&bad_db).exists());
+        assert!(!docs::licence_sidecar(&bad_db).exists());
 
-        std::fs::write(sidecar(&bad_db), "previous licence").unwrap();
+        std::fs::write(docs::licence_sidecar(&bad_db), "previous licence").unwrap();
         assert!(install_file(&bad_state, &bundle_path, std::slice::from_ref(&pk_hex)).is_err());
         assert_eq!(
-            std::fs::read_to_string(sidecar(&bad_db)).unwrap(),
+            std::fs::read_to_string(docs::licence_sidecar(&bad_db)).unwrap(),
             "previous licence"
         );
         assert!(!bad_db.exists());
@@ -734,11 +719,14 @@ mod tests {
             url: manifest.site_url,
         })
         .unwrap();
-        std::fs::write(sidecar(&good_db), &licence).unwrap();
+        std::fs::write(docs::licence_sidecar(&good_db), &licence).unwrap();
         let res = install_file(&good_state, &bundle_path, &[pk_hex]).unwrap();
         assert!(res.get("embeddings").is_some());
         assert!(good_db.is_file());
-        assert_eq!(std::fs::read(sidecar(&good_db)).unwrap(), licence);
+        assert_eq!(
+            std::fs::read(docs::licence_sidecar(&good_db)).unwrap(),
+            licence
+        );
         assert!(good_db.parent().unwrap().read_dir().unwrap().all(|entry| {
             !entry
                 .unwrap()

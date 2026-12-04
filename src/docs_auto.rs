@@ -560,7 +560,7 @@ fn resolve_all(agent: &ureq::Agent, libs: Vec<&Lib>) -> Vec<std::result::Result<
 }
 
 fn http_agent(allow_loopback: bool) -> ureq::Agent {
-    footnote_library::crawl::pinned_agent_with_loopback(
+    footnote_library::http::pinned_agent_with_loopback(
         Duration::from_secs(10),
         "footnote/0.9 (+https://gitlab.com/johanproust/footnote)",
         allow_loopback,
@@ -575,7 +575,7 @@ fn registry_allows_loopback(eco: &str, base: &Url) -> bool {
         "go" => "FOOTNOTE_GO_DOCS_URL",
         _ => return false,
     };
-    std::env::var_os(env_var).is_some() && footnote_library::crawl::is_loopback_url(base)
+    std::env::var_os(env_var).is_some() && footnote_library::http::is_loopback_url(base)
 }
 
 fn get_json(
@@ -584,7 +584,7 @@ fn get_json(
     base: &Url,
     allow_loopback: bool,
 ) -> std::result::Result<Option<Value>, String> {
-    let pinned = footnote_library::crawl::pinned_host_for(base).map(|h| vec![h]);
+    let pinned = footnote_library::http::pinned_host_for(base).map(|h| vec![h]);
     let loopback_agent;
     let active_agent = if allow_loopback {
         loopback_agent = http_agent(true);
@@ -592,18 +592,14 @@ fn get_json(
     } else {
         agent
     };
-    let (mut res, _) = footnote_library::crawl::get_validated(
-        active_agent,
-        url,
-        allow_loopback,
-        pinned.as_deref(),
-    )
-    .map_err(|e| match e {
-        ureq::Error::StatusCode(403) => {
-            format!("refused cross-host or unsafe redirect for {url}")
-        }
-        other => format!("request to {url} failed: {other}"),
-    })?;
+    let (mut res, _) =
+        footnote_library::http::get_validated(active_agent, url, allow_loopback, pinned.as_deref())
+            .map_err(|e| match e {
+                ureq::Error::StatusCode(403) => {
+                    format!("refused cross-host or unsafe redirect for {url}")
+                }
+                other => format!("request to {url} failed: {other}"),
+            })?;
     let code = res.status().as_u16();
     if code == 404 {
         return Ok(None);
@@ -611,11 +607,7 @@ fn get_json(
     if code >= 400 {
         return Err(format!("registry returned HTTP {code} for {url}"));
     }
-    let body = res
-        .body_mut()
-        .with_config()
-        .limit(2 * 1024 * 1024)
-        .read_to_string()
+    let body = footnote_library::http::read_text(res.body_mut(), 2 * 1024 * 1024)
         .map_err(|e| format!("reading response from {url} failed: {e}"))?;
     let v: Value =
         serde_json::from_str(&body).map_err(|e| format!("invalid JSON from {url}: {e}"))?;
@@ -724,8 +716,8 @@ fn validate_resolved_docs_url(
     allow_loopback: bool,
 ) -> std::result::Result<String, String> {
     let parsed = Url::parse(&raw).map_err(|e| format!("invalid documentation URL {raw}: {e}"))?;
-    let safe_loopback = allow_loopback && footnote_library::crawl::is_loopback_url(&parsed);
-    if !footnote_library::crawl::is_safe_url(&parsed, safe_loopback) {
+    let safe_loopback = allow_loopback && footnote_library::http::is_loopback_url(&parsed);
+    if !footnote_library::http::is_safe_url(&parsed, safe_loopback) {
         return Err(format!("refusing unsafe documentation URL: {raw}"));
     }
     Ok(raw)

@@ -19,6 +19,7 @@ call. Footnote has no accounts and no telemetry. Search, memory, the code graph 
 
 Everything is in one state folder: `%LOCALAPPDATA%\footnote` on Windows, `~/.local/state/footnote` on Linux, or the
 folder in `FOOTNOTE_STATE_DIR`. Footnote gives it user-only permissions.
+An empty directory variable is treated as unset. If no directory can be determined, Footnote reports an error.
 
 | What | Contents |
 |---|---|

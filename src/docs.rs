@@ -35,6 +35,11 @@ pub(crate) fn safe(what: &str, raw: &str) -> Result<String> {
     Ok(s)
 }
 
+/// Path of the licence record kept beside a cached database.
+pub(crate) fn licence_sidecar(db: &Path) -> PathBuf {
+    db.with_extension("licence.json")
+}
+
 /// Numeric parts sort before text parts, each by value.
 fn parts(v: &str) -> Vec<(bool, u64, String)> {
     v.split(|c: char| !c.is_ascii_alphanumeric())
@@ -241,9 +246,9 @@ pub fn crawler_enabled(state: &Path) -> bool {
 /// Whether `(site, version)` is already cached on disk (#633).
 #[cfg(feature = "code")]
 pub(crate) fn is_cached(state: &Path, site: &str, version: &str) -> Result<bool> {
-    let s = safe("site", site)?;
-    let v = safe("version", version)?;
-    Ok(root(state).join(s).join(format!("{v}.db")).is_file())
+    let site = safe("site", site)?;
+    let version = safe("version", version)?;
+    Ok(cache_db_path(state, &site, &version).is_file())
 }
 
 /// Whether background document embedding is paused (`library.embed_paused`, #632).
@@ -898,7 +903,7 @@ fn add_keyword_with_pin(state: &Path, a: &Add, pin_host: bool) -> Result<Value> 
     };
     let site = safe("site", &site)?;
     let version = safe("version", a.version.unwrap_or("latest"))?;
-    let db = root(state).join(&site).join(format!("{version}.db"));
+    let db = cache_db_path(state, &site, &version);
     if db.is_file() && !a.force {
         find::register(state, &db)?;
         return Ok(json!({"site": site, "version": version, "db": db, "reused": true}));
@@ -1052,6 +1057,11 @@ fn add_keyword_with_pin(state: &Path, a: &Add, pin_host: bool) -> Result<Value> 
         j.finish(&res);
     }
     res
+}
+
+/// Cache path for a site and version that the caller has already validated.
+pub(crate) fn cache_db_path(state: &Path, site: &str, version: &str) -> PathBuf {
+    root(state).join(site).join(format!("{version}.db"))
 }
 
 type ProjectLibs = Vec<(String, Vec<(String, String)>)>;
@@ -1420,7 +1430,7 @@ fn rollback_part_and_pages(
 fn remove_db_files(db: &Path) {
     remove_sqlite_files(db);
     let _ = crate::lexical::remove_orphan(db);
-    let _ = std::fs::remove_file(db.with_extension("licence.json"));
+    let _ = std::fs::remove_file(licence_sidecar(db));
     let _ = std::fs::remove_dir_all(db.with_extension("pages"));
 }
 
