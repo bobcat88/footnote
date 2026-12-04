@@ -504,7 +504,7 @@ pub fn anchored_under(c: &Connection, under: &str, limit: usize) -> Result<(i64,
     let filter = if under == "." {
         "a.anchor NOT LIKE '%/%' AND a.anchor LIKE '%.%'"
     } else {
-        "(a.anchor = ?1 OR (a.anchor >= ?2 AND a.anchor < ?3))"
+        "(a.anchor = ?1 OR (a.anchor COLLATE NOCASE >= ?2 AND a.anchor COLLATE NOCASE < ?3))"
     };
     let base = format!(
         "FROM memory_anchors a JOIN sources s ON s.id=a.source_id JOIN memories m ON m.source_id=s.id
@@ -525,7 +525,7 @@ pub fn anchored_under(c: &Connection, under: &str, limit: usize) -> Result<(i64,
             .collect::<rusqlite::Result<_>>()?;
         (n, v)
     } else {
-        // ASCII '/' + 1 == '0', so [under/, under0) is a BINARY B-tree range for under/... without LIKE wildcards.
+        // [under/, under0) keeps LIKE's ASCII case folding for descendants and can seek the NOCASE index.
         let lo = format!("{under}/");
         let hi = format!("{under}0");
         let n: i64 = c
@@ -591,6 +591,10 @@ mod tests {
         let (n, rows) = anchored_under(&c, "a_b", 10)?;
         assert_eq!(n, 2);
         assert_eq!(rows.len(), 2);
+
+        let (n_upper, rows_upper) = anchored_under(&c, "A_B", 10)?;
+        assert_eq!(n_upper, 1);
+        assert_eq!(rows_upper[0]["text"], "nested `a_b/c.rs`");
 
         let (n_pct, rows_pct) = anchored_under(&c, "100%", 10)?;
         assert_eq!(n_pct, 1);

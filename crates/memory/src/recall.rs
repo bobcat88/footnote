@@ -1,9 +1,9 @@
 //! Recall: activation scoring and associative (PPR) neighbours.
 
 use super::{
-    Connection, HYDRATE_CHUNK, HashMap, HashSet, MEMORY_SCOPE, MemoryMeta, OptionalExtension,
-    PUBLIC_MEMORY, PathBuf, Result, ToSql, Value, anchors_for_ids, candidates, in_placeholders,
-    json, metadata_for_ids, normalize_scope, origins_for_ids, records, semantic, tag, tags_for_ids,
+    Connection, HYDRATE_CHUNK, HashMap, HashSet, MEMORY_SCOPE, MemoryMeta, PUBLIC_MEMORY, PathBuf,
+    Result, ToSql, Value, anchors_for_ids, candidates, in_placeholders, json, metadata_for_ids,
+    normalize_scope, origins_for_ids, records, semantic, tag, tags_for_ids,
 };
 
 /// Weights for the unified activation score in [`recall_with_config`] (#667, #668).
@@ -268,19 +268,16 @@ fn spread_feature(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn associative_neighbors(
     c: &Connection,
     project: &str,
     only: &HashSet<i64>,
-    pool: usize,
-    tags_empty: bool,
+    n_mem: i64,
     seeds: &[SeedInfo],
     tags_map: &HashMap<i64, Vec<String>>,
     meta_map: &HashMap<i64, MemoryMeta>,
-    alpha: f64,
 ) -> Result<HashMap<i64, f64>> {
-    if alpha <= 0.0 || seeds.is_empty() {
+    if seeds.is_empty() {
         return Ok(HashMap::new());
     }
     let seed_ids: Vec<i64> = seeds.iter().map(|s| s.id).collect();
@@ -353,16 +350,6 @@ fn associative_neighbors(
     }
 
     if !tag_seeds.is_empty() {
-        let n_mem: i64 = if tags_empty {
-            pool as i64
-        } else {
-            c.prepare_cached(&format!(
-                "SELECT count(*) FROM memories m JOIN sources s ON s.id=m.source_id
-                 WHERE s.status='indexed' AND {PUBLIC_MEMORY}
-                   AND ({MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}=?1)"
-            ))?
-            .query_row([project], |r| r.get(0))?
-        };
         let mut features: Vec<String> = tag_seeds.keys().cloned().collect();
         features.sort_unstable();
         let sql = format!(
@@ -419,9 +406,6 @@ fn associative_neighbors(
         );
     }
 
-    for v in assoc.values_mut() {
-        *v *= alpha;
-    }
     Ok(assoc)
 }
 
@@ -451,15 +435,13 @@ pub fn recall_with_config(
     } else {
         semantic::search(c, query, 20, &filters, models)?
     };
-    let t_ref: Option<String> = c
+    let (t_ref, n_mem): (Option<String>, i64) = c
         .prepare_cached(&format!(
-            "SELECT max(m.observed_at) FROM memories m JOIN sources s ON s.id=m.source_id
+            "SELECT max(m.observed_at), count(*) FROM memories m JOIN sources s ON s.id=m.source_id
              WHERE s.status='indexed' AND {PUBLIC_MEMORY}
                AND ({MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}=?1)"
         ))?
-        .query_row([&project], |r| r.get(0))
-        .optional()?
-        .flatten();
+        .query_row([&project], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let t_ref_days = t_ref.as_deref().and_then(parse_days);
     let q_tok = query_tokens(query);
     let has_diag = has_diagnostic_signature(query);
@@ -536,17 +518,22 @@ pub fn recall_with_config(
     seed_candidates.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| b.id.cmp(&a.id)));
     seed_candidates.truncate(ASSOC_SEEDS);
 
-    let assoc_map = associative_neighbors(
-        c,
-        &project,
-        &only,
-        pool,
-        tags.is_empty(),
-        &seed_candidates,
-        &tags_map,
-        &meta_map,
-        cfg.alpha,
-    )?;
+    let mut assoc_map = if cfg.alpha <= 0.0 {
+        HashMap::new()
+    } else {
+        associative_neighbors(
+            c,
+            &project,
+            &only,
+            n_mem,
+            &seed_candidates,
+            &tags_map,
+            &meta_map,
+        )?
+    };
+    for score in assoc_map.values_mut() {
+        *score *= cfg.alpha;
+    }
 
     let mut new_ids: Vec<i64> = assoc_map
         .iter()

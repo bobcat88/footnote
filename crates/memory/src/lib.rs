@@ -126,7 +126,9 @@ const TAGS: &str = "CREATE TABLE IF NOT EXISTS memory_tags(source_id INTEGER NOT
 
 /// Code anchors: the files (repository-relative, `/` separators) and symbols a memory is about, so a code lookup finds the
 /// memories about a symbol or its file exactly (CODE-GRAPH-DESIGN.md section 12). Created on first write, like `memory_tags`.
-const ANCHORS: &str = "CREATE TABLE IF NOT EXISTS memory_anchors(source_id INTEGER NOT NULL REFERENCES sources(id),anchor TEXT NOT NULL,PRIMARY KEY(source_id,anchor)) WITHOUT ROWID;CREATE INDEX IF NOT EXISTS memory_anchors_by_anchor ON memory_anchors(anchor)";
+const ANCHORS: &str = "CREATE TABLE IF NOT EXISTS memory_anchors(source_id INTEGER NOT NULL REFERENCES sources(id),anchor TEXT NOT NULL,PRIMARY KEY(source_id,anchor)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS memory_anchors_by_anchor ON memory_anchors(anchor);
+CREATE INDEX IF NOT EXISTS memory_anchors_by_anchor_nocase ON memory_anchors(anchor COLLATE NOCASE)";
 const MAX_ANCHORS: usize = 20;
 const MAX_AUTO_ANCHORS: usize = 16;
 
