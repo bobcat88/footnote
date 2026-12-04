@@ -1,0 +1,324 @@
+use super::html::{quarantine_reason, sanitize_raw_markdown};
+use super::transport::{Fetch, MAX_BYTES, MAX_SUB_SITEMAPS, call_validated, fetch, get};
+use super::urls::{links, normalize, scope_dir};
+use super::{
+    Duration, HashMap, HashSet, OnceLock, Path, QuarantinedPage, Result, Url, Value, fs, json,
+    thread,
+};
+
+/// Page URLs listed by the sitemap (`<loc>` entries; nested same-host sitemap indexes are followed once, capped).
+#[expect(clippy::expect_used, reason = "static regex literal is infallible")]
+pub(super) fn sitemap(
+    agent: &ureq::Agent,
+    root: &Url,
+    allow_loopback: bool,
+    allowed_hosts: Option<&[String]>,
+    max_concurrency: usize,
+    delay: Option<Duration>,
+) -> Vec<Url> {
+    let get_sitemap = |url: &Url| {
+        if let Some(delay) = delay {
+            thread::sleep(delay);
+        }
+        get(agent, url, allow_loopback, allowed_hosts)
+    };
+    static LOC: OnceLock<regex::Regex> = OnceLock::new();
+    let loc = LOC
+        .get_or_init(|| regex::Regex::new(r"<loc>\s*([^<\s]+)\s*</loc>").expect("valid pattern"));
+    let mut out = Vec::new();
+    let Some((xml, _, _)) = root.join("/sitemap.xml").ok().and_then(|u| get_sitemap(&u)) else {
+        return out;
+    };
+    enum SitemapEntry {
+        Direct(Url),
+        Sub(usize),
+    }
+    let mut entries = Vec::new();
+    let mut sub_urls = Vec::new();
+    for c in loc.captures_iter(&xml) {
+        let Ok(u) = Url::parse(&c[1]) else { continue };
+        if u.path().ends_with(".xml") {
+            if u.host_str() != root.host_str() || sub_urls.len() >= MAX_SUB_SITEMAPS {
+                continue;
+            }
+            let idx = sub_urls.len();
+            sub_urls.push(u);
+            entries.push(SitemapEntry::Sub(idx));
+        } else {
+            entries.push(SitemapEntry::Direct(u));
+        }
+    }
+    let mut sub_results: Vec<Vec<Url>> = vec![Vec::new(); sub_urls.len()];
+    if !sub_urls.is_empty() {
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let workers = max_concurrency.min(sub_urls.len());
+        let results = thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(u) = sub_urls.get(idx) else {
+                                break;
+                            };
+                            if let Some((inner, _, _)) = get_sitemap(u) {
+                                let urls = loc
+                                    .captures_iter(&inner)
+                                    .filter_map(|c| Url::parse(&c[1]).ok())
+                                    .collect();
+                                local.push((idx, urls));
+                            }
+                        }
+                        local
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|handle| handle.join().unwrap_or_default())
+                .collect::<Vec<_>>()
+        });
+        for (idx, urls) in results {
+            sub_results[idx] = urls;
+        }
+    }
+    for entry in entries {
+        match entry {
+            SitemapEntry::Direct(url) => out.push(url),
+            SitemapEntry::Sub(idx) => out.extend(std::mem::take(&mut sub_results[idx])),
+        }
+    }
+    out.into_iter().map(normalize).collect()
+}
+
+/// A Sphinx site's `objects.inv` beside its start page, with the folder its URIs are relative to. Fetched like the sitemap.
+pub(super) fn inventory(
+    agent: &ureq::Agent,
+    scope: &Url,
+    allow_loopback: bool,
+    allowed_hosts: Option<&[String]>,
+) -> Option<(Vec<crate::miss::Object>, Url)> {
+    let mut base = normalize(scope.clone());
+    base.set_path(&format!("{}/", scope_dir(scope)));
+    let inv = base.join("objects.inv").ok()?;
+    let (mut r, _) = call_validated(agent, &inv, allow_loopback, allowed_hosts, None, None).ok()?;
+    if !r.status().is_success() {
+        return None;
+    }
+    let bytes = r
+        .body_mut()
+        .with_config()
+        .limit(MAX_BYTES)
+        .read_to_vec()
+        .ok()?;
+    crate::miss::parse(&bytes).map(|o| (o, base))
+}
+
+pub(super) fn robots(
+    agent: &ureq::Agent,
+    site: &Url,
+    allow_loopback: bool,
+    allowed_hosts: Option<&[String]>,
+) -> Option<crate::robots::Robot> {
+    site.join("/robots.txt")
+        .ok()
+        .and_then(|u| get(agent, &u, allow_loopback, allowed_hosts))
+        .filter(|(_, _, kind)| !kind.contains("html")) // some sites answer a missing robots.txt with an HTML page
+        .map(|(txt, _, _)| crate::robots::Robot::parse("FootnoteDocs", &txt))
+}
+
+pub(super) const URL_SEEN: u8 = 1 << 0;
+pub(super) const URL_TAKEN: u8 = 1 << 1;
+pub(super) const URL_LINKED: u8 = 1 << 2;
+
+/// Single-table bitflags replacing separate `seen`, `taken`, and `linked_seen` sets.
+#[derive(Default)]
+pub(super) struct UrlFlags {
+    bits: HashMap<String, u8>,
+}
+
+impl UrlFlags {
+    pub(super) fn set(&mut self, url: &str, flag: u8) -> bool {
+        if let Some(entry) = self.bits.get_mut(url) {
+            if (*entry & flag) != 0 {
+                return false;
+            }
+            *entry |= flag;
+            true
+        } else {
+            self.bits.insert(url.to_string(), flag);
+            true
+        }
+    }
+
+    pub(super) fn mark_seen(&mut self, url: &str) -> bool {
+        self.set(url, URL_SEEN)
+    }
+
+    pub(super) fn mark_taken(&mut self, url: &str) -> bool {
+        self.set(url, URL_TAKEN)
+    }
+
+    pub(super) fn is_taken(&self, url: &str) -> bool {
+        self.bits.get(url).is_some_and(|b| (*b & URL_TAKEN) != 0)
+    }
+
+    pub(super) fn mark_linked_and_seen(&mut self, url: &str) -> bool {
+        if let Some(entry) = self.bits.get_mut(url) {
+            if (*entry & URL_LINKED) != 0 {
+                return false;
+            }
+            *entry |= URL_LINKED | URL_SEEN;
+            true
+        } else {
+            self.bits.insert(url.to_string(), URL_LINKED | URL_SEEN);
+            true
+        }
+    }
+
+    pub(super) fn clear_taken(&mut self, url: &str) {
+        if let Some(entry) = self.bits.get_mut(url) {
+            *entry &= !URL_TAKEN;
+        }
+    }
+}
+
+#[cfg(test)]
+impl UrlFlags {
+    pub(super) fn is_seen(&self, url: &str) -> bool {
+        self.bits.get(url).is_some_and(|b| (*b & URL_SEEN) != 0)
+    }
+
+    pub(super) fn is_linked(&self, url: &str) -> bool {
+        self.bits.get(url).is_some_and(|b| (*b & URL_LINKED) != 0)
+    }
+}
+
+pub(super) struct SeedDiscovery {
+    pub(super) seeds: Vec<Url>,
+    pub(super) via_llms: usize,
+    pub(super) via_sitemap: usize,
+    pub(super) quarantined: Vec<QuarantinedPage>,
+}
+
+/// Discovery: `llms.txt` beside the start page and at the root, then the sitemap, landing/start, and Sphinx `objects.inv`.
+pub(super) fn discover_seeds(
+    agent: &ureq::Agent,
+    start: &Url,
+    landing: Option<Url>,
+    allow_loopback: bool,
+    pinned_ref: Option<&[String]>,
+    delay: Option<Duration>,
+    concurrency: usize,
+) -> SeedDiscovery {
+    let mut quarantined: Vec<QuarantinedPage> = Vec::new();
+    let mut seeds = Vec::new();
+    let mut llms_urls = HashSet::new();
+    let llms_urls: Vec<_> = [start.join("llms.txt"), start.join("/llms.txt")]
+        .into_iter()
+        .flatten()
+        .filter(|url| llms_urls.insert(url.clone()))
+        .collect();
+    let load_llms = |llms: Url| {
+        if let Some(delay) = delay {
+            thread::sleep(delay);
+        }
+        let Fetch::Page(page) = fetch(agent, &llms, allow_loopback, pinned_ref) else {
+            return None;
+        };
+        if page.kind.contains("html") {
+            return None;
+        }
+        let (clean_txt, hidden) = sanitize_raw_markdown(&page.body);
+        if let Some(reason) = quarantine_reason(&clean_txt, &hidden) {
+            return Some((
+                Vec::new(),
+                Some(QuarantinedPage {
+                    url: page.last.as_str().to_string(),
+                    sha256: page.validators.hash,
+                    fetched_at: page.validators.fetched_at,
+                    reason: reason.to_string(),
+                }),
+            ));
+        }
+        Some((links(&clean_txt, &llms), None))
+    };
+    let load_sitemap = |workers| sitemap(agent, start, allow_loopback, pinned_ref, workers, delay);
+    let load_inventory = || {
+        if let Some(delay) = delay {
+            thread::sleep(delay);
+        }
+        inventory(agent, start, allow_loopback, pinned_ref)
+    };
+    let load_llms_batch = || {
+        llms_urls
+            .into_iter()
+            .filter_map(load_llms)
+            .collect::<Vec<_>>()
+    };
+    // Reserve one slot for both kinds of hints so sitemap workers cannot exceed the initial level.
+    let (llms_results, from_sitemap, inv_result) = if concurrency > 1 {
+        thread::scope(|scope| {
+            let hints = scope.spawn(|| (load_llms_batch(), load_inventory()));
+            let from_sitemap = load_sitemap(concurrency - 1);
+            let (llms_results, inv_result) = hints.join().unwrap_or_default();
+            (llms_results, from_sitemap, inv_result)
+        })
+    } else {
+        (load_llms_batch(), load_sitemap(1), load_inventory())
+    };
+    let mut via_llms = 0;
+    for (found, quarantine) in llms_results {
+        if let Some(quarantine) = quarantine {
+            quarantined.push(quarantine);
+            continue;
+        }
+        via_llms += found.len();
+        seeds.extend(found);
+    }
+    let via_sitemap = from_sitemap.len();
+    seeds.extend(landing);
+    seeds.push(start.clone());
+    seeds.extend(from_sitemap);
+    // Sphinx: every documented object's page, so API pages nothing links to are still crawled.
+    if let Some((objects, base)) = inv_result {
+        seeds.extend(crate::miss::pages(
+            objects.iter().map(|o| o.uri.as_str()),
+            &base,
+        ));
+    }
+    SeedDiscovery {
+        seeds,
+        via_llms,
+        via_sitemap,
+        quarantined,
+    }
+}
+
+pub(super) fn write_crawl_manifests(
+    out: &Path,
+    start: &Url,
+    max_pages: usize,
+    urls: &serde_json::Map<String, Value>,
+    meta: &serde_json::Map<String, Value>,
+    quarantined: &[QuarantinedPage],
+) -> Result<()> {
+    fs::write(out.join("urls.json"), serde_json::to_string_pretty(urls)?)?;
+    fs::write(
+        out.join("refresh.json"),
+        serde_json::to_string_pretty(
+            &json!({"scope": start.as_str(), "max_pages": max_pages, "pages": meta}),
+        )?,
+    )?;
+    let quarantined_path = out.join("quarantined.json");
+    if quarantined.is_empty() {
+        let _ = fs::remove_file(&quarantined_path);
+    } else {
+        fs::write(
+            &quarantined_path,
+            serde_json::to_string_pretty(quarantined)?,
+        )?;
+    }
+    Ok(())
+}

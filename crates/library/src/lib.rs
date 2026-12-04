@@ -19,6 +19,7 @@ use walkdir::WalkDir;
 pub mod clean;
 pub mod crawl;
 pub mod extract;
+pub mod http;
 pub mod miss;
 pub mod office;
 pub mod pdf;
