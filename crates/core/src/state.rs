@@ -8,16 +8,28 @@ use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 
 pub fn state_dir() -> Result<PathBuf> {
-    if let Some(dir) = std::env::var_os("FOOTNOTE_STATE_DIR") {
+    state_dir_with(|k| std::env::var_os(k))
+}
+
+fn state_dir_with<F>(mut get_env: F) -> Result<PathBuf>
+where
+    F: FnMut(&str) -> Option<std::ffi::OsString>,
+{
+    if let Some(dir) = get_env("FOOTNOTE_STATE_DIR").filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(dir));
     }
     let base = if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+        get_env("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
     } else {
-        std::env::var_os("XDG_STATE_HOME")
+        get_env("XDG_STATE_HOME")
+            .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .or_else(|| {
-                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
+                get_env("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|home| PathBuf::from(home).join(".local/state"))
             })
     };
     let base =
@@ -1225,5 +1237,54 @@ mod write_private_tests {
             !dir_needs_acl_restriction(&dir).unwrap(),
             "fix_private_dir must remove explicit Everyone ACE"
         );
+    }
+
+    #[test]
+    fn state_dir_ignores_empty_footnote_state_dir() {
+        let got = state_dir_with(|k| match k {
+            "FOOTNOTE_STATE_DIR" => Some(std::ffi::OsString::from("")),
+            "LOCALAPPDATA" => Some(std::ffi::OsString::from("/local")),
+            "XDG_STATE_HOME" => Some(std::ffi::OsString::from("/xdg")),
+            _ => None,
+        })
+        .unwrap();
+        let expected = if cfg!(windows) {
+            PathBuf::from("/local").join("footnote")
+        } else {
+            PathBuf::from("/xdg").join("footnote")
+        };
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn state_dir_preserves_nonempty_explicit_override() {
+        let got = state_dir_with(|k| match k {
+            "FOOTNOTE_STATE_DIR" => Some(std::ffi::OsString::from("/explicit")),
+            "LOCALAPPDATA" | "XDG_STATE_HOME" => Some(std::ffi::OsString::from("/fallback")),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(got, PathBuf::from("/explicit"));
+    }
+
+    #[test]
+    fn state_dir_ignores_empty_platform_env_vars() {
+        let err = state_dir_with(|k| match k {
+            "FOOTNOTE_STATE_DIR" | "LOCALAPPDATA" | "XDG_STATE_HOME" | "HOME" => {
+                Some(std::ffi::OsString::from(""))
+            }
+            _ => None,
+        });
+        assert!(err.is_err());
+
+        if !cfg!(windows) {
+            let got = state_dir_with(|k| match k {
+                "XDG_STATE_HOME" => Some(std::ffi::OsString::from("")),
+                "HOME" => Some(std::ffi::OsString::from("/home/user")),
+                _ => None,
+            })
+            .unwrap();
+            assert_eq!(got, PathBuf::from("/home/user/.local/state/footnote"));
+        }
     }
 }

@@ -315,20 +315,30 @@ pub fn is_link_meta(m: &fs::Metadata) -> bool {
 /// folder (`%LOCALAPPDATA%` on Windows, `~/.cache` elsewhere). Created on demand,
 /// never behind a link.
 pub fn scratch_dir() -> Result<std::path::PathBuf> {
-    let scratch = std::env::var_os("TMPDIR")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("LOCALAPPDATA")
-                .map(|p| std::path::PathBuf::from(p).join("Footnote/scratch"))
-        })
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(|p| std::path::PathBuf::from(p).join(".cache/Footnote/scratch"))
-        })
-        .ok_or_else(|| anyhow::anyhow!("configure TMPDIR for helper scratch space"))?;
+    let scratch = scratch_dir_with(|k| std::env::var_os(k))?;
     no_links(&scratch)?;
     std::fs::create_dir_all(&scratch)?;
     Ok(scratch)
+}
+
+fn scratch_dir_with<F>(mut get_env: F) -> Result<std::path::PathBuf>
+where
+    F: FnMut(&str) -> Option<std::ffi::OsString>,
+{
+    get_env("TMPDIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            get_env("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(|p| std::path::PathBuf::from(p).join("Footnote/scratch"))
+        })
+        .or_else(|| {
+            get_env("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|p| std::path::PathBuf::from(p).join(".cache/Footnote/scratch"))
+        })
+        .ok_or_else(|| anyhow::anyhow!("configure TMPDIR for helper scratch space"))
 }
 
 pub fn no_links(p: &Path) -> Result<()> {
@@ -752,5 +762,26 @@ mod helper_env_tests {
             "helper inherited the agent/cargo environment"
         );
         assert!(text.contains("path"), "helper lost PATH");
+    }
+
+    #[test]
+    fn scratch_dir_ignores_empty_env_vars() {
+        let got = crate::scratch_dir_with(|k| match k {
+            "TMPDIR" => Some(std::ffi::OsString::from("")),
+            "LOCALAPPDATA" => Some(std::ffi::OsString::from("")),
+            "HOME" => Some(std::ffi::OsString::from("/home/user")),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            got,
+            std::path::PathBuf::from("/home/user").join(".cache/Footnote/scratch")
+        );
+
+        let err = crate::scratch_dir_with(|k| match k {
+            "TMPDIR" | "LOCALAPPDATA" | "HOME" => Some(std::ffi::OsString::from("")),
+            _ => None,
+        });
+        assert!(err.is_err());
     }
 }

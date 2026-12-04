@@ -9,6 +9,7 @@ section is also its GitHub release notes.
 
 ### Fixed
 
+- Ignore empty directory environment variables so Footnote falls back to the configured state and scratch locations (#411).
 - Move memories when a project name uses different casing or the records still use the legacy global scope (#432).
 - Preserve document tracking when its settings cannot be read, and remove incompatible embeddings before publishing an installed bundle (#447).
 - Refresh cached keyword search results when a corpus database is replaced, and retry opening its index if an update is in progress (#421).
