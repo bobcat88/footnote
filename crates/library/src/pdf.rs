@@ -13,7 +13,7 @@
 //! transparently delegates to `tools/extract.py` (`pypdfium2` + `rapidocr-onnxruntime`).
 //! Encrypted, malformed, or over-limit PDFs fail closed immediately with zero panics.
 
-use crate::extract::{Extraction, Page};
+use crate::extract::{self, Extraction, Page};
 use anyhow::{Context, Result, bail};
 use pdfium_render::prelude::*;
 use std::{
@@ -24,9 +24,9 @@ use std::{
 };
 
 pub const PDF_EXTRACTOR: &str = "native-pdfium-v1";
-pub const MAX_PAGES: usize = 100;
-pub const MAX_CHARS: usize = 1_000_000;
-const MAX_UTF8_BYTES: usize = 4_000_000;
+pub const MAX_PAGES: usize = extract::MAX_PAGES;
+pub const MAX_CHARS: usize = extract::MAX_CHARS;
+const MAX_UTF8_BYTES: usize = extract::MAX_UTF8_BYTES;
 pub const OCR_MIN_TEXT_CHARS: usize = 80;
 pub const OCR_IMAGE_AREA_RATIO: f64 = 0.25;
 const MAX_FORM_DEPTH: usize = 16;
@@ -151,37 +151,7 @@ fn discovery_candidates(
     }
 
     // Priority 3: .venv/.../pypdfium2_raw/<libname>
-    let mut venv_roots: Vec<PathBuf> = Vec::new();
-    if let Some(py) = footnote_python {
-        // <venv>/Scripts/python.exe or <venv>/bin/python -> <venv>
-        if let Some(venv_dir) = py
-            .parent()
-            .and_then(Path::parent)
-            .filter(|p| !p.as_os_str().is_empty())
-        {
-            venv_roots.push(venv_dir.to_path_buf());
-        }
-    }
-
-    let mut project_roots: Vec<PathBuf> = Vec::new();
-    if let Some(exe) = exe_path
-        && let Some(bin) = exe.parent().filter(|p| !p.as_os_str().is_empty())
-    {
-        project_roots.push(bin.to_path_buf());
-        // Cargo binaries live at <checkout>/target/<profile>/footnote or .../deps/<test>.
-        for ancestor in bin.ancestors() {
-            if ancestor.file_name() == Some(OsStr::new("target"))
-                && let Some(repo) = ancestor.parent().filter(|p| !p.as_os_str().is_empty())
-            {
-                project_roots.push(repo.to_path_buf());
-                break;
-            }
-        }
-    }
-
-    for root in project_roots {
-        venv_roots.push(root.join(".venv"));
-    }
+    let venv_roots = extract::trusted_venv_roots(footnote_python, exe_path);
 
     for venv in venv_roots {
         if footnote_core::no_links(&venv).is_err() {
@@ -492,12 +462,8 @@ fn extract_with_pdfium(pdfium: &Pdfium, bytes: &[u8]) -> Result<PdfOutcome> {
         });
     }
 
-    let has_text = pages.iter().any(|p| !p.text.trim().is_empty());
-    Ok(PdfOutcome::Extracted(Extraction {
-        status: if has_text { "indexed" } else { "empty" }.into(),
-        extractor: format!("{PDF_EXTRACTOR};chunker-v2"),
-        pages,
-    }))
+    let extraction = Extraction::from_pages(pages, PDF_EXTRACTOR)?;
+    Ok(PdfOutcome::Extracted(extraction))
 }
 
 #[cfg(test)]
@@ -907,6 +873,12 @@ mod tests {
                 .iter()
                 .any(|p| p.starts_with(repo_a.join(".venv"))),
             "symlinked .venv must be rejected: {candidates_a:?}"
+        );
+
+        create_dir_link(&outside, &exe_a.parent().unwrap().join(".venv"));
+        assert!(
+            extract::python_path_for(&exe_a).is_err(),
+            "Python discovery must reject linked venvs without trying a bare interpreter directory"
         );
 
         // Case B: symlinked pypdfium2_raw directory inside real .venv.

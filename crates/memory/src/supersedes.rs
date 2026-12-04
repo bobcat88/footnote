@@ -49,14 +49,12 @@ pub(crate) fn memory_source(c: &Connection, chunk: i64, agent: bool) -> Result<(
     .with_context(|| format!("no agent memory with id {chunk}"))
 }
 pub(crate) fn retire(c: &Connection, source: i64, status: &str) -> Result<()> {
-    c.execute(
-        "UPDATE sources SET status=?2,revision=revision+1 WHERE id=?1",
-        params![source, status],
-    )?;
-    c.execute(
+    c.prepare_cached("UPDATE sources SET status=?2,revision=revision+1 WHERE id=?1")?
+        .execute(params![source, status])?;
+    c.prepare_cached(
         "DELETE FROM search_fts WHERE rowid IN (SELECT id FROM chunks WHERE source_id=?1)",
-        [source],
-    )?;
+    )?
+    .execute([source])?;
     Ok(())
 }
 
@@ -81,10 +79,10 @@ fn same_scope_candidates(
     c: &Connection,
     scope: &str,
     exclude_ids: &HashSet<i64>,
-) -> Result<HashMap<i64, (String, String)>> {
+) -> Result<HashSet<i64>> {
     let scope = normalize_scope(scope);
     if scope.is_empty() || scope == "personal" {
-        return Ok(HashMap::new());
+        return Ok(HashSet::new());
     }
     let scope_clause = if scope == "global" {
         format!("({MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}='user')")
@@ -92,14 +90,14 @@ fn same_scope_candidates(
         format!("{MEMORY_SCOPE}=?1")
     };
     let sql = format!(
-        "SELECT c.id, m.observed_at, c.text
+        "SELECT c.id
          FROM memories m
          JOIN sources s ON s.id=m.source_id
          JOIN chunks c ON c.source_id=s.id
          WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND {scope_clause}"
     );
     let mut stmt = c.prepare(&sql)?;
-    let mut out = HashMap::new();
+    let mut out = HashSet::new();
     let mut rows = if scope == "global" {
         stmt.query([])?
     } else {
@@ -110,7 +108,51 @@ fn same_scope_candidates(
         if exclude_ids.contains(&id) {
             continue;
         }
-        out.insert(id, (r.get::<_, String>(1)?, r.get::<_, String>(2)?));
+        out.insert(id);
+    }
+    Ok(out)
+}
+
+fn candidate_details(
+    c: &Connection,
+    scope: &str,
+    ids: &HashSet<i64>,
+) -> Result<HashMap<i64, (String, String)>> {
+    let scope_clause = if scope == "global" {
+        format!("({MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}='user')")
+    } else {
+        format!("{MEMORY_SCOPE}=?1")
+    };
+    let mut out = HashMap::new();
+    let ids: Vec<i64> = ids.iter().copied().collect();
+    for batch in ids.chunks(900) {
+        let placeholders = (1..=batch.len())
+            .map(|n| format!("?{}", n + usize::from(scope != "global")))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT c.id,m.observed_at,c.text FROM memories m
+             JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id
+             WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND {scope_clause}
+               AND c.id IN ({placeholders})"
+        );
+        let mut stmt = c.prepare_cached(&sql)?;
+        let mut values = Vec::with_capacity(batch.len() + usize::from(scope != "global"));
+        if scope != "global" {
+            values.push(rusqlite::types::Value::Text(scope.to_owned()));
+        }
+        values.extend(batch.iter().copied().map(rusqlite::types::Value::Integer));
+        let rows = stmt.query_map(rusqlite::params_from_iter(values), |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, observed, text) = row?;
+            out.insert(id, (observed, text));
+        }
     }
     Ok(out)
 }
@@ -135,25 +177,26 @@ pub fn possible_supersedes(
     }
     let mut excluded = exclude_ids.clone();
     excluded.extend(target_ids.iter().copied());
-    let cands = same_scope_candidates(c, &scope, &excluded)?;
-    if cands.is_empty() {
+    let candidates = same_scope_candidates(c, &scope, &excluded)?;
+    if candidates.is_empty() {
         return Ok(HashMap::new());
     }
-    let cand_set: HashSet<i64> = cands.keys().copied().collect();
     let matches = semantic::similar_chunks(
         c,
         model_identities,
         target_ids,
-        &cand_set,
+        &candidates,
         min_cosine,
         MAX_SUPERSESSION_HINTS,
     )?;
+    let matched_ids: HashSet<i64> = matches.values().flatten().map(|(id, _)| *id).collect();
+    let details = candidate_details(c, &scope, &matched_ids)?;
     let mut out = HashMap::new();
     for (tid, hits) in matches {
         let items: Vec<Value> = hits
             .into_iter()
             .filter_map(|(cid, cos)| {
-                let (observed_at, text) = cands.get(&cid)?;
+                let (observed_at, text) = details.get(&cid)?;
                 Some(json!({
                     "id": cid,
                     "excerpt": hint_excerpt(text),

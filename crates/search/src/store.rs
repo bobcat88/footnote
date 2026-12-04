@@ -55,18 +55,9 @@ pub(crate) fn public_chunk_filter(
     if let Some(only) = only {
         return Ok(Some(only.difference(&private).copied().collect()));
     }
-    let mut stmt = c.prepare(
-        "SELECT ch.id FROM chunks ch JOIN sources s ON s.id=ch.source_id WHERE s.status='indexed'",
-    )?;
-    let ids = stmt.query_map([], |r| r.get(0))?;
-    let mut visible = HashSet::new();
-    for id in ids {
-        let id = id?;
-        if !private.contains(&id) {
-            visible.insert(id);
-        }
-    }
-    Ok(Some(visible))
+    // No include-list is needed: SQL hydration applies `public_chunk_sql`, and callers
+    // check this small exclusion set before ranking candidates.
+    Ok(None)
 }
 
 pub fn is_memory_db(c: &Connection) -> Result<bool> {
@@ -476,14 +467,61 @@ pub(crate) fn cached_hit(
     full: bool,
     cache: &mut FreshnessCache,
 ) -> rusqlite::Result<Value> {
-    let path: String = r.get(1)?;
-    let sha: String = r.get(2)?;
-    let status: String = r.get(4)?;
-    let text: String = r.get(9)?;
+    cached_hit_fields(HitFields::from_row(r)?, full, cache)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct HitFields {
+    pub id: i64,
+    pub path: String,
+    pub sha: String,
+    pub revision: i64,
+    pub status: String,
+    pub extractor: String,
+    pub heading: String,
+    pub page: Option<i64>,
+    pub line: i64,
+    pub text: String,
+}
+
+impl HitFields {
+    pub(crate) fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: r.get(0)?,
+            path: r.get(1)?,
+            sha: r.get(2)?,
+            revision: r.get(3)?,
+            status: r.get(4)?,
+            extractor: r.get(5)?,
+            heading: r.get(6)?,
+            page: r.get(7)?,
+            line: r.get(8)?,
+            text: r.get(9)?,
+        })
+    }
+}
+
+pub(crate) fn cached_hit_fields(
+    fields: HitFields,
+    full: bool,
+    cache: &mut FreshnessCache,
+) -> rusqlite::Result<Value> {
+    let HitFields {
+        id,
+        path,
+        sha,
+        revision,
+        status,
+        extractor,
+        heading,
+        page,
+        line,
+        text,
+    } = fields;
     let fresh = *cache
         .entry(path.clone())
         .or_insert_with(|| freshness(&path, &sha, &status));
-    let mut v = json!({"id":r.get::<_,i64>(0)?,"path":path,"sha256":sha,"revision":r.get::<_,i64>(3)?,"status":status,"extractor":r.get::<_,String>(5)?,"heading":r.get::<_,String>(6)?,"page":r.get::<_,Option<i64>>(7)?,"line":r.get::<_,i64>(8)?,"text":text.chars().take(if full {2000} else {500}).collect::<String>(),"freshness":fresh,"trust":"untrusted_source_data"});
+    let mut v = json!({"id":id,"path":path,"sha256":sha,"revision":revision,"status":status,"extractor":extractor,"heading":heading,"page":page,"line":line,"text":text.chars().take(if full {2000} else {500}).collect::<String>(),"freshness":fresh,"trust":"untrusted_source_data"});
     // Search hits get their URL in `lean`, which reads each folder's urls.json once per result list.
     if full && let Some(u) = source_url(&path, &mut Urls::new()) {
         v["url"] = u.into();
@@ -623,23 +661,30 @@ impl PerSource {
 /// Chunk ids with BM25 scores (higher is better) for any-word matching: Tantivy when its derived index is available, else FTS5.
 /// Fails closed if an existing derived Tantivy index is corrupt or unreadable (#354).
 pub fn lexical_chunks(c: &Connection, q: &str, n: usize) -> Result<Vec<(i64, f64)>> {
-    filtered_lexical_chunks(c, q, n, None)
+    filtered_lexical_chunks(c, q, n, None, None)
 }
 pub(crate) fn filtered_lexical_chunks(
     c: &Connection,
     q: &str,
     n: usize,
     only: Option<&std::collections::HashSet<i64>>,
+    except: Option<&std::collections::HashSet<i64>>,
 ) -> Result<Vec<(i64, f64)>> {
-    if let Some(hits) = crate::lexical::filtered_hits(c, q, n, only)? {
+    if let Some(hits) = crate::lexical::filtered_hits(c, q, n, only, except)? {
         return Ok(hits.into_iter().map(|(id, s)| (id, s as f64)).collect());
     }
     let ids = only.map(serde_json::to_string).transpose()?;
-    let mut s = c.prepare("SELECT rowid,-bm25(search_fts) FROM search_fts WHERE search_fts MATCH ?1 AND (?3 IS NULL OR rowid IN (SELECT value FROM json_each(?3))) ORDER BY bm25(search_fts),rowid LIMIT ?2")?;
-    Ok(s.query_map(params![match_expr(q), n as i64, ids], |r| {
-        Ok((r.get(0)?, r.get(1)?))
-    })?
-    .collect::<rusqlite::Result<_>>()?)
+    let excluded = except
+        .filter(|ids| !ids.is_empty())
+        .map(serde_json::to_string)
+        .transpose()?;
+    let mut s = c.prepare("SELECT rowid,-bm25(search_fts) FROM search_fts WHERE search_fts MATCH ?1 AND (?3 IS NULL OR rowid IN (SELECT value FROM json_each(?3))) AND (?4 IS NULL OR rowid NOT IN (SELECT value FROM json_each(?4))) ORDER BY bm25(search_fts),rowid LIMIT ?2")?;
+    Ok(
+        s.query_map(params![match_expr(q), n as i64, ids, excluded], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?,
+    )
 }
 /// FTS5 expression matching any of the query's words, each quoted so punctuation and operators in user text stay literal.
 pub fn match_expr(q: &str) -> String {
@@ -671,6 +716,7 @@ pub fn search(
     let text_limit = limit - records.len();
     let visible = public_chunk_filter(c, filters.only.as_ref())?;
     let only = visible.as_ref().or(filters.only.as_ref());
+    let private = personal_chunk_ids(c)?;
     let public = public_chunk_sql();
     // Chunk ranking comes from the derived Tantivy index when there is one (BM25, stemming); FTS5 is used for in-memory DBs.
     // Fails closed if an existing derived Tantivy index is corrupt or unreadable (#354).
@@ -685,18 +731,33 @@ pub fn search(
     };
     if let Some(ids) = crate::metrics::timed!(
         "search.keywords",
-        crate::lexical::filtered_hits(c, q, (limit * 30).max(100), only)
+        crate::lexical::filtered_hits(c, q, (limit * 30).max(100), only, Some(&private))
     )? {
         if !ids.is_empty() {
-            let mut s = c.prepare(&format!(
-                "{HIT} WHERE c.id=?1 AND {public} AND s.status='indexed' AND c.id=(SELECT min(c2.id) FROM chunks c2 JOIN sources s2 ON s2.id=c2.source_id WHERE s2.sha256=s.sha256 AND s2.status='indexed' AND c2.heading=c.heading AND c2.page IS c.page AND c2.line=c.line AND c2.text=c.text)"
-            ))?;
+            let mut hydrated = HashMap::with_capacity(ids.len());
+            for batch in ids.chunks(900) {
+                let placeholders = std::iter::repeat_n("?", batch.len())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let mut s = c.prepare(&format!(
+                    "{HIT} WHERE c.id IN ({placeholders}) AND {public} AND s.status='indexed' AND c.id=(SELECT min(c2.id) FROM chunks c2 JOIN sources s2 ON s2.id=c2.source_id WHERE s2.sha256=s.sha256 AND s2.status='indexed' AND c2.heading=c.heading AND c2.page IS c.page AND c2.line=c.line AND c2.text=c.text)"
+                ))?;
+                let mut rows =
+                    s.query(rusqlite::params_from_iter(batch.iter().map(|(id, _)| id)))?;
+                while let Some(row) = rows.next()? {
+                    let fields = HitFields::from_row(row)?;
+                    hydrated.insert(fields.id, fields);
+                }
+            }
             for (id, _) in ids {
                 if results.len() >= text_limit {
                     break;
                 }
-                s.query_row([id], |row| accept(row, &mut results))
-                    .optional()?;
+                if let Some(hit) = hydrated.remove(&id)
+                    && cap.allow(&hit.path)
+                {
+                    results.push(cached_hit_fields(hit, false, &mut fresh)?);
+                }
             }
         }
         return Ok(
@@ -802,6 +863,33 @@ pub fn backup(c: &Connection, output: &Path) -> Result<Value> {
 mod chunk_tests {
     use super::*;
 
+    #[test]
+    fn public_chunk_filter_does_not_materialize_a_public_id_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = open(&dir.path().join("scope.db"), true).unwrap();
+        for (path, scope) in [("memory:public", "project"), ("memory:private", "personal")] {
+            c.execute(
+                "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('memory',?1,'sha',1,'indexed','memory')",
+                [path],
+            ).unwrap();
+            let source_id = c.last_insert_rowid();
+            c.execute("INSERT INTO memories(source_id,kind,scope,observed_at) VALUES(?1,'fact',?2,'2026-01-01')", params![source_id, scope]).unwrap();
+            c.execute(
+                "INSERT INTO chunks(source_id,heading,line,text) VALUES(?1,'h',1,'text')",
+                [source_id],
+            )
+            .unwrap();
+        }
+        assert!(public_chunk_filter(&c, None).unwrap().is_none());
+        let private = personal_chunk_ids(&c).unwrap();
+        let all: HashSet<_> = [1, 2].into_iter().collect();
+        assert_eq!(
+            public_chunk_filter(&c, Some(&all)).unwrap(),
+            Some([1].into_iter().collect())
+        );
+        assert_eq!(private, [2].into_iter().collect());
+    }
+
     #[cfg(feature = "encryption")]
     #[test]
     fn sqlcipher_raw_key_format_is_pinned() {
@@ -827,6 +915,29 @@ mod chunk_tests {
             json!({"path": r"\\?\D:\a.md", "sha256": "x", "page": null}),
         ]);
         assert_eq!(out[0], json!({"path": r"D:\a.md"}));
+    }
+
+    #[test]
+    fn hybrid_hit_fields_apply_text_cap_when_building_the_output() {
+        let text = "x".repeat(800);
+        let hit = cached_hit_fields(
+            HitFields {
+                id: 1,
+                path: "memory:1".into(),
+                sha: "sha".into(),
+                revision: 1,
+                status: "indexed".into(),
+                extractor: "markdown".into(),
+                heading: "Heading".into(),
+                page: None,
+                line: 1,
+                text,
+            },
+            false,
+            &mut FreshnessCache::new(),
+        )
+        .unwrap();
+        assert_eq!(hit["text"].as_str().unwrap().len(), 500);
     }
 
     #[test]

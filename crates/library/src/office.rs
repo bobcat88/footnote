@@ -1,15 +1,19 @@
 //! Pure-Rust text extraction for Office formats (`.docx`, `.pptx`, `.xlsx`, `.xls`, `.ods`).
 //! Replaces Python `.venv` delegation for Office documents (#370).
-use crate::extract::{Extraction, Page};
+use crate::extract::{self, Extraction, Page};
 use anyhow::{Context, Result, bail};
 use calamine::{Data, DataRef, Ods, Reader, Xls, Xlsx, XlsxError};
 use quick_xml::{Reader as XmlReader, events::Event};
-use std::io::{Cursor, Read};
+use std::{
+    borrow::Cow,
+    io::{Cursor, Read},
+};
 use zip::ZipArchive;
 
 pub const OFFICE_EXTRACTOR: &str = "native-office-v1";
-const MAX_CHARS: usize = 1_000_000;
-const MAX_PAGES: usize = 100;
+const MAX_UTF8_BYTES: usize = extract::MAX_UTF8_BYTES;
+const MAX_CHARS: usize = extract::MAX_CHARS;
+const MAX_PAGES: usize = extract::MAX_PAGES;
 const MAX_XML_BYTES: u64 = 16_000_000;
 const MAX_ZIP_ENTRIES: usize = 1_000;
 const MAX_ZIP_TOTAL_BYTES: u64 = 64_000_000;
@@ -30,16 +34,7 @@ pub fn extract_office(bytes: &[u8], ext: &str) -> Result<Extraction> {
         "xlsx" | "xls" | "ods" => extract_spreadsheet(bytes, &ext)?,
         _ => bail!("unsupported office extension: {ext}"),
     };
-    let total_chars: usize = pages.iter().map(|p| p.text.len()).sum();
-    if total_chars > MAX_CHARS {
-        bail!("extracted text limit exceeded");
-    }
-    let has_text = pages.iter().any(|p| !p.text.trim().is_empty());
-    Ok(Extraction {
-        status: if has_text { "indexed" } else { "empty" }.into(),
-        extractor: format!("{OFFICE_EXTRACTOR};chunker-v2"),
-        pages,
-    })
+    Extraction::from_pages(pages, OFFICE_EXTRACTOR)
 }
 
 fn read_zip_entry(archive: &mut ZipArchive<Cursor<&[u8]>>, name: &str) -> Result<Option<String>> {
@@ -102,51 +97,45 @@ fn resolve_general_ref(e: &quick_xml::events::BytesRef<'_>) -> Option<char> {
     }
 }
 
-fn ensure_text_budget(
-    out: &str,
-    row_chars: usize,
-    cell_buf: &str,
-    para_chars: usize,
-    extra: usize,
-) -> Result<()> {
-    let total = out
-        .len()
-        .saturating_add(row_chars)
-        .saturating_add(cell_buf.len())
-        .saturating_add(para_chars)
-        .saturating_add(extra);
-    if total > MAX_CHARS {
+fn ensure_text_budget(bytes: usize, chars: usize) -> Result<()> {
+    if bytes > MAX_UTF8_BYTES || chars > MAX_CHARS {
         bail!("extracted text limit exceeded");
     }
     Ok(())
 }
 
 fn push_para_str(
-    out: &str,
-    row_chars: usize,
-    cell_buf: &str,
     para_buf: &mut String,
     para_bytes: &mut usize,
+    budget_bytes: &mut usize,
+    budget_chars: &mut usize,
     text: &str,
 ) -> Result<()> {
-    ensure_text_budget(out, row_chars, cell_buf, *para_bytes, text.len())?;
+    let bytes = budget_bytes.saturating_add(text.len());
+    let chars = budget_chars.saturating_add(text.chars().count());
+    ensure_text_budget(bytes, chars)?;
     para_buf.push_str(text);
     *para_bytes = para_bytes.saturating_add(text.len());
+    *budget_bytes = bytes;
+    *budget_chars = chars;
     Ok(())
 }
 
 fn push_para_char(
-    out: &str,
-    row_chars: usize,
-    cell_buf: &str,
     para_buf: &mut String,
     para_bytes: &mut usize,
+    budget_bytes: &mut usize,
+    budget_chars: &mut usize,
     ch: char,
 ) -> Result<()> {
     let len = ch.len_utf8();
-    ensure_text_budget(out, row_chars, cell_buf, *para_bytes, len)?;
+    let bytes = budget_bytes.saturating_add(len);
+    let chars = budget_chars.saturating_add(1);
+    ensure_text_budget(bytes, chars)?;
     para_buf.push(ch);
     *para_bytes = para_bytes.saturating_add(len);
+    *budget_bytes = bytes;
+    *budget_chars = chars;
     Ok(())
 }
 
@@ -218,28 +207,43 @@ struct ParaFrame {
     in_cell: bool,
 }
 
+#[derive(Default)]
+struct OoxmlWriter {
+    out: String,
+    in_table: usize,
+    in_row: bool,
+    in_cell: bool,
+    in_text: bool,
+    para_stack: Vec<ParaFrame>,
+    para_bytes: usize,
+    budget_bytes: usize,
+    budget_chars: usize,
+    cell_buf: String,
+    row_buf: String,
+    row_has_cells: bool,
+    row_has_text: bool,
+    shape_heading_lvl: Option<usize>,
+    in_shape: bool,
+    shape_emitted_heading: bool,
+}
+
+impl OoxmlWriter {
+    fn add_synthetic(&mut self, text: &str) -> Result<()> {
+        let bytes = self.budget_bytes.saturating_add(text.len());
+        let chars = self.budget_chars.saturating_add(text.chars().count());
+        ensure_text_budget(bytes, chars)?;
+        self.budget_bytes = bytes;
+        self.budget_chars = chars;
+        Ok(())
+    }
+}
+
 fn parse_ooxml(xml: &str, mode: OoxmlMode) -> Result<String> {
     let docx = mode.is_docx();
     let mut reader = XmlReader::from_str(xml);
     reader.config_mut().trim_text(false);
 
-    let mut out = String::new();
-    let mut in_table: usize = 0;
-    let mut in_row = false;
-    let mut in_cell = false;
-    let mut in_text = false;
-    let mut para_stack: Vec<ParaFrame> = Vec::new();
-    let mut para_bytes: usize = 0;
-    let mut cell_buf = String::new();
-    // The current table row, cells joined by " | ". Its length is the row's
-    // contribution to the text budget.
-    let mut row_buf = String::new();
-    let mut row_has_cells = false;
-    let mut row_has_text = false;
-    // pptx: the enclosing shape's placeholder heading level.
-    let mut shape_heading_lvl: Option<usize> = None;
-    let mut in_shape = false;
-    let mut shape_emitted_heading = false;
+    let mut writer = OoxmlWriter::default();
 
     loop {
         match reader.read_event() {
@@ -249,172 +253,184 @@ fn parse_ooxml(xml: &str, mode: OoxmlMode) -> Result<String> {
                     unreachable!("matched Start or Empty above");
                 };
                 match e.local_name().as_ref() {
-                    "pStyle" if docx && !para_stack.is_empty() && in_table == 0 => {
+                    "pStyle" if docx && !writer.para_stack.is_empty() && writer.in_table == 0 => {
                         if let Some(val) = attr_value(&e, "val")
-                            && let Some(frame) = para_stack.last_mut()
+                            && let Some(frame) = writer.para_stack.last_mut()
                         {
                             frame.heading_lvl = heading_level_from_style(&val);
                         }
                     }
-                    "ph" if in_shape && mode.reads_placeholders() => {
+                    "ph" if writer.in_shape && mode.reads_placeholders() => {
                         if let Some(lvl) = placeholder_heading_level(&e) {
-                            shape_heading_lvl = lvl;
+                            writer.shape_heading_lvl = lvl;
                         }
                     }
-                    "tab" if docx && !para_stack.is_empty() => {
-                        if let Some(frame) = para_stack.last_mut() {
+                    "tab" if docx && !writer.para_stack.is_empty() => {
+                        if let Some(frame) = writer.para_stack.last_mut() {
                             push_para_char(
-                                &out,
-                                row_buf.len(),
-                                &cell_buf,
                                 &mut frame.buf,
-                                &mut para_bytes,
+                                &mut writer.para_bytes,
+                                &mut writer.budget_bytes,
+                                &mut writer.budget_chars,
                                 '\t',
                             )?;
                         }
                     }
-                    "br" if !para_stack.is_empty() => {
-                        if let Some(frame) = para_stack.last_mut() {
+                    "br" if !writer.para_stack.is_empty() => {
+                        if let Some(frame) = writer.para_stack.last_mut() {
                             push_para_char(
-                                &out,
-                                row_buf.len(),
-                                &cell_buf,
                                 &mut frame.buf,
-                                &mut para_bytes,
+                                &mut writer.para_bytes,
+                                &mut writer.budget_bytes,
+                                &mut writer.budget_chars,
                                 '\n',
                             )?;
                         }
                     }
-                    "cr" if docx && !para_stack.is_empty() => {
-                        if let Some(frame) = para_stack.last_mut() {
+                    "cr" if docx && !writer.para_stack.is_empty() => {
+                        if let Some(frame) = writer.para_stack.last_mut() {
                             push_para_char(
-                                &out,
-                                row_buf.len(),
-                                &cell_buf,
                                 &mut frame.buf,
-                                &mut para_bytes,
+                                &mut writer.para_bytes,
+                                &mut writer.budget_bytes,
+                                &mut writer.budget_chars,
                                 '\n',
                             )?;
                         }
                     }
                     "sp" if !docx && is_start => {
-                        in_shape = true;
-                        shape_heading_lvl = None;
-                        shape_emitted_heading = false;
+                        writer.in_shape = true;
+                        writer.shape_heading_lvl = None;
+                        writer.shape_emitted_heading = false;
                     }
-                    "tbl" if is_start => in_table += 1,
-                    "tr" if is_start && in_table == 1 => {
-                        in_row = true;
-                        row_buf.clear();
-                        row_has_cells = false;
-                        row_has_text = false;
+                    "tbl" if is_start => writer.in_table += 1,
+                    "tr" if is_start && writer.in_table == 1 => {
+                        writer.in_row = true;
+                        writer.row_buf.clear();
+                        writer.row_has_cells = false;
+                        writer.row_has_text = false;
                     }
-                    "tc" if is_start && in_table == 1 && in_row => {
-                        in_cell = true;
-                        cell_buf.clear();
+                    "tc" if is_start && writer.in_table == 1 && writer.in_row => {
+                        writer.in_cell = true;
+                        writer.cell_buf.clear();
                     }
                     "p" if is_start => {
-                        if para_stack.len() >= MAX_PARA_DEPTH {
+                        if writer.para_stack.len() >= MAX_PARA_DEPTH {
                             bail!("OOXML paragraph nesting exceeds {MAX_PARA_DEPTH}");
                         }
-                        para_stack.push(ParaFrame {
+                        writer.para_stack.push(ParaFrame {
                             buf: String::new(),
                             heading_lvl: None,
-                            in_cell,
+                            in_cell: writer.in_cell,
                         });
                     }
-                    "t" if is_start && !para_stack.is_empty() => in_text = true,
+                    "t" if is_start && !writer.para_stack.is_empty() => writer.in_text = true,
                     _ => {}
                 }
             }
-            Ok(Event::Text(e)) if in_text => {
-                if let Some(frame) = para_stack.last_mut() {
+            Ok(Event::Text(e)) if writer.in_text => {
+                if let Some(frame) = writer.para_stack.last_mut() {
                     push_para_str(
-                        &out,
-                        row_buf.len(),
-                        &cell_buf,
                         &mut frame.buf,
-                        &mut para_bytes,
+                        &mut writer.para_bytes,
+                        &mut writer.budget_bytes,
+                        &mut writer.budget_chars,
                         e.as_ref(),
                     )?;
                 }
             }
-            Ok(Event::GeneralRef(e)) if in_text => {
+            Ok(Event::GeneralRef(e)) if writer.in_text => {
                 if let Some(ch) = resolve_general_ref(&e)
-                    && let Some(frame) = para_stack.last_mut()
+                    && let Some(frame) = writer.para_stack.last_mut()
                 {
                     push_para_char(
-                        &out,
-                        row_buf.len(),
-                        &cell_buf,
                         &mut frame.buf,
-                        &mut para_bytes,
+                        &mut writer.para_bytes,
+                        &mut writer.budget_bytes,
+                        &mut writer.budget_chars,
                         ch,
                     )?;
                 }
             }
             Ok(Event::End(e)) => match e.local_name().as_ref() {
-                "t" => in_text = false,
+                "t" => writer.in_text = false,
                 "p" => {
-                    if let Some(frame) = para_stack.pop() {
-                        para_bytes = para_bytes.saturating_sub(frame.buf.len());
+                    if let Some(frame) = writer.para_stack.pop() {
+                        writer.para_bytes = writer.para_bytes.saturating_sub(frame.buf.len());
                         let trimmed = frame.buf.trim();
+                        writer.budget_bytes = writer
+                            .budget_bytes
+                            .saturating_sub(frame.buf.len().saturating_sub(trimmed.len()));
+                        writer.budget_chars = writer.budget_chars.saturating_sub(
+                            frame
+                                .buf
+                                .chars()
+                                .count()
+                                .saturating_sub(trimmed.chars().count()),
+                        );
                         if !trimmed.is_empty() {
                             let lvl = if docx {
                                 frame.heading_lvl
                             } else {
-                                shape_heading_lvl
+                                writer.shape_heading_lvl
                             };
                             if frame.in_cell {
-                                if !cell_buf.is_empty() {
-                                    cell_buf.push(' ');
+                                if !writer.cell_buf.is_empty() {
+                                    writer.add_synthetic(" ")?;
+                                    writer.cell_buf.push(' ');
                                 }
-                                cell_buf.push_str(trimmed);
+                                writer.cell_buf.push_str(trimmed);
                             } else if let Some(lvl) = lvl
-                                && (docx || !shape_emitted_heading)
+                                && (docx || !writer.shape_emitted_heading)
                             {
-                                shape_emitted_heading = true;
+                                writer.shape_emitted_heading = true;
                                 for _ in 0..lvl {
-                                    out.push('#');
+                                    writer.add_synthetic("#")?;
+                                    writer.out.push('#');
                                 }
-                                out.push(' ');
-                                out.push_str(trimmed);
-                                out.push('\n');
+                                writer.add_synthetic(" ")?;
+                                writer.out.push(' ');
+                                writer.out.push_str(trimmed);
+                                writer.add_synthetic("\n")?;
+                                writer.out.push('\n');
                             } else {
-                                out.push_str(trimmed);
-                                out.push('\n');
+                                writer.out.push_str(trimmed);
+                                writer.add_synthetic("\n")?;
+                                writer.out.push('\n');
                             }
                         }
-                        ensure_text_budget(&out, row_buf.len(), &cell_buf, para_bytes, 0)?;
+                        ensure_text_budget(writer.budget_bytes, writer.budget_chars)?;
                     }
                 }
-                "tc" if in_table == 1 && in_cell => {
-                    in_cell = false;
-                    let cell = cell_buf.trim();
-                    if row_has_cells {
-                        row_buf.push_str(" | ");
+                "tc" if writer.in_table == 1 && writer.in_cell => {
+                    writer.in_cell = false;
+                    if writer.row_has_cells {
+                        writer.add_synthetic(" | ")?;
+                        writer.row_buf.push_str(" | ");
                     }
-                    row_has_cells = true;
-                    row_has_text |= !cell.is_empty();
-                    row_buf.push_str(cell);
-                    cell_buf.clear();
-                    ensure_text_budget(&out, row_buf.len(), &cell_buf, para_bytes, 0)?;
+                    let cell = writer.cell_buf.trim();
+                    writer.row_has_cells = true;
+                    writer.row_has_text |= !cell.is_empty();
+                    writer.row_buf.push_str(cell);
+                    writer.cell_buf.clear();
+                    ensure_text_budget(writer.budget_bytes, writer.budget_chars)?;
                 }
-                "tr" if in_table == 1 && in_row => {
-                    in_row = false;
-                    if row_has_text {
-                        out.push_str(&row_buf);
-                        out.push('\n');
+                "tr" if writer.in_table == 1 && writer.in_row => {
+                    writer.in_row = false;
+                    if writer.row_has_text {
+                        writer.out.push_str(&writer.row_buf);
+                        writer.add_synthetic("\n")?;
+                        writer.out.push('\n');
                     }
-                    row_buf.clear();
-                    row_has_cells = false;
-                    row_has_text = false;
-                    ensure_text_budget(&out, row_buf.len(), &cell_buf, para_bytes, 0)?;
+                    writer.row_buf.clear();
+                    writer.row_has_cells = false;
+                    writer.row_has_text = false;
+                    ensure_text_budget(writer.budget_bytes, writer.budget_chars)?;
                 }
-                "tbl" => in_table = in_table.saturating_sub(1),
+                "tbl" => writer.in_table = writer.in_table.saturating_sub(1),
                 "sp" if !docx => {
-                    in_shape = false;
-                    shape_heading_lvl = None;
+                    writer.in_shape = false;
+                    writer.shape_heading_lvl = None;
                 }
                 _ => {}
             },
@@ -423,7 +439,7 @@ fn parse_ooxml(xml: &str, mode: OoxmlMode) -> Result<String> {
             _ => {}
         }
     }
-    Ok(out)
+    Ok(writer.out)
 }
 
 fn normalize_pptx_target(target: &str) -> Result<String> {
@@ -523,7 +539,7 @@ fn extract_pptx(bytes: &[u8]) -> Result<Vec<Page>> {
             }
         }
         total += text.len();
-        if total > MAX_CHARS {
+        if total > MAX_UTF8_BYTES {
             bail!("extracted text limit exceeded");
         }
         pages.push(Page {
@@ -560,6 +576,14 @@ fn open_bounded_zip<'a>(bytes: &'a [u8], label: &str) -> Result<ZipArchive<Curso
     Ok(archive)
 }
 
+fn zip_entry_name(
+    name: std::result::Result<Cow<'_, str>, zip::result::ZipError>,
+    index: usize,
+) -> String {
+    name.map(Cow::into_owned)
+        .unwrap_or_else(|_| format!("#{index}"))
+}
+
 fn validate_zip_bounds(archive: &mut ZipArchive<Cursor<&[u8]>>, label: &str) -> Result<()> {
     let entry_count = archive.len();
     if entry_count > MAX_ZIP_ENTRIES {
@@ -572,10 +596,7 @@ fn validate_zip_bounds(archive: &mut ZipArchive<Cursor<&[u8]>>, label: &str) -> 
         let entry = archive
             .by_index(i)
             .with_context(|| format!("inspecting {label} zip entry #{i}"))?;
-        let entry_name = entry
-            .name()
-            .map(std::borrow::Cow::into_owned)
-            .unwrap_or_else(|_| format!("#{i}"));
+        let entry_name = zip_entry_name(entry.name(), i);
         let declared = entry.size();
         if declared > MAX_XML_BYTES {
             bail!("{label} zip entry {entry_name} exceeds size limit");
@@ -593,10 +614,7 @@ fn validate_zip_bounds(archive: &mut ZipArchive<Cursor<&[u8]>>, label: &str) -> 
         let entry = archive
             .by_index(i)
             .with_context(|| format!("reading {label} zip entry #{i}"))?;
-        let entry_name = entry
-            .name()
-            .map(std::borrow::Cow::into_owned)
-            .unwrap_or_else(|_| format!("#{i}"));
+        let entry_name = zip_entry_name(entry.name(), i);
         let remaining_total = MAX_ZIP_TOTAL_BYTES - actual_total;
         let entry_limit = MAX_XML_BYTES.min(remaining_total);
         let mut limited = entry.take(entry_limit.saturating_add(1));
@@ -1224,7 +1242,7 @@ where
                 has_data = true;
                 text.push_str(&cells.join(" | "));
                 text.push('\n');
-                if total + text.len() > MAX_CHARS {
+                if total + text.len() > MAX_UTF8_BYTES {
                     bail!("extracted text limit exceeded");
                 }
             }
@@ -1233,7 +1251,7 @@ where
             text.clear();
         }
         total += text.len();
-        if total > MAX_CHARS {
+        if total > MAX_UTF8_BYTES {
             bail!("extracted text limit exceeded");
         }
         pages.push(Page {
@@ -1454,6 +1472,18 @@ mod tests {
         assert!(text.contains("Composant | Latence p95"));
         assert!(text.contains("Tantivy | 3.0 ms"));
         assert!(!text.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn docx_utf8_byte_count_uses_shared_character_limit() {
+        let text = "é".repeat(MAX_CHARS / 2 + 1);
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>"#
+        );
+        let extracted = parse_docx_xml(&xml).unwrap();
+        assert!(extracted.len() > MAX_CHARS);
+        assert!(extracted.len() <= MAX_UTF8_BYTES);
+        assert!(extracted.chars().count() <= MAX_CHARS);
     }
 
     #[test]

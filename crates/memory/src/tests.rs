@@ -2189,6 +2189,67 @@ fn saving_handoff_supersedes_older_handoffs_and_startup_pack_excludes_stale_sess
 }
 
 #[test]
+fn remember_supersedes_earlier_same_day_handoff_inside_batch() {
+    let (_dir, mut c) = test_db();
+    let today = super::current_utc_date();
+    let report = super::remember(
+        &mut c,
+        &serde_json::json!([
+            {"text":"First handoff: parser work started", "kind":"session", "scope":"alpha", "observed_at":today, "tags":["handoff"]},
+            {"text":"Second handoff: parser work completed", "kind":"session", "scope":"alpha", "observed_at":today, "tags":["handoff"]}
+        ]),
+        &[],
+        "cli",
+    )
+    .unwrap();
+    let ids: Vec<i64> = report["stored"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 2, "{report}");
+    assert_eq!(status_by_chunk(&c, ids[0]), "superseded");
+    assert_eq!(status_by_chunk(&c, ids[1]), "indexed");
+}
+
+#[test]
+fn remember_handoff_supersedes_even_after_same_scope_expiry_scan() {
+    let (_dir, mut c) = test_db();
+    let today = super::current_utc_date();
+    let observed = super::supersedes::format_days(super::recall::parse_days(&today).unwrap() - 1);
+    let earlier = save_test(
+        &mut c,
+        serde_json::json!([{
+            "text": "Earlier handoff: parser work is ready.",
+            "kind": "session",
+            "scope": "alpha",
+            "observed_at": observed,
+            "tags": ["handoff"]
+        }]),
+    )[0];
+    let report = super::remember(
+        &mut c,
+        &serde_json::json!([
+            {"text":"Session note: parser review is planned", "kind":"session", "scope":"alpha", "observed_at":observed},
+            {"text":"Latest handoff: parser review is complete", "kind":"session", "scope":"alpha", "observed_at":observed, "tags":["handoff"]}
+        ]),
+        &[],
+        "cli",
+    )
+    .unwrap();
+    let ids: Vec<i64> = report["stored"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(status_by_chunk(&c, earlier), "superseded");
+    assert_eq!(status_by_chunk(&c, ids[0]), "indexed");
+    assert_eq!(status_by_chunk(&c, ids[1]), "indexed");
+}
+
+#[test]
 fn remember_deduplicates_normalized_and_inflection_near_duplicates_but_keeps_distinct_numbers() {
     let (_dir, mut c) = test_db();
     let first = super::remember(
@@ -2282,6 +2343,91 @@ fn remember_deduplicates_normalized_and_inflection_near_duplicates_but_keeps_dis
             .as_str()
             .is_some_and(|w| w.contains("500")),
         "{long_report}"
+    );
+}
+
+#[test]
+fn remember_dedup_cache_keeps_newest_matching_write_first() {
+    let (_dir, mut c) = test_db();
+    let seeded = save_test(
+        &mut c,
+        serde_json::json!([
+            {"text":"Keep the local memory index healthy", "kind":"fact", "scope":"alpha", "observed_at":"2026-11-27"},
+            {"text":"Keep local memory indexes healthy", "kind":"fact", "scope":"alpha", "observed_at":"2026-11-28"},
+            {"text":"Database port is 5432 for orchard", "kind":"fact", "scope":"alpha", "observed_at":"2026-11-29"}
+        ]),
+    );
+    let replaced = seeded[2];
+    let report = super::remember(
+        &mut c,
+        &serde_json::json!([
+            {"text":"A local dashboard needs a blue header", "kind":"fact", "scope":"alpha", "observed_at":"2026-11-30"},
+            {"text":"Keep local memory index healthy", "kind":"fact", "scope":"alpha", "observed_at":"2026-12-01", "supersedes":replaced},
+            {"text":"Keep the local memory index healthy", "kind":"fact", "scope":"alpha", "observed_at":"2026-12-02"}
+        ]),
+        &[],
+        "mcp",
+    )
+    .unwrap();
+    let stored = report["stored"].as_array().unwrap();
+    assert_eq!(stored.len(), 2, "{report}");
+    assert_eq!(report["duplicates"], 1, "{report}");
+    assert_eq!(report["deduplicated"][0]["existing_id"], stored[1]["id"]);
+}
+
+#[test]
+fn remember_deduplicates_new_items_within_batch_and_skips_noop_index_work() {
+    let (_dir, mut c) = test_db();
+    let report = super::remember(
+        &mut c,
+        &serde_json::json!([
+            {"text":"Keep the local memory index healthy", "kind":"fact", "scope":"alpha", "observed_at":"2026-11-27"},
+            {"text":"Keep local memory indexes healthy", "kind":"fact", "scope":"alpha", "observed_at":"2026-11-27"}
+        ]),
+        &[std::path::PathBuf::from("missing-model")],
+        "mcp",
+    )
+    .unwrap();
+    assert_eq!(report["stored"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(report["duplicates"], 1, "{report}");
+    assert!(
+        report.get("embeddings").is_some(),
+        "first indexed write rebuilds: {report}"
+    );
+
+    let duplicate = super::remember(
+        &mut c,
+        &serde_json::json!([{"text":"Keep local memory index healthy", "kind":"fact", "scope":"alpha", "observed_at":"2026-11-27"}]),
+        &[std::path::PathBuf::from("missing-model")],
+        "mcp",
+    )
+    .unwrap();
+    assert_eq!(duplicate["duplicates"], 1, "{duplicate}");
+    assert!(
+        duplicate.get("embeddings").is_none(),
+        "no-op writes skip semantic rebuild: {duplicate}"
+    );
+    assert_eq!(duplicate["lexical_index"], "not_applicable");
+}
+
+#[test]
+fn remember_pending_only_write_keeps_review_state_without_index_rebuild() {
+    let (_dir, mut c) = test_db();
+    let pending = super::remember(
+        &mut c,
+        &serde_json::json!([{"text":"The global preference is to keep local memory indexes healthy", "kind":"preference", "scope":"global", "observed_at":"2026-11-27"}]),
+        &[std::path::PathBuf::from("missing-model")],
+        "mcp",
+    )
+    .unwrap();
+    assert_eq!(pending["stored"][0]["pending_review"], true, "{pending}");
+    assert!(
+        pending.get("embeddings").is_none(),
+        "pending-only writes skip semantic rebuild: {pending}"
+    );
+    assert_eq!(
+        status_by_chunk(&c, pending["stored"][0]["id"].as_i64().unwrap()),
+        "pending"
     );
 }
 

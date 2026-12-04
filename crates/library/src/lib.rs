@@ -145,6 +145,8 @@ struct Known {
 
 const STAT_TABLES: &str = "CREATE TABLE IF NOT EXISTS source_stats(source_id INTEGER PRIMARY KEY,size INTEGER NOT NULL,mtime_ns INTEGER NOT NULL,aux_ns INTEGER NOT NULL,hashed_at_ns INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS index_runs(root TEXT PRIMARY KEY,runs INTEGER NOT NULL);";
+const DELETE_SOURCE_FTS: &str =
+    "DELETE FROM search_fts WHERE rowid IN (SELECT id FROM chunks WHERE source_id=?1)";
 
 /// Index a folder with the default change scan ([`Scan::default`]).
 pub fn index(
@@ -170,12 +172,12 @@ fn is_current_extractor(ext: &str, ex: &str) -> bool {
     if ["md", "txt"].contains(&ext) {
         ex == UTF8_EXTRACTOR
     } else if office::is_office_ext(ext) {
-        ex.contains(office::OFFICE_EXTRACTOR) && ex.contains("chunker-v2")
+        ex.contains(office::OFFICE_EXTRACTOR) && ex.contains(extract::CHUNKER_TAG)
     } else if pdf::is_pdf_ext(ext) {
-        ex.contains("chunker-v2")
+        ex.contains(extract::CHUNKER_TAG)
             && (ex.contains(pdf::PDF_EXTRACTOR) || ex.contains(extract::helper_hash()))
     } else {
-        ex.contains(extract::helper_hash()) && ex.contains("chunker-v2")
+        ex.contains(extract::helper_hash()) && ex.contains(extract::CHUNKER_TAG)
     }
 }
 
@@ -221,23 +223,28 @@ fn process_work_item(item: &WorkItem) -> Result<WorkResult> {
     }
     let extraction = if ["md", "txt"].contains(&item.ext.as_str()) {
         match String::from_utf8(bytes) {
-            Ok(text) if text.len() <= 1_000_000 => crate::extract::Extraction {
-                status: if text.trim().is_empty() {
-                    "empty"
-                } else {
-                    "indexed"
-                }
-                .into(),
-                extractor: UTF8_EXTRACTOR.into(),
-                pages: vec![crate::extract::Page {
-                    page: 0,
-                    text: if item.ext == "md" {
-                        clean::search_markdown(&text)
+            Ok(text)
+                if text.chars().count() <= extract::MAX_CHARS
+                    && text.len() <= extract::MAX_UTF8_BYTES =>
+            {
+                crate::extract::Extraction {
+                    status: if text.trim().is_empty() {
+                        "empty"
                     } else {
-                        text
-                    },
-                }],
-            },
+                        "indexed"
+                    }
+                    .into(),
+                    extractor: UTF8_EXTRACTOR.into(),
+                    pages: vec![crate::extract::Page {
+                        page: 0,
+                        text: if item.ext == "md" {
+                            clean::search_markdown(&text)
+                        } else {
+                            text
+                        },
+                    }],
+                }
+            }
             _ => crate::extract::Extraction {
                 status: "failed".into(),
                 extractor: UTF8_EXTRACTOR.into(),
@@ -269,6 +276,42 @@ pub fn index_with(
     scan: Scan,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<Value> {
+    let root = validate_root(c, root, allow)?;
+    let root_s = root.to_string_lossy().to_string();
+    let max_bytes = max_mib.saturating_mul(1024 * 1024);
+    let scan_start = epoch_ns(std::time::SystemTime::now()).unwrap_or(i64::MIN);
+    let (next_run, known) = load_known(c, &root_s)?;
+    let (seen, unchanged, mut total_bytes, work_items) = collect_work_items(
+        &root,
+        known,
+        CollectConfig {
+            scan,
+            next_run,
+            max_files,
+            max_mib,
+            max_bytes,
+        },
+        progress,
+    )?;
+    let results = run_workers(&work_items)?;
+    let mut ready = Vec::with_capacity(work_items.len());
+    let mut hashed = 0_u64;
+    for (idx, res) in results.into_iter().enumerate() {
+        let item = res?;
+        total_bytes += item.bytes_len;
+        let seen_so_far = unchanged + idx + 1;
+        progress(seen_so_far as u64, total_bytes);
+        if total_bytes > max_bytes {
+            bail!("index scan byte limit exceeded ({max_mib} MiB); raise it with --max-mib");
+        }
+        hashed += 1;
+        ready.push(item);
+    }
+
+    apply_updates(c, root_s, scan_start, &seen, ready, unchanged, hashed)
+}
+
+fn validate_root(c: &Connection, root: &Path, allow: &[PathBuf]) -> Result<PathBuf> {
     no_links(root)?;
     let root = fs::canonicalize(root)?;
     if !root.is_dir() {
@@ -287,11 +330,13 @@ pub fn index_with(
     if is_memory_db(c)? {
         bail!("this is an agent memory database; index documents into a separate corpus database");
     }
-    let root_s = root.to_string_lossy().to_string();
-    let max_bytes = max_mib.saturating_mul(1024 * 1024);
-    let scan_start = epoch_ns(std::time::SystemTime::now()).unwrap_or(i64::MIN);
+    Ok(root)
+}
 
-    // Phase 1: Read-only directory walk + precheck without holding a SQLite write lock.
+fn load_known(
+    c: &Connection,
+    root_s: &str,
+) -> Result<(i64, std::collections::HashMap<String, Known>)> {
     let has_table = |name: &str| -> Result<bool> {
         Ok(c.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
@@ -311,69 +356,69 @@ pub fn index_with(
     } else {
         1
     };
-    let mut known: std::collections::HashMap<String, Known> = std::collections::HashMap::new();
-    if has_table("source_stats")? {
-        let mut s = c.prepare(
-            "SELECT s.id,s.path,s.sha256,s.extractor,t.size,t.mtime_ns,t.aux_ns,t.hashed_at_ns FROM sources s LEFT JOIN source_stats t ON t.source_id=s.id WHERE s.status='indexed'",
-        )?;
-        let rows = s.query_map([], |r| {
-            let recorded = match (r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?) {
-                (Some(size), Some(mtime_ns), Some(aux_ns), Some(at)) => Some((
-                    Stamp {
-                        size,
-                        mtime_ns,
-                        aux_ns,
-                    },
-                    at,
-                )),
-                _ => None,
-            };
-            Ok((
-                r.get::<_, String>(1)?,
-                Known {
-                    id: r.get(0)?,
-                    sha256: r.get(2)?,
-                    extractor: r.get(3)?,
-                    recorded,
-                },
-            ))
-        })?;
-        for row in rows {
-            let (p, k) = row?;
-            known.insert(p, k);
-        }
+    let has_stats = has_table("source_stats")?;
+    let known_sql = if has_stats {
+        "SELECT s.id,s.path,s.sha256,s.extractor,t.size,t.mtime_ns,t.aux_ns,t.hashed_at_ns FROM sources s LEFT JOIN source_stats t ON t.source_id=s.id WHERE s.status='indexed'"
     } else {
-        let mut s =
-            c.prepare("SELECT id,path,sha256,extractor FROM sources WHERE status='indexed'")?;
-        let rows = s.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(1)?,
-                Known {
-                    id: r.get(0)?,
-                    sha256: r.get(2)?,
-                    extractor: r.get(3)?,
-                    recorded: None,
+        "SELECT id,path,sha256,extractor,NULL,NULL,NULL,NULL FROM sources WHERE status='indexed'"
+    };
+    let mut known = std::collections::HashMap::new();
+    let mut s = c.prepare(known_sql)?;
+    let rows = s.query_map([], |r| {
+        let recorded = match (r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?) {
+            (Some(size), Some(mtime_ns), Some(aux_ns), Some(at)) => Some((
+                Stamp {
+                    size,
+                    mtime_ns,
+                    aux_ns,
                 },
-            ))
-        })?;
-        for row in rows {
-            let (p, k) = row?;
-            known.insert(p, k);
-        }
+                at,
+            )),
+            _ => None,
+        };
+        Ok((
+            r.get::<_, String>(1)?,
+            Known {
+                id: r.get(0)?,
+                sha256: r.get(2)?,
+                extractor: r.get(3)?,
+                recorded,
+            },
+        ))
+    })?;
+    for row in rows {
+        let (p, k) = row?;
+        known.insert(p, k);
     }
+    Ok((next_run, known))
+}
 
+struct CollectConfig {
+    scan: Scan,
+    next_run: i64,
+    max_files: usize,
+    max_mib: u64,
+    max_bytes: u64,
+}
+
+fn collect_work_items(
+    root: &Path,
+    mut known: std::collections::HashMap<String, Known>,
+    config: CollectConfig,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<(std::collections::HashSet<String>, usize, u64, Vec<WorkItem>)> {
     let mut seen = std::collections::HashSet::new();
     let mut unchanged = 0;
     let mut total_bytes = 0_u64;
     let mut work_items = Vec::new();
     // Sorted: the same files get the same ids on every platform (NTFS lists by name, Linux file systems do not).
-    for entry in WalkDir::new(&root)
+    for entry in WalkDir::new(root)
         .sort_by_file_name()
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
             e.path() == root
-                || (!excluded(e.path().strip_prefix(&root).unwrap_or(e.path()))
+                || (!excluded(e.path().strip_prefix(root).unwrap_or(e.path()))
                     // Only directories are checked here, to keep a junction from being entered. A file is
                     // checked once below, on the metadata the scan needs anyway.
                     && (!e.file_type().is_dir() || !is_link(e.path())))
@@ -389,12 +434,7 @@ pub fn index_with(
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_lowercase();
-        if ![
-            "md", "txt", "pdf", "docx", "pptx", "xlsx", "xls", "ods", "png", "jpg", "jpeg", "webp",
-            "tiff", "bmp",
-        ]
-        .contains(&ext.as_str())
-        {
+        if !extract::is_supported_ext(&ext) {
             continue;
         }
         // Taken before the read: if the file changes after this, the next run sees a newer stamp and hashes it again.
@@ -404,19 +444,25 @@ pub fn index_with(
         }
         let path = e.path().to_string_lossy().to_string();
         seen.insert(path.clone());
-        if seen.len() > max_files {
-            bail!("index file limit exceeded ({max_files}); raise it with --max-files");
+        if seen.len() > config.max_files {
+            bail!(
+                "index file limit exceeded ({}); raise it with --max-files",
+                config.max_files
+            );
         }
         let now = stamp(&meta);
         let old = known.remove(&path);
         if let Some(k) = &old
             && is_current_extractor(&ext, &k.extractor)
-            && stat_trusted(scan, now, k.recorded, k.id, next_run)
+            && stat_trusted(config.scan, now, k.recorded, k.id, config.next_run)
         {
             total_bytes += meta.len();
             progress(seen.len() as u64, total_bytes);
-            if total_bytes > max_bytes {
-                bail!("index scan byte limit exceeded ({max_mib} MiB); raise it with --max-mib");
+            if total_bytes > config.max_bytes {
+                bail!(
+                    "index scan byte limit exceeded ({} MiB); raise it with --max-mib",
+                    config.max_mib
+                );
             }
             unchanged += 1;
             continue;
@@ -429,8 +475,10 @@ pub fn index_with(
             old,
         });
     }
+    Ok((seen, unchanged, total_bytes, work_items))
+}
 
-    // Phase 2: Read, hash, and extract files in parallel outside any SQLite transaction.
+fn run_workers(work_items: &[WorkItem]) -> Result<Vec<Result<WorkResult>>> {
     let mut results: Vec<Option<Result<WorkResult>>> =
         (0..work_items.len()).map(|_| None).collect();
     if work_items.len() <= 1 {
@@ -474,22 +522,21 @@ pub fn index_with(
             }
         }
     }
+    results
+        .into_iter()
+        .map(|result| result.context("a library work item was left unprocessed"))
+        .collect()
+}
 
-    let mut ready = Vec::with_capacity(work_items.len());
-    let mut hashed = 0_u64;
-    for (idx, res) in results.into_iter().enumerate() {
-        let item = res.context("a library work item was left unprocessed")??;
-        total_bytes += item.bytes_len;
-        let seen_so_far = unchanged + idx + 1;
-        progress(seen_so_far as u64, total_bytes);
-        if total_bytes > max_bytes {
-            bail!("index scan byte limit exceeded ({max_mib} MiB); raise it with --max-mib");
-        }
-        hashed += 1;
-        ready.push(item);
-    }
-
-    // Phase 3: Apply all database updates in one short BEGIN IMMEDIATE transaction in deterministic order.
+fn apply_updates(
+    c: &mut Connection,
+    root_s: String,
+    scan_start: i64,
+    seen: &std::collections::HashSet<String>,
+    ready: Vec<WorkResult>,
+    mut unchanged: usize,
+    hashed: u64,
+) -> Result<Value> {
     let mut indexed = 0;
     let mut failed = 0;
     let mut failures = Vec::new();
@@ -508,9 +555,7 @@ pub fn index_with(
         let mut upsert_source = tx.prepare_cached(
             "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES(?1,?2,?3,1,?4,?5) ON CONFLICT(path) DO UPDATE SET root=excluded.root,sha256=excluded.sha256,revision=sources.revision+1,status=excluded.status,extractor=excluded.extractor RETURNING id",
         )?;
-        let mut delete_fts = tx.prepare_cached(
-            "DELETE FROM search_fts WHERE rowid IN (SELECT id FROM chunks WHERE source_id=?1)",
-        )?;
+        let mut delete_fts = tx.prepare_cached(DELETE_SOURCE_FTS)?;
         let mut delete_chunks = tx.prepare_cached("DELETE FROM chunks WHERE source_id=?1")?;
         let mut record_stat = |id: i64, st: Option<Stamp>| -> Result<()> {
             if let Some(s) = st {
@@ -574,9 +619,7 @@ pub fn index_with(
         let mut mark_deleted = tx.prepare_cached(
             "UPDATE sources SET status='deleted',revision=revision+1 WHERE id=?1",
         )?;
-        let mut drop_fts = tx.prepare_cached(
-            "DELETE FROM search_fts WHERE rowid IN (SELECT id FROM chunks WHERE source_id=?1)",
-        )?;
+        let mut drop_fts = tx.prepare_cached(DELETE_SOURCE_FTS)?;
         for (id, p) in paths {
             if !seen.contains(&p) {
                 mark_deleted.execute([id])?;

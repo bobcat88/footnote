@@ -21,32 +21,24 @@ fn move_memory_scope(tx: &rusqlite::Transaction<'_>, row: &RescopeRow, to: &str)
         &hash(format!("{to}\n{}\n{}", row.kind, row.text).as_bytes())[..32]
     );
     let taken: Option<i64> = tx
-        .query_row("SELECT id FROM sources WHERE path=?1", [&path], |r| {
-            r.get(0)
-        })
+        .prepare_cached("SELECT id FROM sources WHERE path=?1")?
+        .query_row([&path], |r| r.get(0))
         .optional()?;
     if taken.is_some() {
         return Ok(false);
     }
     let heading = format!("{} · {to} · {}", row.kind, row.observed);
-    tx.execute(
-        "UPDATE sources SET root=?2, path=?3, revision=revision+1 WHERE id=?1",
-        params![row.source_id, format!("{PREFIX}{to}"), path],
-    )?;
-    tx.execute(
-        "UPDATE memories SET scope=?2 WHERE source_id=?1",
-        params![row.source_id, to],
-    )?;
-    tx.execute(
-        "UPDATE chunks SET heading=?2 WHERE id=?1",
-        params![row.chunk_id, heading],
-    )?;
+    tx.prepare_cached("UPDATE sources SET root=?2, path=?3, revision=revision+1 WHERE id=?1")?
+        .execute(params![row.source_id, format!("{PREFIX}{to}"), path])?;
+    tx.prepare_cached("UPDATE memories SET scope=?2 WHERE source_id=?1")?
+        .execute(params![row.source_id, to])?;
+    tx.prepare_cached("UPDATE chunks SET heading=?2 WHERE id=?1")?
+        .execute(params![row.chunk_id, heading])?;
     if row.status == "indexed" {
-        tx.execute("DELETE FROM search_fts WHERE rowid=?1", [row.chunk_id])?;
-        tx.execute(
-            "INSERT INTO search_fts(rowid,text,heading) VALUES(?1,?2,?3)",
-            params![row.chunk_id, row.text, heading],
-        )?;
+        tx.prepare_cached("DELETE FROM search_fts WHERE rowid=?1")?
+            .execute([row.chunk_id])?;
+        tx.prepare_cached("INSERT INTO search_fts(rowid,text,heading) VALUES(?1,?2,?3)")?
+            .execute(params![row.chunk_id, row.text, heading])?;
     }
     Ok(true)
 }
@@ -108,25 +100,24 @@ pub fn rescope_ids(c: &mut Connection, ids: &[i64], to: &str) -> Result<Value> {
     );
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let (mut moved, mut unchanged, mut kept) = (Vec::new(), Vec::new(), Vec::new());
+    let mut lookup = tx.prepare_cached(
+        "SELECT s.id, c.id, m.kind, m.scope, m.observed_at, c.text, s.status
+         FROM chunks c JOIN sources s ON s.id=c.source_id JOIN memories m ON m.source_id=s.id
+         WHERE c.id=?1",
+    )?;
     for &chunk_id in ids {
-        let row = tx
-            .query_row(
-                "SELECT s.id, c.id, m.kind, m.scope, m.observed_at, c.text, s.status
-                 FROM chunks c JOIN sources s ON s.id=c.source_id JOIN memories m ON m.source_id=s.id
-                 WHERE c.id=?1",
-                [chunk_id],
-                |r| {
-                    Ok(RescopeRow {
-                        source_id: r.get(0)?,
-                        chunk_id: r.get(1)?,
-                        kind: r.get(2)?,
-                        scope: r.get(3)?,
-                        observed: r.get(4)?,
-                        text: r.get(5)?,
-                        status: r.get(6)?,
-                    })
-                },
-            )
+        let row = lookup
+            .query_row([chunk_id], |r| {
+                Ok(RescopeRow {
+                    source_id: r.get(0)?,
+                    chunk_id: r.get(1)?,
+                    kind: r.get(2)?,
+                    scope: r.get(3)?,
+                    observed: r.get(4)?,
+                    text: r.get(5)?,
+                    status: r.get(6)?,
+                })
+            })
             .optional()?
             .with_context(|| format!("no agent memory with id {chunk_id}"))?;
         anyhow::ensure!(
@@ -143,6 +134,7 @@ pub fn rescope_ids(c: &mut Connection, ids: &[i64], to: &str) -> Result<Value> {
             kept.push(chunk_id);
         }
     }
+    drop(lookup);
     tx.commit()?;
     Ok(
         json!({"to": to, "moved": moved.len(), "items": moved, "unchanged": unchanged, "kept_duplicates": kept}),
