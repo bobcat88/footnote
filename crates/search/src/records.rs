@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, bail};
 use footnote_core::bounded_read;
 use footnote_core::hash;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, named_params, params};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -231,34 +231,47 @@ pub struct Filters {
     /// Only these chunk ids may be ranked (None: every chunk); a pre-filter, applied before ranking, not after.
     pub only: Option<std::collections::HashSet<i64>>,
 }
-fn has_records(c: &Connection) -> Result<bool> {
-    let mut s = c.prepare_cached("SELECT EXISTS(SELECT 1 FROM records LIMIT 1)")?;
-    Ok(s.query_row([], |r| r.get::<_, bool>(0))?)
+impl Filters {
+    pub fn has_record_filters(&self) -> bool {
+        self.technology.is_some()
+            || self.project.is_some()
+            || self.tested_version.is_some()
+            || self.status.is_some()
+    }
 }
-pub fn eligible(c: &Connection, f: &Filters) -> Result<Option<std::collections::HashSet<i64>>> {
-    let version = f
-        .tested_version
+const RECORD_FILTERS: &str = "(:technology IS NULL OR json_extract(r.payload,'$.technology')=:technology) AND (:project IS NULL OR json_extract(r.payload,'$.project')=:project) AND (:status IS NULL OR r.status=:status) AND (:version_key IS NULL OR EXISTS(SELECT 1 FROM json_each(r.payload,'$.tested_versions') WHERE key=:version_key AND value=:version_value))";
+fn version_filter(f: &Filters) -> Result<Option<(&str, &str)>> {
+    f.tested_version
         .as_deref()
         .map(|s| {
             s.split_once('=')
                 .context("tested-version requires component=exact-version")
         })
-        .transpose()?;
-    if f.technology.is_none() && f.project.is_none() && f.status.is_none() && version.is_none() {
+        .transpose()
+}
+fn has_records(c: &Connection) -> Result<bool> {
+    let mut s = c.prepare_cached("SELECT EXISTS(SELECT 1 FROM records LIMIT 1)")?;
+    Ok(s.query_row([], |r| r.get::<_, bool>(0))?)
+}
+pub fn eligible(c: &Connection, f: &Filters) -> Result<Option<std::collections::HashSet<i64>>> {
+    let version = version_filter(f)?;
+    if !f.has_record_filters() {
         return Ok(None);
     }
     if !has_records(c)? {
         return Ok(Some(std::collections::HashSet::new()));
     }
-    let mut s=c.prepare_cached("SELECT r.id FROM records r WHERE (?1 IS NULL OR json_extract(r.payload,'$.technology')=?1) AND (?2 IS NULL OR json_extract(r.payload,'$.project')=?2) AND (?3 IS NULL OR r.status=?3) AND (?4 IS NULL OR EXISTS(SELECT 1 FROM json_each(r.payload,'$.tested_versions') WHERE key=?4 AND value=?5))")?;
+    let mut s = c.prepare_cached(&format!(
+        "SELECT r.id FROM records r WHERE {RECORD_FILTERS}"
+    ))?;
     Ok(Some(
         s.query_map(
-            params![
-                f.technology,
-                f.project,
-                f.status,
-                version.map(|(k, _)| k),
-                version.map(|(_, v)| v)
+            named_params![
+                ":technology": f.technology,
+                ":project": f.project,
+                ":status": f.status,
+                ":version_key": version.map(|(k, _)| k),
+                ":version_value": version.map(|(_, v)| v)
             ],
             |r| r.get(0),
         )?
@@ -275,27 +288,20 @@ pub fn lexical_hits(
     if limit == 0 {
         return Ok(vec![]);
     }
-    let version = f
-        .tested_version
-        .as_deref()
-        .map(|s| {
-            s.split_once('=')
-                .context("tested-version requires component=exact-version")
-        })
-        .transpose()?;
+    let version = version_filter(f)?;
     if !has_records(c)? {
         return Ok(vec![]);
     }
-    let mut s=c.prepare_cached("SELECT r.id,-bm25(records_fts) FROM records r JOIN records_fts f ON f.rowid=r.id WHERE records_fts MATCH ?1 AND (?2 IS NULL OR json_extract(r.payload,'$.technology')=?2) AND (?3 IS NULL OR json_extract(r.payload,'$.project')=?3) AND (?4 IS NULL OR r.status=?4) AND (?5 IS NULL OR EXISTS(SELECT 1 FROM json_each(r.payload,'$.tested_versions') WHERE key=?5 AND value=?6)) ORDER BY bm25(records_fts),r.id LIMIT ?7")?;
+    let mut s = c.prepare_cached(&format!("SELECT r.id,-bm25(records_fts) FROM records r JOIN records_fts f ON f.rowid=r.id WHERE records_fts MATCH :query AND {RECORD_FILTERS} ORDER BY bm25(records_fts),r.id LIMIT :limit"))?;
     Ok(s.query_map(
-        params![
-            query,
-            f.technology,
-            f.project,
-            f.status,
-            version.map(|(k, _)| k),
-            version.map(|(_, v)| v),
-            limit as i64
+        named_params![
+            ":query": query,
+            ":technology": f.technology,
+            ":project": f.project,
+            ":status": f.status,
+            ":version_key": version.map(|(k, _)| k),
+            ":version_value": version.map(|(_, v)| v),
+            ":limit": limit as i64
         ],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?
@@ -305,33 +311,10 @@ pub fn search(c: &Connection, query: &str, limit: usize, f: &Filters) -> Result<
     if limit == 0 {
         return Ok(vec![]);
     }
-    let version = f
-        .tested_version
-        .as_deref()
-        .map(|s| {
-            s.split_once('=')
-                .context("tested-version requires component=exact-version")
-        })
-        .transpose()?;
-    if !has_records(c)? {
-        return Ok(vec![]);
-    }
-    let mut s=c.prepare_cached("SELECT r.id FROM records r JOIN records_fts f ON f.rowid=r.id WHERE records_fts MATCH ?1 AND (?2 IS NULL OR json_extract(r.payload,'$.technology')=?2) AND (?3 IS NULL OR json_extract(r.payload,'$.project')=?3) AND (?4 IS NULL OR r.status=?4) AND (?5 IS NULL OR EXISTS(SELECT 1 FROM json_each(r.payload,'$.tested_versions') WHERE key=?5 AND value=?6)) ORDER BY bm25(records_fts),r.id LIMIT ?7")?;
-    let ids: Vec<i64> = s
-        .query_map(
-            params![
-                query,
-                f.technology,
-                f.project,
-                f.status,
-                version.map(|(k, _)| k),
-                version.map(|(_, v)| v),
-                limit as i64
-            ],
-            |r| r.get(0),
-        )?
-        .collect::<rusqlite::Result<_>>()?;
-    ids.into_iter().map(|id| get(c, id, false)).collect()
+    lexical_hits(c, query, limit, f)?
+        .into_iter()
+        .map(|(id, _)| get(c, id, false))
+        .collect()
 }
 
 #[cfg(test)]
@@ -361,5 +344,45 @@ mod tests {
             .unwrap()
             .contains(&1)
         );
+    }
+
+    #[test]
+    fn search_delegates_to_filtered_lexical_hits() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(MIGRATION).unwrap();
+        for (fingerprint, technology, body) in [
+            ("a", "tauri", "alpha alpha beta"),
+            ("b", "other", "alpha beta"),
+        ] {
+            c.execute(
+                "INSERT INTO records(fingerprint,payload,payload_sha256,status,revision) VALUES(?1,?2,'sha','validated',1)",
+                params![fingerprint, json!({"technology":technology,"project":"app","tested_versions":{"api":"2"},"root_cause":"root"}).to_string()],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO records_fts(rowid,body) VALUES(last_insert_rowid(),?1)",
+                [body],
+            )
+            .unwrap();
+        }
+
+        let filters = Filters {
+            technology: Some("tauri".into()),
+            tested_version: Some("api=2".into()),
+            ..Filters::default()
+        };
+        assert!(filters.has_record_filters());
+        let expected = lexical_hits(&c, "alpha OR beta", 5, &filters)
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>();
+        let actual = search(&c, "alpha OR beta", 5, &filters)
+            .unwrap()
+            .into_iter()
+            .map(|record| record["id"].as_i64().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+        assert_eq!(actual.len(), 1);
     }
 }
