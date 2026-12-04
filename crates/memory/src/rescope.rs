@@ -47,20 +47,28 @@ fn move_memory_scope(tx: &rusqlite::Transaction<'_>, row: &RescopeRow, to: &str)
 /// names). One transaction; the duplicate-detection path follows the new scope. A memory whose twin already lives under the
 /// new name is left where it is and reported.
 pub fn rescope(c: &mut Connection, from: &str, to: &str) -> Result<Value> {
+    let from = normalize_scope(from);
     let to = normalize_scope(to);
-    if to.trim().is_empty() || to.len() > 200 || normalize_scope(from) == to {
+    if from.trim().is_empty()
+        || to.trim().is_empty()
+        || from.len() > 200
+        || to.len() > 200
+        || from == to
+    {
         bail!("give two different scopes of at most 200 bytes");
     }
     anyhow::ensure!(
-        normalize_scope(from) != "personal" && to != "personal",
+        from != "personal" && to != "personal",
         "project renames cannot move memories across the personal scope boundary"
     );
-    let tx = c.transaction()?;
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let rows: Vec<RescopeRow> = {
-        let mut s = tx.prepare(
-            "SELECT s.id, c.id, m.kind, m.scope, m.observed_at, c.text, s.status FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id WHERE m.scope=?1",
-        )?;
-        s.query_map([from], |r| {
+        let mut s = tx.prepare(&format!(
+            "SELECT s.id, c.id, m.kind, m.scope, m.observed_at, c.text, s.status
+             FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id
+             WHERE {MEMORY_SCOPE}=?1 OR (?1='global' AND {MEMORY_SCOPE}='user')"
+        ))?;
+        s.query_map([&from], |r| {
             Ok(RescopeRow {
                 source_id: r.get(0)?,
                 chunk_id: r.get(1)?,
@@ -190,4 +198,60 @@ pub fn list(
         })?
         .collect::<rusqlite::Result<_>>()?;
     Ok(json!({"total": total, "offset": offset, "memories": memories, "scopes": scopes}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_db() -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let c = footnote_search::store::open(&dir.path().join("memory.db"), true).unwrap();
+        (dir, c)
+    }
+
+    #[test]
+    fn rescope_normalizes_mixed_case_from() {
+        let (_dir, mut c) = test_db();
+        crate::remember(
+            &mut c,
+            &json!([{"kind": "fact", "scope": "Alpha", "text": "mixed case scope memory", "observed_at": "2026-01-01"}]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+
+        let out = rescope(&mut c, "Alpha", "beta").unwrap();
+        assert_eq!(out["from"], "alpha");
+        assert_eq!(out["to"], "beta");
+        assert_eq!(out["moved"], 1);
+
+        let listed = list(&c, Some("beta"), None, 10, 0).unwrap();
+        assert_eq!(listed["total"], 1);
+    }
+
+    #[test]
+    fn rescope_matches_legacy_user_scope_as_global() {
+        let (_dir, mut c) = test_db();
+        crate::remember(
+            &mut c,
+            &json!([{"kind": "fact", "scope": "global", "text": "legacy user scope memory", "observed_at": "2026-01-01"}]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+
+        c.execute(
+            "UPDATE memories SET scope = 'user' WHERE scope = 'global'",
+            [],
+        )
+        .unwrap();
+        let out = rescope(&mut c, "global", "beta").unwrap();
+        assert_eq!(out["from"], "global");
+        assert_eq!(out["to"], "beta");
+        assert_eq!(out["moved"], 1);
+
+        let listed = list(&c, Some("beta"), None, 10, 0).unwrap();
+        assert_eq!(listed["total"], 1);
+    }
 }
