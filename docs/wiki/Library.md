@@ -32,6 +32,7 @@ footnote corpora index ~/notes --no-embed   # keywords only, skip the background
 For an existing database, use `footnote --db <path> index --root <folder> --allow <folder>` instead, then
 `footnote --db <path> rebuild-embeddings --model <model folder>`. The Launcher has an **Index local folder** button and a
 read-only **Import** for `.db` and `.fnbundle` files: see [Launcher](Launcher.md).
+Installed bundles are searchable by keyword even when their embeddings use a different model. Footnote discards those embeddings before publishing the local copy.
 
 ## Add library documentation
 
