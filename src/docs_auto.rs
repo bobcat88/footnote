@@ -50,12 +50,25 @@ fn store_path(state: &Path) -> PathBuf {
     state.join("docs").join("auto.json")
 }
 
-fn load_store(state: &Path) -> Store {
+fn load_store_strict(state: &Path) -> Result<Store> {
+    use anyhow::Context;
     let path = store_path(state);
-    std::fs::read(&path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+    match footnote_core::bounded_read(&path) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))
+        }
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(Store::default())
+        }
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+fn load_store(state: &Path) -> Store {
+    load_store_strict(state).unwrap_or_default()
 }
 
 fn save_store(state: &Path, store: &Store) -> Result<()> {
@@ -73,7 +86,37 @@ fn project_name(root: &Path) -> String {
 
 fn key_for(root: &Path) -> String {
     let abs = crate::app::canonical(root).unwrap_or_else(|_| root.to_path_buf());
-    abs.to_string_lossy().into_owned()
+    let s = abs.to_string_lossy();
+    #[cfg(windows)]
+    {
+        s.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        s.into_owned()
+    }
+}
+
+fn fold_project_key(store: &mut Store, key: &str) {
+    #[cfg(windows)]
+    if !store.projects.contains_key(key)
+        && let Some(old_key) = legacy_project_key(store, key).map(str::to_string)
+        && let Some(mut entry) = store.projects.remove(&old_key)
+    {
+        entry.root = key.to_string();
+        store.projects.insert(key.to_string(), entry);
+    }
+    #[cfg(not(windows))]
+    let _ = (store, key);
+}
+
+#[cfg(windows)]
+fn legacy_project_key<'a>(store: &'a Store, key: &str) -> Option<&'a str> {
+    store
+        .projects
+        .keys()
+        .find(|old| old.eq_ignore_ascii_case(key) || old.to_lowercase() == key)
+        .map(String::as_str)
 }
 
 fn resolve_project_root(state: &Path, project: &str) -> Result<PathBuf> {
@@ -202,7 +245,8 @@ pub(crate) fn on_code_index(state: &Path, root: &Path) -> Result<Value> {
     let hosts = hosts_for_libs(&libs);
     let lib_values: Vec<Value> = libs.iter().map(lib_json).collect();
 
-    let mut store = load_store(state);
+    let mut store = load_store_strict(state)?;
+    fold_project_key(&mut store, &key);
     let existing_consent = store.projects.get(&key).and_then(|p| p.consent);
 
     match existing_consent {
@@ -293,7 +337,8 @@ pub fn run(state: &Path, project: Option<&str>, yes: bool, no: bool, a: &Add) ->
     let lib_values: Vec<Value> = libs.iter().map(lib_json).collect();
 
     if no {
-        let mut store = load_store(state);
+        let mut store = load_store_strict(state)?;
+        fold_project_key(&mut store, &key);
         store.projects.insert(
             key.clone(),
             ProjectState {
@@ -335,7 +380,8 @@ pub fn run(state: &Path, project: Option<&str>, yes: bool, no: bool, a: &Add) ->
     }
 
     if yes {
-        let mut store = load_store(state);
+        let mut store = load_store_strict(state)?;
+        fold_project_key(&mut store, &key);
         store.projects.insert(
             key.clone(),
             ProjectState {
@@ -354,7 +400,16 @@ pub fn run(state: &Path, project: Option<&str>, yes: bool, no: bool, a: &Add) ->
 
     // Status / preview for one project without network calls.
     let store = load_store(state);
-    let existing = store.projects.get(&key);
+    let existing = store.projects.get(&key).or_else(|| {
+        #[cfg(windows)]
+        {
+            legacy_project_key(&store, &key).and_then(|old| store.projects.get(old))
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    });
     let consent = existing.and_then(|p| p.consent);
     Ok(json!({
         "status": status_str(consent),
@@ -445,7 +500,8 @@ fn sync_approved(state: &Path, root: &Path, libs: &[Lib], a: &Add) -> Result<Val
         "embedding": ingest_report["embedding"],
     });
 
-    let mut store = load_store(state);
+    let mut store = load_store_strict(state)?;
+    fold_project_key(&mut store, &key);
     store.projects.insert(
         key.clone(),
         ProjectState {
@@ -1169,5 +1225,63 @@ mod tests {
                 "/@cloudflare%2Fworkers-types",
             ]
         );
+    }
+
+    #[test]
+    fn corrupt_auto_json_fails_closed_without_overwriting() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let proj = t.path().join("proj");
+        std::fs::create_dir_all(state.join("docs")).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        let raw = "{not valid json";
+        std::fs::write(store_path(&state), raw).unwrap();
+
+        let err = run(
+            &state,
+            Some(&proj.to_string_lossy()),
+            false,
+            true,
+            &Add {
+                url: None,
+                from: None,
+                site: None,
+                version: None,
+                max_pages: 1000,
+                models: &[],
+                no_embed: false,
+                force: false,
+            },
+        )
+        .unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert_eq!(std::fs::read_to_string(store_path(&state)).unwrap(), raw);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_case_insensitive_key_lookup() {
+        let k1 = key_for(Path::new(r"D:\Repo\App"));
+        let k2 = key_for(Path::new(r"d:\repo\app"));
+        assert_eq!(k1, k2);
+
+        let mut store = Store::default();
+        let previous = r"D:\Répertoire\Équipe";
+        store.projects.insert(
+            previous.into(),
+            ProjectState {
+                root: previous.into(),
+                name: "Équipe".into(),
+                consent: Some(false),
+                libraries: Vec::new(),
+                hosts: Vec::new(),
+                updated_unix: 0,
+                last_run: None,
+            },
+        );
+        let key = previous.to_lowercase();
+        fold_project_key(&mut store, &key);
+        assert_eq!(store.projects[&key].consent, Some(false));
+        assert_eq!(store.projects.len(), 1);
     }
 }

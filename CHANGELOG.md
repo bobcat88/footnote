@@ -9,6 +9,7 @@ section is also its GitHub release notes.
 
 ### Fixed
 
+- Preserve document tracking when its settings cannot be read, and remove incompatible embeddings before publishing an installed bundle (#447).
 - Refresh cached keyword search results when a corpus database is replaced, and retry opening its index if an update is in progress (#421).
 - Preserve added and deleted lines when replaying Git patches through stdin, and shorten ripgrep context prefixes while keeping match lines and context text intact (#455).
 

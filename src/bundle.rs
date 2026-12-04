@@ -298,6 +298,15 @@ fn fetch(url: &str, to: &Path) -> Result<()> {
     fetch_with(&agent, url, to, false)
 }
 
+fn remove_db_files(db: &Path) {
+    let _ = std::fs::remove_file(db);
+    for suffix in ["-wal", "-shm"] {
+        let mut s = db.as_os_str().to_os_string();
+        s.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(s));
+    }
+}
+
 fn install_file(state: &Path, file: &Path, trust: &[String]) -> Result<Value> {
     let mut f = std::fs::File::open(file).with_context(|| format!("open {}", file.display()))?;
     let mut magic = [0u8; MAGIC.len()];
@@ -327,15 +336,33 @@ fn install_file(state: &Path, file: &Path, trust: &[String]) -> Result<Value> {
     }
     let dir = state.join("docs").join(&m.library);
     let db = dir.join(format!("{}.db", m.version));
+    let lock_path = db.with_extension("install.lock");
+    footnote_core::no_links(&lock_path)?;
+    footnote_core::state::ensure_private_dir(&dir)?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lock_path)?;
+    lock.lock()?;
     ensure!(
         !db.exists(),
         "{} {} is already installed",
         m.library,
         m.version
     );
-    std::fs::create_dir_all(&dir)?;
-    let part = db.with_extension("db.part");
-    let copied = (|| {
+    let staging = tempfile::Builder::new()
+        .prefix(".bundle-")
+        .tempdir_in(&dir)?;
+    let part = staging.path().join("corpus.db");
+    // Never mix vectors from another model into this machine's search: keep the keyword index only.
+    let machine: Vec<String> = crate::models::in_use(state)?
+        .iter()
+        .filter_map(|p| footnote_search::semantic::identity(Path::new(p)).ok())
+        .map(|(id, _)| id)
+        .collect();
+    let stripped = models_differ(&m.embedding_model, &machine);
+    {
         let mut h = Sha256::new();
         let mut out = std::fs::File::create(&part)?;
         let mut buf = vec![0u8; 1 << 20];
@@ -361,33 +388,53 @@ fn install_file(state: &Path, file: &Path, trust: &[String]) -> Result<Value> {
             pages as u64 == m.pages,
             "page count does not match the manifest"
         );
-        Ok(())
-    })();
-    if let Err(e) = copied {
-        let _ = std::fs::remove_file(&part);
+        if stripped {
+            let c = crate::app::open(&part, true)?;
+            c.execute_batch(
+                "DELETE FROM embeddings; DELETE FROM embedding_models; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;",
+            )?;
+            drop(c);
+        }
+    }
+    let licence_path = sidecar(&db);
+    let licence = serde_json::to_vec_pretty(&Licence {
+        name: m.licence.clone(),
+        redistributable: true,
+        url: m.site_url.clone(),
+    })?;
+    let licence_part = staging.path().join("licence.json");
+    std::fs::write(&licence_part, &licence)?;
+    let part = tempfile::TempPath::try_from_path(part)?;
+    footnote_core::no_links(&licence_path)?;
+    let new_licence =
+        match tempfile::TempPath::try_from_path(licence_part)?.persist_noclobber(&licence_path) {
+            Ok(()) => true,
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                // A retry can reuse the matching sidecar left by an interrupted install.
+                footnote_core::no_links(&licence_path)?;
+                ensure!(licence_path.is_file(), "bundle licence path is not a file");
+                let mut existing = Vec::new();
+                std::fs::File::open(&licence_path)?
+                    .take(licence.len() as u64 + 1)
+                    .read_to_end(&mut existing)?;
+                ensure!(existing == licence, "an existing bundle licence differs");
+                false
+            }
+            Err(e) => return Err(e.error.into()),
+        };
+    if let Err(e) = part.persist_noclobber(&db) {
+        if new_licence {
+            let _ = std::fs::remove_file(&licence_path);
+        }
+        return Err(e.error.into());
+    }
+    if let Err(e) = find::register(state, &db) {
+        remove_db_files(&db);
+        if new_licence {
+            let _ = std::fs::remove_file(&licence_path);
+        }
         return Err(e);
     }
-    std::fs::rename(&part, &db)?;
-    std::fs::write(
-        sidecar(&db),
-        serde_json::to_vec_pretty(&Licence {
-            name: m.licence.clone(),
-            redistributable: true,
-            url: m.site_url.clone(),
-        })?,
-    )?;
-    // Never mix vectors from another model into this machine's search: keep the keyword index only.
-    let machine: Vec<String> = crate::models::in_use(state)?
-        .iter()
-        .filter_map(|p| footnote_search::semantic::identity(Path::new(p)).ok())
-        .map(|(id, _)| id)
-        .collect();
-    let stripped = models_differ(&m.embedding_model, &machine);
-    if stripped {
-        let c = crate::app::open(&db, true)?;
-        c.execute_batch("DELETE FROM embeddings; DELETE FROM embedding_models;")?;
-    }
-    find::register(state, &db)?;
     let mut r = json!({"installed": m.library, "version": m.version, "pages": m.pages, "licence": m.licence, "db": db});
     if stripped {
         r["embeddings"] = json!(
@@ -602,5 +649,107 @@ mod tests {
         }
 
         assert!(keygen(&key_path).is_err(), "keygen must refuse overwrite");
+    }
+
+    #[test]
+    fn install_file_strips_foreign_vectors_and_cleans_up_on_register_failure() {
+        let t = tempfile::tempdir().unwrap();
+        let src_db = t.path().join("src.db");
+        {
+            let c = crate::app::open(&src_db, true).unwrap();
+            c.execute(
+                "INSERT INTO embedding_models (identity, manifest, helper_sha256, dimension) VALUES ('foreign-model', '{}', 'abc', 4)",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO embeddings (model, kind, id, signature, vector) VALUES ('foreign-model', 'chunk', 1, 'sig', '[0,0,0,0]')",
+                [],
+            )
+            .unwrap();
+            c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
+                .unwrap();
+        }
+        let db_bytes = std::fs::read(&src_db).unwrap();
+        let mut h = Sha256::new();
+        h.update(&db_bytes);
+        let db_sha256 = hex(&h.finalize());
+
+        let (kp, pk_hex) = pair();
+        let manifest = Manifest {
+            library: "demo".into(),
+            version: "1.0.0".into(),
+            pages: 0,
+            db_sha256,
+            embedding_model: "foreign-model".into(),
+            licence: "MIT".into(),
+            redistributable: true,
+            site_url: "https://example.com".into(),
+            indexed_unix: 1,
+            key_id: hex(&Sha256::digest(kp.public_key().as_ref())[..8]),
+        };
+        let mj = serde_json::to_vec(&manifest).unwrap();
+        let sig = kp.sign(&mj);
+
+        let bundle_path = t.path().join("demo.fnbundle");
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&bundle_path).unwrap();
+            f.write_all(MAGIC).unwrap();
+            f.write_all(&(mj.len() as u32).to_be_bytes()).unwrap();
+            f.write_all(&mj).unwrap();
+            f.write_all(sig.as_ref()).unwrap();
+            f.write_all(&db_bytes).unwrap();
+        }
+
+        // A failed registry write must roll back both published files.
+        let bad_state = t.path().join("bad_state");
+        let bad_db = bad_state.join("docs").join("demo").join("1.0.0.db");
+        std::fs::create_dir_all(&bad_state).unwrap();
+        std::fs::write(bad_state.join("corpora.json"), "invalid json").unwrap();
+        let err =
+            install_file(&bad_state, &bundle_path, std::slice::from_ref(&pk_hex)).unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert!(
+            !bad_db.exists(),
+            "db must be removed on post-rename failure"
+        );
+        assert!(!sidecar(&bad_db).exists());
+
+        std::fs::write(sidecar(&bad_db), "previous licence").unwrap();
+        assert!(install_file(&bad_state, &bundle_path, std::slice::from_ref(&pk_hex)).is_err());
+        assert_eq!(
+            std::fs::read_to_string(sidecar(&bad_db)).unwrap(),
+            "previous licence"
+        );
+        assert!(!bad_db.exists());
+
+        // A retry reuses the sidecar left before the database was published.
+        let good_state = t.path().join("good_state");
+        let good_db = good_state.join("docs").join("demo").join("1.0.0.db");
+        std::fs::create_dir_all(good_db.parent().unwrap()).unwrap();
+        let licence = serde_json::to_vec_pretty(&Licence {
+            name: manifest.licence,
+            redistributable: manifest.redistributable,
+            url: manifest.site_url,
+        })
+        .unwrap();
+        std::fs::write(sidecar(&good_db), &licence).unwrap();
+        let res = install_file(&good_state, &bundle_path, &[pk_hex]).unwrap();
+        assert!(res.get("embeddings").is_some());
+        assert!(good_db.is_file());
+        assert_eq!(std::fs::read(sidecar(&good_db)).unwrap(), licence);
+        assert!(good_db.parent().unwrap().read_dir().unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".bundle-")
+        }));
+        let c = crate::app::open(&good_db, false).unwrap();
+        let emb_count: i64 = c
+            .query_row("SELECT count(*) FROM embeddings", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(emb_count, 0);
     }
 }
