@@ -6,9 +6,12 @@
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::{
+    cell::RefCell,
     fs,
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::mpsc,
     time::Duration,
 };
 use wait_timeout::ChildExt;
@@ -42,6 +45,151 @@ pub fn is_supported_ext(ext: &str) -> bool {
 }
 
 const HELPER: &str = include_str!("../../../tools/extract.py");
+const EXTRACT_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_OUTPUT_BYTES: usize = 8_000_000;
+const WARM_MAX_DOCS: usize = 32;
+
+const WARM_DRIVER: &str = r#"
+import json, sys
+from pathlib import Path
+
+ns = {'__name__': 'footnote_extract'}
+exec(json.loads(sys.stdin.readline()), ns)
+extract_fn = ns['extract']
+
+for raw_line in sys.stdin:
+    raw_line = raw_line.strip()
+    if not raw_line:
+        continue
+    path = json.loads(raw_line)
+    try:
+        value = extract_fn(Path(path))
+    except Exception as exc:
+        value = {'status': 'failed', 'error': type(exc).__name__, 'extractor': 'local-extractor-v1', 'pages': []}
+    sys.stdout.write(json.dumps(value, ensure_ascii=True) + '\n')
+    sys.stdout.flush()
+"#;
+
+thread_local! {
+    static WARM_WORKER: RefCell<Option<Option<WarmWorker>>> = const { RefCell::new(None) };
+}
+
+pub(crate) struct WarmOcrScope;
+
+impl WarmOcrScope {
+    pub(crate) fn enter() -> Self {
+        WARM_WORKER.with(|cell| {
+            *cell.borrow_mut() = Some(None);
+        });
+        Self
+    }
+}
+
+impl Drop for WarmOcrScope {
+    fn drop(&mut self) {
+        WARM_WORKER.with(|cell| {
+            if let Some(Some(worker)) = cell.borrow_mut().take() {
+                drop(worker);
+            }
+        });
+    }
+}
+
+struct WarmWorker {
+    child: Child,
+    stdin: ChildStdin,
+    stdout_rx: mpsc::Receiver<std::io::Result<String>>,
+    docs_processed: usize,
+}
+
+impl WarmWorker {
+    fn spawn(python: &Path) -> Result<Self> {
+        Self::spawn_with_helper(python, HELPER)
+    }
+
+    fn spawn_with_helper(python: &Path, helper: &str) -> Result<Self> {
+        let mut cmd = Command::new(python);
+        cmd.args(["-I", "-c", WARM_DRIVER])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        footnote_core::helper_env(&mut cmd);
+        let mut child = cmd.spawn().context("spawning warm OCR worker")?;
+        let mut stdin = child.stdin.take().context("warm worker stdin")?;
+        let stdout = child.stdout.take().context("warm worker stdout")?;
+
+        // Send the helper script as a single JSON-encoded line.
+        let encoded_helper = serde_json::to_string(helper)?;
+        writeln!(stdin, "{encoded_helper}")?;
+        stdin.flush()?;
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match (&mut reader)
+                    .take((MAX_OUTPUT_BYTES + 1) as u64)
+                    .read_line(&mut line)
+                {
+                    Ok(0) => break,
+                    Ok(_) if line.len() > MAX_OUTPUT_BYTES => {
+                        let _ = tx.send(Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "extractor failed or exceeded output limit",
+                        )));
+                        break;
+                    }
+                    Ok(_) => {
+                        if tx.send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            child,
+            stdin,
+            stdout_rx: rx,
+            docs_processed: 0,
+        })
+    }
+
+    fn extract_path(&mut self, source: &Path) -> Result<Extraction> {
+        let path_str = source.to_str().context("non-UTF-8 snapshot path")?;
+        let encoded_path = serde_json::to_string(path_str)?;
+        writeln!(self.stdin, "{encoded_path}").context("writing path to warm OCR worker")?;
+        self.stdin
+            .flush()
+            .context("flushing warm OCR worker stdin")?;
+
+        let line = match self.stdout_rx.recv_timeout(EXTRACT_TIMEOUT) {
+            Ok(Ok(line)) => line,
+            Ok(Err(e)) => return Err(e).context("reading from warm OCR worker"),
+            Err(mpsc::RecvTimeoutError::Timeout) => bail!("extractor timed out"),
+            Err(mpsc::RecvTimeoutError::Disconnected) => bail!("warm OCR worker exited"),
+        };
+        if line.len() > MAX_OUTPUT_BYTES {
+            bail!("extractor failed or exceeded output limit");
+        }
+        self.docs_processed += 1;
+        let result: Extraction = serde_json::from_str(&line)?;
+        finalize_extraction(result)
+    }
+}
+
+impl Drop for WarmWorker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
 
 impl Extraction {
     pub(crate) fn from_pages(pages: Vec<Page>, extractor: &str) -> Result<Self> {
@@ -135,6 +283,64 @@ pub(crate) fn helper_hash() -> &'static str {
     HASH.get_or_init(|| footnote_core::hash(HELPER.as_bytes()))
 }
 
+fn finalize_extraction(mut result: Extraction) -> Result<Extraction> {
+    Extraction::validate_pages(&result.pages, "extractor response exceeded limits")?;
+    result
+        .extractor
+        .push_str(&format!(";helper-sha256={}", helper_hash()));
+    result.extractor.push(';');
+    result.extractor.push_str(CHUNKER_TAG);
+    Ok(result)
+}
+
+fn extract_one_shot(python: &Path, dir: &Path, source: &Path) -> Result<Extraction> {
+    let output = dir.join("output.json");
+    let mut cmd = Command::new(python);
+    cmd.args(["-I", "-c", HELPER])
+        .arg(source)
+        .stdout(fs::File::create(&output)?)
+        .stderr(Stdio::null())
+        .stdin(Stdio::null());
+    // Untrusted documents are parsed here: never hand the agent's credentials on.
+    footnote_core::helper_env(&mut cmd);
+    let mut child = cmd.spawn()?;
+    let Some(status) = child.wait_timeout(EXTRACT_TIMEOUT)? else {
+        child.kill()?;
+        child.wait()?;
+        bail!("extractor timed out");
+    };
+    if !status.success() || fs::metadata(&output)?.len() > MAX_OUTPUT_BYTES as u64 {
+        bail!("extractor failed or exceeded output limit");
+    }
+    let result: Extraction = serde_json::from_slice(&fs::read(output)?)?;
+    finalize_extraction(result)
+}
+
+fn try_extract_warm(python: &Path, source: &Path) -> Option<Result<Extraction>> {
+    WARM_WORKER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let worker_opt = slot.as_mut()?;
+        if worker_opt.is_none() {
+            match WarmWorker::spawn(python) {
+                Ok(w) => *worker_opt = Some(w),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        let worker = worker_opt.as_mut()?;
+        let res = worker.extract_path(source);
+        if res.as_ref().is_err()
+            || res
+                .as_ref()
+                .is_ok_and(|extraction| extraction.status == "failed")
+            || worker.docs_processed >= WARM_MAX_DOCS
+        {
+            // Drop kills and waits on the child so the next document respawns a clean worker.
+            *worker_opt = None;
+        }
+        Some(res)
+    })
+}
+
 pub fn extract(bytes: &[u8], ext: &str) -> Result<Extraction> {
     if crate::office::is_office_ext(ext) {
         return crate::office::extract_office(bytes, ext);
@@ -149,38 +355,60 @@ pub fn extract(bytes: &[u8], ext: &str) -> Result<Extraction> {
     let dir = tempfile::tempdir_in(scratch)?;
     let source = dir.path().join(format!("snapshot.{ext}"));
     fs::write(&source, bytes)?;
-    let output = dir.path().join("output.json");
     let python = python_interpreter()?;
-    let mut cmd = Command::new(python);
-    cmd.args(["-I", "-c", HELPER])
-        .arg(source)
-        .stdout(fs::File::create(&output)?)
-        .stderr(Stdio::null())
-        .stdin(Stdio::null());
-    // Untrusted documents are parsed here: never hand the agent's credentials on.
-    footnote_core::helper_env(&mut cmd);
-    let mut child = cmd.spawn()?;
-    let Some(status) = child.wait_timeout(Duration::from_secs(120))? else {
-        child.kill()?;
-        child.wait()?;
-        bail!("extractor timed out");
-    };
-    if !status.success() || fs::metadata(&output)?.len() > 8_000_000 {
-        bail!("extractor failed or exceeded output limit");
+    if let Some(Ok(extraction)) = try_extract_warm(&python, &source)
+        && extraction.status != "failed"
+    {
+        return Ok(extraction);
     }
-    let mut result: Extraction = serde_json::from_slice(&fs::read(output)?)?;
-    Extraction::validate_pages(&result.pages, "extractor response exceeded limits")?;
-    result
-        .extractor
-        .push_str(&format!(";helper-sha256={}", helper_hash()));
-    result.extractor.push(';');
-    result.extractor.push_str(CHUNKER_TAG);
-    Ok(result)
+    extract_one_shot(&python, dir.path(), &source)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warm_ocr_scope_toggles_thread_local_and_cleans_up() {
+        assert!(WARM_WORKER.with(|c| c.borrow().is_none()));
+        {
+            let _scope = WarmOcrScope::enter();
+            assert!(WARM_WORKER.with(|c| matches!(*c.borrow(), Some(None))));
+        }
+        assert!(WARM_WORKER.with(|c| c.borrow().is_none()));
+    }
+
+    #[test]
+    fn warm_worker_processes_local_ocr_fixture() {
+        let Ok(python) = python_interpreter() else {
+            return;
+        };
+        if !python.is_file() {
+            return;
+        }
+        let fixture = tempfile::NamedTempFile::new().unwrap();
+        let next_fixture = tempfile::NamedTempFile::new().unwrap();
+        fs::write(fixture.path(), "first fixture").unwrap();
+        fs::write(next_fixture.path(), "second fixture").unwrap();
+        let helper = r#"
+from pathlib import Path
+model = None
+loads = 0
+def extract(path):
+    global model, loads
+    if model is None:
+        model = object()
+        loads += 1
+    return {'status': 'indexed', 'extractor': 'fixture-ocr-v1',
+            'pages': [{'page': 1, 'text': Path(path).read_text() + ':' + str(loads)}]}
+"#;
+        let mut worker = WarmWorker::spawn_with_helper(&python, helper).unwrap();
+        let extraction = worker.extract_path(fixture.path()).unwrap();
+        assert_eq!(extraction.pages[0].text, "first fixture:1");
+        let next = worker.extract_path(next_fixture.path()).unwrap();
+        assert_eq!(next.pages[0].text, "second fixture:1");
+        assert!(extraction.extractor.contains("fixture-ocr-v1"));
+    }
 
     #[test]
     fn supported_extensions_cover_current_library_formats_case_insensitively() {

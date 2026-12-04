@@ -41,7 +41,8 @@ fn read_zip_entry(archive: &mut ZipArchive<Cursor<&[u8]>>, name: &str) -> Result
     let Ok(file) = archive.by_name(name) else {
         return Ok(None);
     };
-    let mut buf = Vec::new();
+    let cap = (file.size().min(MAX_XML_BYTES)) as usize;
+    let mut buf = Vec::with_capacity(cap);
     file.take(MAX_XML_BYTES + 1)
         .read_to_end(&mut buf)
         .with_context(|| format!("reading {name}"))?;
@@ -502,13 +503,12 @@ fn extract_pptx(bytes: &[u8]) -> Result<Vec<Page>> {
         let Some(Ok(name)) = archive.name_for_index(i) else {
             continue;
         };
-        let name = name.into_owned();
         if let Some(rest) = name
             .strip_prefix("ppt/slides/slide")
             .and_then(|s| s.strip_suffix(".xml"))
             && let Ok(num) = rest.parse::<u32>()
         {
-            slides.push((num, name));
+            slides.push((num, name.into_owned()));
         }
     }
     slides.sort_by_key(|(n, _)| *n);
@@ -550,22 +550,79 @@ fn extract_pptx(bytes: &[u8]) -> Result<Vec<Page>> {
     Ok(pages)
 }
 
-fn format_cell(cell: &Data) -> String {
+fn is_cell_empty(cell: &Data) -> bool {
     match cell {
-        Data::Empty => String::new(),
-        Data::String(s) => s.trim().to_string(),
+        Data::Empty => true,
+        Data::String(s) | Data::DateTimeIso(s) | Data::DurationIso(s) => s.trim().is_empty(),
+        _ => false,
+    }
+}
+
+fn write_formatted_cell(cell: &Data, out: &mut String) {
+    use std::fmt::Write as _;
+    match cell {
+        Data::Empty => {}
+        Data::String(s) | Data::DateTimeIso(s) | Data::DurationIso(s) => out.push_str(s.trim()),
         Data::Float(f) => {
             if f.fract() == 0.0 && f.abs() < 1e15 {
-                format!("{}", *f as i64)
+                let _ = write!(out, "{}", *f as i64);
             } else {
-                format!("{f}")
+                let _ = write!(out, "{f}");
             }
         }
-        Data::Int(i) => i.to_string(),
-        Data::Bool(b) => b.to_string(),
-        Data::DateTime(dt) => format!("{dt}"),
-        Data::DateTimeIso(s) | Data::DurationIso(s) => s.trim().to_string(),
-        Data::Error(e) => format!("{e}"),
+        Data::Int(i) => {
+            let _ = write!(out, "{i}");
+        }
+        Data::Bool(b) => {
+            let _ = write!(out, "{b}");
+        }
+        Data::DateTime(dt) => {
+            let _ = write!(out, "{dt}");
+        }
+        Data::Error(e) => {
+            let _ = write!(out, "{e}");
+        }
+    }
+}
+
+fn is_cell_ref_empty(cell: &DataRef<'_>) -> bool {
+    match cell {
+        DataRef::Empty => true,
+        DataRef::String(s) | DataRef::DateTimeIso(s) | DataRef::DurationIso(s) => {
+            s.trim().is_empty()
+        }
+        DataRef::SharedString(s) => s.trim().is_empty(),
+        _ => false,
+    }
+}
+
+fn write_formatted_cell_ref(cell: &DataRef<'_>, out: &mut String) {
+    use std::fmt::Write as _;
+    match cell {
+        DataRef::Empty => {}
+        DataRef::String(s) | DataRef::DateTimeIso(s) | DataRef::DurationIso(s) => {
+            out.push_str(s.trim());
+        }
+        DataRef::SharedString(s) => out.push_str(s.trim()),
+        DataRef::Float(f) => {
+            if f.fract() == 0.0 && f.abs() < 1e15 {
+                let _ = write!(out, "{}", *f as i64);
+            } else {
+                let _ = write!(out, "{f}");
+            }
+        }
+        DataRef::Int(i) => {
+            let _ = write!(out, "{i}");
+        }
+        DataRef::Bool(b) => {
+            let _ = write!(out, "{b}");
+        }
+        DataRef::DateTime(dt) => {
+            let _ = write!(out, "{dt}");
+        }
+        DataRef::Error(e) => {
+            let _ = write!(out, "{e}");
+        }
     }
 }
 
@@ -1234,22 +1291,153 @@ where
         let mut text = format!("# {name}\n");
         let mut has_data = false;
         for row in range.rows() {
-            let mut cells: Vec<String> = row.iter().map(format_cell).collect();
-            while cells.last().is_some_and(|c| c.is_empty()) {
-                cells.pop();
-            }
-            if cells.iter().any(|c| !c.is_empty()) {
-                has_data = true;
-                text.push_str(&cells.join(" | "));
-                text.push('\n');
-                if total + text.len() > MAX_UTF8_BYTES {
-                    bail!("extracted text limit exceeded");
+            let Some(last) = row.iter().rposition(|c| !is_cell_empty(c)) else {
+                continue;
+            };
+            has_data = true;
+            for (i, cell) in row[..=last].iter().enumerate() {
+                if i > 0 {
+                    text.push_str(" | ");
                 }
+                write_formatted_cell(cell, &mut text);
+            }
+            text.push('\n');
+            if total + text.len() > MAX_UTF8_BYTES {
+                bail!("extracted text limit exceeded");
             }
         }
         if !has_data {
             text.clear();
         }
+        total += text.len();
+        if total > MAX_UTF8_BYTES {
+            bail!("extracted text limit exceeded");
+        }
+        pages.push(Page {
+            page: (idx + 1) as i64,
+            text,
+        });
+    }
+    Ok(pages)
+}
+
+fn stream_xlsx_sheet(
+    xlsx: &mut Xlsx<Cursor<&[u8]>>,
+    name: &str,
+    total: usize,
+) -> Result<Option<String>> {
+    let mut reader = match xlsx.worksheet_cells_reader(name) {
+        Ok(reader) => reader,
+        // calamine returns an empty range for non-worksheet parts.
+        Err(XlsxError::NotAWorksheet(_)) => return Ok(Some(String::new())),
+        Err(e) => return Err(e).with_context(|| format!("reading sheet {name}")),
+    };
+    let (mut rows, mut cols) = ((u32::MAX, 0u32), (u32::MAX, 0u32));
+    let mut text = format!("# {name}\n");
+    let mut has_data = false;
+    let mut cur_row: Option<u32> = None;
+    let mut cur_col: u32 = 0;
+    let mut row_buf = String::new();
+
+    while let Some(cell) = reader
+        .next_cell()
+        .with_context(|| format!("reading sheet {name}"))?
+    {
+        let val = cell.get_value();
+        if matches!(val, DataRef::Empty) {
+            continue;
+        }
+        let (r, c) = cell.get_position();
+        rows = (rows.0.min(r), rows.1.max(r));
+        cols = (cols.0.min(c), cols.1.max(c));
+        if sheet_area(rows, cols) > MAX_SHEET_CELLS {
+            bail!("sheet {name} is too sparse or large (over {MAX_SHEET_CELLS} cells spanned)");
+        }
+        if is_cell_ref_empty(val) {
+            continue;
+        }
+        match cur_row {
+            Some(prev_r) if r < prev_r => return Ok(None),
+            Some(prev_r) if r > prev_r => {
+                if !row_buf.is_empty() {
+                    has_data = true;
+                    text.push_str(&row_buf);
+                    text.push('\n');
+                    if total + text.len() > MAX_UTF8_BYTES {
+                        if cols.0 > 0 {
+                            return Ok(None);
+                        }
+                        bail!("extracted text limit exceeded");
+                    }
+                    row_buf.clear();
+                }
+                cur_row = Some(r);
+                cur_col = 0;
+            }
+            Some(_) => {
+                if c < cur_col {
+                    return Ok(None);
+                }
+            }
+            None => {
+                cur_row = Some(r);
+                cur_col = 0;
+            }
+        }
+        while cur_col < c {
+            if cur_col > 0 {
+                row_buf.push_str(" | ");
+            }
+            cur_col += 1;
+        }
+        if cur_col > 0 {
+            row_buf.push_str(" | ");
+        }
+        write_formatted_cell_ref(val, &mut row_buf);
+        cur_col = c + 1;
+        if total + text.len() + row_buf.len() > MAX_UTF8_BYTES {
+            if cols.0 > 0 {
+                return Ok(None);
+            }
+            bail!("extracted text limit exceeded");
+        }
+    }
+    if !row_buf.is_empty() {
+        has_data = true;
+        text.push_str(&row_buf);
+        text.push('\n');
+        if total + text.len() > MAX_UTF8_BYTES {
+            if cols.0 > 0 {
+                return Ok(None);
+            }
+            bail!("extracted text limit exceeded");
+        }
+    }
+    if !has_data {
+        text.clear();
+    } else if cols.0 > 0 {
+        // Range extraction starts at the leftmost non-empty column; fall back so leading empty columns align.
+        return Ok(None);
+    }
+    Ok(Some(text))
+}
+
+fn stream_xlsx_sheets(xlsx: &mut Xlsx<Cursor<&[u8]>>, names: &[String]) -> Result<Vec<Page>> {
+    let mut pages = Vec::with_capacity(names.len());
+    let mut total = 0usize;
+    for (idx, name) in names.iter().enumerate() {
+        let text = match stream_xlsx_sheet(xlsx, name, total)? {
+            Some(text) => text,
+            None => {
+                ensure_sheet_bounds(xlsx, name)?;
+                let mut single = render_workbook_sheets(xlsx, std::slice::from_ref(name))?;
+                let fallback_text = single.pop().map(|p| p.text).unwrap_or_default();
+                if total + fallback_text.len() > MAX_UTF8_BYTES {
+                    bail!("extracted text limit exceeded");
+                }
+                fallback_text
+            }
+        };
         total += text.len();
         if total > MAX_UTF8_BYTES {
             bail!("extracted text limit exceeded");
@@ -1271,10 +1459,7 @@ fn extract_spreadsheet(bytes: &[u8], ext: &str) -> Result<Vec<Page>> {
             if names.len() > MAX_PAGES {
                 bail!("workbook exceeds {MAX_PAGES} sheets");
             }
-            for name in &names {
-                ensure_sheet_bounds(&mut wb, name)?;
-            }
-            render_workbook_sheets(&mut wb, &names)
+            stream_xlsx_sheets(&mut wb, &names)
         }
         "ods" => {
             let mut archive = open_bounded_zip(bytes, ".ods")?;
@@ -2560,5 +2745,24 @@ mod tests {
         ]);
         let ex = extract_office(&bytes_external, "pptx").unwrap();
         assert!(!ex.pages[0].text.contains("Should not load"));
+    }
+
+    #[test]
+    fn xlsx_streaming_out_of_order_rows_falls_back_cleanly() {
+        let cells = r#"<row r="2"><c r="A2" t="inlineStr"><is><t>second</t></is></c></row>
+            <row r="1"><c r="A1" t="inlineStr"><is><t>first</t></is></c></row>"#;
+        let bytes = sparse_xlsx_bytes(cells);
+        let ex = extract_office(&bytes, "xlsx").unwrap();
+        assert_eq!(ex.status, "indexed");
+        assert!(ex.pages[0].text.contains("first\nsecond\n"));
+    }
+
+    #[test]
+    fn xlsx_streaming_matches_range_when_first_columns_are_empty() {
+        let cells = r#"<row r="1"><c r="C1" t="inlineStr"><is><t>val1</t></is></c><c r="D1" t="inlineStr"><is><t>val2</t></is></c></row>"#;
+        let bytes = sparse_xlsx_bytes(cells);
+        let ex = extract_office(&bytes, "xlsx").unwrap();
+        assert_eq!(ex.status, "indexed");
+        assert_eq!(ex.pages[0].text, "# Résumé\nval1 | val2\n");
     }
 }
