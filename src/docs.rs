@@ -304,7 +304,7 @@ fn wake_with(state: &Path, models: &[PathBuf]) -> Result<Value> {
     let mut seen = std::collections::HashSet::new();
     let mut candidates: Vec<(usize, PathBuf)> = Vec::new();
     for (rank, db) in read_queue(state) {
-        if db.is_file() && seen.insert(db.clone()) {
+        if seen.insert(db.clone()) {
             candidates.push((rank, db));
         }
     }
@@ -2294,5 +2294,23 @@ mod tests {
             ]
         );
         assert!(opens.values().all(|&n| n == 1));
+    }
+
+    #[test]
+    fn wake_keeps_missing_queued_corpus_eligible_for_worker_cleanup() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        std::fs::write(state.join("memory.json"), br#"{"models":[]}"#).unwrap();
+        let missing = root(state).join("missing").join("1.db");
+        enqueue(state, [(0, missing.clone())]).unwrap();
+
+        let result = wake(state).unwrap();
+        assert!(
+            result
+                .as_str()
+                .unwrap()
+                .starts_with("no embedding models selected")
+        );
+        assert_eq!(read_queue(state), [(0, missing)]);
     }
 }
