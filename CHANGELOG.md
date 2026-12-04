@@ -9,6 +9,7 @@ section is also its GitHub release notes.
 
 ### Fixed
 
+- Refresh cached keyword search results when a corpus database is replaced, and retry opening its index if an update is in progress (#421).
 - Preserve added and deleted lines when replaying Git patches through stdin, and shorten ripgrep context prefixes while keeping match lines and context text intact (#455).
 
 ## 0.16.0 - 2026-12-03
