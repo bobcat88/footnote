@@ -138,6 +138,9 @@ windows-sys.workspace = true
 # The daemon pipe's owner-only security descriptor is given as an SDDL wide string (#208); already in the tree through interprocess.
 widestring = "=1.2.1"
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 aes.workspace = true
 assert_cmd.workspace = true

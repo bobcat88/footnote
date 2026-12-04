@@ -1062,6 +1062,7 @@ dependencies = [
  "grep-searcher",
  "ignore",
  "interprocess",
+ "libc",
  "memchr",
  "regex",
  "ring",
