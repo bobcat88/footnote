@@ -1586,7 +1586,7 @@ mod tests {
     #[test]
     fn docs_sites_map_to_the_projects_that_use_them() {
         let lib = |e: &str, n: &str| (e.to_string(), n.to_string());
-        let projects = vec![
+        let projects = [
             (
                 "web".to_string(),
                 vec![lib("npm", "next"), lib("npm", "@tanstack/react-table")],
