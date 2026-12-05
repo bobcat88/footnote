@@ -351,6 +351,8 @@ pub fn remember_in_project(
     let mut deduplicated: Vec<Value> = Vec::new();
     let mut personal_proposals = 0;
     let mut active_saved: Vec<(usize, i64, String)> = Vec::new();
+    // The `session` of each saved fix, by chunk id, so recurrence keys need no second read (#435).
+    let mut fix_sessions: HashMap<i64, Option<&str>> = HashMap::new();
     let mut active_sources: HashMap<i64, i64> = HashMap::new();
     let mut exclude_ids: HashSet<i64> = HashSet::new();
     let mut dedup_candidates = HashMap::new();
@@ -571,6 +573,9 @@ pub fn remember_in_project(
         }
         let row_idx = stored.len();
         stored.push(row);
+        if kind == "fix" {
+            fix_sessions.insert(chunk, session);
+        }
         if !pending && scope != "personal" {
             indexed_changed = true;
             active_sources.insert(id, chunk);
@@ -623,6 +628,7 @@ pub fn remember_in_project(
                 &model_ids,
                 SUPERSESSION_COSINE_THRESHOLD,
             );
+            let mut keys: Vec<(i64, String)> = Vec::new();
             for item in &stored {
                 if item["kind"] != "fix" {
                     continue;
@@ -636,27 +642,28 @@ pub fn remember_in_project(
                 let Some(saved_id) = item["id"].as_i64() else {
                     continue;
                 };
-                let session_key = c
-                    .query_row(
-                        "SELECT m.session FROM memories m JOIN chunks c ON c.source_id=m.source_id WHERE c.id=?1",
-                        [saved_id],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .ok()
-                    .map(|s| s.trim().to_string())
+                let session_key = fix_sessions
+                    .get(&saved_id)
+                    .copied()
+                    .flatten()
+                    .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| format!("save:{saved_id}"));
-                for hit in hits {
-                    if let Some(hit_id) = hit["id"].as_i64() {
-                        let _ = crate::recurrence::record_recurrence(
-                            c,
-                            hit_id,
-                            &session_key,
-                            "possible_supersedes",
-                        );
-                    }
-                }
+                    .map_or_else(|| format!("save:{saved_id}"), str::to_string);
+                keys.extend(
+                    hits.iter()
+                        .filter_map(|hit| hit["id"].as_i64())
+                        .map(|hit_id| (hit_id, session_key.clone())),
+                );
             }
+            let hits: Vec<crate::recurrence::RecurrenceHit<'_>> = keys
+                .iter()
+                .map(|(chunk_id, session_id)| crate::recurrence::RecurrenceHit {
+                    chunk_id: *chunk_id,
+                    session_id,
+                    signal: "possible_supersedes",
+                })
+                .collect();
+            let _ = crate::recurrence::record_recurrences(c, &hits);
         }
         embeddings_report = Some(emb);
     }
