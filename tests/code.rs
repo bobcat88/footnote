@@ -4,7 +4,22 @@ use serde_json::{Value, json};
 use std::{fs, path::Path, time::Duration};
 
 fn footnote(state: &Path, args: &[&str]) -> Value {
-    let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+    run(state, args, true)
+}
+
+/// A query that must see the graph as it was indexed, so an edit made since shows as `stale`. By default a query syncs the
+/// graph first (#416), and a clean check is trusted for only 5 s: on a loaded machine the gap between the index and the
+/// edit passes that, the query syncs the edit away, and `stale` comes back empty (#461).
+fn footnote_frozen(state: &Path, args: &[&str]) -> Value {
+    run(state, args, false)
+}
+
+fn run(state: &Path, args: &[&str], autosync: bool) -> Value {
+    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+    if !autosync {
+        cmd.env("FOOTNOTE_CODE_AUTOSYNC", "0");
+    }
+    let out = cmd
         .env("FOOTNOTE_STATE_DIR", state)
         .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
         // A pre-push hook sets GIT_DIR and GIT_WORK_TREE; rust-analyzer would inherit them and read the wrong repo.
@@ -47,7 +62,7 @@ fn targeted_lookup_preserves_candidates_and_points_to_full_context() {
     let lookup = |extra: &[&str]| {
         let mut args = vec!["code", "quote", "--root", root];
         args.extend_from_slice(extra);
-        footnote(&state, &args)
+        footnote_frozen(&state, &args)
     };
     let current = lookup(&[]);
     let targeted = lookup(&["--targeted"]);
@@ -247,7 +262,7 @@ def step():
 
     fs::write(project.join("src/lib.rs"), format!("{lib}// edited\n")).unwrap();
     assert_eq!(
-        footnote(&state, &["code", "helper", "--root", root])["stale"],
+        footnote_frozen(&state, &["code", "helper", "--root", root])["stale"],
         serde_json::json!(["src/lib.rs"])
     );
 }
@@ -1364,7 +1379,7 @@ fn impact_diff_maps_working_tree_and_base_ref_with_anchored_memory_isolation() {
     .unwrap();
     fs::write(repo.join("scratch.py"), "def tmp():\n    pass\n").unwrap();
 
-    let wt = footnote(&state, &["impact", "--diff", "--root", root]);
+    let wt = footnote_frozen(&state, &["impact", "--diff", "--root", root]);
     assert_eq!(wt["mode"], "diff", "{wt}");
     assert!(wt["base"].is_null(), "{wt}");
     assert_eq!(wt["untracked_files"], json!(["scratch.py"]), "{wt}");
