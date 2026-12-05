@@ -210,9 +210,7 @@ pub fn search_resolved(
                 && let Some((_, _, sig)) = dense.get(&(0, hit.id))
             {
                 let text = chunk_text(&hit.heading, &hit.text);
-                if chunk_signature(&text) != sig
-                    && old_chunk_signature(&hit.sha, hit.revision, &text) != sig
-                {
+                if !chunk_signature_matches(sig, &text, &hit.sha, hit.revision) {
                     stale_vectors.insert((0, hit.id));
                 }
             }
@@ -241,7 +239,7 @@ pub fn search_resolved(
             if verified.is_none()
                 && let Some((_, _, sig)) = dense.get(&(1, id))
             {
-                let signature = format!("{}:{}", row.get::<_, String>(1)?, row.get::<_, i64>(2)?);
+                let signature = record_signature(&row.get::<_, String>(1)?, row.get(2)?);
                 if sig != signature {
                     stale_vectors.insert((1, id));
                 }

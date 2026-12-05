@@ -407,7 +407,7 @@ pub fn needs_rebuild(c: &Connection, models: &[PathBuf]) -> Result<bool> {
                 let id: i64 = r.get(0)?;
                 let heading: String = r.get(1)?;
                 let text: String = r.get(2)?;
-                let sig = chunk_signature(&chunk_text(&heading, &text));
+                let sig = chunk_vector_signature(&heading, &text);
                 if have_chunks.get(&id) != Some(&sig) {
                     return Ok(true);
                 }
@@ -426,7 +426,7 @@ pub fn needs_rebuild(c: &Connection, models: &[PathBuf]) -> Result<bool> {
                 let id: i64 = r.get(0)?;
                 let sha: String = r.get(1)?;
                 let rev: i64 = r.get(2)?;
-                let sig = format!("{sha}:{revision}", revision = rev);
+                let sig = record_signature(&sha, rev);
                 if have_records.get(&id) != Some(&sig) {
                     return Ok(true);
                 }
@@ -886,7 +886,7 @@ pub(super) fn rebuild_batches_with_encoder(
             while let Some(r) = rows.next()? {
                 let (id, sha, revision, payload): (i64, String, i64, String) =
                     (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
-                let signature = format!("{sha}:{revision}");
+                let signature = record_signature(&sha, revision);
                 live.insert((1, id));
                 if have.get(&(1, id)).map(|s| s.as_ref()) == Some(signature.as_str()) {
                     reused += 1;

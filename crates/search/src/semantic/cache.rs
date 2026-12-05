@@ -449,8 +449,8 @@ pub(super) fn verify(c: &Connection, m: &Matrix) -> Result<Verified> {
         };
         let text = chunk_text(r.get_ref(3)?.as_str()?, r.get_ref(4)?.as_str()?);
         // Both forms: a database not yet rebuilt since the signature change keeps its vectors in use.
-        v.current[i] = m.sigs[i] == *chunk_signature(&text)
-            || m.sigs[i] == *old_chunk_signature(r.get_ref(1)?.as_str()?, r.get(2)?, &text);
+        v.current[i] =
+            chunk_signature_matches(&m.sigs[i], &text, r.get_ref(1)?.as_str()?, r.get(2)?);
     }
     let mut s = c.prepare("SELECT id,payload_sha256,revision FROM records")?;
     let mut rows = s.query([])?;
@@ -458,8 +458,7 @@ pub(super) fn verify(c: &Connection, m: &Matrix) -> Result<Verified> {
         let id: i64 = r.get(0)?;
         v.records.insert(id);
         if let Ok(i) = m.keys.binary_search(&(1, id)) {
-            v.current[i] =
-                m.sigs[i] == *format!("{}:{}", r.get_ref(1)?.as_str()?, r.get::<_, i64>(2)?);
+            v.current[i] = m.sigs[i] == *record_signature(r.get_ref(1)?.as_str()?, r.get(2)?);
         }
     }
     Ok(v)

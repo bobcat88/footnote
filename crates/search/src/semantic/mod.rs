@@ -127,6 +127,15 @@ fn old_chunk_signature(sha: &str, revision: i64, text: &str) -> String {
     SIGNED.with(|n| n.set(n.get() + 1));
     footnote_core::hash(format!("{sha}:{revision}:{text}").as_bytes())
 }
+/// Whether `stored` is the signature of a chunk's `text` in either form, so a database not yet rebuilt since the signature change
+/// keeps its vectors in use. The old form is hashed only when the current one does not match.
+fn chunk_signature_matches(stored: &str, text: &str, sha: &str, revision: i64) -> bool {
+    stored == chunk_signature(text) || stored == old_chunk_signature(sha, revision, text)
+}
+/// The signature stored with a record's vector: its payload hash and revision.
+fn record_signature(payload_sha256: &str, revision: i64) -> String {
+    format!("{payload_sha256}:{revision}")
+}
 fn record_text(payload: &str) -> Result<String> {
     let p: Value = serde_json::from_str(payload)?;
     Ok([
