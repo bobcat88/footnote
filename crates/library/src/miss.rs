@@ -103,26 +103,53 @@ pub fn parse(bytes: &[u8]) -> Option<Vec<Object>> {
 
 /// Pages (fragment dropped, deduplicated, inventory order) of the given URIs resolved against `base`.
 pub fn pages<'a>(uris: impl IntoIterator<Item = &'a str>, base: &Url) -> Vec<Url> {
+    pages_capped(uris, base, usize::MAX)
+}
+
+fn pages_capped<'a>(uris: impl IntoIterator<Item = &'a str>, base: &Url, cap: usize) -> Vec<Url> {
+    let mut out = Vec::new();
+    if cap == 0 {
+        return out;
+    }
     let mut seen = HashSet::new();
-    uris.into_iter()
-        .filter_map(|u| base.join(u).ok())
-        .map(|mut u| {
-            u.set_fragment(None);
-            u
-        })
-        .filter(|u| seen.insert(u.to_string()))
-        .collect()
+    for u in uris {
+        if out.len() >= cap {
+            break;
+        }
+        let Ok(mut url) = base.join(u) else {
+            continue;
+        };
+        url.set_fragment(None);
+        if seen.insert(url.as_str().to_owned()) {
+            out.push(url);
+        }
+    }
+    out
 }
 
 /// How many of `want` are a whole alphanumeric part of `name`; a stack bitmask when `want` fits, no allocation per object.
-fn count_hits(name: &str, want: &[String]) -> usize {
+fn count_hits(name: &str, want: &[String], ascii_ci: bool) -> usize {
     if want.len() > u64::BITS as usize {
+        if ascii_ci {
+            return want
+                .iter()
+                .filter(|t| {
+                    name.split(|c: char| !c.is_alphanumeric())
+                        .any(|part| part.eq_ignore_ascii_case(t))
+                })
+                .count();
+        }
         let parts: HashSet<&str> = name.split(|c: char| !c.is_alphanumeric()).collect();
         return want.iter().filter(|t| parts.contains(t.as_str())).count();
     }
     let mut seen = 0u64;
     for part in name.split(|c: char| !c.is_alphanumeric()) {
-        if let Some(k) = want.iter().position(|t| t == part) {
+        let pos = if ascii_ci {
+            want.iter().position(|t| part.eq_ignore_ascii_case(t))
+        } else {
+            want.iter().position(|t| t == part)
+        };
+        if let Some(k) = pos {
             seen |= 1 << k;
         }
     }
@@ -149,17 +176,34 @@ pub fn resolve(objects: &[Object], query: &str, base: &Url, cap: usize) -> Vec<U
         .collect();
     let mut scored: Vec<(usize, i64, usize)> = Vec::new(); // (score, priority, index)
     for (i, o) in objects.iter().enumerate() {
-        let name = o.name.to_lowercase();
-        let score = if words.contains(&name) {
-            10_000
-        } else if dotted.iter().any(|d| name.ends_with(d.as_str())) {
-            5_000
-        } else {
-            let hit = count_hits(&name, &want);
-            if hit == 0 || hit * 2 < want.len() {
-                0
+        let score = if o.name.is_ascii() {
+            if words.iter().any(|w| o.name.eq_ignore_ascii_case(w)) {
+                10_000
+            } else if dotted.iter().any(|d| {
+                o.name.len() >= d.len() && o.name[o.name.len() - d.len()..].eq_ignore_ascii_case(d)
+            }) {
+                5_000
             } else {
-                hit
+                let hit = count_hits(&o.name, &want, true);
+                if hit == 0 || hit * 2 < want.len() {
+                    0
+                } else {
+                    hit
+                }
+            }
+        } else {
+            let name = o.name.to_lowercase();
+            if words.contains(&name) {
+                10_000
+            } else if dotted.iter().any(|d| name.ends_with(d.as_str())) {
+                5_000
+            } else {
+                let hit = count_hits(&name, &want, false);
+                if hit == 0 || hit * 2 < want.len() {
+                    0
+                } else {
+                    hit
+                }
             }
         };
         if score > 0 {
@@ -167,13 +211,11 @@ pub fn resolve(objects: &[Object], query: &str, base: &Url, cap: usize) -> Vec<U
         }
     }
     scored.sort_by_key(|&(s, p, i)| (std::cmp::Reverse(s), p, i));
-    pages(
+    pages_capped(
         scored.iter().map(|&(_, _, i)| objects[i].uri.as_str()),
         base,
+        cap,
     )
-    .into_iter()
-    .take(cap)
-    .collect()
 }
 
 /// Sitemap pages whose path holds query terms, best first, at most `cap`: the fallback when the site has no inventory.
@@ -320,5 +362,46 @@ mod tests {
         let r = rank_urls(&u, "retry timeouts", 5);
         assert_eq!(r[0], u[2]);
         assert_eq!(r.len(), 2);
+    }
+
+    #[test]
+    fn resolve_caps_early_and_matches_ascii_case_insensitively() {
+        let base = Url::parse("https://d.dev/").unwrap();
+        let objs = vec![
+            Object {
+                name: "Requests.Session.Mount".into(),
+                priority: 1,
+                uri: "a.html#frag1".into(),
+            },
+            Object {
+                name: "Requests.Session.Get".into(),
+                priority: 1,
+                uri: "a.html#frag2".into(),
+            },
+            Object {
+                name: "Requests.Session.Post".into(),
+                priority: 1,
+                uri: "b.html".into(),
+            },
+            Object {
+                name: "Requests.Session.Put".into(),
+                priority: 1,
+                uri: "c.html".into(),
+            },
+        ];
+        let got = resolve(&objs, "requests.session.mount requests session", &base, 2);
+        assert_eq!(
+            got,
+            vec![
+                Url::parse("https://d.dev/a.html").unwrap(),
+                Url::parse("https://d.dev/b.html").unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn count_hits_handles_more_than_a_machine_word_case_insensitively() {
+        let want: Vec<String> = (0..65).map(|i| format!("term{i}")).collect();
+        assert_eq!(count_hits("TERM0 TERM64", &want, true), 2);
     }
 }

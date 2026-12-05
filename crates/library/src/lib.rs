@@ -31,22 +31,23 @@ mod scan_tests;
 
 use footnote_core::metrics;
 
-fn excluded(p: &Path) -> bool {
-    p.components().any(|c| {
-        let name = c.as_os_str().to_string_lossy().to_lowercase();
-        name.starts_with('.')
-            || [
-                "node_modules",
-                "target",
-                "private",
-                "secrets",
-                "credentials",
-                "optimization-registry",
-            ]
-            .contains(&name.as_str())
-            || name.contains("secret")
-            || name.contains("credential")
-    })
+fn contains_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn excluded_name(name: &std::ffi::OsStr) -> bool {
+    let bytes = name.as_encoded_bytes();
+    bytes.starts_with(b".")
+        || bytes.eq_ignore_ascii_case(b"node_modules")
+        || bytes.eq_ignore_ascii_case(b"target")
+        || bytes.eq_ignore_ascii_case(b"private")
+        || bytes.eq_ignore_ascii_case(b"secrets")
+        || bytes.eq_ignore_ascii_case(b"credentials")
+        || bytes.eq_ignore_ascii_case(b"optimization-registry")
+        || contains_ignore_ascii_case(bytes, b"secret")
+        || contains_ignore_ascii_case(bytes, b"credential")
 }
 
 /// How [`index_with`] decides that a file has not changed since it was last hashed (#549).
@@ -419,7 +420,7 @@ fn collect_work_items(
         .into_iter()
         .filter_entry(|e| {
             e.path() == root
-                || (!excluded(e.path().strip_prefix(root).unwrap_or(e.path()))
+                || (!excluded_name(e.file_name())
                     // Only directories are checked here, to keep a junction from being entered. A file is
                     // checked once below, on the metadata the scan needs anyway.
                     && (!e.file_type().is_dir() || !is_link(e.path())))
@@ -429,15 +430,13 @@ fn collect_work_items(
         if !e.file_type().is_file() {
             continue;
         }
-        let ext = e
-            .path()
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-        if !extract::is_supported_ext(&ext) {
+        let Some(ext_str) = e.path().extension().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !extract::is_supported_ext(ext_str) {
             continue;
         }
+        let ext = ext_str.to_ascii_lowercase();
         // Taken before the read: if the file changes after this, the next run sees a newer stamp and hashes it again.
         let meta = fs::symlink_metadata(e.path())?;
         if is_link_meta(&meta) {
@@ -496,6 +495,7 @@ fn run_workers(work_items: &[WorkItem]) -> Result<Vec<Result<WorkResult>>> {
             let handles: Vec<_> = (0..workers)
                 .map(|_| {
                     s.spawn(|| {
+                        let _warm_ocr = crate::extract::WarmOcrScope::enter();
                         let mut local = Vec::new();
                         loop {
                             let i = next_idx.fetch_add(1, Ordering::Relaxed);
@@ -801,5 +801,19 @@ never via link
             )
             .unwrap();
         assert_eq!(status, "deleted");
+    }
+
+    #[test]
+    fn filter_entry_excludes_names_and_matches_extensions_case_insensitively() {
+        use std::ffi::OsStr;
+        assert!(excluded_name(OsStr::new(".git")));
+        assert!(excluded_name(OsStr::new("NODE_MODULES")));
+        assert!(excluded_name(OsStr::new("Target")));
+        assert!(excluded_name(OsStr::new("my_Secrets_dir")));
+        assert!(excluded_name(OsStr::new("credentials.json")));
+        assert!(!excluded_name(OsStr::new("docs")));
+        assert!(extract::is_supported_ext("Xlsx"));
+        assert!(extract::is_supported_ext("MD"));
+        assert!(!extract::is_supported_ext("exe"));
     }
 }
