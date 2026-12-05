@@ -57,16 +57,15 @@ pub(crate) fn current_utc_date() -> String {
     format_days(now_secs().div_euclid(DAY))
 }
 
-/// Check an `observed_at` value: a date written `YYYY-MM-DD`.
+/// Check an `observed_at` value: a date written `YYYY-MM-DD`, with a month and day that `parse_days` accepts,
+/// so every saved date can be read back by recall and the lifetime checks.
 pub(crate) fn date(s: &str) -> Result<()> {
-    let b = s.as_bytes();
-    if b.len() != 10
-        || b[4] != b'-'
-        || b[7] != b'-'
+    if s.len() != 10
         || !s
             .chars()
             .enumerate()
             .all(|(i, ch)| i == 4 || i == 7 || ch.is_ascii_digit())
+        || parse_days(s).is_none()
     {
         bail!("`observed_at` must be a date YYYY-MM-DD");
     }
