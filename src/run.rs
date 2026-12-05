@@ -2950,6 +2950,26 @@ fn is_rustc_diag_continuation(line: &str, trimmed: &str) -> bool {
         || line.trim_start().starts_with("| ")
 }
 
+/// Cargo's `Caused by:` chain holds the real error for manifest, build-script and crashed-test failures (#542). True for
+/// a `Caused by:` line and for the indented lines under it, blank lines between chained blocks included; a blank line
+/// leaves the block open, any other unindented line, or a cargo progress line, closes it.
+fn in_caused_by_chain(line: &str, trimmed: &str, open: &mut bool) -> bool {
+    if trimmed.starts_with("Caused by:") {
+        *open = true;
+        return true;
+    }
+    if trimmed.is_empty() {
+        return false;
+    }
+    let indented = line.starts_with(|c: char| c.is_ascii_whitespace());
+    *open = *open
+        && indented
+        && !is_cargo_progress_line(trimmed)
+        && !trimmed.starts_with("Running ")
+        && !trimmed.starts_with("Doc-tests ");
+    *open
+}
+
 /// Cargo output where Windows Application Control blocked the programs cargo built (#392): the first block, which names the
 /// crate and the program, then one note instead of the same error once per build script still running at that moment.
 fn first_wac_block(clean: &str) -> Option<String> {
@@ -2997,9 +3017,15 @@ fn filter_cargo_build(raw: &str) -> String {
     let mut kept = Vec::new();
     let mut compiled = 0usize;
     let mut in_diag = false;
+    let mut in_caused_by = false;
 
     for line in clean.lines() {
         let trimmed = line.trim();
+        if in_caused_by_chain(line, trimmed, &mut in_caused_by) {
+            kept.push(line.to_string());
+            in_diag = false;
+            continue;
+        }
         if trimmed.is_empty() {
             if in_diag {
                 kept.push(String::new());
@@ -3053,6 +3079,7 @@ fn filter_cargo_test(raw: &str) -> String {
     let mut kept = Vec::new();
     let mut in_diag = false;
     let mut in_failures = false;
+    let mut in_caused_by = false;
     let mut suites_ok = 0usize;
     let mut total_passed = 0usize;
     let mut total_failed = 0usize;
@@ -3067,6 +3094,12 @@ fn filter_cargo_test(raw: &str) -> String {
 
     for line in clean.lines() {
         let trimmed = line.trim();
+
+        if in_caused_by_chain(line, trimmed, &mut in_caused_by) {
+            kept.push(line.to_string());
+            in_diag = false;
+            continue;
+        }
 
         if trimmed == "failures:" {
             in_failures = true;
@@ -6805,6 +6838,48 @@ no changes added to commit (use \"git add\" and/or \"git commit -a\")
         assert!(validate_handle_id("../memory").is_err());
         assert!(validate_handle_id("h-../../etc/passwd").is_err());
         assert!(validate_handle_id("memory.db").is_err());
+    }
+
+    /// The `Caused by:` chain is where cargo puts the real error (#542); both filters keep every line of it.
+    #[test]
+    fn cargo_filters_keep_the_caused_by_chain() {
+        let manifest = "\
+   Compiling serde v1.0.229
+error: failed to load manifest for workspace member `C:\\repo\\crates\\core`
+
+Caused by:
+  failed to read `C:\\repo\\crates\\core\\Cargo.toml`
+
+Caused by:
+  The system cannot find the path specified. (os error 3)
+";
+        let out = filter_output(CommandFamily::CargoBuild, Some("build"), manifest);
+        for want in [
+            "error: failed to load manifest",
+            "  failed to read `C:\\repo\\crates\\core\\Cargo.toml`",
+            "  The system cannot find the path specified. (os error 3)",
+        ] {
+            assert!(out.contains(want), "{want}: {out}");
+        }
+        assert_eq!(out.matches("Caused by:").count(), 2, "{out}");
+
+        let crashed = "\
+   Compiling footnote v0.1.0
+    Finished `test` profile [unoptimized] target(s) in 3.1s
+     Running unittests src/lib.rs (target\\debug\\deps\\footnote-1a2b.exe)
+
+running 1 test
+error: test failed, to rerun pass `-p footnote --lib`
+
+Caused by:
+  process didn't exit successfully: `target\\debug\\deps\\footnote-1a2b.exe` (exit code: 0xc0000005, STATUS_ACCESS_VIOLATION)
+     Running unittests src/main.rs (target\\debug\\deps\\footnote-3c4d.exe)
+";
+        let out = filter_output(CommandFamily::CargoTest, Some("test"), crashed);
+        assert!(out.contains("error: test failed, to rerun pass"), "{out}");
+        assert!(out.contains("Caused by:"), "{out}");
+        assert!(out.contains("(exit code: 0xc0000005"), "{out}");
+        assert!(!out.contains("Running unittests"), "{out}");
     }
 
     /// Cargo goes on draining its parallel jobs after the first blocked build script; the agent needs that first one only.
