@@ -9,7 +9,10 @@
 //! - Bounded file count, per-file byte cap, per-category item cap, and per-item evidence cap.
 //! - Deterministic, sorted, deduplicated output across repeated runs.
 
-use crate::read::{GuardReason, is_ident, normalize_rel_path, parse_line_range, safe_read_source};
+use crate::read::{
+    GuardReason, guard_canonical_not_excluded, guard_not_excluded, is_ident, normalize_rel_path,
+    parse_line_range, safe_read_source,
+};
 use crate::ts;
 use aho_corasick::AhoCorasick;
 use anyhow::{Result, bail};
@@ -416,6 +419,8 @@ pub fn io_map(db: Option<&Path>, root: &Path, opts: IoMapOptions) -> Result<Valu
 
 fn check_non_symlink_regular(root: &Path, rel: &str) -> std::result::Result<(), GuardReason> {
     let norm = normalize_rel_path(rel)?;
+    // A `.footnoteignore`d file is not cited, even by name (same guards as `safe_read_source`).
+    guard_not_excluded(root, &norm)?;
     let canon_root = std::fs::canonicalize(root).map_err(|_| GuardReason::IoError)?;
     let mut cur = root.to_path_buf();
     for seg in norm.split('/') {
@@ -437,6 +442,7 @@ fn check_non_symlink_regular(root: &Path, rel: &str) -> std::result::Result<(), 
     if !canon.starts_with(&canon_root) {
         return Err(GuardReason::PathEscape);
     }
+    guard_canonical_not_excluded(root, &canon_root, &canon)?;
     Ok(())
 }
 
@@ -2858,6 +2864,27 @@ pub fn run() {
                 .iter()
                 .any(|c| c["name"] == ".env")
         );
+    }
+
+    #[test]
+    fn footnoteignore_hides_live_dotenv_but_unignored_stays_cited() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join(".env"), "K=v\n").unwrap();
+        let cited = |res: &Value| {
+            res["config"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["name"] == ".env")
+        };
+        fs::write(root.join(".footnoteignore"), ".env\n").unwrap();
+        let res = io_map(None, root, IoMapOptions::default()).unwrap();
+        assert!(!cited(&res), "{res}");
+        assert_eq!(res["guards"]["path_excluded"], 1, "{res}");
+        fs::write(root.join(".footnoteignore"), "other\n").unwrap();
+        let res = io_map(None, root, IoMapOptions::default()).unwrap();
+        assert!(cited(&res), "{res}");
     }
 
     #[test]
