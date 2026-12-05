@@ -2,7 +2,7 @@
 
 use super::{
     Connection, HashMap, HashSet, MAX_HINT_EXCERPT_CHARS, MAX_SUPERSESSION_HINTS, Result,
-    ScopeFilter, Value, bail, json, live_where, normalize_scope, semantic,
+    ScopeFilter, Value, bail, hydrate_chunked, json, live_where, normalize_scope, semantic,
 };
 
 pub(crate) fn field<'a>(m: &'a Value, k: &str, max: usize) -> Result<Option<&'a str>> {
@@ -77,34 +77,24 @@ fn candidate_details(
 ) -> Result<HashMap<i64, (String, String)>> {
     let mut out = HashMap::new();
     let ids: Vec<i64> = ids.iter().copied().collect();
-    for batch in ids.chunks(900) {
-        let placeholders = (2..=batch.len() + 1)
-            .map(|n| format!("?{n}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "SELECT c.id,m.observed_at,c.text FROM memories m
+    hydrate_chunked(
+        c,
+        &[&scope],
+        &ids,
+        |ph| {
+            format!(
+                "SELECT c.id,m.observed_at,c.text FROM memories m
              JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id
              WHERE {}
-               AND c.id IN ({placeholders})",
-            live_where(ScopeFilter::ExactWithLegacyUser("?1"))
-        );
-        let mut stmt = c.prepare_cached(&sql)?;
-        let mut values = Vec::with_capacity(batch.len() + 1);
-        values.push(rusqlite::types::Value::Text(scope.to_owned()));
-        values.extend(batch.iter().copied().map(rusqlite::types::Value::Integer));
-        let rows = stmt.query_map(rusqlite::params_from_iter(values), |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (id, observed, text) = row?;
-            out.insert(id, (observed, text));
-        }
-    }
+               AND c.id IN ({ph})",
+                live_where(ScopeFilter::ExactWithLegacyUser("?1"))
+            )
+        },
+        |r| {
+            out.insert(r.get::<_, i64>(0)?, (r.get(1)?, r.get(2)?));
+            Ok(())
+        },
+    )?;
     Ok(out)
 }
 

@@ -73,27 +73,59 @@ pub(crate) fn in_placeholders(start: usize, count: usize) -> String {
 /// own table, created on first write, so older databases need no migration and simply show no origin.
 pub(crate) const ORIGINS: &str = "CREATE TABLE IF NOT EXISTS memory_origin(source_id INTEGER PRIMARY KEY REFERENCES sources(id),origin TEXT NOT NULL)";
 
+/// Run the query `sql(placeholders)` once per batch of `keys` (#668): `lead` binds first as `?1`, `?2`, ..., the batch
+/// binds after it at the placeholders, and `each` reads every row.
+pub(crate) fn hydrate_chunked<K: ToSql>(
+    c: &Connection,
+    lead: &[&dyn ToSql],
+    keys: &[K],
+    sql: impl Fn(&str) -> String,
+    mut each: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<()>,
+) -> Result<()> {
+    for chunk in keys.chunks(HYDRATE_CHUNK) {
+        let mut s = c.prepare_cached(&sql(&in_placeholders(lead.len() + 1, chunk.len())))?;
+        let params: Vec<&dyn ToSql> = lead
+            .iter()
+            .copied()
+            .chain(chunk.iter().map(|k| k as &dyn ToSql))
+            .collect();
+        let mut rows = s.query(params.as_slice())?;
+        while let Some(r) = rows.next()? {
+            each(r)?;
+        }
+    }
+    Ok(())
+}
+
+/// Batch-load `(chunk id, value)` rows of a per-memory side table for `ids`, in the order `sql` gives.
+fn side_values_for_ids(
+    c: &Connection,
+    ids: &[i64],
+    sql: impl Fn(&str) -> String,
+    mut add: impl FnMut(i64, String),
+) -> Result<()> {
+    hydrate_chunked(c, &[], ids, sql, |r| {
+        add(r.get(0)?, r.get(1)?);
+        Ok(())
+    })
+}
+
 /// Batch-load tags for `ids` using chunked `WHERE c.id IN (...)` queries (#668).
 pub(crate) fn tags_for_ids(c: &Connection, ids: &[i64]) -> Result<HashMap<i64, Vec<String>>> {
     let mut out: HashMap<i64, Vec<String>> = HashMap::new();
     if ids.is_empty() || !has_tags(c)? {
         return Ok(out);
     }
-    for chunk in ids.chunks(HYDRATE_CHUNK) {
-        let ph = in_placeholders(1, chunk.len());
-        let sql = format!(
-            "SELECT c.id, t.tag FROM memory_tags t JOIN chunks c ON c.source_id=t.source_id WHERE c.id IN ({ph}) ORDER BY c.id, t.tag"
-        );
-        let mut s = c.prepare_cached(&sql)?;
-        let params: Vec<&dyn ToSql> = chunk.iter().map(|id| id as &dyn ToSql).collect();
-        let rows = s.query_map(params.as_slice(), |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })?;
-        for row in rows {
-            let (id, tag) = row?;
-            out.entry(id).or_default().push(tag);
-        }
-    }
+    side_values_for_ids(
+        c,
+        ids,
+        |ph| {
+            format!(
+                "SELECT c.id, t.tag FROM memory_tags t JOIN chunks c ON c.source_id=t.source_id WHERE c.id IN ({ph}) ORDER BY c.id, t.tag"
+            )
+        },
+        |id, tag| out.entry(id).or_default().push(tag),
+    )?;
     Ok(out)
 }
 
@@ -103,21 +135,16 @@ pub(crate) fn anchors_for_ids(c: &Connection, ids: &[i64]) -> Result<HashMap<i64
     if ids.is_empty() || !has_anchors(c)? {
         return Ok(out);
     }
-    for chunk in ids.chunks(HYDRATE_CHUNK) {
-        let ph = in_placeholders(1, chunk.len());
-        let sql = format!(
-            "SELECT c.id, a.anchor FROM memory_anchors a JOIN chunks c ON c.source_id=a.source_id WHERE c.id IN ({ph}) ORDER BY c.id, a.anchor"
-        );
-        let mut s = c.prepare_cached(&sql)?;
-        let params: Vec<&dyn ToSql> = chunk.iter().map(|id| id as &dyn ToSql).collect();
-        let rows = s.query_map(params.as_slice(), |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })?;
-        for row in rows {
-            let (id, anchor) = row?;
-            out.entry(id).or_default().push(anchor);
-        }
-    }
+    side_values_for_ids(
+        c,
+        ids,
+        |ph| {
+            format!(
+                "SELECT c.id, a.anchor FROM memory_anchors a JOIN chunks c ON c.source_id=a.source_id WHERE c.id IN ({ph}) ORDER BY c.id, a.anchor"
+            )
+        },
+        |id, anchor| out.entry(id).or_default().push(anchor),
+    )?;
     Ok(out)
 }
 
@@ -127,22 +154,65 @@ pub(crate) fn origins_for_ids(c: &Connection, ids: &[i64]) -> Result<HashMap<i64
     if ids.is_empty() || !has_origins(c)? {
         return Ok(out);
     }
-    for chunk in ids.chunks(HYDRATE_CHUNK) {
-        let ph = in_placeholders(1, chunk.len());
-        let sql = format!(
-            "SELECT c.id, o.origin FROM memory_origin o JOIN chunks c ON c.source_id=o.source_id WHERE c.id IN ({ph})"
-        );
-        let mut s = c.prepare_cached(&sql)?;
-        let params: Vec<&dyn ToSql> = chunk.iter().map(|id| id as &dyn ToSql).collect();
-        let rows = s.query_map(params.as_slice(), |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })?;
-        for row in rows {
-            let (id, origin) = row?;
+    side_values_for_ids(
+        c,
+        ids,
+        |ph| {
+            format!(
+                "SELECT c.id, o.origin FROM memory_origin o JOIN chunks c ON c.source_id=o.source_id WHERE c.id IN ({ph})"
+            )
+        },
+        |id, origin| {
             out.insert(id, origin);
-        }
-    }
+        },
+    )?;
     Ok(out)
+}
+
+/// Tags and origins of a set of memories, loaded in batches, and the memory JSON results share.
+pub(crate) struct Hydrated {
+    pub(crate) tags: HashMap<i64, Vec<String>>,
+    pub(crate) origins: HashMap<i64, String>,
+}
+
+impl Hydrated {
+    pub(crate) fn load(c: &Connection, ids: &[i64]) -> Result<Self> {
+        Ok(Self {
+            tags: tags_for_ids(c, ids)?,
+            origins: origins_for_ids(c, ids)?,
+        })
+    }
+
+    pub(crate) fn tags(&self, id: i64) -> Vec<String> {
+        self.tags.get(&id).cloned().unwrap_or_default()
+    }
+
+    /// `{id, kind, scope, observed_at, tags, origin, text}`; callers add their own fields after these.
+    pub(crate) fn entry(
+        &self,
+        id: i64,
+        kind: &str,
+        scope: &str,
+        observed_at: &str,
+        text: Value,
+    ) -> Value {
+        json!({
+            "id": id,
+            "kind": kind,
+            "scope": scope,
+            "observed_at": observed_at,
+            "tags": self.tags(id),
+            "origin": self.origins.get(&id).cloned(),
+            "text": text,
+        })
+    }
+
+    /// Add `tags` and `origin` to a row that already holds its `id`.
+    pub(crate) fn attach(&self, row: &mut Value) {
+        let id = row["id"].as_i64().unwrap_or(0);
+        row["tags"] = json!(self.tags(id));
+        row["origin"] = json!(self.origins.get(&id).cloned());
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -160,21 +230,23 @@ pub(crate) fn metadata_for_ids(c: &Connection, ids: &[i64]) -> Result<HashMap<i6
     if ids.is_empty() {
         return Ok(out);
     }
-    for chunk in ids.chunks(HYDRATE_CHUNK) {
-        let ph = in_placeholders(1, chunk.len());
-        let sql = format!(
-            "SELECT c.id, m.kind, {MEMORY_SCOPE}, m.observed_at, m.session, m.supersedes
+    hydrate_chunked(
+        c,
+        &[],
+        ids,
+        |ph| {
+            format!(
+                "SELECT c.id, m.kind, {MEMORY_SCOPE}, m.observed_at, m.session, m.supersedes
              FROM memories m
              JOIN sources s ON s.id=m.source_id
              JOIN chunks c ON c.source_id=m.source_id
              WHERE c.id IN ({ph}) AND {}",
-            live_where(ScopeFilter::Any)
-        );
-        let mut s = c.prepare_cached(&sql)?;
-        let params: Vec<&dyn ToSql> = chunk.iter().map(|id| id as &dyn ToSql).collect();
-        let rows = s.query_map(params.as_slice(), |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
+                live_where(ScopeFilter::Any)
+            )
+        },
+        |r| {
+            out.insert(
+                r.get(0)?,
                 MemoryMeta {
                     kind: r.get(1)?,
                     scope: r.get(2)?,
@@ -182,13 +254,10 @@ pub(crate) fn metadata_for_ids(c: &Connection, ids: &[i64]) -> Result<HashMap<i6
                     session: r.get(4)?,
                     supersedes: r.get(5)?,
                 },
-            ))
-        })?;
-        for row in rows {
-            let (id, meta) = row?;
-            out.insert(id, meta);
-        }
-    }
+            );
+            Ok(())
+        },
+    )?;
     Ok(out)
 }
 

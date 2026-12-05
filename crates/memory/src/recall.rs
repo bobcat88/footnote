@@ -1,10 +1,9 @@
 //! Recall: activation scoring and associative (PPR) neighbours.
 
 use super::{
-    Connection, HYDRATE_CHUNK, HashMap, HashSet, MEMORY_SCOPE, MemoryMeta, PathBuf, Result,
-    ScopeFilter, ToSql, Value, anchors_for_ids, candidates, in_placeholders, json, live_where,
-    metadata_for_ids, normalize_scope, origins_for_ids, parse_days, records, semantic, tag,
-    tags_for_ids,
+    Connection, HashMap, HashSet, MEMORY_SCOPE, MemoryMeta, PathBuf, Result, ScopeFilter, Value,
+    anchors_for_ids, candidates, hydrate_chunked, json, live_where, metadata_for_ids,
+    normalize_scope, origins_for_ids, parse_days, records, semantic, tag, tags_for_ids,
 };
 
 /// Weights for the unified activation score in [`recall_with_config`] (#667, #668).
@@ -158,66 +157,53 @@ fn neighbors_for_ids(c: &Connection, ids: &[i64]) -> Result<HashMap<i64, Neighbo
     if ids.is_empty() {
         return Ok(out);
     }
-    for chunk in ids.chunks(HYDRATE_CHUNK) {
-        let ph = in_placeholders(1, chunk.len());
-        let sql = format!(
-            "SELECT c.id, m.kind, {MEMORY_SCOPE}, m.observed_at, c.text
+    hydrate_chunked(
+        c,
+        &[],
+        ids,
+        |ph| {
+            format!(
+                "SELECT c.id, m.kind, {MEMORY_SCOPE}, m.observed_at, c.text
              FROM memories m
              JOIN sources s ON s.id=m.source_id
              JOIN chunks c ON c.source_id=s.id
              WHERE c.id IN ({ph}) AND {}",
-            live_where(ScopeFilter::Any)
-        );
-        let mut s = c.prepare_cached(&sql)?;
-        let params: Vec<&dyn ToSql> = chunk.iter().map(|id| id as &dyn ToSql).collect();
-        let rows = s.query_map(params.as_slice(), |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
+                live_where(ScopeFilter::Any)
+            )
+        },
+        |r| {
+            out.insert(
+                r.get(0)?,
                 NeighborRow {
                     kind: r.get(1)?,
                     scope: r.get(2)?,
                     observed_at: r.get(3)?,
                     text: r.get(4)?,
                 },
-            ))
-        })?;
-        for row in rows {
-            let (id, nr) = row?;
-            out.insert(id, nr);
-        }
-    }
+            );
+            Ok(())
+        },
+    )?;
     Ok(out)
 }
 
+/// Chunk ids per feature value, from `sql(placeholders)` with the project bound as `?1`.
 fn query_feature_ids(
     c: &Connection,
-    sql_template: &str,
+    sql: impl Fn(&str) -> String,
     features: &[String],
     project: &str,
 ) -> Result<std::collections::BTreeMap<String, Vec<i64>>> {
     let mut by_feature: std::collections::BTreeMap<String, Vec<i64>> =
         std::collections::BTreeMap::new();
-    for chunk in features.chunks(HYDRATE_CHUNK) {
-        let ph = in_placeholders(1, chunk.len());
-        let proj_idx = chunk.len() + 1;
-        let sql = sql_template
-            .replace("{PH}", &ph)
-            .replace("{PROJ}", &format!("?{proj_idx}"));
-        let mut s = c.prepare_cached(&sql)?;
-        let mut params: Vec<&dyn ToSql> = chunk.iter().map(|f| f as &dyn ToSql).collect();
-        let proj_owned = project.to_string();
-        params.push(&proj_owned);
-        let rows = s.query_map(params.as_slice(), |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })?;
-        for row in rows {
-            let (id, feat) = row?;
-            let list = by_feature.entry(feat).or_default();
-            if list.last() != Some(&id) {
-                list.push(id);
-            }
+    hydrate_chunked(c, &[&project], features, sql, |r| {
+        let (id, feat): (i64, String) = (r.get(0)?, r.get(1)?);
+        let list = by_feature.entry(feat).or_default();
+        if list.last() != Some(&id) {
+            list.push(id);
         }
-    }
+        Ok(())
+    })?;
     Ok(by_feature)
 }
 
@@ -312,17 +298,19 @@ fn associative_neighbors(
     if !anchor_seeds.is_empty() {
         let mut features: Vec<String> = anchor_seeds.keys().cloned().collect();
         features.sort_unstable();
-        let sql = format!(
-            "SELECT DISTINCT c.id, a.anchor
+        let sql = |ph: &str| {
+            format!(
+                "SELECT DISTINCT c.id, a.anchor
              FROM memory_anchors a
              JOIN memories m ON m.source_id=a.source_id
              JOIN sources s ON s.id=m.source_id
              JOIN chunks c ON c.source_id=s.id
-             WHERE a.anchor IN ({{PH}}) AND {}
+             WHERE a.anchor IN ({ph}) AND {}
              ORDER BY c.id",
-            live_where(ScopeFilter::GlobalOr("{PROJ}"))
-        );
-        let by_feat = query_feature_ids(c, &sql, &features, project)?;
+                live_where(ScopeFilter::GlobalOr("?1"))
+            )
+        };
+        let by_feat = query_feature_ids(c, sql, &features, project)?;
         spread_feature(
             by_feat,
             &anchor_seeds,
@@ -335,17 +323,19 @@ fn associative_neighbors(
     if !tag_seeds.is_empty() {
         let mut features: Vec<String> = tag_seeds.keys().cloned().collect();
         features.sort_unstable();
-        let sql = format!(
-            "SELECT DISTINCT c.id, t.tag
+        let sql = |ph: &str| {
+            format!(
+                "SELECT DISTINCT c.id, t.tag
              FROM memory_tags t
              JOIN memories m ON m.source_id=t.source_id
              JOIN sources s ON s.id=m.source_id
              JOIN chunks c ON c.source_id=s.id
-             WHERE t.tag IN ({{PH}}) AND {}
+             WHERE t.tag IN ({ph}) AND {}
              ORDER BY c.id",
-            live_where(ScopeFilter::GlobalOr("{PROJ}"))
-        );
-        let by_feat = query_feature_ids(c, &sql, &features, project)?;
+                live_where(ScopeFilter::GlobalOr("?1"))
+            )
+        };
+        let by_feat = query_feature_ids(c, sql, &features, project)?;
         spread_feature(
             by_feat,
             &tag_seeds,
@@ -364,16 +354,18 @@ fn associative_neighbors(
     if !session_seeds.is_empty() {
         let mut features: Vec<String> = session_seeds.keys().cloned().collect();
         features.sort_unstable();
-        let sql = format!(
-            "SELECT DISTINCT c.id, m.session
+        let sql = |ph: &str| {
+            format!(
+                "SELECT DISTINCT c.id, m.session
              FROM memories m
              JOIN sources s ON s.id=m.source_id
              JOIN chunks c ON c.source_id=s.id
-             WHERE m.session IN ({{PH}}) AND {}
+             WHERE m.session IN ({ph}) AND {}
              ORDER BY c.id",
-            live_where(ScopeFilter::GlobalOr("{PROJ}"))
-        );
-        let by_feat = query_feature_ids(c, &sql, &features, project)?;
+                live_where(ScopeFilter::GlobalOr("?1"))
+            )
+        };
+        let by_feat = query_feature_ids(c, sql, &features, project)?;
         spread_feature(
             by_feat,
             &session_seeds,

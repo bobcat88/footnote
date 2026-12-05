@@ -1,8 +1,8 @@
 //! Moving memories between scopes, and browsing.
 
 use super::{
-    Connection, Context, MEMORY_SCOPE, OptionalExtension, PUBLIC_MEMORY, Result, ScopeFilter,
-    Value, bail, json, normalize_scope, origins_for_ids, params, row, rows_where, tags_for_ids,
+    Connection, Context, Hydrated, MEMORY_SCOPE, OptionalExtension, PUBLIC_MEMORY, Result,
+    ScopeFilter, Value, bail, json, normalize_scope, params, row, rows_where,
 };
 use crate::store_ops::{memory_heading, memory_path, memory_root};
 
@@ -180,12 +180,9 @@ pub fn list(
         .query_map(params![&scope, kind, limit as i64, offset as i64], row)?
         .collect::<rusqlite::Result<_>>()?;
     let list_ids: Vec<i64> = memories.iter().filter_map(|m| m["id"].as_i64()).collect();
-    let tags_map = tags_for_ids(c, &list_ids)?;
-    let origins_map = origins_for_ids(c, &list_ids)?;
+    let hydrated = Hydrated::load(c, &list_ids)?;
     for m in &mut memories {
-        let id = m["id"].as_i64().unwrap_or(0);
-        m["tags"] = json!(tags_map.get(&id).cloned().unwrap_or_default());
-        m["origin"] = json!(origins_map.get(&id).cloned());
+        hydrated.attach(m);
     }
     let scopes: Vec<Value> = c
         .prepare(&format!(

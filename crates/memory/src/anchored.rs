@@ -1,10 +1,10 @@
 //! Anchor lookups and error-signature matching against stored memories.
 
 use super::{
-    Connection, Context, HashMap, HashSet, MAX_ANCHORS, MEMORY_SCOPE, Result, ScopeFilter, Value,
-    anchors_for_ids, bail, extract_error_signatures, fts_probe_tokens_for_tier1, has_anchors,
-    has_table, json, live_where, normalize_scope, origins_for_ids, params, sig_specificity,
-    tags_for_ids,
+    Connection, Context, HashMap, HashSet, Hydrated, MAX_ANCHORS, MEMORY_SCOPE, Result,
+    ScopeFilter, Value, anchors_for_ids, bail, extract_error_signatures,
+    fts_probe_tokens_for_tier1, has_anchors, has_table, json, live_where, normalize_scope, params,
+    sig_specificity,
 };
 
 /// One anchor: a path or a symbol, at most 300 characters on one line; `\` becomes `/` and a leading `./` is dropped, so
@@ -105,22 +105,15 @@ pub fn anchored_in_scope(
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let row_ids: Vec<i64> = rows.iter().map(|(id, ..)| *id).collect();
-    let tags_map = tags_for_ids(c, &row_ids)?;
-    let origins_map = origins_for_ids(c, &row_ids)?;
-    let mut out = Vec::with_capacity(rows.len());
-    for (id, kind, sc, date, text) in rows {
-        out.push(json!({
-            "id": id,
-            "kind": kind,
-            "scope": sc,
-            "observed_at": date,
-            "tags": tags_map.get(&id).cloned().unwrap_or_default(),
-            "origin": origins_map.get(&id).cloned(),
-            "text": text,
-            "match": "anchor",
-        }));
-    }
-    Ok(out)
+    let hydrated = Hydrated::load(c, &row_ids)?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, kind, sc, date, text)| {
+            let mut v = hydrated.entry(id, &kind, &sc, &date, json!(text));
+            v["match"] = json!("anchor");
+            v
+        })
+        .collect())
 }
 
 /// Fast, deterministic lookup of active `fix` (and tagged `gotcha`/`locked`/`decision` on strong
@@ -310,8 +303,7 @@ pub fn match_error_signatures(
     // Hydrate tags/origins/anchors for conflict checks and kind gating.
     let cand_ids: Vec<i64> = candidates.keys().copied().collect();
     if !cand_ids.is_empty() {
-        let tags_map = tags_for_ids(c, &cand_ids)?;
-        let origins_map = origins_for_ids(c, &cand_ids)?;
+        let hydrated = Hydrated::load(c, &cand_ids)?;
         let tier2_ids: Vec<i64> = candidates
             .values()
             .filter(|cand| !cand.has_tier1)
@@ -321,7 +313,7 @@ pub fn match_error_signatures(
 
         let mut ranked: Vec<(bool, u32, String, i64, Value)> = Vec::new();
         for cand in candidates.into_values() {
-            let mem_tags = tags_map.get(&cand.id).cloned().unwrap_or_default();
+            let mem_tags = hydrated.tags.get(&cand.id).map_or(&[][..], Vec::as_slice);
             if cand.kind != "fix" {
                 let tagged_decision_or_gotcha = mem_tags
                     .iter()
@@ -364,17 +356,15 @@ pub fn match_error_signatures(
             let is_non_fix = cand.kind != "fix";
             let obs = cand.observed_at.clone();
             let id = cand.id;
-            let row = json!({
-                "id": id,
-                "kind": cand.kind,
-                "scope": cand.scope,
-                "observed_at": cand.observed_at,
-                "tags": mem_tags,
-                "origin": origins_map.get(&id).cloned(),
-                "text": cand.text,
-                "match": "error_signature",
-                "matched_signatures": matched_sigs,
-            });
+            let mut row = hydrated.entry(
+                id,
+                &cand.kind,
+                &cand.scope,
+                &cand.observed_at,
+                json!(cand.text),
+            );
+            row["match"] = json!("error_signature");
+            row["matched_signatures"] = json!(matched_sigs);
             ranked.push((is_non_fix, total_score, obs, id, row));
         }
 
@@ -476,23 +466,22 @@ pub fn match_error_signatures(
     });
     verified.truncate(limit);
     let ids: Vec<i64> = verified.iter().map(|v| v.id).collect();
-    let tags_map = tags_for_ids(c, &ids)?;
-    let origins_map = origins_for_ids(c, &ids)?;
-    let mut out = Vec::with_capacity(verified.len());
-    for hit in verified {
-        out.push(json!({
-            "id": hit.id,
-            "kind": hit.kind,
-            "scope": hit.scope,
-            "observed_at": hit.observed_at,
-            "tags": tags_map.get(&hit.id).cloned().unwrap_or_default(),
-            "origin": origins_map.get(&hit.id).cloned(),
-            "text": hit.text,
-            "match": "error_signature",
-            "matched_signatures": hit.overlap,
-        }));
-    }
-    Ok(out)
+    let hydrated = Hydrated::load(c, &ids)?;
+    Ok(verified
+        .into_iter()
+        .map(|hit| {
+            let mut v = hydrated.entry(
+                hit.id,
+                &hit.kind,
+                &hit.scope,
+                &hit.observed_at,
+                json!(hit.text),
+            );
+            v["match"] = json!("error_signature");
+            v["matched_signatures"] = json!(hit.overlap);
+            v
+        })
+        .collect())
 }
 
 /// Live memories anchored to a file under folder `under` (or to `under` itself): their count and the newest `limit`, for
