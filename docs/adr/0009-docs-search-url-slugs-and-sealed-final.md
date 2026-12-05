@@ -130,7 +130,7 @@ Committed commit `7a8b71c` (production code) and `54e0697` (`bench/DECISION.md` 
 
 ## Decision
 
-**KEEP URL-slug indexing (`url` field weight `1.0`, `SCHEMA_VERSION = 2` in [`crates/search/src/lexical.rs`](../../crates/search/src/lexical.rs) and [`crates/search/src/store.rs`](../../crates/search/src/store.rs)); REJECT Sphinx pilcrow stripping, query rewriting (`+lib`/`-lib`), and global `ALPHA` shifts; CLOSE `#48`.**
+**KEEP URL-slug indexing (`url` field weight `1.0`, `SCHEMA_VERSION = 2` in [`crates/search/src/lexical/mod.rs`](../../crates/search/src/lexical/mod.rs) and [`crates/search/src/store.rs`](../../crates/search/src/store.rs)); REJECT Sphinx pilcrow stripping, query rewriting (`+lib`/`-lib`), and global `ALPHA` shifts; CLOSE `#48`.**
 
 Existing cached `.db.tantivy` indexes lacking `"schema": 2` rebuild automatically from SQLite on first search (no re-crawl or re-embedding required), adding `+7.78%`–`+9.44%` fresh index disk while improving sealed documentation search by `+0.0294*` hybrid / `+0.0930*` lexical `nDCG@5` and leaving code identifiers and agent memory bit-exact.
 
