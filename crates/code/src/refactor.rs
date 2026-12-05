@@ -4134,8 +4134,7 @@ fn check_import_cycle_after_rewrite(
                     }
                 }
                 CodeLang::Ts | CodeLang::Tsx | CodeLang::Js => {
-                    if node.kind() == "import_statement"
-                        && let Some(src_node) = node.child_by_field_name("source")
+                    if let Some(src_node) = js_module_source(node)
                         && let Some(tf) = resolve_js_import(
                             f,
                             strip_quotes(node_text(src_node, &live.bytes)),
@@ -4602,9 +4601,7 @@ fn rewrite_moved_file_contents(
             let new_dir = to_norm.rsplit_once('/').map_or("", |(d, _)| d);
             let mut stack = vec![tree.root_node()];
             while let Some(node) = stack.pop() {
-                if node.kind() == "import_statement"
-                    && let Some(src) = node.child_by_field_name("source")
-                {
+                if let Some(src) = js_module_source(node) {
                     let raw = strip_quotes(node_text(src, bytes));
                     if raw.starts_with('.')
                         && let Some(resolved) = resolve_js_import_target_keep_ext(from_norm, raw)
@@ -4675,8 +4672,7 @@ fn prepare_dissolved_body(
                 }
             }
             CodeLang::Ts | CodeLang::Tsx | CodeLang::Js => {
-                if ch.kind() == "import_statement"
-                    && let Some(src) = ch.child_by_field_name("source")
+                if let Some(src) = js_module_source(ch)
                     && js_import_matches_file(
                         from_norm,
                         strip_quotes(node_text(src, &from_live.bytes)),
@@ -4935,9 +4931,7 @@ fn rewrite_workspace_imports(
                 let imp_dir = f.rsplit_once('/').map_or("", |(d, _)| d);
                 let mut stack = vec![tree.root_node()];
                 while let Some(node) = stack.pop() {
-                    if node.kind() == "import_statement"
-                        && let Some(src) = node.child_by_field_name("source")
-                    {
+                    if let Some(src) = js_module_source(node) {
                         let raw_quoted = node_text(src, &live.bytes);
                         let raw = strip_quotes(raw_quoted);
                         if js_import_matches_file(f, raw, from_norm) {
@@ -5264,6 +5258,14 @@ fn format_rust_mod_replacement(
 
 fn strip_quotes(s: &str) -> &str {
     s.trim().trim_matches('"').trim_matches('\'')
+}
+
+/// The module specifier node of a JS/TS `import ... from 'x'` or a re-export
+/// `export ... from 'x'`. A plain `export const a = 1` has no `source`.
+fn js_module_source(node: Node<'_>) -> Option<Node<'_>> {
+    matches!(node.kind(), "import_statement" | "export_statement")
+        .then(|| node.child_by_field_name("source"))
+        .flatten()
 }
 
 fn raw_has_js_ext(spec: &str) -> bool {
@@ -6605,6 +6607,75 @@ pub fn label() -> &'static str { "helper" }
             a2.contains("from './shared/id'"),
             "expected rewritten relative import in app.ts:\n{a2}"
         );
+    }
+
+    #[test]
+    fn typescript_move_rewrites_reexports_in_importers_and_moved_file() {
+        let t = tempfile::tempdir().unwrap();
+        write_file(
+            t.path(),
+            "src/lib/util.ts",
+            "export * from './base';\nexport function util(): number { return 1; }\n",
+        );
+        write_file(t.path(), "src/lib/base.ts", "export const base = 1;\n");
+        write_file(
+            t.path(),
+            "src/index.ts",
+            "export * from './lib/util';\nexport { util as u } from \"./lib/util\";\nexport const note = \"./lib/util\";\n",
+        );
+
+        let db = t.path().join("code.db");
+        crate::index(t.path(), &db).unwrap();
+
+        let mv = plan_refactor(
+            Some(&db),
+            t.path(),
+            RefactorKind::Move,
+            "src/lib/util.ts",
+            "src/core/util.ts",
+        )
+        .unwrap();
+        assert!(mv.safe, "{:?}", mv.conflicts);
+        apply_plan(t.path(), Some(&db), &mv).unwrap();
+
+        let idx = fs::read_to_string(t.path().join("src/index.ts")).unwrap();
+        assert!(idx.contains("export * from './core/util';"), "{idx}");
+        assert!(
+            idx.contains("export { util as u } from \"./core/util\";"),
+            "{idx}"
+        );
+        assert!(idx.contains("export const note = \"./lib/util\";"), "{idx}");
+        let moved = fs::read_to_string(t.path().join("src/core/util.ts")).unwrap();
+        assert!(moved.contains("export * from '../lib/base';"), "{moved}");
+    }
+
+    #[test]
+    fn typescript_dissolve_rewrites_and_drops_reexports() {
+        let t = tempfile::tempdir().unwrap();
+        write_file(
+            t.path(),
+            "src/a.ts",
+            "export * from './b';\nexport const a = 1;\n",
+        );
+        write_file(t.path(), "src/b.ts", "export const b = 2;\n");
+        write_file(t.path(), "src/index.ts", "export * from './a';\n");
+
+        let plan = plan_refactor(
+            None,
+            t.path(),
+            RefactorKind::Dissolve,
+            "src/a.ts",
+            "src/b.ts",
+        )
+        .unwrap();
+        assert!(plan.safe, "{:?}", plan.conflicts);
+        apply_plan(t.path(), None, &plan).unwrap();
+
+        let b = fs::read_to_string(t.path().join("src/b.ts")).unwrap();
+        assert!(!b.contains("from './b'"), "self re-export kept:\n{b}");
+        assert!(b.contains("export const a = 1;"), "{b}");
+        let idx = fs::read_to_string(t.path().join("src/index.ts")).unwrap();
+        assert!(idx.contains("export * from './b';"), "{idx}");
     }
 
     #[test]
