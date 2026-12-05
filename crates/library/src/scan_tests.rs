@@ -272,3 +272,118 @@ fn stat_trust_rule() {
         .collect();
     assert_eq!(due, [1, 5]);
 }
+
+#[test]
+fn oversize_file_fails_alone_and_keeps_its_old_record() {
+    let s = share();
+    s.write("small.md", "# Small\nstill indexed\n", Some(DAY));
+    let big = s.write("scan.txt", "tiny\n", Some(DAY));
+    let first = s.index("o.db", NO_VERIFY);
+    assert_eq!(counts(&first, &["indexed", "failed"]), [2, 0], "{first}");
+    // The file grows past the 16 MiB read bound: it fails, the other file and the old record stay.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&big)
+        .unwrap()
+        .set_len(17 * 1024 * 1024)
+        .unwrap();
+    s.write("later.md", "# Later\nnew file\n", Some(DAY));
+    let v = s.index("o.db", NO_VERIFY);
+    assert_eq!(
+        counts(&v, &["indexed", "failed", "deleted"]),
+        [1, 1, 0],
+        "{v}"
+    );
+    assert_eq!(v["failures"][0]["status"], "unreadable", "{v}");
+    assert!(
+        v["failures"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("16 MiB"),
+        "{v}"
+    );
+    assert!(
+        v["failures"][0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("scan.txt"),
+        "{v}"
+    );
+    let status: String = s
+        .open("o.db")
+        .query_row(
+            "SELECT status FROM sources WHERE path LIKE '%scan.txt'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "indexed");
+}
+
+#[test]
+fn oversize_file_in_a_fresh_folder_does_not_block_the_rest() {
+    let s = share();
+    s.write("small.md", "# Small\nok\n", Some(DAY));
+    let big = s.write("scan.txt", "x", Some(DAY));
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&big)
+        .unwrap()
+        .set_len(20 * 1024 * 1024)
+        .unwrap();
+    let v = s.index("f.db", NO_VERIFY);
+    assert_eq!(counts(&v, &["indexed", "failed"]), [1, 1], "{v}");
+}
+
+#[test]
+fn paths_under_a_skipped_entry_are_not_marked_deleted() {
+    let s = share();
+    s.write("a.md", "# A\nalpha\n", Some(DAY));
+    let sub = s.root.join("locked");
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join("b.md"), "# B\nbravo\n").unwrap();
+    s.index("d.db", NO_VERIFY);
+    let mut c = s.open("d.db");
+    let problems = Problems {
+        skipped: vec![(fs::canonicalize(&sub).unwrap(), "permission denied".into())],
+        ..Problems::default()
+    };
+    let outcome = Outcome {
+        seen: std::collections::HashSet::new(),
+        unchanged: 0,
+        hashed: 0,
+        problems,
+    };
+    let root = fs::canonicalize(&s.root).unwrap().to_string_lossy().into();
+    let v = apply_updates(&mut c, root, 0, vec![], outcome).unwrap();
+    // Only `a.md` is gone from the walk; `locked/b.md` was never looked at.
+    assert_eq!(counts(&v, &["deleted", "skipped"]), [1, 1], "{v}");
+    assert_eq!(v["failures"][0]["status"], "skipped", "{v}");
+    let live: i64 = c
+        .query_row(
+            "SELECT count(*) FROM sources WHERE status='indexed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(live, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn permission_denied_directory_is_skipped_not_fatal() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = share();
+    s.write("a.md", "# A\nalpha\n", Some(DAY));
+    let sub = s.root.join("locked");
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join("b.md"), "# B\nbravo\n").unwrap();
+    s.index("p.db", NO_VERIFY);
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o000)).unwrap();
+    let denied = fs::read_dir(&sub).is_err();
+    let v = s.index("p.db", NO_VERIFY);
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+    if denied {
+        assert_eq!(counts(&v, &["deleted", "skipped"]), [0, 1], "{v}");
+    }
+}

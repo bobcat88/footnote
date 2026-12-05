@@ -26,7 +26,7 @@ footnote corpora index ~/notes --no-embed   # keywords only, skip the background
   and images (`.png`, `.jpg`, `.jpeg`, `.webp`, `.tiff`, `.bmp`) are read by an optional Python OCR helper, if present.
 - Left out: hidden folders, `.git`, `.env*`, `node_modules`, `target`, `private` and common secret or credential paths.
   Symlinks are not followed. These are name filters, not secret detection: index only folders you chose on purpose.
-- Limits: 16 MiB per source file, and a run stops and rolls back past 250,000 files or 4,096 MiB.
+- Limits: 16 MiB per source file, and a run stops and rolls back past 250,000 files or 4,096 MiB. A file over 16 MiB, or one that cannot be read, fails alone and is listed in `failures`; the rest still index. A folder the scan cannot enter is skipped (counted in `skipped`) and its known files are kept.
 - Indexed folders are stored under `<state>/corpora/` (`library.corpora_dir` changes that).
 
 For an existing database, use `footnote --db <path> index --root <folder> --allow <folder>` instead, then
