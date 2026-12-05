@@ -102,7 +102,6 @@ fn contains_private_key_or_token(text: &str) -> bool {
     if secret_prefix_scan(text) {
         return true;
     }
-    let is_word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     let lower = text.to_ascii_lowercase();
     if let Some(mut pos) = lower.find("authorization") {
         loop {
@@ -165,56 +164,118 @@ fn contains_private_key_or_token(text: &str) -> bool {
         }
         search = idx + 3;
     }
-    // Key/value secrets: password/api_key/token/secret = <value>
-    for key in [
-        "password",
-        "passwd",
-        "secret",
-        "api_key",
-        "api-key",
-        "apikey",
-        "access_token",
-        "access-token",
-        "private_key",
-        "private-key",
-        "client_secret",
-        "client-secret",
-        "auth_token",
-        "auth-token",
-        "db_password",
-    ] {
+    contains_key_value_secret(text) || contains_vendor_token(text)
+}
+
+/// Vendor credential prefixes the generic scan does not know, with the minimum tail length and the
+/// extra tail bytes allowed beside ASCII alphanumerics: GitLab, Slack, Google, npm and Stripe keys.
+const VENDOR_PREFIXES: [(&str, usize, &[u8]); 13] = [
+    ("glpat-", 20, b"_-"),
+    ("xoxb-", 10, b"-"),
+    ("xoxp-", 10, b"-"),
+    ("xoxa-", 10, b"-"),
+    ("xoxs-", 10, b"-"),
+    ("AIza", 35, b"_-"),
+    ("npm_", 30, b""),
+    ("sk_live_", 16, b""),
+    ("sk_test_", 16, b""),
+    ("rk_live_", 16, b""),
+    ("rk_test_", 16, b""),
+    ("pk_live_", 16, b""),
+    ("pk_test_", 16, b""),
+];
+
+/// A vendor credential prefix at a left word boundary followed by a long enough key body.
+fn contains_vendor_token(text: &str) -> bool {
+    let b = text.as_bytes();
+    VENDOR_PREFIXES.iter().any(|&(prefix, min_tail, extra)| {
+        text.match_indices(prefix).any(|(i, _)| {
+            let left_ok = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
+            left_ok
+                && b[i + prefix.len()..]
+                    .iter()
+                    .take_while(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+                    .count()
+                    >= min_tail
+        })
+    })
+}
+
+/// Name stems that make an identifier a credential name (`MYSQL_PASSWORD`, `"client_secret"`).
+const SECRET_NAME_STEMS: [&str; 10] = [
+    "secret",
+    "token",
+    "password",
+    "passwd",
+    "credential",
+    "api_key",
+    "api-key",
+    "apikey",
+    "private_key",
+    "private-key",
+];
+
+/// `<name>[quote] (:|=|:=|=>) [quote]<value>` where the name holds a credential stem, with any
+/// env-style prefix or suffix, and the value is 8+ printable non-space bytes (#474).
+fn contains_key_value_secret(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let lb = lower.as_bytes();
+    let name_byte = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'-';
+    for stem in SECRET_NAME_STEMS {
         let mut from = 0;
-        while let Some(rel) = lower[from..].find(key) {
-            let start = from + rel;
-            let left_ok = start == 0 || !is_word(lower.as_bytes()[start - 1]);
-            let after_key = &text[start + key.len()..];
-            let right_ok = after_key.is_empty() || !is_word(after_key.as_bytes()[0]);
-            if left_ok && right_ok {
-                let after_ws = after_key.trim_start();
-                if let Some(after_sep) = after_ws
-                    .strip_prefix(':')
-                    .or_else(|| after_ws.strip_prefix('='))
-                {
-                    let mut val = after_sep.trim_start();
-                    if let Some(q) = val.strip_prefix('\'').or_else(|| val.strip_prefix('"')) {
-                        val = q;
-                    }
-                    let val_len = val
-                        .bytes()
-                        .take_while(|c| {
-                            c.is_ascii_alphanumeric()
-                                || matches!(*c, b'_' | b'/' | b'+' | b'.' | b'-')
-                        })
-                        .count();
-                    if val_len >= 8 {
-                        return true;
-                    }
-                }
+        while let Some(rel) = lower[from..].find(stem) {
+            let at = from + rel;
+            // Grow the match to the whole identifier around it.
+            let mut start = at;
+            while start > 0 && name_byte(lb[start - 1]) {
+                start -= 1;
             }
-            from = start + 1;
+            let mut end = at + stem.len();
+            while end < lb.len() && name_byte(lb[end]) {
+                end += 1;
+            }
+            from = end.max(at + 1);
+            if secret_value_follows(&text[end..], &lower[start..end]) {
+                return true;
+            }
         }
     }
     false
+}
+
+/// Does `after_name` continue with a closing quote, a separator and a credential-looking value?
+fn secret_value_follows(after_name: &str, name: &str) -> bool {
+    let rest = after_name
+        .strip_prefix(['"', '\'', '`'])
+        .unwrap_or(after_name)
+        .trim_start();
+    let Some(rest) = rest
+        .strip_prefix(":=")
+        .or_else(|| rest.strip_prefix("=>"))
+        .or_else(|| rest.strip_prefix([':', '=']))
+    else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix(['"', '\'', '`']).unwrap_or(rest);
+    // Placeholders, masks and variable references are not credentials.
+    if rest.starts_with(['<', '*', '$']) || rest.starts_with("{{") {
+        return false;
+    }
+    let val = rest
+        .split(char::is_whitespace)
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(['"', '\'', '`', ',', ';', ')', '}', ']']);
+    if val.len() < 8 || val.contains(char::is_control) {
+        return false;
+    }
+    // Counts and bare words next to generic names (`max_tokens: 100000000`, `token: refreshed`).
+    let generic = matches!(name, "token" | "tokens" | "credential" | "credentials");
+    if name.contains("token") && val.bytes().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    !(generic && val.bytes().all(|c| c.is_ascii_lowercase() || c == b'-'))
 }
 
 fn iban_mod97_valid(iban: &str) -> bool {
@@ -866,5 +927,81 @@ mod secret_prefix_scan_parity {
             }
         }
         assert!(hit > 100 && miss > 100, "hit={hit} miss={miss}");
+    }
+}
+
+#[cfg(test)]
+mod credential_shapes {
+    //! Quoted keys, env-style names, symbol-bearing values and vendor prefixes (#474).
+
+    fn hit(text: &str) -> bool {
+        super::contains_private_key_or_token(text)
+    }
+
+    #[test]
+    fn env_style_names_are_detected() {
+        for text in [
+            "The staging database uses MYSQL_PASSWORD=Sup3rS3cretValue in .env",
+            "POSTGRES_PASSWORD=Sup3rS3cretValue",
+            "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCY",
+            "STRIPE_SECRET_KEY: Sup3rS3cretValue",
+            "export DB_PASSWD='Sup3rS3cretValue'",
+            "GITLAB_TOKEN=Sup3rS3cretValue",
+        ] {
+            assert!(hit(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn quoted_keys_and_symbol_values_are_detected() {
+        for text in [
+            r#"{"db": {"password": "Sup3rS3cretValue"}}"#,
+            r#"{"password":"Sup3rS3cretValue"}"#,
+            "'api_key': 'Sup3rS3cretValue'",
+            "password: P@ssw0rd!2024",
+            "password = p@$$w0rd#2024",
+            r#""client_secret" => "Sup3rS3cret!Val""#,
+        ] {
+            assert!(hit(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn vendor_prefixes_are_detected() {
+        let a = "Ab1".repeat(14);
+        for text in [
+            format!("glpat-{a}"),
+            format!("see xoxb-{a} here"),
+            format!("xoxp-{a}"),
+            format!("AIza{a}"),
+            format!("npm_{a}"),
+            format!("sk_live_{a}"),
+            format!("rk_test_{a}"),
+            format!("pk_live_{a}"),
+        ] {
+            assert!(hit(&text), "{text}");
+        }
+        assert!(!hit("glpat-short and npm_install, AIzaz, risk_live_x"));
+        assert!(!hit(&format!("my_npm_{}", "Ab1".repeat(14))));
+    }
+
+    #[test]
+    fn placeholders_prose_and_counts_stay_clean() {
+        for text in [
+            "the password policy requires rotation",
+            "Passwords: stored hashed",
+            "tokens: 1200",
+            "max_tokens: 100000000",
+            "token: refreshed",
+            "password: <your password here>",
+            "password=********",
+            "api_key=$OPENAI_API_KEY_VALUE",
+            "password: {{ vault_password }}",
+            r#"{"password": "<redacted>"}"#,
+            "password: short",
+            "secret rotation happens monthly",
+        ] {
+            assert!(!hit(text), "{text}");
+        }
     }
 }
