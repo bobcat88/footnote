@@ -48,6 +48,17 @@ pub(super) fn check_blob(blob: &[u8]) -> Result<f32> {
     }
     Ok(scale)
 }
+/// [`check_blob`] for a vector that must have `expected_dim` components: the one check of a `[scale: f32 LE][dim x i8]` blob,
+/// shared by the stored vectors and the global embedding cache.
+pub fn validate_vector_blob(blob: &[u8], expected_dim: usize) -> Result<f32> {
+    if expected_dim == 0 || blob.len() != 4 + expected_dim {
+        bail!(
+            "vector length {} does not match expected dimension {expected_dim}",
+            blob.len()
+        );
+    }
+    check_blob(blob)
+}
 /// Quantize a query vector once to `i8` plus its scale (`max_abs / 127.0`), matching stored row quantization (#672).
 pub(super) fn quantize_query(q: &[f64]) -> (Vec<i8>, f32) {
     let max = q.iter().fold(0.0f64, |m, x| m.max(x.abs()));

@@ -13,7 +13,7 @@
 //! - Bounded disk footprint via explicit entry + byte caps with deterministic monotonic-sequence LRU
 //!   eviction and atomic WAL transactions safe under concurrent readers and writers.
 use crate::store::write_tx;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use footnote_core::Sha256;
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 use std::{
@@ -169,29 +169,7 @@ pub fn default_path() -> Option<PathBuf> {
 }
 
 /// Validate a quantized int8 unit vector blob (`[scale: f32 LE][dim x i8]`) against `expected_dim`.
-pub fn validate_vector_blob(blob: &[u8], expected_dim: usize) -> Result<f32> {
-    if expected_dim == 0 || blob.len() != 4 + expected_dim {
-        bail!(
-            "cached vector length {} does not match expected dimension {}",
-            blob.len(),
-            expected_dim
-        );
-    }
-    let scale = f32::from_le_bytes(blob[..4].try_into()?);
-    if !scale.is_finite() || scale <= 0.0 {
-        bail!("cached vector has invalid scale");
-    }
-    let norm = blob[4..]
-        .iter()
-        .map(|b| ((*b as i8) as f64).powi(2))
-        .sum::<f64>()
-        .sqrt()
-        * scale as f64;
-    if !norm.is_finite() || (norm - 1.0).abs() > 0.05 {
-        bail!("cached vector norm {norm} is outside unit range");
-    }
-    Ok(scale)
-}
+pub use crate::semantic::quant::validate_vector_blob;
 
 fn entry_checksum(model_sha256: &str, content_key: &str, blob: &[u8]) -> [u8; 8] {
     let mut h = Sha256::new();

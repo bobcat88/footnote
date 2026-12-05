@@ -18,7 +18,7 @@ mod cache;
 mod fuse;
 mod lang;
 mod pool;
-mod quant;
+pub(crate) mod quant;
 mod rebuild;
 mod search;
 pub use self::pool::{embed, loaded_sessions};
