@@ -547,6 +547,16 @@ fn policy_at_arc(path: Option<PathBuf>) -> Result<std::sync::Arc<Map<String, Val
                     path.display()
                 );
             };
+            // Every entry must be {"value": <non-null>, ...}. A bare value or a missing value would read as unset
+            // downstream and silently unlock the option.
+            for (key, entry) in opts {
+                if entry.get("value").is_none_or(Value::is_null) {
+                    bail!(
+                        "company policy {}: option \"{key}\" must be an object with a non-null \"value\"",
+                        path.display()
+                    );
+                }
+            }
             opts.clone()
         }
     });
@@ -1110,6 +1120,36 @@ mod tests {
         let parsed = super::policy_at(Some(policy_path)).unwrap();
         assert_eq!(parsed["memory.metrics"]["value"], false);
         assert_eq!(parsed["memory.metrics"]["reason"], "managed");
+    }
+
+    #[test]
+    fn policy_at_fails_closed_on_entry_without_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join("policy.json");
+
+        for bad in [
+            r#"{"options": {"memory.enabled": false}}"#,
+            r#"{"options": {"memory.enabled": "off"}}"#,
+            r#"{"options": {"memory.enabled": null}}"#,
+            r#"{"options": {"memory.enabled": {"reason": "x"}}}"#,
+            r#"{"options": {"memory.enabled": {"value": null}}}"#,
+            r#"{"options": {"memory.metrics": {"value": false}, "memory.enabled": {}}}"#,
+        ] {
+            std::fs::write(&policy_path, bad).unwrap();
+            let err = super::policy_at(Some(policy_path.clone())).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("memory.enabled"),
+                "error should name the option for: {bad}"
+            );
+        }
+
+        std::fs::write(
+            &policy_path,
+            r#"{"options": {"memory.enabled": {"value": false, "reason": "r"}}}"#,
+        )
+        .unwrap();
+        let opts = super::policy_at(Some(policy_path)).unwrap();
+        assert_eq!(opts["memory.enabled"]["value"], false);
     }
 
     #[test]
