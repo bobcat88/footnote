@@ -1,5 +1,11 @@
 //! Resident encoders (one per model directory) and the cache of encoded query vectors.
-use super::*;
+use super::cache::load_once;
+use super::{BATCH, identity};
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub(super) struct Encoded {
     pub(super) vectors: crate::encoder::Vectors,
@@ -331,8 +337,11 @@ pub(super) fn query_vectors(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::semantic::{DIM, identity, unload};
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Barrier, mpsc};
+    use std::sync::{Arc, Barrier, Mutex, mpsc};
     use std::time::Duration;
 
     #[test]

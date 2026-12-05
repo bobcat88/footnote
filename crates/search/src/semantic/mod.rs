@@ -4,16 +4,15 @@
 //! stored in SQLite, so a query never scans the corpus and memory does not grow with it. Two models are blended 50/50 (z-scores over the
 //! shortlist), then fused with the BM25 scores: `0.55 * dense + 0.45 * lexical`, each z-scored over its own top-100. Query encoding goes
 //! through a resident helper process (one per model), so the model is loaded once and a query costs milliseconds.
+use self::cache::{MATRICES, VERIFIED};
+use self::pool::{ENCODERS, QUERY_VECTOR_GATES, QUERY_VECTORS, trim_allocator_heap};
+use self::quant::quantize;
+use self::rebuild::NEEDS_REBUILD_CLEAN;
 use crate::manifest::ModelManifest;
-use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, OptionalExtension, params};
-use serde_json::{Value, json};
-use std::{
-    borrow::Cow,
-    collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
-};
+use anyhow::Result;
+use rusqlite::Connection;
+use serde_json::Value;
+use std::path::Path;
 mod cache;
 mod fuse;
 mod lang;
@@ -29,7 +28,6 @@ pub use self::rebuild::{
 pub use self::search::{
     ResolvedModel, embedded_among, embedded_with, resolve, search, search_resolved, similar_chunks,
 };
-use self::{cache::*, fuse::*, lang::*, pool::*, quant::*, rebuild::*};
 
 pub const MIGRATION: &str = "CREATE TABLE embedding_models(identity TEXT PRIMARY KEY,manifest TEXT NOT NULL,helper_sha256 TEXT NOT NULL,dimension INTEGER NOT NULL); CREATE TABLE embeddings(model TEXT NOT NULL REFERENCES embedding_models(identity),kind TEXT NOT NULL,id INTEGER NOT NULL,signature TEXT NOT NULL,vector TEXT NOT NULL,PRIMARY KEY(model,kind,id)); CREATE TABLE IF NOT EXISTS embedding_generation(model TEXT PRIMARY KEY,gen INTEGER NOT NULL DEFAULT 0); CREATE TRIGGER IF NOT EXISTS embedding_generation_i AFTER INSERT ON embeddings BEGIN INSERT INTO embedding_generation(model,gen) VALUES(NEW.model,1) ON CONFLICT(model) DO UPDATE SET gen=gen+1; END; CREATE TRIGGER IF NOT EXISTS embedding_generation_u AFTER UPDATE OF signature,vector ON embeddings BEGIN INSERT INTO embedding_generation(model,gen) VALUES(NEW.model,1) ON CONFLICT(model) DO UPDATE SET gen=gen+1; END; CREATE TRIGGER IF NOT EXISTS embedding_generation_d AFTER DELETE ON embeddings BEGIN INSERT INTO embedding_generation(model,gen) VALUES(OLD.model,1) ON CONFLICT(model) DO UPDATE SET gen=gen+1; END;";
 
@@ -178,6 +176,12 @@ pub fn embedding_recipe() -> &'static str {
 #[cfg(test)]
 mod resident_tests {
     use super::*;
+    use crate::semantic::cache::{MATRICES, VERIFIED};
+    use crate::semantic::pool::QUERY_VECTORS;
+    use crate::semantic::rebuild::EMBEDDING_STATE_SCHEMA;
+    use rusqlite::params;
+    use std::path::PathBuf;
+    use std::sync::Arc;
 
     /// A corpus of `n` chunks (one source each, all holding "alpha") with vectors, and a model folder that is never loaded: the
     /// query vector of "alpha" is already in the cache, so a search that reaches an encoder fails.
@@ -297,6 +301,11 @@ mod resident_tests {
 #[cfg(test)]
 mod embed_cache_tests {
     use super::*;
+    use crate::semantic::pool::Encoded;
+    use rusqlite::params;
+    use serde_json::json;
+    use std::path::PathBuf;
+    use std::sync::Arc;
 
     use std::sync::atomic::{AtomicUsize, Ordering};
 

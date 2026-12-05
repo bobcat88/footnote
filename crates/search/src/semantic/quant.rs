@@ -1,5 +1,5 @@
 //! Int8 vector codec: quantization, stored-blob validation and the SIMD dot-product kernels.
-use super::*;
+use anyhow::{Result, bail};
 
 /// `[scale: f32 LE][384 x i8]`: a quarter of the memory of f32, the same ranking (bench E10).
 pub(super) fn quantize(v: &[f64]) -> Vec<u8> {
@@ -343,6 +343,10 @@ pub(super) fn dot_q(blob: &[u8], q: &[f64]) -> Result<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::semantic::DIM;
+    use crate::semantic::cache::{Matrix, SigStore};
+    use crate::semantic::fuse::Dense;
+    use std::sync::Arc;
 
     #[test]
     fn int8_round_trip_keeps_the_cosine_within_a_percent() {

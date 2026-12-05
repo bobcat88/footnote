@@ -1,5 +1,18 @@
 //! Hybrid search over the stored vectors, model resolution and chunk similarity.
-use super::*;
+use super::cache::{matrix, matrix_with_fp, verified, verified_with_fp};
+use super::fuse::{Cand, Dense, fuse};
+use super::lang::model_z_weights;
+use super::pool::query_vectors;
+use super::quant::dot_i8;
+use super::{
+    ALPHA, MAX_MODELS, POOL, SHORTLIST, chunk_signature_matches, chunk_text, helper_hash, identity,
+    read_snapshot, record_signature, scan_limit,
+};
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 /// A model directory with its identity and manifest, as `identity` reads them: `(directory, identity, manifest)`.
 /// A request that searches several databases resolves its models once and passes them to each one (`embedded_among`,
@@ -416,7 +429,17 @@ pub fn similar_chunks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::semantic::resident_tests::*;
+    use crate::semantic::cache::matrix;
+    use crate::semantic::pool::encode;
+    use crate::semantic::quant::{dot_q, quantize};
+    use crate::semantic::resident_tests::{corpus, ids};
+    use crate::semantic::{
+        DIM, IDENTITY_READS, MIGRATION, chunk_vector_signature, identity, quantize_vector,
+    };
+    use rusqlite::{Connection, params};
+    use serde_json::Value;
+    use std::collections::HashSet;
+    use std::path::PathBuf;
 
     /// #152: requests on two models at once (one lock per model) give exactly the vectors sequential calls give.
     #[test]

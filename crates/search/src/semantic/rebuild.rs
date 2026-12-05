@@ -1,6 +1,20 @@
 //! Embedding rebuild: the clean-state bookkeeping, `needs_rebuild`, and the batched rebuild pipeline.
-use super::*;
+use super::cache::{ConnScopedCache, MAX_CLEAN_ENTRIES, conn_state_key, matrix_key};
+use super::pool::{Encoded, check_identity, encode};
+use super::quant::quantize_into;
+use super::{
+    BATCH, MAX_MODELS, chunk_signature, chunk_text, chunk_vector_signature, helper_hash, identity,
+    old_chunk_signature, read_snapshot, record_signature, record_text,
+};
+use crate::manifest::ModelManifest;
 use crate::store::write_tx;
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct RebuildFingerprint {
@@ -1225,8 +1239,22 @@ pub(super) fn rebuild_batches_with_encoder(
 mod tests {
     use super::*;
     use crate::embed_cache::{CACHE_FILENAME, CacheConfig, EmbedCache};
-    use crate::semantic::embed_cache_tests::*;
-    use crate::semantic::resident_tests::*;
+    use crate::semantic::cache::{MAX_CLEAN_ENTRIES, db_application_id};
+    use crate::semantic::embed_cache_tests::{
+        deterministic_vec, make_fake_encoder, make_synthetic_model, seed_doc_chunks,
+    };
+    use crate::semantic::pool::{ENCODERS, QUERY_VECTORS, loaded_sessions};
+    use crate::semantic::resident_tests::{cache_db, state_table_only};
+    use crate::semantic::search::search;
+    use crate::semantic::{
+        DIM, chunk_text, chunk_vector_signature, embedding_recipe, helper_hash, identity,
+        old_chunk_signature, quantize_vector, read_snapshot, signatures, unload,
+    };
+    use anyhow::{Result, bail};
+    use rusqlite::{Connection, params};
+    use serde_json::Value;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn pause_before_the_first_batch(c: &mut Connection, model: &Path) -> Result<Value> {

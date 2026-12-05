@@ -1,5 +1,11 @@
 //! Connection-scoped caches: resident vector matrices and the per-corpus-state check of their rows.
-use super::*;
+use super::quant::check_blob;
+use super::rebuild::{has_embedding_state_table, is_embedding_state_clean, rebuild_fingerprint};
+use super::{chunk_signature_matches, chunk_text, helper_hash, record_signature};
+use anyhow::{Result, bail};
+use rusqlite::Connection;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Every stored vector of one model, decoded once per process: a long-lived session (the MCP front-end, the daemon) pays the load on the
 /// first hybrid query and then scores 50,000 entries in a few milliseconds instead of re-reading them from SQLite on every query.
@@ -561,8 +567,18 @@ pub(super) fn verified_with_fp(
 mod tests {
     use super::*;
     use crate::embed_cache::{CACHE_FILENAME, CacheConfig, EmbedCache};
-    use crate::semantic::embed_cache_tests::*;
-    use crate::semantic::resident_tests::*;
+    use crate::semantic::embed_cache_tests::{
+        deterministic_vec, make_fake_encoder, make_synthetic_model, seed_doc_chunks,
+    };
+    use crate::semantic::quant::quantize;
+    use crate::semantic::rebuild::{
+        CacheTarget, EMBEDDING_STATE_SCHEMA, rebuild_batches_with_encoder, rebuild_fingerprint,
+    };
+    use crate::semantic::resident_tests::{cache_db, corpus, go, ids};
+    use crate::semantic::{DIM, MIGRATION, helper_hash, identity, signatures, unload};
+    use rusqlite::{Connection, params};
+    use std::collections::HashSet;
+    use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
 
     #[test]
@@ -1136,14 +1152,18 @@ mod tests {
         let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
         unload();
         let t = tempfile::tempdir().unwrap();
-        let model = embed_cache_tests::make_synthetic_model(t.path(), "personal-fast-verify", 4);
+        let model = crate::semantic::embed_cache_tests::make_synthetic_model(
+            t.path(),
+            "personal-fast-verify",
+            4,
+        );
         let (identity, _) = identity(&model).unwrap();
         let cache =
             EmbedCache::open(&t.path().join(CACHE_FILENAME), CacheConfig::default()).unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
-        let mut fake = embed_cache_tests::make_fake_encoder(Arc::clone(&calls));
+        let mut fake = crate::semantic::embed_cache_tests::make_fake_encoder(Arc::clone(&calls));
 
-        let mut c = embed_cache_tests::seed_doc_chunks(
+        let mut c = crate::semantic::embed_cache_tests::seed_doc_chunks(
             &t.path().join("personal_verify.db"),
             &[
                 ("Public", "public body text"),

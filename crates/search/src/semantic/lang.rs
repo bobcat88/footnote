@@ -1,5 +1,6 @@
 //! Query-language detection that gates English-only encoders out of non-English queries (#398, #401).
-use super::*;
+use super::search::ResolvedModel;
+use crate::manifest::ModelManifest;
 
 // Sorted French stop words from MEM-35 for binary-search lookup without heap allocation (#398).
 pub(super) const FR_STOPS: &[&str] = &[
@@ -179,6 +180,7 @@ pub(super) fn model_z_weights(recipes: &[ResolvedModel], query: &str) -> Vec<f64
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn stop_word_tables_are_sorted_unique_and_fit_buffer() {

@@ -1,5 +1,13 @@
 //! Dense scores from the resident matrices or the lexical shortlist, and their fusion with BM25.
-use super::*;
+use super::cache::{Matrix, Verified};
+use super::quant::{blob_i8, check_blob, dot_i8, dot_kernel, quantize_query};
+use super::rebuild::prepare_shortlist;
+use super::{PARALLEL_SCAN_MAX_THREADS, PARALLEL_SCAN_THRESHOLD};
+use anyhow::{Result, bail};
+use rusqlite::Connection;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 /// The blended dense score of every entry that has a current vector in every model: per model the cosines are z-scored over those
 /// entries, then averaged. `z` is NaN where an entry has no usable vector (missing from a model, other signature, filtered out).
@@ -525,7 +533,14 @@ pub(super) fn fuse(cands: &[Cand], pool: usize, alpha: f64) -> Vec<(usize, f64)>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::semantic::embed_cache_tests::*;
+    use crate::semantic::cache::{Matrix, SigStore, Verified, matrix};
+    use crate::semantic::embed_cache_tests::deterministic_vec;
+    use crate::semantic::quant::{dot_i8, dot_i8_scalar, quantize, quantize_query};
+    use crate::semantic::{ALPHA, DIM, MIGRATION, POOL};
+    use rusqlite::{Connection, params};
+    use std::collections::{HashMap, HashSet};
+    use std::path::PathBuf;
+    use std::sync::Arc;
 
     fn cand(kind: u8, id: i64, lex: Option<f64>, dense: Option<f64>) -> Cand {
         Cand {
