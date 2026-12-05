@@ -791,12 +791,15 @@ pub(super) fn handle_post_tool_failure(
     if st.guardrail_shown.is_empty()
         && let Ok(conn) = crate::app::open(&db, false)
     {
-        for m in &fixes {
-            if m["kind"].as_str() == Some("fix")
-                && let Some(id) = m["id"].as_i64()
-                && let Ok(state) =
-                    crate::memory::guardrail_state_for_session(&conn, id, &session_id)
-            {
+        let fix_ids: Vec<i64> = fixes
+            .iter()
+            .filter(|m| m["kind"].as_str() == Some("fix"))
+            .filter_map(|m| m["id"].as_i64())
+            .collect();
+        if let Ok(states) =
+            crate::memory::guardrail_states_for_session(&conn, &fix_ids, &session_id)
+        {
+            for (id, state) in states {
                 let cue = match state {
                     crate::memory::GuardrailState::None => None,
                     crate::memory::GuardrailState::Suggest { sessions } => Some(format!(
@@ -869,9 +872,15 @@ pub(super) fn handle_post_tool_failure(
     if !surfaced_fix_ids.is_empty()
         && let Ok(mut wconn) = crate::app::open(&db, true)
     {
-        for id in surfaced_fix_ids {
-            let _ = crate::memory::record_recurrence(&mut wconn, id, &session_id, "failed_command");
-        }
+        let hits: Vec<crate::memory::RecurrenceHit<'_>> = surfaced_fix_ids
+            .iter()
+            .map(|&chunk_id| crate::memory::RecurrenceHit {
+                chunk_id,
+                session_id: &session_id,
+                signal: "failed_command",
+            })
+            .collect();
+        let _ = crate::memory::record_recurrences(&mut wconn, &hits);
     }
     let hit_ids: Vec<Value> = allocated
         .memories

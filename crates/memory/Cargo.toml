@@ -26,6 +26,7 @@ windows-sys = { workspace = true, optional = true, features = ["Win32_Security_C
 
 [dev-dependencies]
 tempfile.workspace = true
+rusqlite = { workspace = true, features = ["trace"] }
 quircs = "0.10.3"
 
 [lints]
