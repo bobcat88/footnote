@@ -23,20 +23,6 @@ pub(crate) fn field<'a>(m: &'a Value, k: &str, max: usize) -> Result<Option<&'a 
         _ => bail!("`{k}` must be a non-empty string of at most {max} characters"),
     }
 }
-pub(crate) fn date(s: &str) -> Result<()> {
-    let b = s.as_bytes();
-    if b.len() != 10
-        || b[4] != b'-'
-        || b[7] != b'-'
-        || !s
-            .chars()
-            .enumerate()
-            .all(|(i, ch)| i == 4 || i == 7 || ch.is_ascii_digit())
-    {
-        bail!("`observed_at` must be a date YYYY-MM-DD");
-    }
-    Ok(())
-}
 /// Source id of a live memory, from the chunk id that search returned.
 pub(crate) fn memory_source(c: &Connection, chunk: i64, agent: bool) -> Result<(i64, bool)> {
     c.query_row(
@@ -249,28 +235,6 @@ pub(crate) fn attach_possible_supersedes(
         }
     }
     Ok(())
-}
-
-pub(crate) fn format_days(days: i64) -> String {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = mp + if mp < 10 { 3 } else { -9 };
-    let y = y + i64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02}")
-}
-
-pub(crate) fn current_utc_date() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    format_days((secs / 86_400) as i64)
 }
 
 pub(crate) fn has_ascii_word(lower: &str, word: &str) -> bool {

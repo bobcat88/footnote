@@ -2217,7 +2217,7 @@ fn remember_supersedes_earlier_same_day_handoff_inside_batch() {
 fn remember_handoff_supersedes_even_after_same_scope_expiry_scan() {
     let (_dir, mut c) = test_db();
     let today = super::current_utc_date();
-    let observed = super::supersedes::format_days(super::recall::parse_days(&today).unwrap() - 1);
+    let observed = super::format_days(super::parse_days(&today).unwrap() - 1);
     let earlier = save_test(
         &mut c,
         serde_json::json!([{
@@ -2450,7 +2450,7 @@ fn aged_session(
     now: i64,
 ) -> i64 {
     let saved = now - age_hours * 3600;
-    let day = super::supersedes::format_days(saved.div_euclid(86_400));
+    let day = super::format_days(saved.div_euclid(86_400));
     let tags = if handoff { vec!["handoff"] } else { vec![] };
     let id = save_test(
         c,
@@ -2576,7 +2576,7 @@ fn health_check_never_retires_global_or_personal_memories_or_other_kinds() {
 #[test]
 fn a_handoff_without_a_saved_time_counts_from_the_end_of_its_day() {
     let now = 1_800_000_000; // 2027-01-15 08:00:00 UTC
-    let day_of = |secs: i64| super::supersedes::format_days(secs.div_euclid(86_400));
+    let day_of = |secs: i64| super::format_days(secs.div_euclid(86_400));
     // Date-only: saved at 23:59:59 of its day, so never retired earlier than the lifetime.
     assert!(!super::handoff_expired(
         &day_of(now - 2 * 86_400),

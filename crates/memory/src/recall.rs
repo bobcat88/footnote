@@ -3,7 +3,7 @@
 use super::{
     Connection, HYDRATE_CHUNK, HashMap, HashSet, MEMORY_SCOPE, MemoryMeta, PUBLIC_MEMORY, PathBuf,
     Result, ToSql, Value, anchors_for_ids, candidates, in_placeholders, json, metadata_for_ids,
-    normalize_scope, origins_for_ids, records, semantic, tag, tags_for_ids,
+    normalize_scope, origins_for_ids, parse_days, records, semantic, tag, tags_for_ids,
 };
 
 /// Weights for the unified activation score in [`recall_with_config`] (#667, #668).
@@ -26,25 +26,6 @@ impl ActivationConfig {
         w_error_fix: 0.20,
         alpha: 0.35,
     };
-}
-
-pub(crate) fn parse_days(s: &str) -> Option<i64> {
-    let b = s.as_bytes();
-    if !s.is_ascii() || b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
-        return None;
-    }
-    let y: i64 = s[0..4].parse().ok()?;
-    let m: i64 = s[5..7].parse().ok()?;
-    let d: i64 = s[8..10].parse().ok()?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
-        return None;
-    }
-    let y = y - i64::from(m <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + doe - 719_468)
 }
 
 fn query_tokens(query: &str) -> std::collections::HashSet<String> {

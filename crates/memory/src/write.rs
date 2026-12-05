@@ -4,9 +4,9 @@ use super::{
     ANCHORS, Connection, Context, HashMap, HashSet, KINDS, MAX_ANCHORS, MAX_BATCH, MAX_TEXT,
     MEMORY_SCOPE, MemoryTtl, ORIGINS, PREFIX, PUBLIC_MEMORY, PathBuf, RECALL_SNIPPET_LIMIT, Result,
     SAVED_AT, SUPERSESSION_COSINE_THRESHOLD, TAGS, Value, anchor_list, attach_possible_supersedes,
-    bail, current_utc_date, date, expired_sessions, extract_text_anchors, field, has_files,
-    has_tags, hash, json, lexical, memory_source, mentions_project, normalize_scope, now_secs,
-    params, project_scope, recall, retire, retire_status, semantic, sensitive_content_reason,
+    bail, current_utc_date, date, end_of_day, expired_sessions, extract_text_anchors, field,
+    has_files, has_tags, hash, json, lexical, memory_source, mentions_project, normalize_scope,
+    now_secs, params, project_scope, retire, retire_status, semantic, sensitive_content_reason,
     tag_list, undo_merges,
 };
 
@@ -525,7 +525,7 @@ pub fn remember_in_project(
             let at = if observed == current_utc_date().as_str() {
                 saved_now
             } else {
-                recall::parse_days(observed).map_or(saved_now, |d| d * 86_400 + 86_399)
+                end_of_day(observed).unwrap_or(saved_now)
             };
             let mut retired_sources = if is_handoff {
                 retire_older_handoffs_in_tx(&tx, id, &scope, observed)?
