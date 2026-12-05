@@ -3602,9 +3602,23 @@ fn filters_arg(args: &Value) -> Result<crate::records::Filters> {
 /// The listed schemas carry names, types and enums only (#532): bounds, lengths and unknown arguments are enforced by the
 /// server (`known_args` and each tool's own checks), and the untrusted-data warning is stated once in `initialize`.
 fn route_tool(shared: &Shared, args: &Value, session_meta: &SessionMeta) -> Result<Value> {
+    let state = crate::state::state_dir().ok();
+    route_tool_in(shared, args, session_meta, state.as_deref(), |k| {
+        std::env::var(k).ok()
+    })
+}
+
+/// [`route_tool`] with the state dir and environment lookup injected, so tests never read the host's.
+fn route_tool_in(
+    shared: &Shared,
+    args: &Value,
+    session_meta: &SessionMeta,
+    state: Option<&std::path::Path>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Value> {
     use footnote_core::routing::{
         DecisionRecord, Host, PickRequest, Route, Source, TaskFlags, Tier, advisory_only,
-        append_decision, detect, ladder, new_decision_id, pick,
+        append_decision, detect_with, ladder, new_decision_id, pick,
     };
 
     let task = args["task"]
@@ -3640,15 +3654,11 @@ fn route_tool(shared: &Shared, args: &Value, session_meta: &SessionMeta) -> Resu
     let used_model = optional_text(args, "used_model", 120)?.or_else(|| session_meta.model.clone());
     let explicit_provider = optional_text(args, "provider", 120)?;
 
-    let state = crate::state::state_dir().ok();
     let builtin = footnote_fellowship::Ladders::builtin();
     let client_name = session_meta.client_agent.as_deref().unwrap_or("");
 
     let detected_route: Option<Route> = if let Some(provider) = explicit_provider {
-        let user_ladder = state
-            .as_deref()
-            .map(|s| ladder(s, &provider))
-            .unwrap_or_default();
+        let user_ladder = state.map(|s| ladder(s, &provider)).unwrap_or_default();
         let models = if !user_ladder.is_empty() {
             user_ladder
         } else if let Some((_, b)) = builtin.detect(client_name, Some(&provider)) {
@@ -3661,9 +3671,8 @@ fn route_tool(shared: &Shared, args: &Value, session_meta: &SessionMeta) -> Resu
             source: Source::Manual,
             ladder: models,
         })
-    } else if let Some(mut r) = state
-        .as_deref()
-        .and_then(|s| detect(s, session_meta.client_agent.as_deref()))
+    } else if let Some(mut r) =
+        state.and_then(|s| detect_with(s, session_meta.client_agent.as_deref(), &env))
     {
         if r.ladder.is_empty()
             && let Some((_, b)) = builtin.detect(client_name, Some(&r.provider))
@@ -3693,9 +3702,7 @@ fn route_tool(shared: &Shared, args: &Value, session_meta: &SessionMeta) -> Resu
             let is_advisory = builtin
                 .detect(client_name, Some(&route.provider))
                 .is_some_and(|(_, b)| b.advisory_only)
-                || state
-                    .as_deref()
-                    .is_some_and(|s| advisory_only(s, &route.provider));
+                || state.is_some_and(|s| advisory_only(s, &route.provider));
             let host = if is_advisory {
                 Host::Advisory
             } else {
@@ -4888,6 +4895,8 @@ mod tests {
 
     #[test]
     fn footnote_route_advisory_host_and_unknown_provider() {
+        // Empty state dir and no host env: the result must not depend on the machine running the test.
+        let no_host_env = |_: &str| None;
         let t = tempfile::tempdir().unwrap();
         let audit_path = t.path().join("audit.jsonl");
         let shared = Shared::new_lazy_audit(&t.path().join("docs.db"), Some(audit_path), None);
@@ -4902,10 +4911,12 @@ mod tests {
             window: false,
         };
 
-        let adv = route_tool(
+        let adv = route_tool_in(
             &shared,
             &json!({"task": "audit auth middleware", "provider": "google"}),
             &meta,
+            Some(t.path()),
+            no_host_env,
         )
         .unwrap();
         assert_eq!(adv["provider"], "google");
@@ -4914,17 +4925,26 @@ mod tests {
         assert!(adv["model"].is_null());
         assert_eq!(adv["shadow"], true);
 
-        let unk = route_tool(
+        let unk = route_tool_in(
             &shared,
             &json!({"task": "format Cargo.toml", "provider": "unknown-provider"}),
             &meta,
+            Some(t.path()),
+            no_host_env,
         )
         .unwrap();
         assert_eq!(unk["provider"], "unknown-provider");
         assert!(unk["model"].is_null());
         assert_eq!(unk["shadow"], true);
 
-        let none = route_tool(&shared, &json!({"task": "format Cargo.toml"}), &meta).unwrap();
+        let none = route_tool_in(
+            &shared,
+            &json!({"task": "format Cargo.toml"}),
+            &meta,
+            Some(t.path()),
+            no_host_env,
+        )
+        .unwrap();
         assert!(none["provider"].is_null());
         assert!(none["model"].is_null());
         assert_eq!(none["shadow"], true);
