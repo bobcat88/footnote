@@ -3246,6 +3246,50 @@ fn is_runner_total(trimmed: &str) -> bool {
         || counted(" failed")
 }
 
+/// `file.go:5:2: undefined: foo`, `src/a.ts:3:1: error`, `C:\x\a.go:9: msg`: a compiler diagnostic at the start of a
+/// line. Indented lines are not (`    a_test.go:12: t.Log text` is a test's own log).
+fn is_path_diagnostic(line: &str) -> bool {
+    if line.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let b = line.as_bytes();
+    let rest = if b.len() > 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && matches!(b[2], b'\\' | b'/')
+    {
+        &line[2..]
+    } else {
+        line
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    let Some((path, tail)) = rest.split_once(':') else {
+        return false;
+    };
+    if path.is_empty() || path.contains(char::is_whitespace) || !path.contains('.') {
+        return false;
+    }
+    let Some((row, after)) = tail.split_once(':') else {
+        return false;
+    };
+    digits(row)
+        && match after.split_once(':') {
+            Some((col, msg)) if digits(col) => msg.starts_with(' '),
+            _ => after.starts_with(' '),
+        }
+}
+
+/// Go prints `# pkg` or `# pkg [pkg.test]` above the compiler errors of a package that does not build.
+fn is_go_package_header(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("# ") else {
+        return false;
+    };
+    let mut words = rest.split_whitespace();
+    words.next().is_some_and(|p| !p.is_empty())
+        && words.next().is_none_or(|w| w.starts_with('['))
+        && words.next().is_none()
+}
+
 fn filter_test_runner(raw: &str) -> String {
     if raw.len() <= TEST_RUNNER_PASSTHROUGH_BYTES {
         return raw.to_string();
@@ -3338,6 +3382,10 @@ fn filter_test_runner(raw: &str) -> String {
             || trimmed.starts_with("Tests:")
             || trimmed.starts_with("Test Suites:")
             || trimmed.starts_with("FAIL\t")
+            // The only explanation of a Go build failure or a test timeout (#543).
+            || trimmed.starts_with("panic:")
+            || is_go_package_header(line)
+            || is_path_diagnostic(line)
         {
             kept.push(line.to_string());
         }
@@ -6132,6 +6180,38 @@ plain
             py.contains("ModuleNotFoundError: No module named 'yaml'"),
             "{py}"
         );
+    }
+
+    /// #543: a `go test` package that does not compile keeps its compiler errors, not only `FAIL<TAB>pkg [build failed]`.
+    #[test]
+    fn go_test_build_failure_keeps_the_compiler_errors() {
+        let raw = "ok  \texample.com/a\t0.012s\nok  \texample.com/b\t0.015s\nok  \texample.com/c\t0.011s\n\
+            # example.com/d [example.com/d.test]\n\
+            ./d_test.go:5:2: undefined: foo\n\
+            ./d_test.go:9:14: cannot use x (variable of type int) as string value\n\
+            FAIL\texample.com/d [build failed]\nFAIL\n";
+        assert!(raw.len() > TEST_RUNNER_PASSTHROUGH_BYTES);
+        let out = filter_test_runner(raw);
+        for want in [
+            "# example.com/d [example.com/d.test]",
+            "./d_test.go:5:2: undefined: foo",
+            "./d_test.go:9:14: cannot use x",
+            "FAIL\texample.com/d [build failed]",
+        ] {
+            assert!(out.contains(want), "{want} missing from {out}");
+        }
+        assert!(!out.contains("example.com/a"), "{out}");
+        // A timeout prints `panic:` with no `--- FAIL:` block before it.
+        let timeout = format!(
+            "{}panic: test timed out after 10m0s\n\trunning tests:\nFAIL\texample.com/e\t600.003s\n",
+            "ok  \texample.com/a\t0.012s\n".repeat(8)
+        );
+        let out = filter_test_runner(&timeout);
+        assert!(out.contains("panic: test timed out after 10m0s"), "{out}");
+        // Passing tests with their own log lines stay out, and the all-passing shortcut is unchanged.
+        let passing = "=== RUN   TestA\n    a_test.go:12: logged\n--- PASS: TestA (0.00s)\nPASS\nok  \texample.com/a\t0.012s\n"
+            .repeat(3);
+        assert_eq!(filter_test_runner(&passing), "tests: ok");
     }
 
     /// #303: a heredoc is never rewritten, and a rewrite never brings a command close to the length at which Claude
