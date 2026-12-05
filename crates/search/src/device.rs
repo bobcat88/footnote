@@ -222,17 +222,29 @@ pub fn used() -> Option<String> {
     USED.lock().ok().and_then(|u| u.clone())
 }
 
+/// Why documents cannot use the GPU before any device is probed: the backend is not installed, or the environment variable,
+/// company policy or `library.embed_gpu` turns it off. `None` when nothing rules the GPU out. Has no side effects.
+pub fn off_reason() -> Option<String> {
+    off_reason_in(
+        gpu_installed(),
+        footnote_core::state::state_dir().ok().as_deref(),
+    )
+}
+
+fn off_reason_in(installed: bool, state: Option<&Path>) -> Option<String> {
+    if !installed {
+        return Some(NOT_INSTALLED.into());
+    }
+    match state {
+        Some(state) => disabled_reason(state),
+        None => gpu_disabled_by_setting().then(|| "FOOTNOTE_EMBED_DEVICE=cpu".into()),
+    }
+}
+
 /// The device document embedding would use now, for `footnote status` and `footnote models`: `("gpu", name)` or
 /// `("cpu", reason)`. Probes the machine, so with the Vulkan module installed it creates a Vulkan instance here.
 pub fn describe() -> (&'static str, String) {
-    if !gpu_installed() {
-        return ("cpu", NOT_INSTALLED.into());
-    }
-    if gpu_disabled_by_setting() {
-        let why = footnote_core::state::state_dir()
-            .ok()
-            .and_then(|s| disabled_reason(&s))
-            .unwrap_or_else(|| "FOOTNOTE_EMBED_DEVICE=cpu".into());
+    if let Some(why) = off_reason() {
         return ("cpu", why);
     }
     #[cfg(feature = "llama")]
@@ -498,6 +510,27 @@ mod tests {
 
         assert!(gpu_disabled_in(&state));
         let reason = disabled_reason(&state).expect("expected policy reason");
+        assert!(reason.contains("policy"), "unexpected reason: {reason}");
+    }
+
+    #[test]
+    fn off_reason_names_the_policy_not_the_environment_variable() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let policy_path = temp.path().join("policy.json");
+        std::fs::write(
+            &policy_path,
+            r#"{"library.embed_gpu": {"value": false, "reason": "managed"}}"#,
+        )
+        .unwrap();
+        let _guard = PolicyEnvGuard::set(&policy_path);
+
+        assert_eq!(
+            off_reason_in(false, Some(&state)).as_deref(),
+            Some(NOT_INSTALLED)
+        );
+        let reason = off_reason_in(true, Some(&state)).expect("expected a reason");
         assert!(reason.contains("policy"), "unexpected reason: {reason}");
     }
 }

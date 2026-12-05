@@ -68,7 +68,7 @@ Cross-referencing resolved subtrees (non-dev default graph), compiled `.rlib` / 
 | Direct crate | Subtree (`unique`*) | Compiled archive size (build dir) | Prod refs / files | Concrete Role & Code-Ladder Assessment |
 |---|---:|---:|---:|---|
 | `ort` (`ort-sys`) | `109` (`11`) | `361.1 MB` (`libort_sys.rlib`) | `4` / `1` ([`encoder.rs`](../../crates/search/src/encoder.rs#L13-L14)) | **KEEP:** Local ONNX int8 inference (`INF-33` rejected pure-Rust GEMM). Note `ort-sys` `[build-deps]` builds `ureq`+`rustls` a second time for host |
-| `tantivy` | `153` (`48`) | `51.3 MB` (`libtantivy.rlib`) + `8.9 MB` (`columnar`) | `3` / `1` ([`lexical.rs`](../../crates/search/src/lexical.rs#L17-L27)) | **KEEP:** `3.0 ms` vs `423 ms` FTS5 at 1M docs (`L4`). Pulls `windows-sys 0.59` via `fs4` |
+| `tantivy` | `153` (`48`) | `51.3 MB` (`libtantivy.rlib`) + `8.9 MB` (`columnar`) | `3` / `1` ([`lexical/mod.rs`](../../crates/search/src/lexical/mod.rs#L16-L19)) | **KEEP:** `3.0 ms` vs `423 ms` FTS5 at 1M docs (`L4`). Pulls `windows-sys 0.59` via `fs4` |
 | `tokenizers` | `87` (`29`) | `16.5 MB` (`libtokenizers.rlib`) | `1` / `1` ([`encoder.rs`](../../crates/search/src/encoder.rs#L22)) | **KEEP:** Exact HF WordPiece/SentencePiece parity (`#369` moved regex backend to `fancy-regex`) |
 | `pdfium-render` | `58` (`21`) | `23.4 MB` `.lib` + `15.4 MB` `.rlib` | `1` / `1` ([`pdf.rs`](../../crates/library/src/pdf.rs#L18)) | **KEEP / DEFER:** Drives `212×–282×` PDF extraction (`LIB-46`); brings `chrono 0.4.45` alongside `time 0.3.55` |
 | `dom_query` | `52` (`11`) | `3.2 MB` (`html-to-markdown-rs`: `12.5 MB`) | **`1` / `1`** ([`crawl.rs`](../../crates/library/src/crawl.rs#L826)) | **CONSOLIDATE (Rung 2–3):** Parses HTML a *second* time before `html-to-markdown-rs`; replacing CSS selector pass with direct `html5ever` walk (already in tree) drops **`11` unique crates** & `bit-set`/`bit-vec` dups |
@@ -159,7 +159,7 @@ Resident daemon footprint after all warm Search + Code + Memory calls (`--no-aud
 ### Embedded Storage Footprint (`1,000`-Chunk Benchmark)
 
 On `1,000` distinct developer memories (`89,890 B` raw `text + heading`):
-- **Tantivy index** (`footnote.db.tantivy`): **`65,509 B` across `53` files** (`0.73×` raw text) — small because [`crates/search/src/lexical.rs`](../../crates/search/src/lexical.rs#L267-L286) stores only `u64 id` (`STORED | FAST`), leaving chunk text in SQLite.
+- **Tantivy index** (`footnote.db.tantivy`): **`65,509 B` across `53` files** (`0.73×` raw text) — small because [`crates/search/src/lexical/analyzer.rs`](../../crates/search/src/lexical/analyzer.rs#L232-L246) stores only `u64 id` (`STORED | FAST`), leaving chunk text in SQLite.
 - **Vacuumed SQLite (with `search_fts`):** **`815,104 B`** (`9.07×` raw text).
 - **Vacuumed SQLite (after `DROP TABLE search_fts; VACUUM`):** **`589,824 B`** -> **`search_fts` alone consumes `225,280 B` (`27.6%` of the database)** because [`crates/search/src/store.rs`](../../crates/search/src/store.rs#L303) defines a standard content-storing FTS5 virtual table (`CREATE VIRTUAL TABLE search_fts USING fts5(text,heading,...)`) rather than an external-content FTS5 table (`content='chunks', content_rowid='id'`), duplicating every chunk's body/heading inside `search_fts_content`.
 

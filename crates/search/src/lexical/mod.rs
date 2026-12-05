@@ -9,24 +9,35 @@
 use anyhow::{Context, Result};
 use rusqlite::Connection;
 use std::{
-    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
 };
 use tantivy::{
-    Index, IndexReader, IndexWriter, Term,
-    collector::TopDocs,
-    doc,
-    query::{BooleanQuery, Occur, Query, TermQuery},
-    schema::{FAST, Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions},
-    tokenizer::{
-        AsciiFoldingFilter, Language, LowerCaser, RemoveLongFilter, Stemmer, TextAnalyzer, Token,
-        TokenStream, Tokenizer,
-    },
+    Index, IndexReader, IndexWriter, doc,
+    schema::{Field, Schema},
 };
 
-const ANALYZER: &str = "footnote_subword_v2";
+mod analyzer;
+#[path = "fs.rs"]
+mod filesystem;
+mod lock;
+mod search;
+#[cfg(test)]
+use analyzer::SubwordTokenizer;
+use analyzer::{ANALYZER, analyzer, schema};
+use filesystem::{MetaState, leaf_no_link, read_built, read_built_with, write_built};
+#[cfg(test)]
+use lock::acquire_in_proc_lock;
+use lock::{acquire_dir_lock, is_locked_in_process, lock_path_of, try_acquire_dir_lock};
+#[cfg(test)]
+use search::IdFilter;
+#[cfg(test)]
+use std::collections::BTreeSet;
+#[cfg(test)]
+use tantivy::tokenizer::TokenStream;
+#[cfg(test)]
+use tantivy::tokenizer::Tokenizer;
 // 3: `id` is a fast field only; it was also stored and never read back from the store (#220).
 const SCHEMA_VERSION: u64 = 3;
 const META: &str = "footnote.json";
@@ -47,41 +58,6 @@ fn writer_heap(chunks: u64) -> usize {
         .clamp(WRITER_HEAP_MIN, WRITER_HEAP)
 }
 
-/// Chunk ids a query keeps, built once per query and shared by the collector's per-segment copies.
-/// Ids are dense row ids in practice, so one bit per id answers with one load; negative ids, or ids spread over a range far
-/// wider than their count, fall back to a sorted list.
-enum IdFilter {
-    Bits(Vec<u64>),
-    Sorted(Vec<i64>),
-}
-impl IdFilter {
-    fn new(ids: &std::collections::HashSet<i64>) -> Self {
-        let (Some(&min), Some(&max)) = (ids.iter().min(), ids.iter().max()) else {
-            return Self::Bits(Vec::new());
-        };
-        if min >= 0 && (max as u64) < (ids.len() as u64).saturating_mul(64) + 4096 {
-            let mut words = vec![0_u64; max as usize / 64 + 1];
-            for &i in ids {
-                words[i as usize / 64] |= 1 << (i % 64);
-            }
-            Self::Bits(words)
-        } else {
-            let mut v: Vec<i64> = ids.iter().copied().collect();
-            v.sort_unstable();
-            Self::Sorted(v)
-        }
-    }
-    #[inline]
-    fn contains(&self, id: u64) -> bool {
-        match self {
-            Self::Bits(words) => words
-                .get((id / 64) as usize)
-                .is_some_and(|w| (w >> (id % 64)) & 1 == 1),
-            Self::Sorted(v) => i64::try_from(id).is_ok_and(|i| v.binary_search(&i).is_ok()),
-        }
-    }
-}
-
 struct Open {
     dir: PathBuf,
     built_seq: i64,
@@ -90,6 +66,21 @@ struct Open {
     reader: IndexReader,
     body: Field,
     url: Field,
+}
+
+enum OpenMode {
+    /// Inspect metadata while the caller holds the directory lock.
+    Locked,
+    /// Use metadata checked while the caller holds the directory lock.
+    LockedWithState {
+        db_id: Option<i64>,
+        state: MetaState,
+    },
+    /// Use metadata checked without a lock; failures retry under the directory lock.
+    Unlocked {
+        db_id: Option<i64>,
+        state: MetaState,
+    },
 }
 /// Indexes kept open at once. Memory and every corpus a `find` visits stay open side by side, so alternating between them
 /// (a hook recall, then a docs search, then the next corpus) never re-opens an index from disk (#670).
@@ -169,252 +160,6 @@ pub fn unload() -> usize {
         .map_or(0, |mut cache| std::mem::take(&mut *cache).len())
 }
 
-/// Words of letters, digits and `_`. A word with parts (`run_flags`, `RunFlags`, `HTTPServer`) gives each part and the parts
-/// joined, so every spelling of an identifier shares its tokens: `run_flags`, `RunFlags` and `RUN_FLAGS` all give `run`,
-/// `flags` and `runflags` (#678). A word without parts gives itself, as the plain word tokenizer did.
-#[derive(Clone, Default)]
-struct SubwordTokenizer {
-    token: Token,
-}
-struct SubwordStream<'a> {
-    text: &'a str,
-    /// Where the search for the next word starts.
-    scan: usize,
-    /// The word being cut into parts, as a byte range.
-    word: Option<(usize, usize)>,
-    /// Where the search for the next part of `word` starts.
-    cur: usize,
-    /// How many parts of `word` were given.
-    parts: usize,
-    token: &'a mut Token,
-}
-/// True for French vowels (including accented forms) and silent `h`, which trigger orthographic elision.
-fn is_french_vowel_or_h(c: char) -> bool {
-    matches!(
-        c,
-        'a' | 'e'
-            | 'i'
-            | 'o'
-            | 'u'
-            | 'y'
-            | 'h'
-            | 'A'
-            | 'E'
-            | 'I'
-            | 'O'
-            | 'U'
-            | 'Y'
-            | 'H'
-            | 'à'
-            | 'â'
-            | 'ä'
-            | 'é'
-            | 'è'
-            | 'ê'
-            | 'ë'
-            | 'î'
-            | 'ï'
-            | 'ô'
-            | 'ö'
-            | 'ù'
-            | 'û'
-            | 'ü'
-            | 'ÿ'
-            | 'œ'
-            | 'æ'
-            | 'À'
-            | 'Â'
-            | 'Ä'
-            | 'É'
-            | 'È'
-            | 'Ê'
-            | 'Ë'
-            | 'Î'
-            | 'Ï'
-            | 'Ô'
-            | 'Ö'
-            | 'Ù'
-            | 'Û'
-            | 'Ü'
-            | 'Ÿ'
-            | 'Œ'
-            | 'Æ'
-    )
-}
-
-/// True when `text[from..to]` is a French elision prefix (`l'`, `d'`, `c'`, `j'`, `m'`, `n'`, `s'`, `t'`, `qu'`,
-/// `jusqu'`, `lorsqu'`, `puisqu'`, `quoiqu'`) immediately before `'`/`’` followed by a French vowel or `h`, and not itself
-/// preceded by an apostrophe (#79 / ADR 0005). Leaves English contractions (`don't`, `user's`, `M's`, `I'm`), standalone
-/// letters (`Vitamin C`, `T cell`, `fn f(x)`), and code identifiers untouched.
-fn is_french_elision_prefix(text: &str, from: usize, to: usize) -> bool {
-    let mut after = text[to..].chars();
-    let Some(apos) = after.next() else {
-        return false;
-    };
-    if apos != '\'' && apos != '\u{2019}' {
-        return false;
-    }
-    if !after.next().is_some_and(is_french_vowel_or_h) {
-        return false;
-    }
-    if text[..from]
-        .chars()
-        .next_back()
-        .is_some_and(|c| c == '\'' || c == '\u{2019}')
-    {
-        return false;
-    }
-    let word = &text[from..to];
-    if word.len() > 6 || !word.is_ascii() {
-        return false;
-    }
-    word.eq_ignore_ascii_case("l")
-        || word.eq_ignore_ascii_case("d")
-        || word.eq_ignore_ascii_case("c")
-        || word.eq_ignore_ascii_case("j")
-        || word.eq_ignore_ascii_case("m")
-        || word.eq_ignore_ascii_case("n")
-        || word.eq_ignore_ascii_case("s")
-        || word.eq_ignore_ascii_case("t")
-        || word.eq_ignore_ascii_case("qu")
-        || word.eq_ignore_ascii_case("jusqu")
-        || word.eq_ignore_ascii_case("lorsqu")
-        || word.eq_ignore_ascii_case("puisqu")
-        || word.eq_ignore_ascii_case("quoiqu")
-}
-
-/// The next word of `text[at..]` (letters, digits and `_`) as a byte range.
-fn next_word(text: &str, at: usize) -> Option<(usize, usize)> {
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    let from = at + text[at..].find(is_word)?;
-    let to = text[from..]
-        .find(|c| !is_word(c))
-        .map_or(text.len(), |i| from + i);
-    Some((from, to))
-}
-/// The next part of the word ending at `to`, scanning from `*cur`. Cuts at `_`, where the case goes from lower to upper
-/// (`hashMap`) and where a run of capitals ends before a lower-case letter (`HTTPServer`); digits stay with their letters
-/// (`ed25519`).
-fn next_part(text: &str, to: usize, cur: &mut usize) -> Option<(usize, usize)> {
-    let word = &text[..to];
-    let from = *cur + word[*cur..].find(|c| c != '_')?;
-    let mut chars = word[from..].char_indices().peekable();
-    let mut prev = chars.next()?.1;
-    while let Some((i, c)) = chars.next() {
-        let at = from + i;
-        let next_lower = chars.peek().is_some_and(|&(_, n)| n.is_lowercase());
-        if c == '_'
-            || (c.is_uppercase() && (prev.is_lowercase() || (prev.is_uppercase() && next_lower)))
-        {
-            *cur = at;
-            return Some((from, at));
-        }
-        prev = c;
-    }
-    *cur = to;
-    Some((from, to))
-}
-impl Tokenizer for SubwordTokenizer {
-    type TokenStream<'a> = SubwordStream<'a>;
-    fn token_stream<'a>(&'a mut self, text: &'a str) -> SubwordStream<'a> {
-        self.token.reset();
-        SubwordStream {
-            text,
-            scan: 0,
-            word: None,
-            cur: 0,
-            parts: 0,
-            token: &mut self.token,
-        }
-    }
-}
-impl SubwordStream<'_> {
-    fn emit(&mut self, from: usize, to: usize) -> bool {
-        self.token.offset_from = from;
-        self.token.offset_to = to;
-        self.token.position = self.token.position.wrapping_add(1);
-        true
-    }
-}
-impl TokenStream for SubwordStream<'_> {
-    fn advance(&mut self) -> bool {
-        loop {
-            let Some((from, to)) = self.word else {
-                let Some((from, to)) = next_word(self.text, self.scan) else {
-                    return false;
-                };
-                self.scan = to;
-                if !is_french_elision_prefix(self.text, from, to) {
-                    self.word = Some((from, to));
-                    self.cur = from;
-                    self.parts = 0;
-                }
-                continue;
-            };
-            if let Some((a, b)) = next_part(self.text, to, &mut self.cur) {
-                self.parts += 1;
-                self.token.text.clear();
-                self.token.text.push_str(&self.text[a..b]);
-                return self.emit(a, b);
-            }
-            self.word = None;
-            if self.parts > 1 {
-                // The parts joined, from the same word, for every spelling of an identifier.
-                let mut cur = from;
-                self.token.text.clear();
-                while let Some((a, b)) = next_part(self.text, to, &mut cur) {
-                    self.token.text.push_str(&self.text[a..b]);
-                }
-                return self.emit(from, to);
-            }
-        }
-    }
-    fn token(&self) -> &Token {
-        self.token
-    }
-    fn token_mut(&mut self) -> &mut Token {
-        self.token
-    }
-}
-fn analyzer() -> TextAnalyzer {
-    static ANALYZER_CACHE: OnceLock<TextAnalyzer> = OnceLock::new();
-    ANALYZER_CACHE
-        .get_or_init(|| {
-            TextAnalyzer::builder(SubwordTokenizer::default())
-                .filter(RemoveLongFilter::limit(40))
-                .filter(LowerCaser)
-                .filter(AsciiFoldingFilter)
-                .filter(Stemmer::new(Language::English))
-                .build()
-        })
-        .clone()
-}
-fn schema() -> (Schema, Field, Field, Field) {
-    static SCHEMA_CACHE: OnceLock<(Schema, Field, Field, Field)> = OnceLock::new();
-    SCHEMA_CACHE
-        .get_or_init(|| {
-            let mut b = Schema::builder();
-            let id = b.add_u64_field("id", FAST);
-            let body = b.add_text_field(
-                "body",
-                TextOptions::default().set_indexing_options(
-                    TextFieldIndexing::default()
-                        .set_tokenizer(ANALYZER)
-                        .set_index_option(IndexRecordOption::WithFreqs),
-                ),
-            );
-            let url = b.add_text_field(
-                "url",
-                TextOptions::default().set_indexing_options(
-                    TextFieldIndexing::default()
-                        .set_tokenizer(ANALYZER)
-                        .set_index_option(IndexRecordOption::Basic),
-                ),
-            );
-            (b.build(), id, body, url)
-        })
-        .clone()
-}
 /// Folder of the derived index: `<database file>.tantivy`. None for in-memory databases.
 fn dir_of(c: &Connection) -> Option<PathBuf> {
     let p = c.path().filter(|p| !p.is_empty())?;
@@ -464,125 +209,12 @@ pub fn assign_identity(c: &Connection) -> Result<()> {
     }
     Ok(())
 }
-type DirGate = (Mutex<bool>, std::sync::Condvar);
-type DirLockMap = Mutex<std::collections::HashMap<PathBuf, std::sync::Weak<DirGate>>>;
-
-/// Per-directory in-process gates so threads synchronize before taking the OS `.tantivy.lock`.
-static DIR_LOCKS: OnceLock<DirLockMap> = OnceLock::new();
 static STAGING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-struct InProcDirLock {
-    gate: std::sync::Arc<DirGate>,
-}
-
-impl Drop for InProcDirLock {
-    fn drop(&mut self) {
-        let (lock, cv) = &*self.gate;
-        let mut busy = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *busy = false;
-        cv.notify_one();
-    }
-}
-
-struct DirLock {
-    _in_proc: InProcDirLock,
-    // OS lock sits beside `dir` (`<db>.tantivy.lock`) rather than inside it so Windows can remove/rename `dir` while locked.
-    _file: Option<fs::File>,
-}
-
-fn lock_path_of(dir: &Path) -> PathBuf {
-    let mut os = dir.as_os_str().to_os_string();
-    os.push(".lock");
-    PathBuf::from(os)
-}
 
 fn parent_dir(path: &Path) -> &Path {
     path.parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
-}
-
-fn acquire_in_proc_lock(dir: &Path) -> Result<InProcDirLock> {
-    let key = std::path::absolute(dir)?;
-    let map = DIR_LOCKS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
-    let gate = {
-        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, w| w.strong_count() > 0);
-        if let Some(existing) = guard.get(&key).and_then(std::sync::Weak::upgrade) {
-            existing
-        } else {
-            let created = std::sync::Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-            guard.insert(key, std::sync::Arc::downgrade(&created));
-            created
-        }
-    };
-    let (lock, cv) = &*gate;
-    let mut busy = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while *busy {
-        busy = cv.wait(busy).unwrap_or_else(|e| e.into_inner());
-    }
-    *busy = true;
-    drop(busy);
-    Ok(InProcDirLock { gate })
-}
-
-/// `acquire_dir_lock` without waiting: `None` while another thread or process holds the directory (a build or extension).
-fn try_acquire_dir_lock(dir: &Path) -> Result<Option<DirLock>> {
-    let key = std::path::absolute(dir)?;
-    let map = DIR_LOCKS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
-    let gate = {
-        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, w| w.strong_count() > 0);
-        if let Some(existing) = guard.get(&key).and_then(std::sync::Weak::upgrade) {
-            existing
-        } else {
-            let created = std::sync::Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-            guard.insert(key, std::sync::Arc::downgrade(&created));
-            created
-        }
-    };
-    {
-        let mut busy = gate.0.lock().unwrap_or_else(|e| e.into_inner());
-        if *busy {
-            return Ok(None);
-        }
-        *busy = true;
-    }
-    let in_proc = InProcDirLock { gate };
-    let lock_path = lock_path_of(dir);
-    footnote_core::no_links(&lock_path)?;
-    let file = match fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
-    {
-        Ok(f) => f,
-        // A read-only state folder: nobody can be building here either.
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
-            ) =>
-        {
-            return Ok(Some(DirLock {
-                _in_proc: in_proc,
-                _file: None,
-            }));
-        }
-        Err(e) => return Err(e).with_context(|| format!("open lock {}", lock_path.display())),
-    };
-    match file.try_lock() {
-        Ok(()) => Ok(Some(DirLock {
-            _in_proc: in_proc,
-            _file: Some(file),
-        })),
-        Err(fs::TryLockError::WouldBlock) => Ok(None),
-        Err(fs::TryLockError::Error(e)) => {
-            Err(e).with_context(|| format!("lock {}", lock_path.display()))
-        }
-    }
 }
 
 /// Remove the index an interrupted build left beside `part_db` (a `<db>.part` that no longer exists, #421, #425), under
@@ -712,220 +344,6 @@ pub fn sweep_orphans(dir: &Path, min_age: std::time::Duration, dry_run: bool) ->
     (count, bytes)
 }
 
-fn leaf_no_link(p: &Path) -> Result<()> {
-    anyhow::ensure!(
-        !footnote_core::is_link(p),
-        "symlinks/reparse points are not allowed"
-    );
-    Ok(())
-}
-
-fn acquire_dir_lock(dir: &Path, seq: i64, id: Option<i64>) -> Result<DirLock> {
-    let in_proc = acquire_in_proc_lock(dir)?;
-    let lock_path = lock_path_of(dir);
-    leaf_no_link(&lock_path)?;
-    let file = match fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
-    {
-        Ok(f) => {
-            f.lock()
-                .with_context(|| format!("lock {}", lock_path.display()))?;
-            Some(f)
-        }
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
-            ) && matches!(read_built(dir, id), Ok(MetaState::Ready(b)) if seq <= b) =>
-        {
-            None
-        }
-        Err(e) => {
-            return Err(e).with_context(|| format!("open lock {}", lock_path.display()));
-        }
-    };
-    Ok(DirLock {
-        _in_proc: in_proc,
-        _file: file,
-    })
-}
-
-/// State of the derived Tantivy directory on disk.
-enum MetaState {
-    /// Derived directory does not exist yet (first run): safe to build from SQLite.
-    Absent,
-    /// Derived directory exists without `footnote.json` (interrupted initial build).
-    Incomplete,
-    /// Derived directory and `footnote.json` are present and valid up to `built_seq`.
-    Ready(i64),
-    /// Built by another analyzer (before sub-word tokens, #678) or from another database (#286): its terms or chunk ids no
-    /// longer match, so it is rebuilt.
-    Stale,
-}
-
-fn read_meta_bytes(meta: &Path) -> std::io::Result<Vec<u8>> {
-    // On Windows, `MoveFileExW` replacing an existing file can briefly yield `NotFound` or `PermissionDenied`
-    // (`STATUS_DELETE_PENDING`) to a concurrent lockless reader before the replacement entry becomes visible.
-    #[cfg(windows)]
-    for attempt in 0..15 {
-        match fs::read(meta) {
-            Ok(bytes) => return Ok(bytes),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-                ) && attempt < 14 =>
-            {
-                if attempt < 5 {
-                    std::thread::yield_now();
-                } else {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    fs::read(meta)
-}
-
-fn read_built(dir: &Path, id: Option<i64>) -> Result<MetaState> {
-    read_built_with(dir, footnote_core::no_links, id)
-}
-
-/// `read_built` with the caller's check that `footnote.json` is no link. An index built from another database than the one
-/// with identity `id` is `Stale` (#286).
-fn read_built_with(
-    dir: &Path,
-    no_link: impl Fn(&Path) -> Result<()>,
-    id: Option<i64>,
-) -> Result<MetaState> {
-    match fs::symlink_metadata(dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(MetaState::Absent),
-        Err(e) => {
-            return Err(e)
-                .with_context(|| format!("inspect derived lexical index {}", dir.display()));
-        }
-        Ok(m) if !m.is_dir() => {
-            anyhow::bail!(
-                "corrupt derived lexical index at {}: expected directory (remove {} and re-index)",
-                dir.display(),
-                dir.display()
-            );
-        }
-        Ok(_) => {}
-    }
-    let meta = dir.join(META);
-    no_link(&meta)?;
-    let bytes = match read_meta_bytes(&meta) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(MetaState::Incomplete),
-        Err(e) => {
-            return Err(e).with_context(|| {
-                format!(
-                    "corrupt derived lexical index metadata at {} (remove {} and re-index)",
-                    meta.display(),
-                    dir.display()
-                )
-            });
-        }
-    };
-    let v: serde_json::Value = serde_json::from_slice(&bytes).with_context(|| {
-        format!(
-            "corrupt derived lexical index metadata JSON at {} (remove {} and re-index)",
-            meta.display(),
-            dir.display()
-        )
-    })?;
-    let seq = v["built_seq"].as_i64().with_context(|| {
-        format!(
-            "corrupt derived lexical index metadata at {}: missing integer built_seq (remove {} and re-index)",
-            meta.display(),
-            dir.display()
-        )
-    })?;
-    if v["analyzer"] != ANALYZER
-        || v["schema"].as_u64() != Some(SCHEMA_VERSION)
-        || v["db_id"].as_i64() != id
-    {
-        return Ok(MetaState::Stale);
-    }
-    Ok(MetaState::Ready(seq))
-}
-fn cleanup_stale_meta_temps(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let bytes = name.as_encoded_bytes();
-        if bytes.starts_with(b".footnote.json.")
-            && bytes.ends_with(b".tmp")
-            && entry.file_type().is_ok_and(|t| t.is_file())
-        {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
-}
-fn write_built(dir: &Path, seq: i64, id: Option<i64>) -> Result<()> {
-    let payload = serde_json::json!({
-        "built_seq": seq,
-        "db_id": id,
-        "analyzer": ANALYZER,
-        "schema": SCHEMA_VERSION,
-        "tantivy": "0.27"
-    })
-    .to_string();
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".footnote.json.")
-        .suffix(".tmp")
-        .tempfile_in(dir)
-        .with_context(|| format!("create temp metadata in {}", dir.display()))?;
-    use std::io::Write as _;
-    tmp.write_all(payload.as_bytes())?;
-    tmp.flush()?;
-    tmp.as_file().sync_all()?;
-    let target = dir.join(META);
-    #[cfg(windows)]
-    {
-        let mut temp_path = tmp.into_temp_path();
-        let mut attempt = 0_u8;
-        loop {
-            match temp_path.persist(&target) {
-                Ok(()) => break,
-                Err(e)
-                    if e.error.kind() == std::io::ErrorKind::PermissionDenied && attempt < 50 =>
-                {
-                    attempt += 1;
-                    temp_path = e.path;
-                    if attempt <= 5 {
-                        std::thread::yield_now();
-                    } else {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                    }
-                }
-                Err(e) => {
-                    return Err(e.error).with_context(|| format!("persist {}", target.display()));
-                }
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        tmp.into_temp_path()
-            .persist(&target)
-            .map_err(|e| e.error)
-            .with_context(|| format!("persist {}", target.display()))?;
-        if let Ok(d) = fs::File::open(dir) {
-            let _ = d.sync_all();
-        }
-    }
-    cleanup_stale_meta_temps(dir);
-    Ok(())
-}
 /// Path tokens of a crawled URL (`scheme://host/a/b-c/page.html?x#y` -> `"a b c page"`), empty when absent.
 fn url_slug(url: &str) -> String {
     let trimmed = url.trim();
@@ -1204,7 +622,7 @@ fn build_fresh_in_staging(
 /// Caller holds `DirLock` when `cipher_salt.is_none()`.
 fn open_locked(c: &Connection, dir: PathBuf, cipher_salt: Option<String>) -> Result<Option<Open>> {
     let seq = sequence(c)?;
-    open_with_state(c, dir, cipher_salt, seq, None)
+    open_with_state(c, dir, cipher_salt, seq, OpenMode::Locked)
 }
 
 fn open_with_state(
@@ -1212,7 +630,7 @@ fn open_with_state(
     dir: PathBuf,
     cipher_salt: Option<String>,
     seq: i64,
-    prechecked: Option<(Option<i64>, MetaState, bool)>,
+    mode: OpenMode,
 ) -> Result<Option<Open>> {
     OPENED.with(|n| n.set(n.get() + 1));
     let (schema, id, body, url) = schema();
@@ -1235,13 +653,14 @@ fn open_with_state(
         }));
     }
 
-    let (db_id, state, locked) = match prechecked {
-        Some(p) => p,
-        None => {
+    let (db_id, state, locked) = match mode {
+        OpenMode::Locked => {
             let db_id = db_identity(c)?;
             let state = read_built_with(&dir, leaf_no_link, db_id)?;
             (db_id, state, true)
         }
+        OpenMode::LockedWithState { db_id, state } => (db_id, state, true),
+        OpenMode::Unlocked { db_id, state } => (db_id, state, false),
     };
     let built = match state {
         MetaState::Absent => None,
@@ -1367,15 +786,7 @@ impl IndexState {
 
 /// Whether a build or an extension holds `dir`'s lock, in this process or another, read without taking or creating it.
 fn is_building(dir: &Path) -> bool {
-    let in_proc = DIR_LOCKS.get().is_some_and(|map| {
-        std::path::absolute(dir).ok().is_some_and(|key| {
-            map.lock()
-                .ok()
-                .and_then(|m| m.get(&key)?.upgrade())
-                .is_some_and(|gate| *gate.0.lock().unwrap_or_else(|e| e.into_inner()))
-        })
-    });
-    if in_proc {
+    if is_locked_in_process(dir) {
         return true;
     }
     // A shared lock for an instant: it fails only while a holder has the exclusive one. A missing lock file: nobody built.
@@ -1506,7 +917,7 @@ pub(crate) fn filtered_hits(
     let o = match take_current_cached(cell, &dir, &cipher_salt, seq, db_id)? {
         Some(o) => o,
         None => {
-            let (_lock, seq, prechecked) = if is_ready_only() {
+            let (_lock, seq, mode) = if is_ready_only() {
                 // Never build, extend or wait (#421): only an index that is current and free is opened.
                 if cipher_salt.is_some() {
                     return Ok(None);
@@ -1519,52 +930,54 @@ pub(crate) fn filtered_hits(
                 if !matches!(state, MetaState::Ready(built) if built >= seq) {
                     return Ok(None);
                 }
-                (Some(lock), sequence(c)?, Some((db_id, state, true)))
+                (
+                    Some(lock),
+                    sequence(c)?,
+                    OpenMode::LockedWithState { db_id, state },
+                )
             } else if cipher_salt.is_none() {
                 let state = read_built_with(&dir, leaf_no_link, db_id)?;
                 if matches!(state, MetaState::Ready(built) if built >= seq) {
-                    (None, seq, Some((db_id, state, false)))
+                    (None, seq, OpenMode::Unlocked { db_id, state })
                 } else {
                     let lock = acquire_dir_lock(&dir, seq, db_id)?;
-                    (Some(lock), sequence(c)?, None)
+                    (Some(lock), sequence(c)?, OpenMode::Locked)
                 }
             } else {
-                (None, seq, None)
+                (None, seq, OpenMode::Locked)
             };
             match take_current_cached(cell, &dir, &cipher_salt, seq, db_id)? {
                 Some(o) => o,
                 None => {
                     let mut from_cache = false;
-                    let was_unlocked = matches!(prechecked, Some((_, _, false)));
-                    let o =
-                        match open_with_state(c, dir.clone(), cipher_salt.clone(), seq, prechecked)
-                        {
-                            Ok(Some(o)) => std::sync::Arc::new(o),
-                            Ok(None) => return Ok(None),
-                            Err(_) if was_unlocked => {
-                                let _lock = acquire_dir_lock(&dir, seq, db_id)?;
-                                let seq = sequence(c)?;
-                                if let Some(cached) =
-                                    take_current_cached(cell, &dir, &cipher_salt, seq, db_id)?
-                                {
-                                    from_cache = true;
-                                    cached
-                                } else {
-                                    let Some(o) = open_with_state(
-                                        c,
-                                        dir.clone(),
-                                        cipher_salt.clone(),
-                                        seq,
-                                        None,
-                                    )?
-                                    else {
-                                        return Ok(None);
-                                    };
-                                    std::sync::Arc::new(o)
-                                }
+                    let was_unlocked = matches!(mode, OpenMode::Unlocked { .. });
+                    let o = match open_with_state(c, dir.clone(), cipher_salt.clone(), seq, mode) {
+                        Ok(Some(o)) => std::sync::Arc::new(o),
+                        Ok(None) => return Ok(None),
+                        Err(_) if was_unlocked => {
+                            let _lock = acquire_dir_lock(&dir, seq, db_id)?;
+                            let seq = sequence(c)?;
+                            if let Some(cached) =
+                                take_current_cached(cell, &dir, &cipher_salt, seq, db_id)?
+                            {
+                                from_cache = true;
+                                cached
+                            } else {
+                                let Some(o) = open_with_state(
+                                    c,
+                                    dir.clone(),
+                                    cipher_salt.clone(),
+                                    seq,
+                                    OpenMode::Locked,
+                                )?
+                                else {
+                                    return Ok(None);
+                                };
+                                std::sync::Arc::new(o)
                             }
-                            Err(err) => return Err(err),
-                        };
+                        }
+                        Err(err) => return Err(err),
+                    };
                     if from_cache {
                         o
                     } else {
@@ -1591,76 +1004,7 @@ pub(crate) fn filtered_hits(
             }
         }
     };
-    let mut analyzer = analyzer();
-    let mut terms = BTreeSet::new();
-    let mut stream = analyzer.token_stream(query);
-    while stream.advance() {
-        terms.insert(stream.token().text.clone());
-    }
-    if terms.is_empty() {
-        return Ok(Some(vec![]));
-    }
-    let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(terms.len() * 2);
-    for t in &terms {
-        clauses.push((
-            Occur::Should,
-            Box::new(TermQuery::new(
-                Term::from_field_text(o.body, t),
-                IndexRecordOption::WithFreqs,
-            )) as Box<dyn Query>,
-        ));
-        // Unweighted URL-slug signal (#48): matches crawled documentation URL segments without affecting repos or memory.
-        clauses.push((
-            Occur::Should,
-            Box::new(TermQuery::new(
-                Term::from_field_text(o.url, t),
-                IndexRecordOption::Basic,
-            )) as Box<dyn Query>,
-        ));
-    }
-    let searcher = o.reader.searcher();
-    let query = BooleanQuery::new(clauses);
-    // A segment without the `id` column is an error, as it was before the tie-break below; it cannot fail inside the collector.
-    for segment in searcher.segment_readers() {
-        segment.fast_fields().u64("id")?;
-    }
-    // Equal scores order by chunk id, never by `DocAddress`: the writer's threads and merges give the same chunks different
-    // addresses in every build of the derived index, so ties came back in a different order in each process (#361).
-    let top = TopDocs::with_limit(n.max(1)).tweak_score(|segment: &tantivy::SegmentReader| {
-        let ids = segment
-            .fast_fields()
-            .u64("id")
-            .map(|col| col.first_or_default_col(u64::MAX));
-        move |doc: tantivy::DocId, score: tantivy::Score| {
-            let id = ids.as_ref().map_or(u64::MAX, |col| col.get_val(doc));
-            (score, std::cmp::Reverse(id))
-        }
-    });
-    let hits = if only.is_some() || except.is_some_and(|ids| !ids.is_empty()) {
-        // FilterCollector clones its predicate per segment, so the set is shared and answers with one load per document.
-        let only = only.map(|ids| std::sync::Arc::new(IdFilter::new(ids)));
-        let except = except.map(|ids| std::sync::Arc::new(IdFilter::new(ids)));
-        searcher.search(
-            &query,
-            &tantivy::collector::FilterCollector::new(
-                "id".to_owned(),
-                move |id: u64| {
-                    only.as_ref().is_none_or(|ids| ids.contains(id))
-                        && except.as_ref().is_none_or(|ids| !ids.contains(id))
-                },
-                top,
-            ),
-        )?
-    } else {
-        searcher.search(&query, &top)?
-    };
-    let ids: Vec<(i64, f32)> = hits
-        .into_iter()
-        // A chunk without an id gets `u64::MAX`; it is skipped, as before.
-        .filter(|((_, std::cmp::Reverse(id)), _)| *id != u64::MAX)
-        .map(|((score, std::cmp::Reverse(id)), _)| (id as i64, score))
-        .collect();
-    Ok(Some(ids))
+    search::query_hits(&o, query, n, only, except).map(Some)
 }
 
 /// Same as `top_hits`, ids only.
@@ -2964,7 +2308,10 @@ mod tests {
                 dir.clone(),
                 None,
                 seq,
-                Some((db_id, MetaState::Ready(seq), false)),
+                OpenMode::Unlocked {
+                    db_id,
+                    state: MetaState::Ready(seq),
+                },
             )
             .is_err(),
             "unlocked open with prechecked Ready state should fail when dir vanished"

@@ -710,11 +710,7 @@ pub fn search(
     // (bench v1: SciFact nDCG@10 0.017 with AND, 0.663 with OR).
     let expr = match_expr(q);
     let records = crate::records::search(c, &expr, limit, filters)?;
-    if filters.technology.is_some()
-        || filters.project.is_some()
-        || filters.tested_version.is_some()
-        || filters.status.is_some()
-    {
+    if filters.has_record_filters() {
         return Ok(json!({"mode":"lexical_fts5","results":[],"records":records}));
     }
     let text_limit = limit - records.len();

@@ -18,6 +18,7 @@ OCR_MIN_TEXT_CHARS = 80
 OCR_IMAGE_AREA_RATIO = 0.25
 MAX_FORM_DEPTH = 16
 SAFE_IMAGE_FORMATS = ('PNG', 'JPEG', 'WEBP', 'BMP', 'GIF', 'TIFF')
+_OCR_ENGINE = None
 
 
 def _inspect_page_objects(pdfium_c, page, page_area):
@@ -101,22 +102,23 @@ def page_needs_ocr(text, has_images, max_image_area_ratio, has_non_text_objects)
 
 
 def extract(path):
+    global _OCR_ENGINE
     import pypdfium2 as pdfium
     import pypdfium2.raw as pdfium_c
     from PIL import Image
     import numpy as np
     Image.MAX_IMAGE_PIXELS = MAX_PIXELS
-    engine = None
     ocr_used = False
     def ocr(image):
-        nonlocal engine, ocr_used
+        global _OCR_ENGINE
+        nonlocal ocr_used
         if image.width * image.height > MAX_PIXELS:
             raise ValueError('image pixel limit exceeded')
-        if engine is None:
+        if _OCR_ENGINE is None:
             from rapidocr_onnxruntime import RapidOCR
-            engine = RapidOCR(intra_op_num_threads=1, inter_op_num_threads=1)
+            _OCR_ENGINE = RapidOCR(intra_op_num_threads=1, inter_op_num_threads=1)
         ocr_used = True
-        result, _ = engine(np.asarray(image.convert('RGB')))
+        result, _ = _OCR_ENGINE(np.asarray(image.convert('RGB')))
         return '\n'.join(row[1] for row in result or [] if row[2] >= 0.5)
     pages = []
     total_chars = 0

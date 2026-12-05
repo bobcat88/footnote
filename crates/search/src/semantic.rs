@@ -4,6 +4,7 @@
 //! stored in SQLite, so a query never scans the corpus and memory does not grow with it. Two models are blended 50/50 (z-scores over the
 //! shortlist), then fused with the BM25 scores: `0.55 * dense + 0.45 * lexical`, each z-scored over its own top-100. Query encoding goes
 //! through a resident helper process (one per model), so the model is loaded once and a query costs milliseconds.
+use crate::manifest::ModelManifest;
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -15,6 +16,7 @@ use std::{
 };
 
 pub const MIGRATION: &str = "CREATE TABLE embedding_models(identity TEXT PRIMARY KEY,manifest TEXT NOT NULL,helper_sha256 TEXT NOT NULL,dimension INTEGER NOT NULL); CREATE TABLE embeddings(model TEXT NOT NULL REFERENCES embedding_models(identity),kind TEXT NOT NULL,id INTEGER NOT NULL,signature TEXT NOT NULL,vector TEXT NOT NULL,PRIMARY KEY(model,kind,id)); CREATE TABLE IF NOT EXISTS embedding_generation(model TEXT PRIMARY KEY,gen INTEGER NOT NULL DEFAULT 0); CREATE TRIGGER IF NOT EXISTS embedding_generation_i AFTER INSERT ON embeddings BEGIN INSERT INTO embedding_generation(model,gen) VALUES(NEW.model,1) ON CONFLICT(model) DO UPDATE SET gen=gen+1; END; CREATE TRIGGER IF NOT EXISTS embedding_generation_u AFTER UPDATE OF signature,vector ON embeddings BEGIN INSERT INTO embedding_generation(model,gen) VALUES(NEW.model,1) ON CONFLICT(model) DO UPDATE SET gen=gen+1; END; CREATE TRIGGER IF NOT EXISTS embedding_generation_d AFTER DELETE ON embeddings BEGIN INSERT INTO embedding_generation(model,gen) VALUES(OLD.model,1) ON CONFLICT(model) DO UPDATE SET gen=gen+1; END;";
+
 /// The shipped models' width; every model's own width comes from its manifest and is stored in `embedding_models.dimension`.
 #[cfg(test)]
 const DIM: usize = 384;
@@ -59,10 +61,7 @@ pub fn identity(model: &Path) -> Result<(String, String)> {
     IDENTITY_READS.with(|n| n.set(n.get() + 1));
     footnote_core::no_links(model)?;
     let manifest = String::from_utf8(footnote_core::bounded_read(&model.join("manifest.json"))?)?;
-    let runtime = serde_json::from_str::<Value>(&manifest)?["runtime"]
-        .as_str()
-        .unwrap_or("onnx")
-        .to_string();
+    let runtime = ModelManifest::parse(&manifest)?.runtime;
     for name in crate::encoder::files(&runtime) {
         footnote_core::no_links(&model.join(name))?;
     }
@@ -769,6 +768,10 @@ static MATRICES: OnceLock<Mutex<HashMap<MatrixKey, MatrixEntry>>> = OnceLock::ne
 /// The vectors of `identity`, from the cache when its connection state or embedding fingerprint still matches.
 /// Every rebuild that adds, replaces or removes a vector changes one of the two; damaged vectors are refused while loading, never ranked.
 fn matrix(c: &Connection, identity: &str) -> Result<Arc<Matrix>> {
+    Ok(matrix_with_fp(c, identity)?.0)
+}
+
+fn matrix_with_fp(c: &Connection, identity: &str) -> Result<(Arc<Matrix>, EmbeddingFingerprint)> {
     let key = matrix_key(c, identity)?;
     let cache = MATRICES.get_or_init(|| Mutex::new(HashMap::new()));
     let conn_check = if key.0.is_empty() {
@@ -782,7 +785,7 @@ fn matrix(c: &Connection, identity: &str) -> Result<Arc<Matrix>> {
             && entry.conn_checks.contains(&check)
         {
             entry.used = next_tick();
-            return Ok(entry.matrix.clone());
+            return Ok((entry.matrix.clone(), entry.fingerprint));
         }
         Some(check)
     };
@@ -796,7 +799,7 @@ fn matrix(c: &Connection, identity: &str) -> Result<Arc<Matrix>> {
     {
         record_conn_check(&mut entry.conn_checks, check);
         entry.used = next_tick();
-        return Ok(entry.matrix.clone());
+        return Ok((entry.matrix.clone(), entry.fingerprint));
     }
     let cap = usize::try_from(fingerprint.total).unwrap_or(0);
     let mut m = Matrix {
@@ -846,7 +849,7 @@ fn matrix(c: &Connection, identity: &str) -> Result<Arc<Matrix>> {
             },
         );
     }
-    Ok(m)
+    Ok((m, fingerprint))
 }
 
 /// What the database says about the entries of one matrix, checked once per state of the corpus instead of once per candidate of
@@ -920,10 +923,10 @@ fn verify(c: &Connection, m: &Matrix) -> Result<Verified> {
         let Ok(i) = m.keys.binary_search(&(0, id)) else {
             continue; // no vector yet: lexical only
         };
-        let text = chunk_text(&r.get::<_, String>(3)?, &r.get::<_, String>(4)?);
+        let text = chunk_text(r.get_ref(3)?.as_str()?, r.get_ref(4)?.as_str()?);
         // Both forms: a database not yet rebuilt since the signature change keeps its vectors in use.
         v.current[i] = m.sigs[i] == *chunk_signature(&text)
-            || m.sigs[i] == *old_chunk_signature(&r.get::<_, String>(1)?, r.get(2)?, &text);
+            || m.sigs[i] == *old_chunk_signature(r.get_ref(1)?.as_str()?, r.get(2)?, &text);
     }
     let mut s = c.prepare("SELECT id,payload_sha256,revision FROM records")?;
     let mut rows = s.query([])?;
@@ -932,7 +935,7 @@ fn verify(c: &Connection, m: &Matrix) -> Result<Verified> {
         v.records.insert(id);
         if let Ok(i) = m.keys.binary_search(&(1, id)) {
             v.current[i] =
-                m.sigs[i] == *format!("{}:{}", r.get::<_, String>(1)?, r.get::<_, i64>(2)?);
+                m.sigs[i] == *format!("{}:{}", r.get_ref(1)?.as_str()?, r.get::<_, i64>(2)?);
         }
     }
     Ok(v)
@@ -958,23 +961,33 @@ fn verified_from_clean_state(
     {
         return Ok(None);
     }
-    if !crate::store::personal_chunk_ids(c)?.is_empty() {
-        return Ok(None);
-    }
-    let mut chunks = HashSet::with_capacity(usize::try_from(fp.emb_chunks).unwrap_or(0));
+    let personal = crate::store::personal_chunk_ids(c)?;
+    let mut current = Vec::with_capacity(m.keys.len());
+    let mut chunks = HashSet::with_capacity(
+        usize::try_from(fp.emb_chunks)
+            .unwrap_or(0)
+            .saturating_sub(personal.len()),
+    );
     let mut records = HashSet::with_capacity(usize::try_from(fp.emb_records).unwrap_or(0));
+    let mut total_chunks = 0i64;
     let mut max_chunk_id = 0i64;
     let mut max_record_id = 0i64;
     for &(k, id) in &m.keys {
         if k == 0 {
-            chunks.insert(id);
+            total_chunks += 1;
             max_chunk_id = max_chunk_id.max(id);
+            let is_personal = personal.contains(&id);
+            if !is_personal {
+                chunks.insert(id);
+            }
+            current.push(!is_personal);
         } else {
             records.insert(id);
             max_record_id = max_record_id.max(id);
+            current.push(true);
         }
     }
-    if i64::try_from(chunks.len()).ok() != Some(fp.emb_chunks)
+    if total_chunks != fp.emb_chunks
         || i64::try_from(records.len()).ok() != Some(fp.emb_records)
         || max_chunk_id != fp.max_emb_chunk_id
         || max_record_id != fp.max_emb_record_id
@@ -982,7 +995,7 @@ fn verified_from_clean_state(
         return Ok(None);
     }
     Ok(Some(Verified {
-        current: vec![true; m.keys.len()],
+        current,
         chunks,
         records,
     }))
@@ -990,6 +1003,15 @@ fn verified_from_clean_state(
 
 /// The check of `m` for the current state of `c`: cached while the connection state or vectors/corpus are unchanged.
 fn verified(c: &Connection, identity: &str, m: &Matrix) -> Result<Arc<Verified>> {
+    verified_with_fp(c, identity, m, None)
+}
+
+fn verified_with_fp(
+    c: &Connection,
+    identity: &str,
+    m: &Matrix,
+    fp: Option<EmbeddingFingerprint>,
+) -> Result<Arc<Verified>> {
     let key = matrix_key(c, identity)?;
     let cache = VERIFIED.get_or_init(Default::default);
     let conn_check = if key.0.is_empty() {
@@ -1007,7 +1029,11 @@ fn verified(c: &Connection, identity: &str, m: &Matrix) -> Result<Arc<Verified>>
         }
         Some(check)
     };
-    let state = (embedding_fingerprint(c, identity)?, corpus_state(c)?);
+    let emb_fp = match fp {
+        Some(f) => f,
+        None => embedding_fingerprint(c, identity)?,
+    };
+    let state = (emb_fp, corpus_state(c)?);
     if let Some(check) = conn_check
         && let Some(entry) = cache
             .lock()
@@ -1341,39 +1367,85 @@ BEGIN
 END;
 ";
 
-fn rebuild_fingerprint(c: &Connection, identity: &str) -> Result<RebuildFingerprint> {
+#[derive(Clone, Copy)]
+struct CorpusRebuildFingerprint {
+    live_chunks: i64,
+    max_chunk_id: i64,
+    chunk_seq: i64,
+    source_count: i64,
+    source_rev: i64,
+    record_count: i64,
+    max_record_id: i64,
+    record_rev: i64,
+}
+
+// Reusing counts across statements is safe only while they see the same SQLite snapshot.
+fn read_snapshot(c: &Connection) -> Result<Option<rusqlite::Transaction<'_>>> {
+    Ok(c.is_autocommit()
+        .then(|| rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Deferred))
+        .transpose()?)
+}
+
+fn corpus_rebuild_fingerprint(c: &Connection) -> Result<CorpusRebuildFingerprint> {
     Ok(c.query_row(
-        "SELECT \
-            (SELECT count(*) FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed'), \
-            COALESCE((SELECT max(c.id) FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed'),0), \
-            COALESCE((SELECT seq FROM sqlite_sequence WHERE name='chunks'),0), \
-            (SELECT count(*) FROM sources), \
-            COALESCE((SELECT sum(revision) FROM sources),0), \
-            (SELECT count(*) FROM records), \
-            COALESCE((SELECT max(id) FROM records),0), \
-            COALESCE((SELECT sum(revision) FROM records),0), \
-            (SELECT count(*) FROM embeddings WHERE model=?1 AND kind='chunk'), \
-            COALESCE((SELECT max(id) FROM embeddings WHERE model=?1 AND kind='chunk'),0), \
-            (SELECT count(*) FROM embeddings WHERE model=?1 AND kind='record'), \
-            COALESCE((SELECT max(id) FROM embeddings WHERE model=?1 AND kind='record'),0)",
-        [identity],
-        |r| {
-            Ok(RebuildFingerprint {
-                live_chunks: r.get(0)?,
-                max_chunk_id: r.get(1)?,
-                chunk_seq: r.get(2)?,
-                source_count: r.get(3)?,
-                source_rev: r.get(4)?,
-                record_count: r.get(5)?,
-                max_record_id: r.get(6)?,
-                record_rev: r.get(7)?,
-                emb_chunks: r.get(8)?,
-                max_emb_chunk_id: r.get(9)?,
-                emb_records: r.get(10)?,
-                max_emb_record_id: r.get(11)?,
-            })
-        },
+        "SELECT corpus_chunks.n, corpus_chunks.max_id,
+                COALESCE((SELECT seq FROM sqlite_sequence WHERE name='chunks'),0),
+                corpus_sources.n, corpus_sources.revision,
+                corpus_records.n, corpus_records.max_id, corpus_records.revision
+         FROM (SELECT count(*) n, COALESCE(max(c.id),0) max_id
+               FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed') corpus_chunks,
+              (SELECT count(*) n, COALESCE(sum(revision),0) revision FROM sources) corpus_sources,
+              (SELECT count(*) n, COALESCE(max(id),0) max_id, COALESCE(sum(revision),0) revision FROM records) corpus_records",
+        [],
+        |r| Ok(CorpusRebuildFingerprint {
+            live_chunks: r.get(0)?,
+            max_chunk_id: r.get(1)?,
+            chunk_seq: r.get(2)?,
+            source_count: r.get(3)?,
+            source_rev: r.get(4)?,
+            record_count: r.get(5)?,
+            max_record_id: r.get(6)?,
+            record_rev: r.get(7)?,
+        }),
     )?)
+}
+
+fn rebuild_fingerprint_with_corpus(
+    c: &Connection,
+    identity: &str,
+    corpus: CorpusRebuildFingerprint,
+) -> Result<RebuildFingerprint> {
+    let (emb_chunks, max_emb_chunk_id, emb_records, max_emb_record_id): (i64, i64, i64, i64) = c
+        .query_row(
+            "SELECT \
+                count(CASE WHEN kind='chunk' THEN 1 END), \
+                COALESCE(max(CASE WHEN kind='chunk' THEN id END),0), \
+                count(CASE WHEN kind='record' THEN 1 END), \
+                COALESCE(max(CASE WHEN kind='record' THEN id END),0) \
+             FROM embeddings WHERE model=?1",
+            [identity],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+    Ok(RebuildFingerprint {
+        live_chunks: corpus.live_chunks,
+        max_chunk_id: corpus.max_chunk_id,
+        chunk_seq: corpus.chunk_seq,
+        source_count: corpus.source_count,
+        source_rev: corpus.source_rev,
+        record_count: corpus.record_count,
+        max_record_id: corpus.max_record_id,
+        record_rev: corpus.record_rev,
+        emb_chunks,
+        max_emb_chunk_id,
+        emb_records,
+        max_emb_record_id,
+    })
+}
+
+fn rebuild_fingerprint(c: &Connection, identity: &str) -> Result<RebuildFingerprint> {
+    let snapshot = read_snapshot(c)?;
+    let c = snapshot.as_deref().unwrap_or(c);
+    rebuild_fingerprint_with_corpus(c, identity, corpus_rebuild_fingerprint(c)?)
 }
 
 fn has_embedding_state_table(c: &Connection) -> bool {
@@ -1501,17 +1573,20 @@ pub fn needs_rebuild(c: &Connection, models: &[PathBuf]) -> Result<bool> {
         bail!("give 1 to {MAX_MODELS} --model directories");
     }
     let helper = helper_hash()?;
+    let snapshot = read_snapshot(c)?;
+    let c = snapshot.as_deref().unwrap_or(c);
     let db_path = c.path().unwrap_or("");
+    let mut corpus_fp: Option<CorpusRebuildFingerprint> = None;
     for model in models {
         let (identity, manifest) = match identity(model) {
             Ok(pair) => pair,
             Err(_) => return Ok(true),
         };
-        let parsed: Value = match serde_json::from_str(&manifest) {
+        let parsed = match ModelManifest::parse(&manifest) {
             Ok(v) => v,
             Err(_) => return Ok(true),
         };
-        let runtime = parsed["runtime"].as_str().unwrap_or("onnx");
+        let runtime = parsed.runtime.as_str();
         if runtime == "llama.cpp" {
             if cfg!(not(feature = "llama")) {
                 return Ok(true);
@@ -1519,12 +1594,11 @@ pub fn needs_rebuild(c: &Connection, models: &[PathBuf]) -> Result<bool> {
         } else if runtime != "onnx" {
             return Ok(true);
         }
-        let dim = parsed["dimension"].as_u64().unwrap_or(0);
-        if !(1..=4096).contains(&dim) {
+        if parsed.dimension_in_range().is_none() {
             return Ok(true);
         }
         for name in crate::encoder::files(runtime) {
-            let expected_hash = parsed["files"][name]["sha256"].as_str().unwrap_or("");
+            let expected_hash = parsed.file_hash(name).unwrap_or("");
             if expected_hash.is_empty() {
                 return Ok(true);
             }
@@ -1566,7 +1640,15 @@ pub fn needs_rebuild(c: &Connection, models: &[PathBuf]) -> Result<bool> {
 
         // O(1) SQLite pre-check for fresh/read-only connections: detects added/deleted chunks or records without reading chunk text,
         // and short-circuits when persistent `embedding_state` confirms zero un-rebuilt updates (#210).
-        let fp = rebuild_fingerprint(c, &identity)?;
+        let corpus = match corpus_fp {
+            Some(c_fp) => c_fp,
+            None => {
+                let c_fp = corpus_rebuild_fingerprint(c)?;
+                corpus_fp = Some(c_fp);
+                c_fp
+            }
+        };
+        let fp = rebuild_fingerprint_with_corpus(c, &identity, corpus)?;
         if fp.emb_chunks != fp.live_chunks
             || fp.max_emb_chunk_id != fp.max_chunk_id
             || fp.emb_records != fp.record_count
@@ -1784,8 +1866,8 @@ fn personal_chunk_set(c: &Connection) -> Result<HashSet<i64>> {
 
 /// Verify model artifact SHA-256 hashes against `manifest.json` without allocating an encoder session (#77).
 fn verify_model_files(model: &Path, manifest_json: &str) -> Result<()> {
-    let parsed: Value = serde_json::from_str(manifest_json)?;
-    let runtime = parsed["runtime"].as_str().unwrap_or("onnx");
+    let parsed = ModelManifest::parse(manifest_json)?;
+    let runtime = parsed.runtime.as_str();
     if runtime == "llama.cpp" {
         if cfg!(not(feature = "llama")) {
             bail!("this build has no llama.cpp support; rebuild with --features llama");
@@ -1795,9 +1877,8 @@ fn verify_model_files(model: &Path, manifest_json: &str) -> Result<()> {
     }
     for name in crate::encoder::files(runtime) {
         let path = model.join(name);
-        let expected = parsed["files"][name]["sha256"]
-            .as_str()
-            .filter(|s| !s.is_empty())
+        let expected = parsed
+            .file_hash(name)
             .context("manifest lists no hash for a model file")?;
         crate::encoder::verify_file_hash(&path, expected, name)?;
     }
@@ -1823,27 +1904,31 @@ fn apply_model_writes(
             params![identity, manifest, helper, dim as i64],
         )?;
     }
-    for (id, signature) in sig_updates {
-        tx.execute(
+    if !sig_updates.is_empty() {
+        let mut stmt = tx.prepare_cached(
             "UPDATE embeddings SET signature=?1 WHERE model=?2 AND kind='chunk' AND id=?3",
-            params![signature, identity, id],
         )?;
+        for (id, signature) in sig_updates {
+            stmt.execute(params![signature, identity, id])?;
+        }
     }
-    for (id, signature, vector) in reused_copies {
-        tx.execute(
-            "INSERT OR REPLACE INTO embeddings VALUES(?1,'chunk',?2,?3,?4)",
-            params![identity, id, signature, vector],
-        )?;
+    if !reused_copies.is_empty() {
+        let mut stmt =
+            tx.prepare_cached("INSERT OR REPLACE INTO embeddings VALUES(?1,'chunk',?2,?3,?4)")?;
+        for (id, signature, vector) in reused_copies {
+            stmt.execute(params![identity, id, signature, vector])?;
+        }
     }
     Ok(())
 }
 
 fn apply_removals(tx: &Connection, identity: &str, removals: &[(String, i64)]) -> Result<()> {
-    for (kind, id) in removals {
-        tx.execute(
-            "DELETE FROM embeddings WHERE model=?1 AND kind=?2 AND id=?3",
-            params![identity, kind, id],
-        )?;
+    if !removals.is_empty() {
+        let mut stmt =
+            tx.prepare_cached("DELETE FROM embeddings WHERE model=?1 AND kind=?2 AND id=?3")?;
+        for (kind, id) in removals {
+            stmt.execute(params![identity, kind, id])?;
+        }
     }
     Ok(())
 }
@@ -1937,10 +2022,9 @@ fn rebuild_batches_with_encoder(
     };
     for model in models {
         let (identity, manifest) = identity(model)?;
-        let dim = serde_json::from_str::<Value>(&manifest)?["dimension"]
-            .as_u64()
-            .filter(|&d| (1..=4096).contains(&d))
-            .context("manifest lists no valid dimension")? as usize;
+        let dim = ModelManifest::parse(&manifest)?
+            .dimension_in_range()
+            .context("manifest lists no valid dimension")?;
         dimensions.push(dim);
         let stored: Option<String> = c
             .query_row(
@@ -2222,11 +2306,16 @@ fn rebuild_batches_with_encoder(
                         &reused_copies,
                     )?;
                 }
+                let mut stmt =
+                    tx.prepare_cached("INSERT OR REPLACE INTO embeddings VALUES(?1,?2,?3,?4,?5)")?;
                 for (entry, blob) in batch.iter().zip(&blobs) {
-                    tx.execute(
-                        "INSERT OR REPLACE INTO embeddings VALUES(?1,?2,?3,?4,?5)",
-                        params![identity, entry.kind, entry.id, entry.signature, blob],
-                    )?;
+                    stmt.execute(params![
+                        identity,
+                        entry.kind,
+                        entry.id,
+                        entry.signature,
+                        blob
+                    ])?;
                 }
                 Ok(())
             })?;
@@ -2973,31 +3062,10 @@ fn is_non_english_query(query: &str) -> bool {
 /// Return `true` when `manifest.json` identifies an English-only encoder (such as `Xenova/gte-small`).
 #[must_use]
 fn is_english_only_model(manifest_json: &str) -> bool {
-    let Some(v) = serde_json::from_str::<Value>(manifest_json).ok() else {
+    let Ok(manifest) = ModelManifest::parse(manifest_json) else {
         return false;
     };
-    if let Some(langs) = v.get("languages").and_then(Value::as_array)
-        && !langs.is_empty()
-        && langs
-            .iter()
-            .all(|x| x.as_str().is_some_and(|s| s.eq_ignore_ascii_case("en")))
-    {
-        return true;
-    }
-    if v.get("language")
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.eq_ignore_ascii_case("en"))
-    {
-        return true;
-    }
-    v.get("repository")
-        .and_then(Value::as_str)
-        .is_some_and(|repo| {
-            repo.eq_ignore_ascii_case("Xenova/gte-small")
-                || repo
-                    .rsplit_once('/')
-                    .is_some_and(|(_, name)| name.eq_ignore_ascii_case("gte-small"))
-        })
+    manifest.hints.is_english_only()
 }
 
 /// Compute per-model z-score blend weights (#398): non-English queries gate out English-only
@@ -3075,10 +3143,7 @@ pub fn search_resolved(
             bail!("embedding recipe changed; run rebuild-embeddings");
         }
     }
-    let structured = f.technology.is_some()
-        || f.project.is_some()
-        || f.tested_version.is_some()
-        || f.status.is_some();
+    let structured = f.has_record_filters();
     let eligible = crate::records::eligible(c, f)?;
     // 1. lexical shortlist: chunks (Tantivy, FTS5 fallback) and structured records
     let expr = crate::store::match_expr(q);
@@ -3106,12 +3171,12 @@ pub fn search_resolved(
     let qvecs = query_vectors(recipes, q)?;
     // 3. dense scores from the stored int8 vectors. Up to SCAN_LIMIT entries every vector is scored (exact, finds paraphrases and
     //    other-language matches that share no word with the query); beyond that only the lexical shortlist is re-scored.
-    let stored: i64 = c.query_row(
-        "SELECT count(*) FROM embeddings WHERE model=?1",
-        [&recipes[0].1],
+    let exceeds_limit: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM embeddings WHERE model=?1 LIMIT 1 OFFSET ?2)",
+        params![&recipes[0].1, scan_limit() as i64],
         |r| r.get(0),
     )?;
-    let scan = stored as usize <= scan_limit();
+    let scan = !exceeds_limit;
     let keep = |kind: &str, id: i64| match kind {
         "record" => eligible.as_ref().is_none_or(|ids| ids.contains(&id)),
         _ => !structured && allowed(&id),
@@ -3121,10 +3186,17 @@ pub fn search_resolved(
         "search.vectors",
         (|| -> Result<_> {
             Ok(if scan {
-                let mats = recipes
-                    .iter()
-                    .map(|(_, identity, _)| matrix(c, identity))
-                    .collect::<Result<Vec<_>>>()?;
+                let snapshot = read_snapshot(c)?;
+                let c = snapshot.as_deref().unwrap_or(c);
+                let mut mats = Vec::with_capacity(recipes.len());
+                let mut fp0 = None;
+                for (idx, (_, identity, _)) in recipes.iter().enumerate() {
+                    let (m, fp) = matrix_with_fp(c, identity)?;
+                    if idx == 0 {
+                        fp0 = Some(fp);
+                    }
+                    mats.push(m);
+                }
                 if mats
                     .iter()
                     .zip(&qvecs)
@@ -3133,7 +3205,7 @@ pub fn search_resolved(
                     bail!("stored vectors do not match the model's width; rebuild embeddings");
                 }
                 // Liveness and signatures are checked once per corpus state, not per candidate per search (#670).
-                let v = verified(c, &recipes[0].1, &mats[0])?;
+                let v = verified_with_fp(c, &recipes[0].1, &mats[0], fp0)?;
                 let dense = Dense::scan_weighted(
                     &mats,
                     &qvecs,
@@ -5416,7 +5488,7 @@ mod embed_cache_tests {
     use crate::embed_cache::{CACHE_FILENAME, CacheConfig, EmbedCache};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn make_synthetic_model(dir: &Path, name: &str, dim: usize) -> PathBuf {
+    pub(super) fn make_synthetic_model(dir: &Path, name: &str, dim: usize) -> PathBuf {
         let m = dir.join(name);
         std::fs::create_dir_all(&m).unwrap();
         let onnx_bytes = format!("synthetic-onnx-{name}-{dim}");
@@ -5462,15 +5534,15 @@ mod embed_cache_tests {
         v
     }
 
-    fn make_fake_encoder(
+    pub(super) fn make_fake_encoder(
         calls: Arc<AtomicUsize>,
     ) -> impl FnMut(&Path, &[String], &str) -> Result<Encoded> {
         move |model: &Path, texts: &[String], _kind: &str| {
             calls.fetch_add(texts.len(), Ordering::SeqCst);
             let (model_sha256, manifest) = identity(model)?;
-            let dim = serde_json::from_str::<Value>(&manifest)?["dimension"]
-                .as_u64()
-                .unwrap() as usize;
+            let dim = ModelManifest::parse(&manifest)?
+                .dimension_in_range()
+                .unwrap();
             let mut vectors = crate::encoder::Vectors::with_capacity(dim, texts.len());
             for t in texts {
                 vectors.push(&deterministic_vec(&model_sha256, t, dim))?;
@@ -5484,7 +5556,7 @@ mod embed_cache_tests {
         }
     }
 
-    fn seed_doc_chunks(db: &Path, chunks: &[(&str, &str)]) -> Connection {
+    pub(super) fn seed_doc_chunks(db: &Path, chunks: &[(&str, &str)]) -> Connection {
         let mut c = crate::store::open(db, true).unwrap();
         let tx = c.transaction().unwrap();
         for (i, (heading, text)) in chunks.iter().enumerate() {
@@ -7517,6 +7589,36 @@ mod encoder_pool_tests {
     }
 
     #[test]
+    fn rebuild_fingerprint_keeps_the_corpus_snapshot_during_a_concurrent_write() {
+        let t = tempfile::tempdir().unwrap();
+        let db_path = t.path().join("snapshot.sqlite");
+        let reader = crate::store::open(&db_path, true).unwrap();
+        let writer = crate::store::open(&db_path, true).unwrap();
+        let snapshot = read_snapshot(&reader).unwrap().unwrap();
+        assert_eq!(
+            corpus_rebuild_fingerprint(&snapshot).unwrap().source_count,
+            0
+        );
+
+        writer.execute(
+            "INSERT INTO sources(root,path,extractor,sha256,revision,status) VALUES ('r','a.md','md','s',1,'indexed')",
+            [],
+        ).unwrap();
+
+        assert_eq!(
+            rebuild_fingerprint(&snapshot, "model")
+                .unwrap()
+                .source_count,
+            0
+        );
+        drop(snapshot);
+        assert_eq!(
+            rebuild_fingerprint(&reader, "model").unwrap().source_count,
+            1
+        );
+    }
+
+    #[test]
     fn verified_from_clean_state_rejects_stale_matrix_with_mismatched_max_chunk_id() {
         let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
         unload();
@@ -7583,5 +7685,87 @@ mod encoder_pool_tests {
             res.is_none(),
             "verified_from_clean_state must return Ok(None) when matrix max_chunk_id mismatches"
         );
+    }
+
+    #[test]
+    fn verified_from_clean_state_supports_personal_memories_matching_verify() {
+        use crate::embed_cache::{CACHE_FILENAME, CacheConfig, EmbedCache};
+        use std::sync::atomic::AtomicUsize;
+
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        unload();
+        let t = tempfile::tempdir().unwrap();
+        let model = embed_cache_tests::make_synthetic_model(t.path(), "personal-fast-verify", 4);
+        let (identity, _) = identity(&model).unwrap();
+        let cache =
+            EmbedCache::open(&t.path().join(CACHE_FILENAME), CacheConfig::default()).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut fake = embed_cache_tests::make_fake_encoder(Arc::clone(&calls));
+
+        let mut c = embed_cache_tests::seed_doc_chunks(
+            &t.path().join("personal_verify.db"),
+            &[
+                ("Public", "public body text"),
+                ("Personal", "personal body text"),
+            ],
+        );
+        // Mark the second source/chunk as a personal memory.
+        c.execute(
+            "INSERT INTO memories(source_id,kind,scope,observed_at) VALUES(2,'fact','personal','2026-01-01')",
+            [],
+        )
+        .unwrap();
+
+        rebuild_batches_with_encoder(
+            &mut c,
+            std::slice::from_ref(&model),
+            CacheTarget::Explicit(&cache),
+            &mut |_, _| true,
+            usize::MAX,
+            &mut fake,
+        )
+        .unwrap();
+
+        let m = matrix(&c, &identity).unwrap();
+        let fast = verified_from_clean_state(&c, &identity, &m)
+            .unwrap()
+            .expect("verified_from_clean_state must return Some when personal memories exist");
+        let full = verify(&c, &m).unwrap();
+        assert_eq!(fast.current, full.current);
+        assert_eq!(fast.chunks, full.chunks);
+        assert_eq!(fast.records, full.records);
+    }
+
+    #[test]
+    fn scan_limit_offset_query_matches_count_boundary() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE embeddings (model TEXT NOT NULL, kind TEXT NOT NULL, id INTEGER NOT NULL, signature TEXT NOT NULL, vector BLOB NOT NULL, PRIMARY KEY (model, kind, id))",
+        )
+        .unwrap();
+        let limit = 3i64;
+        for id in 1..=limit {
+            c.execute(
+                "INSERT INTO embeddings VALUES('m','chunk',?1,'sig',X'0000803f01')",
+                [id],
+            )
+            .unwrap();
+        }
+        let exceeds = |lim: i64| -> bool {
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM embeddings WHERE model='m' LIMIT 1 OFFSET ?1)",
+                [lim],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert!(!exceeds(limit), "exactly limit rows must not exceed");
+        assert!(exceeds(limit - 1), "limit rows must exceed limit - 1");
+        c.execute(
+            "INSERT INTO embeddings VALUES('m','chunk',?1,'sig',X'0000803f01')",
+            [limit + 1],
+        )
+        .unwrap();
+        assert!(exceeds(limit), "limit + 1 rows must exceed limit");
     }
 }
