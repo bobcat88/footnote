@@ -32,7 +32,8 @@ fn hook_lean_rewrites_supported_bash_and_passes_through_pipes() {
         "expected absolute-path fallback rewrite when PATH is empty, got {rewritten:?}"
     );
     assert_eq!(v["hookSpecificOutput"]["updatedInput"]["timeout"], 120000);
-    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "allow");
+    // #546: no decision, so the host's own permission flow still applies to the rewritten command.
+    assert!(v["hookSpecificOutput"].get("permissionDecision").is_none());
 
     // When `footnote` IS on PATH, the hook emits the compact `footnote run -- ...` form.
     let bin_dir = assert_cmd::cargo::cargo_bin!("footnote")

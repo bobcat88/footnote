@@ -5277,6 +5277,14 @@ fn hook_decision(event: &Value, agent: &str, tool: &str) -> (HookDecision, Optio
         Ok(points) => points,
         Err(reason) => return (Pass(reason), logged_program(cmd_str)),
     };
+    // #546: Codex accepts `updatedInput` only together with `permissionDecision: "allow"`, and it cannot say "rewrite but
+    // keep asking". An allow would grant `git push --force` and the like without the user's prompt, so Codex gets no rewrite.
+    if agent == "codex" {
+        return (
+            Pass("codex-needs-allow"),
+            logged_program(&cmd_str[points[0].0..]),
+        );
+    }
     let bin_cmd = match std::env::current_exe() {
         Ok(exe) if agent == "codex" || !footnote_on_path() => format_exe_for_shell(&exe, shell),
         _ => "footnote".to_string(),
@@ -5287,7 +5295,8 @@ fn hook_decision(event: &Value, agent: &str, tool: &str) -> (HookDecision, Optio
         return (Pass("too-long"), logged_program(cmd_str));
     }
     if agent == "antigravity" {
-        // Antigravity PreToolUse contract: shallow merge into `toolCall.args` via `overwrite`.
+        // Antigravity PreToolUse contract: shallow merge into `toolCall.args` via `overwrite`. It treats a missing
+        // `decision` as a deny, so every passthrough already answers `allow` (#546): the rewrite grants nothing extra.
         let mut overwrite = serde_json::Map::new();
         overwrite.insert(cmd_key.to_string(), json!(rewritten));
         return (
@@ -5298,13 +5307,14 @@ fn hook_decision(event: &Value, agent: &str, tool: &str) -> (HookDecision, Optio
             program,
         );
     }
+    // Claude Code (#546): `updatedInput` with no `permissionDecision`, so the user's allow/ask/deny rules and prompts
+    // still decide on the rewritten command. An `allow` here would skip the prompt for `git push --force`, `gh pr merge`.
     let mut updated = input.clone();
     updated.insert(cmd_key.to_string(), json!(rewritten));
     (
         Rewrite(json!({
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
-                "permissionDecision": "allow",
                 "updatedInput": updated,
             }
         })),
@@ -6275,9 +6285,44 @@ plain
         assert!(rewritten >= 12, "only {rewritten} cases were rewritten");
     }
 
-    /// #573: Codex's shell may not have `footnote` on PATH, so its rewrite calls this binary by its full path.
+    /// #546: a rewrite must not answer `allow`, or the host skips the prompt it would show for consequential commands.
+    /// Claude Code gets `updatedInput` with no decision; Codex takes `updatedInput` only with `allow`, so it is left alone.
     #[test]
-    fn codex_rewrites_call_the_binary_by_its_full_path() {
+    fn rewrite_never_grants_permission() {
+        for cmd in [
+            "git push --force origin main",
+            "gh pr merge 12 --squash",
+            "make deploy",
+        ] {
+            let event = |extra: Value| {
+                let mut e = json!({"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                    "tool_input": {"command": cmd}, "session_id": "s"});
+                e.as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                e
+            };
+            let claude = pre_tool_use_hook(&event(json!({})))
+                .unwrap_or_else(|| panic!("{cmd:?} should be rewritten for Claude Code"));
+            let out = &claude["hookSpecificOutput"];
+            assert!(
+                out["updatedInput"]["command"]
+                    .as_str()
+                    .unwrap()
+                    .contains("run -- "),
+                "{cmd:?}: {claude}"
+            );
+            assert!(out.get("permissionDecision").is_none(), "{cmd:?}: {claude}");
+            assert!(
+                pre_tool_use_hook(&event(json!({"turn_id": "t"}))).is_none(),
+                "{cmd:?}: Codex cannot rewrite without allow"
+            );
+        }
+    }
+
+    /// #573: Codex's shell may not have `footnote` on PATH. #546: Codex now gets no rewrite at all (it needs `allow`).
+    #[test]
+    fn codex_is_left_alone() {
         let event = |extra: Value| {
             let mut e = json!({"hook_event_name": "PreToolUse", "tool_name": "Bash",
                 "tool_input": {"command": "git log -3"}, "session_id": "s"});
@@ -6286,12 +6331,7 @@ plain
                 .extend(extra.as_object().unwrap().clone());
             e
         };
-        let codex = pre_tool_use_hook(&event(json!({"turn_id": "t"}))).unwrap();
-        let cmd = codex["hookSpecificOutput"]["updatedInput"]["command"]
-            .as_str()
-            .unwrap();
-        let exe = format_exe_for_shell(&std::env::current_exe().unwrap(), Shell::PowerShell);
-        assert_eq!(cmd, format!("{exe} run -- git log -3"));
+        assert!(pre_tool_use_hook(&event(json!({"turn_id": "t"}))).is_none());
         let claude = pre_tool_use_hook(&event(json!({}))).unwrap();
         assert!(
             claude["hookSpecificOutput"]["updatedInput"]["command"]
