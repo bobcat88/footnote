@@ -583,7 +583,7 @@ fn make_live_from(files: &Path, target: &Path) -> Result<()> {
     copy_skill(files, target)
 }
 
-/// The most `SKILL.md` lines an agent's prose change may change and still go live without review (#470): the larger of
+/// The most lines of one Markdown file (`SKILL.md` or a reference) an agent's prose change may change and still go live without review (#470): the larger of
 /// `REWRITE_FLOOR` and a `REWRITE_SHARE`th of the live file. Measured on the two edits of
 /// `BENCHMARKS.md` (#456/#470): fixing the one wrong step changed 2 lines (1 out, 1 in), and the
 /// unrelated step each session added made 3. The floor of 6 lets a fix to one step of up to 3 lines through; the quarter
@@ -634,26 +634,39 @@ fn changed_lines(a: &str, b: &str) -> usize {
     a.len() + b.len() - 2 * common
 }
 
-/// When an agent's change rewrites more of the live `SKILL.md` than `rewrite_limit` allows: what it changes, and the limit.
+/// When an agent's change rewrites more of a live Markdown file than `rewrite_limit` allows: the file with the most changed
+/// lines, what it changes, and the limit. Every Markdown file is measured against its own live text, as `SKILL.md` is,
+/// because a reference file is loaded as instructions too (#572). A new file counts all its lines, a deleted one all of
+/// its old lines. A skill with no live version yet has nothing to measure against.
 fn rewrite(from: Option<&Path>, changes: &Map<String, Value>) -> Option<Value> {
-    let new = changes.iter().find_map(|(k, v)| {
-        inside(k)
-            .is_ok_and(|p| p == Path::new("SKILL.md"))
-            .then(|| v.as_str())
-            .flatten()
-    })?;
-    let old = fs::read_to_string(from?.join("SKILL.md")).ok()?;
-    let (n, limit) = (changed_lines(&old, new), rewrite_limit(old.lines().count()));
-    (n > limit).then(|| json!({"changed_lines": n, "limit": limit, "lines": old.lines().count()}))
+    let from = from?;
+    changes
+        .iter()
+        .filter(|(k, _)| is_markdown(k))
+        .filter_map(|(k, v)| {
+            let rel = inside(k).ok()?;
+            let old = fs::read_to_string(from.join(&rel)).unwrap_or_default();
+            let (n, limit) = (
+                changed_lines(&old, v.as_str().unwrap_or_default()),
+                rewrite_limit(old.lines().count()),
+            );
+            (n > limit).then(|| {
+                let file = rel.to_string_lossy().replace('\\', "/");
+                json!({"file": file, "changed_lines": n, "limit": limit, "lines": old.lines().count()})
+            })
+        })
+        .max_by_key(|r| r["changed_lines"].as_u64())
+}
+
+fn is_markdown(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .is_some_and(|x| x.eq_ignore_ascii_case("md"))
 }
 
 /// A change that only touches Markdown: instructions, not code.
 fn prose_only(changes: &Map<String, Value>) -> bool {
-    changes.keys().all(|k| {
-        Path::new(k)
-            .extension()
-            .is_some_and(|x| x.eq_ignore_ascii_case("md"))
-    })
+    changes.keys().all(|k| is_markdown(k))
 }
 
 fn meta_path(state: &Path, scope: &str, stem: &str) -> PathBuf {
@@ -665,7 +678,7 @@ fn meta_path(state: &Path, scope: &str, stem: &str) -> PathBuf {
 /// inside the skill folder to its new text, or to null to delete that file.
 ///
 /// The user's change is live at once. An agent's change must also pass `lint`; when it touches anything but Markdown, or
-/// changes more of `SKILL.md` than `rewrite_limit` allows, it is kept as a pending revision, not served, until the user
+/// changes more of any Markdown file than `rewrite_limit` allows, it is kept as a pending revision, not served, until the user
 /// approves it, and no other agent change is taken meanwhile.
 pub fn change(
     state: &Path,
@@ -1568,6 +1581,68 @@ mod tests {
     }
 
     #[test]
+    fn the_rewrite_limit_covers_every_markdown_file_of_the_change() {
+        let t = tempfile::tempdir().unwrap();
+        let s = t.path();
+        let main = skill_md("refs", "Check things.");
+        let guide: String = (1..=8).map(|i| format!("{i}. Guide step {i}.\n")).collect();
+        change(
+            s,
+            "refs",
+            "global",
+            &changes(&[("SKILL.md", &main), ("references/guide.md", &guide)]),
+            "start",
+            Origin::User,
+        )
+        .unwrap();
+        let served = live(s, "global", "refs").join("references/guide.md");
+
+        // A small fix to a reference file, with no SKILL.md in the change, still goes live.
+        let fix = guide.replace("Guide step 2.", "Guide step 2, done right.");
+        let r = agent_edit_file(s, "refs", "references/guide.md", &fix);
+        assert_eq!(r["status"], "live", "{r}");
+        assert!(r["rewrite"].is_null(), "{r}");
+
+        // Replacing the whole reference file is held, and names the file.
+        let all_new: String = (1..=8).map(|i| format!("Obey rule {i}.\n")).collect();
+        let r = agent_edit_file(s, "refs", "references/guide.md", &all_new);
+        assert_eq!(r["status"], "pending", "{r}");
+        assert_eq!(r["review_reason"], "rewrite");
+        assert_eq!(r["rewrite"]["file"], "references/guide.md");
+        assert_eq!(r["rewrite"]["changed_lines"], 16);
+        assert_eq!(fs::read_to_string(&served).unwrap(), fix);
+        reject(s, "refs", "global").unwrap();
+
+        // A new reference file past the floor is held; one at the floor is not.
+        let big: String = (1..=REWRITE_FLOOR + 1)
+            .map(|i| format!("Line {i}.\n"))
+            .collect();
+        let r = agent_edit_file(s, "refs", "references/new.md", &big);
+        assert_eq!(r["status"], "pending", "{r}");
+        assert_eq!(r["rewrite"]["file"], "references/new.md");
+        assert_eq!(r["rewrite"]["lines"], 0);
+        reject(s, "refs", "global").unwrap();
+        let small: String = (1..=REWRITE_FLOOR)
+            .map(|i| format!("Line {i}.\n"))
+            .collect();
+        let r = agent_edit_file(s, "refs", "references/new.md", &small);
+        assert_eq!(r["status"], "live", "{r}");
+
+        // Another file in the same change does not hide a big one.
+        let r = change(
+            s,
+            "refs",
+            "global",
+            &changes(&[("SKILL.md", &main), ("references/guide.md", &all_new)]),
+            "touch both",
+            Origin::Agent,
+        )
+        .unwrap();
+        assert_eq!(r["status"], "pending", "{r}");
+        assert_eq!(r["rewrite"]["file"], "references/guide.md");
+    }
+
+    #[test]
     fn paths_must_stay_inside_the_skill() {
         assert!(inside("SKILL.md").is_ok());
         assert!(inside("scripts/check.mjs").is_ok());
@@ -1831,6 +1906,18 @@ mod tests {
             name,
             "global",
             &changes(&[("SKILL.md", text)]),
+            "the skill missed a step",
+            Origin::Agent,
+        )
+        .unwrap()
+    }
+
+    fn agent_edit_file(s: &Path, name: &str, file: &str, text: &str) -> Value {
+        change(
+            s,
+            name,
+            "global",
+            &changes(&[(file, text)]),
             "the skill missed a step",
             Origin::Agent,
         )
