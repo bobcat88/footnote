@@ -153,7 +153,15 @@ pub(crate) const KNOWN_ROOT_FILES: &[&str] = &[
     "Dockerfile",
 ];
 
+#[cfg(test)]
+thread_local! {
+    /// How many times `strip_urls` ran on this thread (tests count passes).
+    static STRIP_URL_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 fn strip_urls(text: &str) -> String {
+    #[cfg(test)]
+    STRIP_URL_CALLS.with(|c| c.set(c.get() + 1));
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(pos) = ["http://", "https://", "ftp://", "file://"]
@@ -382,7 +390,8 @@ pub fn extract_text_anchors(text: &str) -> Vec<String> {
     }
 
     // 4. Normalized failure / error signatures (#84)
-    for sig in extract_error_signatures(&cleaned) {
+    // `cleaned` is already URL-free, so skip the second `strip_urls` pass.
+    for sig in error_signatures_from_stripped(&bounded_error_slice(&cleaned)) {
         push(sig);
     }
 
@@ -718,6 +727,10 @@ fn extract_exceptions_and_frames(
 
     // 3. Scan line-by-line for exception classes + local/traceback details.
     for line in text.lines() {
+        // `is_exception_class` needs a token ending in `Error` or `Exception`.
+        if !(line.contains("Error") || line.contains("Exception")) {
+            continue;
+        }
         let tokens: Vec<&str> = line.split_whitespace().collect();
         for (idx, &raw) in tokens.iter().enumerate() {
             let trimmed = raw.trim_matches(|c: char| {
@@ -947,26 +960,34 @@ fn tokenize_shell(seg: &str) -> Vec<String> {
 }
 
 fn normalize_bin_name(raw: &str) -> String {
-    let base = raw
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(raw)
-        .to_ascii_lowercase();
-    let stripped = base
-        .strip_suffix(".exe")
-        .or_else(|| base.strip_suffix(".cmd"))
-        .or_else(|| base.strip_suffix(".bat"))
-        .or_else(|| base.strip_suffix(".ps1"))
-        .unwrap_or(&base);
-    if stripped == "py" || stripped == "python3" || stripped.starts_with("python3.") {
-        "python".to_string()
-    } else if stripped == "pip3" {
-        "pip".to_string()
-    } else if stripped == "nodejs" {
-        "node".to_string()
+    let mut out = String::new();
+    normalize_bin_name_into(raw, &mut out);
+    out
+}
+
+/// `normalize_bin_name` into a reusable buffer (cleared first), so scanning a long log allocates
+/// only while the buffer grows.
+fn normalize_bin_name_into(raw: &str, out: &mut String) {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    out.clear();
+    out.push_str(base);
+    out.make_ascii_lowercase();
+    let keep = [".exe", ".cmd", ".bat", ".ps1"]
+        .iter()
+        .find_map(|ext| out.strip_suffix(ext))
+        .map_or(out.len(), str::len);
+    out.truncate(keep);
+    let alias = if out == "py" || out == "python3" || out.starts_with("python3.") {
+        "python"
+    } else if out == "pip3" {
+        "pip"
+    } else if out == "nodejs" {
+        "node"
     } else {
-        stripped.to_string()
-    }
+        return;
+    };
+    out.clear();
+    out.push_str(alias);
 }
 
 fn first_subcmd<'a>(args: &'a [String], allowed: &[&str]) -> Option<&'a str> {
@@ -1192,7 +1213,9 @@ fn extract_text_command_exit_signatures(text: &str, out: &mut Vec<String>) {
     let Some(code) = extract_exit_code_from_text(text) else {
         return;
     };
-    let words: Vec<String> = text
+    // Stream the words through a three-word window of reusable buffers instead of collecting a
+    // `Vec<String>` for the whole log.
+    let mut words = text
         .split(|c: char| {
             c.is_whitespace()
                 || matches!(
@@ -1200,14 +1223,18 @@ fn extract_text_command_exit_signatures(text: &str, out: &mut Vec<String>) {
                     '`' | '\'' | '"' | '(' | ')' | '[' | ']' | ',' | ';' | ':'
                 )
         })
-        .filter(|w| !w.is_empty())
-        .map(normalize_bin_name)
-        .collect();
-    let mut i = 0;
-    while i < words.len() {
-        let w = words[i].as_str();
-        let next = words.get(i + 1).map(String::as_str);
-        let next2 = words.get(i + 2).map(String::as_str);
+        .filter(|w| !w.is_empty());
+    let mut win: [String; 3] = Default::default();
+    let mut have = [false; 3];
+    for (slot, present) in win.iter_mut().zip(&mut have) {
+        let Some(raw) = words.next() else { break };
+        normalize_bin_name_into(raw, slot);
+        *present = true;
+    }
+    while have[0] {
+        let w = win[0].as_str();
+        let next = have[1].then(|| win[1].as_str());
+        let next2 = have[2].then(|| win[2].as_str());
         let matched = match w {
             "cargo" => match next {
                 Some(sub) if CARGO_SUBCMDS.contains(&sub) => Some(format!("cargo_{sub}")),
@@ -1261,7 +1288,15 @@ fn extract_text_command_exit_signatures(text: &str, out: &mut Vec<String>) {
         if let Some(tool) = matched {
             out.push(format!("err:cmd:{tool}:exit{code}"));
         }
-        i += 1;
+        win.rotate_left(1);
+        have.rotate_left(1);
+        match words.next() {
+            Some(raw) => {
+                normalize_bin_name_into(raw, &mut win[2]);
+                have[2] = true;
+            }
+            None => have[2] = false,
+        }
     }
 }
 
@@ -1270,17 +1305,21 @@ fn extract_text_command_exit_signatures(text: &str, out: &mut Vec<String>) {
 #[must_use]
 pub fn extract_error_signatures(text: &str) -> Vec<String> {
     let bounded = bounded_error_slice(text);
-    let cleaned = strip_urls(&bounded);
+    error_signatures_from_stripped(&strip_urls(&bounded))
+}
+
+/// `extract_error_signatures` for text whose URLs `strip_urls` already blanked.
+fn error_signatures_from_stripped(cleaned: &str) -> Vec<String> {
     let mut codes = Vec::new();
     let mut composite_exc = Vec::new();
     let mut tests = Vec::new();
     let mut cmd_exits = Vec::new();
     let mut bare_exc = Vec::new();
 
-    extract_compiler_and_runtime_codes(&cleaned, &mut codes);
-    extract_exceptions_and_frames(&cleaned, &mut composite_exc, &mut bare_exc, &mut codes);
-    extract_failing_tests(&cleaned, &mut tests);
-    extract_text_command_exit_signatures(&cleaned, &mut cmd_exits);
+    extract_compiler_and_runtime_codes(cleaned, &mut codes);
+    extract_exceptions_and_frames(cleaned, &mut composite_exc, &mut bare_exc, &mut codes);
+    extract_failing_tests(cleaned, &mut tests);
+    extract_text_command_exit_signatures(cleaned, &mut cmd_exits);
 
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -1374,3 +1413,6 @@ pub(crate) fn fts_probe_tokens_for_tier1(signatures: &[String]) -> Vec<String> {
     }
     out
 }
+
+#[cfg(test)]
+mod tests;
