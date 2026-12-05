@@ -43,10 +43,12 @@ fn review_in(state: &std::path::Path, limit: usize) -> Result<Value> {
         );
     }
     let c = crate::app::open(&db, false)?;
-    let mut s = c.prepare(
+    // A personal memory never reaches this public view: agents and the launcher both read it.
+    let public = footnote_search::store::PUBLIC_MEMORY;
+    let mut s = c.prepare(&format!(
         "SELECT c.id,m.kind,m.scope,m.observed_at,c.text FROM memories m JOIN sources s ON s.id=m.source_id
-         JOIN chunks c ON c.source_id=s.id WHERE s.status='indexed' ORDER BY c.id",
-    )?;
+         JOIN chunks c ON c.source_id=s.id WHERE s.status='indexed' AND {public} ORDER BY c.id",
+    ))?;
     let live: Vec<(i64, String, String, String, String)> = s
         .query_map([], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
