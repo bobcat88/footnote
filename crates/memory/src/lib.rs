@@ -164,6 +164,9 @@ pub use write::*;
 mod tests;
 
 #[cfg(test)]
+mod test_alloc;
+
+#[cfg(test)]
 mod normalize_padded_parity {
     //! The single-pass normalization must equal the old multi-allocation pipeline (#228).
 

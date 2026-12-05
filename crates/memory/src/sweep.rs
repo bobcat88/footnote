@@ -206,76 +206,159 @@ fn contains_identifier_token(text: &str, ident: &str) -> bool {
     false
 }
 
-fn split_code_tokens(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let chars: Vec<char> = s.chars().collect();
-    for (i, &c) in chars.iter().enumerate() {
+/// Call `f(start, end)` with the byte span of each code token of `s` (split on non-alphanumerics and
+/// camel-case boundaries). The token text is `s[start..end]` lowercased; spans are byte offsets, so a
+/// span also indexes `s.to_ascii_lowercase()`.
+fn for_each_code_token_span(s: &str, mut f: impl FnMut(usize, usize)) {
+    let b = s.as_bytes();
+    let mut start: Option<usize> = None;
+    for (i, &c) in b.iter().enumerate() {
         if !c.is_ascii_alphanumeric() {
-            if !cur.is_empty() {
-                out.push(std::mem::take(&mut cur));
+            if let Some(st) = start.take() {
+                f(st, i);
             }
             continue;
         }
-        if c.is_ascii_uppercase() && !cur.is_empty() {
-            let prev_lower = i > 0 && chars[i - 1].is_ascii_lowercase();
-            let next_lower = chars.get(i + 1).is_some_and(char::is_ascii_lowercase);
-            if prev_lower || (i > 0 && chars[i - 1].is_ascii_uppercase() && next_lower) {
-                out.push(std::mem::take(&mut cur));
+        if let Some(st) = start
+            && c.is_ascii_uppercase()
+        {
+            let prev_lower = b[i - 1].is_ascii_lowercase();
+            let next_lower = b.get(i + 1).is_some_and(u8::is_ascii_lowercase);
+            if prev_lower || (b[i - 1].is_ascii_uppercase() && next_lower) {
+                f(st, i);
+                start = None;
             }
         }
-        cur.push(c.to_ascii_lowercase());
+        start.get_or_insert(i);
     }
-    if !cur.is_empty() {
-        out.push(cur);
+    if let Some(st) = start {
+        f(st, b.len());
     }
-    out
 }
 
 fn char_bigrams(s: &str) -> HashSet<(char, char)> {
-    let chars: Vec<char> = s.to_ascii_lowercase().chars().collect();
-    chars.windows(2).map(|w| (w[0], w[1])).collect()
+    let mut out = HashSet::new();
+    fill_bigrams(&mut out, s);
+    out
 }
 
-fn identifier_similarity(a: &str, b: &str) -> u32 {
-    if a == b {
-        return 1000;
+/// Add the adjacent `(char, char)` pairs of `s` (already ASCII-lowercased by the caller) to `out`.
+fn fill_bigrams(out: &mut HashSet<(char, char)>, s: &str) {
+    let mut prev: Option<char> = None;
+    for c in s.chars() {
+        if let Some(p) = prev {
+            out.insert((p, c));
+        }
+        prev = Some(c);
     }
-    let a_low = a.to_ascii_lowercase();
-    let b_low = b.to_ascii_lowercase();
-    if a_low == b_low {
-        return 950;
+}
+
+/// Reused buffers for scoring one candidate, so the per-candidate loop does not allocate.
+#[derive(Default)]
+struct SimilarityScratch {
+    low: String,
+    spans: Vec<(usize, usize)>,
+    bigrams: HashSet<(char, char)>,
+}
+
+/// One side of `identifier_similarity` computed once (lowercase, tokens, bigrams), then scored
+/// against many candidates. Scores equal the former two-argument `identifier_similarity(raw, b)`.
+struct PreparedIdentifier<'a> {
+    raw: &'a str,
+    low: String,
+    tokens: HashSet<String>,
+    bigrams: HashSet<(char, char)>,
+    scratch: std::cell::RefCell<SimilarityScratch>,
+}
+
+impl<'a> PreparedIdentifier<'a> {
+    fn new(raw: &'a str) -> Self {
+        let low = raw.to_ascii_lowercase();
+        let mut tokens = HashSet::new();
+        for_each_code_token_span(raw, |a, e| {
+            tokens.insert(low[a..e].to_string());
+        });
+        let bigrams = char_bigrams(&low);
+        Self {
+            raw,
+            low,
+            tokens,
+            bigrams,
+            scratch: std::cell::RefCell::default(),
+        }
     }
-    let ta: HashSet<String> = split_code_tokens(a).into_iter().collect();
-    let tb: HashSet<String> = split_code_tokens(b).into_iter().collect();
-    let tok_score = if ta.is_empty() || tb.is_empty() {
-        0
-    } else {
-        let inter = ta.intersection(&tb).count() as u32;
-        let union = ta.union(&tb).count() as u32;
-        (inter * 600) / union.max(1)
-    };
-    let ba = char_bigrams(&a_low);
-    let bb = char_bigrams(&b_low);
-    let bigram_score = if ba.is_empty() || bb.is_empty() {
-        0
-    } else {
-        let inter = ba.intersection(&bb).count() as u32;
-        let union = ba.union(&bb).count() as u32;
-        (inter * 300) / union.max(1)
-    };
-    let affix_bonus = if a_low.len() >= 4
-        && b_low.len() >= 4
-        && (a_low.starts_with(&b_low)
-            || b_low.starts_with(&a_low)
-            || a_low.ends_with(&b_low)
-            || b_low.ends_with(&a_low))
-    {
-        150
-    } else {
-        0
-    };
-    tok_score + bigram_score + affix_bonus
+
+    /// Exact similarity of the prepared identifier to `b`.
+    #[cfg(test)]
+    fn similarity(&self, b: &str) -> u32 {
+        self.similarity_at_least(b, 0).unwrap_or(0)
+    }
+
+    /// `Some(exact score)`, or `None` when an upper bound proves the score is below `floor`.
+    /// A `Some` score may still be below `floor`; callers re-check it.
+    fn similarity_at_least(&self, b: &str, floor: u32) -> Option<u32> {
+        if self.raw == b {
+            return Some(1000);
+        }
+        if self.low.len() == b.len() && self.low.eq_ignore_ascii_case(b) {
+            return Some(950);
+        }
+        let mut guard = self.scratch.borrow_mut();
+        let SimilarityScratch {
+            low,
+            spans,
+            bigrams,
+        } = &mut *guard;
+        low.clear();
+        low.push_str(b);
+        low.make_ascii_lowercase();
+        spans.clear();
+        for_each_code_token_span(b, |a, e| spans.push((a, e)));
+        spans.sort_unstable_by(|x, y| low[x.0..x.1].cmp(&low[y.0..y.1]));
+        spans.dedup_by(|x, y| low[x.0..x.1] == low[y.0..y.1]);
+        let tok_score = if self.tokens.is_empty() || spans.is_empty() {
+            0
+        } else {
+            let inter = spans
+                .iter()
+                .filter(|s| self.tokens.contains(&low[s.0..s.1]))
+                .count() as u32;
+            let union = self.tokens.len() as u32 + spans.len() as u32 - inter;
+            (inter * 600) / union.max(1)
+        };
+        let affix_bonus = if self.low.len() >= 4
+            && low.len() >= 4
+            && (self.low.starts_with(low.as_str())
+                || low.starts_with(self.low.as_str())
+                || self.low.ends_with(low.as_str())
+                || low.ends_with(self.low.as_str()))
+        {
+            150
+        } else {
+            0
+        };
+        // `b` has at most `chars - 1` distinct bigrams; the Jaccard overlap is bounded by that.
+        let b_bigram_cap = low.chars().count().saturating_sub(1) as u32;
+        let target_bigrams = self.bigrams.len() as u32;
+        let bigram_ceiling = if target_bigrams == 0 || b_bigram_cap == 0 {
+            0
+        } else {
+            (target_bigrams.min(b_bigram_cap) * 300) / target_bigrams
+        };
+        if tok_score + affix_bonus + bigram_ceiling < floor {
+            return None;
+        }
+        bigrams.clear();
+        fill_bigrams(bigrams, low);
+        let bigram_score = if self.bigrams.is_empty() || bigrams.is_empty() {
+            0
+        } else {
+            let inter = self.bigrams.iter().filter(|g| bigrams.contains(*g)).count() as u32;
+            let union = target_bigrams + bigrams.len() as u32 - inter;
+            (inter * 300) / union.max(1)
+        };
+        Some(tok_score + bigram_score + affix_bonus)
+    }
 }
 
 fn path_ext(p: &str) -> &str {
@@ -293,13 +376,24 @@ fn path_parent(p: &str) -> &str {
 }
 
 fn scip_matches_qualifier(scip: &str, qualifier: &str) -> bool {
-    for sep_before in ['/', ' ', '#', '.', ':', '`'] {
-        for sep_after in ['/', '#', '.', ':', '`'] {
-            let needle = format!("{sep_before}{qualifier}{sep_after}");
-            if scip.contains(&needle) {
-                return true;
-            }
+    // True when `qualifier` occurs in `scip` with a separator byte on each side. Both sets are ASCII,
+    // so checking single bytes next to each occurrence equals the old `format!` needle search.
+    let bytes = scip.as_bytes();
+    let mut from = 0;
+    while let Some(pos) = scip[from..].find(qualifier) {
+        let start = from + pos;
+        let end = start + qualifier.len();
+        if end >= bytes.len() {
+            return false; // no later occurrence has a byte after it
         }
+        if start > 0
+            && matches!(bytes[start - 1], b'/' | b' ' | b'#' | b'.' | b':' | b'`')
+            && matches!(bytes[end], b'/' | b'#' | b'.' | b':' | b'`')
+        {
+            return true;
+        }
+        // Step one char so overlapping occurrences are still seen.
+        from = start + scip[start..].chars().next().map_or(1, char::len_utf8);
     }
     false
 }
@@ -411,8 +505,7 @@ impl RepoAnchorContext {
             let mut stmt = c.prepare(
                 "SELECT name, kind, scip, file_id, coalesce(line, 0)
                  FROM symbols
-                 WHERE file_id IS NOT NULL
-                 ORDER BY name, file_id, line",
+                 WHERE file_id IS NOT NULL",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok((
@@ -428,17 +521,15 @@ impl RepoAnchorContext {
                 let Some(path) = file_id_to_path.get(&file_id).cloned() else {
                     continue;
                 };
+                // Duplicates and order are fixed by the sort + dedup passes below.
                 if kind == "module" {
-                    let entry = self.module_files.entry(name).or_default();
-                    if !entry.contains(&path) {
-                        entry.push(path);
-                    }
+                    self.module_files.entry(name).or_default().push(path);
                     continue;
                 }
-                let syms_in_file = self.symbols_by_file.entry(path.clone()).or_default();
-                if !syms_in_file.contains(&name) {
-                    syms_in_file.push(name.clone());
-                }
+                self.symbols_by_file
+                    .entry(path.clone())
+                    .or_default()
+                    .push(name.clone());
                 self.symbols_by_name
                     .entry(name)
                     .or_default()
@@ -483,17 +574,19 @@ impl RepoAnchorContext {
         val
     }
 
-    fn disk_text(&self, rel: &str) -> Option<String> {
+    /// Run `f` on the cached text of `rel` (`None` when unreadable) without cloning the file.
+    fn disk_text<R>(&self, rel: &str, f: impl FnOnce(Option<&str>) -> R) -> R {
         if let Some(cached) = self.disk_text_cache.borrow().get(rel) {
-            return cached.clone();
+            return f(cached.as_deref());
         }
         let val = is_safe_repo_rel_path(rel)
             .then(|| std::fs::read_to_string(self.root.join(rel)).ok())
             .flatten();
+        let res = f(val.as_deref());
         self.disk_text_cache
             .borrow_mut()
-            .insert(rel.to_string(), val.clone());
-        val
+            .insert(rel.to_string(), val);
+        res
     }
 
     fn check_path(&self, rel: &str) -> AnchorCheck {
@@ -543,9 +636,9 @@ impl RepoAnchorContext {
                     _ => false,
                 };
                 if modified {
-                    let present = self
-                        .disk_text(&sym.path)
-                        .is_some_and(|t| contains_identifier_token(&t, tail));
+                    let present = self.disk_text(&sym.path, |t| {
+                        t.is_some_and(|t| contains_identifier_token(t, tail))
+                    });
                     if !present {
                         had_modified_miss = true;
                         continue;
@@ -660,7 +753,7 @@ impl RepoAnchorContext {
         }
 
         // 5. Stem/directory similarity across live files of the same extension.
-        let missing_stem = path_stem(missing);
+        let missing_stem = PreparedIdentifier::new(path_stem(missing));
         let missing_dir = path_parent(missing);
         let mut scored: Vec<(u32, &String)> = Vec::new();
         for cand in &self.live_files {
@@ -670,10 +763,17 @@ impl RepoAnchorContext {
             if !ext.is_empty() && !path_ext(cand).eq_ignore_ascii_case(ext) {
                 continue;
             }
-            let mut score = identifier_similarity(missing_stem, path_stem(cand));
-            if !missing_dir.is_empty() && path_parent(cand) == missing_dir {
-                score += 120;
-            }
+            let dir_bonus = if !missing_dir.is_empty() && path_parent(cand) == missing_dir {
+                120
+            } else {
+                0
+            };
+            // A stem similarity below `320 - dir_bonus` can never reach the 320 cut-off.
+            let Some(sim) = missing_stem.similarity_at_least(path_stem(cand), 320 - dir_bonus)
+            else {
+                continue;
+            };
+            let score = sim + dir_bonus;
             if score >= 320 {
                 scored.push((score, cand));
             }
@@ -693,11 +793,20 @@ impl RepoAnchorContext {
             return vec![];
         }
         let (qualifiers, tail) = parse_symbol_anchor(missing);
+        let target = PreparedIdentifier::new(tail);
         let focus_set: HashSet<&str> = focus_files.iter().map(String::as_str).collect();
         let mut candidates: HashMap<String, (u32, bool)> = HashMap::new();
 
         for (name, defs) in &self.symbols_by_name {
             if name == tail {
+                continue;
+            }
+            // Cheap name score first: every acceptance path needs at least 180, so only names that
+            // reach it pay for the live-file and qualifier checks below.
+            let Some(base_score) = target.similarity_at_least(name, 180) else {
+                continue;
+            };
+            if base_score < 180 {
                 continue;
             }
             let live_defs: Vec<&GraphSymbol> =
@@ -708,11 +817,14 @@ impl RepoAnchorContext {
             let in_focus = live_defs
                 .iter()
                 .any(|d| focus_set.contains(d.path.as_str()));
+            // Without focus or qualifiers the bar is 360, so a lower score cannot be accepted.
+            if !in_focus && qualifiers.is_empty() && base_score < 360 {
+                continue;
+            }
             let qual_match = !qualifiers.is_empty()
                 && live_defs
                     .iter()
                     .any(|d| self.symbol_candidate_matches(d, &qualifiers));
-            let base_score = identifier_similarity(tail, name);
             let min_needed = if in_focus || qual_match { 180 } else { 360 };
             if base_score < min_needed {
                 continue;
@@ -1282,3 +1394,6 @@ pub fn archive_memory(c: &mut Connection, id: i64) -> Result<Value> {
         "reversible_by": format!("footnote memory-restore {id}"),
     }))
 }
+
+#[cfg(test)]
+mod tests;
