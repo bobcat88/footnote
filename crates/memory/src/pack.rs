@@ -1,8 +1,8 @@
 //! Pending and handoff reads and the startup pack.
 
 use super::{
-    Connection, Context, MEMORY_SCOPE, PUBLIC_MEMORY, Result, Value, has_tags, json,
-    normalize_scope, origins_for_ids, params, retire,
+    Connection, Context, MEMORY_SCOPE, PUBLIC_MEMORY, Result, ScopeFilter, Value, has_tags, json,
+    live_where, normalize_scope, origins_for_ids, params, retire, rows_where,
 };
 
 pub(crate) fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
@@ -10,13 +10,12 @@ pub(crate) fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         json!({"id": r.get::<_, i64>(0)?, "kind": r.get::<_, String>(1)?, "scope": r.get::<_, String>(2)?, "observed_at": r.get::<_, String>(3)?, "text": r.get::<_, String>(4)?}),
     )
 }
-pub(crate) const LIVE: &str = "SELECT c.id,m.kind,m.scope,m.observed_at,c.text FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id WHERE s.status='indexed'";
 
 /// Memories waiting for the user's review (#207), oldest first.
 pub fn pending(c: &Connection) -> Result<Vec<Value>> {
     let mut s = c.prepare(&format!(
         "{} ORDER BY c.id",
-        LIVE.replace("s.status='indexed'", "s.status='pending'")
+        rows_where("s.status='pending'")
     ))?;
     Ok(s.query_map([], row)?.collect::<rusqlite::Result<_>>()?)
 }
@@ -35,9 +34,10 @@ pub fn public_pending_count(c: &Connection) -> Result<i64> {
 /// The project's newest live session handoff in the date window (#250).
 fn handoff(c: &Connection, project: &str, since: &str, today: &str) -> Result<Option<Value>> {
     let mut s = c.prepare(&format!(
-        "{LIVE} AND {PUBLIC_MEMORY} AND {MEMORY_SCOPE}=?1 AND m.kind='session'
+        "{} AND m.kind='session'
          AND m.observed_at BETWEEN ?2 AND ?3 AND s.id IN (SELECT source_id FROM memory_tags WHERE tag='handoff')
-         ORDER BY m.observed_at DESC, c.id DESC LIMIT 1"
+         ORDER BY m.observed_at DESC, c.id DESC LIMIT 1",
+        rows_where(&live_where(ScopeFilter::Exact("?1")))
     ))?;
     Ok(s.query_map([project, since, today], row)?
         .next()
@@ -50,10 +50,11 @@ pub fn consume_handoffs(c: &mut Connection, project: &str, delivered_id: i64) ->
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let ids: Vec<i64> = tx
         .prepare(&format!("SELECT s.id FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id
-                  WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND {MEMORY_SCOPE}=?1 AND m.kind='session'
+                  WHERE {} AND m.kind='session'
                     AND s.id IN (SELECT source_id FROM memory_tags WHERE tag='handoff')
                     AND (m.observed_at, c.id) <= (SELECT chosen.observed_at, ?2 FROM memories chosen
-                                                 JOIN chunks ch ON ch.source_id=chosen.source_id WHERE ch.id=?2)"))?
+                                                 JOIN chunks ch ON ch.source_id=chosen.source_id WHERE ch.id=?2)",
+                  live_where(ScopeFilter::Exact("?1"))))?
         .query_map(params![normalize_scope(project), delivered_id], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     for &id in &ids {
@@ -148,8 +149,8 @@ pub fn startup_pack(
     }
     if out.len() < limit && used < max_chars {
         let mut s = c.prepare_cached(&format!(
-            "{LIVE} AND {PUBLIC_MEMORY} AND ({MEMORY_SCOPE}='global' OR (?1<>'' AND {MEMORY_SCOPE}=?1))
-             AND ({filter}) ORDER BY {order}, m.observed_at DESC, c.id DESC"
+            "{} AND ({filter}) ORDER BY {order}, m.observed_at DESC, c.id DESC",
+            rows_where(&live_where(ScopeFilter::GlobalOrNonEmpty("?1")))
         ))?;
         let mut rows = if mode == PackMode::Full {
             s.query(params![p, since, today])?

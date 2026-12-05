@@ -1,9 +1,10 @@
 //! Recall: activation scoring and associative (PPR) neighbours.
 
 use super::{
-    Connection, HYDRATE_CHUNK, HashMap, HashSet, MEMORY_SCOPE, MemoryMeta, PUBLIC_MEMORY, PathBuf,
-    Result, ToSql, Value, anchors_for_ids, candidates, in_placeholders, json, metadata_for_ids,
-    normalize_scope, origins_for_ids, parse_days, records, semantic, tag, tags_for_ids,
+    Connection, HYDRATE_CHUNK, HashMap, HashSet, MEMORY_SCOPE, MemoryMeta, PathBuf, Result,
+    ScopeFilter, ToSql, Value, anchors_for_ids, candidates, in_placeholders, json, live_where,
+    metadata_for_ids, normalize_scope, origins_for_ids, parse_days, records, semantic, tag,
+    tags_for_ids,
 };
 
 /// Weights for the unified activation score in [`recall_with_config`] (#667, #668).
@@ -164,7 +165,8 @@ fn neighbors_for_ids(c: &Connection, ids: &[i64]) -> Result<HashMap<i64, Neighbo
              FROM memories m
              JOIN sources s ON s.id=m.source_id
              JOIN chunks c ON c.source_id=s.id
-             WHERE c.id IN ({ph}) AND s.status='indexed' AND {PUBLIC_MEMORY}"
+             WHERE c.id IN ({ph}) AND {}",
+            live_where(ScopeFilter::Any)
         );
         let mut s = c.prepare_cached(&sql)?;
         let params: Vec<&dyn ToSql> = chunk.iter().map(|id| id as &dyn ToSql).collect();
@@ -316,9 +318,9 @@ fn associative_neighbors(
              JOIN memories m ON m.source_id=a.source_id
              JOIN sources s ON s.id=m.source_id
              JOIN chunks c ON c.source_id=s.id
-             WHERE a.anchor IN ({{PH}}) AND s.status='indexed' AND {PUBLIC_MEMORY}
-               AND ({MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}={{PROJ}})
-             ORDER BY c.id"
+             WHERE a.anchor IN ({{PH}}) AND {}
+             ORDER BY c.id",
+            live_where(ScopeFilter::GlobalOr("{PROJ}"))
         );
         let by_feat = query_feature_ids(c, &sql, &features, project)?;
         spread_feature(
@@ -339,9 +341,9 @@ fn associative_neighbors(
              JOIN memories m ON m.source_id=t.source_id
              JOIN sources s ON s.id=m.source_id
              JOIN chunks c ON c.source_id=s.id
-             WHERE t.tag IN ({{PH}}) AND s.status='indexed' AND {PUBLIC_MEMORY}
-               AND ({MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}={{PROJ}})
-             ORDER BY c.id"
+             WHERE t.tag IN ({{PH}}) AND {}
+             ORDER BY c.id",
+            live_where(ScopeFilter::GlobalOr("{PROJ}"))
         );
         let by_feat = query_feature_ids(c, &sql, &features, project)?;
         spread_feature(
@@ -367,9 +369,9 @@ fn associative_neighbors(
              FROM memories m
              JOIN sources s ON s.id=m.source_id
              JOIN chunks c ON c.source_id=s.id
-             WHERE m.session IN ({{PH}}) AND s.status='indexed' AND {PUBLIC_MEMORY}
-               AND ({MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}={{PROJ}})
-             ORDER BY c.id"
+             WHERE m.session IN ({{PH}}) AND {}
+             ORDER BY c.id",
+            live_where(ScopeFilter::GlobalOr("{PROJ}"))
         );
         let by_feat = query_feature_ids(c, &sql, &features, project)?;
         spread_feature(
@@ -419,8 +421,8 @@ pub fn recall_with_config(
     let (t_ref, n_mem): (Option<String>, i64) = c
         .prepare_cached(&format!(
             "SELECT max(m.observed_at), count(*) FROM memories m JOIN sources s ON s.id=m.source_id
-             WHERE s.status='indexed' AND {PUBLIC_MEMORY}
-               AND ({MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}=?1)"
+             WHERE {}",
+            live_where(ScopeFilter::GlobalOr("?1"))
         ))?
         .query_row([&project], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let t_ref_days = t_ref.as_deref().and_then(parse_days);

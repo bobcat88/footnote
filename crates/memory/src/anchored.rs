@@ -1,9 +1,10 @@
 //! Anchor lookups and error-signature matching against stored memories.
 
 use super::{
-    Connection, Context, HashMap, HashSet, MAX_ANCHORS, MEMORY_SCOPE, PUBLIC_MEMORY, Result, Value,
+    Connection, Context, HashMap, HashSet, MAX_ANCHORS, MEMORY_SCOPE, Result, ScopeFilter, Value,
     anchors_for_ids, bail, extract_error_signatures, fts_probe_tokens_for_tier1, has_anchors,
-    has_table, json, normalize_scope, origins_for_ids, params, sig_specificity, tags_for_ids,
+    has_table, json, live_where, normalize_scope, origins_for_ids, params, sig_specificity,
+    tags_for_ids,
 };
 
 /// One anchor: a path or a symbol, at most 300 characters on one line; `\` becomes `/` and a leading `./` is dropped, so
@@ -46,8 +47,9 @@ pub fn anchored(c: &Connection, anchors: &[String], limit: usize) -> Result<Vec<
     let mut s = c.prepare(&format!(
         "SELECT DISTINCT ch.id, ch.text, m.observed_at FROM memory_anchors a JOIN sources s ON s.id=a.source_id
          JOIN memories m ON m.source_id=s.id JOIN chunks ch ON ch.source_id=s.id
-         WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND a.anchor IN (SELECT value FROM json_each(?1))
+         WHERE {} AND a.anchor IN (SELECT value FROM json_each(?1))
          ORDER BY m.observed_at DESC, ch.id DESC LIMIT ?2",
+        live_where(ScopeFilter::Any)
     ))?;
     let rows = s.query_map(params![serde_json::to_string(anchors)?, limit as i64], |r| {
         Ok(json!({"id": r.get::<_, i64>(0)?, "text": r.get::<_, String>(1)?, "observed_at": r.get::<_, String>(2)?}))
@@ -73,16 +75,16 @@ pub fn anchored_in_scope(
         return Ok(vec![]);
     }
     let mut s = c.prepare(&format!(
-        "SELECT DISTINCT ch.id, m.kind, m.scope, m.observed_at, ch.text
+        "SELECT DISTINCT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text
          FROM memory_anchors a
          JOIN sources s ON s.id=a.source_id
          JOIN memories m ON m.source_id=s.id
          JOIN chunks ch ON ch.source_id=s.id
-         WHERE s.status='indexed'
-           AND {PUBLIC_MEMORY} AND (?1 IS NULL OR {MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}=?1)
+         WHERE {}
            AND a.anchor IN (SELECT value FROM json_each(?2))
          ORDER BY CASE WHEN m.kind='fix' THEN 0 ELSE 1 END, m.observed_at DESC, ch.id DESC
          LIMIT ?3",
+        live_where(ScopeFilter::GlobalOrOptional("?1"))
     ))?;
     let rows = s
         .query_map(
@@ -228,11 +230,10 @@ pub fn match_error_signatures(
              JOIN sources s ON s.id=a.source_id
              JOIN memories m ON m.source_id=s.id
              JOIN chunks ch ON ch.source_id=s.id
-             WHERE s.status='indexed'
-               AND {PUBLIC_MEMORY}
-               AND (?1 IS NULL OR {MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}=?1)
+             WHERE {}
                AND m.kind IN ('fix','fact')
-               AND a.anchor IN (SELECT value FROM json_each(?2))"
+               AND a.anchor IN (SELECT value FROM json_each(?2))",
+            live_where(ScopeFilter::GlobalOrOptional("?1"))
         ))?;
         let rows = s.query_map(
             params![
@@ -408,12 +409,11 @@ pub fn match_error_signatures(
          JOIN sources s ON s.id=ch.source_id
          JOIN memories m ON m.source_id=s.id
          WHERE search_fts MATCH ?1
-           AND s.status='indexed'
-           AND {PUBLIC_MEMORY}
-           AND (?2 IS NULL OR {MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}=?2)
+           AND {}
            AND m.kind='fix'
          ORDER BY m.observed_at DESC, ch.id DESC
-         LIMIT 20"
+         LIMIT 20",
+        live_where(ScopeFilter::GlobalOrOptional("?2"))
     ))?;
     let rows = match stmt.query_map(params![fts_query, scoped_project.as_deref()], |r| {
         Ok((
@@ -508,7 +508,8 @@ pub fn anchored_under(c: &Connection, under: &str, limit: usize) -> Result<(i64,
     };
     let base = format!(
         "FROM memory_anchors a JOIN sources s ON s.id=a.source_id JOIN memories m ON m.source_id=s.id
-         JOIN chunks ch ON ch.source_id=s.id WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND {filter}"
+         JOIN chunks ch ON ch.source_id=s.id WHERE {} AND {filter}",
+        live_where(ScopeFilter::Any)
     );
     let (n, rows): (i64, Vec<Value>) = if under == "." {
         let n: i64 = c
@@ -518,7 +519,7 @@ pub fn anchored_under(c: &Connection, under: &str, limit: usize) -> Result<(i64,
             return Ok((0, vec![]));
         }
         let mut q = c.prepare_cached(&format!(
-            "SELECT DISTINCT ch.id, m.kind, m.scope, m.observed_at, ch.text {base} ORDER BY m.observed_at DESC, ch.id DESC LIMIT ?1"
+            "SELECT DISTINCT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text {base} ORDER BY m.observed_at DESC, ch.id DESC LIMIT ?1"
         ))?;
         let v = q
             .query_map([limit as i64], row)?
@@ -535,7 +536,7 @@ pub fn anchored_under(c: &Connection, under: &str, limit: usize) -> Result<(i64,
             return Ok((0, vec![]));
         }
         let mut q = c.prepare_cached(&format!(
-            "SELECT DISTINCT ch.id, m.kind, m.scope, m.observed_at, ch.text {base} ORDER BY m.observed_at DESC, ch.id DESC LIMIT ?4"
+            "SELECT DISTINCT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text {base} ORDER BY m.observed_at DESC, ch.id DESC LIMIT ?4"
         ))?;
         let v = q
             .query_map(params![under, &lo, &hi, limit as i64], row)?

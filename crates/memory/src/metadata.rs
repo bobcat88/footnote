@@ -1,8 +1,8 @@
 //! Tags, origins and anchors loaded in batches, and tag-driven recall candidates.
 
 use super::{
-    Connection, Context, HashMap, MAX_TAGS, MEMORY_SCOPE, PUBLIC_MEMORY, Result, TAGS, ToSql,
-    Value, bail, json, memory_source, normalize_padded, normalize_scope, params,
+    Connection, Context, HashMap, MAX_TAGS, MEMORY_SCOPE, Result, ScopeFilter, TAGS, ToSql, Value,
+    bail, json, live_where, memory_source, normalize_padded, normalize_scope, params,
 };
 
 /// A tag is one short lowercase word or hyphenated phrase: `rust`, `windows`, `bugfix`, `daemon`, `resolved`.
@@ -167,7 +167,8 @@ pub(crate) fn metadata_for_ids(c: &Connection, ids: &[i64]) -> Result<HashMap<i6
              FROM memories m
              JOIN sources s ON s.id=m.source_id
              JOIN chunks c ON c.source_id=m.source_id
-             WHERE c.id IN ({ph}) AND s.status='indexed' AND {PUBLIC_MEMORY}"
+             WHERE c.id IN ({ph}) AND {}",
+            live_where(ScopeFilter::Any)
         );
         let mut s = c.prepare_cached(&sql)?;
         let params: Vec<&dyn ToSql> = chunk.iter().map(|id| id as &dyn ToSql).collect();
@@ -221,8 +222,9 @@ pub fn prompt_tags(c: &Connection, prompt: &str) -> Result<Vec<String>> {
     let padded = normalize_padded(prompt, true);
     let mut s = c.prepare_cached(&format!(
         "SELECT DISTINCT t.tag FROM memory_tags t JOIN memories m ON m.source_id=t.source_id
-         JOIN sources s ON s.id=m.source_id WHERE s.status='indexed' AND {PUBLIC_MEMORY}
-         AND t.tag NOT IN ({META_TAGS_SQL}) ORDER BY t.tag"
+         JOIN sources s ON s.id=m.source_id WHERE {}
+         AND t.tag NOT IN ({META_TAGS_SQL}) ORDER BY t.tag",
+        live_where(ScopeFilter::Any)
     ))?;
     let tags = s
         .query_map([], |r| r.get::<_, String>(0))?
@@ -258,7 +260,8 @@ pub fn candidates(
         " AND ?2 IS NOT NULL".to_string()
     };
     let mut s = c.prepare_cached(&format!(
-        "SELECT c.id FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND (?1 IS NULL OR {MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}=?1){by_tag}"
+        "SELECT c.id FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id WHERE {}{by_tag}",
+        live_where(ScopeFilter::GlobalOrOptional("?1"))
     ))?;
     Ok(s.query_map(
         params![scope.map(normalize_scope), serde_json::to_string(tags)?],

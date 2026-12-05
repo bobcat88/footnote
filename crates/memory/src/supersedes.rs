@@ -1,8 +1,8 @@
 //! Save-time `possible_supersedes` hints and small date helpers.
 
 use super::{
-    Connection, HashMap, HashSet, MAX_HINT_EXCERPT_CHARS, MAX_SUPERSESSION_HINTS, MEMORY_SCOPE,
-    PUBLIC_MEMORY, Result, Value, bail, json, normalize_scope, semantic,
+    Connection, HashMap, HashSet, MAX_HINT_EXCERPT_CHARS, MAX_SUPERSESSION_HINTS, Result,
+    ScopeFilter, Value, bail, json, live_where, normalize_scope, semantic,
 };
 
 pub(crate) fn field<'a>(m: &'a Value, k: &str, max: usize) -> Result<Option<&'a str>> {
@@ -49,25 +49,17 @@ fn same_scope_candidates(
     if scope.is_empty() || scope == "personal" {
         return Ok(HashSet::new());
     }
-    let scope_clause = if scope == "global" {
-        format!("({MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}='user')")
-    } else {
-        format!("{MEMORY_SCOPE}=?1")
-    };
     let sql = format!(
         "SELECT c.id
          FROM memories m
          JOIN sources s ON s.id=m.source_id
          JOIN chunks c ON c.source_id=s.id
-         WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND {scope_clause}"
+         WHERE {}",
+        live_where(ScopeFilter::ExactWithLegacyUser("?1"))
     );
     let mut stmt = c.prepare(&sql)?;
     let mut out = HashSet::new();
-    let mut rows = if scope == "global" {
-        stmt.query([])?
-    } else {
-        stmt.query([scope.as_str()])?
-    };
+    let mut rows = stmt.query([scope.as_str()])?;
     while let Some(r) = rows.next()? {
         let id: i64 = r.get(0)?;
         if exclude_ids.contains(&id) {
@@ -83,29 +75,23 @@ fn candidate_details(
     scope: &str,
     ids: &HashSet<i64>,
 ) -> Result<HashMap<i64, (String, String)>> {
-    let scope_clause = if scope == "global" {
-        format!("({MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}='user')")
-    } else {
-        format!("{MEMORY_SCOPE}=?1")
-    };
     let mut out = HashMap::new();
     let ids: Vec<i64> = ids.iter().copied().collect();
     for batch in ids.chunks(900) {
-        let placeholders = (1..=batch.len())
-            .map(|n| format!("?{}", n + usize::from(scope != "global")))
+        let placeholders = (2..=batch.len() + 1)
+            .map(|n| format!("?{n}"))
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
             "SELECT c.id,m.observed_at,c.text FROM memories m
              JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id
-             WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND {scope_clause}
-               AND c.id IN ({placeholders})"
+             WHERE {}
+               AND c.id IN ({placeholders})",
+            live_where(ScopeFilter::ExactWithLegacyUser("?1"))
         );
         let mut stmt = c.prepare_cached(&sql)?;
-        let mut values = Vec::with_capacity(batch.len() + usize::from(scope != "global"));
-        if scope != "global" {
-            values.push(rusqlite::types::Value::Text(scope.to_owned()));
-        }
+        let mut values = Vec::with_capacity(batch.len() + 1);
+        values.push(rusqlite::types::Value::Text(scope.to_owned()));
         values.extend(batch.iter().copied().map(rusqlite::types::Value::Integer));
         let rows = stmt.query_map(rusqlite::params_from_iter(values), |r| {
             Ok((
