@@ -1,9 +1,8 @@
 //! Save-time `possible_supersedes` hints and small date helpers.
 
 use super::{
-    Connection, Context, HashMap, HashSet, MAX_HINT_EXCERPT_CHARS, MAX_SUPERSESSION_HINTS,
-    MEMORY_SCOPE, OptionalExtension, PUBLIC_MEMORY, Result, Value, bail, json, normalize_scope,
-    params, semantic,
+    Connection, HashMap, HashSet, MAX_HINT_EXCERPT_CHARS, MAX_SUPERSESSION_HINTS, MEMORY_SCOPE,
+    PUBLIC_MEMORY, Result, Value, bail, json, normalize_scope, semantic,
 };
 
 pub(crate) fn field<'a>(m: &'a Value, k: &str, max: usize) -> Result<Option<&'a str>> {
@@ -22,40 +21,6 @@ pub(crate) fn field<'a>(m: &'a Value, k: &str, max: usize) -> Result<Option<&'a 
         }
         _ => bail!("`{k}` must be a non-empty string of at most {max} characters"),
     }
-}
-pub(crate) fn date(s: &str) -> Result<()> {
-    let b = s.as_bytes();
-    if b.len() != 10
-        || b[4] != b'-'
-        || b[7] != b'-'
-        || !s
-            .chars()
-            .enumerate()
-            .all(|(i, ch)| i == 4 || i == 7 || ch.is_ascii_digit())
-    {
-        bail!("`observed_at` must be a date YYYY-MM-DD");
-    }
-    Ok(())
-}
-/// Source id of a live memory, from the chunk id that search returned.
-pub(crate) fn memory_source(c: &Connection, chunk: i64, agent: bool) -> Result<(i64, bool)> {
-    c.query_row(
-        &format!("SELECT m.source_id, NOT ({PUBLIC_MEMORY}) FROM chunks c JOIN memories m ON m.source_id=c.source_id
-                  WHERE c.id=?1 AND (NOT ?2 OR {PUBLIC_MEMORY})"),
-        params![chunk, agent],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )
-    .optional()?
-    .with_context(|| format!("no agent memory with id {chunk}"))
-}
-pub(crate) fn retire(c: &Connection, source: i64, status: &str) -> Result<()> {
-    c.prepare_cached("UPDATE sources SET status=?2,revision=revision+1 WHERE id=?1")?
-        .execute(params![source, status])?;
-    c.prepare_cached(
-        "DELETE FROM search_fts WHERE rowid IN (SELECT id FROM chunks WHERE source_id=?1)",
-    )?
-    .execute([source])?;
-    Ok(())
 }
 
 fn hint_excerpt(text: &str) -> String {
@@ -249,28 +214,6 @@ pub(crate) fn attach_possible_supersedes(
         }
     }
     Ok(())
-}
-
-pub(crate) fn format_days(days: i64) -> String {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = mp + if mp < 10 { 3 } else { -9 };
-    let y = y + i64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02}")
-}
-
-pub(crate) fn current_utc_date() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    format_days((secs / 86_400) as i64)
 }
 
 pub(crate) fn has_ascii_word(lower: &str, word: &str) -> bool {

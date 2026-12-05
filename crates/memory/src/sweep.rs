@@ -4,9 +4,10 @@ use super::{
     ANCHORS, Connection, Context, HashMap, HashSet, KNOWN_ROOT_FILES, MAX_TEXT, MEMORY_SCOPE,
     OptionalExtension, PUBLIC_MEMORY, PathBuf, Result, Value, anchor, anchors_for_ids, bail,
     has_anchors, has_known_extension, has_table, hash, is_ident_part, is_valid_path_segment, json,
-    lexical, memory_source, normalize_scope, params, remember, retire, source_status, tags_for_ids,
-    tags_of,
+    lexical, memory_source, normalize_scope, params, retire, source_status, tags_for_ids, tags_of,
 };
+use crate::store_ops::ensure_write_tables;
+use crate::write::{SaveBatch, ensure_memory_db, parse_remember_item, post_commit_enrich};
 
 /// Reversible audit log for `--reanchor` operations (#86). Created on first write, like `memory_anchors`.
 const ANCHOR_HISTORY: &str = "CREATE TABLE IF NOT EXISTS memory_anchor_history(id INTEGER PRIMARY KEY AUTOINCREMENT,source_id INTEGER NOT NULL REFERENCES sources(id),old_anchor TEXT NOT NULL,new_anchor TEXT NOT NULL,had_new INTEGER NOT NULL DEFAULT 0,changed_at TEXT NOT NULL);CREATE INDEX IF NOT EXISTS memory_anchor_history_by_source ON memory_anchor_history(source_id,id)";
@@ -1316,26 +1317,25 @@ pub fn supersede_memory(
         !trimmed.is_empty() && trimmed.chars().count() <= MAX_TEXT,
         "replacement text must be 1 to {MAX_TEXT} characters"
     );
-    let (kind, scope, old_text, tags, today) = {
-        let (source, _) = memory_source(c, old_id, true)?;
-        let status = source_status(c, source)?;
-        anyhow::ensure!(
-            status == "indexed",
-            "memory {old_id} is not live (status: {status})"
-        );
-        let (kind, scope, old_text): (String, String, String) = c.query_row(
-            &format!(
-                "SELECT m.kind, {MEMORY_SCOPE}, ch.text
-                 FROM memories m JOIN chunks ch ON ch.source_id=m.source_id
-                 WHERE m.source_id=?1 AND ch.id=?2"
-            ),
-            params![source, old_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        let tags = tags_of(c, old_id)?;
-        let today: String = c.query_row("SELECT date('now')", [], |r| r.get(0))?;
-        (kind, scope, old_text, tags, today)
-    };
+    // The checks, the reads and the save run in one transaction, so the memory cannot change between them.
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let (source, _) = memory_source(&tx, old_id, true)?;
+    let status = source_status(&tx, source)?;
+    anyhow::ensure!(
+        status == "indexed",
+        "memory {old_id} is not live (status: {status})"
+    );
+    let (kind, scope, old_text): (String, String, String) = tx.query_row(
+        &format!(
+            "SELECT m.kind, {MEMORY_SCOPE}, ch.text
+             FROM memories m JOIN chunks ch ON ch.source_id=m.source_id
+             WHERE m.source_id=?1 AND ch.id=?2"
+        ),
+        params![source, old_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let tags = tags_of(&tx, old_id)?;
+    let today: String = tx.query_row("SELECT date('now')", [], |r| r.get(0))?;
     anyhow::ensure!(
         trimmed != old_text.trim(),
         "replacement text is identical to memory {old_id}; use `--reanchor` to update anchors without changing text"
@@ -1351,7 +1351,14 @@ pub fn supersede_memory(
     if let Some(code) = new_anchors {
         item["code"] = json!(code);
     }
-    let report = remember(c, &json!([item]), models, "cli")?;
+    // The replacement goes through the same checks and write as any `remember` item.
+    ensure_memory_db(&tx)?;
+    ensure_write_tables(&tx)?;
+    let mut batch = SaveBatch::new(&tx, "cli");
+    let parsed = parse_remember_item(&tx, &item, "cli", None)?;
+    batch.save(&tx, parsed)?;
+    tx.commit()?;
+    let report = post_commit_enrich(c, batch, models);
     let created = report["stored"]
         .as_array()
         .and_then(|arr| arr.first())

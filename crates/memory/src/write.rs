@@ -2,13 +2,14 @@
 
 use super::{
     ANCHORS, Connection, Context, HashMap, HashSet, KINDS, MAX_ANCHORS, MAX_BATCH, MAX_TEXT,
-    MEMORY_SCOPE, MemoryTtl, ORIGINS, PREFIX, PUBLIC_MEMORY, PathBuf, RECALL_SNIPPET_LIMIT, Result,
-    SAVED_AT, SUPERSESSION_COSINE_THRESHOLD, TAGS, Value, anchor_list, attach_possible_supersedes,
-    bail, current_utc_date, date, expired_sessions, extract_text_anchors, field, has_files,
-    has_tags, hash, json, lexical, memory_source, mentions_project, normalize_scope, now_secs,
-    params, project_scope, recall, retire, retire_status, semantic, sensitive_content_reason,
-    tag_list, undo_merges,
+    MEMORY_SCOPE, MemoryTtl, PUBLIC_MEMORY, PathBuf, RECALL_SNIPPET_LIMIT, Result,
+    SUPERSESSION_COSINE_THRESHOLD, Value, anchor_list, attach_possible_supersedes, bail,
+    current_utc_date, date, end_of_day, expired_sessions, extract_text_anchors, field, has_files,
+    has_tags, json, lexical, memory_source, mentions_project, normalize_scope, now_secs, params,
+    project_scope, reindex, retire, retire_status, semantic, sensitive_content_reason,
+    source_status, tag_list, undo_merges,
 };
+use crate::store_ops::{MemoryRecord, RecurrenceState, ensure_write_tables, write_memory_tx};
 
 fn norm_tokens(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric())
@@ -330,163 +331,223 @@ pub fn remember_in_project(
         .as_array()
         .filter(|a| !a.is_empty() && a.len() <= MAX_BATCH)
         .with_context(|| format!("expected a JSON array of 1 to {MAX_BATCH} memories"))?;
-    if has_files(c)? {
-        bail!(
-            "this is a corpus database; agent memory goes in its own database (agents never write to a corpus)"
-        );
-    }
+    ensure_memory_db(c)?;
     let routing_project = current_project.map(project_scope).filter(|p| {
         !p.is_empty()
             && !matches!(p.as_str(), "global" | "user" | "personal")
             && !p.starts_with("repo:")
     });
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    tx.execute_batch(TAGS)?;
-    tx.execute_batch(ANCHORS)?;
-    tx.execute_batch(ORIGINS)?;
-    tx.execute_batch(SAVED_AT)?;
-    let ttl = ttl_for(&tx);
-    let saved_now = now_secs();
-    let (mut stored, mut duplicates, mut routed, mut quarantined) = (Vec::new(), 0, 0, 0);
-    let mut deduplicated: Vec<Value> = Vec::new();
-    let mut personal_proposals = 0;
-    let mut active_saved: Vec<(usize, i64, String)> = Vec::new();
-    // The `session` of each saved fix, by chunk id, so recurrence keys need no second read (#435).
-    let mut fix_sessions: HashMap<i64, Option<&str>> = HashMap::new();
-    let mut active_sources: HashMap<i64, i64> = HashMap::new();
-    let mut exclude_ids: HashSet<i64> = HashSet::new();
-    let mut dedup_candidates = HashMap::new();
-    let mut expired_checks = HashSet::new();
-    let mut indexed_changed = false;
+    ensure_write_tables(&tx)?;
+    let mut batch = SaveBatch::new(&tx, origin);
+    // Each item is checked against the rows the items before it wrote, as if they were saved one by one.
     for m in items {
-        let text = field(m, "text", MAX_TEXT)?
-            .context("`text` is required")?
-            .trim();
-        let kind = field(m, "kind", 20)?.context("`kind` is required")?;
-        if !KINDS.contains(&kind) {
-            bail!("`kind` must be one of {KINDS:?}");
-        }
-        let mut scope = normalize_scope(
-            field(m, "scope", 200)?
-                .context("`scope` is required: a project name, \"user\" or \"personal\"")?,
+        let item = parse_remember_item(&tx, m, origin, routing_project.as_deref())?;
+        batch.save(&tx, item)?;
+    }
+    tx.commit()?;
+    Ok(post_commit_enrich(c, batch, models))
+}
+
+/// Refuse a corpus database: agent memory goes in its own database.
+pub(crate) fn ensure_memory_db(c: &Connection) -> Result<()> {
+    if has_files(c)? {
+        bail!(
+            "this is a corpus database; agent memory goes in its own database (agents never write to a corpus)"
         );
-        let mut routed_from: Option<&'static str> = None;
-        if scope == "global"
-            && let Some(ref project) = routing_project
-            && mentions_project(text, project)
-        {
-            scope = project.clone();
-            routed_from = Some("user");
-            routed += 1;
+    }
+    Ok(())
+}
+
+/// One `remember` item, checked: what the caller sent, with the scope routed and the code anchors completed.
+pub(crate) struct RememberItem<'a> {
+    text: &'a str,
+    kind: &'a str,
+    scope: String,
+    /// The scope the caller gave, when routing moved the memory to the current project.
+    routed_from: Option<&'static str>,
+    observed: &'a str,
+    session: Option<&'a str>,
+    tags: Vec<&'a str>,
+    anchors: Vec<String>,
+    /// The live memory this one replaces: its source id and its chunk id.
+    supersedes: Option<(i64, i64)>,
+}
+
+/// Check one `remember` item in `tx` and route its scope. `origin == "mcp"` limits `supersedes` to public memories.
+pub(crate) fn parse_remember_item<'a>(
+    tx: &Connection,
+    m: &'a Value,
+    origin: &str,
+    routing_project: Option<&str>,
+) -> Result<RememberItem<'a>> {
+    let text = field(m, "text", MAX_TEXT)?
+        .context("`text` is required")?
+        .trim();
+    let kind = field(m, "kind", 20)?.context("`kind` is required")?;
+    if !KINDS.contains(&kind) {
+        bail!("`kind` must be one of {KINDS:?}");
+    }
+    let mut scope = normalize_scope(
+        field(m, "scope", 200)?
+            .context("`scope` is required: a project name, \"user\" or \"personal\"")?,
+    );
+    let mut routed_from: Option<&'static str> = None;
+    if scope == "global"
+        && let Some(project) = routing_project
+        && mentions_project(text, project)
+    {
+        scope = project.to_owned();
+        routed_from = Some("user");
+    }
+    let observed = field(m, "observed_at", 10)?.context("`observed_at` is required")?;
+    date(observed)?;
+    let session = field(m, "session", 200)?;
+    let tags = tag_list(&m["tags"])?;
+    let mut anchors = anchor_list(&m["code"])?;
+    for auto in extract_text_anchors(text) {
+        if anchors.len() >= MAX_ANCHORS {
+            break;
         }
+        if !anchors.contains(&auto) {
+            anchors.push(auto);
+        }
+    }
+    let supersedes = match &m["supersedes"] {
+        Value::Null => None,
+        v => {
+            let target_chunk = v.as_i64().context("`supersedes` must be a memory id")?;
+            let (source, private) = memory_source(tx, target_chunk, origin == "mcp")?;
+            let status = source_status(tx, source)?;
+            anyhow::ensure!(
+                status == "indexed",
+                "cannot supersede memory {target_chunk} with status `{status}`"
+            );
+            anyhow::ensure!(
+                private == (scope == "personal"),
+                "supersession crosses the personal scope boundary"
+            );
+            Some((source, target_chunk))
+        }
+    };
+    Ok(RememberItem {
+        text,
+        kind,
+        scope,
+        routed_from,
+        observed,
+        session,
+        tags,
+        anchors,
+        supersedes,
+    })
+}
+
+/// What one `remember` call has saved so far in its transaction, and what the post-commit stage needs.
+pub(crate) struct SaveBatch<'a> {
+    origin: &'a str,
+    ttl: MemoryTtl,
+    saved_now: i64,
+    stored: Vec<Value>,
+    duplicates: usize,
+    routed: usize,
+    quarantined: usize,
+    personal_proposals: usize,
+    deduplicated: Vec<Value>,
+    /// Saved live public memories: (index in `stored`, chunk id, scope), for the `possible_supersedes` hints.
+    active_saved: Vec<(usize, i64, String)>,
+    /// The `session` of each saved fix, by chunk id, so recurrence keys need no second read (#435).
+    fix_sessions: HashMap<i64, Option<&'a str>>,
+    active_sources: HashMap<i64, i64>,
+    exclude_ids: HashSet<i64>,
+    dedup_candidates: HashMap<(String, String), Vec<DedupCandidate>>,
+    expired_checks: HashSet<(String, i64)>,
+    indexed_changed: bool,
+}
+
+impl<'a> SaveBatch<'a> {
+    pub(crate) fn new(tx: &Connection, origin: &'a str) -> Self {
+        Self {
+            origin,
+            ttl: ttl_for(tx),
+            saved_now: now_secs(),
+            stored: Vec::new(),
+            duplicates: 0,
+            routed: 0,
+            quarantined: 0,
+            personal_proposals: 0,
+            deduplicated: Vec::new(),
+            active_saved: Vec::new(),
+            fix_sessions: HashMap::new(),
+            active_sources: HashMap::new(),
+            exclude_ids: HashSet::new(),
+            dedup_candidates: HashMap::new(),
+            expired_checks: HashSet::new(),
+            indexed_changed: false,
+        }
+    }
+
+    /// Save one checked item in `tx`: skip a near or exact duplicate, write the row, send it to review when it must wait,
+    /// apply its supersession and retire the session notes it makes stale.
+    pub(crate) fn save(
+        &mut self,
+        tx: &rusqlite::Transaction<'_>,
+        item: RememberItem<'a>,
+    ) -> Result<()> {
+        let origin = self.origin;
+        let RememberItem {
+            text,
+            kind,
+            scope,
+            routed_from,
+            observed,
+            session,
+            tags,
+            anchors,
+            supersedes,
+        } = item;
+        self.routed += usize::from(routed_from.is_some());
         let personal_proposal = origin == "mcp" && scope == "personal";
-        personal_proposals += usize::from(personal_proposal);
-        let observed = field(m, "observed_at", 10)?.context("`observed_at` is required")?;
-        date(observed)?;
-        let session = field(m, "session", 200)?;
-        let tags = tag_list(&m["tags"])?;
-        let mut anchors = anchor_list(&m["code"])?;
-        for auto in extract_text_anchors(text) {
-            if anchors.len() >= MAX_ANCHORS {
-                break;
-            }
-            if !anchors.contains(&auto) {
-                anchors.push(auto);
-            }
-        }
-        let mut superseded_chunk: Option<i64> = None;
-        let supersedes = match &m["supersedes"] {
-            Value::Null => None,
-            v => {
-                let target_chunk = v.as_i64().context("`supersedes` must be a memory id")?;
-                let (source, private) = memory_source(&tx, target_chunk, origin == "mcp")?;
-                let status = source_status(&tx, source)?;
-                anyhow::ensure!(
-                    status == "indexed",
-                    "cannot supersede memory {target_chunk} with status `{status}`"
-                );
-                anyhow::ensure!(
-                    private == (scope == "personal"),
-                    "supersession crosses the personal scope boundary"
-                );
-                superseded_chunk = Some(target_chunk);
-                Some(source)
-            }
-        };
+        self.personal_proposals += usize::from(personal_proposal);
+        let superseded_chunk = supersedes.map(|(_, chunk)| chunk);
+        let supersedes = supersedes.map(|(source, _)| source);
         if !personal_proposal
             && origin == "mcp"
             && supersedes.is_none()
             && let Some(existing_id) =
-                near_duplicate_existing(&tx, &scope, kind, text, &mut dedup_candidates)?
+                near_duplicate_existing(tx, &scope, kind, text, &mut self.dedup_candidates)?
         {
-            duplicates += 1;
-            deduplicated.push(json!({
+            self.duplicates += 1;
+            self.deduplicated.push(json!({
                 "existing_id": existing_id,
                 "kind": kind,
                 "scope": scope,
                 "reason": "near_duplicate",
             }));
-            continue;
+            return Ok(());
         }
-        let path = format!(
-            "{PREFIX}{}",
-            &hash(format!("{scope}\n{kind}\n{text}").as_bytes())[..32]
-        );
         // New, or revived after a forget; an identical live memory is a duplicate.
-        let changed = tx.execute(
-            "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES(?1,?2,?3,1,'indexed','memory-v1') ON CONFLICT(path) DO UPDATE SET status='indexed',revision=sources.revision+1 WHERE sources.status NOT IN ('indexed','pending') AND NOT ?4",
-            params![format!("{PREFIX}{scope}"), path, hash(text.as_bytes()), personal_proposal],
-        )?;
-        if changed == 0 {
-            duplicates += usize::from(!personal_proposal);
-            continue;
-        }
-        let id: i64 = tx.query_row("SELECT id FROM sources WHERE path=?1", [&path], |r| {
-            r.get(0)
-        })?;
-        tx.execute(
-            "DELETE FROM search_fts WHERE rowid IN (SELECT id FROM chunks WHERE source_id=?1)",
-            [id],
-        )?;
-        tx.execute("DELETE FROM chunks WHERE source_id=?1", [id])?;
-        let link_supersedes = supersedes.filter(|&old| old != id);
-        tx.execute(
-            "INSERT OR REPLACE INTO memories VALUES(?1,?2,?3,?4,?5,?6)",
-            params![id, kind, scope, observed, session, link_supersedes],
-        )?;
-        tx.execute("DELETE FROM memory_tags WHERE source_id=?1", [id])?;
-        let mut insert_tag = tx.prepare_cached("INSERT INTO memory_tags VALUES(?1,?2)")?;
-        for t in &tags {
-            insert_tag.execute(params![id, t])?;
-        }
-        drop(insert_tag);
-        if tags.contains(&"guarded") {
-            crate::recurrence::sync_guarded_marker(&tx, id, true)?;
-        }
-        tx.execute("DELETE FROM memory_anchors WHERE source_id=?1", [id])?;
-        let mut insert_anchor = tx.prepare_cached("INSERT INTO memory_anchors VALUES(?1,?2)")?;
-        for a in &anchors {
-            insert_anchor.execute(params![id, a])?;
-        }
-        drop(insert_anchor);
-        tx.execute(
-            "INSERT OR REPLACE INTO memory_origin VALUES(?1,?2)",
-            params![id, origin],
-        )?;
-        tx.execute(
-            "INSERT OR REPLACE INTO memory_saved_at VALUES(?1,?2)",
-            params![id, saved_now],
-        )?;
-        // The heading carries kind, scope and date: every hit shows them, and the model can tell an old fact from a new one.
-        footnote_search::store::add_chunk(
-            &tx,
-            id,
-            &format!("{kind} · {scope} · {observed}"),
-            None,
-            1,
-            text,
-            "",
-        )?;
+        let Some(id) = write_memory_tx(
+            tx,
+            &MemoryRecord {
+                scope: &scope,
+                kind,
+                observed,
+                session,
+                supersedes,
+                text,
+                tags: &tags,
+                anchors: &anchors,
+                origin,
+                saved_at: self.saved_now,
+                revive: !personal_proposal,
+                recurrence: RecurrenceState::Keep,
+            },
+        )?
+        else {
+            self.duplicates += usize::from(!personal_proposal);
+            return Ok(());
+        };
         let sensitive_reason = if origin == "mcp" && scope != "personal" {
             sensitive_content_reason(text)
         } else {
@@ -498,55 +559,29 @@ pub fn remember_in_project(
                 && kind == "preference"
                 && (scope == "global" || tags.contains(&"binding")));
         if pending {
-            retire(&tx, id, "pending")?; // what it supersedes stays live until the user approves it
+            retire(tx, id, "pending")?; // what it supersedes stays live until the user approves it
         } else if let Some(old) = supersedes.filter(|&old| old != id) {
-            retire(&tx, old, "superseded")?;
-            indexed_changed = true;
-            remove_dedup_candidates(&mut dedup_candidates, &[old]);
+            retire(tx, old, "superseded")?;
+            self.indexed_changed = true;
+            remove_dedup_candidates(&mut self.dedup_candidates, &[old]);
             if let Some(old_chunk) = superseded_chunk {
-                exclude_ids.insert(old_chunk);
+                self.exclude_ids.insert(old_chunk);
             }
         }
         // A proposal cannot double as a lookup for a private ID or confirm an existing record.
         if personal_proposal {
-            continue;
+            return Ok(());
         }
         let chunk: i64 = tx.query_row("SELECT id FROM chunks WHERE source_id=?1", [id], |r| {
             r.get(0)
         })?;
-        exclude_ids.insert(chunk);
+        self.exclude_ids.insert(chunk);
         if !pending
             && scope != "personal"
             && kind == "session"
             && observed <= current_utc_date().as_str()
         {
-            let is_handoff = tags.contains(&"handoff");
-            // Relative to the memory's own date: a backdated save retires what was already stale on that day.
-            let at = if observed == current_utc_date().as_str() {
-                saved_now
-            } else {
-                recall::parse_days(observed).map_or(saved_now, |d| d * 86_400 + 86_399)
-            };
-            let mut retired_sources = if is_handoff {
-                retire_older_handoffs_in_tx(&tx, id, &scope, observed)?
-            } else {
-                Vec::new()
-            };
-            let check_key = (scope.clone(), at);
-            if expired_checks.insert(check_key) {
-                for source in retire_stale_sessions_in_tx(&tx, Some(&scope), &ttl, at)? {
-                    if !retired_sources.contains(&source) {
-                        retired_sources.push(source);
-                    }
-                }
-            }
-            indexed_changed |= !retired_sources.is_empty();
-            remove_dedup_candidates(&mut dedup_candidates, &retired_sources);
-            for rs in retired_sources {
-                if let Some(rc) = active_sources.remove(&rs) {
-                    active_saved.retain(|(_, cid, _)| *cid != rc);
-                }
-            }
+            self.retire_stale_sessions(tx, id, &scope, observed, tags.contains(&"handoff"))?;
         }
         let mut row = json!({"id": chunk, "kind": kind, "scope": scope, "tags": tags});
         if let Some(from) = routed_from {
@@ -557,7 +592,7 @@ pub fn remember_in_project(
             row["pending_review"] = json!(true);
         }
         if let Some(reason) = sensitive_reason {
-            quarantined += 1;
+            self.quarantined += 1;
             row["quarantined"] = json!(true);
             row["quarantine_reason"] = json!(format!(
                 "sensitive content detected ({reason}); quarantined for review — store private data with scope \"personal\""
@@ -571,16 +606,16 @@ pub fn remember_in_project(
         if !anchors.is_empty() {
             row["code"] = json!(anchors);
         }
-        let row_idx = stored.len();
-        stored.push(row);
+        let row_idx = self.stored.len();
+        self.stored.push(row);
         if kind == "fix" {
-            fix_sessions.insert(chunk, session);
+            self.fix_sessions.insert(chunk, session);
         }
         if !pending && scope != "personal" {
-            indexed_changed = true;
-            active_sources.insert(id, chunk);
+            self.indexed_changed = true;
+            self.active_sources.insert(id, chunk);
             let key = (scope.clone(), kind.to_string());
-            if let Some(candidates) = dedup_candidates.get_mut(&key) {
+            if let Some(candidates) = self.dedup_candidates.get_mut(&key) {
                 candidates.insert(
                     0,
                     DedupCandidate {
@@ -592,10 +627,70 @@ pub fn remember_in_project(
                     },
                 );
             }
-            active_saved.push((row_idx, chunk, scope));
+            self.active_saved.push((row_idx, chunk, scope));
         }
+        Ok(())
     }
-    tx.commit()?;
+
+    /// After a live session memory `id` is saved: retire the older handoffs it replaces and the session notes stale at its
+    /// date, and drop them from this batch's hints and dedup candidates.
+    fn retire_stale_sessions(
+        &mut self,
+        tx: &Connection,
+        id: i64,
+        scope: &str,
+        observed: &str,
+        is_handoff: bool,
+    ) -> Result<()> {
+        // Relative to the memory's own date: a backdated save retires what was already stale on that day.
+        let at = if observed == current_utc_date().as_str() {
+            self.saved_now
+        } else {
+            end_of_day(observed).unwrap_or(self.saved_now)
+        };
+        let mut retired_sources = if is_handoff {
+            retire_older_handoffs_in_tx(tx, id, scope, observed)?
+        } else {
+            Vec::new()
+        };
+        if self.expired_checks.insert((scope.to_owned(), at)) {
+            for source in retire_stale_sessions_in_tx(tx, Some(scope), &self.ttl, at)? {
+                if !retired_sources.contains(&source) {
+                    retired_sources.push(source);
+                }
+            }
+        }
+        self.indexed_changed |= !retired_sources.is_empty();
+        remove_dedup_candidates(&mut self.dedup_candidates, &retired_sources);
+        for rs in retired_sources {
+            if let Some(rc) = self.active_sources.remove(&rs) {
+                self.active_saved.retain(|(_, cid, _)| *cid != rc);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// After the commit: bring the lexical index and the embeddings up to date, attach `possible_supersedes` hints, count fix
+/// recurrences, and build the report. The memories are already saved, so nothing here fails the call.
+pub(crate) fn post_commit_enrich(
+    c: &mut Connection,
+    batch: SaveBatch<'_>,
+    models: &[PathBuf],
+) -> Value {
+    let SaveBatch {
+        mut stored,
+        duplicates,
+        routed,
+        quarantined,
+        personal_proposals,
+        deduplicated,
+        active_saved,
+        fix_sessions,
+        exclude_ids,
+        indexed_changed,
+        ..
+    } = batch;
     let lexical_index = if indexed_changed {
         match lexical::sync(c) {
             Ok(Some(_)) => "ready",
@@ -628,42 +723,7 @@ pub fn remember_in_project(
                 &model_ids,
                 SUPERSESSION_COSINE_THRESHOLD,
             );
-            let mut keys: Vec<(i64, String)> = Vec::new();
-            for item in &stored {
-                if item["kind"] != "fix" {
-                    continue;
-                }
-                let Some(hits) = item["possible_supersedes"].as_array() else {
-                    continue;
-                };
-                if hits.is_empty() {
-                    continue;
-                }
-                let Some(saved_id) = item["id"].as_i64() else {
-                    continue;
-                };
-                let session_key = fix_sessions
-                    .get(&saved_id)
-                    .copied()
-                    .flatten()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map_or_else(|| format!("save:{saved_id}"), str::to_string);
-                keys.extend(
-                    hits.iter()
-                        .filter_map(|hit| hit["id"].as_i64())
-                        .map(|hit_id| (hit_id, session_key.clone())),
-                );
-            }
-            let hits: Vec<crate::recurrence::RecurrenceHit<'_>> = keys
-                .iter()
-                .map(|(chunk_id, session_id)| crate::recurrence::RecurrenceHit {
-                    chunk_id: *chunk_id,
-                    session_id,
-                    signal: "possible_supersedes",
-                })
-                .collect();
-            let _ = crate::recurrence::record_recurrences(c, &hits);
+            record_fix_recurrences(c, &stored, &fix_sessions);
         }
         embeddings_report = Some(emb);
     }
@@ -694,7 +754,51 @@ pub fn remember_in_project(
     if let Some(emb) = embeddings_report {
         report["embeddings"] = emb;
     }
-    Ok(report)
+    report
+}
+
+/// A saved fix that looks like an older memory is a recurrence of it: one per hit, keyed by the fix's session (or the save).
+fn record_fix_recurrences(
+    c: &mut Connection,
+    stored: &[Value],
+    fix_sessions: &HashMap<i64, Option<&str>>,
+) {
+    let mut keys: Vec<(i64, String)> = Vec::new();
+    for item in stored {
+        if item["kind"] != "fix" {
+            continue;
+        }
+        let Some(hits) = item["possible_supersedes"].as_array() else {
+            continue;
+        };
+        if hits.is_empty() {
+            continue;
+        }
+        let Some(saved_id) = item["id"].as_i64() else {
+            continue;
+        };
+        let session_key = fix_sessions
+            .get(&saved_id)
+            .copied()
+            .flatten()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| format!("save:{saved_id}"), str::to_string);
+        keys.extend(
+            hits.iter()
+                .filter_map(|hit| hit["id"].as_i64())
+                .map(|hit_id| (hit_id, session_key.clone())),
+        );
+    }
+    let hits: Vec<crate::recurrence::RecurrenceHit<'_>> = keys
+        .iter()
+        .map(|(chunk_id, session_id)| crate::recurrence::RecurrenceHit {
+            chunk_id: *chunk_id,
+            session_id,
+            signal: "possible_supersedes",
+        })
+        .collect();
+    let _ = crate::recurrence::record_recurrences(c, &hits);
 }
 
 /// Idempotently backfill `memory_anchors` from active (non-forgotten, non-superseded) memory texts (#512).
@@ -811,30 +915,4 @@ pub fn restore(c: &mut Connection, id: i64) -> Result<Value> {
     tx.commit()?;
     let _ = lexical::sync(c); // a stale derived index catches up at the next query
     Ok(report)
-}
-
-pub(crate) fn source_status(c: &Connection, source: i64) -> Result<String> {
-    Ok(
-        c.query_row("SELECT status FROM sources WHERE id=?1", [source], |r| {
-            r.get(0)
-        })?,
-    )
-}
-
-pub(crate) fn chunk_of(c: &Connection, source: i64) -> Result<i64> {
-    Ok(c.query_row(
-        "SELECT min(id) FROM chunks WHERE source_id=?1",
-        [source],
-        |r| r.get(0),
-    )?)
-}
-
-/// Make a retired memory searchable again, at a new revision.
-pub(crate) fn reindex(tx: &Connection, source: i64) -> Result<()> {
-    tx.execute(
-        "UPDATE sources SET status='indexed',revision=revision+1 WHERE id=?1",
-        [source],
-    )?;
-    tx.execute("INSERT INTO search_fts(rowid,text,heading) SELECT id,text,heading FROM chunks WHERE source_id=?1", [source])?;
-    Ok(())
 }

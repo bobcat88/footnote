@@ -8,8 +8,8 @@ use footnote_search::store::{MEMORY_SCOPE, PUBLIC_MEMORY};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::dates::now_secs;
 use crate::metadata::has_table;
 use crate::normalize_scope;
 
@@ -33,12 +33,6 @@ pub enum GuardrailState {
     None,
     Suggest { sessions: usize },
     Broken { sessions: usize },
-}
-
-fn now_unix() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
 }
 
 fn live_fix_source(c: &Connection, chunk_id: i64) -> Result<Option<i64>> {
@@ -74,7 +68,7 @@ pub fn record_recurrence(
         return Ok(0);
     };
     c.execute_batch(RECURRENCES)?;
-    insert_recurrence(c, source_id, session_id, signal, now_unix())?;
+    insert_recurrence(c, source_id, session_id, signal, now_secs())?;
     let count: i64 = c
         .prepare_cached("SELECT count(*) FROM memory_recurrences WHERE source_id=?1")?
         .query_row([source_id], |r| r.get(0))?;
@@ -114,7 +108,7 @@ pub fn record_recurrences(c: &mut Connection, hits: &[RecurrenceHit<'_>]) -> Res
     }
     // Immediate: the lookups come first, so a deferred transaction could fail to upgrade to a writer.
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let now = now_unix();
+    let now = now_secs();
     let mut ensured = false;
     let mut first_err = None;
     for h in hits {
@@ -158,7 +152,7 @@ pub(crate) fn sync_guarded_marker(
              ON CONFLICT(source_id) DO UPDATE SET
                sessions_at_guard=excluded.sessions_at_guard,
                guarded_at=excluded.guarded_at",
-            params![source_id, count, now_unix()],
+            params![source_id, count, now_secs()],
         )?;
     } else if has_table(tx, "memory_guarded_at")? {
         tx.execute(

@@ -11,8 +11,8 @@
 //! lifetime, at most one day later. A handoff is expired when its age is strictly more than the lifetime (48 h kept, 48 h and
 //! a second retired). Session notes keep the day rule: expired when `observed_at` is older than the lifetime in days.
 use super::{
-    Connection, MEMORY_SCOPE, PUBLIC_MEMORY, Result, Value, has_table, has_tags, json,
-    normalize_scope, recall, retire,
+    Connection, MEMORY_SCOPE, PUBLIC_MEMORY, Result, Value, end_of_day, has_table, has_tags, json,
+    normalize_scope, parse_days, retire,
 };
 pub use footnote_core::config::MemoryTtl;
 
@@ -20,18 +20,6 @@ pub use footnote_core::config::MemoryTtl;
 pub(crate) const SAVED_AT: &str = "CREATE TABLE IF NOT EXISTS memory_saved_at(source_id INTEGER PRIMARY KEY REFERENCES sources(id),saved_at INTEGER NOT NULL)";
 
 const DAY: i64 = 86_400;
-
-/// Seconds since the epoch, now.
-#[must_use]
-pub fn now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-}
-
-fn end_of_day(observed_at: &str) -> Option<i64> {
-    recall::parse_days(observed_at).map(|d| d * DAY + DAY - 1)
-}
 
 /// Whether a handoff is past `ttl_hours` at `now`; see the module's time rule. An unreadable date is never expired.
 #[must_use]
@@ -49,7 +37,7 @@ pub fn handoff_expired(observed_at: &str, saved_at: Option<i64>, ttl_hours: u64,
 /// Whether a session note is past `ttl_days` at `now` (a day count: its date is older than the cutoff date).
 #[must_use]
 pub fn session_expired(observed_at: &str, ttl_days: u64, now: i64) -> bool {
-    let Some(day) = recall::parse_days(observed_at) else {
+    let Some(day) = parse_days(observed_at) else {
         return false;
     };
     let ttl = i64::try_from(ttl_days).unwrap_or(i64::MAX / 2);
