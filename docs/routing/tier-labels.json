@@ -1,0 +1,5 @@
+{
+  "_comment": "Owner-reviewed tiers (mechanical | executor | reasoning) by issue number. Read by scripts/backlog_rank.py --tiers, which prints the agreement with its proposals. This is the labeled set #263 measures its classifier on. Add entries as {\"272\": {\"tier\": \"executor\", \"note\": \"why\"}}.",
+  "version": 1,
+  "labels": {}
+}
