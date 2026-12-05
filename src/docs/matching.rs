@@ -1,7 +1,6 @@
-use super::{
-    Path, PathBuf, Result, Value, effort, entries, is_paused, json, now, now_with_queue, status,
-    status_with_conn,
-};
+use super::{Path, Result, Value, effort, entries, is_paused, json, now, status_with_conn};
+#[cfg(feature = "memory")]
+use super::{PathBuf, now_with_queue, status};
 use footnote_library::crawl;
 
 pub(crate) type ProjectLibs = Vec<(String, Vec<(String, String)>)>;

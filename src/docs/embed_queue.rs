@@ -121,6 +121,7 @@ pub(crate) fn now(state: &Path) -> Now {
 /// "embedding" with `(done, total)` while a live `docs.embed` job holds the database, "queued" with `(position, total)`
 /// while it waits for the live worker, "ready" once every chunk has a vector, otherwise "keyword-only" (a corpus whose worker
 /// died is keyword-only again, with the n/m already committed; its job shows as interrupted).
+#[cfg(any(feature = "code", feature = "memory", test))]
 pub(crate) fn status(db: &Path, now: &Now) -> Status {
     status_with_total(db, now, false).0
 }
