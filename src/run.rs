@@ -863,8 +863,15 @@ pub fn contains_secrets(text: &str) -> bool {
             r"\bsk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{20,}\b",
             r"(?i)\bAuthorization\s*:\s*(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}",
             r"[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]{1,64}:[^/\s@]{6,}@[^\s/]+",
-            r"(?i)\b(?:password|passwd|secret|api[_-]?key|access[_-]?token|private[_-]?key|client[_-]?secret|auth[_-]?token)\s*[:=]\s*['\x22]?[A-Za-z0-9_/+.-]{8,}",
+            // Names that merely contain a keyword (AWS_SECRET_ACCESS_KEY, GITLAB_TOKEN); an optional
+            // closing quote lets JSON `"password": "..."` match.
+            r"(?i)(?:password|passwd|secret|token|credential|api[_-]?key|private[_-]?key)[A-Za-z0-9_-]*['\x22]?\s*[:=]\s*['\x22]?[A-Za-z0-9_/+.-]{8,}",
             r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
+            r"\bglpat-[A-Za-z0-9_-]{20,}",
+            r"\bxox[bpas]-[A-Za-z0-9-]{10,}",
+            r"\bAIza[0-9A-Za-z_-]{30,}",
+            r"\bnpm_[A-Za-z0-9]{36}\b",
+            r"\b[spr]k_(?:live|test)_[A-Za-z0-9]{16,}",
         ]
         .iter()
         .filter_map(|p| Regex::new(p).ok())
@@ -6682,6 +6689,37 @@ warning: in the working copy of 'c.rs', LF will be replaced by CRLF the next tim
         assert!(!contains_secrets(
             "error[E0308]: mismatched types\n --> src/main.rs:10:5"
         ));
+    }
+
+    #[test]
+    fn secret_detector_catches_env_style_names_and_vendor_tokens() {
+        for secret in [
+            "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            "GITLAB_TOKEN=glpat-xxxxxxxxxxxxxxxxxxxx",
+            "NPM_TOKEN=npm_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "TOKEN=abcdefgh12345678",
+            "MYSQL_PASSWORD=Sup3rS3cretValue",
+            "DB_CREDENTIALS: user-pass-12345",
+            "{\"password\": \"Sup3rS3cretValue\"}",
+            "found glpat-abcdefghij0123456789 in the log",
+            "slack xoxb-123456789012-abcdefghijkl",
+            "key AIzaSyA1234567890abcdefghijklmnopqrstuv",
+            "stripe sk_live_abcdefghijklmnop1234",
+            "stripe rk_test_abcdefghijklmnop1234",
+            "stripe pk_live_abcdefghijklmnop1234",
+        ] {
+            assert!(contains_secrets(secret), "missed: {secret}");
+        }
+        for benign in [
+            "tokens: 1200",
+            "secret_count = 3",
+            "max_tokens: 4096",
+            "the password policy was updated",
+            "token_count=12 elapsed=3s",
+            "xoxo hugs and kisses",
+        ] {
+            assert!(!contains_secrets(benign), "false positive: {benign}");
+        }
     }
 
     #[test]
