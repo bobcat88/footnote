@@ -4,6 +4,7 @@
 //! stored in SQLite, so a query never scans the corpus and memory does not grow with it. Two models are blended 50/50 (z-scores over the
 //! shortlist), then fused with the BM25 scores: `0.55 * dense + 0.45 * lexical`, each z-scored over its own top-100. Query encoding goes
 //! through a resident helper process (one per model), so the model is loaded once and a query costs milliseconds.
+use crate::manifest::ModelManifest;
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -15,6 +16,66 @@ use std::{
 };
 
 pub const MIGRATION: &str = "CREATE TABLE embedding_models(identity TEXT PRIMARY KEY,manifest TEXT NOT NULL,helper_sha256 TEXT NOT NULL,dimension INTEGER NOT NULL); CREATE TABLE embeddings(model TEXT NOT NULL REFERENCES embedding_models(identity),kind TEXT NOT NULL,id INTEGER NOT NULL,signature TEXT NOT NULL,vector TEXT NOT NULL,PRIMARY KEY(model,kind,id)); CREATE TABLE IF NOT EXISTS embedding_generation(model TEXT PRIMARY KEY,gen INTEGER NOT NULL DEFAULT 0); CREATE TRIGGER IF NOT EXISTS embedding_generation_i AFTER INSERT ON embeddings BEGIN INSERT INTO embedding_generation(model,gen) VALUES(NEW.model,1) ON CONFLICT(model) DO UPDATE SET gen=gen+1; END; CREATE TRIGGER IF NOT EXISTS embedding_generation_u AFTER UPDATE OF signature,vector ON embeddings BEGIN INSERT INTO embedding_generation(model,gen) VALUES(NEW.model,1) ON CONFLICT(model) DO UPDATE SET gen=gen+1; END; CREATE TRIGGER IF NOT EXISTS embedding_generation_d AFTER DELETE ON embeddings BEGIN INSERT INTO embedding_generation(model,gen) VALUES(OLD.model,1) ON CONFLICT(model) DO UPDATE SET gen=gen+1; END;";
+
+enum ManifestView {
+    Typed(ModelManifest),
+    Legacy(Value),
+}
+
+impl ManifestView {
+    fn parse(json: &str) -> Result<Self> {
+        Ok(match serde_json::from_str::<ModelManifest>(json) {
+            Ok(manifest) => Self::Typed(manifest),
+            Err(_) => Self::Legacy(serde_json::from_str(json)?),
+        })
+    }
+
+    fn runtime(&self) -> &str {
+        match self {
+            Self::Typed(manifest) => &manifest.runtime,
+            Self::Legacy(value) => value["runtime"].as_str().unwrap_or("onnx"),
+        }
+    }
+
+    fn dimension(&self) -> Option<u64> {
+        match self {
+            Self::Typed(manifest) => u64::try_from(manifest.dimension).ok(),
+            Self::Legacy(value) => value["dimension"].as_u64(),
+        }
+    }
+
+    fn file_hash(&self, name: &str) -> Option<&str> {
+        match self {
+            Self::Typed(manifest) => manifest.files.get(name).map(|file| file.sha256.as_str()),
+            Self::Legacy(value) => value["files"][name]["sha256"].as_str(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod manifest_view_tests {
+    use super::ManifestView;
+
+    #[test]
+    fn typed_and_legacy_manifest_metadata_keep_existing_bounds() {
+        let typed = ManifestView::parse(
+            r#"{"files":{"model.onnx":{"sha256":"abc"}},"pooling":"legacy","query_prefix":"","passage_prefix":"","max_length":2048,"dimension":768}"#,
+        )
+        .unwrap();
+        assert_eq!(typed.runtime(), "onnx");
+        assert_eq!(typed.dimension(), Some(768));
+        assert_eq!(typed.file_hash("model.onnx"), Some("abc"));
+
+        let legacy = ManifestView::parse(
+            r#"{"runtime":"llama.cpp","files":{"model.gguf":{"sha256":"def"}},"dimension":768}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.runtime(), "llama.cpp");
+        assert_eq!(legacy.dimension(), Some(768));
+        assert_eq!(legacy.file_hash("model.gguf"), Some("def"));
+        assert!(ManifestView::parse("{").is_err());
+    }
+}
 /// The shipped models' width; every model's own width comes from its manifest and is stored in `embedding_models.dimension`.
 #[cfg(test)]
 const DIM: usize = 384;
@@ -59,10 +120,7 @@ pub fn identity(model: &Path) -> Result<(String, String)> {
     IDENTITY_READS.with(|n| n.set(n.get() + 1));
     footnote_core::no_links(model)?;
     let manifest = String::from_utf8(footnote_core::bounded_read(&model.join("manifest.json"))?)?;
-    let runtime = serde_json::from_str::<Value>(&manifest)?["runtime"]
-        .as_str()
-        .unwrap_or("onnx")
-        .to_string();
+    let runtime = ManifestView::parse(&manifest)?.runtime().to_string();
     for name in crate::encoder::files(&runtime) {
         footnote_core::no_links(&model.join(name))?;
     }
@@ -1583,11 +1641,11 @@ pub fn needs_rebuild(c: &Connection, models: &[PathBuf]) -> Result<bool> {
             Ok(pair) => pair,
             Err(_) => return Ok(true),
         };
-        let parsed: Value = match serde_json::from_str(&manifest) {
+        let parsed = match ManifestView::parse(&manifest) {
             Ok(v) => v,
             Err(_) => return Ok(true),
         };
-        let runtime = parsed["runtime"].as_str().unwrap_or("onnx");
+        let runtime = parsed.runtime();
         if runtime == "llama.cpp" {
             if cfg!(not(feature = "llama")) {
                 return Ok(true);
@@ -1595,12 +1653,12 @@ pub fn needs_rebuild(c: &Connection, models: &[PathBuf]) -> Result<bool> {
         } else if runtime != "onnx" {
             return Ok(true);
         }
-        let dim = parsed["dimension"].as_u64().unwrap_or(0);
+        let dim = parsed.dimension().unwrap_or(0);
         if !(1..=4096).contains(&dim) {
             return Ok(true);
         }
         for name in crate::encoder::files(runtime) {
-            let expected_hash = parsed["files"][name]["sha256"].as_str().unwrap_or("");
+            let expected_hash = parsed.file_hash(name).unwrap_or("");
             if expected_hash.is_empty() {
                 return Ok(true);
             }
@@ -1868,8 +1926,8 @@ fn personal_chunk_set(c: &Connection) -> Result<HashSet<i64>> {
 
 /// Verify model artifact SHA-256 hashes against `manifest.json` without allocating an encoder session (#77).
 fn verify_model_files(model: &Path, manifest_json: &str) -> Result<()> {
-    let parsed: Value = serde_json::from_str(manifest_json)?;
-    let runtime = parsed["runtime"].as_str().unwrap_or("onnx");
+    let parsed = ManifestView::parse(manifest_json)?;
+    let runtime = parsed.runtime();
     if runtime == "llama.cpp" {
         if cfg!(not(feature = "llama")) {
             bail!("this build has no llama.cpp support; rebuild with --features llama");
@@ -1879,8 +1937,8 @@ fn verify_model_files(model: &Path, manifest_json: &str) -> Result<()> {
     }
     for name in crate::encoder::files(runtime) {
         let path = model.join(name);
-        let expected = parsed["files"][name]["sha256"]
-            .as_str()
+        let expected = parsed
+            .file_hash(name)
             .filter(|s| !s.is_empty())
             .context("manifest lists no hash for a model file")?;
         crate::encoder::verify_file_hash(&path, expected, name)?;
@@ -2025,8 +2083,8 @@ fn rebuild_batches_with_encoder(
     };
     for model in models {
         let (identity, manifest) = identity(model)?;
-        let dim = serde_json::from_str::<Value>(&manifest)?["dimension"]
-            .as_u64()
+        let dim = ManifestView::parse(&manifest)?
+            .dimension()
             .filter(|&d| (1..=4096).contains(&d))
             .context("manifest lists no valid dimension")? as usize;
         dimensions.push(dim);
@@ -3168,10 +3226,7 @@ pub fn search_resolved(
             bail!("embedding recipe changed; run rebuild-embeddings");
         }
     }
-    let structured = f.technology.is_some()
-        || f.project.is_some()
-        || f.tested_version.is_some()
-        || f.status.is_some();
+    let structured = f.has_record_filters();
     let eligible = crate::records::eligible(c, f)?;
     // 1. lexical shortlist: chunks (Tantivy, FTS5 fallback) and structured records
     let expr = crate::store::match_expr(q);
@@ -5568,9 +5623,7 @@ mod embed_cache_tests {
         move |model: &Path, texts: &[String], _kind: &str| {
             calls.fetch_add(texts.len(), Ordering::SeqCst);
             let (model_sha256, manifest) = identity(model)?;
-            let dim = serde_json::from_str::<Value>(&manifest)?["dimension"]
-                .as_u64()
-                .unwrap() as usize;
+            let dim = ManifestView::parse(&manifest)?.dimension().unwrap() as usize;
             let mut vectors = crate::encoder::Vectors::with_capacity(dim, texts.len());
             for t in texts {
                 vectors.push(&deterministic_vec(&model_sha256, t, dim))?;
