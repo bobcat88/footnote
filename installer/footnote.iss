@@ -171,6 +171,37 @@ begin
     SetAside(Names[I]);
 end;
 
+{ Every upgrade sets the whole program folder aside (SetAside), so without a clean-up the copies pile up (#556). Delete the
+  *.replaced-* files that no process holds any more; one still in use fails to delete and stays for the next upgrade. With
+  KeepRollback, footnote.exe.replaced-* stays: `footnote rollback` puts the newest one back. }
+procedure PruneReplaced(KeepRollback: Boolean);
+var
+  FindRec: TFindRec;
+  Names: TArrayOfString;
+  Count, I: Integer;
+begin
+  Count := 0;
+  if FindFirst(ExpandConstant('{app}\*.replaced-*'), FindRec) then
+  begin
+    try
+      repeat
+        if ((FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0) and
+           not (KeepRollback and (Pos('footnote.exe.replaced-', LowerCase(FindRec.Name)) = 1)) then
+        begin
+          SetArrayLength(Names, Count + 1);
+          Names[Count] := FindRec.Name;
+          Count := Count + 1;
+        end;
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+  for I := 0 to Count - 1 do
+    if not DeleteFile(ExpandConstant('{app}\' + Names[I])) then
+      Log('Kept ' + Names[I] + ' (still in use)');
+end;
+
 { The launcher is ours: close it for an upgrade, so the new one starts clean. }
 procedure StopLauncher;
 var
@@ -213,6 +244,8 @@ begin
   if CurStep = ssInstall then
   begin
     StopLauncher;
+    { Copies from earlier upgrades are dead weight; the files set aside next become the only generation. }
+    PruneReplaced(False);
     SetAside('footnote.exe');
     SetAside('footnote-launcher.exe');
     { A running footnote.exe also holds its VC++ runtime and llama.cpp / ggml DLLs. }
@@ -220,6 +253,8 @@ begin
   end;
   if CurStep = ssPostInstall then
   begin
+    { The launcher and DLL copies of the previous version are no longer needed; the old footnote.exe stays for rollback. }
+    PruneReplaced(True);
     if WizardIsTaskSelected('addtopath') then AddToPath(ExpandConstant('{app}'));
     { Unchecking "start with Windows" on a reinstall removes the entry a previous install made. }
     if not WizardIsTaskSelected('startup') then

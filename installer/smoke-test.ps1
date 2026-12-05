@@ -68,6 +68,17 @@ if ($env:GITLAB_CI -eq 'true' -and -not $shown) {
 }
 Check "still one launcher (was $before)" (WaitFor { (Launchers).Count -eq $before } 10)
 
+Write-Host '== upgrade twice over the install (#556)'
+# Each run sets the program folder aside; the next one must clear what the one before left, apart from the newest footnote.exe
+# copy that `footnote rollback` uses. Nothing is running from the old files here, so none is held open.
+foreach ($n in 1..2) {
+    $code = RunAndWait $Setup @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/TASKS="startup,addtopath"', "/LOG=`"$log`"")
+    Check "reinstall $n exit code 0 (got $code)" ($code -eq 0)
+}
+$copies = @(Get-ChildItem $app -Filter '*.replaced-*' -File)
+Check "one footnote.exe rollback copy (got $(@($copies | Where-Object Name -like 'footnote.exe.replaced-*').Count))" (@($copies | Where-Object Name -like 'footnote.exe.replaced-*').Count -eq 1)
+Check "no other .replaced-* copy left ($(@($copies | Where-Object Name -notlike 'footnote.exe.replaced-*' | ForEach-Object Name) -join ', '))" (@($copies | Where-Object Name -notlike 'footnote.exe.replaced-*').Count -eq 0)
+
 if (-not $KeepInstalled) {
     Write-Host '== uninstall'
     # The uninstaller relaunches itself from a temporary copy, so wait for the files to go rather than for the first process.

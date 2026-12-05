@@ -15,6 +15,8 @@ current user in `%LOCALAPPDATA%\Programs\footnote`. It needs no administrator ri
     MCP server) for Claude Code, Codex, Antigravity CLI (`agy`) and the others it finds. You can do it later from a terminal.
 - Upgrading over a running Footnote is safe: a `footnote.exe` your agents still use is renamed aside
   (`footnote.exe.replaced-<time>`), the way `footnote update` does it, instead of being closed.
+  Each upgrade deletes the copies the one before left, so the program folder stops growing; only the newest
+  `footnote.exe.replaced-<time>` stays, for `footnote rollback`. A copy a running program still holds is left for the next upgrade.
 
 The engine links against the Microsoft Visual C++ runtime (with OpenMP). Its redistributable DLLs (`vcruntime140`,
 `vcruntime140_1`, `msvcp140`, `msvcp140_1`, `vcomp140`) are installed beside `footnote.exe` (app-local deployment, allowed by
