@@ -501,29 +501,23 @@ pub fn anchored_under(c: &Connection, under: &str, limit: usize) -> Result<(i64,
     if !has_anchors(c)? {
         return Ok((0, vec![]));
     }
-    // LIKE escapes: a folder named `a_b` must not match `axb/`.
-    let prefix = format!(
-        "{}/",
-        under
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_")
-    );
     let filter = if under == "." {
         "a.anchor NOT LIKE '%/%' AND a.anchor LIKE '%.%'"
     } else {
-        "(a.anchor = ?1 OR a.anchor LIKE ?2 || '%' ESCAPE '\\')"
+        "(a.anchor = ?1 OR (a.anchor COLLATE NOCASE >= ?2 AND a.anchor COLLATE NOCASE < ?3))"
     };
     let base = format!(
         "FROM memory_anchors a JOIN sources s ON s.id=a.source_id JOIN memories m ON m.source_id=s.id
          JOIN chunks ch ON ch.source_id=s.id WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND {filter}"
     );
-    let bind = |sql: &str| -> rusqlite::Result<rusqlite::Statement<'_>> { c.prepare(sql) };
     let (n, rows): (i64, Vec<Value>) = if under == "." {
-        let n = c.query_row(&format!("SELECT count(DISTINCT s.id) {base}"), [], |r| {
-            r.get(0)
-        })?;
-        let mut q = bind(&format!(
+        let n: i64 = c
+            .prepare_cached(&format!("SELECT count(DISTINCT s.id) {base}"))?
+            .query_row([], |r| r.get(0))?;
+        if n == 0 {
+            return Ok((0, vec![]));
+        }
+        let mut q = c.prepare_cached(&format!(
             "SELECT DISTINCT ch.id, m.kind, m.scope, m.observed_at, ch.text {base} ORDER BY m.observed_at DESC, ch.id DESC LIMIT ?1"
         ))?;
         let v = q
@@ -531,16 +525,20 @@ pub fn anchored_under(c: &Connection, under: &str, limit: usize) -> Result<(i64,
             .collect::<rusqlite::Result<_>>()?;
         (n, v)
     } else {
-        let n = c.query_row(
-            &format!("SELECT count(DISTINCT s.id) {base}"),
-            params![under, prefix],
-            |r| r.get(0),
-        )?;
-        let mut q = bind(&format!(
-            "SELECT DISTINCT ch.id, m.kind, m.scope, m.observed_at, ch.text {base} ORDER BY m.observed_at DESC, ch.id DESC LIMIT ?3"
+        // [under/, under0) keeps LIKE's ASCII case folding for descendants and can seek the NOCASE index.
+        let lo = format!("{under}/");
+        let hi = format!("{under}0");
+        let n: i64 = c
+            .prepare_cached(&format!("SELECT count(DISTINCT s.id) {base}"))?
+            .query_row(params![under, &lo, &hi], |r| r.get(0))?;
+        if n == 0 {
+            return Ok((0, vec![]));
+        }
+        let mut q = c.prepare_cached(&format!(
+            "SELECT DISTINCT ch.id, m.kind, m.scope, m.observed_at, ch.text {base} ORDER BY m.observed_at DESC, ch.id DESC LIMIT ?4"
         ))?;
         let v = q
-            .query_map(params![under, prefix, limit as i64], row)?
+            .query_map(params![under, &lo, &hi, limit as i64], row)?
             .collect::<rusqlite::Result<_>>()?;
         (n, v)
     };
@@ -554,4 +552,61 @@ pub fn anchored_under(c: &Connection, under: &str, limit: usize) -> Result<(i64,
         }))
     }
     Ok((n, rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::write::remember;
+
+    #[test]
+    fn anchored_under_range_wildcards_root_and_empty() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true)?;
+        let res = remember(
+            &mut c,
+            &json!([
+                {"kind": "fact", "scope": "proj", "observed_at": "2026-12-03", "text": "exact folder"},
+                {"kind": "fact", "scope": "proj", "observed_at": "2026-12-03", "text": "nested `a_b/c.rs`"},
+                {"kind": "fact", "scope": "proj", "observed_at": "2026-12-03", "text": "false wildcard `axb/c.rs`"},
+                {"kind": "fact", "scope": "proj", "observed_at": "2026-12-03", "text": "percent `100%/mod.rs`"},
+                {"kind": "fact", "scope": "proj", "observed_at": "2026-12-03", "text": "root `Cargo.toml`"},
+            ]),
+            &[],
+            "cli",
+        )?;
+        let first_chunk_id = res["stored"][0]["id"].as_i64().unwrap();
+        let pct_chunk_id = res["stored"][3]["id"].as_i64().unwrap();
+        c.execute(
+            "INSERT OR IGNORE INTO memory_anchors(source_id, anchor)
+             SELECT source_id, 'a_b' FROM chunks WHERE id=?1",
+            [first_chunk_id],
+        )?;
+        c.execute(
+            "INSERT OR IGNORE INTO memory_anchors(source_id, anchor)
+             SELECT source_id, '100%/mod.rs' FROM chunks WHERE id=?1",
+            [pct_chunk_id],
+        )?;
+
+        let (n, rows) = anchored_under(&c, "a_b", 10)?;
+        assert_eq!(n, 2);
+        assert_eq!(rows.len(), 2);
+
+        let (n_upper, rows_upper) = anchored_under(&c, "A_B", 10)?;
+        assert_eq!(n_upper, 1);
+        assert_eq!(rows_upper[0]["text"], "nested `a_b/c.rs`");
+
+        let (n_pct, rows_pct) = anchored_under(&c, "100%", 10)?;
+        assert_eq!(n_pct, 1);
+        assert_eq!(rows_pct.len(), 1);
+
+        let (n_root, rows_root) = anchored_under(&c, ".", 10)?;
+        assert_eq!(n_root, 1);
+        assert_eq!(rows_root[0]["text"], "root `Cargo.toml`");
+
+        let (n_empty, rows_empty) = anchored_under(&c, "missing", 10)?;
+        assert_eq!(n_empty, 0);
+        assert!(rows_empty.is_empty());
+        Ok(())
+    }
 }

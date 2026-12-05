@@ -1,9 +1,9 @@
 //! Recall: activation scoring and associative (PPR) neighbours.
 
 use super::{
-    Connection, HYDRATE_CHUNK, HashMap, HashSet, MEMORY_SCOPE, MemoryMeta, OptionalExtension,
-    PUBLIC_MEMORY, PathBuf, Result, ToSql, Value, anchors_for_ids, candidates, in_placeholders,
-    json, metadata_for_ids, normalize_scope, origins_for_ids, records, semantic, tag, tags_for_ids,
+    Connection, HYDRATE_CHUNK, HashMap, HashSet, MEMORY_SCOPE, MemoryMeta, PUBLIC_MEMORY, PathBuf,
+    Result, ToSql, Value, anchors_for_ids, candidates, in_placeholders, json, metadata_for_ids,
+    normalize_scope, origins_for_ids, records, semantic, tag, tags_for_ids,
 };
 
 /// Weights for the unified activation score in [`recall_with_config`] (#667, #668).
@@ -185,7 +185,7 @@ fn neighbors_for_ids(c: &Connection, ids: &[i64]) -> Result<HashMap<i64, Neighbo
              JOIN chunks c ON c.source_id=s.id
              WHERE c.id IN ({ph}) AND s.status='indexed' AND {PUBLIC_MEMORY}"
         );
-        let mut s = c.prepare(&sql)?;
+        let mut s = c.prepare_cached(&sql)?;
         let params: Vec<&dyn ToSql> = chunk.iter().map(|id| id as &dyn ToSql).collect();
         let rows = s.query_map(params.as_slice(), |r| {
             Ok((
@@ -220,7 +220,7 @@ fn query_feature_ids(
         let sql = sql_template
             .replace("{PH}", &ph)
             .replace("{PROJ}", &format!("?{proj_idx}"));
-        let mut s = c.prepare(&sql)?;
+        let mut s = c.prepare_cached(&sql)?;
         let mut params: Vec<&dyn ToSql> = chunk.iter().map(|f| f as &dyn ToSql).collect();
         let proj_owned = project.to_string();
         params.push(&proj_owned);
@@ -230,7 +230,7 @@ fn query_feature_ids(
         for row in rows {
             let (id, feat) = row?;
             let list = by_feature.entry(feat).or_default();
-            if !list.contains(&id) {
+            if list.last() != Some(&id) {
                 list.push(id);
             }
         }
@@ -272,12 +272,12 @@ fn associative_neighbors(
     c: &Connection,
     project: &str,
     only: &HashSet<i64>,
+    n_mem: i64,
     seeds: &[SeedInfo],
     tags_map: &HashMap<i64, Vec<String>>,
     meta_map: &HashMap<i64, MemoryMeta>,
-    alpha: f64,
 ) -> Result<HashMap<i64, f64>> {
-    if alpha <= 0.0 || seeds.is_empty() {
+    if seeds.is_empty() {
         return Ok(HashMap::new());
     }
     let seed_ids: Vec<i64> = seeds.iter().map(|s| s.id).collect();
@@ -350,15 +350,6 @@ fn associative_neighbors(
     }
 
     if !tag_seeds.is_empty() {
-        let n_mem: i64 = c.query_row(
-            &format!(
-                "SELECT count(*) FROM memories m JOIN sources s ON s.id=m.source_id
-                 WHERE s.status='indexed' AND {PUBLIC_MEMORY}
-                   AND ({MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}=?1)"
-            ),
-            [project],
-            |r| r.get(0),
-        )?;
         let mut features: Vec<String> = tag_seeds.keys().cloned().collect();
         features.sort_unstable();
         let sql = format!(
@@ -415,9 +406,6 @@ fn associative_neighbors(
         );
     }
 
-    for v in assoc.values_mut() {
-        *v *= alpha;
-    }
     Ok(assoc)
 }
 
@@ -447,18 +435,13 @@ pub fn recall_with_config(
     } else {
         semantic::search(c, query, 20, &filters, models)?
     };
-    let t_ref: Option<String> = c
-        .query_row(
-            &format!(
-                "SELECT max(m.observed_at) FROM memories m JOIN sources s ON s.id=m.source_id
-                 WHERE s.status='indexed' AND {PUBLIC_MEMORY}
-                   AND ({MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}=?1)"
-            ),
-            [&project],
-            |r| r.get(0),
-        )
-        .optional()?
-        .flatten();
+    let (t_ref, n_mem): (Option<String>, i64) = c
+        .prepare_cached(&format!(
+            "SELECT max(m.observed_at), count(*) FROM memories m JOIN sources s ON s.id=m.source_id
+             WHERE s.status='indexed' AND {PUBLIC_MEMORY}
+               AND ({MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}=?1)"
+        ))?
+        .query_row([&project], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let t_ref_days = t_ref.as_deref().and_then(parse_days);
     let q_tok = query_tokens(query);
     let has_diag = has_diagnostic_signature(query);
@@ -535,15 +518,22 @@ pub fn recall_with_config(
     seed_candidates.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| b.id.cmp(&a.id)));
     seed_candidates.truncate(ASSOC_SEEDS);
 
-    let assoc_map = associative_neighbors(
-        c,
-        &project,
-        &only,
-        &seed_candidates,
-        &tags_map,
-        &meta_map,
-        cfg.alpha,
-    )?;
+    let mut assoc_map = if cfg.alpha <= 0.0 {
+        HashMap::new()
+    } else {
+        associative_neighbors(
+            c,
+            &project,
+            &only,
+            n_mem,
+            &seed_candidates,
+            &tags_map,
+            &meta_map,
+        )?
+    };
+    for score in assoc_map.values_mut() {
+        *score *= cfg.alpha;
+    }
 
     let mut new_ids: Vec<i64> = assoc_map
         .iter()
