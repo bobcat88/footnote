@@ -4,7 +4,7 @@
 //! stored in SQLite, so a query never scans the corpus and memory does not grow with it. Two models are blended 50/50 (z-scores over the
 //! shortlist), then fused with the BM25 scores: `0.55 * dense + 0.45 * lexical`, each z-scored over its own top-100. Query encoding goes
 //! through a resident helper process (one per model), so the model is loaded once and a query costs milliseconds.
-use crate::manifest::ModelManifest;
+use crate::manifest::{ModelManifest, ModelManifestMetadata};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -19,7 +19,7 @@ pub const MIGRATION: &str = "CREATE TABLE embedding_models(identity TEXT PRIMARY
 
 enum ManifestView {
     Typed(ModelManifest),
-    Legacy(Value),
+    Legacy(ModelManifestMetadata),
 }
 
 impl ManifestView {
@@ -33,21 +33,25 @@ impl ManifestView {
     fn runtime(&self) -> &str {
         match self {
             Self::Typed(manifest) => &manifest.runtime,
-            Self::Legacy(value) => value["runtime"].as_str().unwrap_or("onnx"),
+            Self::Legacy(metadata) => &metadata.runtime,
         }
     }
 
     fn dimension(&self) -> Option<u64> {
         match self {
             Self::Typed(manifest) => u64::try_from(manifest.dimension).ok(),
-            Self::Legacy(value) => value["dimension"].as_u64(),
+            Self::Legacy(metadata) => metadata.dimension,
         }
     }
 
     fn file_hash(&self, name: &str) -> Option<&str> {
         match self {
             Self::Typed(manifest) => manifest.files.get(name).map(|file| file.sha256.as_str()),
-            Self::Legacy(value) => value["files"][name]["sha256"].as_str(),
+            Self::Legacy(metadata) => metadata
+                .files
+                .get(name)
+                .map(|file| file.sha256.as_str())
+                .filter(|hash| !hash.is_empty()),
         }
     }
 }
@@ -3124,31 +3128,10 @@ fn is_non_english_query(query: &str) -> bool {
 /// Return `true` when `manifest.json` identifies an English-only encoder (such as `Xenova/gte-small`).
 #[must_use]
 fn is_english_only_model(manifest_json: &str) -> bool {
-    let Some(v) = serde_json::from_str::<Value>(manifest_json).ok() else {
+    let Ok(manifest) = serde_json::from_str::<ModelManifestMetadata>(manifest_json) else {
         return false;
     };
-    if let Some(langs) = v.get("languages").and_then(Value::as_array)
-        && !langs.is_empty()
-        && langs
-            .iter()
-            .all(|x| x.as_str().is_some_and(|s| s.eq_ignore_ascii_case("en")))
-    {
-        return true;
-    }
-    if v.get("language")
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.eq_ignore_ascii_case("en"))
-    {
-        return true;
-    }
-    v.get("repository")
-        .and_then(Value::as_str)
-        .is_some_and(|repo| {
-            repo.eq_ignore_ascii_case("Xenova/gte-small")
-                || repo
-                    .rsplit_once('/')
-                    .is_some_and(|(_, name)| name.eq_ignore_ascii_case("gte-small"))
-        })
+    manifest.hints.is_english_only()
 }
 
 /// Compute per-model z-score blend weights (#398): non-English queries gate out English-only
