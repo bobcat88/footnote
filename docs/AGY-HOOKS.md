@@ -91,3 +91,15 @@ All interceptions run inside `footnote hook lean` (`PreToolUse`) with strict fai
    - Always returns `{"decision": "allow"}`; when an indexed Footnote Code graph exists for the workspace, includes a concise `reason` pointing to `footnote_code` / `footnote grep`.
 5. **Shell compaction on `run_command`:**
    - Continues wrapping eligible external commands (`rg`, `grep`, `git`, `cargo`, `pytest`, etc.) with `footnote run -- ...` via `overwrite.CommandLine`, while leaving PowerShell cmdlets like `Get-ChildItem` untouched.
+
+## 5. Shell rewrite and permissions (`#546`)
+
+`footnote hook lean` rewrites shell commands to `footnote run -- ...` to shrink output. It must not grant permission: a command the user would be asked about (`git push --force`, `gh pr merge`, `make deploy`) is still asked about after the rewrite.
+
+| Host | Output on a rewrite | Why |
+|---|---|---|
+| Claude Code | `{"hookSpecificOutput": {"hookEventName": "PreToolUse", "updatedInput": {...}}}`, no `permissionDecision` | Claude Code documents `updatedInput` combined with `allow` (skips the prompt) or `ask` (always prompts, even for commands the user's rules allow). With no decision, the user's allow, ask and deny rules and prompts evaluate the rewritten command as usual. |
+| Codex | none: the command runs unchanged | Codex accepts `updatedInput` only with `permissionDecision: "allow"`, and cannot say "rewrite but keep asking". Footnote does not rewrite for Codex until it can. Logged as `codex-needs-allow`. |
+| Antigravity | `{"decision": "allow", "overwrite": {...}}` (unchanged) | Antigravity treats a missing `decision` as a denial, so the hook already answers `allow` on every passthrough. The rewrite grants nothing a passthrough did not. |
+
+Verified against the hook documentation of each host on 2026-12-05 (Claude Code: code.claude.com/docs/en/hooks; Codex: its hooks page). The Claude Code behavior for `updatedInput` with no decision is inferred from that text, not exercised live.
