@@ -372,9 +372,12 @@ pub(crate) struct RememberItem<'a> {
     anchors: Vec<String>,
     /// The live memory this one replaces: its source id and its chunk id.
     supersedes: Option<(i64, i64)>,
+    /// The memory it replaces carries `binding` or `locked`, so an MCP caller's change waits for review (#472).
+    supersedes_guarded: bool,
 }
 
-/// Check one `remember` item in `tx` and route its scope. `origin == "mcp"` limits `supersedes` to public memories.
+/// Check one `remember` item in `tx` and route its scope. `origin == "mcp"` limits `supersedes` to public memories of the
+/// same scope, and a `binding` or `locked` target sends the change to review (#472).
 pub(crate) fn parse_remember_item<'a>(
     tx: &Connection,
     m: &'a Value,
@@ -413,6 +416,7 @@ pub(crate) fn parse_remember_item<'a>(
             anchors.push(auto);
         }
     }
+    let mut supersedes_guarded = false;
     let supersedes = match &m["supersedes"] {
         Value::Null => None,
         v => {
@@ -427,6 +431,24 @@ pub(crate) fn parse_remember_item<'a>(
                 private == (scope == "personal"),
                 "supersession crosses the personal scope boundary"
             );
+            if origin == "mcp" {
+                let target_scope: String = tx.query_row(
+                    &format!("SELECT {MEMORY_SCOPE} FROM memories m WHERE m.source_id=?1"),
+                    [source],
+                    |r| r.get(0),
+                )?;
+                let target_scope = normalize_scope(&target_scope);
+                anyhow::ensure!(
+                    target_scope == scope,
+                    "memory {target_chunk} is in scope `{target_scope}`; a memory in scope `{scope}` cannot supersede it. Save with scope `{target_scope}`, or save without `supersedes`"
+                );
+                supersedes_guarded = has_tags(tx)?
+                    && tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM memory_tags WHERE source_id=?1 AND tag IN ('binding','locked'))",
+                        [source],
+                        |r| r.get(0),
+                    )?;
+            }
             Some((source, target_chunk))
         }
     };
@@ -440,6 +462,7 @@ pub(crate) fn parse_remember_item<'a>(
         tags,
         anchors,
         supersedes,
+        supersedes_guarded,
     })
 }
 
@@ -505,6 +528,7 @@ impl<'a> SaveBatch<'a> {
             tags,
             anchors,
             supersedes,
+            supersedes_guarded,
         } = item;
         self.routed += usize::from(routed_from.is_some());
         let personal_proposal = origin == "mcp" && scope == "personal";
@@ -555,6 +579,7 @@ impl<'a> SaveBatch<'a> {
         };
         let pending = personal_proposal
             || sensitive_reason.is_some()
+            || (origin == "mcp" && supersedes_guarded)
             || (origin == "mcp"
                 && kind == "preference"
                 && (scope == "global" || tags.contains(&"binding")));

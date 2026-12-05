@@ -2895,6 +2895,63 @@ fn remember_rejects_superseding_retired_memory() {
     );
 }
 
+fn mcp_supersede(
+    c: &mut rusqlite::Connection,
+    scope: &str,
+    kind: &str,
+    old: i64,
+) -> anyhow::Result<serde_json::Value> {
+    super::remember(
+        c,
+        &serde_json::json!([{
+            "text": "Replacement text for issue 472.",
+            "kind": kind,
+            "scope": scope,
+            "observed_at": "2026-12-05",
+            "supersedes": old
+        }]),
+        &[],
+        "mcp",
+    )
+}
+
+#[test]
+fn mcp_supersedes_refuses_a_target_in_another_scope() {
+    let (_dir, mut c) = test_db();
+    let ids = save_test(
+        &mut c,
+        serde_json::json!([
+            {"text": "Global fact for issue 472.", "kind": "fact", "scope": "global", "observed_at": "2026-12-01"},
+            {"text": "Beta fact for issue 472.", "kind": "fact", "scope": "beta", "observed_at": "2026-12-01"}
+        ]),
+    );
+    for old in &ids {
+        let err = mcp_supersede(&mut c, "alpha", "fact", *old).expect_err("cross-scope supersedes");
+        assert!(err.to_string().contains("cannot supersede"), "{err}");
+        assert_eq!(status_by_chunk(&c, *old), "indexed");
+    }
+    // A global memory may supersede a global one, and a project memory a memory of the same project.
+    let report = mcp_supersede(&mut c, "global", "fact", ids[0]).unwrap();
+    assert_eq!(status_by_chunk(&c, ids[0]), "superseded", "{report}");
+    mcp_supersede(&mut c, "beta", "fact", ids[1]).unwrap();
+    assert_eq!(status_by_chunk(&c, ids[1]), "superseded");
+}
+
+#[test]
+fn mcp_supersedes_of_a_binding_memory_waits_for_review() {
+    let (_dir, mut c) = test_db();
+    let ids = save_test(
+        &mut c,
+        serde_json::json!([{
+            "text": "Always run the full gate before pushing, issue 472.",
+            "kind": "fact", "scope": "alpha", "observed_at": "2026-12-01", "tags": ["binding"]
+        }]),
+    );
+    let report = mcp_supersede(&mut c, "alpha", "fact", ids[0]).unwrap();
+    assert_eq!(report["stored"][0]["pending_review"], true, "{report}");
+    assert_eq!(status_by_chunk(&c, ids[0]), "indexed");
+}
+
 #[test]
 fn remember_overwriting_same_active_path_never_self_supersedes() {
     let (_dir, mut c) = test_db();

@@ -75,7 +75,7 @@ footnote memory-rescope --id 354 --to user
 ```
 
 - **Correcting.** An agent corrects a memory by saving a new one that supersedes the old one. Nothing is deleted:
-  `footnote memory-restore <id>` brings the old one back.
+  `footnote memory-restore <id>` brings the old one back. An agent can only supersede a memory in the same scope, and replacing a `binding` or `locked` memory waits for your review.
 - **Waiting for your review.** A `user` preference proposed by an agent, a `binding` preference, and any `personal`
   memory proposed by an agent are held as pending. They are not recalled until you approve them with
   `footnote memory-restore <id>`, or reject them with `footnote forget <id>`. A preference can steer an agent in
