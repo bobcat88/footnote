@@ -331,11 +331,7 @@ pub fn remember_in_project(
         .as_array()
         .filter(|a| !a.is_empty() && a.len() <= MAX_BATCH)
         .with_context(|| format!("expected a JSON array of 1 to {MAX_BATCH} memories"))?;
-    if has_files(c)? {
-        bail!(
-            "this is a corpus database; agent memory goes in its own database (agents never write to a corpus)"
-        );
-    }
+    ensure_memory_db(c)?;
     let routing_project = current_project.map(project_scope).filter(|p| {
         !p.is_empty()
             && !matches!(p.as_str(), "global" | "user" | "personal")
@@ -351,6 +347,16 @@ pub fn remember_in_project(
     }
     tx.commit()?;
     Ok(post_commit_enrich(c, batch, models))
+}
+
+/// Refuse a corpus database: agent memory goes in its own database.
+pub(crate) fn ensure_memory_db(c: &Connection) -> Result<()> {
+    if has_files(c)? {
+        bail!(
+            "this is a corpus database; agent memory goes in its own database (agents never write to a corpus)"
+        );
+    }
+    Ok(())
 }
 
 /// One `remember` item, checked: what the caller sent, with the scope routed and the code anchors completed.
