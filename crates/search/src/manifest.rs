@@ -36,18 +36,11 @@ impl ModelManifestHints {
     }
 }
 
-#[derive(Default, Deserialize)]
-pub struct ModelManifestMetadata {
-    #[serde(default)]
-    pub files: HashMap<String, FileEntry>,
-    pub dimension: Option<u64>,
-    #[serde(default = "default_runtime")]
-    pub runtime: String,
-    #[serde(flatten, default)]
-    pub hints: ModelManifestHints,
-}
-
+/// The one `manifest.json` contract for every runtime. Missing fields take their defaults so ONNX manifests, llama.cpp manifests
+/// and sparse metadata all parse; each consumer then checks what it needs (`validate_onnx`, `validate_llama`, `dimension_in_range`,
+/// `file_hash`), so an empty manifest never passes with width 0 or without file hashes. Malformed JSON is still an error.
 #[derive(Deserialize)]
+#[serde(default)]
 pub struct ModelManifest {
     pub files: HashMap<String, FileEntry>,
     pub pooling: String,
@@ -56,17 +49,35 @@ pub struct ModelManifest {
     pub max_length: usize,
     pub dimension: usize,
     pub pad_token: Option<String>,
-    #[serde(default = "default_runtime")]
     pub runtime: String,
-    #[serde(flatten, default)]
+    #[serde(flatten)]
     pub hints: ModelManifestHints,
 }
 
-fn default_runtime() -> String {
-    "onnx".into()
+impl Default for ModelManifest {
+    fn default() -> Self {
+        Self {
+            files: HashMap::new(),
+            pooling: String::new(),
+            query_prefix: String::new(),
+            passage_prefix: String::new(),
+            max_length: 0,
+            dimension: 0,
+            pad_token: None,
+            runtime: "onnx".into(),
+            hints: ModelManifestHints::default(),
+        }
+    }
 }
 
+/// Widest embedding a manifest may declare.
+pub const MAX_DIMENSION: usize = 4096;
+
 impl ModelManifest {
+    pub fn parse(json: &str) -> anyhow::Result<Self> {
+        Ok(serde_json::from_str(json)?)
+    }
+
     /// Validate the fixed recipe required by the ONNX encoder.
     pub fn validate_onnx(&self) -> anyhow::Result<()> {
         if self.pooling != "attention-mask-mean-l2"
@@ -76,6 +87,28 @@ impl ModelManifest {
             anyhow::bail!("unsupported embedding recipe");
         }
         Ok(())
+    }
+
+    /// Fields a llama.cpp encoder needs before it loads the weights; `llama::Gguf::load` then checks the pooling name, the
+    /// length bound and that the model's own width matches `dimension`.
+    pub fn validate_llama(&self) -> anyhow::Result<()> {
+        if self.pooling.is_empty() || self.dimension == 0 {
+            anyhow::bail!("unsupported embedding recipe");
+        }
+        Ok(())
+    }
+
+    /// The declared width when it is within `1..=MAX_DIMENSION`.
+    pub fn dimension_in_range(&self) -> Option<usize> {
+        Some(self.dimension).filter(|d| (1..=MAX_DIMENSION).contains(d))
+    }
+
+    /// The SHA-256 the manifest lists for `name`, if any (an empty hash counts as none).
+    pub fn file_hash(&self, name: &str) -> Option<&str> {
+        self.files
+            .get(name)
+            .map(|file| file.sha256.as_str())
+            .filter(|hash| !hash.is_empty())
     }
 }
 
@@ -133,17 +166,55 @@ mod tests {
     }
 
     #[test]
+    fn onnx_manifest_reads_through_the_one_contract() {
+        let manifest = ModelManifest::parse(
+            r#"{"files":{"model.onnx":{"sha256":"abc"},"tokenizer.json":{"sha256":"def"}},"pooling":"attention-mask-mean-l2","query_prefix":"","passage_prefix":"","max_length":512,"dimension":384}"#,
+        )
+        .unwrap();
+        assert_eq!(manifest.runtime, "onnx");
+        assert_eq!(manifest.dimension_in_range(), Some(384));
+        assert_eq!(manifest.file_hash("model.onnx"), Some("abc"));
+        assert!(manifest.validate_onnx().is_ok());
+    }
+
+    #[test]
+    fn llama_manifest_without_pooling_still_parses() {
+        let manifest = ModelManifest::parse(
+            r#"{"runtime":"llama.cpp","files":{"model.gguf":{"sha256":"def"}},"dimension":768}"#,
+        )
+        .unwrap();
+        assert_eq!(manifest.runtime, "llama.cpp");
+        assert_eq!(manifest.dimension_in_range(), Some(768));
+        assert_eq!(manifest.file_hash("model.gguf"), Some("def"));
+        // The encoder still needs a pooling before it loads the weights.
+        assert!(manifest.validate_llama().is_err());
+    }
+
+    #[test]
+    fn malformed_or_empty_manifests_do_not_pass() {
+        assert!(ModelManifest::parse("{").is_err());
+        assert!(ModelManifest::parse(r#"{"dimension":"wide"}"#).is_err());
+        let empty = ModelManifest::parse("{}").unwrap();
+        assert_eq!(empty.runtime, "onnx");
+        assert_eq!(empty.dimension_in_range(), None);
+        assert_eq!(empty.file_hash("model.onnx"), None);
+        assert!(empty.validate_onnx().is_err());
+        assert!(empty.validate_llama().is_err());
+        let wide = ModelManifest::parse(r#"{"dimension":4097}"#).unwrap();
+        assert_eq!(wide.dimension_in_range(), None);
+        let blank = ModelManifest::parse(r#"{"files":{"model.onnx":{"sha256":""}}}"#).unwrap();
+        assert_eq!(blank.file_hash("model.onnx"), None);
+    }
+
+    #[test]
     fn sparse_language_hints_remain_typed() {
-        let manifest: ModelManifestMetadata =
-            serde_json::from_str(r#"{"repository":"Xenova/gte-small"}"#).unwrap();
+        let manifest = ModelManifest::parse(r#"{"repository":"Xenova/gte-small"}"#).unwrap();
         assert!(manifest.hints.is_english_only());
 
-        let manifest: ModelManifestMetadata =
-            serde_json::from_str(r#"{"languages":["en","EN"]}"#).unwrap();
+        let manifest = ModelManifest::parse(r#"{"languages":["en","EN"]}"#).unwrap();
         assert!(manifest.hints.is_english_only());
 
-        let manifest: ModelManifestMetadata =
-            serde_json::from_str(r#"{"languages":["en","fr"]}"#).unwrap();
+        let manifest = ModelManifest::parse(r#"{"languages":["en","fr"]}"#).unwrap();
         assert!(!manifest.hints.is_english_only());
     }
 }

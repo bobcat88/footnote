@@ -207,10 +207,8 @@ fn load_cpu(file: &Path, m: &ModelManifest) -> Result<crate::llama::Gguf> {
 impl LlamaSlots {
     /// Why documents are on the CPU, for the status line.
     fn why_cpu(&self) -> String {
-        if !crate::device::gpu_installed() {
-            crate::device::NOT_INSTALLED.into()
-        } else if crate::device::gpu_disabled_by_setting() {
-            "FOOTNOTE_EMBED_DEVICE=cpu".into()
+        if let Some(reason) = crate::device::off_reason() {
+            reason
         } else if !crate::device::gpu_allowed() {
             "queries and one-off commands stay on the CPU".into()
         } else {
@@ -350,6 +348,7 @@ impl Encoder {
 
     #[cfg(feature = "llama")]
     fn load_gguf(model: &Path, m: ModelManifest, manifest_bytes: &[u8]) -> Result<Self> {
+        m.validate_llama()?;
         verify_file_streaming(model, &m, "model.gguf")?;
         // shortcut: llama.cpp reads the file again after the hash check (it takes a path, not bytes), so a file swapped in that
         // window is not caught; the model directory is the user's own. Upgrade by loading from a verified copy if that changes.
