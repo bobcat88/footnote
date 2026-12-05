@@ -1,0 +1,335 @@
+//! Resident encoders (one per model directory) and the cache of encoded query vectors.
+use super::*;
+
+pub(super) struct Encoded {
+    pub(super) vectors: crate::encoder::Vectors,
+    pub(super) model_sha256: String,
+    pub(super) truncated_at_limit: usize,
+    pub(super) dimension: usize,
+}
+pub(super) fn check_identity(expected: &str, encoded: &Encoded) -> Result<()> {
+    if encoded.model_sha256 != expected {
+        bail!("embedding model changed during request; retry with immutable model artifacts");
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ resident encoders
+/// One loaded encoder per model directory, for the life of the process (the MCP server, the daemon): loading costs about a second,
+/// a query a few milliseconds.
+/// Each encoder has its own lock (#152): the pool's lock is held only to find or load one, so requests using different models
+/// (the default pair is two) run at the same time instead of queueing behind one lock for every inference. One ONNX session runs
+/// one call at a time (`run` takes `&mut self`); more sessions per model would cost its weights in RAM again.
+pub(super) type Shared = std::sync::Arc<Mutex<crate::encoder::Encoder>>;
+pub(super) static ENCODERS: OnceLock<Mutex<HashMap<PathBuf, (String, Shared)>>> = OnceLock::new();
+
+/// Return freed heap arenas to the OS on glibc Linux after dropping ONNX sessions and matrices (#397).
+pub(super) fn trim_allocator_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: `malloc_trim(0)` is a thread-safe glibc call taking a scalar pad size and no pointers.
+        let _ = unsafe { malloc_trim(0) };
+    }
+}
+
+/// Which ONNX sessions `(query, bulk)` are currently allocated for `model` in the resident pool, or `None` if `model` is not loaded.
+pub fn loaded_sessions(model: &Path) -> Option<(bool, bool)> {
+    let pool = ENCODERS.get()?;
+    let guard = pool.lock().ok()?;
+    let (_, enc) = guard.get(model)?;
+    let e = enc.lock().ok()?;
+    Some(e.loaded_sessions())
+}
+
+/// Per-model load gates: one thread loads a given model, others wanting the same one wait on its gate (single flight), while other models
+/// and cache hits only need the pool lock for a lookup.
+pub(super) type LoadGates = Mutex<HashMap<PathBuf, std::sync::Arc<Mutex<()>>>>;
+pub(super) static ENCODER_LOADS: OnceLock<LoadGates> = OnceLock::new();
+
+/// The cached value for `key` when its manifest hash is `expected`, else `load()` it and cache it. The pool lock is held only for
+/// the lookup and the insert, never across `load` (#219: about a second of disk and session setup that used to stall every model).
+/// Two threads wanting the same uncached model serialize on its gate: the second finds the first's value on its re-check and
+/// never loads. A failed load caches nothing, so the next caller retries.
+pub(super) fn get_or_load<V: Clone>(
+    pool: &Mutex<HashMap<PathBuf, (String, V)>>,
+    gates: &LoadGates,
+    key: &Path,
+    expected: &str,
+    load: impl FnOnce() -> Result<V>,
+) -> Result<V> {
+    let lookup = || -> Result<Option<V>> {
+        let guard = pool
+            .lock()
+            .map_err(|_| anyhow::anyhow!("encoder pool poisoned"))?;
+        Ok(match guard.get(key) {
+            Some((sha, v)) if sha == expected => Some(v.clone()),
+            _ => None,
+        })
+    };
+    if let Some(v) = lookup()? {
+        return Ok(v);
+    }
+    let gate = gates
+        .lock()
+        .map_err(|_| anyhow::anyhow!("encoder load gates poisoned"))?
+        .entry(key.to_path_buf())
+        .or_default()
+        .clone();
+    // A poisoned gate guards no data: a loader that panicked cached nothing, so go on and load.
+    let _loading = gate.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = lookup()? {
+        return Ok(v);
+    }
+    // Not loaded yet, or the manifest changed on disk since it was loaded: load the model now.
+    let v = load()?;
+    pool.lock()
+        .map_err(|_| anyhow::anyhow!("encoder pool poisoned"))?
+        .insert(key.to_path_buf(), (expected.to_string(), v.clone()));
+    Ok(v)
+}
+
+pub(super) fn encode_batch(
+    model: &Path,
+    expected: &str,
+    texts: &[String],
+    kind: &str,
+) -> Result<Encoded> {
+    let one: Shared = get_or_load(
+        ENCODERS.get_or_init(Default::default),
+        ENCODER_LOADS.get_or_init(Default::default),
+        model,
+        expected,
+        || {
+            let e = crate::metrics::timed!("encoder.load", crate::encoder::Encoder::load(model))?;
+            Ok(std::sync::Arc::new(Mutex::new(e)))
+        },
+    )?;
+    let mut encoder = one
+        .lock()
+        .map_err(|_| anyhow::anyhow!("encoder poisoned"))?;
+    let e = crate::metrics::timed!(
+        if kind == "query" {
+            "encoder.query"
+        } else {
+            "encoder.passages"
+        },
+        encoder.encode(texts, kind)
+    )?;
+    Ok(Encoded {
+        vectors: e.vectors,
+        model_sha256: encoder.model_sha256.clone(),
+        truncated_at_limit: e.truncated_at_limit,
+        dimension: encoder.dimension(),
+    })
+}
+pub(super) fn encode_with_identity(
+    model: &Path,
+    expected: &str,
+    texts: &[String],
+    kind: &str,
+) -> Result<Encoded> {
+    if texts.is_empty() {
+        bail!("embedding batch must not be empty");
+    }
+    let mut merged: Option<Encoded> = None;
+    for part in texts.chunks(BATCH) {
+        let e = encode_batch(model, expected, part, kind)?;
+        check_identity(expected, &e)?;
+        if e.vectors.len() != part.len()
+            || e.vectors.dim() != e.dimension
+            || e.vectors.rows().any(|v| {
+                v.iter().any(|x| !x.is_finite())
+                    || (v.iter().map(|x| x * x).sum::<f64>() - 1.0).abs() > 0.01
+            })
+        {
+            bail!("embedding model/dimension/norm mismatch");
+        }
+        match merged.as_mut() {
+            None => merged = Some(e),
+            Some(m) => {
+                m.truncated_at_limit += e.truncated_at_limit;
+                m.vectors.append(&e.vectors)?;
+            }
+        }
+    }
+    merged.context("embedding batch produced no vectors")
+}
+pub(super) fn encode(model: &Path, texts: &[String], kind: &str) -> Result<Encoded> {
+    if texts.is_empty() {
+        bail!("embedding batch must not be empty");
+    }
+    let (expected, _) = crate::metrics::timed!("model.identity", identity(model))?;
+    encode_with_identity(model, &expected, texts, kind)
+}
+
+/// The `embed` command: the full-precision vectors the index would store, before int8 quantization.
+pub fn embed(model: &Path, texts: &[String], kind: &str) -> Result<Value> {
+    let t = std::time::Instant::now();
+    let e = encode(model, texts, kind)?;
+    Ok(
+        json!({"vectors": e.vectors.rows().collect::<Vec<_>>(), "model_sha256": e.model_sha256, "truncated_at_limit": e.truncated_at_limit,
+              "seconds": t.elapsed().as_secs_f64()}),
+    )
+}
+
+/// Query vectors already encoded, by model identity and query text, oldest first: one `find` over many corpora asks every corpus
+/// the same question with the same models, and encoding it once is enough (#670). The vector depends on nothing else.
+pub(super) const QUERY_VECTORS_KEPT: usize = 16;
+pub(super) type QueryVectors = Vec<((String, String), Arc<Vec<f64>>)>;
+pub(super) static QUERY_VECTORS: OnceLock<Mutex<QueryVectors>> = OnceLock::new();
+pub(super) type QueryVectorGates = Mutex<HashMap<(String, String), std::sync::Weak<Mutex<()>>>>;
+pub(super) static QUERY_VECTOR_GATES: OnceLock<QueryVectorGates> = OnceLock::new();
+pub(super) struct QueryGateCleanup<'a> {
+    pub(super) gates: &'a QueryVectorGates,
+    pub(super) key: (String, String),
+    pub(super) gate: Option<Arc<Mutex<()>>>,
+}
+impl Drop for QueryGateCleanup<'_> {
+    fn drop(&mut self) {
+        drop(self.gate.take());
+        if let Ok(mut guard) = self.gates.lock() {
+            if guard.get(&self.key).is_some_and(|w| w.strong_count() == 0) {
+                guard.remove(&self.key);
+            }
+            guard.retain(|_, w| w.strong_count() > 0);
+        }
+    }
+}
+pub(super) fn query_vector_with(
+    identity: &str,
+    q: &str,
+    encode: impl FnOnce() -> Result<Vec<f64>>,
+) -> Result<Arc<Vec<f64>>> {
+    let cache = QUERY_VECTORS.get_or_init(Default::default);
+    let lookup = || -> Result<Option<Arc<Vec<f64>>>> {
+        let mut kept = cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("query vector cache poisoned"))?;
+        if let Some(i) = kept
+            .iter()
+            .position(|((id, text), _)| id == identity && text == q)
+        {
+            let hit = kept.remove(i);
+            let v = hit.1.clone();
+            kept.push(hit);
+            return Ok(Some(v));
+        }
+        Ok(None)
+    };
+    if let Some(v) = lookup()? {
+        return Ok(v);
+    }
+    let gates = QUERY_VECTOR_GATES.get_or_init(Default::default);
+    let key = (identity.to_string(), q.to_string());
+    let gate = {
+        let mut guard = gates
+            .lock()
+            .map_err(|_| anyhow::anyhow!("query vector gates poisoned"))?;
+        guard.retain(|_, w| w.strong_count() > 0);
+        if let Some(existing) = guard.get(&key).and_then(std::sync::Weak::upgrade) {
+            existing
+        } else {
+            let created = Arc::new(Mutex::new(()));
+            guard.insert(key.clone(), Arc::downgrade(&created));
+            created
+        }
+    };
+    let cleanup = QueryGateCleanup {
+        gates,
+        key,
+        gate: Some(gate),
+    };
+    let _encoding = cleanup
+        .gate
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing query vector gate"))?
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = lookup()? {
+        return Ok(v);
+    }
+    let v = Arc::new(encode()?);
+    let mut kept = cache
+        .lock()
+        .map_err(|_| anyhow::anyhow!("query vector cache poisoned"))?;
+    kept.push(((identity.to_string(), q.to_string()), v.clone()));
+    if kept.len() > QUERY_VECTORS_KEPT {
+        kept.remove(0);
+    }
+    Ok(v)
+}
+
+pub(super) fn query_vector(model: &Path, identity: &str, q: &str) -> Result<Arc<Vec<f64>>> {
+    query_vector_with(identity, q, || {
+        let e = encode_with_identity(model, identity, &[q.to_string()], "query")?;
+        Ok(e.vectors.row(0).to_vec())
+    })
+}
+
+/// Encode query vectors for all `recipes`, using `QUERY_VECTORS` cache first and running multiple cache misses in parallel (#206).
+pub(super) fn query_vectors(
+    recipes: &[(PathBuf, String, String)],
+    q: &str,
+) -> Result<Vec<Vec<f64>>> {
+    let cache = QUERY_VECTORS.get_or_init(Default::default);
+    let mut out: Vec<Option<Vec<f64>>> = vec![None; recipes.len()];
+    {
+        let mut kept = cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("query vector cache poisoned"))?;
+        for (idx, (_, identity, _)) in recipes.iter().enumerate() {
+            if let Some(pos) = kept
+                .iter()
+                .position(|((id, text), _)| id == identity && text == q)
+            {
+                let hit = kept.remove(pos);
+                out[idx] = Some(hit.1.to_vec());
+                kept.push(hit);
+            }
+        }
+    }
+    let missing: Vec<usize> = out
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| v.is_none().then_some(i))
+        .collect();
+    if missing.len() == 1 {
+        let idx = missing[0];
+        let (m, identity, _) = &recipes[idx];
+        let v = crate::metrics::timed!("search.query_vector", query_vector(m, identity, q))?;
+        out[idx] = Some(v.to_vec());
+    } else if missing.len() > 1 {
+        let encoded: Vec<Result<(usize, Vec<f64>)>> = std::thread::scope(|s| {
+            let handles: Vec<_> = missing
+                .iter()
+                .map(|&idx| {
+                    let (m, identity, _) = &recipes[idx];
+                    s.spawn(move || {
+                        let v = crate::metrics::timed!(
+                            "search.query_vector",
+                            query_vector(m, identity, q)
+                        )?;
+                        Ok((idx, v.to_vec()))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .map_err(|_| anyhow::anyhow!("query encoding thread panicked"))?
+                })
+                .collect()
+        });
+        for item in encoded {
+            let (idx, vec) = item?;
+            out[idx] = Some(vec);
+        }
+    }
+    out.into_iter()
+        .map(|v| v.context("a query recipe was left unresolved"))
+        .collect()
+}
