@@ -83,15 +83,9 @@ fn helper_hash() -> Result<String> {
 /// unused): returns how many encoders were loaded. One in use is freed when its request ends; the next request loads it again.
 /// The matrices of a `find` across many corpora and their Tantivy readers stayed in RAM for the life of the daemon before #670.
 pub fn unload() -> usize {
-    if let Some(mut cache) = MATRICES.get().and_then(|c| c.lock().ok()) {
-        cache.clear();
-    }
-    if let Some(mut cache) = VERIFIED.get().and_then(|c| c.lock().ok()) {
-        cache.clear();
-    }
-    if let Some(mut cache) = NEEDS_REBUILD_CLEAN.get().and_then(|c| c.lock().ok()) {
-        cache.clear();
-    }
+    MATRICES.clear();
+    VERIFIED.clear();
+    NEEDS_REBUILD_CLEAN.clear();
     if let Some(mut cache) = QUERY_VECTORS.get().and_then(|c| c.lock().ok()) {
         cache.clear();
     }
@@ -1795,18 +1789,13 @@ mod resident_tests {
         c.execute_batch(state_table_only()).unwrap();
         let db_path = c.path().unwrap().to_string();
         record_needs_rebuild_clean(&c, &db_path, "m");
-        assert_eq!(NEEDS_REBUILD_CLEAN.get().unwrap().lock().unwrap().len(), 1);
+        assert_eq!(NEEDS_REBUILD_CLEAN.len(), 1);
         // An open transaction makes `BEGIN IMMEDIATE` fail, as a busy database or an I/O error would.
         c.execute_batch("BEGIN").unwrap();
         assert!(mark_dirty_embedding_state(&c, &db_path, "m").is_err());
         c.execute_batch("ROLLBACK").unwrap();
         assert!(
-            NEEDS_REBUILD_CLEAN
-                .get()
-                .unwrap()
-                .lock()
-                .unwrap()
-                .is_empty(),
+            NEEDS_REBUILD_CLEAN.is_empty(),
             "a failed mark must not leave the clean fast path in place"
         );
     }
@@ -1835,16 +1824,7 @@ mod resident_tests {
         unload();
         let t = tempfile::tempdir().unwrap();
         let c = cache_db(t.path());
-        let held = || -> HashSet<String> {
-            MATRICES
-                .get()
-                .unwrap()
-                .lock()
-                .unwrap()
-                .keys()
-                .map(|k| k.2.clone())
-                .collect()
-        };
+        let held = || -> HashSet<String> { MATRICES.keys().into_iter().map(|k| k.2).collect() };
         for i in 0..MAX_MATRICES {
             matrix(&c, &format!("m{i}")).unwrap();
         }
@@ -1871,11 +1851,11 @@ mod resident_tests {
         for i in 0..3 * MAX_CLEAN_ENTRIES {
             record_needs_rebuild_clean(&c, &db_path, &format!("m{i}"));
         }
-        let map = NEEDS_REBUILD_CLEAN.get().unwrap().lock().unwrap();
+        let map = NEEDS_REBUILD_CLEAN.keys();
         assert_eq!(map.len(), MAX_CLEAN_ENTRIES);
         let newest = format!("m{}", 3 * MAX_CLEAN_ENTRIES - 1);
         assert!(
-            map.contains_key(&(db_path, db_application_id(&c).unwrap(), newest)),
+            map.contains(&(db_path, db_application_id(&c).unwrap(), newest)),
             "the newest entry stays"
         );
     }
@@ -1886,12 +1866,7 @@ mod resident_tests {
         let t = tempfile::tempdir().unwrap();
         let (c, model) = corpus(t.path(), 5);
         go(&c, &model).unwrap();
-        let held = || {
-            (
-                MATRICES.get().map_or(0, |m| m.lock().unwrap().len()),
-                VERIFIED.get().map_or(0, |m| m.lock().unwrap().len()),
-            )
-        };
+        let held = || (MATRICES.len(), VERIFIED.len());
         let (matrices, checks) = held();
         assert!(matrices >= 1 && checks >= 1, "{matrices} {checks}");
         unload();
@@ -4051,12 +4026,7 @@ mod encoder_pool_tests {
             conns.push((c, m));
         }
         assert!(
-            VERIFIED
-                .get()
-                .unwrap()
-                .lock()
-                .unwrap()
-                .contains_key(&keys[0]),
+            VERIFIED.keys().contains(&keys[0]),
             "oldest key must still be present before re-touching"
         );
         // Re-touch the first DB on hit so it becomes most-recently-used.
@@ -4067,14 +4037,14 @@ mod encoder_pool_tests {
         let extra_m = matrix(&extra_c, identity).unwrap();
         verified(&extra_c, identity, &extra_m).unwrap();
 
-        let guard = VERIFIED.get().unwrap().lock().unwrap();
+        let guard = VERIFIED.keys();
         assert!(
             guard.len() <= MAX_VERIFIED,
             "VERIFIED len {} exceeded {MAX_VERIFIED}",
             guard.len()
         );
-        assert!(guard.contains_key(&keys[0]), "re-touched key should remain");
-        assert!(!guard.contains_key(&keys[1]), "LRU key should be evicted");
+        assert!(guard.contains(&keys[0]), "re-touched key should remain");
+        assert!(!guard.contains(&keys[1]), "LRU key should be evicted");
     }
 
     #[test]

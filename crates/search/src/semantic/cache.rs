@@ -49,19 +49,6 @@ pub(super) static CACHE_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::
 pub(super) fn next_tick() -> u64 {
     CACHE_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
-/// Make room for one new entry: drop the least recently used (smallest stamp) until fewer than `cap` remain.
-pub(super) fn evict_lru<V>(map: &mut HashMap<MatrixKey, V>, cap: usize, stamp: impl Fn(&V) -> u64) {
-    while map.len() >= cap {
-        let Some(oldest) = map
-            .iter()
-            .min_by_key(|(_, v)| stamp(v))
-            .map(|(k, _)| k.clone())
-        else {
-            break;
-        };
-        map.remove(&oldest);
-    }
-}
 pub(super) static NEXT_CONN_TOKEN: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(1);
 
@@ -84,6 +71,153 @@ pub(super) fn record_conn_check(checks: &mut Vec<ConnStateKey>, check: ConnState
     checks.push(check);
     if checks.len() > MAX_CONN_CHECKS {
         checks.remove(0);
+    }
+}
+
+/// One cached value per `(database path, application id, model identity)`, valid for the connection states recorded with it and
+/// for the database state `S` it was built from. Shared by the resident matrices, their row checks and the clean-state fast path
+/// of `needs_rebuild`: each keeps at most `cap` entries and evicts the least recently used.
+pub(super) struct ConnScopedCache<S, V> {
+    map: OnceLock<Mutex<HashMap<MatrixKey, ConnScoped<S, V>>>>,
+    cap: usize,
+    poisoned: &'static str,
+}
+#[derive(Default)]
+struct ConnScoped<S, V> {
+    used: u64,
+    conn_checks: Vec<ConnStateKey>,
+    state: S,
+    value: V,
+}
+type ScopedMap<'a, S, V> = std::sync::MutexGuard<'a, HashMap<MatrixKey, ConnScoped<S, V>>>;
+impl<S, V> ConnScopedCache<S, V> {
+    pub(super) const fn new(cap: usize, poisoned: &'static str) -> Self {
+        ConnScopedCache {
+            map: OnceLock::new(),
+            cap,
+            poisoned,
+        }
+    }
+    fn lock(&self) -> Result<ScopedMap<'_, S, V>> {
+        self.map
+            .get_or_init(Default::default)
+            .lock()
+            .map_err(|_| anyhow::anyhow!(self.poisoned))
+    }
+    /// Make room for one new entry: drop the least recently used (smallest stamp) until fewer than `cap` remain.
+    fn evict_lru(&self, map: &mut HashMap<MatrixKey, ConnScoped<S, V>>) {
+        while map.len() >= self.cap {
+            let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, e)| e.used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            map.remove(&oldest);
+        }
+    }
+    /// The value for `key` on `c`: cached while `c`'s connection state was seen before, or while `state()` still equals the state
+    /// it was built from (this connection state is then remembered too); otherwise `build` it and cache it. A database without a
+    /// path (in memory) is never cached.
+    pub(super) fn get_or_build(
+        &self,
+        c: &Connection,
+        key: MatrixKey,
+        state: impl FnOnce() -> Result<S>,
+        build: impl FnOnce(&S) -> Result<V>,
+    ) -> Result<(V, S)>
+    where
+        S: Clone + PartialEq,
+        V: Clone,
+    {
+        let conn_check = if key.0.is_empty() {
+            None
+        } else {
+            let check = conn_state_key(c)?;
+            if let Some(entry) = self.lock()?.get_mut(&key)
+                && entry.conn_checks.contains(&check)
+            {
+                entry.used = next_tick();
+                return Ok((entry.value.clone(), entry.state.clone()));
+            }
+            Some(check)
+        };
+        let state = state()?;
+        if let Some(check) = conn_check
+            && let Some(entry) = self.lock()?.get_mut(&key)
+            && entry.state == state
+        {
+            record_conn_check(&mut entry.conn_checks, check);
+            entry.used = next_tick();
+            return Ok((entry.value.clone(), entry.state.clone()));
+        }
+        let value = build(&state)?;
+        if !key.0.is_empty() {
+            let check = conn_state_key(c)?;
+            let mut map = self.lock()?;
+            if !map.contains_key(&key) {
+                self.evict_lru(&mut map);
+            }
+            map.insert(
+                key,
+                ConnScoped {
+                    used: next_tick(),
+                    conn_checks: vec![check],
+                    state: state.clone(),
+                    value: value.clone(),
+                },
+            );
+        }
+        Ok((value, state))
+    }
+    /// Whether `check` is a connection state recorded for `key`; a present entry counts as used either way.
+    pub(super) fn knows(&self, key: &MatrixKey, check: &ConnStateKey) -> Result<bool> {
+        Ok(self.lock()?.get_mut(key).is_some_and(|e| {
+            e.used = next_tick();
+            e.conn_checks.contains(check)
+        }))
+    }
+    /// Remember `check` as a connection state `key` holds for, creating the entry (default state and value) when missing.
+    pub(super) fn record(&self, key: MatrixKey, check: ConnStateKey) -> Result<()>
+    where
+        S: Default,
+        V: Default,
+    {
+        let mut map = self.lock()?;
+        if !map.contains_key(&key) {
+            self.evict_lru(&mut map);
+        }
+        let entry = map.entry(key).or_default();
+        entry.used = next_tick();
+        record_conn_check(&mut entry.conn_checks, check);
+        Ok(())
+    }
+    /// Keep only the entries whose key passes `keep`; nothing to do when the cache was never used or is poisoned.
+    pub(super) fn retain(&self, mut keep: impl FnMut(&MatrixKey) -> bool) {
+        if let Some(map) = self.map.get()
+            && let Ok(mut map) = map.lock()
+        {
+            map.retain(|k, _| keep(k));
+        }
+    }
+    /// Drop every entry.
+    pub(super) fn clear(&self) {
+        self.retain(|_| false);
+    }
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.map.get().map_or(0, |m| m.lock().unwrap().len())
+    }
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    #[cfg(test)]
+    pub(super) fn keys(&self) -> Vec<MatrixKey> {
+        self.map
+            .get()
+            .map_or_else(Vec::new, |m| m.lock().unwrap().keys().cloned().collect())
     }
 }
 
@@ -172,14 +306,9 @@ pub(super) fn matrix_key(c: &Connection, identity: &str) -> Result<MatrixKey> {
     ))
 }
 
-pub(super) struct MatrixEntry {
-    pub(super) used: u64,
-    pub(super) fingerprint: EmbeddingFingerprint,
-    pub(super) conn_checks: Vec<ConnStateKey>,
-    pub(super) matrix: Arc<Matrix>,
-}
 pub(super) type MatrixKey = (String, i64, String);
-pub(super) static MATRICES: OnceLock<Mutex<HashMap<MatrixKey, MatrixEntry>>> = OnceLock::new();
+pub(super) static MATRICES: ConnScopedCache<EmbeddingFingerprint, Arc<Matrix>> =
+    ConnScopedCache::new(MAX_MATRICES, "vector cache poisoned");
 
 /// The vectors of `identity`, from the cache when its connection state or embedding fingerprint still matches.
 /// Every rebuild that adds, replaces or removes a vector changes one of the two; damaged vectors are refused while loading, never ranked.
@@ -191,35 +320,20 @@ pub(super) fn matrix_with_fp(
     c: &Connection,
     identity: &str,
 ) -> Result<(Arc<Matrix>, EmbeddingFingerprint)> {
-    let key = matrix_key(c, identity)?;
-    let cache = MATRICES.get_or_init(|| Mutex::new(HashMap::new()));
-    let conn_check = if key.0.is_empty() {
-        None
-    } else {
-        let check = conn_state_key(c)?;
-        if let Some(entry) = cache
-            .lock()
-            .map_err(|_| anyhow::anyhow!("vector cache poisoned"))?
-            .get_mut(&key)
-            && entry.conn_checks.contains(&check)
-        {
-            entry.used = next_tick();
-            return Ok((entry.matrix.clone(), entry.fingerprint));
-        }
-        Some(check)
-    };
-    let fingerprint = embedding_fingerprint(c, identity)?;
-    if let Some(check) = conn_check
-        && let Some(entry) = cache
-            .lock()
-            .map_err(|_| anyhow::anyhow!("vector cache poisoned"))?
-            .get_mut(&key)
-        && entry.fingerprint == fingerprint
-    {
-        record_conn_check(&mut entry.conn_checks, check);
-        entry.used = next_tick();
-        return Ok((entry.matrix.clone(), entry.fingerprint));
-    }
+    MATRICES.get_or_build(
+        c,
+        matrix_key(c, identity)?,
+        || embedding_fingerprint(c, identity),
+        |fingerprint| load_matrix(c, identity, fingerprint),
+    )
+}
+
+/// Read every stored vector of `identity`, refusing damaged ones.
+fn load_matrix(
+    c: &Connection,
+    identity: &str,
+    fingerprint: &EmbeddingFingerprint,
+) -> Result<Arc<Matrix>> {
     let cap = usize::try_from(fingerprint.total).unwrap_or(0);
     let mut m = Matrix {
         dim: 0,
@@ -249,26 +363,7 @@ pub(super) fn matrix_with_fp(
         m.scale.push(scale);
         m.q.extend(blob[4..].iter().map(|b| *b as i8));
     }
-    let m = Arc::new(m);
-    if !key.0.is_empty() {
-        let check = conn_state_key(c)?;
-        let mut cache = cache
-            .lock()
-            .map_err(|_| anyhow::anyhow!("vector cache poisoned"))?;
-        if !cache.contains_key(&key) {
-            evict_lru(&mut cache, MAX_MATRICES, |e| e.used);
-        }
-        cache.insert(
-            key,
-            MatrixEntry {
-                used: next_tick(),
-                fingerprint,
-                conn_checks: vec![check],
-                matrix: m.clone(),
-            },
-        );
-    }
-    Ok((m, fingerprint))
+    Ok(Arc::new(m))
 }
 
 /// What the database says about the entries of one matrix, checked once per state of the corpus instead of once per candidate of
@@ -319,13 +414,8 @@ pub(super) fn corpus_state(c: &Connection) -> Result<CorpusState> {
         base.0, base.1, base.2, base.3, base.4, base.5, base.6, dirty,
     ))
 }
-pub(super) struct VerifiedEntry {
-    pub(super) state: (EmbeddingFingerprint, CorpusState),
-    pub(super) conn_checks: Vec<ConnStateKey>,
-    pub(super) verified: Arc<Verified>,
-    pub(super) used: u64,
-}
-pub(super) static VERIFIED: OnceLock<Mutex<HashMap<MatrixKey, VerifiedEntry>>> = OnceLock::new();
+pub(super) static VERIFIED: ConnScopedCache<(EmbeddingFingerprint, CorpusState), Arc<Verified>> =
+    ConnScopedCache::new(MAX_VERIFIED, "vector cache poisoned");
 
 pub(super) fn verify(c: &Connection, m: &Matrix) -> Result<Verified> {
     let mut v = Verified {
@@ -431,62 +521,24 @@ pub(super) fn verified_with_fp(
     m: &Matrix,
     fp: Option<EmbeddingFingerprint>,
 ) -> Result<Arc<Verified>> {
-    let key = matrix_key(c, identity)?;
-    let cache = VERIFIED.get_or_init(Default::default);
-    let conn_check = if key.0.is_empty() {
-        None
-    } else {
-        let check = conn_state_key(c)?;
-        if let Some(entry) = cache
-            .lock()
-            .map_err(|_| anyhow::anyhow!("vector cache poisoned"))?
-            .get_mut(&key)
-            && entry.conn_checks.contains(&check)
-        {
-            entry.used = next_tick();
-            return Ok(entry.verified.clone());
-        }
-        Some(check)
-    };
-    let emb_fp = match fp {
-        Some(f) => f,
-        None => embedding_fingerprint(c, identity)?,
-    };
-    let state = (emb_fp, corpus_state(c)?);
-    if let Some(check) = conn_check
-        && let Some(entry) = cache
-            .lock()
-            .map_err(|_| anyhow::anyhow!("vector cache poisoned"))?
-            .get_mut(&key)
-        && entry.state == state
-    {
-        entry.used = next_tick();
-        record_conn_check(&mut entry.conn_checks, check);
-        return Ok(entry.verified.clone());
-    }
-    let v = Arc::new(crate::metrics::timed!("search.verify", {
-        match verified_from_clean_state(c, identity, m) {
-            Ok(Some(fast)) => Ok(fast),
-            _ => verify(c, m),
-        }
-    })?);
-    if !key.0.is_empty() {
-        let check = conn_state_key(c)?;
-        let mut map = cache
-            .lock()
-            .map_err(|_| anyhow::anyhow!("vector cache poisoned"))?;
-        if !map.contains_key(&key) {
-            evict_lru(&mut map, MAX_VERIFIED, |e| e.used);
-        }
-        map.insert(
-            key,
-            VerifiedEntry {
-                state,
-                conn_checks: vec![check],
-                verified: v.clone(),
-                used: next_tick(),
-            },
-        );
-    }
+    let (v, _) = VERIFIED.get_or_build(
+        c,
+        matrix_key(c, identity)?,
+        || {
+            let emb_fp = match fp {
+                Some(f) => f,
+                None => embedding_fingerprint(c, identity)?,
+            };
+            Ok((emb_fp, corpus_state(c)?))
+        },
+        |_| {
+            Ok(Arc::new(crate::metrics::timed!("search.verify", {
+                match verified_from_clean_state(c, identity, m) {
+                    Ok(Some(fast)) => Ok(fast),
+                    _ => verify(c, m),
+                }
+            })?))
+        },
+    )?;
     Ok(v)
 }

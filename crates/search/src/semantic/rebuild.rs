@@ -19,9 +19,8 @@ pub(super) struct RebuildFingerprint {
 }
 
 /// Per `(database, model)`: when it was last used, and the connection states known clean.
-pub(super) type CleanEntry = (u64, Vec<ConnStateKey>);
-pub(super) static NEEDS_REBUILD_CLEAN: OnceLock<Mutex<HashMap<MatrixKey, CleanEntry>>> =
-    OnceLock::new();
+pub(super) static NEEDS_REBUILD_CLEAN: ConnScopedCache<(), ()> =
+    ConnScopedCache::new(MAX_CLEAN_ENTRIES, "needs_rebuild cache poisoned");
 
 pub(super) const EMBEDDING_STATE_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS embedding_state(
@@ -278,14 +277,8 @@ pub(super) fn record_needs_rebuild_clean(c: &Connection, db_path: &str, identity
     }
     if let Ok(key) = matrix_key(c, identity)
         && let Ok(check) = conn_state_key(c)
-        && let Ok(mut map) = NEEDS_REBUILD_CLEAN.get_or_init(Default::default).lock()
     {
-        if !map.contains_key(&key) {
-            evict_lru(&mut map, MAX_CLEAN_ENTRIES, |e| e.0);
-        }
-        let entry = map.entry(key).or_default();
-        entry.0 = next_tick();
-        record_conn_check(&mut entry.1, check);
+        let _ = NEEDS_REBUILD_CLEAN.record(key, check);
     }
 }
 
@@ -293,11 +286,7 @@ pub(super) fn invalidate_needs_rebuild_clean(db_path: &str, identity: &str) {
     if db_path.is_empty() {
         return;
     }
-    if let Some(map) = NEEDS_REBUILD_CLEAN.get()
-        && let Ok(mut map) = map.lock()
-    {
-        map.retain(|k, _| !(k.0 == db_path && k.2 == identity));
-    }
+    NEEDS_REBUILD_CLEAN.retain(|k| !(k.0 == db_path && k.2 == identity));
 }
 
 /// Fast read-only check whether `rebuild` would do any work (embedding, migration, removal, or model verification).
@@ -359,15 +348,7 @@ pub fn needs_rebuild(c: &Connection, models: &[PathBuf]) -> Result<bool> {
         if !db_path.is_empty()
             && let Ok(key) = matrix_key(c, &identity)
             && let Ok(check) = conn_state_key(c)
-            && let Some(map) = NEEDS_REBUILD_CLEAN.get()
-            && map
-                .lock()
-                .map_err(|_| anyhow::anyhow!("needs_rebuild cache poisoned"))?
-                .get_mut(&key)
-                .is_some_and(|(used, checks)| {
-                    *used = next_tick();
-                    checks.contains(&check)
-                })
+            && NEEDS_REBUILD_CLEAN.knows(&key, &check)?
         {
             continue;
         }
