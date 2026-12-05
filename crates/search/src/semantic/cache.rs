@@ -221,6 +221,21 @@ impl<S, V> ConnScopedCache<S, V> {
     }
 }
 
+/// The second half of a double-checked single flight, once a first `lookup` missed: hold `gate`, look again, and only then `load`
+/// (which also stores the value). Threads that want the same missing value queue on its gate and find the first one's value on
+/// their re-check. A poisoned gate guards no data (a loader that panicked stored nothing), so the next holder goes on and loads.
+pub(super) fn load_once<V>(
+    gate: &Mutex<()>,
+    lookup: impl FnOnce() -> Result<Option<V>>,
+    load: impl FnOnce() -> Result<V>,
+) -> Result<V> {
+    let _loading = gate.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = lookup()? {
+        return Ok(v);
+    }
+    load()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct EmbeddingFingerprint {
     pub(super) total: i64,

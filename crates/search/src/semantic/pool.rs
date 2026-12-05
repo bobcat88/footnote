@@ -78,17 +78,14 @@ pub(super) fn get_or_load<V: Clone>(
         .entry(key.to_path_buf())
         .or_default()
         .clone();
-    // A poisoned gate guards no data: a loader that panicked cached nothing, so go on and load.
-    let _loading = gate.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(v) = lookup()? {
-        return Ok(v);
-    }
-    // Not loaded yet, or the manifest changed on disk since it was loaded: load the model now.
-    let v = load()?;
-    pool.lock()
-        .map_err(|_| anyhow::anyhow!("encoder pool poisoned"))?
-        .insert(key.to_path_buf(), (expected.to_string(), v.clone()));
-    Ok(v)
+    load_once(&gate, lookup, || {
+        // Not loaded yet, or the manifest changed on disk since it was loaded: load the model now.
+        let v = load()?;
+        pool.lock()
+            .map_err(|_| anyhow::anyhow!("encoder pool poisoned"))?
+            .insert(key.to_path_buf(), (expected.to_string(), v.clone()));
+        Ok(v)
+    })
 }
 
 pub(super) fn encode_batch(
@@ -242,24 +239,21 @@ pub(super) fn query_vector_with(
         key,
         gate: Some(gate),
     };
-    let _encoding = cleanup
+    let gate = cleanup
         .gate
         .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("missing query vector gate"))?
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if let Some(v) = lookup()? {
-        return Ok(v);
-    }
-    let v = Arc::new(encode()?);
-    let mut kept = cache
-        .lock()
-        .map_err(|_| anyhow::anyhow!("query vector cache poisoned"))?;
-    kept.push(((identity.to_string(), q.to_string()), v.clone()));
-    if kept.len() > QUERY_VECTORS_KEPT {
-        kept.remove(0);
-    }
-    Ok(v)
+        .ok_or_else(|| anyhow::anyhow!("missing query vector gate"))?;
+    load_once(gate, lookup, || {
+        let v = Arc::new(encode()?);
+        let mut kept = cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("query vector cache poisoned"))?;
+        kept.push(((identity.to_string(), q.to_string()), v.clone()));
+        if kept.len() > QUERY_VECTORS_KEPT {
+            kept.remove(0);
+        }
+        Ok(v)
+    })
 }
 
 pub(super) fn query_vector(model: &Path, identity: &str, q: &str) -> Result<Arc<Vec<f64>>> {
