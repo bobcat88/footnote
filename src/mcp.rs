@@ -1141,8 +1141,9 @@ fn pending_skill_edit_note(result: &Value) -> Option<String> {
     let reason = result["review_reason"].as_str();
     if !result["rewrite"].is_null() && reason != Some("scripts") {
         let r = &result["rewrite"];
+        let file = r["file"].as_str().unwrap_or("SKILL.md");
         return Some(format!(
-            "This change rewrites {} lines of SKILL.md, more than the {} a fix to one step may change, so it waits for the user's review: tell the user in one line that `footnote memory-review` lists it. Next time, change only the step that failed.",
+            "This change rewrites {} lines of {file}, more than the {} a fix to one step may change, so it waits for the user's review: tell the user in one line that `footnote memory-review` lists it. Next time, change only the step that failed.",
             r["changed_lines"], r["limit"]
         ));
     }
@@ -4716,7 +4717,20 @@ mod tests {
             "rewrite": {"changed_lines": 12, "limit": 6}
         }))
         .unwrap();
-        assert!(rewrite.contains("rewrites 12 lines"), "{rewrite}");
+        assert!(
+            rewrite.contains("rewrites 12 lines of SKILL.md"),
+            "{rewrite}"
+        );
+        let reference = pending_skill_edit_note(&json!({
+            "status": "pending",
+            "review_reason": "rewrite",
+            "rewrite": {"file": "references/guide.md", "changed_lines": 9, "limit": 6}
+        }))
+        .unwrap();
+        assert!(
+            reference.contains("rewrites 9 lines of references/guide.md"),
+            "{reference}"
+        );
 
         let scripts = pending_skill_edit_note(&json!({
             "status": "pending",
