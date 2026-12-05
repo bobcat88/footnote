@@ -124,14 +124,23 @@ terminal and run step 1 again.
 **4. Log in again, inside WSL.** Credentials are per install. Run `claude` in WSL and sign in there. Do not copy the
 Windows credential files: they hold a refresh token that rotates, so a copy goes stale as soon as one install uses it.
 
-**5. Register Footnote in WSL:**
+**5. Register Footnote in WSL.** First check that `footnote` is the Linux program. WSL appends the Windows `PATH` after
+the Linux one by default, so a Windows shim can be found when no Linux copy is installed:
+
+```bash
+type -a footnote
+file -L "$(command -v footnote)"
+```
+
+The first match should be a Linux path, normally `~/.cargo/bin/footnote`, and `file` should report `ELF 64-bit`. If
+`footnote` is not found, or the first match is under `/mnt/c/`, install the Linux release first (see
+[Update and removal](#update-and-removal)). Then run:
 
 ```bash
 footnote install
 ```
 
-This writes the hooks and the MCP server into WSL's `~/.claude/settings.json`, apart from the Windows ones. If
-`footnote` is not found, install it first (see [Update and removal](#update-and-removal)).
+This writes the hooks and the MCP server into WSL's `~/.claude/settings.json`, apart from the Windows ones.
 
 **6. Check with a first session.** Start `claude` in a repository, run a few shell commands (`git status`), end the
 session, then:
