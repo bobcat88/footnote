@@ -924,6 +924,26 @@ fn listing_shows_time(family: CommandFamily, command: &[String]) -> bool {
         })
 }
 
+/// `git status -s`, `--short`, `-sb`, `--porcelain[=v]`, `-z`: the two-column `XY path` format is machine-readable, and
+/// its leading space says the change is unstaged, so the filter must not touch it (#544).
+fn git_status_is_machine_format(command: &[String]) -> bool {
+    let Some(at) = command.iter().position(|a| a == "status") else {
+        return false;
+    };
+    command[at + 1..]
+        .iter()
+        .take_while(|a| *a != "--")
+        .any(|a| {
+            a == "--short"
+                || a == "--porcelain"
+                || a.starts_with("--porcelain=")
+                || (a.starts_with('-')
+                    && !a.starts_with("--")
+                    && !a.starts_with("-u")
+                    && a.contains(['s', 'z']))
+        })
+}
+
 fn run_inner(opts: &RunOptions) -> Result<i32> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let (raw_output, exit_code, family) = if opts.stdin_mode {
@@ -985,6 +1005,8 @@ fn run_inner(opts: &RunOptions) -> Result<i32> {
     let shows_time = listing_shows_time(family, &opts.command);
     let family_sub = if family == CommandFamily::Listing {
         shows_time.then_some("time")
+    } else if family == CommandFamily::Git && git_status_is_machine_format(&opts.command) {
+        Some("status-machine")
     } else {
         subcommand_of(&opts.command)
     };
@@ -3340,6 +3362,9 @@ fn filter_test_runner(raw: &str) -> String {
 }
 
 fn filter_git(subcommand: Option<&str>, raw: &str) -> String {
+    if subcommand == Some("status-machine") {
+        return raw.to_string();
+    }
     let collapsed = collapse_line_ending_warnings(raw);
     let raw = collapsed.as_str();
     match subcommand {
@@ -6769,6 +6794,40 @@ no changes added to commit (use \"git add\" and/or \"git commit -a\")
 ?? notes.md",
             "{out}"
         );
+    }
+
+    #[test]
+    fn git_status_short_and_porcelain_pass_through_with_the_column() {
+        let argv = |s: &str| -> Vec<String> { s.split(' ').map(String::from).collect() };
+        for flags in [
+            "-s",
+            "--short",
+            "-sb",
+            "--porcelain",
+            "--porcelain=v1",
+            "-z",
+        ] {
+            let cmd = argv(&format!("git status {flags}"));
+            assert!(git_status_is_machine_format(&cmd), "{flags}");
+            let raw = "## main
+ M a.rs
+M  b.rs
+?? c.rs
+";
+            let sub = subcommand_of(&cmd);
+            assert_eq!(sub, Some("status"));
+            assert_eq!(
+                filter_output(CommandFamily::Git, Some("status-machine"), raw),
+                raw
+            );
+        }
+        assert!(git_status_is_machine_format(&argv(
+            "git -C D:/x status --short"
+        )));
+        assert!(!git_status_is_machine_format(&argv("git status")));
+        assert!(!git_status_is_machine_format(&argv("git status -uno")));
+        assert!(!git_status_is_machine_format(&argv("git status -- -s")));
+        assert!(!git_status_is_machine_format(&argv("git diff -s")));
     }
 
     #[test]
