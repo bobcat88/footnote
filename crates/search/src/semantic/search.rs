@@ -412,3 +412,293 @@ pub fn similar_chunks(
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::semantic::resident_tests::*;
+
+    /// #152: requests on two models at once (one lock per model) give exactly the vectors sequential calls give.
+    #[test]
+    fn concurrent_queries_on_two_models_match_sequential_ones() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/models");
+        let models = [root.join("minilm"), root.join("e5-small")];
+        if models.iter().any(|m| !m.join("manifest.json").is_file()) {
+            return; // models are not in a fresh checkout; the root crate's tests cover the CLI path
+        }
+        let texts = vec!["checkpoint latency and concurrent readers".to_string()];
+        let want: Vec<Vec<f64>> = models
+            .iter()
+            .map(|m| encode(m, &texts, "query").unwrap().vectors.row(0).to_vec())
+            .collect();
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let (m, t) = (models[i % 2].clone(), texts.clone());
+                std::thread::spawn(move || {
+                    (
+                        i % 2,
+                        (0..5)
+                            .map(|_| encode(&m, &t, "query").unwrap().vectors.row(0).to_vec())
+                            .collect::<Vec<_>>(),
+                    )
+                })
+            })
+            .collect();
+        for t in threads {
+            let (which, got) = t.join().unwrap();
+            assert!(
+                got.iter().all(|v| *v == want[which]),
+                "model {which} gave a different vector under concurrency"
+            );
+        }
+    }
+
+    #[test]
+    fn a_model_takes_its_width_from_its_vectors_and_mixed_widths_are_refused() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let c = Connection::open(t.path().join("k.db")).unwrap();
+        c.execute_batch(MIGRATION).unwrap();
+        c.execute("INSERT INTO embedding_models VALUES('m','{}','h',768)", [])
+            .unwrap();
+        let unit =
+            |dim: usize| -> Vec<f64> { (0..dim).map(|i| if i == 0 { 1.0 } else { 0.0 }).collect() };
+        c.execute(
+            "INSERT INTO embeddings VALUES('m','chunk',1,'sig',?1)",
+            params![quantize(&unit(768))],
+        )
+        .unwrap();
+        assert_eq!(matrix(&c, "m").unwrap().dim, 768);
+        assert!((dot_q(&quantize(&unit(768)), &unit(768)).unwrap() - 1.0).abs() < 1e-3);
+        assert!(
+            dot_q(&quantize(&unit(768)), &unit(384)).is_err(),
+            "a query of another width is refused"
+        );
+        c.execute(
+            "INSERT INTO embeddings VALUES('m','chunk',2,'sig',?1)",
+            params![quantize(&unit(384))],
+        )
+        .unwrap();
+        assert!(matrix(&c, "m").is_err(), "one model, two widths: refused");
+    }
+
+    /// #217: a request over many databases that resolves its model once reads the model's manifest once, where picking and
+    /// searching each database by model path read it twice per database; every database answers the same.
+    #[test]
+    fn a_model_resolved_once_is_read_once_for_every_database_with_the_same_answers() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let dbs: Vec<Connection> = (0..3)
+            .map(|i| {
+                let dir = t.path().join(format!("c{i}"));
+                std::fs::create_dir(&dir).unwrap();
+                corpus(&dir, 4 + i).0
+            })
+            .collect();
+        // Every corpus folder holds the same manifest, so one model folder has the identity of all three.
+        let model = t.path().join("c0").join("model");
+        let reads = || IDENTITY_READS.with(std::cell::Cell::get);
+        let filters = crate::records::Filters::default();
+
+        let start = reads();
+        let by_path: Vec<Value> = dbs
+            .iter()
+            .map(|c| {
+                let models = embedded_with(c, [model.clone()]);
+                search(c, "alpha", 20, &filters, &models).unwrap()
+            })
+            .collect();
+        assert_eq!(reads() - start, 2 * 3, "by path: twice per database");
+
+        let start = reads();
+        let resolved = [resolve(&model).unwrap()];
+        let once: Vec<Value> = dbs
+            .iter()
+            .map(|c| {
+                let models = embedded_among(c, &resolved);
+                search_resolved(c, "alpha", 20, &filters, &models).unwrap()
+            })
+            .collect();
+        assert_eq!(reads() - start, 1, "resolved: once for the whole request");
+
+        for (a, b) in by_path.iter().zip(&once) {
+            assert_eq!(a["results"], b["results"]);
+            assert_eq!(a["strategy"], b["strategy"]);
+        }
+        assert_eq!(ids(&once[2]).len(), 6, "{}", once[2]);
+    }
+
+    /// `embedded_among` picks what `embedded_with` picks (a folder that cannot be read is left out by both), from identities
+    /// already read: removing the model's files afterwards changes `embedded_with`'s answer, not its own.
+    #[test]
+    fn embedded_among_picks_what_embedded_with_picks_without_reading_files() {
+        let t = tempfile::tempdir().unwrap();
+        let folder = |name: &str| {
+            let d = t.path().join(name);
+            std::fs::create_dir(&d).unwrap();
+            std::fs::write(
+                d.join("manifest.json"),
+                format!(r#"{{"runtime":"onnx","name":"{name}"}}"#),
+            )
+            .unwrap();
+            d
+        };
+        let (a, b) = (folder("a"), folder("b"));
+        let dirs = vec![a, t.path().join("gone"), b.clone()];
+        let c = crate::store::open(&t.path().join("x.db"), true).unwrap();
+        let (id_b, manifest_b) = identity(&b).unwrap();
+        c.execute(
+            "INSERT INTO embedding_models VALUES(?1,?2,'h',384)",
+            params![id_b, manifest_b],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO embeddings VALUES(?1,'chunk',1,'sig',X'00')",
+            [&id_b],
+        )
+        .unwrap();
+        let resolved: Vec<ResolvedModel> = dirs.iter().filter_map(|d| resolve(d).ok()).collect();
+        assert_eq!(resolved.len(), 2, "the missing folder is left out");
+        let among: Vec<PathBuf> = embedded_among(&c, &resolved)
+            .into_iter()
+            .map(|m| m.0)
+            .collect();
+        assert_eq!(among, embedded_with(&c, dirs.clone()));
+        assert_eq!(among, std::slice::from_ref(&b));
+
+        std::fs::remove_dir_all(&b).unwrap();
+        assert!(embedded_with(&c, dirs).is_empty());
+        assert_eq!(embedded_among(&c, &resolved)[0].0, b);
+    }
+
+    #[test]
+    fn similar_chunks_averages_models_respects_threshold_and_skips_private_or_stale() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("sim.db");
+        let c = crate::store::open(&db, true).unwrap();
+        for m in ["m1", "m2"] {
+            c.execute("INSERT INTO embedding_models VALUES(?1,'{}','h',384)", [m])
+                .unwrap();
+        }
+        let unit = |cos: f64| -> Vec<f64> {
+            let mut v = vec![0.0; DIM];
+            v[0] = cos;
+            v[1] = (1.0 - cos * cos).max(0.0).sqrt();
+            v
+        };
+        let add = |sid: i64, status: &str, scope: &str, text: &str| -> i64 {
+            c.execute(
+                "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(?1,'memory:a',?2,'h',1,?3,'memory-v1')",
+                params![sid, format!("memory:{sid}"), status],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO memories VALUES(?1,'fact',?2,'2026-11-25',NULL,NULL)",
+                params![sid, scope],
+            )
+            .unwrap();
+            crate::store::add_chunk(&c, sid, "H", None, 1, text, "").unwrap();
+            c.query_row("SELECT id FROM chunks WHERE source_id=?1", [sid], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        let target = add(1, "indexed", "alpha", "Target fact");
+        let high = add(2, "indexed", "alpha", "High similarity fact");
+        let mid = add(3, "indexed", "alpha", "Mean above threshold");
+        let low = add(4, "indexed", "alpha", "Mean below threshold");
+        let personal = add(5, "indexed", "personal", "Private personal fact");
+        let retired = add(6, "superseded", "alpha", "Superseded fact");
+        let stale = add(7, "indexed", "alpha", "Mismatched signature fact");
+
+        let seed = |cid: i64, text: &str, c1: f64, c2: f64, bad_m2_sig: bool| {
+            let sig = chunk_vector_signature("H", text);
+            let sig2 = if bad_m2_sig {
+                "wrong-sig".to_string()
+            } else {
+                sig.clone()
+            };
+            c.execute(
+                "INSERT INTO embeddings VALUES('m1','chunk',?1,?2,?3)",
+                params![cid, sig, quantize_vector(&unit(c1))],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO embeddings VALUES('m2','chunk',?1,?2,?3)",
+                params![cid, sig2, quantize_vector(&unit(c2))],
+            )
+            .unwrap();
+        };
+        seed(target, "Target fact", 1.0, 1.0, false);
+        seed(high, "High similarity fact", 0.95, 0.93, false); // mean 0.94
+        seed(mid, "Mean above threshold", 0.90, 0.80, false); // mean 0.85
+        seed(low, "Mean below threshold", 0.85, 0.70, false); // mean 0.775
+        seed(personal, "Private personal fact", 1.0, 1.0, false);
+        seed(retired, "Superseded fact", 1.0, 1.0, false);
+        seed(stale, "Mismatched signature fact", 1.0, 1.0, true);
+
+        let cands: HashSet<i64> = [target, high, mid, low, personal, retired, stale]
+            .into_iter()
+            .collect();
+        let got = similar_chunks(
+            &c,
+            &["m1".to_string(), "m2".to_string()],
+            &[target],
+            &cands,
+            0.80,
+            5,
+        )
+        .unwrap();
+        let hits = &got[&target];
+        let ids: Vec<i64> = hits.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, vec![high, mid]);
+        assert!((hits[0].1 - 0.94).abs() < 0.01);
+        assert!((hits[1].1 - 0.85).abs() < 0.01);
+
+        // Missing model identity gracefully returns empty.
+        let missing = similar_chunks(
+            &c,
+            &["no-such-model".to_string()],
+            &[target],
+            &cands,
+            0.80,
+            5,
+        )
+        .unwrap();
+        assert!(missing.is_empty());
+    }
+
+    #[test]
+    fn scan_limit_offset_query_matches_count_boundary() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE embeddings (model TEXT NOT NULL, kind TEXT NOT NULL, id INTEGER NOT NULL, signature TEXT NOT NULL, vector BLOB NOT NULL, PRIMARY KEY (model, kind, id))",
+        )
+        .unwrap();
+        let limit = 3i64;
+        for id in 1..=limit {
+            c.execute(
+                "INSERT INTO embeddings VALUES('m','chunk',?1,'sig',X'0000803f01')",
+                [id],
+            )
+            .unwrap();
+        }
+        let exceeds = |lim: i64| -> bool {
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM embeddings WHERE model='m' LIMIT 1 OFFSET ?1)",
+                [lim],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert!(!exceeds(limit), "exactly limit rows must not exceed");
+        assert!(exceeds(limit - 1), "limit rows must exceed limit - 1");
+        c.execute(
+            "INSERT INTO embeddings VALUES('m','chunk',?1,'sig',X'0000803f01')",
+            [limit + 1],
+        )
+        .unwrap();
+        assert!(exceeds(limit), "limit + 1 rows must exceed limit");
+    }
+}

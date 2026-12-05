@@ -175,3 +175,158 @@ pub(super) fn model_z_weights(recipes: &[ResolvedModel], query: &str) -> Vec<f64
         .map(|is_en| if is_en { 0.0 } else { w_multi })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_word_tables_are_sorted_unique_and_fit_buffer() {
+        assert_eq!(FR_STOPS.len(), 75);
+        for (name, table) in [
+            ("FR_STOPS", FR_STOPS),
+            ("DE_STOPS", DE_STOPS),
+            ("ES_STOPS", ES_STOPS),
+            ("PT_STOPS", PT_STOPS),
+        ] {
+            assert!(!table.is_empty(), "{name} must not be empty");
+            for &word in table {
+                assert!(
+                    word.len() <= 12 && word.is_ascii(),
+                    "{name} word {word:?} must be ASCII and <= 12 bytes"
+                );
+            }
+            for w in table.windows(2) {
+                assert!(w[0] < w[1], "{name} must be strictly sorted: {w:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn non_english_query_detector_matches_mem35_and_multiscript_rules() {
+        // French diacritics, stops, and elisions (#398)
+        assert!(is_non_english_query("système de cache mémoire"));
+        assert!(is_non_english_query("À propos du modèle"));
+        assert!(is_non_english_query("Œuvre et cœur"));
+        assert!(is_non_english_query(
+            "comment configurer le filtre sans casser"
+        ));
+        assert!(is_non_english_query("C'est un test pour la memoire"));
+        assert!(is_non_english_query("l’API et les erreurs"));
+        assert!(is_non_english_query("qu'on garde le seuil"));
+        assert!(is_non_english_query("d'une session"));
+
+        // Non-Latin scripts (#401)
+        assert!(is_non_english_query("как настроить локальный кеш")); // Cyrillic
+        assert!(is_non_english_query("ローカル検索のキャッシュ設定")); // Japanese Kana + CJK
+        assert!(is_non_english_query("本地向量检索缓存配置")); // Chinese CJK
+        assert!(is_non_english_query("إعدادات ذاكرة التخزين المؤقت")); // Arabic
+        assert!(is_non_english_query("로컬 검색 캐시 설정")); // Hangul
+        assert!(is_non_english_query("स्थानीय खोज कैश सेटिंग्स")); // Devanagari
+        assert!(is_non_english_query("הגדרות מטמון חיפוש")); // Hebrew
+        assert!(is_non_english_query("การตั้งค่าแคชการค้นหา")); // Thai
+        assert!(is_non_english_query("քեշի կարգավորում")); // Armenian
+        assert!(is_non_english_query("ქეშის პარამეტრები")); // Georgian
+        assert!(is_non_english_query("የፍለጋ ቅንብሮች")); // Ethiopic
+        assert!(is_non_english_query("ការកំណត់ឃ្លាំងសម្ងាត់")); // Khmer
+
+        // Accented and unaccented DE / ES / PT (#401)
+        assert!(is_non_english_query(
+            "Wie funktioniert die Speichersuche für große Dateien?"
+        ));
+        assert!(is_non_english_query(
+            "wie kann ich den cache ohne fehler leeren"
+        ));
+        assert!(is_non_english_query(
+            "¿Cómo funciona la búsqueda semántica?"
+        ));
+        assert!(is_non_english_query(
+            "como puedo configurar los filtros desde aqui"
+        ));
+        assert!(is_non_english_query("Como configurar a memória semântica?"));
+        assert!(is_non_english_query("como fazer uma busca sem perder nada"));
+
+        // English queries, single-word non-triggers, cross-language singles, and Greek/math symbols
+        assert!(!is_non_english_query("don't fail on it's path"));
+        assert!(!is_non_english_query("user's hook recall latency"));
+        assert!(!is_non_english_query(
+            "how does resident daemon unload work"
+        ));
+        assert!(!is_non_english_query("l'API"));
+        assert!(!is_non_english_query("uber driver config"));
+        assert!(!is_non_english_query("oder latency"));
+        assert!(!is_non_english_query("como status"));
+        assert!(!is_non_english_query("agora deploy"));
+        // 1 DE stop ('oder') + 1 ES stop ('como') must NOT sum across languages
+        assert!(!is_non_english_query("oder como"));
+        // Greek & math/scientific symbols must stay on 0.50/0.50 (SciFact EN)
+        assert!(!is_non_english_query(
+            "β-cells produce α × β insulin ÷ glucose"
+        ));
+        assert!(!is_non_english_query(
+            "ΔG ≤ 0 and σ ≥ 1.5 µm → steady state — note…"
+        ));
+    }
+
+    #[test]
+    fn model_z_weights_gates_english_only_model_in_any_order_and_falls_back_safely() {
+        let bekko = (
+            PathBuf::from("bekko-a8m"),
+            "id-bekko".to_string(),
+            r#"{"repository":"hotchpotch/bekko-embedding-v1-a8m","dimension":384}"#.to_string(),
+        );
+        let gte = (
+            PathBuf::from("gte-small"),
+            "id-gte".to_string(),
+            r#"{"repository":"Xenova/gte-small","dimension":384}"#.to_string(),
+        );
+        let minilm = (
+            PathBuf::from("minilm"),
+            "id-minilm".to_string(),
+            r#"{"repository":"Xenova/paraphrase-multilingual-MiniLM-L12-v2","languages":["en","fr"],"dimension":384}"#.to_string(),
+        );
+        let custom_en = (
+            PathBuf::from("custom-en"),
+            "id-custom-en".to_string(),
+            r#"{"language":"en","dimension":384}"#.to_string(),
+        );
+
+        assert_eq!(
+            model_z_weights(&[bekko.clone(), gte.clone()], "resident daemon unload"),
+            vec![0.5, 0.5]
+        );
+        assert_eq!(
+            model_z_weights(
+                &[bekko.clone(), gte.clone()],
+                "mémoire interlingue du projet"
+            ),
+            vec![1.0, 0.0]
+        );
+        assert_eq!(
+            model_z_weights(
+                &[gte.clone(), bekko.clone()],
+                "comment garde-t-on le filtre sans casser"
+            ),
+            vec![0.0, 1.0]
+        );
+        assert_eq!(
+            model_z_weights(
+                &[bekko.clone(), minilm.clone(), custom_en.clone()],
+                "requête de test"
+            ),
+            vec![0.5, 0.5, 0.0]
+        );
+        assert_eq!(
+            model_z_weights(std::slice::from_ref(&gte), "mémoire du projet"),
+            vec![1.0]
+        );
+        assert_eq!(
+            model_z_weights(&[bekko.clone(), minilm.clone()], "mémoire du projet"),
+            vec![0.5, 0.5]
+        );
+        assert_eq!(
+            model_z_weights(&[gte, custom_en], "mémoire du projet"),
+            vec![0.5, 0.5]
+        );
+    }
+}
