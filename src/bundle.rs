@@ -521,8 +521,9 @@ mod tests {
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 seen.fetch_add(1, Ordering::SeqCst);
-                // Hold the socket open silently to simulate a stalled server.
-                std::thread::sleep(std::time::Duration::from_secs(2));
+                // Hold the socket open silently to simulate a stalled server. It outlasts the
+                // agent timeout by far, so the fetch can only end through its own timeout.
+                std::thread::sleep(std::time::Duration::from_secs(30));
                 drop(stream);
             }
         });
@@ -541,7 +542,9 @@ mod tests {
         }
         assert_eq!(hits.load(Ordering::SeqCst), 0);
 
-        // Stalled server must fail fast under bounded timeout instead of hanging.
+        // Stalled server must fail under the bounded timeout instead of hanging. The error must be
+        // that timeout, not the server giving up. The wall-clock bound is loose (66x the timeout,
+        // well under the 30 s stall) so scheduling delays under load cannot flake the test.
         let fast_agent = footnote_library::http::pinned_agent_with_loopback(
             std::time::Duration::from_millis(150),
             FETCH_USER_AGENT,
@@ -554,8 +557,12 @@ mod tests {
             &out,
             true,
         );
-        assert!(stalled.is_err());
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        let err = stalled.expect_err("a stalled server must not yield a bundle");
+        assert!(
+            err.to_string().contains("timeout"),
+            "expected a timeout, got: {err}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 
     #[test]
