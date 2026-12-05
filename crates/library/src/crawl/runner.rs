@@ -1,4 +1,6 @@
-use super::discovery::{SeedDiscovery, UrlFlags, discover_seeds, robots, write_crawl_manifests};
+use super::discovery::{
+    SeedDiscovery, SeedLimits, UrlFlags, discover_seeds, robots, write_crawl_manifests,
+};
 use super::html::extract_page_text;
 use super::transport::{
     Fetch, FetchedPage, agent_for, call_validated, fetch, host_matches, is_loopback_host, page,
@@ -177,8 +179,11 @@ pub fn crawl(out: &Path, o: &Options, progress: &mut dyn FnMut(u64, u64)) -> Res
         landing,
         allow_loopback,
         pinned_ref,
-        delay,
-        level,
+        SeedLimits {
+            delay,
+            concurrency: level,
+            max_pages: o.max_pages,
+        },
     );
 
     let mut queue: VecDeque<Url> = VecDeque::new();

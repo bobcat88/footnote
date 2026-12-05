@@ -2,11 +2,13 @@
 //! answer are fetched live. This file is the pure part: the weak-result rule, the Sphinx `objects.inv` parser and the ranking of
 //! candidate pages. Fetching is `crawl::Client::fetch_on_miss`.
 use std::collections::HashSet;
-use std::io::Read;
+use std::io::{BufRead, Read};
 use url::Url;
 
 /// Largest inventory after decompression (a zip bomb guard; numpy's is about 2 MB).
-const MAX_INV: u64 = 64 * 1024 * 1024;
+const MAX_INV: u64 = 16 * 1024 * 1024;
+/// Most objects kept from one inventory (the largest real ones hold well under 100,000).
+const MAX_OBJECTS: usize = 200_000;
 /// Words that carry no topic; a query made only of them has no terms and is never "weak".
 const STOP: &[&str] = &[
     "the", "and", "for", "how", "what", "does", "with", "that", "this", "from", "can", "are",
@@ -59,7 +61,9 @@ pub struct Object {
 }
 
 /// Parse an `objects.inv` (version 2): four text header lines, then zlib-compressed lines `name domain:role priority uri
-/// dispname`; a `uri` ending in `$` stands for the name appended. `None` for anything else (version 1 is not supported).
+/// dispname`; a `uri` ending in `$` stands for the name appended. `None` for anything else (version 1 is not supported) or for a
+/// corrupt stream. A hostile site cannot exhaust memory: only the first `MAX_INV` decompressed bytes are read and at most
+/// `MAX_OBJECTS` objects are kept; past either limit the objects found so far are returned.
 pub fn parse(bytes: &[u8]) -> Option<Vec<Object>> {
     let mut rest = bytes;
     let mut first = &bytes[..0];
@@ -73,40 +77,42 @@ pub fn parse(bytes: &[u8]) -> Option<Vec<Object>> {
     if !first.starts_with(b"# Sphinx inventory version 2") {
         return None;
     }
-    let mut text = String::new();
-    flate2::read::ZlibDecoder::new(rest)
-        .take(MAX_INV)
-        .read_to_string(&mut text)
-        .ok()?;
     static LINE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     #[expect(clippy::expect_used, reason = "static regex literal is infallible")]
     let re = LINE.get_or_init(|| {
         regex::Regex::new(r"^(.+?)\s+(\S+)\s+(-?\d+)\s+(\S*)\s+(.*)$").expect("valid pattern")
     });
-    Some(
-        text.lines()
-            .filter_map(|l| {
-                let c = re.captures(l)?;
-                let priority: i64 = c[3].parse().ok()?;
-                let uri = c[4]
-                    .strip_suffix('$')
-                    .map_or_else(|| c[4].to_string(), |u| format!("{u}{}", &c[1]));
-                (priority >= 0 && !uri.is_empty()).then(|| Object {
-                    name: c[1].to_string(),
-                    priority,
-                    uri,
-                })
-            })
-            .collect(),
-    )
+    let lines =
+        std::io::BufReader::new(flate2::read::ZlibDecoder::new(rest).take(MAX_INV)).split(b'\n');
+    let mut out = Vec::new();
+    for line in lines {
+        let line = line.ok()?;
+        let line = String::from_utf8_lossy(&line);
+        let Some(c) = re.captures(line.trim_end_matches('\r')) else {
+            continue;
+        };
+        let Ok(priority) = c[3].parse::<i64>() else {
+            continue;
+        };
+        let uri = c[4]
+            .strip_suffix('$')
+            .map_or_else(|| c[4].to_string(), |u| format!("{u}{}", &c[1]));
+        if priority >= 0 && !uri.is_empty() {
+            out.push(Object {
+                name: c[1].to_string(),
+                priority,
+                uri,
+            });
+            if out.len() >= MAX_OBJECTS {
+                break;
+            }
+        }
+    }
+    Some(out)
 }
 
-/// Pages (fragment dropped, deduplicated, inventory order) of the given URIs resolved against `base`.
-pub fn pages<'a>(uris: impl IntoIterator<Item = &'a str>, base: &Url) -> Vec<Url> {
-    pages_capped(uris, base, usize::MAX)
-}
-
-fn pages_capped<'a>(uris: impl IntoIterator<Item = &'a str>, base: &Url, cap: usize) -> Vec<Url> {
+/// Pages (fragment dropped, deduplicated, inventory order) of the given URIs resolved against `base`, at most `cap`.
+pub fn pages<'a>(uris: impl IntoIterator<Item = &'a str>, base: &Url, cap: usize) -> Vec<Url> {
     let mut out = Vec::new();
     if cap == 0 {
         return out;
@@ -211,7 +217,7 @@ pub fn resolve(objects: &[Object], query: &str, base: &Url, cap: usize) -> Vec<U
         }
     }
     scored.sort_by_key(|&(s, p, i)| (std::cmp::Reverse(s), p, i));
-    pages_capped(
+    pages(
         scored.iter().map(|&(_, _, i)| objects[i].uri.as_str()),
         base,
         cap,
@@ -350,7 +356,10 @@ mod tests {
             ["https://docs.example.dev/en/latest/user/advanced/"]
         );
         assert!(got("pagination cursor").is_empty());
-        assert_eq!(pages(objs.iter().map(|o| o.uri.as_str()), &base).len(), 3);
+        assert_eq!(
+            pages(objs.iter().map(|o| o.uri.as_str()), &base, usize::MAX).len(),
+            3
+        );
         assert!(parse(b"not an inventory\n\n\n\nxx").is_none());
     }
 
@@ -403,5 +412,27 @@ mod tests {
     fn count_hits_handles_more_than_a_machine_word_case_insensitively() {
         let want: Vec<String> = (0..65).map(|i| format!("term{i}")).collect();
         assert_eq!(count_hits("TERM0 TERM64", &want, true), 2);
+    }
+
+    #[test]
+    fn a_hostile_inventory_is_bounded_by_object_count_and_size() {
+        // Millions of minimal lines would otherwise become millions of `Object`s.
+        let minimal = "a b:c 1 d x\n".repeat(MAX_OBJECTS + 100_000);
+        let objs = parse(&inventory_fixture(&minimal)).unwrap();
+        assert_eq!(objs.len(), MAX_OBJECTS);
+        // Long lines hit the decompressed-size cap first: far fewer objects, none past the cap.
+        let long = format!("{} b:c 1 d x\n", "n".repeat(400)).repeat(60_000);
+        assert!(long.len() as u64 > MAX_INV);
+        let objs = parse(&inventory_fixture(&long)).unwrap();
+        assert!(!objs.is_empty());
+        assert!((objs.len() * 400) as u64 <= MAX_INV);
+        assert!(objs.len() < 60_000);
+    }
+
+    #[test]
+    fn pages_stops_at_its_cap() {
+        let base = Url::parse("https://d.dev/").unwrap();
+        let uris: Vec<String> = (0..50).map(|i| format!("p{i}.html")).collect();
+        assert_eq!(pages(uris.iter().map(String::as_str), &base, 7).len(), 7);
     }
 }
