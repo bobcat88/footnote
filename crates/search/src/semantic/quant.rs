@@ -1,0 +1,700 @@
+//! Int8 vector codec: quantization, stored-blob validation and the SIMD dot-product kernels.
+use anyhow::{Result, bail};
+
+/// `[scale: f32 LE][384 x i8]`: a quarter of the memory of f32, the same ranking (bench E10).
+pub(super) fn quantize(v: &[f64]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + v.len());
+    quantize_into(v, &mut out);
+    out
+}
+/// [`quantize`], appended to `out`: a batch of vectors shares one buffer.
+pub(super) fn quantize_into(v: &[f64], out: &mut Vec<u8>) {
+    let max = v.iter().fold(0f64, |m, x| m.max(x.abs()));
+    let scale = if max > 0.0 { max / 127.0 } else { 1.0 };
+    out.extend_from_slice(&(scale as f32).to_le_bytes());
+    out.extend(
+        v.iter()
+            .map(|x| (x / scale).round().clamp(-127.0, 127.0) as i8 as u8),
+    );
+}
+/// Reinterpret the quantized `i8` components (`blob[4..]`) without copying (#207).
+#[inline]
+pub(super) fn blob_i8(blob: &[u8]) -> &[i8] {
+    let bytes = &blob[4..];
+    // SAFETY: `i8` and `u8` have size 1 and alignment 1; `bytes` is valid for `bytes.len()` reads.
+    unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<i8>(), bytes.len()) }
+}
+
+/// The scale of a stored vector, or `Err` when it is not a plausible unit vector (wrong length, non-finite or zero scale, norm far
+/// from 1): derived data that was damaged is refused, never ranked.
+pub(super) fn check_blob(blob: &[u8]) -> Result<f32> {
+    if blob.len() < 5 {
+        bail!("corrupt derived vector; rebuild embeddings");
+    }
+    let scale = f32::from_le_bytes(blob[..4].try_into()?);
+    if !scale.is_finite() || scale <= 0.0 {
+        bail!("corrupt derived vector; rebuild embeddings");
+    }
+    let v = blob_i8(blob);
+    let sum_sq: i64 = if v.len() <= 65_536 {
+        dot_i8(v, v) as i64
+    } else {
+        v.iter().map(|&x| (x as i64) * (x as i64)).sum()
+    };
+    let s = scale as f64;
+    let norm_sq = (sum_sq as f64) * s * s;
+    if !(0.95 * 0.95..=1.05 * 1.05).contains(&norm_sq) {
+        bail!("corrupt derived vector; rebuild embeddings");
+    }
+    Ok(scale)
+}
+/// [`check_blob`] for a vector that must have `expected_dim` components: the one check of a `[scale: f32 LE][dim x i8]` blob,
+/// shared by the stored vectors and the global embedding cache.
+pub fn validate_vector_blob(blob: &[u8], expected_dim: usize) -> Result<f32> {
+    if expected_dim == 0 || blob.len() != 4 + expected_dim {
+        bail!(
+            "vector length {} does not match expected dimension {expected_dim}",
+            blob.len()
+        );
+    }
+    check_blob(blob)
+}
+/// Quantize a query vector once to `i8` plus its scale (`max_abs / 127.0`), matching stored row quantization (#672).
+pub(super) fn quantize_query(q: &[f64]) -> (Vec<i8>, f32) {
+    let max = q.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    if max == 0.0 {
+        return (vec![0i8; q.len()], 0.0);
+    }
+    let inv = 127.0 / max;
+    let qi = q
+        .iter()
+        .map(|x| (x * inv).round().clamp(-127.0, 127.0) as i8)
+        .collect();
+    (qi, (max / 127.0) as f32)
+}
+
+/// Integer dot product over two equal-length `i8` vectors, accumulated in `i32` (#424, #672, #743).
+/// Uses the kernel picked once by `dot_kernel`.
+#[inline]
+pub(super) fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
+    dot_kernel()(a, b)
+}
+
+/// The best dot kernel this CPU can run, detected once per process (#216): AVX-VNNI, then AVX2 on `x86_64`, baseline NEON
+/// on `aarch64`, scalar elsewhere. Scans resolve it once and call the pointer for every row.
+pub(super) type DotFn = fn(&[i8], &[i8]) -> i32;
+
+pub(super) fn dot_kernel() -> DotFn {
+    static KERNEL: std::sync::OnceLock<DotFn> = std::sync::OnceLock::new();
+    *KERNEL.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avxvnni") {
+                return dot_i8_vnni_checked;
+            }
+            if std::arch::is_x86_feature_detected!("avx2") {
+                return dot_i8_avx2_checked;
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            return dot_i8_neon_checked;
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        dot_i8_scalar
+    })
+}
+
+/// Safe entry to `dot_i8_avx2`; only handed out by `dot_kernel` (or tests) after AVX2 was detected.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn dot_i8_avx2_checked(a: &[i8], b: &[i8]) -> i32 {
+    assert!(std::arch::is_x86_feature_detected!("avx2"));
+    // SAFETY: the assert above guarantees AVX2 is supported.
+    unsafe { dot_i8_avx2(a, b) }
+}
+
+/// Safe entry to `dot_i8_vnni`; only handed out by `dot_kernel` (or tests) after AVX-VNNI was detected.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn dot_i8_vnni_checked(a: &[i8], b: &[i8]) -> i32 {
+    assert!(std::arch::is_x86_feature_detected!("avxvnni"));
+    // SAFETY: the assert above guarantees AVX-VNNI (and AVX2) is supported.
+    unsafe { dot_i8_vnni(a, b) }
+}
+
+/// Safe entry to `dot_i8_neon`.
+#[cfg(target_arch = "aarch64")]
+pub(super) fn dot_i8_neon_checked(a: &[i8], b: &[i8]) -> i32 {
+    // SAFETY: Baseline AArch64 always includes NEON.
+    unsafe { dot_i8_neon(a, b) }
+}
+
+/// Scalar `i8 x i8 -> i32` dot product baseline (#672).
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+#[inline]
+pub(super) fn dot_i8_scalar(a: &[i8], b: &[i8]) -> i32 {
+    a.iter()
+        .zip(b)
+        .map(|(&x, &y)| (x as i32) * (y as i32))
+        .sum()
+}
+
+/// AVX2 `i8 x i8 -> i32` dot product (#424).
+///
+/// Widens 16 `i8` lanes to `i16` (`_mm256_cvtepi8_epi16`) and accumulates pairwise
+/// products into `i32` (`_mm256_madd_epi16`), avoiding `i16` overflow when
+/// `(-128) * (-128) * 2 = 32,768`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn dot_i8_avx2(a: &[i8], b: &[i8]) -> i32 {
+    use std::arch::x86_64::{
+        __m128i, _mm_add_epi32, _mm_cvtsi128_si32, _mm_loadu_si128, _mm_shuffle_epi32,
+        _mm_unpackhi_epi64, _mm256_add_epi32, _mm256_castsi256_si128, _mm256_cvtepi8_epi16,
+        _mm256_extracti128_si256, _mm256_madd_epi16, _mm256_setzero_si256,
+    };
+
+    let len = a.len().min(b.len());
+    let a_ptr = a.as_ptr();
+    let b_ptr = b.as_ptr();
+    let mut acc0 = _mm256_setzero_si256();
+    let mut acc1 = _mm256_setzero_si256();
+    let mut i = 0usize;
+
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= len <= a.len().min(b.len())` ensures 32 bytes are in-bounds.
+        let va0 = unsafe { _mm_loadu_si128(a_ptr.add(i) as *const __m128i) };
+        let vb0 = unsafe { _mm_loadu_si128(b_ptr.add(i) as *const __m128i) };
+        let va1 = unsafe { _mm_loadu_si128(a_ptr.add(i + 16) as *const __m128i) };
+        let vb1 = unsafe { _mm_loadu_si128(b_ptr.add(i + 16) as *const __m128i) };
+
+        let p0 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(va0), _mm256_cvtepi8_epi16(vb0));
+        let p1 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(va1), _mm256_cvtepi8_epi16(vb1));
+        acc0 = _mm256_add_epi32(acc0, p0);
+        acc1 = _mm256_add_epi32(acc1, p1);
+        i += 32;
+    }
+
+    let mut acc = _mm256_add_epi32(acc0, acc1);
+    while i + 16 <= len {
+        // SAFETY: `i + 16 <= len <= a.len().min(b.len())` ensures 16 bytes are in-bounds.
+        let va = unsafe { _mm_loadu_si128(a_ptr.add(i) as *const __m128i) };
+        let vb = unsafe { _mm_loadu_si128(b_ptr.add(i) as *const __m128i) };
+        let p = _mm256_madd_epi16(_mm256_cvtepi8_epi16(va), _mm256_cvtepi8_epi16(vb));
+        acc = _mm256_add_epi32(acc, p);
+        i += 16;
+    }
+
+    let hi = _mm256_extracti128_si256::<1>(acc);
+    let lo = _mm256_castsi256_si128(acc);
+    let sum128 = _mm_add_epi32(lo, hi);
+    let hi64 = _mm_unpackhi_epi64(sum128, sum128);
+    let sum64 = _mm_add_epi32(sum128, hi64);
+    let hi32 = _mm_shuffle_epi32::<0x01>(sum64);
+    let sum32 = _mm_add_epi32(sum64, hi32);
+    let mut total = _mm_cvtsi128_si32(sum32);
+
+    while i < len {
+        // SAFETY: `i < len <= a.len().min(b.len())`.
+        total += unsafe { (*a_ptr.add(i) as i32) * (*b_ptr.add(i) as i32) };
+        i += 1;
+    }
+    total
+}
+
+/// AVX-VNNI `i8 x i8 -> i32` dot product (#216).
+///
+/// `vpdpbusd` multiplies unsigned by signed bytes, so `a` is biased with `^ 0x80` (`a + 128` as `u8`):
+/// `sum((a + 128) * b) = sum(a * b) + 128 * sum(b)`. Per-vector `sum(b)` comes from a second `vpdpbusd`
+/// against ones, and the bias is subtracted at the end. All lanes are exact `i32` (wrapping like the scalar sum).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avxvnni")]
+pub(super) unsafe fn dot_i8_vnni(a: &[i8], b: &[i8]) -> i32 {
+    use std::arch::x86_64::{
+        __m256i, _mm_add_epi32, _mm_cvtsi128_si32, _mm_shuffle_epi32, _mm_unpackhi_epi64,
+        _mm256_add_epi32, _mm256_castsi256_si128, _mm256_dpbusd_avx_epi32,
+        _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_set1_epi8, _mm256_setzero_si256,
+        _mm256_slli_epi32, _mm256_sub_epi32, _mm256_xor_si256,
+    };
+
+    let len = a.len().min(b.len());
+    let a_ptr = a.as_ptr();
+    let b_ptr = b.as_ptr();
+    let bias = _mm256_set1_epi8(i8::MIN);
+    let ones = _mm256_set1_epi8(1);
+    let mut dot0 = _mm256_setzero_si256();
+    let mut dot1 = _mm256_setzero_si256();
+    let mut sum0 = _mm256_setzero_si256();
+    let mut sum1 = _mm256_setzero_si256();
+    let mut i = 0usize;
+
+    while i + 64 <= len {
+        // SAFETY: `i + 64 <= len <= a.len().min(b.len())` ensures 64 bytes are in-bounds.
+        let va0 = unsafe { _mm256_loadu_si256(a_ptr.add(i) as *const __m256i) };
+        let vb0 = unsafe { _mm256_loadu_si256(b_ptr.add(i) as *const __m256i) };
+        let va1 = unsafe { _mm256_loadu_si256(a_ptr.add(i + 32) as *const __m256i) };
+        let vb1 = unsafe { _mm256_loadu_si256(b_ptr.add(i + 32) as *const __m256i) };
+        dot0 = _mm256_dpbusd_avx_epi32(dot0, _mm256_xor_si256(va0, bias), vb0);
+        sum0 = _mm256_dpbusd_avx_epi32(sum0, ones, vb0);
+        dot1 = _mm256_dpbusd_avx_epi32(dot1, _mm256_xor_si256(va1, bias), vb1);
+        sum1 = _mm256_dpbusd_avx_epi32(sum1, ones, vb1);
+        i += 64;
+    }
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= len <= a.len().min(b.len())` ensures 32 bytes are in-bounds.
+        let va = unsafe { _mm256_loadu_si256(a_ptr.add(i) as *const __m256i) };
+        let vb = unsafe { _mm256_loadu_si256(b_ptr.add(i) as *const __m256i) };
+        dot0 = _mm256_dpbusd_avx_epi32(dot0, _mm256_xor_si256(va, bias), vb);
+        sum0 = _mm256_dpbusd_avx_epi32(sum0, ones, vb);
+        i += 32;
+    }
+
+    // `sum(a*b) = dot - 128 * sum(b)`, lane-wise, then a horizontal add.
+    let dot = _mm256_add_epi32(dot0, dot1);
+    let sum = _mm256_add_epi32(sum0, sum1);
+    let acc = _mm256_sub_epi32(dot, _mm256_slli_epi32::<7>(sum));
+    let sum128 = _mm_add_epi32(
+        _mm256_castsi256_si128(acc),
+        _mm256_extracti128_si256::<1>(acc),
+    );
+    let sum64 = _mm_add_epi32(sum128, _mm_unpackhi_epi64(sum128, sum128));
+    let sum32 = _mm_add_epi32(sum64, _mm_shuffle_epi32::<0x01>(sum64));
+    let mut total = _mm_cvtsi128_si32(sum32);
+
+    while i < len {
+        // SAFETY: `i < len <= a.len().min(b.len())`.
+        total += unsafe { (*a_ptr.add(i) as i32) * (*b_ptr.add(i) as i32) };
+        i += 1;
+    }
+    total
+}
+
+/// AArch64 NEON `i8 x i8 -> i32` dot product (#743).
+///
+/// Uses baseline ARMv8-A NEON without requiring optional `dotprod`: `vmull_s8` produces exact
+/// `i16` products (`(-128) * (-128) = 16,384 <= i16::MAX`), and `vpadalq_s16` pairwise-widens
+/// `i16 -> i32` and accumulates into 32-bit lanes, avoiding `i16` overflow when
+/// `(-128) * (-128) * 2 = 32,768`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn dot_i8_neon(a: &[i8], b: &[i8]) -> i32 {
+    use std::arch::aarch64::*;
+
+    let len = a.len().min(b.len());
+    let a_ptr = a.as_ptr();
+    let b_ptr = b.as_ptr();
+    let mut acc0 = vdupq_n_s32(0);
+    let mut acc1 = vdupq_n_s32(0);
+    let mut i = 0usize;
+
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= len <= a.len().min(b.len())` ensures 32 bytes are in-bounds.
+        let va0 = unsafe { vld1q_s8(a_ptr.add(i)) };
+        let vb0 = unsafe { vld1q_s8(b_ptr.add(i)) };
+        let va1 = unsafe { vld1q_s8(a_ptr.add(i + 16)) };
+        let vb1 = unsafe { vld1q_s8(b_ptr.add(i + 16)) };
+
+        let p0_lo = vmull_s8(vget_low_s8(va0), vget_low_s8(vb0));
+        let p0_hi = vmull_s8(vget_high_s8(va0), vget_high_s8(vb0));
+        acc0 = vpadalq_s16(acc0, p0_lo);
+        acc0 = vpadalq_s16(acc0, p0_hi);
+
+        let p1_lo = vmull_s8(vget_low_s8(va1), vget_low_s8(vb1));
+        let p1_hi = vmull_s8(vget_high_s8(va1), vget_high_s8(vb1));
+        acc1 = vpadalq_s16(acc1, p1_lo);
+        acc1 = vpadalq_s16(acc1, p1_hi);
+        i += 32;
+    }
+
+    let mut acc = vaddq_s32(acc0, acc1);
+    while i + 16 <= len {
+        // SAFETY: `i + 16 <= len <= a.len().min(b.len())` ensures 16 bytes are in-bounds.
+        let va = unsafe { vld1q_s8(a_ptr.add(i)) };
+        let vb = unsafe { vld1q_s8(b_ptr.add(i)) };
+        let p_lo = vmull_s8(vget_low_s8(va), vget_low_s8(vb));
+        let p_hi = vmull_s8(vget_high_s8(va), vget_high_s8(vb));
+        acc = vpadalq_s16(acc, p_lo);
+        acc = vpadalq_s16(acc, p_hi);
+        i += 16;
+    }
+
+    let mut total = vaddvq_s32(acc);
+    while i < len {
+        // SAFETY: `i < len <= a.len().min(b.len())`.
+        total += unsafe { (*a_ptr.add(i) as i32) * (*b_ptr.add(i) as i32) };
+        i += 1;
+    }
+    total
+}
+
+/// Cosine of a stored vector with a unit query vector (see `check_blob` for what is refused).
+#[cfg(test)]
+pub(super) fn dot_q(blob: &[u8], q: &[f64]) -> Result<f64> {
+    let scale = check_blob(blob)? as f64;
+    if blob.len() != 4 + q.len() {
+        bail!("query vector has the wrong dimension");
+    }
+    Ok(blob[4..]
+        .iter()
+        .zip(q)
+        .map(|(b, x)| (*b as i8) as f64 * x)
+        .sum::<f64>()
+        * scale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::semantic::DIM;
+    use crate::semantic::cache::{Matrix, SigStore};
+    use crate::semantic::fuse::Dense;
+    use std::sync::Arc;
+
+    #[test]
+    fn int8_round_trip_keeps_the_cosine_within_a_percent() {
+        let mut v: Vec<f64> = (0..DIM)
+            .map(|i| ((i * 37 % 101) as f64 - 50.0) / 50.0)
+            .collect();
+        let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        v.iter_mut().for_each(|x| *x /= norm);
+        let blob = quantize(&v);
+        assert_eq!(blob.len(), 4 + DIM);
+        let cos = dot_q(&blob, &v).unwrap();
+        assert!((cos - 1.0).abs() < 0.01, "{cos}");
+        assert!(dot_q(&blob[..10], &v).is_err());
+        assert!(dot_q(&[0u8; 4 + DIM], &v).is_err()); // zero scale
+        let mut zero = quantize(&v);
+        zero[4..].fill(0);
+        assert!(dot_q(&zero, &v).is_err()); // zero norm
+    }
+
+    /// #216: every dot kernel this CPU can run, plus the dispatched one, matches `dot_i8_scalar` bit-for-bit on
+    /// edge values (-128, 127, 0) and seeded random vectors, for every length `0..=257` (all unaligned tails).
+    #[test]
+    fn dot_kernels_match_scalar_for_every_length() {
+        let mut kernels: Vec<(&str, DotFn)> = vec![("dispatched", dot_kernel())];
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                kernels.push(("avx2", dot_i8_avx2_checked));
+            }
+            if std::arch::is_x86_feature_detected!("avxvnni") {
+                kernels.push(("avx-vnni", dot_i8_vnni_checked));
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        kernels.push(("neon", dot_i8_neon_checked));
+
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = move || -> i8 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 56) as u8 as i8
+        };
+        let extremes = [i8::MIN, i8::MAX, 0, -1, 1];
+        for len in 0..=257usize {
+            let random_a: Vec<i8> = (0..len).map(|_| rnd()).collect();
+            let random_b: Vec<i8> = (0..len).map(|_| rnd()).collect();
+            let mixed_a: Vec<i8> = (0..len).map(|i| extremes[i % 5]).collect();
+            let mixed_b: Vec<i8> = (0..len).map(|i| extremes[(i / 3 + 2) % 5]).collect();
+            let pairs: Vec<(Vec<i8>, Vec<i8>)> = vec![
+                (random_a.clone(), random_b.clone()),
+                (vec![i8::MIN; len], vec![i8::MIN; len]),
+                (vec![i8::MIN; len], vec![i8::MAX; len]),
+                (vec![i8::MAX; len], vec![i8::MAX; len]),
+                (vec![0; len], random_b),
+                (mixed_a, mixed_b),
+            ];
+            for (a, b) in &pairs {
+                let want = dot_i8_scalar(a, b);
+                for (name, k) in &kernels {
+                    assert_eq!(k(a, b), want, "{name} len={len}");
+                    // Offset by one byte: an unaligned start.
+                    if len > 0 {
+                        assert_eq!(
+                            k(&a[1..], &b[1..]),
+                            dot_i8_scalar(&a[1..], &b[1..]),
+                            "{name} len={len} offset"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// #424, #743: `dot_i8` (runtime-dispatched AVX2 on `x86_64`, baseline NEON on `aarch64`)
+    /// matches `dot_i8_scalar` bit-for-bit across `i8::MIN..=i8::MAX`, unaligned slices, and
+    /// non-32-multiple dimensions.
+    #[test]
+    fn dot_i8_exact_parity_edge_values_and_unaligned() {
+        // 1. All 256 values of i8::MIN..=i8::MAX paired with extremes.
+        let all_vals: Vec<i8> = (i8::MIN..=i8::MAX).collect();
+        let all_min = vec![i8::MIN; all_vals.len()];
+        let all_max = vec![i8::MAX; all_vals.len()];
+        let all_zero = vec![0i8; all_vals.len()];
+        assert_eq!(
+            dot_i8(&all_vals, &all_vals),
+            dot_i8_scalar(&all_vals, &all_vals)
+        );
+        assert_eq!(
+            dot_i8(&all_vals, &all_min),
+            dot_i8_scalar(&all_vals, &all_min)
+        );
+        assert_eq!(
+            dot_i8(&all_vals, &all_max),
+            dot_i8_scalar(&all_vals, &all_max)
+        );
+        assert_eq!(
+            dot_i8(&all_min, &all_min),
+            dot_i8_scalar(&all_min, &all_min)
+        );
+        assert_eq!(
+            dot_i8(&all_min, &all_max),
+            dot_i8_scalar(&all_min, &all_max)
+        );
+        assert_eq!(dot_i8(&all_vals, &all_zero), 0);
+
+        // 2. Specifically test (-128)*(-128)*2 = 32,768 (would overflow i16 if not widened).
+        let min32 = vec![i8::MIN; 32];
+        assert_eq!(dot_i8(&min32, &min32), 32 * 128 * 128);
+        assert_eq!(dot_i8(&min32, &min32), dot_i8_scalar(&min32, &min32));
+
+        // 3. Non-32-multiple lengths & unaligned slice offsets.
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next_i8 = || -> i8 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 56) as i8
+        };
+        let buf_a: Vec<i8> = (0..800).map(|_| next_i8()).collect();
+        let buf_b: Vec<i8> = (0..800).map(|_| next_i8()).collect();
+        for offset_a in 0..4 {
+            for offset_b in 0..4 {
+                for &len in &[
+                    0usize, 1, 2, 3, 15, 16, 17, 31, 32, 33, 63, 64, 65, 97, 383, 384, 385, 767,
+                    768, 769,
+                ] {
+                    let a = &buf_a[offset_a..offset_a + len];
+                    let b = &buf_b[offset_b..offset_b + len];
+                    assert_eq!(
+                        dot_i8(a, b),
+                        dot_i8_scalar(a, b),
+                        "mismatch at offset_a={offset_a}, offset_b={offset_b}, len={len}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Release-mode benchmark for #424: scalar `dot_i8_scalar` vs runtime-dispatched AVX2 `dot_i8`
+    /// on both microbenchmark and `N = 50,000` `Dense::scan` (`dim = 384` and `768`) under `opt-level = "z"`.
+    /// Run with: `FOOTNOTE_RUN_BENCHES=1 cargo test --release -p footnote-search bench_simd_dot_i8_424 -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_simd_dot_i8_424() {
+        if std::env::var_os("FOOTNOTE_RUN_BENCHES").is_none() {
+            eprintln!("skipping bench_simd_dot_i8_424 (set FOOTNOTE_RUN_BENCHES=1 to run)");
+            return;
+        }
+        let avx2_detected = {
+            #[cfg(target_arch = "x86_64")]
+            {
+                std::arch::is_x86_feature_detected!("avx2")
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                false
+            }
+        };
+        let n = 50_000usize;
+        let rounds = 15usize;
+        let warmup = 2usize;
+        let mut results_json = Vec::new();
+
+        for &dim in &[384usize, 768usize] {
+            let mut state = 0xfeed_face_cafe_beefu64 ^ (dim as u64);
+            let mut next_f64 = || -> f64 {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let bits = (state >> 11) as f64 / ((1u64 << 53) as f64);
+                bits * 2.0 - 1.0
+            };
+            let mut unit_vec = || -> Vec<f64> {
+                let mut v: Vec<f64> = (0..dim).map(|_| next_f64()).collect();
+                let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+                for x in &mut v {
+                    *x /= norm;
+                }
+                v
+            };
+
+            let q = unit_vec();
+            let (qi, _) = quantize_query(&q);
+            let mut keys = Vec::with_capacity(n);
+            let mut sigs = SigStore::with_capacity(n);
+            let mut scale = Vec::with_capacity(n);
+            let mut q_data = Vec::with_capacity(n * dim);
+            for i in 0..n {
+                let v = unit_vec();
+                let blob = quantize(&v);
+                scale.push(f32::from_le_bytes(blob[..4].try_into().unwrap()));
+                q_data.extend(blob[4..].iter().map(|&b| b as i8));
+                keys.push((0u8, i as i64));
+                sigs.push("s");
+            }
+            let mat = Arc::new(Matrix {
+                dim,
+                keys,
+                sigs,
+                scale,
+                q: q_data,
+            });
+
+            // Verify bit-exact parity across all 50,000 rows.
+            for j in 0..n {
+                let row = &mat.q[j * dim..(j + 1) * dim];
+                assert_eq!(dot_i8(row, &qi), dot_i8_scalar(row, &qi));
+            }
+
+            // 1. Microbenchmark: 50,000 dot products
+            let mut micro_scalar_ms = Vec::with_capacity(rounds);
+            let mut micro_avx2_ms = Vec::with_capacity(rounds);
+            let mut out_s = vec![0i32; n];
+            let mut out_a = vec![0i32; n];
+
+            for r in 0..(warmup + rounds) {
+                let t0 = std::time::Instant::now();
+                for j in 0..n {
+                    let row = &mat.q[j * dim..(j + 1) * dim];
+                    out_s[j] = dot_i8_scalar(row, &qi);
+                }
+                std::hint::black_box(&out_s);
+                let dt_s = t0.elapsed().as_secs_f64() * 1000.0;
+
+                let t1 = std::time::Instant::now();
+                for j in 0..n {
+                    let row = &mat.q[j * dim..(j + 1) * dim];
+                    out_a[j] = dot_i8(row, &qi);
+                }
+                std::hint::black_box(&out_a);
+                let dt_a = t1.elapsed().as_secs_f64() * 1000.0;
+
+                assert_eq!(out_s, out_a);
+                if r >= warmup {
+                    micro_scalar_ms.push(dt_s);
+                    micro_avx2_ms.push(dt_a);
+                }
+            }
+
+            // 2. End-to-end Dense::scan(N = 50,000)
+            let mut scan_scalar_ms = Vec::with_capacity(rounds);
+            let mut scan_avx2_ms = Vec::with_capacity(rounds);
+            let mats = [Arc::clone(&mat)];
+            let qvecs = [q.clone()];
+
+            for r in 0..(warmup + rounds) {
+                let t0 = std::time::Instant::now();
+                let d0 = Dense::scan_with_dot(&mats, &qvecs, None, |_, _| true, dot_i8_scalar);
+                std::hint::black_box(&d0);
+                let dt_s = t0.elapsed().as_secs_f64() * 1000.0;
+
+                let t1 = std::time::Instant::now();
+                let d1 = Dense::scan_with_dot(&mats, &qvecs, None, |_, _| true, dot_i8);
+                std::hint::black_box(&d1);
+                let dt_a = t1.elapsed().as_secs_f64() * 1000.0;
+
+                assert_eq!(d0.cos, d1.cos);
+                assert_eq!(d0.z, d1.z);
+                if r >= warmup {
+                    scan_scalar_ms.push(dt_s);
+                    scan_avx2_ms.push(dt_a);
+                }
+            }
+
+            let stats = |v: &[f64]| -> (f64, f64, f64, f64) {
+                let mut s = v.to_vec();
+                s.sort_by(|a, b| a.total_cmp(b));
+                let med = s[s.len() / 2];
+                let p95 = s[((s.len() as f64 * 0.95).ceil() as usize)
+                    .saturating_sub(1)
+                    .min(s.len() - 1)];
+                (med, p95, s[0], s[s.len() - 1])
+            };
+            let (ms_med, ms_p95, ms_min, ms_max) = stats(&micro_scalar_ms);
+            let (ma_med, ma_p95, ma_min, ma_max) = stats(&micro_avx2_ms);
+            let (ss_med, ss_p95, ss_min, ss_max) = stats(&scan_scalar_ms);
+            let (sa_med, sa_p95, sa_min, sa_max) = stats(&scan_avx2_ms);
+
+            println!(
+                "BENCH_DIM_{dim}: avx2={avx2_detected} micro_scalar_med={ms_med:.3} micro_avx2_med={ma_med:.3} micro_speedup={:.3}x scan_scalar_med={ss_med:.3} scan_avx2_med={sa_med:.3} scan_speedup={:.3}x",
+                ms_med / ma_med,
+                ss_med / sa_med
+            );
+
+            let fmt_arr = |v: &[f64]| -> String {
+                let items: Vec<String> = v.iter().map(|x| format!("{x:.4}")).collect();
+                format!("[{}]", items.join(", "))
+            };
+            results_json.push(format!(
+                concat!(
+                    "    {{\n",
+                    "      \"dim\": {},\n",
+                    "      \"n\": {},\n",
+                    "      \"rounds\": {},\n",
+                    "      \"bit_exact_parity\": true,\n",
+                    "      \"micro\": {{\n",
+                    "        \"scalar_ms\": {{\"median\": {:.4}, \"p95\": {:.4}, \"min\": {:.4}, \"max\": {:.4}, \"runs\": {}}},\n",
+                    "        \"avx2_ms\": {{\"median\": {:.4}, \"p95\": {:.4}, \"min\": {:.4}, \"max\": {:.4}, \"runs\": {}}},\n",
+                    "        \"median_speedup\": {:.4}\n",
+                    "      }},\n",
+                    "      \"dense_scan\": {{\n",
+                    "        \"scalar_ms\": {{\"median\": {:.4}, \"p95\": {:.4}, \"min\": {:.4}, \"max\": {:.4}, \"runs\": {}}},\n",
+                    "        \"avx2_ms\": {{\"median\": {:.4}, \"p95\": {:.4}, \"min\": {:.4}, \"max\": {:.4}, \"runs\": {}}},\n",
+                    "        \"median_speedup\": {:.4}\n",
+                    "      }}\n",
+                    "    }}"
+                ),
+                dim, n, rounds,
+                ms_med, ms_p95, ms_min, ms_max, fmt_arr(&micro_scalar_ms),
+                ma_med, ma_p95, ma_min, ma_max, fmt_arr(&micro_avx2_ms),
+                ms_med / ma_med,
+                ss_med, ss_p95, ss_min, ss_max, fmt_arr(&scan_scalar_ms),
+                sa_med, sa_p95, sa_min, sa_max, fmt_arr(&scan_avx2_ms),
+                ss_med / sa_med,
+            ));
+        }
+
+        println!("RECEIPT_JSON_BEGIN");
+        println!(
+            "{{\n  \"issue\": 424,\n  \"date\": \"2026-11-25\",\n  \"profile\": \"release (opt-level = \\\"z\\\", lto = \\\"thin\\\", codegen-units = 1)\",\n  \"avx2_detected\": {avx2_detected},\n  \"benchmarks\": [\n{}\n  ]\n}}",
+            results_json.join(",\n")
+        );
+        println!("RECEIPT_JSON_END");
+    }
+
+    #[test]
+    fn check_blob_integer_dot_validates_norm_bounds() {
+        let unit: Vec<f64> = (0..DIM).map(|i| if i == 0 { 1.0 } else { 0.1 }).collect();
+        let norm = unit.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let unit: Vec<f64> = unit.into_iter().map(|x| x / norm).collect();
+        let valid_blob = quantize(&unit);
+        assert!(check_blob(&valid_blob).is_ok());
+
+        let orig_scale = f32::from_le_bytes(valid_blob[..4].try_into().unwrap());
+        let with_scale = |factor: f32| {
+            let mut b = valid_blob.clone();
+            b[..4].copy_from_slice(&(orig_scale * factor).to_le_bytes());
+            b
+        };
+        assert!(check_blob(&with_scale(0.97)).is_ok());
+        assert!(check_blob(&with_scale(1.03)).is_ok());
+        assert!(check_blob(&with_scale(0.90)).is_err());
+        assert!(check_blob(&with_scale(1.10)).is_err());
+        assert!(check_blob(&with_scale(-1.0)).is_err());
+        assert!(check_blob(&with_scale(0.0)).is_err());
+        let mut nan_blob = valid_blob.clone();
+        nan_blob[..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(check_blob(&nan_blob).is_err());
+    }
+}

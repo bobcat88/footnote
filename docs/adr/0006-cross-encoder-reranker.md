@@ -13,7 +13,7 @@ Footnote's shipped default retrieval stack fuses Tantivy BM25 (`en_stem`, OR sem
 
 | Component | Location | Responsibility |
 |---|---|---|
-| Hybrid search & z-score fusion | `crates/search/src/semantic.rs:1568-1627,1646-1876` | Single retrieval funnel: Tantivy BM25 shortlist (`SHORTLIST = 1000`), exact AVX2/NEON `dot_i8` dense scan up to `SCAN_LIMIT = 50_000`, z-score fusion (`POOL = 100`, `ALPHA = 0.55`), attaches both `fusion_score` and mean raw `dense_cosine` |
+| Hybrid search & z-score fusion | `crates/search/src/semantic/search.rs:72-317`, `crates/search/src/semantic/fuse.rs:420-523` | Single retrieval funnel: Tantivy BM25 shortlist (`SHORTLIST = 1000`), exact AVX2/NEON `dot_i8` dense scan up to `SCAN_LIMIT = 50_000`, z-score fusion (`POOL = 100`, `ALPHA = 0.55`), attaches both `fusion_score` and mean raw `dense_cosine` |
 | In-process ONNX runtime & tokenizer | `crates/search/src/encoder.rs:187-208,214-428` | Statically linked ONNX Runtime 1.31 (`ort = "=2.0.0-rc.15"`) + `tokenizers = "=0.23.2"` (`fancy-regex`), SHA-256 verified loading from memory, lazy 2-thread `query` vs `bulk_threads()` sessions |
 | Memory activation & 1-hop PPR | `crates/memory/src/lib.rs:3726,3750-3860` | Calls `semantic::search(..., limit = 20)`, applies soft tag boost, temporal decay, locked/fix priors (`MEM-24`), and 1-hop associative PPR (`MEM-25`), propagating `score` and `dense_cosine` |
 | Hook relevance floors | `src/hook.rs:1710-1724,2874,3479,3851` | Optional dual gate `passes_floors(m, cos_floor, inject_floor)` filtering recalled memories on `dense_cosine` and hybrid `score` before prompt injection (`INF-22` hook p50 `16.41 ms`) |
@@ -240,7 +240,7 @@ To test whether a single absolute threshold transfers without per-corpus tuning,
 2. **Opt-in high-precision bilingual memory reranker (only if `#101` explicitly requests an opt-in heavy tier):** If users opt into a `135 MB` download / `+618 MiB` daemon RAM budget for cross-lingual FR/EN recall and blind-transfer abstention, the vetted recipe is:
    - Model: `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1` INT8 ONNX (`Apache-2.0`, SHA-256-pinned in `src/models.rs`), lazy-loaded in a resident `ort` session with `intra_threads = 8`, `inter_threads = 1`, `max_length = 256`, length-sorted micro-batching (`b = 5`).
    - Scope: strictly opt-in, **memory top-5 candidates only** (`18.94 ms` p50 / `23.42 ms` p95), default calibrated logit gate `τ = -3.60` (configurable), automatically bypassed on docs/library search and on cold-start timeout.
-   - Unload integration: hook into `semantic::unload()` (`crates/search/src/semantic.rs:83`) so idle daemons release the `~618 MiB` session back to `26 MB`.
+   - Unload integration: hook into `semantic::unload()` (`crates/search/src/semantic/mod.rs:85`) so idle daemons release the `~618 MiB` session back to `26 MB`.
 3. **Re-evaluation trigger for default-on adoption:** Re-open this ADR **only when** a commercial-safe (`MIT`/`Apache-2.0`) **multilingual** INT8 ONNX cross-encoder with a compact vocabulary (`<= 65k` tokens, avoiding XLM-R's `384 MB` embedding matrix) simultaneously clears:
    - `<= 25 ms` p50 on top-15 docs (`max_len = 384`, CPU),
    - `<= 200 MiB` incremental peak daemon working-set RAM,
