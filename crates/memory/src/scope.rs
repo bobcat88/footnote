@@ -1,0 +1,223 @@
+//! One place for the SQL that limits memory queries by scope and privacy (#438).
+//!
+//! Every filter works on the normalized scope expression (`MEMORY_SCOPE`), and every live read goes through
+//! [`live_where`], which always carries the `PUBLIC_MEMORY` guard so a personal memory never reaches a public query.
+
+use super::{MEMORY_SCOPE, PUBLIC_MEMORY};
+
+/// Which scopes a query accepts. Each variant names the SQL parameter (`"?1"`, `"?2"`, ...) that holds the scope.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ScopeFilter<'p> {
+    /// Every scope.
+    Any,
+    /// Global memories plus the scope in the parameter; every scope when the parameter is NULL.
+    GlobalOrOptional(&'p str),
+    /// Global memories plus the scope in the parameter.
+    GlobalOr(&'p str),
+    /// Global memories plus the scope in the parameter when it is not empty (the startup pack).
+    GlobalOrNonEmpty(&'p str),
+    /// Exactly the scope in the parameter.
+    Exact(&'p str),
+    /// Exactly the scope in the parameter; when it is `global`, legacy `user` rows match too.
+    ExactWithLegacyUser(&'p str),
+}
+
+impl ScopeFilter<'_> {
+    /// The filter as a parenthesized SQL condition over `m.scope`.
+    pub(crate) fn sql(self) -> String {
+        let s = MEMORY_SCOPE;
+        match self {
+            Self::Any => "1".to_string(),
+            Self::GlobalOrOptional(p) => format!("({p} IS NULL OR {s}='global' OR {s}={p})"),
+            Self::GlobalOr(p) => format!("({s}='global' OR {s}={p})"),
+            Self::GlobalOrNonEmpty(p) => format!("({s}='global' OR ({p}<>'' AND {s}={p}))"),
+            Self::Exact(p) => format!("({s}={p})"),
+            Self::ExactWithLegacyUser(p) => format!("({s}={p} OR ({p}='global' AND {s}='user'))"),
+        }
+    }
+}
+
+/// `WHERE` body for live public memories of `scope`: indexed, not personal, in scope. Needs `memories m` and `sources s`.
+pub(crate) fn live_where(scope: ScopeFilter<'_>) -> String {
+    format!("s.status='indexed' AND {PUBLIC_MEMORY} AND {}", scope.sql())
+}
+
+/// Memory rows matching `cond`, projected as `id, kind, scope, observed_at, text` (the shape `pack::row` reads) with the
+/// normalized scope. Pass [`live_where`] for live public rows; any other condition carries its own privacy guard.
+pub(crate) fn rows_where(cond: &str) -> String {
+    format!(
+        "SELECT c.id,m.kind,{MEMORY_SCOPE},m.observed_at,c.text FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id WHERE {cond}"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    //! The unified filters must select the same rows as the hand-written SQL they replaced.
+
+    use super::*;
+    use crate::{Connection, Result, json, remember};
+    use rusqlite::types::Value as Sql;
+
+    fn db() -> Result<(tempfile::TempDir, Connection)> {
+        let dir = tempfile::tempdir()?;
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true)?;
+        let rows = [
+            ("global", "Tabs beat spaces in every Makefile."),
+            ("proj", "The daemon listens on port 4100."),
+            ("proj", "Release builds strip debug symbols on Windows."),
+            ("other", "Kubernetes manifests live under deploy."),
+            ("user", "Coffee breaks happen at ten."),
+            (" Proj ", "Legacy rows kept their padded spelling."),
+            ("personal", "My dentist appointment is on Friday."),
+        ];
+        let items: Vec<_> = rows
+            .iter()
+            .map(|(_, t)| json!({"kind": "fact", "scope": "proj", "observed_at": "2026-12-05", "text": t}))
+            .collect();
+        let saved = remember(&mut c, &json!(items), &[], "cli")?;
+        assert_eq!(saved["stored"].as_array().map(Vec::len), Some(rows.len()));
+        // Raw scope spellings older databases may hold, and one memory waiting for review.
+        for (scope, text) in rows {
+            c.execute(
+                "UPDATE memories SET scope=?2 WHERE source_id=(SELECT source_id FROM chunks WHERE text=?1)",
+                [text, scope],
+            )?;
+        }
+        c.execute(
+            "UPDATE sources SET status='pending' WHERE id=(SELECT source_id FROM chunks WHERE text=?1)",
+            ["Release builds strip debug symbols on Windows."],
+        )?;
+        Ok((dir, c))
+    }
+
+    fn ids(c: &Connection, cond: &str, param: &Sql) -> Result<Vec<i64>> {
+        let sql = format!(
+            "SELECT c.id FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id WHERE {cond} ORDER BY c.id"
+        );
+        let mut s = c.prepare(&sql)?;
+        let n = s.parameter_count();
+        let params: Vec<&Sql> = std::iter::repeat_n(param, n).collect();
+        Ok(
+            s.query_map(rusqlite::params_from_iter(params), |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?,
+        )
+    }
+
+    #[test]
+    fn unified_filters_match_the_old_sql_for_every_scope() -> Result<()> {
+        let (_dir, c) = db()?;
+        let s = MEMORY_SCOPE;
+        let p = PUBLIC_MEMORY;
+        let old_live = format!("s.status='indexed' AND {p}");
+        let cases: Vec<(ScopeFilter<'_>, String)> = vec![
+            (ScopeFilter::Any, old_live.clone()),
+            (
+                ScopeFilter::GlobalOrOptional("?1"),
+                format!("{old_live} AND (?1 IS NULL OR {s}='global' OR {s}=?1)"),
+            ),
+            (
+                ScopeFilter::GlobalOr("?1"),
+                format!("{old_live} AND ({s}='global' OR {s}=?1)"),
+            ),
+            (
+                ScopeFilter::GlobalOrNonEmpty("?1"),
+                format!("{old_live} AND ({s}='global' OR (?1<>'' AND {s}=?1))"),
+            ),
+            (ScopeFilter::Exact("?1"), format!("{old_live} AND {s}=?1")),
+        ];
+        let scopes = [
+            Sql::Null,
+            Sql::Text(String::new()),
+            Sql::Text("global".into()),
+            Sql::Text("proj".into()),
+            Sql::Text("other".into()),
+            Sql::Text("personal".into()),
+            Sql::Text("user".into()),
+        ];
+        for (filter, old) in &cases {
+            for scope in &scopes {
+                let new = ids(&c, &live_where(*filter), scope)?;
+                assert_eq!(new, ids(&c, old, scope)?, "{filter:?} with {scope:?}");
+            }
+        }
+        // Personal memories never pass a live filter, whatever the scope asked for.
+        let personal = ids(&c, &format!("NOT ({p})"), &Sql::Null)?;
+        assert_eq!(personal.len(), 1);
+        for (filter, _) in &cases {
+            for scope in &scopes {
+                let new = ids(&c, &live_where(*filter), scope)?;
+                assert!(!new.contains(&personal[0]), "{filter:?} with {scope:?}");
+            }
+        }
+        // `supersedes` checked legacy `user` beside `global` with no parameter, and the exact scope otherwise.
+        for scope in ["global", "proj", "other", "user"] {
+            let old = if scope == "global" {
+                format!("{old_live} AND ({s}='global' OR {s}='user')")
+            } else {
+                format!("{old_live} AND {s}=?1")
+            };
+            let param = Sql::Text(scope.into());
+            assert_eq!(
+                ids(
+                    &c,
+                    &live_where(ScopeFilter::ExactWithLegacyUser("?1")),
+                    &param
+                )?,
+                ids(&c, &old, &param)?,
+                "supersedes {scope}"
+            );
+        }
+        // `rescope` matched every status with the same condition.
+        for scope in ["global", "proj", "user"] {
+            let param = Sql::Text(scope.into());
+            assert_eq!(
+                ids(&c, &ScopeFilter::ExactWithLegacyUser("?1").sql(), &param)?,
+                ids(
+                    &c,
+                    &format!("{s}=?1 OR (?1='global' AND {s}='user')"),
+                    &param
+                )?,
+                "rescope {scope}"
+            );
+        }
+        // The old `LIVE` row query, with its status swapped by string replace, picks the same rows; so does the live
+        // public query `startup_pack` built from it.
+        let old_live_rows = "SELECT c.id,m.kind,m.scope,m.observed_at,c.text FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id WHERE s.status='indexed'";
+        for status in ["indexed", "pending"] {
+            let old = old_live_rows.replace("s.status='indexed'", &format!("s.status='{status}'"));
+            let pick = |sql: &str| -> Result<Vec<i64>> {
+                Ok(c.prepare(&format!("{sql} ORDER BY c.id"))?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?)
+            };
+            assert_eq!(
+                pick(&rows_where(&format!("s.status='{status}'")))?,
+                pick(&old)?,
+                "{status}"
+            );
+        }
+        let old_pack = format!(
+            "{old_live_rows} AND {p} AND ({s}='global' OR (?1<>'' AND {s}=?1)) ORDER BY c.id"
+        );
+        let new_pack = format!(
+            "{} ORDER BY c.id",
+            rows_where(&live_where(ScopeFilter::GlobalOrNonEmpty("?1")))
+        );
+        for scope in ["", "proj", "global"] {
+            let pick = |sql: &str| -> Result<Vec<i64>> {
+                Ok(c.prepare(sql)?
+                    .query_map([scope], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?)
+            };
+            assert_eq!(pick(&new_pack)?, pick(&old_pack)?, "pack {scope:?}");
+        }
+        // Rows now carry the normalized scope, so a padded legacy spelling reads as the project it filters as.
+        let padded: String = c.query_row(
+            &format!("{} AND c.text LIKE 'Legacy rows%'", rows_where("1")),
+            [],
+            |r| r.get(2),
+        )?;
+        assert_eq!(padded, "proj");
+        Ok(())
+    }
+}

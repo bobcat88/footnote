@@ -1,8 +1,8 @@
 //! Moving memories between scopes, and browsing.
 
 use super::{
-    Connection, Context, LIVE, MEMORY_SCOPE, OptionalExtension, PUBLIC_MEMORY, Result, Value, bail,
-    json, normalize_scope, origins_for_ids, params, row, tags_for_ids,
+    Connection, Context, Hydrated, MEMORY_SCOPE, OptionalExtension, PUBLIC_MEMORY, Result,
+    ScopeFilter, Value, bail, json, normalize_scope, params, row, rows_where,
 };
 use crate::store_ops::{memory_heading, memory_path, memory_root};
 
@@ -64,7 +64,8 @@ pub fn rescope(c: &mut Connection, from: &str, to: &str) -> Result<Value> {
         let mut s = tx.prepare(&format!(
             "SELECT s.id, c.id, m.kind, m.scope, m.observed_at, c.text, s.status
              FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id
-             WHERE {MEMORY_SCOPE}=?1 OR (?1='global' AND {MEMORY_SCOPE}='user')"
+             WHERE {}",
+            ScopeFilter::ExactWithLegacyUser("?1").sql()
         ))?;
         s.query_map([&from], |r| {
             Ok(RescopeRow {
@@ -164,9 +165,9 @@ pub fn list(
     } else {
         PUBLIC_MEMORY.to_string()
     };
-    let filter = format!(
-        "{LIVE} AND {visible} AND (?1 IS NULL OR {MEMORY_SCOPE}=?1) AND (?2 IS NULL OR m.kind=?2)"
-    );
+    let filter = rows_where(&format!(
+        "s.status='indexed' AND {visible} AND (?1 IS NULL OR {MEMORY_SCOPE}=?1) AND (?2 IS NULL OR m.kind=?2)"
+    ));
     let total: i64 = c.query_row(
         &format!("SELECT count(*) FROM ({filter})"),
         params![&scope, kind],
@@ -179,12 +180,9 @@ pub fn list(
         .query_map(params![&scope, kind, limit as i64, offset as i64], row)?
         .collect::<rusqlite::Result<_>>()?;
     let list_ids: Vec<i64> = memories.iter().filter_map(|m| m["id"].as_i64()).collect();
-    let tags_map = tags_for_ids(c, &list_ids)?;
-    let origins_map = origins_for_ids(c, &list_ids)?;
+    let hydrated = Hydrated::load(c, &list_ids)?;
     for m in &mut memories {
-        let id = m["id"].as_i64().unwrap_or(0);
-        m["tags"] = json!(tags_map.get(&id).cloned().unwrap_or_default());
-        m["origin"] = json!(origins_map.get(&id).cloned());
+        hydrated.attach(m);
     }
     let scopes: Vec<Value> = c
         .prepare(&format!(

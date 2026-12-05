@@ -1,9 +1,10 @@
 //! Anchor lookups and error-signature matching against stored memories.
 
 use super::{
-    Connection, Context, HashMap, HashSet, MAX_ANCHORS, MEMORY_SCOPE, PUBLIC_MEMORY, Result, Value,
-    anchors_for_ids, bail, extract_error_signatures, fts_probe_tokens_for_tier1, has_anchors,
-    has_table, json, normalize_scope, origins_for_ids, params, sig_specificity, tags_for_ids,
+    Connection, Context, HashMap, HashSet, Hydrated, MAX_ANCHORS, MEMORY_SCOPE, Result,
+    ScopeFilter, Value, anchors_for_ids, bail, extract_error_signatures,
+    fts_probe_tokens_for_tier1, has_anchors, has_table, json, live_where, normalize_scope, params,
+    sig_specificity,
 };
 
 /// One anchor: a path or a symbol, at most 300 characters on one line; `\` becomes `/` and a leading `./` is dropped, so
@@ -46,8 +47,9 @@ pub fn anchored(c: &Connection, anchors: &[String], limit: usize) -> Result<Vec<
     let mut s = c.prepare(&format!(
         "SELECT DISTINCT ch.id, ch.text, m.observed_at FROM memory_anchors a JOIN sources s ON s.id=a.source_id
          JOIN memories m ON m.source_id=s.id JOIN chunks ch ON ch.source_id=s.id
-         WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND a.anchor IN (SELECT value FROM json_each(?1))
+         WHERE {} AND a.anchor IN (SELECT value FROM json_each(?1))
          ORDER BY m.observed_at DESC, ch.id DESC LIMIT ?2",
+        live_where(ScopeFilter::Any)
     ))?;
     let rows = s.query_map(params![serde_json::to_string(anchors)?, limit as i64], |r| {
         Ok(json!({"id": r.get::<_, i64>(0)?, "text": r.get::<_, String>(1)?, "observed_at": r.get::<_, String>(2)?}))
@@ -73,16 +75,16 @@ pub fn anchored_in_scope(
         return Ok(vec![]);
     }
     let mut s = c.prepare(&format!(
-        "SELECT DISTINCT ch.id, m.kind, m.scope, m.observed_at, ch.text
+        "SELECT DISTINCT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text
          FROM memory_anchors a
          JOIN sources s ON s.id=a.source_id
          JOIN memories m ON m.source_id=s.id
          JOIN chunks ch ON ch.source_id=s.id
-         WHERE s.status='indexed'
-           AND {PUBLIC_MEMORY} AND (?1 IS NULL OR {MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}=?1)
+         WHERE {}
            AND a.anchor IN (SELECT value FROM json_each(?2))
          ORDER BY CASE WHEN m.kind='fix' THEN 0 ELSE 1 END, m.observed_at DESC, ch.id DESC
          LIMIT ?3",
+        live_where(ScopeFilter::GlobalOrOptional("?1"))
     ))?;
     let rows = s
         .query_map(
@@ -103,22 +105,15 @@ pub fn anchored_in_scope(
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let row_ids: Vec<i64> = rows.iter().map(|(id, ..)| *id).collect();
-    let tags_map = tags_for_ids(c, &row_ids)?;
-    let origins_map = origins_for_ids(c, &row_ids)?;
-    let mut out = Vec::with_capacity(rows.len());
-    for (id, kind, sc, date, text) in rows {
-        out.push(json!({
-            "id": id,
-            "kind": kind,
-            "scope": sc,
-            "observed_at": date,
-            "tags": tags_map.get(&id).cloned().unwrap_or_default(),
-            "origin": origins_map.get(&id).cloned(),
-            "text": text,
-            "match": "anchor",
-        }));
-    }
-    Ok(out)
+    let hydrated = Hydrated::load(c, &row_ids)?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, kind, sc, date, text)| {
+            let mut v = hydrated.entry(id, &kind, &sc, &date, json!(text));
+            v["match"] = json!("anchor");
+            v
+        })
+        .collect())
 }
 
 /// Fast, deterministic lookup of active `fix` (and tagged `gotcha`/`locked`/`decision` on strong
@@ -148,250 +143,301 @@ pub fn match_error_signatures(
         }
         None => None,
     };
+    let Some(query) = SignatureQuery::parse(signatures, context_anchors) else {
+        return Ok(vec![]);
+    };
+    let candidates = anchor_candidates(c, &query, scoped_project.as_deref())?;
+    let ranked = rank_anchor_candidates(c, &query, candidates, limit)?;
+    if !ranked.is_empty() {
+        return Ok(ranked);
+    }
+    fts_fallback(c, signatures, &query, scoped_project.as_deref(), limit)
+}
 
-    let mut sig_weights: HashMap<String, u32> = HashMap::new();
-    let mut query_anchors: Vec<String> = Vec::new();
-    let mut query_seen: HashSet<String> = HashSet::new();
-    let mut test_symbols: HashSet<String> = HashSet::new();
-    let mut query_has_code_or_exc = false;
-    let mut query_composite_exc_classes: HashSet<String> = HashSet::new();
+/// The normalized failure signatures and context anchors of one error query.
+struct SignatureQuery {
+    sig_weights: HashMap<String, u32>,
+    /// Every anchor to look up: signatures, failing test names, then context anchors.
+    anchors: Vec<String>,
+    test_symbols: HashSet<String>,
+    context: HashSet<String>,
+    has_code_or_exc: bool,
+    composite_exc_classes: HashSet<String>,
+}
 
-    for raw in signatures {
-        let Some(norm) = anchor(raw) else {
-            continue;
-        };
-        let w = sig_specificity(&norm);
-        if w == 0 {
-            continue;
-        }
-        if norm.starts_with("err:code:")
-            || norm.starts_with("err:lint:")
-            || norm.starts_with("err:exc:")
-        {
-            query_has_code_or_exc = true;
-        }
-        if let Some(rest) = norm.strip_prefix("err:exc:")
-            && let Some((cls, _)) = rest.split_once(':')
-        {
-            query_composite_exc_classes.insert(cls.to_string());
-        }
-        if let Some(test_name) = norm.strip_prefix("err:test:")
-            && test_name.len() >= 4
-        {
-            test_symbols.insert(test_name.to_string());
-            if query_seen.insert(test_name.to_string()) {
-                query_anchors.push(test_name.to_string());
+impl SignatureQuery {
+    /// Normalize and weigh the signatures; `None` when none of them carries weight.
+    fn parse(signatures: &[String], context_anchors: &[String]) -> Option<Self> {
+        let mut sig_weights: HashMap<String, u32> = HashMap::new();
+        let mut query_anchors: Vec<String> = Vec::new();
+        let mut query_seen: HashSet<String> = HashSet::new();
+        let mut test_symbols: HashSet<String> = HashSet::new();
+        let mut query_has_code_or_exc = false;
+        let mut query_composite_exc_classes: HashSet<String> = HashSet::new();
+
+        for raw in signatures {
+            let Some(norm) = anchor(raw) else {
+                continue;
+            };
+            let w = sig_specificity(&norm);
+            if w == 0 {
+                continue;
+            }
+            if norm.starts_with("err:code:")
+                || norm.starts_with("err:lint:")
+                || norm.starts_with("err:exc:")
+            {
+                query_has_code_or_exc = true;
+            }
+            if let Some(rest) = norm.strip_prefix("err:exc:")
+                && let Some((cls, _)) = rest.split_once(':')
+            {
+                query_composite_exc_classes.insert(cls.to_string());
+            }
+            if let Some(test_name) = norm.strip_prefix("err:test:")
+                && test_name.len() >= 4
+            {
+                test_symbols.insert(test_name.to_string());
+                if query_seen.insert(test_name.to_string()) {
+                    query_anchors.push(test_name.to_string());
+                }
+            }
+            sig_weights.insert(norm.clone(), w);
+            if query_seen.insert(norm.clone()) {
+                query_anchors.push(norm);
             }
         }
-        sig_weights.insert(norm.clone(), w);
-        if query_seen.insert(norm.clone()) {
-            query_anchors.push(norm);
+        if sig_weights.is_empty() {
+            return None;
         }
-    }
-    if sig_weights.is_empty() {
-        return Ok(vec![]);
-    }
 
-    let mut context_set: HashSet<String> = HashSet::new();
-    for raw in context_anchors {
-        if let Some(norm) = anchor(raw)
-            && !sig_weights.contains_key(&norm)
-            && !test_symbols.contains(&norm)
-            && context_set.insert(norm.clone())
-            && query_seen.insert(norm.clone())
-        {
-            query_anchors.push(norm);
+        let mut context_set: HashSet<String> = HashSet::new();
+        for raw in context_anchors {
+            if let Some(norm) = anchor(raw)
+                && !sig_weights.contains_key(&norm)
+                && !test_symbols.contains(&norm)
+                && context_set.insert(norm.clone())
+                && query_seen.insert(norm.clone())
+            {
+                query_anchors.push(norm);
+            }
         }
+        Some(Self {
+            sig_weights,
+            anchors: query_anchors,
+            test_symbols,
+            context: context_set,
+            has_code_or_exc: query_has_code_or_exc,
+            composite_exc_classes: query_composite_exc_classes,
+        })
     }
+}
 
-    struct Candidate {
-        id: i64,
-        kind: String,
-        scope: String,
-        observed_at: String,
-        text: String,
-        matched_sigs: Vec<String>,
-        best_sig_weight: u32,
-        sig_score: u32,
-        corroboration: u32,
-        has_tier1: bool,
-        only_cmd_match: bool,
-        only_bare_exc_classes: Vec<String>,
-    }
+/// A memory whose indexed anchors matched the query, with what it matched.
+struct Candidate {
+    id: i64,
+    kind: String,
+    scope: String,
+    observed_at: String,
+    text: String,
+    matched_sigs: Vec<String>,
+    best_sig_weight: u32,
+    sig_score: u32,
+    corroboration: u32,
+    has_tier1: bool,
+    only_cmd_match: bool,
+    only_bare_exc_classes: Vec<String>,
+}
 
+/// Primary lookup: live `fix`/`fact` memories in scope whose indexed anchors match a signature, scored. Rows that matched
+/// only context anchors are dropped.
+fn anchor_candidates(
+    c: &Connection,
+    query: &SignatureQuery,
+    scoped_project: Option<&str>,
+) -> Result<HashMap<i64, Candidate>> {
     let mut candidates: HashMap<i64, Candidate> = HashMap::new();
-
-    if has_anchors(c)? {
-        let mut s = c.prepare(&format!(
-            "SELECT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text, a.anchor
-             FROM memory_anchors a
-             JOIN sources s ON s.id=a.source_id
-             JOIN memories m ON m.source_id=s.id
-             JOIN chunks ch ON ch.source_id=s.id
-             WHERE s.status='indexed'
-               AND {PUBLIC_MEMORY}
-               AND (?1 IS NULL OR {MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}=?1)
-               AND m.kind IN ('fix','fact')
-               AND a.anchor IN (SELECT value FROM json_each(?2))"
-        ))?;
-        let rows = s.query_map(
-            params![
-                scoped_project.as_deref(),
-                serde_json::to_string(&query_anchors)?
-            ],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                ))
-            },
-        )?;
-        for row in rows {
-            let (id, kind, sc, observed_at, text, matched_anchor) = row?;
-            let entry = candidates.entry(id).or_insert_with(|| Candidate {
-                id,
-                kind,
-                scope: sc,
-                observed_at,
-                text,
-                matched_sigs: Vec::new(),
-                best_sig_weight: 0,
-                sig_score: 0,
-                corroboration: 0,
-                has_tier1: false,
-                only_cmd_match: true,
-                only_bare_exc_classes: Vec::new(),
-            });
-            if let Some(&w) = sig_weights.get(&matched_anchor) {
-                if !entry.matched_sigs.contains(&matched_anchor) {
-                    entry.matched_sigs.push(matched_anchor.clone());
-                    entry.sig_score = entry.sig_score.saturating_add(w);
-                    if w > entry.best_sig_weight {
-                        entry.best_sig_weight = w;
-                    }
-                    if w >= 90 {
-                        entry.has_tier1 = true;
-                    }
-                    if !matched_anchor.starts_with("err:cmd:") {
-                        entry.only_cmd_match = false;
-                    }
-                    if let Some(rest) = matched_anchor.strip_prefix("err:exc:")
-                        && !rest.contains(':')
-                    {
-                        entry.only_bare_exc_classes.push(rest.to_string());
-                    }
+    if !has_anchors(c)? {
+        return Ok(candidates);
+    }
+    let mut s = c.prepare(&format!(
+        "SELECT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text, a.anchor
+         FROM memory_anchors a
+         JOIN sources s ON s.id=a.source_id
+         JOIN memories m ON m.source_id=s.id
+         JOIN chunks ch ON ch.source_id=s.id
+         WHERE {}
+           AND m.kind IN ('fix','fact')
+           AND a.anchor IN (SELECT value FROM json_each(?2))",
+        live_where(ScopeFilter::GlobalOrOptional("?1"))
+    ))?;
+    let rows = s.query_map(
+        params![scoped_project, serde_json::to_string(&query.anchors)?],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        },
+    )?;
+    for row in rows {
+        let (id, kind, sc, observed_at, text, matched_anchor) = row?;
+        let entry = candidates.entry(id).or_insert_with(|| Candidate {
+            id,
+            kind,
+            scope: sc,
+            observed_at,
+            text,
+            matched_sigs: Vec::new(),
+            best_sig_weight: 0,
+            sig_score: 0,
+            corroboration: 0,
+            has_tier1: false,
+            only_cmd_match: true,
+            only_bare_exc_classes: Vec::new(),
+        });
+        if let Some(&w) = query.sig_weights.get(&matched_anchor) {
+            if !entry.matched_sigs.contains(&matched_anchor) {
+                entry.matched_sigs.push(matched_anchor.clone());
+                entry.sig_score = entry.sig_score.saturating_add(w);
+                if w > entry.best_sig_weight {
+                    entry.best_sig_weight = w;
                 }
-            } else if test_symbols.contains(&matched_anchor) {
-                // Exact failing test symbol match on a `fix` memory (e.g. backticked Rust test name).
-                let w = 85;
-                if entry.kind == "fix" && !entry.matched_sigs.contains(&matched_anchor) {
-                    entry.matched_sigs.push(matched_anchor);
-                    entry.sig_score = entry.sig_score.saturating_add(w);
-                    if w > entry.best_sig_weight {
-                        entry.best_sig_weight = w;
-                    }
+                if w >= 90 {
                     entry.has_tier1 = true;
+                }
+                if !matched_anchor.starts_with("err:cmd:") {
                     entry.only_cmd_match = false;
                 }
-            } else if context_set.contains(&matched_anchor) {
-                entry.corroboration = (entry.corroboration + 20).min(40);
+                if let Some(rest) = matched_anchor.strip_prefix("err:exc:")
+                    && !rest.contains(':')
+                {
+                    entry.only_bare_exc_classes.push(rest.to_string());
+                }
             }
+        } else if query.test_symbols.contains(&matched_anchor) {
+            // Exact failing test symbol match on a `fix` memory (e.g. backticked Rust test name).
+            let w = 85;
+            if entry.kind == "fix" && !entry.matched_sigs.contains(&matched_anchor) {
+                entry.matched_sigs.push(matched_anchor);
+                entry.sig_score = entry.sig_score.saturating_add(w);
+                if w > entry.best_sig_weight {
+                    entry.best_sig_weight = w;
+                }
+                entry.has_tier1 = true;
+                entry.only_cmd_match = false;
+            }
+        } else if query.context.contains(&matched_anchor) {
+            entry.corroboration = (entry.corroboration + 20).min(40);
         }
     }
 
     // Drop context-only rows that did not match any failure signature.
     candidates.retain(|_, cand| cand.best_sig_weight > 0);
+    Ok(candidates)
+}
 
-    // Hydrate tags/origins/anchors for conflict checks and kind gating.
+/// Hydrate the candidates, gate non-`fix` kinds, apply the Tier-2 conflict guard, and rank: `fix` first, then score,
+/// newest, highest id.
+fn rank_anchor_candidates(
+    c: &Connection,
+    query: &SignatureQuery,
+    candidates: HashMap<i64, Candidate>,
+    limit: usize,
+) -> Result<Vec<Value>> {
+    if candidates.is_empty() {
+        return Ok(vec![]);
+    }
     let cand_ids: Vec<i64> = candidates.keys().copied().collect();
-    if !cand_ids.is_empty() {
-        let tags_map = tags_for_ids(c, &cand_ids)?;
-        let origins_map = origins_for_ids(c, &cand_ids)?;
-        let tier2_ids: Vec<i64> = candidates
-            .values()
-            .filter(|cand| !cand.has_tier1)
-            .map(|cand| cand.id)
-            .collect();
-        let tier2_anchors = anchors_for_ids(c, &tier2_ids)?;
+    let hydrated = Hydrated::load(c, &cand_ids)?;
+    let tier2_ids: Vec<i64> = candidates
+        .values()
+        .filter(|cand| !cand.has_tier1)
+        .map(|cand| cand.id)
+        .collect();
+    let tier2_anchors = anchors_for_ids(c, &tier2_ids)?;
 
-        let mut ranked: Vec<(bool, u32, String, i64, Value)> = Vec::new();
-        for cand in candidates.into_values() {
-            let mem_tags = tags_map.get(&cand.id).cloned().unwrap_or_default();
-            if cand.kind != "fix" {
-                let tagged_decision_or_gotcha = mem_tags
-                    .iter()
-                    .any(|t| matches!(t.as_str(), "gotcha" | "locked" | "decision"));
-                if !cand.has_tier1 || !tagged_decision_or_gotcha {
-                    continue;
-                }
+    let mut ranked: Vec<(bool, u32, String, i64, Value)> = Vec::new();
+    for cand in candidates.into_values() {
+        let mem_tags = hydrated.tags.get(&cand.id).map_or(&[][..], Vec::as_slice);
+        if cand.kind != "fix" {
+            let tagged_decision_or_gotcha = mem_tags
+                .iter()
+                .any(|t| matches!(t.as_str(), "gotcha" | "locked" | "decision"));
+            if !cand.has_tier1 || !tagged_decision_or_gotcha {
+                continue;
             }
+        }
 
-            // Conflict guard for Tier-2-only matches so a generic `err:cmd:*` or bare `err:exc:*`
-            // never surfaces a fix anchored to a different error code or stack frame.
-            if !cand.has_tier1
-                && let Some(own_anchors) = tier2_anchors.get(&cand.id)
+        // Conflict guard for Tier-2-only matches so a generic `err:cmd:*` or bare `err:exc:*`
+        // never surfaces a fix anchored to a different error code or stack frame.
+        if !cand.has_tier1
+            && let Some(own_anchors) = tier2_anchors.get(&cand.id)
+        {
+            if cand.only_cmd_match
+                && query.has_code_or_exc
+                && own_anchors.iter().any(|a| {
+                    a.starts_with("err:code:")
+                        || a.starts_with("err:lint:")
+                        || a.starts_with("err:exc:")
+                })
             {
-                if cand.only_cmd_match
-                    && query_has_code_or_exc
-                    && own_anchors.iter().any(|a| {
-                        a.starts_with("err:code:")
-                            || a.starts_with("err:lint:")
-                            || a.starts_with("err:exc:")
-                    })
-                {
-                    continue;
-                }
-                if !cand.only_bare_exc_classes.is_empty()
-                    && cand.only_bare_exc_classes.iter().any(|cls| {
-                        query_composite_exc_classes.contains(cls)
-                            && own_anchors
-                                .iter()
-                                .any(|a| a.starts_with(&format!("err:exc:{cls}:")))
-                    })
-                {
-                    continue;
-                }
+                continue;
             }
-
-            let mut matched_sigs = cand.matched_sigs;
-            matched_sigs.sort_unstable();
-            let total_score = cand.sig_score.saturating_add(cand.corroboration);
-            let is_non_fix = cand.kind != "fix";
-            let obs = cand.observed_at.clone();
-            let id = cand.id;
-            let row = json!({
-                "id": id,
-                "kind": cand.kind,
-                "scope": cand.scope,
-                "observed_at": cand.observed_at,
-                "tags": mem_tags,
-                "origin": origins_map.get(&id).cloned(),
-                "text": cand.text,
-                "match": "error_signature",
-                "matched_signatures": matched_sigs,
-            });
-            ranked.push((is_non_fix, total_score, obs, id, row));
+            if !cand.only_bare_exc_classes.is_empty()
+                && cand.only_bare_exc_classes.iter().any(|cls| {
+                    query.composite_exc_classes.contains(cls)
+                        && own_anchors
+                            .iter()
+                            .any(|a| a.starts_with(&format!("err:exc:{cls}:")))
+                })
+            {
+                continue;
+            }
         }
 
-        if !ranked.is_empty() {
-            ranked.sort_by(|a, b| {
-                a.0.cmp(&b.0)
-                    .then_with(|| b.1.cmp(&a.1))
-                    .then_with(|| b.2.cmp(&a.2))
-                    .then_with(|| b.3.cmp(&a.3))
-            });
-            ranked.truncate(limit);
-            return Ok(ranked.into_iter().map(|(_, _, _, _, v)| v).collect());
-        }
+        let mut matched_sigs = cand.matched_sigs;
+        matched_sigs.sort_unstable();
+        let total_score = cand.sig_score.saturating_add(cand.corroboration);
+        let is_non_fix = cand.kind != "fix";
+        let obs = cand.observed_at.clone();
+        let id = cand.id;
+        let mut row = hydrated.entry(
+            id,
+            &cand.kind,
+            &cand.scope,
+            &cand.observed_at,
+            json!(cand.text),
+        );
+        row["match"] = json!("error_signature");
+        row["matched_signatures"] = json!(matched_sigs);
+        ranked.push((is_non_fix, total_score, obs, id, row));
     }
 
-    // Legacy un-backfilled DB fallback: only if indexed anchors returned nothing AND query has
-    // Tier-1 signatures. Probes FTS5 strictly on Tier-1 diagnostic tokens and verifies exact
-    // normalized signature overlap so zero noise is ever injected.
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| b.3.cmp(&a.3))
+    });
+    ranked.truncate(limit);
+    Ok(ranked.into_iter().map(|(_, _, _, _, v)| v).collect())
+}
+
+/// Legacy un-backfilled DB fallback: only if indexed anchors returned nothing AND query has
+/// Tier-1 signatures. Probes FTS5 strictly on Tier-1 diagnostic tokens and verifies exact
+/// normalized signature overlap so zero noise is ever injected.
+fn fts_fallback(
+    c: &Connection,
+    signatures: &[String],
+    query: &SignatureQuery,
+    scoped_project: Option<&str>,
+    limit: usize,
+) -> Result<Vec<Value>> {
     let fts_tokens = fts_probe_tokens_for_tier1(signatures);
     if fts_tokens.is_empty() || !has_table(c, "search_fts")? {
         return Ok(vec![]);
@@ -408,14 +454,13 @@ pub fn match_error_signatures(
          JOIN sources s ON s.id=ch.source_id
          JOIN memories m ON m.source_id=s.id
          WHERE search_fts MATCH ?1
-           AND s.status='indexed'
-           AND {PUBLIC_MEMORY}
-           AND (?2 IS NULL OR {MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}=?2)
+           AND {}
            AND m.kind='fix'
          ORDER BY m.observed_at DESC, ch.id DESC
-         LIMIT 20"
+         LIMIT 20",
+        live_where(ScopeFilter::GlobalOrOptional("?2"))
     ))?;
-    let rows = match stmt.query_map(params![fts_query, scoped_project.as_deref()], |r| {
+    let rows = match stmt.query_map(params![fts_query, scoped_project], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, String>(1)?,
@@ -443,7 +488,7 @@ pub fn match_error_signatures(
         let mut score = 0u32;
         let mut has_tier1 = false;
         for s in mem_sigs {
-            if let Some(&w) = sig_weights.get(&s) {
+            if let Some(&w) = query.sig_weights.get(&s) {
                 score = score.saturating_add(w);
                 if w >= 90 {
                     has_tier1 = true;
@@ -476,23 +521,22 @@ pub fn match_error_signatures(
     });
     verified.truncate(limit);
     let ids: Vec<i64> = verified.iter().map(|v| v.id).collect();
-    let tags_map = tags_for_ids(c, &ids)?;
-    let origins_map = origins_for_ids(c, &ids)?;
-    let mut out = Vec::with_capacity(verified.len());
-    for hit in verified {
-        out.push(json!({
-            "id": hit.id,
-            "kind": hit.kind,
-            "scope": hit.scope,
-            "observed_at": hit.observed_at,
-            "tags": tags_map.get(&hit.id).cloned().unwrap_or_default(),
-            "origin": origins_map.get(&hit.id).cloned(),
-            "text": hit.text,
-            "match": "error_signature",
-            "matched_signatures": hit.overlap,
-        }));
-    }
-    Ok(out)
+    let hydrated = Hydrated::load(c, &ids)?;
+    Ok(verified
+        .into_iter()
+        .map(|hit| {
+            let mut v = hydrated.entry(
+                hit.id,
+                &hit.kind,
+                &hit.scope,
+                &hit.observed_at,
+                json!(hit.text),
+            );
+            v["match"] = json!("error_signature");
+            v["matched_signatures"] = json!(hit.overlap);
+            v
+        })
+        .collect())
 }
 
 /// Live memories anchored to a file under folder `under` (or to `under` itself): their count and the newest `limit`, for
@@ -508,7 +552,8 @@ pub fn anchored_under(c: &Connection, under: &str, limit: usize) -> Result<(i64,
     };
     let base = format!(
         "FROM memory_anchors a JOIN sources s ON s.id=a.source_id JOIN memories m ON m.source_id=s.id
-         JOIN chunks ch ON ch.source_id=s.id WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND {filter}"
+         JOIN chunks ch ON ch.source_id=s.id WHERE {} AND {filter}",
+        live_where(ScopeFilter::Any)
     );
     let (n, rows): (i64, Vec<Value>) = if under == "." {
         let n: i64 = c
@@ -518,7 +563,7 @@ pub fn anchored_under(c: &Connection, under: &str, limit: usize) -> Result<(i64,
             return Ok((0, vec![]));
         }
         let mut q = c.prepare_cached(&format!(
-            "SELECT DISTINCT ch.id, m.kind, m.scope, m.observed_at, ch.text {base} ORDER BY m.observed_at DESC, ch.id DESC LIMIT ?1"
+            "SELECT DISTINCT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text {base} ORDER BY m.observed_at DESC, ch.id DESC LIMIT ?1"
         ))?;
         let v = q
             .query_map([limit as i64], row)?
@@ -535,7 +580,7 @@ pub fn anchored_under(c: &Connection, under: &str, limit: usize) -> Result<(i64,
             return Ok((0, vec![]));
         }
         let mut q = c.prepare_cached(&format!(
-            "SELECT DISTINCT ch.id, m.kind, m.scope, m.observed_at, ch.text {base} ORDER BY m.observed_at DESC, ch.id DESC LIMIT ?4"
+            "SELECT DISTINCT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text {base} ORDER BY m.observed_at DESC, ch.id DESC LIMIT ?4"
         ))?;
         let v = q
             .query_map(params![under, &lo, &hi, limit as i64], row)?

@@ -1,9 +1,9 @@
 //! Recall: activation scoring and associative (PPR) neighbours.
 
 use super::{
-    Connection, HYDRATE_CHUNK, HashMap, HashSet, MEMORY_SCOPE, MemoryMeta, PUBLIC_MEMORY, PathBuf,
-    Result, ToSql, Value, anchors_for_ids, candidates, in_placeholders, json, metadata_for_ids,
-    normalize_scope, origins_for_ids, parse_days, records, semantic, tag, tags_for_ids,
+    Connection, HashMap, HashSet, Hydrated, MEMORY_SCOPE, MemoryMeta, PathBuf, Result, ScopeFilter,
+    Value, anchors_for_ids, candidates, hydrate_chunked, json, live_where, metadata_for_ids,
+    normalize_scope, parse_days, records, semantic, tag,
 };
 
 /// Weights for the unified activation score in [`recall_with_config`] (#667, #668).
@@ -113,6 +113,40 @@ fn kind_and_locked_prior(
     locked + fix
 }
 
+/// What the activation adjustments read from the query, shared by every hit.
+struct ScoreCtx<'a> {
+    q_tok: &'a HashSet<String>,
+    t_ref_days: Option<i64>,
+    has_diag: bool,
+    cfg: &'a ActivationConfig,
+}
+
+/// The fields of one memory a hit is scored and shown with.
+struct HitFields<'a> {
+    id: i64,
+    kind: &'a str,
+    scope: &'a str,
+    observed_at: &'a str,
+}
+
+/// `base` plus the tag, recency and kind adjustments, and the hit's memory entry (without `score`).
+fn score_and_format_hit(
+    ctx: &ScoreCtx<'_>,
+    hydrated: &Hydrated,
+    base: f64,
+    hit: &HitFields<'_>,
+    text: Value,
+) -> (f64, Value) {
+    let empty = Vec::new();
+    let mem_tags = hydrated.tags.get(&hit.id).unwrap_or(&empty);
+    let delta_tag = soft_tag_boost(mem_tags, ctx.q_tok, ctx.cfg.w_tag);
+    let delta_time = temporal_decay(hit.kind, hit.observed_at, mem_tags, ctx.t_ref_days, ctx.cfg);
+    let delta_prior = kind_and_locked_prior(hit.kind, mem_tags, ctx.has_diag, ctx.cfg);
+    let score = base + delta_tag + delta_time + delta_prior;
+    let entry = hydrated.entry(hit.id, hit.kind, hit.scope, hit.observed_at, text);
+    (score, entry)
+}
+
 /// Memories relevant to a prompt: global ones plus the current project's (and, with `tags`, those sharing a tag or untagged),
 /// best first. The scope and tags narrow the candidates before ranking, so other projects never push a memory out of the top.
 pub fn recall(
@@ -157,65 +191,53 @@ fn neighbors_for_ids(c: &Connection, ids: &[i64]) -> Result<HashMap<i64, Neighbo
     if ids.is_empty() {
         return Ok(out);
     }
-    for chunk in ids.chunks(HYDRATE_CHUNK) {
-        let ph = in_placeholders(1, chunk.len());
-        let sql = format!(
-            "SELECT c.id, m.kind, {MEMORY_SCOPE}, m.observed_at, c.text
+    hydrate_chunked(
+        c,
+        &[],
+        ids,
+        |ph| {
+            format!(
+                "SELECT c.id, m.kind, {MEMORY_SCOPE}, m.observed_at, c.text
              FROM memories m
              JOIN sources s ON s.id=m.source_id
              JOIN chunks c ON c.source_id=s.id
-             WHERE c.id IN ({ph}) AND s.status='indexed' AND {PUBLIC_MEMORY}"
-        );
-        let mut s = c.prepare_cached(&sql)?;
-        let params: Vec<&dyn ToSql> = chunk.iter().map(|id| id as &dyn ToSql).collect();
-        let rows = s.query_map(params.as_slice(), |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
+             WHERE c.id IN ({ph}) AND {}",
+                live_where(ScopeFilter::Any)
+            )
+        },
+        |r| {
+            out.insert(
+                r.get(0)?,
                 NeighborRow {
                     kind: r.get(1)?,
                     scope: r.get(2)?,
                     observed_at: r.get(3)?,
                     text: r.get(4)?,
                 },
-            ))
-        })?;
-        for row in rows {
-            let (id, nr) = row?;
-            out.insert(id, nr);
-        }
-    }
+            );
+            Ok(())
+        },
+    )?;
     Ok(out)
 }
 
+/// Chunk ids per feature value, from `sql(placeholders)` with the project bound as `?1`.
 fn query_feature_ids(
     c: &Connection,
-    sql_template: &str,
+    sql: impl Fn(&str) -> String,
     features: &[String],
     project: &str,
 ) -> Result<std::collections::BTreeMap<String, Vec<i64>>> {
     let mut by_feature: std::collections::BTreeMap<String, Vec<i64>> =
         std::collections::BTreeMap::new();
-    for chunk in features.chunks(HYDRATE_CHUNK) {
-        let ph = in_placeholders(1, chunk.len());
-        let proj_idx = chunk.len() + 1;
-        let sql = sql_template
-            .replace("{PH}", &ph)
-            .replace("{PROJ}", &format!("?{proj_idx}"));
-        let mut s = c.prepare_cached(&sql)?;
-        let mut params: Vec<&dyn ToSql> = chunk.iter().map(|f| f as &dyn ToSql).collect();
-        let proj_owned = project.to_string();
-        params.push(&proj_owned);
-        let rows = s.query_map(params.as_slice(), |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })?;
-        for row in rows {
-            let (id, feat) = row?;
-            let list = by_feature.entry(feat).or_default();
-            if list.last() != Some(&id) {
-                list.push(id);
-            }
+    hydrate_chunked(c, &[&project], features, sql, |r| {
+        let (id, feat): (i64, String) = (r.get(0)?, r.get(1)?);
+        let list = by_feature.entry(feat).or_default();
+        if list.last() != Some(&id) {
+            list.push(id);
         }
-    }
+        Ok(())
+    })?;
     Ok(by_feature)
 }
 
@@ -247,6 +269,60 @@ fn spread_feature(
             }
         }
     }
+}
+
+/// A memory feature recall spreads activation along: the `column` read from `from`, which joins `memories m`.
+#[derive(Clone, Copy)]
+struct Feature {
+    from: &'static str,
+    column: &'static str,
+}
+
+impl Feature {
+    const ANCHOR: Self = Self {
+        from: "memory_anchors a JOIN memories m ON m.source_id=a.source_id",
+        column: "a.anchor",
+    };
+    const TAG: Self = Self {
+        from: "memory_tags t JOIN memories m ON m.source_id=t.source_id",
+        column: "t.tag",
+    };
+    const SESSION: Self = Self {
+        from: "memories m",
+        column: "m.session",
+    };
+}
+
+/// Spread the seeds' activation to the live global and project memories sharing a value of `feature` with them.
+fn spread_sql_feature(
+    c: &Connection,
+    project: &str,
+    only: &HashSet<i64>,
+    seeds: &HashMap<String, Vec<(i64, f64)>>,
+    feature: Feature,
+    weight_for_df: impl Fn(usize) -> f64,
+    assoc: &mut HashMap<i64, f64>,
+) -> Result<()> {
+    if seeds.is_empty() {
+        return Ok(());
+    }
+    let mut features: Vec<String> = seeds.keys().cloned().collect();
+    features.sort_unstable();
+    let Feature { from, column } = feature;
+    let sql = |ph: &str| {
+        format!(
+            "SELECT DISTINCT c.id, {column}
+             FROM {from}
+             JOIN sources s ON s.id=m.source_id
+             JOIN chunks c ON c.source_id=s.id
+             WHERE {column} IN ({ph}) AND {}
+             ORDER BY c.id",
+            live_where(ScopeFilter::GlobalOr("?1"))
+        )
+    };
+    let by_feat = query_feature_ids(c, sql, &features, project)?;
+    spread_feature(by_feat, seeds, only, weight_for_df, assoc);
+    Ok(())
 }
 
 fn associative_neighbors(
@@ -307,85 +383,45 @@ fn associative_neighbors(
 
     let mut assoc: HashMap<i64, f64> = HashMap::new();
 
-    if !anchor_seeds.is_empty() {
-        let mut features: Vec<String> = anchor_seeds.keys().cloned().collect();
-        features.sort_unstable();
-        let sql = format!(
-            "SELECT DISTINCT c.id, a.anchor
-             FROM memory_anchors a
-             JOIN memories m ON m.source_id=a.source_id
-             JOIN sources s ON s.id=m.source_id
-             JOIN chunks c ON c.source_id=s.id
-             WHERE a.anchor IN ({{PH}}) AND s.status='indexed' AND {PUBLIC_MEMORY}
-               AND ({MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}={{PROJ}})
-             ORDER BY c.id"
-        );
-        let by_feat = query_feature_ids(c, &sql, &features, project)?;
-        spread_feature(
-            by_feat,
-            &anchor_seeds,
-            only,
-            |_| ASSOC_ANCHOR_WEIGHT,
-            &mut assoc,
-        );
-    }
-
-    if !tag_seeds.is_empty() {
-        let mut features: Vec<String> = tag_seeds.keys().cloned().collect();
-        features.sort_unstable();
-        let sql = format!(
-            "SELECT DISTINCT c.id, t.tag
-             FROM memory_tags t
-             JOIN memories m ON m.source_id=t.source_id
-             JOIN sources s ON s.id=m.source_id
-             JOIN chunks c ON c.source_id=s.id
-             WHERE t.tag IN ({{PH}}) AND s.status='indexed' AND {PUBLIC_MEMORY}
-               AND ({MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}={{PROJ}})
-             ORDER BY c.id"
-        );
-        let by_feat = query_feature_ids(c, &sql, &features, project)?;
-        spread_feature(
-            by_feat,
-            &tag_seeds,
-            only,
-            |df| {
-                if n_mem <= 1 {
-                    0.0
-                } else {
-                    ((n_mem as f64) / (1.0 + df as f64)).ln().max(0.0) / (1.0 + n_mem as f64).ln()
-                }
-            },
-            &mut assoc,
-        );
-    }
-
-    if !session_seeds.is_empty() {
-        let mut features: Vec<String> = session_seeds.keys().cloned().collect();
-        features.sort_unstable();
-        let sql = format!(
-            "SELECT DISTINCT c.id, m.session
-             FROM memories m
-             JOIN sources s ON s.id=m.source_id
-             JOIN chunks c ON c.source_id=s.id
-             WHERE m.session IN ({{PH}}) AND s.status='indexed' AND {PUBLIC_MEMORY}
-               AND ({MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}={{PROJ}})
-             ORDER BY c.id"
-        );
-        let by_feat = query_feature_ids(c, &sql, &features, project)?;
-        spread_feature(
-            by_feat,
-            &session_seeds,
-            only,
-            |df| {
-                if df <= ASSOC_SESSION_MAX_DF {
-                    ASSOC_SESSION_WEIGHT
-                } else {
-                    0.0
-                }
-            },
-            &mut assoc,
-        );
-    }
+    spread_sql_feature(
+        c,
+        project,
+        only,
+        &anchor_seeds,
+        Feature::ANCHOR,
+        |_| ASSOC_ANCHOR_WEIGHT,
+        &mut assoc,
+    )?;
+    spread_sql_feature(
+        c,
+        project,
+        only,
+        &tag_seeds,
+        Feature::TAG,
+        |df| {
+            if n_mem <= 1 {
+                0.0
+            } else {
+                ((n_mem as f64) / (1.0 + df as f64)).ln().max(0.0) / (1.0 + n_mem as f64).ln()
+            }
+        },
+        &mut assoc,
+    )?;
+    spread_sql_feature(
+        c,
+        project,
+        only,
+        &session_seeds,
+        Feature::SESSION,
+        |df| {
+            if df <= ASSOC_SESSION_MAX_DF {
+                ASSOC_SESSION_WEIGHT
+            } else {
+                0.0
+            }
+        },
+        &mut assoc,
+    )?;
 
     Ok(assoc)
 }
@@ -419,8 +455,8 @@ pub fn recall_with_config(
     let (t_ref, n_mem): (Option<String>, i64) = c
         .prepare_cached(&format!(
             "SELECT max(m.observed_at), count(*) FROM memories m JOIN sources s ON s.id=m.source_id
-             WHERE s.status='indexed' AND {PUBLIC_MEMORY}
-               AND ({MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}=?1)"
+             WHERE {}",
+            live_where(ScopeFilter::GlobalOr("?1"))
         ))?
         .query_row([&project], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let t_ref_days = t_ref.as_deref().and_then(parse_days);
@@ -437,8 +473,13 @@ pub fn recall_with_config(
         .collect();
     let hit_ids: Vec<i64> = raw_hits.iter().map(|(_, id, _)| *id).collect();
     let meta_map = metadata_for_ids(c, &hit_ids)?;
-    let tags_map = tags_for_ids(c, &hit_ids)?;
-    let origins_map = origins_for_ids(c, &hit_ids)?;
+    let hydrated = Hydrated::load(c, &hit_ids)?;
+    let ctx = ScoreCtx {
+        q_tok: &q_tok,
+        t_ref_days,
+        has_diag,
+        cfg: &cfg,
+    };
 
     struct DirectHit {
         id: i64,
@@ -457,24 +498,22 @@ pub fn recall_with_config(
         if meta.scope != "global" && meta.scope != project {
             continue;
         }
-        let mem_tags = tags_map.get(&id).cloned().unwrap_or_default();
         let fusion_opt = hit.get("fusion_score").and_then(Value::as_f64);
         let base_score = fusion_opt.unwrap_or(1.0 - (rank_idx as f64) * 0.02);
-        let delta_tag = soft_tag_boost(&mem_tags, &q_tok, cfg.w_tag);
-        let delta_time = temporal_decay(&meta.kind, &meta.observed_at, &mem_tags, t_ref_days, &cfg);
-        let delta_prior = kind_and_locked_prior(&meta.kind, &mem_tags, has_diag, &cfg);
-        let init_score = base_score + delta_tag + delta_time + delta_prior;
+        let fields = HitFields {
+            id,
+            kind: &meta.kind,
+            scope: &meta.scope,
+            observed_at: &meta.observed_at,
+        };
+        let (init_score, mut entry) =
+            score_and_format_hit(&ctx, &hydrated, base_score, &fields, hit["text"].clone());
         let _ = meta.supersedes;
-        let mut entry = json!({
-            "id": id,
-            "kind": meta.kind,
-            "scope": meta.scope,
-            "observed_at": meta.observed_at,
-            "tags": mem_tags,
-            "origin": origins_map.get(&id).cloned(),
-            "text": hit["text"],
-            "score": if fusion_opt.is_some() { json!(init_score) } else { Value::Null },
-        });
+        entry["score"] = if fusion_opt.is_some() {
+            json!(init_score)
+        } else {
+            Value::Null
+        };
         if let Some(cos) = hit.get("dense_cosine") {
             entry["dense_cosine"] = cos.clone();
         }
@@ -508,7 +547,7 @@ pub fn recall_with_config(
             &only,
             n_mem,
             &seed_candidates,
-            &tags_map,
+            &hydrated.tags,
             &meta_map,
         )?
     };
@@ -535,33 +574,25 @@ pub fn recall_with_config(
 
     if !new_ids.is_empty() {
         let neighbor_rows = neighbors_for_ids(c, &new_ids)?;
-        let new_tags = tags_for_ids(c, &new_ids)?;
-        let new_origins = origins_for_ids(c, &new_ids)?;
+        let new_hydrated = Hydrated::load(c, &new_ids)?;
         for id in new_ids {
             let Some(nr) = neighbor_rows.get(&id) else {
                 continue;
             };
-            let mem_tags = new_tags.get(&id).cloned().unwrap_or_default();
             let assoc = assoc_map[&id];
-            let delta_tag = soft_tag_boost(&mem_tags, &q_tok, cfg.w_tag);
-            let delta_time = temporal_decay(&nr.kind, &nr.observed_at, &mem_tags, t_ref_days, &cfg);
-            let delta_prior = kind_and_locked_prior(&nr.kind, &mem_tags, has_diag, &cfg);
-            let activation = assoc + delta_tag + delta_time + delta_prior;
-            let score_val = if is_hybrid {
+            let fields = HitFields {
+                id,
+                kind: &nr.kind,
+                scope: &nr.scope,
+                observed_at: &nr.observed_at,
+            };
+            let (activation, mut entry) =
+                score_and_format_hit(&ctx, &new_hydrated, assoc, &fields, json!(nr.text));
+            entry["score"] = if is_hybrid {
                 json!(activation)
             } else {
                 Value::Null
             };
-            let entry = json!({
-                "id": id,
-                "kind": nr.kind,
-                "scope": nr.scope,
-                "observed_at": nr.observed_at,
-                "tags": mem_tags,
-                "origin": new_origins.get(&id).cloned(),
-                "text": nr.text,
-                "score": score_val,
-            });
             scored.push((activation, usize::MAX, entry));
         }
     }
