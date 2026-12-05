@@ -269,6 +269,23 @@ pub(crate) fn is_encrypted_conn(c: &Connection) -> bool {
     }
 }
 
+/// Run `f` in a `BEGIN IMMEDIATE` transaction on `c`: commit when it succeeds, roll back when it or the commit fails.
+pub(crate) fn write_tx<T>(c: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    c.execute_batch("BEGIN IMMEDIATE")?;
+    let r = f(c);
+    if r.is_ok() {
+        if let Err(e) = c.execute_batch("COMMIT") {
+            if !c.is_autocommit() {
+                let _ = c.execute_batch("ROLLBACK");
+            }
+            return Err(e.into());
+        }
+    } else if !c.is_autocommit() {
+        let _ = c.execute_batch("ROLLBACK");
+    }
+    r
+}
+
 fn finish_open(mut c: Connection, write: bool) -> Result<Connection> {
     c.busy_timeout(Duration::from_secs(5))?;
     let encrypted = is_encrypted_conn(&c);

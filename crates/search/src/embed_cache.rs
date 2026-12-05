@@ -12,6 +12,7 @@
 //! - Privacy: callers must NEVER look up or write `personal` scope memories or encrypted-DB chunks.
 //! - Bounded disk footprint via explicit entry + byte caps with deterministic monotonic-sequence LRU
 //!   eviction and atomic WAL transactions safe under concurrent readers and writers.
+use crate::store::write_tx;
 use anyhow::{Context, Result, bail};
 use footnote_core::Sha256;
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
@@ -227,22 +228,6 @@ fn remove_db_files(path: &Path) {
         s.push(suffix);
         let _ = std::fs::remove_file(PathBuf::from(s));
     }
-}
-
-fn write_tx<T>(c: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-    c.execute_batch("BEGIN IMMEDIATE")?;
-    let r = f(c);
-    if r.is_ok() {
-        if let Err(e) = c.execute_batch("COMMIT") {
-            if !c.is_autocommit() {
-                let _ = c.execute_batch("ROLLBACK");
-            }
-            return Err(e.into());
-        }
-    } else if !c.is_autocommit() {
-        let _ = c.execute_batch("ROLLBACK");
-    }
-    r
 }
 
 fn read_meta(tx: &Connection) -> Result<(i64, usize, u64)> {

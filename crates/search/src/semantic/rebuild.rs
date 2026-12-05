@@ -1,5 +1,6 @@
 //! Embedding rebuild: the clean-state bookkeeping, `needs_rebuild`, and the batched rebuild pipeline.
 use super::*;
+use crate::store::write_tx;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct RebuildFingerprint {
@@ -457,22 +458,6 @@ pub fn needs_rebuild(c: &Connection, models: &[PathBuf]) -> Result<bool> {
         record_needs_rebuild_clean(c, db_path, &identity);
     }
     Ok(false)
-}
-
-pub(super) fn write_tx<T>(c: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-    c.execute_batch("BEGIN IMMEDIATE")?;
-    let r = f(c);
-    if r.is_ok() {
-        if let Err(e) = c.execute_batch("COMMIT") {
-            if !c.is_autocommit() {
-                let _ = c.execute_batch("ROLLBACK");
-            }
-            return Err(e.into());
-        }
-    } else if !c.is_autocommit() {
-        let _ = c.execute_batch("ROLLBACK");
-    }
-    r
 }
 
 pub fn rebuild(c: &mut Connection, models: &[PathBuf]) -> Result<Value> {
