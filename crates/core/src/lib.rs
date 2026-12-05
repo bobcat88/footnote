@@ -215,6 +215,18 @@ impl Default for Sha256 {
         Self::new()
     }
 }
+
+/// Lets serializers such as `serde_json::to_writer` stream straight into the hash.
+impl Write for Sha256 {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.update(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 /// Build a child process with a scrubbed environment.
 ///
 /// The MCP host spawns this binary inside the agent's own environment, which

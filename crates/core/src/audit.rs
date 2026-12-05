@@ -5,7 +5,7 @@
 //! `seq | result_sha256 | prev` and can form a prefix of a versioned chain.
 //! Keep the key private and pin a verified head separately to detect truncation.
 //! Argument text is stored only as a hash because queries can be sensitive.
-use crate::hash;
+use crate::{Sha256, hash};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 #[cfg(unix)]
@@ -68,8 +68,43 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> String {
 }
 
 /// Compact JSON encoding. Maps are key-sorted by default in `serde_json`.
+#[cfg(test)]
 fn canonical(value: &Value) -> String {
     value.to_string()
+}
+
+/// SHA-256 of `canonical(value)`, streamed: same bytes, no intermediate `String`.
+fn canonical_hash(value: &Value) -> Result<String> {
+    let mut hasher = Sha256::new();
+    serde_json::to_writer(&mut hasher, value).context("serialize audit value")?;
+    Ok(crate::hex_lower(&hasher.finalize()))
+}
+
+/// The chain link: SHA-256 of `"{prev}|{canonical(entry)}"`, streamed.
+fn entry_hash(prev: &str, entry: &Value) -> Result<String> {
+    let mut hasher = Sha256::new();
+    hasher.update(prev);
+    hasher.update(b"|");
+    serde_json::to_writer(&mut hasher, entry).context("serialize audit entry")?;
+    Ok(crate::hex_lower(&hasher.finalize()))
+}
+
+/// Streams serializer output into an HMAC.
+struct HmacWriter(ring::hmac::Context);
+
+impl Write for HmacWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.update(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn hmac_key(key: &[u8]) -> ring::hmac::Key {
+    ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key)
 }
 
 const FULL_ENTRY_MAC_VERSION: u64 = 2;
@@ -91,16 +126,16 @@ fn mac_version(entry: &Value) -> Result<MacVersion> {
 }
 
 /// The entry body includes `prev` and `mac_version` and excludes `mac` and `hash`.
-fn full_entry_mac(key: &[u8], body: &mut Value) -> String {
+fn full_entry_mac(key: &ring::hmac::Key, body: &mut Value) -> Result<String> {
     body.sort_all_objects();
-    hmac_sha256(
-        key,
-        format!("footnote.audit.v2\0{}", canonical(body)).as_bytes(),
-    )
+    let mut mac = HmacWriter(ring::hmac::Context::with_key(key));
+    mac.0.update(b"footnote.audit.v2\0");
+    serde_json::to_writer(&mut mac, body).context("serialize audit entry for MAC")?;
+    Ok(crate::hex_lower(mac.0.sign().as_ref()))
 }
 
 /// `body` excludes `hash`, and its version and chain fields have been checked.
-fn verify_entry_mac(key: &[u8], version: MacVersion, mut body: Value) -> bool {
+fn verify_entry_mac(key: &ring::hmac::Key, version: MacVersion, mut body: Value) -> bool {
     let Some(declared) = body.as_object_mut().and_then(|entry| entry.remove("mac")) else {
         return false;
     };
@@ -112,9 +147,14 @@ fn verify_entry_mac(key: &[u8], version: MacVersion, mut body: Value) -> bool {
             let seq = &body["seq"];
             let result_sha = body["result_sha256"].as_str().unwrap_or("");
             let prev = body["prev"].as_str().unwrap_or("");
-            hmac_sha256(key, format!("{seq}|{result_sha}|{prev}").as_bytes())
+            let tag = ring::hmac::sign(key, format!("{seq}|{result_sha}|{prev}").as_bytes());
+            crate::hex_lower(tag.as_ref())
         }
-        MacVersion::FullEntry => full_entry_mac(key, &mut body),
+        // Fails closed: an entry that cannot be serialized does not verify.
+        MacVersion::FullEntry => match full_entry_mac(key, &mut body) {
+            Ok(mac) => mac,
+            Err(_) => return false,
+        },
     };
     constant_time_eq::constant_time_eq(declared.as_bytes(), expected.as_bytes())
 }
@@ -139,7 +179,9 @@ impl Appended {
 
 pub struct Audit {
     path: PathBuf,
-    key: Option<Vec<u8>>,
+    /// Expanded once at `open`; `load_key` still decides how the raw bytes are read.
+    /// Boxed: the expanded key is ~250 bytes and `Audit` sits in enums.
+    key: Option<Box<ring::hmac::Key>>,
     head: AuditHead,
     file: Option<File>,
     known_len: Option<u64>,
@@ -232,7 +274,7 @@ impl Audit {
         let known_id = file_id(&file);
         Ok(Self {
             path: path.to_path_buf(),
-            key,
+            key: key.as_deref().map(|key| Box::new(hmac_key(key))),
             head,
             file: Some(file),
             known_len,
@@ -250,6 +292,9 @@ impl Audit {
         result: &Value,
         elapsed_ms: u64,
     ) -> Result<Appended> {
+        // Neither hash depends on the chain head, so both run before the lock: large tool results no longer hold it.
+        let args_sha256 = canonical_hash(args)?;
+        let result_sha256 = canonical_hash(result)?;
         // Several processes share one log (an MCP server per agent session). Under an exclusive lock, continue from the line that is
         // really last, not from the one this process saw: otherwise two sessions both write the next number and the chain forks.
         crate::no_links(&self.path)?;
@@ -314,33 +359,36 @@ impl Audit {
                 self.path.display()
             );
         }
+        // Everything below depends on the head read under the lock, so it stays inside it.
         let seq = self.head.seq + 1;
-        let result_sha256 = hash(canonical(result).as_bytes());
         let mut entry = json!({
             "seq": seq,
             "ts_ms": now_ms(),
             "session": session,
             "tool": tool,
-            "args_sha256": hash(canonical(args).as_bytes()),
+            "args_sha256": args_sha256,
             "ok": ok,
             "result_sha256": result_sha256,
             "elapsed_ms": elapsed_ms,
             "prev": self.head.hash,
         });
-        let mac = self.key.as_deref().map(|key| {
-            entry["mac_version"] = json!(FULL_ENTRY_MAC_VERSION);
-            let mac = full_entry_mac(key, &mut entry);
-            entry["mac"] = json!(mac);
-            entry.sort_all_objects();
-            mac
-        });
+        let mac = match &self.key {
+            Some(key) => {
+                entry["mac_version"] = json!(FULL_ENTRY_MAC_VERSION);
+                let mac = full_entry_mac(key, &mut entry)?;
+                entry["mac"] = json!(mac);
+                entry.sort_all_objects();
+                Some(mac)
+            }
+            None => None,
+        };
         // Hash covers the previous link plus the entry body (mac included).
-        let entry_hash = hash(format!("{}|{}", self.head.hash, canonical(&entry)).as_bytes());
+        let entry_hash = entry_hash(&self.head.hash, &entry)?;
         entry["hash"] = json!(entry_hash);
-        let line = canonical(&entry);
-        let payload = format!("{line}\n");
+        let mut payload = serde_json::to_vec(&entry).context("serialize audit entry")?;
+        payload.push(b'\n');
         self.known_len = None;
-        locked.0.write_all(payload.as_bytes())?;
+        locked.0.write_all(&payload)?;
         locked.0.flush()?;
 
         self.head = AuditHead {
@@ -420,11 +468,21 @@ fn verify_with_len(path: &Path, key: Option<&[u8]>) -> Result<(AuditHead, u64)> 
     // server starting at that moment refused to serve (#167). A shared lock waits for the append to finish, then reads whole lines.
     file.lock_shared()
         .with_context(|| format!("lock audit log {}", path.display()))?;
+    let key = key.map(hmac_key);
     let mut head = AuditHead::default();
     let mut reader = BufReader::new(file);
-    for (index, line) in reader.by_ref().lines().enumerate() {
-        let number = index + 1;
-        let line = line.with_context(|| format!("read audit line {number}"))?;
+    // One buffer for every line. `read_line` keeps the `\n`, which `trim` and `from_str` ignore.
+    let mut line = String::new();
+    let mut number = 0_usize;
+    loop {
+        line.clear();
+        number += 1;
+        let read = reader
+            .read_line(&mut line)
+            .with_context(|| format!("read audit line {number}"))?;
+        if read == 0 {
+            break;
+        }
         if line.trim().is_empty() {
             continue;
         }
@@ -453,11 +511,11 @@ fn verify_with_len(path: &Path, key: Option<&[u8]>) -> Result<(AuditHead, u64)> 
         if version == MacVersion::FullEntry {
             body.sort_all_objects();
         }
-        let expected = hash(format!("{}|{}", head.hash, canonical(&body)).as_bytes());
+        let expected = entry_hash(&head.hash, &body)?;
         if expected != declared {
             bail!("audit line {number}: hash mismatch (line was modified)");
         }
-        if let Some(key) = key
+        if let Some(key) = &key
             && !verify_entry_mac(key, version, body)
         {
             bail!("audit line {number}: MAC mismatch (wrong key or tampered entry)");
@@ -550,10 +608,14 @@ mod tests {
             "session": "session", "tool": "tool", "args_sha256": hash(b"args"),
             "ok": true, "result_sha256": hash(b"result"), "elapsed_ms": 7,
         });
-        let mac = full_entry_mac(&key, &mut body);
+        let mac = full_entry_mac(&hmac_key(&key), &mut body).unwrap();
         let mut signed = body.clone();
         signed["mac"] = json!(mac);
-        assert!(verify_entry_mac(&key, MacVersion::FullEntry, signed));
+        assert!(verify_entry_mac(
+            &hmac_key(&key),
+            MacVersion::FullEntry,
+            signed
+        ));
 
         for (field, value) in [
             ("seq", json!(2)),
@@ -569,17 +631,21 @@ mod tests {
         ] {
             let mut changed = body.clone();
             changed[field] = value;
-            assert_ne!(full_entry_mac(&key, &mut changed), mac, "{field}");
+            assert_ne!(
+                full_entry_mac(&hmac_key(&key), &mut changed).unwrap(),
+                mac,
+                "{field}"
+            );
             changed["mac"] = json!(mac);
             assert!(
-                !verify_entry_mac(&key, MacVersion::FullEntry, changed),
+                !verify_entry_mac(&hmac_key(&key), MacVersion::FullEntry, changed),
                 "{field}"
             );
         }
 
         body.as_object_mut().unwrap().remove("mac_version");
         body["mac"] = json!(mac);
-        assert!(!verify_entry_mac(&key, MacVersion::Legacy, body));
+        assert!(!verify_entry_mac(&hmac_key(&key), MacVersion::Legacy, body));
     }
 
     /// RFC 4231 section 4 test cases 1-4, 6 and 7 (case 5 is a truncated tag); cases 6 and 7 use a 131-byte key, so
@@ -662,7 +728,7 @@ mod tests {
             "session": "session", "tool": "tool", "args_sha256": hash(b"args"),
             "ok": true, "result_sha256": hash(b"result"), "elapsed_ms": 7,
         });
-        let mac = full_entry_mac(&key, &mut body);
+        let mac = full_entry_mac(&hmac_key(&key), &mut body).unwrap();
         assert_eq!(
             mac,
             "0a3d11da663dc54f8b7c970c5d0fa4eccc490fa1015cc9a83103d51733d7fe7e"
@@ -1113,5 +1179,141 @@ mod tests {
         let (current_count, current_head) = verify(&path, Some(&key)).unwrap();
         assert_eq!(current_count, 2);
         assert_eq!(current_head, first.head.hash);
+    }
+
+    /// The streamed hashes must produce the exact bytes the former `String`-based formulas did, so logs written before and
+    /// after the change form one verifiable chain.
+    #[test]
+    fn streamed_hashes_match_the_string_formulas() {
+        let (_t, root) = clean_tempdir();
+        let path = root.join("compat.jsonl");
+        let key = [0x42; 32];
+
+        // A versioned entry built with the former formulas, as an older binary wrote it.
+        let mut old = json!({
+            "mac_version": 2, "seq": 1, "prev": GENESIS, "ts_ms": 100, "session": "old",
+            "tool": "tool", "args_sha256": hash(canonical(&json!({"q": "é"})).as_bytes()),
+            "ok": true, "result_sha256": hash(canonical(&json!({"r": [1, 2]})).as_bytes()),
+            "elapsed_ms": 7,
+        });
+        old.sort_all_objects();
+        let mac = hmac_sha256(
+            &key,
+            format!("footnote.audit.v2\0{}", canonical(&old)).as_bytes(),
+        );
+        old["mac"] = json!(mac);
+        old.sort_all_objects();
+        old["hash"] = json!(hash(format!("{GENESIS}|{}", canonical(&old)).as_bytes()));
+        std::fs::write(&path, format!("{}\n", canonical(&old))).unwrap();
+        assert_eq!(verify(&path, Some(&key)).unwrap().0, 1);
+
+        // A new append continues that chain and matches the former formulas byte for byte.
+        let args = json!({"query": "naïve \u{1F600}", "n": [1, 2.5, null]});
+        let result = json!({"text": "x".repeat(100_000), "nested": {"b": 1, "a": 2}});
+        let mut audit = Audit::open(&path, Some(key.to_vec())).unwrap();
+        let appended = audit
+            .append("new", "tool", &args, true, &result, 9)
+            .unwrap();
+        assert_eq!(appended.seq, 2);
+        assert_eq!(appended.result_sha256, hash(canonical(&result).as_bytes()));
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let line = text.lines().nth(1).unwrap();
+        let entry: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(line, canonical(&entry));
+        assert_eq!(entry["args_sha256"], hash(canonical(&args).as_bytes()));
+        assert_eq!(entry["prev"], old["hash"]);
+        let mut body = entry.clone();
+        let object = body.as_object_mut().unwrap();
+        let declared_hash = object.remove("hash").unwrap();
+        assert_eq!(
+            declared_hash,
+            hash(format!("{}|{}", old["hash"].as_str().unwrap(), canonical(&body)).as_bytes())
+        );
+        let declared_mac = body.as_object_mut().unwrap().remove("mac").unwrap();
+        assert_eq!(
+            declared_mac,
+            hmac_sha256(
+                &key,
+                format!("footnote.audit.v2\0{}", canonical(&body)).as_bytes()
+            )
+        );
+        assert_eq!(appended.mac.as_deref(), declared_mac.as_str());
+        assert_eq!(verify(&path, Some(&key)).unwrap().0, 2);
+    }
+
+    const CHILD_PATH: &str = "FOOTNOTE_AUDIT_TEST_CHILD_PATH";
+    const CHILD_SESSION: &str = "FOOTNOTE_AUDIT_TEST_CHILD_SESSION";
+    const PER_WRITER: u64 = 40;
+    const CONCURRENT_KEY: [u8; 32] = [0x3c; 32];
+
+    /// Writer loop shared by the threads and the child processes. Large results keep each writer busy hashing outside the
+    /// lock while others append, which is the window a stale head would fork the chain in.
+    fn concurrent_writer(path: &Path, session: &str) {
+        let mut audit = Audit::open(path, Some(CONCURRENT_KEY.to_vec())).unwrap();
+        let result = json!({"blob": "r".repeat(32_768)});
+        for i in 0..PER_WRITER {
+            audit
+                .append(session, "tool", &json!({"i": i}), true, &result, i)
+                .unwrap();
+        }
+    }
+
+    /// Body of the child processes `concurrent_writers_keep_one_chain` spawns; a no-op in a normal test run.
+    #[test]
+    fn concurrent_writer_child() {
+        if let (Ok(path), Ok(session)) = (std::env::var(CHILD_PATH), std::env::var(CHILD_SESSION)) {
+            concurrent_writer(Path::new(&path), &session);
+        }
+    }
+
+    #[test]
+    fn concurrent_writers_keep_one_chain() {
+        let (_t, root) = clean_tempdir();
+        let path = root.join("concurrent.jsonl");
+        let exe = std::env::current_exe().unwrap();
+        let children: Vec<_> = (0..2)
+            .map(|n| {
+                std::process::Command::new(&exe)
+                    .args([
+                        "--exact",
+                        "audit::tests::concurrent_writer_child",
+                        "--quiet",
+                    ])
+                    .env(CHILD_PATH, &path)
+                    .env(CHILD_SESSION, format!("process-{n}"))
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let threads: Vec<_> = (0..4)
+            .map(|n| {
+                let path = path.clone();
+                std::thread::spawn(move || concurrent_writer(&path, &format!("thread-{n}")))
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        for mut child in children {
+            assert!(child.wait().unwrap().success());
+        }
+
+        let writers = 6;
+        let (count, _) = verify(&path, Some(&CONCURRENT_KEY)).unwrap();
+        assert_eq!(count, writers * PER_WRITER);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut per_session = std::collections::BTreeMap::<String, u64>::new();
+        for line in text.lines() {
+            let entry: Value = serde_json::from_str(line).unwrap();
+            *per_session
+                .entry(entry["session"].as_str().unwrap().to_string())
+                .or_default() += 1;
+        }
+        assert_eq!(per_session.len(), 6);
+        assert!(
+            per_session.values().all(|&n| n == PER_WRITER),
+            "{per_session:?}"
+        );
     }
 }
