@@ -202,6 +202,16 @@ pub(super) struct SeedDiscovery {
     pub(super) quarantined: Vec<QuarantinedPage>,
 }
 
+/// Seeds taken from an inventory per page of the crawl budget (seeds beyond `max_pages` only matter when some fail).
+const INVENTORY_SEEDS_PER_PAGE: usize = 4;
+
+/// How fast discovery may fetch and how many seeds it may keep.
+pub(super) struct SeedLimits {
+    pub(super) delay: Option<Duration>,
+    pub(super) concurrency: usize,
+    pub(super) max_pages: usize,
+}
+
 /// Discovery: `llms.txt` beside the start page and at the root, then the sitemap, landing/start, and Sphinx `objects.inv`.
 pub(super) fn discover_seeds(
     agent: &ureq::Agent,
@@ -209,9 +219,13 @@ pub(super) fn discover_seeds(
     landing: Option<Url>,
     allow_loopback: bool,
     pinned_ref: Option<&[String]>,
-    delay: Option<Duration>,
-    concurrency: usize,
+    limits: SeedLimits,
 ) -> SeedDiscovery {
+    let SeedLimits {
+        delay,
+        concurrency,
+        max_pages,
+    } = limits;
     let mut quarantined: Vec<QuarantinedPage> = Vec::new();
     let mut seeds = Vec::new();
     let mut llms_urls = HashSet::new();
@@ -281,11 +295,13 @@ pub(super) fn discover_seeds(
     seeds.extend(landing);
     seeds.push(start.clone());
     seeds.extend(from_sitemap);
-    // Sphinx: every documented object's page, so API pages nothing links to are still crawled.
+    // Sphinx: every documented object's page, so API pages nothing links to are still crawled. Capped at a few times
+    // `max_pages` so a hostile inventory cannot grow the seed list past what the crawl could ever fetch.
     if let Some((objects, base)) = inv_result {
         seeds.extend(crate::miss::pages(
             objects.iter().map(|o| o.uri.as_str()),
             &base,
+            max_pages.saturating_mul(INVENTORY_SEEDS_PER_PAGE),
         ));
     }
     SeedDiscovery {
