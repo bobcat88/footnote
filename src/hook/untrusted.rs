@@ -266,10 +266,12 @@ pub(super) fn shell_here_doc(tail: &str) -> Option<(&str, bool, &str)> {
     .then_some((delimiter, strip_tabs, rest))
 }
 
+// shortcut: parse at most 64 KiB of literal shell text, a longer command is marked untrusted; upgrade if bulk scripts need real classification.
+#[cfg(feature = "library")]
+const MAX_SHELL_BYTES: usize = 64 * 1024;
+
 #[cfg(feature = "library")]
 pub(super) fn split_shell_commands(cmd: &str, syntax: ShellSyntax) -> Vec<Vec<String>> {
-    // shortcut: scan at most 64 KiB of literal shell text, revisit if hooks need to classify bulk scripts.
-    const MAX_SHELL_BYTES: usize = 64 * 1024;
     let mut commands = Vec::new();
     // A substitution can open its own quotes without changing the surrounding word.
     let mut frames = vec![ShellFrame::default()];
@@ -430,6 +432,7 @@ pub(super) fn after_shell_options<'a>(bin: &str, mut args: &'a [String]) -> Opti
             | ("wsl", "-d" | "--distribution" | "-u" | "--user" | "--cd" | "--shell-type")
             | ("git", "-c" | "-C" | "--git-dir" | "--work-tree" | "--namespace")
             | ("gh", "-R" | "--repo" | "-H" | "--hostname")
+            | ("glab", "-R" | "--repo")
                 if flag == arg =>
             {
                 rest.get(1..)?
@@ -583,13 +586,16 @@ pub(super) fn shell_network_source(mut args: &[String], depth: u8) -> Option<Str
                         arg.starts_with("http://") || arg.starts_with("https://")
                     })
             }
-            "gh" => {
-                let (verb, rest) = after_shell_options(name, rest)?.split_first()?;
-                verb == "api"
-                    || (matches!(verb.as_str(), "pr" | "issue")
-                        && after_shell_options(name, rest)?
-                            .first()
-                            .is_some_and(|arg| arg == "view"))
+            // Remote shells and raw sockets read text the agent cannot vouch for.
+            "ssh" | "scp" | "sftp" | "rsync" | "nc" | "ncat" | "ftp" | "telnet" => true,
+            // Any tracker verb can print text written by someone else (issue and MR
+            // comments, CI logs, diffs), so only local-only verbs are exempt.
+            "gh" | "glab" => {
+                let (verb, _) = after_shell_options(name, rest)?.split_first()?;
+                !matches!(
+                    verb.as_str(),
+                    "auth" | "config" | "alias" | "completion" | "help" | "version"
+                )
             }
             "git" => after_shell_options(name, rest)?.first().is_some_and(|arg| {
                 matches!(arg.as_str(), "fetch" | "pull" | "clone" | "ls-remote")
@@ -610,6 +616,8 @@ pub(super) fn shell_network_downloader(
     split_shell_commands(cmd, syntax)
         .iter()
         .find_map(|args| shell_network_source(args, depth))
+        // The parser reads a bounded prefix. A downloader past it is unseen, so taint.
+        .or_else(|| (cmd.len() > MAX_SHELL_BYTES).then(|| "shell:oversized".to_string()))
 }
 
 #[cfg(feature = "library")]
@@ -622,6 +630,7 @@ pub(super) fn untrusted_tool_source(tool: &str, cmd: Option<&str>) -> Option<Str
             | "web_fetch"
             | "websearch"
             | "web_search"
+            | "google_web_search"
             | "search_web"
             | "read_url_content"
             | "fetch"
