@@ -34,6 +34,8 @@ python scripts/backlog_rank.py --project johanproust/footnote --pick 4 --mix 3+1
 python scripts/check_repo_hygiene.py --strict
 ```
 
+The wave table proposes a tier, provider and model per issue. `--tiers` prints the same proposal for every open issue (shadow mode: no label changes). Record the owner's corrections in `docs/routing/tier-labels.json`; `--tiers` then shows them next to the proposal and prints how often the proposal agrees. Pass `--seats anthropic,openai` to propose only providers you can run now.
+
 Both scripts read the GitLab REST API (public reads need no token; `--project` defaults to the `origin` remote, `--repo` is a deprecated alias). Writes such as `--bootstrap-labels` and `--apply-json` read `GITLAB_TOKEN`, then `CI_JOB_TOKEN`, `glab auth token` or the git credential for gitlab.com.
 
 ## 3. Epics & child items

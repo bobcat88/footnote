@@ -78,6 +78,8 @@ DEP_CLAUSE_RE = re.compile(
 )
 ISSUE_NUM_RE = re.compile(r"#(\d+)")
 
+TIER_LABELS_PATH = Path(__file__).resolve().parent.parent / "docs" / "routing" / "tier-labels.json"
+TIERS = ("mechanical", "executor", "reasoning")
 LADDERS_PATH = Path(__file__).resolve().parent.parent / "crates" / "fellowship" / "src" / "ladders.json"
 DEFAULT_LADDERS: dict = {
     "anthropic": {
@@ -176,6 +178,28 @@ def load_ladders(path: Path | None = None) -> dict:
         return DEFAULT_LADDERS
 
 
+def load_tier_labels(path: Path | None = None) -> dict[int, str]:
+    """Owner-reviewed tiers by issue number: the labeled set #263 measures its classifier on."""
+    target = path or TIER_LABELS_PATH
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8")).get("labels", {})
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return {}
+    out: dict[int, str] = {}
+    for key, row in raw.items():
+        tier = row.get("tier") if isinstance(row, dict) else None
+        if str(key).isdigit() and tier in TIERS:
+            out[int(key)] = tier
+    return out
+
+
+def tier_agreement(items: list[ScoredIssue], labels: dict[int, str], ladders: dict | None = None) -> tuple[int, int]:
+    """Return (agreeing, reviewed) over open issues that carry an owner label."""
+    reviewed = [it for it in items if it.number in labels]
+    agree = sum(1 for it in reviewed if propose_tier(it, ladders=ladders).tier == labels[it.number])
+    return agree, len(reviewed)
+
+
 def _hit_cue(cues: tuple[str, ...], lower: str, words: set[str]) -> str | None:
     for cue in cues:
         if " " in cue:
@@ -248,7 +272,9 @@ def _has_open_questions(cleaned: str) -> bool:
     return False
 
 
-def _select_provider_model(labels: list[str], tier: str, ladders: dict) -> tuple[str, str]:
+def _select_provider_model(
+    labels: list[str], tier: str, ladders: dict, seats: tuple[str, ...] | None = None
+) -> tuple[str, str]:
     agent_labels = [lbl for lbl in labels if lbl.startswith("agent:")]
     provider = "anthropic"
     if len(agent_labels) == 1:
@@ -259,6 +285,10 @@ def _select_provider_model(labels: list[str], tier: str, ladders: dict) -> tuple
             provider = "openai"
         elif agent == "claude":
             provider = "anthropic"
+
+    # `seats` lists the providers available now; an issue whose provider has no seat moves to the first seat.
+    if seats and provider not in seats:
+        provider = seats[0]
 
     if provider in ADVISORY_MODELS and not ladders.get(provider, {}).get("models"):
         return provider, ADVISORY_MODELS[provider].get(tier, tier)
@@ -272,7 +302,9 @@ def _select_provider_model(labels: list[str], tier: str, ladders: dict) -> tuple
     return provider, tier
 
 
-def propose_tier(issue: ScoredIssue, body: str = "", ladders: dict | None = None) -> TierProposal:
+def propose_tier(
+    issue: ScoredIssue, body: str = "", ladders: dict | None = None, seats: tuple[str, ...] | None = None
+) -> TierProposal:
     """Propose a difficulty tier and advisory provider/model for an issue (shadow mode)."""
     active_ladders = ladders if ladders is not None else load_ladders()
     text_body = body if body else issue.body
@@ -286,7 +318,7 @@ def propose_tier(issue: ScoredIssue, body: str = "", ladders: dict | None = None
     is_docs = "docs" in labels_set or title_lower.startswith("docs")
 
     def _finish(tier: str, floor: bool, reason: str) -> TierProposal:
-        provider, model = _select_provider_model(issue.labels, tier, active_ladders)
+        provider, model = _select_provider_model(issue.labels, tier, active_ladders, seats)
         return TierProposal(tier=tier, floor=floor, reason=reason, provider=provider, model=model)
 
     for lbl in issue.labels:
@@ -460,7 +492,9 @@ def compute_scores(raw_issues: list[dict]) -> tuple[list[ScoredIssue], list[Scor
     return scored, epics
 
 
-def pick_wave(items: list[ScoredIssue], n: int, mix: str | None = None) -> list[dict]:
+def pick_wave(
+    items: list[ScoredIssue], n: int, mix: str | None = None, seats: tuple[str, ...] | None = None
+) -> list[dict]:
     """Select an execution wave of up to `n` runnable issues (`Q+B` or `pure`)."""
     if n <= 0:
         return []
@@ -513,7 +547,7 @@ def pick_wave(items: list[ScoredIssue], n: int, mix: str | None = None) -> list[
 
     if effective_mix == "pure":
         _take_disjoint(runnable, n, "Quick Win")
-        return picked
+        return _annotate_tiers(picked, seats)
 
     quick_only = [it for it in runnable if (it.spd or 0) >= 4]
     _take_disjoint(quick_only, q_target, "Quick Win")
@@ -530,15 +564,18 @@ def pick_wave(items: list[ScoredIssue], n: int, mix: str | None = None) -> list[
         fallback = [it for it in runnable if it.number not in picked_nums]
         _take_disjoint(fallback, min(n, len(runnable)) - len(picked), "Quick Win")
 
+    return _annotate_tiers(picked, seats)
+
+
+def _annotate_tiers(picked: list[dict], seats: tuple[str, ...] | None) -> list[dict]:
     ladders = load_ladders()
     for entry in picked:
-        prop = propose_tier(entry["issue"], ladders=ladders)
+        prop = propose_tier(entry["issue"], ladders=ladders, seats=seats)
         entry["tier"] = prop.tier
         entry["tier_floor"] = prop.floor
         entry["tier_reason"] = prop.reason
         entry["proposed_provider"] = prop.provider
         entry["proposed_model"] = prop.model
-
     return picked
 
 
@@ -661,28 +698,31 @@ def format_wave_table(wave: list[dict]) -> str:
         return "No runnable issues available for a wave."
     header = (
         f"{'Slot':9}  {'#':>4}  {'Score':>5}  {'Val':>3} {'Spd':>3} {'Conf':4}  "
-        f"{'Area':15}  {'Tier':10}  {'Model':24}  Title"
+        f"{'Area':15}  {'Tier':10}  {'Provider / Model':32}  Title"
     )
     lines = [header, "-" * len(header)]
     for entry in wave:
         it: ScoredIssue = entry["issue"]
         tier_s = entry.get("tier") or "-"
-        model_s = entry.get("proposed_model") or "-"
+        model_s = f"{entry['proposed_provider']}/{entry['proposed_model']}" if entry.get("proposed_model") else "-"
         lines.append(
             f"{entry['slot']:9}  #{it.number:<4} {it.score:>5.2f}  {it.val:>3} {it.spd:>3} "
-            f"{(it.conf or '-'):4}  {it.area:15}  {tier_s:10}  {model_s:24}  {it.title}"
+            f"{(it.conf or '-'):4}  {it.area:15}  {tier_s:10}  {model_s:32}  {it.title}"
         )
     return "\n".join(lines)
 
 
-def format_tiers_table(items: list[ScoredIssue], ladders: dict | None = None) -> str:
+def format_tiers_table(
+    items: list[ScoredIssue], ladders: dict | None = None, labels: dict[int, str] | None = None
+) -> str:
     if not items:
         return "No matching issues."
     active_ladders = ladders if ladders is not None else load_ladders()
     header = (
         f"{'#':>4}  {'Tier':10}  {'Floor':5}  {'Spd':>3} {'Conf':4}  {'Area':15}  "
-        f"{'Provider / Model':32}  {'Reason':28}  Title"
+        f"{'Provider / Model':32}  {'Reason':28}  {'Owner':10}  Title"
     )
+    owner_labels = labels or {}
     lines = [header, "-" * len(header)]
     for it in items:
         prop = propose_tier(it, ladders=active_ladders)
@@ -692,8 +732,13 @@ def format_tiers_table(items: list[ScoredIssue], ladders: dict | None = None) ->
         pm_s = f"{prop.provider}/{prop.model}"
         lines.append(
             f"#{it.number:<4} {prop.tier:10}  {floor_s:5}  {spd_s:>3} {conf_s:4}  {it.area:15}  "
-            f"{pm_s:32}  {prop.reason[:28]:28}  {it.title}"
+            f"{pm_s:32}  {prop.reason[:28]:28}  {owner_labels.get(it.number, '-'):10}  {it.title}"
         )
+    agree, reviewed = tier_agreement(items, owner_labels, active_ladders)
+    if reviewed:
+        lines.append(f"Owner-reviewed: {reviewed} of {len(items)}; proposal agrees on {agree} ({agree / reviewed:.0%}).")
+    else:
+        lines.append(f"Owner-reviewed: 0 of {len(items)}; record corrections in docs/routing/tier-labels.json.")
     return "\n".join(lines)
 
 
@@ -971,6 +1016,8 @@ def main() -> int:
     parser.add_argument("--pick", type=int, default=None, metavar="N", help="Pick an execution wave of N runnable issues")
     parser.add_argument("--mix", default=None, help="Wave mix rule: 'pure' or 'Q+B' (default: '3+1' when --pick 4)")
     parser.add_argument("--tiers", action="store_true", help="Print shadow-mode tier proposals for all open non-epic issues")
+    parser.add_argument("--seats", default=None, help="Providers available now, comma-separated (anthropic,openai,google); wave and tier proposals use only these")
+    parser.add_argument("--labels", type=Path, default=None, help="Owner tier labels JSON (default: docs/routing/tier-labels.json)")
     parser.add_argument("--html", type=Path, default=None, help="Write standalone 2D Value x Speed HTML matrix report")
     parser.add_argument("--format", choices=("table", "json"), default="table", help="Output format")
     args = parser.parse_args()
@@ -993,6 +1040,10 @@ def main() -> int:
         raw_issues = fetch_open_issues(repo)
 
     scored, _epics = compute_scores(raw_issues)
+    seats = tuple(x.strip() for x in args.seats.split(",") if x.strip()) if args.seats else None
+    if seats and (unknown := [x for x in seats if x not in DEFAULT_LADDERS]):
+        raise SystemExit(f"unknown --seats provider(s): {', '.join(unknown)} (use anthropic, openai, google)")
+    owner_labels = load_tier_labels(args.labels)
 
     if args.untriaged:
         untriaged = [it for it in scored if it.val is None or it.spd is None]
@@ -1007,7 +1058,7 @@ def main() -> int:
         return 0
 
     if args.html:
-        wave_for_html = pick_wave(scored, args.pick or 4, args.mix)
+        wave_for_html = pick_wave(scored, args.pick or 4, args.mix, seats)
         args.html.parent.mkdir(parents=True, exist_ok=True)
         args.html.write_text(build_html_report(repo, scored, wave_for_html), encoding="utf-8")
         print(f"Wrote HTML matrix to {args.html}")
@@ -1017,7 +1068,7 @@ def main() -> int:
         if args.format == "json":
             rows = []
             for it in scored:
-                prop = propose_tier(it, ladders=ladders)
+                prop = propose_tier(it, ladders=ladders, seats=seats)
                 rows.append({
                     **asdict(it),
                     "tier": prop.tier,
@@ -1025,14 +1076,15 @@ def main() -> int:
                     "tier_reason": prop.reason,
                     "proposed_provider": prop.provider,
                     "proposed_model": prop.model,
+                    "owner_tier": owner_labels.get(it.number),
                 })
             print(json.dumps(rows, indent=2))
         else:
-            print(format_tiers_table(scored, ladders=ladders))
+            print(format_tiers_table(scored, ladders=ladders, labels=owner_labels))
         return 0
 
     if args.pick is not None:
-        wave = pick_wave(scored, args.pick, args.mix)
+        wave = pick_wave(scored, args.pick, args.mix, seats)
         if args.format == "json":
             print(
                 json.dumps(

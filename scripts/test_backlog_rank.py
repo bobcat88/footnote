@@ -12,11 +12,13 @@ from pathlib import Path
 from backlog_rank import (
     build_html_report,
     compute_scores,
+    load_tier_labels,
     main as backlog_main,
     normalize_issue,
     parse_dependencies,
     pick_wave,
     propose_tier,
+    tier_agreement,
 )
 
 
@@ -314,6 +316,46 @@ class TierProposalTests(unittest.TestCase):
         self.assertEqual((by_num[408].tier, by_num[408].floor), ("reasoning", False))
         self.assertEqual((by_num[409].tier, by_num[409].floor), ("reasoning", True))
         self.assertEqual((by_num[410].tier, by_num[410].floor), ("reasoning", False))
+
+    def test_seats_move_unseated_provider_to_first_seat(self) -> None:
+        scored, _ = compute_scores([
+            make_issue(501, "Add wave routing", ["story", "engineering", "val:4", "spd:4", "conf:med", "agent:gemini"]),
+        ])
+        it = scored[0]
+        self.assertEqual(propose_tier(it).provider, "google")
+        seated = propose_tier(it, seats=("anthropic", "openai"))
+        self.assertEqual((seated.provider, seated.model), ("anthropic", "claude-sonnet-5-5"))
+        self.assertEqual(propose_tier(it, seats=("google",)).provider, "google")
+        wave = pick_wave(scored, 1, "pure", seats=("anthropic",))
+        self.assertEqual(wave[0]["proposed_provider"], "anthropic")
+
+    def test_owner_labels_load_and_agreement(self) -> None:
+        scored, _ = compute_scores([
+            make_issue(601, "Fix typo in README", ["story", "docs", "val:2", "spd:5", "conf:high"]),
+            make_issue(602, "Add wave routing", ["story", "engineering", "val:4", "spd:4", "conf:med"]),
+            make_issue(603, "Untouched", ["story", "engineering", "val:3", "spd:3", "conf:med"]),
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "labels.json"
+            path.write_text(
+                json.dumps({"labels": {"601": {"tier": "mechanical"}, "602": {"tier": "reasoning"}, "9": {"tier": "bogus"}}}),
+                encoding="utf-8",
+            )
+            labels = load_tier_labels(path)
+            self.assertEqual(labels, {601: "mechanical", 602: "reasoning"})
+            self.assertEqual(tier_agreement(scored, labels), (1, 2))
+            self.assertEqual(load_tier_labels(Path(tmp) / "missing.json"), {})
+            snap = Path(tmp) / "issues.json"
+            snap.write_text(json.dumps([make_issue(601, "Fix typo in README", ["story", "docs", "val:2", "spd:5", "conf:high"])]), encoding="utf-8")
+            buf = io.StringIO()
+            old_argv = sys.argv
+            try:
+                sys.argv = ["backlog_rank.py", "--input", str(snap), "--tiers", "--labels", str(path)]
+                with redirect_stdout(buf):
+                    self.assertEqual(backlog_main(), 0)
+            finally:
+                sys.argv = old_argv
+            self.assertIn("Owner-reviewed: 1 of 1; proposal agrees on 1 (100%).", buf.getvalue())
 
 
 if __name__ == "__main__":
