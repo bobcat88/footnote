@@ -1,10 +1,11 @@
 //! Merging several memories into one, with lineage and undo.
 
 use super::{
-    ANCHORS, Connection, Context, MAX_ANCHORS, MAX_TAGS, MAX_TEXT, MEMORY_SCOPE, ORIGINS,
-    OptionalExtension, PREFIX, PUBLIC_MEMORY, Result, SAVED_AT, TAGS, Value, chunk_of, has_table,
-    hash, json, lexical, now_secs, params, reindex, retire, source_status,
+    Connection, Context, MAX_ANCHORS, MAX_TAGS, MAX_TEXT, MEMORY_SCOPE, OptionalExtension,
+    PUBLIC_MEMORY, Result, Value, chunk_of, has_table, json, lexical, now_secs, params, reindex,
+    retire, source_status,
 };
+use crate::store_ops::{MemoryRecord, RecurrenceState, ensure_write_tables, write_memory_tx};
 
 /// Lineage of merged memories (#694): one row per source a merged memory replaced. Created on first merge, like `memory_tags`.
 const MERGES: &str = "CREATE TABLE IF NOT EXISTS memory_merges(merged_id INTEGER NOT NULL REFERENCES sources(id),source_id INTEGER NOT NULL REFERENCES sources(id),merged_at TEXT NOT NULL,PRIMARY KEY(merged_id,source_id)) WITHOUT ROWID;CREATE INDEX IF NOT EXISTS memory_merges_by_source ON memory_merges(source_id)";
@@ -179,69 +180,32 @@ pub fn merge(c: &mut Connection, ids: &[i64], text: &str) -> Result<Value> {
     );
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let plan = plan_merge(&tx, ids)?;
-    tx.execute_batch(TAGS)?;
-    tx.execute_batch(ANCHORS)?;
-    tx.execute_batch(ORIGINS)?;
+    ensure_write_tables(&tx)?;
     tx.execute_batch(MERGES)?;
-    tx.execute_batch(SAVED_AT)?;
-    let path = format!(
-        "{PREFIX}{}",
-        &hash(format!("{}\n{}\n{text}", plan.scope, plan.kind).as_bytes())[..32]
-    );
     // New, or revived after an undone merge or a forget; a live memory with the same text means nothing to merge into.
-    let changed = tx.execute(
-        "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES(?1,?2,?3,1,'indexed','memory-v1') ON CONFLICT(path) DO UPDATE SET status='indexed',revision=sources.revision+1 WHERE sources.status NOT IN ('indexed','pending')",
-        params![format!("{PREFIX}{}", plan.scope), path, hash(text.as_bytes())],
-    )?;
-    anyhow::ensure!(
-        changed != 0,
-        "a memory with exactly this text already exists in `{}`; nothing merged",
-        plan.scope
-    );
-    let id: i64 = tx.query_row("SELECT id FROM sources WHERE path=?1", [&path], |r| {
-        r.get(0)
-    })?;
-    tx.execute(
-        "DELETE FROM search_fts WHERE rowid IN (SELECT id FROM chunks WHERE source_id=?1)",
-        [id],
-    )?;
-    tx.execute("DELETE FROM chunks WHERE source_id=?1", [id])?;
-    tx.execute(
-        "INSERT OR REPLACE INTO memories VALUES(?1,?2,?3,?4,NULL,NULL)",
-        params![id, plan.kind, plan.scope, plan.observed_at],
-    )?;
-    tx.execute("DELETE FROM memory_tags WHERE source_id=?1", [id])?;
-    for t in &plan.tags {
-        tx.execute("INSERT INTO memory_tags VALUES(?1,?2)", params![id, t])?;
-    }
-    if has_table(&tx, "memory_recurrences")? {
-        tx.execute("DELETE FROM memory_recurrences WHERE source_id=?1", [id])?;
-    }
-    if has_table(&tx, "memory_guarded_at")? {
-        tx.execute("DELETE FROM memory_guarded_at WHERE source_id=?1", [id])?;
-    }
-    crate::recurrence::sync_guarded_marker(&tx, id, plan.tags.iter().any(|t| t == "guarded"))?;
-    tx.execute("DELETE FROM memory_anchors WHERE source_id=?1", [id])?;
-    for a in &plan.anchors {
-        tx.execute("INSERT INTO memory_anchors VALUES(?1,?2)", params![id, a])?;
-    }
-    tx.execute(
-        "INSERT OR REPLACE INTO memory_origin VALUES(?1,'clean')",
-        [id],
-    )?;
-    tx.execute(
-        "INSERT OR REPLACE INTO memory_saved_at VALUES(?1,?2)",
-        params![id, now_secs()],
-    )?;
-    footnote_search::store::add_chunk(
+    let id = write_memory_tx(
         &tx,
-        id,
-        &format!("{} · {} · {}", plan.kind, plan.scope, plan.observed_at),
-        None,
-        1,
-        text,
-        "",
-    )?;
+        &MemoryRecord {
+            scope: &plan.scope,
+            kind: &plan.kind,
+            observed: &plan.observed_at,
+            session: None,
+            supersedes: None,
+            text,
+            tags: &plan.tags,
+            anchors: &plan.anchors,
+            origin: "clean",
+            saved_at: now_secs(),
+            revive: true,
+            recurrence: RecurrenceState::Reset,
+        },
+    )?
+    .with_context(|| {
+        format!(
+            "a memory with exactly this text already exists in `{}`; nothing merged",
+            plan.scope
+        )
+    })?;
     tx.execute("DELETE FROM memory_merges WHERE merged_id=?1", [id])?;
     for source in &plan.sources {
         retire(&tx, *source, "superseded")?;

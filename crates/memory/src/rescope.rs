@@ -1,9 +1,10 @@
 //! Moving memories between scopes, and browsing.
 
 use super::{
-    Connection, Context, LIVE, MEMORY_SCOPE, OptionalExtension, PREFIX, PUBLIC_MEMORY, Result,
-    Value, bail, hash, json, normalize_scope, origins_for_ids, params, row, tags_for_ids,
+    Connection, Context, LIVE, MEMORY_SCOPE, OptionalExtension, PUBLIC_MEMORY, Result, Value, bail,
+    json, normalize_scope, origins_for_ids, params, row, tags_for_ids,
 };
+use crate::store_ops::{memory_heading, memory_path, memory_root};
 
 struct RescopeRow {
     source_id: i64,
@@ -16,10 +17,7 @@ struct RescopeRow {
 }
 
 fn move_memory_scope(tx: &rusqlite::Transaction<'_>, row: &RescopeRow, to: &str) -> Result<bool> {
-    let path = format!(
-        "{PREFIX}{}",
-        &hash(format!("{to}\n{}\n{}", row.kind, row.text).as_bytes())[..32]
-    );
+    let path = memory_path(to, &row.kind, &row.text);
     let taken: Option<i64> = tx
         .prepare_cached("SELECT id FROM sources WHERE path=?1")?
         .query_row([&path], |r| r.get(0))
@@ -27,9 +25,9 @@ fn move_memory_scope(tx: &rusqlite::Transaction<'_>, row: &RescopeRow, to: &str)
     if taken.is_some() {
         return Ok(false);
     }
-    let heading = format!("{} · {to} · {}", row.kind, row.observed);
+    let heading = memory_heading(&row.kind, to, &row.observed);
     tx.prepare_cached("UPDATE sources SET root=?2, path=?3, revision=revision+1 WHERE id=?1")?
-        .execute(params![row.source_id, format!("{PREFIX}{to}"), path])?;
+        .execute(params![row.source_id, memory_root(to), path])?;
     tx.prepare_cached("UPDATE memories SET scope=?2 WHERE source_id=?1")?
         .execute(params![row.source_id, to])?;
     tx.prepare_cached("UPDATE chunks SET heading=?2 WHERE id=?1")?

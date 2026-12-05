@@ -2,13 +2,14 @@
 
 use super::{
     ANCHORS, Connection, Context, HashMap, HashSet, KINDS, MAX_ANCHORS, MAX_BATCH, MAX_TEXT,
-    MEMORY_SCOPE, MemoryTtl, ORIGINS, PREFIX, PUBLIC_MEMORY, PathBuf, RECALL_SNIPPET_LIMIT, Result,
-    SAVED_AT, SUPERSESSION_COSINE_THRESHOLD, TAGS, Value, anchor_list, attach_possible_supersedes,
-    bail, current_utc_date, date, end_of_day, expired_sessions, extract_text_anchors, field,
-    has_files, has_tags, hash, json, lexical, memory_source, mentions_project, normalize_scope,
-    now_secs, params, project_scope, retire, retire_status, semantic, sensitive_content_reason,
-    tag_list, undo_merges,
+    MEMORY_SCOPE, MemoryTtl, PUBLIC_MEMORY, PathBuf, RECALL_SNIPPET_LIMIT, Result,
+    SUPERSESSION_COSINE_THRESHOLD, Value, anchor_list, attach_possible_supersedes, bail,
+    current_utc_date, date, end_of_day, expired_sessions, extract_text_anchors, field, has_files,
+    has_tags, json, lexical, memory_source, mentions_project, normalize_scope, now_secs, params,
+    project_scope, reindex, retire, retire_status, semantic, sensitive_content_reason,
+    source_status, tag_list, undo_merges,
 };
+use crate::store_ops::{MemoryRecord, RecurrenceState, ensure_write_tables, write_memory_tx};
 
 fn norm_tokens(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric())
@@ -341,10 +342,7 @@ pub fn remember_in_project(
             && !p.starts_with("repo:")
     });
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    tx.execute_batch(TAGS)?;
-    tx.execute_batch(ANCHORS)?;
-    tx.execute_batch(ORIGINS)?;
-    tx.execute_batch(SAVED_AT)?;
+    ensure_write_tables(&tx)?;
     let ttl = ttl_for(&tx);
     let saved_now = now_secs();
     let (mut stored, mut duplicates, mut routed, mut quarantined) = (Vec::new(), 0, 0, 0);
@@ -428,65 +426,28 @@ pub fn remember_in_project(
             }));
             continue;
         }
-        let path = format!(
-            "{PREFIX}{}",
-            &hash(format!("{scope}\n{kind}\n{text}").as_bytes())[..32]
-        );
         // New, or revived after a forget; an identical live memory is a duplicate.
-        let changed = tx.execute(
-            "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES(?1,?2,?3,1,'indexed','memory-v1') ON CONFLICT(path) DO UPDATE SET status='indexed',revision=sources.revision+1 WHERE sources.status NOT IN ('indexed','pending') AND NOT ?4",
-            params![format!("{PREFIX}{scope}"), path, hash(text.as_bytes()), personal_proposal],
-        )?;
-        if changed == 0 {
+        let Some(id) = write_memory_tx(
+            &tx,
+            &MemoryRecord {
+                scope: &scope,
+                kind,
+                observed,
+                session,
+                supersedes,
+                text,
+                tags: &tags,
+                anchors: &anchors,
+                origin,
+                saved_at: saved_now,
+                revive: !personal_proposal,
+                recurrence: RecurrenceState::Keep,
+            },
+        )?
+        else {
             duplicates += usize::from(!personal_proposal);
             continue;
-        }
-        let id: i64 = tx.query_row("SELECT id FROM sources WHERE path=?1", [&path], |r| {
-            r.get(0)
-        })?;
-        tx.execute(
-            "DELETE FROM search_fts WHERE rowid IN (SELECT id FROM chunks WHERE source_id=?1)",
-            [id],
-        )?;
-        tx.execute("DELETE FROM chunks WHERE source_id=?1", [id])?;
-        let link_supersedes = supersedes.filter(|&old| old != id);
-        tx.execute(
-            "INSERT OR REPLACE INTO memories VALUES(?1,?2,?3,?4,?5,?6)",
-            params![id, kind, scope, observed, session, link_supersedes],
-        )?;
-        tx.execute("DELETE FROM memory_tags WHERE source_id=?1", [id])?;
-        let mut insert_tag = tx.prepare_cached("INSERT INTO memory_tags VALUES(?1,?2)")?;
-        for t in &tags {
-            insert_tag.execute(params![id, t])?;
-        }
-        drop(insert_tag);
-        if tags.contains(&"guarded") {
-            crate::recurrence::sync_guarded_marker(&tx, id, true)?;
-        }
-        tx.execute("DELETE FROM memory_anchors WHERE source_id=?1", [id])?;
-        let mut insert_anchor = tx.prepare_cached("INSERT INTO memory_anchors VALUES(?1,?2)")?;
-        for a in &anchors {
-            insert_anchor.execute(params![id, a])?;
-        }
-        drop(insert_anchor);
-        tx.execute(
-            "INSERT OR REPLACE INTO memory_origin VALUES(?1,?2)",
-            params![id, origin],
-        )?;
-        tx.execute(
-            "INSERT OR REPLACE INTO memory_saved_at VALUES(?1,?2)",
-            params![id, saved_now],
-        )?;
-        // The heading carries kind, scope and date: every hit shows them, and the model can tell an old fact from a new one.
-        footnote_search::store::add_chunk(
-            &tx,
-            id,
-            &format!("{kind} · {scope} · {observed}"),
-            None,
-            1,
-            text,
-            "",
-        )?;
+        };
         let sensitive_reason = if origin == "mcp" && scope != "personal" {
             sensitive_content_reason(text)
         } else {
@@ -811,30 +772,4 @@ pub fn restore(c: &mut Connection, id: i64) -> Result<Value> {
     tx.commit()?;
     let _ = lexical::sync(c); // a stale derived index catches up at the next query
     Ok(report)
-}
-
-pub(crate) fn source_status(c: &Connection, source: i64) -> Result<String> {
-    Ok(
-        c.query_row("SELECT status FROM sources WHERE id=?1", [source], |r| {
-            r.get(0)
-        })?,
-    )
-}
-
-pub(crate) fn chunk_of(c: &Connection, source: i64) -> Result<i64> {
-    Ok(c.query_row(
-        "SELECT min(id) FROM chunks WHERE source_id=?1",
-        [source],
-        |r| r.get(0),
-    )?)
-}
-
-/// Make a retired memory searchable again, at a new revision.
-pub(crate) fn reindex(tx: &Connection, source: i64) -> Result<()> {
-    tx.execute(
-        "UPDATE sources SET status='indexed',revision=revision+1 WHERE id=?1",
-        [source],
-    )?;
-    tx.execute("INSERT INTO search_fts(rowid,text,heading) SELECT id,text,heading FROM chunks WHERE source_id=?1", [source])?;
-    Ok(())
 }

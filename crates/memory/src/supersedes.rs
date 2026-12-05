@@ -1,9 +1,8 @@
 //! Save-time `possible_supersedes` hints and small date helpers.
 
 use super::{
-    Connection, Context, HashMap, HashSet, MAX_HINT_EXCERPT_CHARS, MAX_SUPERSESSION_HINTS,
-    MEMORY_SCOPE, OptionalExtension, PUBLIC_MEMORY, Result, Value, bail, json, normalize_scope,
-    params, semantic,
+    Connection, HashMap, HashSet, MAX_HINT_EXCERPT_CHARS, MAX_SUPERSESSION_HINTS, MEMORY_SCOPE,
+    PUBLIC_MEMORY, Result, Value, bail, json, normalize_scope, semantic,
 };
 
 pub(crate) fn field<'a>(m: &'a Value, k: &str, max: usize) -> Result<Option<&'a str>> {
@@ -22,26 +21,6 @@ pub(crate) fn field<'a>(m: &'a Value, k: &str, max: usize) -> Result<Option<&'a 
         }
         _ => bail!("`{k}` must be a non-empty string of at most {max} characters"),
     }
-}
-/// Source id of a live memory, from the chunk id that search returned.
-pub(crate) fn memory_source(c: &Connection, chunk: i64, agent: bool) -> Result<(i64, bool)> {
-    c.query_row(
-        &format!("SELECT m.source_id, NOT ({PUBLIC_MEMORY}) FROM chunks c JOIN memories m ON m.source_id=c.source_id
-                  WHERE c.id=?1 AND (NOT ?2 OR {PUBLIC_MEMORY})"),
-        params![chunk, agent],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )
-    .optional()?
-    .with_context(|| format!("no agent memory with id {chunk}"))
-}
-pub(crate) fn retire(c: &Connection, source: i64, status: &str) -> Result<()> {
-    c.prepare_cached("UPDATE sources SET status=?2,revision=revision+1 WHERE id=?1")?
-        .execute(params![source, status])?;
-    c.prepare_cached(
-        "DELETE FROM search_fts WHERE rowid IN (SELECT id FROM chunks WHERE source_id=?1)",
-    )?
-    .execute([source])?;
-    Ok(())
 }
 
 fn hint_excerpt(text: &str) -> String {
