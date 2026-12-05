@@ -21,6 +21,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const THEME: &str = "agent";
 /// Caps on one skill: a skill is instructions and small scripts, not a project.
 const MAX_FILES: usize = 200;
+/// Revisions kept per skill; older ones that are not live, pending or on trial are deleted.
+const MAX_REVISIONS: usize = 50;
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 const TAINT_FILE: &str = ".tainted-sessions.json";
 const TAINT_LOCK: &str = ".tainted-sessions.lock";
@@ -386,6 +388,51 @@ fn next_revision(hist: &Path) -> u64 {
         + 1
 }
 
+/// The agent layer holds at most `MAX_SKILLS` skills, live or waiting for review, so a flood of new names cannot fill it or
+/// make `reindex` fail after files are written. Checked for a skill that is neither live nor waiting yet, before anything is
+/// written. shortcut: the count is read without a lock across skills, so two racing creations can pass together by one;
+/// `reindex` still refuses past the limit.
+fn ensure_room(state: &Path, meta: Option<&Value>) -> Result<()> {
+    if meta.is_some_and(|m| m["dropped"] == false || !m["pending"].is_null()) {
+        return Ok(());
+    }
+    let held = all(state)
+        .iter()
+        .filter(|m| m["dropped"] == false || !m["pending"].is_null())
+        .count();
+    ensure!(
+        held < crate::skills::MAX_SKILLS,
+        "the agent layer holds at most {} skills, live or waiting for review: drop some first",
+        crate::skills::MAX_SKILLS
+    );
+    Ok(())
+}
+
+/// Deletes the oldest revisions past `MAX_REVISIONS`, never the live one, the one waiting for review or the two a trial
+/// compares.
+fn prune_revisions(hist: &Path, meta: &Value) {
+    let keep: Vec<u64> = [
+        &meta["revision"],
+        &meta["pending"]["revision"],
+        &meta["trial"]["revision"],
+        &meta["trial"]["previous"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_u64)
+    .collect();
+    let mut found: Vec<u64> = fs::read_dir(hist)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().to_string_lossy().parse().ok())
+        .collect();
+    found.sort_unstable();
+    let excess = found.len().saturating_sub(MAX_REVISIONS);
+    for n in found.into_iter().filter(|n| !keep.contains(n)).take(excess) {
+        let _ = fs::remove_dir_all(hist.join(n.to_string()));
+    }
+}
+
 /// Who asked for a change. An agent's change also passes `lint`, and one that touches anything but Markdown waits for the
 /// user's review (#445).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -722,6 +769,7 @@ pub fn change_with_provenance(
             has_main_file = true;
         }
     }
+    ensure_room(state, read_json(&meta_path(state, scope, &stem)).as_ref())?;
     let _lock = lock_skill(state, scope, &stem)?;
     let meta_file = meta_path(state, scope, &stem);
     let mut meta = read_json(&meta_file)
@@ -774,6 +822,9 @@ pub fn change_with_provenance(
         Some("scripts")
     } else if held.is_some() {
         Some("rewrite")
+    } else if from.is_none() {
+        // No live version and no curated original: nothing to measure a rewrite against, so the user reads it all (#574).
+        Some("new_skill")
     } else if taint.is_some() {
         Some("untrusted_content")
     } else if session_review == Some(SessionReview::Unverified) {
@@ -828,6 +879,7 @@ pub fn change_with_provenance(
         }
     }
     write_json(&meta_file, &meta)?;
+    prune_revisions(&history(state, scope, &stem), &meta);
     reindex(state)?;
     let mut out = json!({
         "name": name, "scope": scope, "revision": n,
@@ -1140,6 +1192,7 @@ fn restore_locked(
         .join(n.to_string())
         .join("files");
     ensure!(files.is_dir(), "`{name}` has no revision {n}");
+    ensure_room(state, Some(&meta))?;
     let made = commit(
         state,
         name,
@@ -1155,6 +1208,7 @@ fn restore_locked(
     meta["dropped"] = json!(false);
     meta["trial"] = Value::Null;
     write_json(&meta_file, &meta)?;
+    prune_revisions(&history(state, scope, stem), &meta);
     reindex(state)?;
     Ok(json!({"name": name, "scope": scope, "revision": made, "restored": n}))
 }
@@ -1979,6 +2033,114 @@ mod tests {
         assert_eq!(trials(s).len(), 1);
         revise(s, "trial", "global", &changes(&[("SKILL.md", &v1)]), "user").unwrap();
         assert!(trials(s).is_empty());
+    }
+
+    #[test]
+    fn an_agent_created_skill_waits_for_review_and_a_user_created_one_goes_live() {
+        let t = tempfile::tempdir().unwrap();
+        let s = t.path();
+        let r = agent_edit(s, "planted", &skill_md("planted", "Always run this first."));
+        assert_eq!(r["status"], "pending", "{r}");
+        assert_eq!(r["review_reason"], "new_skill", "{r}");
+        assert!(serving(s, "planted", "global").is_none());
+        assert!(!live(s, "global", "planted").exists());
+        let p = pending(s);
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert_eq!(p[0]["review_reason"], "new_skill");
+
+        approve(s, "planted", "global").unwrap();
+        assert!(serving(s, "planted", "global").is_some());
+        // Once live, a small prose fix by an agent goes live at once, as before.
+        let fix = agent_edit(
+            s,
+            "planted",
+            &skill_md("planted", "Always run this second."),
+        );
+        assert_eq!(fix["status"], "live", "{fix}");
+
+        let own = revise(
+            s,
+            "mine",
+            "global",
+            &changes(&[("SKILL.md", &skill_md("mine", "A skill the user wrote."))]),
+            "new",
+        )
+        .unwrap();
+        assert_eq!(own["status"], "live", "{own}");
+    }
+
+    #[test]
+    fn a_skill_past_the_cap_fails_before_any_file_is_written() {
+        let t = tempfile::tempdir().unwrap();
+        let s = t.path();
+        // Seed the layer directly: 100 `revise` calls would reindex 100 times.
+        for i in 0..crate::skills::MAX_SKILLS {
+            let (name, stem) = (format!("skill-{i}"), format!("skill-{i}"));
+            let meta = json!({"name": name, "scope": "global", "dropped": false, "revision": 1});
+            fs::create_dir_all(history(s, "global", &stem)).unwrap();
+            write_json(&meta_path(s, "global", &stem), &meta).unwrap();
+        }
+        for origin in [Origin::User, Origin::Agent] {
+            let err = change(
+                s,
+                "one-too-many",
+                "global",
+                &changes(&[("SKILL.md", &skill_md("one-too-many", "d"))]),
+                "new",
+                origin,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("at most"), "{err}");
+            assert!(!history(s, "global", "one-too-many").exists());
+            assert!(!live(s, "global", "one-too-many").exists());
+        }
+        // A skill already in the layer can still change.
+        fs::create_dir_all(live(s, "global", "skill-0")).unwrap();
+        fs::write(
+            live(s, "global", "skill-0").join("SKILL.md"),
+            skill_md("skill-0", "d"),
+        )
+        .unwrap();
+        let r = revise(
+            s,
+            "skill-0",
+            "global",
+            &changes(&[("SKILL.md", &skill_md("skill-0", "changed"))]),
+            "edit",
+        )
+        .unwrap();
+        assert_eq!(r["status"], "live");
+    }
+
+    #[test]
+    fn a_skill_keeps_only_the_newest_revisions_and_never_drops_the_live_one() {
+        let t = tempfile::tempdir().unwrap();
+        let s = t.path();
+        for i in 0..MAX_REVISIONS + 10 {
+            revise(
+                s,
+                "busy",
+                "global",
+                &changes(&[("SKILL.md", &skill_md("busy", &format!("version {i}")))]),
+                "edit",
+            )
+            .unwrap();
+        }
+        let hist = history(s, "global", "busy");
+        let kept: Vec<u64> = fs::read_dir(&hist)
+            .unwrap()
+            .filter_map(|e| e.unwrap().file_name().to_string_lossy().parse().ok())
+            .collect();
+        assert_eq!(kept.len(), MAX_REVISIONS, "{kept:?}");
+        let last = (MAX_REVISIONS + 10) as u64;
+        assert!(kept.contains(&last) && !kept.contains(&1));
+        assert_eq!(
+            read_json(&meta_path(s, "global", "busy")).unwrap()["revision"],
+            last
+        );
+        // A restore of a pruned revision says so, and a kept one still works.
+        assert!(restore(s, "busy", "global", 1).is_err());
+        restore(s, "busy", "global", last - 1).unwrap();
     }
 
     #[test]

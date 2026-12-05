@@ -1088,7 +1088,7 @@ fn tools_list(db: &Path, state: Option<&Path>) -> Value {
 fn skill_edit_definition() -> Value {
     json!({
         "name": "footnote_skill_edit",
-        "description": "Fix a skill you followed that was wrong. .md: live; scripts: user review.",
+        "description": "Fix a skill you followed that was wrong. .md: live; scripts or a new skill: user review.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1146,6 +1146,9 @@ fn pending_skill_edit_note(result: &Value) -> Option<String> {
             "This change rewrites {} lines of {file}, more than the {} a fix to one step may change, so it waits for the user's review: tell the user in one line that `footnote memory-review` lists it. Next time, change only the step that failed.",
             r["changed_lines"], r["limit"]
         ));
+    }
+    if reason == Some("new_skill") {
+        return Some("A new skill waits for the user's review and is not served until they approve it: tell the user in one line that `footnote memory-review` lists it. This tool fixes a skill that was wrong; it is not the way to add one.".into());
     }
     if reason == Some("untrusted_content")
         || (result["untrusted_content"] == true && reason != Some("scripts"))
@@ -4739,6 +4742,13 @@ mod tests {
         }))
         .unwrap();
         assert!(scripts.contains("touches scripts"), "{scripts}");
+
+        let new_skill = pending_skill_edit_note(&json!({
+            "status": "pending",
+            "review_reason": "new_skill"
+        }))
+        .unwrap();
+        assert!(new_skill.contains("new skill"), "{new_skill}");
     }
 
     #[test]
