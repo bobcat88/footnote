@@ -118,8 +118,14 @@ pub struct Add<'a> {
 pub fn add(state: &Path, a: &Add) -> Result<Value> {
     let mut v = add_keyword(state, a)?;
     let db = PathBuf::from(v["db"].as_str().unwrap_or_default());
-    v["state"] = json!(status(&db, &now(state)).0);
-    v["embedding"] = embed_missing(state, &[db], a)?;
+    let cur = now_with_queue(state, false);
+    let (st, chunks) = status_with_total(&db, &cur, !a.no_embed);
+    v["state"] = json!(st.0);
+    let todo = (st.0 == "keyword-only")
+        .then_some((std::cmp::Reverse(0), chunks, db))
+        .into_iter()
+        .collect();
+    v["embedding"] = embed_todo(state, todo, a)?;
     Ok(v)
 }
 
@@ -159,7 +165,7 @@ pub(crate) fn ingest_targets(
         crawler_enabled(state),
         "web crawler is disabled (`library.crawler_enabled = false`); enable it in Library or index local folders offline"
     );
-    let (mut dbs, mut libraries) = (Vec::new(), Vec::new());
+    let (mut todo, mut libraries) = (Vec::new(), Vec::new());
     #[cfg(feature = "code")]
     let counts: Vec<((&str, String), usize)> = project
         .map(footnote_code::import_counts)
@@ -188,18 +194,22 @@ pub(crate) fn ingest_targets(
         match add_keyword_with_pin(state, &one, t.pin_host) {
             Ok(mut v) => {
                 let db = PathBuf::from(v["db"].as_str().unwrap_or_default());
-                v["state"] = json!(status(&db, &now(state)).0);
+                let cur = now_with_queue(state, false);
+                let (st, chunks) = status_with_total(&db, &cur, !a.no_embed);
+                v["state"] = json!(st.0);
                 if let Some(lib) = t.library {
                     v["library"] = json!(lib);
                 }
-                dbs.push((rank, db));
+                if st.0 == "keyword-only" {
+                    todo.push((std::cmp::Reverse(rank), chunks, db));
+                }
                 libraries.push(v);
             }
             Err(e) => libraries
                 .push(json!({"url": t.url, "library": t.library, "error": format!("{e:#}")})),
         }
     }
-    Ok(json!({"libraries": libraries, "embedding": embed_ranked(state, &dbs, a)?}))
+    Ok(json!({"libraries": libraries, "embedding": embed_todo(state, todo, a)?}))
 }
 
 /// How many import statements of the project name the library a docs target belongs to: exact library name if known,
@@ -290,19 +300,32 @@ fn wake_with(state: &Path, models: &[PathBuf]) -> Result<Value> {
     if is_paused(state) {
         return Ok(json!("paused"));
     }
-    let now = now(state);
-    let mut dbs: Vec<PathBuf> = now.queue.clone();
-    for (_, _, db) in entries(state) {
-        if !dbs.contains(&db) && status(&db, &now).0 == "keyword-only" {
-            dbs.push(db);
+    let cur = now_with_queue(state, false);
+    let mut seen = std::collections::HashSet::new();
+    let mut candidates: Vec<(usize, PathBuf)> = Vec::new();
+    for (rank, db) in read_queue(state) {
+        if seen.insert(db.clone()) {
+            candidates.push((rank, db));
         }
     }
-    if dbs.is_empty() {
+    for (_, _, db) in entries(state) {
+        if seen.insert(db.clone()) {
+            candidates.push((0, db));
+        }
+    }
+    let todo: Vec<(std::cmp::Reverse<usize>, i64, PathBuf)> = candidates
+        .into_iter()
+        .filter_map(|(rank, db)| {
+            let (st, chunks) = status_with_total(&db, &cur, true);
+            (st.0 == "keyword-only").then_some((std::cmp::Reverse(rank), chunks, db))
+        })
+        .collect();
+    if todo.is_empty() {
         return Ok(json!("nothing to embed"));
     }
-    embed_missing(
+    embed_todo(
         state,
-        &dbs,
+        todo,
         &Add {
             url: None,
             from: None,
@@ -325,7 +348,7 @@ struct Now {
     queue: Vec<PathBuf>,
 }
 
-fn now(state: &Path) -> Now {
+fn now_with_queue(state: &Path, order_queue: bool) -> Now {
     let jobs = jobs::list(state)
         .ok()
         .and_then(|v| v["jobs"].as_array().cloned())
@@ -335,16 +358,31 @@ fn now(state: &Path) -> Now {
         .filter(|j| j["kind"] == "docs.embed" && j["state"] == "running")
         .filter_map(|j| j["label"].as_str().map(PathBuf::from))
         .collect();
-    let queue = ordered_queue(state)
-        .into_iter()
-        .filter(|db| !running_dbs.iter().any(|r| r == db))
-        .collect();
+    let queue = if running_dbs.is_empty() {
+        Vec::new()
+    } else if order_queue {
+        ordered_queue(state)
+            .into_iter()
+            .filter(|db| !running_dbs.iter().any(|r| r == db))
+            .collect()
+    } else {
+        read_queue(state)
+            .into_iter()
+            .map(|(_, db)| db)
+            .filter(|db| !running_dbs.iter().any(|r| r == db))
+            .collect()
+    };
     Now { jobs, queue }
+}
+
+fn now(state: &Path) -> Now {
+    now_with_queue(state, true)
 }
 
 /// "embedding" with `(done, total)` while a live `docs.embed` job holds the database, "queued" with `(position, total)`
 /// while it waits for the live worker, "ready" once every chunk has a vector, otherwise "keyword-only" (a corpus whose worker
 /// died is keyword-only again, with the n/m already committed; its job shows as interrupted).
+#[cfg(any(feature = "code", test))]
 fn status(db: &Path, now: &Now) -> Status {
     status_with_total(db, now, false).0
 }
@@ -352,6 +390,15 @@ fn status(db: &Path, now: &Now) -> Status {
 /// `status`, and with `want_total` the number of chunks in the database (as `chunk_count`, 0 when the database was not opened),
 /// read in the same open.
 fn status_with_total(db: &Path, now: &Now, want_total: bool) -> (Status, i64) {
+    status_with_conn(db, now, None, want_total)
+}
+
+fn status_with_conn(
+    db: &Path,
+    now: &Now,
+    conn: Option<&rusqlite::Connection>,
+    want_total: bool,
+) -> (Status, i64) {
     let label = db.to_string_lossy();
     let running = |j: &&Value| j["kind"] == "docs.embed" && j["state"] == "running";
     if let Some(j) = now
@@ -373,21 +420,42 @@ fn status_with_total(db: &Path, now: &Now, want_total: bool) -> (Status, i64) {
             0,
         );
     }
-    let Ok(c) = crate::app::open(db, false) else {
-        return (("keyword-only", None), 0);
+    let opened;
+    let c = match conn {
+        Some(c) => c,
+        None => {
+            let Ok(c) = crate::app::open(db, false) else {
+                return (("keyword-only", None), 0);
+            };
+            opened = c;
+            &opened
+        }
     };
-    let n = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
-    let chunks = n(
-        "SELECT count(*) FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed'",
-    );
-    let embedded = n(
-        "SELECT coalesce(max(n),0) FROM (SELECT count(*) n FROM embeddings WHERE kind='chunk' GROUP BY model)",
-    );
-    let total = if want_total {
-        n("SELECT count(*) FROM chunks")
-    } else {
-        0
-    };
+    let (chunks, embedded, total): (i64, i64, i64) = c
+        .query_row(
+            "SELECT
+                (SELECT count(*) FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed'),
+                (SELECT coalesce(max(n),0) FROM (SELECT count(*) n FROM embeddings WHERE kind='chunk' GROUP BY model)),
+                CASE WHEN ?1 THEN (SELECT count(*) FROM chunks) ELSE 0 END",
+            [want_total],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap_or_else(|_| {
+            // Older corpora may lack embeddings. Keep counts available from the remaining tables.
+            let count = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
+            let chunks = count(
+                "SELECT count(*) FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed'",
+            );
+            let embedded = count(
+                "SELECT coalesce(max(n),0) FROM (SELECT count(*) n FROM embeddings WHERE kind='chunk' GROUP BY model)",
+            );
+            let total = if want_total {
+                count("SELECT count(*) FROM chunks")
+            } else {
+                0
+            };
+            (chunks, embedded, total)
+        });
     let state = if embedded >= chunks {
         ("ready", None)
     } else if embedded > 0 {
@@ -426,14 +494,25 @@ fn embed_ranked(state: &Path, dbs: &[(usize, PathBuf)], a: &Add) -> Result<Value
     if a.no_embed {
         return Ok(json!("skipped (--no-embed)"));
     }
-    let now = now(state);
-    let mut todo: Vec<(std::cmp::Reverse<usize>, i64, &PathBuf)> = dbs
+    let cur = now_with_queue(state, false);
+    let todo: Vec<(std::cmp::Reverse<usize>, i64, PathBuf)> = dbs
         .iter()
         .filter_map(|(n, d)| {
-            let (state, chunks) = status_with_total(d, &now, true);
-            (state.0 == "keyword-only").then_some((std::cmp::Reverse(*n), chunks, d))
+            let (st, chunks) = status_with_total(d, &cur, true);
+            (st.0 == "keyword-only").then_some((std::cmp::Reverse(*n), chunks, d.clone()))
         })
         .collect();
+    embed_todo(state, todo, a)
+}
+
+fn embed_todo(
+    state: &Path,
+    mut todo: Vec<(std::cmp::Reverse<usize>, i64, PathBuf)>,
+    a: &Add,
+) -> Result<Value> {
+    if a.no_embed {
+        return Ok(json!("skipped (--no-embed)"));
+    }
     if todo.is_empty() {
         return Ok(json!("nothing to embed"));
     }
@@ -452,7 +531,7 @@ fn embed_ranked(state: &Path, dbs: &[(usize, PathBuf)], a: &Add) -> Result<Value
     }
     todo.sort();
     // The live worker, if any, picks these up; otherwise the one started here drains the whole queue.
-    enqueue(state, todo.iter().map(|(n, _, d)| (n.0, (*d).clone())))?;
+    enqueue(state, todo.iter().map(|(n, _, d)| (n.0, d.clone())))?;
     if is_paused(state) {
         return Ok(
             json!({"queued": todo.len(), "paused": true, "note": "embedding is paused (`footnote docs resume` continues where it stopped)"}),
@@ -527,7 +606,7 @@ fn read_queue(state: &Path) -> Vec<(usize, PathBuf)> {
 }
 
 /// The next library to embed: most-imported first, then the fewest chunks.
-fn pick(q: &[(usize, PathBuf)], size: impl Fn(&Path) -> i64) -> Option<PathBuf> {
+fn pick(q: &[(usize, PathBuf)], mut size: impl FnMut(&Path) -> i64) -> Option<PathBuf> {
     q.iter()
         .min_by_key(|(rank, db)| (std::cmp::Reverse(*rank), size(db)))
         .map(|e| e.1.clone())
@@ -788,7 +867,13 @@ pub fn embed(state: &Path, dbs: &[PathBuf], models: &[PathBuf]) -> Result<Value>
             Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
         }
         let mut paused = false;
-        while let Some(db) = pick(&read_queue(state), chunk_count) {
+        let mut chunk_counts: std::collections::HashMap<PathBuf, i64> =
+            std::collections::HashMap::new();
+        while let Some(db) = pick(&read_queue(state), |p| {
+            *chunk_counts
+                .entry(p.to_path_buf())
+                .or_insert_with(|| chunk_count(p))
+        }) {
             if is_paused(state) {
                 paused = true;
                 break;
@@ -1162,45 +1247,48 @@ impl SiteMatcher {
     }
 
     #[must_use]
-    fn direct_eco<'a>(&self, libs: &'a [(String, String)]) -> Option<&'a str> {
+    fn direct_eco<'a>(&self, libs: &'a [(&str, Vec<String>)]) -> Option<&'a str> {
         libs.iter()
-            .find(|(e, n)| {
-                let lib_t = site_tokens(n);
-                self.keyword.is_none_or(|k| k == e)
-                    && (within(&lib_t, &self.site_t) || within(&self.site_t, &lib_t))
+            .find(|(e, lib_t)| {
+                self.keyword.is_none_or(|k| k == *e)
+                    && (within(lib_t, &self.site_t) || within(&self.site_t, lib_t))
             })
-            .map(|(e, _)| e.as_str())
+            .map(|(e, _)| *e)
     }
 
     #[must_use]
-    fn matches_generic(&self, libs: &[(String, String)]) -> bool {
+    fn matches_generic(&self, libs: &[(&str, Vec<String>)]) -> bool {
         self.generic_lang_doc
             && self
                 .keyword
-                .is_some_and(|k| libs.iter().any(|(e, _)| e == k))
+                .is_some_and(|k| libs.iter().any(|(e, _)| *e == k))
     }
 }
 
-/// A docs site's ecosystem (`cargo`, `npm`, `pypi`, `go`) and the projects whose manifests name it. Language docs
-/// (`rust-book`, `python`) count as used by every project in that language. shortcut: matched on name tokens, not on
-/// the site's URL; upgrade when #305 stores the URL per library.
-fn usage(
-    site: &str,
-    projects: &[(String, Vec<(String, String)>)],
-) -> (Option<String>, Vec<String>) {
+type TokenizedProject<'a> = (&'a str, Vec<(&'a str, Vec<String>)>);
+
+fn tokenize_libraries(libs: &[(String, String)]) -> Vec<(&str, Vec<String>)> {
+    libs.iter()
+        .map(|(ecosystem, name)| (ecosystem.as_str(), site_tokens(name)))
+        .collect()
+}
+
+/// A docs site's ecosystem and the projects whose manifests name it. Language docs count as used
+/// by every project in that language. shortcut: uses name tokens, upgrade when #305 stores library URLs.
+fn usage(site: &str, projects: &[TokenizedProject<'_>]) -> (Option<String>, Vec<String>) {
     let matcher = SiteMatcher::new(site);
     let (mut eco, mut users) = (matcher.keyword.map(str::to_string), Vec::new());
     for (name, libs) in projects {
         if let Some(e) = matcher.direct_eco(libs) {
             eco.get_or_insert_with(|| e.to_string());
-            users.push(name.clone());
+            users.push((*name).to_string());
         }
     }
     if users.is_empty() && matcher.generic_lang_doc {
         users = projects
             .iter()
             .filter(|(_, libs)| matcher.matches_generic(libs))
-            .map(|(n, _)| n.clone())
+            .map(|(n, _)| (*n).to_string())
             .collect();
     }
     (eco, users)
@@ -1221,6 +1309,7 @@ fn ready_sites_from(
     if entries.is_empty() || libs.is_empty() {
         return Vec::new();
     }
+    let lib_tokens = tokenize_libraries(libs);
     let mut matched: std::collections::BTreeMap<&str, Vec<&Path>> =
         std::collections::BTreeMap::new();
     let mut last_checked: Option<(&str, bool)> = None;
@@ -1229,8 +1318,8 @@ fn ready_sites_from(
             Some((prev, m)) if prev == site.as_str() => m,
             _ => {
                 let matcher = SiteMatcher::new(site);
-                let m = matcher.direct_eco(libs).is_some()
-                    || (include_generic && matcher.matches_generic(libs));
+                let m = matcher.direct_eco(&lib_tokens).is_some()
+                    || (include_generic && matcher.matches_generic(&lib_tokens));
                 last_checked = Some((site.as_str(), m));
                 m
             }
@@ -1242,7 +1331,7 @@ fn ready_sites_from(
     if matched.is_empty() {
         return Vec::new();
     }
-    let current = now(state);
+    let current = now_with_queue(state, false);
     let mut ready = Vec::new();
     for (site, dbs) in matched.into_iter().take(MAX_DOCS_READY_PROBES) {
         if dbs
@@ -1283,6 +1372,13 @@ pub(crate) fn ready_direct_sites_from(
 pub fn list(state: &Path) -> Result<Value> {
     let now = now(state);
     let projects = project_libs(state);
+    let tokenized_projects: Option<Vec<TokenizedProject<'_>>> = projects.as_ref().map(|ps| {
+        ps.iter()
+            .map(|(name, libs)| (name.as_str(), tokenize_libraries(libs)))
+            .collect()
+    });
+    let mut usage_cache: std::collections::HashMap<String, (Option<String>, Vec<String>)> =
+        std::collections::HashMap::new();
     let rows: Vec<Value> = entries(state)
         .into_iter()
         .map(|(site, version, db)| {
@@ -1296,6 +1392,7 @@ pub fn list(state: &Path) -> Result<Value> {
                 .as_ref()
                 .and_then(|c| crate::lexical::index_state(c).ok().flatten())
                 .map(crate::lexical::IndexState::as_str);
+            let progress = status_with_conn(&db, &now, conn.as_ref(), false).0;
             drop(conn);
             let meta = std::fs::metadata(&db).ok();
             let date = meta
@@ -1303,7 +1400,6 @@ pub fn list(state: &Path) -> Result<Value> {
                 .and_then(|m| m.modified().ok())
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs());
-            let progress = status(&db, &now);
             let state_text = match progress {
                 ("queued", _) => "queued".to_string(),
                 (s, Some((d, t))) => format!("{s} {d}/{t}"),
@@ -1329,8 +1425,10 @@ pub fn list(state: &Path) -> Result<Value> {
                 }
             }
             // Absent, not empty, when the build cannot read projects: the launcher then shows no usage at all.
-            if let Some(p) = &projects {
-                let (eco, users) = usage(&site, p);
+            if let Some(tp) = &tokenized_projects {
+                let (eco, users) = usage_cache
+                    .entry(site.clone())
+                    .or_insert_with(|| usage(&site, tp));
                 v["ecosystem"] = json!(eco);
                 v["used_by"] = json!(users);
             }
@@ -1489,7 +1587,7 @@ mod tests {
     #[test]
     fn docs_sites_map_to_the_projects_that_use_them() {
         let lib = |e: &str, n: &str| (e.to_string(), n.to_string());
-        let projects = vec![
+        let projects = [
             (
                 "web".to_string(),
                 vec![lib("npm", "next"), lib("npm", "@tanstack/react-table")],
@@ -1503,7 +1601,11 @@ mod tests {
                 vec![lib("pypi", "numpy"), lib("pypi", "pandas")],
             ),
         ];
-        let u = |site: &str| usage(site, &projects);
+        let tokenized: Vec<_> = projects
+            .iter()
+            .map(|(name, libs)| (name.as_str(), tokenize_libraries(libs)))
+            .collect();
+        let u = |site: &str| usage(site, &tokenized);
         assert_eq!(u("nextjs"), (Some("npm".into()), vec!["web".into()]));
         assert_eq!(
             u("tanstack-table"),
@@ -2093,5 +2195,123 @@ mod tests {
         assert!(!pages_old.exists());
         assert!(pages.join("old.html").exists());
         assert!(!pages.join("new.html").exists());
+    }
+
+    #[test]
+    fn now_skips_queue_when_idle_and_ready_sites_skips_ordering() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let db1 = state.join("docs").join("tokio").join("1.0.db");
+        let db2 = state.join("docs").join("serde").join("1.0.db");
+        enqueue(state, [(0, db1.clone()), (1, db2.clone())]).unwrap();
+
+        let idle = now(state);
+        assert!(
+            idle.queue.is_empty(),
+            "idle now() should skip reading/ordering queue"
+        );
+
+        let _job = Job::start(state, "docs.embed", &db1.to_string_lossy(), "chunks").unwrap();
+        let active_unsorted = now_with_queue(state, false);
+        assert_eq!(active_unsorted.queue, vec![db2.clone()]);
+        assert_eq!(status(&db1, &active_unsorted).0, "embedding");
+        assert_eq!(status(&db2, &active_unsorted).0, "queued");
+    }
+
+    #[test]
+    fn status_with_conn_reuses_connection_and_matches_status() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let db = state.join("docs").join("tokio").join("1.0.db");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let conn = crate::app::open(&db, true).unwrap();
+        let cur = now(state);
+        assert_eq!(
+            status_with_conn(&db, &cur, Some(&conn), false).0,
+            status(&db, &cur)
+        );
+    }
+
+    #[test]
+    fn corrupt_corpus_keeps_keyword_only_status() {
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("docs").join("broken").join("1.0.db");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        std::fs::write(&db, b"not a sqlite database").unwrap();
+
+        assert_eq!(status(&db, &now(t.path())), ("keyword-only", None));
+    }
+
+    #[test]
+    fn corpus_missing_embeddings_keeps_chunk_counts_and_keyword_status() {
+        let t = tempfile::tempdir().unwrap();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sources(id INTEGER PRIMARY KEY, status TEXT);
+             CREATE TABLE chunks(source_id INTEGER);
+             INSERT INTO sources VALUES (1, 'indexed');
+             INSERT INTO chunks VALUES (1);",
+        )
+        .unwrap();
+
+        let current = now(t.path());
+        let db = t.path().join("legacy.db");
+        assert_eq!(
+            status_with_conn(&db, &current, Some(&conn), true),
+            (("keyword-only", None), 1)
+        );
+    }
+
+    #[test]
+    fn pick_with_cached_chunk_count_opens_each_db_once() {
+        let q = vec![
+            (0, PathBuf::from("a.db")),
+            (0, PathBuf::from("b.db")),
+            (0, PathBuf::from("c.db")),
+        ];
+        let mut remaining = q;
+        let mut opens: std::collections::HashMap<PathBuf, usize> = std::collections::HashMap::new();
+        let mut cache: std::collections::HashMap<PathBuf, i64> = std::collections::HashMap::new();
+        let mut order = Vec::new();
+        while let Some(db) = pick(&remaining, |p| {
+            *cache.entry(p.to_path_buf()).or_insert_with(|| {
+                *opens.entry(p.to_path_buf()).or_insert(0) += 1;
+                match p.to_str() {
+                    Some("a.db") => 30,
+                    Some("b.db") => 10,
+                    _ => 20,
+                }
+            })
+        }) {
+            order.push(db.clone());
+            remaining.retain(|e| e.1 != db);
+        }
+        assert_eq!(
+            order,
+            vec![
+                PathBuf::from("b.db"),
+                PathBuf::from("c.db"),
+                PathBuf::from("a.db"),
+            ]
+        );
+        assert!(opens.values().all(|&n| n == 1));
+    }
+
+    #[test]
+    fn wake_keeps_missing_queued_corpus_eligible_for_worker_cleanup() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        std::fs::write(state.join("memory.json"), br#"{"models":[]}"#).unwrap();
+        let missing = root(state).join("missing").join("1.db");
+        enqueue(state, [(0, missing.clone())]).unwrap();
+
+        let result = wake(state).unwrap();
+        assert!(
+            result
+                .as_str()
+                .unwrap()
+                .starts_with("no embedding models selected")
+        );
+        assert_eq!(read_queue(state), [(0, missing)]);
     }
 }
