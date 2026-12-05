@@ -283,7 +283,13 @@ pub fn index_with(
     let max_bytes = max_mib.saturating_mul(1024 * 1024);
     let scan_start = epoch_ns(std::time::SystemTime::now()).unwrap_or(i64::MIN);
     let (next_run, known) = load_known(c, &root_s)?;
-    let (seen, unchanged, mut total_bytes, work_items) = collect_work_items(
+    let Collected {
+        seen,
+        unchanged,
+        mut total_bytes,
+        work_items,
+        mut problems,
+    } = collect_work_items(
         &root,
         known,
         CollectConfig {
@@ -299,7 +305,16 @@ pub fn index_with(
     let mut ready = Vec::with_capacity(work_items.len());
     let mut hashed = 0_u64;
     for (idx, res) in results.into_iter().enumerate() {
-        let item = res?;
+        // A file that cannot be read (over 16 MiB, locked, removed after the walk) fails alone; the rest still index.
+        let item = match res {
+            Ok(item) => item,
+            Err(e) => {
+                problems
+                    .failed
+                    .push((work_items[idx].path.clone(), e.to_string()));
+                continue;
+            }
+        };
         total_bytes += item.bytes_len;
         let seen_so_far = unchanged + idx + 1;
         progress(seen_so_far as u64, total_bytes);
@@ -310,7 +325,13 @@ pub fn index_with(
         ready.push(item);
     }
 
-    apply_updates(c, root_s, scan_start, &seen, ready, unchanged, hashed)
+    let outcome = Outcome {
+        seen,
+        unchanged,
+        hashed,
+        problems,
+    };
+    apply_updates(c, root_s, scan_start, ready, outcome)
 }
 
 fn validate_root(c: &Connection, root: &Path, allow: &[PathBuf]) -> Result<PathBuf> {
@@ -408,7 +429,8 @@ fn collect_work_items(
     mut known: std::collections::HashMap<String, Known>,
     config: CollectConfig,
     progress: &mut dyn FnMut(u64, u64),
-) -> Result<(std::collections::HashSet<String>, usize, u64, Vec<WorkItem>)> {
+) -> Result<Collected> {
+    let mut problems = Problems::default();
     let mut seen = std::collections::HashSet::new();
     let mut unchanged = 0;
     let mut total_bytes = 0_u64;
@@ -426,7 +448,16 @@ fn collect_work_items(
                     && (!e.file_type().is_dir() || !is_link(e.path())))
         })
     {
-        let e = entry?;
+        let e = match entry {
+            Ok(e) => e,
+            Err(err) => {
+                // An unreadable directory or entry: skip it and keep what the database already knows below it.
+                if let Some(p) = err.path() {
+                    problems.skipped.push((p.to_path_buf(), err.to_string()));
+                }
+                continue;
+            }
+        };
         if !e.file_type().is_file() {
             continue;
         }
@@ -438,7 +469,15 @@ fn collect_work_items(
         }
         let ext = ext_str.to_ascii_lowercase();
         // Taken before the read: if the file changes after this, the next run sees a newer stamp and hashes it again.
-        let meta = fs::symlink_metadata(e.path())?;
+        let meta = match fs::symlink_metadata(e.path()) {
+            Ok(m) => m,
+            Err(err) => {
+                problems
+                    .skipped
+                    .push((e.path().to_path_buf(), err.to_string()));
+                continue;
+            }
+        };
         if is_link_meta(&meta) {
             continue;
         }
@@ -475,7 +514,38 @@ fn collect_work_items(
             old,
         });
     }
-    Ok((seen, unchanged, total_bytes, work_items))
+    Ok(Collected {
+        seen,
+        unchanged,
+        total_bytes,
+        work_items,
+        problems,
+    })
+}
+
+/// What the walk and the reads could not handle. None of it aborts the run.
+#[derive(Default)]
+struct Problems {
+    /// Files that were listed but failed to read (path, reason).
+    failed: Vec<(String, String)>,
+    /// Paths the walk could not enter or stat (path, reason). Anything the database knows at or below one stays.
+    skipped: Vec<(PathBuf, String)>,
+}
+
+/// What the scan saw and handled, handed to [`apply_updates`].
+struct Outcome {
+    seen: std::collections::HashSet<String>,
+    unchanged: usize,
+    hashed: u64,
+    problems: Problems,
+}
+
+struct Collected {
+    seen: std::collections::HashSet<String>,
+    unchanged: usize,
+    total_bytes: u64,
+    work_items: Vec<WorkItem>,
+    problems: Problems,
 }
 
 fn run_workers(work_items: &[WorkItem]) -> Result<Vec<Result<WorkResult>>> {
@@ -533,14 +603,30 @@ fn apply_updates(
     c: &mut Connection,
     root_s: String,
     scan_start: i64,
-    seen: &std::collections::HashSet<String>,
     ready: Vec<WorkResult>,
-    mut unchanged: usize,
-    hashed: u64,
+    outcome: Outcome,
 ) -> Result<Value> {
+    let Outcome {
+        seen,
+        mut unchanged,
+        hashed,
+        problems,
+    } = outcome;
     let mut indexed = 0;
-    let mut failed = 0;
+    let mut failed = problems.failed.len();
     let mut failures = Vec::new();
+    for (path, reason) in problems.failed.iter().take(20) {
+        failures.push(json!({"path": path, "status": "unreadable", "reason": reason}));
+    }
+    let skipped = problems.skipped.len();
+    for (path, reason) in problems
+        .skipped
+        .iter()
+        .take(20usize.saturating_sub(failures.len()))
+    {
+        failures
+            .push(json!({"path": path.to_string_lossy(), "status": "skipped", "reason": reason}));
+    }
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute_batch(STAT_TABLES)?;
     let _run: i64 = tx.query_row(
@@ -622,7 +708,13 @@ fn apply_updates(
         )?;
         let mut drop_fts = tx.prepare_cached(DELETE_SOURCE_FTS)?;
         for (id, p) in paths {
-            if !seen.contains(&p) {
+            // A path under a skipped entry was not looked at, so it is not known to be gone.
+            if !seen.contains(&p)
+                && !problems
+                    .skipped
+                    .iter()
+                    .any(|(s, _)| Path::new(&p).starts_with(s))
+            {
                 mark_deleted.execute([id])?;
                 drop_fts.execute([id])?;
                 deleted += 1;
@@ -631,7 +723,7 @@ fn apply_updates(
     }
     tx.commit()?;
     Ok(
-        json!({"indexed":indexed,"unchanged":unchanged,"deleted":deleted,"failed":failed,"failures":failures,"hashed":hashed}),
+        json!({"indexed":indexed,"unchanged":unchanged,"deleted":deleted,"failed":failed,"failures":failures,"skipped":skipped,"hashed":hashed}),
     )
 }
 
