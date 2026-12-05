@@ -104,12 +104,14 @@ fn a_missing_loader_falls_back_to_the_cpu() {
 fn child_without_loader() {
     let Some(dir) = model_dir() else { return };
     device::allow_gpu_for_bulk();
-    let mut e = Encoder::load(&dir).expect("encoder loads");
+    let mut e = Encoder::load(&dir).unwrap_or_else(|err| panic!("encoder loads: {err}"));
     let texts: Vec<String> = SAMPLE.iter().map(|t| t.replace("Document: ", "")).collect();
-    let done = e.encode(&texts, "passage").expect("embeds on the CPU");
+    let done = e
+        .encode(&texts, "passage")
+        .unwrap_or_else(|err| panic!("embeds on the CPU: {err}"));
     assert_eq!(done.vectors.len(), texts.len());
     assert_eq!(done.vectors.dim(), e.dimension());
-    let used = device::used().expect("the device is recorded");
+    let used = device::used().unwrap_or_else(|| panic!("the device is recorded"));
     assert!(used.starts_with("CPU ("), "{used}");
     println!("CHILD OK: {used}");
 }

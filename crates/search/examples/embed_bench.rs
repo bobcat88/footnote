@@ -232,7 +232,7 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 fn run_experimental(
     model_dir: &str,
     chunks_path: &str,
@@ -492,7 +492,7 @@ fn run_experimental(
                 }
                 handles
                     .into_iter()
-                    .map(|h| h.join().expect("worker panicked"))
+                    .map(|h| h.join().unwrap_or_else(|_| panic!("worker panicked")))
                     .collect()
             });
             for res in results {
@@ -504,7 +504,7 @@ fn run_experimental(
         decode_secs += td.elapsed().as_secs_f64();
 
         for item in part_out {
-            out.push(item.expect("missing item"));
+            out.push(item.unwrap_or_else(|| panic!("missing item")));
         }
     }
     let secs = t_all.elapsed().as_secs_f64();
