@@ -1436,6 +1436,18 @@ fn external_shell_commands_are_classified() {
         ("Start-BitsTransfer", "start-bitstransfer"),
         ("gh api fixture", "gh"),
         ("gh pr view 123", "gh"),
+        ("gh run view 1 --log", "gh"),
+        ("gh pr diff 3", "gh"),
+        ("gh --repo fixture pr checks", "gh"),
+        ("gh release view v1", "gh"),
+        ("gh search issues fixture", "gh"),
+        ("glab issue view 12", "glab"),
+        ("glab -R group/fixture mr note list 3", "glab"),
+        ("glab ci trace", "glab"),
+        ("glab api projects", "glab"),
+        ("ssh fixture ls", "ssh"),
+        ("rsync -a fixture:src dst", "rsync"),
+        ("nc fixture 80", "nc"),
         ("git -C fixture fetch", "git"),
         ("cmd /c \"echo ready & curl\"", "curl"),
         ("aria2c", "aria2c"),
@@ -1461,7 +1473,14 @@ fn external_shell_commands_are_classified() {
         r#"python -c "print(42)""#,
         r#"node -e "console.log('fixture')""#,
         "certutil -hashfile fixture SHA256",
-        "gh --repo fixture pr status",
+        "gh --repo fixture auth status",
+        "gh auth status",
+        "gh config get editor",
+        "gh --version",
+        "gh",
+        "glab --version",
+        "glab auth status",
+        "glab config get editor",
         "git -C fetch status",
     ] {
         assert_eq!(
@@ -1502,7 +1521,27 @@ fn shell_classification_keeps_complete_words_at_the_scan_limit() {
         Some("shell:curl")
     );
     let command = format!("{}curling", " ".repeat(64 * 1024 - 4));
+    // The word is cut, so nothing is classified, but the unparsed tail still taints.
+    assert_eq!(
+        untrusted_tool_source("Bash", Some(&command)).as_deref(),
+        Some("shell:oversized")
+    );
+    let command = format!("{}curling", " ".repeat(64 * 1024 - 8));
     assert_eq!(untrusted_tool_source("Bash", Some(&command)), None);
+}
+
+#[cfg(feature = "library")]
+#[test]
+fn shell_command_past_the_scan_limit_is_untrusted() {
+    let command = format!(
+        "{}\ncurl https://fixture.invalid",
+        "echo ready\n".repeat(7000)
+    );
+    assert!(command.len() > 64 * 1024);
+    assert_eq!(
+        untrusted_tool_source("Bash", Some(&command)).as_deref(),
+        Some("shell:oversized")
+    );
 }
 
 #[cfg(feature = "library")]
@@ -1536,6 +1575,7 @@ fn external_tool_names_are_classified() {
         "preview_navigate",
         "preview_open",
         "browser_subagent",
+        "google_web_search",
     ] {
         assert_eq!(untrusted_tool_source(tool, None).as_deref(), Some(tool));
     }
