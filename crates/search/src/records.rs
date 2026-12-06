@@ -17,15 +17,21 @@ fn str_field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
         .filter(|s| !s.trim().is_empty())
         .with_context(|| format!("missing nonempty field: {k}"))
 }
-/// UNC, device (`\\?\`, `\\.\`) and other non-drive-letter paths. Opening one can reach a remote host (NTLM leak on
-/// Windows) or a device, so they are refused before any filesystem call.
+/// UNC, device (`\\.\`, `\\?\UNC\`) and other non-drive-letter paths. Opening one can reach a remote host (NTLM leak
+/// on Windows) or a device, so they are refused before any filesystem call. `\\?\C:\` is a local disk (what
+/// `canonicalize` returns on Windows) and stays allowed.
 fn is_remote_or_device(p: &Path) -> bool {
-    let text = p.to_string_lossy();
-    if text.starts_with("\\\\") || text.starts_with("//") {
-        return true;
-    }
     use std::path::{Component, Prefix};
-    matches!(p.components().next(), Some(Component::Prefix(pr)) if !matches!(pr.kind(), Prefix::Disk(_)))
+    match p.components().next() {
+        Some(Component::Prefix(pr)) => {
+            !matches!(pr.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        }
+        // Off Windows these spellings are not prefixes; refuse them as written.
+        _ => {
+            let text = p.to_string_lossy();
+            text.starts_with("\\\\") || text.starts_with("//")
+        }
+    }
 }
 fn checked_path(p: &Path, allow: &[PathBuf]) -> Result<PathBuf> {
     if is_remote_or_device(p) {
@@ -458,7 +464,7 @@ mod tests {
         assert_eq!(freshness(&outside_file), "stale");
         for remote in [
             r"\\192.0.2.1\share\proof.txt",
-            r"\\?\C:\proof.txt",
+            r"\\?\UNC\192.0.2.1\share\proof.txt",
             r"\\.\PhysicalDrive0",
             "//192.0.2.1/share/proof.txt",
         ] {
@@ -466,6 +472,8 @@ mod tests {
             assert_eq!(freshness(Path::new(remote)), "stale", "{remote}");
         }
         assert!(!is_remote_or_device(&inside_file));
+        #[cfg(windows)]
+        assert!(!is_remote_or_device(Path::new(r"\\?\C:\proof.txt")));
     }
 
     #[test]
