@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { INBOX_TABS, buildReviewInbox, resolveInboxTab } from "./reviewInbox.js";
+import { INBOX_READS, INBOX_TABS, buildReviewInbox, readInbox, resolveInboxTab } from "./reviewInbox.js";
 
 describe("resolveInboxTab", () => {
   it("normalizes aliases and falls back to all", () => {
@@ -124,5 +124,29 @@ describe("buildReviewInbox", () => {
     assert.equal(model.autoLocked, true);
     assert.equal(model.autoOffReason, "Auto-fetch is disabled by your company policy.");
     assert.equal(model.autoPrompts[0].canApprove, false);
+  });
+});
+
+describe("readInbox", () => {
+  it("keeps answered reads and names the ones that rejected", async () => {
+    const run = async (...args) => {
+      if (args[0] === "memory-review") throw new Error("database is locked");
+      if (args[0] === "skills") throw "engine stopped";
+      return { args };
+    };
+    const { values, failed, error } = await readInbox(run);
+    assert.deepEqual(failed, ["review", "skillsList"]);
+    assert.equal(error, "database is locked");
+    assert.equal("review" in values, false);
+    assert.deepEqual(values.autoDocs, { args: ["docs", "auto"] });
+    assert.equal(Object.keys(values).length, INBOX_READS.length - 2);
+  });
+
+  it("treats a synchronous throw as a failed read", async () => {
+    const { values, failed } = await readInbox(() => {
+      throw new Error("ENGINE_MISSING");
+    });
+    assert.deepEqual(values, {});
+    assert.equal(failed.length, INBOX_READS.length);
   });
 });

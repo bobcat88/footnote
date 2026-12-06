@@ -15,7 +15,7 @@ import {
 import { footnote, footnoteFresh, footnoteRecent, SUMMARY_FRESH_MS, num, openProjectFolder, openSkillFolder, shortDate } from "./data.js";
 import { KindIcon } from "./Memory.jsx";
 import { Diff, Provenance, skillArgs, useSkillDiffs } from "./Skills.jsx";
-import { buildReviewInbox } from "./reviewInbox.js";
+import { buildReviewInbox, readInbox } from "./reviewInbox.js";
 import { diffKey, pendingKey } from "./skills.js";
 import { PathPill, Tabs, Tip, Trash, Verdict, clip, toast, useSpotlight } from "./ui.jsx";
 
@@ -44,6 +44,8 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
     docs: null,
     skillsList: null,
   });
+  // Reads that failed on the last load, and the first error, so a failed read never passes for an empty one (#569).
+  const [readFail, setReadFail] = useState({ failed: [], error: null });
   const [busyKey, setBusyKey] = useState(null);
   const [busySkill, setBusySkill] = useState(null);
   const [indexingAll, setIndexingAll] = useState(false);
@@ -65,15 +67,12 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
     diffCache.invalidate();
     if (force) setRefreshing(true);
     try {
-      const [review, autoDocs, options, corpora, docs, skillsList] = await Promise.all([
-        run("memory-review").catch(() => null),
-        run("docs", "auto").catch(() => null),
-        run("options").catch(() => null),
-        run("corpora").catch(() => null),
-        run("docs", "list").catch(() => null),
-        run("skills", "list").catch(() => null),
-      ]);
-      if (read === latestRead.current) setRaw({ review, autoDocs, options, corpora, docs, skillsList });
+      const { values, failed, error } = await readInbox(run);
+      if (read === latestRead.current) {
+        // A failed read keeps its last good value, so a failed refresh does not empty a visible queue.
+        setRaw((prev) => ({ ...prev, ...values }));
+        setReadFail({ failed, error });
+      }
     } finally {
       if (read === latestRead.current) {
         setLoading(false);
@@ -270,6 +269,7 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
       : tab === "index";
 
   const hasVisibleContent = showMemories || showSkills || showAutoDocs || showIndex;
+  const readFailed = readFail.failed.length > 0;
 
   return (
     <div ref={rootRef} className="body" aria-labelledby={titleId}>
@@ -301,7 +301,9 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
       <div className="inbox-bar">
         <Tabs value={tab} onChange={setTab} options={tabOptions} label="Review Inbox filter tabs" />
         <span className="dimmed small" aria-live="polite">
-          {counts.total === 0
+          {readFailed && counts.total === 0
+            ? "Could not check"
+            : counts.total === 0
             ? "All clear"
             : `${num(counts.total)} pending ${counts.total === 1 ? "decision" : "decisions"}`}
         </span>
@@ -315,7 +317,26 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
         </div>
       ) : (
         <>
-          {tab === "all" && !hasVisibleContent && (
+          {readFailed && (
+            <div className="inbox-error card surface sq" role="alert">
+              <AlertTriangle size={18} strokeWidth={1.75} className="warn" aria-hidden="true" />
+              <div>
+                <strong>Some of the inbox could not be read</strong>
+                <p className="dimmed small">
+                  {readFail.failed.includes("review")
+                    ? "Pending memories and skill changes are unknown, so this list may be incomplete."
+                    : "This list may be incomplete."}{" "}
+                  {readFail.error}
+                </p>
+              </div>
+              <button type="button" className="btn" onClick={() => refreshAll(["status", "projects"])} disabled={refreshing}>
+                <RefreshCw size={14} strokeWidth={1.75} className={refreshing ? "spin" : undefined} aria-hidden="true" />
+                <span>{refreshing ? "Retrying…" : "Retry"}</span>
+              </button>
+            </div>
+          )}
+
+          {tab === "all" && !hasVisibleContent && !readFailed && (
             <div className="inbox-clear card surface sq lit" role="status">
               <CheckCircle2 size={20} strokeWidth={1.75} className="inbox-ok-ic" aria-hidden="true" />
               <div>

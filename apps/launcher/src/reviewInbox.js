@@ -25,6 +25,37 @@ export function resolveInboxTab(view) {
   return "all";
 }
 
+/** Engine reads behind the inbox, keyed by the field `buildReviewInbox` takes. */
+export const INBOX_READS = [
+  ["review", ["memory-review"]],
+  ["autoDocs", ["docs", "auto"]],
+  ["options", ["options"]],
+  ["corpora", ["corpora"]],
+  ["docs", ["docs", "list"]],
+  ["skillsList", ["skills", "list"]],
+];
+
+/**
+ * Run each read through `run(...args)` and tolerate failures one by one. `values` holds only the reads that
+ * answered, so a caller can merge it over its last good data; `failed` names the rest and `error` is the first
+ * failure's message (#569).
+ */
+export async function readInbox(run, reads = INBOX_READS) {
+  const settled = await Promise.allSettled(reads.map(([, args]) => Promise.resolve().then(() => run(...args))));
+  const values = {};
+  const failed = [];
+  let error = null;
+  settled.forEach((r, i) => {
+    const key = reads[i][0];
+    if (r.status === "fulfilled") values[key] = r.value;
+    else {
+      failed.push(key);
+      error ??= String(r.reason?.message ?? r.reason ?? "read failed");
+    }
+  });
+  return { values, failed, error };
+}
+
 /** Build the unified Review Inbox model from engine reads. */
 export function buildReviewInbox({
   review = null,
