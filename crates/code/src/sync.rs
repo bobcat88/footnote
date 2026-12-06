@@ -1566,14 +1566,20 @@ fn sync_locked(root: &Path, db: &Path, inline: bool) -> Result<Value> {
     let mut changed_list: Vec<&str> = changed;
     changed_list.sort_unstable();
     changed_list.dedup();
-    Ok(json!({
+    let mut out = json!({
         "root": root, "db": db, "sync": "incremental", "origin": old.origin,
         "changed": changed_list.len(),
         "changed_files": &changed_list[..changed_list.len().min(20)],
         "reparsed": reparsed,
         "files": counts.0, "symbols": counts.1, "references": counts.2,
         "total_ms": started.elapsed().as_millis(),
-    }))
+    });
+    if let Some(why) = parsed.truncated {
+        out["truncated"] = json!(format!(
+            "the parser stopped at its {why}: later files in path order have no documents"
+        ));
+    }
+    Ok(out)
 }
 
 /// Write new stamps into the graph in place, its content unchanged.
