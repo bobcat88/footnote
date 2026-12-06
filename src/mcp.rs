@@ -1546,7 +1546,7 @@ fn dispatch(
                         number("depth", 5, 2)?,
                         target.as_deref(),
                     )?;
-                    crate::find::add_block_memories(&mut map);
+                    crate::find::add_block_memories(&mut map, &root);
                     Ok(map)
                 }
                 // On-demand inputs and outputs map (files, config, env vars, tables, routes) (#16).
