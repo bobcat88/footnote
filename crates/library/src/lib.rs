@@ -3,7 +3,7 @@
 // Not all who wander the corpus are lost; the Library knows where they went.
 
 //! Footnote Library: document corpora. Extraction and folder indexing (ADR 0001); documentation crawling comes later.
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use footnote_core::{bounded_read, hash, is_link, is_link_meta, no_links};
 use footnote_search::store::{is_memory_db, text_chunks};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -301,10 +301,9 @@ pub fn index_with(
         },
         progress,
     )?;
-    let results = run_workers(&work_items)?;
-    let mut ready = Vec::with_capacity(work_items.len());
+    let mut applier = Applier::new(c, root_s, scan_start);
     let mut hashed = 0_u64;
-    for (idx, res) in results.into_iter().enumerate() {
+    let streamed = stream_workers(&work_items, &mut |idx, res| {
         // A file that cannot be read (over 16 MiB, locked, removed after the walk) fails alone; the rest still index.
         let item = match res {
             Ok(item) => item,
@@ -312,7 +311,7 @@ pub fn index_with(
                 problems
                     .failed
                     .push((work_items[idx].path.clone(), e.to_string()));
-                continue;
+                return Ok(());
             }
         };
         total_bytes += item.bytes_len;
@@ -322,16 +321,20 @@ pub fn index_with(
             bail!("index scan byte limit exceeded ({max_mib} MiB); raise it with --max-mib");
         }
         hashed += 1;
-        ready.push(item);
+        applier.push(item)
+    });
+    if let Err(e) = streamed {
+        // Keep what was already extracted. The final pass (deleted-file marking, run bump) is
+        // skipped: files the scan never reached must not be marked deleted.
+        let _ = applier.write_batch(None);
+        return Err(e);
     }
-
-    let outcome = Outcome {
+    applier.finish(Outcome {
         seen,
         unchanged,
         hashed,
         problems,
-    };
-    apply_updates(c, root_s, scan_start, ready, outcome)
+    })
 }
 
 fn validate_root(c: &Connection, root: &Path, allow: &[PathBuf]) -> Result<PathBuf> {
@@ -548,183 +551,324 @@ struct Collected {
     problems: Problems,
 }
 
-fn run_workers(work_items: &[WorkItem]) -> Result<Vec<Result<WorkResult>>> {
-    let mut results: Vec<Option<Result<WorkResult>>> =
-        (0..work_items.len()).map(|_| None).collect();
-    if work_items.len() <= 1 {
-        if let Some(item) = work_items.first() {
-            results[0] = Some(process_work_item(item));
-        }
-    } else {
-        let workers = std::thread::available_parallelism()
-            .map_or(4, |n| n.get())
-            .clamp(1, 8)
-            .min(work_items.len());
-        let next_idx = AtomicUsize::new(0);
-        let worker_batches: Vec<Vec<(usize, Result<WorkResult>)>> = std::thread::scope(|s| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    s.spawn(|| {
-                        let _warm_ocr = crate::extract::WarmOcrScope::enter();
-                        let mut local = Vec::new();
-                        loop {
-                            let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                            if i >= work_items.len() {
-                                break;
-                            }
-                            let res = process_work_item(&work_items[i]);
-                            local.push((i, res));
-                        }
-                        local
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join()
-                        .map_err(|_| anyhow::anyhow!("library worker thread panicked"))
-                })
-                .collect::<Result<Vec<_>>>()
-        })?;
-        for batch in worker_batches {
-            for (i, res) in batch {
-                results[i] = Some(res);
-            }
-        }
-    }
-    results
-        .into_iter()
-        .map(|result| result.context("a library work item was left unprocessed"))
-        .collect()
+/// Workers may run at most this many items per thread ahead of the next item to apply.
+const WINDOW_PER_WORKER: usize = 4;
+/// One transaction per this many files, or per this many bytes of extracted text.
+const BATCH_FILES: usize = 100;
+const BATCH_TEXT_BYTES: usize = 8 * 1024 * 1024;
+
+struct GateState {
+    applied: usize,
+    cancel: bool,
 }
 
-fn apply_updates(
-    c: &mut Connection,
-    root_s: String,
-    scan_start: i64,
-    ready: Vec<WorkResult>,
-    outcome: Outcome,
-) -> Result<Value> {
-    let Outcome {
-        seen,
-        mut unchanged,
-        hashed,
-        problems,
-    } = outcome;
-    let mut indexed = 0;
-    let mut failed = problems.failed.len();
-    let mut failures = Vec::new();
-    for (path, reason) in problems.failed.iter().take(20) {
-        failures.push(json!({"path": path, "status": "unreadable", "reason": reason}));
+struct Gate {
+    state: std::sync::Mutex<GateState>,
+    cv: std::sync::Condvar,
+}
+
+impl Gate {
+    fn lock(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
-    let skipped = problems.skipped.len();
-    for (path, reason) in problems
-        .skipped
-        .iter()
-        .take(20usize.saturating_sub(failures.len()))
-    {
-        failures
-            .push(json!({"path": path.to_string_lossy(), "status": "skipped", "reason": reason}));
+    fn cancel(&self) {
+        self.lock().cancel = true;
+        self.cv.notify_all();
     }
-    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    tx.execute_batch(STAT_TABLES)?;
-    let _run: i64 = tx.query_row(
-        "INSERT INTO index_runs(root,runs) VALUES(?1,1) ON CONFLICT(root) DO UPDATE SET runs=runs+1 RETURNING runs",
-        [&root_s],
-        |r| r.get(0),
-    )?;
-    {
-        let mut upsert_stat = tx.prepare_cached(
-            "INSERT INTO source_stats(source_id,size,mtime_ns,aux_ns,hashed_at_ns) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(source_id) DO UPDATE SET size=excluded.size,mtime_ns=excluded.mtime_ns,aux_ns=excluded.aux_ns,hashed_at_ns=excluded.hashed_at_ns",
-        )?;
-        let mut delete_stat = tx.prepare_cached("DELETE FROM source_stats WHERE source_id=?1")?;
-        let mut upsert_source = tx.prepare_cached(
-            "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES(?1,?2,?3,1,?4,?5) ON CONFLICT(path) DO UPDATE SET root=excluded.root,sha256=excluded.sha256,revision=sources.revision+1,status=excluded.status,extractor=excluded.extractor RETURNING id",
-        )?;
-        let mut delete_fts = tx.prepare_cached(DELETE_SOURCE_FTS)?;
-        let mut delete_chunks = tx.prepare_cached("DELETE FROM chunks WHERE source_id=?1")?;
-        let mut record_stat = |id: i64, st: Option<Stamp>| -> Result<()> {
-            if let Some(s) = st {
-                upsert_stat.execute(params![id, s.size, s.mtime_ns, s.aux_ns, scan_start])?;
-            } else {
-                // No usable stamp: forget the old one, so it can never vouch for this content.
-                delete_stat.execute([id])?;
+}
+
+/// Wakes the other workers if its thread unwinds, so none waits for an item that will never arrive.
+struct CancelOnPanic<'a>(&'a Gate);
+
+impl Drop for CancelOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.cancel();
+        }
+    }
+}
+
+/// Runs the work items on a worker pool and hands each result to `on_result` in index order.
+///
+/// Resident results are bounded: a worker waits until its item is within `WINDOW_PER_WORKER *
+/// workers` of the next one to apply, so the channel plus the reorder buffer never hold more than
+/// that many extractions, however many files changed. An error from `on_result` stops the pool.
+fn stream_workers(
+    work_items: &[WorkItem],
+    on_result: &mut dyn FnMut(usize, Result<WorkResult>) -> Result<()>,
+) -> Result<()> {
+    let len = work_items.len();
+    if len <= 1 {
+        if let Some(item) = work_items.first() {
+            on_result(0, process_work_item(item))?;
+        }
+        return Ok(());
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(1, 8)
+        .min(len);
+    let window = workers * WINDOW_PER_WORKER;
+    let next_idx = AtomicUsize::new(0);
+    let gate = Gate {
+        state: std::sync::Mutex::new(GateState {
+            applied: 0,
+            cancel: false,
+        }),
+        cv: std::sync::Condvar::new(),
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Result<WorkResult>)>(window);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let tx = tx.clone();
+                let (next_idx, gate) = (&next_idx, &gate);
+                s.spawn(move || {
+                    let _guard = CancelOnPanic(gate);
+                    let _warm_ocr = crate::extract::WarmOcrScope::enter();
+                    loop {
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if i >= len {
+                            break;
+                        }
+                        {
+                            let mut st = gate.lock();
+                            while !st.cancel && i >= st.applied + window {
+                                st = gate.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                            }
+                            if st.cancel {
+                                break;
+                            }
+                        }
+                        if tx.send((i, process_work_item(&work_items[i]))).is_err() {
+                            break;
+                        }
+                    }
+                })
+            })
+            .collect();
+        drop(tx);
+        let mut ready: std::collections::BTreeMap<usize, Result<WorkResult>> =
+            std::collections::BTreeMap::new();
+        let mut next = 0;
+        let outcome = (|| -> Result<()> {
+            while next < len {
+                let Ok((i, res)) = rx.recv() else {
+                    bail!("a library worker thread stopped before every item was processed");
+                };
+                ready.insert(i, res);
+                while let Some(res) = ready.remove(&next) {
+                    on_result(next, res)?;
+                    next += 1;
+                    gate.lock().applied = next;
+                    gate.cv.notify_all();
+                }
             }
             Ok(())
-        };
+        })();
+        if outcome.is_err() {
+            gate.cancel();
+        }
+        drop(rx);
+        let panicked = handles.into_iter().any(|h| h.join().is_err());
+        if panicked {
+            bail!("library worker thread panicked");
+        }
+        outcome
+    })
+}
 
-        for item in ready {
-            match item.kind {
-                WorkKind::HashMatched { source_id } => {
-                    record_stat(source_id, item.stamp)?;
-                    unchanged += 1;
+/// Writes results to the database in batches, one transaction each.
+struct Applier<'a> {
+    c: &'a mut Connection,
+    root_s: String,
+    scan_start: i64,
+    batch: Vec<WorkResult>,
+    batch_text: usize,
+    indexed: usize,
+    hash_matched: usize,
+    failed: usize,
+    failures: Vec<Value>,
+}
+
+impl<'a> Applier<'a> {
+    fn new(c: &'a mut Connection, root_s: String, scan_start: i64) -> Self {
+        Self {
+            c,
+            root_s,
+            scan_start,
+            batch: Vec::new(),
+            batch_text: 0,
+            indexed: 0,
+            hash_matched: 0,
+            failed: 0,
+            failures: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, item: WorkResult) -> Result<()> {
+        if let WorkKind::Extracted { extraction, .. } = &item.kind {
+            self.batch_text += extraction.pages.iter().map(|p| p.text.len()).sum::<usize>();
+        }
+        self.batch.push(item);
+        if self.batch.len() >= BATCH_FILES || self.batch_text >= BATCH_TEXT_BYTES {
+            self.write_batch(None)?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, outcome: Outcome) -> Result<Value> {
+        let Outcome {
+            seen,
+            unchanged,
+            hashed,
+            problems,
+        } = outcome;
+        let deleted = self.write_batch(Some((&seen, &problems)))?;
+        let mut failures = Vec::new();
+        for (path, reason) in problems.failed.iter().take(20) {
+            failures.push(json!({"path": path, "status": "unreadable", "reason": reason}));
+        }
+        let skipped = problems.skipped.len();
+        for (path, reason) in problems
+            .skipped
+            .iter()
+            .take(20usize.saturating_sub(failures.len()))
+        {
+            failures.push(
+                json!({"path": path.to_string_lossy(), "status": "skipped", "reason": reason}),
+            );
+        }
+        let room = 20usize.saturating_sub(failures.len());
+        failures.extend(self.failures.drain(..).take(room));
+        let failed = problems.failed.len() + self.failed;
+        let (indexed, unchanged) = (self.indexed, unchanged + self.hash_matched);
+        Ok(
+            json!({"indexed":indexed,"unchanged":unchanged,"deleted":deleted,"failed":failed,"failures":failures,"skipped":skipped,"hashed":hashed}),
+        )
+    }
+
+    /// Commits the pending batch. With `last`, the same transaction also bumps the run counter
+    /// and marks files that vanished from the root as deleted; call it once, after every file
+    /// was seen, so a partial scan never marks unseen files deleted. Returns the deleted count.
+    fn write_batch(
+        &mut self,
+        last: Option<(&std::collections::HashSet<String>, &Problems)>,
+    ) -> Result<usize> {
+        let batch = std::mem::take(&mut self.batch);
+        self.batch_text = 0;
+        if batch.is_empty() && last.is_none() {
+            return Ok(0);
+        }
+        let (root_s, scan_start) = (self.root_s.clone(), self.scan_start);
+        let tx = self
+            .c
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(STAT_TABLES)?;
+        if last.is_some() {
+            let _run: i64 = tx.query_row(
+                "INSERT INTO index_runs(root,runs) VALUES(?1,1) ON CONFLICT(root) DO UPDATE SET runs=runs+1 RETURNING runs",
+                [&root_s],
+                |r| r.get(0),
+            )?;
+        }
+        let (mut indexed, mut failed, mut hash_matched) = (0, 0, 0);
+        let mut failures = Vec::new();
+        {
+            let mut upsert_stat = tx.prepare_cached(
+                "INSERT INTO source_stats(source_id,size,mtime_ns,aux_ns,hashed_at_ns) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(source_id) DO UPDATE SET size=excluded.size,mtime_ns=excluded.mtime_ns,aux_ns=excluded.aux_ns,hashed_at_ns=excluded.hashed_at_ns",
+            )?;
+            let mut delete_stat =
+                tx.prepare_cached("DELETE FROM source_stats WHERE source_id=?1")?;
+            let mut upsert_source = tx.prepare_cached(
+                "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES(?1,?2,?3,1,?4,?5) ON CONFLICT(path) DO UPDATE SET root=excluded.root,sha256=excluded.sha256,revision=sources.revision+1,status=excluded.status,extractor=excluded.extractor RETURNING id",
+            )?;
+            let mut delete_fts = tx.prepare_cached(DELETE_SOURCE_FTS)?;
+            let mut delete_chunks = tx.prepare_cached("DELETE FROM chunks WHERE source_id=?1")?;
+            let mut record_stat = |id: i64, st: Option<Stamp>| -> Result<()> {
+                if let Some(s) = st {
+                    upsert_stat.execute(params![id, s.size, s.mtime_ns, s.aux_ns, scan_start])?;
+                } else {
+                    // No usable stamp: forget the old one, so it can never vouch for this content.
+                    delete_stat.execute([id])?;
                 }
-                WorkKind::Extracted { sha, extraction } => {
-                    if extraction.status != "indexed" {
-                        failed += 1;
-                        if failures.len() < 20 {
+                Ok(())
+            };
+
+            for item in batch {
+                match item.kind {
+                    WorkKind::HashMatched { source_id } => {
+                        record_stat(source_id, item.stamp)?;
+                        hash_matched += 1;
+                    }
+                    WorkKind::Extracted { sha, extraction } => {
+                        if extraction.status != "indexed" {
+                            failed += 1;
                             failures.push(json!({"path": item.path, "status": extraction.status}));
                         }
-                    }
-                    let id: i64 = upsert_source.query_row(
-                        params![
-                            root_s,
-                            item.path,
-                            sha,
-                            extraction.status,
-                            extraction.extractor
-                        ],
-                        |r| r.get(0),
-                    )?;
-                    record_stat(id, item.stamp)?;
-                    delete_fts.execute([id])?;
-                    delete_chunks.execute([id])?;
-                    if extraction.status == "indexed" {
-                        for p in extraction.pages {
-                            text_chunks(
-                                &tx,
-                                id,
-                                &p.text,
-                                if p.page == 0 { None } else { Some(p.page) },
-                            )?;
+                        let id: i64 = upsert_source.query_row(
+                            params![
+                                root_s,
+                                item.path,
+                                sha,
+                                extraction.status,
+                                extraction.extractor
+                            ],
+                            |r| r.get(0),
+                        )?;
+                        record_stat(id, item.stamp)?;
+                        delete_fts.execute([id])?;
+                        delete_chunks.execute([id])?;
+                        if extraction.status == "indexed" {
+                            for p in extraction.pages {
+                                text_chunks(
+                                    &tx,
+                                    id,
+                                    &p.text,
+                                    if p.page == 0 { None } else { Some(p.page) },
+                                )?;
+                            }
+                            indexed += 1;
                         }
-                        indexed += 1;
                     }
                 }
             }
         }
-    }
-    let paths: Vec<(i64, String)> = {
-        let mut s =
-            tx.prepare_cached("SELECT id,path FROM sources WHERE root=?1 AND status!='deleted'")?;
-        s.query_map([&root_s], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?
-    };
-    let mut deleted = 0;
-    {
-        let mut mark_deleted = tx.prepare_cached(
-            "UPDATE sources SET status='deleted',revision=revision+1 WHERE id=?1",
-        )?;
-        let mut drop_fts = tx.prepare_cached(DELETE_SOURCE_FTS)?;
-        for (id, p) in paths {
-            // A path under a skipped entry was not looked at, so it is not known to be gone.
-            if !seen.contains(&p)
-                && !problems
-                    .skipped
-                    .iter()
-                    .any(|(s, _)| Path::new(&p).starts_with(s))
-            {
-                mark_deleted.execute([id])?;
-                drop_fts.execute([id])?;
-                deleted += 1;
+        let mut deleted = 0;
+        if let Some((seen, problems)) = last {
+            let paths: Vec<(i64, String)> = {
+                let mut s = tx.prepare_cached(
+                    "SELECT id,path FROM sources WHERE root=?1 AND status!='deleted'",
+                )?;
+                s.query_map([&root_s], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?
+            };
+            let mut mark_deleted = tx.prepare_cached(
+                "UPDATE sources SET status='deleted',revision=revision+1 WHERE id=?1",
+            )?;
+            let mut drop_fts = tx.prepare_cached(DELETE_SOURCE_FTS)?;
+            for (id, p) in paths {
+                // A path under a skipped entry was not looked at, so it is not known to be gone.
+                if !seen.contains(&p)
+                    && !problems
+                        .skipped
+                        .iter()
+                        .any(|(s, _)| Path::new(&p).starts_with(s))
+                {
+                    mark_deleted.execute([id])?;
+                    drop_fts.execute([id])?;
+                    deleted += 1;
+                }
             }
         }
+        tx.commit()?;
+        self.indexed += indexed;
+        self.failed += failed;
+        self.hash_matched += hash_matched;
+        let room = 20usize.saturating_sub(self.failures.len());
+        self.failures.extend(failures.into_iter().take(room));
+        Ok(deleted)
     }
-    tx.commit()?;
-    Ok(
-        json!({"indexed":indexed,"unchanged":unchanged,"deleted":deleted,"failed":failed,"failures":failures,"skipped":skipped,"hashed":hashed}),
-    )
 }
 
 #[cfg(test)]
@@ -823,6 +967,47 @@ mod tests {
 
         #[cfg(windows)]
         let _ = fs::remove_dir(&link_dir);
+    }
+
+    #[test]
+    fn aborted_scan_keeps_committed_files_and_does_not_mark_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("corpus");
+        fs::create_dir_all(&root).unwrap();
+        let mut c = footnote_search::store::open(&dir.path().join("lib.db"), true).unwrap();
+        let run = |c: &mut Connection, mib| {
+            index_with(
+                c,
+                &root,
+                std::slice::from_ref(&root),
+                1_000,
+                mib,
+                Scan::Full,
+                &mut |_, _| {},
+            )
+        };
+        fs::write(root.join("old.txt"), "# Old\ntext\n").unwrap();
+        run(&mut c, 128).unwrap();
+        fs::remove_file(root.join("old.txt")).unwrap();
+
+        // The walk counts only unchanged files, so the worker pass trips the 1 MiB limit on the 6th of 8 x 200 kB files.
+        for i in 0..8 {
+            fs::write(root.join(format!("big_{i}.txt")), "word ".repeat(40_000)).unwrap();
+        }
+        let err = run(&mut c, 1).unwrap_err();
+        assert!(err.to_string().contains("byte limit"), "{err}");
+
+        let count = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(
+            count("SELECT count(*) FROM sources WHERE path LIKE '%big_%'"),
+            5,
+            "files applied before the failure stay committed"
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM sources WHERE path LIKE '%old.txt' AND status='indexed'"),
+            1,
+            "a partial scan must not mark unseen files deleted"
+        );
     }
 
     #[test]
