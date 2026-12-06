@@ -1939,8 +1939,17 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let held = thread::spawn(move || {
-            // Accept and never answer, so the client times out.
-            let conns: Vec<_> = listener.incoming().take(3).flatten().collect();
+            // Accept and never answer, so the client times out. Poll with a deadline: a blocking accept of exactly three
+            // connections hangs the test when the client opens fewer (#581).
+            listener.set_nonblocking(true).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let mut conns = Vec::new();
+            while conns.len() < 3 && std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((conn, _)) => conns.push(conn),
+                    Err(_) => thread::sleep(Duration::from_millis(10)),
+                }
+            }
             thread::sleep(Duration::from_millis(500));
             drop(conns);
         });
