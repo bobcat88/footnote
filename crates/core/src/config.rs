@@ -749,11 +749,23 @@ pub fn set_value(state: &Path, product: &str, name: &str, value: Value) -> Resul
     }
     let dest = settings_file(state, product);
     crate::no_links(&dest)?;
+    crate::state::ensure_private_dir(state)?;
+    // Hold an exclusive lock from the read to the rename, so two writers of different keys cannot lose each other's
+    // update. Readers never take it: they only see whole files because the write below renames over the old one.
+    let lock_path = state.join(format!(".{product}.json.lock"));
+    crate::no_links(&lock_path)?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("open lock {}", lock_path.display()))?;
+    lock.lock()
+        .with_context(|| format!("lock {}", lock_path.display()))?;
     let mut user = (*read_user_arc(state, product)
         .with_context(|| format!("read existing {product} settings"))?)
     .clone();
     user.insert(name.to_string(), value);
-    crate::state::ensure_private_dir(state)?;
     // Write beside, then rename over: a crash never leaves a half-written settings file for the hook to read.
     let payload = serde_json::to_string_pretty(&user)?;
     let tmp = crate::state::write_unique_temp(
@@ -768,6 +780,7 @@ pub fn set_value(state: &Path, product: &str, name: &str, value: Value) -> Resul
         return Err(e).with_context(|| format!("write {}", dest.display()));
     }
     invalidate_user_cache(&dest);
+    drop(lock);
     Ok(())
 }
 
@@ -949,7 +962,54 @@ mod tests {
             .filter_map(Result::ok)
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(entries, vec!["memory.json".to_string()]);
+        // Only the settings file and the lock file stay behind, no temp files.
+        let mut entries = entries;
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![".memory.json.lock".to_string(), "memory.json".to_string()]
+        );
+    }
+
+    #[test]
+    fn set_value_concurrent_writers_of_different_keys_keep_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().to_path_buf();
+
+        let workers: Vec<_> = [("resident", false), ("every_turns", true)]
+            .into_iter()
+            .map(|(name, as_number)| {
+                let state = state.clone();
+                std::thread::spawn(move || {
+                    for iter in 0..200u64 {
+                        let value = if as_number {
+                            serde_json::json!(iter + 1)
+                        } else {
+                            serde_json::json!(iter % 2 == 0)
+                        };
+                        super::set_value(&state, "memory", name, value)
+                            .unwrap_or_else(|e| panic!("{name} iteration {iter}: {e:#}"));
+                    }
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(state.join("memory.json")).unwrap()).unwrap();
+        assert_eq!(saved["every_turns"], 200, "{saved}");
+        assert_eq!(saved["resident"], false, "{saved}");
+        let mut entries: Vec<_> = std::fs::read_dir(&state)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![".memory.json.lock".to_string(), "memory.json".to_string()]
+        );
     }
 
     #[cfg(windows)]
@@ -1011,12 +1071,16 @@ mod tests {
             #[allow(clippy::permissions_set_readonly_false)]
             perms.set_readonly(false);
             let _ = std::fs::set_permissions(&dest, perms);
-            let leftovers: Vec<_> = std::fs::read_dir(&ro_state)
+            let mut leftovers: Vec<_> = std::fs::read_dir(&ro_state)
                 .unwrap()
                 .filter_map(Result::ok)
                 .map(|e| e.file_name().to_string_lossy().into_owned())
                 .collect();
-            assert_eq!(leftovers, vec!["ro.json".to_string()]);
+            leftovers.sort();
+            assert_eq!(
+                leftovers,
+                vec![".ro.json.lock".to_string(), "ro.json".to_string()]
+            );
         }
     }
 
