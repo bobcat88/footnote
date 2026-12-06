@@ -140,6 +140,10 @@ const SKIP: &[&str] = &[
 pub(crate) const MAX_FILE: u64 = 1 << 20;
 /// How many files the parser reads; the first ones in path order, past it a file never gets facts (#315).
 pub(crate) const MAX_FILES: usize = 20_000;
+/// The most source bytes one parser build holds: files are read in path order until the next would pass it, and the build
+/// reports the cut (`Parsed::truncated`). Every file stays resident until extraction ends, so without it `MAX_FILES` x
+/// `MAX_FILE` would allow 20 GB (#517).
+pub(crate) const MAX_TOTAL_BYTES: u64 = 512 << 20;
 
 /// One definition: its name, kind (`function` or `type`), the file, the name's range and the whole item's range.
 #[derive(Serialize, Deserialize)]
@@ -324,7 +328,8 @@ pub(crate) fn index_with(
     all: Vec<String>,
     cache: &mut dyn FactsCache,
 ) -> anyhow::Result<Parsed> {
-    let (docs, resolved, rules, seen) = parse(root, project, all, cache)?;
+    let (docs, resolved, rules, seen, truncated) =
+        parse(root, project, all, cache, MAX_FILES, MAX_TOTAL_BYTES)?;
     // Measurement hook: FOOTNOTE_CODE_RULES=<file> writes every link with its rule (file, line, name, target file, rule).
     if let Some(out) = std::env::var_os("FOOTNOTE_CODE_RULES") {
         let _ = std::fs::write(out, rules.join("\n"));
@@ -333,6 +338,7 @@ pub(crate) fn index_with(
         docs,
         resolved,
         seen,
+        truncated,
     })
 }
 
@@ -341,6 +347,9 @@ pub(crate) struct Parsed {
     pub docs: Vec<Document>,
     pub resolved: usize,
     pub seen: Vec<Seen>,
+    /// Why the build stopped reading source files before the end of the list, when it did: the files past the cut have no
+    /// documents and no facts.
+    pub truncated: Option<&'static str>,
 }
 
 /// A source file the parser read: size and modification time (taken before the read) and its content hash.
@@ -428,7 +437,15 @@ fn parse(
     project: &str,
     all: Vec<String>,
     cache: &mut dyn FactsCache,
-) -> anyhow::Result<(Vec<Document>, usize, Vec<String>, Vec<Seen>)> {
+    max_files: usize,
+    max_bytes: u64,
+) -> anyhow::Result<(
+    Vec<Document>,
+    usize,
+    Vec<String>,
+    Vec<Seen>,
+    Option<&'static str>,
+)> {
     let guesses = std::env::var_os("FOOTNOTE_CODE_GUESSES").is_some_and(|v| v == "1");
     let mut files: Vec<(String, Lang, Vec<u8>)> = Vec::new();
     let mut seen: Vec<Seen> = Vec::new();
@@ -459,10 +476,9 @@ fn parse(
         .collect();
     let mut js_stems: HashSet<String> = HashSet::new();
     let cpp_dirs = c::cpp_dirs(all.iter());
+    let mut truncated = None;
+    let mut held: u64 = 0;
     for rel in all {
-        if files.len() >= MAX_FILES {
-            break;
-        }
         let Some(l) = lang_of(&rel) else { continue };
         // A `.h` file beside C++ sources is C++, which has no grammar here: left out rather than read as C.
         if l == Lang::C
@@ -470,6 +486,10 @@ fn parse(
             && cpp_dirs.contains(rel.rsplit_once('/').map_or("", |d| d.0))
         {
             continue;
+        }
+        if files.len() >= max_files {
+            truncated = Some("file count cap");
+            break;
         }
         if let Some((b, meta)) = safe_read_repo_file(
             root,
@@ -479,6 +499,14 @@ fn parse(
             &mut clean_dirs,
             &mut bad_dirs,
         ) {
+            // Deterministic: the first file that would pass the budget ends the walk, so a later small file is not
+            // taken in its place and the same repository always yields the same set.
+            let len = b.len() as u64;
+            if held.saturating_add(len) > max_bytes {
+                truncated = Some("source byte budget");
+                break;
+            }
+            held += len;
             if matches!(l, Lang::Ts | Lang::Tsx | Lang::Js) {
                 js_stems.insert(strip_js_ext(&rel).to_string());
             }
@@ -1779,7 +1807,7 @@ fn parse(
             });
         }
     }
-    Ok((docs, resolved, rules, seen))
+    Ok((docs, resolved, rules, seen, truncated))
 }
 
 /// Compiled tree-sitter queries per language: tags, imports and (JavaScript and TypeScript) re-exports. A language whose
@@ -5304,9 +5332,58 @@ mod tests {
 
     /// A full parser build of `root` without the facts cache.
     fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Vec<String>)> {
-        let (docs, resolved, rules, _) =
-            super::parse(root, project, candidates(root), &mut NoCache)?;
+        let (docs, resolved, rules, ..) = super::parse(
+            root,
+            project,
+            candidates(root),
+            &mut NoCache,
+            MAX_FILES,
+            MAX_TOTAL_BYTES,
+        )?;
         Ok((docs, resolved, rules))
+    }
+
+    /// #517: the parser stops reading once the next file would pass the byte budget, in path order, and says so.
+    #[test]
+    fn the_byte_budget_cuts_the_files_read_in_path_order() {
+        let t = tempfile::tempdir().unwrap();
+        let (small, big) = (
+            "x = 1
+",
+            "def f():
+    pass
+",
+        );
+        // `c.py` would still fit after `a.py`, but it comes after the file that does not: it is not taken in its place.
+        for (name, src) in [("a.py", small), ("b.py", big), ("c.py", small)] {
+            std::fs::write(t.path().join(name), src).unwrap();
+        }
+        let run = |max_files: usize, max_bytes: usize| {
+            let (docs, _, _, seen, truncated) = super::parse(
+                t.path(),
+                "demo",
+                candidates(t.path()),
+                &mut NoCache,
+                max_files,
+                max_bytes as u64,
+            )
+            .unwrap();
+            let paths: Vec<String> = seen.into_iter().map(|s| s.path).collect();
+            (docs.len(), paths, truncated)
+        };
+        let total = small.len() * 2 + big.len();
+        assert_eq!(
+            run(10, total),
+            (3, ["a.py", "b.py", "c.py"].map(String::from).to_vec(), None)
+        );
+        let (docs, paths, truncated) = run(10, small.len() + big.len() - 1);
+        assert_eq!(paths, ["a.py"]);
+        assert_eq!(docs, 1);
+        assert_eq!(truncated, Some("source byte budget"));
+        // The file count cap reports through the same field.
+        let (_, paths, truncated) = run(2, total);
+        assert_eq!(paths, ["a.py", "b.py"]);
+        assert_eq!(truncated, Some("file count cap"));
     }
 
     /// What a file's facts hold that has an order of its own (the maps and sets inside compare as sorted lists).

@@ -824,6 +824,7 @@ pub(crate) fn build_locked(root: &Path, db: &Path, mode: Build) -> Result<Value>
     let flags: Vec<bool> = (0..docs.len())
         .map(|i| origin == "compiler" && i < split)
         .collect();
+    let truncated = parsed.as_ref().and_then(|p| p.truncated);
     let known: HashMap<String, String> = parsed
         .as_ref()
         .map(|p| {
@@ -903,6 +904,11 @@ pub(crate) fn build_locked(root: &Path, db: &Path, mode: Build) -> Result<Value>
     }
     if !report.is_empty() {
         out["roots"] = json!(report);
+    }
+    if let Some(why) = truncated {
+        out["truncated"] = json!(format!(
+            "the parser stopped at its {why}: later files in path order have no documents"
+        ));
     }
     Ok(out)
 }
