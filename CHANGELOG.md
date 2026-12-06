@@ -9,6 +9,7 @@ section is also its GitHub release notes.
 
 ### Fixed
 
+- Commit and push now: the unattended agent can no longer push to an arbitrary remote or write files from text inside the diff. Claude Code gets only exact local git commands (no `push`, `remote`, `--output=`), Codex runs without network, and Footnote pushes the current branch to its configured upstream itself after the commit (#548).
 - Stop a docs crawl when `robots.txt` cannot be read (429, 5xx, timeout) instead of crawling without its rules; a missing file (404) still allows the crawl (#491).
 - Ignore empty directory environment variables so Footnote falls back to the configured state and scratch locations (#411).
 - Move memories when a project name uses different casing or the records still use the legacy global scope (#432).
