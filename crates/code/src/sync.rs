@@ -181,6 +181,36 @@ fn folders<'a>(paths: impl Iterator<Item = &'a str>) -> Vec<String> {
     v
 }
 
+/// Subfolders of `dirs` that hold nothing yet, so no listed file reaches them: git does not list an empty folder, and the
+/// parent's time does not move when a file lands inside it. Dot and skipped folders stay out, as in every listing.
+fn empty_folders(root: &Path, dirs: &[String]) -> Vec<String> {
+    let known: HashSet<&str> = dirs.iter().map(String::as_str).collect();
+    let mut out = Vec::new();
+    for d in dirs {
+        let Ok(rd) = std::fs::read_dir(abs(root, d)) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let rel = if d.is_empty() {
+                name.clone()
+            } else {
+                format!("{d}/{name}")
+            };
+            if e.file_type().is_ok_and(|t| t.is_dir())
+                && !name.starts_with('.')
+                && !ts::is_skipped_dir(&name)
+                && !known.contains(rel.as_str())
+                && std::fs::read_dir(root.join(&rel)).is_ok_and(|mut r| r.next().is_none())
+            {
+                out.push(rel);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 fn abs(root: &Path, rel: &str) -> PathBuf {
     if rel.is_empty() {
         root.to_path_buf()
@@ -215,17 +245,18 @@ impl Snapshot {
     pub fn take(root: &Path) -> Snapshot {
         let at = now_ns();
         let all = ts::candidates(root);
-        let dirs = folders(
-            all.iter()
-                .map(String::as_str)
-                .filter(|p| is_tracked_name(p)),
-        )
-        .into_iter()
-        .filter_map(|d| {
-            let meta = std::fs::metadata(abs(root, &d)).ok()?;
-            Some((d, ts::mtime_ns(&meta)))
-        })
-        .collect();
+        // Every folder that holds a listed file, tracked or not: a folder of docs gets its first source file later, and only
+        // its own time moves then. Folders with nothing in them yet are stamped too (see `empty_folders`).
+        let mut names = folders(all.iter().map(String::as_str));
+        let empty = empty_folders(root, &names);
+        names.extend(empty);
+        let dirs = names
+            .into_iter()
+            .filter_map(|d| {
+                let meta = std::fs::metadata(abs(root, &d)).ok()?;
+                Some((d, ts::mtime_ns(&meta)))
+            })
+            .collect();
         let mut inputs: Vec<Seen> = all
             .iter()
             .filter(|p| is_input(p))
