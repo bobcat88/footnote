@@ -189,6 +189,9 @@ pub struct Audit {
     known_id: Option<(u64, u64)>,
     #[cfg(windows)]
     known_id: Option<(u32, u32, u32)>,
+    /// Test seam: the next append writes this many bytes, then fails.
+    #[cfg(test)]
+    fail_after: Option<usize>,
 }
 
 #[cfg(windows)]
@@ -238,6 +241,9 @@ impl Audit {
     /// chain refuses to serve: an unaccountable session must not start.
     pub fn open(path: &Path, key: Option<Vec<u8>>) -> Result<Self> {
         crate::no_links(path)?;
+        if path.exists() {
+            recover_torn_tail(path)?;
+        }
         let (head, verified_len) = if path.exists() {
             verify_with_len(path, key.as_deref()).with_context(|| {
                 format!(
@@ -259,8 +265,9 @@ impl Audit {
         }
         let file = OpenOptions::new()
             .read(true)
-            .append(true)
+            .write(true)
             .create(true)
+            .truncate(false)
             .open(path)
             .with_context(|| format!("open audit log {}", path.display()))?;
         let meta = file
@@ -280,6 +287,8 @@ impl Audit {
             known_len,
             #[cfg(any(unix, windows))]
             known_id,
+            #[cfg(test)]
+            fail_after: None,
         })
     }
 
@@ -323,8 +332,9 @@ impl Audit {
         if self.file.is_none() {
             let file = OpenOptions::new()
                 .read(true)
-                .append(true)
+                .write(true)
                 .create(true)
+                .truncate(false)
                 .open(&self.path)
                 .with_context(|| format!("append audit log {}", self.path.display()))?;
             #[cfg(unix)]
@@ -351,6 +361,10 @@ impl Audit {
         let cur_len = locked.0.seek(SeekFrom::End(0))?;
         if self.known_len != Some(cur_len) {
             self.known_len = None;
+            // Another session may have been killed mid-write since this log was opened.
+            if let Some(offset) = torn_tail_offset(locked.0)? {
+                drop_torn_tail(locked.0, offset, &self.path)?;
+            }
             self.head = last_entry(locked.0)?.unwrap_or_default();
         }
         if self.head.mac_version == MacVersion::FullEntry && self.key.is_none() {
@@ -388,8 +402,25 @@ impl Audit {
         let mut payload = serde_json::to_vec(&entry).context("serialize audit entry")?;
         payload.push(b'\n');
         self.known_len = None;
-        locked.0.write_all(&payload)?;
-        locked.0.flush()?;
+        // Not opened for append (Windows refuses `set_len` on such a handle), so land at the end explicitly.
+        let cur_len = locked.0.seek(SeekFrom::End(0))?;
+        #[cfg(test)]
+        let cut = self.fail_after.take();
+        let written = (|| {
+            #[cfg(test)]
+            if let Some(n) = cut {
+                locked.0.write_all(&payload[..n.min(payload.len())])?;
+                return Err(std::io::Error::other("injected write failure"));
+            }
+            locked.0.write_all(&payload)?;
+            locked.0.flush()
+        })();
+        if let Err(err) = written {
+            // A partial line would make the next append and every `open` fail. Cut it
+            // back while the lock is still held; best effort, the original error wins.
+            let _ = locked.0.set_len(cur_len);
+            return Err(err.into());
+        }
 
         self.head = AuditHead {
             seq,
@@ -407,6 +438,68 @@ impl Audit {
             mac,
         })
     }
+}
+
+/// Offset where an unterminated final line starts, if that line is not a complete JSON
+/// value: the leftover of a write that a crash or a full disk cut short. A final line
+/// that parses is kept, and a complete (newline-terminated) bad line is never reported
+/// here, so tampering still fails `verify`.
+fn torn_tail_offset(file: &mut File) -> Result<Option<u64>> {
+    let len = file.seek(SeekFrom::End(0))?;
+    if len == 0 {
+        return Ok(None);
+    }
+    let mut start = len;
+    let mut tail: Vec<u8> = Vec::new();
+    while start > 0 {
+        let step = start.min(65_536);
+        start -= step;
+        file.seek(SeekFrom::Start(start))?;
+        let mut chunk = vec![0_u8; usize::try_from(step).context("audit tail window")?];
+        file.read_exact(&mut chunk)?;
+        chunk.extend_from_slice(&tail);
+        tail = chunk;
+        if let Some(pos) = tail.iter().rposition(|&b| b == b'\n') {
+            let offset = start + pos as u64 + 1;
+            tail.drain(..=pos);
+            return Ok(unterminated_garbage(&tail).then_some(offset));
+        }
+    }
+    Ok(unterminated_garbage(&tail).then_some(0))
+}
+
+fn unterminated_garbage(tail: &[u8]) -> bool {
+    !tail.iter().all(u8::is_ascii_whitespace) && serde_json::from_slice::<Value>(tail).is_err()
+}
+
+/// Cut a torn final line off a file we hold the exclusive lock on, and say so.
+fn drop_torn_tail(file: &mut File, offset: u64, path: &Path) -> Result<()> {
+    let len = file.seek(SeekFrom::End(0))?;
+    file.set_len(offset)
+        .with_context(|| format!("truncate torn audit tail in {}", path.display()))?;
+    eprintln!(
+        "footnote: audit log {} ended in an unterminated line ({} bytes, from a write that was cut short); dropped it",
+        path.display(),
+        len - offset
+    );
+    Ok(())
+}
+
+/// At `open`: drop an unterminated final line left by a killed process, before verifying.
+fn recover_torn_tail(path: &Path) -> Result<()> {
+    crate::no_links(path)?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("open audit log {}", path.display()))?;
+    file.lock()
+        .with_context(|| format!("lock audit log {}", path.display()))?;
+    let locked = UnlockGuard(&mut file);
+    if let Some(offset) = torn_tail_offset(locked.0)? {
+        drop_torn_tail(locked.0, offset, path)?;
+    }
+    Ok(())
 }
 
 /// Head of the last line, or `None` for an empty log. Reads a 64 KiB byte window from the
@@ -1011,6 +1104,57 @@ mod tests {
         }
 
         remove_dir_link(&link_dir_path);
+    }
+
+    fn put(audit: &mut Audit) -> Result<Appended> {
+        audit.append("s", "t", &json!({}), true, &json!({}), 1)
+    }
+
+    #[test]
+    fn a_torn_append_is_truncated_and_the_next_one_succeeds() {
+        let (_t, root) = clean_tempdir();
+        let path = root.join("a.jsonl");
+        let mut audit = Audit::open(&path, Some(b"k".to_vec())).unwrap();
+        assert_eq!(put(&mut audit).unwrap().seq, 1);
+        let good = std::fs::read(&path).unwrap();
+        audit.fail_after = Some(40);
+        assert!(put(&mut audit).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), good, "partial line removed");
+        assert_eq!(put(&mut audit).unwrap().seq, 2);
+        assert_eq!(verify(&path, Some(b"k")).unwrap().0, 2);
+        // A fresh handle opens cleanly too.
+        let mut again = Audit::open(&path, Some(b"k".to_vec())).unwrap();
+        assert_eq!(put(&mut again).unwrap().seq, 3);
+    }
+
+    #[test]
+    fn an_unterminated_final_line_is_dropped_on_open_but_a_bad_line_still_fails() {
+        let (_t, root) = clean_tempdir();
+        let path = root.join("a.jsonl");
+        let mut audit = Audit::open(&path, None).unwrap();
+        put(&mut audit).unwrap();
+        let good = std::fs::read(&path).unwrap();
+        // Killed mid-write: a partial line, no newline.
+        let mut torn = good.clone();
+        torn.extend_from_slice(b"{\"seq\":2,\"ts_ms\":1");
+        std::fs::write(&path, &torn).unwrap();
+        // The running handle recovers on its next append (another file length).
+        assert_eq!(put(&mut audit).unwrap().seq, 2);
+        assert_eq!(verify(&path, None).unwrap().0, 2);
+        // A fresh open recovers it as well.
+        std::fs::write(&path, &torn).unwrap();
+        let mut fresh = Audit::open(&path, None).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), good);
+        assert_eq!(put(&mut fresh).unwrap().seq, 2);
+        // A complete line that is not JSON is tampering: never dropped.
+        let mut bad = good;
+        bad.extend_from_slice(
+            b"garbage
+",
+        );
+        std::fs::write(&path, &bad).unwrap();
+        assert!(Audit::open(&path, None).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bad);
     }
 
     #[test]
