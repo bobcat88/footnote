@@ -1823,4 +1823,176 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(sitemap_hits.load(Ordering::SeqCst), 0);
     }
+
+    /// Local site whose `/robots.txt` answers the raw `replies` in turn (the last one repeats); every other path is a
+    /// 200 page. Returns the port, the robots.txt hit count and the page hit count.
+    fn robots_site(
+        replies: Vec<String>,
+    ) -> (
+        u16,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::io::{Read, Write};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (robots_hits, page_hits) =
+            (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (rh, ph) = (Arc::clone(&robots_hits), Arc::clone(&page_hits));
+        thread::spawn(move || {
+            for mut c in listener.incoming().flatten() {
+                let mut buf = [0u8; 2048];
+                let n = c.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let reply = if path == "/robots.txt" {
+                    let i = rh.fetch_add(1, Ordering::SeqCst);
+                    replies[i.min(replies.len() - 1)].clone()
+                } else {
+                    ph.fetch_add(1, Ordering::SeqCst);
+                    let body = format!(
+                        "<html><body><main><h1>Page</h1><p>{}</p></main></body></html>",
+                        "Detailed documentation content that exceeds the fifty character minimum. "
+                            .repeat(3)
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = c.write_all(reply.as_bytes());
+            }
+        });
+        (port, robots_hits, page_hits)
+    }
+
+    fn raw(status: &str, extra: &str, ct: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\n{extra}Content-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn robots_for(replies: Vec<String>) -> (Result<Option<crate::robots::Robot>, String>, usize) {
+        let (port, hits, _) = robots_site(replies);
+        let site = Url::parse(&format!("http://127.0.0.1:{port}/docs/")).unwrap();
+        let agent = agent_for(true);
+        let got = discovery::robots_with_pause(&agent, &site, true, None, Duration::from_millis(5));
+        (got, hits.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    #[test]
+    fn robots_missing_means_allow_all() {
+        for status in ["404 Not Found", "410 Gone", "403 Forbidden"] {
+            let (got, hits) = robots_for(vec![raw(status, "", "text/plain", "")]);
+            assert!(matches!(got, Ok(None)), "{status}: {got:?}");
+            assert_eq!(hits, 1, "{status}: a missing robots.txt is not retried");
+        }
+        let html = raw("200 OK", "", "text/html", "<html>not found</html>");
+        assert!(matches!(robots_for(vec![html]).0, Ok(None)));
+    }
+
+    #[test]
+    fn robots_rules_are_parsed() {
+        let body = "User-agent: *\nDisallow: /private/\n";
+        let (got, _) = robots_for(vec![raw("200 OK", "", "text/plain", body)]);
+        let rules = got.unwrap().unwrap();
+        assert!(!rules.allowed("http://127.0.0.1/private/x"));
+        assert!(rules.allowed("http://127.0.0.1/docs/x"));
+    }
+
+    #[test]
+    fn robots_server_error_or_rate_limit_is_unreachable_after_retries() {
+        for status in [
+            "503 Service Unavailable",
+            "500 Internal Server Error",
+            "429 Too Many Requests",
+        ] {
+            let (got, hits) = robots_for(vec![raw(status, "Retry-After: 1\r\n", "text/plain", "")]);
+            assert!(got.is_err(), "{status}: {got:?}");
+            assert_eq!(hits, 3, "{status}: tried three times");
+        }
+    }
+
+    #[test]
+    fn robots_recovers_when_a_retry_succeeds() {
+        let ok = raw(
+            "200 OK",
+            "",
+            "text/plain",
+            "User-agent: *\nDisallow: /private/\n",
+        );
+        let (got, hits) = robots_for(vec![
+            raw("503 Service Unavailable", "", "text/plain", ""),
+            ok,
+        ]);
+        assert!(!got.unwrap().unwrap().allowed("http://127.0.0.1/private/x"));
+        assert_eq!(hits, 2);
+    }
+
+    #[test]
+    fn robots_timeout_is_unreachable() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let held = thread::spawn(move || {
+            // Accept and never answer, so the client times out.
+            let conns: Vec<_> = listener.incoming().take(3).flatten().collect();
+            thread::sleep(Duration::from_millis(500));
+            drop(conns);
+        });
+        let agent =
+            crate::http::pinned_agent_with_loopback(Duration::from_millis(150), AGENT, true);
+        let site = Url::parse(&format!("http://127.0.0.1:{port}/docs/")).unwrap();
+        let got = discovery::robots_with_pause(&agent, &site, true, None, Duration::from_millis(5));
+        assert!(got.is_err(), "{got:?}");
+        held.join().unwrap();
+    }
+
+    #[test]
+    fn crawl_refuses_to_start_when_robots_is_unreachable() {
+        let down = raw(
+            "503 Service Unavailable",
+            "Retry-After: 1\r\n",
+            "text/plain",
+            "",
+        );
+        let (port, _, pages) = robots_site(vec![down]);
+        let out = std::env::temp_dir().join(format!("footnote-robots-down-{port}"));
+        let start = format!("http://127.0.0.1:{port}/docs/");
+        let o = Options {
+            start: &start,
+            max_pages: 5,
+            exclude: None,
+            concurrency: 1,
+            pin_host: false,
+            allowed_hosts: None,
+        };
+        let before = pages.load(std::sync::atomic::Ordering::SeqCst);
+        let err = crawl(&out, &o, &mut |_, _| {}).unwrap_err().to_string();
+        assert!(err.contains("robots.txt") && err.contains("503"), "{err}");
+        // Only the start page probe may have been fetched; no crawl of further pages.
+        assert!(pages.load(std::sync::atomic::Ordering::SeqCst) - before <= 1);
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn fetch_new_fetches_nothing_when_robots_is_unreachable() {
+        let down = raw(
+            "503 Service Unavailable",
+            "Retry-After: 1\r\n",
+            "text/plain",
+            "",
+        );
+        let (port, _, pages) = robots_site(vec![down]);
+        let scope = Url::parse(&format!("http://127.0.0.1:{port}/docs/")).unwrap();
+        let seeds: VecDeque<Url> = [scope.join("a").unwrap()].into();
+        let (found, _) =
+            Client::default().fetch_new(&scope, &HashSet::new(), seeds, 3, false, true);
+        assert!(found.is_empty());
+        assert_eq!(pages.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
 }

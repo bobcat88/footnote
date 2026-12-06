@@ -9,6 +9,7 @@ section is also its GitHub release notes.
 
 ### Fixed
 
+- Stop a docs crawl when `robots.txt` cannot be read (429, 5xx, timeout) instead of crawling without its rules; a missing file (404) still allows the crawl (#491).
 - Ignore empty directory environment variables so Footnote falls back to the configured state and scratch locations (#411).
 - Move memories when a project name uses different casing or the records still use the legacy global scope (#432).
 - Preserve document tracking when its settings cannot be read, and remove incompatible embeddings before publishing an installed bundle (#447).

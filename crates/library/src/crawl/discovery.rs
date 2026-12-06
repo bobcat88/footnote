@@ -1,5 +1,7 @@
 use super::html::{quarantine_reason, sanitize_raw_markdown};
-use super::transport::{Fetch, MAX_BYTES, MAX_SUB_SITEMAPS, call_validated, fetch, get};
+use super::transport::{
+    Fetch, MAX_BYTES, MAX_SUB_SITEMAPS, call_validated, fetch, get, page, retry_after,
+};
 use super::urls::{links, normalize, scope_dir};
 use super::{
     Duration, HashMap, HashSet, OnceLock, Path, QuarantinedPage, Result, Url, Value, fs, json,
@@ -115,17 +117,59 @@ pub(super) fn inventory(
     crate::miss::parse(&bytes).map(|o| (o, base))
 }
 
+/// Longest pause between two robots.txt attempts, whatever `Retry-After` asks for.
+const ROBOTS_MAX_PAUSE: Duration = Duration::from_secs(5);
+/// robots.txt tries before the site counts as unreachable.
+const ROBOTS_ATTEMPTS: usize = 3;
+
+/// The site's robots.txt rules: `Ok(None)` when it has none (404 and other 4xx, or an HTML page), `Err(reason)` when it
+/// could not be read (429, 5xx, timeout, network error) after a few tries. RFC 9309 section 2.3.1.4 treats that as a
+/// complete disallow, so callers must not crawl on `Err`.
 pub(super) fn robots(
     agent: &ureq::Agent,
     site: &Url,
     allow_loopback: bool,
     allowed_hosts: Option<&[String]>,
-) -> Option<crate::robots::Robot> {
-    site.join("/robots.txt")
-        .ok()
-        .and_then(|u| get(agent, &u, allow_loopback, allowed_hosts))
-        .filter(|(_, _, kind)| !kind.contains("html")) // some sites answer a missing robots.txt with an HTML page
-        .map(|(txt, _, _)| crate::robots::Robot::parse("FootnoteDocs", &txt))
+) -> Result<Option<crate::robots::Robot>, String> {
+    robots_with_pause(agent, site, allow_loopback, allowed_hosts, ROBOTS_MAX_PAUSE)
+}
+
+pub(super) fn robots_with_pause(
+    agent: &ureq::Agent,
+    site: &Url,
+    allow_loopback: bool,
+    allowed_hosts: Option<&[String]>,
+    max_pause: Duration,
+) -> Result<Option<crate::robots::Robot>, String> {
+    let Ok(url) = site.join("/robots.txt") else {
+        return Ok(None);
+    };
+    let mut why = String::new();
+    for attempt in 0..ROBOTS_ATTEMPTS {
+        let mut pause = Duration::from_secs(1);
+        match call_validated(agent, &url, allow_loopback, allowed_hosts, None, None) {
+            Err(e) => why = format!("request failed: {e}"),
+            Ok((mut r, last)) => {
+                let status = r.status();
+                if status == 429 || status.is_server_error() {
+                    why = format!("HTTP {}", status.as_u16());
+                    pause = retry_after(&r);
+                } else if !status.is_success() {
+                    return Ok(None); // 404, 410, 403 and the like: the site has no robots.txt
+                } else if let Some(p) = page(&mut r, &last) {
+                    // some sites answer a missing robots.txt with an HTML page
+                    return Ok((!p.kind.contains("html"))
+                        .then(|| crate::robots::Robot::parse("FootnoteDocs", &p.body)));
+                } else {
+                    why = "the body could not be read".to_string();
+                }
+            }
+        }
+        if attempt + 1 < ROBOTS_ATTEMPTS {
+            thread::sleep(pause.min(max_pause));
+        }
+    }
+    Err(why)
 }
 
 pub(super) const URL_SEEN: u8 = 1 << 0;

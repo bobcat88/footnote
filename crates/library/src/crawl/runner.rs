@@ -155,7 +155,12 @@ pub fn crawl(out: &Path, o: &Options, progress: &mut dyn FnMut(u64, u64)) -> Res
         Err(_) => start,
     };
     let pinned_ref = pinned.as_deref();
-    let robots = robots(&agent, &start, allow_loopback, pinned_ref);
+    let robots = match robots(&agent, &start, allow_loopback, pinned_ref) {
+        Ok(rules) => rules,
+        Err(why) => bail!(
+            "robots.txt of {start} could not be read ({why}); refusing to crawl without it, try again later"
+        ),
+    };
     let allowed = |u: &Url| robots.as_ref().is_none_or(|r| r.allowed(u.as_str()));
     // robots.txt Crawl-delay means one request at a time with that pause between them.
     let delay = robots
