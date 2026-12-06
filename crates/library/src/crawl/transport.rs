@@ -85,19 +85,24 @@ pub(super) fn fetch(
     };
     let status = r.status().as_u16();
     if status == 429 || status == 503 {
-        let wait = r
-            .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(2)
-            .clamp(1, 60);
-        return Fetch::SlowDown(Duration::from_secs(wait));
+        return Fetch::SlowDown(retry_after(&r));
     }
     match page(&mut r, &last) {
         Some(p) => Fetch::Page(Box::new(p)),
         None => Fetch::Failed,
     }
+}
+
+/// The wait a response asks for with `Retry-After` (seconds), 2 s when absent, kept within 1 to 60 s.
+pub(super) fn retry_after(r: &ureq::http::Response<ureq::Body>) -> Duration {
+    let wait = r
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(2)
+        .clamp(1, 60);
+    Duration::from_secs(wait)
 }
 
 /// Body and final URL (after redirects) of a successful text response.

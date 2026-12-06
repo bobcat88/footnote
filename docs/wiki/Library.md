@@ -41,7 +41,8 @@ footnote docs add https://flask.palletsprojects.com/en/stable/ --site flask
 footnote docs list                     # cached sites: keyword-only, embedding n/m or ready
 ```
 
-A site is crawled once per machine and shared by every project. The crawl respects `robots.txt`. Use `--version` to
+A site is crawled once per machine and shared by every project. The crawl respects `robots.txt`: a missing file (404) allows the crawl, but if the server
+answers 429, 5xx or times out after three tries, the crawl stops with an error instead of running unrestricted. Use `--version` to
 keep several versions, `--max-pages` to change the 1,000-page cap and `--from <folder>` to index a folder of Markdown
 files instead of crawling.
 

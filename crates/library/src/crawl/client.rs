@@ -225,7 +225,10 @@ impl Client {
             return (Vec::new(), Vec::new());
         }
         let agent = self.agent(allow_loopback);
-        let robots = robots(agent, scope, allow_loopback, None);
+        // robots.txt unreadable (429, 5xx, timeout): RFC 9309 means disallow all, so fetch nothing.
+        let Ok(robots) = robots(agent, scope, allow_loopback, None) else {
+            return (Vec::new(), Vec::new());
+        };
         let delay = robots
             .as_ref()
             .and_then(|r| r.delay)
