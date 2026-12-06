@@ -288,14 +288,19 @@ pub(crate) fn write_tx<T>(c: &Connection, f: impl FnOnce(&Connection) -> Result<
 
 /// Lock wait for normal work on an open store.
 const BUSY: Duration = Duration::from_secs(5);
-/// Lock wait while `finish_open` sets up the store (#580). The first open of a store switches it to WAL in a
+/// Lock wait while `finish_open` sets up an unencrypted store (#580). The first open of a store switches it to WAL in a
 /// rollback-journal transaction, and the last close checkpoints it; both hold an exclusive file lock across fsyncs.
 /// Openers that lost the WAL race wait on that lock, and when the disk is busy the fsyncs outlast `BUSY`.
 const OPEN_BUSY: Duration = Duration::from_secs(30);
 
 fn finish_open(mut c: Connection, write: bool) -> Result<Connection> {
-    c.busy_timeout(OPEN_BUSY)?;
+    c.busy_timeout(BUSY)?;
     let encrypted = is_encrypted_conn(&c);
+    // Encrypted stores keep the rollback journal, so every open waits on any writer: a long wait there would stall hooks.
+    // Only an unencrypted store goes through the WAL switch that needs it.
+    if !encrypted {
+        c.busy_timeout(OPEN_BUSY)?;
+    }
     let writable = !c.is_readonly(rusqlite::MAIN_DB)?;
     if writable && !encrypted {
         let mode: String = c
