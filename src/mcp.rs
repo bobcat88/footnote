@@ -3268,7 +3268,7 @@ fn record_by_id(c: &Connection, id: i64) -> Result<Value> {
         }
         bail!("record not found: id={id}");
     }
-    crate::records::get(c, id, true)
+    crate::records::get(c, id, true, None)
 }
 
 fn stats_info(db: &Path) -> Result<Value> {
@@ -3418,7 +3418,7 @@ fn recent_records(c: &Connection, project: Option<&str>, limit: usize) -> Result
         }
     };
     ids.into_iter()
-        .map(|id| crate::records::get(c, id, false))
+        .map(|id| crate::records::get(c, id, false, None))
         .collect()
 }
 
