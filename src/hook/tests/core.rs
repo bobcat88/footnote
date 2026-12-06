@@ -1143,3 +1143,46 @@ fn quick_git_timeout_only_ever_rises() {
     assert_eq!(git_timeout_from(Some("fast"), 500), ms(500));
     assert_eq!(git_timeout_from(Some(""), 1500), ms(1500));
 }
+
+/// #530: trimming `activity.jsonl` raced with appenders. The trimmer read the old text, then rewrote the file, so a row
+/// appended in between was lost, and several processes crossing the cap together each halved the file.
+#[test]
+fn concurrent_activity_appends_survive_one_trim_at_the_cap() {
+    const FILLER: usize = 600;
+    const WRITERS: usize = 8;
+    const PER_WRITER: usize = 40;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("activity.jsonl");
+    // 600 KB of filler lines: over the 512 KB cap, and one trim leaves 300 of them, well under the cap.
+    let filler: String = (0..FILLER)
+        .map(|i| format!("{{\"filler\":{i},\"pad\":\"{}\"}}\n", "x".repeat(1000)))
+        .collect();
+    fs::write(&path, filler).unwrap();
+
+    let barrier = std::sync::Barrier::new(WRITERS);
+    std::thread::scope(|scope| {
+        for w in 0..WRITERS {
+            let (barrier, dir) = (&barrier, dir.path());
+            scope.spawn(move || {
+                barrier.wait();
+                for n in 0..PER_WRITER {
+                    append_activity(dir, &json!({"w": w, "n": n}));
+                }
+            });
+        }
+    });
+
+    let text = fs::read_to_string(&path).unwrap();
+    let rows: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let appended = rows.iter().filter(|r| r.get("w").is_some()).count();
+    let filler_left = rows.iter().filter(|r| r.get("filler").is_some()).count();
+    assert_eq!(appended, WRITERS * PER_WRITER, "an appended row was lost");
+    assert_eq!(
+        filler_left,
+        FILLER / 2,
+        "the file was trimmed more than once"
+    );
+}

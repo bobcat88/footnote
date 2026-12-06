@@ -648,15 +648,49 @@ fn write_activity_row(s: &Settings, dir: &Path, row: &Value) {
 
 /// Append one entry to `<dir>/activity.jsonl` (the hook's [`note`] and MCP recalls). Best effort, capped: past 512 KB the
 /// older half is dropped.
+///
+/// A trim reads the file and replaces it, so a row appended in between would be lost (#530). Appenders therefore hold a
+/// shared lock on a sidecar file for the one write, and a trim holds it exclusively, re-checking the size first so only
+/// one of several processes crossing the cap trims. Appends never wait on each other; the uncontended cost is one extra
+/// open and lock call.
 pub(crate) fn append_activity(dir: &Path, entry: &Value) {
+    const CAP: u64 = 512 * 1024;
     let path = dir.join("activity.jsonl");
-    if fs::metadata(&path).is_ok_and(|m| m.len() > 512 * 1024)
-        && let Ok(text) = fs::read_to_string(&path)
-    {
-        let lines: Vec<&str> = text.lines().collect();
-        let _ = fs::write(&path, lines[lines.len() / 2..].join("\n") + "\n");
+    // No lock file (unwritable folder): append anyway, as before; a lost race beats a lost row.
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(".activity.jsonl.lock"))
+        .ok();
+    let over_cap = || fs::metadata(&path).is_ok_and(|m| m.len() > CAP);
+    // A lock held until `lock` drops, after the append below.
+    if let Some(lock) = &lock {
+        if over_cap() && lock.lock().is_ok() {
+            if over_cap() {
+                trim_activity(&path);
+            }
+        } else {
+            let _ = lock.lock_shared();
+        }
     }
     let _ = crate::state::append_line(&path, &entry.to_string());
+}
+
+/// Drop the older half of the log, replacing the file whole. Caller holds the exclusive lock.
+fn trim_activity(path: &Path) {
+    if let Ok(text) = fs::read_to_string(path) {
+        let lines: Vec<&str> = text.lines().collect();
+        let _ = crate::atomic::write_bytes_atomic(
+            path,
+            (lines[lines.len() / 2..].join(
+                "
+",
+            ) + "
+")
+            .as_bytes(),
+        );
+    }
 }
 
 fn now_unix_ms() -> u64 {
