@@ -151,6 +151,16 @@ resolved paths land in either. On Windows, `.exe` binaries and `.cmd`/`.bat`
 shims are accepted. If neither agent is eligible, the commit request waits for
 the next agent turn.
 
+The unattended run reads a diff that may hold text an attacker wrote (a README, a
+vendored file, a saved web page), so it can only make local commits. Claude Code
+runs with the Bash tool only, in don't-ask mode, with no settings file read (the
+repository's and the user's hooks cannot approve commands), and may run only
+`git status`, `git diff`, `git log --oneline -15`, `git add -A`, `git add -- <paths>`
+and `git commit -m <text>`; `git push`, `git remote`, `git config`, `curl` and
+`--output=` forms are refused. Codex runs in its workspace sandbox with no
+network. Footnote itself then pushes the current branch to its configured
+upstream (or `origin` for a new branch), never a URL or a force push (#548).
+
 ## Windows launcher processes
 
 The launcher uses the Windows system directory API to locate Explorer, Command
