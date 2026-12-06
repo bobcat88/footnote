@@ -48,6 +48,7 @@ files instead of crawling.
 After you index a project's code (see [Footnote Code](Code.md)), Footnote can offer to fetch the documentation of the
 libraries the project uses. It asks once per project and fetches nothing until you agree
 (`footnote docs auto <project> --yes`, or `--no`). `footnote config set library.auto_docs false` turns the offer off.
+Each library's docs are stored under a name that includes its ecosystem (`docsrs-uuid` for the Rust crate, `uuid-npm` for the npm package), so a crate and a package with the same name keep separate docs. Docs that an earlier version stored under the bare name still count for a name that only one ecosystem uses.
 
 ## Keep it current
 
