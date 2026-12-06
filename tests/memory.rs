@@ -572,7 +572,7 @@ fn memories_anchored_to_code_are_found_by_symbol_or_file() {
     assert_eq!(by(&["src/usage.rs"]).len(), 1);
     assert_eq!(by(&["claude_line", "src/usage.rs"]).len(), 1); // one memory, listed once
     assert!(by(&["src/find.rs"]).is_empty());
-    let under = |f: &str| footnote_memory::anchored_under(&c, f, 5).unwrap().0;
+    let under = |f: &str| footnote_memory::anchored_under(&c, f, None, 5).unwrap().0;
     assert_eq!(
         (
             under("src"),

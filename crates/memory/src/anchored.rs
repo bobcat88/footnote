@@ -1,8 +1,8 @@
 //! Anchor lookups and error-signature matching against stored memories.
 
 use super::{
-    Connection, Context, HashMap, HashSet, Hydrated, MAX_ANCHORS, MEMORY_SCOPE, Result,
-    ScopeFilter, Value, anchors_for_ids, bail, extract_error_signatures,
+    AnchorKind, Connection, Context, HashMap, HashSet, Hydrated, MAX_ANCHORS, MEMORY_SCOPE, Result,
+    ScopeFilter, Value, anchors_for_ids, bail, classify_anchor, extract_error_signatures,
     fts_probe_tokens_for_tier1, has_anchors, has_table, json, live_where, normalize_scope, params,
     sig_specificity,
 };
@@ -540,62 +540,74 @@ fn fts_fallback(
 }
 
 /// Live memories anchored to a file under folder `under` (or to `under` itself): their count and the newest `limit`, for
-/// the architecture map's memory pills. `.` (the project root) matches every file anchor without a folder.
-pub fn anchored_under(c: &Connection, under: &str, limit: usize) -> Result<(i64, Vec<Value>)> {
+/// the architecture map's memory pills, scoped to `global` plus `project` (every scope when `None`) like the other
+/// anchored lookups (#473). `.` (the project root) matches file anchors without a folder, never `err:` signatures or
+/// dotted symbols.
+pub fn anchored_under(
+    c: &Connection,
+    under: &str,
+    project: Option<&str>,
+    limit: usize,
+) -> Result<(i64, Vec<Value>)> {
     if !has_anchors(c)? {
         return Ok((0, vec![]));
     }
-    let filter = if under == "." {
-        "a.anchor NOT LIKE '%/%' AND a.anchor LIKE '%.%'"
-    } else {
-        "(a.anchor = ?1 OR (a.anchor COLLATE NOCASE >= ?2 AND a.anchor COLLATE NOCASE < ?3))"
-    };
-    let base = format!(
-        "FROM memory_anchors a JOIN sources s ON s.id=a.source_id JOIN memories m ON m.source_id=s.id
-         JOIN chunks ch ON ch.source_id=s.id WHERE {} AND {filter}",
-        live_where(ScopeFilter::Any)
-    );
-    let (n, rows): (i64, Vec<Value>) = if under == "." {
-        let n: i64 = c
-            .prepare_cached(&format!("SELECT count(DISTINCT s.id) {base}"))?
-            .query_row([], |r| r.get(0))?;
-        if n == 0 {
-            return Ok((0, vec![]));
-        }
+    let project = project.map(normalize_scope);
+    let scope = live_where(ScopeFilter::GlobalOrOptional("?1"));
+    let from = "FROM memory_anchors a JOIN sources s ON s.id=a.source_id JOIN memories m ON m.source_id=s.id
+         JOIN chunks ch ON ch.source_id=s.id";
+    let (filter, mut args): (&str, Vec<rusqlite::types::Value>) = if under == "." {
+        // SQL cannot tell `Cargo.toml` from `Pool.new`; the sweep's classifier can, on the few distinct candidates.
         let mut q = c.prepare_cached(&format!(
-            "SELECT DISTINCT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text {base} ORDER BY m.observed_at DESC, ch.id DESC LIMIT ?1"
+            "SELECT DISTINCT a.anchor {from} WHERE {scope}
+               AND a.anchor NOT LIKE '%/%' AND a.anchor NOT LIKE 'err:%' AND a.anchor LIKE '%.%'"
         ))?;
-        let v = q
-            .query_map([limit as i64], row)?
-            .collect::<rusqlite::Result<_>>()?;
-        (n, v)
+        let files: Vec<String> = q
+            .query_map(params![project], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|a| classify_anchor(a) == AnchorKind::Path)
+            .collect();
+        (
+            "a.anchor IN (SELECT value FROM json_each(?2))",
+            vec![serde_json::to_string(&files)?.into()],
+        )
     } else {
         // [under/, under0) keeps LIKE's ASCII case folding for descendants and can seek the NOCASE index.
-        let lo = format!("{under}/");
-        let hi = format!("{under}0");
-        let n: i64 = c
-            .prepare_cached(&format!("SELECT count(DISTINCT s.id) {base}"))?
-            .query_row(params![under, &lo, &hi], |r| r.get(0))?;
-        if n == 0 {
-            return Ok((0, vec![]));
-        }
-        let mut q = c.prepare_cached(&format!(
-            "SELECT DISTINCT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text {base} ORDER BY m.observed_at DESC, ch.id DESC LIMIT ?4"
-        ))?;
-        let v = q
-            .query_map(params![under, &lo, &hi, limit as i64], row)?
-            .collect::<rusqlite::Result<_>>()?;
-        (n, v)
+        (
+            "(a.anchor = ?2 OR (a.anchor COLLATE NOCASE >= ?3 AND a.anchor COLLATE NOCASE < ?4))",
+            vec![
+                under.to_string().into(),
+                format!("{under}/").into(),
+                format!("{under}0").into(),
+            ],
+        )
     };
-    fn row(r: &rusqlite::Row) -> rusqlite::Result<Value> {
-        Ok(json!({
-            "id": r.get::<_, i64>(0)?,
-            "kind": r.get::<_, String>(1)?,
-            "scope": r.get::<_, String>(2)?,
-            "observed_at": r.get::<_, String>(3)?,
-            "text": r.get::<_, String>(4)?,
-        }))
+    let base = format!("{from} WHERE {scope} AND {filter}");
+    args.insert(0, project.into());
+    let n: i64 = c
+        .prepare_cached(&format!("SELECT count(DISTINCT s.id) {base}"))?
+        .query_row(rusqlite::params_from_iter(&args), |r| r.get(0))?;
+    if n == 0 {
+        return Ok((0, vec![]));
     }
+    args.push((limit as i64).into());
+    let mut q = c.prepare_cached(&format!(
+        "SELECT DISTINCT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text {base}
+         ORDER BY m.observed_at DESC, ch.id DESC LIMIT ?{}",
+        args.len()
+    ))?;
+    let rows = q
+        .query_map(rusqlite::params_from_iter(&args), |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "kind": r.get::<_, String>(1)?,
+                "scope": r.get::<_, String>(2)?,
+                "observed_at": r.get::<_, String>(3)?,
+                "text": r.get::<_, String>(4)?,
+            }))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
     Ok((n, rows))
 }
 
@@ -633,23 +645,23 @@ mod tests {
             [pct_chunk_id],
         )?;
 
-        let (n, rows) = anchored_under(&c, "a_b", 10)?;
+        let (n, rows) = anchored_under(&c, "a_b", None, 10)?;
         assert_eq!(n, 2);
         assert_eq!(rows.len(), 2);
 
-        let (n_upper, rows_upper) = anchored_under(&c, "A_B", 10)?;
+        let (n_upper, rows_upper) = anchored_under(&c, "A_B", None, 10)?;
         assert_eq!(n_upper, 1);
         assert_eq!(rows_upper[0]["text"], "nested `a_b/c.rs`");
 
-        let (n_pct, rows_pct) = anchored_under(&c, "100%", 10)?;
+        let (n_pct, rows_pct) = anchored_under(&c, "100%", None, 10)?;
         assert_eq!(n_pct, 1);
         assert_eq!(rows_pct.len(), 1);
 
-        let (n_root, rows_root) = anchored_under(&c, ".", 10)?;
+        let (n_root, rows_root) = anchored_under(&c, ".", None, 10)?;
         assert_eq!(n_root, 1);
         assert_eq!(rows_root[0]["text"], "root `Cargo.toml`");
 
-        let (n_empty, rows_empty) = anchored_under(&c, "missing", 10)?;
+        let (n_empty, rows_empty) = anchored_under(&c, "missing", None, 10)?;
         assert_eq!(n_empty, 0);
         assert!(rows_empty.is_empty());
         Ok(())

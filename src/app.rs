@@ -1619,7 +1619,7 @@ fn execute(cli: Cli) -> Result<Value> {
             }
             let mut map =
                 footnote_code::map(&code_db_fresh(root)?, (*depth).max(1), block.as_deref())?;
-            crate::find::add_block_memories(&mut map);
+            crate::find::add_block_memories(&mut map, &canonical(root)?);
             return Ok(map);
         }
         #[cfg(feature = "code")]

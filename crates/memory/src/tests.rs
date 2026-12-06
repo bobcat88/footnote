@@ -1949,7 +1949,7 @@ fn anchored_under_maps_all_columns_accurately_and_respects_visibility() {
         ]),
     );
 
-    let (count, rows) = super::anchored_under(&c, "src", 10).unwrap();
+    let (count, rows) = super::anchored_under(&c, "src", None, 10).unwrap();
     assert_eq!(count, 1);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["id"], ids[0]);
@@ -1958,7 +1958,7 @@ fn anchored_under_maps_all_columns_accurately_and_respects_visibility() {
     assert_eq!(rows[0]["observed_at"], "2026-11-25");
     assert_eq!(rows[0]["text"], "Pool size defaults to 64 in src/pool.rs.");
 
-    let (root_count, root_rows) = super::anchored_under(&c, ".", 10).unwrap();
+    let (root_count, root_rows) = super::anchored_under(&c, ".", None, 10).unwrap();
     assert_eq!(root_count, 1);
     assert_eq!(root_rows.len(), 1);
     assert_eq!(root_rows[0]["id"], ids[1]);
@@ -1966,6 +1966,35 @@ fn anchored_under_maps_all_columns_accurately_and_respects_visibility() {
     assert_eq!(root_rows[0]["scope"], "alpha");
     assert_eq!(root_rows[0]["observed_at"], "2026-11-26");
     assert_eq!(root_rows[0]["text"], "Root build script uses Cargo.toml.");
+}
+
+#[test]
+fn anchored_under_stays_in_the_project_and_the_root_keeps_only_files() {
+    let (_dir, mut c) = test_db();
+    save_test(
+        &mut c,
+        serde_json::json!([
+            {"text": "Alpha entry point.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-25", "code": ["src/main.rs"]},
+            {"text": "Beta entry point.", "kind": "fact", "scope": "beta", "observed_at": "2026-11-26", "code": ["src/main.rs"]},
+            {"text": "Shared entry point.", "kind": "fact", "scope": "global", "observed_at": "2026-11-24", "code": ["src/main.rs"]},
+            {"text": "Alpha manifest.", "kind": "fact", "scope": "alpha", "observed_at": "2026-11-25", "code": ["Cargo.toml"]},
+            {"text": "Beta readme.", "kind": "fact", "scope": "beta", "observed_at": "2026-11-26", "code": ["README.md"]},
+            {"text": "Beta import error.", "kind": "fix", "scope": "beta", "observed_at": "2026-11-26", "code": ["err:exc:module_not_found:requests.adapters"]},
+            {"text": "Beta symbol.", "kind": "fact", "scope": "beta", "observed_at": "2026-11-26", "code": ["Pool.new"]}
+        ]),
+    );
+
+    let (n, rows) = super::anchored_under(&c, "src", Some("beta"), 10).unwrap();
+    let texts: Vec<_> = rows.iter().map(|r| r["text"].as_str().unwrap()).collect();
+    assert_eq!(n, 2, "count and list share one filter: {texts:?}");
+    assert_eq!(texts, ["Beta entry point.", "Shared entry point."]);
+
+    let (n_all, _) = super::anchored_under(&c, "src", None, 10).unwrap();
+    assert_eq!(n_all, 3, "no project keeps every scope");
+
+    let (n_root, rows_root) = super::anchored_under(&c, ".", Some("beta"), 10).unwrap();
+    assert_eq!(n_root, 1);
+    assert_eq!(rows_root[0]["text"], "Beta readme.");
 }
 
 #[test]
