@@ -38,15 +38,26 @@ cargo_retry cargo clippy --locked --workspace --all-targets --no-default-feature
 cargo_retry cargo clippy --locked --workspace --all-targets --no-default-features --features memory -- -D warnings
 cargo_retry cargo clippy --locked --workspace --all-targets --no-default-features --features code -- -D warnings
 cargo_retry cargo clippy --locked --workspace --all-targets --features encryption -- -D warnings
+# A hung test must fail the gate, not stall it (#581); timeout stops the whole process tree.
+# --no-fail-fast reports every failing test binary, not only the first.
+FOOTNOTE_TEST_TIMEOUT=${FOOTNOTE_TEST_TIMEOUT:-40m}
+timed() {
+  local status=0
+  timeout --kill-after=30s "$FOOTNOTE_TEST_TIMEOUT" "$@" || status=$?
+  if [[ $status -eq 124 || $status -eq 137 ]]; then
+    printf 'check.sh: "%s" ran past FOOTNOTE_TEST_TIMEOUT=%s; a test hangs\n' "$*" "$FOOTNOTE_TEST_TIMEOUT" >&2
+  fi
+  return "$status"
+}
 if [[ -f artifacts/models/gte-small/manifest.json ]]; then
-  cargo_retry cargo test --locked --workspace --all-targets -- --include-ignored
+  cargo_retry timed cargo test --locked --workspace --all-targets --no-fail-fast -- --include-ignored
 else
   printf '%s\n' 'Optional artifacts/models/gte-small missing: skipping background_embeddings_and_opt_in_resident_recall' >&2
-  cargo_retry cargo test --locked --workspace --all-targets -- --include-ignored --skip background_embeddings_and_opt_in_resident_recall
+  cargo_retry timed cargo test --locked --workspace --all-targets --no-fail-fast -- --include-ignored --skip background_embeddings_and_opt_in_resident_recall
 fi
 # SQLCipher build (docs/adr/0003-encryption-backend.md): search crate plus the root encryption tests.
-cargo_retry cargo test --locked -p footnote-search --features encryption
-cargo_retry cargo test --locked -p footnote --features encryption --test sqlcipher_rust --test personal_cli
+cargo_retry timed cargo test --locked --no-fail-fast -p footnote-search --features encryption
+cargo_retry timed cargo test --locked --no-fail-fast -p footnote --features encryption --test sqlcipher_rust --test personal_cli
 
 if command -v node >/dev/null 2>&1; then
   node scripts/lint_launcher.mjs
@@ -63,11 +74,11 @@ fi
 
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*)
-    cargo_retry cargo test --locked --manifest-path apps/launcher/src-tauri/Cargo.toml
+    cargo_retry timed cargo test --locked --no-fail-fast --manifest-path apps/launcher/src-tauri/Cargo.toml
     ;;
   Linux*)
     if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists webkit2gtk-4.1; then
-      cargo_retry cargo test --locked --manifest-path apps/launcher/src-tauri/Cargo.toml
+      cargo_retry timed cargo test --locked --no-fail-fast --manifest-path apps/launcher/src-tauri/Cargo.toml
     fi
     ;;
 esac
@@ -101,3 +112,9 @@ if git rev-parse --verify --quiet origin/main >/dev/null && [[ -n ${PY:-$PY_SYS}
 fi
 
 git diff --check
+
+# Record the tree that passed so the pre-push hook does not rerun the gate for it (scripts/pre_push.py).
+# Only a clean worktree counts: otherwise the files tested are not the commit pushed.
+if [[ -z $(git status --porcelain) ]]; then
+  git rev-parse 'HEAD^{tree}' >>"$(git rev-parse --git-common-dir)/footnote-gate-passed"
+fi

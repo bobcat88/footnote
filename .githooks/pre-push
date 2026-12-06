@@ -1,10 +1,18 @@
 #!/usr/bin/env bash
 # ADR 0002: the checks run here before anything leaves the machine.
-# Enable once per clone: git config core.hooksPath .githooks. Skip for a docs-only push with FOOTNOTE_SKIP_CHECK=1.
-[[ -n ${FOOTNOTE_SKIP_CHECK:-} ]] && exit 0
+# Enable once per clone: git config core.hooksPath .githooks.
+# scripts/pre_push.py decides per pushed ref: docs-only pushes and trees that already passed the gate go through,
+# a branch that does not contain origin/main is refused, and anything else runs the gate on this checkout.
+# FOOTNOTE_SKIP_CHECK=1 only works for docs-only pushes; git push --no-verify is the explicit bypass.
 # Check the checkout being pushed, not the one that holds this hook: linked worktrees inherit an absolute core.hooksPath
 # that points at the main clone (#307). git runs pre-push from the root of the pushing worktree.
 root="$(git rev-parse --show-toplevel)" || exit 1
+py=python3
+command -v python3 >/dev/null 2>&1 && python3 -c 'import sys' >/dev/null 2>&1 || py=python
+status=0
+"$py" "$root/scripts/pre_push.py" || status=$?
+[[ $status -eq 0 ]] && exit 0
+[[ $status -ne 10 ]] && exit "$status"
 # git exports GIT_DIR and friends to hooks; they make the rust-analyzer test inside check.sh fail, so run it with a clean git environment.
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
 exec bash "$root/scripts/check.sh"

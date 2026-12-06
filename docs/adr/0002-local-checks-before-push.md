@@ -8,7 +8,7 @@ Running CI locally before pushing catches formatting, multi-feature clippy warni
 
 ## Decision
 
-`scripts/check.sh` (fmt, clippy across feature sets, workspace tests, Launcher JS checks, and site build) is the canonical check gate. `.githooks/pre-push` runs it before every push, in the checkout being pushed (a linked worktree checks itself, not the main clone; #307); enable it once per clone with `git config core.hooksPath .githooks`. `FOOTNOTE_SKIP_CHECK=1` skips it for a docs-only push.
+`scripts/check.sh` (fmt, clippy across feature sets, workspace tests, Launcher JS checks, and site build) is the canonical check gate. `.githooks/pre-push` runs it before every push, in the checkout being pushed (a linked worktree checks itself, not the main clone; #307); enable it once per clone with `git config core.hooksPath .githooks`. `scripts/pre_push.py` decides per pushed ref: a docs-only push (top-level Markdown and `docs/`) and a tree that already passed `check.sh` in a clean worktree go through without a run, a branch that does not contain `origin/main` is refused, and `FOOTNOTE_SKIP_CHECK=1` only works for docs-only pushes. `git push --no-verify` is the explicit bypass.
 
 ## Consequences
 

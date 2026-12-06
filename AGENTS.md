@@ -33,7 +33,8 @@ Add the project's own rules, gates and decisions here. They win over the block a
 
 ## Gates
 - Full gate: `bash scripts/check.sh`, run from the worktree being merged (fmt, clippy on every feature set, workspace tests, launcher JS checks, site build, repo hygiene, commit messages). The pre-push hook runs it in the checkout being pushed, including a linked worktree.
-- Docs-only push: `FOOTNOTE_SKIP_CHECK=1 git push`.
+- Docs-only push (top-level `*.md` and `docs/` only): the pre-push hook lets it through without a run. `FOOTNOTE_SKIP_CHECK=1` is refused for anything else; `git push --no-verify` is the explicit bypass.
+- The pre-push hook (`scripts/pre_push.py`) refuses a branch that does not contain `origin/main`, and skips the run for a tree that already passed `check.sh` in a clean worktree. Each test step stops after `FOOTNOTE_TEST_TIMEOUT` (default 40m) and reports every failing test binary.
 - CI: `.gitlab-ci.yml` (merge request checks; release pipeline on protected `v*` tags).
 - Definition of done: `docs/DEFINITION-OF-DONE.md`. Issue format and labels: `docs/ISSUE-RULES.md`.
 
@@ -42,4 +43,4 @@ Add the project's own rules, gates and decisions here. They win over the block a
 - Issues migrated from GitHub keep their GitHub number in the "Migrated from GitHub" line. Every other `#N` is a GitLab number.
 
 ## Workflow overrides
-- Docs-only pushes skip the local gate (`FOOTNOTE_SKIP_CHECK=1 git push`): docs edits do not change compiled code, and CI still checks commits and links.
+- Docs-only pushes skip the local gate: docs edits do not change compiled code, and CI still checks commits and links. Markdown under `rules/` and `skills/` is compiled in, so it is code.
