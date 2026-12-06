@@ -3055,3 +3055,45 @@ fn remember_overwriting_same_active_path_never_self_supersedes() {
         "unexpected error: {err:#}"
     );
 }
+
+#[test]
+fn agent_forget_and_get_stay_in_the_session_project() {
+    let (_dir, mut c) = test_db();
+    let ids = save_test(
+        &mut c,
+        serde_json::json!([
+            {"text": "Alpha deploys run from the release branch.", "kind": "fact", "scope": "alpha", "observed_at": "2026-12-05"},
+            {"text": "Beta deploys run from the main branch.", "kind": "fact", "scope": "beta", "observed_at": "2026-12-05"},
+            {"text": "Tabs beat spaces in every Makefile.", "kind": "fact", "scope": "global", "observed_at": "2026-12-05"},
+            {"text": "Alpha cache lives under target.", "kind": "fact", "scope": "alpha", "observed_at": "2026-12-05"},
+        ]),
+    );
+    let [alpha, beta, global, gone] = [ids[0], ids[1], ids[2], ids[3]];
+    super::forget(&mut c, gone).unwrap();
+
+    // Another project's memory, a retired one and an unknown id all read as unknown.
+    for id in [beta, gone, 9999] {
+        let err = super::forget_for_agent(&mut c, id, Some("alpha")).unwrap_err();
+        assert!(
+            format!("{err:#}").contains(&format!("no agent memory with id {id}")),
+            "{err:#}"
+        );
+        assert!(id == 9999 || !super::agent_can_read(&c, id, Some("alpha")).unwrap());
+    }
+    // Without a session project an agent reaches global memories only.
+    assert!(super::forget_for_agent(&mut c, alpha, None).is_err());
+    assert!(super::agent_can_read(&c, global, None).unwrap());
+    assert!(!super::agent_can_read(&c, alpha, None).unwrap());
+    // Same-project and global memories behave as before, and the project name is matched case-insensitively.
+    assert!(super::agent_can_read(&c, alpha, Some("Alpha")).unwrap());
+    assert_eq!(
+        super::forget_for_agent(&mut c, alpha, Some("Alpha")).unwrap()["forgotten"],
+        alpha
+    );
+    assert_eq!(
+        super::forget_for_agent(&mut c, global, Some("alpha")).unwrap()["forgotten"],
+        global
+    );
+    // The other project's memory is still live: the refused calls changed nothing.
+    assert!(super::agent_can_read(&c, beta, Some("beta")).unwrap());
+}

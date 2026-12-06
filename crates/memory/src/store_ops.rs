@@ -5,7 +5,7 @@
 
 use super::{
     ANCHORS, Connection, Context, ORIGINS, OptionalExtension, PREFIX, PUBLIC_MEMORY, Result,
-    SAVED_AT, TAGS, has_table, hash, params,
+    SAVED_AT, ScopeFilter, TAGS, has_table, hash, live_where, params,
 };
 
 /// The `sources.path` of a memory: its scope, kind and text hashed, so the same memory twice is one row.
@@ -155,6 +155,42 @@ pub(crate) fn memory_source(c: &Connection, chunk: i64, agent: bool) -> Result<(
     )
     .optional()?
     .with_context(|| format!("no agent memory with id {chunk}"))
+}
+
+/// SQL scope parameter for an agent session's project: global memories plus that project's, or global alone without one.
+fn session_scope(project: Option<&str>) -> String {
+    project.map_or_else(String::new, crate::project_scope)
+}
+
+/// Source id of a memory an agent session may change: live (`indexed`), public, and global or in the session's project
+/// (#534). Anything else, another project's memory, a pending proposal or a retired one, reads as an unknown id.
+pub(crate) fn agent_memory_source(
+    c: &Connection,
+    chunk: i64,
+    project: Option<&str>,
+) -> Result<i64> {
+    let live = live_where(ScopeFilter::GlobalOrNonEmpty("?2"));
+    c.query_row(
+        &format!("SELECT m.source_id FROM chunks c JOIN memories m ON m.source_id=c.source_id JOIN sources s ON s.id=m.source_id
+                  WHERE c.id=?1 AND {live}"),
+        params![chunk, session_scope(project)],
+        |r| r.get(0),
+    )
+    .optional()?
+    .with_context(|| format!("no agent memory with id {chunk}"))
+}
+
+/// Whether an agent session may read chunk `chunk`: a chunk with no memory row (corpus text) always, a memory only when
+/// [`agent_memory_source`] would accept it (#534).
+pub fn agent_can_read(c: &Connection, chunk: i64, project: Option<&str>) -> Result<bool> {
+    let live = live_where(ScopeFilter::GlobalOrNonEmpty("?2"));
+    Ok(c.query_row(
+        &format!("SELECT NOT EXISTS (SELECT 1 FROM chunks c JOIN memories m ON m.source_id=c.source_id WHERE c.id=?1)
+                  OR EXISTS (SELECT 1 FROM chunks c JOIN memories m ON m.source_id=c.source_id JOIN sources s ON s.id=m.source_id
+                             WHERE c.id=?1 AND {live})"),
+        params![chunk, session_scope(project)],
+        |r| r.get(0),
+    )?)
 }
 
 pub(crate) fn retire(c: &Connection, source: i64, status: &str) -> Result<()> {

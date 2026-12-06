@@ -1099,6 +1099,12 @@ fn memory_db_cold_start_read_tools_return_empty_without_creating_db() {
 /// One `serve --mcp` session on `<state>/memory.db`, the configured memory database: the result of each tool call.
 #[cfg(feature = "memory")]
 fn memory_session(state: &Path, calls: &[(&str, Value)]) -> Vec<Value> {
+    memory_session_in(state, None, calls)
+}
+
+/// `memory_session` with the MCP server started in `cwd`, which sets the session's project.
+#[cfg(feature = "memory")]
+fn memory_session_in(state: &Path, cwd: Option<&Path>, calls: &[(&str, Value)]) -> Vec<Value> {
     let input: String = calls
         .iter()
         .enumerate()
@@ -1109,7 +1115,11 @@ fn memory_session(state: &Path, calls: &[(&str, Value)]) -> Vec<Value> {
             )
         })
         .collect();
-    let out = cmd(&state.join("memory.db"))
+    let mut serve = cmd(&state.join("memory.db"));
+    if let Some(cwd) = cwd {
+        serve.current_dir(cwd);
+    }
+    let out = serve
         .env("FOOTNOTE_STATE_DIR", state)
         .args(["serve", "--mcp"])
         .write_stdin(input)
@@ -1270,7 +1280,11 @@ fn personal_memory_cannot_be_read_by_mcp_or_aggregation() {
         ("footnote_tag", json!({"id": public_id, "add": ["binding"]})),
         ("footnote_forget", json!({"id": id})),
     ];
-    let results = memory_session(state, &calls);
+    // Run in the public memory's project: `footnote_get` reads only the session project's memories (#534).
+    let project = state.join("alpha-app");
+    fs::create_dir_all(&project).unwrap();
+    common::init_git_repo(&project);
+    let results = memory_session_in(state, Some(&project), &calls);
     for response in &results {
         assert!(!text(response).contains(secret), "{response}");
     }
@@ -1278,7 +1292,18 @@ fn personal_memory_cannot_be_read_by_mcp_or_aggregation() {
     assert!(text(&results[6]).contains("Public xenolith"));
     assert_eq!(results[7]["isError"], true);
     assert!(text(&results[8]).contains("chunk not found"));
-    assert!(text(&results[8]).contains("Public xenolith"));
+    // The public memory is readable; the recall above already showed it in this project session, so it may come back
+    // as `already_shown` instead of its text.
+    let batch: Value = serde_json::from_str(&text(&results[8])).unwrap();
+    let public = &batch[1];
+    assert!(
+        public["error"].is_null()
+            && (public["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("Public xenolith"))
+                || public["already_shown"] == true),
+        "{batch}"
+    );
     for response in &results[9..] {
         assert_eq!(response["isError"], true, "{response}");
     }
@@ -1697,9 +1722,11 @@ fn memory_recall_loads_only_configured_models() {
 fn mcp_recall_and_get_log_session_joined_activity_without_personal_ids() {
     let t = tmp();
     let state = t.path().join("state");
-    let cwd = t.path().join("repo");
+    let cwd = t.path().join("alpha");
     fs::create_dir_all(&state).unwrap();
     fs::create_dir_all(&cwd).unwrap();
+    // The MCP server runs in the memory's project: `footnote_get` reads only that project (#534).
+    common::init_git_repo(&cwd);
     let db = state.join("memory.db");
     let session_id = "019a9d4e-918b-7000-a027-38fe53eec009";
     let binding = t.path().join("binding.json");
@@ -1768,6 +1795,7 @@ fn mcp_recall_and_get_log_session_joined_activity_without_personal_ids() {
     cmd(&db)
         .env("FOOTNOTE_STATE_DIR", &state)
         .env("FOOTNOTE_CONTEXT_SESSION_FILE", &binding)
+        .current_dir(&cwd)
         .args(["serve", "--mcp"])
         .write_stdin(input)
         .assert()
@@ -1822,6 +1850,7 @@ fn mcp_recall_and_get_log_session_joined_activity_without_personal_ids() {
     cmd(&db)
         .env("FOOTNOTE_STATE_DIR", &state)
         .env("FOOTNOTE_CONTEXT_SESSION_FILE", &binding)
+        .current_dir(&cwd)
         .args(["serve", "--mcp"])
         .write_stdin(input2)
         .assert()
@@ -2279,6 +2308,8 @@ fn joined_recall_shares_shown_log_across_corpus_db_and_filters_tags() {
         .arg(&cwd)
         .assert()
         .success();
+    // The MCP server runs in `alpha`, the memories' project: `footnote_get` reads only that project (#534).
+    common::init_git_repo(&cwd);
 
     let corpus_db = root.join("docs.db");
     cmd(&corpus_db)
@@ -2367,6 +2398,7 @@ fn joined_recall_shares_shown_log_across_corpus_db_and_filters_tags() {
             .env("FOOTNOTE_STATE_DIR", &state)
             .env("FOOTNOTE_NO_LIVE_FETCH", "1")
             .env("FOOTNOTE_CONTEXT_SESSION_FILE", &binding)
+            .current_dir(&cwd)
             .args(["serve", "--mcp"])
             .write_stdin(format!("{req}\n"))
             .assert()
@@ -2401,6 +2433,7 @@ fn joined_recall_shares_shown_log_across_corpus_db_and_filters_tags() {
     let get_out = cmd(&mem_db)
         .env("FOOTNOTE_STATE_DIR", &state)
         .env("FOOTNOTE_CONTEXT_SESSION_FILE", &binding)
+        .current_dir(&cwd)
         .args(["serve", "--mcp"])
         .write_stdin(format!(
             "{}\n",
@@ -2490,6 +2523,8 @@ fn concurrent_mcp_writers_preserve_both_deliveries_with_session_file() {
     let cwd = root.join("conc-mcp");
     fs::create_dir_all(&state).unwrap();
     fs::create_dir_all(&cwd).unwrap();
+    // The MCP server runs in the memories' project: `footnote_get` reads only that project (#534).
+    common::init_git_repo(&cwd);
     let db = state.join("memory.db");
 
     let saved = cmd(&db)
@@ -2540,6 +2575,7 @@ fn concurrent_mcp_writers_preserve_both_deliveries_with_session_file() {
         let out = cmd(&db)
             .env("FOOTNOTE_STATE_DIR", &state)
             .env("FOOTNOTE_CONTEXT_SESSION_FILE", &binding)
+            .current_dir(&cwd)
             .args(["serve", "--mcp"])
             .write_stdin(format!(
                 "{}\n",
@@ -2582,6 +2618,7 @@ fn concurrent_mcp_writers_preserve_both_deliveries_with_session_file() {
     let check_out = cmd(&db)
         .env("FOOTNOTE_STATE_DIR", &state)
         .env("FOOTNOTE_CONTEXT_SESSION_FILE", &binding)
+        .current_dir(&cwd)
         .args(["serve", "--mcp"])
         .write_stdin(format!(
             "{}\n",

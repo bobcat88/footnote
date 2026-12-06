@@ -9,7 +9,9 @@ use super::{
     project_scope, reindex, retire, retire_status, semantic, sensitive_content_reason,
     source_status, tag_list, undo_merges,
 };
-use crate::store_ops::{MemoryRecord, RecurrenceState, ensure_write_tables, write_memory_tx};
+use crate::store_ops::{
+    MemoryRecord, RecurrenceState, agent_memory_source, ensure_write_tables, write_memory_tx,
+};
 
 fn norm_tokens(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric())
@@ -899,12 +901,17 @@ pub fn backfill_anchors(c: &mut Connection) -> Result<Value> {
 
 /// Remove a memory from recall; its row stays as history.
 pub fn forget(c: &mut Connection, id: i64) -> Result<Value> {
-    forget_with_visibility(c, id, false)
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let (source, _) = memory_source(&tx, id, false)?;
+    retire(&tx, source, "deleted")?;
+    tx.commit()?;
+    Ok(json!({"forgotten": id}))
 }
 
-pub fn forget_with_visibility(c: &mut Connection, id: i64, agent: bool) -> Result<Value> {
+/// `forget` for an agent session: only a live memory that is global or belongs to `project` (#534).
+pub fn forget_for_agent(c: &mut Connection, id: i64, project: Option<&str>) -> Result<Value> {
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let (source, _) = memory_source(&tx, id, agent)?;
+    let source = agent_memory_source(&tx, id, project)?;
     retire(&tx, source, "deleted")?;
     tx.commit()?;
     Ok(json!({"forgotten": id}))

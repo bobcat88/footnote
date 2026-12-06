@@ -925,7 +925,9 @@ fn standalone_mcp_marks_only_full_deliveries_from_its_bound_session() {
                 "name": "footnote_get", "arguments": {"id": id, "verbose": true, "full": full}
             }
         });
+        // The MCP server runs in the project, as an agent launches it: `footnote_get` only reads that project's memories (#534).
         let response = command(&root)
+            .current_dir(&cwd)
             .env("FOOTNOTE_CONTEXT_SESSION_FILE", binding)
             .arg("--db")
             .arg(&db)
@@ -3624,11 +3626,13 @@ fn parent_process_binding_shares_shown_log_across_hook_and_mcp_with_full_isolati
         "hook repeated memory already read over MCP: {hook_after_mcp}"
     );
 
-    // 9. Switching cwd/project under the SAME parent PID must NOT read proc-alpha's shown-log.
+    // 9. Switching cwd/project under the SAME parent PID must NOT read proc-alpha's shown-log, nor, since #534,
+    // proc-alpha's memory at all: another project's id reads as unknown.
     let replies_other_cwd = parse_mcp_lines(&out_mcp_other_cwd);
     assert!(
-        replies_other_cwd[0].contains("Pack amethyst invariant"),
-        "different cwd/project must not read proc-alpha shown-log: {replies_other_cwd:?}"
+        replies_other_cwd[0].contains("chunk not found")
+            && !replies_other_cwd[0].contains("already_shown"),
+        "different cwd/project must not read proc-alpha's memory or shown-log: {replies_other_cwd:?}"
     );
 
     // 10. SessionStart resets the process-bound shown-log.
@@ -3960,11 +3964,11 @@ fn concurrent_hook_and_mcp_preserve_both_deliveries_in_process_binding() {
         .get_output()
         .stdout
         .clone();
+    // Since #534 another project cannot read conc-alpha's memory at all, so it sees neither text nor shown-log.
+    let other_out = String::from_utf8(other_out).unwrap();
     assert!(
-        String::from_utf8(other_out)
-            .unwrap()
-            .contains("Unique zirconia hook recall fix"),
-        "other project/cwd must remain isolated"
+        other_out.contains("chunk not found") && !other_out.contains("already_shown"),
+        "other project/cwd must remain isolated: {other_out}"
     );
 
     // SessionStart resets the shared shown-log for both hook and MCP deliveries.
