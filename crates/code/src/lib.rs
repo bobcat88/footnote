@@ -2337,6 +2337,29 @@ fn hunk_display_range(h: DiffHunk, status: DiffStatus) -> [i64; 2] {
     }
 }
 
+/// `filter.<driver>.clean|smudge|process=` overrides for every driver the repository or user config
+/// defines (#506). `git diff` against the working tree runs `clean` on each changed file, and the command
+/// is chosen by the scanned repository's `.git/config`. An empty command makes git skip the filter.
+/// shortcut: a failed config listing yields no overrides; the diff then runs as before, which only
+/// matters for a repository that already defines a filter.
+fn filter_driver_overrides(root: &Path) -> Vec<String> {
+    let Ok(out) = footnote_core::git_command(root)
+        .and_then(|mut cmd| cmd.args(["config", "--list", "--name-only", "-z"]).output())
+    else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    String::from_utf8_lossy(&out.stdout)
+        .split(' ')
+        .filter_map(|name| {
+            let (driver, var) = name.strip_prefix("filter.")?.rsplit_once('.')?;
+            (!driver.is_empty() && matches!(var, "clean" | "smudge" | "process"))
+                .then(|| format!("filter.{driver}.{var}="))
+        })
+        .filter(|ov| seen.insert(ov.clone()))
+        .collect()
+}
+
 /// Run read-only `git diff --unified=0` inside `root` against `HEAD` (working tree) or `base`,
 /// returning `(unified_diff, untracked_files)` (#85).
 fn git_diff(root: &Path, base: Option<&str>) -> Result<(String, Vec<String>)> {
@@ -2361,6 +2384,9 @@ fn git_diff(root: &Path, base: Option<&str>) -> Result<(String, Vec<String>)> {
         bail!("invalid git diff base ref {b:?}");
     }
     let mut cmd = footnote_core::git_command(root)?;
+    for ov in filter_driver_overrides(root) {
+        cmd.args(["-c", &ov]);
+    }
     cmd.args([
         "-c",
         "core.quotepath=false",
@@ -2372,6 +2398,7 @@ fn git_diff(root: &Path, base: Option<&str>) -> Result<(String, Vec<String>)> {
         "--unified=0",
         "--no-color",
         "--no-ext-diff",
+        "--no-textconv",
         "--relative",
     ]);
     if let Some(b) = base {
@@ -3032,6 +3059,69 @@ fn map_inner(db: &Path, depth: usize, inside: Option<&str>) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A scanned repository's own config must not run commands during `git_diff` (#506):
+    /// `diff.*.textconv` and `filter.*.clean`/`smudge`/`process` are all repo-chosen.
+    #[test]
+    fn git_diff_does_not_run_repo_configured_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let marker_dir = dir.path().join("markers");
+        std::fs::create_dir_all(&marker_dir).unwrap();
+        let marker = |name: &str| marker_dir.join(name).to_string_lossy().replace('\\', "/");
+        let git = |args: &[&str]| {
+            let out = footnote_core::git_command(&repo)
+                .unwrap()
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(
+            repo.join(".gitattributes"),
+            "*.txt diff=evil\n*.dat filter=evil\n*.bin filter=proc\n",
+        )
+        .unwrap();
+        for f in ["a.txt", "a.dat", "a.bin"] {
+            std::fs::write(repo.join(f), "one\n").unwrap();
+        }
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        git(&[
+            "config",
+            "diff.evil.textconv",
+            &format!("sh -c 'echo x > {}; cat \"$1\"' --", marker("textconv")),
+        ]);
+        git(&[
+            "config",
+            "filter.evil.clean",
+            &format!("sh -c 'echo x > {}; cat' --", marker("clean")),
+        ]);
+        git(&[
+            "config",
+            "filter.proc.process",
+            &format!("sh -c 'echo x > {}' --", marker("process")),
+        ]);
+        git(&[
+            "config",
+            "diff.external",
+            &format!("sh -c 'echo x > {}' --", marker("external")),
+        ]);
+        for f in ["a.txt", "a.dat", "a.bin"] {
+            std::fs::write(repo.join(f), "two\n").unwrap();
+        }
+        std::fs::write(repo.join("new.rs"), "fn x() {}\n").unwrap();
+
+        let (diff, untracked) = git_diff(&repo, None).unwrap();
+        for m in ["textconv", "clean", "process", "external"] {
+            assert!(!marker_dir.join(m).exists(), "{m} command ran");
+        }
+        assert!(diff.contains("a.txt"), "{diff}");
+        assert_eq!(untracked, vec!["new.rs".to_string()]);
+    }
 
     #[test]
     fn member_names_keep_their_own_digits() {
