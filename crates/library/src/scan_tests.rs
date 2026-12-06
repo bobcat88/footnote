@@ -355,7 +355,7 @@ fn paths_under_a_skipped_entry_are_not_marked_deleted() {
         problems,
     };
     let root = fs::canonicalize(&s.root).unwrap().to_string_lossy().into();
-    let v = apply_updates(&mut c, root, 0, vec![], outcome).unwrap();
+    let v = Applier::new(&mut c, root, 0).finish(outcome).unwrap();
     // Only `a.md` is gone from the walk; `locked/b.md` was never looked at.
     assert_eq!(counts(&v, &["deleted", "skipped"]), [1, 1], "{v}");
     assert_eq!(v["failures"][0]["status"], "skipped", "{v}");
