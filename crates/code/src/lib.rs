@@ -2194,7 +2194,42 @@ pub fn parse_unified_diff(diff: &str) -> Vec<DiffFile> {
         hunk_lines.clear();
     };
 
+    // Lines the current hunk header still owes: they are body, whatever their first characters are (#503).
+    let (mut old_left, mut new_left) = (0_i64, 0_i64);
+
     for line in diff.lines() {
+        if old_left > 0 || new_left > 0 {
+            let body = if let Some(b) = line.strip_prefix('-').filter(|_| old_left > 0) {
+                old_left -= 1;
+                Some(b)
+            } else if let Some(b) = line.strip_prefix('+').filter(|_| new_left > 0) {
+                new_left -= 1;
+                Some(b)
+            } else if line.starts_with(' ') || line.is_empty() {
+                old_left = (old_left - 1).max(0);
+                new_left = (new_left - 1).max(0);
+                Some("")
+            } else if line.starts_with('\\') {
+                // "\ No newline at end of file" belongs to the hunk but is not a line.
+                continue;
+            } else {
+                // Counts disagree with the diff: stop trusting them and parse the line as a header.
+                old_left = 0;
+                new_left = 0;
+                None
+            };
+            if let Some(body) = body {
+                if hunk_lines.len() < MAX_HUNK_LINES_PER_FILE {
+                    let trimmed = body.trim();
+                    if !trimmed.is_empty() {
+                        let end =
+                            trimmed.floor_char_boundary(MAX_HUNK_LINE_BYTES.min(trimmed.len()));
+                        hunk_lines.push(trimmed[..end].to_string());
+                    }
+                }
+                continue;
+            }
+        }
         if line.starts_with("diff --git ") {
             flush(
                 &mut by_path,
@@ -2228,19 +2263,9 @@ pub fn parse_unified_diff(diff: &str) -> Vec<DiffFile> {
             continue;
         }
         if saw_headers && let Some(h) = parse_hunk_header(line) {
+            old_left = h.old_count.max(0);
+            new_left = h.new_count.max(0);
             hunks.push(h);
-            continue;
-        }
-        if saw_headers
-            && !hunks.is_empty()
-            && hunk_lines.len() < MAX_HUNK_LINES_PER_FILE
-            && let Some(body) = line.strip_prefix('+').or_else(|| line.strip_prefix('-'))
-        {
-            let trimmed = body.trim();
-            if !trimmed.is_empty() {
-                let end = trimmed.floor_char_boundary(MAX_HUNK_LINE_BYTES.min(trimmed.len()));
-                hunk_lines.push(trimmed[..end].to_string());
-            }
         }
     }
     flush(
@@ -3321,6 +3346,45 @@ mod tests {
         assert_eq!(deps, vec!["src/b.rs", "tests/t.rs"]);
         assert!(file_dependents(&db, "src/b.rs", 5).unwrap().is_empty());
         assert!(file_dependents(&db, "src/a.rs", 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn parse_unified_diff_keeps_header_lookalike_body_lines_in_their_hunk() {
+        // Removed SQL comment `-- migrate users` shows as `--- migrate users`; added `++ x` as `+++ x`.
+        let diff = "\
+diff --git a/db/schema.sql b/db/schema.sql
+index 111..222 100644
+--- a/db/schema.sql
++++ b/db/schema.sql
+@@ -3 +2,0 @@
+--- migrate users
+@@ -10 +9,2 @@ create table t
+-old
+++++ b/not-a-path
+++ x
+\\ No newline at end of file
+@@ -20,0 +21 @@
++tail
+diff --git a/other.txt b/other.txt
+--- a/other.txt
++++ b/other.txt
+@@ -1 +1 @@
+-a
++b
+";
+        let files = parse_unified_diff(diff);
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, vec!["db/schema.sql", "other.txt"]);
+        assert_eq!(files[0].status, DiffStatus::Modified);
+        assert_eq!(files[0].hunks.len(), 3);
+        assert_eq!(files[0].hunks[2].new_start, 21);
+        assert!(
+            files[0]
+                .hunk_lines
+                .contains(&"-- migrate users".to_string())
+        );
+        assert!(files[0].hunk_lines.contains(&"+ x".to_string()));
+        assert_eq!(files[1].hunks.len(), 1);
     }
 
     #[test]
