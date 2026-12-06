@@ -3650,7 +3650,7 @@ fn plan_dissolve(
             };
             let ptree = parse_tree(CodeLang::Rust, &plive.guarded.text)?;
             let old_name = om.segments.last().map(String::as_str).unwrap_or("");
-            if let Some((span, _vis)) =
+            if let Some(RustModDecl { span, .. }) =
                 find_rust_mod_decl(ptree.root_node(), &plive.bytes, old_name)
             {
                 let rm_span = expand_to_full_line(&plive.bytes, span.0, span.1);
@@ -4323,6 +4323,7 @@ fn plan_rust_mod_updates_on_move(
 
     let old_parents = find_rust_parent_files(root, crates, old_mod, files);
     let mut captured_vis = String::new();
+    let mut captured_attrs: Vec<String> = Vec::new();
 
     if old_mod.crate_src_dir == new_mod.crate_src_dir && old_parent_segs == new_parent_segs {
         // Same parent module: simply rename `mod old_name;` -> `mod new_name;` in parent file(s).
@@ -4394,9 +4395,23 @@ fn plan_rust_mod_updates_on_move(
             continue;
         };
         let ptree = parse_tree(CodeLang::Rust, &plive.guarded.text)?;
-        if let Some((span, vis)) = find_rust_mod_decl(ptree.root_node(), &plive.bytes, old_name) {
+        if let Some(RustModDecl { span, vis, attrs }) =
+            find_rust_mod_decl(ptree.root_node(), &plive.bytes, old_name)
+        {
             if captured_vis.is_empty() && !vis.is_empty() {
                 captured_vis = vis;
+            }
+            if attrs.iter().any(|a| a.starts_with("#[path")) {
+                // A relative `#[path]` would point at the wrong file under the new parent.
+                conflicts.push(RefactorConflict::at(
+                    "path_attribute",
+                    &pf,
+                    Some(span.2),
+                    format!("`mod {old_name};` has a `#[path]` attribute; move it by hand"),
+                ));
+            }
+            if captured_attrs.is_empty() {
+                captured_attrs = attrs;
             }
             let rm_span = expand_to_full_line(&plive.bytes, span.0, span.1);
             shas.insert(pf.clone(), plive.guarded.sha256.clone());
@@ -4427,11 +4442,7 @@ fn plan_rust_mod_updates_on_move(
             } else {
                 "\n"
             };
-            let decl = if captured_vis.is_empty() {
-                format!("mod {new_name};{eol}")
-            } else {
-                format!("{captured_vis} mod {new_name};{eol}")
-            };
+            let decl = format_moved_mod_decl(&captured_vis, &captured_attrs, new_name, eol);
             let insert_at = find_mod_insert_byte(ntree.root_node(), &nlive.bytes);
             let line = nlive.bytes[..insert_at]
                 .iter()
@@ -4487,11 +4498,22 @@ fn find_rust_mod_name_span(
     None
 }
 
-fn find_rust_mod_decl(
-    root: Node<'_>,
-    bytes: &[u8],
-    name: &str,
-) -> Option<((usize, usize, usize), String)> {
+/// A `mod name;` declaration with the outer attributes and doc comments written above it.
+struct RustModDecl {
+    /// `(start_byte, end_byte, line)`; the span starts at the first attribute or doc comment.
+    span: (usize, usize, usize),
+    vis: String,
+    /// Attribute and doc-comment texts above the `mod`, in source order.
+    attrs: Vec<String>,
+}
+
+/// An outer doc comment (`///` or `/** */`), which attaches to the next item like an attribute.
+fn is_outer_doc_comment(text: &str) -> bool {
+    (text.starts_with("///") && !text.starts_with("////"))
+        || (text.starts_with("/**") && !text.starts_with("/***") && text != "/**/")
+}
+
+fn find_rust_mod_decl(root: Node<'_>, bytes: &[u8], name: &str) -> Option<RustModDecl> {
     let mut cur = root.walk();
     for ch in root.children(&mut cur) {
         if ch.kind() == "mod_item"
@@ -4504,25 +4526,81 @@ fn find_rust_mod_decl(
                 .find(|c| c.kind() == "visibility_modifier")
                 .map(|v| node_text(v, bytes).to_string())
                 .unwrap_or_default();
-            return Some((
-                (ch.start_byte(), ch.end_byte(), ch.start_position().row + 1),
+            // Outer attributes are siblings before the item, not children of it. Plain comments
+            // between them are skipped; they only go with the declaration when an attribute or
+            // doc comment lies above them.
+            let (mut start, mut line) = (ch.start_byte(), ch.start_position().row + 1);
+            let mut attrs = Vec::new();
+            let mut prev = ch.prev_sibling();
+            while let Some(p) = prev {
+                let text = node_text(p, bytes).trim_end();
+                let is_attr = p.kind() == "attribute_item"
+                    || (matches!(p.kind(), "line_comment" | "block_comment")
+                        && is_outer_doc_comment(text));
+                if is_attr {
+                    attrs.push(text.to_string());
+                    start = p.start_byte();
+                    line = p.start_position().row + 1;
+                } else if !matches!(p.kind(), "line_comment" | "block_comment") {
+                    break;
+                }
+                prev = p.prev_sibling();
+            }
+            attrs.reverse();
+            return Some(RustModDecl {
+                span: (start, ch.end_byte(), line),
                 vis,
-            ));
+                attrs,
+            });
         }
     }
     None
 }
 
+/// Where a new `mod x;` goes: after the last existing `mod`, otherwise after the BOM, `#![..]`
+/// inner attributes and `//!` inner doc comments, which must stay first in the file.
 fn find_mod_insert_byte(root: Node<'_>, bytes: &[u8]) -> usize {
     let mut last_mod_end = None;
+    let mut after_inner = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        3
+    } else {
+        0
+    };
     let mut cur = root.walk();
     for ch in root.children(&mut cur) {
-        if ch.kind() == "mod_item" {
-            let (_, eb) = expand_to_full_line(bytes, ch.start_byte(), ch.end_byte());
-            last_mod_end = Some(eb);
+        match ch.kind() {
+            "mod_item" => {
+                let (_, eb) = expand_to_full_line(bytes, ch.start_byte(), ch.end_byte());
+                last_mod_end = Some(eb);
+            }
+            "inner_attribute_item" => {
+                after_inner = expand_to_full_line(bytes, ch.start_byte(), ch.end_byte()).1;
+            }
+            "line_comment" | "block_comment" => {
+                let text = node_text(ch, bytes);
+                if text.starts_with("//!") || text.starts_with("/*!") {
+                    after_inner = expand_to_full_line(bytes, ch.start_byte(), ch.end_byte()).1;
+                }
+            }
+            _ => {}
         }
     }
-    last_mod_end.unwrap_or(0)
+    last_mod_end.unwrap_or(after_inner)
+}
+
+/// The `mod` line to write, with the carried attributes above it and `eol` after every line.
+fn format_moved_mod_decl(vis: &str, attrs: &[String], name: &str, eol: &str) -> String {
+    let mut out = String::new();
+    for a in attrs {
+        out.push_str(a);
+        out.push_str(eol);
+    }
+    if vis.is_empty() {
+        out.push_str(&format!("mod {name};{eol}"));
+    } else {
+        out.push_str(&format!("{vis} mod {name};{eol}"));
+    }
+    out
 }
 
 fn expand_to_full_line(bytes: &[u8], mut sb: usize, mut eb: usize) -> (usize, usize) {
@@ -6552,6 +6630,123 @@ pub fn label() -> &'static str { "helper" }
         .unwrap();
         assert!(!coll.safe);
         assert!(coll.conflicts.iter().any(|c| c.kind == "name_collision"));
+    }
+
+    fn rust_move_fixture(lib: &str, sub_mod: &str) -> tempfile::TempDir {
+        let t = tempfile::tempdir().unwrap();
+        write_file(
+            t.path(),
+            "Cargo.toml",
+            "[package]\nname = \"move_attrs\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        write_file(t.path(), "src/lib.rs", lib);
+        write_file(t.path(), "src/fixtures.rs", "pub fn f() {}\n");
+        write_file(t.path(), "src/other.rs", "pub fn o() {}\n");
+        write_file(t.path(), "src/sub/mod.rs", sub_mod);
+        t
+    }
+
+    #[test]
+    fn rust_move_takes_outer_attributes_along_and_leaves_neighbours() {
+        let t = rust_move_fixture(
+            "pub mod sub;\n/// fixtures\n#[cfg(test)]\nmod fixtures;\npub mod other;\n",
+            "pub mod x;\n",
+        );
+        write_file(t.path(), "src/sub/x.rs", "");
+        let plan = plan_refactor(
+            None,
+            t.path(),
+            RefactorKind::Move,
+            "src/fixtures.rs",
+            "src/sub/fixtures.rs",
+        )
+        .unwrap();
+        assert!(plan.safe, "{:?}", plan.conflicts);
+        apply_plan(t.path(), None, &plan).unwrap();
+        let lib = fs::read_to_string(t.path().join("src/lib.rs")).unwrap();
+        assert_eq!(lib, "pub mod sub;\npub mod other;\n");
+        let sub = fs::read_to_string(t.path().join("src/sub/mod.rs")).unwrap();
+        assert_eq!(
+            sub,
+            "pub mod x;\n/// fixtures\n#[cfg(test)]\nmod fixtures;\n"
+        );
+    }
+
+    #[test]
+    fn rust_dissolve_removes_the_attributes_of_the_dissolved_mod() {
+        let t = tempfile::tempdir().unwrap();
+        write_file(
+            t.path(),
+            "Cargo.toml",
+            "[package]\nname = \"dissolve_attrs\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        write_file(
+            t.path(),
+            "src/lib.rs",
+            "#[allow(dead_code)]\nmod extra;\npub mod other;\n",
+        );
+        write_file(t.path(), "src/extra.rs", "pub fn part() {}\n");
+        write_file(t.path(), "src/other.rs", "pub fn o() {}\n");
+        let plan = plan_refactor(
+            None,
+            t.path(),
+            RefactorKind::Dissolve,
+            "src/extra.rs",
+            "src/other.rs",
+        )
+        .unwrap();
+        assert!(plan.safe, "{:?}", plan.conflicts);
+        apply_plan(t.path(), None, &plan).unwrap();
+        let lib = fs::read_to_string(t.path().join("src/lib.rs")).unwrap();
+        assert_eq!(lib, "pub mod other;\n");
+    }
+
+    #[test]
+    fn rust_move_blocks_a_path_attribute() {
+        let t = rust_move_fixture(
+            "pub mod sub;\n#[path = \"fixtures.rs\"]\nmod fixtures;\npub mod other;\n",
+            "pub mod x;\n",
+        );
+        let plan = plan_refactor(
+            None,
+            t.path(),
+            RefactorKind::Move,
+            "src/fixtures.rs",
+            "src/sub/fixtures.rs",
+        )
+        .unwrap();
+        assert!(!plan.safe);
+        assert!(plan.conflicts.iter().any(|c| c.kind == "path_attribute"));
+    }
+
+    #[test]
+    fn rust_move_inserts_mod_after_inner_attributes_and_bom() {
+        for (head, bom) in [
+            ("//! docs\n#![forbid(unsafe_code)]\n", ""),
+            ("//! docs\n#![forbid(unsafe_code)]\n", "\u{feff}"),
+            ("", "\u{feff}"),
+        ] {
+            let t = rust_move_fixture(
+                "pub mod sub;\nmod fixtures;\n",
+                &format!("{bom}{head}pub fn g() {{}}\n"),
+            );
+            let plan = plan_refactor(
+                None,
+                t.path(),
+                RefactorKind::Move,
+                "src/fixtures.rs",
+                "src/sub/fixtures.rs",
+            )
+            .unwrap();
+            assert!(plan.safe, "{:?}", plan.conflicts);
+            apply_plan(t.path(), None, &plan).unwrap();
+            let sub = fs::read_to_string(t.path().join("src/sub/mod.rs")).unwrap();
+            assert_eq!(
+                sub,
+                format!("{bom}{head}mod fixtures;\npub fn g() {{}}\n"),
+                "head {head:?} bom {bom:?}"
+            );
+        }
     }
 
     #[test]
