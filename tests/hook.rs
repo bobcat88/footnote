@@ -12,6 +12,8 @@ fn command(state: &Path) -> Command {
     let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
     // A hang guard, not a speed check: at 15 s the first parallel batch of launches timed out on loaded Windows machines.
     c.env("FOOTNOTE_STATE_DIR", state)
+        // The hook's quick git queries give up after 0.5 to 1.5 s; a gate that loads the machine must not make them skip a cue.
+        .env("FOOTNOTE_HOOK_GIT_TIMEOUT_MS", "30000")
         .timeout(Duration::from_secs(60));
     c
 }

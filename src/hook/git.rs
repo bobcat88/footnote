@@ -26,6 +26,25 @@ pub(super) fn is_fix_subject(subject: &str) -> bool {
     rest.strip_prefix('!').unwrap_or(rest).starts_with(':')
 }
 
+/// The time budget of a hook's quick git query. Debug builds (the ones `cargo test` runs) let `FOOTNOTE_HOOK_GIT_TIMEOUT_MS`
+/// raise it, so an integration test does not lose its cue to a loaded machine; release builds always use `default_ms`.
+fn quick_git_timeout(default_ms: u64) -> Duration {
+    let raised = if cfg!(debug_assertions) {
+        std::env::var("FOOTNOTE_HOOK_GIT_TIMEOUT_MS").ok()
+    } else {
+        None
+    };
+    git_timeout_from(raised.as_deref(), default_ms)
+}
+
+/// `raised` (milliseconds) when it parses and is at least `default_ms`; otherwise the default.
+pub(super) fn git_timeout_from(raised: Option<&str>, default_ms: u64) -> Duration {
+    let ms = raised
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(default_ms, |v| v.max(default_ms));
+    Duration::from_millis(ms)
+}
+
 /// The newest `fix:` commit of this checkout since `since` (unix seconds) that `asked` does not hold yet, with the commits'
 /// SHAs and the repo-relative files the newest one changed. `None` when git is slow, fails, or there is no such commit.
 pub(super) fn fix_commits_since(
@@ -33,7 +52,7 @@ pub(super) fn fix_commits_since(
     since: u64,
     asked: &[String],
 ) -> Option<(Vec<String>, Vec<String>)> {
-    let timeout = Duration::from_millis(1500);
+    let timeout = quick_git_timeout(1500);
     let (code, log) = git_run(
         cwd,
         &["log", "-n", "10", "--format=%H%x09%ct%x09%s"],
@@ -197,7 +216,7 @@ pub(super) fn count_numstat_lines(numstat: &str) -> u64 {
 
 /// Total uncommitted added + deleted lines in `cwd`, excluding lockfiles and generated files (#330).
 pub(super) fn uncommitted_diff_lines(cwd: &str) -> Option<u64> {
-    let timeout = Duration::from_millis(500);
+    let timeout = quick_git_timeout(500);
     let (code, out) = git_run(cwd, &["diff", "--numstat", "HEAD"], timeout)?;
     if code == Some(0) {
         return Some(count_numstat_lines(&out));
