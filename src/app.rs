@@ -221,7 +221,13 @@ enum Action {
     },
     /// Fetch a knowledge record by id.
     #[command(display_order = 108)]
-    GetRecord { id: i64 },
+    GetRecord {
+        id: i64,
+        /// Directory evidence files may live in; repeat for several. Without it no evidence file is read and
+        /// `evidence_freshness` is `not_computed`.
+        #[arg(long)]
+        allow: Vec<PathBuf>,
+    },
     /// Write a consistent backup of the corpus database.
     #[command(display_order = 109)]
     Backup {
@@ -2412,7 +2418,12 @@ fn execute(cli: Cli) -> Result<Value> {
             evidence,
             allow,
         } => crate::records::validate(&mut c, id, revision, &evidence, &allow),
-        Action::GetRecord { id } => crate::records::get(&c, id, true),
+        Action::GetRecord { id, allow } => crate::records::get(
+            &c,
+            id,
+            true,
+            (!allow.is_empty()).then_some(allow.as_slice()),
+        ),
         Action::Get { id } => footnote_search::store::public_chunk(&c, id)?
             .ok_or_else(|| anyhow::anyhow!("chunk not found: id={id}")),
         Action::Backup { output } => backup(&c, &output),

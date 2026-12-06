@@ -294,7 +294,7 @@ pub fn search_resolved(
         }
         let cand = &cands[*i];
         let mut v = if cand.kind == 1 {
-            crate::records::get(c, cand.id, false)?
+            crate::records::get(c, cand.id, false, None)?
         } else {
             let Some(fields) = candidate_hits.remove(&cand.id) else {
                 continue;

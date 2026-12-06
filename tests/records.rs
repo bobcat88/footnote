@@ -147,9 +147,18 @@ fn contributions_require_hashed_evidence_and_revision_checked_validation() {
         assert!(v["records"].as_array().unwrap().is_empty());
         assert!(v["results"].as_array().unwrap().is_empty());
     }
-    fs::write(&proof, "tampered").unwrap();
+    assert_eq!(
+        run(&db, &["get-record", &id, "--allow", root])["evidence_freshness"],
+        "current"
+    );
     assert_eq!(
         run(&db, &["get-record", &id])["evidence_freshness"],
+        "not_computed"
+    );
+    assert_eq!(hit["records"][0]["evidence_freshness"], "not_computed");
+    fs::write(&proof, "tampered").unwrap();
+    assert_eq!(
+        run(&db, &["get-record", &id, "--allow", root])["evidence_freshness"],
         "stale"
     );
     let _ = sha;

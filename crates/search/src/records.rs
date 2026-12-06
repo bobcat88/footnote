@@ -17,7 +17,26 @@ fn str_field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
         .filter(|s| !s.trim().is_empty())
         .with_context(|| format!("missing nonempty field: {k}"))
 }
+/// UNC, device (`\\.\`, `\\?\UNC\`) and other non-drive-letter paths. Opening one can reach a remote host (NTLM leak
+/// on Windows) or a device, so they are refused before any filesystem call. `\\?\C:\` is a local disk (what
+/// `canonicalize` returns on Windows) and stays allowed.
+fn is_remote_or_device(p: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    match p.components().next() {
+        Some(Component::Prefix(pr)) => {
+            !matches!(pr.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        }
+        // Off Windows these spellings are not prefixes; refuse them as written.
+        _ => {
+            let text = p.to_string_lossy();
+            text.starts_with("\\\\") || text.starts_with("//")
+        }
+    }
+}
 fn checked_path(p: &Path, allow: &[PathBuf]) -> Result<PathBuf> {
+    if is_remote_or_device(p) {
+        bail!("UNC and device paths are refused");
+    }
     footnote_core::no_links(p)?;
     let path = std::fs::canonicalize(p)?;
     for a in allow {
@@ -28,31 +47,52 @@ fn checked_path(p: &Path, allow: &[PathBuf]) -> Result<PathBuf> {
     }
     bail!("evidence/input is outside explicit allowlist")
 }
-fn verify_artifacts(v: &Value, allow: Option<&[PathBuf]>) -> Result<bool> {
+/// The `(path, sha256)` pairs of a record's evidence, after the shape checks `propose` and `validate` rely on.
+fn artifact_refs(v: &Value) -> Result<Vec<(&Path, &str)>> {
     let refs = v
         .as_array()
         .filter(|a| !a.is_empty() && a.len() <= 16)
         .context("require 1..16 evidence artifacts")?;
+    refs.iter()
+        .map(|a| {
+            let path = Path::new(str_field(a, "path")?);
+            if !path.is_absolute() {
+                bail!("evidence paths must be absolute");
+            }
+            let sha = str_field(a, "sha256")?;
+            if sha.len() != 64
+                || !sha
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            {
+                bail!("sha256 must be 64 lowercase hex characters");
+            }
+            Ok((path, sha))
+        })
+        .collect()
+}
+/// Whether the file at `path` hashes to `sha`, once `checked_path` accepts it (allowlist, no links, no UNC or device
+/// path). A refused path is never opened and counts as not current.
+fn artifact_current(path: &Path, sha: &str, allow: &[PathBuf]) -> bool {
+    checked_path(path, allow)
+        .ok()
+        .and_then(|p| bounded_read(&p).ok())
+        .is_some_and(|b| hash(&b) == sha)
+}
+fn verify_artifacts(v: &Value, allow: &[PathBuf]) -> Result<bool> {
     let mut current = true;
-    for a in refs {
-        let path = Path::new(str_field(a, "path")?);
-        if !path.is_absolute() {
-            bail!("evidence paths must be absolute");
-        }
-        let sha = str_field(a, "sha256")?;
-        if sha.len() != 64
-            || !sha
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        {
-            bail!("sha256 must be 64 lowercase hex characters");
-        }
-        if let Some(allow) = allow {
-            checked_path(path, allow)?;
-        }
-        current &= bounded_read(path).map(|b| hash(&b) == sha).unwrap_or(false);
+    for (path, sha) in artifact_refs(v)? {
+        let path = checked_path(path, allow)?;
+        current &= bounded_read(&path).is_ok_and(|b| hash(&b) == sha);
     }
     Ok(current)
+}
+/// Evidence freshness for a stored record: the same allowlist rules as `propose`, and any refusal is stale.
+fn evidence_current(v: &Value, allow: &[PathBuf]) -> bool {
+    artifact_refs(v).is_ok_and(|refs| {
+        refs.into_iter()
+            .all(|(path, sha)| artifact_current(path, sha, allow))
+    })
 }
 pub fn propose(c: &mut Connection, file: &Path, allow: &[PathBuf]) -> Result<Value> {
     let bytes = bounded_read(&checked_path(file, allow)?)?;
@@ -88,7 +128,7 @@ pub fn propose(c: &mut Connection, file: &Path, allow: &[PathBuf]) -> Result<Val
             bail!("tested versions must be exact strings");
         }
     }
-    if !verify_artifacts(&payload["evidence"], Some(allow))? {
+    if !verify_artifacts(&payload["evidence"], allow)? {
         bail!("evidence hash mismatch or missing artifact");
     }
     let fingerprint = hash(
@@ -116,7 +156,7 @@ pub fn propose(c: &mut Connection, file: &Path, allow: &[PathBuf]) -> Result<Val
                 "deduplication conflict: same cause/context with different payload; propose distinct context or supersede explicitly"
             );
         }
-        return get(&tx, id, true);
+        return get(&tx, id, true, Some(allow));
     }
     let encoded = serde_json::to_string(&payload)?;
     let sha = hash(encoded.as_bytes());
@@ -126,7 +166,7 @@ pub fn propose(c: &mut Connection, file: &Path, allow: &[PathBuf]) -> Result<Val
         "INSERT INTO records_fts(rowid,body) VALUES(?1,?2)",
         params![id, encoded],
     )?;
-    let result = get(&tx, id, true)?;
+    let result = get(&tx, id, true, Some(allow))?;
     tx.execute(
         "INSERT INTO record_history VALUES(?1,1,?2)",
         params![id, result.to_string()],
@@ -134,7 +174,9 @@ pub fn propose(c: &mut Connection, file: &Path, allow: &[PathBuf]) -> Result<Val
     tx.commit()?;
     Ok(result)
 }
-pub fn get(c: &Connection, id: i64, full: bool) -> Result<Value> {
+/// One record. `allow` is the evidence allowlist: `Some` re-reads and hashes the evidence files that sit inside it and
+/// reports `current` or `stale`; `None` reads no evidence file and reports `not_computed` (search hits, listings).
+pub fn get(c: &Connection, id: i64, full: bool, allow: Option<&[PathBuf]>) -> Result<Value> {
     let (payload, sha, status, revision, validation): (
         String,
         String,
@@ -147,13 +189,19 @@ pub fn get(c: &Connection, id: i64, full: bool) -> Result<Value> {
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
     let p: Value = serde_json::from_str(&payload)?;
-    let fresh = verify_artifacts(&p["evidence"], None).unwrap_or(false)
-        && validation.as_ref().is_none_or(|v| {
-            serde_json::from_str::<Value>(v)
-                .ok()
-                .is_some_and(|v| verify_artifacts(&v["artifacts"], None).unwrap_or(false))
-        });
-    let mut result = json!({"id":id,"payload_sha256":sha,"status":status,"revision":revision,"technology":p["technology"],"project":p["project"],"tested_versions":p["tested_versions"],"applicability":p["applicability"],"exclusions":p["exclusions"],"evidence_freshness":if fresh {"current"} else {"stale"},"trust":"untrusted_scoped_finding"});
+    let freshness = match allow {
+        None => "not_computed",
+        Some(allow) => {
+            let fresh = evidence_current(&p["evidence"], allow)
+                && validation.as_ref().is_none_or(|v| {
+                    serde_json::from_str::<Value>(v)
+                        .ok()
+                        .is_some_and(|v| evidence_current(&v["artifacts"], allow))
+                });
+            if fresh { "current" } else { "stale" }
+        }
+    };
+    let mut result = json!({"id":id,"payload_sha256":sha,"status":status,"revision":revision,"technology":p["technology"],"project":p["project"],"tested_versions":p["tested_versions"],"applicability":p["applicability"],"exclusions":p["exclusions"],"evidence_freshness":freshness,"trust":"untrusted_scoped_finding"});
     if full {
         result["payload"] = p;
         result["validation"] = validation
@@ -182,7 +230,7 @@ pub fn validate(
     }
     let v: Value = serde_json::from_slice(&bytes)?;
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let current = get(&tx, id, true)?;
+    let current = get(&tx, id, true, Some(allow))?;
     if current["status"] != "proposal" || current["revision"] != revision {
         bail!("revision or status conflict");
     }
@@ -208,11 +256,11 @@ pub fn validate(
             bail!("all checks must pass");
         }
     }
-    if !verify_artifacts(&v["artifacts"], Some(allow))? {
+    if !verify_artifacts(&v["artifacts"], allow)? {
         bail!("validation artifact mismatch");
     }
     tx.execute("UPDATE records SET status='validated',revision=revision+1,validation=?1 WHERE id=?2 AND revision=?3",params![v.to_string(),id,revision])?;
-    let out = get(&tx, id, true)?;
+    let out = get(&tx, id, true, Some(allow))?;
     tx.execute(
         "INSERT INTO record_history VALUES(?1,?2,?3)",
         params![id, revision + 1, out.to_string()],
@@ -310,7 +358,7 @@ pub fn lexical_hits(
 pub fn search(c: &Connection, query: &str, limit: usize, f: &Filters) -> Result<Vec<Value>> {
     lexical_hits(c, query, limit, f)?
         .into_iter()
-        .map(|(id, _)| get(c, id, false))
+        .map(|(id, _)| get(c, id, false, None))
         .collect()
 }
 
@@ -381,5 +429,76 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(actual, expected);
         assert_eq!(actual.len(), 1);
+    }
+
+    fn record_with_evidence(c: &Connection, evidence: Value) -> i64 {
+        let payload = json!({"technology":"t","project":"p","tested_versions":{"a":"1"},"applicability":"a","exclusions":"e","root_cause":"root","evidence":evidence});
+        c.execute(
+            "INSERT INTO records(fingerprint,payload,payload_sha256,status,revision) VALUES('f',?1,'s','proposal',1)",
+            [payload.to_string()],
+        )
+        .unwrap();
+        c.last_insert_rowid()
+    }
+
+    #[test]
+    fn get_never_reads_evidence_outside_the_allowlist() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(MIGRATION).unwrap();
+        let allowed = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let inside_file = allowed.path().join("proof.txt");
+        let outside_file = outside.path().join("proof.txt");
+        std::fs::write(&inside_file, "proof").unwrap();
+        std::fs::write(&outside_file, "proof").unwrap();
+        let sha = hash(b"proof");
+        let allow = [allowed.path().to_path_buf()];
+        let freshness = |path: &Path| {
+            let id = record_with_evidence(&c, json!([{"path":path,"sha256":sha}]));
+            let v = get(&c, id, false, Some(&allow)).unwrap();
+            c.execute("DELETE FROM records WHERE id=?1", [id]).unwrap();
+            v["evidence_freshness"].as_str().unwrap().to_string()
+        };
+        // Same bytes, same hash: only the allowlist decides, so "stale" means the outside file was not opened.
+        assert_eq!(freshness(&inside_file), "current");
+        assert_eq!(freshness(&outside_file), "stale");
+        for remote in [
+            r"\\192.0.2.1\share\proof.txt",
+            r"\\?\UNC\192.0.2.1\share\proof.txt",
+            r"\\.\PhysicalDrive0",
+            "//192.0.2.1/share/proof.txt",
+        ] {
+            assert!(is_remote_or_device(Path::new(remote)), "{remote}");
+            assert_eq!(freshness(Path::new(remote)), "stale", "{remote}");
+        }
+        assert!(!is_remote_or_device(&inside_file));
+        #[cfg(windows)]
+        assert!(!is_remote_or_device(Path::new(r"\\?\C:\proof.txt")));
+    }
+
+    #[test]
+    fn search_hits_do_not_read_evidence() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(MIGRATION).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("proof.txt");
+        std::fs::write(&file, "proof").unwrap();
+        let id = record_with_evidence(&c, json!([{"path":file,"sha256":hash(b"proof")}]));
+        c.execute(
+            "INSERT INTO records_fts(rowid,body) VALUES(?1,'needle')",
+            [id],
+        )
+        .unwrap();
+        let hits = search(&c, "needle", 5, &Filters::default()).unwrap();
+        assert_eq!(hits[0]["evidence_freshness"], "not_computed");
+        assert_eq!(
+            get(&c, id, true, None).unwrap()["evidence_freshness"],
+            "not_computed"
+        );
+        let allow = [dir.path().to_path_buf()];
+        assert_eq!(
+            get(&c, id, true, Some(&allow)).unwrap()["evidence_freshness"],
+            "current"
+        );
     }
 }
