@@ -160,6 +160,7 @@ pub use recurrence::*;
 pub use rescope::*;
 use scope::{ScopeFilter, live_where, rows_where};
 use sensitive::sensitive_content_reason;
+pub use store_ops::agent_can_read;
 use store_ops::{chunk_of, memory_source, reindex, retire, source_status};
 pub use supersedes::*;
 pub use sweep::*;

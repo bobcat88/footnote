@@ -1347,6 +1347,11 @@ fn dispatch(
                 if record {
                     record_by_id(&c, id)
                 } else {
+                    // A forgotten, superseded or other-project memory reads as an unknown id (#534).
+                    #[cfg(feature = "memory")]
+                    if is_mem && !crate::memory::agent_can_read(&c, id, session_project)? {
+                        bail!("chunk not found: id={id}");
+                    }
                     #[allow(unused_mut)]
                     let mut hit = chunk_by_id(&c, id)?;
                     #[cfg(feature = "memory")]
@@ -1465,7 +1470,12 @@ fn dispatch(
         }
         #[cfg(feature = "memory")]
         "footnote_forget" => {
-            crate::memory::forget_with_visibility(&mut memory_db(db)?, int_arg(args, "id")?, true)
+            let id = int_arg(args, "id")?;
+            let report = crate::memory::forget_for_agent(&mut memory_db(db)?, id, session_project)?;
+            if let Ok(c) = read_db(db) {
+                log_mcp_activity(db, &c, "forget", None, session_meta, vec![id]);
+            }
+            Ok(report)
         }
         #[cfg(all(feature = "memory", feature = "library"))]
         "footnote_skill_edit" => skill_edit(args, session_meta),
@@ -4267,6 +4277,90 @@ mod tests {
                 .contains("FILE_FLAG_OPEN_REPARSE_POINT")),
             "expected anchored memory in {res}"
         );
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn forget_and_get_refuse_other_projects_and_retired_memories() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("memory.db");
+        let mut conn = crate::app::open(&db, true).unwrap();
+        let rows = [
+            ("alpha", "Alpha deploys run from the release branch."),
+            ("beta", "Beta deploys run from the main branch."),
+            ("global", "Tabs beat spaces in every Makefile."),
+            ("alpha", "Alpha cache lives under target."),
+        ];
+        let items: Vec<Value> = rows
+            .iter()
+            .map(|(scope, text)| json!({"text": text, "kind": "fact", "scope": scope, "observed_at": "2026-12-05"}))
+            .collect();
+        let saved = crate::memory::remember(&mut conn, &json!(items), &[], "cli").unwrap();
+        let ids: Vec<i64> = saved["stored"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_i64().unwrap())
+            .collect();
+        let (alpha, beta, global, retired) = (ids[0], ids[1], ids[2], ids[3]);
+        crate::memory::forget(&mut conn, retired).unwrap();
+        drop(conn);
+
+        let shared = Shared::new_lazy_audit(&db, None, None);
+        let meta = SessionMeta {
+            project: Some("alpha".into()),
+            ..Default::default()
+        };
+        let call = |tool: &str, id: i64| {
+            let args = if tool == "footnote_get" {
+                json!({"id": id, "verbose": true})
+            } else {
+                json!({"id": id})
+            };
+            dispatch(&shared, tool, &args, &meta)
+        };
+        let message = |r: Result<Value>| format!("{:#}", r.unwrap_err());
+
+        assert!(
+            message(call("footnote_forget", beta))
+                .contains(&format!("no agent memory with id {beta}"))
+        );
+        assert!(message(call("footnote_forget", retired)).contains("no agent memory with id"));
+        assert!(message(call("footnote_get", beta)).contains("chunk not found"));
+        assert!(message(call("footnote_get", retired)).contains("chunk not found"));
+        // A batch read reports the refused ids as errors beside the readable one.
+        let batch = dispatch(
+            &shared,
+            "footnote_get",
+            &json!({"id": [alpha, beta], "verbose": true}),
+            &meta,
+        )
+        .unwrap();
+        assert!(
+            batch[0]["error"].is_null() && !batch[1]["error"].is_null(),
+            "{batch}"
+        );
+
+        assert_eq!(call("footnote_get", alpha).unwrap()["id"], alpha);
+        assert_eq!(call("footnote_get", global).unwrap()["id"], global);
+        assert_eq!(call("footnote_forget", alpha).unwrap()["forgotten"], alpha);
+        assert_eq!(
+            call("footnote_forget", global).unwrap()["forgotten"],
+            global
+        );
+        // The refused forget left the other project's memory live.
+        let other = SessionMeta {
+            project: Some("beta".into()),
+            ..Default::default()
+        };
+        let live = dispatch(
+            &shared,
+            "footnote_get",
+            &json!({"id": beta, "verbose": true}),
+            &other,
+        )
+        .unwrap();
+        assert_eq!(live["id"], beta);
     }
 
     #[cfg(all(feature = "memory", feature = "library"))]
