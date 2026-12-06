@@ -753,6 +753,64 @@ fn ignored_new_files_are_not_out_of_date() {
     assert_eq!(f.added, vec!["real.py".to_string()], "{f:?}");
 }
 
+/// #504: a folder with no tracked source (only docs and data, or nothing at all) gets its first source file later; only that
+/// folder's own time moves, so the check must have stamped it.
+#[test]
+fn a_first_source_in_a_source_free_folder_is_out_of_date() {
+    let p = project(PY.files);
+    write_all(
+        &p.root,
+        &[
+            (
+                "scripts/README.md",
+                "# scripts
+",
+            ),
+            (
+                "scripts/data.csv",
+                "a,b
+",
+            ),
+        ],
+    );
+    std::fs::create_dir_all(p.root.join("empty")).unwrap();
+    // Past the racy window, so the folders' stamped times are trusted rather than re-listed every time.
+    std::thread::sleep(Duration::from_millis(3300));
+    footnote_code::index_parser(&p.root, &p.db).unwrap();
+    footnote_code::sync::forget_check(&p.db);
+    assert!(footnote_code::check(&p.db).unwrap().clean());
+    write_all(
+        &p.root,
+        &[(
+            "scripts/tool.py",
+            "def tool():
+    return 1
+",
+        )],
+    );
+    write_all(
+        &p.root,
+        &[(
+            "empty/first.py",
+            "def first():
+    return 2
+",
+        )],
+    );
+    footnote_code::sync::forget_check(&p.db);
+    let f = footnote_code::check(&p.db).unwrap();
+    assert_eq!(
+        f.added,
+        vec!["empty/first.py".to_string(), "scripts/tool.py".to_string()],
+        "{f:?}"
+    );
+    let s = footnote_code::sync(&p.root, &p.db).unwrap();
+    assert_eq!(s["sync"], "incremental", "{s}");
+    assert_parity(&p, "first source in a source-free folder");
+    footnote_code::sync::forget_check(&p.db);
+    assert!(footnote_code::check(&p.db).unwrap().clean());
+}
+
 /// Review finding 4 (Unix): a tracked file swapped for a link to a device reads as deleted; the sync neither blocks nor
 /// reads it.
 #[cfg(unix)]
