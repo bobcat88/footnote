@@ -1130,3 +1130,16 @@ malformed_line
 ";
     assert_eq!(count_numstat_lines(numstat), 165);
 }
+
+#[test]
+fn quick_git_timeout_only_ever_rises() {
+    use std::time::Duration;
+    let ms = |v| Duration::from_millis(v);
+    assert_eq!(git_timeout_from(None, 500), ms(500));
+    assert_eq!(git_timeout_from(Some("30000"), 500), ms(30_000));
+    assert_eq!(git_timeout_from(Some(" 2000 "), 500), ms(2000));
+    // Lower, empty or malformed values never shorten the production budget.
+    assert_eq!(git_timeout_from(Some("10"), 500), ms(500));
+    assert_eq!(git_timeout_from(Some("fast"), 500), ms(500));
+    assert_eq!(git_timeout_from(Some(""), 1500), ms(1500));
+}
