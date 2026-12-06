@@ -3650,9 +3650,22 @@ fn plan_dissolve(
             };
             let ptree = parse_tree(CodeLang::Rust, &plive.guarded.text)?;
             let old_name = om.segments.last().map(String::as_str).unwrap_or("");
-            if let Some(RustModDecl { span, .. }) =
+            if let Some(RustModDecl { span, attrs, .. }) =
                 find_rust_mod_decl(ptree.root_node(), &plive.bytes, old_name)
             {
+                // The declaration is removed with its attributes, so a `#[cfg]` would be lost and
+                // the body compiled everywhere. Doc comments are the only ones safe to drop.
+                if let Some(attr) = attrs.iter().find(|a| a.starts_with('#')) {
+                    conflicts.push(RefactorConflict::at(
+                        "mod_attribute",
+                        &parent_file,
+                        Some(span.2),
+                        format!(
+                            "`mod {old_name};` has `{attr}`; dissolving would drop it. \
+                             Remove the attribute or inline the module by hand"
+                        ),
+                    ));
+                }
                 let rm_span = expand_to_full_line(&plive.bytes, span.0, span.1);
                 shas.insert(parent_file.clone(), plive.guarded.sha256.clone());
                 edits_by_file
@@ -6683,7 +6696,7 @@ pub fn label() -> &'static str { "helper" }
         write_file(
             t.path(),
             "src/lib.rs",
-            "#[allow(dead_code)]\nmod extra;\npub mod other;\n",
+            "/// extra\nmod extra;\npub mod other;\n",
         );
         write_file(t.path(), "src/extra.rs", "pub fn part() {}\n");
         write_file(t.path(), "src/other.rs", "pub fn o() {}\n");
@@ -6699,6 +6712,43 @@ pub fn label() -> &'static str { "helper" }
         apply_plan(t.path(), None, &plan).unwrap();
         let lib = fs::read_to_string(t.path().join("src/lib.rs")).unwrap();
         assert_eq!(lib, "pub mod other;\n");
+    }
+
+    #[test]
+    fn rust_dissolve_blocks_a_cfg_gated_mod() {
+        for attr in [
+            "#[cfg(test)]",
+            "#[cfg(feature = \"y\")]",
+            "#[allow(dead_code)]",
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            write_file(
+                t.path(),
+                "Cargo.toml",
+                "[package]\nname = \"dissolve_cfg\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            );
+            let lib = format!("/// docs\n{attr}\nmod extra;\npub mod other;\n");
+            write_file(t.path(), "src/lib.rs", &lib);
+            write_file(t.path(), "src/extra.rs", "pub fn part() {}\n");
+            write_file(t.path(), "src/other.rs", "pub fn o() {}\n");
+            let plan = plan_refactor(
+                None,
+                t.path(),
+                RefactorKind::Dissolve,
+                "src/extra.rs",
+                "src/other.rs",
+            )
+            .unwrap();
+            assert!(!plan.safe, "{attr} must block the dissolve");
+            let c = plan
+                .conflicts
+                .iter()
+                .find(|c| c.kind == "mod_attribute")
+                .unwrap_or_else(|| panic!("{attr}: {:?}", plan.conflicts));
+            assert!(c.detail.contains(attr), "{}", c.detail);
+            assert_eq!(c.path.as_deref(), Some("src/lib.rs"));
+            assert!(plan.files.is_empty());
+        }
     }
 
     #[test]
