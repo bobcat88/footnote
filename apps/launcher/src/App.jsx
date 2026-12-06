@@ -45,7 +45,7 @@ import {
   parseLauncherRoute,
   resolveLauncherRoute,
 } from "./nav.js";
-import { resolveInboxTab } from "./reviewInbox.js";
+import { INBOX_READS, readInbox, resolveInboxTab } from "./reviewInbox.js";
 import { formatRoute, loadLastRoute, saveLastRoute } from "./route.js";
 import { UPDATE_CHECK_KEY, UPDATE_CHECK_EVENT, announceUpdateCheck, autoCheckOn, idleUpdateTip, updateCheckToast } from "./updateCheck.js";
 import { PALETTES, Scroll, Switch, Tip, Toasts, clip, toast, usePalette, useSpotlight } from "./ui.jsx";
@@ -205,26 +205,18 @@ export default function App() {
     // Wait for the first status/projects/activity read so cold start runs 3 engine calls, then 5, not 8 at once.
     if (inboxTick === 0) return;
     let live = true;
-    const read = (...args) => footnoteRecent(SUMMARY_FRESH_MS, ...args).catch(() => null);
-    Promise.all([
-      read("memory-review"),
-      read("docs", "auto"),
-      read("options"),
-      read("corpora"),
-      read("docs", "list"),
-    ]).then(([review, autoDocs, options, corpora, docs]) => {
-      if (live) setInboxSummary({ review, autoDocs, options, corpora, docs });
+    const reads = INBOX_READS.filter(([key]) => key !== "skillsList");
+    readInbox((...args) => footnoteRecent(SUMMARY_FRESH_MS, ...args), reads).then(({ values }) => {
+      // A failed read keeps the last good value; the badge stays blank until `memory-review` has answered (#569).
+      if (live) setInboxSummary((prev) => ({ ...prev, ...values }));
     });
     return () => {
       live = false;
     };
   }, [inboxTick]);
 
-  const inboxCounts = countInboxPending({
-    ...(inboxSummary ?? {}),
-    projects,
-    status,
-  });
+  const inboxCounts =
+    inboxSummary?.review != null ? countInboxPending({ ...inboxSummary, projects, status }) : null;
   const meta = SCREENS[screen];
   useSpotlight();
   useUpdatedNote(status);

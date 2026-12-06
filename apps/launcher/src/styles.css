@@ -692,6 +692,9 @@ code.cmd { font-family: var(--f-mono); font-size: var(--t-s); color: var(--text)
 .inbox-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin: 14px 0 18px; }
 .inbox-skels { display: flex; flex-direction: column; gap: 10px; }
 .inbox-clear { display: flex; align-items: center; gap: 14px; padding: 18px 20px; }
+.inbox-error { display: flex; align-items: center; gap: 14px; padding: 14px 18px; margin-bottom: 14px; }
+.inbox-error > div { flex: 1; min-width: 0; }
+.inbox-error p { margin: 2px 0 0; overflow-wrap: anywhere; }
 .inbox-ok-ic { color: var(--ok); flex: none; }
 .inbox-sec { display: flex; flex-direction: column; gap: 10px; margin-bottom: 22px; }
 .inbox-sec-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
