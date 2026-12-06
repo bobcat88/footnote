@@ -180,15 +180,41 @@ fn lib_json(l: &Lib) -> Value {
     })
 }
 
+/// The docs cache site of `l`: qualified by ecosystem so cargo `uuid` and npm `uuid` never share a corpus (#529).
+/// Cargo keeps the `docsrs-` convention the site matcher reads as Rust; the others take their ecosystem as a suffix.
 fn cache_key(l: &Lib) -> (String, String) {
-    let site = docs::safe("site", &l.name).unwrap_or_else(|_| l.name.clone());
-    let version = match l.version.as_deref() {
+    let name = docs::safe("site", &l.name).unwrap_or_else(|_| l.name.clone());
+    let site = match l.eco.as_str() {
+        "cargo" => format!("docsrs-{name}"),
+        eco => format!("{name}-{eco}"),
+    };
+    (site, cache_version(l))
+}
+
+fn cache_version(l: &Lib) -> String {
+    match l.version.as_deref() {
         Some(v) if l.exact && !v.is_empty() => {
             docs::safe("version", v).unwrap_or_else(|_| "latest".into())
         }
         _ => "latest".to_string(),
-    };
-    (site, version)
+    }
+}
+
+/// Where `l`'s corpus already is, if anywhere: its own key, else a corpus cached under the bare name before the key
+/// carried the ecosystem. That old corpus has no recorded origin, so it only counts for a name no other detected
+/// library shares across ecosystems; otherwise it could be the twin's docs. shortcut: a bare-name corpus built from
+/// another project's twin is still trusted for a project without one; upgrade when the origin is stored per corpus.
+fn cached_key(state: &Path, l: &Lib, libs: &[Lib]) -> Result<Option<(String, String)>> {
+    let key = cache_key(l);
+    if docs::is_cached(state, &key.0, &key.1)? {
+        return Ok(Some(key));
+    }
+    let twin = libs.iter().any(|o| o.name == l.name && o.eco != l.eco);
+    let legacy = (
+        docs::safe("site", &l.name).unwrap_or_else(|_| l.name.clone()),
+        key.1,
+    );
+    Ok((!twin && docs::is_cached(state, &legacy.0, &legacy.1)?).then_some(legacy))
 }
 
 fn status_str(consent: Option<bool>) -> &'static str {
@@ -416,8 +442,7 @@ fn sync_approved(state: &Path, root: &Path, libs: &[Lib], a: &Add) -> Result<Val
     let mut cached = Vec::new();
     let mut uncached = Vec::new();
     for l in libs {
-        let (site, version) = cache_key(l);
-        if docs::is_cached(state, &site, &version)? {
+        if let Some((site, version)) = cached_key(state, l, libs)? {
             cached.push(json!({
                 "name": l.name,
                 "ecosystem": l.eco,
@@ -425,6 +450,7 @@ fn sync_approved(state: &Path, root: &Path, libs: &[Lib], a: &Add) -> Result<Val
                 "version": version,
             }));
         } else {
+            let (site, version) = cache_key(l);
             uncached.push((l, site, version));
         }
     }
@@ -516,6 +542,62 @@ mod tests {
     use super::registry::*;
     use super::*;
     use url::Url;
+
+    #[test]
+    fn same_name_in_two_ecosystems_gets_two_cache_sites() {
+        let cargo = cache_key(&mk_lib("cargo", "uuid", None, false));
+        let npm = cache_key(&mk_lib("npm", "uuid", None, false));
+        assert_ne!(cargo, npm);
+        assert_eq!(cargo.0, "docsrs-uuid");
+        assert_eq!(npm.0, "uuid-npm");
+    }
+
+    fn put_corpus(state: &Path, site: &str, version: &str) {
+        let db = docs::cache_db_path(state, site, version);
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        std::fs::write(db, b"x").unwrap();
+    }
+
+    #[test]
+    fn a_twin_is_cached_only_by_its_own_corpus() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let cargo = mk_lib("cargo", "uuid", None, false);
+        let npm = mk_lib("npm", "uuid", None, false);
+        let libs = [cargo.clone(), npm.clone()];
+        assert!(cached_key(state, &cargo, &libs).unwrap().is_none());
+        put_corpus(state, "docsrs-uuid", "latest");
+        assert_eq!(
+            cached_key(state, &cargo, &libs).unwrap().unwrap().0,
+            "docsrs-uuid"
+        );
+        assert!(cached_key(state, &npm, &libs).unwrap().is_none());
+        put_corpus(state, "uuid-npm", "latest");
+        assert_eq!(
+            cached_key(state, &npm, &libs).unwrap().unwrap().0,
+            "uuid-npm"
+        );
+    }
+
+    #[test]
+    fn a_bare_name_cache_still_serves_a_name_without_a_twin() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        put_corpus(state, "uuid", "latest");
+        let npm = mk_lib("npm", "uuid", None, false);
+        let cargo = mk_lib("cargo", "uuid", None, false);
+        assert_eq!(
+            cached_key(state, &npm, std::slice::from_ref(&npm))
+                .unwrap()
+                .unwrap()
+                .0,
+            "uuid"
+        );
+        // With a twin the old corpus could belong to either, so neither trusts it.
+        let both = [npm.clone(), cargo.clone()];
+        assert!(cached_key(state, &npm, &both).unwrap().is_none());
+        assert!(cached_key(state, &cargo, &both).unwrap().is_none());
+    }
 
     #[test]
     fn prompt_for_library_count_uses_singular_only_for_one() {

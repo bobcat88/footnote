@@ -274,10 +274,10 @@ fn code_index_asks_once_resolves_registries_and_skips_cached_and_disabled() {
         .iter()
         .filter_map(|l| l["site"].as_str())
         .collect();
-    assert!(ingested.contains(&"serde"), "{yes}");
-    assert!(ingested.contains(&"requests"), "{yes}");
-    assert!(ingested.contains(&"express"), "{yes}");
-    assert!(ingested.contains(&"-acme-ui"), "{yes}");
+    assert!(ingested.contains(&"docsrs-serde"), "{yes}");
+    assert!(ingested.contains(&"requests-pypi"), "{yes}");
+    assert!(ingested.contains(&"express-npm"), "{yes}");
+    assert!(ingested.contains(&"-acme-ui-npm"), "{yes}");
 
     let skipped = yes["skipped"].as_array().unwrap();
     assert_eq!(skipped.len(), 1, "{yes}");
@@ -325,17 +325,17 @@ fn code_index_asks_once_resolves_registries_and_skips_cached_and_disabled() {
         .iter()
         .filter_map(|c| c["site"].as_str())
         .collect();
-    assert!(cached.contains(&"serde"), "{idx2}");
-    assert!(cached.contains(&"requests"), "{idx2}");
-    assert!(cached.contains(&"express"), "{idx2}");
-    assert!(cached.contains(&"-acme-ui"), "{idx2}");
+    assert!(cached.contains(&"docsrs-serde"), "{idx2}");
+    assert!(cached.contains(&"requests-pypi"), "{idx2}");
+    assert!(cached.contains(&"express-npm"), "{idx2}");
+    assert!(cached.contains(&"-acme-ui-npm"), "{idx2}");
     let newly_ingested: Vec<&str> = idx2["auto_docs"]["libraries"]
         .as_array()
         .unwrap()
         .iter()
         .filter_map(|l| l["site"].as_str())
         .collect();
-    assert_eq!(newly_ingested, vec!["anyhow"], "{idx2}");
+    assert_eq!(newly_ingested, vec!["docsrs-anyhow"], "{idx2}");
     assert!(
         !docs_log
             .lock()
@@ -511,7 +511,10 @@ fn docs_auto_pins_docs_host_and_surfaces_quarantined_pages_in_docs_list() {
     );
     assert_eq!(res["quarantined"], 1, "{res}");
     let libs = res["libraries"].as_array().unwrap();
-    let safe_entry = libs.iter().find(|l| l["site"] == "safe_lib").unwrap();
+    let safe_entry = libs
+        .iter()
+        .find(|l| l["site"] == "docsrs-safe_lib")
+        .unwrap();
     assert_eq!(safe_entry["quarantined"], 1, "{safe_entry}");
     let redir_entry = libs
         .iter()
@@ -530,7 +533,7 @@ fn docs_auto_pins_docs_host_and_surfaces_quarantined_pages_in_docs_list() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|d| d["site"] == "safe_lib")
+        .find(|d| d["site"] == "docsrs-safe_lib")
         .unwrap();
     assert_eq!(row["quarantined"], 1, "{row}");
     assert_eq!(
@@ -691,10 +694,10 @@ fn docs_auto_rejects_crafted_manifest_entries_and_encodes_scoped_npm() {
     assert_eq!(
         ingested,
         vec![
-            "-types-node",
-            "github.com-gin-gonic-gin",
-            "requests",
-            "serde"
+            "-types-node-npm",
+            "docsrs-serde",
+            "github.com-gin-gonic-gin-go",
+            "requests-pypi"
         ],
         "{res}"
     );
