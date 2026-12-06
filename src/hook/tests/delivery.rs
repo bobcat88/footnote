@@ -1828,3 +1828,84 @@ fn turn_allocator_guardrail_cue_respects_budget_and_max_once_per_session() {
     assert!(wide_res.text.contains(cue1));
     assert!(!wide_res.text.contains(cue2));
 }
+
+/// A resident-on settings value whose daemon does not exist (fresh temp db, nothing listening) and a db with one memory.
+fn no_daemon_fixture() -> (tempfile::TempDir, PathBuf, Settings) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("memory.db");
+    let mut c = crate::app::open(&db, true).unwrap();
+    crate::memory::remember(
+        &mut c,
+        &json!([{
+            "text": "zzspawnfallback keyword survives a failed daemon spawn",
+            "kind": "fact",
+            "scope": "proj",
+            "observed_at": "2026-12-01"
+        }]),
+        &[],
+        "cli",
+    )
+    .unwrap();
+    drop(c);
+    let s = Settings {
+        resident: true,
+        models: vec!["test-model".into()],
+        ..Default::default()
+    };
+    (dir, db, s)
+}
+
+#[test]
+fn a_failed_daemon_spawn_does_not_drop_the_local_recall() {
+    use std::cell::Cell;
+    let (_dir, db, s) = no_daemon_fixture();
+    let logged = Cell::new(0);
+    let v = recall_with(&s, &db, "proj", "zzspawnfallback", &[], 4, || {
+        best_effort_spawn(
+            || Err(anyhow::anyhow!("CreateProcessW failed")),
+            |e| {
+                assert_eq!(e.to_string(), "CreateProcessW failed");
+                logged.set(logged.get() + 1);
+            },
+        );
+    })
+    .expect("a failed spawn must not fail the recall");
+    assert_eq!(logged.get(), 1, "the spawn failure is logged once");
+    assert!(
+        v.to_string().contains("zzspawnfallback"),
+        "local recall result expected: {v}"
+    );
+}
+
+#[cfg(feature = "library")]
+#[test]
+fn a_failed_daemon_spawn_does_not_drop_the_pipelined_recall() {
+    use std::cell::Cell;
+    let (dir, db, s) = no_daemon_fixture();
+    let state = dir.path().join("state");
+    fs::create_dir_all(&state).unwrap();
+    let logged = Cell::new(0);
+    let (hits, _skills) = recall_and_skills_pipelined_with(
+        &state,
+        &db,
+        &s,
+        "proj",
+        "zzspawnfallback",
+        &[],
+        4,
+        "zzspawnfallback",
+        &[],
+        || {
+            best_effort_spawn(
+                || Err(anyhow::anyhow!("CreateProcessW failed")),
+                |_| logged.set(logged.get() + 1),
+            );
+        },
+    )
+    .expect("a failed spawn must not fail the recall");
+    assert_eq!(logged.get(), 1, "the spawn failure is logged once");
+    assert!(
+        hits.to_string().contains("zzspawnfallback"),
+        "local recall result expected: {hits}"
+    );
+}
