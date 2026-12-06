@@ -162,6 +162,36 @@ pub(super) fn spawn_resident_daemon(s: &Settings, db: &Path) -> Result<()> {
     )
 }
 
+/// Start the daemon for the next prompts. A failed spawn (a locked or just-replaced executable, a process limit) is logged
+/// and dropped: the prompt in hand is still answered from the local database (#531).
+fn start_daemon_or_log(s: &Settings, db: &Path) {
+    best_effort_spawn(|| spawn_resident_daemon(s, db), log_spawn_failure);
+}
+
+pub(super) fn best_effort_spawn(
+    spawn: impl FnOnce() -> Result<()>,
+    log: impl FnOnce(&anyhow::Error),
+) {
+    if let Err(e) = spawn() {
+        log(&e);
+    }
+}
+
+/// One `hook.log` line: the time and the outer error only, like `hook::log_line`, so no path or user text lands in it.
+fn log_spawn_failure(e: &anyhow::Error) {
+    let Ok(state) = crate::state::state_dir() else {
+        return;
+    };
+    let dir = state.join("memory-hook");
+    if crate::state::ensure_private_dir(&dir).is_ok() {
+        let line = format!(
+            "{} resident daemon spawn failed: {e}",
+            time::OffsetDateTime::now_utc().unix_timestamp()
+        );
+        let _ = crate::state::append_line(&dir.join("hook.log"), &line);
+    }
+}
+
 /// Start the resident daemon for `db` on behalf of an MCP front-end that found none (#391), under the condition the hook
 /// uses: `memory.resident` on and models configured (with none there is nothing to keep warm). `Ok(false)`: nothing was
 /// started.
@@ -263,6 +293,34 @@ pub(super) fn recall_and_skills_pipelined(
     prompt: &str,
     seen: &[String],
 ) -> Result<(Value, Vec<Value>)> {
+    recall_and_skills_pipelined_with(
+        state,
+        db,
+        s,
+        project,
+        recall_query,
+        anchors,
+        recall_limit,
+        prompt,
+        seen,
+        || start_daemon_or_log(s, db),
+    )
+}
+
+#[cfg(feature = "library")]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn recall_and_skills_pipelined_with(
+    state: &Path,
+    db: &Path,
+    s: &Settings,
+    project: &str,
+    recall_query: &str,
+    anchors: &[String],
+    recall_limit: usize,
+    prompt: &str,
+    seen: &[String],
+    start_daemon: impl FnOnce(),
+) -> Result<(Value, Vec<Value>)> {
     let (send, recv) = std::sync::mpsc::channel();
     let resident_db = db.to_path_buf();
     let r_args = recall_args(s, project, recall_query, anchors, recall_limit);
@@ -286,7 +344,7 @@ pub(super) fn recall_and_skills_pipelined(
     let (daemon_recall, daemon_skills) = match recv.recv_timeout(Duration::from_secs(2)) {
         Ok(Some(Ok(replies))) => decode_pipelined_prompt_replies(replies),
         Ok(None) => {
-            spawn_resident_daemon(s, db)?;
+            start_daemon();
             (None, None)
         }
         Ok(Some(Err(_))) | Err(_) => (None, None),
@@ -310,6 +368,20 @@ pub(super) fn recall(
     anchors: &[String],
     limit: usize,
 ) -> Result<Value> {
+    recall_with(s, db, project, query, anchors, limit, || {
+        start_daemon_or_log(s, db)
+    })
+}
+
+pub(super) fn recall_with(
+    s: &Settings,
+    db: &Path,
+    project: &str,
+    query: &str,
+    anchors: &[String],
+    limit: usize,
+    start_daemon: impl FnOnce(),
+) -> Result<Value> {
     if s.resident && !s.models.is_empty() {
         let (send, recv) = std::sync::mpsc::channel();
         let (resident_db, args) = (
@@ -327,7 +399,7 @@ pub(super) fn recall(
         match recv.recv_timeout(Duration::from_secs(2)) {
             Ok(Some(Ok(value))) => return Ok(value),
             // No daemon: start one for the next prompts; this one is answered by keyword.
-            Ok(None) => spawn_resident_daemon(s, db)?,
+            Ok(None) => start_daemon(),
             // A daemon is there but late (still loading its models after a start, or busy) or it failed this call: answer
             // by keyword and leave it alone. Another daemon would take its socket over (on Unix the new listener replaces
             // the socket file) and leave this one holding its models with no new connection.
