@@ -16,6 +16,7 @@ section is also its GitHub release notes.
 - Preserve document tracking when its settings cannot be read, and remove incompatible embeddings before publishing an installed bundle (#447).
 - Refresh cached keyword search results when a corpus database is replaced, and retry opening its index if an update is in progress (#421).
 - Preserve added and deleted lines when replaying Git patches through stdin, and shorten ripgrep context prefixes while keeping match lines and context text intact (#455).
+- Stop installer upgrades from leaving a full set of `.replaced-*` copies of the engine, launcher and DLLs behind: each upgrade deletes the copies the previous one left, and only the newest `footnote.exe` copy stays for `footnote rollback` (#556).
 
 ## 0.16.0 - 2026-12-03
 
