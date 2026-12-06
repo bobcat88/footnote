@@ -191,7 +191,7 @@ pub fn copy_encrypted(source: &Path, output: &Path, key: &[u8; 32]) -> Result<()
             | OpenFlags::SQLITE_OPEN_URI,
     )?;
     protect_temporary_storage(&c)?;
-    c.busy_timeout(Duration::from_secs(5))?;
+    c.busy_timeout(BUSY)?;
     let raw_key = sqlcipher_raw_key(key);
     c.execute(
         "ATTACH DATABASE ?1 AS footnote_source KEY ?2",
@@ -286,8 +286,15 @@ pub(crate) fn write_tx<T>(c: &Connection, f: impl FnOnce(&Connection) -> Result<
     r
 }
 
+/// Lock wait for normal work on an open store.
+const BUSY: Duration = Duration::from_secs(5);
+/// Lock wait while `finish_open` sets up the store (#580). The first open of a store switches it to WAL in a
+/// rollback-journal transaction, and the last close checkpoints it; both hold an exclusive file lock across fsyncs.
+/// Openers that lost the WAL race wait on that lock, and when the disk is busy the fsyncs outlast `BUSY`.
+const OPEN_BUSY: Duration = Duration::from_secs(30);
+
 fn finish_open(mut c: Connection, write: bool) -> Result<Connection> {
-    c.busy_timeout(Duration::from_secs(5))?;
+    c.busy_timeout(OPEN_BUSY)?;
     let encrypted = is_encrypted_conn(&c);
     let writable = !c.is_readonly(rusqlite::MAIN_DB)?;
     if writable && !encrypted {
@@ -344,6 +351,7 @@ fn finish_open(mut c: Connection, write: bool) -> Result<Connection> {
     } else if !write && version != SCHEMA {
         bail!("schema migration required; run a write command");
     }
+    c.busy_timeout(BUSY)?;
     Ok(c)
 }
 /// Markdown heading level and text (`## Title` -> 2, "Title"); `#hashtag` and `#!/bin/sh` are not headings.
@@ -1199,6 +1207,16 @@ mod fastpath_tests {
             serde_json::json!("plain"),
         ];
         assert_eq!(json_len(&v), serde_json::to_vec(&v).unwrap().len() as u64);
+    }
+
+    #[test]
+    fn open_waits_longer_for_locks_only_while_setting_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open(&dir.path().join("busy.db"), true).unwrap();
+        let ms: i64 = conn
+            .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+            .unwrap();
+        assert_eq!(ms, BUSY.as_millis() as i64);
     }
 
     #[test]
