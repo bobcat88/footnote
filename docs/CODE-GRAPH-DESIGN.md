@@ -700,9 +700,13 @@ changed (`stale`), and nothing else. The design in section 5 asked for CodeGraph
      resets them, or a lost store) it answers `NEEDS_FULL` without parsing, and the background sync does the work (#420).
    - Files are read only when they are regular files reached through no link (a link to `/dev/zero` or a FIFO reads as
      deleted) and at most 16 MiB. Temporary files of a killed build older than an hour are swept by the next build or sync.
-4. **Agent edits.** The PostToolUse hook, for edit tools on a tracked source file and for shell commands, starts one detached
-   `footnote code-sync --queued`; a sync already waiting for the same graph makes it return at once. A one-file sync costs
-   0.4 s on Footnote and 1.4 s on nest, above the 150 ms a hook may take, so the agent never waits for it.
+4. **Agent edits.** The `PostToolUse` / `PostToolUseFailure` hook, for edit tools on a tracked source file and for non-read-only
+   shell commands, clears `<graph>.fresh` and starts a detached `footnote code-sync --queued`; a sync already waiting
+   for the same graph makes it return at once. Strictly read-only shell commands (`ls`, `cat`, `rg`, `git status`/`diff`,
+   read-only `footnote run -- ...` pipelines) skip `forget_check` and spawning altogether so `<graph>.fresh` stays warm,
+   and bursts of mutating shell commands within 3 s (`sync-debounce`) clear `<graph>.fresh` while debouncing redundant
+   spawns so queries still re-check disk cleanly. A one-file sync costs 0.4 s on Footnote and 1.4 s on nest, above the
+   150 ms a hook may take, so the agent never waits for it.
 5. **Query-time reconcile.** Before `footnote code`, `code-impact`, `code-map`, `code-unresolved` and the MCP code tool
    answer, the graph's stored size and modification time of every file (and of every folder, for new files) are compared with
    the disk, with a content hash only where they moved or are within three seconds of the stamp (git's "racy" rule). Up to 32

@@ -603,47 +603,96 @@ pub(super) fn handle_post_tool_branch_switch(
     Ok(context(e, allocated.text))
 }
 
-/// After a tool that may have changed files (an edit of a source file, any shell command), bring the project's code graph up
-/// to date (#416). A one-file sync costs more than a hook may (0.3 s and up), so it runs in one detached
-/// `footnote code-sync --queued`; the agent never waits for it, and a query that arrives first waits up to two seconds or
-/// says the graph is updating. Best effort: nothing here can fail the hook.
+/// After a tool that may have changed files (a tracked-file edit, or a potentially mutating shell command),
+/// bring the project's code graph up to date (#416, #535). Strictly read-only shell commands skip `forget_check`
+/// and spawning altogether; bursts of mutating shell commands clear `.fresh` so queries re-check disk, while
+/// debouncing redundant detached `footnote code-sync --queued` spawns inside `SHELL_SYNC_DEBOUNCE_MS`.
+#[cfg(feature = "code")]
+pub(super) const SHELL_SYNC_DEBOUNCE_MS: i64 = 3_000;
+
+#[cfg(feature = "code")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CodeSyncOutcome {
+    NotApplicable,
+    SkippedReadOnly,
+    Debounced,
+    Spawned,
+}
+
+#[cfg(feature = "code")]
+fn should_spawn_shell_sync(db: &Path, now_ms: i64, window_ms: i64) -> bool {
+    let path = db.with_extension("sync-debounce");
+    if let Ok(raw) = std::fs::read_to_string(&path)
+        && let Ok(last_ms) = raw.trim().parse::<i64>()
+        && now_ms
+            .checked_sub(last_ms)
+            .is_some_and(|elapsed| (0..window_ms).contains(&elapsed))
+    {
+        return false;
+    }
+    let _ = crate::atomic::write_bytes_atomic(&path, now_ms.to_string().as_bytes());
+    true
+}
+
 #[cfg(feature = "code")]
 pub(super) fn code_sync_after_tool(state: &Path, e: &Event, event: &Value) {
+    let now_ms = i64::try_from(super::now_unix_ms()).unwrap_or(i64::MAX);
+    let _ = code_sync_after_tool_with(state, e, event, now_ms, |root| {
+        let _ = crate::app::spawn_code_sync(root);
+    });
+}
+
+#[cfg(feature = "code")]
+pub(super) fn code_sync_after_tool_with(
+    state: &Path,
+    e: &Event,
+    event: &Value,
+    now_ms: i64,
+    mut spawn_fn: impl FnMut(&Path),
+) -> CodeSyncOutcome {
     let tool = hook_tool_name(event);
-    let edited: Option<PathBuf> = if is_edit_tool(tool) && e.name == "PostToolUse" {
-        let Some(raw) = hook_tool_input(event).and_then(|input| {
-            [
-                "file_path",
-                "filePath",
-                "path",
-                "Path",
-                "TargetFile",
-                "target_file",
-            ]
-            .into_iter()
-            .find_map(|k| input.get(k).and_then(Value::as_str))
-        }) else {
-            return;
-        };
-        if !footnote_code::sync::is_tracked_path(raw) {
-            return;
-        }
-        let p = Path::new(raw.trim());
-        Some(if p.is_absolute() {
-            p.to_path_buf()
+    let (edited, is_shell): (Option<PathBuf>, bool) =
+        if is_edit_tool(tool) && e.name == "PostToolUse" {
+            let Some(raw) = hook_tool_input(event).and_then(|input| {
+                [
+                    "file_path",
+                    "filePath",
+                    "path",
+                    "Path",
+                    "TargetFile",
+                    "target_file",
+                ]
+                .into_iter()
+                .find_map(|k| input.get(k).and_then(Value::as_str))
+            }) else {
+                return CodeSyncOutcome::NotApplicable;
+            };
+            if !footnote_code::sync::is_tracked_path(raw) {
+                return CodeSyncOutcome::NotApplicable;
+            }
+            let p = Path::new(raw.trim());
+            (
+                Some(if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    Path::new(&e.cwd).join(p)
+                }),
+                false,
+            )
+        } else if is_shell_tool(tool) {
+            let cmd = extract_failed_command_line(event);
+            if crate::run::is_read_only_shell_command(cmd) {
+                return CodeSyncOutcome::SkippedReadOnly;
+            }
+            (None, true)
         } else {
-            Path::new(&e.cwd).join(p)
-        })
-    } else if is_shell_tool(tool) {
-        None
-    } else {
-        return;
-    };
+            return CodeSyncOutcome::NotApplicable;
+        };
     if e.cwd.is_empty()
         || !footnote_code::sync::autosync_enabled()
         || !product_enabled(state, "code")
     {
-        return;
+        return CodeSyncOutcome::NotApplicable;
     }
     let mut roots: Vec<PathBuf> = Vec::with_capacity(3);
     if let Repo::Read(facts) = read_repo(&e.cwd) {
@@ -660,10 +709,14 @@ pub(super) fn code_sync_after_tool(state: &Path, e: &Event, event: &Value) {
         };
         if db.is_file() {
             footnote_code::sync::forget_check(&db);
-            let _ = crate::app::spawn_code_sync(&root);
-            return;
+            if is_shell && !should_spawn_shell_sync(&db, now_ms, SHELL_SYNC_DEBOUNCE_MS) {
+                return CodeSyncOutcome::Debounced;
+            }
+            spawn_fn(&root);
+            return CodeSyncOutcome::Spawned;
         }
     }
+    CodeSyncOutcome::NotApplicable
 }
 
 pub(super) fn handle_post_tool_failure(

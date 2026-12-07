@@ -1306,3 +1306,330 @@ fn manifest_scripts_reads_plain_files_and_rejects_links() {
         "linked Makefile root must be rejected"
     );
 }
+
+#[cfg(feature = "code")]
+#[test]
+fn code_sync_after_tool_skips_read_only_shell_commands_and_keeps_clean_marker() {
+    let t = tempfile::tempdir().unwrap();
+    let (state, repo, _) = impact_fixture(t.path());
+    let db = crate::app::code_db_in(&state, &repo).unwrap();
+    let clean_marker = db.with_extension("fresh");
+    fs::write(&clean_marker, b"{\"at_ms\":1}").unwrap();
+
+    for (tool, key, cmd) in [
+        ("Bash", "command", "ls -la"),
+        ("Bash", "command", "git status"),
+        ("Bash", "command", "git -C src diff --stat"),
+        ("Bash", "command", "cat src/lib.rs"),
+        ("run_command", "CommandLine", "rg -n foo src"),
+        ("PowerShell", "CommandLine", "Get-ChildItem"),
+        ("Bash", "command", "cd src && git diff --stat"),
+        ("Bash", "command", "footnote run -- git status"),
+        ("Bash", "command", "footnote run -- rg -n foo . | head -20"),
+    ] {
+        let ev = json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "s-ro",
+            "cwd": repo.to_string_lossy(),
+            "tool_name": tool,
+            "tool_input": { key: cmd },
+        });
+        let mut spawns = 0usize;
+        let outcome = super::post_tool::code_sync_after_tool_with(
+            &state,
+            &Event::normalize(&ev),
+            &ev,
+            1_000,
+            |_| {
+                spawns += 1;
+            },
+        );
+        assert_eq!(
+            outcome,
+            super::post_tool::CodeSyncOutcome::SkippedReadOnly,
+            "{cmd}"
+        );
+        assert_eq!(spawns, 0, "{cmd}");
+        assert!(
+            clean_marker.exists(),
+            "read-only shell command `{cmd}` removed .fresh marker"
+        );
+        // Also verify top-level entrypoint preserves .fresh.
+        super::post_tool::code_sync_after_tool(&state, &Event::normalize(&ev), &ev);
+        assert!(
+            clean_marker.exists(),
+            "read-only top-level `{cmd}` removed .fresh marker"
+        );
+    }
+}
+
+#[cfg(feature = "code")]
+#[test]
+fn code_sync_after_tool_spawns_for_mutating_shell_and_debounces_bursts() {
+    let t = tempfile::tempdir().unwrap();
+    let (state, repo, _) = impact_fixture(t.path());
+    let db = crate::app::code_db_in(&state, &repo).unwrap();
+    let clean_marker = db.with_extension("fresh");
+    let mut spawn_count = 0usize;
+    let mut now_ms = 10_000i64;
+
+    let shell_ev = |cmd: &str| {
+        json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "s-mut",
+            "cwd": repo.to_string_lossy(),
+            "tool_name": "Bash",
+            "tool_input": { "command": cmd },
+        })
+    };
+
+    // Each mutating form outside the debounce window spawns cleanly and forgets `.fresh`.
+    for (idx, cmd) in [
+        "sed -i 's/a/b/' src/lib.rs",
+        "cargo fmt",
+        "git checkout main",
+        "git status && sed -i 's/a/b/' src/lib.rs",
+        "cat src/lib.rs > out.txt",
+        "echo x | tee src/lib.rs",
+        "footnote run -- cargo fmt",
+    ]
+    .iter()
+    .enumerate()
+    {
+        fs::write(&clean_marker, b"{\"at_ms\":1}").unwrap();
+        let ev = shell_ev(cmd);
+        let outcome = super::post_tool::code_sync_after_tool_with(
+            &state,
+            &Event::normalize(&ev),
+            &ev,
+            now_ms,
+            |_| spawn_count += 1,
+        );
+        assert_eq!(
+            outcome,
+            super::post_tool::CodeSyncOutcome::Spawned,
+            "cmd {idx}: {cmd}"
+        );
+        assert_eq!(spawn_count, idx + 1);
+        assert!(!clean_marker.exists(), "{cmd} kept stale .fresh");
+        now_ms += super::post_tool::SHELL_SYNC_DEBOUNCE_MS + 100;
+    }
+
+    // Burst of 5 mutating shell commands inside the debounce window spawns at most once,
+    // while still invalidating `.fresh` so the next code query cannot trust stale data.
+    let base_spawns = spawn_count;
+    for offset in 0..5 {
+        fs::write(&clean_marker, b"{\"at_ms\":1}").unwrap();
+        let ev = shell_ev("cargo test -q");
+        let outcome = super::post_tool::code_sync_after_tool_with(
+            &state,
+            &Event::normalize(&ev),
+            &ev,
+            now_ms + offset * 200,
+            |_| spawn_count += 1,
+        );
+        let expected = if offset == 0 {
+            super::post_tool::CodeSyncOutcome::Spawned
+        } else {
+            super::post_tool::CodeSyncOutcome::Debounced
+        };
+        assert_eq!(outcome, expected, "offset {offset}");
+        assert!(!clean_marker.exists(), "offset {offset} left stale .fresh");
+    }
+    assert_eq!(spawn_count, base_spawns + 1);
+
+    // Tracked edit tools inside the shell debounce window must still spawn immediately.
+    fs::write(&clean_marker, b"{\"at_ms\":1}").unwrap();
+    let edit_ev = json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": "s-mut",
+        "cwd": repo.to_string_lossy(),
+        "tool_name": "Edit",
+        "tool_input": { "file_path": "src/lib.rs" },
+    });
+    let edit_outcome = super::post_tool::code_sync_after_tool_with(
+        &state,
+        &Event::normalize(&edit_ev),
+        &edit_ev,
+        now_ms + 900,
+        |_| spawn_count += 1,
+    );
+    assert_eq!(edit_outcome, super::post_tool::CodeSyncOutcome::Spawned);
+    assert_eq!(spawn_count, base_spawns + 2);
+    assert!(!clean_marker.exists());
+
+    // After the debounce window expires, another mutating shell command spawns again.
+    let ev_after = shell_ev("cargo build");
+    let after_outcome = super::post_tool::code_sync_after_tool_with(
+        &state,
+        &Event::normalize(&ev_after),
+        &ev_after,
+        now_ms + super::post_tool::SHELL_SYNC_DEBOUNCE_MS + 1,
+        |_| spawn_count += 1,
+    );
+    assert_eq!(after_outcome, super::post_tool::CodeSyncOutcome::Spawned);
+    assert_eq!(spawn_count, base_spawns + 3);
+}
+
+#[cfg(feature = "code")]
+#[test]
+fn is_read_only_shell_command_fails_closed_on_mutations_and_bypasses() {
+    let allowed = [
+        "cd D:\\Projets\\Footnote",
+        "ls -la",
+        "git status",
+        "git -C src diff --stat",
+        "cat src\\lib.rs",
+        "rg -n foo src",
+        "RUST_LOG=info rg -n foo src",
+        "Get-ChildItem",
+        "cd src && git diff --stat",
+        "footnote run -- git status",
+        "footnote run -- rg -n foo . | head -20",
+        "footnote status",
+        "git config --get user.name",
+        "git config --list",
+        "git config get user.name",
+        "git config list",
+        "sort input.txt | uniq -c",
+        "uniq -f 1 input.txt",
+    ];
+    for cmd in allowed {
+        assert!(
+            crate::run::is_read_only_shell_command(cmd),
+            "expected read-only: {cmd:?}"
+        );
+    }
+
+    let rejected = [
+        "",
+        "   ",
+        // Unescaped backslash / Windows multiline / PowerShell `\"` & `` \`" `` / mixed quotes
+        "cd D:\\repo\\\ncargo fmt",
+        "dir C:\\repo\\\npython mutate.py",
+        "Write-Output \\; Remove-Item foo",
+        "Write-Output \\> out.txt",
+        "Write-Output \"a\\\" ; cargo fmt ; Write-Output \\\"b\"",
+        "dir \"C:\\\" ; cargo fmt ; echo \\\"x\"",
+        "Write-Output \"\\$(cargo fmt)\"",
+        "Write-Output \"\\`\"\" ; cargo fmt # \"",
+        "Write-Output ok\rcargo fmt",
+        "Write-Output ok # c\rcargo fmt",
+        "Write-Output \\`\" ; cargo fmt # \"",
+        "RIPGREP_CONFIG_PATH=evil.rc rg foo src",
+        "./ls",
+        "scripts/cat",
+        "scripts\\cat",
+        "rg --pre\\=sh .",
+        "rg \"--pre\"\\=sh .",
+        "rg \"\"\\--pre sh .",
+        "rg \\--pre sh .",
+        "sort \\-o out.txt",
+        "sort \"\"\\-o out.txt in.txt",
+        "tree \\-o out.txt",
+        "tree \"\"\\-o out.txt",
+        "git diff --output\\=out.patch",
+        "git diff \"\"\\--output=out.patch",
+        "git diff \\--ext-diff",
+        "git diff \"\"\\--ext-diff",
+        // Bundled/attached/abbreviated output or exec flags & uniq positional output
+        "sort -o out.txt in.txt",
+        "sort -uo out.txt in.txt",
+        "sort --output=out.txt in.txt",
+        "sort --out=out.txt in.txt",
+        "sort --compress-program=sh in.txt",
+        "sort --comp=sh in.txt",
+        "uniq input.txt output.txt",
+        "tree -o out.txt",
+        "tree -oout.txt",
+        "tree -ao out.txt",
+        "rg --pre=sh .",
+        "rg --hostname-bin=sh .",
+        // ANSI-C quoting bypass
+        "echo $'a\\'' ; rm -rf / # '",
+        // env execution & dangerous env prefixes
+        "env X=1 rm -rf tmp",
+        "env -S'rm -rf /'",
+        "env --split-string='cargo fmt'",
+        "\"FOO=1\" ls",
+        "GIT_EXTERNAL_DIFF=sh git diff",
+        // git config / grep / -c mutations
+        "git -c diff.external=sh diff",
+        "git -c core.fsmonitor=sh status",
+        "git diff --output=patch.diff",
+        "git branch -d feat",
+        "git config user.name foo",
+        "git config set foo --list",
+        "git grep -O sh needle",
+        // Arbitrary script extensions matching built-in command names
+        "./cat.py",
+        "./sort.sh",
+        "./git.ps1",
+        "scripts/diff.py",
+        // Shell wrappers, control flow, subshells, redirects, mutating footnote subcommands
+        "powershell -c ls",
+        "bash -c 'git status'",
+        "for f in a; do echo $f; done",
+        "if true; then echo 1; fi",
+        "echo $(whoami)",
+        "rg -n foo 2>err.txt",
+        "cat 0<file.txt",
+        "footnote run -- cargo test",
+        "footnote code-index",
+        "footnote remember",
+    ];
+    for cmd in rejected {
+        assert!(
+            !crate::run::is_read_only_shell_command(cmd),
+            "expected fail-closed reject: {cmd:?}"
+        );
+    }
+
+    // PostToolUseFailure: read-only still skips sync, non-read-only invalidates `.fresh`.
+    let t = tempfile::tempdir().unwrap();
+    let (state, repo, _) = impact_fixture(t.path());
+    let db = crate::app::code_db_in(&state, &repo).unwrap();
+    let clean_marker = db.with_extension("fresh");
+    fs::write(&clean_marker, b"{\"at_ms\":1}").unwrap();
+
+    let ro_fail = json!({
+        "hook_event_name": "PostToolUseFailure",
+        "session_id": "s-fail",
+        "cwd": repo.to_string_lossy(),
+        "tool_name": "Bash",
+        "tool_input": { "command": "git status" },
+    });
+    let mut spawns = 0usize;
+    assert_eq!(
+        super::post_tool::code_sync_after_tool_with(
+            &state,
+            &Event::normalize(&ro_fail),
+            &ro_fail,
+            20_000,
+            |_| spawns += 1,
+        ),
+        super::post_tool::CodeSyncOutcome::SkippedReadOnly
+    );
+    assert_eq!(spawns, 0);
+    assert!(clean_marker.exists());
+
+    let mut_fail = json!({
+        "hook_event_name": "PostToolUseFailure",
+        "session_id": "s-fail",
+        "cwd": repo.to_string_lossy(),
+        "tool_name": "Bash",
+        "tool_input": { "command": "cargo test" },
+    });
+    assert_eq!(
+        super::post_tool::code_sync_after_tool_with(
+            &state,
+            &Event::normalize(&mut_fail),
+            &mut_fail,
+            20_000,
+            |_| spawns += 1,
+        ),
+        super::post_tool::CodeSyncOutcome::Spawned
+    );
+    assert_eq!(spawns, 1);
+    assert!(!clean_marker.exists());
+}

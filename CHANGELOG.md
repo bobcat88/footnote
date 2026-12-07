@@ -9,6 +9,7 @@ section is also its GitHub release notes.
 
 ### Performance
 
+- **Skip & debounce shell `PostToolUse` code-sync spawns (#535)**: added a fail-closed `is_read_only_shell_command` check in `src/run.rs` so strictly read-only shell commands (`ls`, `cat`, `rg`, `git status`/`diff`, `footnote run -- ...` wrappers, read-only PowerShell cmdlets) keep the `.fresh` graph marker and skip spawning `footnote code-sync --queued`, while bursts of mutating shell commands clear `.fresh` and debounce redundant spawns within `SHELL_SYNC_DEBOUNCE_MS` (`3 s`) without delaying edit-tool syncs.
 - **Lean mode cost & output reductions** (`LEAN-27`–`LEAN-30`): added water-fill `<= 8.4 KB` budgets and Markdown heading outlines to `footnote_code`, pure-Rust git branch cues on `SessionStart`, mixed `regex`/`glob:`/`git:` batch search, `<= 1.8 KB` `PreToolUse:Read` deny caps, ANSI/unittest output compaction in `footnote run`, eager `footnote_code` + `footnote_recall` registration on Antigravity, and `"lite"` as the default `memory.lean_prose` tier (`memory.lean_rules` remains opt-in `false`).
 
 ### Fixed
