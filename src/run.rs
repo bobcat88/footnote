@@ -6180,18 +6180,39 @@ fn format_outline_symbols(symbols: &[Value]) -> Option<String> {
     if filtered.is_empty() {
         return None;
     }
+    let footer_len = |kept_count: usize| -> usize {
+        if filtered.len() > kept_count {
+            format!("\n... {} more symbols", filtered.len() - kept_count).len()
+        } else {
+            0
+        }
+    };
     let mut list: Vec<String> = Vec::new();
     let mut used_bytes = 0usize;
     for s in filtered.iter().take(OUTLINE_MAX) {
-        let entry = format!(
+        let mut entry = format!(
             "{}-{} {} {}",
             s["lines"][0],
             s["lines"][1],
             s["kind"].as_str().unwrap_or_default(),
             s["name"].as_str().unwrap_or_default()
         );
-        let need = entry.len() + usize::from(!list.is_empty());
-        if !list.is_empty() && used_bytes + need > OUTLINE_DENY_MAX_BYTES {
+        if list.is_empty() {
+            let max_first = OUTLINE_DENY_MAX_BYTES.saturating_sub(footer_len(1));
+            if entry.len() > max_first {
+                let keep = entry.floor_char_boundary(max_first.saturating_sub(3));
+                entry = format!("{}...", &entry[..keep]);
+                if entry.len() > max_first {
+                    entry.truncate(entry.floor_char_boundary(max_first));
+                }
+            }
+            used_bytes = entry.len();
+            list.push(entry);
+            continue;
+        }
+        let next_count = list.len() + 1;
+        let need = 1 + entry.len();
+        if used_bytes + need + footer_len(next_count) > OUTLINE_DENY_MAX_BYTES {
             break;
         }
         used_bytes += need;
@@ -7824,6 +7845,59 @@ PASS
             serde_json::json!({"lines": [2, 2], "kind": "function", "name": ""}),
         ];
         assert!(format_outline_symbols(&only_junk).is_none());
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn format_outline_symbols_enforces_byte_cap_on_oversized_first_entry_and_footer() {
+        let single_huge = vec![serde_json::json!({
+            "lines": [1, 500],
+            "kind": "function",
+            "name": "very_long_symbol_".to_string() + &"x".repeat(2_500),
+        })];
+        let out_single = format_outline_symbols(&single_huge).expect("oversized single symbol");
+        assert!(
+            out_single.len() <= 1_400,
+            "single oversized symbol len={}",
+            out_single.len()
+        );
+        assert!(out_single.ends_with("..."), "{out_single}");
+
+        let utf8_huge_with_more = vec![
+            serde_json::json!({
+                "lines": [1, 500],
+                "kind": "function",
+                "name": "sym_".to_string() + &"é🚀".repeat(500),
+            }),
+            serde_json::json!({"lines": [501, 510], "kind": "function", "name": "two"}),
+            serde_json::json!({"lines": [511, 520], "kind": "function", "name": "three"}),
+            serde_json::json!({"lines": [521, 530], "kind": "function", "name": "four"}),
+            serde_json::json!({"lines": [531, 540], "kind": "function", "name": "five"}),
+        ];
+        let out_utf8 = format_outline_symbols(&utf8_huge_with_more).expect("utf8 oversized symbol");
+        assert!(
+            out_utf8.len() <= 1_400,
+            "utf8 oversized first entry + footer len={}",
+            out_utf8.len()
+        );
+        assert!(out_utf8.contains("... 4 more symbols"), "{out_utf8}");
+
+        let many: Vec<serde_json::Value> = (0..80)
+            .map(|i| {
+                serde_json::json!({
+                    "lines": [i * 10 + 1, i * 10 + 9],
+                    "kind": "function",
+                    "name": format!("symbol_{i:02}_{}", "z".repeat(40)),
+                })
+            })
+            .collect();
+        let out_many = format_outline_symbols(&many).expect("many symbols");
+        assert!(
+            out_many.len() <= 1_400,
+            "many symbols with footer len={}",
+            out_many.len()
+        );
+        assert!(out_many.contains("more symbols"), "{out_many}");
     }
 
     #[test]

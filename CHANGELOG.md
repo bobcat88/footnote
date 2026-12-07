@@ -13,6 +13,7 @@ section is also its GitHub release notes.
 
 ### Fixed
 
+- Tighten `footnote_code` batch byte-cap accounting (`outline`, `read`, `symbol`, `impact`, `search`), nested `symbols[*].body` trimming, and `format_outline_symbols` single-entry caps so pathological payloads stay strictly within their byte budgets (#587).
 - **Antigravity hook wire format & check-script compaction**: updated `PreToolUse` on Antigravity to return `{"decision": "allow", "reason": ...}` instead of invalid `injectSteps` (preventing `proto: unknown field "injectSteps"` crashes on `edit_file`) and skipped unsupported `PostToolUse` context injections while preserving untrusted-source tracking and `code_sync_after_tool`; added `write_to_file`/`sed_file` edit tracking and compacted exit-0 JSON-info check scripts (`check_lint.py`, `check_schema.py`, `check_types.py`) in `footnote run`.
 
 - Commit and push now: the unattended agent can no longer push to an arbitrary remote or write files from text inside the diff. Claude Code gets only exact local git commands (no `push`, `remote`, `--output=`), Codex runs without network, and Footnote pushes the current branch to its configured upstream itself after the commit (#548).
