@@ -638,10 +638,34 @@ fn should_spawn_sync(db: &Path, ext: &str, now_ms: i64, window_ms: i64) -> bool 
     true
 }
 
-#[cfg(feature = "code")]
+#[cfg(all(test, feature = "code"))]
 pub(super) fn code_sync_after_tool(state: &Path, e: &Event, event: &Value) {
+    code_sync_after_tool_with_settings(state, &Settings::default(), e, event);
+}
+
+#[cfg(feature = "code")]
+pub(super) fn code_sync_after_tool_with_settings(
+    state: &Path,
+    s: &Settings,
+    e: &Event,
+    event: &Value,
+) {
     let now_ms = i64::try_from(super::now_unix_ms()).unwrap_or(i64::MAX);
+    let mem_db = s.db(state);
+    let use_daemon = s.resident;
     let _ = code_sync_after_tool_with(state, e, event, now_ms, |root| {
+        if use_daemon
+            && let Some(reply) = super::daemon::call_running_daemon(
+                state,
+                &mem_db,
+                "footnote_code_sync_queue",
+                &serde_json::json!({ "root": root.to_string_lossy() }),
+                std::time::Duration::from_millis(250),
+            )
+            && reply.get("queued").and_then(Value::as_bool) == Some(true)
+        {
+            return;
+        }
         let _ = crate::app::spawn_code_sync(root);
     });
 }

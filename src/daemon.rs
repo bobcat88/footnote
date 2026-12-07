@@ -288,6 +288,8 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
                 .saturating_sub(crate::mcp::LAST_REQUEST.load(Ordering::SeqCst));
             if unused >= idle.as_secs() && crate::mcp::IN_FLIGHT.load(Ordering::SeqCst) == 0 {
                 footnote_search::semantic::unload();
+                #[cfg(feature = "code")]
+                crate::code_pool::global_pool().clear();
             }
         }
     });

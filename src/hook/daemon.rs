@@ -245,6 +245,30 @@ pub(super) fn suggest_skills(
     crate::skills::suggest(state, prompt, project, seen)
 }
 
+#[cfg(feature = "code")]
+pub(super) fn call_running_daemon(
+    state: &Path,
+    mem_db: &Path,
+    tool: &str,
+    args: &Value,
+    timeout: Duration,
+) -> Option<Value> {
+    if !state.join("daemon.pid").is_file() {
+        return None;
+    }
+    let (send, recv) = std::sync::mpsc::channel();
+    let resident_db = mem_db.to_path_buf();
+    let tool_name = tool.to_string();
+    let args_owned = args.clone();
+    std::thread::spawn(move || {
+        let res = crate::daemon::connect(&resident_db)
+            .ok()
+            .and_then(|stream| crate::daemon::call_over(&stream, &tool_name, &args_owned).ok());
+        let _ = send.send(res);
+    });
+    recv.recv_timeout(timeout).ok().flatten()
+}
+
 #[cfg(feature = "library")]
 pub(super) fn decode_pipelined_prompt_replies(
     replies: Vec<Result<Value>>,

@@ -814,18 +814,17 @@ pub(super) const TOOL_MOMENT_IMPACT_LIMIT: usize = 3;
 /// Impact line hashes remembered per session.
 pub(super) const IMPACT_SHOWN_CAP: usize = 64;
 
-/// The impact lines of planned edits (#417) using an open code-graph connection, returning the lines with their
-/// 16-hex hashes, the anchors that resolved a definition, and optionally the cached UTF-8 text read for `primary_anchor`.
+/// Collect changed ranges and optional cached anchor text across planned edits using guarded reads.
 #[cfg(feature = "code")]
-pub(super) fn edit_impact_lines_in(
-    conn: &rusqlite::Connection,
+type OwnedEditSite = (String, String, Vec<footnote_code::LineRange>);
+
+#[cfg(feature = "code")]
+fn collect_edit_sites(
     cwd: &Path,
     primary_anchor: &str,
     plans: &[PlannedEdit],
-    shown: &[String],
-) -> (Vec<(String, String)>, Vec<String>, Option<String>) {
-    use footnote_code::{EditSite, LineRange};
-    let mut owned: Vec<(String, String, Vec<LineRange>)> = Vec::new();
+) -> (Vec<OwnedEditSite>, Option<String>) {
+    let mut owned = Vec::new();
     let mut primary_text: Option<String> = None;
     for plan in plans {
         let Some(change) = &plan.change else {
@@ -861,8 +860,19 @@ pub(super) fn edit_impact_lines_in(
             owned.push((plan.anchor.clone(), current, ranges));
         }
     }
+    (owned, primary_text)
+}
+
+/// Evaluate definition impact radius on pre-collected edit sites using an open code-graph reader.
+#[cfg(feature = "code")]
+fn edit_impact_from_owned(
+    conn: &rusqlite::Connection,
+    owned: &[OwnedEditSite],
+    shown: &[String],
+) -> (Vec<(String, String)>, Vec<String>) {
+    use footnote_code::EditSite;
     if owned.is_empty() {
-        return (vec![], vec![], primary_text);
+        return (vec![], vec![]);
     }
     let sites: Vec<EditSite<'_>> = owned
         .iter()
@@ -873,18 +883,81 @@ pub(super) fn edit_impact_lines_in(
         })
         .collect();
     let Ok(impact) = footnote_code::edit_impact_in(conn, &sites) else {
-        return (vec![], vec![], primary_text);
+        return (vec![], vec![]);
     };
     let mapped: Vec<String> = owned
         .iter()
         .map(|(path, _, _)| path.replace('\\', "/"))
         .filter(|p| !impact.unmapped.contains(p))
         .collect();
-    (
-        unshown_impact_lines(&impact.symbols, shown),
+    (unshown_impact_lines(&impact.symbols, shown), mapped)
+}
+
+#[cfg(feature = "code")]
+struct DaemonImpactReply {
+    lines: Vec<(String, String)>,
+    mapped: Vec<String>,
+    deps: Vec<String>,
+}
+
+#[cfg(feature = "code")]
+fn daemon_edit_impact(
+    state: &Path,
+    mem_db: &Path,
+    cwd: &str,
+    anchor: &str,
+    owned: &[OwnedEditSite],
+    shown: &[String],
+) -> Option<DaemonImpactReply> {
+    let sites: Vec<Value> = owned
+        .iter()
+        .take(32)
+        .map(|(path, _, ranges)| {
+            let pairs: Vec<[i64; 2]> = ranges.iter().take(64).map(|r| [r.start, r.count]).collect();
+            json!({ "path": path, "ranges": pairs })
+        })
+        .collect();
+    let args = json!({
+        "root": cwd,
+        "anchor": anchor,
+        "dependents_limit": TOOL_MOMENT_DEPENDENTS_LIMIT + 1,
+        "sites": sites,
+    });
+    let reply = super::daemon::call_running_daemon(
+        state,
+        mem_db,
+        "footnote_edit_impact",
+        &args,
+        std::time::Duration::from_millis(250),
+    )?;
+    let raw_lines = reply["impact_lines"].as_array()?;
+    let raw_mapped = reply["mapped"].as_array()?;
+    let raw_deps = reply["dependents"].as_array()?;
+    let lines: Vec<(String, String)> = raw_lines
+        .iter()
+        .filter_map(|pair| {
+            let arr = pair.as_array()?;
+            let line = arr.first()?.as_str()?.to_string();
+            let key = arr.get(1)?.as_str()?.to_string();
+            (!shown.contains(&key)).then_some((line, key))
+        })
+        .take(TOOL_MOMENT_IMPACT_LIMIT)
+        .collect();
+    let mapped: Vec<String> = raw_mapped
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    let deps: Vec<String> = raw_deps
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    Some(DaemonImpactReply {
+        lines,
         mapped,
-        primary_text,
-    )
+        deps,
+    })
 }
 
 /// The first `TOOL_MOMENT_IMPACT_LIMIT` impact lines not yet shown, each with its 16-hex hash: lines already in the
@@ -1063,35 +1136,57 @@ pub(super) fn handle_pre_tool_use(
         };
         // The impact radius of the edited definitions replaces the file-level dependents line; a file with no
         // definition on the edited lines (or not in the graph, or changed since indexing) keeps that line (#417).
-        // Open the code graph once per edit hook for both definition impact and file dependents (#592).
+        // Prefer the warm daemon pool when a resident daemon is running, falling back to a single local reader (#592, #597).
         #[cfg(feature = "code")]
-        let code_conn = crate::app::code_db_in(state, Path::new(&e.cwd))
+        let code_db = crate::app::code_db_in(state, Path::new(&e.cwd))
             .ok()
-            .filter(|p| p.is_file())
-            .and_then(|p| footnote_code::open_reader(&p).ok());
+            .filter(|p| p.is_file());
         #[cfg(feature = "code")]
-        let (impact_lines, impact_mapped, cached_anchor_text) = code_conn.as_ref().map_or_else(
-            || (vec![], vec![], None),
-            |c| edit_impact_lines_in(c, Path::new(&e.cwd), &anchor, &plans, &st.impact_shown),
-        );
+        let (impact_lines, impact_mapped, dependents, cached_anchor_text) =
+            if let Some(ref db_path) = code_db {
+                let (owned, cached_text) = collect_edit_sites(Path::new(&e.cwd), &anchor, &plans);
+                let via_daemon = if s.resident {
+                    daemon_edit_impact(state, &db, &e.cwd, &anchor, &owned, &st.impact_shown)
+                } else {
+                    None
+                };
+                if let Some(reply) = via_daemon {
+                    (reply.lines, reply.mapped, reply.deps, cached_text)
+                } else {
+                    let conn = footnote_code::open_reader(db_path).ok();
+                    let (lines, mapped) = conn.as_ref().map_or_else(
+                        || (vec![], vec![]),
+                        |c| edit_impact_from_owned(c, &owned, &st.impact_shown),
+                    );
+                    let deps = conn
+                        .as_ref()
+                        .filter(|_| !mapped.contains(&anchor))
+                        .and_then(|c| {
+                            footnote_code::file_dependents_in(
+                                c,
+                                &anchor,
+                                TOOL_MOMENT_DEPENDENTS_LIMIT + 1,
+                            )
+                            .ok()
+                        })
+                        .unwrap_or_default();
+                    (lines, mapped, deps, cached_text)
+                }
+            } else {
+                (vec![], vec![], vec![], None)
+            };
         #[cfg(not(feature = "code"))]
-        let (impact_lines, impact_mapped): (Vec<(String, String)>, Vec<String>) = (vec![], vec![]);
-        #[cfg(not(feature = "code"))]
-        let cached_anchor_text: Option<String> = None;
+        let (impact_lines, impact_mapped, dependents, cached_anchor_text) = {
+            let impact_lines: Vec<(String, String)> = vec![];
+            let impact_mapped: Vec<String> = vec![];
+            let dependents: Vec<String> = vec![];
+            let cached_anchor_text: Option<String> = None;
+            (impact_lines, impact_mapped, dependents, cached_anchor_text)
+        };
         #[cfg(all(feature = "code", not(feature = "library")))]
         let _ = cached_anchor_text;
         #[cfg(not(all(feature = "library", not(feature = "code"))))]
         let _ = &cached_anchor_text;
-        #[cfg(feature = "code")]
-        let dependents: Vec<String> = code_conn
-            .as_ref()
-            .filter(|_| !impact_mapped.contains(&anchor))
-            .and_then(|c| {
-                footnote_code::file_dependents_in(c, &anchor, TOOL_MOMENT_DEPENDENTS_LIMIT + 1).ok()
-            })
-            .unwrap_or_default();
-        #[cfg(not(feature = "code"))]
-        let dependents: Vec<String> = vec![];
         let dependents_line = if !dependents.is_empty() {
             let shown_deps: Vec<&str> = dependents
                 .iter()
