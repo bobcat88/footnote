@@ -6054,6 +6054,40 @@ const SHELL_TOOLS: &[&str] = &[
     "terminal",
 ];
 
+/// Canonical Antigravity edit tools intercepted across hook installers, cache invalidation, and telemetry.
+pub(crate) const AGY_EDIT_TOOLS: &[&str] = &[
+    "edit_file",
+    "write_file",
+    "write_to_file",
+    "sed_file",
+    "multi_edit",
+    "replace_file_content",
+    "multi_replace_file_content",
+];
+
+/// Canonical Claude-compatible edit tools intercepted by memory hooks.
+#[cfg(feature = "memory")]
+pub(crate) const CLAUDE_EDIT_TOOLS: &[&str] = &["Edit", "MultiEdit", "Write"];
+
+/// Join disjoint tool name groups into a single regex alternation matcher (`a|b|c`).
+pub(crate) fn join_tool_matcher(groups: &[&[&str]]) -> String {
+    let mut parts = Vec::new();
+    for group in groups {
+        parts.extend_from_slice(group);
+    }
+    parts.join("|")
+}
+
+/// Whether `tool` edits a workspace file in any supported agent harness.
+#[cfg(feature = "memory")]
+pub(crate) fn is_known_edit_tool(tool: &str) -> bool {
+    is_agy_edit_tool(tool)
+        || CLAUDE_EDIT_TOOLS
+            .iter()
+            .any(|known| tool.eq_ignore_ascii_case(known))
+        || tool.eq_ignore_ascii_case("apply_patch")
+}
+
 fn logged_program(command: &str) -> Option<&'static str> {
     const PROGRAMS: &[&str] = &[
         "git",
@@ -6186,16 +6220,9 @@ fn is_agy_read_tool(tool: &str) -> bool {
 }
 
 fn is_agy_edit_tool(tool: &str) -> bool {
-    matches!(
-        tool.to_ascii_lowercase().as_str(),
-        "edit_file"
-            | "write_file"
-            | "write_to_file"
-            | "sed_file"
-            | "multi_edit"
-            | "replace_file_content"
-            | "multi_replace_file_content"
-    )
+    AGY_EDIT_TOOLS
+        .iter()
+        .any(|known| tool.eq_ignore_ascii_case(known))
 }
 
 fn has_slice_args(input: &serde_json::Map<String, Value>) -> bool {
@@ -6749,14 +6776,8 @@ fn log_hook_decision(
     let tool = SHELL_TOOLS
         .iter()
         .copied()
-        .chain([
-            "read",
-            "read_file",
-            "view_file",
-            "edit_file",
-            "write_file",
-            "grep_search",
-        ])
+        .chain(["read", "read_file", "view_file", "grep_search"])
+        .chain(AGY_EDIT_TOOLS.iter().copied())
         .find(|known| tool.eq_ignore_ascii_case(known))
         .unwrap_or("other");
     let (decision, reason) = match decision {
@@ -7025,6 +7046,34 @@ plain
         }
         for cwd in ["/home/u", "relative/C:", "", "C", "//etc"] {
             assert!(!is_windows_cwd(cwd), "{cwd}");
+        }
+    }
+
+    #[test]
+    fn log_hook_decision_attributes_all_agy_edit_tools_not_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let cases = [
+            ("edit_file", "edit_file"),
+            ("write_file", "write_file"),
+            ("write_to_file", "write_to_file"),
+            ("Write_To_File", "write_to_file"),
+            ("sed_file", "sed_file"),
+            ("multi_edit", "multi_edit"),
+            ("replace_file_content", "replace_file_content"),
+            ("multi_replace_file_content", "multi_replace_file_content"),
+        ];
+        for (input_tool, expected_tool) in cases {
+            log_hook_decision(
+                dir.path(),
+                "antigravity",
+                input_tool,
+                None,
+                &HookDecision::Pass("edit-allow"),
+            );
+            let log = fs::read_to_string(dir.path().join("usage").join(LEAN_HOOK_LOG)).unwrap();
+            let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+            assert_eq!(last["tool"].as_str(), Some(expected_tool), "{input_tool}");
+            assert_ne!(last["tool"].as_str(), Some("other"), "{input_tool}");
         }
     }
 

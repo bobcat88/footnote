@@ -21,7 +21,7 @@ Antigravity discovers lifecycle hooks from:
         "hooks": [{ "type": "command", "command": "footnote hook lean", "timeout": 5 }]
       },
       {
-        "matcher": "read_file|view_file|edit_file|write_file|grep_search",
+        "matcher": "read_file|view_file|edit_file|write_file|write_to_file|sed_file|multi_edit|replace_file_content|multi_replace_file_content|grep_search",
         "hooks": [{ "type": "command", "command": "footnote hook lean", "timeout": 5 }]
       }
     ]
@@ -84,13 +84,13 @@ All interceptions run inside `footnote hook lean` (`PreToolUse`) with strict fai
    - **Never blocks:**
      - Any ranged read (`StartLine`, `EndLine`, or `ByteOffset`).
      - Any image, PDF, notebook, audio/video, or binary file.
-     - Any read after `edit_file` / `write_file` / `multi_edit` / `replace_file_content` / `multi_replace_file_content` on that path (immediately invalidated on `PreToolUse`).
+     - Any read after `edit_file` / `write_file` / `write_to_file` / `sed_file` / `multi_edit` / `replace_file_content` / `multi_replace_file_content` on that path (immediately invalidated on `PreToolUse`).
      - Any read after the file's size, mtime, or SHA-256 changes on disk (including changes made via `run_command` or external tools).
      - Any read after more than `K = 20` intervening steps (window expires and refreshes).
 4. **Workspace Code Graph guidance on `grep_search`:**
    - Always returns `{"decision": "allow"}`; when an indexed Footnote Code graph exists for the workspace, includes a concise `reason` pointing to `footnote_code` / `footnote grep`.
 5. **Shell compaction on `run_command`:**
-   - Continues wrapping eligible external commands (`rg`, `grep`, `git`, `cargo`, `pytest`, etc.) with `footnote run -- ...` via `overwrite.CommandLine`, while leaving PowerShell cmdlets like `Get-ChildItem` untouched.
+   - Continues wrapping eligible external commands (`rg`, `grep`, `git`, `cargo`, `pytest`, etc.) with `footnote run -- ...` via `overwrite.CommandLine` (appending an explicit `.` operand for bare pathless workspace `rg` invocations so non-TTY harnesses never default `rg` to reading empty `stdin`), while leaving PowerShell cmdlets like `Get-ChildItem` untouched.
 
 ## 5. Shell rewrite and permissions (`#546`)
 
