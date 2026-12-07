@@ -2148,11 +2148,11 @@ mod tests {
             "run_command",
         ] {
             assert!(
-                pre_m.contains(req),
+                pre_m.split('|').any(|t| t == req),
                 "PreToolUse matcher missing {req}: {pre_m}"
             );
             assert!(
-                post_m.contains(req),
+                post_m.split('|').any(|t| t == req),
                 "PostToolUse matcher missing {req}: {post_m}"
             );
         }
@@ -2160,7 +2160,6 @@ mod tests {
         assert!(!post_m.contains(".*edit.*"), "{post_m}");
     }
 
-    #[cfg(feature = "memory")]
     #[test]
     fn memory_and_agy_hook_matchers_cover_canonical_edit_tools() {
         let t = tempfile::tempdir().unwrap();
@@ -2216,7 +2215,7 @@ mod tests {
                 let joined = matchers.join("|");
                 for req in expected {
                     assert!(
-                        joined.contains(req),
+                        joined.split('|').any(|t| t == req),
                         "{} {event} matcher missing {req}: {joined}",
                         path.display()
                     );
