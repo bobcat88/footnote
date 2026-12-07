@@ -18,7 +18,7 @@ mod ts;
 pub use io_map::{DEFAULT_IO_LIMIT, IoMapOptions, MAX_IO_FILES, MAX_IO_LIMIT, io_map};
 pub use radius::{
     EDIT_IMPACT_DEPTH, EditImpact, EditSite, ImpactCounts, LineRange, Radius, Spread, SymbolImpact,
-    changed_ranges, edit_impact, replacement_ranges, symbol_impacts,
+    changed_ranges, edit_impact, edit_impact_in, replacement_ranges, symbol_impacts,
 };
 pub use read::{
     BodyMode, BoundedSlice, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_BODY_LINES,
@@ -1670,15 +1670,16 @@ pub fn file_dependents(db: &Path, path: &str, limit: usize) -> Result<Vec<String
     if limit == 0 {
         return Ok(vec![]);
     }
-    let c = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| {
-            format!(
-                "no code graph at {}; run `footnote code-index` first",
-                db.display()
-            )
-        })?;
+    file_dependents_in(&open_reader(db)?, path, limit)
+}
+
+/// [`file_dependents`] on an already-open read-only code-graph connection.
+pub fn file_dependents_in(c: &Connection, path: &str, limit: usize) -> Result<Vec<String>> {
+    if limit == 0 {
+        return Ok(vec![]);
+    }
     let path = path.replace('\\', "/");
-    let mut s = c.prepare(
+    let mut s = c.prepare_cached(
         "SELECT DISTINCT rf.path
          FROM files f
          JOIN symbols s ON s.file_id = f.id

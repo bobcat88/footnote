@@ -1633,3 +1633,108 @@ fn is_read_only_shell_command_fails_closed_on_mutations_and_bypasses() {
     assert_eq!(spawns, 1);
     assert!(!clean_marker.exists());
 }
+
+#[cfg(feature = "code")]
+#[test]
+fn code_sync_after_tool_debounces_parallel_edit_bursts_and_active_sync_locks() {
+    let t = tempfile::tempdir().unwrap();
+    let (state, repo, _) = impact_fixture(t.path());
+    let db = crate::app::code_db_in(&state, &repo).unwrap();
+    let clean_marker = db.with_extension("fresh");
+    let mut spawns = 0usize;
+    let edit_ev = |file: &str| {
+        json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "s-parallel-edits",
+            "cwd": repo.to_string_lossy(),
+            "tool_name": "edit_file",
+            "tool_input": { "Path": repo.join(file).to_string_lossy() },
+        })
+    };
+
+    for (offset, file) in [(0_i64, "src/lib.rs"), (20, "src/b.rs"), (50, "src/c.rs")] {
+        fs::write(&clean_marker, b"{\"at_ms\":1}").unwrap();
+        let ev = edit_ev(file);
+        let outcome = super::post_tool::code_sync_after_tool_with(
+            &state,
+            &Event::normalize(&ev),
+            &ev,
+            50_000 + offset,
+            |_| spawns += 1,
+        );
+        let expected = if offset == 0 {
+            super::post_tool::CodeSyncOutcome::Spawned
+        } else {
+            super::post_tool::CodeSyncOutcome::Debounced
+        };
+        assert_eq!(outcome, expected, "offset {offset}");
+        assert!(!clean_marker.exists(), "offset {offset} left stale .fresh");
+    }
+    assert_eq!(spawns, 1);
+
+    // After EDIT_SYNC_DEBOUNCE_MS expires, another edit spawns again.
+    let ev = edit_ev("src/lib.rs");
+    let after = super::post_tool::code_sync_after_tool_with(
+        &state,
+        &Event::normalize(&ev),
+        &ev,
+        50_000 + super::post_tool::EDIT_SYNC_DEBOUNCE_MS + 1,
+        |_| spawns += 1,
+    );
+    assert_eq!(after, super::post_tool::CodeSyncOutcome::Spawned);
+    assert_eq!(spawns, 2);
+
+    // If `<graph>.lock` is actively held by an in-flight sync, skip spawning a duplicate process.
+    let lock_file = footnote_code::sync::lock_path(&db);
+    let held = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_file)
+        .unwrap();
+    held.lock().unwrap();
+    let locked_outcome = super::post_tool::code_sync_after_tool_with(
+        &state,
+        &Event::normalize(&ev),
+        &ev,
+        90_000,
+        |_| spawns += 1,
+    );
+    let _ = held.unlock();
+    assert_eq!(locked_outcome, super::post_tool::CodeSyncOutcome::Debounced);
+    assert_eq!(spawns, 2);
+}
+
+#[test]
+fn pre_tool_edit_no_match_skips_session_delivery_sync() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path().join("state");
+    let repo = t.path().join("repo");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::write(repo.join("app.py"), "def hi():\n    return 1\n").unwrap();
+
+    let ev = json!({
+        "hook_event_name": "PreToolUse",
+        "session_id": "s-nomatch-fast",
+        "cwd": repo.to_string_lossy(),
+        "tool_name": "edit_file",
+        "tool_input": {
+            "Path": "app.py",
+            "Target": "return 1",
+            "Replacement": "return 2"
+        }
+    });
+    let s = Settings {
+        activity: false,
+        ..Settings::default()
+    };
+    let res =
+        super::pre_tool::handle_pre_tool_use(&state, &s, &Event::normalize(&ev), &ev).unwrap();
+    assert!(res.is_none());
+    assert!(
+        !state.join("memory-hook").exists(),
+        "no-match PreToolUse should not touch memory-hook session state"
+    );
+}

@@ -349,6 +349,12 @@ fn by_radius(a: &SymbolImpact, b: &SymbolImpact) -> std::cmp::Ordering {
 /// text no longer matches the indexed file is reported in `unmapped`, since its line numbers cannot be trusted.
 pub fn edit_impact(db: &Path, sites: &[EditSite<'_>]) -> Result<EditImpact> {
     let c = open(db)?;
+    edit_impact_in(&c, sites)
+}
+
+/// [`edit_impact`] on an already-open read-only code-graph connection so callers can query both
+/// definition impact and file dependents without reopening SQLite.
+pub fn edit_impact_in(c: &Connection, sites: &[EditSite<'_>]) -> Result<EditImpact> {
     let mut file_q = c.prepare_cached("SELECT id, sha256 FROM files WHERE path = ?1")?;
     let mut sym_q = c.prepare_cached(
         "SELECT id, name, kind, signature, scip, line, end_line FROM symbols
@@ -412,7 +418,7 @@ pub fn edit_impact(db: &Path, sites: &[EditSite<'_>]) -> Result<EditImpact> {
         }
     }
     for (def, source) in &picked {
-        out.symbols.push(summarize(&c, def, *source)?);
+        out.symbols.push(summarize(c, def, *source)?);
     }
     out.symbols.sort_by(by_radius);
     Ok(out)

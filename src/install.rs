@@ -718,7 +718,6 @@ fn agy_mcp_entry(entry: &Value) -> Value {
     out
 }
 
-#[cfg(feature = "memory")]
 const MEMORY_SERVER: &str = "footnote-memory";
 #[cfg(feature = "memory")]
 fn is_memory_hook(command: &str) -> bool {
@@ -814,6 +813,82 @@ fn add_hooks(
     })
 }
 
+/// True when `footnote-memory` in Antigravity `hooks.json` already registers a `PreToolUse` matcher covering
+/// both `run_command` and edit tools (so `footnote-lean` omits redundant overlapping matchers).
+fn agy_memory_covers_lean_tools(root: &serde_json::Map<String, Value>) -> bool {
+    let Some(pre) = root
+        .get(MEMORY_SERVER)
+        .and_then(|s| s.get("PreToolUse"))
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    let mut covers_run = false;
+    let mut covers_edit = false;
+    for group in pre {
+        if let Some(m) = group["matcher"].as_str() {
+            for pat in m.split('|') {
+                if pat == "run_command" {
+                    covers_run = true;
+                } else if pat == "edit_file" {
+                    covers_edit = true;
+                }
+            }
+        }
+    }
+    covers_run && covers_edit
+}
+
+fn agy_lean_desired(command: &str, memory_covers_cmd_and_edit: bool) -> Value {
+    if memory_covers_cmd_and_edit {
+        let read_grep_matcher =
+            crate::run::join_tool_matcher(&[&["read_file", "view_file"], &["grep_search"]]);
+        json!({
+            "PreToolUse": [
+                {
+                    "matcher": read_grep_matcher,
+                    "hooks": [{"type": "command", "command": command, "timeout": 5}],
+                },
+            ],
+        })
+    } else {
+        // Antigravity tool hooks (`PreToolUse`, `PostToolUse`) require grouped `{matcher, hooks}` entries.
+        // Keep `run_command` as the first group and add a disjoint file/search matcher group (#65).
+        let lean_file_matcher = crate::run::join_tool_matcher(&[
+            &["read_file", "view_file"],
+            crate::run::AGY_EDIT_TOOLS,
+            &["grep_search"],
+        ]);
+        json!({
+            "PreToolUse": [
+                {
+                    "matcher": "run_command",
+                    "hooks": [{"type": "command", "command": command, "timeout": 5}],
+                },
+                {
+                    "matcher": lean_file_matcher,
+                    "hooks": [{"type": "command", "command": command, "timeout": 5}],
+                },
+            ],
+        })
+    }
+}
+
+#[cfg(feature = "memory")]
+fn agy_lean_command(root: &serde_json::Map<String, Value>) -> Option<String> {
+    let pre = root.get(LEAN_SERVER)?.get("PreToolUse")?.as_array()?;
+    for group in pre {
+        for hook in group["hooks"].as_array().into_iter().flatten() {
+            if let Some(cmd) = hook["command"].as_str()
+                && is_lean_hook(cmd)
+            {
+                return Some(cmd.to_string());
+            }
+        }
+    }
+    None
+}
+
 #[cfg(feature = "memory")]
 /// Add or update the named `"footnote-memory"` hook entry in Antigravity's `~/.gemini/config/hooks.json`,
 /// leaving all other named hooks untouched.
@@ -838,11 +913,20 @@ fn add_agy_hooks(path: &Path, command: &str, dry_run: bool) -> Result<&'static s
         "Stop": [{"type": "command", "command": command, "timeout": 5}],
     });
     merge_json(path, dry_run, |root| {
-        if root.get(MEMORY_SERVER) == Some(&desired) {
-            return Ok(false);
+        let mut changed = false;
+        if root.get(MEMORY_SERVER) != Some(&desired) {
+            root.insert(MEMORY_SERVER.to_string(), desired);
+            changed = true;
         }
-        root.insert(MEMORY_SERVER.to_string(), desired);
-        Ok(true)
+        // When both Memory and Lean are installed, drop redundant run_command/edit matchers from Lean (#592).
+        if let Some(lean_cmd) = agy_lean_command(root) {
+            let lean_desired = agy_lean_desired(&lean_cmd, true);
+            if root.get(LEAN_SERVER) != Some(&lean_desired) {
+                root.insert(LEAN_SERVER.to_string(), lean_desired);
+                changed = true;
+            }
+        }
+        Ok(changed)
     })
 }
 
@@ -1222,26 +1306,8 @@ pub fn lean(dry_run: bool, remove_rtk: bool) -> Result<Value> {
     }
     for (agent, cfg) in antigravity_config_dirs(&home) {
         let hooks = cfg.join("hooks.json");
-        // Antigravity tool hooks (`PreToolUse`, `PostToolUse`) require grouped `{matcher, hooks}` entries.
-        // Keep `run_command` as the first group and add a disjoint file/search matcher group (#65).
-        let lean_file_matcher = crate::run::join_tool_matcher(&[
-            &["read_file", "view_file"],
-            crate::run::AGY_EDIT_TOOLS,
-            &["grep_search"],
-        ]);
-        let desired = json!({
-            "PreToolUse": [
-                {
-                    "matcher": "run_command",
-                    "hooks": [{"type": "command", "command": command, "timeout": 5}],
-                },
-                {
-                    "matcher": lean_file_matcher,
-                    "hooks": [{"type": "command", "command": command, "timeout": 5}],
-                },
-            ],
-        });
         let st = merge_json(&hooks, dry_run, |root| {
+            let desired = agy_lean_desired(&command, agy_memory_covers_lean_tools(root));
             if root.get(LEAN_SERVER) == Some(&desired) {
                 return Ok(false);
             }
@@ -2021,7 +2087,15 @@ pub fn uninstall_memory(dry_run: bool) -> Result<Value> {
             Ok("not present")
         } else {
             merge_json(&agy_hooks, dry_run, |root| {
-                Ok(root.remove(MEMORY_SERVER).is_some())
+                let mut changed = root.remove(MEMORY_SERVER).is_some();
+                if changed && let Some(lean_cmd) = agy_lean_command(root) {
+                    let full = agy_lean_desired(&lean_cmd, false);
+                    if root.get(LEAN_SERVER) != Some(&full) {
+                        root.insert(LEAN_SERVER.to_string(), full);
+                        changed = true;
+                    }
+                }
+                Ok(changed)
             })
         };
         add(&agent, "hooks", &agy_hooks, agy_hooks_status)?;
@@ -3403,5 +3477,86 @@ mod escaping_tests {
         .unwrap();
         let expected = "# Footnote agent memory (footnote install --memory)\n- insert:\n    - id: footnote-memory-hooks\n      name: \"@deepseek-ai/dsh-hooks-claude-code\"\n      config:\n        configPath: \"C:/Users/jo/.dsh/footnote-memory-hooks.json\"\n    - id: footnote-memory-mcp\n      name: \"@deepseek-ai/dsh-mcp-client\"\n      config:\n        transport: stdio\n        serverName: footnote-memory\n        command: \"C:/Program Files/Footnote/footnote.exe\"\n        args: [\"--db\", \"D:/state/memory.db\", \"mcp\"]\n        env: {}\n        cwd: \"C:/Users/jo\"\n        toolCallTimeoutMs: 60000\n        closeTimeoutMs: 5000\n        expandTemplates: false\n        failOnStartupError: false\n";
         assert_eq!(block, expected);
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn agy_lean_matchers_dedup_against_memory_and_restore_on_memory_uninstall() {
+        let t = tempfile::tempdir().unwrap();
+        let hooks = t.path().join("hooks.json");
+
+        // Order A: memory first -> agy_lean_desired shrinks Lean to read_file|view_file|grep_search.
+        assert_eq!(
+            super::add_agy_hooks(&hooks, "footnote hook", false).unwrap(),
+            "registered"
+        );
+        super::merge_json(&hooks, false, |root| {
+            let desired = super::agy_lean_desired(
+                "footnote hook lean",
+                super::agy_memory_covers_lean_tools(root),
+            );
+            root.insert(super::LEAN_SERVER.to_string(), desired);
+            Ok(true)
+        })
+        .unwrap();
+        let after_a: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&hooks).unwrap()).unwrap();
+        let pre_a = after_a[super::LEAN_SERVER]["PreToolUse"]
+            .as_array()
+            .unwrap();
+        assert_eq!(pre_a.len(), 1, "{after_a}");
+        assert_eq!(pre_a[0]["matcher"], "read_file|view_file|grep_search");
+
+        // Order B: standalone Lean first (full 2-group), then add_agy_hooks shrinks it cleanly.
+        let hooks_b = t.path().join("hooks_b.json");
+        super::merge_json(&hooks_b, false, |root| {
+            let desired = super::agy_lean_desired(
+                "footnote hook lean",
+                super::agy_memory_covers_lean_tools(root),
+            );
+            root.insert(super::LEAN_SERVER.to_string(), desired);
+            Ok(true)
+        })
+        .unwrap();
+        let standalone: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&hooks_b).unwrap()).unwrap();
+        assert_eq!(
+            standalone[super::LEAN_SERVER]["PreToolUse"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        super::add_agy_hooks(&hooks_b, "footnote hook", false).unwrap();
+        let after_b: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&hooks_b).unwrap()).unwrap();
+        let pre_b = after_b[super::LEAN_SERVER]["PreToolUse"]
+            .as_array()
+            .unwrap();
+        assert_eq!(pre_b.len(), 1, "{after_b}");
+        assert_eq!(pre_b[0]["matcher"], "read_file|view_file|grep_search");
+
+        // Removing MEMORY_SERVER restores standalone full matchers on LEAN_SERVER.
+        super::merge_json(&hooks_b, false, |root| {
+            let changed = root.remove(super::MEMORY_SERVER).is_some();
+            if changed && let Some(lean_cmd) = super::agy_lean_command(root) {
+                root.insert(
+                    super::LEAN_SERVER.to_string(),
+                    super::agy_lean_desired(&lean_cmd, false),
+                );
+            }
+            Ok(changed)
+        })
+        .unwrap();
+        let restored: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&hooks_b).unwrap()).unwrap();
+        assert_eq!(
+            restored[super::LEAN_SERVER]["PreToolUse"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2,
+            "{restored}"
+        );
     }
 }

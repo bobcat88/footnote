@@ -406,6 +406,26 @@ pub(super) fn parse_go_imports(text: &str, out: &mut std::collections::BTreeSet<
 }
 
 #[cfg(feature = "library")]
+pub(super) fn extract_file_imports_from_text(ext: &str, text: &str) -> Vec<(String, String)> {
+    let mut out = std::collections::BTreeSet::new();
+    match ext {
+        "rs" => parse_rust_imports(text, &mut out),
+        "py" | "pyi" => parse_python_imports(text, &mut out),
+        "go" => parse_go_imports(text, &mut out),
+        _ => parse_js_imports(text, &mut out),
+    }
+    out.into_iter().take(64).collect()
+}
+
+#[cfg(feature = "library")]
+fn is_import_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "rs" | "py" | "pyi" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "go"
+    )
+}
+
+#[cfg(feature = "library")]
 pub(super) fn extract_file_imports(path: &Path) -> Vec<(String, String)> {
     use std::io::Read;
     let ext = path
@@ -413,10 +433,7 @@ pub(super) fn extract_file_imports(path: &Path) -> Vec<(String, String)> {
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    if !matches!(
-        ext.as_str(),
-        "rs" | "py" | "pyi" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "go"
-    ) {
+    if !is_import_ext(&ext) {
         return Vec::new();
     }
     if footnote_core::no_links(path).is_err() {
@@ -436,23 +453,16 @@ pub(super) fn extract_file_imports(path: &Path) -> Vec<(String, String)> {
     {
         return Vec::new();
     }
-    let text = String::from_utf8_lossy(&bytes);
-    let mut out = std::collections::BTreeSet::new();
-    match ext.as_str() {
-        "rs" => parse_rust_imports(&text, &mut out),
-        "py" | "pyi" => parse_python_imports(&text, &mut out),
-        "go" => parse_go_imports(&text, &mut out),
-        _ => parse_js_imports(&text, &mut out),
-    }
-    out.into_iter().take(64).collect()
+    extract_file_imports_from_text(&ext, &String::from_utf8_lossy(&bytes))
 }
 
 #[cfg(feature = "library")]
-pub(super) fn probe_jit_doc_hints(
+pub(super) fn probe_jit_doc_hints_with_text(
     state: &Path,
     cwd: &Path,
     anchor: &str,
     already_shown: &[String],
+    cached_text: Option<&str>,
 ) -> Vec<String> {
     if !product_enabled(state, "library") {
         return Vec::new();
@@ -467,7 +477,20 @@ pub(super) fn probe_jit_doc_hints(
     } else {
         cwd.join(anchor)
     };
-    let imports = extract_file_imports(&target);
+    let imports = if let Some(text) = cached_text {
+        let ext = target
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if is_import_ext(&ext) {
+            extract_file_imports_from_text(&ext, text)
+        } else {
+            Vec::new()
+        }
+    } else {
+        extract_file_imports(&target)
+    };
     if imports.is_empty() {
         return Vec::new();
     }
@@ -791,18 +814,19 @@ pub(super) const TOOL_MOMENT_IMPACT_LIMIT: usize = 3;
 /// Impact line hashes remembered per session.
 pub(super) const IMPACT_SHOWN_CAP: usize = 64;
 
-/// The impact lines of planned edits (#417), each with the hash that marks it shown, and the anchors where the edit
-/// found a definition (those need no file-level dependents line). Lines already shown in this context are left out,
-/// so a symbol comes back only when its summary changed.
+/// The impact lines of planned edits (#417) using an open code-graph connection, returning the lines with their
+/// 16-hex hashes, the anchors that resolved a definition, and optionally the cached UTF-8 text read for `primary_anchor`.
 #[cfg(feature = "code")]
-pub(super) fn edit_impact_lines(
-    db: &Path,
+pub(super) fn edit_impact_lines_in(
+    conn: &rusqlite::Connection,
     cwd: &Path,
+    primary_anchor: &str,
     plans: &[PlannedEdit],
     shown: &[String],
-) -> (Vec<(String, String)>, Vec<String>) {
+) -> (Vec<(String, String)>, Vec<String>, Option<String>) {
     use footnote_code::{EditSite, LineRange};
     let mut owned: Vec<(String, String, Vec<LineRange>)> = Vec::new();
+    let mut primary_text: Option<String> = None;
     for plan in plans {
         let Some(change) = &plan.change else {
             continue;
@@ -811,6 +835,9 @@ pub(super) fn edit_impact_lines(
         let Some(current) = footnote_code::radius::read_source(cwd, &plan.anchor) else {
             continue;
         };
+        if primary_text.is_none() && plan.anchor == primary_anchor {
+            primary_text = Some(current.clone());
+        }
         let ranges = match change {
             EditChange::Replace(chunks) => {
                 let pick = |all: bool| -> Vec<(&str, Option<&str>)> {
@@ -835,7 +862,7 @@ pub(super) fn edit_impact_lines(
         }
     }
     if owned.is_empty() {
-        return (vec![], vec![]);
+        return (vec![], vec![], primary_text);
     }
     let sites: Vec<EditSite<'_>> = owned
         .iter()
@@ -845,15 +872,19 @@ pub(super) fn edit_impact_lines(
             current: Some(current),
         })
         .collect();
-    let Ok(impact) = footnote_code::edit_impact(db, &sites) else {
-        return (vec![], vec![]);
+    let Ok(impact) = footnote_code::edit_impact_in(conn, &sites) else {
+        return (vec![], vec![], primary_text);
     };
     let mapped: Vec<String> = owned
         .iter()
         .map(|(path, _, _)| path.replace('\\', "/"))
         .filter(|p| !impact.unmapped.contains(p))
         .collect();
-    (unshown_impact_lines(&impact.symbols, shown), mapped)
+    (
+        unshown_impact_lines(&impact.symbols, shown),
+        mapped,
+        primary_text,
+    )
 }
 
 /// The first `TOOL_MOMENT_IMPACT_LIMIT` impact lines not yet shown, each with its 16-hex hash: lines already in the
@@ -994,26 +1025,27 @@ pub(super) fn handle_pre_tool_use(
         else {
             return Ok(lean_out);
         };
-        crate::state::ensure_private_dir(&dir)?;
         let mut st = load_session(&path);
         let ceiling = s.host_turn_budget();
         let intent = TurnIntent::from_tool_event(e, &st);
         if resolve_turn_state(Some(&st), &intent, ceiling, ceiling).effective_budget == 0 {
-            note_recall_outcome(
-                s,
-                &dir,
-                "tool_moment_skip",
-                &project,
-                &session_id,
-                &[],
-                Some("budget_full"),
-                0,
-            );
+            if s.activity {
+                crate::state::ensure_private_dir(&dir)?;
+                note_recall_outcome(
+                    s,
+                    &dir,
+                    "tool_moment_skip",
+                    &project,
+                    &session_id,
+                    &[],
+                    Some("budget_full"),
+                    0,
+                );
+            }
             return Ok(lean_out);
         }
-        let sync = SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false);
         let mut raw_count = 0usize;
-        let memories: Vec<Value> = if db.exists() {
+        let mut memories: Vec<Value> = if db.is_file() {
             let conn = crate::app::open(&db, false)?;
             let mut list = crate::memory::anchored_in_scope(
                 &conn,
@@ -1031,34 +1063,100 @@ pub(super) fn handle_pre_tool_use(
         };
         // The impact radius of the edited definitions replaces the file-level dependents line; a file with no
         // definition on the edited lines (or not in the graph, or changed since indexing) keeps that line (#417).
+        // Open the code graph once per edit hook for both definition impact and file dependents (#592).
         #[cfg(feature = "code")]
-        let code_db = crate::app::code_db_in(state, Path::new(&e.cwd))
+        let code_conn = crate::app::code_db_in(state, Path::new(&e.cwd))
             .ok()
-            .filter(|p| p.exists());
+            .filter(|p| p.is_file())
+            .and_then(|p| footnote_code::open_reader(&p).ok());
         #[cfg(feature = "code")]
-        let (impact_lines, impact_mapped) = code_db.as_deref().map_or_else(
-            || (vec![], vec![]),
-            |p| edit_impact_lines(p, Path::new(&e.cwd), &plans, &st.impact_shown),
+        let (impact_lines, impact_mapped, cached_anchor_text) = code_conn.as_ref().map_or_else(
+            || (vec![], vec![], None),
+            |c| edit_impact_lines_in(c, Path::new(&e.cwd), &anchor, &plans, &st.impact_shown),
         );
         #[cfg(not(feature = "code"))]
         let (impact_lines, impact_mapped): (Vec<(String, String)>, Vec<String>) = (vec![], vec![]);
+        #[cfg(not(feature = "code"))]
+        let cached_anchor_text: Option<String> = None;
+        #[cfg(all(feature = "code", not(feature = "library")))]
+        let _ = cached_anchor_text;
+        #[cfg(not(all(feature = "library", not(feature = "code"))))]
+        let _ = &cached_anchor_text;
         #[cfg(feature = "code")]
-        let dependents: Vec<String> = code_db
-            .as_deref()
+        let dependents: Vec<String> = code_conn
+            .as_ref()
             .filter(|_| !impact_mapped.contains(&anchor))
-            .and_then(|p| {
-                footnote_code::file_dependents(p, &anchor, TOOL_MOMENT_DEPENDENTS_LIMIT + 1).ok()
+            .and_then(|c| {
+                footnote_code::file_dependents_in(c, &anchor, TOOL_MOMENT_DEPENDENTS_LIMIT + 1).ok()
             })
             .unwrap_or_default();
         #[cfg(not(feature = "code"))]
         let dependents: Vec<String> = vec![];
+        let dependents_line = if !dependents.is_empty() {
+            let shown_deps: Vec<&str> = dependents
+                .iter()
+                .take(TOOL_MOMENT_DEPENDENTS_LIMIT)
+                .map(String::as_str)
+                .collect();
+            let more = if dependents.len() > TOOL_MOMENT_DEPENDENTS_LIMIT {
+                ", …"
+            } else {
+                ""
+            };
+            let line = format!(
+                "Code-graph dependents of {anchor}: {}{more}",
+                shown_deps.join(", ")
+            );
+            let key = footnote_core::hash(line.as_bytes())[..16].to_string();
+            (!st.impact_shown.contains(&key)).then_some((line, key))
+        } else {
+            None
+        };
         #[cfg(feature = "library")]
-        let doc_hints = probe_jit_doc_hints(state, Path::new(&e.cwd), &anchor, &st.docs_shown);
+        let mut doc_hints = probe_jit_doc_hints_with_text(
+            state,
+            Path::new(&e.cwd),
+            &anchor,
+            &st.docs_shown,
+            cached_anchor_text.as_deref(),
+        );
         #[cfg(not(feature = "library"))]
-        let doc_hints: Vec<String> = vec![];
+        let mut doc_hints: Vec<String> = vec![];
 
         if memories.is_empty()
-            && dependents.is_empty()
+            && dependents_line.is_none()
+            && doc_hints.is_empty()
+            && impact_lines.is_empty()
+        {
+            if s.activity {
+                crate::state::ensure_private_dir(&dir)?;
+                note_recall_outcome(
+                    s,
+                    &dir,
+                    "tool_moment_skip",
+                    &project,
+                    &session_id,
+                    &[],
+                    Some(
+                        if raw_count > 0 || !impact_mapped.is_empty() || !dependents.is_empty() {
+                            "already_shown"
+                        } else {
+                            "no_match"
+                        },
+                    ),
+                    0,
+                );
+            }
+            return Ok(lean_out);
+        }
+
+        // Open SharedDeliverySync only when there is at least one candidate to arbitrate (#592).
+        crate::state::ensure_private_dir(&dir)?;
+        let sync = SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false);
+        memories.retain(|m| m["id"].as_i64().is_some_and(|id| !st.shown.contains(&id)));
+        doc_hints.retain(|site| !st.docs_shown.iter().any(|s| s.eq_ignore_ascii_case(site)));
+        if memories.is_empty()
+            && dependents_line.is_none()
             && doc_hints.is_empty()
             && impact_lines.is_empty()
         {
@@ -1069,11 +1167,7 @@ pub(super) fn handle_pre_tool_use(
                 &project,
                 &session_id,
                 &[],
-                Some(if raw_count > 0 || !impact_mapped.is_empty() {
-                    "already_shown"
-                } else {
-                    "no_match"
-                }),
+                Some("already_shown"),
                 0,
             );
             return Ok(lean_out);
@@ -1100,31 +1194,9 @@ pub(super) fn handle_pre_tool_use(
                 fit,
             );
         }
-        let dependents_line = if !dependents.is_empty() {
-            let shown_deps: Vec<&str> = dependents
-                .iter()
-                .take(TOOL_MOMENT_DEPENDENTS_LIMIT)
-                .map(String::as_str)
-                .collect();
-            let more = if dependents.len() > TOOL_MOMENT_DEPENDENTS_LIMIT {
-                ", …"
-            } else {
-                ""
-            };
-            let line = format!(
-                "Code-graph dependents of {anchor}: {}{more}",
-                shown_deps.join(", ")
-            );
-            let key = footnote_core::hash(line.as_bytes())[..16].to_string();
-            if !st.impact_shown.contains(&key) {
-                alloc.push_block(TurnSection::CodeDependents, 0.85, 0, line.clone());
-                Some((line, key))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        if let Some((line, _)) = &dependents_line {
+            alloc.push_block(TurnSection::CodeDependents, 0.85, 0, line.clone());
+        }
         for (rank, (line, _)) in impact_lines.iter().enumerate() {
             alloc.push_block(
                 TurnSection::CodeDependents,
