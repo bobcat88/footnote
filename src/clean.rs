@@ -1167,17 +1167,18 @@ fn deterministic(
     ttl: &footnote_core::config::MemoryTtl,
     now: i64,
 ) -> Vec<(i64, String, &'static str)> {
-    let words = |t: &str| {
-        t.split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .map(str::to_lowercase)
-            .collect::<Vec<_>>()
-            .join(" ")
+    let dedup_key = |t: &str| {
+        let collapsed = t.split_whitespace().collect::<Vec<_>>().join(" ");
+        collapsed
+            .to_lowercase()
+            .trim_end_matches('.')
+            .trim_end()
+            .to_string()
     };
     let mut newest: HashMap<(&str, &str, String), i64> = HashMap::new();
     let mut newest_handoff: HashMap<&str, (&str, i64)> = HashMap::new();
     for m in live.iter().filter(|m| m.scope != "global") {
-        newest.insert((&m.scope, &m.kind, words(&m.text)), m.id); // ids grow with time
+        newest.insert((&m.scope, &m.kind, dedup_key(&m.text)), m.id); // ids grow with time
         if m.kind == "session" && m.handoff {
             let entry = newest_handoff
                 .entry(m.scope.as_str())
@@ -1190,7 +1191,7 @@ fn deterministic(
     live.iter()
         .filter(|m| m.scope != "global")
         .filter_map(|m| {
-            if newest[&(m.scope.as_str(), m.kind.as_str(), words(&m.text))] != m.id {
+            if newest[&(m.scope.as_str(), m.kind.as_str(), dedup_key(&m.text))] != m.id {
                 Some((
                     m.id,
                     "exact duplicate of a newer memory".to_string(),
@@ -2549,6 +2550,55 @@ mod tests {
         assert!(
             all_seen.contains(before.last().unwrap()),
             "tail memory beyond 400 must be reached across passes"
+        );
+    }
+
+    #[test]
+    fn deterministic_keeps_symbols_in_dedup_key() {
+        let now = today().to_string();
+        let live_items = [
+            mem(1, "decision", "alpha", &now, "Use C# for the plugin layer"),
+            mem(2, "decision", "alpha", &now, "Use C++ for the plugin layer"),
+            mem(3, "decision", "alpha", &now, "retries > 3"),
+            mem(4, "decision", "alpha", &now, "retries < 3"),
+            mem(5, "decision", "alpha", &now, "x != y"),
+            mem(6, "decision", "alpha", &now, "x == y"),
+            mem(7, "decision", "alpha", &now, "port 8080"),
+            mem(8, "decision", "alpha", &now, "port 80-80"),
+            mem(9, "decision", "alpha", &now, "--force"),
+            mem(10, "decision", "alpha", &now, "force"),
+            mem(
+                11,
+                "decision",
+                "alpha",
+                &now,
+                "  Keep   C#\nfor the plugin layer. ",
+            ),
+            mem(
+                12,
+                "decision",
+                "alpha",
+                &now,
+                "keep c# for the plugin layer",
+            ),
+        ];
+        let retired: HashMap<i64, String> = deterministic(&live_items, &TTL, now_secs())
+            .into_iter()
+            .map(|(id, why, _)| (id, why))
+            .collect();
+        for id in 1..=10 {
+            assert!(
+                !retired.contains_key(&id),
+                "symbol-distinct memory {id} must not be retired: {retired:?}"
+            );
+        }
+        assert!(
+            retired.contains_key(&11),
+            "older case/whitespace/trailing-dot duplicate must be retired: {retired:?}"
+        );
+        assert!(
+            !retired.contains_key(&12),
+            "newest duplicate must stay: {retired:?}"
         );
     }
 }
