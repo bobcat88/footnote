@@ -1103,8 +1103,9 @@ fn skill_edit_definition() -> Value {
     })
 }
 
-/// Resolve proposing provenance for `footnote_skill_edit` (#59): explicit caller/env context first, then the hook's
-/// latest session for the project (which knows agent, model and session), then MCP `initialize` `clientInfo.name`.
+/// Resolve proposing provenance for `footnote_skill_edit` (#59, #573): explicit caller/env context first, then the
+/// hook's latest session for the project (for `agent` and `model` display only — never `session`, which must be
+/// explicit to prevent a clean session from masking a tainted one), then MCP `initialize` `clientInfo.name`.
 #[cfg(all(feature = "memory", feature = "library"))]
 fn resolve_skill_provenance(
     state: &Path,
@@ -1125,10 +1126,7 @@ fn resolve_skill_provenance(
             .or_else(|| from_last("agent"))
             .or_else(|| session_meta.client_agent.clone()),
         model: session_meta.model.clone().or_else(|| from_last("model")),
-        session: session_meta
-            .session
-            .clone()
-            .or_else(|| from_last("session")),
+        session: session_meta.session.clone(),
     }
     .normalized()
 }
@@ -5916,7 +5914,7 @@ mod tests {
         )
         .unwrap();
 
-        // Hook last_session fills agent, model, and session for a global edit from that project.
+        // Hook last_session fills agent and model for display, but never session (taint safety #573).
         let from_hook = resolve_skill_provenance(
             state,
             "global",
@@ -5928,7 +5926,7 @@ mod tests {
         );
         assert_eq!(from_hook.agent.as_deref(), Some("claude"));
         assert_eq!(from_hook.model.as_deref(), Some("claude-opus-5-5"));
-        assert_eq!(from_hook.session.as_deref(), Some("8c41d07e-2a9f"));
+        assert_eq!(from_hook.session, None);
 
         // Explicit caller context overrides hook values, and MCP clientInfo is used when hook has no session.
         let explicit = resolve_skill_provenance(
@@ -5948,6 +5946,96 @@ mod tests {
         // When nothing is known, every field stays None.
         let empty = resolve_skill_provenance(state, "global", &SessionMeta::default());
         assert_eq!(empty, crate::agent_skills::Provenance::default());
+    }
+
+    #[cfg(all(feature = "memory", feature = "library"))]
+    #[test]
+    fn resolve_skill_provenance_does_not_borrow_clean_last_session_over_tainted_session() {
+        use crate::agent_skills::{self, Origin};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let old = "---\nname: sample\ndescription: A fixture.\n---\nFollow the steps.\n";
+        let new_unbound = old.replace("the steps", "the unbound checklist");
+        let new_clean = old.replace("the steps", "the clean checklist");
+        let initial = json!({"SKILL.md": old});
+        agent_skills::revise(
+            state,
+            "sample",
+            "global",
+            initial.as_object().unwrap(),
+            "create sample skill",
+        )
+        .unwrap();
+
+        // Session A reads untrusted content; clean Session B later runs a turn, overwriting last_session.
+        agent_skills::mark_session_untrusted(state, "sess-a", "atlas-api", "fetch").unwrap();
+        crate::projects::turn_with_model(
+            state,
+            "atlas-api",
+            "sess-b",
+            "claude",
+            Some("claude-opus-5-5"),
+        )
+        .unwrap();
+
+        // Without explicit session_meta.session, provenance.session must be None so prose edit is held.
+        let unbound = resolve_skill_provenance(
+            state,
+            "atlas-api",
+            &SessionMeta {
+                project: Some("atlas-api".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(unbound.session, None);
+        let files_unbound = json!({"SKILL.md": new_unbound});
+        let held = agent_skills::change_with_provenance(
+            state,
+            "sample",
+            "global",
+            files_unbound.as_object().unwrap(),
+            "clarify wording",
+            Origin::Agent,
+            &unbound,
+        )
+        .unwrap();
+        assert_eq!(held["status"], "pending", "{held}");
+        assert_eq!(held["review_reason"], "unverified_session");
+
+        // With explicit clean session_meta.session = Some("sess-b"), prose edit is allowed live.
+        let clean_initial = json!({"SKILL.md": old.replace("name: sample", "name: sample-clean")});
+        agent_skills::revise(
+            state,
+            "sample-clean",
+            "global",
+            clean_initial.as_object().unwrap(),
+            "create sample-clean skill",
+        )
+        .unwrap();
+        let explicit_clean = resolve_skill_provenance(
+            state,
+            "atlas-api",
+            &SessionMeta {
+                project: Some("atlas-api".into()),
+                session: Some("sess-b".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(explicit_clean.session.as_deref(), Some("sess-b"));
+        let files_clean =
+            json!({"SKILL.md": new_clean.replace("name: sample", "name: sample-clean")});
+        let live = agent_skills::change_with_provenance(
+            state,
+            "sample-clean",
+            "global",
+            files_clean.as_object().unwrap(),
+            "clarify wording",
+            Origin::Agent,
+            &explicit_clean,
+        )
+        .unwrap();
+        assert_eq!(live["status"], "live", "{live}");
     }
 
     #[cfg(all(feature = "memory", feature = "library"))]
