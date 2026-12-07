@@ -119,7 +119,7 @@ def step():
     .unwrap();
     let root = project.to_str().unwrap();
 
-    let built = footnote(&state, &["code-index", root]);
+    let built = footnote(&state, &["code-index", "--deep", "--no-install", root]);
     assert!(built["symbols"].as_u64().unwrap() >= 2, "{built}");
     assert_eq!(
         (built["origin"].as_str(), built["also_parsed"].as_u64()),
@@ -314,7 +314,7 @@ fn the_architecture_map_counts_blocks_links_and_outside_packages() {
     file(&ext.join("src/lib.rs"), "pub fn call() -> u8 {\n    7\n}\n");
     let root = root.to_str().unwrap();
 
-    footnote(&state, &["code-index", root]);
+    footnote(&state, &["code-index", "--deep", "--no-install", root]);
     let map = footnote(&state, &["code-map", "--root", root]);
     let names: Vec<&str> = map["blocks"]
         .as_array()
@@ -424,7 +424,7 @@ fn rust_in_a_subfolder_gets_the_compiler_index() {
     )
     .unwrap();
     let root = app.to_str().unwrap();
-    let built = footnote(&state, &["code-index", root]);
+    let built = footnote(&state, &["code-index", "--deep", "--no-install", root]);
     assert_eq!(built["origin"], "compiler", "{built}");
     let rust = built["roots"]
         .as_array()
@@ -530,7 +530,12 @@ fn an_indexer_blocked_in_one_root_is_not_run_again_in_the_next() {
         .env("FOOTNOTE_STATE_DIR", dir.path().join("state"))
         .env("FOOTNOTE_POLICY_FILE", dir.path().join("no-policy.json"))
         .env("PATH", &bin)
-        .args(["code-index", project.to_str().unwrap()])
+        .args([
+            "code-index",
+            "--deep",
+            "--no-install",
+            project.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(
@@ -639,7 +644,7 @@ fn integration_test_helpers_with_one_name_keep_their_own_callers() {
     )
     .unwrap();
     let root = project.to_str().unwrap();
-    footnote(&state, &["code-index", root]);
+    footnote(&state, &["code-index", "--deep", "--no-install", root]);
     let found = footnote(&state, &["code", "run", "--root", root]);
     let mut pairs: Vec<(String, String)> = found["symbols"]
         .as_array()
@@ -888,7 +893,12 @@ fn an_existing_scip_index_is_the_compiler_graph_when_asked() {
         )
         .env("FOOTNOTE_POLICY_FILE", dir.path().join("no-policy.json"))
         .env("PATH", dir.path().join("empty"))
-        .args(["code-index", project.to_str().unwrap()]);
+        .args([
+            "code-index",
+            "--deep",
+            "--no-install",
+            project.to_str().unwrap(),
+        ]);
         if scip {
             c.env("FOOTNOTE_CODE_SCIP", &index);
         }
@@ -1007,7 +1017,12 @@ fn scip_java_overlay_via_footnote_code_scip_indexes_and_merges_java() {
         .env("FOOTNOTE_POLICY_FILE", dir.path().join("no-policy.json"))
         .env("PATH", dir.path().join("empty"))
         .env("FOOTNOTE_CODE_SCIP", &scip_path)
-        .args(["code-index", project.to_str().unwrap()])
+        .args([
+            "code-index",
+            "--deep",
+            "--no-install",
+            project.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
@@ -1042,7 +1057,12 @@ fn scip_java_overlay_via_footnote_code_scip_indexes_and_merges_java() {
         .env("FOOTNOTE_STATE_DIR", dir.path().join("state-bad"))
         .env("FOOTNOTE_POLICY_FILE", dir.path().join("no-policy.json"))
         .env("FOOTNOTE_CODE_SCIP", dir.path().join("missing.scip"))
-        .args(["code-index", project.to_str().unwrap()])
+        .args([
+            "code-index",
+            "--deep",
+            "--no-install",
+            project.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(!bad.status.success(), "missing SCIP file must fail");
@@ -1090,7 +1110,12 @@ def run():
         .env("FOOTNOTE_POLICY_FILE", dir.path().join("no-policy.json"))
         .env("FOOTNOTE_CODE_RULES", &rules)
         .env("PATH", dir.path().join("empty"))
-        .args(["code-index", project.to_str().unwrap()])
+        .args([
+            "code-index",
+            "--deep",
+            "--no-install",
+            project.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
@@ -1857,7 +1882,7 @@ mod tests {
     // 2b. rust-analyzer (`compiler`)
     if has_rust_analyzer() {
         let scip_state = dir.path().join("scip_state");
-        let scip_idx = footnote(&scip_state, &["code-index", root]);
+        let scip_idx = footnote(&scip_state, &["code-index", "--deep", "--no-install", root]);
         assert_eq!(scip_idx["origin"], "compiler", "{scip_idx}");
         assert_rust_impact(&footnote(
             &scip_state,
@@ -1977,7 +2002,15 @@ fn code_refactor_cli_plans_validates_preconditions_rolls_back_and_applies_round_
     fs::write(repo.join("src/main.rs"), orig_main).unwrap();
 
     let root = repo.to_str().unwrap();
-    let idx = footnote(&state, &["code-index", root]);
+    let idx_out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
+        .env("FOOTNOTE_CODE_PARSER", "1")
+        .args(["code-index", root])
+        .output()
+        .unwrap();
+    assert!(idx_out.status.success(), "{idx_out:?}");
+    let idx: Value = serde_json::from_slice(&idx_out.stdout).unwrap();
     assert_eq!(idx["files"], 4, "{idx}");
 
     // 1. Dry-run `--out` writes plan JSON cleanly without altering workspace files.
@@ -2131,5 +2164,293 @@ fn code_refactor_cli_plans_validates_preconditions_rolls_back_and_applies_round_
         check_dissolve.status.success(),
         "cargo check failed after CLI dissolve:\n{}",
         String::from_utf8_lossy(&check_dissolve.stderr)
+    );
+}
+
+fn test_scip_varint(mut n: usize) -> Vec<u8> {
+    let mut v = vec![];
+    while n >= 0x80 {
+        v.push((n & 0x7f) as u8 | 0x80);
+        n >>= 7;
+    }
+    v.push(n as u8);
+    v
+}
+
+fn test_scip_field(n: u8, bytes: &[u8]) -> Vec<u8> {
+    let mut v = vec![n << 3 | 2];
+    v.extend(test_scip_varint(bytes.len()));
+    v.extend_from_slice(bytes);
+    v
+}
+
+fn mock_ts_scip_index() -> Vec<u8> {
+    let (f, g) = (
+        "scip-typescript npm demo 1.0.0 src/`a.ts`/f().",
+        "scip-typescript npm demo 1.0.0 src/`a.ts`/g().",
+    );
+    let occ = |range: &[u8], sym: &str, roles: u8, enc: Option<&[u8]>| {
+        let mut o = test_scip_field(1, range);
+        o.extend(test_scip_field(2, sym.as_bytes()));
+        if roles != 0 {
+            o.extend([3 << 3, roles]);
+        }
+        if let Some(e) = enc {
+            o.extend(test_scip_field(7, e));
+        }
+        test_scip_field(2, &o)
+    };
+    let mut doc = test_scip_field(1, b"src/a.ts");
+    doc.extend(occ(&[0, 9, 10], f, 1, Some(&[0, 0, 0, 15])));
+    doc.extend(occ(&[1, 9, 10], g, 1, Some(&[1, 0, 1, 22])));
+    doc.extend(occ(&[1, 15, 16], f, 0, None));
+    test_scip_field(2, &doc)
+}
+
+#[test]
+fn default_code_index_returns_fast_and_upgrades_precisely_in_background() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let project = dir.path().join("demo");
+    fs::create_dir_all(project.join("src")).unwrap();
+    fs::write(project.join("tsconfig.json"), "{}").unwrap();
+    fs::write(
+        project.join("src/a.ts"),
+        "function f() {}\nfunction g() { f(); }\n",
+    )
+    .unwrap();
+    let scip_path = dir.path().join("mock.scip");
+    fs::write(&scip_path, mock_ts_scip_index()).unwrap();
+
+    let bin = dir.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let marker = dir.path().join("indexer.done");
+    if cfg!(windows) {
+        fs::write(
+            bin.join("scip-typescript.cmd"),
+            format!(
+                "@echo off\r\nif \"%1\"==\"--version\" (echo 0.0.0& exit /b 0)\r\nping -n 4 127.0.0.1 >nul\r\ncopy /y \"%FAKE_SCIP%\" \"%4\" >nul\r\necho done > \"{}\"\r\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+    } else {
+        let sh = bin.join("scip-typescript");
+        fs::write(
+            &sh,
+            format!(
+                "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 0.0.0; exit 0; }}\nsleep 3\nPATH=\"/usr/bin:/bin:$PATH\" cp \"$FAKE_SCIP\" \"$4\"\nprintf done > \"{}\"\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    let root = project.to_str().unwrap();
+    let test_path = if cfg!(windows) {
+        let sys32 = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+            .join("System32");
+        std::env::join_paths([bin.as_path(), sys32.as_path()]).unwrap()
+    } else {
+        bin.as_os_str().to_owned()
+    };
+    let t0 = std::time::Instant::now();
+    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+    cmd.env("FOOTNOTE_STATE_DIR", &state)
+        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
+        .env("PATH", &test_path)
+        .env("FAKE_SCIP", &scip_path)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .args(["code-index", root]);
+    let fast_out = cmd.output().unwrap();
+    let elapsed = t0.elapsed();
+    assert!(
+        fast_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fast_out.stderr)
+    );
+    let fast: Value = serde_json::from_slice(&fast_out.stdout).unwrap();
+    assert_eq!(fast["origin"], "resolved", "{fast}");
+    assert_eq!(fast["precise_upgrade"], "background", "{fast}");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "cold code-index waited on background indexer: {elapsed:?}"
+    );
+
+    // Queries succeed immediately while the background indexer sleeps.
+    let immediate = footnote(&state, &["code", "f", "--root", root]);
+    assert_eq!(immediate["origin"], "resolved", "{immediate}");
+    assert_eq!(
+        immediate["symbols"][0]["callers"][0]["name"], "g",
+        "{immediate}"
+    );
+
+    // Wait for detached `--precise-upgrade` to promote the graph to `compiler`.
+    let db_path = std::path::PathBuf::from(fast["db"].as_str().unwrap());
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let upgraded = loop {
+        if marker.is_file() {
+            let v = footnote(&state, &["code", "f", "--root", root]);
+            if v["origin"] == "compiler" {
+                break v;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for background precise upgrade (marker={})",
+            marker.is_file()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(upgraded["origin"], "compiler", "{upgraded}");
+    assert_eq!(
+        upgraded["symbols"][0]["callers"][0]["name"], "g",
+        "{upgraded}"
+    );
+
+    // Re-running plain `code-index` on a warm compiler graph preserves `origin == "compiler"`.
+    let mut warm_cmd = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+    warm_cmd
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
+        .env("PATH", &test_path)
+        .env("FAKE_SCIP", &scip_path)
+        .args(["code-index", root]);
+    let warm_out = warm_cmd.output().unwrap();
+    assert!(warm_out.status.success());
+    let warm: Value = serde_json::from_slice(&warm_out.stdout).unwrap();
+    assert_eq!(warm["origin"], "compiler", "{warm}");
+    assert_eq!(warm["precise_upgrade"], "up_to_date", "{warm}");
+
+    // Ensure no background `--precise-upgrade` still holds locks/handles inside tempdir before drop.
+    let plock = footnote_code::sync::precise_lock_path(&db_path);
+    let unlock_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while footnote_code::sync::updating(&db_path)
+        || (plock.is_file()
+            && std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&plock)
+                .is_ok_and(|f| f.try_lock().is_err()))
+    {
+        if std::time::Instant::now() >= unlock_deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn mock_ts_single_def_scip(path: &[u8], sym: &str) -> Vec<u8> {
+    let mut occ = test_scip_field(1, &[0, 16, 21]);
+    occ.extend(test_scip_field(2, sym.as_bytes()));
+    occ.extend([3 << 3, 1]);
+    occ.extend(test_scip_field(7, &[0, 0, 0, 26]));
+    let mut doc = test_scip_field(1, path);
+    doc.extend(test_scip_field(2, &occ));
+    test_scip_field(2, &doc)
+}
+
+#[test]
+fn upgrade_precise_preserves_concurrent_edits_as_reparsed() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("tsconfig.json"), "{}").unwrap();
+    fs::write(repo.join("src/a.ts"), "export function alpha() {}\n").unwrap();
+    fs::write(repo.join("src/b.ts"), "export function beta_old() {}\n").unwrap();
+
+    let fake_scip = dir.path().join("mock.scip");
+    let mut scip_bytes = mock_ts_single_def_scip(
+        b"src/a.ts",
+        "scip-typescript npm demo 1.0.0 src/`a.ts`/alpha().",
+    );
+    scip_bytes.extend(mock_ts_single_def_scip(
+        b"src/b.ts",
+        "scip-typescript npm demo 1.0.0 src/`b.ts`/beta_old().",
+    ));
+    fs::write(&fake_scip, &scip_bytes).unwrap();
+
+    let bin = dir.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    if cfg!(windows) {
+        fs::write(
+            bin.join("scip-typescript.cmd"),
+            "@echo off\r\nif \"%1\"==\"--version\" (echo 0.0.0& exit /b 0)\r\ncopy /y \"%FAKE_SCIP%\" \"%4\" >nul\r\n",
+        )
+        .unwrap();
+    } else {
+        let sh = bin.join("scip-typescript");
+        fs::write(
+            &sh,
+            "#!/bin/sh\n[ \"$1\" = --version ] && { echo 0.0.0; exit 0; }\nPATH=\"/usr/bin:/bin:$PATH\" cp \"$FAKE_SCIP\" \"$4\"\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let test_path = if cfg!(windows) {
+        let sys32 = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+            .join("System32");
+        std::env::join_paths([bin.as_path(), sys32.as_path()]).unwrap()
+    } else {
+        bin.as_os_str().to_owned()
+    };
+
+    let root = repo.to_str().unwrap();
+    // Pass 1: fast parser graph via CLI (`FOOTNOTE_CODE_PARSER=1` isolates Pass 1 cleanly).
+    let pass1_out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
+        .env("FOOTNOTE_CODE_PARSER", "1")
+        .args(["code-index", root])
+        .output()
+        .unwrap();
+    assert!(pass1_out.status.success(), "{pass1_out:?}");
+    let pass1: Value = serde_json::from_slice(&pass1_out.stdout).unwrap();
+    assert_eq!(pass1["origin"], "resolved", "{pass1}");
+    let db_path = std::path::PathBuf::from(pass1["db"].as_str().unwrap());
+
+    // Edit `src/b.ts` while Pass 2 (`--precise-upgrade`) has not yet committed.
+    fs::write(repo.join("src/b.ts"), "export function beta_new() {}\n").unwrap();
+
+    let pass2_out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
+        .env("PATH", &test_path)
+        .env("FAKE_SCIP", &fake_scip)
+        .args(["code-index", "--precise-upgrade", root])
+        .output()
+        .unwrap();
+    assert!(pass2_out.status.success(), "{pass2_out:?}");
+    let upgraded: Value = serde_json::from_slice(&pass2_out.stdout).unwrap();
+    assert_eq!(upgraded["origin"], "compiler", "{upgraded}");
+    assert_eq!(upgraded["precise_upgrade"], "done", "{upgraded}");
+
+    let fresh = footnote_code::sync::check(&db_path).unwrap();
+    assert_eq!(fresh.reparsed, vec!["src/b.ts"], "{fresh:?}");
+
+    let b_new = footnote(&state, &["code", "beta_new", "--root", root]);
+    assert_eq!(b_new["origin"], "compiler", "{b_new}");
+    assert_eq!(b_new["symbols"][0]["name"], "beta_new", "{b_new}");
+
+    let b_old = footnote(&state, &["code", "beta_old", "--root", root]);
+    assert!(
+        b_old["symbols"].as_array().unwrap().is_empty(),
+        "stale SCIP symbol must not overwrite concurrent edit: {b_old}"
     );
 }

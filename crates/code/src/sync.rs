@@ -70,8 +70,14 @@ pub fn lock_path(db: &Path) -> PathBuf {
     db.with_extension("lock")
 }
 
-fn open_lock(db: &Path) -> Result<std::fs::File> {
-    if let Some(parent) = db.parent().filter(|p| !p.as_os_str().is_empty()) {
+/// The non-blocking lock that serialises background `--precise-upgrade` runs for `<graph>`.
+#[must_use]
+pub fn precise_lock_path(db: &Path) -> PathBuf {
+    db.with_extension("precise.lock")
+}
+
+fn open_lock_at(path: &Path) -> Result<std::fs::File> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
     Ok(std::fs::File::options()
@@ -79,7 +85,7 @@ fn open_lock(db: &Path) -> Result<std::fs::File> {
         .write(true)
         .create(true)
         .truncate(false)
-        .open(lock_path(db))?)
+        .open(path)?)
 }
 
 /// A held graph lock. Dropping it unlocks the file explicitly, then closes it: on Unix the lock belongs to the open file
@@ -95,14 +101,23 @@ impl Drop for GraphLock {
 
 /// Wait for the graph's lock: held for the whole of a build or sync, released when the guard is dropped (or the process ends).
 pub(crate) fn lock(db: &Path) -> Result<GraphLock> {
-    let f = open_lock(db)?;
+    let f = open_lock_at(&lock_path(db))?;
     f.lock()?;
     Ok(GraphLock(f))
 }
 
 /// The graph's lock when nobody holds it, `None` while a build or sync runs.
 pub(crate) fn try_lock(db: &Path) -> Result<Option<GraphLock>> {
-    let f = open_lock(db)?;
+    try_lock_at(&lock_path(db))
+}
+
+/// Non-blocking lock for background precise upgrades (`precise.lock`); `None` when another upgrade is running.
+pub(crate) fn try_lock_precise(db: &Path) -> Result<Option<GraphLock>> {
+    try_lock_at(&precise_lock_path(db))
+}
+
+fn try_lock_at(path: &Path) -> Result<Option<GraphLock>> {
+    let f = open_lock_at(path)?;
     match f.try_lock() {
         Ok(()) => Ok(Some(GraphLock(f))),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
@@ -1313,7 +1328,69 @@ pub fn sync_queued(root: &Path, db: &Path) -> Result<Option<Value>> {
     out.map(Some)
 }
 
+pub(crate) struct WarmSummary {
+    pub origin: String,
+    pub tracked: bool,
+    pub reparsed: usize,
+    pub files: usize,
+    pub symbols: usize,
+    pub references: usize,
+}
+
+/// Lock-free read-only map of tracked document hashes (`path -> sha256`) for `upgrade_precise` staleness checks.
+pub(crate) fn read_doc_shas(db: &Path) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Ok(c) = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+        return out;
+    };
+    if !has_table(&c, "docs") {
+        return out;
+    }
+    let Ok(mut q) = c.prepare("SELECT path, sha256 FROM docs") else {
+        return out;
+    };
+    let Ok(rows) = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) else {
+        return out;
+    };
+    for (p, sha) in rows.flatten() {
+        out.insert(p, sha);
+    }
+    out
+}
+
+/// Read existing graph grade, tracking status, and counts without modifying the database.
+pub(crate) fn warm_summary(db: &Path) -> Option<WarmSummary> {
+    let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let origin = crate::origin(&c).ok()?;
+    let tracked =
+        meta(&c, "sync_version").as_deref() == Some(SYNC_VERSION) && has_table(&c, "stamps");
+    let reparsed = meta(&c, "reparsed")
+        .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
+        .map_or(0, |v| v.len());
+    let count = |table: &str| -> Option<usize> {
+        let sql = format!("SELECT count(*) FROM {table}");
+        c.query_row(&sql, [], |r| r.get::<_, i64>(0))
+            .ok()
+            .and_then(|n| usize::try_from(n).ok())
+    };
+    Some(WarmSummary {
+        origin,
+        tracked,
+        reparsed,
+        files: count("files")?,
+        symbols: count("symbols")?,
+        references: count("refs")?,
+    })
+}
+
 /// Syncs start from a graph; `code-index` builds the first one.
+/// Run an incremental patch sync while `<graph>.lock` is already held (`NEEDS_FULL` when a full rebuild is required).
+pub(crate) fn sync_patch_locked(root: &Path, db: &Path) -> Result<Value> {
+    let out = sync_locked(root, db, true);
+    forget_check(db);
+    out
+}
+
 fn ensure_graph(db: &Path) -> Result<()> {
     anyhow::ensure!(
         db.is_file(),

@@ -39,7 +39,7 @@ fn a_typescript_project_gets_definitions_and_callers() {
 
     let state = t.path().join("state");
     let out = footnote(&state)
-        .arg("code-index")
+        .args(["code-index", "--deep", "--no-install"])
         .arg(&root)
         .output()
         .unwrap();
@@ -189,7 +189,7 @@ fn a_python_project_gets_normalized_paths_and_cross_file_references() {
     .unwrap();
     let state = t.path().join("state");
     let out = footnote(&state)
-        .arg("code-index")
+        .args(["code-index", "--deep", "--no-install"])
         .arg(&root)
         .output()
         .unwrap();

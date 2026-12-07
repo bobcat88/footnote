@@ -721,6 +721,13 @@ changed (`stale`), and nothing else. The design in section 5 asked for CodeGraph
 6. **Out-of-date answers (#415).** Every answer's `graph` block carries `indexed_at`, and, while anything is still not
    synced (failed, skipped, in progress), `out_of_date` with the counts of edited, added and missing files, up to five paths
    of each, `updating`, and a note telling the agent to read those files directly. The per-answer `stale` list is unchanged.
+7. **Two-speed `code-index`.** Default `footnote code-index` builds or patches the fast parser graph (`index_fast`) first
+   and reports `precise_upgrade: "background"` when a compiler indexer (`scip-python`, `scip-typescript`, `rust-analyzer`)
+   is on `PATH`, then spawns a detached `footnote code-index --precise-upgrade` process (`spawn_background` with
+   `bInheritHandles=FALSE` on Windows). That pass runs SCIP (`precise`) without holding `<graph>.lock`, acquires the lock
+   only for the brief merge/swap, keeps any file whose content hash changed mid-pass as `reparsed` so concurrent edits are
+   never reverted, and returns warm `compiler` graphs immediately when already current (`--deep` keeps synchronous compiler
+   indexing).
 
 The minutes-long first queries of #421 came from elsewhere: `footnote code` adds Memory and Library passages that name the
 symbol (`find::related`), and a Library corpus without its derived lexical index built it inside that search, behind a
