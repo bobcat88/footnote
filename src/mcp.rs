@@ -1618,6 +1618,7 @@ fn dispatch(
                 "read" => {
                     let opts = footnote_code::ReadOptions {
                         limit: number("limit", 100, 30)?,
+                        caller_snippets: optional_bool(args, "callers")?,
                         ..footnote_code::ReadOptions::default()
                     };
                     let (mut v, mut stats) = footnote_code::graph_read(
@@ -1704,6 +1705,7 @@ fn dispatch(
                     let opts = footnote_code::ReadOptions {
                         limit: number("limit", 100, 30)?,
                         body: body_mode,
+                        caller_snippets: optional_bool(args, "callers")?,
                         ..footnote_code::ReadOptions::default()
                     };
                     let (mut v, stats) = footnote_code::lookup_with_stats(
@@ -2027,11 +2029,13 @@ fn code_batch(
     if op == "read" {
         let (expanded, list_truncated) = expand_read_targets(batch);
         let limit = number("limit", 100, 30)?;
+        let callers_opt = optional_bool(args, "callers")?.unwrap_or(false);
         let mut items: Vec<(String, Value)> = Vec::with_capacity(expanded.len());
         for item in &expanded {
             let opts = footnote_code::ReadOptions {
                 limit,
                 read_unindexed_files: true,
+                caller_snippets: Some(callers_opt),
                 ..footnote_code::ReadOptions::default()
             };
             let (v, stats) = footnote_code::graph_read(&db, root, item, opts)?;
@@ -2045,6 +2049,7 @@ fn code_batch(
     let depth = (op == "impact")
         .then(|| number("depth", 6, 3))
         .transpose()?;
+    let callers_opt = optional_bool(args, "callers")?.unwrap_or(false);
     let sym_opts = footnote_code::ReadOptions {
         limit,
         body: if args["body"] == true {
@@ -2054,6 +2059,7 @@ fn code_batch(
         } else {
             footnote_code::BodyMode::None
         },
+        caller_snippets: Some(callers_opt),
         ..footnote_code::ReadOptions::default()
     };
     collect_value_batch(op, batch, BATCH_MAX_BYTES, |item| -> Result<Value> {
@@ -2067,6 +2073,15 @@ fn code_batch(
             _ => unreachable!(),
         }
     })
+}
+
+#[cfg(feature = "code")]
+fn optional_bool(args: &Value, key: &str) -> Result<Option<bool>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => bail!("`{key}` must be a boolean"),
+    }
 }
 
 #[cfg(feature = "code")]
@@ -5102,6 +5117,7 @@ fn tool_definitions() -> Value {
                     "kind": {"type": "string", "enum": ["rename", "move", "dissolve"]},
                     "base": {"type": "string", "description": "Git base ref/range (op=impact)."},
                     "body": {"type": "boolean", "description": "Include def source (<=150 lines)."},
+                    "callers": {"type": "boolean", "description": "Caller snippets (auto on symbol+body)."},
                     "targeted": {"type": "boolean", "description": "Def previews for op=symbol."},
                     "depth": {"type": "integer", "description": "map 1-5, impact 1-6"},
                     "root": {"type": "string", "description": "Project folder."},
@@ -5167,6 +5183,27 @@ fn trim_read_value_to_budget(val: &mut Value, budget: usize) -> bool {
             } else if let Some(obj) = val.as_object_mut() {
                 obj.remove("truncated");
             }
+        }
+    }
+
+    if serialized_len(val) > budget
+        && let Some(symbols) = val.get_mut("symbols").and_then(Value::as_array_mut)
+    {
+        for sym in symbols.iter_mut() {
+            if let Some(callers) = sym.get_mut("callers").and_then(Value::as_array_mut) {
+                for caller in callers.iter_mut() {
+                    if let Some(obj) = caller.as_object_mut() {
+                        let s = obj.remove("snippet").is_some();
+                        let sl = obj.remove("snippet_lines").is_some();
+                        if s || sl {
+                            trimmed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if trimmed {
+            val["truncated"] = json!(true);
         }
     }
 
@@ -6849,5 +6886,50 @@ mod tests {
         let tight = pack_read_batch(items, false, 175);
         assert!(tight.get("graph").is_none(), "{tight}");
         assert!(serde_json::to_string(&tight).unwrap().len() <= 175);
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn trim_read_value_to_budget_strips_caller_snippets_before_primary_body() {
+        let mut val = json!({
+            "root": "repo",
+            "origin": "compiler",
+            "symbols": [{
+                "name": "target",
+                "body": "fn target() { 1 + 2 }",
+                "callers": [
+                    {
+                        "name": "caller_a",
+                        "path": "src/a.rs",
+                        "lines": [10],
+                        "snippet": "let x = target();\n".repeat(40),
+                        "snippet_lines": [8, 12]
+                    },
+                    {
+                        "name": "caller_b",
+                        "path": "src/b.rs",
+                        "lines": [20],
+                        "snippet": "let y = target();\n".repeat(40),
+                        "snippet_lines": [18, 22]
+                    }
+                ]
+            }],
+            "stale": []
+        });
+        assert!(trim_read_value_to_budget(&mut val, 500));
+        let serialized = serde_json::to_string(&val).unwrap();
+        assert!(serialized.len() <= 500, "len={}", serialized.len());
+        assert_eq!(val["truncated"], true);
+        assert_eq!(val["symbols"][0]["body"], "fn target() { 1 + 2 }");
+        let callers = val["symbols"][0]["callers"].as_array().unwrap();
+        assert!(callers.iter().all(|c| c.get("snippet").is_none()));
+        assert!(callers.iter().all(|c| c.get("snippet_lines").is_none()));
+
+        assert_eq!(optional_bool(&json!({}), "callers").unwrap(), None);
+        assert_eq!(
+            optional_bool(&json!({"callers": true}), "callers").unwrap(),
+            Some(true)
+        );
+        assert!(optional_bool(&json!({"callers": "yes"}), "callers").is_err());
     }
 }

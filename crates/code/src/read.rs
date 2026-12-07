@@ -23,6 +23,12 @@ pub const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024;
 pub const DEFAULT_OUTLINE_FIRST_LINES: usize = 250;
 /// Default maximum symbols listed in a bounded outline response.
 pub const DEFAULT_OUTLINE_LIMIT: usize = 150;
+/// Default maximum caller call-site snippets attached per `op="symbol"` lookup.
+pub const DEFAULT_MAX_CALLER_SNIPPETS: usize = 3;
+/// Default number of context lines shown above and below each call site.
+pub const DEFAULT_CALLER_CONTEXT_LINES: usize = 2;
+/// Default UTF-8 byte budget for all inline caller snippets across one symbol response.
+pub const DEFAULT_MAX_CALLER_SNIPPET_BYTES: usize = 2_400;
 /// Preview line cap for `BodyMode::Preview` (`targeted: true`).
 const PREVIEW_MAX_LINES: usize = 6;
 /// Preview character cap for `BodyMode::Preview` (`targeted: true`).
@@ -58,6 +64,16 @@ pub struct ReadOptions {
     /// When `true`, whole-file `op="read"` targets outside the code graph return guarded `file_slice`
     /// output instead of `fallback` (still refusing traversal, symlinks, `.git/`, and `.footnoteignore`).
     pub read_unindexed_files: bool,
+    /// Override inline caller snippets (`None` = auto when `auto_caller_snippets` and `BodyMode::Full`).
+    pub caller_snippets: Option<bool>,
+    /// Automatically attach bounded caller snippets on unambiguous `BodyMode::Full` symbol lookups.
+    pub auto_caller_snippets: bool,
+    /// Maximum caller call sites with inline snippets per symbol entry.
+    pub max_caller_snippets: usize,
+    /// Context lines before and after each caller call-site line.
+    pub caller_context_lines: usize,
+    /// Total UTF-8 bytes allowed for all inline caller snippets in one lookup response.
+    pub max_caller_snippet_bytes: usize,
 }
 
 impl Default for ReadOptions {
@@ -69,6 +85,11 @@ impl Default for ReadOptions {
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             outline_threshold_lines: DEFAULT_OUTLINE_FIRST_LINES,
             read_unindexed_files: false,
+            caller_snippets: None,
+            auto_caller_snippets: true,
+            max_caller_snippets: DEFAULT_MAX_CALLER_SNIPPETS,
+            caller_context_lines: DEFAULT_CALLER_CONTEXT_LINES,
+            max_caller_snippet_bytes: DEFAULT_MAX_CALLER_SNIPPET_BYTES,
         }
     }
 }
@@ -1133,6 +1154,11 @@ pub fn lookup_with_stats(
         }
     }
     let stale_set: BTreeSet<&str> = stale.iter().map(String::as_str).collect();
+    let attach_callers = match opts.caller_snippets {
+        Some(v) => v,
+        None => opts.auto_caller_snippets && opts.body == BodyMode::Full && entries.len() <= 2,
+    };
+    let mut remaining_caller_bytes = opts.max_caller_snippet_bytes;
 
     for (id, sym_name, kind, signature, path, line, end, scip, callers, callees) in entries {
         let mut hit = if targeted {
@@ -1233,6 +1259,17 @@ pub fn lookup_with_stats(
                 }
             }
         }
+        if attach_callers && opts.max_caller_snippets > 0 && remaining_caller_bytes > 0 {
+            attach_caller_snippets(
+                &mut hit,
+                &path,
+                root,
+                &stale_set,
+                &mut file_cache,
+                opts,
+                &mut remaining_caller_bytes,
+            );
+        }
         found.push(hit);
     }
 
@@ -1271,6 +1308,80 @@ pub fn lookup_with_stats(
         fallback: symbols_returned == 0,
     };
     Ok((payload, stats))
+}
+
+fn attach_caller_snippets(
+    hit: &mut Value,
+    def_path: &str,
+    root: &Path,
+    stale_set: &BTreeSet<&str>,
+    file_cache: &mut BTreeMap<String, std::result::Result<GuardedFile, GuardReason>>,
+    opts: ReadOptions,
+    remaining_bytes: &mut usize,
+) {
+    let Some(callers) = hit.get_mut("callers").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let mut cross_indices = Vec::new();
+    let mut same_indices = Vec::new();
+    for (idx, edge) in callers.iter().enumerate() {
+        if edge["path"].as_str() == Some(def_path) {
+            same_indices.push(idx);
+        } else {
+            cross_indices.push(idx);
+        }
+    }
+    let ctx = opts.caller_context_lines;
+    let max_lines = ctx.saturating_mul(2).saturating_add(1);
+    let mut attached = 0usize;
+    for idx in cross_indices.into_iter().chain(same_indices) {
+        if attached >= opts.max_caller_snippets || *remaining_bytes == 0 {
+            break;
+        }
+        let Some(caller_path) = callers[idx]
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        if stale_set.contains(caller_path.as_str()) {
+            continue;
+        }
+        let call_line = callers[idx]
+            .get("lines")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(Value::as_i64)
+            .or_else(|| callers[idx].get("line").and_then(Value::as_i64));
+        let Some(line) = call_line
+            .and_then(|l| usize::try_from(l).ok())
+            .filter(|&l| l >= 1)
+        else {
+            continue;
+        };
+        if !file_cache.contains_key(&caller_path) {
+            file_cache.insert(caller_path.clone(), safe_read_source(root, &caller_path));
+        }
+        let Some(Ok(caller_file)) = file_cache.get(&caller_path) else {
+            continue;
+        };
+        let start = line.saturating_sub(ctx).max(1);
+        let end = line.saturating_add(ctx);
+        let sliced = slice_guarded_text(&caller_file.text, start, end, max_lines, *remaining_bytes);
+        if sliced.text.is_empty() || sliced.text.len() > *remaining_bytes {
+            continue;
+        }
+        *remaining_bytes -= sliced.text.len();
+        if let Some(obj) = callers[idx].as_object_mut() {
+            obj.insert("snippet".into(), json!(sliced.text));
+            obj.insert(
+                "snippet_lines".into(),
+                json!([sliced.start_line, sliced.end_line]),
+            );
+            attached += 1;
+        }
+    }
 }
 
 /// Unified graph-first read (see `graph_read_inner`), with the graph's `graph` block (#415).
@@ -2473,5 +2584,145 @@ end
         assert!(md_out.get("body").is_none());
         assert_eq!(md_out["outline"][0], "1-263 h1 Big Spec");
         assert!(md_stats.outline_first);
+    }
+
+    #[test]
+    fn symbol_lookup_attaches_bounded_inline_caller_snippets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join(".footnoteignore"), "src/secret.rs\n").unwrap();
+
+        let target_src = "pub fn compute(x: i32) -> i32 {\n    x + 1\n}\n\npub fn same_caller() -> i32 {\n    compute(9)\n}\n";
+        let cross_a_src =
+            "// header\npub fn run_a() -> i32 {\n    let v = compute(1);\n    v + 2\n}\n";
+        let cross_b_src = "// header b\npub fn run_b() -> i32 {\n    compute(2)\n}\n";
+        let stale_src = "pub fn run_stale() -> i32 {\n    compute(3)\n}\n";
+        let secret_src = "pub fn run_secret() -> i32 {\n    compute(4)\n}\n";
+
+        fs::write(root.join("src/target.rs"), target_src).unwrap();
+        fs::write(root.join("src/a_caller.rs"), cross_a_src).unwrap();
+        fs::write(root.join("src/b_caller.rs"), cross_b_src).unwrap();
+        fs::write(root.join("src/c_stale.rs"), stale_src).unwrap();
+        fs::write(root.join("src/secret.rs"), secret_src).unwrap();
+
+        let db = root.join("graph.sqlite");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(crate::SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES ('root', 'repo'), ('origin', 'compiler')",
+            [],
+        )
+        .unwrap();
+
+        for (id, path, src) in [
+            (1, "src/target.rs", target_src),
+            (2, "src/a_caller.rs", cross_a_src),
+            (3, "src/b_caller.rs", cross_b_src),
+            (4, "src/c_stale.rs", stale_src),
+            (5, "src/secret.rs", secret_src),
+        ] {
+            let sha = footnote_core::hash(src.as_bytes());
+            conn.execute(
+                "INSERT INTO files(id, path, sha256) VALUES (?1, ?2, ?3)",
+                params![id, path, sha],
+            )
+            .unwrap();
+        }
+        // Make src/c_stale.rs stale on disk relative to the indexed SHA-256.
+        fs::write(
+            root.join("src/c_stale.rs"),
+            "pub fn run_stale() -> i32 {\n    compute(99)\n}\n",
+        )
+        .unwrap();
+
+        conn.execute_batch(
+            "INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+               (1, 's1', 'compute', 'function', 'pub fn compute(x: i32) -> i32', 1, 1, 3),
+               (2, 's2', 'same_caller', 'function', 'pub fn same_caller() -> i32', 1, 5, 7),
+               (3, 's3', 'run_a', 'function', 'pub fn run_a() -> i32', 2, 2, 5),
+               (4, 's4', 'run_b', 'function', 'pub fn run_b() -> i32', 3, 2, 4),
+               (5, 's5', 'run_stale', 'function', 'pub fn run_stale() -> i32', 4, 1, 3),
+               (6, 's6', 'run_secret', 'function', 'pub fn run_secret() -> i32', 5, 1, 3);
+             INSERT INTO refs(symbol_id, caller_id, file_id, line, origin) VALUES
+               (1, 2, 1, 6, 'resolved'),
+               (1, 3, 2, 3, 'resolved'),
+               (1, 4, 3, 3, 'resolved'),
+               (1, 5, 4, 2, 'resolved'),
+               (1, 6, 5, 2, 'resolved');",
+        )
+        .unwrap();
+        drop(conn);
+
+        // 1. Auto mode with BodyMode::Full attaches cross-file before same-file callers and skips stale/ignored files.
+        let (auto_out, _) =
+            lookup_with_stats(&db, root, "compute", ReadOptions::default()).unwrap();
+        let callers = auto_out["symbols"][0]["callers"].as_array().unwrap();
+        let with_snips: Vec<&Value> = callers
+            .iter()
+            .filter(|c| c.get("snippet").is_some())
+            .collect();
+        assert_eq!(with_snips.len(), 3, "{callers:?}");
+        assert_eq!(with_snips[0]["path"], "src/a_caller.rs");
+        assert!(
+            with_snips[0]["snippet"]
+                .as_str()
+                .unwrap()
+                .contains("compute(1)")
+        );
+        assert_eq!(with_snips[0]["snippet_lines"], json!([1, 5]));
+        assert_eq!(with_snips[1]["path"], "src/b_caller.rs");
+        assert_eq!(with_snips[2]["path"], "src/target.rs");
+        assert!(
+            !callers.iter().any(|c| {
+                matches!(c["path"].as_str(), Some("src/c_stale.rs" | "src/secret.rs"))
+                    && c.get("snippet").is_some()
+            }),
+            "stale and ignored callers must never receive inline snippets: {callers:?}"
+        );
+
+        // 2. Explicit opt-out suppresses snippets even with BodyMode::Full.
+        let (opt_out, _) = lookup_with_stats(
+            &db,
+            root,
+            "compute",
+            ReadOptions {
+                caller_snippets: Some(false),
+                ..ReadOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            opt_out["symbols"][0]["callers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c.get("snippet").is_none())
+        );
+
+        // 3. Explicit opt-in with BodyMode::None and strict byte + count caps works cleanly.
+        let (opt_in, _) = lookup_with_stats(
+            &db,
+            root,
+            "compute",
+            ReadOptions {
+                body: BodyMode::None,
+                caller_snippets: Some(true),
+                max_caller_snippets: 1,
+                caller_context_lines: 0,
+                max_caller_snippet_bytes: 40,
+                ..ReadOptions::default()
+            },
+        )
+        .unwrap();
+        let callers_opt_in = opt_in["symbols"][0]["callers"].as_array().unwrap();
+        assert_eq!(
+            callers_opt_in
+                .iter()
+                .filter(|c| c.get("snippet").is_some())
+                .count(),
+            1
+        );
+        assert!(opt_in["symbols"][0].get("body").is_none());
     }
 }
