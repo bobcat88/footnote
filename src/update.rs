@@ -305,8 +305,16 @@ pub fn download() -> Result<Value> {
         &name,
         "bytes",
     )?;
-    let fetched = crate::models::download(url, &part, &mut job);
+    let max_bytes = asset["size"]
+        .as_u64()
+        .filter(|&s| s > 0)
+        .map(|s| s.saturating_add(s / 10 + 1024 * 1024))
+        .unwrap_or(512 * 1024 * 1024);
+    let fetched = crate::models::download(url, &part, max_bytes, &mut job);
     job.finish(&fetched);
+    if fetched.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
     fetched?;
     let got = crate::models::sha256_file(&part)?;
     if got != expected {

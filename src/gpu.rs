@@ -162,8 +162,13 @@ pub fn enable_with(
     let part = dir.join(format!("{dll_name}.part"));
     let _ = std::fs::remove_file(&part);
     let mut job = footnote_core::jobs::Job::start(state, "gpu.download", &dll_name, "bytes")?;
+    let max_bytes = dll_asset["size"]
+        .as_u64()
+        .filter(|&s| s > 0)
+        .map(|s| s.saturating_add(s / 10 + 1024 * 1024))
+        .unwrap_or(512 * 1024 * 1024);
     let res: Result<String> = (|| {
-        crate::models::download(dll_url, &part, &mut job)?;
+        crate::models::download(dll_url, &part, max_bytes, &mut job)?;
         let got = crate::models::sha256_file(&part)?;
         if got != expected {
             bail!(
