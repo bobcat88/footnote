@@ -2020,50 +2020,7 @@ fn code_batch(
         let limit = number("limit", 200, 150)?;
         let (entries, stats) = footnote_code::outline_batch_entries(&db, root, batch, limit)?;
         log_lean_code(&stats);
-        let raw_lens: Vec<usize> = entries
-            .iter()
-            .map(|entry| entry.lines.iter().map(|l| l.len() + 1).sum())
-            .collect();
-        let overhead = 200 + entries.len() * 48;
-        let budgets =
-            compute_water_fill_budgets(&raw_lens, BATCH_MAX_BYTES.saturating_sub(overhead));
-        let mut results = Vec::with_capacity(entries.len());
-        let mut any_truncated = false;
-        for (i, entry) in entries.into_iter().enumerate() {
-            let budget = budgets[i];
-            let mut used = 0usize;
-            let mut kept = Vec::new();
-            let mut file_truncated = false;
-            for line in &entry.lines {
-                let need = line.len() + usize::from(!kept.is_empty());
-                if !kept.is_empty() && used + need > budget {
-                    file_truncated = true;
-                    break;
-                }
-                used += need;
-                kept.push(line.as_str());
-            }
-            let mut outline_str = kept.join("\n");
-            if file_truncated {
-                any_truncated = true;
-                let rem = entry.total_symbols.saturating_sub(kept.len());
-                if rem > 0 {
-                    outline_str.push_str(&format!("\n... +{rem} more"));
-                }
-            }
-            results.push(json!({
-                "target": entry.target,
-                "outline": outline_str,
-                "total_symbols": entry.total_symbols,
-                "truncated": file_truncated,
-            }));
-        }
-        return Ok(json!({
-            "batch": true,
-            "op": op,
-            "results": results,
-            "truncated": any_truncated,
-        }));
+        return Ok(pack_outline_batch(&entries, BATCH_MAX_BYTES));
     }
 
     if op == "read" {
@@ -2079,70 +2036,324 @@ fn code_batch(
             log_lean_code(&stats);
             items.push((item.clone(), v));
         }
-        let lens: Vec<usize> = items
-            .iter()
-            .map(|(_, v)| serde_json::to_string(v).map(|s| s.len()).unwrap_or(0))
-            .collect();
-        let overhead = 200 + items.iter().map(|(item, _)| item.len() + 48).sum::<usize>();
-        let budgets = compute_water_fill_budgets(&lens, BATCH_MAX_BYTES.saturating_sub(overhead));
-        let mut results = Vec::with_capacity(items.len());
-        let mut truncated = list_truncated;
-        for (i, (item, mut val)) in items.into_iter().enumerate() {
-            if trim_read_value_to_budget(&mut val, budgets[i]) {
-                truncated = true;
-            }
-            results.push(json!({ "target": item, "result": val }));
-        }
-        return Ok(json!({
-            "batch": true,
-            "op": op,
-            "results": results,
-            "truncated": truncated,
-        }));
+        return Ok(pack_read_batch(items, list_truncated, BATCH_MAX_BYTES));
     }
 
-    let mut results = Vec::with_capacity(batch.len());
-    let mut total_bytes = 0usize;
-    let mut truncated = false;
-    for item in batch {
-        let val = match op {
+    let limit = number("limit", 100, 30)?;
+    let depth = (op == "impact")
+        .then(|| number("depth", 6, 3))
+        .transpose()?;
+    let sym_opts = footnote_code::ReadOptions {
+        limit,
+        body: if args["body"] == true {
+            footnote_code::BodyMode::Full
+        } else if args["targeted"] == true {
+            footnote_code::BodyMode::Preview
+        } else {
+            footnote_code::BodyMode::None
+        },
+        ..footnote_code::ReadOptions::default()
+    };
+    collect_value_batch(op, batch, BATCH_MAX_BYTES, |item| -> Result<Value> {
+        match op {
             "symbol" => {
-                let opts = footnote_code::ReadOptions {
-                    limit: number("limit", 100, 30)?,
-                    body: if args["body"] == true {
-                        footnote_code::BodyMode::Full
-                    } else if args["targeted"] == true {
-                        footnote_code::BodyMode::Preview
-                    } else {
-                        footnote_code::BodyMode::None
-                    },
-                    ..footnote_code::ReadOptions::default()
-                };
-                let (v, stats) = footnote_code::lookup_with_stats(&db, root, item, opts)?;
+                let (v, stats) = footnote_code::lookup_with_stats(&db, root, item, sym_opts)?;
                 log_lean_code(&stats);
-                v
+                Ok(v)
             }
-            "impact" => {
-                let depth = number("depth", 6, 3)?;
-                let limit = number("limit", 100, 30)?;
-                app::code_impact(root, item, depth, limit)?
-            }
+            "impact" => app::code_impact(root, item, depth.unwrap_or(3), limit),
             _ => unreachable!(),
-        };
-        let item_bytes = serde_json::to_string(&val).map(|s| s.len()).unwrap_or(0);
-        if !results.is_empty() && total_bytes + item_bytes > BATCH_MAX_BYTES {
-            truncated = true;
-            break;
         }
-        total_bytes += item_bytes;
+    })
+}
+
+#[cfg(feature = "code")]
+fn json_str_len(s: &str) -> usize {
+    serde_json::to_string(s)
+        .map(|j| j.len())
+        .unwrap_or_else(|_| s.len() + 2)
+}
+
+#[cfg(feature = "code")]
+fn json_inner_len(s: &str) -> usize {
+    json_str_len(s).saturating_sub(2)
+}
+
+#[cfg(feature = "code")]
+fn truncate_utf8_for_json(s: &str, max_json_inner: usize) -> &str {
+    if max_json_inner == 0 {
+        return "";
+    }
+    let mut end = s.floor_char_boundary(max_json_inner.min(s.len()));
+    loop {
+        let jlen = json_inner_len(&s[..end]);
+        if jlen <= max_json_inner || end == 0 {
+            return &s[..end];
+        }
+        let excess = jlen - max_json_inner;
+        end = s.floor_char_boundary(end.saturating_sub(excess.max(1)));
+    }
+}
+
+#[cfg(feature = "code")]
+fn pack_outline_batch(entries: &[footnote_code::OutlineBatchEntry], max_bytes: usize) -> Value {
+    let raw_lens: Vec<usize> = entries
+        .iter()
+        .map(|entry| json_inner_len(&entry.lines.join("\n")))
+        .collect();
+    let overhead = 56
+        + entries
+            .iter()
+            .map(|entry| json_str_len(&entry.target) + 74)
+            .sum::<usize>();
+    let budgets = compute_water_fill_budgets(&raw_lens, max_bytes.saturating_sub(overhead));
+    let mut results = Vec::with_capacity(entries.len());
+    let mut any_truncated = false;
+    for (i, entry) in entries.iter().enumerate() {
+        let budget = budgets[i];
+        let full_jlen = raw_lens[i];
+        let (outline_str, file_truncated) = if full_jlen <= budget {
+            (entry.lines.join("\n"), false)
+        } else {
+            any_truncated = true;
+            let suffix_for = |rem: usize| -> String {
+                if rem > 0 {
+                    format!("\n... +{rem} more")
+                } else {
+                    String::new()
+                }
+            };
+            let mut joined = String::new();
+            let mut kept_count = 0usize;
+            for (line_idx, line) in entry.lines.iter().enumerate() {
+                let rem_after = entry.total_symbols.saturating_sub(line_idx + 1);
+                let suffix = suffix_for(rem_after);
+                let cand = if joined.is_empty() {
+                    line.clone()
+                } else {
+                    format!("{joined}\n{line}")
+                };
+                if json_inner_len(&cand) + json_inner_len(&suffix) <= budget {
+                    joined = cand;
+                    kept_count += 1;
+                } else {
+                    if kept_count == 0 {
+                        let first_suffix = suffix_for(entry.total_symbols.saturating_sub(1));
+                        let first_s_jlen = json_inner_len(&first_suffix);
+                        if budget >= first_s_jlen {
+                            let avail = budget - first_s_jlen;
+                            let trimmed_line = if avail >= 3 {
+                                format!("{}...", truncate_utf8_for_json(line, avail - 3))
+                            } else {
+                                truncate_utf8_for_json(line, avail).to_string()
+                            };
+                            joined = format!("{trimmed_line}{first_suffix}");
+                        }
+                    } else {
+                        let rem = entry.total_symbols.saturating_sub(kept_count);
+                        joined.push_str(&suffix_for(rem));
+                    }
+                    break;
+                }
+            }
+            if kept_count > 0 && kept_count == entry.lines.len() {
+                let rem = entry.total_symbols.saturating_sub(kept_count);
+                joined.push_str(&suffix_for(rem));
+            }
+            (joined, true)
+        };
+        results.push(json!({
+            "target": entry.target,
+            "outline": outline_str,
+            "total_symbols": entry.total_symbols,
+            "truncated": file_truncated,
+        }));
+    }
+    let mut payload = json!({
+        "batch": true,
+        "op": "outline",
+        "results": results,
+        "truncated": any_truncated,
+    });
+    clamp_batch_payload(&mut payload, "outline", max_bytes);
+    payload
+}
+
+#[cfg(feature = "code")]
+fn pack_read_batch(items: Vec<(String, Value)>, list_truncated: bool, max_bytes: usize) -> Value {
+    let lens: Vec<usize> = items
+        .iter()
+        .map(|(_, v)| serde_json::to_string(v).map(|s| s.len()).unwrap_or(0))
+        .collect();
+    let overhead = 56
+        + items
+            .iter()
+            .map(|(item, _)| json_str_len(item) + 26)
+            .sum::<usize>();
+    let budgets = compute_water_fill_budgets(&lens, max_bytes.saturating_sub(overhead));
+    let mut results = Vec::with_capacity(items.len());
+    let mut truncated = list_truncated;
+    for (i, (item, mut val)) in items.into_iter().enumerate() {
+        if trim_read_value_to_budget(&mut val, budgets[i]) {
+            truncated = true;
+        }
         results.push(json!({ "target": item, "result": val }));
     }
-    Ok(json!({
+    let mut payload = json!({
+        "batch": true,
+        "op": "read",
+        "results": results,
+        "truncated": truncated,
+    });
+    clamp_batch_payload(&mut payload, "result", max_bytes);
+    payload
+}
+
+#[cfg(feature = "code")]
+fn try_push_batch_value(
+    base_envelope: usize,
+    results: &mut Vec<Value>,
+    running_results_bytes: &mut usize,
+    truncated: &mut bool,
+    item: &str,
+    mut val: Value,
+    max_bytes: usize,
+) -> bool {
+    if results.is_empty() {
+        let first_overhead = json_str_len(item) + 23;
+        let first_budget = max_bytes.saturating_sub(base_envelope + first_overhead);
+        if trim_read_value_to_budget(&mut val, first_budget) {
+            *truncated = true;
+        }
+        let entry = json!({ "target": item, "result": val });
+        *running_results_bytes += serde_json::to_string(&entry).map(|s| s.len()).unwrap_or(0);
+        results.push(entry);
+        return true;
+    }
+    let entry = json!({ "target": item, "result": val });
+    let entry_len = serde_json::to_string(&entry).map(|s| s.len()).unwrap_or(0);
+    if base_envelope + *running_results_bytes + 1 + entry_len > max_bytes {
+        *truncated = true;
+        return false;
+    }
+    *running_results_bytes += 1 + entry_len;
+    results.push(entry);
+    true
+}
+
+#[cfg(feature = "code")]
+fn finalize_value_batch(op: &str, results: Vec<Value>, truncated: bool, max_bytes: usize) -> Value {
+    let mut payload = json!({
         "batch": true,
         "op": op,
         "results": results,
         "truncated": truncated,
-    }))
+    });
+    clamp_batch_payload(&mut payload, "result", max_bytes);
+    payload
+}
+
+#[cfg(feature = "code")]
+fn clamp_batch_payload(payload: &mut Value, single_field: &str, max_bytes: usize) {
+    let serialized_len = |v: &Value| serde_json::to_string(v).map(|s| s.len()).unwrap_or(0);
+    while serialized_len(payload) > max_bytes {
+        payload["truncated"] = json!(true);
+        if serialized_len(payload) <= max_bytes {
+            break;
+        }
+        let len = payload["results"].as_array().map_or(0, Vec::len);
+        if len > 1 {
+            if let Some(arr) = payload["results"].as_array_mut() {
+                arr.pop();
+            }
+            continue;
+        }
+        if len == 1 {
+            let before = serialized_len(payload);
+            let excess = before.saturating_sub(max_bytes);
+            if single_field == "outline" {
+                let Some(s) = payload["results"][0]["outline"]
+                    .as_str()
+                    .map(str::to_string)
+                else {
+                    break;
+                };
+                if s.is_empty() {
+                    if let Some(arr) = payload["results"].as_array_mut() {
+                        arr.pop();
+                    }
+                    break;
+                }
+                let target_jlen = json_inner_len(&s).saturating_sub(excess);
+                let mut cut = if target_jlen >= 3 {
+                    format!("{}...", truncate_utf8_for_json(&s, target_jlen - 3))
+                } else {
+                    String::new()
+                };
+                if cut.len() >= s.len() {
+                    cut.clear();
+                }
+                payload["results"][0]["outline"] = json!(cut);
+                payload["results"][0]["truncated"] = json!(true);
+            } else {
+                let val = &mut payload["results"][0]["result"];
+                let cur_val_len = serialized_len(val);
+                let target_budget = cur_val_len.saturating_sub(excess);
+                if cur_val_len == 0 || target_budget >= cur_val_len {
+                    if let Some(arr) = payload["results"].as_array_mut() {
+                        arr.pop();
+                    }
+                    break;
+                }
+                if !trim_read_value_to_budget(val, target_budget) {
+                    if let Some(arr) = payload["results"].as_array_mut() {
+                        arr.pop();
+                    }
+                    break;
+                }
+            }
+            let after = serialized_len(payload);
+            if after <= max_bytes {
+                break;
+            }
+            if after >= before {
+                if let Some(arr) = payload["results"].as_array_mut() {
+                    arr.pop();
+                }
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+#[cfg(feature = "code")]
+fn collect_value_batch(
+    op: &str,
+    batch: &[String],
+    max_bytes: usize,
+    mut fetch: impl FnMut(&str) -> Result<Value>,
+) -> Result<Value> {
+    let base_envelope = 53 + op.len();
+    let mut results = Vec::with_capacity(batch.len());
+    let mut running_results_bytes = 0usize;
+    let mut truncated = false;
+    for item in batch {
+        let val = fetch(item)?;
+        if !try_push_batch_value(
+            base_envelope,
+            &mut results,
+            &mut running_results_bytes,
+            &mut truncated,
+            item,
+            val,
+            max_bytes,
+        ) {
+            break;
+        }
+    }
+    Ok(finalize_value_batch(op, results, truncated, max_bytes))
 }
 
 #[cfg(feature = "code")]
@@ -2580,27 +2791,37 @@ fn code_search(root: &Path, patterns: &[String], limit_per_pattern: usize) -> Re
         sections.push(sec);
     }
 
-    let lens: Vec<usize> = sections.iter().map(|s| s.len()).collect();
-    let budgets = compute_water_fill_budgets(&lens, SEARCH_MAX_BYTES);
+    Ok(pack_search_sections(sections, SEARCH_MAX_BYTES))
+}
+
+#[cfg(feature = "code")]
+fn pack_search_sections(sections: Vec<String>, max_bytes: usize) -> Value {
+    const SEARCH_ENVELOPE_BYTES: usize = 44;
+    const TRUNC_SUFFIX: &str = "\n... [truncated]\n";
+    let suffix_json_len = json_inner_len(TRUNC_SUFFIX);
+    let lens: Vec<usize> = sections.iter().map(|s| json_inner_len(s)).collect();
+    let budgets =
+        compute_water_fill_budgets(&lens, max_bytes.saturating_sub(SEARCH_ENVELOPE_BYTES));
     let mut out = String::new();
     let mut truncated = false;
     for (i, sec) in sections.into_iter().enumerate() {
         let budget = budgets[i];
-        if sec.len() <= budget {
+        if lens[i] <= budget {
             out.push_str(&sec);
         } else {
             truncated = true;
-            let keep = budget.saturating_sub(16);
-            let end = sec.floor_char_boundary(keep);
-            out.push_str(&sec[..end]);
-            out.push_str("\n... [truncated]\n");
+            if budget >= suffix_json_len {
+                let keep = truncate_utf8_for_json(&sec, budget - suffix_json_len);
+                out.push_str(keep);
+                out.push_str(TRUNC_SUFFIX);
+            }
         }
     }
-    Ok(json!({
+    json!({
         "op": "search",
         "text": out,
         "truncated": truncated,
-    }))
+    })
 }
 
 #[cfg(feature = "code")]
@@ -4874,34 +5095,132 @@ fn trim_read_value_to_budget(val: &mut Value, budget: usize) -> bool {
     if let Some(obj) = val.as_object_mut()
         && obj.remove("graph").is_some()
     {
+        val["truncated"] = json!(true);
         trimmed = true;
     }
     if serialized_len(val) <= budget {
-        if trimmed {
-            val["truncated"] = json!(true);
-        }
         return trimmed;
     }
 
     for key in ["text", "content", "source", "body"] {
-        let cur = serialized_len(val);
-        if cur <= budget {
-            break;
-        }
-        if let Some(s) = val.get(key).and_then(Value::as_str) {
-            let excess = cur - budget;
-            let keep = s.len().saturating_sub(excess + 32);
-            let end = s.floor_char_boundary(keep);
-            val[key] = json!(format!("{}...", &s[..end]));
-            trimmed = true;
-        }
-    }
-
-    for key in ["outline", "symbols"] {
         if serialized_len(val) <= budget {
             break;
         }
-        let mut dropped = 0usize;
+        if let Some(orig) = val.get(key).and_then(Value::as_str).map(str::to_string) {
+            if orig.is_empty() {
+                continue;
+            }
+            let prev_truncated = val.get("truncated").cloned();
+            val["truncated"] = json!(true);
+            let cur = serialized_len(val);
+            let excess = cur.saturating_sub(budget);
+            let orig_jlen = json_inner_len(&orig);
+            let target_jlen = orig_jlen.saturating_sub(excess);
+            let replacement = if target_jlen >= 3 {
+                format!("{}...", truncate_utf8_for_json(&orig, target_jlen - 3))
+            } else {
+                String::new()
+            };
+            if replacement != orig {
+                val[key] = json!(replacement);
+                trimmed = true;
+            } else if let Some(prev) = prev_truncated {
+                val["truncated"] = prev;
+            } else if let Some(obj) = val.as_object_mut() {
+                obj.remove("truncated");
+            }
+        }
+    }
+
+    if serialized_len(val) > budget
+        && val
+            .get("symbols")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+    {
+        for _pass in 0..2 {
+            let cur = serialized_len(val);
+            if cur <= budget {
+                break;
+            }
+            let sym_targets: Vec<(usize, &'static str, usize)> = val["symbols"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .flat_map(|(idx, sym)| {
+                    ["body", "preview"].into_iter().filter_map(move |field| {
+                        sym.get(field)
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| (idx, field, json_inner_len(s)))
+                    })
+                })
+                .collect();
+            if sym_targets.is_empty() {
+                break;
+            }
+            val["truncated"] = json!(true);
+            trimmed = true;
+            let cur = serialized_len(val);
+            if cur <= budget {
+                break;
+            }
+            let excess = cur.saturating_sub(budget);
+            let total_nested: usize = sym_targets.iter().map(|t| t.2).sum();
+            let lens: Vec<usize> = sym_targets.iter().map(|t| t.2).collect();
+            let new_budgets =
+                compute_water_fill_budgets(&lens, total_nested.saturating_sub(excess));
+            for (k, (sym_idx, field, orig_jlen)) in sym_targets.into_iter().enumerate() {
+                let target_jlen = new_budgets[k];
+                if orig_jlen > target_jlen
+                    && let Some(orig) = val["symbols"][sym_idx][field].as_str().map(str::to_string)
+                {
+                    let replacement = if target_jlen >= 3 {
+                        format!("{}...", truncate_utf8_for_json(&orig, target_jlen - 3))
+                    } else {
+                        String::new()
+                    };
+                    val["symbols"][sym_idx][field] = json!(replacement);
+                }
+            }
+        }
+
+        while serialized_len(val) > budget {
+            let sym_count = val["symbols"].as_array().map_or(0, Vec::len);
+            let mut popped_edge = false;
+            for idx in (0..sym_count).rev() {
+                for edge_key in ["guessed_callers", "callees", "callers"] {
+                    let popped = val["symbols"][idx]
+                        .get_mut(edge_key)
+                        .and_then(Value::as_array_mut)
+                        .and_then(Vec::pop)
+                        .is_some();
+                    if popped {
+                        val["truncated"] = json!(true);
+                        trimmed = true;
+                        popped_edge = true;
+                        break;
+                    }
+                }
+                if popped_edge && serialized_len(val) <= budget {
+                    break;
+                }
+            }
+            if !popped_edge {
+                break;
+            }
+        }
+    }
+
+    let mut dropped = usize::try_from(val.get("omitted").and_then(Value::as_u64).unwrap_or(0))
+        .unwrap_or(usize::MAX);
+    for key in [
+        "outline", "memories", "radius", "tests", "callers", "files", "blocks", "symbols", "found",
+    ] {
+        if serialized_len(val) <= budget {
+            break;
+        }
         while serialized_len(val) > budget {
             let popped = val
                 .get_mut(key)
@@ -4911,10 +5230,8 @@ fn trim_read_value_to_budget(val: &mut Value, budget: usize) -> bool {
             if !popped {
                 break;
             }
-            dropped += 1;
+            dropped = dropped.saturating_add(1);
             trimmed = true;
-        }
-        if dropped > 0 {
             val["truncated"] = json!(true);
             val["omitted"] = json!(dropped);
         }
@@ -6226,5 +6543,247 @@ mod tests {
         assert!(serialized.len() <= 8_400, "len={}", serialized.len());
         assert!(truncated);
         assert_eq!(payload["results"].as_array().unwrap().len(), 3);
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn pack_outline_batch_honors_cap_with_long_targets_huge_first_line_and_suffix() {
+        let huge_first_line = format!("1-200 fn {}", "a".repeat(9_500));
+        let single_huge = vec![footnote_code::OutlineBatchEntry {
+            target: format!("src/very/long/path/{}/huge.rs", "segment/".repeat(20)),
+            lines: vec![huge_first_line, "201-220 fn second".into()],
+            total_symbols: 42,
+        }];
+        let payload = pack_outline_batch(&single_huge, 8_400);
+        let serialized = serde_json::to_string(&payload).unwrap();
+        assert!(
+            serialized.len() <= 8_400,
+            "huge single outline len={}",
+            serialized.len()
+        );
+        assert_eq!(payload["truncated"], true);
+
+        let many_long_targets: Vec<footnote_code::OutlineBatchEntry> = (0..25)
+            .map(|i| footnote_code::OutlineBatchEntry {
+                target: format!(
+                    "packages/service-{i:02}/{}/mod.rs",
+                    "nested_dir/".repeat(30)
+                ),
+                lines: (0..20)
+                    .map(|j| format!("{}-{} fn item_{i}_{j}", j * 5 + 1, j * 5 + 4))
+                    .collect(),
+                total_symbols: 20,
+            })
+            .collect();
+        let payload = pack_outline_batch(&many_long_targets, 8_400);
+        let serialized = serde_json::to_string(&payload).unwrap();
+        assert!(
+            serialized.len() <= 8_400,
+            "long-target outline batch len={}",
+            serialized.len()
+        );
+        assert_eq!(payload["truncated"], true);
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn pack_value_batch_accounts_for_wrapper_and_trims_oversized_first_symbol_and_impact() {
+        let run_pack = |op: &str, items: Vec<(String, Value)>| -> Value {
+            let targets: Vec<String> = items.iter().map(|(t, _)| t.clone()).collect();
+            let mut by_target: std::collections::VecDeque<Value> =
+                items.into_iter().map(|(_, v)| v).collect();
+            collect_value_batch(op, &targets, 8_400, |_| {
+                Ok(by_target.pop_front().expect("item"))
+            })
+            .unwrap()
+        };
+
+        let oversized_sym = json!({
+            "mode": "symbol",
+            "symbols": [{
+                "name": "huge_handler",
+                "kind": "function",
+                "path": "src/engine.rs",
+                "lines": [1, 400],
+                "body": "let x = 1;\n".repeat(1_200),
+            }],
+            "stale": []
+        });
+        let p_sym = run_pack(
+            "symbol",
+            vec![("src/engine.rs::huge_handler".into(), oversized_sym)],
+        );
+        let s_sym = serde_json::to_string(&p_sym).unwrap();
+        assert!(s_sym.len() <= 8_400, "oversized symbol len={}", s_sym.len());
+        assert_eq!(p_sym["truncated"], true);
+
+        let callers: Vec<Value> = (0..180)
+            .map(|i| json!({"name": format!("caller_{i}"), "path": format!("src/mod_{i}/file.rs"), "line": i + 1}))
+            .collect();
+        let files: Vec<String> = (0..180).map(|i| format!("src/mod_{i}/file.rs")).collect();
+        let oversized_impact = json!({
+            "symbol": "route_batch",
+            "callers": callers,
+            "tests": [],
+            "files": files,
+            "blocks": ["src/mod_0"],
+            "radius": [{"name": "route_batch", "callers": 180}]
+        });
+        let p_imp = run_pack("impact", vec![("route_batch".into(), oversized_impact)]);
+        let s_imp = serde_json::to_string(&p_imp).unwrap();
+        assert!(s_imp.len() <= 8_400, "oversized impact len={}", s_imp.len());
+        assert_eq!(p_imp["truncated"], true);
+
+        // Wrapper overhead for many medium-sized items must also stay <= 8,400 bytes.
+        let many_items: Vec<(String, Value)> = (0..20)
+            .map(|i| {
+                (
+                    format!("src/{}/sym_{i}", "nested/".repeat(25)),
+                    json!({
+                        "symbols": [{"name": format!("sym_{i}"), "path": "a.rs", "body": "x".repeat(420)}],
+                        "stale": []
+                    }),
+                )
+            })
+            .collect();
+        let p_many = run_pack("symbol", many_items);
+        let s_many = serde_json::to_string(&p_many).unwrap();
+        assert!(
+            s_many.len() <= 8_400,
+            "multi-item wrapper len={}",
+            s_many.len()
+        );
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn pack_search_sections_exact_17b_suffix_and_zero_budget_cap() {
+        let sections: Vec<String> = (0..10)
+            .map(|i| {
+                format!("=== pat_{i} ===\n")
+                    + &format!("src/file_{i}.py\n  10 let value = \"quote_{i}\";\n").repeat(60)
+            })
+            .collect();
+        let p = pack_search_sections(sections, 8_400);
+        let serialized = serde_json::to_string(&p).unwrap();
+        assert!(
+            serialized.len() <= 8_400,
+            "10-section escaped len={}",
+            serialized.len()
+        );
+        assert!(p["text"].as_str().unwrap().len() <= 8_400);
+        assert_eq!(p["truncated"], true);
+
+        // 500 sections at 8,400 B gives budget=16 < 19 so no stub leaks per section.
+        let five_hundred: Vec<String> = (0..500)
+            .map(|i| format!("=== p_{i} ===\n{}", "match line\n".repeat(10)))
+            .collect();
+        let p_500 = pack_search_sections(five_hundred, 8_400);
+        let s_500 = serde_json::to_string(&p_500).unwrap();
+        assert!(s_500.len() <= 8_400, "500-section len={}", s_500.len());
+        assert_eq!(p_500["text"], "");
+        assert_eq!(p_500["truncated"], true);
+
+        // 100 sections with small budget = 80 B yields per-section budget == 0.
+        let zero_budget_secs: Vec<String> = (0..100)
+            .map(|i| format!("=== p_{i} ===\nmatch\n"))
+            .collect();
+        let p_zero = pack_search_sections(zero_budget_secs, 80);
+        let s_zero = serde_json::to_string(&p_zero).unwrap();
+        assert!(s_zero.len() <= 80, "zero-budget len={}", s_zero.len());
+        assert_eq!(p_zero["text"], "");
+        assert_eq!(p_zero["truncated"], true);
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn trim_read_value_to_budget_trims_nested_symbol_bodies_before_dropping_symbols() {
+        let mut val = json!({
+            "mode": "symbol",
+            "symbols": [
+                {
+                    "name": "alpha",
+                    "path": "src/a.rs",
+                    "lines": [1, 150],
+                    "body": "fn alpha() {}\n".repeat(400),
+                    "preview": "fn alpha_prev()\n".repeat(40),
+                    "callers": [{"name": "c1", "path": "x.rs"}, {"name": "c2", "path": "y.rs"}],
+                    "callees": [{"name": "d1", "path": "z.rs"}],
+                    "guessed_callers": [{"name": "g1", "path": "w.rs"}]
+                },
+                {
+                    "name": "beta",
+                    "path": "src/b.rs",
+                    "lines": [10, 160],
+                    "body": "fn beta() {}\n".repeat(400),
+                    "callers": [],
+                    "callees": []
+                }
+            ],
+            "stale": []
+        });
+        let trimmed = trim_read_value_to_budget(&mut val, 2_000);
+        assert!(trimmed);
+        let serialized = serde_json::to_string(&val).unwrap();
+        assert!(serialized.len() <= 2_000, "len={}", serialized.len());
+        assert_eq!(val["truncated"], true);
+        assert_eq!(
+            val["symbols"].as_array().unwrap().len(),
+            2,
+            "nested symbol bodies should be trimmed before dropping symbols: {val}"
+        );
+
+        // Tighter budget pops nested edge lists while still keeping symbols when possible,
+        // and preserves accumulated `omitted` across repeated trims.
+        let mut impact_val = json!({
+            "symbol": "hub",
+            "found": [{"kind": "fn", "path": "src/hub.rs"}, {"kind": "fn", "path": "src/hub2.rs"}],
+            "tests": [{"name": "t1", "path": "tests/t1.rs"}, {"name": "t2", "path": "tests/t2.rs"}],
+            "memories": [{"id": 1, "text": "important fact ".repeat(30)}, {"id": 2, "text": "fact 2 ".repeat(30)}],
+            "omitted": 3
+        });
+        assert!(trim_read_value_to_budget(&mut impact_val, 260));
+        assert!(serde_json::to_string(&impact_val).unwrap().len() <= 260);
+        assert!(impact_val["omitted"].as_u64().unwrap() > 3);
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn clamp_batch_payload_terminates_cleanly_on_empty_body_and_utf8_boundaries() {
+        // Empty string `"body": ""` with un-trimmable metadata exceeding max_bytes must not loop infinitely.
+        let empty_body_doc = json!({
+            "mode": "file_slice",
+            "path": "src/empty_ish.rs",
+            "body": "",
+            "hint": "x".repeat(200),
+            "stale": false
+        });
+        let clamped = collect_value_batch("read", &["src/empty_ish.rs".into()], 120, |_| {
+            Ok(empty_body_doc.clone())
+        })
+        .unwrap();
+        assert!(serde_json::to_string(&clamped).unwrap().len() <= 120);
+        assert_eq!(clamped["truncated"], true);
+
+        // Multi-item pack_read_batch with long targets stays strictly <= 8,400 bytes.
+        let items: Vec<(String, Value)> = (0..15)
+            .map(|i| {
+                (
+                    format!("packages/p{i}/{}/f.rs", "sub/".repeat(25)),
+                    json!({"mode": "file_slice", "body": "é🚀\n".repeat(400), "stale": false}),
+                )
+            })
+            .collect();
+        let read_batch = pack_read_batch(items, false, 8_400);
+        assert!(serde_json::to_string(&read_batch).unwrap().len() <= 8_400);
+        assert_eq!(read_batch["truncated"], true);
+
+        // Multi-byte UTF-8 boundary check for truncate_utf8_for_json.
+        let utf8 = "é🚀é🚀\n\"quoted\"\\slash";
+        for cap in 0..=30 {
+            let cut = truncate_utf8_for_json(utf8, cap);
+            assert!(json_inner_len(cut) <= cap);
+            assert!(utf8.is_char_boundary(cut.len()));
+        }
     }
 }
