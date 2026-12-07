@@ -378,6 +378,10 @@ fn associative_ppr_tie_breaking_is_deterministic() {
 #[test]
 #[ignore = "ablation benchmark; run with --ignored --nocapture"]
 fn ablation_associative_ppr_eval() {
+    if std::env::var_os("FOOTNOTE_RUN_BENCHES").is_none() {
+        eprintln!("skipping ablation_associative_ppr_eval (set FOOTNOTE_RUN_BENCHES=1 to run)");
+        return;
+    }
     fn find_models() -> Vec<std::path::PathBuf> {
         let Ok(local) = std::env::var("LOCALAPPDATA") else {
             return vec![];

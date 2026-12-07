@@ -7,7 +7,7 @@ use assert_cmd::Command;
 use serde_json::{Value, json};
 use std::{fs, path::Path, time::Duration};
 
-mod common;
+use crate::common;
 
 fn run_raw(state: &Path, args: &[&str]) -> std::process::Output {
     Command::new(assert_cmd::cargo::cargo_bin!("footnote"))

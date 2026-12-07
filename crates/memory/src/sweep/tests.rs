@@ -546,6 +546,7 @@ fn load_code_graph_without_order_by_loads_the_same_graph() {
     .unwrap();
     let mut rng = Lcg(9);
     let kinds = ["function", "struct", "module", "function"];
+    conn.execute_batch("BEGIN").unwrap();
     for _ in 0..600 {
         let name = &identifiers(40, 4)[rng.next(40)];
         let kind = kinds[rng.next(kinds.len())];
@@ -568,6 +569,7 @@ fn load_code_graph_without_order_by_loads_the_same_graph() {
         [],
     )
     .unwrap();
+    conn.execute_batch("COMMIT").unwrap();
     drop(conn);
 
     let mut old = RepoAnchorContext::load(dir.path(), None).unwrap();

@@ -1,4 +1,3 @@
-#![cfg(feature = "code")]
 use assert_cmd::Command;
 use serde_json::{Value, json};
 use std::{fs, path::Path, time::Duration};

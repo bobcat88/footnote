@@ -1,5 +1,3 @@
-#![cfg(feature = "code")]
-
 //! Lean C1: graph-first code reads integration tests, security guards, telemetry,
 //! and reproducible paired comparison benchmark (#46).
 

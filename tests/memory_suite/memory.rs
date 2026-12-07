@@ -2,7 +2,7 @@ use assert_cmd::Command;
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 
-mod common;
+use crate::common;
 
 fn cmd(db: &Path, args: &[&str]) -> Command {
     let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));

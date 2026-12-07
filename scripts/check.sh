@@ -49,42 +49,117 @@ timed() {
   fi
   return "$status"
 }
-if [[ -f artifacts/models/gte-small/manifest.json ]]; then
-  cargo_retry timed cargo test --locked --workspace --all-targets --no-fail-fast -- --include-ignored
-else
-  printf '%s\n' 'Optional artifacts/models/gte-small missing: skipping background_embeddings_and_opt_in_resident_recall' >&2
-  cargo_retry timed cargo test --locked --workspace --all-targets --no-fail-fast -- --include-ignored --skip background_embeddings_and_opt_in_resident_recall
+USE_NEXTEST=0
+if [[ -z ${FOOTNOTE_USE_CARGO_TEST:-} ]] && cargo nextest --version >/dev/null 2>&1; then
+  USE_NEXTEST=1
 fi
-# SQLCipher build (docs/adr/0003-encryption-backend.md): search crate plus the root encryption tests.
-cargo_retry timed cargo test --locked --no-fail-fast -p footnote-search --features encryption
-cargo_retry timed cargo test --locked --no-fail-fast -p footnote --features encryption --test sqlcipher_rust --test personal_cli
+NEXTEST_CFG=(--config-file .cargo/nextest.toml)
 
-if command -v node >/dev/null 2>&1; then
-  node scripts/lint_launcher.mjs
-  node --test scripts/lint_launcher.test.mjs
-  node --test "apps/launcher/src/**/*.test.js"
-  if [[ ! -x apps/launcher/node_modules/.bin/vitest ]]; then
-    npm --prefix apps/launcher ci --ignore-scripts --no-audit --no-fund
-  fi
-  npm --prefix apps/launcher run test:components
-  node site/build.mjs
-else
-  printf '%s\n' 'node not found: skipped Launcher JS lint, tests and site build' >&2
-fi
-
-case "$(uname -s)" in
-  MINGW*|MSYS*|CYGWIN*)
-    cargo_retry timed cargo test --locked --no-fail-fast --manifest-path apps/launcher/src-tauri/Cargo.toml
-    ;;
-  Linux*)
-    if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists webkit2gtk-4.1; then
-      cargo_retry timed cargo test --locked --no-fail-fast --manifest-path apps/launcher/src-tauri/Cargo.toml
+aux_log=""
+aux_pid=""
+kill_tree() {
+  local pid=$1 winpid=""
+  if [[ -r /proc/$pid/winpid ]] && command -v taskkill >/dev/null 2>&1; then
+    winpid="$(cat "/proc/$pid/winpid" 2>/dev/null || true)"
+    if [[ -n $winpid ]]; then
+      taskkill //F //T //PID "$winpid" >/dev/null 2>&1 || true
+      return 0
     fi
-    ;;
-esac
+  fi
+  if command -v pkill >/dev/null 2>&1; then
+    pkill -TERM -P "$pid" 2>/dev/null || true
+  fi
+  kill "$pid" 2>/dev/null || true
+}
+cleanup_aux() {
+  local status=$?
+  if [[ -n ${aux_pid:-} ]]; then
+    kill_tree "$aux_pid"
+    wait "$aux_pid" 2>/dev/null || true
+  fi
+  if [[ -n ${aux_log:-} ]]; then
+    rm -f "$aux_log"
+  fi
+  return "$status"
+}
+trap cleanup_aux EXIT
 
-# sccache overflows the Windows command line on release builds (#377); fmt, clippy and tests keep it.
-RUSTC_WRAPPER= cargo build --locked --release
+# Overlap checks that do not share the foreground Cargo target directory (Launcher JS/Vitest,
+# site build, and Tauri's separate workspace) while root Rust test binaries compile and execute.
+aux_log="$(mktemp)"
+(
+  # Isolate Tauri's target dir if CARGO_TARGET_DIR is exported (e.g. T3 worktrees or CI).
+  if [[ -n ${CARGO_TARGET_DIR:-} ]]; then
+    tdir="${CARGO_TARGET_DIR%/}"
+    tdir="${tdir%\\}"
+    export CARGO_TARGET_DIR="${tdir}-launcher"
+  fi
+  if command -v node >/dev/null 2>&1; then
+    node scripts/lint_launcher.mjs
+    node --test scripts/lint_launcher.test.mjs
+    node --test "apps/launcher/src/**/*.test.js"
+    if [[ ! -x apps/launcher/node_modules/.bin/vitest ]]; then
+      npm --prefix apps/launcher ci --ignore-scripts --no-audit --no-fund
+    fi
+    npm --prefix apps/launcher run test:components
+    node site/build.mjs
+  else
+    printf '%s\n' 'node not found: skipped Launcher JS lint, tests and site build' >&2
+  fi
+
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+      cargo_retry timed cargo test --locked --no-fail-fast --manifest-path apps/launcher/src-tauri/Cargo.toml
+      ;;
+    Linux*)
+      if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists webkit2gtk-4.1; then
+        cargo_retry timed cargo test --locked --no-fail-fast --manifest-path apps/launcher/src-tauri/Cargo.toml
+      fi
+      ;;
+  esac
+) >"$aux_log" 2>&1 &
+aux_pid=$!
+
+if [[ $USE_NEXTEST -eq 1 ]]; then
+  if [[ -f artifacts/models/gte-small/manifest.json ]]; then
+    cargo_retry timed cargo nextest run "${NEXTEST_CFG[@]}" --locked --workspace --all-targets --no-fail-fast --run-ignored all
+  else
+    printf '%s\n' 'Optional artifacts/models/gte-small missing: skipping background_embeddings_and_opt_in_resident_recall' >&2
+    cargo_retry timed cargo nextest run "${NEXTEST_CFG[@]}" --locked --workspace --all-targets --no-fail-fast --run-ignored all -E 'not test(=background_embeddings_and_opt_in_resident_recall)'
+  fi
+  # SQLCipher build (docs/adr/0003-encryption-backend.md): encryption tests in search plus the root encryption binaries.
+  cargo_retry timed cargo nextest run "${NEXTEST_CFG[@]}" --locked --no-fail-fast -p footnote-search --features encryption --lib --test encrypted_store -E 'binary(encrypted_store) | test(sqlcipher) | test(encrypt)'
+  cargo_retry timed cargo nextest run "${NEXTEST_CFG[@]}" --locked --no-fail-fast -p footnote --features encryption --test sqlcipher_rust --test personal_cli
+else
+  if [[ -f artifacts/models/gte-small/manifest.json ]]; then
+    cargo_retry timed cargo test --locked --workspace --all-targets --no-fail-fast -- --include-ignored
+  else
+    printf '%s\n' 'Optional artifacts/models/gte-small missing: skipping background_embeddings_and_opt_in_resident_recall' >&2
+    cargo_retry timed cargo test --locked --workspace --all-targets --no-fail-fast -- --include-ignored --skip background_embeddings_and_opt_in_resident_recall
+  fi
+  # SQLCipher build (docs/adr/0003-encryption-backend.md): encryption tests in search plus the root encryption tests.
+  cargo_retry timed cargo test --locked --no-fail-fast -p footnote-search --features encryption --test encrypted_store
+  cargo_retry timed cargo test --locked --no-fail-fast -p footnote-search --features encryption --lib -- store::chunk_tests::
+  cargo_retry timed cargo test --locked --no-fail-fast -p footnote --features encryption --test sqlcipher_rust --test personal_cli
+fi
+
+aux_status=0
+wait "$aux_pid" || aux_status=$?
+aux_pid=""
+cat "$aux_log"
+rm -f "$aux_log"
+aux_log=""
+if [[ $aux_status -ne 0 ]]; then
+  exit "$aux_status"
+fi
+
+# Fast optimized release check by default (#598); set FOOTNOTE_CHECK_RELEASE=1 for full thin-LTO release build.
+# sccache overflows the Windows command line on full release builds (#377).
+if [[ -n ${FOOTNOTE_CHECK_RELEASE:-} ]]; then
+  RUSTC_WRAPPER= cargo build --locked --release
+else
+  cargo_retry cargo build --locked --profile release-check
+fi
 
 if [[ -n $PY ]]; then
   if command -v uv >/dev/null 2>&1; then
