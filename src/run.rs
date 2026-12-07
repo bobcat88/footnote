@@ -327,6 +327,427 @@ pub(crate) fn would_rewrite(cmd: &str, agent: &str, tool: &str) -> bool {
     rewrite_points(cmd, shell_for_agent(agent, tool)).is_ok()
 }
 
+/// Fail-closed check used by `PostToolUse` hooks (#535): true only when every top-level command and pipe stage is
+/// strictly read-only with no stdout or non-null stderr redirects and no shell-escape bypasses.
+#[cfg(all(feature = "memory", feature = "code"))]
+pub(crate) fn is_read_only_shell_command(cmd: &str) -> bool {
+    if has_shell_escape_or_ansi_quote(cmd) {
+        return false;
+    }
+    let Some(parts) = line_parts(cmd) else {
+        return false;
+    };
+    if parts.is_empty() {
+        return false;
+    }
+    for part in parts {
+        if part.opaque || part.redirects_stdout {
+            return false;
+        }
+        let mut bounds = Vec::with_capacity(part.pipes.len() + 2);
+        bounds.push(part.start);
+        bounds.extend_from_slice(&part.pipes);
+        bounds.push(part.end);
+        for (idx, w) in bounds.windows(2).enumerate() {
+            let start = if idx == 0 { w[0] } else { w[0] + 1 };
+            let stage = &cmd[start..w[1]];
+            if !stage_is_read_only(stage) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Reject bash `$'...'` ANSI-C strings, bare `\r` statement breaks, PowerShell-ambiguous `\"`/`\``/`\$` inside
+/// double quotes, and unquoted backslashes not followed by a safe Windows path/identifier character
+/// (`alnum`, `_`, `.`, `/`).
+#[cfg(all(feature = "memory", feature = "code"))]
+fn has_shell_escape_or_ansi_quote(cmd: &str) -> bool {
+    if cmd.contains("$'")
+        || cmd
+            .as_bytes()
+            .windows(2)
+            .any(|w| w[0] == b'\r' && w[1] != b'\n')
+        || cmd.ends_with('\r')
+    {
+        return true;
+    }
+    let b = cmd.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < b.len() {
+        match (quote, b[i]) {
+            (Some(b'\''), b'\'') => {
+                quote = None;
+                i += 1;
+            }
+            (Some(b'\''), _) => i += 1,
+            (Some(b'"'), b'\\') => {
+                if matches!(b.get(i + 1), Some(b'"' | b'`' | b'$')) {
+                    return true;
+                }
+                i += 2;
+            }
+            (Some(b'"'), b'"') => {
+                quote = None;
+                i += 1;
+            }
+            (Some(b'"'), _) => i += 1,
+            (None, b'\'' | b'"') => {
+                quote = Some(b[i]);
+                i += 1;
+            }
+            (None, b'\\') => {
+                let next = b.get(i + 1).copied();
+                if !next
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'/'))
+                {
+                    return true;
+                }
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    quote.is_some()
+}
+
+#[cfg(all(feature = "memory", feature = "code"))]
+fn is_safe_env_prefix(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    if !is_env_assignment(word) {
+        return false;
+    }
+    let upper = name.to_ascii_uppercase();
+    !upper.starts_with("GIT_")
+        && !upper.starts_with("LD_")
+        && !upper.starts_with("DYLD_")
+        && !upper.starts_with("LESS")
+        && !upper.starts_with("BASH_")
+        && !matches!(
+            upper.as_str(),
+            "PATH"
+                | "IFS"
+                | "ENV"
+                | "PROMPT_COMMAND"
+                | "PS4"
+                | "PAGER"
+                | "EDITOR"
+                | "VISUAL"
+                | "RIPGREP_CONFIG_PATH"
+                | "GREP_OPTIONS"
+        )
+}
+
+#[cfg(all(feature = "memory", feature = "code"))]
+fn stage_is_read_only(stage: &str) -> bool {
+    let Some(words) = word_spans(stage) else {
+        return false;
+    };
+    let mut first = 0usize;
+    while first < words.len() {
+        let (start, _, ref word) = words[first];
+        let unquoted = !stage[start..].starts_with(['\'', '"']);
+        if unquoted && is_env_assignment(word) {
+            if !is_safe_env_prefix(word) {
+                return false;
+            }
+            first += 1;
+            continue;
+        }
+        break;
+    }
+    if first >= words.len() {
+        return false;
+    }
+    let mut argv: Vec<&str> = Vec::with_capacity(words.len() - first);
+    let mut skip_next_null = false;
+    for (start, _, word) in &words[first..] {
+        let unquoted = !stage[*start..].starts_with(['\'', '"']);
+        if word.contains('\\')
+            && (word.starts_with("\\-")
+                || word.starts_with('-')
+                || (unquoted && word.contains('=')))
+        {
+            return false;
+        }
+        if skip_next_null {
+            if unquoted && matches!(word.as_str(), "/dev/null" | "$null") {
+                skip_next_null = false;
+                continue;
+            }
+            return false;
+        }
+        if unquoted && word == "2>" {
+            skip_next_null = true;
+            continue;
+        }
+        if unquoted && matches!(word.as_str(), "2>&1" | "2>/dev/null" | "2>$null") {
+            continue;
+        }
+        if unquoted && word.starts_with("2>") {
+            return false;
+        }
+        argv.push(word.as_str());
+    }
+    if skip_next_null {
+        return false;
+    }
+    argv_is_read_only(&argv)
+}
+
+#[cfg(all(feature = "memory", feature = "code"))]
+fn has_short_flag(args: &[&str], needle: char) -> bool {
+    args.iter().any(|a| {
+        if !a.starts_with('-') || a.starts_with("--") || a.len() < 2 {
+            return false;
+        }
+        let cluster = a[1..].split('=').next().unwrap_or("");
+        cluster.contains(needle)
+    })
+}
+
+#[cfg(all(feature = "memory", feature = "code"))]
+fn argv_is_read_only(argv: &[&str]) -> bool {
+    let Some(head) = argv.first() else {
+        return false;
+    };
+    let head_path = Path::new(head);
+    if (head.contains('/') || head.contains('\\')) && !head_path.is_absolute() {
+        return false;
+    }
+    let file_name = head_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let bin = file_name.strip_suffix(".exe").unwrap_or(&file_name);
+    let rest = &argv[1..];
+    match bin {
+        "footnote" => {
+            if rest.first().copied() == Some("run") {
+                let Some(dash_pos) = rest[1..].iter().position(|a| *a == "--") else {
+                    return false;
+                };
+                if !rest[1..1 + dash_pos].iter().all(|f| f.starts_with('-')) {
+                    return false;
+                }
+                return argv_is_read_only(&rest[1 + dash_pos + 1..]);
+            }
+            matches!(
+                rest.first().copied(),
+                Some(
+                    "status"
+                        | "grep"
+                        | "output"
+                        | "recall"
+                        | "code"
+                        | "find"
+                        | "list"
+                        | "help"
+                        | "-h"
+                        | "--help"
+                        | "-V"
+                        | "--version"
+                )
+            )
+        }
+        "git" => git_is_read_only(rest),
+        "env" => rest
+            .iter()
+            .all(|a| matches!(*a, "-0" | "--null" | "--help" | "-h" | "--version")),
+        "sort" => {
+            !has_short_flag(rest, 'o')
+                && !rest
+                    .iter()
+                    .any(|a| a.starts_with("--o") || a.starts_with("--co"))
+        }
+        "tree" => !has_short_flag(rest, 'o') && !rest.iter().any(|a| a.starts_with("--output")),
+        "uniq" => uniq_is_read_only(rest),
+        "rg" => !rest.iter().any(|a| {
+            *a == "--pre"
+                || a.starts_with("--pre=")
+                || *a == "--hostname-bin"
+                || a.starts_with("--hostname-bin=")
+                || *a == "--generate"
+                || a.starts_with("--generate=")
+        }),
+        "cd" | "pwd" | "echo" | "printf" | "true" | "false" | "which" | "where" | "type"
+        | "printenv" | "uname" | "whoami" | "hostname" | "date" | "id" | "set-location"
+        | "get-location" | "write-host" | "write-output" | "ls" | "dir" | "stat" | "file"
+        | "wc" | "head" | "tail" | "cat" | "nl" | "less" | "more" | "cut" | "tr" | "diff"
+        | "cmp" | "comm" | "md5sum" | "sha256sum" | "cksum" | "readlink" | "realpath"
+        | "basename" | "dirname" | "du" | "df" | "grep" | "egrep" | "fgrep" | "ag"
+        | "get-childitem" | "get-content" | "get-item" | "get-itemproperty" | "get-filehash"
+        | "test-path" | "select-object" | "select-string" | "measure-object" | "format-table"
+        | "format-list" | "out-string" => true,
+        _ => false,
+    }
+}
+
+#[cfg(all(feature = "memory", feature = "code"))]
+fn uniq_is_read_only(args: &[&str]) -> bool {
+    let mut i = 0;
+    let mut positionals = 0usize;
+    let mut after_dash_dash = false;
+    while i < args.len() {
+        let a = args[i];
+        if a == "--" && !after_dash_dash {
+            after_dash_dash = true;
+            i += 1;
+            continue;
+        }
+        if !after_dash_dash
+            && matches!(
+                a,
+                "-f" | "-s" | "-w" | "--skip-fields" | "--skip-chars" | "--check-chars"
+            )
+        {
+            if i + 1 >= args.len() {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if after_dash_dash || !a.starts_with('-') || a == "-" {
+            positionals += 1;
+        }
+        i += 1;
+    }
+    positionals <= 1
+}
+
+#[cfg(all(feature = "memory", feature = "code"))]
+fn git_is_read_only(args: &[&str]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        if !arg.starts_with('-') {
+            break;
+        }
+        if matches!(arg, "-C" | "--git-dir" | "--work-tree" | "--namespace") {
+            if i + 1 >= args.len() {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if matches!(
+            arg,
+            "--no-pager" | "-P" | "--literal-pathspecs" | "--no-optional-locks" | "--bare"
+        ) || arg.starts_with("-C")
+            || arg.starts_with("--git-dir=")
+            || arg.starts_with("--work-tree=")
+            || arg.starts_with("--namespace=")
+        {
+            i += 1;
+            continue;
+        }
+        return false;
+    }
+    let Some(sub) = args.get(i).copied() else {
+        return false;
+    };
+    let rest = &args[i + 1..];
+    if rest
+        .iter()
+        .any(|a| *a == "-o" || a.starts_with("--output") || *a == "--ext-diff")
+    {
+        return false;
+    }
+    match sub {
+        "status" | "diff" | "log" | "show" | "blame" | "rev-parse" | "rev-list" | "ls-files"
+        | "ls-tree" | "cat-file" | "describe" | "shortlog" | "merge-base" | "name-rev"
+        | "for-each-ref" => true,
+        "grep" => {
+            !has_short_flag(rest, 'O')
+                && !rest.iter().any(|a| a.starts_with("--open-files-in-pager"))
+        }
+        "branch" => rest.iter().all(|a| {
+            matches!(
+                *a,
+                "-a" | "--all"
+                    | "-r"
+                    | "--remotes"
+                    | "-v"
+                    | "-vv"
+                    | "--verbose"
+                    | "--show-current"
+                    | "--list"
+            )
+        }),
+        "tag" => rest.iter().all(|a| matches!(*a, "-l" | "--list" | "-n")),
+        "remote" => {
+            rest.is_empty()
+                || rest == ["-v"]
+                || matches!(rest.first().copied(), Some("show" | "get-url"))
+        }
+        "config" => {
+            let mut non_flags = rest.iter().copied().filter(|a| !a.starts_with('-'));
+            let first_pos = non_flags.next();
+            let extra_pos = non_flags.next();
+            if first_pos == Some("list") && extra_pos.is_none() {
+                return rest.iter().all(|a| {
+                    *a == "list"
+                        || matches!(
+                            *a,
+                            "--local"
+                                | "--global"
+                                | "--system"
+                                | "--show-origin"
+                                | "--show-scope"
+                                | "--null"
+                                | "-z"
+                        )
+                });
+            }
+            if first_pos == Some("get") && extra_pos.is_some() && non_flags.next().is_none() {
+                return rest.iter().all(|a| {
+                    !a.starts_with('-')
+                        || matches!(
+                            *a,
+                            "--local"
+                                | "--global"
+                                | "--system"
+                                | "--show-origin"
+                                | "--show-scope"
+                                | "--all"
+                        )
+                });
+            }
+            let has_read_flag = rest
+                .iter()
+                .any(|a| matches!(*a, "-l" | "--list" | "--get" | "--get-all"));
+            let has_write_flag = rest.iter().any(|a| {
+                matches!(
+                    *a,
+                    "--unset"
+                        | "--unset-all"
+                        | "--replace-all"
+                        | "--add"
+                        | "--remove-section"
+                        | "--rename-section"
+                        | "-e"
+                        | "--edit"
+                )
+            });
+            if !has_read_flag || has_write_flag {
+                return false;
+            }
+            if rest.iter().any(|a| matches!(*a, "-l" | "--list")) {
+                first_pos.is_none()
+            } else {
+                first_pos.is_some() && extra_pos.is_none()
+            }
+        }
+        "stash" => matches!(rest.first().copied(), Some("list" | "show")),
+        _ => false,
+    }
+}
+
 fn render_rewrite(cmd: &str, bin_cmd: &str, inserts: Vec<(usize, RunFlags)>) -> String {
     let mut out = String::with_capacity(cmd.len() + inserts.len() * 48);
     let mut last = 0;
