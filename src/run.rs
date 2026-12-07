@@ -594,8 +594,18 @@ fn part_rewrite_point(cmd: &str, part: &LinePart, shell: Shell) -> Option<(usize
     })?;
     let mut argv = Vec::new();
     let mut last_arg_end = None;
-    for (_, end, word) in &words[first..] {
-        if word.starts_with("2>") {
+    let mut skip_next = false;
+    for (start, end, word) in &words[first..] {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let unquoted = !producer[*start..].starts_with(['\'', '"']);
+        if unquoted && (word == "2>" || word == "2>>") {
+            skip_next = true;
+            continue;
+        }
+        if unquoted && word.starts_with("2>") {
             continue;
         }
         argv.push(word.clone());
@@ -6065,6 +6075,9 @@ pub(crate) const AGY_EDIT_TOOLS: &[&str] = &[
     "multi_replace_file_content",
 ];
 
+/// Canonical non-Antigravity edit tools normalized in lowercase for telemetry and hook guards.
+const OTHER_EDIT_TOOLS: &[&str] = &["edit", "multiedit", "write", "apply_patch"];
+
 /// Canonical Claude-compatible edit tools intercepted by memory hooks.
 #[cfg(feature = "memory")]
 pub(crate) const CLAUDE_EDIT_TOOLS: &[&str] = &["Edit", "MultiEdit", "Write"];
@@ -6082,10 +6095,9 @@ pub(crate) fn join_tool_matcher(groups: &[&[&str]]) -> String {
 #[cfg(feature = "memory")]
 pub(crate) fn is_known_edit_tool(tool: &str) -> bool {
     is_agy_edit_tool(tool)
-        || CLAUDE_EDIT_TOOLS
+        || OTHER_EDIT_TOOLS
             .iter()
             .any(|known| tool.eq_ignore_ascii_case(known))
-        || tool.eq_ignore_ascii_case("apply_patch")
 }
 
 fn logged_program(command: &str) -> Option<&'static str> {
@@ -6778,6 +6790,7 @@ fn log_hook_decision(
         .copied()
         .chain(["read", "read_file", "view_file", "grep_search"])
         .chain(AGY_EDIT_TOOLS.iter().copied())
+        .chain(OTHER_EDIT_TOOLS.iter().copied())
         .find(|known| tool.eq_ignore_ascii_case(known))
         .unwrap_or("other");
     let (decision, reason) = match decision {
@@ -7061,6 +7074,12 @@ plain
             ("multi_edit", "multi_edit"),
             ("replace_file_content", "replace_file_content"),
             ("multi_replace_file_content", "multi_replace_file_content"),
+            ("Edit", "edit"),
+            ("edit", "edit"),
+            ("MultiEdit", "multiedit"),
+            ("Write", "write"),
+            ("apply_patch", "apply_patch"),
+            ("Apply_Patch", "apply_patch"),
         ];
         for (input_tool, expected_tool) in cases {
             log_hook_decision(
@@ -7486,6 +7505,28 @@ plain
                 "rg -n count_by_kind 2>/dev/null",
                 Some("footnote run --raw-stderr -- rg -n count_by_kind . 2>/dev/null"),
             ),
+            (
+                "rg -n count_by_kind 2> err.txt",
+                Some("footnote run --raw-stderr -- rg -n count_by_kind . 2> err.txt"),
+            ),
+            (
+                "rg -n count_by_kind 2>> err.txt",
+                Some("footnote run --raw-stderr -- rg -n count_by_kind . 2>> err.txt"),
+            ),
+            (
+                "rg -n count_by_kind 2>&1",
+                Some("footnote run -- rg -n count_by_kind . 2>&1"),
+            ),
+            (
+                "rg -n 2> err.txt",
+                Some("footnote run --raw-stderr -- rg -n 2> err.txt"),
+            ),
+            (
+                "rg -n 2> err.txt count_by_kind",
+                Some("footnote run --raw-stderr -- rg -n 2> err.txt count_by_kind ."),
+            ),
+            ("rg \"2>\" src", Some("footnote run -- rg \"2>\" src")),
+            ("rg \"2>\"", Some("footnote run -- rg \"2>\" .")),
             (
                 "rg -n count_by_kind && git status",
                 Some("footnote run -- rg -n count_by_kind . && footnote run -- git status"),

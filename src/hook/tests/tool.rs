@@ -1232,8 +1232,13 @@ fn is_edit_tool_recognizes_write_to_file_and_sed_file() {
         "write_file",
         "write_to_file",
         "sed_file",
+        "multi_edit",
         "replace_file_content",
         "multi_replace_file_content",
+        "Edit",
+        "MultiEdit",
+        "Write",
+        "apply_patch",
     ] {
         assert!(
             super::pre_tool::is_edit_tool(name),
