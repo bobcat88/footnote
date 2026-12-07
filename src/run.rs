@@ -4231,6 +4231,87 @@ fn filter_test_runner(raw: &str) -> String {
     filter_test_runner_with_exit(raw, None)
 }
 
+/// Compact suite/module breakdown for passing test lines omitted from a partial failure run.
+fn extract_passing_suite(trimmed: &str) -> Option<String> {
+    if let Some(before_ok) = trimmed.strip_suffix(" ... ok") {
+        if let Some(without_paren) = before_ok.strip_suffix(')')
+            && let Some(open) = without_paren.rfind('(')
+        {
+            let inner = without_paren[open + 1..].trim();
+            let mut parts = inner.split('.').filter(|s| !s.is_empty());
+            if let Some(first) = parts.next() {
+                if first == "tests"
+                    && let Some(second) = parts.next()
+                    && second.starts_with(|c: char| !c.is_uppercase())
+                {
+                    return Some(format!("tests.{second}"));
+                }
+                return Some(first.to_string());
+            }
+        }
+        if let Some(rest) = before_ok.strip_prefix("test ") {
+            let clean = rest.trim();
+            if let Some((module, _)) = clean.rsplit_once("::") {
+                return Some(module.to_string());
+            }
+            if !clean.is_empty() {
+                return Some(clean.to_string());
+            }
+        }
+    }
+    if let Some((head, tail)) = trimmed.split_once(" PASSED")
+        && (tail.is_empty() || tail.starts_with([' ', '\t', '[']))
+    {
+        let suite = head
+            .split_once("::")
+            .map_or(head, |(file_part, _)| file_part)
+            .trim();
+        if !suite.is_empty() {
+            return Some(suite.to_string());
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("PASS ")
+        && let Some(suite) = rest.split_whitespace().next().filter(|s| !s.is_empty())
+    {
+        return Some(suite.to_string());
+    }
+    None
+}
+
+fn format_passing_summary(total: usize, groups: &BTreeMap<String, usize>) -> String {
+    const MAX_GROUPS: usize = 8;
+    const MAX_LINE_BYTES: usize = 180;
+    let prefix = format!("passed ({total}): ");
+    let mut rendered = Vec::new();
+    let mut len = prefix.len();
+    let total_groups = groups.len();
+    for (idx, (suite, count)) in groups.iter().enumerate() {
+        if idx >= MAX_GROUPS {
+            break;
+        }
+        let item = format!("{suite} ({count})");
+        let rem_after = total_groups.saturating_sub(idx + 1);
+        let tail_reserve = if rem_after > 0 {
+            format!(", +{rem_after} more").len()
+        } else {
+            0
+        };
+        let sep = if rendered.is_empty() { 0 } else { 2 };
+        if len + sep + item.len() + tail_reserve <= MAX_LINE_BYTES || rendered.is_empty() {
+            len += sep + item.len();
+            rendered.push(item);
+        } else {
+            break;
+        }
+    }
+    let rem = total_groups.saturating_sub(rendered.len());
+    let mut out = format!("{prefix}{}", rendered.join(", "));
+    if rem > 0 {
+        out.push_str(&format!(", +{rem} more"));
+    }
+    out
+}
+
 fn filter_test_runner_with_exit(raw: &str, exit_code: Option<i32>) -> String {
     if raw.len() <= TEST_RUNNER_PASSTHROUGH_BYTES {
         return raw.to_string();
@@ -4238,6 +4319,8 @@ fn filter_test_runner_with_exit(raw: &str, exit_code: Option<i32>) -> String {
     let clean = normalize_terminal_output(raw);
     let mut kept = Vec::new();
     let mut saw_passing = false;
+    let mut passing_total = 0usize;
+    let mut passing_groups: BTreeMap<String, usize> = BTreeMap::new();
     let mut in_failure_block = false;
     let mut dropped_noise = 0usize;
     let mut non_noise_tail: Vec<String> = Vec::new();
@@ -4262,11 +4345,16 @@ fn filter_test_runner_with_exit(raw: &str, exit_code: Option<i32>) -> String {
                 || trimmed.starts_with("ok  \t")
                 || trimmed.ends_with(" PASSED")
                 || trimmed.contains(" PASSED [")
-                || (trimmed.starts_with("test_") && trimmed.ends_with(" ... ok"))
+                || ((trimmed.starts_with("test_") || trimmed.starts_with("test "))
+                    && trimmed.ends_with(" ... ok"))
                 || (trimmed.chars().all(|c| c == '.' || c == 's' || c == ' ')
                     && trimmed.contains('.')))
         {
             saw_passing = true;
+            if let Some(suite) = extract_passing_suite(trimmed) {
+                passing_total += 1;
+                *passing_groups.entry(suite).or_insert(0) += 1;
+            }
             continue;
         }
 
@@ -4413,7 +4501,11 @@ fn filter_test_runner_with_exit(raw: &str, exit_code: Option<i32>) -> String {
             l.contains("passed") || l.contains("pass ") || l.trim_start().starts_with("PASS:")
         })
     {
-        kept.push("(passing test lines omitted)".to_string());
+        if !passing_groups.is_empty() {
+            kept.push(format_passing_summary(passing_total, &passing_groups));
+        } else {
+            kept.push("(passing test lines omitted)".to_string());
+        }
     }
     if kept.is_empty() {
         raw.to_string()
@@ -9073,6 +9165,81 @@ PASS
         assert_eq!(
             filter_output_for_exit(CommandFamily::TestRunner, None, &raw_ok_check, 0),
             "CHECK_OPS_OK"
+        );
+    }
+
+    #[test]
+    fn filter_test_runner_reports_grouped_passing_suites_even_when_tracebacks_exceed_cap() {
+        let mut raw = String::new();
+        for i in 0..4 {
+            raw.push_str(&format!(
+                "test_codec_{i} (test_codec.TestCodec.test_codec_{i}) ... ok\n"
+            ));
+        }
+        for i in 0..4 {
+            raw.push_str(&format!(
+                "test_exp_{i} (test_exporter.TestExporter.test_exp_{i}) ... ok\n"
+            ));
+        }
+        for i in 0..2 {
+            raw.push_str(&format!(
+                "test_norm_{i} (test_normalizer.TestNormalizer.test_norm_{i}) ... ok\n"
+            ));
+        }
+        for f in 0..3 {
+            raw.push_str(&format!(
+                "ERROR: test_preexisting_{f} (test_normalizer.TestNormalizer.test_preexisting_{f})\n\
+                 ----------------------------------------------------------------------\n\
+                 Traceback (most recent call last):\n"
+            ));
+            for stack in 0..8 {
+                raw.push_str(&format!(
+                    "  File \"tests/test_normalizer.py\", line {}, in frame_{stack}\n    {}\n",
+                    10 + stack,
+                    "x".repeat(90)
+                ));
+            }
+            raw.push_str("AssertionError: pre-existing failure\n\n");
+        }
+        raw.push_str("Ran 13 tests in 0.002s\nFAILED (failures=3)\n");
+
+        let out = filter_output_for_exit(CommandFamily::TestRunner, None, &raw, 1);
+        assert!(
+            out.contains("[... middle truncated ...]"),
+            "expected truncation above 2400B: {out}"
+        );
+        assert!(
+            out.contains("passed (10): test_codec (4), test_exporter (4), test_normalizer (2)"),
+            "missing grouped passing summary in tail: {out}"
+        );
+
+        assert_eq!(
+            extract_passing_suite("tests/test_exporter.py::TestCls::test_ok PASSED [ 25%]"),
+            Some("tests/test_exporter.py".into())
+        );
+        assert_eq!(
+            extract_passing_suite("PASS src/foo.test.ts (1.2 s)"),
+            Some("src/foo.test.ts".into())
+        );
+        assert_eq!(
+            extract_passing_suite("test mod::sub::case ... ok"),
+            Some("mod::sub".into())
+        );
+        assert_eq!(extract_passing_suite("ok  \tpkg/foo\t0.01s"), None);
+
+        // Ensure `filter_test_runner_with_exit` recognizes `test mod::sub::case ... ok` end-to-end.
+        let wrapper_raw = format!(
+            "test alpha::one ... ok\n\
+             test alpha::two ... ok\n\
+             ERROR: broken_step\n\
+             {}\n\
+             AssertionError: failed\n",
+            "x".repeat(200)
+        );
+        let wrapper_out = filter_output_for_exit(CommandFamily::TestRunner, None, &wrapper_raw, 1);
+        assert!(
+            wrapper_out.contains("passed (2): alpha (2)"),
+            "missing `test mod::...` summary in TestRunner output: {wrapper_out}"
         );
     }
 }

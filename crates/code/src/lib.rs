@@ -755,21 +755,30 @@ pub(crate) fn build_locked(root: &Path, db: &Path, mode: Build) -> Result<Value>
     let mut store = sync::Store::open(db, true)?;
     // Opt-in overlay: a SCIP index that is already there (rust-analyzer, scip-typescript, scip-python, scip-java) is read as the
     // compiler graph instead of running an indexer; the parser still fills the files it does not cover. A bad file is an error.
-    let ready = if mode == Build::Parser {
-        Err(anyhow::anyhow!("parser build"))
+    let (ready, mut pre_parsed) = if mode == Build::Parser {
+        (Err(anyhow::anyhow!("parser build")), None)
+    } else if let Some(f) = std::env::var_os("FOOTNOTE_CODE_SCIP") {
+        let bytes = read_index(Path::new(&f), deep::MAX_INDEX_BYTES)
+            .with_context(|| format!("FOOTNOTE_CODE_SCIP {}", Path::new(&f).display()))?;
+        (
+            Ok((
+                "existing SCIP index".to_string(),
+                scip::read(&bytes)?,
+                vec![],
+            )),
+            None,
+        )
     } else {
-        match std::env::var_os("FOOTNOTE_CODE_SCIP") {
-            Some(f) => {
-                let bytes = read_index(Path::new(&f), deep::MAX_INDEX_BYTES)
-                    .with_context(|| format!("FOOTNOTE_CODE_SCIP {}", Path::new(&f).display()))?;
-                Ok((
-                    "existing SCIP index".to_string(),
-                    scip::read(&bytes)?,
-                    vec![],
-                ))
-            }
-            None => precise(root, &snap.all, &scip_file),
-        }
+        // Overlap compiler indexer subprocess (~2-4s) with tree-sitter parsing (~150-300ms).
+        std::thread::scope(|scope| {
+            let precise_job = scope.spawn(|| precise(root, &snap.all, &scip_file));
+            let parsed_res = ts::index_with(root, &project, snap.all.clone(), &mut store);
+            let precise_res = precise_job
+                .join()
+                .map_err(|_| anyhow::anyhow!("compiler indexer thread panicked"))
+                .and_then(|r| r);
+            (precise_res, Some(parsed_res))
+        })
     };
     let ig = ts::load_footnote_ignore(root);
     let keep = |d: &scip::Document| {
@@ -778,7 +787,10 @@ pub(crate) fn build_locked(root: &Path, db: &Path, mode: Build) -> Result<Value>
     let (name, mut docs, origin, upgrade, report, mut parsed) = match ready {
         Ok((name, docs, report)) => (name, docs, "compiler", None, report, None),
         Err(e) => {
-            let mut p = ts::index_with(root, &project, snap.all.clone(), &mut store)?;
+            let mut p = match pre_parsed.take() {
+                Some(res) => res?,
+                None => ts::index_with(root, &project, snap.all.clone(), &mut store)?,
+            };
             let docs = std::mem::take(&mut p.docs);
             let upgrade = (mode == Build::Auto).then(|| format!("{e:#}"));
             (
@@ -801,7 +813,11 @@ pub(crate) fn build_locked(root: &Path, db: &Path, mode: Build) -> Result<Value>
             .iter()
             .filter_map(|d| normalize_rel_path(&d.path).ok())
             .collect();
-        match ts::index_with(root, &project, snap.all.clone(), &mut store) {
+        let parsed_res = match pre_parsed.take() {
+            Some(res) => res,
+            None => ts::index_with(root, &project, snap.all.clone(), &mut store),
+        };
+        match parsed_res {
             Err(e) => parser_failed = Some(format!("{e:#}")),
             Ok(mut p) => {
                 let mut extra = std::mem::take(&mut p.docs);

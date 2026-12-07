@@ -2008,6 +2008,7 @@ fn code_batch(
     number: &dyn Fn(&str, u64, u64) -> Result<usize>,
 ) -> Result<Value> {
     const BATCH_MAX_BYTES: usize = 8_400;
+    const READ_BATCH_MAX_BYTES: usize = 12_000;
     if op == "search" {
         let limit = number("limit", 50, 50)?;
         return code_search(root, batch, limit);
@@ -2030,13 +2031,14 @@ fn code_batch(
         for item in &expanded {
             let opts = footnote_code::ReadOptions {
                 limit,
+                read_unindexed_files: true,
                 ..footnote_code::ReadOptions::default()
             };
             let (v, stats) = footnote_code::graph_read(&db, root, item, opts)?;
             log_lean_code(&stats);
             items.push((item.clone(), v));
         }
-        return Ok(pack_read_batch(items, list_truncated, BATCH_MAX_BYTES));
+        return Ok(pack_read_batch(items, list_truncated, READ_BATCH_MAX_BYTES));
     }
 
     let limit = number("limit", 100, 30)?;
@@ -2180,16 +2182,41 @@ fn pack_outline_batch(entries: &[footnote_code::OutlineBatchEntry], max_bytes: u
 }
 
 #[cfg(feature = "code")]
-fn pack_read_batch(items: Vec<(String, Value)>, list_truncated: bool, max_bytes: usize) -> Value {
+fn pack_read_batch(
+    mut items: Vec<(String, Value)>,
+    list_truncated: bool,
+    max_bytes: usize,
+) -> Value {
+    let mut hoisted_graph: Option<Value> = None;
+    for (_, val) in &mut items {
+        if let Some(obj) = val.as_object_mut()
+            && let Some(g) = obj.remove("graph")
+            && !g.is_null()
+            && hoisted_graph.is_none()
+        {
+            hoisted_graph = Some(g);
+        }
+    }
+    let graph_overhead = hoisted_graph
+        .as_ref()
+        .and_then(|g| serde_json::to_string(g).ok())
+        .map_or(0, |s| s.len() + 9);
     let lens: Vec<usize> = items
         .iter()
         .map(|(_, v)| serde_json::to_string(v).map(|s| s.len()).unwrap_or(0))
         .collect();
-    let overhead = 56
+    let items_overhead = 56
         + items
             .iter()
             .map(|(item, _)| json_str_len(item) + 26)
             .sum::<usize>();
+    let raw_items_total: usize = lens.iter().sum();
+    let reserve_graph = if items_overhead + graph_overhead + raw_items_total <= max_bytes {
+        graph_overhead
+    } else {
+        0
+    };
+    let overhead = items_overhead + reserve_graph;
     let budgets = compute_water_fill_budgets(&lens, max_bytes.saturating_sub(overhead));
     let mut results = Vec::with_capacity(items.len());
     let mut truncated = list_truncated;
@@ -2205,6 +2232,17 @@ fn pack_read_batch(items: Vec<(String, Value)>, list_truncated: bool, max_bytes:
         "results": results,
         "truncated": truncated,
     });
+    if let Some(g) = hoisted_graph {
+        payload["graph"] = g;
+        if serde_json::to_string(&payload)
+            .map(|s| s.len())
+            .unwrap_or(usize::MAX)
+            > max_bytes
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.remove("graph");
+        }
+    }
     clamp_batch_payload(&mut payload, "result", max_bytes);
     payload
 }
@@ -6785,5 +6823,31 @@ mod tests {
             assert!(json_inner_len(cut) <= cap);
             assert!(utf8.is_char_boundary(cut.len()));
         }
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn pack_read_batch_hoists_single_graph_metadata_and_drops_on_tight_budget() {
+        let graph = json!({"origin": "compiler", "stale": false});
+        let items = vec![
+            (
+                "src/a.py".into(),
+                json!({"mode": "file_slice", "body": "a = 1\n", "graph": graph}),
+            ),
+            (
+                "src/b.py".into(),
+                json!({"mode": "file_slice", "body": "b = 2\n", "graph": graph}),
+            ),
+        ];
+        let packed = pack_read_batch(items.clone(), false, 12_000);
+        assert_eq!(packed["graph"], graph);
+        assert!(packed["results"][0]["result"].get("graph").is_none());
+        assert!(packed["results"][1]["result"].get("graph").is_none());
+        assert_eq!(packed["truncated"], false);
+
+        // Tight budget drops top-level graph metadata without truncating items unnecessarily.
+        let tight = pack_read_batch(items, false, 175);
+        assert!(tight.get("graph").is_none(), "{tight}");
+        assert!(serde_json::to_string(&tight).unwrap().len() <= 175);
     }
 }

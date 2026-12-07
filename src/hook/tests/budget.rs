@@ -729,6 +729,14 @@ fn render_lean_rules_preserves_routing_and_exclusions_across_all_levels() {
         assert_eq!(rendered, render_lean_rules(level));
         assert!(off.len() < rendered.len());
     }
+
+    assert!(!render_lean_rules_for("lite", false).contains("toolSummary"));
+    let agy_lite = render_lean_rules_for("lite", true);
+    assert!(agy_lite.contains("toolSummary"));
+    assert!(agy_lite.contains("update_steps"));
+    assert!(agy_lite.len() < SESSION_START_BUDGET_BYTES);
+    assert_eq!(agy_lite, render_lean_rules_for("lite", true));
+    assert!(render_lean_rules_for("off", true).len() < agy_lite.len());
 }
 
 #[cfg(feature = "code")]
@@ -1091,6 +1099,80 @@ fn session_start_surfaces_cold_workspace_orientation_only_when_lean_rules_enable
     assert!(ctx.contains("top: src/, Makefile"), "{ctx}");
     assert!(ctx.contains("git: feature/cold"), "{ctx}");
     assert!(ctx.contains("scripts: test"), "{ctx}");
+}
+
+#[cfg(feature = "code")]
+#[test]
+fn layout_depth2_lists_children_skips_hidden_ignores_and_respects_budget() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = t.path().join("layout-repo");
+    fs::create_dir_all(repo.join("tests/nested")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(repo.join("__pycache__")).unwrap();
+    fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
+    fs::create_dir_all(repo.join("empty_dir")).unwrap();
+    fs::write(repo.join(".footnoteignore"), "secrets/\nsrc/ignored.py\n").unwrap();
+    fs::create_dir_all(repo.join("secrets")).unwrap();
+    fs::write(repo.join("secrets/token.txt"), "secret").unwrap();
+    fs::write(repo.join("src/ignored.py"), "x = 1").unwrap();
+    fs::write(repo.join("src/app.py"), "x = 2").unwrap();
+    fs::write(repo.join("src/.env"), "K=V").unwrap();
+    fs::write(repo.join("__pycache__/mod.pyc"), "bin").unwrap();
+    for ch in ["a.py", "b.py", "c.py", "d.py", "e.py", "f.py"] {
+        fs::write(repo.join("tests").join(ch), "").unwrap();
+    }
+
+    let tree = layout_depth2_entries(&repo).expect("tree");
+    assert!(tree.contains("src/(app.py)"), "{tree}");
+    assert!(
+        tree.contains("tests/(nested/, a.py, b.py, c.py, d.py,+2)"),
+        "{tree}"
+    );
+    assert!(!tree.contains("secrets"), "{tree}");
+    assert!(!tree.contains("ignored.py"), "{tree}");
+    assert!(!tree.contains(".env"), "{tree}");
+    assert!(!tree.contains(".git"), "{tree}");
+    assert!(!tree.contains("__pycache__"), "{tree}");
+    assert!(!tree.contains("node_modules"), "{tree}");
+    assert!(!tree.contains("empty_dir"), "{tree}");
+    assert!(tree.len() <= 260, "tree exceeded 260B: {tree}");
+
+    // End-to-end SessionStart keeps both top: and tree: strictly <= MAX_WORKSPACE_CAPABILITY_BYTES.
+    let state = t.path().join("state");
+    fs::create_dir_all(&state).unwrap();
+    let lean = Settings {
+        resident: false,
+        clean_days: 0,
+        lean_rules: true,
+        ..Default::default()
+    };
+    let out = handle(
+        &state,
+        &lean,
+        &json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "layout-s1",
+            "cwd": repo.to_string_lossy()
+        }),
+    )
+    .unwrap()
+    .expect("session start");
+    let ctx = out["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(ctx.contains("top: "), "{ctx}");
+    assert!(ctx.contains("tree: "), "{ctx}");
+    let ws_line = ctx
+        .lines()
+        .find(|l| l.starts_with("Footnote workspace: "))
+        .unwrap();
+    assert!(
+        ws_line.len() <= MAX_WORKSPACE_CAPABILITY_BYTES,
+        "workspace line {}B > {}: {ws_line}",
+        ws_line.len(),
+        MAX_WORKSPACE_CAPABILITY_BYTES
+    );
 }
 
 #[cfg(feature = "library")]

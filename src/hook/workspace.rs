@@ -265,9 +265,12 @@ pub(super) fn format_workspace_capabilities(
 
 #[cfg(feature = "code")]
 fn collect_orientation_parts(main_root: &Path) -> Vec<String> {
-    let mut parts = Vec::with_capacity(3);
+    let mut parts = Vec::with_capacity(4);
     if let Some(top) = top_level_entries(main_root) {
         parts.push(format!("top: {top}"));
+    }
+    if let Some(tree) = layout_depth2_entries(main_root) {
+        parts.push(format!("tree: {tree}"));
     }
     if let super::git::Repo::Read(facts) = super::git::read_repo(&main_root.to_string_lossy())
         && let Some(branch) = facts.head.display_name()
@@ -400,4 +403,126 @@ fn top_level_entries(root: &Path) -> Option<String> {
     } else {
         Some(names.join(", "))
     }
+}
+
+#[cfg(feature = "code")]
+const MAX_LAYOUT_TREE_BYTES: usize = 260;
+
+#[cfg(feature = "code")]
+fn is_layout_skipped_name(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name.to_ascii_lowercase().as_str(),
+            "target" | "node_modules" | "__pycache__" | "dist" | "build" | "venv"
+        )
+}
+
+#[cfg(feature = "code")]
+fn sanitize_layout_name(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, ';' | '(' | ')' | ','))
+        .collect();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+#[cfg(feature = "code")]
+fn load_root_footnote_ignore(root: &Path) -> ignore::gitignore::Gitignore {
+    let mut builder = ignore::gitignore::GitignoreBuilder::new(root);
+    let _ = builder.case_insensitive(cfg!(any(windows, target_os = "macos")));
+    let ig_file = root.join(".footnoteignore");
+    if ig_file.is_file() && footnote_core::no_links(&ig_file).is_ok() {
+        let _ = builder.add(ig_file);
+    }
+    builder
+        .build()
+        .unwrap_or_else(|_| ignore::gitignore::Gitignore::empty())
+}
+
+#[cfg(feature = "code")]
+pub(super) fn layout_depth2_entries(root: &Path) -> Option<String> {
+    let entries = std::fs::read_dir(root).ok()?;
+    let ig = load_root_footnote_ignore(root);
+
+    let mut top_dirs: Vec<(String, String, std::path::PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let ft = e.file_type().ok()?;
+            if !ft.is_dir() || ft.is_symlink() {
+                return None;
+            }
+            let raw_name = e.file_name().to_str()?.to_string();
+            if is_layout_skipped_name(&raw_name) {
+                return None;
+            }
+            let path = e.path();
+            if footnote_core::no_links(&path).is_err() {
+                return None;
+            }
+            if ig.matched_path_or_any_parents(&raw_name, true).is_ignore() {
+                return None;
+            }
+            let clean = sanitize_layout_name(&raw_name)?;
+            Some((raw_name, clean, path))
+        })
+        .collect();
+
+    top_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut segments: Vec<String> = Vec::new();
+    let mut used_bytes = 0usize;
+    for (raw_dir, clean_dir, dir_path) in top_dirs {
+        if segments.len() >= 6 {
+            break;
+        }
+        let Ok(children_iter) = std::fs::read_dir(&dir_path) else {
+            continue;
+        };
+        let mut children: Vec<String> = children_iter
+            .flatten()
+            .filter_map(|e| {
+                let ft = e.file_type().ok()?;
+                if ft.is_symlink() || footnote_core::no_links(&e.path()).is_err() {
+                    return None;
+                }
+                let raw_child = e.file_name().to_str()?.to_string();
+                if is_layout_skipped_name(&raw_child) {
+                    return None;
+                }
+                let is_dir = ft.is_dir();
+                let rel = format!("{raw_dir}/{raw_child}");
+                if ig.matched_path_or_any_parents(&rel, is_dir).is_ignore() {
+                    return None;
+                }
+                let clean = sanitize_layout_name(&raw_child)?;
+                Some(if is_dir { format!("{clean}/") } else { clean })
+            })
+            .collect();
+
+        if children.is_empty() {
+            continue;
+        }
+        children.sort_by(|a, b| {
+            (!a.ends_with('/'))
+                .cmp(&!b.ends_with('/'))
+                .then_with(|| a.cmp(b))
+        });
+
+        let total = children.len();
+        let shown: Vec<String> = children.into_iter().take(5).collect();
+        let mut inner = shown.join(", ");
+        if total > 5 {
+            inner.push_str(&format!(",+{}", total - 5));
+        }
+        let seg = format!("{clean_dir}/({inner})");
+        let sep = if segments.is_empty() { 0 } else { 2 };
+        if used_bytes + sep + seg.len() > MAX_LAYOUT_TREE_BYTES {
+            continue;
+        }
+        used_bytes += sep + seg.len();
+        segments.push(seg);
+    }
+
+    (!segments.is_empty()).then(|| segments.join(", "))
 }

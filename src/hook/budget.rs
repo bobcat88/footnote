@@ -1205,7 +1205,12 @@ pub(super) fn render(
 /// Deterministic Lean B SessionStart rules (#45 / #239): strips the meta-preamble before `## 1.`,
 /// and omits only `## 4.` (prose levels) when `level == "off"` so code rules, edit rules, and
 /// `## 5. Routing` stay active. Byte-identical across sessions.
+#[cfg(test)]
 pub(super) fn render_lean_rules(level: &str) -> String {
+    render_lean_rules_for(level, false)
+}
+
+pub(super) fn render_lean_rules_for(level: &str, agy: bool) -> String {
     let header = match level {
         "off" => {
             "Footnote Lean B (code rules only; prose level: off; off for docs, commits, PR/issue bodies, changelog entries, release notes, user-facing text):"
@@ -1217,15 +1222,20 @@ pub(super) fn render_lean_rules(level: &str) -> String {
     let core = "\
 ## 1. Code ladder
 First rung that solves it: 1) Skip if unneeded; 2) Reuse repo code; 3) Stdlib; 4) Existing dep; 5) One-liner; 6) Minimum code.
-Batch >=2 regex/glob/git queries in 1 footnote_code(op=\"search\", target=[\"regex\",\"glob:pat\",\"git:status\",\"git:log -1 --pretty=%s\"]) (avoid shell rg/git); read 1-2 files <=500L directly or batch op=\"outline\"|\"read\" (\"path:a-b,c-d\").
+Batch >=2 regex/glob/git queries in 1 footnote_code(op=\"search\", target=[\"regex\",\"glob:pat\",\"git:status\",\"git:log -1 --pretty=%s\"]) (avoid shell rg/git); read <=4 known small files (<=250L) or explicit slices directly in parallel; use footnote_code(op=\"outline\"|\"read\", target=[...]) for large/unknown files, symbols, or impact.
 Limit comment: `shortcut: <the limit>, <when to upgrade>`. Non-trivial logic ships with one small test.
 ## 2. Never cut
 Keep input validation, data-loss error handling, security, accessibility, tests/callers, and user asks.
 ## 3. Edits, not rewrites
-Edit changed lines only. No recap of tool output or diff. Stop once requested verification passes; skip redundant extra checks. End with skipped/unverified items and risk.";
+Edit changed lines only. No recap of tool output or diff. Run independent verification commands together without && short-circuiting (use ; so later checks still run, with verbose test flags when checking targeted tests), inspect workspace layout before naming paths, and stop once requested verification passes. End with skipped/unverified items and risk.";
+    let agy_note = if agy {
+        "\nAntigravity: pass a concise toolSummary on eager MCP calls; avoid solo update_steps turns."
+    } else {
+        ""
+    };
     if level == "off" {
         return format!(
-            "{header}\n{core}\n## 5. Routing\nAfter planning, route mechanical bulk edits/formatting to a cheap model; keep design/debug/review."
+            "{header}\n{core}{agy_note}\n## 5. Routing\nAfter planning, route mechanical bulk edits/formatting to a cheap model; keep design/debug/review."
         );
     }
     let style = match level {
@@ -1235,6 +1245,6 @@ Edit changed lines only. No recap of tool output or diff. Stop once requested ve
     };
     // Keep exact heading + off-always marker for contract tests.
     format!(
-        "{header}\n{core}\n## 4. Prose levels\nActive ({level}): {style}\n**Off, always, at any level:** documentation, commit messages, PR and issue bodies, changelog entries, release notes, user-facing text, safety warnings.\n## 5. Routing\nAfter planning, route mechanical bulk edits/formatting to a cheap model; keep design/debug/review."
+        "{header}\n{core}{agy_note}\n## 4. Prose levels\nActive ({level}): {style}\n**Off, always, at any level:** documentation, commit messages, PR and issue bodies, changelog entries, release notes, user-facing text, safety warnings.\n## 5. Routing\nAfter planning, route mechanical bulk edits/formatting to a cheap model; keep design/debug/review."
     )
 }

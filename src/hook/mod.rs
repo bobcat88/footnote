@@ -19,7 +19,7 @@ use self::budget::{
     AllocatedTurn, FULL_RECALL_CHARS, MemoryFitPolicy, MemoryLineStyle, POINTER_RECALL_CHARS,
     PROMPT_TURN_BUDGET_BYTES, PushDecision, PushOrPullContext, SESSION_START_BINDING_BUDGET_BYTES,
     SESSION_START_BUDGET_BYTES, TurnAllocator, TurnSection, branch_cue_score, build_recall_query,
-    extract_task_signals, passes_floors, recall_relevance_prob, render_lean_rules,
+    extract_task_signals, passes_floors, recall_relevance_prob, render_lean_rules_for,
     startup_memory_score,
 };
 use self::daemon::{embed_in_background, follow_up_hits, recall};
@@ -1006,7 +1006,7 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
                     TurnSection::LeanRules,
                     0.86,
                     0,
-                    render_lean_rules(&s.lean_prose),
+                    render_lean_rules_for(&s.lean_prose, e.agy),
                 );
             }
             #[cfg(feature = "code")]
