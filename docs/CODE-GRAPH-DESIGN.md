@@ -673,7 +673,10 @@ changed (`stale`), and nothing else. The design in section 5 asked for CodeGraph
 
 1. **Incremental sync** (`footnote_code::sync`, `crates/code/src/sync.rs`, CLI `footnote code-sync`). The parser's per-file
    facts (definitions, calls, imports, fields) are kept in a store beside the graph (`<graph>.facts`, SQLite, keyed by path,
-   SHA-256 and the closure-macro set). A sync re-reads only the files whose content changed, rebuilds the links of the whole
+   SHA-256 and the closure-macro set), backed by a shared content-addressed L2 cache beside all graphs in the state
+   directory (`shared.facts-cache`, SQLite, keyed by `(lang, sha, fp)` plus Rust macro sets with LRU eviction and
+   `FACTS_VERSION` invalidation; COBOL is excluded because extraction reads path metadata; set `FOOTNOTE_CODE_NO_GLOBAL_CACHE=1`
+   to opt out). A sync re-reads only the files whose content changed, rebuilds the links of the whole
    project from the stored facts with the same resolver a fresh build uses, and writes the graph to a temporary file that is
    renamed into place, so a reader never sees half a graph. Re-resolving every link from facts is what makes renames, deletes,
    moves and added files exact: a call in an untouched file that now finds (or loses) its target is linked again with no
