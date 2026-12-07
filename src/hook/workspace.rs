@@ -324,10 +324,11 @@ pub(super) fn probe_cold_workspace_orientation(main_root: &Path) -> Option<Strin
 }
 
 #[cfg(feature = "code")]
-fn manifest_scripts(root: &Path) -> Option<String> {
+pub(super) fn manifest_scripts(root: &Path) -> Option<String> {
     const MAX_MANIFEST_READ: usize = 16 * 1024;
     let pkg = root.join("package.json");
-    if let Ok(meta) = std::fs::metadata(&pkg)
+    if footnote_core::no_links(&pkg).is_ok()
+        && let Ok(meta) = std::fs::metadata(&pkg)
         && meta.is_file()
         && meta.len() <= MAX_MANIFEST_READ as u64
         && let Ok(text) = std::fs::read_to_string(&pkg)
@@ -341,7 +342,8 @@ fn manifest_scripts(root: &Path) -> Option<String> {
         }
     }
     let mk = root.join("Makefile");
-    if let Ok(meta) = std::fs::metadata(&mk)
+    if footnote_core::no_links(&mk).is_ok()
+        && let Ok(meta) = std::fs::metadata(&mk)
         && meta.is_file()
         && meta.len() <= MAX_MANIFEST_READ as u64
         && let Ok(text) = std::fs::read_to_string(&mk)

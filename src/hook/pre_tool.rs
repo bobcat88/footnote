@@ -535,6 +535,7 @@ pub(super) fn is_edit_tool(tool: &str) -> bool {
             | "replace_file_content"
             | "multi_replace_file_content"
             | "write_to_file"
+            | "sed_file"
             | "apply_patch"
     )
 }

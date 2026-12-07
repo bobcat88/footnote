@@ -1224,3 +1224,80 @@ fn branch_cue_working_tree_diff_and_repo_filter_guard() {
         "unstaged change must be skipped when repo defines a filter driver"
     );
 }
+
+#[test]
+fn is_edit_tool_recognizes_write_to_file_and_sed_file() {
+    for name in [
+        "edit_file",
+        "write_file",
+        "write_to_file",
+        "sed_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+    ] {
+        assert!(
+            super::pre_tool::is_edit_tool(name),
+            "expected is_edit_tool({name}) == true"
+        );
+    }
+}
+
+#[cfg(feature = "code")]
+#[test]
+fn manifest_scripts_reads_plain_files_and_rejects_links() {
+    let t = tempfile::tempdir().unwrap();
+    let real_root = t.path().join("real");
+    fs::create_dir_all(&real_root).unwrap();
+    fs::write(
+        real_root.join("package.json"),
+        r#"{"scripts":{"test":"vitest","build":"vite build"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        super::workspace::manifest_scripts(&real_root).as_deref(),
+        Some("build, test")
+    );
+
+    let linked_root = t.path().join("linked");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real_root, &linked_root).unwrap();
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&linked_root)
+            .arg(&real_root)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed: {status}");
+    }
+    assert!(
+        super::workspace::manifest_scripts(&linked_root).is_none(),
+        "linked package.json root must be rejected"
+    );
+
+    let real_mk = t.path().join("real_mk");
+    fs::create_dir_all(&real_mk).unwrap();
+    fs::write(real_mk.join("Makefile"), "lint:\n\techo ok\n").unwrap();
+    assert_eq!(
+        super::workspace::manifest_scripts(&real_mk).as_deref(),
+        Some("lint")
+    );
+    let linked_mk = t.path().join("linked_mk");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real_mk, &linked_mk).unwrap();
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&linked_mk)
+            .arg(&real_mk)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed: {status}");
+    }
+    assert!(
+        super::workspace::manifest_scripts(&linked_mk).is_none(),
+        "linked Makefile root must be rejected"
+    );
+}

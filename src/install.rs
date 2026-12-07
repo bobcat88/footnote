@@ -692,11 +692,11 @@ fn add_agy_hooks(path: &Path, command: &str, dry_run: bool) -> Result<&'static s
         "SessionStart": [{"type": "command", "command": command, "timeout": 15}],
         "PreInvocation": [{"type": "command", "command": command, "timeout": 10}],
         "PreToolUse": [{
-            "matcher": "edit_file|write_file|run_command|create_issue|.*create_issue",
+            "matcher": "edit_file|write_file|write_to_file|sed_file|run_command|create_issue|.*create_issue",
             "hooks": [{"type": "command", "command": command, "timeout": 5}],
         }],
         "PostToolUse": [{
-            "matcher": "edit_file|write_file|run_command",
+            "matcher": "edit_file|write_file|write_to_file|sed_file|run_command",
             "hooks": [{"type": "command", "command": command, "timeout": 5}],
         }],
         "Stop": [{"type": "command", "command": command, "timeout": 5}],
@@ -1095,7 +1095,7 @@ pub fn lean(dry_run: bool, remove_rtk: bool) -> Result<Value> {
                     "hooks": [{"type": "command", "command": command, "timeout": 5}],
                 },
                 {
-                    "matcher": "read_file|view_file|edit_file|write_file|grep_search",
+                    "matcher": "read_file|view_file|edit_file|write_file|write_to_file|sed_file|grep_search",
                     "hooks": [{"type": "command", "command": command, "timeout": 5}],
                 },
             ],
@@ -2113,6 +2113,24 @@ mod tests {
         let spec = &agy_parsed[super::MEMORY_SERVER];
         assert!(spec["PreToolUse"].as_array().unwrap().len() == 1);
         assert!(spec["PostToolUse"].as_array().unwrap().len() == 1);
+        let pre_m = spec["PreToolUse"][0]["matcher"].as_str().unwrap();
+        let post_m = spec["PostToolUse"][0]["matcher"].as_str().unwrap();
+        for req in [
+            "edit_file",
+            "write_file",
+            "write_to_file",
+            "sed_file",
+            "run_command",
+        ] {
+            assert!(
+                pre_m.contains(req),
+                "PreToolUse matcher missing {req}: {pre_m}"
+            );
+            assert!(
+                post_m.contains(req),
+                "PostToolUse matcher missing {req}: {post_m}"
+            );
+        }
     }
 
     /// #200: install --memory resolves the configured encrypted personal store from memory.json,
