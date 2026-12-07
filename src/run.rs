@@ -1601,6 +1601,96 @@ fn git_status_is_machine_format(command: &[String]) -> bool {
         })
 }
 
+fn is_real_nonlink_file(path: &Path) -> bool {
+    footnote_core::no_links(path).is_ok()
+        && std::fs::symlink_metadata(path)
+            .is_ok_and(|m| !footnote_core::is_link_meta(&m) && m.is_file())
+}
+
+fn is_real_nonlink_dir(path: &Path) -> bool {
+    footnote_core::no_links(path).is_ok()
+        && std::fs::symlink_metadata(path)
+            .is_ok_and(|m| !footnote_core::is_link_meta(&m) && m.is_dir())
+}
+
+/// Suggest `PYTHONPATH=src` on failing non-stdin Python runs whose missing top-level module lives under `cwd/src/`.
+fn python_src_import_hint_with(
+    cwd: &Path,
+    exit_code: i32,
+    output: &str,
+    pythonpath: Option<&std::ffi::OsStr>,
+) -> Option<String> {
+    if exit_code == 0 {
+        return None;
+    }
+    if let Some(pp) = pythonpath {
+        for entry in std::env::split_paths(pp) {
+            if entry.file_name().and_then(|n| n.to_str()) == Some("src") {
+                return None;
+            }
+        }
+    }
+    let prefix = "ModuleNotFoundError: No module named '";
+    let rest = output.split_once(prefix)?.1;
+    let (raw_mod, _) = rest.split_once('\'')?;
+    let top = raw_mod.split('.').next()?;
+    if top.is_empty()
+        || top.len() > 128
+        || !top.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    let src_dir = cwd.join("src");
+    if !is_real_nonlink_dir(&src_dir) {
+        return None;
+    }
+    let has_pkg = is_real_nonlink_file(&src_dir.join(top).join("__init__.py"))
+        || is_real_nonlink_file(&src_dir.join(format!("{top}.py")));
+    has_pkg.then(|| format!("footnote hint: '{top}' lives under src/ — rerun with PYTHONPATH=src"))
+}
+
+fn python_src_import_hint(cwd: &Path, exit_code: i32, output: &str) -> Option<String> {
+    python_src_import_hint_with(
+        cwd,
+        exit_code,
+        output,
+        std::env::var_os("PYTHONPATH").as_deref(),
+    )
+}
+
+fn format_output_with_hint(text: &str, hint: Option<&str>) -> String {
+    match hint {
+        Some(h) if !text.contains(h) => {
+            let trimmed = text.trim_end_matches('\n');
+            if trimmed.is_empty() {
+                format!("{h}\n")
+            } else {
+                format!("{trimmed}\n{h}\n")
+            }
+        }
+        _ => text.to_string(),
+    }
+}
+
+fn emit_stdout_with_hint(
+    body: &str,
+    cwd: &Path,
+    exit_code: i32,
+    raw_output: &str,
+    stdin_mode: bool,
+) -> usize {
+    let hint = if stdin_mode {
+        None
+    } else {
+        python_src_import_hint(cwd, exit_code, raw_output)
+    };
+    let text = format_output_with_hint(body, hint.as_deref());
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(text.as_bytes());
+    let _ = stdout.flush();
+    text.len()
+}
+
 fn run_inner(opts: &RunOptions) -> Result<i32> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let (raw_output, exit_code, family) = if opts.stdin_mode {
@@ -1716,16 +1806,9 @@ fn run_inner(opts: &RunOptions) -> Result<i32> {
             )
             && repeat_out.len() < raw_bytes
         {
-            let mut stdout = std::io::stdout().lock();
-            let _ = stdout.write_all(repeat_out.as_bytes());
-            let _ = stdout.flush();
-            log_lean_run(
-                effective_family,
-                raw_bytes,
-                repeat_out.len(),
-                None,
-                exit_code,
-            );
+            let emitted =
+                emit_stdout_with_hint(&repeat_out, &cwd, exit_code, &raw_output, opts.stdin_mode);
+            log_lean_run(effective_family, raw_bytes, emitted, None, exit_code);
             return Ok(exit_code);
         }
         Some(sig)
@@ -1742,9 +1825,7 @@ fn run_inner(opts: &RunOptions) -> Result<i32> {
         {
             record_repeat_entry(&cwd, &opts.command, sig, id, exit_code, raw_bytes);
         }
-        let mut stdout = std::io::stdout().lock();
-        let _ = stdout.write_all(raw_output.as_bytes());
-        let _ = stdout.flush();
+        emit_stdout_with_hint(&raw_output, &cwd, exit_code, &raw_output, opts.stdin_mode);
         log_lean_run(effective_family, raw_bytes, raw_bytes, None, exit_code);
         return Ok(exit_code);
     }
@@ -1800,9 +1881,7 @@ fn run_inner(opts: &RunOptions) -> Result<i32> {
         {
             record_repeat_entry(&cwd, &opts.command, sig, id, exit_code, raw_bytes);
         }
-        let mut stdout = std::io::stdout().lock();
-        let _ = stdout.write_all(raw_output.as_bytes());
-        let _ = stdout.flush();
+        emit_stdout_with_hint(&raw_output, &cwd, exit_code, &raw_output, opts.stdin_mode);
         log_lean_run(effective_family, raw_bytes, raw_bytes, None, exit_code);
         return Ok(exit_code);
     }
@@ -1851,9 +1930,7 @@ fn run_inner(opts: &RunOptions) -> Result<i32> {
         if let Some(id) = &handle_id {
             remove_handle(id);
         }
-        let mut stdout = std::io::stdout().lock();
-        let _ = stdout.write_all(raw_output.as_bytes());
-        let _ = stdout.flush();
+        emit_stdout_with_hint(&raw_output, &cwd, exit_code, &raw_output, opts.stdin_mode);
         log_lean_run(effective_family, raw_bytes, raw_bytes, None, exit_code);
         return Ok(exit_code);
     }
@@ -1862,13 +1939,11 @@ fn run_inner(opts: &RunOptions) -> Result<i32> {
         record_repeat_entry(&cwd, &opts.command, sig, id.clone(), exit_code, raw_bytes);
     }
 
-    let mut stdout = std::io::stdout().lock();
-    let _ = stdout.write_all(final_out.as_bytes());
-    let _ = stdout.flush();
+    let emitted = emit_stdout_with_hint(&final_out, &cwd, exit_code, &raw_output, opts.stdin_mode);
     log_lean_run(
         effective_family,
         raw_bytes,
-        final_out.len(),
+        emitted,
         handle_id.as_deref(),
         exit_code,
     );
@@ -9241,5 +9316,80 @@ PASS
             wrapper_out.contains("passed (2): alpha (2)"),
             "missing `test mod::...` summary in TestRunner output: {wrapper_out}"
         );
+    }
+
+    #[test]
+    fn python_src_import_hint_validates_modules_paths_and_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src/ledgerflow")).unwrap();
+        std::fs::write(root.join("src/ledgerflow/__init__.py"), "").unwrap();
+        std::fs::write(root.join("src/solo_mod.py"), "VALUE = 1\n").unwrap();
+
+        let err = "Traceback:\nModuleNotFoundError: No module named 'ledgerflow.core'\n";
+        let hint = python_src_import_hint_with(root, 1, err, None).unwrap();
+        assert_eq!(
+            hint,
+            "footnote hint: 'ledgerflow' lives under src/ — rerun with PYTHONPATH=src"
+        );
+        assert_eq!(
+            format_output_with_hint(err, Some(&hint)),
+            format!("{}\n{hint}\n", err.trim_end_matches('\n'))
+        );
+
+        let single_err = "ModuleNotFoundError: No module named 'solo_mod'\n";
+        assert!(python_src_import_hint_with(root, 1, single_err, None).is_some());
+
+        // Zero exit, already-set PYTHONPATH, missing file, or traversal/unclean module names stay quiet.
+        assert_eq!(python_src_import_hint_with(root, 0, err, None), None);
+        assert_eq!(
+            python_src_import_hint_with(root, 1, err, Some(std::ffi::OsStr::new("src"))),
+            None
+        );
+        assert_eq!(
+            python_src_import_hint_with(
+                root,
+                1,
+                "ModuleNotFoundError: No module named '../evil'",
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            python_src_import_hint_with(
+                root,
+                1,
+                "ModuleNotFoundError: No module named 'missing_pkg'",
+                None
+            ),
+            None
+        );
+
+        // Symlink/junction under src/ is refused by no_links.
+        let link_root = root.join("linked");
+        let target = root.join("outside");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("sneaky.py"), "").unwrap();
+        std::fs::create_dir_all(&link_root).unwrap();
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&target, link_root.join("src")).is_ok();
+        #[cfg(windows)]
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link_root.join("src"))
+            .arg(&target)
+            .status()
+            .is_ok_and(|s| s.success());
+        if made {
+            assert_eq!(
+                python_src_import_hint_with(
+                    &link_root,
+                    1,
+                    "ModuleNotFoundError: No module named 'sneaky'",
+                    None
+                ),
+                None
+            );
+        }
     }
 }
