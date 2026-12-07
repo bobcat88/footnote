@@ -1174,9 +1174,9 @@ fn a_large_whole_file_read_gets_the_outline_first() {
     );
 }
 
-/// Capped reads (#645): a whole-file Read of a large file the graph does not index is answered with its size, edges and a
-/// paging note; an indexed file past the same size still gets its outline; a file the user named, a slice and a file under
-/// the cap pass through untouched.
+/// Capped reads (#645, #549): a whole-file Read of a large file the graph does not index is answered with its size,
+/// line count, and a paging note (without file content lines); an indexed file past the same size still gets its outline;
+/// a file the user named, a slice and a file under the cap pass through untouched.
 #[test]
 fn a_large_unindexed_whole_file_read_is_capped_and_an_indexed_one_keeps_its_outline() {
     let dir = tempfile::tempdir().unwrap();
@@ -1230,8 +1230,8 @@ fn a_large_unindexed_whole_file_read_is_capped_and_an_indexed_one_keeps_its_outl
     let capped = denied(&hook(json!({"file_path": path("run.log")})));
     assert!(
         capped.contains("2500 lines")
-            && capped.contains("1: row 1")
-            && capped.contains("2500: row 2500")
+            && !capped.contains("row 1")
+            && !capped.contains("row 2500")
             && capped.contains("offset and limit")
             && capped.contains("Grep"),
         "{capped}"
