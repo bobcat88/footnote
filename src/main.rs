@@ -14,6 +14,8 @@ mod audit_prefix;
 mod bundle;
 #[cfg(feature = "memory")]
 mod clean;
+#[cfg(feature = "code")]
+mod code_pool;
 #[cfg(feature = "library")]
 mod cores;
 mod daemon;

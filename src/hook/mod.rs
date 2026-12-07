@@ -34,7 +34,7 @@ use self::git::{
     stop_git_status,
 };
 #[cfg(feature = "code")]
-use self::post_tool::code_sync_after_tool;
+use self::post_tool::code_sync_after_tool_with_settings;
 use self::post_tool::{BRANCH_CUE_LIMIT, collect_branch_cue_candidates, handle_post_tool_failure};
 use self::pre_tool::handle_pre_tool_use;
 use self::untrusted::{idle_handoff_minutes_hit, scan_skills, transcript_model, transcript_tail};
@@ -785,7 +785,7 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
     }
     if matches!(e.name.as_str(), "PostToolUse" | "PostToolUseFailure") {
         #[cfg(feature = "code")]
-        code_sync_after_tool(state, &e, event);
+        code_sync_after_tool_with_settings(state, s, &e, event);
         return handle_post_tool_failure(state, s, &e, event);
     }
     let repo = read_repo(&e.cwd);

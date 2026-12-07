@@ -980,7 +980,7 @@ fn db_has_files_checked(db: &Path) -> Result<bool> {
 #[cfg_attr(not(feature = "memory"), allow(unused_variables))]
 fn product_of_known(db_is_corpus: bool, name: &str) -> &'static str {
     match name {
-        "footnote_code" => "code",
+        "footnote_code" | "footnote_code_sync_queue" | "footnote_edit_impact" => "code",
         "footnote_route" | "footnote_route_outcome" => "routing",
         "footnote_remember"
         | "footnote_forget"
@@ -996,7 +996,7 @@ fn product_of_known(db_is_corpus: bool, name: &str) -> &'static str {
 
 fn product_of(db: &Path, name: &str) -> &'static str {
     match name {
-        "footnote_code" => "code",
+        "footnote_code" | "footnote_code_sync_queue" | "footnote_edit_impact" => "code",
         "footnote_route" | "footnote_route_outcome" => "routing",
         "footnote_remember"
         | "footnote_forget"
@@ -1621,12 +1621,12 @@ fn dispatch(
                         caller_snippets: optional_bool(args, "callers")?,
                         ..footnote_code::ReadOptions::default()
                     };
-                    let (mut v, mut stats) = footnote_code::graph_read(
-                        &app::code_db_fresh(&root)?,
-                        &root,
-                        need("a symbol, file path, or path:start-end slice")?,
-                        opts,
-                    )?;
+                    let db = app::code_db_fresh(&root)?;
+                    let target_read = need("a symbol, file path, or path:start-end slice")?;
+                    let (mut v, mut stats) = crate::code_pool::global_pool()
+                        .with_conn(&db, |c| {
+                            footnote_code::graph_read_in(c, &db, &root, target_read, opts)
+                        })?;
                     if let Some((query, files)) = read_related_target(&v) {
                         let related = crate::find::related(&query, &files, 3);
                         if let Some(bytes) = attach_bounded_related(&mut v, related, MAX_RESPONSE) {
@@ -1638,12 +1638,12 @@ fn dispatch(
                 }
                 // A file's definitions and line ranges, to read one of them instead of the whole file (#46, #240).
                 "outline" => {
-                    let (v, stats) = footnote_code::outline_bounded(
-                        &app::code_db_fresh(&root)?,
-                        &root,
-                        need("a file path")?,
-                        number("limit", 200, 150)?,
-                    )?;
+                    let db = app::code_db_fresh(&root)?;
+                    let path_arg = need("a file path")?;
+                    let lim = number("limit", 200, 150)?;
+                    let (v, stats) = crate::code_pool::global_pool().with_conn(&db, |c| {
+                        footnote_code::outline_bounded_in(c, &db, &root, path_arg, lim)
+                    })?;
                     log_lean_code(&stats);
                     Ok(v)
                 }
@@ -1708,12 +1708,10 @@ fn dispatch(
                         caller_snippets: optional_bool(args, "callers")?,
                         ..footnote_code::ReadOptions::default()
                     };
-                    let (mut v, stats) = footnote_code::lookup_with_stats(
-                        &app::code_db_fresh(&root)?,
-                        &root,
-                        name,
-                        opts,
-                    )?;
+                    let db = app::code_db_fresh(&root)?;
+                    let (mut v, stats) = crate::code_pool::global_pool().with_conn(&db, |c| {
+                        footnote_code::lookup_with_stats_in(c, &db, &root, name, opts)
+                    })?;
                     log_lean_code(&stats);
                     if view == app::CodeView::Targeted {
                         v["expand"] = json!(
@@ -1734,6 +1732,11 @@ fn dispatch(
                 }
             }
         }
+        // Hidden internal RPCs for hook-to-daemon code-graph pooling and coalescing sync (#597); omitted from tools/list.
+        #[cfg(feature = "code")]
+        "footnote_code_sync_queue" => code_sync_queue_rpc(args),
+        #[cfg(feature = "code")]
+        "footnote_edit_impact" => edit_impact_rpc(args),
         other => bail!("unknown tool: {other}"),
     }
 }
@@ -2021,7 +2024,9 @@ fn code_batch(
     let db = app::code_db_fresh(root)?;
     if op == "outline" {
         let limit = number("limit", 200, 150)?;
-        let (entries, stats) = footnote_code::outline_batch_entries(&db, root, batch, limit)?;
+        let (entries, stats) = crate::code_pool::global_pool().with_conn(&db, |c| {
+            footnote_code::outline_batch_entries_in(c, root, batch, limit)
+        })?;
         log_lean_code(&stats);
         return Ok(pack_outline_batch(&entries, BATCH_MAX_BYTES));
     }
@@ -2030,18 +2035,21 @@ fn code_batch(
         let (expanded, list_truncated) = expand_read_targets(batch);
         let limit = number("limit", 100, 30)?;
         let callers_opt = optional_bool(args, "callers")?.unwrap_or(false);
-        let mut items: Vec<(String, Value)> = Vec::with_capacity(expanded.len());
-        for item in &expanded {
-            let opts = footnote_code::ReadOptions {
-                limit,
-                read_unindexed_files: true,
-                caller_snippets: Some(callers_opt),
-                ..footnote_code::ReadOptions::default()
-            };
-            let (v, stats) = footnote_code::graph_read(&db, root, item, opts)?;
-            log_lean_code(&stats);
-            items.push((item.clone(), v));
-        }
+        let items = crate::code_pool::global_pool().with_conn(&db, |c| {
+            let mut items: Vec<(String, Value)> = Vec::with_capacity(expanded.len());
+            for item in &expanded {
+                let opts = footnote_code::ReadOptions {
+                    limit,
+                    read_unindexed_files: true,
+                    caller_snippets: Some(callers_opt),
+                    ..footnote_code::ReadOptions::default()
+                };
+                let (v, stats) = footnote_code::graph_read_in(c, &db, root, item, opts)?;
+                log_lean_code(&stats);
+                items.push((item.clone(), v));
+            }
+            Ok(items)
+        })?;
         return Ok(pack_read_batch(items, list_truncated, READ_BATCH_MAX_BYTES));
     }
 
@@ -2065,13 +2073,145 @@ fn code_batch(
     collect_value_batch(op, batch, BATCH_MAX_BYTES, |item| -> Result<Value> {
         match op {
             "symbol" => {
-                let (v, stats) = footnote_code::lookup_with_stats(&db, root, item, sym_opts)?;
+                let (v, stats) = crate::code_pool::global_pool().with_conn(&db, |c| {
+                    footnote_code::lookup_with_stats_in(c, &db, root, item, sym_opts)
+                })?;
                 log_lean_code(&stats);
                 Ok(v)
             }
             "impact" => app::code_impact(root, item, depth.unwrap_or(3), limit),
             _ => unreachable!(),
         }
+    })
+}
+
+#[cfg(feature = "code")]
+fn verified_rpc_root(args: &Value) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+    let raw = args["root"].as_str().context("`root` must be a string")?;
+    let root = std::path::PathBuf::from(footnote_core::path_map::map_host_path(raw));
+    footnote_core::no_links(&root)?;
+    let state = crate::state::state_dir()?;
+    if !known_project(&state, &root) {
+        bail!(
+            "{} is not a project Footnote knows: run `footnote code-index` or start an agent session there and try again",
+            root.display()
+        );
+    }
+    Ok((state, root))
+}
+
+#[cfg(feature = "code")]
+fn code_sync_queue_rpc(args: &Value) -> Result<Value> {
+    let (_state, root) = verified_rpc_root(args)?;
+    let queued = crate::code_pool::queue_background_sync(root);
+    Ok(json!({ "queued": queued }))
+}
+
+#[cfg(feature = "code")]
+fn edit_impact_rpc(args: &Value) -> Result<Value> {
+    const MAX_SITES: usize = 32;
+    const MAX_RANGES_PER_SITE: usize = 64;
+    const MAX_IMPACT_LINES: usize = 12;
+
+    let (state, root) = verified_rpc_root(args)?;
+    let raw_anchor = args["anchor"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty() && s.len() <= 300)
+        .context("`anchor` must be a short non-empty string")?;
+    let anchor = footnote_code::normalize_rel_path(raw_anchor)
+        .map_err(|r| anyhow::anyhow!("{}", r.message()))?;
+    let dependents_limit = args["dependents_limit"].as_u64().unwrap_or(5).clamp(1, 20) as usize;
+    let raw_sites = args["sites"]
+        .as_array()
+        .context("`sites` must be an array")?;
+    ensure!(
+        raw_sites.len() <= MAX_SITES,
+        "`sites` exceeds max of {MAX_SITES}"
+    );
+
+    let db = app::code_db_in(&state, &root)?;
+    if !db.is_file() {
+        return Ok(json!({ "impact_lines": [], "mapped": [], "dependents": [] }));
+    }
+
+    let mut owned: Vec<(String, String, Vec<footnote_code::LineRange>)> = Vec::new();
+    for item in raw_sites {
+        let Some(path) = item["path"].as_str().filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        let norm = footnote_code::normalize_rel_path(path)
+            .map_err(|r| anyhow::anyhow!("{}", r.message()))?;
+        let Some(raw_ranges) = item["ranges"].as_array() else {
+            continue;
+        };
+        ensure!(
+            raw_ranges.len() <= MAX_RANGES_PER_SITE,
+            "`ranges` exceeds max of {MAX_RANGES_PER_SITE}"
+        );
+        let mut ranges = Vec::with_capacity(raw_ranges.len());
+        for pair in raw_ranges {
+            let Some(arr) = pair.as_array() else {
+                continue;
+            };
+            if let (Some(start), Some(count)) = (
+                arr.first().and_then(Value::as_i64),
+                arr.get(1).and_then(Value::as_i64),
+            ) && start >= 1
+                && count >= 0
+            {
+                ranges.push(footnote_code::LineRange { start, count });
+            }
+        }
+        if ranges.is_empty() {
+            continue;
+        }
+        let Some(current) = footnote_code::radius::read_source(&root, &norm) else {
+            continue;
+        };
+        owned.push((norm, current, ranges));
+    }
+
+    crate::code_pool::global_pool().with_conn(&db, |conn| {
+        let (impact_lines, mapped): (Vec<(String, String)>, Vec<String>) = if owned.is_empty() {
+            (vec![], vec![])
+        } else {
+            let sites: Vec<footnote_code::EditSite<'_>> = owned
+                .iter()
+                .map(|(path, current, ranges)| footnote_code::EditSite {
+                    path,
+                    ranges,
+                    current: Some(current),
+                })
+                .collect();
+            let impact = footnote_code::edit_impact_in(conn, &sites)?;
+            let mapped: Vec<String> = owned
+                .iter()
+                .map(|(p, _, _)| p.clone())
+                .filter(|p| !impact.unmapped.contains(p))
+                .collect();
+            let lines: Vec<(String, String)> = impact
+                .symbols
+                .iter()
+                .filter(|s| s.capped || s.counts.has_external_caller)
+                .take(MAX_IMPACT_LINES)
+                .map(|s| {
+                    let line = s.line();
+                    let key = footnote_core::hash(line.as_bytes())[..16].to_string();
+                    (line, key)
+                })
+                .collect();
+            (lines, mapped)
+        };
+        let dependents = if mapped.contains(&anchor) {
+            vec![]
+        } else {
+            footnote_code::file_dependents_in(conn, &anchor, dependents_limit)?
+        };
+        Ok(json!({
+            "impact_lines": impact_lines,
+            "mapped": mapped,
+            "dependents": dependents,
+        }))
     })
 }
 

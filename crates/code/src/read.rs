@@ -5,7 +5,7 @@
 //! reject symlinks and Windows reparse points inside the repository, cap file size, reject
 //! binary/non-UTF-8 files, and bound returned source slices by both line count and byte budget.
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -606,15 +606,6 @@ pub fn parse_symbol_query(raw: &str) -> ReadTarget {
     }
 }
 
-fn open_graph_ro(db: &Path) -> Result<Connection> {
-    Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).with_context(|| {
-        format!(
-            "no code graph at {}; run `footnote code-index` first",
-            db.display()
-        )
-    })
-}
-
 fn qualifier_matches(qualifier: &str, path: &str, signature: &str, scip: &str) -> bool {
     let hay = format!(
         "{} {} {}",
@@ -723,16 +714,28 @@ pub fn markdown_outline_lines(
     )
 }
 
-/// Bounded file outline (see `outline_bounded_inner`), with the graph's `graph` block (#415).
+/// Bounded file outline on an already-open graph reader, with the graph's `graph` block (#415, #597).
+pub fn outline_bounded_in(
+    c: &Connection,
+    db: &Path,
+    root: &Path,
+    path: &str,
+    limit: usize,
+) -> Result<(Value, GraphReadStats)> {
+    let (mut v, stats) = outline_bounded_inner_in(c, root, path, limit)?;
+    crate::sync::annotate(db, &mut v);
+    Ok((v, stats))
+}
+
+/// Bounded file outline (see `outline_bounded_in`), opening a fresh read-only connection.
 pub fn outline_bounded(
     db: &Path,
     root: &Path,
     path: &str,
     limit: usize,
 ) -> Result<(Value, GraphReadStats)> {
-    let (mut v, stats) = outline_bounded_inner(db, root, path, limit)?;
-    crate::sync::annotate(db, &mut v);
-    Ok((v, stats))
+    let c = crate::open_reader(db)?;
+    outline_bounded_in(&c, db, root, path, limit)
 }
 
 /// Compact outline data for one file returned by [`outline_batch_entries`].
@@ -743,15 +746,13 @@ pub struct OutlineBatchEntry {
     pub total_symbols: usize,
 }
 
-/// Extract compact outline lines across multiple files using one read-only SQLite connection
-/// and prepared statements, without full-file SHA-256 reads or per-file `sync::annotate` work.
-pub fn outline_batch_entries(
-    db: &Path,
+/// Extract compact outline lines across multiple files on an already-open read-only connection (#597).
+pub fn outline_batch_entries_in(
+    c: &Connection,
     root: &Path,
     paths: &[String],
     limit: usize,
 ) -> Result<(Vec<OutlineBatchEntry>, GraphReadStats)> {
-    let c = open_graph_ro(db)?;
     let cap_usize = limit.max(1);
     let cap = i64::try_from(cap_usize).unwrap_or(i64::MAX);
     let mut stmt_file = c.prepare("SELECT id FROM files WHERE path = ?1")?;
@@ -851,14 +852,24 @@ pub fn outline_batch_entries(
     ))
 }
 
-/// Bounded file outline with live line/byte counts, staleness check, and savings stats.
-fn outline_bounded_inner(
+/// Extract compact outline lines across multiple files, opening a fresh read-only connection.
+pub fn outline_batch_entries(
     db: &Path,
+    root: &Path,
+    paths: &[String],
+    limit: usize,
+) -> Result<(Vec<OutlineBatchEntry>, GraphReadStats)> {
+    let c = crate::open_reader(db)?;
+    outline_batch_entries_in(&c, root, paths, limit)
+}
+
+/// Bounded file outline with live line/byte counts, staleness check, and savings stats on an open connection.
+fn outline_bounded_inner_in(
+    c: &Connection,
     root: &Path,
     path: &str,
     limit: usize,
 ) -> Result<(Value, GraphReadStats)> {
-    let c = open_graph_ro(db)?;
     let norm = normalize_rel_path(path).map_err(|r| anyhow::anyhow!("{}", r.message()))?;
     let cap = limit.max(1);
 
@@ -1001,15 +1012,15 @@ fn outline_bounded_inner(
     Ok((payload, stats))
 }
 
-/// Lookup one or more definitions matching `target` (bare, module-qualified, or file-qualified),
-/// optionally attaching guarded line-bounded bodies (or previews) plus callers and callees in one call.
-pub fn lookup_with_stats(
+/// Lookup one or more definitions matching `target` on an already-open graph reader,
+/// optionally attaching guarded line-bounded bodies (or previews) plus callers and callees.
+pub fn lookup_with_stats_in(
+    c: &Connection,
     db: &Path,
     root: &Path,
     target: &str,
     opts: ReadOptions,
 ) -> Result<(Value, GraphReadStats)> {
-    let c = open_graph_ro(db)?;
     let parsed = parse_symbol_query(target);
     let (name, qualifier, file_filter) = match parsed {
         ReadTarget::Symbol {
@@ -1200,7 +1211,7 @@ pub fn lookup_with_stats(
                 [id],
                 |r| r.get(0),
             )?;
-            let guessed = crate::edges_rule(&c, id, limit);
+            let guessed = crate::edges_rule(c, id, limit);
             let mut h = json!({
                 "name": sym_name,
                 "kind": kind,
@@ -1285,7 +1296,7 @@ pub fn lookup_with_stats(
 
     let mut payload = json!({
         "root": graph_root,
-        "origin": crate::origin(&c)?,
+        "origin": crate::origin(c)?,
         "symbols": found,
         "stale": stale,
     });
@@ -1308,6 +1319,17 @@ pub fn lookup_with_stats(
         fallback: symbols_returned == 0,
     };
     Ok((payload, stats))
+}
+
+/// Lookup one or more definitions matching `target`, opening a fresh read-only graph connection.
+pub fn lookup_with_stats(
+    db: &Path,
+    root: &Path,
+    target: &str,
+    opts: ReadOptions,
+) -> Result<(Value, GraphReadStats)> {
+    let c = crate::open_reader(db)?;
+    lookup_with_stats_in(&c, db, root, target, opts)
 }
 
 fn attach_caller_snippets(
@@ -1384,16 +1406,28 @@ fn attach_caller_snippets(
     }
 }
 
-/// Unified graph-first read (see `graph_read_inner`), with the graph's `graph` block (#415).
+/// Unified graph-first read on an already-open graph reader, with the graph's `graph` block (#415, #597).
+pub fn graph_read_in(
+    c: &Connection,
+    db: &Path,
+    root: &Path,
+    target: &str,
+    opts: ReadOptions,
+) -> Result<(Value, GraphReadStats)> {
+    let (mut v, stats) = graph_read_inner_in(c, db, root, target, opts)?;
+    crate::sync::annotate(db, &mut v);
+    Ok((v, stats))
+}
+
+/// Unified graph-first read (see `graph_read_in`), opening a fresh read-only connection.
 pub fn graph_read(
     db: &Path,
     root: &Path,
     target: &str,
     opts: ReadOptions,
 ) -> Result<(Value, GraphReadStats)> {
-    let (mut v, stats) = graph_read_inner(db, root, target, opts)?;
-    crate::sync::annotate(db, &mut v);
-    Ok((v, stats))
+    let c = crate::open_reader(db)?;
+    graph_read_in(&c, db, root, target, opts)
 }
 
 /// Unified graph-first read (`footnote_code(op="read", target=...)`):
@@ -1402,7 +1436,8 @@ pub fn graph_read(
 /// - Small indexed file target (`src/small.rs`): returns outline + bounded source in one call.
 /// - Explicit slice target (`src/big.rs:40-85`): returns guarded line-bounded slice + enclosing symbols.
 /// - Unindexed file or missing symbol: returns a clean `fallback` response pointing to normal Read/Grep/Glob.
-fn graph_read_inner(
+fn graph_read_inner_in(
+    c: &Connection,
     db: &Path,
     root: &Path,
     target: &str,
@@ -1410,19 +1445,18 @@ fn graph_read_inner(
 ) -> Result<(Value, GraphReadStats)> {
     let trimmed = target.trim();
     ensure!(!trimmed.is_empty(), "`target` must not be empty");
-    let c = open_graph_ro(db)?;
 
-    match parse_read_target(trimmed, Some(&c)) {
+    match parse_read_target(trimmed, Some(c)) {
         ReadTarget::FileSlice { path, start, end } => {
-            graph_read_file_slice(&c, root, &path, start, end, opts)
+            graph_read_file_slice(c, root, &path, start, end, opts)
         }
-        ReadTarget::File(path) => graph_read_file(&c, root, &path, opts),
+        ReadTarget::File(path) => graph_read_file(c, root, &path, opts),
         ReadTarget::Symbol { .. } => {
             let sym_opts = ReadOptions {
                 body: BodyMode::Full,
                 ..opts
             };
-            let (mut payload, mut stats) = lookup_with_stats(db, root, trimmed, sym_opts)?;
+            let (mut payload, mut stats) = lookup_with_stats_in(c, db, root, trimmed, sym_opts)?;
             stats.op = "read";
             if stats.symbols_returned == 0 {
                 payload["mode"] = json!("fallback");

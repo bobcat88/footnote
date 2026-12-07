@@ -2899,6 +2899,7 @@ pub(crate) fn code_db_fresh(root: &Path) -> Result<PathBuf> {
     let db = code_db(root)?;
     if footnote_code::sync::autosync_enabled() && db.is_file() {
         let abs = canonical(root)?;
+        crate::code_pool::global_pool().evict(&db);
         if let Ok(footnote_code::Reconciled::Background) = footnote_code::reconcile(
             &abs,
             &db,

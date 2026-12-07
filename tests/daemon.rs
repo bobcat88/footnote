@@ -809,3 +809,193 @@ fn an_agent_started_without_a_daemon_starts_one_and_uses_it() {
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
 }
+
+#[cfg(feature = "code")]
+#[test]
+fn daemon_code_graph_pool_and_internal_rpcs_enforce_known_project() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command as Std, Stdio};
+
+    let t = tmp();
+    let state = t.path().join("state");
+    let db = state.join("memory.db");
+    let repo = t.path().join("known-repo");
+    let stranger = t.path().join("unregistered-repo");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(stranger.join("src")).unwrap();
+
+    fs::write(
+        repo.join("src/util.py"),
+        "def compute(x: int) -> int:\n    return x + 1\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/app.py"),
+        "from src.util import compute\n\ndef entry() -> int:\n    return compute(1)\n",
+    )
+    .unwrap();
+    fs::write(stranger.join("src/s.py"), "def s():\n    return 1\n").unwrap();
+
+    bin()
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .arg("--db")
+        .arg(&db)
+        .arg("remember")
+        .write_stdin(r#"[{"text":"Pool fixture.","kind":"fact","scope":"global","observed_at":"2026-12-07"}]"#)
+        .assert()
+        .success();
+
+    bin()
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .env("FOOTNOTE_CODE_PARSER", "1")
+        .args(["code-index", repo.to_str().unwrap()])
+        .assert()
+        .success();
+
+    let daemon = Std::new(assert_cmd::cargo::cargo_bin!("footnote"))
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .arg("--db")
+        .arg(&db)
+        .args(["serve", "--mcp", "--daemon", "--no-audit"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _daemon_guard = KillOnDrop(daemon);
+
+    let pid_file = state.join("daemon.pid");
+    let ready_by = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !pid_file.is_file() && std::time::Instant::now() < ready_by {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(pid_file.is_file(), "daemon did not become ready in time");
+
+    let rpc = |requests: &[Value]| -> Vec<Value> {
+        let mut mcp = Std::new(assert_cmd::cargo::cargo_bin!("footnote"))
+            .env("FOOTNOTE_STATE_DIR", &state)
+            .arg("--db")
+            .arg(&db)
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let mut stdin = mcp.stdin.take().unwrap();
+            for req in requests {
+                writeln!(stdin, "{req}").unwrap();
+            }
+            stdin.flush().unwrap();
+        }
+        let out = mcp.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        BufReader::new(out.stdout.as_slice())
+            .lines()
+            .map_while(Result::ok)
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(&l).unwrap())
+            .collect()
+    };
+
+    // 1. Neither hidden RPC appears in tools/list, and unknown roots fail closed.
+    let resps = rpc(&[
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        serde_json::json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":"footnote_edit_impact","arguments":{
+                "root": stranger.to_string_lossy(),
+                "anchor": "src/s.py",
+                "sites": [{"path":"src/s.py","ranges":[[1,1]]}]
+            }}
+        }),
+        serde_json::json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{"name":"footnote_code_sync_queue","arguments":{
+                "root": stranger.to_string_lossy()
+            }}
+        }),
+        serde_json::json!({
+            "jsonrpc":"2.0","id":4,"method":"tools/call",
+            "params":{"name":"footnote_edit_impact","arguments":{
+                "root": repo.to_string_lossy(),
+                "anchor": "src/util.py",
+                "sites": [{"path":"src/util.py","ranges":[[1,2]]}]
+            }}
+        }),
+    ]);
+    let tools = resps[0]["result"]["tools"].as_array().unwrap();
+    assert!(!tools.iter().any(|t| matches!(
+        t["name"].as_str(),
+        Some("footnote_edit_impact" | "footnote_code_sync_queue")
+    )));
+    assert!(
+        resps[1].get("error").is_some() || resps[1]["result"]["isError"] == true,
+        "unregistered root must be rejected: {:?}",
+        resps[1]
+    );
+    assert!(
+        resps[2].get("error").is_some() || resps[2]["result"]["isError"] == true,
+        "unregistered root sync queue must be rejected: {:?}",
+        resps[2]
+    );
+
+    let impact_txt = resps[3]["result"]["content"][0]["text"].as_str().unwrap();
+    let impact_val: Value = serde_json::from_str(impact_txt).unwrap();
+    assert_eq!(impact_val["mapped"], serde_json::json!(["src/util.py"]));
+    assert!(
+        !impact_val["impact_lines"].as_array().unwrap().is_empty(),
+        "expected external caller impact line: {impact_val}"
+    );
+
+    // 2. Edit repo, queue coalescing in-daemon sync, and verify updated symbol serves via pooled daemon reader.
+    fs::write(
+        repo.join("src/util.py"),
+        "def compute(x: int) -> int:\n    return x + 1\n\ndef refreshed_symbol() -> int:\n    return 42\n",
+    )
+    .unwrap();
+    let q_resp = rpc(&[serde_json::json!({
+        "jsonrpc":"2.0","id":5,"method":"tools/call",
+        "params":{"name":"footnote_code_sync_queue","arguments":{
+            "root": repo.to_string_lossy()
+        }}
+    })]);
+    let q_val: Value =
+        serde_json::from_str(q_resp[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(q_val["queued"], true);
+
+    let sync_by = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut synced = false;
+    while std::time::Instant::now() < sync_by {
+        let lookup = rpc(&[serde_json::json!({
+            "jsonrpc":"2.0","id":6,"method":"tools/call",
+            "params":{"name":"footnote_code","arguments":{
+                "op": "symbol",
+                "target": "refreshed_symbol",
+                "root": repo.to_string_lossy()
+            }}
+        })]);
+        let payload: Value =
+            serde_json::from_str(lookup[0]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        if payload["symbols"].as_array().is_some_and(|a| !a.is_empty()) {
+            synced = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
+    }
+    assert!(
+        synced,
+        "in-daemon coalesced code-sync did not publish refreshed_symbol"
+    );
+}
