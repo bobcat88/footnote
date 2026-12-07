@@ -396,7 +396,7 @@ fn install_lean_wires_and_upgrades_antigravity_matchers_and_uninstall_cleans_all
         assert_eq!(pre[0]["matcher"], "run_command");
         assert_eq!(
             pre[1]["matcher"],
-            "read_file|view_file|edit_file|write_file|grep_search"
+            "read_file|view_file|edit_file|write_file|write_to_file|sed_file|grep_search"
         );
     }
 

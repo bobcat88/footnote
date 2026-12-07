@@ -128,26 +128,8 @@ pub fn classify_command(cmd: &[String]) -> CommandFamily {
         "npm" | "pnpm" | "yarn" | "bun" if matches!(sub.as_deref(), Some("test" | "t")) => {
             CommandFamily::TestRunner
         }
-        "python" | "python3" | "py" | "uv" => {
-            if cmd.iter().any(|a| {
-                a == "pytest"
-                    || a == "unittest"
-                    || a.to_ascii_lowercase().contains("test")
-                    || a.to_ascii_lowercase().contains("check")
-                    || a.to_ascii_lowercase().contains("lint")
-                    || a.to_ascii_lowercase().contains("verify")
-                    || a.to_ascii_lowercase().contains("bench")
-            }) {
-                CommandFamily::TestRunner
-            } else if cmd
-                .iter()
-                .any(|a| matches!(a.as_str(), "ruff" | "mypy" | "flake8"))
-            {
-                CommandFamily::Linter
-            } else {
-                CommandFamily::Generic
-            }
-        }
+        "python" | "python3" | "py" => classify_python_args(&cmd[1..]),
+        "uv" => classify_uv_invocation(&cmd[1..]),
         "ruff" | "eslint" | "tsc" | "mypy" | "flake8" | "biome" | "pylint" => CommandFamily::Linter,
         "gh" if matches!(
             sub.as_deref(),
@@ -1038,7 +1020,10 @@ fn run_inner(opts: &RunOptions) -> Result<i32> {
             {
                 return (CommandFamily::JsonArray, compact);
             }
-            (family, filter_output(family, family_sub, &raw_output))
+            (
+                family,
+                filter_output_for_exit(family, family_sub, &raw_output, exit_code),
+            )
         }))
         .unwrap_or_else(|_| (family, raw_output.clone()));
 
@@ -1510,12 +1495,32 @@ fn spawn_and_capture(
 }
 
 /// Core preservation-first dispatcher across the shipped command families.
+#[cfg(test)]
 #[must_use]
 pub fn filter_output(family: CommandFamily, subcommand: Option<&str>, raw: &str) -> String {
+    filter_output_inner(family, subcommand, raw, None)
+}
+
+#[must_use]
+pub fn filter_output_for_exit(
+    family: CommandFamily,
+    subcommand: Option<&str>,
+    raw: &str,
+    exit_code: i32,
+) -> String {
+    filter_output_inner(family, subcommand, raw, Some(exit_code))
+}
+
+fn filter_output_inner(
+    family: CommandFamily,
+    subcommand: Option<&str>,
+    raw: &str,
+    exit_code: Option<i32>,
+) -> String {
     match family {
         CommandFamily::CargoTest => filter_cargo_test(raw),
         CommandFamily::CargoBuild => filter_cargo_build(raw),
-        CommandFamily::TestRunner => filter_test_runner(raw),
+        CommandFamily::TestRunner => filter_test_runner_with_exit(raw, exit_code),
         CommandFamily::Git => filter_git(subcommand, raw),
         CommandFamily::Search => filter_search(raw),
         CommandFamily::Linter => filter_linter(raw),
@@ -1526,6 +1531,131 @@ pub fn filter_output(family: CommandFamily, subcommand: Option<&str>, raw: &str)
             .or_else(|| filter_structured_config(raw))
             .unwrap_or_else(|| filter_generic(raw)),
     }
+}
+
+fn is_python_runner_stem(token: &str) -> bool {
+    let stem = Path::new(token)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(token)
+        .to_ascii_lowercase();
+    stem.split(['_', '-', '.']).any(|part| {
+        matches!(
+            part,
+            "test"
+                | "tests"
+                | "pytest"
+                | "unittest"
+                | "check"
+                | "checks"
+                | "lint"
+                | "verify"
+                | "bench"
+                | "benchmark"
+        )
+    })
+}
+
+fn classify_python_module(module: &str) -> CommandFamily {
+    let top = module
+        .split('.')
+        .next()
+        .unwrap_or(module)
+        .to_ascii_lowercase();
+    match top.as_str() {
+        "pytest" | "unittest" => CommandFamily::TestRunner,
+        "ruff" | "mypy" | "flake8" | "pylint" => CommandFamily::Linter,
+        _ => CommandFamily::Generic,
+    }
+}
+
+fn classify_python_args(args: &[String]) -> CommandFamily {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "-m" {
+            return args
+                .get(i + 1)
+                .map_or(CommandFamily::Generic, |m| classify_python_module(m));
+        }
+        if let Some(module) = arg.strip_prefix("-m")
+            && !module.is_empty()
+        {
+            return classify_python_module(module);
+        }
+        if arg == "-c" || arg.starts_with("-c") || arg == "-" {
+            return CommandFamily::Generic;
+        }
+        if matches!(arg, "-W" | "-X" | "--check-hash-based-pycs") {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return if is_python_runner_stem(arg) {
+            CommandFamily::TestRunner
+        } else {
+            CommandFamily::Generic
+        };
+    }
+    CommandFamily::Generic
+}
+
+fn classify_uv_invocation(args: &[String]) -> CommandFamily {
+    let Some(sub_idx) = args.iter().position(|a| !a.starts_with('-')) else {
+        return CommandFamily::Generic;
+    };
+    if !args[sub_idx].eq_ignore_ascii_case("run") {
+        return CommandFamily::Generic;
+    }
+    let mut i = sub_idx + 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(
+            arg,
+            "-p" | "--python"
+                | "--with"
+                | "--with-editable"
+                | "--with-requirements"
+                | "--directory"
+                | "--project"
+                | "-C"
+                | "--extra"
+                | "--group"
+                | "--env-file"
+                | "--index"
+                | "--from"
+                | "--index-url"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        let tool = Path::new(arg)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(arg)
+            .to_ascii_lowercase();
+        return match tool.as_str() {
+            "pytest" => CommandFamily::TestRunner,
+            "ruff" | "mypy" | "flake8" | "pylint" => CommandFamily::Linter,
+            "python" | "python3" | "py" => classify_python_args(&args[i + 1..]),
+            _ if arg.ends_with(".py") || arg.ends_with(".pyw") => {
+                if is_python_runner_stem(arg) {
+                    CommandFamily::TestRunner
+                } else {
+                    CommandFamily::Generic
+                }
+            }
+            _ => CommandFamily::Generic,
+        };
+    }
+    CommandFamily::Generic
 }
 
 /// `ls -l` keeps each entry's name, size and kind (`dir/`, `tool*` for an executable, `link -> target`) and drops the
@@ -3439,7 +3569,12 @@ fn is_json_info_log(trimmed: &str) -> bool {
     !has_real_error
 }
 
+#[cfg(test)]
 fn filter_test_runner(raw: &str) -> String {
+    filter_test_runner_with_exit(raw, None)
+}
+
+fn filter_test_runner_with_exit(raw: &str, exit_code: Option<i32>) -> String {
     if raw.len() <= TEST_RUNNER_PASSTHROUGH_BYTES {
         return raw.to_string();
     }
@@ -3449,6 +3584,7 @@ fn filter_test_runner(raw: &str) -> String {
     let mut in_failure_block = false;
     let mut dropped_noise = 0usize;
     let mut non_noise_tail: Vec<String> = Vec::new();
+    let mut non_noise_all: Vec<String> = Vec::new();
     let push_tail = |tail: &mut Vec<String>, line: &str| {
         if tail.len() == 5 {
             tail.remove(0);
@@ -3502,6 +3638,7 @@ fn filter_test_runner(raw: &str) -> String {
 
         if !trimmed.is_empty() {
             push_tail(&mut non_noise_tail, line);
+            non_noise_all.push(line.to_string());
         }
 
         if !in_failure_block && trimmed.starts_with("PASS:") {
@@ -3593,6 +3730,15 @@ fn filter_test_runner(raw: &str) -> String {
             )
         }
     };
+
+    let failed = exit_code.is_some_and(|code| code != 0);
+    if kept.is_empty() && failed {
+        return if non_noise_all.is_empty() {
+            cap_output(clean)
+        } else {
+            cap_output(non_noise_all.join("\n"))
+        };
+    }
 
     // Passing lines are counted by no runner here, so the summary states no number the raw output did not print (#328).
     if kept.is_empty() && saw_passing {
@@ -8030,5 +8176,104 @@ PASS
         assert!(!is_important_line("Build succeeded: 0 errors, 0 warnings."));
         assert!(is_important_line("Found 10 errors in build output."));
         assert!(is_important_line("worker #0 error: connection refused"));
+    }
+
+    #[test]
+    fn classify_python_test_runner_uses_basename_not_substrings() {
+        let v = |args: &[&str]| args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        for generic in [
+            &["python", "checkout_helper.py"][..],
+            &["python3", "workbench.py"][..],
+            &["python", "tests/helper.py"][..],
+            &["python", "src/test_utils/build_data.py"][..],
+            &["python", "scripts/migrate.py", "--env", "test"][..],
+            &["python", "-c", "print('test check')"][..],
+            &["uv", "sync"][..],
+        ] {
+            assert_eq!(
+                classify_command(&v(generic)),
+                CommandFamily::Generic,
+                "expected Generic for {generic:?}"
+            );
+        }
+
+        for runner in [
+            &["python", "-m", "pytest", "-q"][..],
+            &["python3", "-m", "unittest", "discover"][..],
+            &["python", "tests/test_reconciler.py"][..],
+            &["python", "foo_test.py"][..],
+            &["python", "tools/check_types.py"][..],
+            &["python", "tools/run_noisy_tests.py"][..],
+            &["python", "scripts/verify_release.py"][..],
+            &["uv", "run", "pytest", "-q"][..],
+            &["py", "-3.12", "tools/check_ops.py"][..],
+        ] {
+            assert_eq!(
+                classify_command(&v(runner)),
+                CommandFamily::TestRunner,
+                "expected TestRunner for {runner:?}"
+            );
+        }
+
+        for linter in [
+            &["python", "-m", "ruff", "check", "."][..],
+            &["uv", "run", "mypy", "src"][..],
+        ] {
+            assert_eq!(
+                classify_command(&v(linter)),
+                CommandFamily::Linter,
+                "expected Linter for {linter:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn filter_test_runner_preserves_failure_diagnostics_on_nonzero_exit() {
+        let mut raw_custom = String::new();
+        for i in 0..80 {
+            raw_custom.push_str(&format!("{{\"level\":\"info\",\"step\":{i}}}\n"));
+        }
+        for step in 1..=12 {
+            raw_custom.push_str(&format!(
+                "mismatch at step {step} expected alpha got beta\n"
+            ));
+        }
+        let out_custom = filter_output_for_exit(CommandFamily::TestRunner, None, &raw_custom, 1);
+        assert_ne!(out_custom, "tests: ok");
+        assert!(
+            out_custom.contains("mismatch at step 1"),
+            "lost first diagnostic on exit 1: {out_custom}"
+        );
+        assert!(
+            out_custom.contains("mismatch at step 12"),
+            "lost tail diagnostic on exit 1: {out_custom}"
+        );
+
+        let mut raw_only_json = String::new();
+        for i in 0..80 {
+            raw_only_json.push_str(&format!("{{\"level\":\"info\",\"step\":{i}}}\n"));
+        }
+        let out_json = filter_output_for_exit(CommandFamily::TestRunner, None, &raw_only_json, 1);
+        assert_ne!(out_json, "tests: ok");
+        assert!(out_json.contains("\"step\":"), "{out_json}");
+
+        let raw_passing_crash = "test_alpha (suite.TestCore) ... ok\n".repeat(20);
+        assert!(raw_passing_crash.len() > TEST_RUNNER_PASSTHROUGH_BYTES);
+        let out_pass_crash =
+            filter_output_for_exit(CommandFamily::TestRunner, None, &raw_passing_crash, 1);
+        assert_ne!(out_pass_crash, "tests: ok");
+        assert!(out_pass_crash.contains("test_alpha"), "{out_pass_crash}");
+
+        let mut raw_ok_check = String::new();
+        for step in 0..130 {
+            raw_ok_check.push_str(&format!(
+                "{{\"level\": \"info\", \"check\": \"tools/check_ops.py\", \"step\": {step}}}\n"
+            ));
+        }
+        raw_ok_check.push_str("CHECK_OPS_OK\n");
+        assert_eq!(
+            filter_output_for_exit(CommandFamily::TestRunner, None, &raw_ok_check, 0),
+            "CHECK_OPS_OK"
+        );
     }
 }
