@@ -609,6 +609,10 @@ pub(super) fn handle_post_tool_branch_switch(
 /// debouncing redundant detached `footnote code-sync --queued` spawns inside `SHELL_SYNC_DEBOUNCE_MS`.
 #[cfg(feature = "code")]
 pub(super) const SHELL_SYNC_DEBOUNCE_MS: i64 = 3_000;
+/// Parallel or rapid-fire tracked-file edits clear `.fresh` immediately while coalescing detached `code-sync`
+/// spawns inside `EDIT_SYNC_DEBOUNCE_MS` (#592).
+#[cfg(feature = "code")]
+pub(super) const EDIT_SYNC_DEBOUNCE_MS: i64 = 1_500;
 
 #[cfg(feature = "code")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -620,8 +624,8 @@ pub(super) enum CodeSyncOutcome {
 }
 
 #[cfg(feature = "code")]
-fn should_spawn_shell_sync(db: &Path, now_ms: i64, window_ms: i64) -> bool {
-    let path = db.with_extension("sync-debounce");
+fn should_spawn_sync(db: &Path, ext: &str, now_ms: i64, window_ms: i64) -> bool {
+    let path = db.with_extension(ext);
     if let Ok(raw) = std::fs::read_to_string(&path)
         && let Ok(last_ms) = raw.trim().parse::<i64>()
         && now_ms
@@ -709,7 +713,15 @@ pub(super) fn code_sync_after_tool_with(
         };
         if db.is_file() {
             footnote_code::sync::forget_check(&db);
-            if is_shell && !should_spawn_shell_sync(&db, now_ms, SHELL_SYNC_DEBOUNCE_MS) {
+            if footnote_code::sync::updating(&db) {
+                return CodeSyncOutcome::Debounced;
+            }
+            let (ext, window_ms) = if is_shell {
+                ("sync-debounce", SHELL_SYNC_DEBOUNCE_MS)
+            } else {
+                ("sync-edit-debounce", EDIT_SYNC_DEBOUNCE_MS)
+            };
+            if !should_spawn_sync(&db, ext, now_ms, window_ms) {
                 return CodeSyncOutcome::Debounced;
             }
             spawn_fn(&root);
