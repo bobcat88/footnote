@@ -8,7 +8,7 @@
 
 use anyhow::{Context, Result, bail};
 use grep_regex::RegexMatcherBuilder;
-use grep_searcher::{BinaryDetection, SearcherBuilder, sinks::UTF8};
+use grep_searcher::{BinaryDetection, SearcherBuilder, sinks::Lossy};
 use ignore::{
     WalkBuilder, WalkState,
     gitignore::{Gitignore, GitignoreBuilder},
@@ -18,7 +18,10 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 const MAX_INLINE_BYTES: usize = 10_000;
@@ -140,6 +143,14 @@ fn format_grouped(hits: &[MatchHit], include_all: bool, limit: usize) -> (String
     (out, shown, truncated)
 }
 
+fn format_error_note(errors: usize) -> String {
+    if errors == 1 {
+        "1 file could not be read".to_string()
+    } else {
+        format!("{errors} files could not be read")
+    }
+}
+
 pub fn run(opts: &Options<'_>) -> Result<Value> {
     if opts.pattern.is_empty() {
         bail!("pattern must not be empty");
@@ -162,8 +173,10 @@ pub fn run(opts: &Options<'_>) -> Result<Value> {
 
     let mut hits: Vec<MatchHit> = Vec::new();
     let absolute = std::path::absolute(opts.path)?;
-    let safe_root = footnote_core::no_links(&absolute).is_ok();
-    if safe_root && opts.path.is_file() {
+    footnote_core::no_links(&absolute)
+        .map_err(|e| anyhow::anyhow!("refusing to search {}: {e}", opts.path.display()))?;
+    let mut errors = 0usize;
+    if opts.path.is_file() {
         if !FootnoteIgnore::default().ignores(&absolute, false) {
             let rel = opts
                 .path
@@ -174,21 +187,26 @@ pub fn run(opts: &Options<'_>) -> Result<Value> {
                 .binary_detection(BinaryDetection::quit(b'\x00'))
                 .line_number(true)
                 .build();
-            let _ = searcher.search_path(
-                &matcher,
-                opts.path,
-                UTF8(|line_num, line| {
-                    hits.push(MatchHit {
-                        file: rel.clone(),
-                        line: line_num,
-                        text: trim_line(line),
-                        symbol: None,
-                    });
-                    Ok(true)
-                }),
-            );
+            if searcher
+                .search_path(
+                    &matcher,
+                    opts.path,
+                    Lossy(|line_num, line| {
+                        hits.push(MatchHit {
+                            file: rel.clone(),
+                            line: line_num,
+                            text: trim_line(line),
+                            symbol: None,
+                        });
+                        Ok(true)
+                    }),
+                )
+                .is_err()
+            {
+                errors += 1;
+            }
         }
-    } else if safe_root {
+    } else {
         let mut builder = WalkBuilder::new(&absolute);
         builder
             .follow_links(false)
@@ -220,6 +238,8 @@ pub fn run(opts: &Options<'_>) -> Result<Value> {
         }
 
         let collected: Mutex<Vec<MatchHit>> = Mutex::new(Vec::new());
+        let walk_errors = AtomicUsize::new(0);
+        let walk_errors_ref = &walk_errors;
         let matcher = &matcher;
         let absolute = &absolute;
         builder.build_parallel().run(|| {
@@ -233,45 +253,55 @@ pub fn run(opts: &Options<'_>) -> Result<Value> {
                 .build();
             let mut ignored = FootnoteIgnore::default();
             Box::new(move |entry| {
-                if let Ok(e) = &entry
-                    && (footnote_core::is_link(e.path())
-                        || e.file_type()
-                            .is_some_and(|ft| ignored.ignores(e.path(), ft.is_dir())))
-                {
-                    return WalkState::Skip;
-                }
-                if let Ok(e) = entry
-                    && e.file_type().is_some_and(|ft| ft.is_file())
-                {
-                    let rel = e
-                        .path()
-                        .strip_prefix(absolute)
-                        .unwrap_or(e.path())
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    let _ = searcher.search_path(
-                        matcher,
-                        e.path(),
-                        UTF8(|line_num, line| {
-                            batch.local.push(MatchHit {
-                                file: rel.clone(),
-                                line: line_num,
-                                text: trim_line(line),
-                                symbol: None,
-                            });
-                            Ok(true)
-                        }),
-                    );
-                    if batch.local.len() >= 128
-                        && let Ok(mut guard) = batch.out.lock()
-                    {
-                        guard.append(&mut batch.local);
+                match entry {
+                    Ok(e) => {
+                        if footnote_core::is_link(e.path())
+                            || e.file_type()
+                                .is_some_and(|ft| ignored.ignores(e.path(), ft.is_dir()))
+                        {
+                            return WalkState::Skip;
+                        }
+                        if e.file_type().is_some_and(|ft| ft.is_file()) {
+                            let rel = e
+                                .path()
+                                .strip_prefix(absolute)
+                                .unwrap_or(e.path())
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            if searcher
+                                .search_path(
+                                    matcher,
+                                    e.path(),
+                                    Lossy(|line_num, line| {
+                                        batch.local.push(MatchHit {
+                                            file: rel.clone(),
+                                            line: line_num,
+                                            text: trim_line(line),
+                                            symbol: None,
+                                        });
+                                        Ok(true)
+                                    }),
+                                )
+                                .is_err()
+                            {
+                                walk_errors_ref.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if batch.local.len() >= 128
+                                && let Ok(mut guard) = batch.out.lock()
+                            {
+                                guard.append(&mut batch.local);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        walk_errors_ref.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 WalkState::Continue
             })
         });
         hits = collected.into_inner().unwrap_or_default();
+        errors = walk_errors.into_inner();
     }
 
     hits.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| a.line.cmp(&b.line)));
@@ -355,6 +385,7 @@ pub fn run(opts: &Options<'_>) -> Result<Value> {
             "total_files": total_files,
             "shown": shown,
             "annotated_symbols": annotated,
+            "errors": errors,
             "truncated": truncated,
             "handle": handle,
             "secret_redacted": secret_redacted,
@@ -363,9 +394,20 @@ pub fn run(opts: &Options<'_>) -> Result<Value> {
     }
 
     if hits.is_empty() {
-        println!("no matches for {:?}", opts.pattern);
+        if errors > 0 {
+            println!(
+                "no matches for {:?} ({})",
+                opts.pattern,
+                format_error_note(errors)
+            );
+        } else {
+            println!("no matches for {:?}", opts.pattern);
+        }
     } else {
         print!("{inline_text}");
+        if errors > 0 {
+            println!("warning: {}", format_error_note(errors));
+        }
     }
     Ok(Value::Null)
 }

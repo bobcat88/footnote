@@ -71,8 +71,24 @@ fn grep_respects_footnoteignore_on_walks_direct_files_and_globs() {
         .arg(root.join("private"))
         .assert()
         .success();
-    assert_eq!(search(&alias.join("file.txt"), None)["total_matches"], 0);
-    assert_eq!(search(&alias, None)["total_matches"], 0);
+    for forbidden in [alias.join("file.txt"), alias.clone()] {
+        let out = Command::new(bin())
+            .env("FOOTNOTE_STATE_DIR", dir.path().join("state"))
+            .args(["grep", "synthetic_marker"])
+            .arg(&forbidden)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "expected failure for {forbidden:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let err_json: Value = serde_json::from_str(stdout.trim()).unwrap_or(Value::Null);
+        let msg = err_json["error"].as_str().unwrap_or(&stderr);
+        assert!(
+            msg.contains("symlinks/reparse points are not allowed"),
+            "unexpected error for {forbidden:?}: stdout={stdout:?} stderr={stderr:?}"
+        );
+    }
+    assert_eq!(search(&root, None)["total_matches"], 1);
 }
 
 #[test]
@@ -184,4 +200,161 @@ fn grep_honors_gitignore_annotates_symbols_and_spills_overflow_to_handle() {
     assert_eq!(v3["truncated"], true);
     assert_eq!(v3["secret_redacted"], true);
     assert!(v3["handle"].is_null());
+}
+
+#[test]
+fn grep_preserves_matches_in_and_after_invalid_utf8_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    let file = repo.join("a.txt");
+    fs::write(&file, b"needle one\n\xe9 needle two\nneedle three\n").unwrap();
+    fs::write(repo.join("blob.bin"), b"\x00needle hidden\x00").unwrap();
+
+    for target in [&repo, &file] {
+        let json_out = Command::new(bin())
+            .env("FOOTNOTE_STATE_DIR", &state)
+            .args(["grep", "needle"])
+            .arg(target)
+            .arg("--json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let v: Value = serde_json::from_slice(&json_out).unwrap();
+        assert_eq!(v["total_matches"], 3, "{target:?}: {v}");
+        assert_eq!(v["total_files"], 1, "{target:?}: {v}");
+        assert_eq!(v["errors"], 0, "{target:?}: {v}");
+        let matches = v["matches"].as_array().unwrap();
+        assert_eq!(matches[0]["line"], 1);
+        assert_eq!(matches[0]["text"], "needle one");
+        assert_eq!(matches[1]["line"], 2);
+        let l2 = matches[1]["text"].as_str().unwrap();
+        assert!(
+            l2.contains('\u{FFFD}') && l2.contains("needle two"),
+            "{l2:?}"
+        );
+        assert_eq!(matches[2]["line"], 3);
+        assert_eq!(matches[2]["text"], "needle three");
+
+        let text_out = Command::new(bin())
+            .env("FOOTNOTE_STATE_DIR", &state)
+            .args(["grep", "needle"])
+            .arg(target)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let txt = String::from_utf8(text_out).unwrap();
+        assert!(txt.contains("L1 needle one"), "{txt}");
+        assert!(txt.contains("needle two"), "{txt}");
+        assert!(txt.contains("L3 needle three"), "{txt}");
+        assert!(!txt.contains("blob.bin"), "{txt}");
+    }
+}
+
+#[test]
+fn grep_counts_and_reports_unreadable_file_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    let good = repo.join("good.txt");
+    let locked = repo.join("locked.txt");
+    fs::write(&good, "needle ok\n").unwrap();
+    fs::write(&locked, "needle blocked\n").unwrap();
+
+    #[cfg(windows)]
+    let _guard = {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&locked)
+            .unwrap()
+    };
+    #[cfg(unix)]
+    let _chmod_guard = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        struct Restore(std::path::PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o644));
+            }
+        }
+        Restore(locked.clone())
+    };
+
+    if fs::File::open(&locked).is_ok() {
+        // e.g. running as root on Unix where chmod 000 still permits read.
+        return;
+    }
+
+    let json_dir = Command::new(bin())
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .args(["grep", "needle"])
+        .arg(&repo)
+        .arg("--json")
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: Value = serde_json::from_slice(&json_dir).unwrap();
+    assert_eq!(v["total_matches"], 1, "{v}");
+    assert_eq!(v["errors"], 1, "{v}");
+
+    let txt_dir = String::from_utf8(
+        Command::new(bin())
+            .env("FOOTNOTE_STATE_DIR", &state)
+            .args(["grep", "needle"])
+            .arg(&repo)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(txt_dir.contains("good.txt (1)"), "{txt_dir}");
+    assert!(txt_dir.contains("1 file could not be read"), "{txt_dir}");
+
+    let json_single = Command::new(bin())
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .args(["grep", "needle"])
+        .arg(&locked)
+        .arg("--json")
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let vs: Value = serde_json::from_slice(&json_single).unwrap();
+    assert_eq!(vs["total_matches"], 0, "{vs}");
+    assert_eq!(vs["errors"], 1, "{vs}");
+
+    let txt_single = String::from_utf8(
+        Command::new(bin())
+            .env("FOOTNOTE_STATE_DIR", &state)
+            .args(["grep", "needle"])
+            .arg(&locked)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(
+        txt_single.contains("no matches for \"needle\" (1 file could not be read)"),
+        "{txt_single}"
+    );
 }
