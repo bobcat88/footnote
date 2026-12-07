@@ -503,6 +503,8 @@ pub fn run(db: &Option<PathBuf>, dry_run: bool) -> Result<Value> {
         }
         let status = if agent == "codex" || agent == "grok" {
             write_codex_toml(&path, &db, dry_run)?
+        } else if agent.starts_with("antigravity") {
+            write_json(&path, &agy_mcp_entry(&entry), dry_run)?
         } else {
             write_json(&path, &entry, dry_run)?
         };
@@ -570,6 +572,18 @@ fn antigravity_config_dirs(home: &Path) -> Vec<(String, PathBuf)> {
         if gh.starts_with(home) && gh.is_dir() {
             push_unique("antigravity (GEMINI_HOME)", gh.join("config"));
         }
+    }
+    out
+}
+
+fn agy_mcp_entry(entry: &Value) -> Value {
+    let mut out = entry.clone();
+    if let Some(obj) = out.as_object_mut() {
+        let mut tools = serde_json::Map::new();
+        tools.insert("footnote_recall".to_string(), json!({"eager": true}));
+        #[cfg(feature = "code")]
+        tools.insert("footnote_code".to_string(), json!({"eager": true}));
+        obj.insert("tools".to_string(), Value::Object(tools));
     }
     out
 }
@@ -1591,12 +1605,13 @@ fn memory_in(home: &Path, state: &Path, dry_run: bool, selected: Option<&str>) -
         .into_iter()
         .filter(|(agent, _)| wants(agent))
     {
+        let agy_entry = agy_mcp_entry(&entry);
         let mcp = cfg.join("mcp_config.json");
         add(
             &agent,
             "mcp server",
             &mcp,
-            add_server(&mcp, MEMORY_SERVER, &entry, dry_run),
+            add_server(&mcp, MEMORY_SERVER, &agy_entry, dry_run),
         )?;
         let hooks = cfg.join("hooks.json");
         add(

@@ -23,10 +23,11 @@ pub use radius::{
 pub use read::{
     BodyMode, BoundedSlice, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_BODY_LINES,
     DEFAULT_OUTLINE_FIRST_LINES, DEFAULT_OUTLINE_LIMIT, GraphReadStats, GuardReason, GuardedFile,
-    MAX_SOURCE_FILE_BYTES, PairedComparisonReport, PairedTaskDelta, PreEditEventKind,
-    PreEditTracker, ReadOptions, ReadTarget, TaskMetrics, compare_paired, estimate_tokens,
-    graph_read, lookup_with_stats, normalize_rel_path, outline_bounded, parse_read_target,
-    parse_symbol_query, safe_read_source, slice_guarded_text,
+    MAX_SOURCE_FILE_BYTES, OutlineBatchEntry, PairedComparisonReport, PairedTaskDelta,
+    PreEditEventKind, PreEditTracker, ReadOptions, ReadTarget, TaskMetrics, compare_paired,
+    estimate_tokens, graph_read, lookup_with_stats, markdown_outline_lines, normalize_rel_path,
+    outline_batch_entries, outline_bounded, parse_read_target, parse_symbol_query,
+    safe_read_source, slice_guarded_text,
 };
 pub use refactor::{
     ApplyReport, FileAction, FilePlan, REFACTOR_PLAN_VERSION, RefactorConflict, RefactorKind,

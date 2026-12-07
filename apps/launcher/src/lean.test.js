@@ -11,15 +11,15 @@ import {
 const opts = (rules = {}, prose = {}) => ({
   options: [
     { key: "memory.lean_rules", default: false, value: false, locked: false, ...rules },
-    { key: "memory.lean_prose", default: "full", value: "full", locked: false, choices: ["off", "lite", "full", "ultra"], ...prose },
+    { key: "memory.lean_prose", default: "lite", value: "lite", locked: false, choices: ["off", "lite", "full", "ultra"], ...prose },
   ],
 });
 
-test("leanView defaults to Off with 0 active bars and full fallback tier", () => {
+test("leanView defaults to Off with 0 active bars and lite fallback tier", () => {
   const v = leanView(opts({ value: false }, { value: "unexpected" }));
   assert.equal(v.supported, true);
   assert.equal(v.enabled, false);
-  assert.equal(v.prose, "full");
+  assert.equal(v.prose, "lite");
   assert.equal(v.activeBars, 0);
   assert.equal(v.stateKey, "off");
   assert.equal(v.stateLabel, "Off");
@@ -30,8 +30,8 @@ test("leanView maps all five states and bar counts cleanly", () => {
   const cases = [
     [false, "full", "off", "Off", 0],
     [true, "off", "code", "Code only", 1],
-    [true, "lite", "lite", "Lite", 2],
-    [true, "full", "full", "Full (default)", 3],
+    [true, "lite", "lite", "Lite (default)", 2],
+    [true, "full", "full", "Full", 3],
     [true, "ultra", "ultra", "Ultra", 4],
   ];
   for (const [enabled, prose, key, label, bars] of cases) {
@@ -43,12 +43,13 @@ test("leanView maps all five states and bar counts cleanly", () => {
   }
 });
 
-test("leanCommandsForToggle only sets memory.lean_rules so first enable keeps full default", () => {
+test("leanCommandsForToggle only sets memory.lean_rules so first enable keeps lite default", () => {
   assert.deepEqual(leanCommandsForToggle(true), [["config", "set", "memory.lean_rules", "true"]]);
   assert.deepEqual(leanCommandsForToggle(false), [["config", "set", "memory.lean_rules", "false"]]);
 });
 
-test("nextLeanTier and leanCommandsForPictoClick cycle cleanly and preserve Full on first enable", () => {
+test("nextLeanTier and leanCommandsForPictoClick cycle cleanly and preserve Lite fallback", () => {
+  assert.equal(nextLeanTier("unexpected", 1), "full");
   assert.equal(nextLeanTier("full", 1), "ultra");
   assert.equal(nextLeanTier("ultra", 1), "off");
   assert.equal(nextLeanTier("off", 1), "lite");

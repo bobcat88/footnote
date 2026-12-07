@@ -27,8 +27,8 @@ accessibility, the callers/tests/fixtures a change breaks, and anything the user
 | Level | Replies |
 |---|---|
 | off | Normal chat prose; code rules, edits, and routing only. |
-| lite | Drop filler, hedging and pleasantries. Full sentences. |
-| full | Short sentences, fragments allowed, no recaps. Default when on. |
+| lite | Drop filler, hedging and pleasantries. Full sentences. Default when on. |
+| full | Short sentences, fragments allowed, no recaps. |
 | ultra | Answer first, one to three lines, abbreviations allowed. |
 
 **Off, always, at any level:** documentation, commit messages, PR and issue bodies, changelog entries, release notes,

@@ -260,7 +260,7 @@ fn antigravity_large_indexed_code_file_gets_outline_and_grep_search_gets_guidanc
     let reason = resp["reason"].as_str().unwrap();
     assert!(reason.contains("src/engine.rs"), "{reason}");
     assert!(
-        reason.contains("helper_0") && reason.contains("helper_74"),
+        reason.contains("helper_0") && reason.contains("more symbols"),
         "{reason}"
     );
     assert!(reason.contains("StartLine and EndLine"), "{reason}");
@@ -429,4 +429,156 @@ fn install_lean_wires_and_upgrades_antigravity_matchers_and_uninstall_cleans_all
         serde_json::from_str(&fs::read_to_string(t3_cfg.join("hooks.json")).unwrap()).unwrap();
     assert_eq!(t3_after["custom-lint"], legacy["custom-lint"]);
     assert_eq!(t3_after["footnote-memory"], legacy["footnote-memory"]);
+}
+
+#[cfg(feature = "code")]
+#[test]
+fn outline_instead_outlines_markdown_with_separate_state_dir_and_respects_agy_threshold() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("isolated_state");
+    let repo = tmp.path().join("isolated_repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("docs")).unwrap();
+
+    // Medium indexed file (260 lines, > 6 KiB) + large indexed file (> 500 lines).
+    let mut medium_rs = String::new();
+    for i in 0..45 {
+        medium_rs.push_str(&format!(
+            "pub fn med_{i}(v: i64) -> i64 {{\n\
+             \x20   let x = v.saturating_add({i});\n\
+             \x20   let y = x.saturating_mul(3);\n\
+             \x20   let z = y.saturating_sub(1);\n\
+             \x20   z\n\
+             }}\n"
+        ));
+    }
+    assert!(medium_rs.lines().count() >= 250 && medium_rs.lines().count() < 400);
+    assert!(medium_rs.len() >= 6 * 1024);
+    let medium_path = repo.join("src/medium.rs");
+    fs::write(&medium_path, &medium_rs).unwrap();
+
+    let mut large_rs = String::new();
+    for i in 0..90 {
+        large_rs.push_str(&format!(
+            "pub fn big_{i}(v: i64) -> i64 {{\n\
+             \x20   let x = v.saturating_add({i});\n\
+             \x20   let y = x.saturating_mul(2);\n\
+             \x20   let z = y.saturating_sub(1);\n\
+             \x20   z\n\
+             }}\n"
+        ));
+    }
+    assert!(large_rs.lines().count() >= 500);
+    let large_path = repo.join("src/large.rs");
+    fs::write(&large_path, &large_rs).unwrap();
+
+    // Unindexed Markdown doc (>= 300 lines, >= 6 KiB).
+    let mut spec = String::from("# System Spec\n\n## 1. Overview\nIntro.\n\n");
+    for i in 0..80 {
+        spec.push_str(&format!(
+            "## 2.{i} Section {i}\nDetailed specification text line {i} with enough padding content for threshold testing.\nline b padding text\nline c padding text\nline d padding text\n"
+        ));
+    }
+    assert!(spec.lines().count() >= 300 && spec.len() >= 6 * 1024);
+    let spec_path = repo.join("docs/SPEC.md");
+    fs::write(&spec_path, &spec).unwrap();
+
+    let idx_out = cargo_bin_cmd!("footnote")
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
+        .args(["code-index", &repo.to_string_lossy()])
+        .output()
+        .unwrap();
+    assert!(
+        idx_out.status.success(),
+        "code-index failed: {}",
+        String::from_utf8_lossy(&idx_out.stderr)
+    );
+
+    // 1. Separate state dir: Markdown outline works for BOTH Antigravity and Claude Code.
+    let agy_md = run_lean_hook(
+        &state,
+        &json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-md",
+            "stepIdx": 1,
+            "workspacePaths": [repo.to_string_lossy()],
+            "toolCall": {"name": "read_file", "args": {"Path": spec_path.to_string_lossy()}}
+        }),
+    );
+    assert_eq!(agy_md["decision"], "deny", "{agy_md}");
+    let agy_reason = agy_md["reason"].as_str().unwrap();
+    assert!(agy_reason.contains("docs/SPEC.md"), "{agy_reason}");
+    assert!(agy_reason.contains("System Spec"), "{agy_reason}");
+    assert!(
+        agy_reason.len() <= 1_750,
+        "reason too large: {}",
+        agy_reason.len()
+    );
+
+    let claude_md = run_lean_hook(
+        &state,
+        &json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "claude-md",
+            "cwd": repo.to_string_lossy(),
+            "tool_name": "Read",
+            "tool_input": {"file_path": spec_path.to_string_lossy()}
+        }),
+    );
+    assert_eq!(
+        claude_md["hookSpecificOutput"]["permissionDecision"], "deny",
+        "{claude_md}"
+    );
+    assert!(
+        claude_md["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap()
+            .contains("System Spec")
+    );
+
+    // 2. Medium file (260 lines): Antigravity passes cleanly, Claude Code gets outline deny.
+    let agy_med = run_lean_hook(
+        &state,
+        &json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-md",
+            "stepIdx": 2,
+            "workspacePaths": [repo.to_string_lossy()],
+            "toolCall": {"name": "read_file", "args": {"Path": medium_path.to_string_lossy()}}
+        }),
+    );
+    assert_eq!(agy_med, json!({"decision": "allow"}), "{agy_med}");
+
+    let claude_med = run_lean_hook(
+        &state,
+        &json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "claude-md",
+            "cwd": repo.to_string_lossy(),
+            "tool_name": "Read",
+            "tool_input": {"file_path": medium_path.to_string_lossy()}
+        }),
+    );
+    assert_eq!(
+        claude_med["hookSpecificOutput"]["permissionDecision"], "deny",
+        "{claude_med}"
+    );
+
+    // 3. Large file (>= 500 lines): Antigravity still receives outline deny (<= 1.7 KB).
+    let agy_large = run_lean_hook(
+        &state,
+        &json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-md",
+            "stepIdx": 3,
+            "workspacePaths": [repo.to_string_lossy()],
+            "toolCall": {"name": "read_file", "args": {"Path": large_path.to_string_lossy()}}
+        }),
+    );
+    assert_eq!(agy_large["decision"], "deny", "{agy_large}");
+    assert!(
+        agy_large["reason"].as_str().unwrap().contains("big_0"),
+        "{agy_large}"
+    );
 }

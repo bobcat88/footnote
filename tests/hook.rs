@@ -2796,7 +2796,7 @@ fn lean_b_rules_are_opt_in_and_cache_stable_at_session_start() {
     assert!(
         full_ctx.contains("Code ladder")
             && full_ctx.contains("Never cut")
-            && full_ctx.contains("prose level: full")
+            && full_ctx.contains("prose level: lite")
             && full_ctx.contains("documentation, commit messages, PR and issue bodies"),
         "{full_ctx}"
     );
@@ -3308,10 +3308,10 @@ fn parent_process_binding_shares_shown_log_across_hook_and_mcp_with_full_isolati
 
     let db = state.join("memory.db");
     let long_body = format!(
-        "Long zirconium recall body exceeding two hundred characters: {}",
-        "segment ".repeat(35)
+        "Long zirconium recall body exceeding three hundred sixty characters: {}",
+        "segment ".repeat(50)
     );
-    assert!(long_body.len() > 260);
+    assert!(long_body.len() > 360);
     let saved = command(&state)
         .arg("--db")
         .arg(&db)

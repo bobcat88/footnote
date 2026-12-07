@@ -1050,6 +1050,20 @@ fn mcp_read_attaches_bounded_related_memories_and_library_hits() {
         missing.get("related").is_none(),
         "fallback should omit related: {missing}"
     );
+
+    // 6. Single-string multi-range `path:a-b,c-d` routes cleanly through batch slice mode.
+    let multi_slice = mcp_json(&mcp_call_isolated(
+        &state,
+        &mem_db,
+        "footnote_code",
+        json!({"op": "read", "target": "src/billing.rs:1-2,4-5", "root": root_str}),
+    ));
+    assert_eq!(multi_slice["batch"], true, "{multi_slice}");
+    assert_eq!(
+        multi_slice["results"].as_array().unwrap().len(),
+        2,
+        "{multi_slice}"
+    );
 }
 
 #[test]

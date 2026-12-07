@@ -136,6 +136,12 @@ fn memory_install_registers_every_detected_agent_once_and_keeps_existing_config(
     // Claude Code (and Grok, which reads these files): MCP server, hooks next to the existing ones, /remember.
     let claude = read(&home.join(".claude.json"));
     assert_eq!(claude["mcpServers"]["footnote-memory"]["args"][2], "mcp");
+    assert!(
+        claude["mcpServers"]["footnote-memory"]
+            .get("tools")
+            .is_none(),
+        "Claude config should not receive Antigravity eager tools map: {claude}"
+    );
     let settings = read(&home.join(".claude/settings.json"));
     let starts = settings["hooks"]["SessionStart"].as_array().unwrap();
     assert_eq!(starts.len(), 2);
@@ -421,6 +427,15 @@ fn antigravity_memory_install_status_and_uninstall_preserve_existing_config() {
         existing_mcp["mcpServers"]["playwright"]
     );
     assert_eq!(mcp["mcpServers"]["footnote-memory"]["args"][2], "mcp");
+    assert_eq!(
+        mcp["mcpServers"]["footnote-memory"]["tools"]["footnote_recall"]["eager"],
+        true
+    );
+    #[cfg(feature = "code")]
+    assert_eq!(
+        mcp["mcpServers"]["footnote-memory"]["tools"]["footnote_code"]["eager"],
+        true
+    );
 
     let hooks = read(&home.join(".gemini/config/hooks.json"));
     assert_eq!(hooks["lint"], existing_hooks["lint"]);
@@ -537,6 +552,15 @@ fn t3_code_antigravity_provider_dir_is_installed_reported_and_uninstalled() {
         existing_mcp["mcpServers"]["cloudflare"]
     );
     assert_eq!(mcp["mcpServers"]["footnote-memory"]["args"][2], "mcp");
+    assert_eq!(
+        mcp["mcpServers"]["footnote-memory"]["tools"]["footnote_recall"]["eager"],
+        true
+    );
+    #[cfg(feature = "code")]
+    assert_eq!(
+        mcp["mcpServers"]["footnote-memory"]["tools"]["footnote_code"]["eager"],
+        true
+    );
 
     let hooks = read(&t3_cfg.join("hooks.json"));
     for ev in ["SessionStart", "PreInvocation", "Stop"] {

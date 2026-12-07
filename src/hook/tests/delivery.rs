@@ -506,6 +506,7 @@ fn cross_event_host_turn_budget_enforces_sum_across_prompt_and_tools_and_resets_
         let s = v["hookSpecificOutput"]["additionalContext"]
             .as_str()
             .or_else(|| v["injectSteps"][0]["systemMessage"]["systemMessage"].as_str())
+            .or_else(|| v["reason"].as_str())
             .unwrap_or("")
             .to_string();
         let len = s.len();

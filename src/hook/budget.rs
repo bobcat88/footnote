@@ -1,7 +1,4 @@
-use super::{
-    LEAN_B_RULES,
-    post_tool::{branch_cue_rank, has_memory_tag},
-};
+use super::post_tool::{branch_cue_rank, has_memory_tag};
 #[cfg(test)]
 use crate::session_context::Delivery;
 use serde_json::Value;
@@ -384,7 +381,7 @@ pub(super) const MIN_RT_COST_TOKENS: f64 = 1_500.0;
 pub(super) const MAX_RT_COST_TOKENS: f64 = 40_000.0;
 pub(super) const PUSH_FULL_MIN_PROB: f64 = 0.45;
 pub(super) const PUSH_POINTER_FLOOR: f64 = 0.20;
-pub(super) const FULL_RECALL_CHARS: usize = 200;
+pub(super) const FULL_RECALL_CHARS: usize = 360;
 pub(super) const POINTER_RECALL_CHARS: usize = 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -419,7 +416,7 @@ impl PushOrPullContext {
 
     #[must_use]
     pub(super) fn round_trip_cost_tokens(self) -> f64 {
-        ((self.context_tokens as f64) * 0.25).clamp(MIN_RT_COST_TOKENS, MAX_RT_COST_TOKENS)
+        ((self.context_tokens as f64) * 0.75).clamp(MIN_RT_COST_TOKENS, MAX_RT_COST_TOKENS)
     }
 
     #[must_use]
@@ -1209,27 +1206,35 @@ pub(super) fn render(
 /// and omits only `## 4.` (prose levels) when `level == "off"` so code rules, edit rules, and
 /// `## 5. Routing` stay active. Byte-identical across sessions.
 pub(super) fn render_lean_rules(level: &str) -> String {
-    let normalized = LEAN_B_RULES.replace("\r\n", "\n");
-    let start = normalized.find("## 1.").unwrap_or(0);
-    let body = &normalized[start..];
-    if level == "off" {
-        let before_prose = body.find("\n## 4.").unwrap_or(body.len());
-        let routing = body[before_prose..]
-            .find("\n## 5.")
-            .map_or("", |offset| body[before_prose + offset..].trim());
-        let mut rendered = format!(
-            "Footnote Lean B (code rules only; prose level: off; prose compression off for chat replies, docs, commits, PR/issue bodies, changelog entries, release notes and user-facing text):\n{}",
-            body[..before_prose].trim()
-        );
-        if !routing.is_empty() {
-            rendered.push_str("\n\n");
-            rendered.push_str(routing);
+    let header = match level {
+        "off" => {
+            "Footnote Lean B (code rules only; prose level: off; off for docs, commits, PR/issue bodies, changelog entries, release notes, user-facing text):"
         }
-        rendered
-    } else {
-        format!(
-            "Footnote Lean B (prose level: {level}; off for docs, commits, PR/issue bodies, changelog entries, release notes and user-facing text):\n{}",
-            body.trim()
-        )
+        "lite" => "Footnote Lean B (prose level: lite; off for docs, commits, PR/issue bodies):",
+        "ultra" => "Footnote Lean B (prose level: ultra; off for docs, commits, PR/issue bodies):",
+        _ => "Footnote Lean B (prose level: full; off for docs, commits, PR/issue bodies):",
+    };
+    let core = "\
+## 1. Code ladder
+First rung that solves it: 1) Skip if unneeded; 2) Reuse repo code; 3) Stdlib; 4) Existing dep; 5) One-liner; 6) Minimum code.
+Batch >=2 regex/glob/git queries in 1 footnote_code(op=\"search\", target=[\"regex\",\"glob:pat\",\"git:status\",\"git:log -1 --pretty=%s\"]) (avoid shell rg/git); read 1-2 files <=500L directly or batch op=\"outline\"|\"read\" (\"path:a-b,c-d\").
+Limit comment: `shortcut: <the limit>, <when to upgrade>`. Non-trivial logic ships with one small test.
+## 2. Never cut
+Keep input validation, data-loss error handling, security, accessibility, tests/callers, and user asks.
+## 3. Edits, not rewrites
+Edit changed lines only. No recap of tool output or diff. Stop once requested verification passes; skip redundant extra checks. End with skipped/unverified items and risk.";
+    if level == "off" {
+        return format!(
+            "{header}\n{core}\n## 5. Routing\nAfter planning, route mechanical bulk edits/formatting to a cheap model; keep design/debug/review."
+        );
     }
+    let style = match level {
+        "lite" => "Drop filler, hedging, pleasantries; full sentences.",
+        "ultra" => "Answer first, 1-3 lines, abbreviations ok.",
+        _ => "Short sentences, fragments ok, no recaps.",
+    };
+    // Keep exact heading + off-always marker for contract tests.
+    format!(
+        "{header}\n{core}\n## 4. Prose levels\nActive ({level}): {style}\n**Off, always, at any level:** documentation, commit messages, PR and issue bodies, changelog entries, release notes, user-facing text, safety warnings.\n## 5. Routing\nAfter planning, route mechanical bulk edits/formatting to a cheap model; keep design/debug/review."
+    )
 }

@@ -610,6 +610,94 @@ fn qualifier_matches(qualifier: &str, path: &str, signature: &str, scip: &str) -
     !parts.is_empty() && parts.iter().all(|part| hay.contains(part))
 }
 
+fn is_markdown_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".md") || lower.ends_with(".markdown")
+}
+
+/// Parses ATX headings (`#`..`######`) outside fenced code blocks into
+/// `(start_line, end_line, title, level)` tuples (1-based inclusive line numbers).
+fn parse_markdown_headings(lines: &[&str]) -> Vec<(usize, usize, String, usize)> {
+    let mut in_fence = false;
+    let mut fence_char = '\0';
+    let mut fence_len = 0usize;
+    let mut raw: Vec<(usize, String, usize)> = Vec::new();
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if let Some(first) = trimmed.chars().next()
+            && (first == '`' || first == '~')
+        {
+            let run_len = trimmed.bytes().take_while(|&b| b == first as u8).count();
+            if run_len >= 3 {
+                if !in_fence {
+                    in_fence = true;
+                    fence_char = first;
+                    fence_len = run_len;
+                } else if first == fence_char
+                    && run_len >= fence_len
+                    && trimmed[run_len..].trim().is_empty()
+                {
+                    in_fence = false;
+                }
+                continue;
+            }
+        }
+        if in_fence {
+            continue;
+        }
+        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hashes) {
+            let rest = &trimmed[hashes..];
+            if rest.starts_with(' ') || rest.starts_with('\t') {
+                let title = rest.trim().trim_end_matches('#').trim();
+                if !title.is_empty() {
+                    raw.push((idx + 1, title.to_string(), hashes));
+                }
+            }
+        }
+    }
+
+    let total_lines = lines.len().max(1);
+    let mut out = Vec::with_capacity(raw.len());
+    for i in 0..raw.len() {
+        let (start, ref title, level) = raw[i];
+        let mut end = total_lines;
+        for &(next_start, _, next_level) in &raw[i + 1..] {
+            if next_level <= level {
+                end = next_start.saturating_sub(1).max(start);
+                break;
+            }
+        }
+        out.push((start, end, title.clone(), level));
+    }
+    out
+}
+
+/// Returns `(start_line, end_line, heading_name)` spans for a Markdown file, if readable and non-empty.
+pub fn markdown_outline_lines(
+    root: &Path,
+    norm: &str,
+    max_entries: usize,
+) -> Option<Vec<(usize, usize, String)>> {
+    if !is_markdown_path(norm) {
+        return None;
+    }
+    let file = safe_read_source(root, norm).ok()?;
+    let line_refs: Vec<&str> = file.text.lines().collect();
+    let headings = parse_markdown_headings(&line_refs);
+    if headings.is_empty() {
+        return None;
+    }
+    Some(
+        headings
+            .into_iter()
+            .take(max_entries.max(1))
+            .map(|(s, e, name, _)| (s, e, name))
+            .collect(),
+    )
+}
+
 /// Bounded file outline (see `outline_bounded_inner`), with the graph's `graph` block (#415).
 pub fn outline_bounded(
     db: &Path,
@@ -620,6 +708,122 @@ pub fn outline_bounded(
     let (mut v, stats) = outline_bounded_inner(db, root, path, limit)?;
     crate::sync::annotate(db, &mut v);
     Ok((v, stats))
+}
+
+/// Compact outline data for one file returned by [`outline_batch_entries`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutlineBatchEntry {
+    pub target: String,
+    pub lines: Vec<String>,
+    pub total_symbols: usize,
+}
+
+/// Extract compact outline lines across multiple files using one read-only SQLite connection
+/// and prepared statements, without full-file SHA-256 reads or per-file `sync::annotate` work.
+pub fn outline_batch_entries(
+    db: &Path,
+    root: &Path,
+    paths: &[String],
+    limit: usize,
+) -> Result<(Vec<OutlineBatchEntry>, GraphReadStats)> {
+    let c = open_graph_ro(db)?;
+    let cap_usize = limit.max(1);
+    let cap = i64::try_from(cap_usize).unwrap_or(i64::MAX);
+    let mut stmt_file = c.prepare("SELECT id FROM files WHERE path = ?1")?;
+    let mut stmt_count = c.prepare(
+        "SELECT count(*) FROM symbols \
+         WHERE file_id = ?1 AND kind != 'module' AND kind != 'other' AND trim(name) != ''",
+    )?;
+    let mut stmt_syms = c.prepare(
+        "SELECT name, kind, line, end_line FROM symbols \
+         WHERE file_id = ?1 AND kind != 'module' AND kind != 'other' AND trim(name) != '' \
+         ORDER BY line LIMIT ?2",
+    )?;
+
+    let mut entries = Vec::with_capacity(paths.len());
+    let mut baseline_bytes = 0usize;
+    let mut returned_bytes = 0usize;
+    let mut symbols_returned = 0usize;
+    let mut files_touched = 0usize;
+    let mut any_fallback = false;
+
+    for raw_target in paths {
+        let norm =
+            normalize_rel_path(raw_target).map_err(|r| anyhow::anyhow!("{}", r.message()))?;
+        let file_id: Option<i64> = stmt_file.query_row([&norm], |r| r.get(0)).optional()?;
+        if let Some(file_id) = file_id {
+            let total_raw: i64 = stmt_count.query_row([file_id], |r| r.get(0))?;
+            let total_symbols = usize::try_from(total_raw).unwrap_or(0);
+            let mut lines = Vec::new();
+            let mut rows = stmt_syms.query(params![file_id, cap])?;
+            while let Some(r) = rows.next()? {
+                let name: String = r.get(0)?;
+                let kind: String = r.get(1)?;
+                let start: i64 = r.get(2)?;
+                let end: i64 = r.get(3)?;
+                let line = format!("{start}-{end} {kind} {}", name.trim());
+                returned_bytes += line.len() + 1;
+                lines.push(line);
+            }
+            let file_bytes = std::fs::symlink_metadata(root.join(&norm))
+                .ok()
+                .filter(std::fs::Metadata::is_file)
+                .map_or(0usize, |m| usize::try_from(m.len()).unwrap_or(usize::MAX));
+            baseline_bytes = baseline_bytes.saturating_add(file_bytes);
+            if file_bytes > 0 {
+                files_touched += 1;
+            }
+            symbols_returned += lines.len();
+            entries.push(OutlineBatchEntry {
+                target: raw_target.clone(),
+                lines,
+                total_symbols,
+            });
+        } else if is_markdown_path(&norm)
+            && let Ok(file) = safe_read_source(root, &norm)
+        {
+            let line_refs: Vec<&str> = file.text.lines().collect();
+            let headings = parse_markdown_headings(&line_refs);
+            let total_symbols = headings.len();
+            let mut lines = Vec::new();
+            for (start, end, name, level) in headings.into_iter().take(cap_usize) {
+                let line = format!("{start}-{end} h{level} {name}");
+                returned_bytes += line.len() + 1;
+                lines.push(line);
+            }
+            baseline_bytes = baseline_bytes.saturating_add(file.bytes);
+            if file.bytes > 0 {
+                files_touched += 1;
+            }
+            symbols_returned += lines.len();
+            entries.push(OutlineBatchEntry {
+                target: raw_target.clone(),
+                lines,
+                total_symbols,
+            });
+        } else {
+            any_fallback = true;
+            entries.push(OutlineBatchEntry {
+                target: raw_target.clone(),
+                lines: Vec::new(),
+                total_symbols: 0,
+            });
+        }
+    }
+
+    Ok((
+        entries,
+        GraphReadStats {
+            op: "outline",
+            mode: "batch_outline",
+            baseline_bytes,
+            returned_bytes,
+            symbols_returned,
+            files_touched,
+            outline_first: files_touched > 0,
+            fallback: any_fallback,
+        },
+    ))
 }
 
 /// Bounded file outline with live line/byte counts, staleness check, and savings stats.
@@ -642,6 +846,49 @@ fn outline_bounded_inner(
         .optional()?;
 
     let Some((file_id, indexed_sha)) = file_row else {
+        if is_markdown_path(&norm)
+            && let Ok(file) = safe_read_source(root, &norm)
+        {
+            let line_refs: Vec<&str> = file.text.lines().collect();
+            let headings = parse_markdown_headings(&line_refs);
+            let total = headings.len();
+            let symbols: Vec<Value> = headings
+                .into_iter()
+                .take(cap)
+                .map(|(start, end, name, level)| {
+                    json!({
+                        "name": name,
+                        "kind": format!("h{level}"),
+                        "signature": format!("{} {name}", "#".repeat(level)),
+                        "lines": [start, end],
+                    })
+                })
+                .collect();
+            let payload = json!({
+                "path": norm,
+                "indexed": false,
+                "mode": "markdown_headings",
+                "symbols": symbols,
+                "total_symbols": total,
+                "truncated": total > symbols.len(),
+                "total_lines": file.total_lines,
+                "file_bytes": file.bytes,
+            });
+            let returned_bytes = serialized_len(&payload);
+            return Ok((
+                payload,
+                GraphReadStats {
+                    op: "outline",
+                    mode: "markdown_headings",
+                    baseline_bytes: file.bytes,
+                    returned_bytes,
+                    symbols_returned: symbols.len(),
+                    files_touched: 1,
+                    outline_first: true,
+                    fallback: false,
+                },
+            ));
+        }
         let payload = json!({
             "path": norm,
             "indexed": false,
@@ -1849,5 +2096,124 @@ mod tests {
                 "{label}: unexpected table scan:\n{joined}"
             );
         }
+    }
+
+    #[test]
+    fn markdown_outline_extracts_atx_headings_and_skips_fences() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let md = "\
+# Overview
+Intro text
+## Architecture
+```python
+# Not a heading
+## Also not a heading
+```
+~~~bash
+# Tilde fence
+~~~
+### Details
+body
+# Appendix
+end
+";
+        fs::write(root.join("SPEC.md"), md).unwrap();
+        let db = root.join("graph.sqlite");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS files (id INTEGER PRIMARY KEY, path TEXT UNIQUE, sha256 TEXT);").unwrap();
+        drop(conn);
+
+        let (payload, stats) = outline_bounded(&db, root, "SPEC.md", 50).unwrap();
+        assert_eq!(payload["mode"], "markdown_headings");
+        assert_eq!(payload["indexed"], false);
+        assert_eq!(payload["total_symbols"], 4);
+        assert_eq!(stats.mode, "markdown_headings");
+        let syms = payload["symbols"].as_array().unwrap();
+        assert_eq!(syms[0]["name"], "Overview");
+        assert_eq!(syms[0]["kind"], "h1");
+        assert_eq!(syms[0]["lines"], json!([1, 12]));
+        assert_eq!(syms[1]["name"], "Architecture");
+        assert_eq!(syms[1]["lines"], json!([3, 12]));
+        assert_eq!(syms[2]["name"], "Details");
+        assert_eq!(syms[2]["lines"], json!([11, 12]));
+        assert_eq!(syms[3]["name"], "Appendix");
+        assert_eq!(syms[3]["lines"], json!([13, 14]));
+
+        let lines = markdown_outline_lines(root, "SPEC.md", 2).unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].2, "Overview");
+
+        // Short 1-2 char backtick/tilde lines must NOT act as fences hiding later headings.
+        let md_short = "# Top\n`\n~\n``\n~~\n# Visible After Short Marks\n";
+        fs::write(root.join("SHORT.md"), md_short).unwrap();
+        let short_lines = markdown_outline_lines(root, "SHORT.md", 10).unwrap();
+        assert_eq!(short_lines.len(), 2, "{short_lines:?}");
+        assert_eq!(short_lines[1].2, "Visible After Short Marks");
+    }
+
+    #[test]
+    fn markdown_outline_rejects_traversal_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let db = root.join("graph.sqlite");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS files (id INTEGER PRIMARY KEY, path TEXT UNIQUE, sha256 TEXT);").unwrap();
+        drop(conn);
+
+        assert!(markdown_outline_lines(root, "../escape.md", 10).is_none());
+        let (payload, _) = outline_bounded(&db, root, "missing.md", 10).unwrap();
+        assert_eq!(payload["indexed"], false);
+        assert_eq!(payload["symbols"], json!([]));
+    }
+
+    #[test]
+    fn outline_batch_entries_reads_code_markdown_and_missing_in_one_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/a.rs"),
+            "pub fn alpha() {}\npub fn beta() {}\n",
+        )
+        .unwrap();
+        fs::write(root.join("DOC.md"), "# Top\nIntro\n## Sub\nBody\n").unwrap();
+
+        let db = root.join("graph.sqlite");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT UNIQUE, sha256 TEXT);
+             CREATE TABLE symbols (id INTEGER PRIMARY KEY, file_id INTEGER, name TEXT, kind TEXT, signature TEXT, line INTEGER, end_line INTEGER);
+             INSERT INTO files (id, path, sha256) VALUES (1, 'src/a.rs', 'deadbeef');
+             INSERT INTO symbols (file_id, name, kind, signature, line, end_line) VALUES
+               (1, 'a', 'module', '', 1, 2),
+               (1, 'tmp', 'other', '', 1, 1),
+               (1, '   ', 'function', '', 1, 1),
+               (1, 'alpha', 'function', 'pub fn alpha()', 1, 1),
+               (1, 'beta', 'function', 'pub fn beta()', 2, 2);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let targets = vec![
+            "src/a.rs".to_string(),
+            "DOC.md".to_string(),
+            "missing.rs".to_string(),
+        ];
+        let (entries, stats) = outline_batch_entries(&db, root, &targets, 50).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].total_symbols, 2);
+        assert_eq!(
+            entries[0].lines,
+            vec!["1-1 function alpha", "2-2 function beta"]
+        );
+        assert_eq!(entries[1].total_symbols, 2);
+        assert_eq!(entries[1].lines, vec!["1-4 h1 Top", "3-4 h2 Sub"]);
+        assert_eq!(entries[2].total_symbols, 0);
+        assert!(entries[2].lines.is_empty());
+        assert_eq!(stats.mode, "batch_outline");
+        assert_eq!(stats.files_touched, 2);
+        assert_eq!(stats.symbols_returned, 4);
+        assert!(stats.fallback);
     }
 }

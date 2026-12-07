@@ -10,7 +10,10 @@ fn already_shown_impact_lines_do_not_hide_the_next_ones() {
         kind: "function".into(),
         path: "src/lib.rs".into(),
         lines: [1, 2],
-        counts: footnote_code::ImpactCounts::default(),
+        counts: footnote_code::ImpactCounts {
+            has_external_caller: true,
+            ..Default::default()
+        },
         capped: false,
         is_test: false,
     };
@@ -67,10 +70,7 @@ fn pre_tool_use_edit_shows_the_impact_radius_once_and_falls_back_to_dependents()
             {"old_string": "    let y = 2;", "new_string": "    let y = 3;"}
         ]}),
     );
-    assert_eq!(
-        hook_context(handle(&state, &settings, &multi).unwrap()),
-        "Impact of editing lonely (src/lib.rs): no callers, no tests reach it: radius low"
-    );
+    assert_eq!(hook_context(handle(&state, &settings, &multi).unwrap()), "");
 
     // Lines outside any definition: the file-level dependents line, as before.
     let blank = pre_edit(
@@ -85,6 +85,8 @@ fn pre_tool_use_edit_shows_the_impact_radius_once_and_falls_back_to_dependents()
         "{ctx}"
     );
     assert!(!ctx.contains("Impact of editing"));
+    // The same file-level dependents line is not repeated in the same session.
+    assert!(handle(&state, &settings, &blank).unwrap().is_none());
 }
 
 #[cfg(feature = "code")]
@@ -103,10 +105,7 @@ fn pre_tool_use_write_patch_and_antigravity_edits_report_changed_symbols() {
         "Write",
         json!({"file_path": "src/lib.rs", "content": lib.replace("let y = 2;", "let y = 4;")}),
     );
-    assert_eq!(
-        hook_context(handle(&state, &settings, &write).unwrap()),
-        "Impact of editing lonely (src/lib.rs): no callers, no tests reach it: radius low"
-    );
+    assert_eq!(hook_context(handle(&state, &settings, &write).unwrap()), "");
     // Write to a new file: nothing.
     let new_file = pre_edit(
         &repo,
@@ -140,12 +139,8 @@ fn pre_tool_use_write_patch_and_antigravity_edits_report_changed_symbols() {
             "Replacement": "    y + 1;\n"
         }}
     });
-    let out = handle(&state, &settings, &agy).unwrap().unwrap();
-    assert_eq!(out["decision"], "allow");
-    assert_eq!(
-        out["injectSteps"][0]["systemMessage"]["systemMessage"],
-        "Impact of editing lonely (src/lib.rs): no callers, no tests reach it: radius low"
-    );
+    let out = handle(&state, &settings, &agy).unwrap();
+    assert!(out.is_none(), "{out:?}");
 
     // A tight turn budget: the line is left out rather than cut.
     let tight = Settings {
@@ -393,14 +388,45 @@ fn antigravity_pre_tool_use_passthrough_and_edit_path_allow() {
     assert!(norm_edit.agy);
     let resp = handle(&state, &settings, &edit_ev).unwrap().unwrap();
     assert_eq!(resp["decision"], "allow");
-    let msg = resp["injectSteps"][0]["systemMessage"]["systemMessage"]
-        .as_str()
-        .unwrap();
-    assert!(msg.contains("Antigravity edit note"));
+    assert!(
+        resp.get("injectSteps").is_none(),
+        "Antigravity PreToolUse must not emit injectSteps: {resp}"
+    );
+    let msg = resp["reason"].as_str().unwrap();
+    assert!(msg.contains("Antigravity edit note"), "{resp}");
 
     let stdout_on = format_hook_stdout(&norm_edit, true, Some(resp)).unwrap();
     let v_on: Value = serde_json::from_str(&stdout_on).unwrap();
     assert_eq!(v_on["decision"], "allow");
+    assert!(v_on.get("injectSteps").is_none(), "{v_on}");
+
+    let merged = merge_tool_context(
+        &norm_edit,
+        Some(json!({"decision": "allow", "overwrite": {"CommandLine": "footnote run -- ls"}})),
+        "Extra cue".to_string(),
+    )
+    .unwrap();
+    assert_eq!(merged["decision"], "allow");
+    assert_eq!(merged["overwrite"]["CommandLine"], "footnote run -- ls");
+    assert_eq!(merged["reason"], "Extra cue");
+    assert!(merged.get("injectSteps").is_none(), "{merged}");
+
+    let post_ev = json!({
+        "hookEventName": "PostToolUse",
+        "conversationId": "agy-s1",
+        "workspaceRoot": repo.to_string_lossy(),
+        "toolCall": {
+            "name": "run_command",
+            "args": {"CommandLine": "git checkout main"}
+        }
+    });
+    let norm_post = Event::normalize(&post_ev);
+    let post_out = handle(&state, &settings, &post_ev).unwrap();
+    assert!(post_out.is_none(), "{post_out:?}");
+    assert_eq!(
+        format_hook_stdout(&norm_post, true, post_out).as_deref(),
+        Some("{}")
+    );
 
     let miss_ev = json!({
         "hookEventName": "PreToolUse",
@@ -514,7 +540,7 @@ fn failed_command_fingerprint_recall_covers_python_js_cmd_exit_gotcha_and_pointe
                     "observed_at": "2026-11-25"
                 },
                 {
-                    "text": "Fixed E0597 lifetime borrow error by storing an owned PathBuf before returning. ".to_string() + &"extra context ".repeat(14),
+                    "text": "Fixed E0597 lifetime borrow error by storing an owned PathBuf before returning. ".to_string() + &"extra context ".repeat(24),
                     "kind": "fix",
                     "scope": "delta",
                     "observed_at": "2026-11-24"
@@ -626,7 +652,7 @@ fn failed_command_fingerprint_recall_covers_python_js_cmd_exit_gotcha_and_pointe
         .as_str()
         .unwrap();
     let fix_pos = rs_ctx
-        .find("storing an owned PathBuf")
+        .find("Fixed E0597 lifetime borrow error")
         .unwrap_or_else(|| panic!("missing fix in: {rs_ctx}"));
     let gotcha_pos = rs_ctx
         .find("Gotcha for E0597")

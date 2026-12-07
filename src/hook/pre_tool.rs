@@ -578,21 +578,24 @@ pub(super) fn merge_tool_context(
         return lean_out;
     }
     let Some(mut v) = lean_out else {
-        let mut out = context(e, text);
-        if e.agy
-            && e.name == "PreToolUse"
-            && let Some(obj) = out.as_mut().and_then(Value::as_object_mut)
-        {
-            obj.insert("decision".to_string(), json!("allow"));
-        }
-        return out;
+        return context(e, text);
     };
     if e.agy {
-        v["injectSteps"] = json!([{"systemMessage": {"systemMessage": text}}]);
-        if e.name == "PreToolUse"
-            && let Some(obj) = v.as_object_mut()
-        {
-            obj.entry("decision").or_insert_with(|| json!("allow"));
+        if e.name == "PreToolUse" {
+            if let Some(obj) = v.as_object_mut() {
+                obj.entry("decision").or_insert_with(|| json!("allow"));
+                let merged = match obj
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(existing) => format!("{existing}\n{text}"),
+                    None => text,
+                };
+                obj.insert("reason".to_string(), json!(merged));
+            }
+        } else if !matches!(e.name.as_str(), "PostToolUse" | "PostToolUseFailure") {
+            v["injectSteps"] = json!([{"systemMessage": {"systemMessage": text}}]);
         }
     } else if let Some(out) = v["hookSpecificOutput"].as_object_mut() {
         out.insert("additionalContext".to_string(), json!(text));
@@ -874,6 +877,7 @@ pub(super) fn unshown_impact_lines(
 ) -> Vec<(String, String)> {
     symbols
         .iter()
+        .filter(|s| s.capped || s.counts.has_external_caller)
         .map(|s| {
             let line = s.line();
             let key = footnote_core::hash(line.as_bytes())[..16].to_string();
@@ -1108,7 +1112,7 @@ pub(super) fn handle_pre_tool_use(
                 fit,
             );
         }
-        if !dependents.is_empty() {
+        let dependents_line = if !dependents.is_empty() {
             let shown_deps: Vec<&str> = dependents
                 .iter()
                 .take(TOOL_MOMENT_DEPENDENTS_LIMIT)
@@ -1119,16 +1123,20 @@ pub(super) fn handle_pre_tool_use(
             } else {
                 ""
             };
-            alloc.push_block(
-                TurnSection::CodeDependents,
-                0.85,
-                0,
-                format!(
-                    "Code-graph dependents of {anchor}: {}{more}",
-                    shown_deps.join(", ")
-                ),
+            let line = format!(
+                "Code-graph dependents of {anchor}: {}{more}",
+                shown_deps.join(", ")
             );
-        }
+            let key = footnote_core::hash(line.as_bytes())[..16].to_string();
+            if !st.impact_shown.contains(&key) {
+                alloc.push_block(TurnSection::CodeDependents, 0.85, 0, line.clone());
+                Some((line, key))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         for (rank, (line, _)) in impact_lines.iter().enumerate() {
             alloc.push_block(
                 TurnSection::CodeDependents,
@@ -1159,11 +1167,16 @@ pub(super) fn handle_pre_tool_use(
             &doc_hint_sites,
             false,
             |st, allocated| {
-                let delivered: Vec<String> = impact_lines
+                let mut delivered: Vec<String> = impact_lines
                     .iter()
                     .filter(|(line, _)| allocated.text.contains(line.as_str()))
                     .map(|(_, key)| key.clone())
                     .collect();
+                if let Some((line, key)) = &dependents_line
+                    && allocated.text.contains(line.as_str())
+                {
+                    delivered.push(key.clone());
+                }
                 merge_impact_shown(&mut st.impact_shown, &delivered);
             },
         )?;

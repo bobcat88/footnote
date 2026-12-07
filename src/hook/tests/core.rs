@@ -926,18 +926,8 @@ fn tool_moment_file_edit_surfaces_anchored_and_dependents_and_dedups() {
     #[cfg(feature = "code")]
     assert!(ctx.contains("src/main.rs"));
 
-    // Second edit on the same file deduplicates the already-shown memory; only dependents remain (or skip if no code db).
+    // Second edit on the same file deduplicates both the already-shown memory and the dependents line.
     let second = handle(&state, &settings, &edit_ev).unwrap();
-    #[cfg(feature = "code")]
-    {
-        let ctx2 = second.unwrap()["hookSpecificOutput"]["additionalContext"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        assert!(!ctx2.contains("Keep alpha hook parser pure"));
-        assert!(ctx2.contains("src/main.rs"));
-    }
-    #[cfg(not(feature = "code"))]
     assert!(second.is_none());
 
     // Unmatched file skips silently and logs tool_moment_skip.

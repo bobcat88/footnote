@@ -212,10 +212,10 @@ function LeanEffortSvg({ activeBars, pulse = 0 }) {
 function LeanEffortPicto({ view, busy, pulse, onCycle }) {
   const tip = view.enabled
     ? `${view.tier.label} (${view.activeBars}/4) — ${view.tier.summary} Click to cycle.`
-    : "Off (0/4) — Click to enable Lean B at Full (default).";
+    : "Off (0/4) — Click to enable Lean B at Lite (default).";
   const label = view.enabled
     ? `Lean B effort: ${view.tier.label} (${view.activeBars} of 4). Click to cycle effort level.`
-    : "Lean B effort: Off (0 of 4). Click to enable Lean B at Full.";
+    : "Lean B effort: Off (0 of 4). Click to enable Lean B at Lite.";
   const onKey = (e) => {
     if (e.key === "ArrowRight" || e.key === "ArrowUp") {
       e.preventDefault();
@@ -393,7 +393,7 @@ function LeanBCard() {
           <p className="small dimmed">
             {view.enabled
               ? `${view.tier.label} · ${view.tier.summary} Adds ~500 tokens to the cached session prefix.`
-              : "Off by default. Turning on keeps reply prose at Full unless you pick another tier."}
+              : `Off by default. Turning on keeps reply prose at ${view.tier.label.replace(" (default)", "")} unless you pick another tier.`}
           </p>
         )}
       </div>

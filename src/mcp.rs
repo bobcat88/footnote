@@ -1335,7 +1335,7 @@ fn dispatch(
             let record = enum_arg(args, "kind", &["chunk", "record"], "chunk")? == "record";
             let is_mem = is_memory_store(db, &c)?;
             #[cfg(feature = "memory")]
-            let delivery = if !record
+            let delivery = if is_mem
                 && args["full"] != true
                 && let Some(binding) = session_meta.context_binding.as_ref()
             {
@@ -1343,9 +1343,16 @@ fn dispatch(
             } else {
                 None
             };
-            let one = |id| {
+            let one = |id| -> Result<(Value, bool)> {
                 if record {
-                    record_by_id(&c, id)
+                    #[allow(unused_mut)]
+                    let mut hit = record_by_id(&c, id, session_project)?;
+                    let is_chunk = hit["resolved_kind"] == "chunk";
+                    #[cfg(feature = "memory")]
+                    if is_chunk && let Some(delivery) = &delivery {
+                        delivery.mark(&mut hit);
+                    }
+                    Ok((hit, is_chunk))
                 } else {
                     // A forgotten, superseded or other-project memory reads as an unknown id (#534).
                     #[cfg(feature = "memory")]
@@ -1358,17 +1365,17 @@ fn dispatch(
                     if let Some(delivery) = &delivery {
                         delivery.mark(&mut hit);
                     }
-                    Ok(hit)
+                    Ok((hit, true))
                 }
             };
             // Several ids in one call, so reading the memories a prompt pointed to is one round trip (#511).
             let Value::Array(list) = &args["id"] else {
-                let hit = one(int_arg(args, "id")?)?;
+                let req_id = int_arg(args, "id")?;
+                let (hit, is_chunk_hit) = one(req_id)?;
                 #[cfg(feature = "memory")]
-                if !record && is_mem {
-                    if let Some(id) = hit["id"].as_i64() {
-                        log_mcp_activity(db, &c, "get", None, session_meta, vec![id]);
-                    }
+                if is_mem && is_chunk_hit {
+                    let logged_id = hit["id"].as_i64().unwrap_or(req_id);
+                    log_mcp_activity(db, &c, "get", None, session_meta, vec![logged_id]);
                     if let Some(binding) = session_meta.context_binding.as_ref()
                         && hit["already_shown"] != true
                         && let (Some(id), Some(text), Some(path)) = (
@@ -1387,33 +1394,41 @@ fn dispatch(
                     }
                 }
                 #[cfg(not(feature = "memory"))]
-                let _ = is_mem;
+                let _ = (is_mem, is_chunk_hit);
                 return Ok(compact_unless_verbose(hit, args));
             };
             ensure!(
                 (1..=MAX_LIMIT).contains(&list.len()),
                 "`id` takes 1 to {MAX_LIMIT} ids"
             );
-            let hits = list
-                .iter()
-                .map(|v| {
-                    let id = v.as_i64().context("`id` entries must be integers")?;
-                    Ok(one(id).unwrap_or_else(|e| json!({"id": id, "error": format!("{e:#}")})))
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let mut hits = Vec::with_capacity(list.len());
+            let mut is_chunk_flags = Vec::with_capacity(list.len());
+            for v in list {
+                let id = v.as_i64().context("`id` entries must be integers")?;
+                let (hit, is_chunk) = one(id)
+                    .unwrap_or_else(|e| (json!({"id": id, "error": format!("{e:#}")}), false));
+                hits.push(hit);
+                is_chunk_flags.push(is_chunk);
+            }
             #[cfg(feature = "memory")]
-            if !record && is_mem {
+            if is_mem {
                 let ids: Vec<i64> = hits
                     .iter()
-                    .filter(|h| h["error"].is_null())
-                    .filter_map(|h| h["id"].as_i64())
+                    .zip(is_chunk_flags.iter())
+                    .filter(|(h, is_chunk)| **is_chunk && h["error"].is_null())
+                    .filter_map(|(h, _)| h["id"].as_i64())
                     .collect();
-                log_mcp_activity(db, &c, "get", None, session_meta, ids);
+                if !ids.is_empty() {
+                    log_mcp_activity(db, &c, "get", None, session_meta, ids);
+                }
                 if let Some(binding) = session_meta.context_binding.as_ref() {
                     let newly_shown: Vec<(i64, String)> = hits
                         .iter()
-                        .filter(|h| h["error"].is_null() && h["already_shown"] != true)
-                        .filter_map(|h| {
+                        .zip(is_chunk_flags.iter())
+                        .filter(|(h, is_chunk)| {
+                            **is_chunk && h["error"].is_null() && h["already_shown"] != true
+                        })
+                        .filter_map(|(h, _)| {
                             let id = h["id"].as_i64()?;
                             let text = h["text"].as_str()?;
                             let path = h["path"].as_str()?;
@@ -1429,13 +1444,13 @@ fn dispatch(
                 }
             }
             #[cfg(not(feature = "memory"))]
-            let _ = is_mem;
+            let _ = (is_mem, is_chunk_flags);
             Ok(compact_unless_verbose(Value::Array(hits), args))
         }
         // Backward-compatible alias for `footnote_get(kind="record")`.
         "footnote_get_record" => {
             let c = read_db(db)?;
-            record_by_id(&c, int_arg(args, "id")?)
+            record_by_id(&c, int_arg(args, "id")?, session_project)
         }
         "footnote_info" => {
             match enum_arg(args, "op", &["stats", "health", "export"], "health")?.as_str() {
@@ -1520,10 +1535,16 @@ fn dispatch(
                     "stack",
                     "frame",
                     "refactor",
+                    "search",
                 ],
                 "symbol",
             )?;
-            let target = optional_text(args, "target", 300)?;
+            let target_batch = parse_target_batch(args, "target", 20, 300)?;
+            let target = if target_batch.is_some() {
+                None
+            } else {
+                optional_text(args, "target", 300)?
+            };
             let to = optional_text(args, "to", 300)?;
             let kind_arg = optional_text(args, "kind", 32)?;
             let base = base_ref_arg(args)?;
@@ -1548,7 +1569,23 @@ fn dispatch(
                         as usize),
                 }
             };
+            if let Some(batch) = target_batch {
+                return code_batch(&root, &op, &batch, args, &number);
+            }
+            if op == "read"
+                && let Some(t) = target.as_deref()
+            {
+                let (expanded, _) = expand_read_targets(&[t.to_string()]);
+                if expanded.len() > 1 {
+                    return code_batch(&root, "read", &[t.to_string()], args, &number);
+                }
+            }
             match op.as_str() {
+                "search" => {
+                    let pat = need("a regex or literal search pattern")?;
+                    let limit = number("limit", 50, 50)?;
+                    code_search(&root, &[pat.to_string()], limit)
+                }
                 // Architecture map (blocks, inter-block links, outside packages) (#345); `target` keeps one block (#529).
                 "map" => {
                     let mut map = footnote_code::map(
@@ -1871,6 +1908,699 @@ fn base_ref_arg(args: &Value) -> Result<Option<String>> {
         }
         Some(_) => bail!("`base` must be a string"),
     }
+}
+
+#[cfg(feature = "code")]
+fn parse_target_batch(
+    args: &Value,
+    key: &str,
+    max_items: usize,
+    max_item_bytes: usize,
+) -> Result<Option<Vec<String>>> {
+    let Some(val) = args.get(key) else {
+        return Ok(None);
+    };
+    let Some(arr) = val.as_array() else {
+        return Ok(None);
+    };
+    ensure!(!arr.is_empty(), "`{key}` array must not be empty");
+    ensure!(
+        arr.len() <= max_items,
+        "`{key}` array exceeds max {max_items} items"
+    );
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item
+            .as_str()
+            .with_context(|| format!("`{key}` array items must be strings"))?
+            .trim();
+        ensure!(!s.is_empty(), "`{key}` array items must not be empty");
+        ensure!(
+            s.len() <= max_item_bytes,
+            "`{key}` item exceeds {max_item_bytes} bytes"
+        );
+        out.push(s.to_string());
+    }
+    Ok(Some(out))
+}
+
+#[cfg(feature = "code")]
+fn compute_water_fill_budgets(lens: &[usize], budget: usize) -> Vec<usize> {
+    let mut budgets = vec![0usize; lens.len()];
+    if lens.is_empty() || budget == 0 {
+        return budgets;
+    }
+    let mut order: Vec<(usize, usize)> = lens
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(i, l)| (l, i))
+        .collect();
+    order.sort_unstable_by_key(|&(l, _)| l);
+    let mut remaining = budget;
+    let mut left = lens.len();
+    for (len, idx) in order {
+        let fair = remaining / left;
+        let alloc = len.min(fair);
+        budgets[idx] = alloc;
+        remaining -= alloc;
+        left -= 1;
+    }
+    budgets
+}
+
+#[cfg(feature = "code")]
+fn expand_read_targets(batch: &[String]) -> (Vec<String>, bool) {
+    const MAX_EXPANDED_TARGETS: usize = 30;
+    let mut out = Vec::with_capacity(batch.len());
+    let mut truncated = false;
+    for item in batch {
+        if out.len() >= MAX_EXPANDED_TARGETS {
+            truncated = true;
+            break;
+        }
+        if let Some((prefix, suffix)) = item.rsplit_once(':')
+            && suffix.contains(',')
+            && suffix
+                .split(',')
+                .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit() || c == '-'))
+        {
+            for range in suffix.split(',') {
+                if out.len() >= MAX_EXPANDED_TARGETS {
+                    truncated = true;
+                    break;
+                }
+                out.push(format!("{prefix}:{range}"));
+            }
+            continue;
+        }
+        out.push(item.clone());
+    }
+    (out, truncated)
+}
+
+#[cfg(feature = "code")]
+fn code_batch(
+    root: &Path,
+    op: &str,
+    batch: &[String],
+    args: &Value,
+    number: &dyn Fn(&str, u64, u64) -> Result<usize>,
+) -> Result<Value> {
+    const BATCH_MAX_BYTES: usize = 8_400;
+    if op == "search" {
+        let limit = number("limit", 50, 50)?;
+        return code_search(root, batch, limit);
+    }
+    if !matches!(op, "outline" | "read" | "symbol" | "impact") {
+        bail!("array `target` is only supported for op=outline, read, symbol, impact, or search");
+    }
+    let db = app::code_db_fresh(root)?;
+    if op == "outline" {
+        let limit = number("limit", 200, 150)?;
+        let (entries, stats) = footnote_code::outline_batch_entries(&db, root, batch, limit)?;
+        log_lean_code(&stats);
+        let raw_lens: Vec<usize> = entries
+            .iter()
+            .map(|entry| entry.lines.iter().map(|l| l.len() + 1).sum())
+            .collect();
+        let overhead = 200 + entries.len() * 48;
+        let budgets =
+            compute_water_fill_budgets(&raw_lens, BATCH_MAX_BYTES.saturating_sub(overhead));
+        let mut results = Vec::with_capacity(entries.len());
+        let mut any_truncated = false;
+        for (i, entry) in entries.into_iter().enumerate() {
+            let budget = budgets[i];
+            let mut used = 0usize;
+            let mut kept = Vec::new();
+            let mut file_truncated = false;
+            for line in &entry.lines {
+                let need = line.len() + usize::from(!kept.is_empty());
+                if !kept.is_empty() && used + need > budget {
+                    file_truncated = true;
+                    break;
+                }
+                used += need;
+                kept.push(line.as_str());
+            }
+            let mut outline_str = kept.join("\n");
+            if file_truncated {
+                any_truncated = true;
+                let rem = entry.total_symbols.saturating_sub(kept.len());
+                if rem > 0 {
+                    outline_str.push_str(&format!("\n... +{rem} more"));
+                }
+            }
+            results.push(json!({
+                "target": entry.target,
+                "outline": outline_str,
+                "total_symbols": entry.total_symbols,
+                "truncated": file_truncated,
+            }));
+        }
+        return Ok(json!({
+            "batch": true,
+            "op": op,
+            "results": results,
+            "truncated": any_truncated,
+        }));
+    }
+
+    if op == "read" {
+        let (expanded, list_truncated) = expand_read_targets(batch);
+        let limit = number("limit", 100, 30)?;
+        let mut items: Vec<(String, Value)> = Vec::with_capacity(expanded.len());
+        for item in &expanded {
+            let opts = footnote_code::ReadOptions {
+                limit,
+                ..footnote_code::ReadOptions::default()
+            };
+            let (v, stats) = footnote_code::graph_read(&db, root, item, opts)?;
+            log_lean_code(&stats);
+            items.push((item.clone(), v));
+        }
+        let lens: Vec<usize> = items
+            .iter()
+            .map(|(_, v)| serde_json::to_string(v).map(|s| s.len()).unwrap_or(0))
+            .collect();
+        let overhead = 200 + items.iter().map(|(item, _)| item.len() + 48).sum::<usize>();
+        let budgets = compute_water_fill_budgets(&lens, BATCH_MAX_BYTES.saturating_sub(overhead));
+        let mut results = Vec::with_capacity(items.len());
+        let mut truncated = list_truncated;
+        for (i, (item, mut val)) in items.into_iter().enumerate() {
+            if trim_read_value_to_budget(&mut val, budgets[i]) {
+                truncated = true;
+            }
+            results.push(json!({ "target": item, "result": val }));
+        }
+        return Ok(json!({
+            "batch": true,
+            "op": op,
+            "results": results,
+            "truncated": truncated,
+        }));
+    }
+
+    let mut results = Vec::with_capacity(batch.len());
+    let mut total_bytes = 0usize;
+    let mut truncated = false;
+    for item in batch {
+        let val = match op {
+            "symbol" => {
+                let opts = footnote_code::ReadOptions {
+                    limit: number("limit", 100, 30)?,
+                    body: if args["body"] == true {
+                        footnote_code::BodyMode::Full
+                    } else if args["targeted"] == true {
+                        footnote_code::BodyMode::Preview
+                    } else {
+                        footnote_code::BodyMode::None
+                    },
+                    ..footnote_code::ReadOptions::default()
+                };
+                let (v, stats) = footnote_code::lookup_with_stats(&db, root, item, opts)?;
+                log_lean_code(&stats);
+                v
+            }
+            "impact" => {
+                let depth = number("depth", 6, 3)?;
+                let limit = number("limit", 100, 30)?;
+                app::code_impact(root, item, depth, limit)?
+            }
+            _ => unreachable!(),
+        };
+        let item_bytes = serde_json::to_string(&val).map(|s| s.len()).unwrap_or(0);
+        if !results.is_empty() && total_bytes + item_bytes > BATCH_MAX_BYTES {
+            truncated = true;
+            break;
+        }
+        total_bytes += item_bytes;
+        results.push(json!({ "target": item, "result": val }));
+    }
+    Ok(json!({
+        "batch": true,
+        "op": op,
+        "results": results,
+        "truncated": truncated,
+    }))
+}
+
+#[cfg(feature = "code")]
+fn glob_to_regex(pat: &str) -> Result<regex::Regex> {
+    let mut re = String::from("^");
+    let chars: Vec<char> = pat.trim().chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '*' => {
+                if i + 1 < chars.len() && chars[i + 1] == '*' {
+                    if i + 2 < chars.len() && chars[i + 2] == '/' {
+                        re.push_str("(?:.*/)?");
+                        i += 3;
+                    } else {
+                        re.push_str(".*");
+                        i += 2;
+                    }
+                } else {
+                    re.push_str("[^/]*");
+                    i += 1;
+                }
+            }
+            '?' => {
+                re.push_str("[^/]");
+                i += 1;
+            }
+            '{' => {
+                if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '}') {
+                    let inner: String = chars[i + 1..i + 1 + rel_end].iter().collect();
+                    let alts: Vec<String> = inner.split(',').map(regex::escape).collect();
+                    re.push_str("(?:");
+                    re.push_str(&alts.join("|"));
+                    re.push(')');
+                    i += rel_end + 2;
+                } else {
+                    re.push_str("\\{");
+                    i += 1;
+                }
+            }
+            c => {
+                re.push_str(&regex::escape(&c.to_string()));
+                i += 1;
+            }
+        }
+    }
+    re.push('$');
+    regex::Regex::new(&re).with_context(|| format!("invalid glob pattern: {pat}"))
+}
+
+#[cfg(feature = "code")]
+fn is_git_component(seg: &std::ffi::OsStr) -> bool {
+    let s = seg.to_string_lossy();
+    let name = s.split(':').next().unwrap_or(&s);
+    let name = name.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    name == ".git" || name == "git~1"
+}
+
+#[cfg(feature = "code")]
+fn validate_readonly_branch_or_tag(sub: &str, args: &[&str]) -> Result<()> {
+    const BRANCH_STANDALONES: &[&str] = &[
+        "--show-current",
+        "--list",
+        "-l",
+        "-a",
+        "--all",
+        "-r",
+        "--remotes",
+        "-v",
+        "-vv",
+        "--verbose",
+        "--no-abbrev",
+        "--abbrev",
+        "--no-color",
+        "--color",
+        "--merged",
+        "--no-merged",
+        "--contains",
+        "--no-contains",
+        "--points-at",
+        "-i",
+        "--ignore-case",
+    ];
+    const BRANCH_EQ_FLAGS: &[&str] = &[
+        "--sort",
+        "--format",
+        "--merged",
+        "--no-merged",
+        "--contains",
+        "--no-contains",
+        "--points-at",
+        "--abbrev",
+        "--color",
+    ];
+    const TAG_STANDALONES: &[&str] = &[
+        "--list",
+        "-l",
+        "-n",
+        "--no-color",
+        "--color",
+        "--merged",
+        "--no-merged",
+        "--contains",
+        "--no-contains",
+        "--points-at",
+        "-i",
+        "--ignore-case",
+    ];
+    const TAG_EQ_FLAGS: &[&str] = &[
+        "--sort",
+        "--format",
+        "--merged",
+        "--no-merged",
+        "--contains",
+        "--no-contains",
+        "--points-at",
+        "--color",
+    ];
+
+    let (standalones, eq_flags) = if sub == "branch" {
+        (BRANCH_STANDALONES, BRANCH_EQ_FLAGS)
+    } else {
+        (TAG_STANDALONES, TAG_EQ_FLAGS)
+    };
+
+    let mut has_list = false;
+    for &tok in args {
+        if tok == "--" {
+            bail!("git:{sub} disallowed separator '--'");
+        }
+        if matches!(tok, "--list" | "-l") {
+            has_list = true;
+            continue;
+        }
+        if tok.starts_with('-') {
+            if let Some((flag, _val)) = tok.split_once('=') {
+                if eq_flags.contains(&flag) {
+                    continue;
+                }
+                bail!("git:{sub} disallowed flag {flag}");
+            }
+            if sub == "tag" && tok.starts_with("-n") && tok[2..].chars().all(|c| c.is_ascii_digit())
+            {
+                continue;
+            }
+            if standalones.contains(&tok) {
+                continue;
+            }
+            bail!("git:{sub} disallowed flag {tok} (use --flag=value for value options)");
+        }
+        if !has_list {
+            bail!("git:{sub} positional ref arguments require --list");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "code")]
+fn run_git_readonly(canon_root: &Path, raw_args: &str) -> Result<String> {
+    const ALLOWED_SUBCOMMANDS: &[&str] = &[
+        "status",
+        "branch",
+        "log",
+        "diff",
+        "show",
+        "rev-parse",
+        "ls-files",
+        "describe",
+        "tag",
+    ];
+    const FORBIDDEN_FLAGS: &[&str] = &[
+        "-c",
+        "-C",
+        "--config",
+        "--config-env",
+        "--exec",
+        "--exec-path",
+        "--ext-diff",
+        "--textconv",
+        "--output",
+        "--upload-pack",
+        "--git-dir",
+        "--work-tree",
+        "-D",
+        "-d",
+        "-f",
+        "-m",
+        "-M",
+        "-F",
+        "-s",
+        "-u",
+        "--delete",
+        "--force",
+        "--move",
+        "--copy",
+        "--set-upstream-to",
+        "--unset-upstream",
+        "--set-upstream",
+        "--track",
+        "--no-track",
+        "--edit-description",
+        "--create-reflog",
+        "--annotate",
+        "--sign",
+        "--local-user",
+        "--file",
+        "--message",
+        "--edit",
+        "--cleanup",
+    ];
+    let tokens: Vec<&str> = raw_args.split_whitespace().collect();
+    let Some(&sub) = tokens.first() else {
+        bail!("git: requires a read-only subcommand");
+    };
+    if !ALLOWED_SUBCOMMANDS.contains(&sub) {
+        bail!("git:{sub} is not an allowed read-only subcommand");
+    }
+    for &tok in &tokens[1..] {
+        let flag = tok.split('=').next().unwrap_or(tok);
+        let attached_short = !tok.starts_with("--")
+            && tok.starts_with('-')
+            && tok.len() > 2
+            && matches!(tok.as_bytes()[1], b'c' | b'C' | b'm' | b'F');
+        if FORBIDDEN_FLAGS.contains(&flag) || attached_short {
+            bail!("git: forbidden flag {flag}");
+        }
+    }
+    if matches!(sub, "branch" | "tag") {
+        validate_readonly_branch_or_tag(sub, &tokens[1..])?;
+    }
+    if matches!(sub, "status" | "diff") {
+        let untrusted = crate::git_query::has_untrusted_filter(|cfg_args| {
+            let cmd = footnote_core::git_command(canon_root).ok()?;
+            crate::git_query::run_git_command(cmd, cfg_args, std::time::Duration::from_secs(3))
+        });
+        if untrusted {
+            bail!("git:{sub} refused in repository with custom git filter.* driver");
+        }
+    }
+    let mut args = vec!["--no-pager", sub];
+    if matches!(sub, "diff" | "show" | "log") {
+        args.push("--no-ext-diff");
+        args.push("--no-textconv");
+    }
+    args.extend_from_slice(&tokens[1..]);
+    let cmd = footnote_core::git_command(canon_root).context("failed to configure git")?;
+    let Some((_code, text)) =
+        crate::git_query::run_git_command(cmd, &args, std::time::Duration::from_secs(3))
+    else {
+        bail!("git:{sub} failed or timed out after 3s");
+    };
+    Ok(text)
+}
+
+#[cfg(feature = "code")]
+fn code_search(root: &Path, patterns: &[String], limit_per_pattern: usize) -> Result<Value> {
+    const SEARCH_MAX_BYTES: usize = 8_400;
+    const MAX_FILE_BYTES: u64 = 1_048_576;
+    let canon_root = std::fs::canonicalize(root)
+        .with_context(|| format!("cannot canonicalize {}", root.display()))?;
+    let max_matches = limit_per_pattern.min(50);
+
+    enum SearchKind<'a> {
+        Regex(&'a str, regex::Regex),
+        Glob(&'a str, regex::Regex),
+        Git(&'a str, &'a str),
+    }
+
+    let mut kinds = Vec::with_capacity(patterns.len());
+    let mut needs_walk = false;
+    let mut needs_read = false;
+    for pat in patterns {
+        if let Some(g) = pat.strip_prefix("glob:") {
+            needs_walk = true;
+            kinds.push(SearchKind::Glob(pat.as_str(), glob_to_regex(g)?));
+        } else if let Some(g) = pat.strip_prefix("git:") {
+            kinds.push(SearchKind::Git(pat.as_str(), g));
+        } else {
+            needs_walk = true;
+            needs_read = true;
+            let re =
+                regex::Regex::new(pat).with_context(|| format!("invalid search regex: {pat}"))?;
+            kinds.push(SearchKind::Regex(pat.as_str(), re));
+        }
+    }
+
+    let mut per_pat_matches: Vec<Vec<(String, usize, String)>> = vec![Vec::new(); kinds.len()];
+    let mut per_pat_git: Vec<Option<String>> = vec![None; kinds.len()];
+
+    for (idx, kind) in kinds.iter().enumerate() {
+        if let SearchKind::Git(_, args) = kind {
+            per_pat_git[idx] = Some(run_git_readonly(&canon_root, args)?);
+        }
+    }
+
+    if needs_walk {
+        let fn_ignore =
+            std::sync::Arc::new(std::sync::Mutex::new(crate::grep::FootnoteIgnore::default()));
+        let walk_ignore = std::sync::Arc::clone(&fn_ignore);
+        for entry in ignore::WalkBuilder::new(&canon_root)
+            .follow_links(false)
+            .hidden(false)
+            .filter_entry(move |e| {
+                if e.depth() == 0 {
+                    return true;
+                }
+                let p = e.path();
+                if p.components().any(|c| is_git_component(c.as_os_str())) {
+                    return false;
+                }
+                if footnote_core::is_link(p) {
+                    return false;
+                }
+                let is_dir = e.file_type().is_some_and(|ft| ft.is_dir());
+                !walk_ignore
+                    .lock()
+                    .map(|mut ig| ig.ignores(p, is_dir))
+                    .unwrap_or(true)
+            })
+            .build()
+            .flatten()
+        {
+            let path = entry.path();
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                continue;
+            }
+            if footnote_core::is_link(path) {
+                continue;
+            }
+            let Ok(canon_file) = std::fs::canonicalize(path) else {
+                continue;
+            };
+            if !canon_file.starts_with(&canon_root)
+                || canon_file
+                    .components()
+                    .any(|c| is_git_component(c.as_os_str()))
+            {
+                continue;
+            }
+            if fn_ignore
+                .lock()
+                .map(|mut ig| ig.ignores(&canon_file, false))
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            let rel = canon_file
+                .strip_prefix(&canon_root)
+                .unwrap_or(&canon_file)
+                .to_string_lossy()
+                .replace('\\', "/");
+
+            for (idx, kind) in kinds.iter().enumerate() {
+                if let SearchKind::Glob(_, re) = kind
+                    && per_pat_matches[idx].len() < max_matches
+                    && re.is_match(&rel)
+                {
+                    per_pat_matches[idx].push((rel.clone(), 0, String::new()));
+                }
+            }
+
+            if !needs_read {
+                continue;
+            }
+            if entry
+                .metadata()
+                .map(|m| m.len() > MAX_FILE_BYTES)
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&canon_file) else {
+                continue;
+            };
+            let probe = &bytes[..bytes.len().min(8192)];
+            if probe.contains(&0) {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                continue;
+            };
+            for (idx, kind) in kinds.iter().enumerate() {
+                let SearchKind::Regex(_, re) = kind else {
+                    continue;
+                };
+                if per_pat_matches[idx].len() >= max_matches {
+                    continue;
+                }
+                for (line_no, line) in text.lines().enumerate() {
+                    if re.is_match(line) {
+                        let trimmed = line.trim();
+                        let snippet = if trimmed.len() > 160 {
+                            let end = trimmed.floor_char_boundary(160);
+                            format!("{}...", &trimmed[..end])
+                        } else {
+                            trimmed.to_string()
+                        };
+                        per_pat_matches[idx].push((rel.clone(), line_no + 1, snippet));
+                        if per_pat_matches[idx].len() >= max_matches {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut sections: Vec<String> = Vec::with_capacity(kinds.len());
+    for (idx, kind) in kinds.iter().enumerate() {
+        let pat = match kind {
+            SearchKind::Regex(p, _) | SearchKind::Glob(p, _) | SearchKind::Git(p, _) => *p,
+        };
+        let mut sec = format!("=== {pat} ===\n");
+        if let Some(git_out) = &per_pat_git[idx] {
+            sec.push_str(git_out);
+            if !sec.ends_with('\n') {
+                sec.push('\n');
+            }
+        } else {
+            let mut last_file = String::new();
+            for (file, line_no, snippet) in &per_pat_matches[idx] {
+                if *line_no == 0 {
+                    sec.push_str(file);
+                    sec.push('\n');
+                } else {
+                    if file != &last_file {
+                        sec.push_str(file);
+                        sec.push('\n');
+                        last_file = file.clone();
+                    }
+                    sec.push_str(&format!("  {line_no} {snippet}\n"));
+                }
+            }
+        }
+        sections.push(sec);
+    }
+
+    let lens: Vec<usize> = sections.iter().map(|s| s.len()).collect();
+    let budgets = compute_water_fill_budgets(&lens, SEARCH_MAX_BYTES);
+    let mut out = String::new();
+    let mut truncated = false;
+    for (i, sec) in sections.into_iter().enumerate() {
+        let budget = budgets[i];
+        if sec.len() <= budget {
+            out.push_str(&sec);
+        } else {
+            truncated = true;
+            let keep = budget.saturating_sub(16);
+            let end = sec.floor_char_boundary(keep);
+            out.push_str(&sec[..end]);
+            out.push_str("\n... [truncated]\n");
+        }
+    }
+    Ok(json!({
+        "op": "search",
+        "text": out,
+        "truncated": truncated,
+    }))
 }
 
 #[cfg(feature = "code")]
@@ -3255,13 +3985,23 @@ fn chunk_by_id(c: &Connection, id: i64) -> Result<Value> {
         .with_context(|| format!("chunk not found: id={id}"))
 }
 
-fn record_by_id(c: &Connection, id: i64) -> Result<Value> {
+fn record_by_id(c: &Connection, id: i64, session_project: Option<&str>) -> Result<Value> {
+    #[cfg(not(feature = "memory"))]
+    let _ = session_project;
     let exists: Option<i64> = c
         .query_row("SELECT id FROM records WHERE id=?1", [id], |r| r.get(0))
         .optional()?;
     if exists.is_none() {
         #[cfg(feature = "memory")]
         if crate::memory::is_memory_db(c)? {
+            if crate::memory::agent_can_read(c, id, session_project)?
+                && let Ok(mut chunk) = chunk_by_id(c, id)
+            {
+                if let Some(obj) = chunk.as_object_mut() {
+                    obj.insert("resolved_kind".to_string(), json!("chunk"));
+                }
+                return Ok(chunk);
+            }
             bail!(
                 "record not found: id={id} (agent memories are stored as chunks; call footnote_get with kind=\"chunk\")"
             );
@@ -4093,12 +4833,12 @@ fn tool_definitions() -> Value {
     if let Some(list) = tools.as_array_mut() {
         list.push(json!({
             "name": "footnote_code",
-            "description": "Read-only code graph. op: read, symbol, impact, outline, unresolved, map, io, stack, frame, refactor (read-only plan only; needs target+to).",
+            "description": "Code graph & batch search. op: read, outline, search, symbol, impact, unresolved, map, io, stack, frame, refactor (plan only; needs target+to).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "op": {"type": "string", "enum": ["symbol", "read", "impact", "outline", "unresolved", "map", "io", "stack", "frame", "refactor"], "default": "symbol"},
-                    "target": {"type": "string", "description": "Symbol, path[:a-b], \"diff\", or refactor source (move:/dissolve: prefix ok)."},
+                    "op": {"type": "string", "enum": ["symbol", "read", "impact", "outline", "unresolved", "map", "io", "stack", "frame", "refactor", "search"], "default": "symbol"},
+                    "target": {"type": ["string", "array"], "items": {"type": "string"}, "description": "Symbol, path[:a-b], regex/glob:/git: query, or array to batch."},
                     "to": {"type": "string", "description": "New name or path (op=refactor)."},
                     "kind": {"type": "string", "enum": ["rename", "move", "dissolve"]},
                     "base": {"type": "string", "description": "Git base ref/range (op=impact)."},
@@ -4122,6 +4862,68 @@ fn tool_definitions() -> Value {
         });
     }
     tools
+}
+
+#[cfg(feature = "code")]
+fn trim_read_value_to_budget(val: &mut Value, budget: usize) -> bool {
+    let serialized_len = |v: &Value| serde_json::to_string(v).map(|s| s.len()).unwrap_or(0);
+    if serialized_len(val) <= budget {
+        return false;
+    }
+    let mut trimmed = false;
+    if let Some(obj) = val.as_object_mut()
+        && obj.remove("graph").is_some()
+    {
+        trimmed = true;
+    }
+    if serialized_len(val) <= budget {
+        if trimmed {
+            val["truncated"] = json!(true);
+        }
+        return trimmed;
+    }
+
+    for key in ["text", "content", "source", "body"] {
+        let cur = serialized_len(val);
+        if cur <= budget {
+            break;
+        }
+        if let Some(s) = val.get(key).and_then(Value::as_str) {
+            let excess = cur - budget;
+            let keep = s.len().saturating_sub(excess + 32);
+            let end = s.floor_char_boundary(keep);
+            val[key] = json!(format!("{}...", &s[..end]));
+            trimmed = true;
+        }
+    }
+
+    for key in ["outline", "symbols"] {
+        if serialized_len(val) <= budget {
+            break;
+        }
+        let mut dropped = 0usize;
+        while serialized_len(val) > budget {
+            let popped = val
+                .get_mut(key)
+                .and_then(Value::as_array_mut)
+                .and_then(Vec::pop)
+                .is_some();
+            if !popped {
+                break;
+            }
+            dropped += 1;
+            trimmed = true;
+        }
+        if dropped > 0 {
+            val["truncated"] = json!(true);
+            val["omitted"] = json!(dropped);
+        }
+    }
+
+    if trimmed {
+        val["truncated"] = json!(true);
+    }
+    trimmed
 }
 
 #[cfg(test)]
@@ -4238,6 +5040,184 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "code")]
+    #[test]
+    fn water_fill_budgets_protect_small_items_and_cap_large_ones() {
+        let budgets = compute_water_fill_budgets(&[200, 1000, 20_000, 20_000], 8_400);
+        assert_eq!(budgets[0], 200);
+        assert_eq!(budgets[1], 1000);
+        assert_eq!(budgets[2], 3_600);
+        assert_eq!(budgets[3], 3_600);
+        assert_eq!(budgets.iter().sum::<usize>(), 8_400);
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn expand_read_targets_splits_comma_ranges() {
+        let (expanded, truncated) = expand_read_targets(&[
+            "src/a.rs:10-40,80-110".to_string(),
+            "src/b.rs:1-20".to_string(),
+        ]);
+        assert!(!truncated);
+        assert_eq!(
+            expanded,
+            vec!["src/a.rs:10-40", "src/a.rs:80-110", "src/b.rs:1-20"]
+        );
+
+        let many: Vec<String> = (1..=35).map(|i| format!("src/f{i}.rs:1-2")).collect();
+        let (capped, was_truncated) = expand_read_targets(&many);
+        assert_eq!(capped.len(), 30);
+        assert!(was_truncated);
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn glob_and_git_readonly_guards_work() {
+        let re = glob_to_regex("src/**/*.{rs,ts}").unwrap();
+        assert!(re.is_match("src/a/b.rs"));
+        assert!(re.is_match("src/main.ts"));
+        assert!(!re.is_match("src/main.py"));
+
+        let dir = tempfile::tempdir().unwrap();
+        assert!(run_git_readonly(dir.path(), "push origin main").is_err());
+        assert!(run_git_readonly(dir.path(), "log -c core.pager=cat").is_err());
+        assert!(run_git_readonly(dir.path(), "branch -D main").is_err());
+        assert!(run_git_readonly(dir.path(), "branch pwn").is_err());
+        assert!(run_git_readonly(dir.path(), "branch -C main pwn").is_err());
+        assert!(run_git_readonly(dir.path(), "tag pwn").is_err());
+        assert!(run_git_readonly(dir.path(), "tag -a v9 -m hi").is_err());
+        assert!(run_git_readonly(dir.path(), "branch --color pwn").is_err());
+        assert!(run_git_readonly(dir.path(), "branch --abbrev pwn").is_err());
+        assert!(run_git_readonly(dir.path(), "branch --merged pwn").is_err());
+        assert!(run_git_readonly(dir.path(), "tag -n pwn").is_err());
+        assert!(run_git_readonly(dir.path(), "tag --color pwn").is_err());
+        assert!(run_git_readonly(dir.path(), "log -C /tmp").is_err());
+        assert!(run_git_readonly(dir.path(), "status --short").is_ok());
+
+        // Verify in a real git repo that read-only queries work and mutating branch/tag refuse cleanly.
+        let repo_dir = tempfile::tempdir().unwrap();
+        let repo = repo_dir.path();
+        std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test"],
+            vec!["add", "README.md"],
+            vec!["commit", "-q", "-m", "init commit"],
+        ] {
+            assert!(
+                footnote_core::git_command(repo)
+                    .unwrap()
+                    .args(&args)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+        assert!(run_git_readonly(repo, "branch pwn").is_err());
+        assert!(run_git_readonly(repo, "tag pwn").is_err());
+        let branches = run_git_readonly(repo, "branch --list").unwrap();
+        assert!(!branches.contains("pwn"), "{branches}");
+        assert!(run_git_readonly(repo, "branch --color=never --list").is_ok());
+        assert!(run_git_readonly(repo, "branch --show-current").is_ok());
+        assert!(run_git_readonly(repo, "tag -n5 --list").is_ok());
+        assert!(run_git_readonly(repo, "tag --sort=-creatordate").is_ok());
+        let log_subj = run_git_readonly(repo, "log -1 --pretty=%s").unwrap();
+        assert_eq!(log_subj.trim(), "init commit");
+
+        // Large git output (>16 KB) must drain concurrently without pipe-buffer deadlock.
+        let bulk_dir = repo.join("bulk");
+        std::fs::create_dir_all(&bulk_dir).unwrap();
+        for i in 0..450 {
+            std::fs::write(
+                bulk_dir.join(format!("file_{i:04}_with_long_name_for_pipe.txt")),
+                "x\n",
+            )
+            .unwrap();
+        }
+        assert!(
+            footnote_core::git_command(repo)
+                .unwrap()
+                .args(["add", "bulk"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let ls_out = run_git_readonly(repo, "ls-files").unwrap();
+        assert!(
+            ls_out.len() > 16_384,
+            "expected >16KB ls-files output, got {}",
+            ls_out.len()
+        );
+
+        // Repository-local filter.* refuses status and diff fail-closed.
+        assert!(
+            footnote_core::git_command(repo)
+                .unwrap()
+                .args(["config", "filter.evil.clean", "touch pwned"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(run_git_readonly(repo, "status --short").is_err());
+        assert!(run_git_readonly(repo, "diff").is_err());
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn code_search_honors_footnoteignore_and_skips_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("secrets")).unwrap();
+        std::fs::write(root.join(".footnoteignore"), ".env\nsecrets/\n").unwrap();
+        std::fs::write(root.join(".env"), "API_KEY=find_me_secret_991\n").unwrap();
+        std::fs::write(root.join("secrets/token.txt"), "TOKEN=find_me_secret_991\n").unwrap();
+        std::fs::write(root.join("src/ok.rs"), "// find_me_secret_991\n").unwrap();
+
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside_target = outside_dir.path().join("outside");
+        std::fs::create_dir_all(&outside_target).unwrap();
+        std::fs::write(outside_target.join("outside.txt"), "find_me_secret_991\n").unwrap();
+        let link_dir = root.join("linked_dir");
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link_dir)
+                .arg(&outside_target)
+                .status()
+                .expect("create windows directory junction");
+            assert!(status.success(), "mklink /J failed: {status}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_target, &link_dir)
+                .expect("create unix directory symlink");
+        }
+
+        let res = code_search(
+            root,
+            &["find_me_secret_991".to_string(), "glob:**/*".to_string()],
+            50,
+        )
+        .unwrap();
+        let rendered = serde_json::to_string(&res).unwrap();
+        assert!(rendered.contains("src/ok.rs"), "{rendered}");
+        assert!(!rendered.contains(".env"), "leaked .env: {rendered}");
+        assert!(
+            !rendered.contains("secrets/token.txt"),
+            "leaked ignored dir: {rendered}"
+        );
+        assert!(
+            !rendered.contains("outside.txt") && !rendered.contains("linked_dir"),
+            "leaked linked dir: {rendered}"
+        );
+    }
+
     #[cfg(feature = "memory")]
     #[test]
     fn memory_recall_merges_anchored_memories_in_single_call() {
@@ -4328,6 +5308,33 @@ mod tests {
         assert!(message(call("footnote_forget", retired)).contains("no agent memory with id"));
         assert!(message(call("footnote_get", beta)).contains("chunk not found"));
         assert!(message(call("footnote_get", retired)).contains("chunk not found"));
+        // Record-kind lookups (both footnote_get(kind="record") and footnote_get_record)
+        // must enforce the exact same #534 project & retired-memory boundary.
+        assert!(message(call("footnote_get_record", beta)).contains("record not found"));
+        assert!(message(call("footnote_get_record", retired)).contains("record not found"));
+        let get_rec_beta = dispatch(
+            &shared,
+            "footnote_get",
+            &json!({"id": beta, "kind": "record", "verbose": true}),
+            &meta,
+        );
+        assert!(message(get_rec_beta).contains("record not found"));
+        let get_rec_retired = dispatch(
+            &shared,
+            "footnote_get",
+            &json!({"id": retired, "kind": "record", "verbose": true}),
+            &meta,
+        );
+        assert!(message(get_rec_retired).contains("record not found"));
+        let get_rec_alpha = dispatch(
+            &shared,
+            "footnote_get",
+            &json!({"id": alpha, "kind": "record", "verbose": true}),
+            &meta,
+        )
+        .unwrap();
+        assert_eq!(get_rec_alpha["id"], alpha);
+        assert_eq!(get_rec_alpha["resolved_kind"], "chunk");
         // A batch read reports the refused ids as errors beside the readable one.
         let batch = dispatch(
             &shared,
@@ -5167,5 +6174,57 @@ mod tests {
             !arr.iter()
                 .any(|tool| tool["name"] == "footnote_route_outcome")
         );
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn trim_read_value_to_budget_caps_three_large_outline_files() {
+        let make_outline_doc = |name: &str| -> Value {
+            let outline: Vec<Value> = (0..80)
+                .map(|i| {
+                    json!({
+                        "name": format!("{name}_symbol_{i}"),
+                        "kind": "function",
+                        "line": i * 10 + 1,
+                        "signature": format!("fn {name}_symbol_{i}(arg: usize) -> Result<(), Error>")
+                    })
+                })
+                .collect();
+            json!({
+                "file": name,
+                "outline": outline,
+                "graph": { "callers": ["a", "b", "c"], "callees": ["d", "e", "f"] }
+            })
+        };
+
+        let items = vec![
+            ("engine.py".to_string(), make_outline_doc("engine")),
+            ("settlement.py".to_string(), make_outline_doc("settlement")),
+            ("dashboard.ts".to_string(), make_outline_doc("dashboard")),
+        ];
+        let lens: Vec<usize> = items
+            .iter()
+            .map(|(_, v)| serde_json::to_string(v).unwrap().len())
+            .collect();
+        let overhead = 200 + items.iter().map(|(item, _)| item.len() + 48).sum::<usize>();
+        let budgets = compute_water_fill_budgets(&lens, 8_400usize.saturating_sub(overhead));
+        let mut results = Vec::new();
+        let mut truncated = false;
+        for (i, (item, mut val)) in items.into_iter().enumerate() {
+            if trim_read_value_to_budget(&mut val, budgets[i]) {
+                truncated = true;
+            }
+            results.push(json!({ "target": item, "result": val }));
+        }
+        let payload = json!({
+            "batch": true,
+            "op": "read",
+            "results": results,
+            "truncated": truncated,
+        });
+        let serialized = serde_json::to_string(&payload).unwrap();
+        assert!(serialized.len() <= 8_400, "len={}", serialized.len());
+        assert!(truncated);
+        assert_eq!(payload["results"].as_array().unwrap().len(), 3);
     }
 }

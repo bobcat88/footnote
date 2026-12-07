@@ -6,7 +6,7 @@ use std::time::Duration;
 #[cfg(feature = "code")]
 pub(super) const WORKSPACE_CAPABILITIES_SCORE: f64 = 0.74;
 #[cfg(feature = "code")]
-pub(super) const MAX_WORKSPACE_CAPABILITY_BYTES: usize = 260;
+pub(super) const MAX_WORKSPACE_CAPABILITY_BYTES: usize = 640;
 #[cfg(feature = "code")]
 pub(super) const MAX_WORKSPACE_DOC_SITES: usize = 6;
 #[cfg(any(feature = "code", feature = "library"))]
@@ -186,7 +186,7 @@ pub(super) fn format_workspace_capabilities(
 ) -> Option<String> {
     let code_part = code.map(|cg| {
         format!(
-            "Code Graph ({}, {}, {}, {}; use footnote_code)",
+            "Code Graph ({}, {}, {}, {}; batch multi-file search/outline/slices via footnote_code(op=\"search\"|\"outline\"|\"read\", target=[...]))",
             cg.origin,
             noun_count(cg.files, "file", "files"),
             noun_count(cg.blocks, "block", "blocks"),
@@ -264,6 +264,24 @@ pub(super) fn format_workspace_capabilities(
 }
 
 #[cfg(feature = "code")]
+fn collect_orientation_parts(main_root: &Path) -> Vec<String> {
+    let mut parts = Vec::with_capacity(3);
+    if let Some(top) = top_level_entries(main_root) {
+        parts.push(format!("top: {top}"));
+    }
+    if let super::git::Repo::Read(facts) = super::git::read_repo(&main_root.to_string_lossy())
+        && let Some(branch) = facts.head.display_name()
+        && !branch.is_empty()
+    {
+        parts.push(format!("git: {branch}"));
+    }
+    if let Some(scripts) = manifest_scripts(main_root) {
+        parts.push(format!("scripts: {scripts}"));
+    }
+    parts
+}
+
+#[cfg(feature = "code")]
 #[must_use]
 pub(super) fn probe_workspace_capabilities(
     state: &Path,
@@ -275,5 +293,109 @@ pub(super) fn probe_workspace_capabilities(
     let docs = probe_cached_docs(state, main_root);
     #[cfg(not(feature = "library"))]
     let docs: Vec<String> = Vec::new();
-    format_workspace_capabilities(code.as_ref(), &docs)
+    let mut line = format_workspace_capabilities(code.as_ref(), &docs)?;
+    for part in collect_orientation_parts(main_root) {
+        let candidate = format!("{}; {part}.", line.trim_end_matches('.'));
+        if candidate.len() <= MAX_WORKSPACE_CAPABILITY_BYTES {
+            line = candidate;
+        }
+    }
+    Some(line)
+}
+
+#[cfg(feature = "code")]
+#[must_use]
+pub(super) fn probe_cold_workspace_orientation(main_root: &Path) -> Option<String> {
+    if main_root.as_os_str().is_empty() || !main_root.is_dir() {
+        return None;
+    }
+    let mut line = String::new();
+    for part in collect_orientation_parts(main_root) {
+        let candidate = if line.is_empty() {
+            format!("Footnote workspace: {part}.")
+        } else {
+            format!("{}; {part}.", line.trim_end_matches('.'))
+        };
+        if candidate.len() <= MAX_WORKSPACE_CAPABILITY_BYTES {
+            line = candidate;
+        }
+    }
+    (!line.is_empty()).then_some(line)
+}
+
+#[cfg(feature = "code")]
+fn manifest_scripts(root: &Path) -> Option<String> {
+    const MAX_MANIFEST_READ: usize = 16 * 1024;
+    let pkg = root.join("package.json");
+    if let Ok(meta) = std::fs::metadata(&pkg)
+        && meta.is_file()
+        && meta.len() <= MAX_MANIFEST_READ as u64
+        && let Ok(text) = std::fs::read_to_string(&pkg)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+        && let Some(obj) = val["scripts"].as_object()
+    {
+        let mut names: Vec<&str> = obj.keys().map(String::as_str).take(6).collect();
+        names.sort_unstable();
+        if !names.is_empty() {
+            return Some(names.join(", "));
+        }
+    }
+    let mk = root.join("Makefile");
+    if let Ok(meta) = std::fs::metadata(&mk)
+        && meta.is_file()
+        && meta.len() <= MAX_MANIFEST_READ as u64
+        && let Ok(text) = std::fs::read_to_string(&mk)
+    {
+        let mut targets = Vec::new();
+        for l in text.lines() {
+            if l.starts_with([' ', '\t', '#', '.']) || l.contains('=') {
+                continue;
+            }
+            if let Some((t, _)) = l.split_once(':') {
+                let t = t.trim();
+                if !t.is_empty() && !t.contains(' ') && !targets.contains(&t) {
+                    targets.push(t);
+                    if targets.len() >= 6 {
+                        break;
+                    }
+                }
+            }
+        }
+        if !targets.is_empty() {
+            return Some(targets.join(", "));
+        }
+    }
+    None
+}
+
+#[cfg(feature = "code")]
+fn top_level_entries(root: &Path) -> Option<String> {
+    let entries = std::fs::read_dir(root).ok()?;
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_string();
+            if name.starts_with('.')
+                || matches!(
+                    name.as_str(),
+                    "target" | "node_modules" | "__pycache__" | "dist" | "build"
+                )
+            {
+                return None;
+            }
+            let is_dir = e.file_type().ok().is_some_and(|ft| ft.is_dir());
+            Some(if is_dir { format!("{name}/") } else { name })
+        })
+        .collect();
+    names.sort_by(|a, b| {
+        (!a.ends_with('/'))
+            .cmp(&!b.ends_with('/'))
+            .then_with(|| a.cmp(b))
+    });
+    names.truncate(12);
+    if names.is_empty() {
+        None
+    } else {
+        Some(names.join(", "))
+    }
 }

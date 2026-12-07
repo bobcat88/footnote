@@ -305,7 +305,7 @@ pub fn catalogue() -> Vec<OptionSpec> {
         },
         OptionSpec {
             key: "memory.lean_prose",
-            default: json!("full"),
+            default: json!("lite"),
             range: None,
             choices: Some(&["off", "lite", "full", "ultra"]),
             gain: "Reply prose level when memory.lean_rules is on (off = code rules only; lite, full or ultra for chat replies; always off for docs, commits, PR bodies and user-facing text)",

@@ -146,6 +146,15 @@ fn install_registers_detected_agents() {
     )
     .unwrap();
     assert_eq!(agy["mcpServers"]["footnote"]["args"][2], "mcp");
+    assert_eq!(
+        agy["mcpServers"]["footnote"]["tools"]["footnote_recall"]["eager"],
+        true
+    );
+    #[cfg(feature = "code")]
+    assert_eq!(
+        agy["mcpServers"]["footnote"]["tools"]["footnote_code"]["eager"],
+        true
+    );
     assert!(!home.join(".gemini/settings.json").exists());
 }
 

@@ -125,7 +125,7 @@ fn lean_rules_and_prose_options_validate_choices_and_policy_locks() {
     assert_eq!(lean_rules["default"], false);
 
     let lean_prose = option(&all, "memory.lean_prose");
-    assert_eq!(lean_prose["value"], "full");
+    assert_eq!(lean_prose["value"], "lite");
     assert_eq!(
         lean_prose["choices"],
         json!(["off", "lite", "full", "ultra"])
