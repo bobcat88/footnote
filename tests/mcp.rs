@@ -174,7 +174,7 @@ fn tools_list_returns_compact_tools_with_valid_input_schemas_and_within_budget()
     let rs = responses(&out);
     assert_eq!(rs.len(), 1);
     let bytes = serde_json::to_vec(&rs[0]["result"]).unwrap().len();
-    const BUDGET: usize = 5_000;
+    const BUDGET: usize = 4_000;
     assert!(
         bytes <= BUDGET,
         "tools/list serialized schema is {bytes} bytes, exceeding budget of {BUDGET} bytes"
@@ -2269,9 +2269,9 @@ fn daemon_proxied_mcp_shares_shown_log_and_respects_tools_list_budget() {
         .collect();
     assert_eq!(lines.len(), 4, "{lines:?}");
 
-    // `tools/list` must stay <= 5000 bytes.
+    // `tools/list` must stay <= 4000 bytes.
     let tools_bytes = serde_json::to_vec(&lines[0]["result"]).unwrap().len();
-    assert!(tools_bytes <= 5_000, "tools/list was {tools_bytes} bytes");
+    assert!(tools_bytes <= 4_000, "tools/list was {tools_bytes} bytes");
 
     // `footnote_get` deduplicates via daemon handshake binding.
     let got_text = lines[1]["result"]["content"][0]["text"].as_str().unwrap();

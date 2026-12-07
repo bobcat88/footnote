@@ -186,7 +186,7 @@ pub(super) fn format_workspace_capabilities(
 ) -> Option<String> {
     let code_part = code.map(|cg| {
         format!(
-            "Code Graph ({}, {}, {}, {}; batch multi-file search/outline/slices via footnote_code(op=\"search\"|\"outline\"|\"read\", target=[...]))",
+            "Code Graph ({}, {}, {}, {}; batch via footnote_code(target=[...]))",
             cg.origin,
             noun_count(cg.files, "file", "files"),
             noun_count(cg.blocks, "block", "blocks"),
