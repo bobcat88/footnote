@@ -396,7 +396,7 @@ pub fn slice_guarded_text(
             truncated_lines = true;
             break;
         }
-        let sep = usize::from(!out.is_empty());
+        let sep = usize::from(emitted > 0);
         let needed = sep + line.len();
         if out.len() + needed > max_bytes {
             let avail = max_bytes.saturating_sub(out.len() + sep);
@@ -2194,6 +2194,20 @@ mod tests {
         assert!(capped.truncated_bytes);
         assert!(capped.text.len() <= 5);
         assert_eq!(capped.text, "héll");
+    }
+
+    #[test]
+    fn slice_guarded_text_preserves_leading_blank_lines() {
+        let s = slice_guarded_text("a\n\n\nb", 2, 4, 10, 100);
+        assert_eq!(s.text, "\n\nb");
+        assert_eq!((s.start_line, s.end_line), (2, 4));
+        assert!(!s.truncated_lines);
+        assert!(!s.truncated_bytes);
+
+        let capped = slice_guarded_text("a\n\n\nbcdef", 2, 4, 10, 4);
+        assert_eq!(capped.text, "\n\nbc");
+        assert_eq!((capped.start_line, capped.end_line), (2, 4));
+        assert!(capped.truncated_bytes);
     }
 
     #[test]
