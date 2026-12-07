@@ -1,15 +1,19 @@
-//! A cap on whole-file `Read`s of large files the code graph does not index (#645).
+//! A cap on whole-file `Read`s of large files the code graph does not index (#645, #549).
 //!
 //! Graph-first reads (#240) answer a whole-file `Read` of an indexed file with its outline. A log, a JSON dump, a generated
-//! file or a CSV has no outline, so the same `Read` loads every line into context. This answers it with the file's size,
-//! its line count, its first and last lines and a note on how to read part of it. Slices (`offset`/`limit`), images, PDFs
-//! and notebooks, and files the user named pass through. The hook never fails closed: any error passes the read.
+//! file or a CSV has no outline, so the same `Read` loads every line into context. This answers with the file's size,
+//! its line count and a note on how to read part of it — never file content lines, so host `Read` deny rules are never
+//! bypassed and credentials never enter the deny reason or transcript. Ignored paths (`.git/`, `.footnoteignore`, `.ignore`,
+//! `.gitignore`, `.git/info/exclude`), files whose sampled edges trip `contains_secrets`, slices (`offset`/`limit`),
+//! images, PDFs and notebooks, and files the user named pass through to the host. Transcript scanning streams with bounded
+//! memory, and the hook never fails closed: any error passes the read.
 
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde_json::Value;
 use std::{
     fs::{self, File},
-    io::{Read, Seek, SeekFrom},
-    path::Path,
+    io::{BufReader, Read, Seek, SeekFrom},
+    path::{Component, Path, PathBuf},
 };
 
 /// Lines at which a whole-file Read of a file outside the graph is answered with a summary instead of the file.
@@ -22,25 +26,25 @@ pub(crate) const CAP_LINES: usize = 2000;
 /// Bytes at which the same cap applies (see `CAP_LINES` for the measurement). 128 KiB is about 32,000 tokens.
 pub(crate) const CAP_BYTES: u64 = 128 * 1024;
 
-/// First and last lines shown, each cut at `SAMPLE_CUT` characters.
-const SAMPLE_LINES: usize = 5;
-const SAMPLE_CUT: usize = 200;
-/// Bytes read from each end of a big file for its first and last lines.
+/// Bytes read from each end of a big file for binary/secret checks and line counting.
 const EDGE: u64 = 64 * 1024;
 /// Past this size the lines are not counted, so a huge log costs two small reads.
 const COUNT_MAX: u64 = 64 * 1024 * 1024;
 /// A transcript larger than this is not scanned for the user's prompts; the read then passes.
 const TRANSCRIPT_MAX: u64 = 64 * 1024 * 1024;
+/// Maximum single JSONL transcript line buffered while streaming (`TRANSCRIPT_LINE_MAX`), keeping peak RAM <= ~2 MiB.
+const TRANSCRIPT_LINE_MAX: usize = 2 * 1024 * 1024;
+/// Stream reader chunk size for transcript scanning.
+const TRANSCRIPT_BUF: usize = 64 * 1024;
 /// `Read` / `read_file` handle these themselves (images, PDFs, notebooks, audio, video).
 const EXEMPT_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg", "pdf", "ipynb", "mp4", "webm", "mov",
     "mp3", "wav", "ogg", "flac",
 ];
 
-struct Sample {
+struct FileCheck {
     lines: Option<usize>,
-    head: Vec<String>,
-    tail: Vec<String>,
+    has_secret: bool,
 }
 
 fn is_antigravity(event: &Value) -> bool {
@@ -91,10 +95,11 @@ pub(crate) fn cap_instead(event: &Value) -> Option<String> {
         .iter()
         .filter_map(|k| input.get(*k).and_then(Value::as_str))
         .find(|s| !s.is_empty())?;
+    let cwd = event_cwd(event);
     let path_buf = {
         let p = Path::new(raw_path);
         if p.is_relative()
-            && let Some(cwd) = event_cwd(event)
+            && let Some(cwd) = cwd
         {
             cwd.join(p)
         } else {
@@ -110,6 +115,10 @@ pub(crate) fn cap_instead(event: &Value) -> Option<String> {
     if EXEMPT_EXTENSIONS.contains(&ext.as_str()) {
         return None;
     }
+    // Check ignore rules before touching metadata or opening the file, so ignored/sensitive paths always pass to the host.
+    if is_ignored_path(file, cwd) {
+        return None;
+    }
     let meta = fs::metadata(file).ok().filter(fs::Metadata::is_file)?;
     let size = meta.len();
     if size < CAP_BYTES && size < CAP_LINES as u64 {
@@ -117,61 +126,238 @@ pub(crate) fn cap_instead(event: &Value) -> Option<String> {
     }
     let mut sample = None;
     if size < CAP_BYTES {
-        let s = read_sample(file, size)?;
-        if s.lines? < CAP_LINES {
+        let check = inspect_file(file, size)?;
+        if check.has_secret || check.lines? < CAP_LINES {
             return None;
         }
-        sample = Some(s);
+        sample = Some(check);
     }
     // The prompt is only in the transcript. Without it the hook cannot know the user named the file, so it lets it through.
     if user_named(event, file) != Some(false) {
         return None;
     }
-    let Sample { lines, head, tail } = match sample {
+    let check = match sample {
         Some(s) => s,
-        None => read_sample(file, size)?,
+        None => inspect_file(file, size)?,
     };
-    let numbered = |n: usize, text: &str| format!("{n}: {}", cut(text));
-    let first: Vec<String> = head
-        .iter()
-        .enumerate()
-        .map(|(i, t)| numbered(i + 1, t))
-        .collect();
-    let last: Vec<String> = match lines {
-        Some(n) => {
-            let start = (n + 1).saturating_sub(tail.len());
-            tail.iter()
-                .enumerate()
-                .filter(|(i, _)| start + i > head.len())
-                .map(|(i, t)| numbered(start + i, t))
-                .collect()
-        }
-        None => tail.iter().map(|t| cut(t)).collect(),
-    };
-    let counted = lines.map_or_else(
+    if check.has_secret {
+        return None;
+    }
+    let counted = check.lines.map_or_else(
         || "more lines than Footnote counts".to_string(),
         |n| format!("{n} line{}", if n == 1 { "" } else { "s" }),
     );
-    let mut reason = format!(
-        "{} is {} ({counted}), too big to load whole, and Footnote's code graph does not index it. First lines:\n{}",
+    let hint = if is_antigravity(event) {
+        "Read it again with StartLine and EndLine for the part you need, or search it with grep_search / run_command."
+    } else {
+        "Read it again with offset and limit for the part you need, or search it with Grep."
+    };
+    Some(format!(
+        "{} is {} ({counted}), too big to load whole, and Footnote's code graph does not index it.\n{hint}",
         file.display(),
         human(size),
-        first.join("\n")
-    );
-    if !last.is_empty() {
-        reason.push_str("\nLast lines:\n");
-        reason.push_str(&last.join("\n"));
+    ))
+}
+
+/// Whether `file` is inside `.git/` or matched by `.footnoteignore`, `.ignore`, `.gitignore`, or `.git/info/exclude`.
+/// Checks both lexical and canonical paths so symlinks pointing into ignored locations cannot bypass the guard.
+fn is_ignored_path(file: &Path, cwd: Option<&Path>) -> bool {
+    let abs = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
+    if is_ignored_abs(&abs, cwd) {
+        return true;
     }
-    if is_antigravity(event) {
-        reason.push_str(
-            "\nRead it again with StartLine and EndLine for the part you need, or search it with grep_search / run_command.",
-        );
+    if let Ok(canon) = fs::canonicalize(file)
+        && canon != abs
+    {
+        let canon_cwd = cwd.and_then(|c| fs::canonicalize(c).ok());
+        if is_ignored_abs(&canon, canon_cwd.as_deref()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_git_component(comp: Component<'_>) -> bool {
+    matches!(comp, Component::Normal(name) if {
+        let s = name.to_string_lossy();
+        if cfg!(any(windows, target_os = "macos")) {
+            s.eq_ignore_ascii_case(".git")
+        } else {
+            s == ".git"
+        }
+    })
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn build_single_ignore(dir: &Path, ignore_file: &Path) -> Option<Gitignore> {
+    if !ignore_file.is_file() {
+        return None;
+    }
+    let mut builder = GitignoreBuilder::new(dir);
+    let _ = builder.case_insensitive(cfg!(any(windows, target_os = "macos")));
+    let _ = builder.add(ignore_file);
+    builder.build().ok()
+}
+
+fn apply_ignore_rules(
+    ig: &Gitignore,
+    dir: &Path,
+    abs: &Path,
+    verdict: &mut Option<bool>,
+    locked_by_parent_dir: &mut bool,
+) {
+    if *locked_by_parent_dir {
+        return;
+    }
+    let Ok(below) = abs.strip_prefix(dir) else {
+        return;
+    };
+    let m = ig.matched_path_or_any_parents(below, false);
+    if m.is_ignore() {
+        *verdict = Some(true);
+        if let Some(parent_below) = below.parent().filter(|p| !p.as_os_str().is_empty())
+            && ig
+                .matched_path_or_any_parents(parent_below, true)
+                .is_ignore()
+        {
+            *locked_by_parent_dir = true;
+        }
+    } else if m.is_whitelist() {
+        *verdict = Some(false);
+    }
+}
+
+fn resolve_git_excludes(root: &Path) -> Vec<PathBuf> {
+    let dot_git = root.join(".git");
+    if dot_git.is_dir() {
+        return vec![dot_git.join("info").join("exclude")];
+    }
+    if !dot_git.is_file() {
+        return Vec::new();
+    }
+    let Ok(f) = File::open(&dot_git) else {
+        return Vec::new();
+    };
+    let mut raw = Vec::new();
+    if f.take(4096).read_to_end(&mut raw).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let Some(rel_gitdir) = text.trim().strip_prefix("gitdir:").map(str::trim) else {
+        return Vec::new();
+    };
+    if rel_gitdir.is_empty() {
+        return Vec::new();
+    }
+    let gitdir = {
+        let p = Path::new(rel_gitdir);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            root.join(p)
+        }
+    };
+    let mut out = Vec::new();
+    let commondir_file = gitdir.join("commondir");
+    if commondir_file.is_file()
+        && let Ok(cf) = File::open(&commondir_file)
+    {
+        let mut craw = Vec::new();
+        if cf.take(4096).read_to_end(&mut craw).is_ok() {
+            let rel_common = String::from_utf8_lossy(&craw).trim().to_string();
+            if !rel_common.is_empty() {
+                let common = {
+                    let p = Path::new(&rel_common);
+                    if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        gitdir.join(p)
+                    }
+                };
+                out.push(common.join("info").join("exclude"));
+            }
+        }
+    }
+    out.push(gitdir.join("info").join("exclude"));
+    out
+}
+
+fn is_ignored_abs(abs: &Path, cwd: Option<&Path>) -> bool {
+    if abs.components().any(is_git_component) {
+        return true;
+    }
+    let Some(folder) = abs.parent() else {
+        return false;
+    };
+    let mut levels: Vec<&Path> = folder.ancestors().collect();
+    levels.reverse();
+
+    // `.footnoteignore` has highest precedence across all ancestor folders.
+    let mut by_footnote: Option<bool> = None;
+    let mut footnote_locked = false;
+    for &dir in &levels {
+        if let Some(ig) = build_single_ignore(dir, &dir.join(".footnoteignore")) {
+            apply_ignore_rules(&ig, dir, abs, &mut by_footnote, &mut footnote_locked);
+        }
+    }
+    if by_footnote == Some(true) {
+        return true;
+    }
+
+    // Scope `.git/info/exclude`, `.gitignore`, and `.ignore` to the deepest git repo root (or `cwd` outside git).
+    let git_root_idx = levels.iter().rposition(|dir| dir.join(".git").exists());
+    let start_idx = if let Some(idx) = git_root_idx {
+        idx
+    } else if let Some(c) = cwd {
+        let c_abs = std::path::absolute(c).unwrap_or_else(|_| c.to_path_buf());
+        if abs == c_abs || abs.starts_with(&c_abs) {
+            levels
+                .iter()
+                .position(|&d| same_path(d, &c_abs))
+                .unwrap_or(0)
+        } else {
+            0
+        }
     } else {
-        reason.push_str(
-            "\nRead it again with offset and limit for the part you need, or search it with Grep.",
-        );
+        0
+    };
+
+    let mut by_ignore: Option<bool> = None;
+    let mut ignore_locked = false;
+    let mut by_gitignore: Option<bool> = None;
+    let mut gitignore_locked = false;
+
+    for (offset, &dir) in levels[start_idx..].iter().enumerate() {
+        if Some(start_idx + offset) == git_root_idx {
+            for exclude in resolve_git_excludes(dir) {
+                if let Some(ig) = build_single_ignore(dir, &exclude) {
+                    apply_ignore_rules(&ig, dir, abs, &mut by_gitignore, &mut gitignore_locked);
+                }
+            }
+        }
+        if let Some(ig) = build_single_ignore(dir, &dir.join(".gitignore")) {
+            apply_ignore_rules(&ig, dir, abs, &mut by_gitignore, &mut gitignore_locked);
+        }
+        if let Some(ig) = build_single_ignore(dir, &dir.join(".ignore")) {
+            apply_ignore_rules(&ig, dir, abs, &mut by_ignore, &mut ignore_locked);
+        }
     }
-    Some(reason)
+
+    by_ignore.or(by_gitignore).unwrap_or(false)
 }
 
 /// Whether the session's transcript holds a prompt that names this file (its path or its file name) or an attachment of
@@ -193,41 +379,139 @@ fn user_named(event: &Value, file: &Path) -> Option<bool> {
     if fs::metadata(transcript).ok()?.len() > TRANSCRIPT_MAX {
         return None;
     }
-    let raw = String::from_utf8_lossy(&fs::read(transcript).ok()?).into_owned();
-    // ASCII lowercasing keeps every line boundary, so the rows can be matched without parsing each of them.
-    let lower = raw.to_ascii_lowercase();
-    let plain = !base.contains(['"', '\\']) && !base.chars().any(char::is_control);
-    for (row, folded) in raw.lines().zip(lower.lines()) {
-        if plain && !folded.contains(base) {
+    let file_handle = File::open(transcript).ok()?;
+    let mut reader = BufReader::with_capacity(TRANSCRIPT_BUF, file_handle.take(TRANSCRIPT_MAX + 1));
+    let mut total_read = 0u64;
+    let mut buf = Vec::with_capacity(4096);
+    let plain =
+        base.is_ascii() && !base.contains(['"', '\\']) && !base.chars().any(char::is_control);
+    let base_bytes = base.as_bytes();
+
+    loop {
+        let status = read_bounded_line(
+            &mut reader,
+            &mut buf,
+            TRANSCRIPT_LINE_MAX,
+            &mut total_read,
+            TRANSCRIPT_MAX,
+        )?;
+        match status {
+            BoundedLine::Eof => return Some(false),
+            BoundedLine::TooLong => return None,
+            BoundedLine::Line => {}
+        }
+        if buf.is_empty() {
             continue;
         }
-        let Ok(row) = serde_json::from_str::<Value>(row) else {
-            continue;
-        };
-        let named = match row["type"].as_str() {
-            Some("user") if row["isMeta"] != true => prompt_text(&row["message"]["content"])
-                .is_some_and(|t| {
-                    let t = normal(&t);
-                    t.contains(&want) || t.contains(base)
-                }),
-            Some("USER_INPUT") => row["content"].as_str().is_some_and(|t| {
-                let t = normal(t);
-                t.contains(&want) || t.contains(base)
-            }),
-            Some("attachment") if row["attachment"]["type"] == "file" => {
-                let a = &row["attachment"];
-                [&a["filename"], &a["content"]["file"]["filePath"]]
-                    .iter()
-                    .filter_map(|v| v.as_str())
-                    .any(|name| normal(name) == want)
+        if !plain || contains_ascii_case_insensitive(&buf, base_bytes) {
+            let line = String::from_utf8_lossy(&buf);
+            if let Ok(row) = serde_json::from_str::<Value>(&line) {
+                let named = match row["type"].as_str() {
+                    Some("user") if row["isMeta"] != true => {
+                        prompt_text(&row["message"]["content"]).is_some_and(|t| {
+                            let t = normal(&t);
+                            t.contains(&want) || t.contains(base)
+                        })
+                    }
+                    Some("USER_INPUT") => row["content"].as_str().is_some_and(|t| {
+                        let t = normal(t);
+                        t.contains(&want) || t.contains(base)
+                    }),
+                    Some("attachment") if row["attachment"]["type"] == "file" => {
+                        let a = &row["attachment"];
+                        [&a["filename"], &a["content"]["file"]["filePath"]]
+                            .iter()
+                            .filter_map(|v| v.as_str())
+                            .any(|name| normal(name) == want)
+                    }
+                    _ => false,
+                };
+                if named {
+                    return Some(true);
+                }
             }
-            _ => false,
-        };
-        if named {
-            return Some(true);
+        }
+        if buf.capacity() > 256 * 1024 {
+            buf.clear();
+            buf.shrink_to(TRANSCRIPT_BUF);
         }
     }
-    Some(false)
+}
+
+enum BoundedLine {
+    Eof,
+    Line,
+    TooLong,
+}
+
+fn read_bounded_line<R: std::io::BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_line: usize,
+    total_read: &mut u64,
+    max_total: u64,
+) -> Option<BoundedLine> {
+    buf.clear();
+    loop {
+        let avail = reader.fill_buf().ok()?;
+        if avail.is_empty() {
+            return Some(if buf.is_empty() {
+                BoundedLine::Eof
+            } else {
+                BoundedLine::Line
+            });
+        }
+        if let Some(nl) = memchr::memchr(b'\n', avail) {
+            let take = nl + 1;
+            *total_read = total_read.saturating_add(take as u64);
+            if *total_read > max_total || buf.len().saturating_add(nl) > max_line {
+                reader.consume(take);
+                return Some(BoundedLine::TooLong);
+            }
+            buf.extend_from_slice(&avail[..nl]);
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            reader.consume(take);
+            return Some(BoundedLine::Line);
+        }
+        let len = avail.len();
+        *total_read = total_read.saturating_add(len as u64);
+        if *total_read > max_total || buf.len().saturating_add(len) > max_line {
+            reader.consume(len);
+            return Some(BoundedLine::TooLong);
+        }
+        buf.extend_from_slice(avail);
+        reader.consume(len);
+    }
+}
+
+fn contains_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let Some((&first, rest)) = needle_lower.split_first() else {
+        return true;
+    };
+    if haystack.len() < needle_lower.len() {
+        return false;
+    }
+    let upper = first.to_ascii_uppercase();
+    let limit = haystack.len() - needle_lower.len() + 1;
+    let mut i = 0;
+    while i < limit {
+        let found = if upper != first {
+            memchr::memchr2(first, upper, &haystack[i..limit])
+        } else {
+            memchr::memchr(first, &haystack[i..limit])
+        };
+        let Some(off) = found else {
+            return false;
+        };
+        let pos = i + off;
+        if haystack[pos + 1..pos + 1 + rest.len()].eq_ignore_ascii_case(rest) {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
 }
 
 /// The text a user typed in one transcript message; `None` for a tool result.
@@ -251,58 +535,65 @@ fn prompt_text(content: &Value) -> Option<String> {
 }
 
 fn normal(s: &str) -> String {
-    s.replace('\\', "/").to_ascii_lowercase()
+    s.replace('\\', "/").to_lowercase()
 }
 
-/// Line count and the first and last lines. A file small enough is read whole; a big one by its two ends, and its lines are
-/// counted by one pass unless it is huge. `None` for a binary file (`Read` answers those itself) or an I/O error.
-fn read_sample(path: &Path, size: u64) -> Option<Sample> {
+fn is_binary_prefix(b: &[u8]) -> bool {
+    b[..b.len().min(8192)].contains(&0)
+}
+
+/// Line count and edge secret detection. A file <= 128 KiB is read whole (bounded to 128 KiB); a larger one checks
+/// 64 KiB from each end for binary bytes / secret patterns and counts lines in one pass unless huge. `None` for a
+/// binary file (`Read` answers those itself) or an I/O error.
+fn inspect_file(path: &Path, size: u64) -> Option<FileCheck> {
     let mut file = File::open(path).ok()?;
-    let binary = |b: &[u8]| b[..b.len().min(8192)].contains(&0);
     if size <= 2 * EDGE {
         let mut buf = Vec::new();
-        file.read_to_end(&mut buf).ok()?;
-        if binary(&buf) {
+        file.take(2 * EDGE + 1).read_to_end(&mut buf).ok()?;
+        if buf.len() as u64 > 2 * EDGE || is_binary_prefix(&buf) {
             return None;
         }
-        let rows = text_lines(&buf);
-        let head = rows.iter().take(SAMPLE_LINES).cloned().collect();
-        let tail = rows[rows.len().saturating_sub(SAMPLE_LINES)..].to_vec();
-        return Some(Sample {
-            lines: Some(rows.len()),
-            head,
-            tail,
+        let lines = if buf.is_empty() {
+            0
+        } else {
+            buf.iter().filter(|&&b| b == b'\n').count() + usize::from(buf.last() != Some(&b'\n'))
+        };
+        let has_secret = crate::run::contains_secrets(&String::from_utf8_lossy(&buf));
+        return Some(FileCheck {
+            lines: Some(lines),
+            has_secret,
         });
     }
     let mut head = vec![0; EDGE as usize];
     file.read_exact(&mut head).ok()?;
-    if binary(&head) {
+    if is_binary_prefix(&head) {
         return None;
     }
     let mut tail = vec![0; EDGE as usize];
     file.seek(SeekFrom::Start(size - EDGE)).ok()?;
     file.read_exact(&mut tail).ok()?;
+    let has_secret = crate::run::contains_secrets(&String::from_utf8_lossy(&head))
+        || crate::run::contains_secrets(&String::from_utf8_lossy(&tail));
+    if has_secret {
+        return Some(FileCheck {
+            lines: None,
+            has_secret: true,
+        });
+    }
     let lines = (size <= COUNT_MAX)
-        .then(|| count_lines(path, tail.last() != Some(&b'\n')))
+        .then(|| {
+            file.seek(SeekFrom::Start(0)).ok()?;
+            count_lines(&mut file, tail.last() != Some(&b'\n'))
+        })
         .flatten();
-    let rows = text_lines(&tail);
-    Some(Sample {
+    Some(FileCheck {
         lines,
-        head: text_lines(&head).into_iter().take(SAMPLE_LINES).collect(),
-        // The tail's first row starts mid-line.
-        tail: rows[1.min(rows.len())..]
-            .iter()
-            .rev()
-            .take(SAMPLE_LINES)
-            .rev()
-            .cloned()
-            .collect(),
+        has_secret: false,
     })
 }
 
 /// Newlines in the file, plus one when the last line has none.
-fn count_lines(path: &Path, unterminated: bool) -> Option<usize> {
-    let mut file = File::open(path).ok()?;
+fn count_lines(file: &mut File, unterminated: bool) -> Option<usize> {
     let mut buf = vec![0; 1 << 20];
     let mut n = 0;
     loop {
@@ -311,25 +602,6 @@ fn count_lines(path: &Path, unterminated: bool) -> Option<usize> {
             return Some(n + usize::from(unterminated));
         }
         n += buf[..read].iter().filter(|&&b| b == b'\n').count();
-    }
-}
-
-/// The lines of some bytes, lossily decoded, without the empty row after a final newline.
-fn text_lines(buf: &[u8]) -> Vec<String> {
-    let mut rows: Vec<String> = String::from_utf8_lossy(buf)
-        .split('\n')
-        .map(|l| l.trim_end_matches('\r').to_string())
-        .collect();
-    if buf.last() == Some(&b'\n') {
-        rows.pop();
-    }
-    rows
-}
-
-fn cut(line: &str) -> String {
-    match line.char_indices().nth(SAMPLE_CUT) {
-        Some((i, _)) => format!("{}…", &line[..i]),
-        None => line.to_string(),
     }
 }
 
@@ -398,9 +670,10 @@ mod tests {
         let reason = cap_instead(&f.event(json!({"file_path": path}))).unwrap();
         assert!(reason.contains("2500 lines"), "{reason}");
         assert!(reason.contains("KiB"), "{reason}");
-        assert!(reason.contains("1: row 1\n2: row 2"), "{reason}");
-        assert!(reason.contains("2500: row 2500"), "{reason}");
-        assert!(!reason.contains("row 1000"), "{reason}");
+        assert!(!reason.contains("row 1"), "{reason}");
+        assert!(!reason.contains("row 2500"), "{reason}");
+        assert!(!reason.contains("First lines"), "{reason}");
+        assert!(!reason.contains("Last lines"), "{reason}");
         assert!(
             reason.contains("offset and limit") && reason.contains("Grep"),
             "{reason}"
@@ -413,13 +686,15 @@ mod tests {
         let wide = f.file("dump.json", &vec![b'x'; 200 * 1024]);
         let reason = cap_instead(&f.event(json!({"file_path": wide}))).unwrap();
         assert!(reason.contains("200.0 KiB (1 line)"), "{reason}");
-        // Three MiB of short lines: counted by one pass, first and last lines from the two ends.
+        assert!(!reason.contains("xxxx"), "{reason}");
+        // Three MiB of short lines: counted by one pass without exposing file content lines.
         let huge = f.file("big.csv", &numbered_lines(400_000));
         let reason = cap_instead(&f.event(json!({"file_path": huge}))).unwrap();
         assert!(reason.contains("400000 lines"), "{reason}");
-        assert!(reason.contains("1: row 1\n"), "{reason}");
-        assert!(reason.contains("400000: row 400000"), "{reason}");
-        assert!(reason.contains("399996: row 399996"), "{reason}");
+        assert!(!reason.contains("row 1"), "{reason}");
+        assert!(!reason.contains("row 400000"), "{reason}");
+        assert!(!reason.contains("First lines"), "{reason}");
+        assert!(!reason.contains("Last lines"), "{reason}");
     }
 
     #[test]
@@ -587,5 +862,186 @@ mod tests {
             "toolCall": {"name": "read_file", "args": {"Path": path}}
         });
         assert_eq!(cap_instead(&ev_no_tx), None);
+    }
+
+    #[test]
+    fn a_large_file_with_secrets_in_head_or_tail_is_not_capped_or_leaked() {
+        let f = Fixture::new();
+        // 1) Under 128 KiB but >= 2000 lines with a secret line -> must pass through (never leak or pre-empt host Read rules).
+        let mut small_secret = b"AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n".to_vec();
+        small_secret.extend_from_slice(&numbered_lines(2200));
+        assert!((small_secret.len() as u64) < CAP_BYTES);
+        let p_small = f.file("env_dump.log", &small_secret);
+        assert_eq!(cap_instead(&f.event(json!({"file_path": p_small}))), None);
+
+        // 2) Over 128 KiB with a secret in the first 64 KiB -> must pass through.
+        let mut head_secret = b"token=ghp_1234567890abcdef1234567890abcdef\n".to_vec();
+        head_secret.resize(200 * 1024, b'a');
+        let p_head = f.file("head_secret.log", &head_secret);
+        assert_eq!(cap_instead(&f.event(json!({"file_path": p_head}))), None);
+
+        // 3) Over 128 KiB with a secret in the last 64 KiB -> must pass through.
+        let mut tail_secret = vec![b'b'; 200 * 1024];
+        tail_secret.extend_from_slice(b"\nAuthorization: Bearer sk-ant-secret1234567890abcdef\n");
+        let p_tail = f.file("tail_secret.log", &tail_secret);
+        assert_eq!(cap_instead(&f.event(json!({"file_path": p_tail}))), None);
+    }
+
+    #[test]
+    fn an_ignored_path_is_not_sampled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outer = tmp.path().join("outer");
+        let repo = outer.join("repo");
+        fs::create_dir_all(repo.join(".git/info")).unwrap();
+        fs::create_dir_all(repo.join("secrets")).unwrap();
+        fs::create_dir_all(repo.join("sub")).unwrap();
+        fs::create_dir_all(repo.join("normal")).unwrap();
+
+        // Parent folder outside repo ignores `normal/`, which must NOT leak past repo's `.git` root.
+        fs::write(outer.join(".gitignore"), "normal/\n").unwrap();
+        fs::write(repo.join(".footnoteignore"), "private.dump\n").unwrap();
+        fs::write(repo.join(".gitignore"), "secrets/\n*.gitignored\n").unwrap();
+        fs::write(repo.join(".ignore"), "scratch.log\n!override.gitignored\n").unwrap();
+        fs::write(repo.join(".git/info/exclude"), "local_only.log\n").unwrap();
+        // Whitelist inside an ignored dir in `.gitignore` must not resurrect files in that dir.
+        fs::write(repo.join("secrets/.gitignore"), "!kept.log\n").unwrap();
+
+        let big = numbered_lines(2500);
+        let p_footnote = repo.join("private.dump");
+        let p_gitignored = repo.join("sub/app.gitignored");
+        let p_secret_dir = repo.join("secrets/kept.log");
+        let p_dot_ignore = repo.join("scratch.log");
+        let p_git_exclude = repo.join("local_only.log");
+        let p_git_internal = repo.join(".git/packed.log");
+        let p_ignore_whitelist = repo.join("override.gitignored");
+        let p_control = repo.join("normal/allowed.log");
+        for p in [
+            &p_footnote,
+            &p_gitignored,
+            &p_secret_dir,
+            &p_dot_ignore,
+            &p_git_exclude,
+            &p_git_internal,
+            &p_ignore_whitelist,
+            &p_control,
+        ] {
+            fs::write(p, &big).unwrap();
+        }
+
+        let transcript = tmp.path().join("session.jsonl");
+        fs::write(
+            &transcript,
+            json!({"type": "user", "message": {"role": "user", "content": "summarize repo"}})
+                .to_string(),
+        )
+        .unwrap();
+        let ev = |p: &Path| {
+            json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Read",
+                "cwd": repo,
+                "transcript_path": transcript,
+                "tool_input": {"file_path": p},
+            })
+        };
+
+        for ignored in [
+            &p_footnote,
+            &p_gitignored,
+            &p_secret_dir,
+            &p_dot_ignore,
+            &p_git_exclude,
+            &p_git_internal,
+        ] {
+            assert_eq!(cap_instead(&ev(ignored)), None, "should skip {ignored:?}");
+        }
+
+        // Symlink inside non-ignored dir pointing into an ignored folder is also skipped when OS allows symlinks.
+        let sym = repo.join("normal/alias.log");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&p_secret_dir, &sym).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&p_secret_dir, &sym).is_ok();
+        if linked {
+            assert_eq!(cap_instead(&ev(&sym)), None);
+        }
+
+        // `.ignore` negation overrides `.gitignore`, and outer `.gitignore` stops at `.git` root.
+        assert!(cap_instead(&ev(&p_ignore_whitelist)).is_some());
+        let reason = cap_instead(&ev(&p_control)).unwrap();
+        assert!(reason.contains("2500 lines"), "{reason}");
+        assert!(!reason.contains("row 1"), "{reason}");
+    }
+
+    #[test]
+    fn streaming_transcript_scan_handles_large_transcripts_and_oversized_lines() {
+        let f = Fixture::new();
+        let ascii_log = f.file("late.log", &numbered_lines(2500));
+        let non_ascii_log = f.file("café.log", &numbered_lines(2500));
+
+        // 1) > 4 MiB transcript across many JSONL rows with the prompt naming the file at the very end.
+        let large_tx = f.dir.path().join("large.jsonl");
+        {
+            use std::io::Write;
+            let mut out = File::create(&large_tx).unwrap();
+            let filler = json!({
+                "type": "assistant",
+                "message": {"role": "assistant", "content": "x".repeat(4000)}
+            })
+            .to_string();
+            for _ in 0..1100 {
+                writeln!(out, "{filler}").unwrap();
+            }
+            writeln!(
+                out,
+                "{}",
+                json!({"type": "user", "message": {"role": "user", "content": "Please check late.log and CAFÉ.log"}})
+            )
+            .unwrap();
+        }
+        assert!(fs::metadata(&large_tx).unwrap().len() > 4 * 1024 * 1024);
+
+        let ev_late = json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Read",
+            "transcript_path": large_tx,
+            "tool_input": {"file_path": ascii_log}
+        });
+        assert_eq!(cap_instead(&ev_late), None);
+
+        // Non-ASCII case-insensitive match in user prompt also exempts the file.
+        let ev_non_ascii = json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Read",
+            "transcript_path": large_tx,
+            "tool_input": {"file_path": non_ascii_log}
+        });
+        assert_eq!(cap_instead(&ev_non_ascii), None);
+
+        // Other file not named in the > 4 MiB transcript is still capped cleanly.
+        let other = f.file("other_late.log", &numbered_lines(2500));
+        let ev_other = json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Read",
+            "transcript_path": large_tx,
+            "tool_input": {"file_path": other}
+        });
+        assert!(cap_instead(&ev_other).is_some());
+
+        // 2) Single > 2 MiB JSONL line fails open cleanly without buffering unbounded memory.
+        let huge_line_tx = f.dir.path().join("huge-line.jsonl");
+        let giant_row = json!({
+            "type": "assistant",
+            "message": {"role": "assistant", "content": "y".repeat(TRANSCRIPT_LINE_MAX + 64)}
+        })
+        .to_string();
+        fs::write(&huge_line_tx, format!("{giant_row}\n")).unwrap();
+        let ev_huge_line = json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Read",
+            "transcript_path": huge_line_tx,
+            "tool_input": {"file_path": other}
+        });
+        assert_eq!(cap_instead(&ev_huge_line), None);
     }
 }

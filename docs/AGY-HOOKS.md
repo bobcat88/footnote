@@ -56,7 +56,7 @@ Measured read-only across **143** local T3 Antigravity conversations (**142** wi
 | Total `read_file` calls | 5,629 | 3,297 ranged (`StartLine`/`EndLine`/`ByteOffset`), 2,332 whole-file |
 | Non-exempt whole-file reads | 2,103 | Excludes images/PDFs/notebooks; 861 still on disk, 1,242 in deleted worktrees/temp paths |
 | Still-existing code whole reads | 203 | **28** (13.8%) are >= 500 lines (eligible for Code Graph outline-first) |
-| Still-existing unindexed non-code whole reads >= 2,000 lines or >= 128 KiB | 2 | Eligible for `read_cap` head/tail summary |
+| Still-existing unindexed non-code whole reads >= 2,000 lines or >= 128 KiB | 2 | Eligible for `read_cap` size/line-count summary |
 | Unchanged repeat whole-file reads (0 edits/writes between reads) | **79** | vs. 12 repeat whole reads after an `edit_file`/`write_file` |
 | Unchanged repeat whole reads within <= 5 / 10 / 15 / **20** / 30 steps | 13 / 19 / 21 / **24** / 25 | 54 occurred after > 30 steps (long sessions where context may have compacted) |
 | Bytes re-loaded by still-existing unchanged repeat whole reads | 387,594 B | Across 73 still-existing repeats (~97k tokens) |
@@ -76,7 +76,7 @@ All interceptions run inside `footnote hook lean` (`PreToolUse`) with strict fai
    - Denies with the Code Graph symbol outline (`lines, kind, name`) and asks the agent to re-read with `StartLine` and `EndLine`.
    - Ranged reads (`StartLine`, `EndLine`, or `ByteOffset` present and non-null) always pass through.
 2. **Oversized unindexed file cap (`read_file` / `view_file`, whole-file, >= 2,000 lines or >= 128 KiB):**
-   - Denies with size, line count, first/last lines, and `StartLine`/`EndLine` guidance.
+   - Denies with size, line count, and `StartLine`/`EndLine` guidance (never content lines; skips ignored paths and sampled secret lines to let the host decide).
    - Fails open when the file is named in `lastUserInput` or a `USER_INPUT` row of `transcriptPath`, when `transcriptPath` is missing/unreadable, or for binary/media extensions.
 3. **Unchanged whole-file re-read guard (`#569`, `read_file` / `view_file`):**
    - Tracks `(canonical_path_hash, size, mtime_ns, sha256, step)` per hashed `conversationId` in `<state_dir>/lean-read-cache/<conv_hash>.json` (private directory via `ensure_private_dir`; no plaintext file paths stored on disk).
