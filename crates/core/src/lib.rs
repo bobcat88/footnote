@@ -71,11 +71,48 @@ pub fn resolve_on_path(
     _pathext: Option<&OsStr>,
     excluded: &[&Path],
 ) -> Option<PathBuf> {
+    resolve_on_path_with_shallow(program, path, _pathext, excluded, &[])
+}
+
+/// Like [`resolve_on_path`], but treats any `excluded` directory that is a filesystem root or matches one of `shallow_roots`
+/// as shallow-only: candidates directly inside it are still refused, while subdirectories beneath it are allowed.
+pub fn resolve_on_path_with_shallow(
+    program: &str,
+    path: &OsStr,
+    _pathext: Option<&OsStr>,
+    excluded: &[&Path],
+    shallow_roots: &[&Path],
+) -> Option<PathBuf> {
     let excluded: Vec<PathBuf> = excluded
         .iter()
         .map(|dir| dir.canonicalize().ok())
         .collect::<Option<_>>()?;
-    let inside = |p: &Path| excluded.iter().any(|dir| p.starts_with(dir));
+    let shallow_roots: Vec<PathBuf> = shallow_roots
+        .iter()
+        .filter_map(|dir| dir.canonicalize().ok())
+        .collect();
+    let is_shallow =
+        |dir: &Path| dir.parent().is_none() || shallow_roots.iter().any(|root| root == dir);
+    let is_excluded_program = |program: &Path| {
+        excluded.iter().any(|dir| {
+            if is_shallow(dir) {
+                program.parent() == Some(dir.as_path())
+            } else {
+                program.starts_with(dir)
+            }
+        })
+    };
+    let is_excluded_dir = |path_dir: &Path| {
+        excluded.iter().any(|dir| {
+            if is_shallow(dir) {
+                path_dir.canonicalize().is_ok_and(|p| p == *dir)
+            } else {
+                path_dir
+                    .ancestors()
+                    .any(|parent| parent.canonicalize().is_ok_and(|p| p.starts_with(dir)))
+            }
+        })
+    };
     #[cfg(windows)]
     let names: Vec<_> = _pathext
         .filter(|ext| !ext.is_empty())
@@ -95,10 +132,8 @@ pub fn resolve_on_path(
                 continue;
             };
             // Check source ancestors too: a directory under cwd can link out of it.
-            if inside(&program)
-                || dir
-                    .ancestors()
-                    .any(|parent| parent.canonicalize().is_ok_and(|p| inside(&p)))
+            if is_excluded_program(&program)
+                || is_excluded_dir(&dir)
                 || !is_executable_file(&program)
             {
                 continue;
@@ -275,13 +310,17 @@ pub fn git_command(cwd: &Path) -> std::io::Result<std::process::Command> {
     let mut cmd = {
         let here = std::env::current_dir()?.canonicalize()?;
         let checkout = cwd.canonicalize()?;
+        let home =
+            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+        let shallow_roots: Vec<&Path> = home.iter().map(PathBuf::as_path).collect();
         let git = std::env::var_os("PATH")
             .and_then(|path| {
-                resolve_on_path(
+                resolve_on_path_with_shallow(
                     "git",
                     &path,
                     Some(std::ffi::OsStr::new(".exe")),
                     &[&here, &checkout],
+                    &shallow_roots,
                 )
             })
             .ok_or_else(|| {
@@ -746,6 +785,73 @@ mod helper_env_tests {
                 &[&here, &checkout],
             ),
             Some(bin.join("git.exe").canonicalize().unwrap())
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_on_path_with_shallow_allows_nested_under_home_but_refuses_direct_and_project_subtrees()
+     {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let scoop_shims = home.join("scoop").join("shims");
+        let project = temp.path().join("project");
+        let project_bin = project.join("bin");
+        for dir in [&home, &scoop_shims, &project, &project_bin] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("git.exe"), b"").unwrap();
+        }
+
+        // Direct git.exe in home and nested git.exe in project/bin are both refused;
+        // nested git.exe in home/scoop/shims is allowed.
+        let path = std::env::join_paths([&home, &project_bin, &scoop_shims]).unwrap();
+        assert_eq!(
+            crate::resolve_on_path_with_shallow(
+                "git",
+                &path,
+                Some(std::ffi::OsStr::new(".exe")),
+                &[&home, &project],
+                &[&home],
+            ),
+            Some(scoop_shims.join("git.exe").canonicalize().unwrap())
+        );
+
+        // If only direct home and project_bin are on PATH, nothing resolves.
+        let blocked_path = std::env::join_paths([&home, &project_bin]).unwrap();
+        assert_eq!(
+            crate::resolve_on_path_with_shallow(
+                "git",
+                &blocked_path,
+                Some(std::ffi::OsStr::new(".exe")),
+                &[&home, &project],
+                &[&home],
+            ),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_on_path_with_shallow_allows_nested_under_drive_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let canonical_temp = temp.path().canonicalize().unwrap();
+        let root = canonical_temp.ancestors().last().unwrap();
+        assert!(root.parent().is_none());
+
+        let nested = temp.path().join("ProgramFiles").join("Git").join("cmd");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("git.exe"), b"").unwrap();
+
+        let path = std::env::join_paths([&nested]).unwrap();
+        assert_eq!(
+            crate::resolve_on_path_with_shallow(
+                "git",
+                &path,
+                Some(std::ffi::OsStr::new(".exe")),
+                &[root],
+                &[],
+            ),
+            Some(nested.join("git.exe").canonicalize().unwrap())
         );
     }
 
