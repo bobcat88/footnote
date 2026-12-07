@@ -1,4 +1,3 @@
-#![cfg(feature = "library")]
 //! Fetch on miss and `objects.inv` (#301), against a local mock docs site (no real network): a weak `find` fetches the missing
 //! page once and then hits; a strong one fetches nothing; nothing outside the entry's scope is requested; at most three pages
 //! per query; and a crawl is seeded from the inventory.

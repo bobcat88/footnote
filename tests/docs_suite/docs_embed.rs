@@ -1,6 +1,6 @@
 //! Keyword index first, embeddings in the background: search works before vectors exist, the state is visible, a dead worker
 //! leaves a usable corpus and re-running resumes. Local fixtures only (the model is the repo's tiny minilm).
-mod support;
+use crate::support;
 use assert_cmd::Command;
 use serde_json::{Value, json};
 use std::{fs, path::Path, time::Duration};
@@ -202,18 +202,26 @@ fn keyword_search_first_then_background_embedding_resumes_after_a_dead_worker() 
 
 #[test]
 fn a_library_that_cannot_be_crawled_does_not_stop_the_others() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+
     let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let state = t.path().join("state");
-    let v = run(
-        &state,
-        &[
-            "docs",
-            "ingest",
-            "http://127.0.0.1:1/a/",
-            "http://127.0.0.1:1/b/",
-            "--no-embed",
-        ],
-    );
+    let a = format!("http://127.0.0.1:{port}/a/");
+    let b = format!("http://127.0.0.1:{port}/b/");
+    let v = run(&state, &["docs", "ingest", &a, &b, "--no-embed"]);
     let libs = v["libraries"].as_array().unwrap();
     assert_eq!(libs.len(), 2, "{v}");
     assert!(libs.iter().all(|l| l["error"].is_string()), "{v}");

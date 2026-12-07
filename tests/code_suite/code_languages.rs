@@ -134,7 +134,7 @@ process.nextTick(() => {
     let out = std::process::Command::new("node")
         .args([
             "-e",
-            include_str!("../crates/code/src/scip_python_windows.cjs"),
+            include_str!("../../crates/code/src/scip_python_windows.cjs"),
         ])
         .arg(entry)
         .output()

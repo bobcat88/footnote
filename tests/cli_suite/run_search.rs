@@ -4,9 +4,9 @@ use serde_json::Value;
 use std::{fs, path::Path};
 use tempfile::TempDir;
 
-const CARGO_LOG: &str = include_str!("fixtures/lean-search/cargo-test-failures.txt");
-const PYTEST_LOG: &str = include_str!("fixtures/lean-search/pytest-traceback.txt");
-const REPEATED_LOG: &str = include_str!("fixtures/lean-search/repeated-panic.txt");
+const CARGO_LOG: &str = include_str!("../fixtures/lean-search/cargo-test-failures.txt");
+const PYTEST_LOG: &str = include_str!("../fixtures/lean-search/pytest-traceback.txt");
+const REPEATED_LOG: &str = include_str!("../fixtures/lean-search/repeated-panic.txt");
 
 /// Run a fixture through `footnote run --stdin` so the handle is stored the way the hook stores it.
 fn store(state: &Path, family: &str, log: &str) -> String {

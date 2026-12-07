@@ -11,10 +11,14 @@ fn each_agent_search_records_its_saving_and_usage_sums_it() {
         let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
         c.env("FOOTNOTE_STATE_DIR", &state);
         // Never the user's real agent sessions: `usage` would read (and time) all of them.
+        c.env("USERPROFILE", t.path());
+        c.env("HOME", t.path());
+        c.env("FOOTNOTE_POLICY_FILE", t.path().join("no-policy.json"));
         for (var, dir) in [
             ("CLAUDE_CONFIG_DIR", "claude"),
             ("CODEX_HOME", "codex"),
             ("DSH_HOME", "dsh"),
+            ("GEMINI_HOME", "gemini"),
         ] {
             c.env(var, t.path().join(dir));
         }

@@ -2,7 +2,8 @@ use assert_cmd::Command;
 use serde_json::{Value, json};
 use std::time::Duration;
 
-mod common;
+#[cfg(feature = "code")]
+use crate::common;
 
 /// A scheduled cleaning whose agent cannot start retires nothing, records the failure and retries tomorrow (#437).
 #[test]

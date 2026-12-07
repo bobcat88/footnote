@@ -4,8 +4,6 @@
 //! Safety: every test uses an isolated `tempfile::TempDir` SQLite database and never
 //! writes to `%LOCALAPPDATA%\footnote`.
 
-#![cfg(feature = "memory")]
-
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -569,6 +567,10 @@ fn offline_lexical_baseline_is_deterministic_and_leak_free() {
 #[test]
 #[ignore = "prints full lexical + optional hybrid baseline report; run with --ignored --nocapture"]
 fn fr_en_memory_eval_baseline_report() {
+    if std::env::var_os("FOOTNOTE_RUN_BENCHES").is_none() {
+        eprintln!("skipping fr_en_memory_eval_baseline_report (set FOOTNOTE_RUN_BENCHES=1 to run)");
+        return;
+    }
     let (dataset, manifest) = load_verified_dataset();
     eprintln!(
         "Dataset: {} (sha256={}, memories={}, queries={})",

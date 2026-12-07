@@ -1,4 +1,3 @@
-#![cfg(all(feature = "library", feature = "code"))]
 //! End-to-end tests for automatic library docs discovery and polite queuing (#633) using loopback mock servers.
 
 use assert_cmd::Command;

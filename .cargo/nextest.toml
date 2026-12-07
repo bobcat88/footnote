@@ -1,0 +1,5 @@
+[profile.default]
+retries = 0
+status-level = "fail"
+final-status-level = "slow"
+slow-timeout = { period = "30s" }

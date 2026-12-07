@@ -167,12 +167,28 @@ strip = "symbols"
 inherits = "release"
 lto = "thin"
 
+# Fast optimized release verification for scripts/check.sh (#598): same opt-level and
+# cfg(not(debug_assertions)) as [profile.release], without thin-LTO / single-CGU serialization.
+# Shipped binaries keep [profile.release] and [profile.dist].
+[profile.release-check]
+inherits = "release"
+lto = false
+codegen-units = 16
+strip = false
+
 # Line-table debug info keeps exact file:line panic backtraces while cutting Windows .pdb link I/O (#368).
 [profile.dev]
 debug = "line-tables-only"
 
 [profile.test]
 debug = "line-tables-only"
+
+# Optimize third-party dependencies in dev/test builds and omit their debuginfo (#598):
+# slashes Windows .pdb link I/O and speeds up Tantivy, SQLite/crypto, regex, and parser
+# tests while keeping fast incremental rebuilds and line-table backtraces for workspace crates.
+[profile.dev.package."*"]
+opt-level = 2
+debug = 0
 
 # Tests load embedding models dozens of times; parsing the tokenizer unoptimized cost ~1.6 s per load.
 [profile.dev.package.tokenizers]

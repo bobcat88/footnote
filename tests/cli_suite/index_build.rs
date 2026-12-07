@@ -1,5 +1,4 @@
 //! #425: `docs list` and `corpora` report each corpus's keyword index; `docs reindex` and `corpora reindex` build it now.
-#![cfg(feature = "library")]
 use assert_cmd::Command;
 use serde_json::{Value, json};
 use std::fs;

@@ -1,6 +1,5 @@
 //! `footnote code-index --deep` (#299): a missing indexer is reported and never installed, an index written by an indexer is data
 //! that may be bad, and a valid one becomes the compiler graph. The indexer is a stand-in script that copies a prepared index.
-#![cfg(feature = "code")]
 use assert_cmd::Command;
 use serde_json::Value;
 use std::{fs, path::Path};
