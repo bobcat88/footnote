@@ -201,20 +201,109 @@ fn command(db: &Path) -> Result<Value> {
     }))
 }
 
-fn backup(path: &Path) -> Result<()> {
-    if path.exists() {
-        let mut backup_path = path.to_path_buf();
-        let name = format!(
-            "{}.{SERVER}-backup",
-            path.file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default()
-        );
-        backup_path.set_file_name(name);
-        if !backup_path.exists() {
-            std::fs::copy(path, &backup_path)?;
-        }
+fn is_private_config(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(".claude.json"))
+}
+
+/// Resolve symlinks so an atomic replace writes beside the real file and leaves any symlink intact (#558).
+/// Falls back to manual `read_link` resolution when the final target does not exist yet (dangling symlink).
+fn resolve_write_target(path: &Path) -> Result<PathBuf> {
+    const MAX_SYMLINK_HOPS: usize = 32;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(path.to_path_buf()),
+        Err(e) => return Err(e.into()),
+    };
+    if !meta.file_type().is_symlink() {
+        return Ok(path.to_path_buf());
     }
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return Ok(real);
+    }
+    let mut cur = path.to_path_buf();
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..MAX_SYMLINK_HOPS {
+        if !seen.insert(cur.clone()) {
+            bail!("symlink loop resolving {}", path.display());
+        }
+        let meta = match std::fs::symlink_metadata(&cur) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(cur),
+            Err(e) => return Err(e.into()),
+        };
+        if !meta.file_type().is_symlink() {
+            return Ok(cur);
+        }
+        let target =
+            std::fs::read_link(&cur).with_context(|| format!("read symlink {}", cur.display()))?;
+        cur = if target.is_absolute() {
+            target
+        } else {
+            cur.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .join(target)
+        };
+    }
+    bail!("too many symlink levels resolving {}", path.display());
+}
+
+fn backup(path: &Path) -> Result<()> {
+    let mut src = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    #[cfg(unix)]
+    let src_meta = src.metadata()?;
+    let is_private = is_private_config(path)
+        || resolve_write_target(path)
+            .ok()
+            .is_some_and(|t| is_private_config(&t));
+    let mut backup_path = path.to_path_buf();
+    let name = format!(
+        "{}.{SERVER}-backup",
+        path.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default()
+    );
+    backup_path.set_file_name(name);
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut dst = match opts.open(&backup_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    // Lock down Windows ACL while the file is still empty, before writing any bytes (#558).
+    #[cfg(windows)]
+    if is_private && let Err(e) = footnote_core::state::make_file_private(&backup_path) {
+        drop(dst);
+        let _ = std::fs::remove_file(&backup_path);
+        return Err(e);
+    }
+    if let Err(e) = std::io::copy(&mut src, &mut dst).and_then(|_| std::io::Write::flush(&mut dst))
+    {
+        drop(dst);
+        let _ = std::fs::remove_file(&backup_path);
+        return Err(e.into());
+    }
+    #[cfg(unix)]
+    if !is_private && let Err(e) = dst.set_permissions(src_meta.permissions()) {
+        drop(dst);
+        let _ = std::fs::remove_file(&backup_path);
+        return Err(e.into());
+    }
+    #[cfg(not(unix))]
+    let _ = is_private;
     Ok(())
 }
 
@@ -281,29 +370,70 @@ fn file_stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
     Some((meta.modified().ok()?, meta.len()))
 }
 
-/// Replace `path` through a temp file and a rename, so a crash never leaves a
-/// half-written agent config. Agents such as Claude Code rewrite their own file
-/// while running: if it changed since we read it, stop instead of overwriting.
+/// Replace `path` through a temp file beside the real target and `persist_temp`, so a crash never leaves a
+/// half-written agent config, symlinks stay intact (#558), file permissions (or `0600` for missing private configs)
+/// are preserved, and Windows sharing denials are retried. Agents such as Claude Code rewrite their own file while
+/// running: if it changed since we read it, stop instead of overwriting.
 fn replace_atomically(
     path: &Path,
     read_stamp: &Option<(std::time::SystemTime, u64)>,
     text: String,
 ) -> Result<()> {
+    use std::io::Write;
     if &file_stamp(path) != read_stamp {
         bail!(
             "{} changed while it was being updated (the agent is probably running); close it and re-run install",
             path.display()
         );
     }
-    let mut temp = path.to_path_buf();
-    temp.set_file_name(format!(
-        "{}.footnote-tmp",
-        path.file_name()
-            .map(|n| n.to_string_lossy())
-            .unwrap_or_default()
-    ));
-    std::fs::write(&temp, text).with_context(|| format!("write {}", temp.display()))?;
-    std::fs::rename(&temp, path).with_context(|| format!("replace {}", path.display()))
+    let target = resolve_write_target(path)?;
+    let is_private = is_private_config(path) || is_private_config(&target);
+    let existing_perms = std::fs::metadata(&target).ok().map(|m| m.permissions());
+    let dir = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let target_name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "config".to_string());
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&format!(".{target_name}.footnote-tmp-"))
+        .tempfile_in(dir)
+        .with_context(|| format!("create temp file in {}", dir.display()))?;
+    // On Windows std::fs::Permissions omits DACLs, so restrict every `.claude.json` write before writing bytes (#558).
+    #[cfg(windows)]
+    if is_private {
+        footnote_core::state::make_file_private(tmp.path())?;
+    }
+    tmp.write_all(text.as_bytes())
+        .with_context(|| format!("write {}", tmp.path().display()))?;
+    tmp.flush()
+        .with_context(|| format!("flush {}", tmp.path().display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(perms) = existing_perms {
+            tmp.as_file().set_permissions(perms)?;
+        } else if is_private {
+            tmp.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (existing_perms, is_private);
+
+    crate::atomic::persist_temp(tmp, &target).map_err(|e| {
+        match e.downcast::<tempfile::PersistError>() {
+            Ok(failed) => {
+                anyhow::Error::from(failed.error).context(format!("replace {}", target.display()))
+            }
+            Err(e) => e,
+        }
+    })
 }
 
 fn write_codex_toml(path: &Path, db: &Path, dry_run: bool) -> Result<&'static str> {
@@ -2054,10 +2184,13 @@ fn memory_registrations_in(home: &Path, state: Option<&Path>) -> Result<Value> {
     Ok(json!(out))
 }
 
-#[cfg(all(test, feature = "memory"))]
+#[cfg(test)]
 mod tests {
+    use std::path::Path;
+    #[cfg(feature = "memory")]
     use std::time::{Duration, SystemTime};
 
+    #[cfg(feature = "memory")]
     #[test]
     fn codex_hooks_untrusted_reads_the_newest_session() {
         let t = tempfile::tempdir().unwrap();
@@ -2092,6 +2225,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "memory")]
     #[test]
     fn memory_tool_hooks_register_and_uninstall_cleanly() {
         let t = tempfile::tempdir().unwrap();
@@ -2160,6 +2294,7 @@ mod tests {
         assert!(!post_m.contains(".*edit.*"), "{post_m}");
     }
 
+    #[cfg(feature = "memory")]
     #[test]
     fn memory_and_agy_hook_matchers_cover_canonical_edit_tools() {
         let t = tempfile::tempdir().unwrap();
@@ -2231,6 +2366,7 @@ mod tests {
 
     /// #200: install --memory resolves the configured encrypted personal store from memory.json,
     /// avoids creating a plaintext state/memory.db, and updates existing MCP entries when switching stores.
+    #[cfg(feature = "memory")]
     #[test]
     fn memory_install_uses_configured_encrypted_store_and_skips_plaintext_db() {
         let t = tempfile::tempdir().unwrap();
@@ -2347,6 +2483,322 @@ mod tests {
             dsh2.contains(&store2_db_str) && !dsh2.contains(&store_db_str),
             "{dsh2}"
         );
+    }
+
+    fn create_file_symlink(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).unwrap();
+            true
+        }
+        #[cfg(windows)]
+        match std::os::windows::fs::symlink_file(target, link) {
+            Ok(()) => true,
+            // Standard non-elevated Windows accounts without Developer Mode cannot create file symlinks (1314).
+            Err(e) if e.raw_os_error() == Some(1314) => {
+                eprintln!("skipping OS symlink creation: {e}");
+                false
+            }
+            Err(e) => panic!("symlink_file failed unexpectedly: {e}"),
+        }
+    }
+
+    #[test]
+    fn merge_json_preserves_symlink_and_updates_real_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let dotfiles = dir.path().join("dotfiles");
+        let links = dir.path().join("links");
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        std::fs::create_dir_all(&links).unwrap();
+        let real = dotfiles.join("settings.json");
+        let link = links.join("settings.json");
+        std::fs::write(&real, "{\"existing\": true}\n").unwrap();
+
+        if create_file_symlink(&real, &link) {
+            let status = super::merge_json(&link, false, |root| {
+                root.insert("added".to_string(), serde_json::json!(42));
+                Ok(true)
+            })
+            .unwrap();
+            assert_eq!(status, "registered");
+            assert!(
+                std::fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "symlink was replaced with a regular file"
+            );
+            assert_eq!(
+                std::fs::canonicalize(&link).unwrap(),
+                std::fs::canonicalize(&real).unwrap()
+            );
+            let updated: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&real).unwrap()).unwrap();
+            assert_eq!(updated["existing"], true);
+            assert_eq!(updated["added"], 42);
+
+            // Dangling relative symlink creates target in its own parent dir and stays a symlink.
+            let dangling = links.join("dangling.json");
+            let rel_target = Path::new("..").join("dotfiles").join("future.json");
+            if create_file_symlink(&rel_target, &dangling) {
+                super::merge_json(&dangling, false, |root| {
+                    root.insert("created".to_string(), serde_json::json!(true));
+                    Ok(true)
+                })
+                .unwrap();
+                assert!(
+                    std::fs::symlink_metadata(&dangling)
+                        .unwrap()
+                        .file_type()
+                        .is_symlink()
+                );
+                let created: serde_json::Value = serde_json::from_str(
+                    &std::fs::read_to_string(dotfiles.join("future.json")).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(created["created"], true);
+            }
+
+            // Symlink loop returns an explicit error instead of looping forever.
+            let loop_a = dir.path().join("loop-a");
+            let loop_b = dir.path().join("loop-b");
+            if create_file_symlink(&loop_b, &loop_a) && create_file_symlink(&loop_a, &loop_b) {
+                let err = super::resolve_write_target(&loop_a).unwrap_err();
+                assert!(err.to_string().contains("symlink loop"), "{err:#}");
+            }
+
+            // More than 32 chained hops returns an explicit depth error.
+            let chain_dir = dir.path().join("chain");
+            std::fs::create_dir_all(&chain_dir).unwrap();
+            let mut prev = chain_dir.join("h35.json");
+            for i in (0..=34).rev() {
+                let cur = chain_dir.join(format!("h{i}.json"));
+                let _ = create_file_symlink(&prev, &cur);
+                prev = cur;
+            }
+            let err = super::resolve_write_target(&prev).unwrap_err();
+            assert!(
+                err.to_string().contains("too many symlink levels"),
+                "{err:#}"
+            );
+
+            for folder in [&dotfiles, &links] {
+                let leftovers: Vec<_> = std::fs::read_dir(folder)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.contains("footnote-tmp"))
+                    .collect();
+                assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+            }
+        } else {
+            assert_eq!(super::resolve_write_target(&real).unwrap(), real);
+        }
+    }
+
+    #[test]
+    fn backup_never_clobbers_existing_backup_or_follows_backup_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("settings.json");
+        let bak = dir.path().join("settings.json.footnote-backup");
+        std::fs::write(&cfg, "{\"live\": true}\n").unwrap();
+        std::fs::write(&bak, "{\"preserved\": true}\n").unwrap();
+        super::backup(&cfg).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&bak).unwrap(),
+            "{\"preserved\": true}\n"
+        );
+
+        let sym_cfg = dir.path().join("other.json");
+        let sym_bak = dir.path().join("other.json.footnote-backup");
+        let canary = dir.path().join("canary.txt");
+        std::fs::write(&sym_cfg, "{\"live\": true}\n").unwrap();
+        std::fs::write(&canary, "UNTOUCHED").unwrap();
+        if create_file_symlink(&canary, &sym_bak) {
+            super::backup(&sym_cfg).unwrap();
+            assert_eq!(std::fs::read_to_string(&canary).unwrap(), "UNTOUCHED");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn merge_json_secures_private_claude_json_acl_on_create_and_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let loose = dir.path().join("loose-home");
+        std::fs::create_dir_all(&loose).unwrap();
+        let grant = std::process::Command::new("icacls")
+            .arg(&loose)
+            .args(["/grant", "*S-1-1-0:(OI)(CI)R"])
+            .output()
+            .unwrap();
+        assert!(grant.status.success(), "{grant:?}");
+
+        let claude = loose.join(".claude.json");
+        let user = std::env::var("USERNAME").unwrap().to_lowercase();
+        let assert_private_acl = |p: &Path| {
+            let o = std::process::Command::new("icacls")
+                .arg(p)
+                .output()
+                .unwrap();
+            let a = String::from_utf8_lossy(&o.stdout).to_lowercase();
+            assert!(
+                !a.contains("(i)"),
+                "inherited ACE survived on {}: {a}",
+                p.display()
+            );
+            assert!(
+                !a.contains("everyone"),
+                "Everyone survived on {}: {a}",
+                p.display()
+            );
+            assert!(
+                a.contains(&format!("\\{user}:")),
+                "user missing on {}: {a}",
+                p.display()
+            );
+            assert!(
+                a.contains("system:"),
+                "SYSTEM missing on {}: {a}",
+                p.display()
+            );
+        };
+
+        // 1) Initial creation of `.claude.json` strips inherited ACEs from `loose-home`.
+        super::merge_json(&claude, false, |root| {
+            root.insert("first".to_string(), serde_json::json!(1));
+            Ok(true)
+        })
+        .unwrap();
+        assert_private_acl(&claude);
+
+        // 2) Subsequent update preserves restricted ACL on `.claude.json` AND restricts `.footnote-backup`.
+        super::merge_json(&claude, false, |root| {
+            root.insert("second".to_string(), serde_json::json!(2));
+            Ok(true)
+        })
+        .unwrap();
+        let bak = loose.join(".claude.json.footnote-backup");
+        assert!(bak.is_file());
+        assert_private_acl(&claude);
+        assert_private_acl(&bak);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_json_preserves_file_mode_and_creates_private_claude_json_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1) Existing 0600 file preserves 0600 after merge (and backup stays 0600).
+        let private = dir.path().join("private.json");
+        std::fs::write(&private, "{}\n").unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o600)).unwrap();
+        super::merge_json(&private, false, |root| {
+            root.insert("ok".to_string(), serde_json::json!(1));
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(&private).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let bak = dir.path().join("private.json.footnote-backup");
+        assert_eq!(
+            std::fs::metadata(&bak).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // 2) Existing 0644 file stays 0644 after merge.
+        let public_cfg = dir.path().join("settings.json");
+        std::fs::write(&public_cfg, "{}\n").unwrap();
+        std::fs::set_permissions(&public_cfg, std::fs::Permissions::from_mode(0o644)).unwrap();
+        super::merge_json(&public_cfg, false, |root| {
+            root.insert("ok".to_string(), serde_json::json!(2));
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(&public_cfg).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        // 3) Missing known-private `.claude.json` is created with mode 0600.
+        let claude = dir.path().join(".claude.json");
+        super::merge_json(&claude, false, |root| {
+            root.insert("ok".to_string(), serde_json::json!(3));
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(&claude).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // 4) Symlink to a 0600 real file stays a symlink and keeps 0600 on the target.
+        let real_priv = dir.path().join("dotfiles-priv.json");
+        let sym_priv = dir.path().join("sym-priv.json");
+        std::fs::write(&real_priv, "{}\n").unwrap();
+        std::fs::set_permissions(&real_priv, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&real_priv, &sym_priv).unwrap();
+        super::merge_json(&sym_priv, false, |root| {
+            root.insert("sym".to_string(), serde_json::json!(true));
+            Ok(true)
+        })
+        .unwrap();
+        assert!(
+            std::fs::symlink_metadata(&sym_priv)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::metadata(&real_priv).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn merge_json_retries_windows_sharing_violation_on_rename() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("settings.json");
+        std::fs::write(&dest, "{\"before\": true}\n").unwrap();
+
+        // Hold dest open without FILE_SHARE_DELETE for 200 ms so rename triggers sharing violation and retries.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 2)
+            .open(&dest)
+            .unwrap();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            held_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(held);
+        });
+        held_rx.recv().unwrap();
+
+        let status = super::merge_json(&dest, false, |root| {
+            root.insert("retried".to_string(), serde_json::json!(true));
+            Ok(true)
+        })
+        .unwrap();
+        holder.join().unwrap();
+
+        assert_eq!(status, "registered");
+        let updated: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&dest).unwrap()).unwrap();
+        assert_eq!(updated["before"], true);
+        assert_eq!(updated["retried"], true);
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("footnote-tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
     }
 }
 
