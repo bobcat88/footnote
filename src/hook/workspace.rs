@@ -265,12 +265,15 @@ pub(super) fn format_workspace_capabilities(
 
 #[cfg(feature = "code")]
 fn collect_orientation_parts(main_root: &Path) -> Vec<String> {
-    let mut parts = Vec::with_capacity(4);
+    let mut parts = Vec::with_capacity(5);
     if let Some(top) = top_level_entries(main_root) {
         parts.push(format!("top: {top}"));
     }
     if let Some(tree) = layout_depth2_entries(main_root) {
         parts.push(format!("tree: {tree}"));
+    }
+    if let Some(layout) = runtime_layout_cue(main_root) {
+        parts.push(format!("layout: {layout}"));
     }
     if let super::git::Repo::Read(facts) = super::git::read_repo(&main_root.to_string_lossy())
         && let Some(branch) = facts.head.display_name()
@@ -282,6 +285,84 @@ fn collect_orientation_parts(main_root: &Path) -> Vec<String> {
         parts.push(format!("scripts: {scripts}"));
     }
     parts
+}
+
+#[cfg(feature = "code")]
+fn is_real_nonlink_file(path: &Path) -> bool {
+    footnote_core::no_links(path).is_ok()
+        && std::fs::symlink_metadata(path)
+            .is_ok_and(|m| !footnote_core::is_link_meta(&m) && m.is_file())
+}
+
+#[cfg(feature = "code")]
+fn is_real_nonlink_dir(path: &Path) -> bool {
+    footnote_core::no_links(path).is_ok()
+        && std::fs::symlink_metadata(path)
+            .is_ok_and(|m| !footnote_core::is_link_meta(&m) && m.is_dir())
+}
+
+#[cfg(feature = "code")]
+fn has_python_src_layout(main_root: &Path) -> bool {
+    let pyproject = main_root.join("pyproject.toml");
+    let py_src = main_root.join("src");
+    if !is_real_nonlink_file(&pyproject) || !is_real_nonlink_dir(&py_src) {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(&py_src) else {
+        return false;
+    };
+    for entry in entries.flatten().take(64) {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if footnote_core::no_links(&path).is_err() {
+            continue;
+        }
+        if ft.is_file()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.ends_with(".py"))
+        {
+            return true;
+        }
+        if ft.is_dir() && is_real_nonlink_file(&path.join("__init__.py")) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(feature = "code")]
+#[must_use]
+pub(super) fn runtime_layout_cue(main_root: &Path) -> Option<String> {
+    const MAX_CARGO_PROBE_BYTES: u64 = 64 * 1024;
+    if main_root.as_os_str().is_empty() || !is_real_nonlink_dir(main_root) {
+        return None;
+    }
+    let mut cues: Vec<&'static str> = Vec::with_capacity(3);
+    if has_python_src_layout(main_root) {
+        cues.push("py: src/ (PYTHONPATH=src)");
+    }
+    let cargo = main_root.join("Cargo.toml");
+    if is_real_nonlink_file(&cargo)
+        && std::fs::metadata(&cargo).is_ok_and(|m| m.len() <= MAX_CARGO_PROBE_BYTES)
+        && let Ok(text) = std::fs::read_to_string(&cargo)
+        && text.lines().any(|line| {
+            let t = line.trim();
+            t == "[workspace]" || t.starts_with("[workspace]") || t.starts_with("[workspace.")
+        })
+    {
+        cues.push("rust: workspace");
+    }
+    if is_real_nonlink_file(&main_root.join("go.work")) {
+        cues.push("go: workspace");
+    }
+    (!cues.is_empty()).then(|| cues.join(", "))
 }
 
 #[cfg(feature = "code")]

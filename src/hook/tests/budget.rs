@@ -911,6 +911,72 @@ fn session_start_surfaces_workspace_code_graph_and_cached_docs_without_writes() 
 
 #[cfg(feature = "code")]
 #[test]
+fn runtime_layout_cue_detects_workspaces_and_refuses_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let py_repo = dir.path().join("py-src");
+    fs::create_dir_all(py_repo.join("src/mypkg")).unwrap();
+    fs::write(py_repo.join("pyproject.toml"), "[project]\nname = \"p\"\n").unwrap();
+    fs::write(py_repo.join("src/mypkg/__init__.py"), "").unwrap();
+    assert_eq!(
+        super::workspace::runtime_layout_cue(&py_repo).as_deref(),
+        Some("py: src/ (PYTHONPATH=src)")
+    );
+    let cold = super::workspace::probe_cold_workspace_orientation(&py_repo).unwrap();
+    assert!(cold.contains("layout: py: src/ (PYTHONPATH=src)"), "{cold}");
+
+    // Single .py module directly inside src/ also qualifies; plain non-workspace Rust does not.
+    let py_mod = dir.path().join("py-mod");
+    fs::create_dir_all(py_mod.join("src")).unwrap();
+    fs::write(py_mod.join("pyproject.toml"), "[project]\nname = \"m\"\n").unwrap();
+    fs::write(py_mod.join("src/cli.py"), "x = 1\n").unwrap();
+    assert_eq!(
+        super::workspace::runtime_layout_cue(&py_mod).as_deref(),
+        Some("py: src/ (PYTHONPATH=src)")
+    );
+
+    let plain_rust = dir.path().join("plain-rust");
+    fs::create_dir_all(plain_rust.join("src")).unwrap();
+    fs::write(
+        plain_rust.join("Cargo.toml"),
+        "[package]\nname = \"solo\"\n",
+    )
+    .unwrap();
+    fs::write(plain_rust.join("src/main.rs"), "fn main() {}\n").unwrap();
+    assert_eq!(super::workspace::runtime_layout_cue(&plain_rust), None);
+
+    // Rust workspace + Go workspace combine cleanly.
+    let ws = dir.path().join("multi-ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"a\"]\n").unwrap();
+    fs::write(ws.join("go.work"), "go 1.22\n").unwrap();
+    assert_eq!(
+        super::workspace::runtime_layout_cue(&ws).as_deref(),
+        Some("rust: workspace, go: workspace")
+    );
+
+    // Symlink/junction src directory or manifest must be ignored.
+    let linked = dir.path().join("linked-py");
+    let external = dir.path().join("ext-src");
+    fs::create_dir_all(external.join("evil")).unwrap();
+    fs::write(external.join("evil/__init__.py"), "").unwrap();
+    fs::create_dir_all(&linked).unwrap();
+    fs::write(linked.join("pyproject.toml"), "[project]\nname = \"x\"\n").unwrap();
+    #[cfg(unix)]
+    let made_link = std::os::unix::fs::symlink(&external, linked.join("src")).is_ok();
+    #[cfg(windows)]
+    let made_link = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(linked.join("src"))
+        .arg(&external)
+        .status()
+        .is_ok_and(|s| s.success());
+    if made_link {
+        assert_eq!(super::workspace::runtime_layout_cue(&linked), None);
+    }
+}
+
+#[cfg(feature = "code")]
+#[test]
 fn session_start_omits_workspace_capabilities_on_unindexed_folder_and_respects_tight_budget() {
     let t = tempfile::tempdir().unwrap();
     let state = t.path().join("state");
