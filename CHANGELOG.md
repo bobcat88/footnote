@@ -7,7 +7,13 @@ section is also its GitHub release notes.
 
 ## [Unreleased]
 
+### Performance
+
+- **Lean mode cost & output reductions** (`LEAN-27`–`LEAN-30`): added water-fill `<= 8.4 KB` budgets and Markdown heading outlines to `footnote_code`, pure-Rust git branch cues on `SessionStart`, mixed `regex`/`glob:`/`git:` batch search, `<= 1.8 KB` `PreToolUse:Read` deny caps, ANSI/unittest output compaction in `footnote run`, eager `footnote_code` + `footnote_recall` registration on Antigravity, and `"lite"` as the default `memory.lean_prose` tier (`memory.lean_rules` remains opt-in `false`).
+
 ### Fixed
+
+- **Antigravity hook wire format & check-script compaction**: updated `PreToolUse` on Antigravity to return `{"decision": "allow", "reason": ...}` instead of invalid `injectSteps` (preventing `proto: unknown field "injectSteps"` crashes on `edit_file`) and skipped unsupported `PostToolUse` context injections while preserving untrusted-source tracking and `code_sync_after_tool`; added `write_to_file`/`sed_file` edit tracking and compacted exit-0 JSON-info check scripts (`check_lint.py`, `check_schema.py`, `check_types.py`) in `footnote run`.
 
 - Commit and push now: the unattended agent can no longer push to an arbitrary remote or write files from text inside the diff. Claude Code gets only exact local git commands (no `push`, `remote`, `--output=`), Codex runs without network, and Footnote pushes the current branch to its configured upstream itself after the commit (#548).
 - Stop a docs crawl when `robots.txt` cannot be read (429, 5xx, timeout) instead of crawling without its rules; a missing file (404) still allows the crawl (#491).

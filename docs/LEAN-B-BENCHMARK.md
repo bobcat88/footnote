@@ -113,8 +113,7 @@ Measured directly from the built `footnote hook` binary (`SessionStart`, isolate
 4. **Why default stays `false` (pre-registered `#45` gate):**
    Issue `#45` requires Footnote's rules to beat **both** Ponytail and Caveman on the same tasks before turning on by default.
    - `lean_b_lite` beat all baselines on point-estimate cost per accepted task (`$0.000803` vs Control `$0.000867`, Ponytail `$0.000871`, Caveman `$0.001058`), **but** its paired cost CI vs Control and Ponytail crossed zero and its overall acceptance (`15/18`) trailed Control (`16/18`).
-   - The current default prose level when enabled (`lean_b_full`, `$0.000903` / accepted) carried higher single-turn prefix overhead (`556 tok` vs Ponytail `147 tok`) and did not beat Ponytail on single-turn Haiku tasks.
-   - Multi-turn, tool-using repo tasks across frontier models (Sonnet/Opus + Haiku, where the `556 tok` cached prefix amortizes across 10–40 turns as in `BENCHMARKS.md` `T1`) are required before considering default-on promotion or switching the opt-in `lean_prose` default from `"full"` to `"lite"`.
+   - The earlier opt-in prose level (`lean_b_full`, `$0.000903` / accepted) carried higher single-turn prefix overhead (`556 tok` vs Ponytail `147 tok`) and did not beat Ponytail on single-turn Haiku tasks; subsequent multi-turn benchmarks (`LEAN-27`–`LEAN-30`) switched the opt-in `lean_prose` default to `"lite"` while keeping `memory.lean_rules = false` until broader multi-repo validation completes.
 
 ---
 

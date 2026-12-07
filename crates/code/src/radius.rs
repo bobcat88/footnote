@@ -80,6 +80,8 @@ pub struct ImpactCounts {
     pub public: bool,
     /// The same counts over production callers only.
     pub spread: Spread,
+    /// True when at least one caller sits in a file other than the edited definition's file.
+    pub has_external_caller: bool,
 }
 
 impl ImpactCounts {
@@ -313,6 +315,7 @@ fn summarize(c: &Connection, def: &Def, source: Option<&str>) -> Result<SymbolIm
     let line = source.and_then(|s| source_line(s, def.line));
     let is_test = super::is_test_caller(&def.path, &def.name, &def.kind, Some(&def.scip))
         || in_rust_test_module(c, def)?;
+    let has_external_caller = files.iter().any(|&p| p != def.path.as_str());
     Ok(SymbolImpact {
         name: def.name.clone(),
         kind: def.kind.clone(),
@@ -325,6 +328,7 @@ fn summarize(c: &Connection, def: &Def, source: Option<&str>) -> Result<SymbolIm
             tests,
             public: is_public(&def.path, &def.name, &def.signature, line),
             spread,
+            has_external_caller,
         },
         capped,
         is_test,
@@ -718,6 +722,7 @@ mod tests {
                 files,
                 depth,
             },
+            has_external_caller: false,
         }
         .radius()
     }
@@ -767,6 +772,7 @@ mod tests {
                     files: 5,
                     depth: 3,
                 },
+                has_external_caller: true,
             },
             capped: false,
             is_test: false,
@@ -792,6 +798,7 @@ mod tests {
                 tests: 1,
                 public: false,
                 spread: Spread::default(),
+                has_external_caller: false,
             },
             capped: true,
             ..s
@@ -1078,6 +1085,7 @@ mod tests {
                     files: 1,
                     depth: 1
                 },
+                has_external_caller: true,
             }
         );
         // Two production callers in one file and a test reaching it: low, public or not.

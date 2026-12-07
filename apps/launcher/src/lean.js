@@ -12,13 +12,13 @@ export const LEAN_TIERS = [
   {
     value: "lite",
     level: 2,
-    label: "Lite",
+    label: "Lite (default)",
     summary: "Code rules plus light reply trimming.",
   },
   {
     value: "full",
     level: 3,
-    label: "Full (default)",
+    label: "Full",
     summary: "Code rules plus standard concise replies.",
   },
   {
@@ -39,8 +39,8 @@ export function leanView(optionsPayload) {
   const proseOpt = list.find((o) => o?.key === "memory.lean_prose") ?? null;
   const supported = Boolean(rulesOpt && proseOpt);
   const enabled = rulesOpt?.value === true;
-  const prose = LEAN_PROSE_VALUES.includes(proseOpt?.value) ? proseOpt.value : "full";
-  const tier = LEAN_TIERS.find((t) => t.value === prose) ?? LEAN_TIERS[2];
+  const prose = LEAN_PROSE_VALUES.includes(proseOpt?.value) ? proseOpt.value : "lite";
+  const tier = LEAN_TIERS.find((t) => t.value === prose) ?? LEAN_TIERS[1];
   const activeBars = enabled ? tier.level : 0;
   const stateKey = !enabled ? "off" : prose === "off" ? "code" : prose;
   const stateLabel = enabled ? tier.label : "Off";
@@ -64,7 +64,7 @@ export function leanView(optionsPayload) {
 /** Wrap forward or backward to the next Lean B prose tier. */
 export function nextLeanTier(currentProse, step = 1) {
   const at = LEAN_PROSE_VALUES.indexOf(currentProse);
-  const idx = at >= 0 ? at : 2;
+  const idx = at >= 0 ? at : 1;
   const len = LEAN_PROSE_VALUES.length;
   return LEAN_PROSE_VALUES[((idx + step) % len + len) % len];
 }

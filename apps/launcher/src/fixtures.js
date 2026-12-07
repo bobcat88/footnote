@@ -316,7 +316,7 @@ const leanRulesOpt = {
   cost: "Adds ~500 tokens to the cached session prefix; opt-in and off by default (BENCHMARKS.md)",
 };
 const leanProseOpt = {
-  key: "memory.lean_prose", default: "full", value: "full", locked: false, reason: null, source: "default",
+  key: "memory.lean_prose", default: "lite", value: "lite", locked: false, reason: null, source: "default",
   choices: ["off", "lite", "full", "ultra"],
   gain: "Reply prose level when memory.lean_rules is on (off = code rules only; lite, full or ultra for chat replies; always off for docs, commits, PR bodies and user-facing text)",
   cost: "Stronger compression shortens chat replies only (output is a small share of billed cost); never applied to durable text",

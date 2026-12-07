@@ -1128,7 +1128,7 @@ fn session_start_surfaces_workspace_capabilities_and_omits_unindexed() {
         .unwrap();
     assert_eq!(
         ctx,
-        "Footnote workspace: Code Graph (resolved, 2 files, 2 blocks, 3 symbols; use footnote_code); cached Library docs (serde; use footnote_recall(all=true))."
+        "Footnote workspace: Code Graph (resolved, 2 files, 2 blocks, 3 symbols; batch multi-file search/outline/slices via footnote_code(op=\"search\"|\"outline\"|\"read\", target=[...])); cached Library docs (serde; use footnote_recall(all=true)); top: src/, Cargo.toml."
     );
     assert!(!ctx.contains("flask") && !ctx.contains("tokio"));
 

@@ -41,7 +41,9 @@ use self::untrusted::{idle_handoff_minutes_hit, scan_skills, transcript_model, t
 #[cfg(feature = "library")]
 use self::untrusted::{scan_untrusted_transcript, watch_skills};
 #[cfg(feature = "code")]
-use self::workspace::{WORKSPACE_CAPABILITIES_SCORE, probe_workspace_capabilities};
+use self::workspace::{
+    WORKSPACE_CAPABILITIES_SCORE, probe_cold_workspace_orientation, probe_workspace_capabilities,
+};
 
 use crate::session_context::Delivery;
 
@@ -87,7 +89,6 @@ pub(crate) fn unloadable_model(models: &[PathBuf]) -> Option<&Path> {
 const VISIBLE: &str = "Footnote memory: when one of these memories, or one recalled later in this session, shapes your answer, say so in a few words (for example \"from memory: ...\"). Do not mention memories that played no part.";
 const HANDOFF: &str = r#"Footnote: this session's context is {tokens} tokens, and every call re-reads all of it. Before you stop, save one concise handoff memory (<= 450 characters) with the footnote_remember tool (MCP server footnote-memory): kind "session", scope "{project}", observed_at "{today}", tags ["handoff"], stating only unfinished state not readable from code or git history (active goal, open decisions/blockers, exact next step, and key files/issues — skip git-log recaps or committed-change lists). Then tell the user in one short line that you saved the handoff (its id); the next compaction or /clear picks it up, as Footnote brings it back first. Then stop."#;
 const IDLE_HANDOFF: &str = r#"Footnote: this session was idle for {idle_min} min (1h prompt cache expired) with {tokens} tokens in context; continuing pays repeated cold cache writes. Before you stop, save one concise handoff memory (<= 450 characters) with the footnote_remember tool (MCP server footnote-memory): kind "session", scope "{project}", observed_at "{today}", tags ["handoff"], stating only unfinished state not readable from code or git history (active goal, open decisions/blockers, exact next step, and key files/issues — skip git-log recaps or committed-change lists). Then tell the user in one short line that you saved the handoff (its id) so they can /clear cleanly. Then stop."#;
-const LEAN_B_RULES: &str = include_str!("../../rules/lean/LEAN-B.md");
 const MAX_EVENT: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -250,7 +251,7 @@ impl Default for Settings {
             startup_pack: "compact".into(),
             subagent_context: "full".into(),
             lean_rules: false,
-            lean_prose: "full".into(),
+            lean_prose: "lite".into(),
         }
     }
 }
@@ -557,7 +558,13 @@ fn context(event: &Event, text: String) -> Option<Value> {
     if text.is_empty() {
         None
     } else if event.agy {
-        Some(json!({"injectSteps": [{"systemMessage": {"systemMessage": text}}]}))
+        match event.name.as_str() {
+            // Antigravity PreToolUse proto accepts decision/reason/permissionOverrides/overwrite (no injectSteps).
+            "PreToolUse" => Some(json!({"decision": "allow", "reason": text})),
+            // Antigravity PostToolUse proto accepts only {} or overwriteResult (no injectSteps).
+            "PostToolUse" | "PostToolUseFailure" => None,
+            _ => Some(json!({"injectSteps": [{"systemMessage": {"systemMessage": text}}]})),
+        }
     } else {
         Some(
             json!({"hookSpecificOutput": {"hookEventName": event.name, "additionalContext": text}}),
@@ -1006,6 +1013,11 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
             if !binding
                 && let Some(cap_line) =
                     probe_workspace_capabilities(state, Path::new(&main_root), Path::new(&e.cwd))
+                        .or_else(|| {
+                            s.lean_rules
+                                .then(|| probe_cold_workspace_orientation(Path::new(&main_root)))
+                                .flatten()
+                        })
             {
                 alloc.push_block(
                     TurnSection::WorkspaceCapabilities,

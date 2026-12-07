@@ -25,13 +25,13 @@ const MAX_INLINE_BYTES: usize = 10_000;
 const MAX_LINE_CHARS: usize = 200;
 
 #[derive(Default)]
-struct FootnoteIgnore {
+pub(crate) struct FootnoteIgnore {
     directories: HashMap<PathBuf, Option<Gitignore>>,
 }
 
 impl FootnoteIgnore {
     // Apply these exclusions separately so an explicit path or --glob cannot override them.
-    fn ignores(&mut self, path: &Path, is_dir: bool) -> bool {
+    pub(crate) fn ignores(&mut self, path: &Path, is_dir: bool) -> bool {
         for parent in path.ancestors().skip(1) {
             if !self.directories.contains_key(parent) {
                 let file = parent.join(".footnoteignore");

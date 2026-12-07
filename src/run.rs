@@ -129,7 +129,15 @@ pub fn classify_command(cmd: &[String]) -> CommandFamily {
             CommandFamily::TestRunner
         }
         "python" | "python3" | "py" | "uv" => {
-            if cmd.iter().any(|a| a == "pytest" || a == "unittest") {
+            if cmd.iter().any(|a| {
+                a == "pytest"
+                    || a == "unittest"
+                    || a.to_ascii_lowercase().contains("test")
+                    || a.to_ascii_lowercase().contains("check")
+                    || a.to_ascii_lowercase().contains("lint")
+                    || a.to_ascii_lowercase().contains("verify")
+                    || a.to_ascii_lowercase().contains("bench")
+            }) {
                 CommandFamily::TestRunner
             } else if cmd
                 .iter()
@@ -145,6 +153,16 @@ pub fn classify_command(cmd: &[String]) -> CommandFamily {
             sub.as_deref(),
             Some("issue" | "pr" | "run" | "release" | "repo")
         ) && cmd.iter().any(|a| a == "--json") =>
+        {
+            CommandFamily::JsonArray
+        }
+        "glab"
+            if matches!(
+                sub.as_deref(),
+                Some("issue" | "mr" | "ci" | "release" | "repo")
+            ) && !cmd.iter().any(|a| {
+                matches!(a.as_str(), "auth" | "config" | "-q" | "--jq" | "--template")
+            }) =>
         {
             CommandFamily::JsonArray
         }
@@ -3225,7 +3243,21 @@ fn filter_cargo_test(raw: &str) -> String {
     if kept.is_empty() {
         raw.to_string()
     } else {
-        kept.join("\n")
+        let joined = kept.join("\n");
+        const TEST_RUNNER_MAX_BYTES: usize = 2_400;
+        if joined.len() <= TEST_RUNNER_MAX_BYTES {
+            joined
+        } else {
+            let head_budget = (TEST_RUNNER_MAX_BYTES * 28) / 100;
+            let tail_budget = TEST_RUNNER_MAX_BYTES.saturating_sub(head_budget + 40);
+            let head_end = joined.floor_char_boundary(head_budget);
+            let tail_start = joined.ceil_char_boundary(joined.len().saturating_sub(tail_budget));
+            format!(
+                "{}\n[... middle truncated ...]\n{}",
+                &joined[..head_end],
+                &joined[tail_start..]
+            )
+        }
     }
 }
 
@@ -3290,19 +3322,144 @@ fn is_go_package_header(line: &str) -> bool {
         && words.next().is_none()
 }
 
+fn normalize_terminal_output(raw: &str) -> String {
+    let norm = raw.replace("\r\n", "\n");
+    let mut out = Vec::new();
+    for line in norm.split('\n') {
+        let after_2k = line.rsplit("\x1b[2K").next().unwrap_or(line);
+        let frame = if after_2k.contains('\r') {
+            let last_non_empty = after_2k
+                .split('\r')
+                .map(strip_ansi)
+                .rfind(|s| !s.trim().is_empty());
+            match last_non_empty {
+                Some(s) => s,
+                None => continue,
+            }
+        } else {
+            let stripped = strip_ansi(after_2k);
+            if line.contains("\x1b[2K") && stripped.trim().is_empty() {
+                continue;
+            }
+            stripped
+        };
+        out.push(frame);
+    }
+    out.join("\n")
+}
+
+fn strip_benign_zero_counts(line: &str) -> String {
+    let mut s = line.to_ascii_lowercase();
+    for pat in [
+        "0 errors",
+        "0 error",
+        "0 warnings",
+        "0 warning",
+        "0 failures",
+        "0 failure",
+        "no errors",
+        "no warnings",
+        "errors: 0",
+        "errors=0",
+        "failures: 0",
+        "failures=0",
+        "warnings: 0",
+        "warnings=0",
+    ] {
+        let mut search_from = 0usize;
+        while let Some(rel) = s[search_from..].find(pat) {
+            let pos = search_from + rel;
+            let prefix = &s[..pos];
+            let next = s.as_bytes().get(pos + pat.len()).copied();
+            let left_ok = prefix
+                .as_bytes()
+                .last()
+                .is_none_or(|b| !b.is_ascii_alphanumeric())
+                && !prefix.ends_with("worker #")
+                && !prefix.ends_with("task-");
+            let right_ok = if pat.ends_with('0') {
+                next.is_none_or(|b| !b.is_ascii_digit())
+            } else {
+                next.is_none_or(|b| !b.is_ascii_alphanumeric())
+            };
+            if left_ok && right_ok {
+                s.replace_range(pos..pos + pat.len(), " ");
+                search_from = pos + 1;
+            } else {
+                search_from = pos + pat.len();
+            }
+        }
+    }
+    s
+}
+
+fn is_benign_zero_noise(trimmed: &str) -> bool {
+    if is_runner_total(trimmed) {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    let stripped = strip_benign_zero_counts(&low);
+    stripped != low
+        && !["fail", "error", "assert", "panic", "exception", "traceback"]
+            .iter()
+            .any(|kw| stripped.contains(kw))
+}
+
+fn is_json_info_log(trimmed: &str) -> bool {
+    if !(trimmed.starts_with('{') && trimmed.ends_with('}')) {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    let is_info_level = low.contains("\"level\":10")
+        || low.contains("\"level\":20")
+        || low.contains("\"level\":30")
+        || low.contains("\"level\": 10")
+        || low.contains("\"level\": 20")
+        || low.contains("\"level\": 30")
+        || low.contains("\"level\":\"trace\"")
+        || low.contains("\"level\":\"debug\"")
+        || low.contains("\"level\":\"info\"")
+        || low.contains("\"level\": \"trace\"")
+        || low.contains("\"level\": \"debug\"")
+        || low.contains("\"level\": \"info\"");
+    if !is_info_level {
+        return false;
+    }
+    let cleaned = strip_benign_zero_counts(&low);
+    let has_real_error = cleaned.contains("\"statuscode\":5")
+        || cleaned.contains("\"statuscode\": 5")
+        || cleaned.contains("status=5")
+        || cleaned.contains("http/1.1 5")
+        || cleaned.contains("http/2 5")
+        || cleaned.contains("error")
+        || cleaned.contains("exception")
+        || cleaned.contains("failed")
+        || cleaned.contains("fatal")
+        || cleaned.contains("panic");
+    !has_real_error
+}
+
 fn filter_test_runner(raw: &str) -> String {
     if raw.len() <= TEST_RUNNER_PASSTHROUGH_BYTES {
         return raw.to_string();
     }
-    let clean = strip_ansi(raw);
+    let clean = normalize_terminal_output(raw);
     let mut kept = Vec::new();
     let mut saw_passing = false;
     let mut in_failure_block = false;
+    let mut dropped_noise = 0usize;
+    let mut non_noise_tail: Vec<String> = Vec::new();
+    let push_tail = |tail: &mut Vec<String>, line: &str| {
+        if tail.len() == 5 {
+            tail.remove(0);
+        }
+        tail.push(line.to_string());
+    };
 
     for line in clean.lines() {
         let trimmed = line.trim();
 
-        // Detect passing individual test lines across pytest, node --test, jest/vitest, go test.
+        // Detect passing individual test lines across pytest, node --test, jest/vitest, go test, unittest.
         if !in_failure_block
             && (trimmed.starts_with("✔ ")
                 || trimmed.starts_with("✓ ")
@@ -3312,10 +3469,16 @@ fn filter_test_runner(raw: &str) -> String {
                 || trimmed.starts_with("ok  \t")
                 || trimmed.ends_with(" PASSED")
                 || trimmed.contains(" PASSED [")
+                || (trimmed.starts_with("test_") && trimmed.ends_with(" ... ok"))
                 || (trimmed.chars().all(|c| c == '.' || c == 's' || c == ' ')
                     && trimmed.contains('.')))
         {
             saw_passing = true;
+            continue;
+        }
+
+        if is_json_info_log(trimmed) || is_benign_zero_noise(trimmed) {
+            dropped_noise += 1;
             continue;
         }
 
@@ -3337,9 +3500,32 @@ fn filter_test_runner(raw: &str) -> String {
             continue;
         }
 
+        if !trimmed.is_empty() {
+            push_tail(&mut non_noise_tail, line);
+        }
+
+        if !in_failure_block && trimmed.starts_with("PASS:") {
+            saw_passing = true;
+            if kept.len() < 12 {
+                kept.push(line.to_string());
+            }
+            continue;
+        }
+
+        // Unittest verdict/count lines close any failure block rather than opening one on `FAILED (...)`.
+        if trimmed.starts_with("FAILED (")
+            || (trimmed.starts_with("Ran ") && trimmed.contains(" tests in "))
+        {
+            in_failure_block = false;
+            kept.push(line.to_string());
+            continue;
+        }
+
         if trimmed.starts_with("===") && trimmed.contains("FAILURES")
             || trimmed.starts_with("___ ")
             || trimmed.starts_with("FAIL ")
+            || trimmed.starts_with("FAIL:")
+            || trimmed.starts_with("ERROR:")
             || trimmed.starts_with("FAILED ")
             || trimmed.starts_with("--- FAIL:")
             || trimmed.starts_with("✖ ")
@@ -3391,21 +3577,45 @@ fn filter_test_runner(raw: &str) -> String {
         }
     }
 
+    const TEST_RUNNER_MAX_BYTES: usize = 2_400;
+    let cap_output = |joined: String| -> String {
+        if joined.len() <= TEST_RUNNER_MAX_BYTES {
+            joined
+        } else {
+            let head_budget = (TEST_RUNNER_MAX_BYTES * 28) / 100;
+            let tail_budget = TEST_RUNNER_MAX_BYTES.saturating_sub(head_budget + 40);
+            let head_end = joined.floor_char_boundary(head_budget);
+            let tail_start = joined.ceil_char_boundary(joined.len().saturating_sub(tail_budget));
+            format!(
+                "{}\n[... middle truncated ...]\n{}",
+                &joined[..head_end],
+                &joined[tail_start..]
+            )
+        }
+    };
+
     // Passing lines are counted by no runner here, so the summary states no number the raw output did not print (#328).
     if kept.is_empty() && saw_passing {
         return "tests: ok".to_string();
     }
+    if kept.is_empty() && dropped_noise > 0 {
+        return if non_noise_tail.is_empty() {
+            "tests: ok".to_string()
+        } else {
+            cap_output(non_noise_tail.join("\n"))
+        };
+    }
     if saw_passing
-        && !kept
-            .iter()
-            .any(|l| l.contains("passed") || l.contains("pass "))
+        && !kept.iter().any(|l| {
+            l.contains("passed") || l.contains("pass ") || l.trim_start().starts_with("PASS:")
+        })
     {
         kept.push("(passing test lines omitted)".to_string());
     }
     if kept.is_empty() {
         raw.to_string()
     } else {
-        kept.join("\n")
+        cap_output(kept.join("\n"))
     }
 }
 
@@ -3628,11 +3838,11 @@ fn filter_git_log(raw: &str) -> String {
 fn filter_git_diff(raw: &str) -> String {
     let lines: Vec<&str> = raw.lines().collect();
     let mut out = Vec::new();
-    let mut in_patch = !raw.starts_with("commit ");
+    let mut in_patch = false;
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
-        if line.starts_with("diff --") {
+        if line.starts_with("diff --") || line.starts_with("@@ ") {
             in_patch = true;
         }
         if line.starts_with("index ")
@@ -3877,12 +4087,38 @@ fn filter_linter(raw: &str) -> String {
 }
 
 fn filter_generic(raw: &str) -> String {
-    if raw.len() <= GENERIC_THRESHOLD_BYTES {
+    if raw.len() <= 256 {
         return raw.to_string();
     }
-    let lines: Vec<&str> = raw.lines().collect();
-    if lines.len() <= 60 {
+    let clean = normalize_terminal_output(raw);
+    let mut filtered_lines: Vec<&str> = Vec::new();
+    let mut info_omitted = 0usize;
+    for l in clean.lines() {
+        if is_json_info_log(l.trim()) {
+            info_omitted += 1;
+        } else {
+            filtered_lines.push(l);
+        }
+    }
+    if info_omitted < 4 && raw.len() <= GENERIC_THRESHOLD_BYTES {
         return raw.to_string();
+    }
+    if info_omitted >= 4 {
+        let mut body = filtered_lines.join("\n");
+        body.push_str(&format!(
+            "\n[... {info_omitted} info log lines omitted ...]"
+        ));
+        if filtered_lines.len() <= 60 && body.len() <= GENERIC_THRESHOLD_BYTES {
+            return body;
+        }
+    }
+    let lines = if info_omitted >= 4 {
+        filtered_lines
+    } else {
+        clean.lines().collect()
+    };
+    if lines.len() <= 60 {
+        return lines.join("\n");
     }
     let head = 20usize;
     let tail = 20usize;
@@ -3913,13 +4149,14 @@ fn filter_generic(raw: &str) -> String {
 
 #[must_use]
 fn is_important_line(line: &str) -> bool {
-    let low = line.to_ascii_lowercase();
+    let low = strip_benign_zero_counts(line);
     low.contains("error")
         || low.contains("failed")
         || low.contains("panic")
         || low.contains("exception")
         || low.contains("traceback")
         || low.contains("assertion")
+        || low.contains("assert")
         || low.contains("warning:")
         || low.contains(" err!")
         || low.starts_with("err!")
@@ -5581,6 +5818,8 @@ fn is_agy_edit_tool(tool: &str) -> bool {
         tool.to_ascii_lowercase().as_str(),
         "edit_file"
             | "write_file"
+            | "write_to_file"
+            | "sed_file"
             | "multi_edit"
             | "replace_file_content"
             | "multi_replace_file_content"
@@ -5883,7 +6122,7 @@ fn candidate_workspace_roots(event: &Value) -> Vec<PathBuf> {
 }
 
 #[cfg(feature = "code")]
-fn find_indexed_root_for_file(event: &Value, file: &Path) -> Option<(PathBuf, String)> {
+fn find_indexed_root_for_file(event: &Value, file: &Path) -> Option<(PathBuf, PathBuf, String)> {
     let canon_file = fs::canonicalize(file).ok()?;
     for root in candidate_workspace_roots(event) {
         if let Ok(canon_root) = fs::canonicalize(&root)
@@ -5891,7 +6130,7 @@ fn find_indexed_root_for_file(event: &Value, file: &Path) -> Option<(PathBuf, St
             && let Ok(db) = crate::app::code_db(&root)
             && db.exists()
         {
-            return Some((db, rel.to_string_lossy().replace('\\', "/")));
+            return Some((db, canon_root, rel.to_string_lossy().replace('\\', "/")));
         }
     }
     let mut cur = canon_file.parent();
@@ -5901,7 +6140,11 @@ fn find_indexed_root_for_file(event: &Value, file: &Path) -> Option<(PathBuf, St
             && db.exists()
             && let Ok(rel) = canon_file.strip_prefix(dir)
         {
-            return Some((db, rel.to_string_lossy().replace('\\', "/")));
+            return Some((
+                db,
+                dir.to_path_buf(),
+                rel.to_string_lossy().replace('\\', "/"),
+            ));
         }
         cur = dir.parent();
     }
@@ -5924,6 +6167,43 @@ fn agy_grep_guidance(event: &Value) -> Option<String> {
 /// the code graph indexed gets the file's outline instead, so the agent reads only the part it needs. Anything else
 /// (a slice, a small or unindexed file) passes through.
 #[cfg(feature = "code")]
+fn format_outline_symbols(symbols: &[Value]) -> Option<String> {
+    const OUTLINE_DENY_MAX_BYTES: usize = 1_400;
+    let filtered: Vec<&Value> = symbols
+        .iter()
+        .filter(|s| {
+            let name = s["name"].as_str().unwrap_or_default().trim();
+            let kind = s["kind"].as_str().unwrap_or_default();
+            !name.is_empty() && kind != "other"
+        })
+        .collect();
+    if filtered.is_empty() {
+        return None;
+    }
+    let mut list: Vec<String> = Vec::new();
+    let mut used_bytes = 0usize;
+    for s in filtered.iter().take(OUTLINE_MAX) {
+        let entry = format!(
+            "{}-{} {} {}",
+            s["lines"][0],
+            s["lines"][1],
+            s["kind"].as_str().unwrap_or_default(),
+            s["name"].as_str().unwrap_or_default()
+        );
+        let need = entry.len() + usize::from(!list.is_empty());
+        if !list.is_empty() && used_bytes + need > OUTLINE_DENY_MAX_BYTES {
+            break;
+        }
+        used_bytes += need;
+        list.push(entry);
+    }
+    if filtered.len() > list.len() {
+        list.push(format!("... {} more symbols", filtered.len() - list.len()));
+    }
+    Some(list.join("\n"))
+}
+
+#[cfg(feature = "code")]
 fn outline_instead(event: &Value, agent: &str) -> Option<String> {
     let input = tool_input_object(event)?;
     if has_slice_args(input) {
@@ -5942,38 +6222,47 @@ fn outline_instead(event: &Value, agent: &str) -> Option<String> {
         .iter()
         .filter(|&&b| b == b'\n')
         .count();
-    let eligible = lines >= OUTLINE_UNCONDITIONAL_LINES
-        || (lines >= OUTLINE_LINES && meta.len() >= OUTLINE_MIN_BYTES);
+    let is_md = file
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"));
+    // Antigravity locally allowlists `read_file` (~7ms, zero cloud safety review), so only block
+    // >=500L code files or >=300L Markdown docs there; keep >=200L/6KB outline-first for other agents.
+    let eligible = if agent == "antigravity" {
+        lines >= OUTLINE_UNCONDITIONAL_LINES
+            || (is_md && lines >= 300 && meta.len() >= OUTLINE_MIN_BYTES)
+    } else {
+        lines >= OUTLINE_UNCONDITIONAL_LINES
+            || (lines >= OUTLINE_LINES && meta.len() >= OUTLINE_MIN_BYTES)
+    };
     if !eligible {
         return None;
     }
-    let (db, rel) = find_indexed_root_for_file(event, &file)?;
-    let v = footnote_code::outline(&db, &rel).ok()?;
-    let symbols = v["symbols"].as_array().filter(|s| !s.is_empty())?;
-    let mut list: Vec<String> = symbols
-        .iter()
-        .take(OUTLINE_MAX)
-        .map(|s| {
-            format!(
-                "{}-{} {} {}",
-                s["lines"][0],
-                s["lines"][1],
-                s["kind"].as_str().unwrap_or_default(),
-                s["name"].as_str().unwrap_or_default()
-            )
-        })
-        .collect();
-    if symbols.len() > OUTLINE_MAX {
-        list.push(format!("... {} more", symbols.len() - OUTLINE_MAX));
-    }
+    let (db, repo_root, rel) = find_indexed_root_for_file(event, &file)?;
+    let formatted = if let Ok(v) = footnote_code::outline(&db, &rel)
+        && let Some(symbols) = v["symbols"].as_array().filter(|s| !s.is_empty())
+    {
+        format_outline_symbols(symbols)?
+    } else if is_md
+        && lines >= 300
+        && meta.len() >= OUTLINE_MIN_BYTES
+        && let Some(headings) = footnote_code::markdown_outline_lines(&repo_root, &rel, OUTLINE_MAX)
+    {
+        let md_syms: Vec<Value> = headings
+            .into_iter()
+            .map(|(s, e, name)| json!({"lines": [s, e], "kind": "heading", "name": name}))
+            .collect();
+        format_outline_symbols(&md_syms)?
+    } else {
+        return None;
+    };
     let hint = if agent == "antigravity" {
         "Read it again with StartLine and EndLine for the part you need (e.g. StartLine: 1, EndLine: 200)."
     } else {
         "Read it again with offset and limit for the part you need (limit 2000 reads it whole)."
     };
     Some(format!(
-        "{rel} has {lines} lines, so Footnote gives its outline first (lines, kind, name):\n{}\n{hint}",
-        list.join("\n")
+        "{rel} has {lines} lines, so Footnote gives its outline first (lines, kind, name):\n{formatted}\n{hint} Or batch slices via footnote_code(op=\"read\", target=[\"path:a-b\",...])."
     ))
 }
 
@@ -7450,5 +7739,222 @@ PASS
             });
             println!("LEAN21_INPROC:{row}");
         }
+    }
+
+    #[test]
+    fn filter_git_diff_preserves_stat_lines_and_trims_patch_context() {
+        let stat_raw = " src/run.rs  | 12 +++++++-----\n src/mcp.rs  |  4 ++--\n 2 files changed, 9 insertions(+), 7 deletions(-)";
+        let stat_out = filter_git_diff(stat_raw);
+        assert!(
+            stat_out.contains("src/run.rs  | 12 +++++++-----"),
+            "{stat_out}"
+        );
+        assert!(stat_out.contains("src/mcp.rs  |  4 ++--"), "{stat_out}");
+        assert!(stat_out.contains("2 files changed"), "{stat_out}");
+
+        let patch_raw = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,6 +1,6 @@\n ctx1\n ctx2\n ctx3\n-old\n+new\n ctx4\n ctx5";
+        let patch_out = filter_git_diff(patch_raw);
+        assert!(!patch_out.contains(" ctx1"), "{patch_out}");
+        assert!(patch_out.contains(" ctx3"), "{patch_out}");
+        assert!(patch_out.contains("-old"), "{patch_out}");
+        assert!(patch_out.contains("+new"), "{patch_out}");
+        assert!(patch_out.contains(" ctx4"), "{patch_out}");
+        assert!(!patch_out.contains(" ctx5"), "{patch_out}");
+    }
+
+    #[test]
+    fn classify_glab_and_python_script_compaction() {
+        let glab_cmd: Vec<String> = ["glab", "mr", "list"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(classify_command(&glab_cmd), CommandFamily::JsonArray);
+
+        let py_cmd: Vec<String> = ["python", "tools/run_noisy_tests.py"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(classify_command(&py_cmd), CommandFamily::TestRunner);
+
+        let mut raw = String::new();
+        for i in 0..250 {
+            if i == 137 {
+                raw.push_str("ASSERTION FAILED: expected 42, got 0\n");
+            } else if i % 2 == 0 {
+                raw.push_str(&format!(
+                    "[OK] check_{i} passed in 1ms with verbose details\n"
+                ));
+            } else {
+                raw.push_str(&format!(
+                    "[WARN] check_{i} minor note with verbose details\n"
+                ));
+            }
+        }
+        let filtered = filter_output(CommandFamily::TestRunner, None, &raw);
+        assert!(
+            filtered.contains("ASSERTION FAILED: expected 42, got 0"),
+            "{filtered}"
+        );
+        assert!(
+            filtered.len() * 100 < raw.len() * 40,
+            "expected >60% savings: {} -> {}",
+            raw.len(),
+            filtered.len()
+        );
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn outline_instead_filters_unnamed_and_other_rows() {
+        let symbols = vec![
+            serde_json::json!({"lines": [10, 10], "kind": "other", "name": ""}),
+            serde_json::json!({"lines": [12, 12], "kind": "other", "name": "param_x"}),
+            serde_json::json!({"lines": [15, 15], "kind": "function", "name": "   "}),
+            serde_json::json!({"lines": [20, 45], "kind": "function", "name": "encode_batch"}),
+            serde_json::json!({"lines": [50, 80], "kind": "class", "name": "Codec"}),
+        ];
+        let out = format_outline_symbols(&symbols).expect("should keep real symbols");
+        assert!(!out.contains(" other "), "unexpected other row: {out}");
+        assert!(!out.contains("param_x"), "unexpected param row: {out}");
+        assert!(out.contains("20-45 function encode_batch"), "{out}");
+        assert!(out.contains("50-80 class Codec"), "{out}");
+
+        let only_junk = vec![
+            serde_json::json!({"lines": [1, 1], "kind": "other", "name": ""}),
+            serde_json::json!({"lines": [2, 2], "kind": "function", "name": ""}),
+        ];
+        assert!(format_outline_symbols(&only_junk).is_none());
+    }
+
+    #[test]
+    fn filter_test_runner_compacts_unittest_json_info_and_spinners() {
+        let mut raw = String::new();
+        raw.push_str("loading\r\x1b[2Kready\n");
+        for i in 0..80 {
+            raw.push_str(&format!(
+                "{{\"level\":30,\"msg\":\"tick {i}\",\"statusCode\":200}}\n"
+            ));
+        }
+        raw.push_str("test_alpha (suite.TestCore) ... ok\n");
+        raw.push_str("FAIL: test_beta (suite.TestCore)\n");
+        raw.push_str("Traceback (most recent call last):\n");
+        raw.push_str("  File \"test_core.py\", line 42, in test_beta\n");
+        raw.push_str("AssertionError: expected 1 got 2\n");
+        raw.push_str("Ran 2 tests in 0.012s\n");
+        raw.push_str("FAILED (failures=1)\n");
+
+        let out = filter_test_runner(&raw);
+        assert!(out.contains("FAIL: test_beta"));
+        assert!(out.contains("AssertionError: expected 1 got 2"));
+        assert!(out.contains("FAILED (failures=1)"));
+        assert!(!out.contains("tick 10"));
+        assert!(!out.contains("test_alpha (suite.TestCore) ... ok"));
+    }
+
+    #[test]
+    fn filter_generic_strips_json_info_and_spinner_frames() {
+        let mut raw = String::new();
+        raw.push_str("step 1\rstep 2\r\x1b[2Kstep 3\n");
+        for i in 0..300 {
+            raw.push_str(&format!(
+                "{{\"level\":\"info\",\"msg\":\"ok {i} padding_for_generic_threshold_bytes\"}}\n"
+            ));
+        }
+        raw.push_str("ERROR: HTTP 500 from upstream\n");
+        let out = filter_generic(&raw);
+        assert!(out.contains("ERROR: HTTP 500 from upstream"));
+        assert!(out.contains("300 info log lines omitted"));
+        assert!(!out.contains("ok 12"));
+        assert!(!out.contains("step 1"));
+    }
+
+    #[test]
+    fn filter_generic_strips_json_info_under_threshold() {
+        let mut raw = String::new();
+        raw.push_str("loading 10%\r\x1b[2Kloading 20%\r\x1b[2Kdone\n");
+        for i in 0..80 {
+            raw.push_str(&format!("{{\"level\": \"info\", \"seq\": {i}}}\n"));
+        }
+        raw.push_str("ERROR: HTTP 500 upstream timeout\n");
+        assert!(raw.len() <= GENERIC_THRESHOLD_BYTES);
+        let out = filter_generic(&raw);
+        assert!(out.contains("ERROR: HTTP 500 upstream timeout"));
+        assert!(out.contains("80 info log lines omitted"));
+        assert!(!out.contains("\"level\": \"info\""));
+    }
+
+    #[test]
+    fn filter_test_runner_unittest_failed_summary_drops_trailing_json_info_and_keeps_both_tracebacks()
+     {
+        let mut raw = String::new();
+        raw.push_str(
+            "======================================================================\n\
+             FAIL: test_drift_bps_exact (tests.test_reconciler.TestReconciler.test_drift_bps_exact)\n\
+             ----------------------------------------------------------------------\n\
+             Traceback (most recent call last):\n\
+               File \"tests/test_reconciler.py\", line 21, in test_drift_bps_exact\n\
+                 self.assertEqual(compute_drift_bps(10000, 10010), 10)\n\
+             AssertionError: 20010 != 10\n\
+             \n\
+             ======================================================================\n\
+             FAIL: test_within_tolerance (tests.test_reconciler.TestReconciler.test_within_tolerance)\n\
+             ----------------------------------------------------------------------\n\
+             Traceback (most recent call last):\n\
+               File \"tests/test_reconciler.py\", line 24, in test_within_tolerance\n\
+                 self.assertTrue(is_within_tolerance(10000, 10010, max_bps=15))\n\
+             AssertionError: False is not true\n\
+             \n\
+             ----------------------------------------------------------------------\n\
+             Ran 2 tests in 0.001s\n\
+             \n\
+             FAILED (failures=2)\n",
+        );
+        for i in 0..80 {
+            raw.push_str(&format!(
+                "{{\"level\": \"info\", \"seq\": {i}, \"msg\": \"reconciler heartbeat ok\"}}\n"
+            ));
+        }
+        raw.push_str("Summary: 0 errors, 0 warnings\n");
+
+        let out = filter_test_runner(&raw);
+        assert!(out.contains("FAIL: test_drift_bps_exact"), "{out}");
+        assert!(out.contains("FAIL: test_within_tolerance"), "{out}");
+        assert!(out.contains("AssertionError: False is not true"), "{out}");
+        assert!(out.contains("FAILED (failures=2)"), "{out}");
+        assert!(!out.contains("reconciler heartbeat ok"), "{out}");
+        assert!(!out.contains("Summary: 0 errors"), "{out}");
+        assert!(
+            out.len() < 1_200,
+            "expected compact output <1200 B, got {}",
+            out.len()
+        );
+    }
+
+    #[test]
+    fn filter_test_runner_compacts_passing_json_info_check_scripts() {
+        let mut types_raw = String::new();
+        for step in 0..130 {
+            types_raw.push_str(&format!(
+                "{{\"level\": \"info\", \"check\": \"tools/check_types.py\", \"step\": {step}}}\n"
+            ));
+        }
+        types_raw.push_str("PASS: tools/check_types.py\n");
+        assert_eq!(filter_test_runner(&types_raw), "PASS: tools/check_types.py");
+
+        let mut ops_raw = String::new();
+        for step in 0..130 {
+            ops_raw.push_str(&format!(
+                "{{\"level\": \"info\", \"check\": \"tools/check_ops.py\", \"step\": {step}}}\n"
+            ));
+        }
+        ops_raw.push_str("CHECK_OPS_OK\n");
+        assert_eq!(filter_test_runner(&ops_raw), "CHECK_OPS_OK");
+    }
+
+    #[test]
+    fn is_important_line_ignores_benign_zero_counts() {
+        assert!(!is_important_line("Build succeeded: 0 errors, 0 warnings."));
+        assert!(is_important_line("Found 10 errors in build output."));
+        assert!(is_important_line("worker #0 error: connection refused"));
     }
 }

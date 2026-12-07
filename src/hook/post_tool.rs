@@ -460,7 +460,7 @@ pub(super) fn handle_post_tool_branch_switch(
     e: &Event,
     event: &Value,
 ) -> Result<Option<Value>> {
-    if e.name != "PostToolUse" {
+    if e.name != "PostToolUse" || e.agy {
         return Ok(None);
     }
     let cmd = extract_failed_command_line(event);
@@ -676,6 +676,9 @@ pub(super) fn handle_post_tool_failure(
     if let Some(src) = untrusted_source_in_event(event) {
         let project = project_of(&e.cwd);
         let _ = crate::agent_skills::mark_session_untrusted(state, &e.session, &project, &src);
+    }
+    if e.agy {
+        return Ok(None);
     }
     let tool = hook_tool_name(event);
     if !is_shell_tool(tool) {

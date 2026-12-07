@@ -1509,18 +1509,32 @@ fn memory_database_points_from_records_to_chunks() {
     let t = tmp();
     let state = t.path().join("state");
     fs::create_dir(&state).unwrap();
-    let r = memory_session(
+    let project = t.path().join("alpha-app");
+    fs::create_dir_all(&project).unwrap();
+    common::init_git_repo(&project);
+    let r = memory_session_in(
         &state,
+        Some(&project),
         &[
             three_memories(),
             ("footnote_get", json!({"id": 1, "kind": "record"})),
+            ("footnote_get", json!({"id": 2, "kind": "record"})),
+            ("footnote_get", json!({"id": 9999, "kind": "record"})),
             ("footnote_info", json!({"op": "export"})),
         ],
     );
-    assert_eq!(r[1]["isError"], json!(true));
-    assert!(text(&r[1]).contains("kind=\"chunk\""), "{}", r[1]);
-    assert_eq!(r[2]["isError"], json!(false), "{}", r[2]);
-    let export: Value = serde_json::from_str(&text(&r[2])).unwrap();
+    assert_eq!(r[1]["isError"], json!(false), "{}", r[1]);
+    assert!(
+        text(&r[1]).contains("Connection pool size 64 increased tail latency"),
+        "{}",
+        r[1]
+    );
+    assert_eq!(r[2]["isError"], json!(true), "{}", r[2]);
+    assert!(text(&r[2]).contains("kind=\"chunk\""), "{}", r[2]);
+    assert_eq!(r[3]["isError"], json!(true), "{}", r[3]);
+    assert!(text(&r[3]).contains("kind=\"chunk\""), "{}", r[3]);
+    assert_eq!(r[4]["isError"], json!(false), "{}", r[4]);
+    let export: Value = serde_json::from_str(&text(&r[4])).unwrap();
     assert_eq!(export["memories"], 3, "{export}");
     assert!(export["note"].as_str().unwrap().contains("chunks"));
 }

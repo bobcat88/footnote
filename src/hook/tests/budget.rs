@@ -12,8 +12,8 @@ fn push_or_pull_rule_decides_full_pointer_or_omit_from_session_economics() {
     assert_eq!(early.decide(0.85, 200, 60), PushDecision::Full);
     // Moderate relevance below push min (0.35 < 0.45): Pointer.
     assert_eq!(early.decide(0.35, 200, 60), PushDecision::Pointer);
-    // Very large item early in session (delta = 100 tok * 38 = 3800 > 0.85 * 3000 = 2550): Pointer.
-    assert_eq!(early.decide(0.85, 460, 60), PushDecision::Pointer);
+    // Very large item early in session (delta = 210 tok * 38 = 7980 > 0.85 * 9000 = 7650): Pointer.
+    assert_eq!(early.decide(0.85, 900, 60), PushDecision::Pointer);
     // Late in a 154k session (C_rt = 38_500, calls_left = 10): pull_expected (0.85 * 38_500 = 32_725) > 100 * 10 -> Full.
     let late = PushOrPullContext::from_session(18, Some(154_000));
     assert_eq!(late.decide(0.85, 460, 60), PushDecision::Full);
@@ -238,7 +238,7 @@ fn replay_154k_session_measures_budget_and_zero_repeats_deterministically() {
                 "text": format!(
                     "Project rule #{}: {topic} — {}",
                     i + 1,
-                    "detailed implementation rationale and edge-case constraint ".repeat(4)
+                    "detailed implementation rationale and edge-case constraint ".repeat(6)
                 ),
                 "kind": if i % 2 == 0 { "fix" } else { "fact" },
                 "scope": "replay-app",
@@ -799,7 +799,7 @@ fn session_start_surfaces_workspace_code_graph_and_cached_docs_without_writes() 
         .unwrap();
     assert_eq!(ctx.lines().count(), 1, "must be one compact line:\n{ctx}");
     assert!(
-        ctx.contains("Code Graph (compiler, 3 files, 2 blocks, 5 symbols; use footnote_code)"),
+        ctx.contains("Code Graph (compiler, 3 files, 2 blocks, 5 symbols; batch multi-file search/outline/slices via footnote_code("),
         "{ctx}"
     );
     #[cfg(feature = "library")]
@@ -1033,6 +1033,64 @@ fn session_start_omits_workspace_capabilities_on_unindexed_folder_and_respects_t
         "st.shown must only record rendered memories: {:?}",
         st.shown
     );
+}
+
+#[cfg(feature = "code")]
+#[test]
+fn session_start_surfaces_cold_workspace_orientation_only_when_lean_rules_enabled() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path().join("state");
+    let repo = t.path().join("cold-repo");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join(".git/objects")).unwrap();
+    fs::create_dir_all(repo.join(".git/refs")).unwrap();
+    fs::write(
+        repo.join(".git/config"),
+        "[core]\n\trepositoryformatversion = 0\n",
+    )
+    .unwrap();
+    fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feature/cold\n").unwrap();
+    fs::write(repo.join("Makefile"), "test:\n\tpytest\n").unwrap();
+
+    let ev = |sid: &str| {
+        json!({
+            "hook_event_name": "SessionStart",
+            "session_id": sid,
+            "cwd": repo.to_string_lossy()
+        })
+    };
+
+    // With lean_rules=false and no Code Graph/memories, SessionStart stays silent (0B).
+    let no_lean = Settings {
+        resident: false,
+        clean_days: 0,
+        lean_rules: false,
+        ..Default::default()
+    };
+    assert!(
+        handle(&state, &no_lean, &ev("cold-nolean"))
+            .unwrap()
+            .is_none()
+    );
+
+    // With lean_rules=true, cold unindexed repos still get top/git/scripts orientation.
+    let lean = Settings {
+        resident: false,
+        clean_days: 0,
+        lean_rules: true,
+        ..Default::default()
+    };
+    let out = handle(&state, &lean, &ev("cold-lean"))
+        .unwrap()
+        .expect("cold orientation + lean rules");
+    let ctx = out["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(ctx.contains("Footnote workspace: "), "{ctx}");
+    assert!(ctx.contains("top: src/, Makefile"), "{ctx}");
+    assert!(ctx.contains("git: feature/cold"), "{ctx}");
+    assert!(ctx.contains("scripts: test"), "{ctx}");
 }
 
 #[cfg(feature = "library")]
