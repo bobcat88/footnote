@@ -404,8 +404,13 @@ pub(crate) fn agent() -> ureq::Agent {
     }
 }
 
-/// Stream `url` into `to`, reporting bytes against the size the server announces.
-pub(crate) fn download(url: &str, to: &Path, job: &mut footnote_core::jobs::Job) -> Result<()> {
+/// Stream `url` into `to`, failing if the response exceeds `max_bytes` and reporting progress against the announced size.
+pub(crate) fn download(
+    url: &str,
+    to: &Path,
+    max_bytes: u64,
+    job: &mut footnote_core::jobs::Job,
+) -> Result<()> {
     use std::io::Write;
     let response = agent()
         .get(url)
@@ -416,6 +421,12 @@ pub(crate) fn download(url: &str, to: &Path, job: &mut footnote_core::jobs::Job)
         .get("content-length")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok());
+    if let Some(len) = total
+        && len > max_bytes
+    {
+        let _ = fs::remove_file(to);
+        bail!("download {url} announced {len} bytes, exceeding cap of {max_bytes} bytes");
+    }
     let mut body = response.into_body();
     let mut reader = body.as_reader();
     let mut out = fs::File::create(to)?;
@@ -427,8 +438,13 @@ pub(crate) fn download(url: &str, to: &Path, job: &mut footnote_core::jobs::Job)
         if n == 0 {
             break;
         }
-        out.write_all(&buf[..n])?;
         done += n as u64;
+        if done > max_bytes {
+            drop(out);
+            let _ = fs::remove_file(to);
+            bail!("download {url} exceeded cap of {max_bytes} bytes (received {done} bytes)");
+        }
+        out.write_all(&buf[..n])?;
         job.progress(done, total);
     }
     job.progress(done, total.or(Some(done)));
@@ -527,7 +543,8 @@ pub fn install(state: &Path, names: &[String]) -> Result<Value> {
                 r.repo, r.revision
             );
             let pinned = r.sha256.iter().find(|(f, _)| *f == local).map(|p| p.1);
-            let digest = fetch(state, r.name, &path, &url, pinned)?;
+            let max_bytes = r.download_bytes.saturating_add(16 * 1024 * 1024);
+            let digest = fetch(state, r.name, &path, &url, max_bytes, pinned)?;
             files.push((local, digest, fs::metadata(&path)?.len(), url));
         }
         fs::write(dir.join("manifest.json"), manifest_text(r, &files)?)?;
@@ -552,7 +569,14 @@ fn ignore_models(state: &Path) -> Result<()> {
 }
 
 /// Download `url` to `path` unless present, verifying its sha256 against `pinned` on `.partial` before renaming into place.
-fn fetch(state: &Path, name: &str, path: &Path, url: &str, pinned: Option<&str>) -> Result<String> {
+fn fetch(
+    state: &Path,
+    name: &str,
+    path: &Path,
+    url: &str,
+    max_bytes: u64,
+    pinned: Option<&str>,
+) -> Result<String> {
     let file = path
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
@@ -570,7 +594,7 @@ fn fetch(state: &Path, name: &str, path: &Path, url: &str, pinned: Option<&str>)
             "bytes",
         )?;
         let res: Result<String> = (|| {
-            download(url, &partial, &mut job)?;
+            download(url, &partial, max_bytes, &mut job)?;
             let digest = sha256_file(&partial)?;
             if let Some(pinned) = pinned
                 && digest != pinned
@@ -1439,9 +1463,16 @@ mod tests {
 
         // 1. Hash mismatch fails before renaming .partial -> final model_path.
         let url = format!("http://{addr}/model.onnx");
-        let err = super::fetch(&state, "test-model", &model_path, &url, Some(&bad_sha))
-            .unwrap_err()
-            .to_string();
+        let err = super::fetch(
+            &state,
+            "test-model",
+            &model_path,
+            &url,
+            1024 * 1024,
+            Some(&bad_sha),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("sha256"), "{err}");
         assert!(
             !model_path.exists(),
@@ -1461,8 +1492,15 @@ mod tests {
         );
 
         // 2. Matching hash verifies .partial and atomically renames to final model_path.
-        let digest =
-            super::fetch(&state, "test-model", &model_path, &url, Some(&good_sha)).unwrap();
+        let digest = super::fetch(
+            &state,
+            "test-model",
+            &model_path,
+            &url,
+            1024 * 1024,
+            Some(&good_sha),
+        )
+        .unwrap();
         assert_eq!(digest, good_sha);
         assert_eq!(std::fs::read(&model_path).unwrap(), good_bytes);
         assert!(!partial_path.exists());
@@ -1550,5 +1588,109 @@ mod tests {
                 0.65
             );
         }
+    }
+
+    #[test]
+    fn download_caps_streaming_body_above_max_bytes_and_removes_partial() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let partial = t.path().join("file.part");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = vec![b'a'; 128 * 1024];
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let header = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&payload);
+            }
+        });
+
+        let mut job = footnote_core::jobs::Job::start(&state, "test.dl", "over", "bytes").unwrap();
+        let url = format!("http://{addr}/over.bin");
+        let err = super::download(&url, &partial, 1024, &mut job)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("1024"), "expected cap in error: {err}");
+        assert!(
+            !partial.exists(),
+            "partial file must be removed when streaming exceeds max_bytes"
+        );
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn download_rejects_content_length_above_max_bytes_without_creating_file() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let partial = t.path().join("file.part");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let header = "HTTP/1.1 200 OK\r\nContent-Length: 2048\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(header.as_bytes());
+            }
+        });
+
+        let mut job = footnote_core::jobs::Job::start(&state, "test.dl", "cl", "bytes").unwrap();
+        let url = format!("http://{addr}/cl.bin");
+        let err = super::download(&url, &partial, 1024, &mut job)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("1024"), "expected cap in error: {err}");
+        assert!(
+            !partial.exists(),
+            "partial file must not exist when Content-Length exceeds max_bytes"
+        );
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn download_succeeds_at_exact_max_bytes() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let partial = t.path().join("file.part");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = vec![b'z'; 1024];
+        let expected = payload.clone();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&payload);
+            }
+        });
+
+        let mut job = footnote_core::jobs::Job::start(&state, "test.dl", "exact", "bytes").unwrap();
+        let url = format!("http://{addr}/exact.bin");
+        super::download(&url, &partial, 1024, &mut job).unwrap();
+        assert_eq!(std::fs::read(&partial).unwrap(), expected);
+        let _ = srv.join();
     }
 }
