@@ -341,7 +341,13 @@ fn render_rewrite(cmd: &str, bin_cmd: &str, inserts: Vec<(usize, RunFlags)>) -> 
             out.push_str("--raw-stderr ");
         }
         out.push_str("-- ");
-        last = at;
+        if let Some(dot_at) = flags.append_dot_at {
+            out.push_str(&cmd[at..dot_at]);
+            out.push_str(" .");
+            last = dot_at;
+        } else {
+            last = at;
+        }
     }
     out.push_str(&cmd[last..]);
     out.trim().to_string()
@@ -354,6 +360,8 @@ struct RunFlags {
     no_footer: bool,
     /// Stderr sent elsewhere (`2>/dev/null`, `2>err.txt`): it must not be merged into what the agent reads.
     raw_stderr: bool,
+    /// Byte offset after the last command word where an explicit `.` path should be inserted.
+    append_dot_at: Option<usize>,
 }
 
 /// Whether a part starts with the word that closes a bash loop, `if` or `case`.
@@ -576,7 +584,7 @@ fn part_rewrite_point(cmd: &str, part: &LinePart, shell: Shell) -> Option<(usize
     let words = word_spans(producer)?;
     // `FOO=1 cargo test`: the assignments stay in front so the program still sees them. So do the bash keywords that
     // can start a part (`then cargo test`, `do git show $f`, `time cargo build`).
-    let first = words.iter().position(|(_, w)| {
+    let first = words.iter().position(|(_, _, w)| {
         !is_env_assignment(w)
             && !(shell == Shell::Posix
                 && matches!(
@@ -584,11 +592,15 @@ fn part_rewrite_point(cmd: &str, part: &LinePart, shell: Shell) -> Option<(usize
                     "if" | "elif" | "then" | "else" | "do" | "while" | "until" | "time"
                 ))
     })?;
-    let argv: Vec<String> = words[first..]
-        .iter()
-        .map(|(_, w)| w.clone())
-        .filter(|w| !w.starts_with("2>"))
-        .collect();
+    let mut argv = Vec::new();
+    let mut last_arg_end = None;
+    for (_, end, word) in &words[first..] {
+        if word.starts_with("2>") {
+            continue;
+        }
+        argv.push(word.clone());
+        last_arg_end = Some(*end);
+    }
     let bin = Path::new(argv.first()?)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -610,13 +622,227 @@ fn part_rewrite_point(cmd: &str, part: &LinePart, shell: Shell) -> Option<(usize
     if classify_command(&argv) == CommandFamily::Generic && !worth_wrapping(&argv) {
         return None;
     }
+    // Non-TTY harnesses often leave `stdin` open as an empty pipe, causing pathless `rg` to read `stdin`
+    // instead of searching `.`. Append `.` only when the invocation unambiguously targets the workspace.
+    let append_dot_at = if bin == "rg" && rg_needs_explicit_dot(&argv) {
+        last_arg_end.map(|end| part.start + end)
+    } else {
+        None
+    };
     Some((
         part.start + words[first].0,
         RunFlags {
             no_footer,
             raw_stderr: part.redirects_stderr,
+            append_dot_at,
         },
     ))
+}
+
+/// Whether an `rg` invocation has a pattern, no explicit path operand, and no flag disabling workspace search.
+/// Fails safe (`false`) on unrecognized flags so unknown flag arity never corrupts a command.
+fn rg_needs_explicit_dot(argv: &[String]) -> bool {
+    let mut i = 1;
+    let mut after_dash_dash = false;
+    let mut has_explicit_pattern = false;
+    let mut positionals = 0usize;
+
+    while i < argv.len() {
+        let arg = argv[i].as_str();
+        if arg == "-" {
+            return false;
+        }
+        if after_dash_dash || !arg.starts_with('-') {
+            positionals += 1;
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_dash_dash = true;
+            i += 1;
+            continue;
+        }
+        if arg.starts_with("--") {
+            let (flag, has_eq_val) = match arg.split_once('=') {
+                Some((f, _)) => (f, true),
+                None => (arg, false),
+            };
+            if matches!(
+                flag,
+                "--files"
+                    | "--type-list"
+                    | "--help"
+                    | "--version"
+                    | "--pcre2-version"
+                    | "--generate"
+                    | "--in"
+                    | "--in0"
+            ) {
+                return false;
+            }
+            if matches!(flag, "--regexp" | "--file") {
+                has_explicit_pattern = true;
+                if !has_eq_val && i + 1 >= argv.len() {
+                    return false;
+                }
+                i += if has_eq_val { 1 } else { 2 };
+                continue;
+            }
+            if matches!(
+                flag,
+                "--pre"
+                    | "--pre-glob"
+                    | "--dfa-size-limit"
+                    | "--encoding"
+                    | "--engine"
+                    | "--max-bytes"
+                    | "--max-count"
+                    | "--regex-size-limit"
+                    | "--threads"
+                    | "--glob"
+                    | "--glob-not"
+                    | "--iglob"
+                    | "--ignore-file"
+                    | "--max-depth"
+                    | "--max-filesize"
+                    | "--type"
+                    | "--type-not"
+                    | "--type-add"
+                    | "--type-clear"
+                    | "--after-context"
+                    | "--before-context"
+                    | "--color"
+                    | "--colors"
+                    | "--context"
+                    | "--context-separator"
+                    | "--field-context-separator"
+                    | "--field-match-separator"
+                    | "--hostname-bin"
+                    | "--hyperlink-format"
+                    | "--max-columns"
+                    | "--path-separator"
+                    | "--replace"
+                    | "--sort"
+                    | "--sortr"
+            ) {
+                if !has_eq_val && i + 1 >= argv.len() {
+                    return false;
+                }
+                i += if has_eq_val { 1 } else { 2 };
+                continue;
+            }
+            if has_eq_val {
+                return false;
+            }
+            if matches!(
+                flag,
+                "--search-zip"
+                    | "--case-sensitive"
+                    | "--crlf"
+                    | "--fixed-strings"
+                    | "--ignore-case"
+                    | "--invert-match"
+                    | "--line-regexp"
+                    | "--mmap"
+                    | "--multiline"
+                    | "--multiline-dotall"
+                    | "--no-unicode"
+                    | "--null-data"
+                    | "--pcre2"
+                    | "--smart-case"
+                    | "--stop-on-nonmatch"
+                    | "--text"
+                    | "--word-regexp"
+                    | "--auto-hybrid-regex"
+                    | "--no-pcre2-unicode"
+                    | "--binary"
+                    | "--follow"
+                    | "--hidden"
+                    | "--glob-case-insensitive"
+                    | "--ignore-file-case-insensitive"
+                    | "--no-ignore"
+                    | "--no-ignore-dot"
+                    | "--no-ignore-exclude"
+                    | "--no-ignore-files"
+                    | "--no-ignore-global"
+                    | "--no-ignore-parent"
+                    | "--no-ignore-vcs"
+                    | "--no-require-git"
+                    | "--one-file-system"
+                    | "--unrestricted"
+                    | "--block-buffered"
+                    | "--byte-offset"
+                    | "--column"
+                    | "--heading"
+                    | "--include-zero"
+                    | "--line-buffered"
+                    | "--line-number"
+                    | "--no-line-number"
+                    | "--max-columns-preview"
+                    | "--null"
+                    | "--only-matching"
+                    | "--passthru"
+                    | "--pretty"
+                    | "--quiet"
+                    | "--trim"
+                    | "--vimgrep"
+                    | "--with-filename"
+                    | "--no-filename"
+                    | "--sort-files"
+                    | "--count"
+                    | "--count-matches"
+                    | "--files-with-matches"
+                    | "--files-without-match"
+                    | "--json"
+                    | "--debug"
+                    | "--no-ignore-messages"
+                    | "--no-messages"
+                    | "--stats"
+                    | "--trace"
+                    | "--no-config"
+            ) {
+                i += 1;
+                continue;
+            }
+            return false;
+        }
+        let mut chars = arg[1..].chars();
+        let mut step = 1usize;
+        while let Some(ch) = chars.next() {
+            match ch {
+                'h' | 'V' => return false,
+                'e' | 'f' => {
+                    has_explicit_pattern = true;
+                    if chars.as_str().is_empty() {
+                        if i + 1 >= argv.len() {
+                            return false;
+                        }
+                        step = 2;
+                    }
+                    break;
+                }
+                'E' | 'm' | 'j' | 'g' | 'G' | 'd' | 't' | 'T' | 'A' | 'B' | 'C' | 'M' | 'r' => {
+                    if chars.as_str().is_empty() {
+                        if i + 1 >= argv.len() {
+                            return false;
+                        }
+                        step = 2;
+                    }
+                    break;
+                }
+                'z' | 's' | 'F' | 'i' | 'v' | 'x' | 'U' | 'P' | 'S' | 'a' | 'w' | 'L' | '.'
+                | 'u' | 'b' | 'n' | 'N' | '0' | 'o' | 'p' | 'q' | 'H' | 'I' | 'c' | 'l' => {}
+                _ => return false,
+            }
+        }
+        i += step;
+    }
+
+    if has_explicit_pattern {
+        positionals == 0
+    } else {
+        positionals == 1
+    }
 }
 
 /// Whether a git command waits on the user: `-i`/`-p`/`-e` outside the commands where they shape output, or a commit
@@ -790,8 +1016,8 @@ fn is_env_assignment(word: &str) -> bool {
     })
 }
 
-/// Words of a simple command with the byte offset where each starts (quotes removed from the value).
-fn word_spans(s: &str) -> Option<Vec<(usize, String)>> {
+/// Words of a simple command with the byte span `(start, end, unquoted_word)` where each starts and ends.
+fn word_spans(s: &str) -> Option<Vec<(usize, usize, String)>> {
     let mut words = Vec::new();
     let mut cur = String::new();
     let mut start = None;
@@ -806,7 +1032,7 @@ fn word_spans(s: &str) -> Option<Vec<(usize, String)>> {
             }
             (None, ch) if ch.is_whitespace() => {
                 if let Some(at) = start.take() {
-                    words.push((at, std::mem::take(&mut cur)));
+                    words.push((at, i, std::mem::take(&mut cur)));
                 }
             }
             (None, ch) => {
@@ -819,7 +1045,7 @@ fn word_spans(s: &str) -> Option<Vec<(usize, String)>> {
         return None;
     }
     if let Some(at) = start {
-        words.push((at, cur));
+        words.push((at, s.len(), cur));
     }
     (!words.is_empty()).then_some(words)
 }
@@ -7181,6 +7407,68 @@ plain
                 .as_deref(),
             Some("Set-Location x; footnote run -- git status")
         );
+    }
+
+    #[test]
+    fn rewrite_command_appends_dot_only_to_pathless_rg() {
+        let cases: &[(&str, Option<&str>)] = &[
+            ("rg TODO", Some("footnote run -- rg TODO .")),
+            (
+                "rg -in --no-ignore count_by_kind",
+                Some("footnote run -- rg -in --no-ignore count_by_kind ."),
+            ),
+            (
+                "rg -e foo -e bar",
+                Some("footnote run -- rg -e foo -e bar ."),
+            ),
+            (
+                "rg -t py -C 2 -g '*.py' count_by_kind",
+                Some("footnote run -- rg -t py -C 2 -g '*.py' count_by_kind ."),
+            ),
+            (
+                "rg -- \"-flag-pat\"",
+                Some("footnote run -- rg -- \"-flag-pat\" ."),
+            ),
+            (
+                "rg -n \"count_by_kind\" | head -20",
+                Some("footnote run -- rg -n \"count_by_kind\" . | head -20"),
+            ),
+            (
+                "rg -n count_by_kind 2>/dev/null",
+                Some("footnote run --raw-stderr -- rg -n count_by_kind . 2>/dev/null"),
+            ),
+            (
+                "rg -n count_by_kind && git status",
+                Some("footnote run -- rg -n count_by_kind . && footnote run -- git status"),
+            ),
+            ("rg \"<\"", Some("footnote run -- rg \"<\" .")),
+            // Explicit paths, stdin indicators, info modes, unknown flags, and redirected/piped stdin stay untouched.
+            ("rg TODO src", Some("footnote run -- rg TODO src")),
+            ("rg TODO .", Some("footnote run -- rg TODO .")),
+            ("rg TODO -", Some("footnote run -- rg TODO -")),
+            (
+                "rg -e foo src/lib.rs",
+                Some("footnote run -- rg -e foo src/lib.rs"),
+            ),
+            ("rg --files", Some("footnote run -- rg --files")),
+            ("rg --type-list", Some("footnote run -- rg --type-list")),
+            ("rg --version", Some("footnote run -- rg --version")),
+            (
+                "rg --in paths.txt foo",
+                Some("footnote run -- rg --in paths.txt foo"),
+            ),
+            (
+                "rg --unknown-future-flag foo",
+                Some("footnote run -- rg --unknown-future-flag foo"),
+            ),
+            ("cat a.txt | rg foo", None),
+            ("rg foo < a.txt", None),
+            ("rg -e foo <a.txt", None),
+            ("rg", Some("footnote run -- rg")),
+        ];
+        for (cmd, want) in cases {
+            assert_eq!(rewrite_command(cmd).as_deref(), *want, "{cmd:?}");
+        }
     }
 
     #[test]
