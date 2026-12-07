@@ -1147,6 +1147,9 @@ fn write_and_replace_locked(b: BuildWrite<'_>) -> Result<Value> {
     sync::forget_check(b.db);
     let mut out = json!({"root": b.root, "db": b.db, "indexer": b.name, "origin": b.origin, "also_parsed": also_parsed, "files": counts.0, "symbols": counts.1,
         "references": counts.2, "indexer_ms": indexer_ms, "total_ms": b.started.elapsed().as_millis()});
+    if b.store.global_hits() > 0 {
+        out["facts_cache_hits"] = json!(b.store.global_hits());
+    }
     if let Some(u) = b.upgrade {
         out["upgrade"] = json!(u);
     }
@@ -4566,10 +4569,10 @@ diff --git a/src/foo.rs b/src/foo.rs
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         entries.sort();
-        // The graph, its parser facts store and its lock (#416); no temporary file.
+        // The graph, its parser facts store, its lock (#416), and the shared L2 facts cache (#593); no temporary file.
         assert_eq!(
             entries,
-            vec!["code.db", "code.facts", "code.lock"],
+            vec!["code.db", "code.facts", "code.lock", "shared.facts-cache"],
             "leftover temp files: {entries:?}"
         );
 

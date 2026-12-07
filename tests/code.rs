@@ -2454,3 +2454,73 @@ fn upgrade_precise_preserves_concurrent_edits_as_reparsed() {
         "stale SCIP symbol must not overwrite concurrent edit: {b_old}"
     );
 }
+
+#[test]
+fn code_index_reuses_shared_facts_cache_across_checkouts() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    fs::create_dir_all(&state).unwrap();
+
+    let repo_a = dir.path().join("repo-a");
+    let repo_b = dir.path().join("repo-b");
+    let repo_c = dir.path().join("repo-c");
+    for repo in [&repo_a, &repo_b, &repo_c] {
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+        fs::write(
+            repo.join("src/util.py"),
+            "def greet(name: str) -> str:\n    return f'hi {name}'\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("src/app.py"),
+            "from src.util import greet\n\ndef run() -> str:\n    return greet('world')\n",
+        )
+        .unwrap();
+    }
+
+    let run_index = |repo: &Path, extra_env: &[(&str, &str)]| -> Value {
+        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+        cmd.env("FOOTNOTE_STATE_DIR", &state)
+            .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
+            .env("FOOTNOTE_CODE_PARSER", "1");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let out = cmd
+            .args(["code-index", repo.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let idx_a = run_index(&repo_a, &[]);
+    assert!(idx_a.get("facts_cache_hits").is_none(), "{idx_a}");
+    assert!(
+        state.join("code").join("shared.facts-cache").is_file(),
+        "shared.facts-cache should be created beside graph dbs"
+    );
+
+    let idx_b = run_index(&repo_b, &[]);
+    assert_eq!(idx_b["facts_cache_hits"], 2, "{idx_b}");
+
+    // Opt-out bypasses L2 cache cleanly even when shared.facts-cache is populated.
+    let idx_c = run_index(&repo_c, &[("FOOTNOTE_CODE_NO_GLOBAL_CACHE", "1")]);
+    assert!(idx_c.get("facts_cache_hits").is_none(), "{idx_c}");
+
+    let query_a = footnote(
+        &state,
+        &["code", "greet", "--root", repo_a.to_str().unwrap()],
+    );
+    let query_b = footnote(
+        &state,
+        &["code", "greet", "--root", repo_b.to_str().unwrap()],
+    );
+    assert_eq!(query_a["symbols"].as_array().unwrap().len(), 1, "{query_a}");
+    assert_eq!(
+        query_a["symbols"][0]["callers"].as_array().unwrap().len(),
+        query_b["symbols"][0]["callers"].as_array().unwrap().len(),
+        "L2 cache hit must yield identical callers: {query_a} vs {query_b}"
+    );
+}

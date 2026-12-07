@@ -45,6 +45,14 @@ const INLINE_PARSE_MAX: usize = 32;
 /// How long a sync waits for another connection holding the facts store: in the background, and inside a query.
 const STORE_BUSY: Duration = Duration::from_secs(5);
 const INLINE_BUSY: Duration = Duration::from_millis(200);
+/// Cross-worktree/cross-clone content-addressed parser facts cache beside `<graph>.db`.
+const GLOBAL_CACHE_FILE: &str = "shared.facts-cache";
+const GLOBAL_CACHE_BUSY: Duration = Duration::from_millis(200);
+const GLOBAL_CACHE_WRITE_BUSY: Duration = Duration::from_millis(500);
+const GLOBAL_CACHE_MAX_ROWS: usize = 25_000;
+const GLOBAL_CACHE_PRUNE_AT: usize = 27_500;
+const GLOBAL_CACHE_MAX_MACROS: usize = 5_000;
+const GLOBAL_CACHE_MACROS_PRUNE_AT: usize = 5_500;
 
 /// Another process holds the database: wait for it, never delete it.
 fn is_busy(e: &anyhow::Error) -> bool {
@@ -58,10 +66,35 @@ fn is_busy(e: &anyhow::Error) -> bool {
         })
 }
 
+fn read_blob(c: &Connection, sql: &str, p: &[&str]) -> Option<Vec<u8>> {
+    c.query_row(sql, rusqlite::params_from_iter(p), |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten()
+}
+
+fn remove_sqlite_files(base: &Path) {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut p = base.as_os_str().to_os_string();
+        p.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(p));
+    }
+}
+
 /// The parser facts store beside a graph: `<graph>.facts`, an SQLite file (not `.db`, so graph listings skip it).
 #[must_use]
 pub fn facts_path(db: &Path) -> PathBuf {
     db.with_extension("facts")
+}
+
+/// Shared cross-worktree/cross-clone parser facts cache beside `<graph>.db`, or `None` when disabled/unusable.
+#[must_use]
+pub fn global_facts_path(db: &Path) -> Option<PathBuf> {
+    if std::env::var_os("FOOTNOTE_CODE_NO_GLOBAL_CACHE").is_some_and(|v| v == "1") {
+        return None;
+    }
+    let parent = db.parent().filter(|p| !p.as_os_str().is_empty())?;
+    Some(parent.join(GLOBAL_CACHE_FILE))
 }
 
 /// The lock that serialises builds and syncs of one graph: `<graph>.lock`.
@@ -341,6 +374,166 @@ fn read_regular(root: &Path, rel: &str) -> Option<Vec<u8>> {
 // ---------------------------------------------------------------------------------------------------------------------
 // The facts store.
 
+/// Best-effort content-addressed L2 cache (`shared.facts-cache`) shared across worktrees and clones.
+struct GlobalCache {
+    c: Connection,
+}
+
+impl GlobalCache {
+    fn open(db: &Path) -> Option<Self> {
+        let path = global_facts_path(db)?;
+        if footnote_core::no_links(&path).is_err() {
+            return None;
+        }
+        match Self::open_once(&path) {
+            Ok(g) => Some(g),
+            Err(e) if is_busy(&e) => None,
+            Err(_) => {
+                remove_sqlite_files(&path);
+                if footnote_core::no_links(&path).is_err() {
+                    return None;
+                }
+                Self::open_once(&path).ok()
+            }
+        }
+    }
+
+    fn open_once(path: &Path) -> Result<Self> {
+        let c = Connection::open(path)?;
+        c.busy_timeout(GLOBAL_CACHE_BUSY)?;
+        c.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;
+             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+        )?;
+        let facts_ok = c
+            .query_row("SELECT value FROM meta WHERE key = 'version'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+            .as_deref()
+            == Some(FACTS_VERSION);
+        if !facts_ok {
+            c.execute_batch("DROP TABLE IF EXISTS facts; DROP TABLE IF EXISTS macros;")?;
+        }
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS facts(
+               lang TEXT NOT NULL, sha TEXT NOT NULL, fp TEXT NOT NULL,
+               body BLOB NOT NULL, last_used INTEGER NOT NULL,
+               PRIMARY KEY(lang, sha, fp)
+             );
+             CREATE INDEX IF NOT EXISTS facts_last_used ON facts(last_used);
+             CREATE TABLE IF NOT EXISTS macros(
+               sha TEXT NOT NULL PRIMARY KEY, body BLOB NOT NULL, last_used INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS macros_last_used ON macros(last_used);",
+        )?;
+        for probe in [
+            "SELECT lang, sha, fp, body, last_used FROM facts LIMIT 0",
+            "SELECT sha, body, last_used FROM macros LIMIT 0",
+        ] {
+            c.prepare(probe)?;
+        }
+        if !facts_ok {
+            c.execute(
+                "INSERT OR REPLACE INTO meta VALUES('version', ?1)",
+                [FACTS_VERSION],
+            )?;
+        }
+        Ok(Self { c })
+    }
+
+    fn facts(&self, lang: &str, sha: &str, fp: &str) -> Option<Vec<u8>> {
+        read_blob(
+            &self.c,
+            "SELECT body FROM facts WHERE lang = ?1 AND sha = ?2 AND fp = ?3",
+            &[lang, sha, fp],
+        )
+    }
+
+    fn macros(&self, sha: &str) -> Option<Vec<u8>> {
+        read_blob(&self.c, "SELECT body FROM macros WHERE sha = ?1", &[sha])
+    }
+
+    fn prune_table(
+        tx: &rusqlite::Transaction<'_>,
+        table: &str,
+        max_rows: usize,
+        prune_at: usize,
+    ) -> rusqlite::Result<()> {
+        let count: i64 =
+            tx.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
+        let excess = usize::try_from(count).unwrap_or(0);
+        if excess > prune_at {
+            let drop_n = i64::try_from(excess - max_rows).unwrap_or(i64::MAX);
+            tx.execute(
+                &format!(
+                    "DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} ORDER BY last_used ASC LIMIT ?1)"
+                ),
+                [drop_n],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn commit(
+        &mut self,
+        facts: Vec<(&'static str, String, String, Vec<u8>)>,
+        macros: Vec<(String, Vec<u8>)>,
+        touched_facts: Vec<(&'static str, String, String)>,
+        touched_macros: Vec<String>,
+    ) -> Result<()> {
+        if facts.is_empty()
+            && macros.is_empty()
+            && touched_facts.is_empty()
+            && touched_macros.is_empty()
+        {
+            return Ok(());
+        }
+        self.c.busy_timeout(GLOBAL_CACHE_WRITE_BUSY)?;
+        let now = now_secs();
+        let tx = self.c.transaction()?;
+        if !facts.is_empty() {
+            let mut add = tx.prepare(
+                "INSERT OR REPLACE INTO facts(lang, sha, fp, body, last_used) VALUES(?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for (lang, sha, fp, body) in facts {
+                add.execute(params![lang, sha, fp, body, now])?;
+            }
+        }
+        if !macros.is_empty() {
+            let mut add = tx.prepare(
+                "INSERT OR REPLACE INTO macros(sha, body, last_used) VALUES(?1, ?2, ?3)",
+            )?;
+            for (sha, body) in macros {
+                add.execute(params![sha, body, now])?;
+            }
+        }
+        if !touched_facts.is_empty() {
+            let mut bump = tx.prepare(
+                "UPDATE facts SET last_used = ?1 WHERE lang = ?2 AND sha = ?3 AND fp = ?4",
+            )?;
+            for (lang, sha, fp) in touched_facts {
+                bump.execute(params![now, lang, sha, fp])?;
+            }
+        }
+        if !touched_macros.is_empty() {
+            let mut bump = tx.prepare("UPDATE macros SET last_used = ?1 WHERE sha = ?2")?;
+            for sha in touched_macros {
+                bump.execute(params![now, sha])?;
+            }
+        }
+        Self::prune_table(&tx, "facts", GLOBAL_CACHE_MAX_ROWS, GLOBAL_CACHE_PRUNE_AT)?;
+        Self::prune_table(
+            &tx,
+            "macros",
+            GLOBAL_CACHE_MAX_MACROS,
+            GLOBAL_CACHE_MACROS_PRUNE_AT,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
 /// Per-file parser facts and compiler documents, in `<graph>.facts`. A cache: a missing or bad row means "read the file".
 pub(crate) struct Store {
     c: Connection,
@@ -348,6 +541,12 @@ pub(crate) struct Store {
     fresh: bool,
     pending_facts: Vec<(String, String, String, Vec<u8>)>,
     pending_macros: Vec<(String, String, Vec<u8>)>,
+    global: Option<GlobalCache>,
+    pending_global_facts: Vec<(&'static str, String, String, Vec<u8>)>,
+    pending_global_macros: Vec<(String, Vec<u8>)>,
+    touched_global_facts: Vec<(&'static str, String, String)>,
+    touched_global_macros: Vec<String>,
+    global_hits: usize,
 }
 
 impl Store {
@@ -363,12 +562,7 @@ impl Store {
             Ok(s) => Ok(s),
             Err(e) if is_busy(&e) => Err(e),
             Err(_) => {
-                let f = facts_path(db);
-                for suffix in ["", "-wal", "-shm", "-journal"] {
-                    let mut p = f.clone().into_os_string();
-                    p.push(suffix);
-                    let _ = std::fs::remove_file(PathBuf::from(p));
-                }
+                remove_sqlite_files(&facts_path(db));
                 Self::open_once(db, fresh, busy)
             }
         }
@@ -425,7 +619,18 @@ impl Store {
             fresh,
             pending_facts: Vec::new(),
             pending_macros: Vec::new(),
+            global: GlobalCache::open(db),
+            pending_global_facts: Vec::new(),
+            pending_global_macros: Vec::new(),
+            touched_global_facts: Vec::new(),
+            touched_global_macros: Vec::new(),
+            global_hits: 0,
         })
+    }
+
+    /// Parser `FileFacts` / macro entries satisfied from the cross-worktree L2 cache (`shared.facts-cache`).
+    pub fn global_hits(&self) -> usize {
+        self.global_hits
     }
 
     /// Whether the store of `db` holds parser facts of this release, read without changing it.
@@ -452,11 +657,7 @@ impl Store {
     }
 
     fn blob(&self, sql: &str, p: &[&str]) -> Option<Vec<u8>> {
-        self.c
-            .query_row(sql, rusqlite::params_from_iter(p), |r| r.get(0))
-            .optional()
-            .ok()
-            .flatten()
+        read_blob(&self.c, sql, p)
     }
 
     /// The parser facts of `path` with content `sha`, under any macro set: its definitions before a change.
@@ -573,39 +774,75 @@ impl Store {
             }
         }
         tx.commit()?;
+        let facts = std::mem::take(&mut self.pending_global_facts);
+        let macros = std::mem::take(&mut self.pending_global_macros);
+        let touched_facts = std::mem::take(&mut self.touched_global_facts);
+        let touched_macros = std::mem::take(&mut self.touched_global_macros);
+        if let Some(g) = self.global.as_mut() {
+            // L2 is purely an opportunistic cache; lock contention or quota errors never fail the build.
+            let _ = g.commit(facts, macros, touched_facts, touched_macros);
+        }
         Ok(())
     }
 }
 
 impl FactsCache for Store {
     fn facts(&mut self, path: &str, sha: &str, fp: &str) -> Option<FileFacts> {
-        if self.fresh {
-            return None;
+        if !self.fresh
+            && let Some(b) = self.blob(
+                "SELECT body FROM facts WHERE path = ?1 AND sha = ?2 AND fp = ?3",
+                &[path, sha, fp],
+            )
+            && let Ok(f) = serde_json::from_slice(&b)
+        {
+            return Some(f);
         }
-        let b = self.blob(
-            "SELECT body FROM facts WHERE path = ?1 AND sha = ?2 AND fp = ?3",
-            &[path, sha, fp],
-        )?;
-        serde_json::from_slice(&b).ok()
+        let lang = ts::lang_cache_key(path)?;
+        let b = self.global.as_ref()?.facts(lang, sha, fp)?;
+        let parsed: FileFacts = serde_json::from_slice(&b).ok()?;
+        // Promote into L1 on commit without rewriting the L2 blob.
+        self.pending_facts
+            .push((path.into(), sha.into(), fp.into(), b));
+        self.touched_global_facts
+            .push((lang, sha.into(), fp.into()));
+        self.global_hits += 1;
+        Some(parsed)
     }
     fn put_facts(&mut self, path: &str, sha: &str, fp: &str, facts: &FileFacts) {
         if let Ok(b) = serde_json::to_vec(facts) {
+            if self.global.is_some()
+                && let Some(lang) = ts::lang_cache_key(path)
+            {
+                self.pending_global_facts
+                    .push((lang, sha.into(), fp.into(), b.clone()));
+            }
             self.pending_facts
                 .push((path.into(), sha.into(), fp.into(), b));
         }
     }
     fn macros(&mut self, path: &str, sha: &str) -> Option<Vec<(String, Option<bool>)>> {
-        if self.fresh {
-            return None;
+        if !self.fresh
+            && let Some(b) = self.blob(
+                "SELECT body FROM macros WHERE path = ?1 AND sha = ?2",
+                &[path, sha],
+            )
+            && let Ok(m) = serde_json::from_slice(&b)
+        {
+            return Some(m);
         }
-        let b = self.blob(
-            "SELECT body FROM macros WHERE path = ?1 AND sha = ?2",
-            &[path, sha],
-        )?;
-        serde_json::from_slice(&b).ok()
+        let _ = ts::lang_cache_key(path)?;
+        let b = self.global.as_ref()?.macros(sha)?;
+        let parsed: Vec<(String, Option<bool>)> = serde_json::from_slice(&b).ok()?;
+        self.pending_macros.push((path.into(), sha.into(), b));
+        self.touched_global_macros.push(sha.into());
+        self.global_hits += 1;
+        Some(parsed)
     }
     fn put_macros(&mut self, path: &str, sha: &str, macros: &[(String, Option<bool>)]) {
         if let Ok(b) = serde_json::to_vec(macros) {
+            if self.global.is_some() && ts::lang_cache_key(path).is_some() {
+                self.pending_global_macros.push((sha.into(), b.clone()));
+            }
             self.pending_macros.push((path.into(), sha.into(), b));
         }
     }
@@ -1656,6 +1893,9 @@ fn sync_locked(root: &Path, db: &Path, inline: bool) -> Result<Value> {
             "the parser stopped at its {why}: later files in path order have no documents"
         ));
     }
+    if store.global_hits() > 0 {
+        out["facts_cache_hits"] = json!(store.global_hits());
+    }
     Ok(out)
 }
 
@@ -2394,6 +2634,144 @@ mod tests {
             st.compiler("src/a.rs", "abc").is_none(),
             "dropped on a new shape"
         );
+    }
+
+    #[test]
+    fn lang_cache_key_separates_ts_tsx_and_skips_cobol() {
+        assert_eq!(ts::lang_cache_key("src/a.ts"), Some("ts"));
+        assert_eq!(ts::lang_cache_key("src/a.tsx"), Some("tsx"));
+        assert_eq!(ts::lang_cache_key("src/a.rs"), Some("rs"));
+        assert_eq!(ts::lang_cache_key("src/a.cbl"), None);
+        assert_eq!(ts::lang_cache_key("src/a.cob"), None);
+        assert_eq!(ts::lang_cache_key("README.md"), None);
+        assert!(global_facts_path(Path::new("rel.db")).is_none());
+    }
+
+    #[test]
+    fn shared_facts_cache_reuses_across_dbs_and_promotes_to_l1() {
+        let dir = tempfile::tempdir().unwrap();
+        let root1 = dir.path().join("wt1");
+        let root2 = dir.path().join("wt2");
+        let macro_src =
+            "macro_rules! call_it {\n    ($f:ident, |$x:ident| $b:expr) => { $f(|$x| $b) };\n}\n";
+        let lib_src = "pub fn alpha() -> i32 { 1 }\n";
+        for root in [&root1, &root2] {
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::write(
+                root.join("Cargo.toml"),
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+            std::fs::write(root.join("src/macros.rs"), macro_src).unwrap();
+            std::fs::write(root.join("src/lib.rs"), lib_src).unwrap();
+        }
+        let files = vec!["src/macros.rs".to_string(), "src/lib.rs".to_string()];
+        let db1 = dir.path().join("wt1.db");
+        let db2 = dir.path().join("wt2.db");
+        let global = global_facts_path(&db1).unwrap();
+
+        let lib_sha = {
+            let mut s1 = Store::open(&db1, true).unwrap();
+            let p1 = ts::index_with(&root1, "demo", files.clone(), &mut s1).unwrap();
+            assert_eq!(s1.global_hits(), 0);
+            let lib_sha = p1
+                .seen
+                .iter()
+                .find(|s| s.path == "src/lib.rs")
+                .unwrap()
+                .sha
+                .clone();
+            s1.commit(&p1.seen).unwrap();
+            lib_sha
+        };
+        assert!(global.is_file(), "shared.facts-cache should be populated");
+
+        // Fresh build of a second graph (`db2`, as in a new worktree) hits L2 (macros + 2 files) and promotes into `wt2.facts`.
+        {
+            let mut s2 = Store::open(&db2, true).unwrap();
+            let p2 = ts::index_with(&root2, "demo", files.clone(), &mut s2).unwrap();
+            assert_eq!(s2.global_hits(), 3);
+            s2.commit(&p2.seen).unwrap();
+        }
+
+        // Remove L2 completely: `db2` now serves both macros and FileFacts purely from L1 (`wt2.facts`).
+        remove_sqlite_files(&global);
+        let mut s2_inc = Store::open(&db2, false).unwrap();
+        assert!(s2_inc.has_facts("src/lib.rs", &lib_sha));
+        assert_eq!(
+            s2_inc
+                .any_facts("src/lib.rs", &lib_sha)
+                .unwrap()
+                .def_names()
+                .collect::<Vec<_>>(),
+            vec!["alpha".to_string()]
+        );
+        let _ = ts::index_with(&root2, "demo", files, &mut s2_inc).unwrap();
+        assert_eq!(s2_inc.global_hits(), 0);
+    }
+
+    #[test]
+    fn shared_facts_cache_resets_on_older_version_or_corruption_and_prunes_oldest() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.py"), "def a():\n    return 1\n").unwrap();
+        let files = vec!["src/a.py".to_string()];
+        let db1 = dir.path().join("g1.db");
+        let db2 = dir.path().join("g2.db");
+        let global = global_facts_path(&db1).unwrap();
+        {
+            let mut s1 = Store::open(&db1, true).unwrap();
+            let p1 = ts::index_with(&root, "demo", files.clone(), &mut s1).unwrap();
+            s1.commit(&p1.seen).unwrap();
+        }
+
+        // Older meta version drops stale L2 rows instead of reusing them.
+        {
+            let c = Connection::open(&global).unwrap();
+            c.execute("UPDATE meta SET value = 'older' WHERE key = 'version'", [])
+                .unwrap();
+        }
+        {
+            let mut s2 = Store::open(&db2, true).unwrap();
+            let p2 = ts::index_with(&root, "demo", files.clone(), &mut s2).unwrap();
+            assert_eq!(s2.global_hits(), 0);
+            s2.commit(&p2.seen).unwrap();
+        }
+
+        // Corrupt bytes in shared.facts-cache recover cleanly on open.
+        drop(std::fs::write(&global, b"not a sqlite db"));
+        let mut s3 = Store::open(&db2, true).unwrap();
+        let p3 = ts::index_with(&root, "demo", files, &mut s3).unwrap();
+        assert_eq!(s3.global_hits(), 0);
+        s3.commit(&p3.seen).unwrap();
+        assert!(s3.global.is_some());
+
+        // Pruning drops the oldest `last_used` rows down to `max_rows`.
+        let c = &mut s3.global.as_mut().unwrap().c;
+        {
+            let tx = c.transaction().unwrap();
+            tx.execute("DELETE FROM facts", []).unwrap();
+            for i in 0..5 {
+                tx.execute(
+                    "INSERT INTO facts(lang, sha, fp, body, last_used) VALUES('py', ?1, 'fp0', X'7B7D', ?2)",
+                    params![format!("s{i}"), i + 1],
+                )
+                .unwrap();
+            }
+            GlobalCache::prune_table(&tx, "facts", 3, 4).unwrap();
+            tx.commit().unwrap();
+        }
+        let shas: Vec<String> = {
+            let mut q = c
+                .prepare("SELECT sha FROM facts ORDER BY last_used ASC")
+                .unwrap();
+            q.query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(shas, vec!["s2", "s3", "s4"]);
     }
 
     /// #420 item 3: a sync opens the old graph once, however many files ask for their old symbols.

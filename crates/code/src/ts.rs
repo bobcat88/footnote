@@ -62,6 +62,22 @@ pub(crate) fn lang_name(path: &str) -> Option<&'static str> {
     })
 }
 
+/// Short content-addressed cache key for parser `FileFacts` across projects (`None` when extraction depends on path).
+pub(crate) fn lang_cache_key(path: &str) -> Option<&'static str> {
+    Some(match lang_of(path)? {
+        Lang::Rust => "rs",
+        Lang::Ts => "ts",
+        Lang::Tsx => "tsx",
+        Lang::Js => "js",
+        Lang::Python => "py",
+        Lang::Java => "java",
+        Lang::Go => "go",
+        Lang::C => "c",
+        // `cobol::extract` records path-relative metadata (`file` / program fallback), so skip cross-project sharing.
+        Lang::Cobol => return None,
+    })
+}
+
 /// A language's tree-sitter grammar, its tags query and its import query; `None` for COBOL, which is read by a line scanner.
 fn grammar(l: Lang) -> Option<(Language, &'static str, &'static str)> {
     Some(match l {
