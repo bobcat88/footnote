@@ -468,6 +468,30 @@ fn mcp_graph_first_read_symbol_outline_slice_fallback_and_telemetry() {
     assert_eq!(missing_sym["mode"], "fallback", "{missing_sym}");
     assert_eq!(missing_sym["indexed"], false);
 
+    // 6b. Batch `op="read"` reads both indexed small files and unindexed text/config files with one hoisted `graph`.
+    let batch_read = mcp_json(&mcp_call(
+        &state,
+        &mem_db,
+        "footnote_code",
+        json!({"op": "read", "target": ["src/tiny.rs", "config/settings.toml"], "root": root_str}),
+    ));
+    assert_eq!(batch_read["batch"], true, "{batch_read}");
+    assert!(batch_read.get("graph").is_some(), "{batch_read}");
+    let bres = batch_read["results"].as_array().unwrap();
+    assert_eq!(bres.len(), 2, "{batch_read}");
+    assert_eq!(bres[0]["result"]["mode"], "file_slice");
+    assert!(bres[0]["result"].get("graph").is_none());
+    assert!(bres[0]["result"]["body"].as_str().unwrap().contains("pong"));
+    assert_eq!(bres[1]["result"]["mode"], "file_slice");
+    assert_eq!(bres[1]["result"]["indexed"], false);
+    assert!(bres[1]["result"].get("graph").is_none());
+    assert!(
+        bres[1]["result"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("max_retries")
+    );
+
     // 7. Verify privacy-safe Lean telemetry written to isolated `<state>/usage/lean.jsonl`.
     let lean_log = fs::read_to_string(state.join("usage/lean.jsonl"))
         .expect("usage/lean.jsonl should be created");

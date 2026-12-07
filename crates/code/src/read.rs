@@ -20,7 +20,7 @@ pub const DEFAULT_MAX_BODY_LINES: usize = 150;
 /// Default maximum UTF-8 bytes returned for a single symbol body or explicit slice.
 pub const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024;
 /// Default line count above which an indexed file read returns its outline first.
-pub const DEFAULT_OUTLINE_FIRST_LINES: usize = 150;
+pub const DEFAULT_OUTLINE_FIRST_LINES: usize = 250;
 /// Default maximum symbols listed in a bounded outline response.
 pub const DEFAULT_OUTLINE_LIMIT: usize = 150;
 /// Preview line cap for `BodyMode::Preview` (`targeted: true`).
@@ -55,6 +55,9 @@ pub struct ReadOptions {
     pub max_body_bytes: usize,
     /// Line threshold above which an indexed file read returns its outline first.
     pub outline_threshold_lines: usize,
+    /// When `true`, whole-file `op="read"` targets outside the code graph return guarded `file_slice`
+    /// output instead of `fallback` (still refusing traversal, symlinks, `.git/`, and `.footnoteignore`).
+    pub read_unindexed_files: bool,
 }
 
 impl Default for ReadOptions {
@@ -65,6 +68,7 @@ impl Default for ReadOptions {
             max_body_lines: DEFAULT_MAX_BODY_LINES,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             outline_threshold_lines: DEFAULT_OUTLINE_FIRST_LINES,
+            read_unindexed_files: false,
         }
     }
 }
@@ -1301,7 +1305,7 @@ fn graph_read_inner(
         ReadTarget::FileSlice { path, start, end } => {
             graph_read_file_slice(&c, root, &path, start, end, opts)
         }
-        ReadTarget::File(path) => graph_read_file(&c, db, root, &path, opts),
+        ReadTarget::File(path) => graph_read_file(&c, root, &path, opts),
         ReadTarget::Symbol { .. } => {
             let sym_opts = ReadOptions {
                 body: BodyMode::Full,
@@ -1330,7 +1334,6 @@ fn graph_read_inner(
 
 fn graph_read_file(
     c: &Connection,
-    db: &Path,
     root: &Path,
     path: &str,
     opts: ReadOptions,
@@ -1344,7 +1347,100 @@ fn graph_read_file(
         )
         .optional()?;
 
-    let Some((_, indexed_sha)) = file_row else {
+    let Some((file_id, indexed_sha)) = file_row else {
+        if opts.read_unindexed_files {
+            match safe_read_source(root, &norm) {
+                Ok(file) => {
+                    if is_markdown_path(&norm) && file.total_lines > opts.outline_threshold_lines {
+                        let line_refs: Vec<&str> = file.text.lines().collect();
+                        let headings = parse_markdown_headings(&line_refs);
+                        if !headings.is_empty() {
+                            let outline_cap = opts.limit.max(DEFAULT_OUTLINE_LIMIT);
+                            let total_symbols = headings.len();
+                            let compact_outline: Vec<String> = headings
+                                .into_iter()
+                                .take(outline_cap)
+                                .map(|(start, end, name, level)| {
+                                    format!("{start}-{end} h{level} {name}")
+                                })
+                                .collect();
+                            let symbols_returned = compact_outline.len();
+                            let payload = json!({
+                                "mode": "outline_first",
+                                "indexed": false,
+                                "path": norm,
+                                "total_lines": file.total_lines,
+                                "file_bytes": file.bytes,
+                                "total_symbols": total_symbols,
+                                "truncated": total_symbols > symbols_returned,
+                                "outline": compact_outline,
+                                "hint": format!(
+                                    "Large markdown file ({} lines) outlined first; call target=\"{norm}:start-end\" for a slice or Read(offset, limit).",
+                                    file.total_lines
+                                ),
+                            });
+                            let returned_bytes = serialized_len(&payload);
+                            return Ok((
+                                payload,
+                                GraphReadStats {
+                                    op: "read",
+                                    mode: "outline_first",
+                                    baseline_bytes: file.bytes,
+                                    returned_bytes,
+                                    symbols_returned,
+                                    files_touched: 1,
+                                    outline_first: true,
+                                    fallback: false,
+                                },
+                            ));
+                        }
+                    }
+                    let slice_lines = opts.outline_threshold_lines.max(opts.max_body_lines);
+                    let sliced = slice_guarded_text(
+                        &file.text,
+                        1,
+                        file.total_lines.max(1),
+                        slice_lines,
+                        opts.max_body_bytes,
+                    );
+                    let mut payload = json!({
+                        "mode": "file_slice",
+                        "indexed": false,
+                        "path": norm,
+                        "lines": [sliced.start_line, sliced.end_line],
+                        "total_lines": file.total_lines,
+                        "file_bytes": file.bytes,
+                        "body": sliced.text,
+                    });
+                    if let Some(cut) = sliced.cut_at_lines {
+                        payload["body_cut_at"] = json!(cut);
+                    }
+                    if sliced.truncated_bytes {
+                        payload["body_truncated_bytes"] = json!(true);
+                    }
+                    let returned_bytes = serialized_len(&payload);
+                    return Ok((
+                        payload,
+                        GraphReadStats {
+                            op: "read",
+                            mode: "file_slice",
+                            baseline_bytes: file.bytes,
+                            returned_bytes,
+                            symbols_returned: 0,
+                            files_touched: 1,
+                            outline_first: false,
+                            fallback: false,
+                        },
+                    ));
+                }
+                Err(
+                    r @ (GuardReason::PathEscape | GuardReason::Symlink | GuardReason::Excluded),
+                ) => {
+                    bail!("{norm}: {}", r.message());
+                }
+                Err(_) => {}
+            }
+        }
         let payload = json!({
             "mode": "fallback",
             "indexed": false,
@@ -1370,27 +1466,32 @@ fn graph_read_file(
     let file =
         safe_read_source(root, &norm).map_err(|r| anyhow::anyhow!("{norm}: {}", r.message()))?;
     let outline_cap = opts.limit.max(DEFAULT_OUTLINE_LIMIT);
-    let (mut outlined, _) = outline_bounded(db, root, &norm, outline_cap)?;
-    let has_symbols = outlined["symbols"]
-        .as_array()
-        .is_some_and(|s| !s.is_empty());
+    let total_symbols: usize = c.query_row(
+        "SELECT count(*) FROM symbols
+         WHERE file_id = ?1 AND kind != 'module' AND kind != 'other' AND trim(name) != ''",
+        [file_id],
+        |r| r.get::<_, i64>(0),
+    )? as usize;
+    let mut stmt = c.prepare(
+        "SELECT s.name, s.kind, s.line, s.end_line
+         FROM symbols s
+         WHERE s.file_id = ?1 AND s.kind != 'module' AND s.kind != 'other' AND trim(name) != ''
+         ORDER BY s.line
+         LIMIT ?2",
+    )?;
+    let compact_outline: Vec<String> = stmt
+        .query_map(params![file_id, outline_cap as i64], |r| {
+            let name: String = r.get(0)?;
+            let kind: String = r.get(1)?;
+            let start: i64 = r.get(2)?;
+            let end: i64 = r.get(3)?;
+            Ok(format!("{start}-{end} {kind} {}", name.trim()))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let symbols_returned = compact_outline.len();
+    let truncated_symbols = total_symbols > symbols_returned;
 
-    if file.total_lines > opts.outline_threshold_lines && has_symbols {
-        let compact_outline: Vec<String> = outlined["symbols"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|s| {
-                format!(
-                    "{}-{} {} {}",
-                    s["lines"][0],
-                    s["lines"][1],
-                    s["kind"].as_str().unwrap_or_default(),
-                    s["name"].as_str().unwrap_or_default()
-                )
-            })
-            .collect();
-        let symbols_returned = compact_outline.len();
+    if file.total_lines > opts.outline_threshold_lines && !compact_outline.is_empty() {
         let payload = json!({
             "mode": "outline_first",
             "indexed": true,
@@ -1398,8 +1499,8 @@ fn graph_read_file(
             "total_lines": file.total_lines,
             "file_bytes": file.bytes,
             "stale": indexed_sha != file.sha256,
-            "total_symbols": outlined["total_symbols"],
-            "truncated": outlined["truncated"],
+            "total_symbols": total_symbols,
+            "truncated": truncated_symbols,
             "outline": compact_outline,
             "hint": format!(
                 "Large file ({} lines) outlined first; call footnote_code(op=\"read\", target=\"<symbol>\") for body+callers+callees, target=\"{norm}:start-end\" for a slice, or Read(offset, limit).",
@@ -1422,28 +1523,41 @@ fn graph_read_file(
         ));
     }
 
-    // Small indexed file (or file with no non-module symbols): return bounded source + outline in one call.
+    // Small/medium indexed file (or file with no non-module symbols): return bounded source + compact outline.
+    let slice_lines = opts.outline_threshold_lines.max(opts.max_body_lines);
     let sliced = slice_guarded_text(
         &file.text,
         1,
         file.total_lines.max(1),
-        opts.max_body_lines,
+        slice_lines,
         opts.max_body_bytes,
     );
-    outlined["mode"] = json!("file_slice");
-    outlined["lines"] = json!([sliced.start_line, sliced.end_line]);
-    outlined["body"] = json!(sliced.text);
-    outlined["stale"] = json!(indexed_sha != file.sha256);
+    let mut payload = json!({
+        "mode": "file_slice",
+        "indexed": true,
+        "path": norm,
+        "lines": [sliced.start_line, sliced.end_line],
+        "total_lines": file.total_lines,
+        "file_bytes": file.bytes,
+        "stale": indexed_sha != file.sha256,
+        "body": sliced.text,
+    });
+    if !compact_outline.is_empty() {
+        payload["outline"] = json!(compact_outline);
+        if truncated_symbols {
+            payload["total_symbols"] = json!(total_symbols);
+            payload["truncated"] = json!(true);
+        }
+    }
     if let Some(cut) = sliced.cut_at_lines {
-        outlined["body_cut_at"] = json!(cut);
+        payload["body_cut_at"] = json!(cut);
     }
     if sliced.truncated_bytes {
-        outlined["body_truncated_bytes"] = json!(true);
+        payload["body_truncated_bytes"] = json!(true);
     }
-    let returned_bytes = serialized_len(&outlined);
-    let symbols_returned = outlined["symbols"].as_array().map_or(0, Vec::len);
+    let returned_bytes = serialized_len(&payload);
     Ok((
-        outlined,
+        payload,
         GraphReadStats {
             op: "read",
             mode: "file_slice",
@@ -1475,27 +1589,74 @@ fn graph_read_file_slice(
         .optional()?;
 
     let Some((file_id, indexed_sha)) = file_row else {
-        let payload = json!({
-            "mode": "fallback",
-            "indexed": false,
-            "path": norm,
-            "requested_lines": [start, end],
-            "note": "file is not in the code graph; use Read, Grep, or Glob directly",
-        });
-        let returned_bytes = serialized_len(&payload);
-        return Ok((
-            payload,
-            GraphReadStats {
-                op: "read",
-                mode: "fallback",
-                baseline_bytes: 0,
-                returned_bytes,
-                symbols_returned: 0,
-                files_touched: 0,
-                outline_first: false,
-                fallback: true,
-            },
-        ));
+        match safe_read_source(root, &norm) {
+            Ok(file) => {
+                let clamped_end = end.min(file.total_lines.max(start));
+                let sliced = slice_guarded_text(
+                    &file.text,
+                    start,
+                    clamped_end,
+                    opts.max_body_lines,
+                    opts.max_body_bytes,
+                );
+                let mut payload = json!({
+                    "mode": "slice",
+                    "indexed": false,
+                    "path": norm,
+                    "lines": [sliced.start_line, sliced.end_line],
+                    "total_lines": file.total_lines,
+                    "file_bytes": file.bytes,
+                    "enclosing_symbols": [],
+                    "body": sliced.text,
+                });
+                if let Some(cut) = sliced.cut_at_lines {
+                    payload["body_cut_at"] = json!(cut);
+                }
+                if sliced.truncated_bytes {
+                    payload["body_truncated_bytes"] = json!(true);
+                }
+                let returned_bytes = serialized_len(&payload);
+                return Ok((
+                    payload,
+                    GraphReadStats {
+                        op: "read",
+                        mode: "slice",
+                        baseline_bytes: file.bytes,
+                        returned_bytes,
+                        symbols_returned: 0,
+                        files_touched: 1,
+                        outline_first: false,
+                        fallback: false,
+                    },
+                ));
+            }
+            Err(r @ (GuardReason::PathEscape | GuardReason::Symlink | GuardReason::Excluded)) => {
+                bail!("{norm}: {}", r.message());
+            }
+            Err(_) => {
+                let payload = json!({
+                    "mode": "fallback",
+                    "indexed": false,
+                    "path": norm,
+                    "requested_lines": [start, end],
+                    "note": "file is not in the code graph; use Read, Grep, or Glob directly",
+                });
+                let returned_bytes = serialized_len(&payload);
+                return Ok((
+                    payload,
+                    GraphReadStats {
+                        op: "read",
+                        mode: "fallback",
+                        baseline_bytes: 0,
+                        returned_bytes,
+                        symbols_returned: 0,
+                        files_touched: 0,
+                        outline_first: false,
+                        fallback: true,
+                    },
+                ));
+            }
+        }
     };
 
     let file =
@@ -2215,5 +2376,102 @@ end
         assert_eq!(stats.files_touched, 2);
         assert_eq!(stats.symbols_returned, 4);
         assert!(stats.fallback);
+    }
+
+    #[test]
+    fn graph_read_threshold_250_compact_outline_and_guarded_unindexed_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("config")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+
+        let mut medium = String::new();
+        for i in 1..=200 {
+            medium.push_str(&format!("def fn_{i}(): return {i}\n"));
+        }
+        fs::write(root.join("src/medium.py"), &medium).unwrap();
+        fs::write(
+            root.join("config/defaults.json"),
+            "{\n  \"precision\": 2,\n  \"currency\": \"USD\"\n}\n",
+        )
+        .unwrap();
+        fs::write(root.join(".footnoteignore"), "config/secret.json\n").unwrap();
+        fs::write(root.join("config/secret.json"), "{\"token\":\"secret\"}\n").unwrap();
+        fs::write(root.join(".git/config"), "[core]\n").unwrap();
+
+        let db = root.join("graph.sqlite");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(crate::SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES ('root', 'repo'), ('origin', 'compiler')",
+            [],
+        )
+        .unwrap();
+        let sha = footnote_core::hash(medium.as_bytes());
+        conn.execute(
+            "INSERT INTO files(id, path, sha256) VALUES (1, 'src/medium.py', ?1)",
+            [&sha],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line)
+             VALUES (1, 's1', 'fn_1', 'function', 'def fn_1()', 1, 1, 1)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        // 1. 200-line indexed file reads inline as file_slice with compact outline and no verbose symbols array.
+        let (med_val, med_stats) =
+            graph_read(&db, root, "src/medium.py", ReadOptions::default()).unwrap();
+        assert_eq!(med_val["mode"], "file_slice");
+        assert_eq!(med_val["lines"], json!([1, 200]));
+        assert!(med_val.get("symbols").is_none(), "{med_val}");
+        assert_eq!(med_val["outline"], json!(["1-1 function fn_1"]));
+        assert!(!med_stats.outline_first);
+
+        // 2. Explicit slice on unindexed file reads guarded slice; excluded/.git paths refuse loudly.
+        let (cfg_slice, _) = graph_read(
+            &db,
+            root,
+            "config/defaults.json:1-3",
+            ReadOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(cfg_slice["mode"], "slice");
+        assert_eq!(cfg_slice["indexed"], false);
+        assert_eq!(cfg_slice["lines"], json!([1, 3]));
+        assert!(cfg_slice["body"].as_str().unwrap().contains("precision"));
+        assert!(graph_read(&db, root, ".git/config:1-1", ReadOptions::default()).is_err());
+        assert!(graph_read(&db, root, "config/secret.json:1-1", ReadOptions::default()).is_err());
+
+        // 3. Unindexed whole file respects read_unindexed_files flag and refuses excluded paths.
+        let (default_unidx, _) =
+            graph_read(&db, root, "config/defaults.json", ReadOptions::default()).unwrap();
+        assert_eq!(default_unidx["mode"], "fallback");
+
+        let batch_opts = ReadOptions {
+            read_unindexed_files: true,
+            ..ReadOptions::default()
+        };
+        let (opt_unidx, _) = graph_read(&db, root, "config/defaults.json", batch_opts).unwrap();
+        assert_eq!(opt_unidx["mode"], "file_slice");
+        assert_eq!(opt_unidx["indexed"], false);
+        assert!(opt_unidx["body"].as_str().unwrap().contains("USD"));
+        assert!(graph_read(&db, root, "config/secret.json", batch_opts).is_err());
+
+        // 4. Large unindexed Markdown file with read_unindexed_files gets outline_first headings.
+        let mut big_md = String::from("# Big Spec\n\n## Details\n");
+        for i in 1..=260 {
+            big_md.push_str(&format!("detail line {i}\n"));
+        }
+        fs::write(root.join("BIG.md"), &big_md).unwrap();
+        let (md_out, md_stats) = graph_read(&db, root, "BIG.md", batch_opts).unwrap();
+        assert_eq!(md_out["mode"], "outline_first");
+        assert_eq!(md_out["indexed"], false);
+        assert!(md_out.get("body").is_none());
+        assert_eq!(md_out["outline"][0], "1-263 h1 Big Spec");
+        assert!(md_stats.outline_first);
     }
 }
