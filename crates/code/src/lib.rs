@@ -679,6 +679,177 @@ pub fn index(root: &Path, db: &Path) -> Result<Value> {
     build_locked(root, db, Build::Auto)
 }
 
+/// Fast two-speed `code-index`: builds or syncs the parser graph immediately and reports whether a detached `--precise-upgrade`
+/// should upgrade it to a compiler graph in the background. Keeps synchronous behavior for `FOOTNOTE_CODE_PARSER=1` and `FOOTNOTE_CODE_SCIP`.
+pub fn index_fast(root: &Path, db: &Path) -> Result<(Value, bool)> {
+    if std::env::var_os("FOOTNOTE_CODE_PARSER").is_some_and(|v| v == "1") {
+        let _lock = sync::lock(db)?;
+        return Ok((build_locked(root, db, Build::Parser)?, false));
+    }
+    if std::env::var_os("FOOTNOTE_CODE_SCIP").is_some() {
+        let _lock = sync::lock(db)?;
+        return Ok((build_locked(root, db, Build::Auto)?, false));
+    }
+    let started = Instant::now();
+    let _lock = sync::lock(db)?;
+    let snap = sync::Snapshot::take(root);
+    let probe = precise_probe(root, &snap.all);
+    if probe.is_ok()
+        && db.is_file()
+        && let Some(warm) = sync::warm_summary(db)
+        && warm.tracked
+        && warm.origin == "compiler"
+        && let Ok(sync_res) = sync::sync_patch_locked(root, db)
+        && sync_res["sync"] != sync::NEEDS_FULL
+        && let Some(after) = sync::warm_summary(db)
+        && after.origin == "compiler"
+    {
+        let need_precise = after.reparsed > 0 || sync_res["changed"].as_u64().unwrap_or(0) > 0;
+        let out = json!({
+            "root": root,
+            "db": db,
+            "indexer": "compiler (synced)",
+            "origin": "compiler",
+            "also_parsed": 0,
+            "files": after.files,
+            "symbols": after.symbols,
+            "references": after.references,
+            "precise_upgrade": if need_precise { "background" } else { "up_to_date" },
+            "total_ms": started.elapsed().as_millis(),
+        });
+        return Ok((out, need_precise));
+    }
+    let mut out = build_locked_with_snap(root, db, Build::Parser, Some(snap))?;
+    match probe {
+        Ok(()) => {
+            out["precise_upgrade"] = json!("background");
+            Ok((out, true))
+        }
+        Err(hint) => {
+            out["upgrade"] = json!(hint);
+            Ok((out, false))
+        }
+    }
+}
+
+/// Pass 2 of two-speed `code-index`: run compiler indexers without holding `<graph>.lock`, then merge fresh compiler
+/// documents under a brief lock without reverting files modified while indexing ran.
+pub fn upgrade_precise(root: &Path, db: &Path) -> Result<Value> {
+    let Some(_plock) = sync::try_lock_precise(db)? else {
+        return Ok(json!({"precise_upgrade": "already running"}));
+    };
+    if !root.is_dir() || !db.is_file() {
+        return Ok(json!({"precise_upgrade": "skipped", "reason": "project or graph removed"}));
+    }
+    let started = Instant::now();
+    let before_sha = sync::read_doc_shas(db);
+    let snap_before = sync::Snapshot::take(root);
+    let scip_file = std::path::absolute(unique_temp_path(db, "scip")?)?;
+    let _scip_guard = TempFileGuard::new(scip_file.clone());
+    let (name, scip_docs, report) = match precise(root, &snap_before.all, &scip_file) {
+        Ok(res) => res,
+        Err(e) => {
+            return Ok(json!({"precise_upgrade": "skipped", "reason": format!("{e:#}")}));
+        }
+    };
+    if !root.is_dir() || !db.is_file() {
+        return Ok(json!({"precise_upgrade": "skipped", "reason": "project or graph removed"}));
+    }
+    let _lock = sync::lock(db)?;
+    if !root.is_dir() || !db.is_file() {
+        return Ok(json!({"precise_upgrade": "skipped", "reason": "project or graph removed"}));
+    }
+    sweep_temps(db);
+    let project = project_name(root);
+    let snap_after = sync::Snapshot::take(root);
+    let mut store = sync::Store::open(db, false)?;
+    let mut parsed = ts::index_with(root, &project, snap_after.all.clone(), &mut store)?;
+    let ig = ts::load_footnote_ignore(root);
+    let keep = |d: &scip::Document| {
+        normalize_rel_path(&d.path).is_ok_and(|p| !ts::is_ignored_rel(&ig, &p))
+    };
+    let sha_after: HashMap<String, String> = parsed
+        .seen
+        .iter()
+        .map(|s| (s.path.clone(), s.sha.clone()))
+        .collect();
+    let mut fresh_scip = Vec::new();
+    let mut stale_scip = HashSet::new();
+    for d in scip_docs.into_iter().filter(keep) {
+        let Ok(norm) = normalize_rel_path(&d.path) else {
+            continue;
+        };
+        let same_hash = match (before_sha.get(&norm), sha_after.get(&norm)) {
+            (Some(b), Some(a)) => b == a,
+            (None, Some(_)) => before_sha.is_empty(),
+            _ => before_sha.is_empty() && root.join(&norm).is_file(),
+        };
+        if same_hash {
+            fresh_scip.push(d);
+        } else {
+            stale_scip.insert(norm);
+        }
+    }
+    if fresh_scip.is_empty() {
+        return Ok(json!({
+            "precise_upgrade": "skipped",
+            "reason": "all compiler files changed during pass",
+        }));
+    }
+    let extra = std::mem::take(&mut parsed.docs);
+    let (split, digests) = merge_parser_overlay(&mut fresh_scip, extra, keep);
+    let mut out = write_and_replace_locked(BuildWrite {
+        root,
+        db,
+        started,
+        snap: &snap_after,
+        store: &mut store,
+        name,
+        docs: fresh_scip,
+        origin: "compiler",
+        split,
+        upgrade: None,
+        report,
+        parsed: Some(parsed),
+        digests,
+        parser_failed: None,
+        reparsed_paths: &stale_scip,
+    })?;
+    out["precise_upgrade"] = json!("done");
+    Ok(out)
+}
+
+/// Fast PATH/marker probe before spawning `--precise-upgrade` (zero subprocesses).
+fn precise_probe(root: &Path, files: &[String]) -> std::result::Result<(), String> {
+    let all = roots_in(root, files);
+    if all.is_empty() {
+        return Err(indexer(root, Path::new("x")).err().map_or_else(
+            || "no compiler indexer installed".to_string(),
+            |e| format!("{e:#}"),
+        ));
+    }
+    let mut first_err: Option<String> = None;
+    for sub in all {
+        let dir = if sub.is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(&sub)
+        };
+        match indexer(&dir, Path::new("x")) {
+            Ok(ix) => {
+                if deep::resolve_in_env(ix.program, &[&dir, root]).is_some() {
+                    return Ok(());
+                }
+                first_err.get_or_insert_with(|| ix.install.to_string());
+            }
+            Err(e) => {
+                first_err.get_or_insert_with(|| format!("{e:#}"));
+            }
+        }
+    }
+    Err(first_err.unwrap_or_else(|| "no compiler indexer installed".to_string()))
+}
+
 /// A parser-only build of `root` into `db`, even when a compiler indexer is installed: the reference a synced parser graph
 /// must equal (#416), and what `FOOTNOTE_CODE_PARSER=1` makes `index` do.
 pub fn index_parser(root: &Path, db: &Path) -> Result<Value> {
@@ -734,6 +905,15 @@ pub(crate) fn replace_db(building: &Path, db: &Path) -> Result<()> {
 
 /// `index` with the graph's lock already held (`sync` falls back to it).
 pub(crate) fn build_locked(root: &Path, db: &Path, mode: Build) -> Result<Value> {
+    build_locked_with_snap(root, db, mode, None)
+}
+
+fn build_locked_with_snap(
+    root: &Path,
+    db: &Path,
+    mode: Build,
+    pre_snap: Option<sync::Snapshot>,
+) -> Result<Value> {
     let started = Instant::now();
     let parent = db.parent().context("database path")?;
     if !parent.as_os_str().is_empty() {
@@ -751,7 +931,7 @@ pub(crate) fn build_locked(root: &Path, db: &Path, mode: Build) -> Result<Value>
     let _scip_guard = TempFileGuard::new(scip_file.clone());
     let project = project_name(root);
     // Folders, candidate files and inputs are stamped before any source is read: a later change shows as out of date.
-    let snap = sync::Snapshot::take(root);
+    let snap = pre_snap.unwrap_or_else(|| sync::Snapshot::take(root));
     let mut store = sync::Store::open(db, true)?;
     // Opt-in overlay: a SCIP index that is already there (rust-analyzer, scip-typescript, scip-python, scip-java) is read as the
     // compiler graph instead of running an indexer; the parser still fills the files it does not cover. A bad file is an error.
@@ -806,13 +986,9 @@ pub(crate) fn build_locked(root: &Path, db: &Path, mode: Build) -> Result<Value>
     docs.retain(keep);
     let mut parser_failed: Option<String> = None;
     // A mixed project: the precise indexer reads one language; the parser adds every other file, its links graded `resolved`.
-    let split = docs.len();
+    let mut split = docs.len();
     let mut digests = HashMap::new();
     if origin == "compiler" {
-        let covered: std::collections::HashSet<String> = docs
-            .iter()
-            .filter_map(|d| normalize_rel_path(&d.path).ok())
-            .collect();
         let parsed_res = match pre_parsed.take() {
             Some(res) => res,
             None => ts::index_with(root, &project, snap.all.clone(), &mut store),
@@ -820,29 +996,85 @@ pub(crate) fn build_locked(root: &Path, db: &Path, mode: Build) -> Result<Value>
         match parsed_res {
             Err(e) => parser_failed = Some(format!("{e:#}")),
             Ok(mut p) => {
-                let mut extra = std::mem::take(&mut p.docs);
-                extra.retain(keep);
-                digests = sync::digests(&extra);
-                let (inside, outside): (Vec<_>, Vec<_>) =
-                    extra.into_iter().partition(|d| covered.contains(&d.path));
-                merge_macro_calls(&mut docs, &inside);
-                merge_test_roles(&mut docs, &inside);
-                docs.extend(outside);
+                let extra = std::mem::take(&mut p.docs);
+                (split, digests) = merge_parser_overlay(&mut docs, extra, keep);
                 parsed = Some(p);
             }
         }
     } else {
         digests = sync::digests(&docs);
     }
-    let also_parsed = docs.len() - split;
-    let indexer_ms = started.elapsed().as_millis();
-    let building = unique_temp_path(db, "building")?;
-    let mut building_guard = TempFileGuard::new(building.clone());
-    let flags: Vec<bool> = (0..docs.len())
-        .map(|i| origin == "compiler" && i < split)
+    let no_reparsed = HashSet::new();
+    write_and_replace_locked(BuildWrite {
+        root,
+        db,
+        started,
+        snap: &snap,
+        store: &mut store,
+        name,
+        docs,
+        origin,
+        split,
+        upgrade,
+        report,
+        parsed,
+        digests,
+        parser_failed,
+        reparsed_paths: &no_reparsed,
+    })
+}
+
+/// Fold parser documents (`merge_macro_calls`, `merge_test_roles`) onto SCIP-covered files and append uncovered files.
+fn merge_parser_overlay(
+    docs: &mut Vec<scip::Document>,
+    mut extra: Vec<scip::Document>,
+    keep: impl Fn(&scip::Document) -> bool,
+) -> (usize, HashMap<String, String>) {
+    let covered: HashSet<String> = docs
+        .iter()
+        .filter_map(|d| normalize_rel_path(&d.path).ok())
         .collect();
-    let truncated = parsed.as_ref().and_then(|p| p.truncated);
-    let known: HashMap<String, String> = parsed
+    extra.retain(keep);
+    let digests = sync::digests(&extra);
+    let (inside, outside): (Vec<_>, Vec<_>) =
+        extra.into_iter().partition(|d| covered.contains(&d.path));
+    merge_macro_calls(docs, &inside);
+    merge_test_roles(docs, &inside);
+    let split = docs.len();
+    docs.extend(outside);
+    (split, digests)
+}
+
+struct BuildWrite<'a> {
+    root: &'a Path,
+    db: &'a Path,
+    started: Instant,
+    snap: &'a sync::Snapshot,
+    store: &'a mut sync::Store,
+    name: String,
+    docs: Vec<scip::Document>,
+    origin: &'a str,
+    split: usize,
+    upgrade: Option<String>,
+    report: Vec<Value>,
+    parsed: Option<ts::Parsed>,
+    digests: HashMap<String, String>,
+    parser_failed: Option<String>,
+    reparsed_paths: &'a HashSet<String>,
+}
+
+/// Write a built or precisely upgraded graph into a temp file, record sync metadata/compiler store, and atomically rename.
+fn write_and_replace_locked(b: BuildWrite<'_>) -> Result<Value> {
+    let also_parsed = b.docs.len() - b.split;
+    let indexer_ms = b.started.elapsed().as_millis();
+    let building = unique_temp_path(b.db, "building")?;
+    let mut building_guard = TempFileGuard::new(building.clone());
+    let flags: Vec<bool> = (0..b.docs.len())
+        .map(|i| b.origin == "compiler" && i < b.split)
+        .collect();
+    let truncated = b.parsed.as_ref().and_then(|p| p.truncated);
+    let known: HashMap<String, String> = b
+        .parsed
         .as_ref()
         .map(|p| {
             p.seen
@@ -851,31 +1083,34 @@ pub(crate) fn build_locked(root: &Path, db: &Path, mode: Build) -> Result<Value>
                 .collect()
         })
         .unwrap_or_default();
-    let counts = write_known(&building, root, &docs, origin, &flags, &known)?;
+    let counts = write_known(&building, b.root, &b.docs, b.origin, &flags, &known)?;
     // Change tracking needs the parser's view of every file; a compiler graph whose parser pass failed stays untracked.
-    if let Some(p) = &parsed {
+    if let Some(p) = &b.parsed {
         let sha_of: HashMap<&str, &str> = p
             .seen
             .iter()
             .map(|s| (s.path.as_str(), s.sha.as_str()))
             .collect();
         let mut compiler_docs = Vec::new();
-        let rows: Vec<sync::DocRow> = docs
+        let rows: Vec<sync::DocRow> = b
+            .docs
             .iter()
             .zip(&flags)
             .map(|(d, &compiler)| {
                 let path = normalize_rel_path(&d.path).unwrap_or_else(|_| d.path.clone());
                 let sha = sha_of.get(path.as_str()).map_or_else(
-                    || sync::hash_file(root, &path).unwrap_or_default(),
+                    || sync::hash_file(b.root, &path).unwrap_or_default(),
                     |s| (*s).to_string(),
                 );
                 if compiler {
                     compiler_docs.push((path.clone(), sha.clone(), d));
                 }
                 sync::DocRow {
-                    digest: digests.get(&path).cloned().unwrap_or_default(),
+                    digest: b.digests.get(&path).cloned().unwrap_or_default(),
                     kind: if compiler {
                         sync::DocKind::Compiler
+                    } else if b.reparsed_paths.contains(&path) {
+                        sync::DocKind::Reparsed
                     } else {
                         sync::DocKind::Parser
                     },
@@ -887,15 +1122,15 @@ pub(crate) fn build_locked(root: &Path, db: &Path, mode: Build) -> Result<Value>
         sync::record(
             &building,
             &sync::Record {
-                snapshot: &snap,
+                snapshot: b.snap,
                 seen: &p.seen,
                 docs: rows,
-                precise_at: (origin == "compiler").then(sync::now_secs),
+                precise_at: (b.origin == "compiler").then(sync::now_secs),
             },
         )?;
-        store.put_compiler(&compiler_docs)?;
-        store.commit(&p.seen)?;
-    } else if let Some(e) = &parser_failed {
+        b.store.put_compiler(&compiler_docs)?;
+        b.store.commit(&p.seen)?;
+    } else if let Some(e) = &b.parser_failed {
         // Untracked: syncs back off for `sync::PARSER_RETRY_SECS` instead of rebuilding after every edit or query.
         let c = rusqlite::Connection::open(&building)?;
         c.execute(
@@ -907,20 +1142,21 @@ pub(crate) fn build_locked(root: &Path, db: &Path, mode: Build) -> Result<Value>
             [e.as_str()],
         )?;
     }
-    replace_db(&building, db)?;
+    replace_db(&building, b.db)?;
     building_guard.disarm();
-    let mut out = json!({"root": root, "db": db, "indexer": name, "origin": origin, "also_parsed": also_parsed, "files": counts.0, "symbols": counts.1,
-        "references": counts.2, "indexer_ms": indexer_ms, "total_ms": started.elapsed().as_millis()});
-    if let Some(u) = upgrade {
+    sync::forget_check(b.db);
+    let mut out = json!({"root": b.root, "db": b.db, "indexer": b.name, "origin": b.origin, "also_parsed": also_parsed, "files": counts.0, "symbols": counts.1,
+        "references": counts.2, "indexer_ms": indexer_ms, "total_ms": b.started.elapsed().as_millis()});
+    if let Some(u) = b.upgrade {
         out["upgrade"] = json!(u);
     }
-    if let Some(e) = parser_failed {
+    if let Some(e) = b.parser_failed {
         out["untracked"] = json!(format!(
             "the parser pass failed, so this graph cannot be synced and edits show only as `stale`: {e}"
         ));
     }
-    if !report.is_empty() {
-        out["roots"] = json!(report);
+    if !b.report.is_empty() {
+        out["roots"] = json!(b.report);
     }
     if let Some(why) = truncated {
         out["truncated"] = json!(format!(

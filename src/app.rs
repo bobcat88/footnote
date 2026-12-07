@@ -709,6 +709,9 @@ enum Action {
         /// With --deep: only report what is missing, never ask or install (the default when there is no terminal).
         #[arg(long, requires = "deep")]
         no_install: bool,
+        /// Detached pass 2: run the compiler indexer in the background and merge onto the fast parser graph.
+        #[arg(long, hide = true, conflicts_with_all = ["deep", "yes", "no_install"])]
+        precise_upgrade: bool,
     },
     /// Bring the code graph up to date with the files on disk.
     ///
@@ -1564,10 +1567,15 @@ fn execute(cli: Cli) -> Result<Value> {
             deep,
             yes,
             no_install,
+            precise_upgrade,
         } => {
             use std::io::IsTerminal;
-            let (abs, mut report) = (canonical(root)?, vec![]);
-            if *deep {
+            let abs = canonical(root)?;
+            let db = code_db(root)?;
+            if *precise_upgrade {
+                return footnote_code::upgrade_precise(&abs, &db);
+            }
+            let (out, spawn_precise) = if *deep {
                 let mode = if *yes {
                     footnote_code::deep::Mode::Yes
                 } else if *no_install || !std::io::stdin().is_terminal() {
@@ -1575,22 +1583,28 @@ fn execute(cli: Cli) -> Result<Value> {
                 } else {
                     footnote_code::deep::Mode::Ask
                 };
-                report = footnote_code::deep::prepare(
+                let report = footnote_code::deep::prepare(
                     &abs,
                     mode,
                     &mut footnote_code::deep::System::new(&abs),
                 );
-            }
-            let mut out = footnote_code::index(&abs, &code_db(root)?)?;
-            if *deep {
-                out["deep"] = serde_json::json!({"indexers": report, "compiler_graph": out["origin"] == "compiler"});
-            }
+                let mut v = footnote_code::index(&abs, &db)?;
+                v["deep"] = serde_json::json!({"indexers": report, "compiler_graph": v["origin"] == "compiler"});
+                (v, false)
+            } else {
+                footnote_code::index_fast(&abs, &db)?
+            };
+            #[cfg(feature = "library")]
+            let mut out = out;
             #[cfg(feature = "library")]
             {
                 let state = crate::state::state_dir()?;
                 if let Ok(auto) = crate::docs_auto::on_code_index(&state, &abs) {
                     out["auto_docs"] = auto;
                 }
+            }
+            if spawn_precise {
+                let _ = spawn_precise_upgrade(&abs);
             }
             return Ok(out);
         }
@@ -2897,14 +2911,14 @@ pub(crate) fn code_db_fresh(root: &Path) -> Result<PathBuf> {
     Ok(db)
 }
 
-/// Start `footnote code-sync --queued` for `root` in the background, detached from the caller (hooks, queries).
+/// Start a detached background Footnote command for `root` (inheritable pipes closed on Windows).
 #[cfg(feature = "code")]
-pub(crate) fn spawn_code_sync(root: &Path) -> Result<()> {
+fn spawn_background_for_root(args: &[&str], root: &Path) -> Result<()> {
     if cfg!(test) {
         return Ok(()); // the test harness is not the footnote binary
     }
     let mut cmd = std::process::Command::new(std::env::current_exe()?);
-    cmd.args(["code-sync", "--queued", "--root"]).arg(root);
+    cmd.args(args).arg(root);
     #[cfg(feature = "memory")]
     crate::hook::spawn_background(&mut cmd)?;
     #[cfg(not(feature = "memory"))]
@@ -2921,6 +2935,18 @@ pub(crate) fn spawn_code_sync(root: &Path) -> Result<()> {
         });
     }
     Ok(())
+}
+
+/// Start `footnote code-sync --queued` for `root` in the background, detached from the caller (hooks, queries).
+#[cfg(feature = "code")]
+pub(crate) fn spawn_code_sync(root: &Path) -> Result<()> {
+    spawn_background_for_root(&["code-sync", "--queued", "--root"], root)
+}
+
+/// Start `footnote code-index --precise-upgrade` for `root` in the background after fast parser indexing.
+#[cfg(feature = "code")]
+pub(crate) fn spawn_precise_upgrade(root: &Path) -> Result<()> {
+    spawn_background_for_root(&["code-index", "--precise-upgrade"], root)
 }
 
 #[cfg(feature = "code")]
