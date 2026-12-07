@@ -807,7 +807,7 @@ fn session_start_surfaces_workspace_code_graph_and_cached_docs_without_writes() 
         .unwrap();
     assert_eq!(ctx.lines().count(), 1, "must be one compact line:\n{ctx}");
     assert!(
-        ctx.contains("Code Graph (compiler, 3 files, 2 blocks, 5 symbols; batch multi-file search/outline/slices via footnote_code("),
+        ctx.contains("Code Graph (compiler, 3 files, 2 blocks, 5 symbols; batch via footnote_code(target=[...]))"),
         "{ctx}"
     );
     #[cfg(feature = "library")]

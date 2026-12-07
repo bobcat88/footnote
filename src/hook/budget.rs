@@ -1229,7 +1229,7 @@ Keep input validation, data-loss error handling, security, accessibility, tests/
 ## 3. Edits, not rewrites
 Edit changed lines only. No recap of tool output or diff. Run independent verification commands together without && short-circuiting (use ; so later checks still run, with verbose test flags when checking targeted tests), inspect workspace layout before naming paths, and stop once requested verification passes. End with skipped/unverified items and risk.";
     let agy_note = if agy {
-        "\nAntigravity: pass a concise toolSummary on eager MCP calls; avoid solo update_steps turns."
+        "\nAntigravity: concise toolSummary on eager MCP calls; skip update_steps for <=3-step edits and never spend a solo turn on update_steps."
     } else {
         ""
     };
