@@ -688,15 +688,21 @@ fn add_hooks(
 /// Add or update the named `"footnote-memory"` hook entry in Antigravity's `~/.gemini/config/hooks.json`,
 /// leaving all other named hooks untouched.
 fn add_agy_hooks(path: &Path, command: &str, dry_run: bool) -> Result<&'static str> {
+    let pre_matcher = crate::run::join_tool_matcher(&[
+        crate::run::AGY_EDIT_TOOLS,
+        &["run_command", "create_issue", ".*create_issue"],
+    ]);
+    let post_matcher =
+        crate::run::join_tool_matcher(&[crate::run::AGY_EDIT_TOOLS, &["run_command"]]);
     let desired = json!({
         "SessionStart": [{"type": "command", "command": command, "timeout": 15}],
         "PreInvocation": [{"type": "command", "command": command, "timeout": 10}],
         "PreToolUse": [{
-            "matcher": "edit_file|write_file|write_to_file|sed_file|run_command|create_issue|.*create_issue",
+            "matcher": pre_matcher,
             "hooks": [{"type": "command", "command": command, "timeout": 5}],
         }],
         "PostToolUse": [{
-            "matcher": "edit_file|write_file|write_to_file|sed_file|run_command",
+            "matcher": post_matcher,
             "hooks": [{"type": "command", "command": command, "timeout": 5}],
         }],
         "Stop": [{"type": "command", "command": command, "timeout": 5}],
@@ -1088,6 +1094,11 @@ pub fn lean(dry_run: bool, remove_rtk: bool) -> Result<Value> {
         let hooks = cfg.join("hooks.json");
         // Antigravity tool hooks (`PreToolUse`, `PostToolUse`) require grouped `{matcher, hooks}` entries.
         // Keep `run_command` as the first group and add a disjoint file/search matcher group (#65).
+        let lean_file_matcher = crate::run::join_tool_matcher(&[
+            &["read_file", "view_file"],
+            crate::run::AGY_EDIT_TOOLS,
+            &["grep_search"],
+        ]);
         let desired = json!({
             "PreToolUse": [
                 {
@@ -1095,7 +1106,7 @@ pub fn lean(dry_run: bool, remove_rtk: bool) -> Result<Value> {
                     "hooks": [{"type": "command", "command": command, "timeout": 5}],
                 },
                 {
-                    "matcher": "read_file|view_file|edit_file|write_file|write_to_file|sed_file|grep_search",
+                    "matcher": lean_file_matcher,
                     "hooks": [{"type": "command", "command": command, "timeout": 5}],
                 },
             ],
@@ -1429,6 +1440,17 @@ fn memory_in(home: &Path, state: &Path, dry_run: bool, selected: Option<&str>) -
         add("all", "settings", &settings, Ok(status))?;
     }
 
+    let claude_pre_matcher = crate::run::join_tool_matcher(&[
+        crate::run::CLAUDE_EDIT_TOOLS,
+        crate::run::AGY_EDIT_TOOLS,
+        &["Bash", ".*create_issue$"],
+    ]);
+    let claude_post_matcher = crate::run::join_tool_matcher(&[
+        crate::run::CLAUDE_EDIT_TOOLS,
+        crate::run::AGY_EDIT_TOOLS,
+        &["Bash", "run_command"],
+    ]);
+    let codex_matcher = crate::run::join_tool_matcher(&[crate::run::CLAUDE_EDIT_TOOLS, &["Bash"]]);
     let claude = home.join(".claude");
     let grok = home.join(".grok");
     if (claude.exists() && wants("claude-code")) || (grok.exists() && wants("grok")) {
@@ -1452,8 +1474,8 @@ fn memory_in(home: &Path, state: &Path, dry_run: bool, selected: Option<&str>) -
             &hooks,
             &command,
             true,
-            "Edit|MultiEdit|Write|edit_file|write_file|Bash|.*create_issue$",
-            "Edit|MultiEdit|Write|edit_file|write_file|Bash|run_command",
+            &claude_pre_matcher,
+            &claude_post_matcher,
             dry_run,
         )?;
         add(
@@ -1491,8 +1513,8 @@ fn memory_in(home: &Path, state: &Path, dry_run: bool, selected: Option<&str>) -
             &hooks,
             &command,
             true,
-            "Edit|MultiEdit|Write|edit_file|write_file|Bash|.*create_issue$",
-            "Edit|MultiEdit|Write|edit_file|write_file|Bash|run_command",
+            &claude_pre_matcher,
+            &claude_post_matcher,
             dry_run,
         )?;
         add(
@@ -1538,8 +1560,8 @@ fn memory_in(home: &Path, state: &Path, dry_run: bool, selected: Option<&str>) -
             &hooks,
             &command,
             false,
-            "Edit|MultiEdit|Write|Bash",
-            "Edit|MultiEdit|Write|Bash",
+            &codex_matcher,
+            &codex_matcher,
             dry_run,
         )?;
         add(
@@ -1572,8 +1594,8 @@ fn memory_in(home: &Path, state: &Path, dry_run: bool, selected: Option<&str>) -
             &hooks,
             &command,
             true,
-            "Edit|MultiEdit|Write|edit_file|write_file|Bash|.*create_issue$",
-            "Edit|MultiEdit|Write|edit_file|write_file|Bash|run_command",
+            &claude_pre_matcher,
+            &claude_post_matcher,
             dry_run,
         )?;
         add(
@@ -2120,6 +2142,9 @@ mod tests {
             "write_file",
             "write_to_file",
             "sed_file",
+            "multi_edit",
+            "replace_file_content",
+            "multi_replace_file_content",
             "run_command",
         ] {
             assert!(
@@ -2130,6 +2155,78 @@ mod tests {
                 post_m.contains(req),
                 "PostToolUse matcher missing {req}: {post_m}"
             );
+        }
+        assert!(!pre_m.contains(".*edit.*"), "{pre_m}");
+        assert!(!post_m.contains(".*edit.*"), "{post_m}");
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn memory_and_agy_hook_matchers_cover_canonical_edit_tools() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("home");
+        let state = t.path().join("state");
+        let store = t.path().join("personal-vault");
+        for dir in [".claude", ".dsh/profiles/desktop", ".gemini/config"] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        std::fs::write(
+            home.join(".dsh/profiles/desktop/cordis.patch.yml"),
+            "- id: other\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let store_db = store.join("memory.db");
+        std::fs::write(&store_db, b"encrypted-db-placeholder").unwrap();
+        std::fs::write(store.join("ready"), b"").unwrap();
+        std::fs::write(store.join("key.id"), [7u8; 16]).unwrap();
+        footnote_core::config::set_value(
+            &state,
+            "memory",
+            "db",
+            serde_json::json!(super::portable(&store_db)),
+        )
+        .unwrap();
+
+        super::memory_in(&home, &state, false, None).unwrap();
+
+        let expected = [
+            "edit_file",
+            "write_file",
+            "write_to_file",
+            "sed_file",
+            "multi_edit",
+            "replace_file_content",
+            "multi_replace_file_content",
+        ];
+        for path in [
+            home.join(".claude/settings.json"),
+            home.join(".dsh/footnote-memory-hooks.json"),
+        ] {
+            let parsed: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            for event in ["PreToolUse", "PostToolUse"] {
+                let matchers: Vec<&str> = parsed["hooks"][event]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|e| e["matcher"].as_str())
+                    .collect();
+                let joined = matchers.join("|");
+                for req in expected {
+                    assert!(
+                        joined.contains(req),
+                        "{} {event} matcher missing {req}: {joined}",
+                        path.display()
+                    );
+                }
+                assert!(
+                    !joined.contains(".*edit.*"),
+                    "{} {event} matcher contains .*edit.* wildcard: {joined}",
+                    path.display()
+                );
+            }
         }
     }
 

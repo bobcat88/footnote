@@ -524,20 +524,7 @@ pub(super) fn hook_tool_input(event: &Value) -> Option<&serde_json::Map<String, 
 }
 
 pub(super) fn is_edit_tool(tool: &str) -> bool {
-    matches!(
-        tool.to_ascii_lowercase().as_str(),
-        "edit"
-            | "multiedit"
-            | "write"
-            | "edit_file"
-            | "write_file"
-            | "multi_edit"
-            | "replace_file_content"
-            | "multi_replace_file_content"
-            | "write_to_file"
-            | "sed_file"
-            | "apply_patch"
-    )
+    crate::run::is_known_edit_tool(tool)
 }
 
 pub(super) fn is_shell_tool(tool: &str) -> bool {

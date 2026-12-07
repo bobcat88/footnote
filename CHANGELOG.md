@@ -13,6 +13,7 @@ section is also its GitHub release notes.
 
 ### Fixed
 
+- **Unified edit-tool matchers & telemetry (#590)**: consolidated Antigravity and Claude edit-tool names (`AGY_EDIT_TOOLS`, `CLAUDE_EDIT_TOOLS`, `is_known_edit_tool`, `join_tool_matcher`) across `src/run.rs`, `src/hook/pre_tool.rs`, `src/install.rs`, `tests/lean_agy.rs`, and `docs/AGY-HOOKS.md`, and updated `log_hook_decision` so `write_to_file`, `sed_file`, `multi_edit`, `replace_file_content`, and `multi_replace_file_content` log under their own names instead of `"other"`.
 - **Pathless `rg` hook rewrite (#589)**: append an explicit `.` operand when wrapping bare workspace `rg` invocations (when `stdin` is not redirected or piped, no explicit path is present, and no informational or `--in` mode is active) so non-TTY harnesses do not default `rg` to reading empty `stdin`.
 - Scope Python `TestRunner` detection to module/script basenames (`test_*.py`, `*_test.py`, `check_*.py`, `pytest`, `unittest`), preserve non-zero `filter_test_runner` failure diagnostics when `kept` is empty, align `write_to_file`/`sed_file` matchers across `is_edit_tool` and Antigravity hooks, and guard `manifest_scripts` with `footnote_core::no_links` (#588).
 - Tighten `footnote_code` batch byte-cap accounting (`outline`, `read`, `symbol`, `impact`, `search`), nested `symbols[*].body` trimming, and `format_outline_symbols` single-entry caps so pathological payloads stay strictly within their byte budgets (#587).
