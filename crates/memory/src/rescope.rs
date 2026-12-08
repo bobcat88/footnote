@@ -89,6 +89,11 @@ pub fn rescope(c: &mut Connection, from: &str, to: &str) -> Result<Value> {
         }
     }
     tx.commit()?;
+    if moved > 0
+        && let Some(p) = c.path().filter(|p| !p.is_empty())
+    {
+        let _ = footnote_search::lexical::invalidate(std::path::Path::new(p));
+    }
     Ok(json!({"from": from, "to": to, "moved": moved, "kept_duplicates": kept}))
 }
 
@@ -143,6 +148,11 @@ pub fn rescope_ids(c: &mut Connection, ids: &[i64], to: &str) -> Result<Value> {
     }
     drop(lookup);
     tx.commit()?;
+    if !moved.is_empty()
+        && let Some(p) = c.path().filter(|p| !p.is_empty())
+    {
+        let _ = footnote_search::lexical::invalidate(std::path::Path::new(p));
+    }
     Ok(
         json!({"to": to, "moved": moved.len(), "items": moved, "unchanged": unchanged, "kept_duplicates": kept}),
     )
@@ -249,5 +259,42 @@ mod tests {
 
         let listed = list(&c, Some("beta"), None, 10, 0).unwrap();
         assert_eq!(listed["total"], 1);
+    }
+
+    #[test]
+    fn rescope_refreshes_tantivy_heading_and_cache() {
+        let (_dir, mut c) = test_db();
+        crate::remember(
+            &mut c,
+            &json!([{"kind": "fact", "scope": "alpha-project", "text": "unique rescope payload", "observed_at": "2026-01-01"}]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+
+        // Populate and cache the on-disk Tantivy index in this process.
+        let before = footnote_search::lexical::top_ids(&c, "alpha-project", 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!(before.len(), 1);
+
+        let out = rescope(&mut c, "alpha-project", "beta-repo").unwrap();
+        assert_eq!(out["moved"], 1);
+
+        let after_new = footnote_search::lexical::top_ids(&c, "beta-repo", 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after_new.len(),
+            1,
+            "rescoped memory should match new scope in Tantivy"
+        );
+        let after_old = footnote_search::lexical::top_ids(&c, "alpha-project", 10)
+            .unwrap()
+            .unwrap();
+        assert!(
+            after_old.is_empty(),
+            "rescoped memory should no longer match old scope heading in Tantivy"
+        );
     }
 }
