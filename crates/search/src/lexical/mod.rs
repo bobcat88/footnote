@@ -557,6 +557,63 @@ fn evict_cached(dir: &Path, cipher_salt: &Option<String>) {
     drop(removed);
 }
 
+fn evict_all_cached(dir: &Path) {
+    #[cfg(test)]
+    let _shared = shared_cache();
+    let mut removed = Vec::new();
+    if let Some(mut cache) = OPEN.get().and_then(|cell| cell.lock().ok()) {
+        let mut i = 0;
+        while i < cache.len() {
+            if cache[i].dir == dir {
+                removed.push(cache.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+    }
+    drop(removed);
+}
+
+/// Drop any cached reader and mark/remove the derived `.tantivy` directory for `db_path` so the next
+/// search rebuilds it from SQLite (used when existing chunk headings are updated in place).
+pub fn invalidate(db_path: &Path) -> Result<()> {
+    invalidate_with(db_path, |d| fs::remove_dir_all(d))
+}
+
+fn invalidate_with(db_path: &Path, remove: impl Fn(&Path) -> std::io::Result<()>) -> Result<()> {
+    let dir = PathBuf::from(format!("{}.tantivy", db_path.display()));
+    let lock_path = lock_path_of(&dir);
+    footnote_core::no_links(&dir)?;
+    footnote_core::no_links(&lock_path)?;
+    evict_all_cached(&dir);
+    if fs::symlink_metadata(&dir).is_err() {
+        return Ok(());
+    }
+    let lock = acquire_dir_lock(&dir, i64::MAX, None)?;
+    evict_all_cached(&dir);
+    filesystem::mark_stale(&dir)?;
+    match remove(&dir) {
+        Ok(()) => {
+            drop(lock);
+            let _ = fs::remove_file(&lock_path);
+            Ok(())
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            drop(lock);
+            if e.kind() == std::io::ErrorKind::NotFound {
+                let _ = fs::remove_file(&lock_path);
+            }
+            Ok(())
+        }
+        Err(e) => Err(e).with_context(|| format!("remove lexical index {}", dir.display())),
+    }
+}
+
 fn index_chunks_and_commit(
     c: &Connection,
     index: &Index,
@@ -2326,5 +2383,43 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("corrupt derived lexical index"), "{err}");
+    }
+
+    #[test]
+    fn invalidate_marks_stale_even_when_dir_is_held_open() {
+        let t = tempfile::tempdir().unwrap();
+        let db_path = t.path().join("k.db");
+        let c = db(t.path());
+        c.execute(
+            "INSERT INTO chunks(heading,text) VALUES('alpha-project','unique payload')",
+            [],
+        )
+        .unwrap();
+        sync(&c).unwrap();
+        assert_eq!(top_ids(&c, "alpha-project", 5).unwrap().unwrap().len(), 1);
+
+        let dir = t.path().join("k.db.tantivy");
+        invalidate_with(&db_path, |_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "sharing violation",
+            ))
+        })
+        .unwrap();
+        assert!(dir.is_dir(), "simulated open handle kept directory");
+        assert_eq!(index_state(&c).unwrap(), Some(IndexState::Stale));
+        assert!(
+            ready_only(|| top_ids(&c, "alpha-project", 5))
+                .unwrap()
+                .is_none(),
+            "stale index must never be served read-only"
+        );
+
+        // Once the heading updates in SQLite and handles release, search rebuilds cleanly.
+        c.execute("UPDATE chunks SET heading='beta-repo' WHERE id=1", [])
+            .unwrap();
+        assert!(top_ids(&c, "alpha-project", 5).unwrap().unwrap().is_empty());
+        assert_eq!(top_ids(&c, "beta-repo", 5).unwrap().unwrap().len(), 1);
+        assert_eq!(index_state(&c).unwrap(), Some(IndexState::Built));
     }
 }

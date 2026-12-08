@@ -130,15 +130,7 @@ pub(super) fn cleanup_stale_meta_temps(dir: &Path) {
     }
 }
 
-pub(super) fn write_built(dir: &Path, seq: i64, id: Option<i64>) -> Result<()> {
-    let payload = serde_json::json!({
-        "built_seq": seq,
-        "db_id": id,
-        "analyzer": ANALYZER,
-        "schema": SCHEMA_VERSION,
-        "tantivy": "0.27"
-    })
-    .to_string();
+fn write_meta_payload(dir: &Path, payload: &str) -> Result<()> {
     let mut tmp = tempfile::Builder::new()
         .prefix(".footnote.json.")
         .suffix(".tmp")
@@ -185,4 +177,36 @@ pub(super) fn write_built(dir: &Path, seq: i64, id: Option<i64>) -> Result<()> {
     }
     cleanup_stale_meta_temps(dir);
     Ok(())
+}
+
+pub(super) fn write_built(dir: &Path, seq: i64, id: Option<i64>) -> Result<()> {
+    let payload = serde_json::json!({
+        "built_seq": seq,
+        "db_id": id,
+        "analyzer": ANALYZER,
+        "schema": SCHEMA_VERSION,
+        "tantivy": "0.27"
+    })
+    .to_string();
+    write_meta_payload(dir, &payload)
+}
+
+/// Atomically overwrite `dir/footnote.json` with a stale marker so concurrent readers evict
+/// open readers and fall back to FTS5 if `remove_dir_all` hits a Windows sharing violation.
+pub(super) fn mark_stale(dir: &Path) -> Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("inspect lexical dir {}", dir.display())),
+    }
+    leaf_no_link(&dir.join(META))?;
+    let payload = serde_json::json!({
+        "built_seq": 0,
+        "db_id": serde_json::Value::Null,
+        "analyzer": "",
+        "schema": 0,
+    })
+    .to_string();
+    write_meta_payload(dir, &payload)
 }
