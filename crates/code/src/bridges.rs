@@ -11,7 +11,7 @@
 //! - Deterministic sorted output regardless of filesystem or map iteration order.
 
 use crate::io_map::{extract_file_bridge_io, is_test_or_fixture_path};
-use crate::read::{is_ident, safe_read_source};
+use crate::read::{GuardCtx, is_ident};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -119,11 +119,12 @@ pub(crate) fn detect(root: &Path, file_to_block: &HashMap<String, String>) -> Ve
     let mut sql_writers: BTreeMap<String, Vec<SqlRef>> = BTreeMap::new();
     let mut sql_readers: BTreeMap<String, Vec<SqlRef>> = BTreeMap::new();
 
+    let guard = GuardCtx::new(root);
     for rel in primary.into_iter().take(MAX_BRIDGE_FILES) {
         let Some(block) = file_to_block.get(&rel) else {
             continue;
         };
-        let Ok(guarded) = safe_read_source(root, &rel) else {
+        let Ok(guarded) = guard.read(&rel) else {
             continue;
         };
         if guarded.bytes > MAX_ANALYZED_FILE_BYTES {

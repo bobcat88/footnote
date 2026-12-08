@@ -1857,13 +1857,12 @@ fn lookup_conn(
         paths.sort();
         paths.dedup();
         let mut hash_of = c.prepare_cached("SELECT sha256 FROM files WHERE path = ?1")?;
+        let guard = read::GuardCtx::new(Path::new(&root));
         for p in paths {
             let indexed: Option<String> = hash_of.query_row([&p], |r| r.get(0)).optional()?;
             // The guarded read `read::lookup_with_stats` uses: a file it refuses (a link, over the size cap, outside the
             // root) is not vouched for, so it is stale, as a missing one is.
-            let now = safe_read_source(Path::new(&root), &p)
-                .ok()
-                .map(|f| f.sha256);
+            let now = guard.read(&p).ok().map(|f| f.sha256);
             if indexed != now {
                 stale.push(p);
             }
@@ -2753,6 +2752,7 @@ pub fn impact_from_diff(
     let mut changed_sym_seen: HashSet<i64> = HashSet::new();
     let mut stale: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
+    let guard = root.map(read::GuardCtx::new);
     for df in diff_files {
         let path = df.path.replace('\\', "/");
         let hunks_json: Vec<[i64; 2]> = df
@@ -2765,9 +2765,10 @@ pub fn impact_from_diff(
             .optional()?;
         let mut file_matched: Vec<IndexedSym> = Vec::new();
         if let Some((file_id, indexed_sha)) = file_row {
-            let disk = root
+            let disk = guard
+                .as_ref()
                 .filter(|_| indexed_sha.len() == 64)
-                .map(|r| safe_read_source(r, &path));
+                .map(|g| g.read(&path));
             let changed = matches!(&disk, Some(Ok(now)) if now.sha256 != indexed_sha);
             // A deleted file is its diff status's to report. One the guarded read refuses (a link, over the size cap, not
             // text, outside the root) cannot be vouched for: stale, though nothing says its lines moved.
@@ -3106,7 +3107,7 @@ fn file_doc(root: &Path, rel: &str) -> (Option<String>, usize) {
     let Ok(f) = safe_read_source(root, rel) else {
         return (None, 0);
     };
-    let lines = f.total_lines;
+    let lines = f.total_lines();
     let body = f.text.trim_start_matches('\u{feff}').trim_start();
     let text: String = if body.starts_with("//!") {
         body.lines()

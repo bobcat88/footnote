@@ -8,10 +8,11 @@
 use anyhow::{Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read as _;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 /// Maximum live source file size read from disk (4 MiB).
 pub const MAX_SOURCE_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -186,8 +187,15 @@ pub struct GuardedFile {
     pub rel_path: String,
     pub text: String,
     pub bytes: usize,
-    pub total_lines: usize,
     pub sha256: String,
+}
+
+impl GuardedFile {
+    /// Line count, computed on demand (only outline paths need it).
+    #[must_use]
+    pub fn total_lines(&self) -> usize {
+        self.text.lines().count()
+    }
 }
 
 /// Bounded source slice extracted from a [`GuardedFile`].
@@ -268,49 +276,71 @@ fn is_git_segment(seg: &str) -> bool {
     name == ".git" || name == "git~1"
 }
 
-/// Refuse a normalized repo-relative path that has a `.git` segment or matches the project's
-/// `.footnoteignore` (the same matcher the indexer uses). Pure path check: no filesystem access beyond
-/// loading the ignore file, so it also guards paths that do not exist yet.
-pub(crate) fn guard_not_excluded(root: &Path, norm: &str) -> std::result::Result<(), GuardReason> {
-    if norm.split('/').any(is_git_segment) {
-        return Err(GuardReason::Excluded);
-    }
-    let ig = crate::ts::load_footnote_ignore(root);
-    if ig.matched_path_or_any_parents(norm, false).is_ignore() {
-        return Err(GuardReason::Excluded);
-    }
-    Ok(())
+/// Per-call guard state: the canonical root and one `.footnoteignore` matcher, built once so a loop over many
+/// files pays the ignore-file parse and the root canonicalization once instead of per file.
+pub(crate) struct GuardCtx<'a> {
+    root: &'a Path,
+    canon_root: Option<PathBuf>,
+    ig: ignore::gitignore::Gitignore,
 }
 
-/// Same check against the canonical (on-disk spelling) path, so `.ENV` cannot dodge a `.env` rule on a
-/// case-insensitive filesystem. Paths that do not canonicalize under the root are left to the caller.
-pub(crate) fn guard_canonical_not_excluded(
-    root: &Path,
-    canon_root: &Path,
-    canon: &Path,
-) -> std::result::Result<(), GuardReason> {
-    let Ok(rel) = canon.strip_prefix(canon_root) else {
-        return Ok(());
-    };
-    let rel = rel.to_string_lossy().replace('\\', "/");
-    if rel.is_empty() {
-        return Ok(());
+impl<'a> GuardCtx<'a> {
+    pub(crate) fn new(root: &'a Path) -> Self {
+        Self {
+            root,
+            canon_root: fs::canonicalize(root).ok(),
+            ig: crate::ts::load_footnote_ignore(root),
+        }
     }
-    guard_not_excluded(root, &rel)
-}
 
-/// Safely read a live UTF-8 source file under `root` with traversal, symlink/reparse-point,
-/// exclusion (`.git/`, `.footnoteignore`), file-type, size, and binary guards.
-pub fn safe_read_source(
-    root: &Path,
-    rel_path: &str,
-) -> std::result::Result<GuardedFile, GuardReason> {
-    let norm = normalize_rel_path(rel_path)?;
-    guard_not_excluded(root, &norm)?;
-    let canon_root = fs::canonicalize(root).map_err(|_| GuardReason::IoError)?;
-    let mut current = root.to_path_buf();
-    for seg in norm.split('/') {
-        current.push(seg);
+    /// Refuse a normalized repo-relative path that has a `.git` segment or matches `.footnoteignore`.
+    pub(crate) fn not_excluded(&self, norm: &str) -> std::result::Result<(), GuardReason> {
+        if norm.split('/').any(is_git_segment) {
+            return Err(GuardReason::Excluded);
+        }
+        if self.ig.matched_path_or_any_parents(norm, false).is_ignore() {
+            return Err(GuardReason::Excluded);
+        }
+        Ok(())
+    }
+
+    /// Same check against the canonical (on-disk spelling) path, so `.ENV` cannot dodge a `.env` rule on a
+    /// case-insensitive filesystem. Paths outside the canonical root are left to the caller.
+    fn canonical_not_excluded(
+        &self,
+        canon_root: &Path,
+        canon: &Path,
+    ) -> std::result::Result<(), GuardReason> {
+        let Ok(rel) = canon.strip_prefix(canon_root) else {
+            return Ok(());
+        };
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        if rel.is_empty() {
+            return Ok(());
+        }
+        self.not_excluded(&rel)
+    }
+
+    /// Safely read a live UTF-8 source file under the root; see [`safe_read_source`].
+    pub(crate) fn read(&self, rel_path: &str) -> std::result::Result<GuardedFile, GuardReason> {
+        let root = self.root;
+        let norm = normalize_rel_path(rel_path)?;
+        self.not_excluded(&norm)?;
+        let canon_root = self.canon_root.as_deref().ok_or(GuardReason::IoError)?;
+        let mut current = root.to_path_buf();
+        for seg in norm.split('/') {
+            current.push(seg);
+            let meta = match fs::symlink_metadata(&current) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(GuardReason::Missing);
+                }
+                Err(_) => return Err(GuardReason::IoError),
+            };
+            if footnote_core::is_link(&current) || meta.file_type().is_symlink() {
+                return Err(GuardReason::Symlink);
+            }
+        }
         let meta = match fs::symlink_metadata(&current) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(GuardReason::Missing),
@@ -319,50 +349,63 @@ pub fn safe_read_source(
         if footnote_core::is_link(&current) || meta.file_type().is_symlink() {
             return Err(GuardReason::Symlink);
         }
+        if !meta.is_file() {
+            return Err(GuardReason::NotRegularFile);
+        }
+        if meta.len() > MAX_SOURCE_FILE_BYTES {
+            return Err(GuardReason::FileTooLarge);
+        }
+        let canon_file = fs::canonicalize(&current).map_err(|_| GuardReason::IoError)?;
+        if !canon_file.starts_with(canon_root) {
+            return Err(GuardReason::PathEscape);
+        }
+        self.canonical_not_excluded(canon_root, &canon_file)?;
+        let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+        File::open(&current)
+            .map_err(|_| GuardReason::IoError)?
+            .take(MAX_SOURCE_FILE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|_| GuardReason::IoError)?;
+        if buf.len() as u64 > MAX_SOURCE_FILE_BYTES {
+            return Err(GuardReason::FileTooLarge);
+        }
+        let probe = &buf[..buf.len().min(BINARY_PROBE_BYTES)];
+        if probe.contains(&0) {
+            return Err(GuardReason::BinaryFile);
+        }
+        let sha256 = footnote_core::hash(&buf);
+        let bytes = buf.len();
+        let text = String::from_utf8(buf).map_err(|_| GuardReason::InvalidUtf8)?;
+        Ok(GuardedFile {
+            rel_path: norm,
+            text,
+            bytes,
+            sha256,
+        })
     }
-    let meta = match fs::symlink_metadata(&current) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(GuardReason::Missing),
-        Err(_) => return Err(GuardReason::IoError),
-    };
-    if footnote_core::is_link(&current) || meta.file_type().is_symlink() {
-        return Err(GuardReason::Symlink);
-    }
-    if !meta.is_file() {
-        return Err(GuardReason::NotRegularFile);
-    }
-    if meta.len() > MAX_SOURCE_FILE_BYTES {
-        return Err(GuardReason::FileTooLarge);
-    }
-    let canon_file = fs::canonicalize(&current).map_err(|_| GuardReason::IoError)?;
-    if !canon_file.starts_with(&canon_root) {
-        return Err(GuardReason::PathEscape);
-    }
-    guard_canonical_not_excluded(root, &canon_root, &canon_file)?;
-    let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
-    File::open(&current)
-        .map_err(|_| GuardReason::IoError)?
-        .take(MAX_SOURCE_FILE_BYTES + 1)
-        .read_to_end(&mut buf)
-        .map_err(|_| GuardReason::IoError)?;
-    if buf.len() as u64 > MAX_SOURCE_FILE_BYTES {
-        return Err(GuardReason::FileTooLarge);
-    }
-    let probe = &buf[..buf.len().min(BINARY_PROBE_BYTES)];
-    if probe.contains(&0) {
-        return Err(GuardReason::BinaryFile);
-    }
-    let sha256 = footnote_core::hash(&buf);
-    let bytes = buf.len();
-    let text = String::from_utf8(buf).map_err(|_| GuardReason::InvalidUtf8)?;
-    let total_lines = text.lines().count();
-    Ok(GuardedFile {
-        rel_path: norm,
-        text,
-        bytes,
-        total_lines,
-        sha256,
-    })
+}
+
+/// [`GuardCtx::not_excluded`] for one path (builds a matcher; loops should hold a [`GuardCtx`]).
+pub(crate) fn guard_not_excluded(root: &Path, norm: &str) -> std::result::Result<(), GuardReason> {
+    GuardCtx::new(root).not_excluded(norm)
+}
+
+/// [`GuardCtx::canonical_not_excluded`] for one path.
+pub(crate) fn guard_canonical_not_excluded(
+    root: &Path,
+    canon_root: &Path,
+    canon: &Path,
+) -> std::result::Result<(), GuardReason> {
+    GuardCtx::new(root).canonical_not_excluded(canon_root, canon)
+}
+
+/// Safely read a live UTF-8 source file under `root` with traversal, symlink/reparse-point,
+/// exclusion (`.git/`, `.footnoteignore`), file-type, size, and binary guards.
+pub fn safe_read_source(
+    root: &Path,
+    rel_path: &str,
+) -> std::result::Result<GuardedFile, GuardReason> {
+    GuardCtx::new(root).read(rel_path)
 }
 
 /// Extract a 1-based inclusive line slice bounded by both `max_lines` and `max_bytes`.
@@ -754,6 +797,7 @@ pub fn outline_batch_entries_in(
     limit: usize,
 ) -> Result<(Vec<OutlineBatchEntry>, GraphReadStats)> {
     let cap_usize = limit.max(1);
+    let guard = LazyCell::new(|| GuardCtx::new(root));
     let cap = i64::try_from(cap_usize).unwrap_or(i64::MAX);
     let mut stmt_file = c.prepare("SELECT id FROM files WHERE path = ?1")?;
     let mut stmt_count = c.prepare(
@@ -806,7 +850,7 @@ pub fn outline_batch_entries_in(
                 total_symbols,
             });
         } else if is_markdown_path(&norm)
-            && let Ok(file) = safe_read_source(root, &norm)
+            && let Ok(file) = guard.read(&norm)
         {
             let line_refs: Vec<&str> = file.text.lines().collect();
             let headings = parse_markdown_headings(&line_refs);
@@ -907,7 +951,7 @@ fn outline_bounded_inner_in(
                 "symbols": symbols,
                 "total_symbols": total,
                 "truncated": total > symbols.len(),
-                "total_lines": file.total_lines,
+                "total_lines": file.total_lines(),
                 "file_bytes": file.bytes,
             });
             let returned_bytes = serialized_len(&payload);
@@ -983,10 +1027,10 @@ fn outline_bounded_inner_in(
     match safe_read_source(root, &norm) {
         Ok(file) => {
             baseline_bytes = file.bytes;
-            payload["total_lines"] = json!(file.total_lines);
+            payload["total_lines"] = json!(file.total_lines());
             payload["file_bytes"] = json!(file.bytes);
             payload["stale"] = json!(indexed_sha != file.sha256);
-            if file.total_lines > DEFAULT_OUTLINE_FIRST_LINES {
+            if file.total_lines() > DEFAULT_OUTLINE_FIRST_LINES {
                 payload["hint"] = json!(format!(
                     "Use footnote_code(op=\"read\", target=\"<symbol>\") for body+callers+callees, or target=\"{norm}:start-end\" for a slice."
                 ));
@@ -1022,6 +1066,7 @@ pub fn lookup_with_stats_in(
     opts: ReadOptions,
 ) -> Result<(Value, GraphReadStats)> {
     let parsed = parse_symbol_query(target);
+    let guard = LazyCell::new(|| GuardCtx::new(root));
     let (name, qualifier, file_filter) = match parsed {
         ReadTarget::Symbol {
             name,
@@ -1140,7 +1185,7 @@ pub fn lookup_with_stats_in(
             }
         }
         if opts.body != BodyMode::None && !file_cache.contains_key(&path) {
-            file_cache.insert(path.clone(), safe_read_source(root, &path));
+            file_cache.insert(path.clone(), guard.read(&path));
         }
         entries.push((
             id, sym_name, kind, signature, path, line, end, scip, callers, callees,
@@ -1158,7 +1203,7 @@ pub fn lookup_with_stats_in(
         let live_sha = if let Some(cached) = file_cache.get(p) {
             cached.as_ref().ok().map(|f| f.sha256.clone())
         } else {
-            safe_read_source(root, p).ok().map(|f| f.sha256)
+            guard.read(p).ok().map(|f| f.sha256)
         };
         if indexed != live_sha {
             stale.push(p.clone());
@@ -1274,7 +1319,7 @@ pub fn lookup_with_stats_in(
             attach_caller_snippets(
                 &mut hit,
                 &path,
-                root,
+                &guard,
                 &stale_set,
                 &mut file_cache,
                 opts,
@@ -1289,7 +1334,7 @@ pub fn lookup_with_stats_in(
     for p in &def_paths {
         if let Some(Ok(file)) = file_cache.get(p) {
             baseline_bytes += file.bytes;
-        } else if let Ok(file) = safe_read_source(root, p) {
+        } else if let Ok(file) = guard.read(p) {
             baseline_bytes += file.bytes;
         }
     }
@@ -1335,7 +1380,7 @@ pub fn lookup_with_stats(
 fn attach_caller_snippets(
     hit: &mut Value,
     def_path: &str,
-    root: &Path,
+    guard: &GuardCtx,
     stale_set: &BTreeSet<&str>,
     file_cache: &mut BTreeMap<String, std::result::Result<GuardedFile, GuardReason>>,
     opts: ReadOptions,
@@ -1383,7 +1428,7 @@ fn attach_caller_snippets(
             continue;
         };
         if !file_cache.contains_key(&caller_path) {
-            file_cache.insert(caller_path.clone(), safe_read_source(root, &caller_path));
+            file_cache.insert(caller_path.clone(), guard.read(&caller_path));
         }
         let Some(Ok(caller_file)) = file_cache.get(&caller_path) else {
             continue;
@@ -1496,7 +1541,8 @@ fn graph_read_file(
         if opts.read_unindexed_files {
             match safe_read_source(root, &norm) {
                 Ok(file) => {
-                    if is_markdown_path(&norm) && file.total_lines > opts.outline_threshold_lines {
+                    if is_markdown_path(&norm) && file.total_lines() > opts.outline_threshold_lines
+                    {
                         let line_refs: Vec<&str> = file.text.lines().collect();
                         let headings = parse_markdown_headings(&line_refs);
                         if !headings.is_empty() {
@@ -1514,14 +1560,14 @@ fn graph_read_file(
                                 "mode": "outline_first",
                                 "indexed": false,
                                 "path": norm,
-                                "total_lines": file.total_lines,
+                                "total_lines": file.total_lines(),
                                 "file_bytes": file.bytes,
                                 "total_symbols": total_symbols,
                                 "truncated": total_symbols > symbols_returned,
                                 "outline": compact_outline,
                                 "hint": format!(
                                     "Large markdown file ({} lines) outlined first; call target=\"{norm}:start-end\" for a slice or Read(offset, limit).",
-                                    file.total_lines
+                                    file.total_lines()
                                 ),
                             });
                             let returned_bytes = serialized_len(&payload);
@@ -1544,7 +1590,7 @@ fn graph_read_file(
                     let sliced = slice_guarded_text(
                         &file.text,
                         1,
-                        file.total_lines.max(1),
+                        file.total_lines().max(1),
                         slice_lines,
                         opts.max_body_bytes,
                     );
@@ -1553,7 +1599,7 @@ fn graph_read_file(
                         "indexed": false,
                         "path": norm,
                         "lines": [sliced.start_line, sliced.end_line],
-                        "total_lines": file.total_lines,
+                        "total_lines": file.total_lines(),
                         "file_bytes": file.bytes,
                         "body": sliced.text,
                     });
@@ -1636,12 +1682,12 @@ fn graph_read_file(
     let symbols_returned = compact_outline.len();
     let truncated_symbols = total_symbols > symbols_returned;
 
-    if file.total_lines > opts.outline_threshold_lines && !compact_outline.is_empty() {
+    if file.total_lines() > opts.outline_threshold_lines && !compact_outline.is_empty() {
         let payload = json!({
             "mode": "outline_first",
             "indexed": true,
             "path": norm,
-            "total_lines": file.total_lines,
+            "total_lines": file.total_lines(),
             "file_bytes": file.bytes,
             "stale": indexed_sha != file.sha256,
             "total_symbols": total_symbols,
@@ -1649,7 +1695,7 @@ fn graph_read_file(
             "outline": compact_outline,
             "hint": format!(
                 "Large file ({} lines) outlined first; call footnote_code(op=\"read\", target=\"<symbol>\") for body+callers+callees, target=\"{norm}:start-end\" for a slice, or Read(offset, limit).",
-                file.total_lines
+                file.total_lines()
             ),
         });
         let returned_bytes = serialized_len(&payload);
@@ -1673,7 +1719,7 @@ fn graph_read_file(
     let sliced = slice_guarded_text(
         &file.text,
         1,
-        file.total_lines.max(1),
+        file.total_lines().max(1),
         slice_lines,
         opts.max_body_bytes,
     );
@@ -1682,7 +1728,7 @@ fn graph_read_file(
         "indexed": true,
         "path": norm,
         "lines": [sliced.start_line, sliced.end_line],
-        "total_lines": file.total_lines,
+        "total_lines": file.total_lines(),
         "file_bytes": file.bytes,
         "stale": indexed_sha != file.sha256,
         "body": sliced.text,
@@ -1736,7 +1782,7 @@ fn graph_read_file_slice(
     let Some((file_id, indexed_sha)) = file_row else {
         match safe_read_source(root, &norm) {
             Ok(file) => {
-                let clamped_end = end.min(file.total_lines.max(start));
+                let clamped_end = end.min(file.total_lines().max(start));
                 let sliced = slice_guarded_text(
                     &file.text,
                     start,
@@ -1749,7 +1795,7 @@ fn graph_read_file_slice(
                     "indexed": false,
                     "path": norm,
                     "lines": [sliced.start_line, sliced.end_line],
-                    "total_lines": file.total_lines,
+                    "total_lines": file.total_lines(),
                     "file_bytes": file.bytes,
                     "enclosing_symbols": [],
                     "body": sliced.text,
@@ -1806,7 +1852,7 @@ fn graph_read_file_slice(
 
     let file =
         safe_read_source(root, &norm).map_err(|r| anyhow::anyhow!("{norm}: {}", r.message()))?;
-    let clamped_end = end.min(file.total_lines.max(start));
+    let clamped_end = end.min(file.total_lines().max(start));
     let sliced = slice_guarded_text(
         &file.text,
         start,
@@ -1838,7 +1884,7 @@ fn graph_read_file_slice(
         "indexed": true,
         "path": norm,
         "lines": [sliced.start_line, sliced.end_line],
-        "total_lines": file.total_lines,
+        "total_lines": file.total_lines(),
         "file_bytes": file.bytes,
         "stale": indexed_sha != file.sha256,
         "enclosing_symbols": enclosing,
@@ -2356,6 +2402,64 @@ mod tests {
         assert_eq!(m.turns_before_first_edit, 1);
         assert_eq!(m.total_tokens_before_edit(), 200);
         assert!(m.task_success);
+    }
+
+    #[test]
+    fn guard_ctx_parses_footnoteignore_once_and_keeps_guards_identical() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join(".footnoteignore"),
+            ".env
+secret/
+",
+        )
+        .unwrap();
+        fs::write(
+            root.join("ok.rs"),
+            "fn a() {}
+fn b() {}
+",
+        )
+        .unwrap();
+        fs::write(
+            root.join(".env"),
+            "K=1
+",
+        )
+        .unwrap();
+        fs::create_dir(root.join("secret")).unwrap();
+        fs::write(
+            root.join("secret/k.rs"),
+            "x
+",
+        )
+        .unwrap();
+        let rels = [
+            "ok.rs",
+            ".env",
+            "secret/k.rs",
+            ".git/config",
+            "nope.rs",
+            "../x",
+        ];
+        let loads = || crate::ts::IGNORE_LOADS.with(std::cell::Cell::get);
+        let before = loads();
+        let ctx = GuardCtx::new(root);
+        let via_ctx: Vec<_> = rels.iter().map(|r| ctx.read(r).map(|f| f.sha256)).collect();
+        assert_eq!(loads() - before, 1, "one ignore parse for the whole loop");
+        let via_wrapper: Vec<_> = rels
+            .iter()
+            .map(|r| safe_read_source(root, r).map(|f| f.sha256))
+            .collect();
+        assert_eq!(via_ctx, via_wrapper);
+        assert_eq!(via_ctx[0].as_ref().map(String::len), Ok(64));
+        assert_eq!(via_ctx[1], Err(GuardReason::Excluded));
+        assert_eq!(via_ctx[2], Err(GuardReason::Excluded));
+        assert_eq!(via_ctx[3], Err(GuardReason::Excluded));
+        assert_eq!(via_ctx[4], Err(GuardReason::Missing));
+        assert_eq!(via_ctx[5], Err(GuardReason::PathEscape));
+        assert_eq!(ctx.read("ok.rs").unwrap().total_lines(), 2);
     }
 
     #[test]
