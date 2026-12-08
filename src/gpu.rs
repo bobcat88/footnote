@@ -1,70 +1,17 @@
 //! Opt-in GPU embedding add-on (`ggml-vulkan.dll`, #677): readiness check, verified download from the matching GitLab
 //! release, clean removal on toggle-off, and clean restart of background Footnote workers.
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::path::Path;
 
-const RELEASE_TAG_BASE: &str = "https://gitlab.com/api/v4/projects/johanproust%2Ffootnote/releases";
-
+/// The GPU module's file name on this platform (the plugin manifest's `asset_name` for `gpu-vulkan`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn asset_name() -> String {
     format!(
         "{}ggml-vulkan{}",
         std::env::consts::DLL_PREFIX,
         std::env::consts::DLL_SUFFIX
     )
-}
-
-/// Record the module's verified SHA-256 beside it (`<module>.sha256`, #482); the engine refuses to load a module without it.
-/// Written to a private temp file and renamed over the old sidecar, so a reader sees the old hash or the new one.
-fn record_module_hash(module: &Path, sha256: &str) -> Result<()> {
-    use std::io::Write as _;
-    let sidecar = footnote_search::device::gpu_module_hash_path(module);
-    let tmp = sidecar.with_extension("sha256.part");
-    footnote_core::no_links(&sidecar)?;
-    let _ = std::fs::remove_file(&tmp);
-    let res = (|| -> Result<()> {
-        let mut f = footnote_core::state::create_private_file_new(&tmp)?;
-        f.write_all(format!("{sha256}\n").as_bytes())?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp, &sidecar)
-            .with_context(|| format!("could not record {}", sidecar.display()))
-    })();
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    res
-}
-
-/// Remove the module's recorded hash and any half-written copy of it.
-fn remove_module_hash(module: &Path) {
-    let sidecar = footnote_search::device::gpu_module_hash_path(module);
-    let _ = std::fs::remove_file(sidecar.with_extension("sha256.part"));
-    let _ = std::fs::remove_file(sidecar);
-}
-
-fn release_url(version: &str) -> String {
-    #[cfg(debug_assertions)]
-    if let Some(override_url) = std::env::var("FOOTNOTE_GPU_RELEASE_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-    {
-        return override_url;
-    }
-    format!("{RELEASE_TAG_BASE}/v{version}")
-}
-
-fn get_text(url: &str) -> Result<String> {
-    ensure!(
-        crate::signing::valid_download_url(url),
-        "refused to read {url}: the GPU add-on comes over HTTPS only"
-    );
-    let mut r = crate::models::agent()
-        .get(url)
-        .header("User-Agent", "footnote-gpu")
-        .call()
-        .with_context(|| format!("read {url}"))?;
-    Ok(r.body_mut().read_to_string()?)
 }
 
 fn check_policy() -> Result<()> {
@@ -75,40 +22,54 @@ fn check_policy() -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug)]
-struct ChangeLock(std::fs::File);
-
-impl Drop for ChangeLock {
-    fn drop(&mut self) {
-        // Explicitly unlock before closing so Linux `flock(2)` releases the shared open file
-        // description immediately even if a concurrently forked child still holds a duplicated fd.
-        let _ = self.0.unlock();
-    }
+/// The GPU add-on's own change lock, shared by enable, disable and restart.
+pub(crate) fn lock_change(state: &Path) -> Result<crate::plugins::FileLock> {
+    crate::plugins::lock_file(
+        &state.join("gpu-change.lock"),
+        "another GPU add-on change is in progress",
+    )
 }
 
-fn lock_change(state: &Path) -> Result<ChangeLock> {
-    crate::state::ensure_private_dir(state)?;
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(state.join("gpu-change.lock"))?;
-    lock.try_lock()
-        .context("another GPU add-on change is in progress")?;
-    Ok(ChangeLock(lock))
+fn ensure_ready(discrete_gpu: bool, vulkan_driver: bool) -> Result<()> {
+    ensure!(discrete_gpu, "no discrete GPU detected on this machine");
+    ensure!(
+        vulkan_driver,
+        "no Vulkan driver (vulkan-1.dll) found; install your GPU vendor's graphics driver (no Vulkan SDK needed)"
+    );
+    Ok(())
+}
+
+/// Discrete GPU and Vulkan driver, as detected on this machine.
+fn detect_readiness() -> (bool, bool) {
+    let hw = crate::hardware::detect();
+    (
+        hw["discrete_gpu"].is_string(),
+        hw["vulkan_driver"].as_bool().unwrap_or(false),
+    )
+}
+
+/// Turn GPU embedding on once the module is in place, and report it.
+fn turn_on(state: &Path, done: &crate::plugins::Installed, version: &str) -> Result<Value> {
+    footnote_core::config::set_value(state, "library", "embed_gpu", json!(true))?;
+    Ok(json!({
+        "enabled": true,
+        "path": done.path,
+        "version": version,
+        "sha256": done.sha256,
+        "cached": done.cached,
+        "signature_key_id": done.signature_key_id,
+    }))
 }
 
 /// Enable GPU bulk embedding: check discrete GPU + Vulkan driver readiness, download `ggml-vulkan.dll` with its `.sha256`
-/// and `.sig` from the matching release, verify the checksum and the signature by a pinned release key (#560) before atomic
-/// placement, and persist `library.embed_gpu = true`.
+/// and `.sig` from the matching release through the plugin manager (#388), which verifies the checksum and the signature by
+/// a pinned release key (#560) before atomic placement, and persist `library.embed_gpu = true`.
 pub fn enable(state: &Path) -> Result<Value> {
-    let hw = crate::hardware::detect();
-    let discrete = hw["discrete_gpu"].is_string();
-    let vulkan_driver = hw["vulkan_driver"].as_bool().unwrap_or(false);
+    let (discrete, vulkan_driver) = detect_readiness();
     let version = env!("CARGO_PKG_VERSION");
     enable_with(
         state,
-        &release_url(version),
+        &crate::plugins::gpu_spec(version).release_api_url(),
         version,
         discrete,
         vulkan_driver,
@@ -122,19 +83,33 @@ pub fn enable_with(
     discrete_gpu: bool,
     vulkan_driver: bool,
 ) -> Result<Value> {
-    let keys = crate::signing::runtime_pinned_keys();
-    let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
-    enable_with_keys(
+    enable_with_ctx(
         state,
         release_api_url,
         version,
         discrete_gpu,
         vulkan_driver,
-        &key_refs,
-        crate::signing::REVOKED_RELEASE_KEY_IDS,
+        &crate::plugins::Ctx::runtime(),
     )
 }
 
+fn enable_with_ctx(
+    state: &Path,
+    release_api_url: &str,
+    version: &str,
+    discrete_gpu: bool,
+    vulkan_driver: bool,
+    ctx: &crate::plugins::Ctx,
+) -> Result<Value> {
+    check_policy()?;
+    ensure_ready(discrete_gpu, vulkan_driver)?;
+    let spec = crate::plugins::gpu_spec(version);
+    let done = crate::plugins::install_release(state, &spec, release_api_url, ctx)?;
+    turn_on(state, &done, version)
+}
+
+/// `enable_with` trusting the given release keys instead of this build's.
+#[cfg(test)]
 fn enable_with_keys(
     state: &Path,
     release_api_url: &str,
@@ -144,165 +119,43 @@ fn enable_with_keys(
     pinned_keys: &[&str],
     revoked_ids: &[&str],
 ) -> Result<Value> {
-    use crate::signing::{fetch_small_text, valid_download_url, verify_detached};
-    check_policy()?;
-    ensure!(discrete_gpu, "no discrete GPU detected on this machine");
-    ensure!(
-        vulkan_driver,
-        "no Vulkan driver (vulkan-1.dll) found; install your GPU vendor's graphics driver (no Vulkan SDK needed)"
-    );
-
-    let _lock = lock_change(state)?;
-    let release_raw = get_text(release_api_url).with_context(|| {
-        format!(
-            "could not read release v{version} on GitLab (the release or its GPU add-on may not be published yet)"
-        )
-    })?;
-    let release: Value =
-        serde_json::from_str(&release_raw).context("GitLab release metadata is not valid JSON")?;
-    let assets = crate::update::asset_links(&release)
-        .with_context(|| format!("release v{version} has no published assets yet"))?;
-
-    let dll_name = asset_name();
-    let sha_name = format!("{dll_name}.sha256");
-    let sig_name = format!("{dll_name}.sig");
-    let find_asset = |wanted: &str| -> Option<&Value> {
-        assets.iter().find(|a| a["name"].as_str() == Some(wanted))
+    let ctx = crate::plugins::Ctx {
+        policy_file: footnote_core::config::policy_path(),
+        pinned: pinned_keys.iter().map(|s| (*s).to_string()).collect(),
+        revoked: revoked_ids.iter().map(|s| (*s).to_string()).collect(),
     };
-    let dll_asset = find_asset(&dll_name)
-        .with_context(|| format!("release v{version} does not publish {dll_name} yet"))?;
-    let sha_asset = find_asset(&sha_name)
-        .with_context(|| format!("release v{version} publishes no checksum ({sha_name})"))?;
-    let sig_asset = find_asset(&sig_name)
-        .with_context(|| format!("release v{version} publishes no signature ({sig_name})"))?;
-
-    let dll_url = crate::update::asset_url(dll_asset).context("GPU add-on download URL missing")?;
-    let sha_url = crate::update::asset_url(sha_asset).context("GPU add-on checksum URL missing")?;
-    let sig_url =
-        crate::update::asset_url(sig_asset).context("GPU add-on signature URL missing")?;
-    ensure!(
-        [dll_url, sha_url, sig_url]
-            .into_iter()
-            .all(valid_download_url),
-        "unexpected GPU add-on download URL scheme: the GPU add-on comes over HTTPS only"
-    );
-
-    let expected = fetch_small_text(sha_url, "footnote-gpu")?
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .to_lowercase();
-    ensure!(
-        expected.len() == 64 && expected.chars().all(|c| c.is_ascii_hexdigit()),
-        "unreadable SHA-256 checksum for {dll_name}"
-    );
-    let sig_text = fetch_small_text(sig_url, "footnote-gpu")?;
-    // Refuse a release whose signature does not cover this checksum before downloading anything.
-    verify_detached(
-        &sig_text,
-        &dll_name,
+    enable_with_ctx(
+        state,
+        release_api_url,
         version,
-        &expected,
-        pinned_keys,
-        revoked_ids,
+        discrete_gpu,
+        vulkan_driver,
+        &ctx,
     )
-    .with_context(|| format!("the signature of {dll_name} is not valid; nothing was downloaded"))?;
-    let verify =
-        |got: &str| verify_detached(&sig_text, &dll_name, version, got, pinned_keys, revoked_ids);
-
-    let to = footnote_search::device::gpu_module_path(state);
-    let dir = to.parent().context("GPU module directory")?;
-    crate::state::ensure_private_dir(dir)?;
-
-    if to.is_file() {
-        let got = crate::models::sha256_file(&to)?;
-        if got == expected
-            && let Ok(verified) = verify(&got)
-        {
-            record_module_hash(&to, &got)?;
-            footnote_core::config::set_value(state, "library", "embed_gpu", json!(true))?;
-            return Ok(json!({
-                "enabled": true,
-                "path": to,
-                "version": version,
-                "sha256": got,
-                "cached": true,
-                "signature_key_id": verified.key_id,
-            }));
-        }
-    }
-
-    let part = dir.join(format!("{dll_name}.part"));
-    let _ = std::fs::remove_file(&part);
-    let mut job = footnote_core::jobs::Job::start(state, "gpu.download", &dll_name, "bytes")?;
-    let max_bytes = dll_asset["size"]
-        .as_u64()
-        .filter(|&s| s > 0)
-        .map(|s| s.saturating_add(s / 10 + 1024 * 1024))
-        .unwrap_or(512 * 1024 * 1024);
-    let res: Result<(String, crate::signing::VerifiedSignature)> = (|| {
-        crate::models::download(dll_url, &part, max_bytes, &mut job)?;
-        let got = crate::models::sha256_file(&part)?;
-        if got != expected {
-            bail!(
-                "the GPU add-on's SHA-256 ({got}) does not match the release checksum ({expected}); nothing was kept"
-            );
-        }
-        let verified = verify(&got).with_context(|| {
-            format!("the signature of {dll_name} is not valid; nothing was kept")
-        })?;
-        std::fs::rename(&part, &to).with_context(|| {
-            format!(
-                "could not place {} (stop any running embedding worker and try again)",
-                to.display()
-            )
-        })?;
-        record_module_hash(&to, &got)?;
-        Ok((got, verified))
-    })();
-    if res.is_err() {
-        let _ = std::fs::remove_file(&part);
-    }
-    job.finish(&res);
-    let (got, verified) = res?;
-    footnote_core::config::set_value(state, "library", "embed_gpu", json!(true))?;
-    Ok(json!({
-        "enabled": true,
-        "path": to,
-        "version": version,
-        "sha256": got,
-        "cached": false,
-        "signature_key_id": verified.key_id,
-    }))
 }
 
-/// Disable GPU bulk embedding: persist `library.embed_gpu = false` and remove `<state>/gpu/ggml-vulkan.dll` when unlocked.
+/// Enable GPU bulk embedding from a downloaded `ggml-vulkan.dll` on an offline machine: its signature (`sig`, or the `.sig`
+/// beside it) must verify; no network request is made.
+pub fn enable_from_file(state: &Path, from: &Path, sig: Option<&Path>) -> Result<Value> {
+    check_policy()?;
+    let (discrete, vulkan_driver) = detect_readiness();
+    ensure_ready(discrete, vulkan_driver)?;
+    let version = env!("CARGO_PKG_VERSION");
+    let spec = crate::plugins::gpu_spec(version);
+    let done =
+        crate::plugins::install_file(state, &spec, from, sig, &crate::plugins::Ctx::runtime())?;
+    turn_on(state, &done, version)
+}
+
+/// Disable GPU bulk embedding: persist `library.embed_gpu = false` and remove `<state>/gpu/ggml-vulkan.dll`, its recorded
+/// hash and its plugin receipt when no live worker holds it.
 pub fn disable(state: &Path) -> Result<Value> {
     check_policy()?;
-    let _lock = lock_change(state)?;
+    let spec = crate::plugins::gpu_spec(env!("CARGO_PKG_VERSION"));
+    let _lock = crate::plugins::change_lock(state, &spec)?;
     footnote_core::config::set_value(state, "library", "embed_gpu", json!(false))?;
-    let to = footnote_search::device::gpu_module_path(state);
     let active_worker = workers_running(state);
-    if !active_worker && let Some(dir) = to.parent() {
-        let _ = std::fs::remove_file(dir.join(format!("{}.part", asset_name())));
-    }
-    let removed = if active_worker {
-        false
-    } else if to.exists() {
-        match std::fs::remove_file(&to) {
-            Ok(()) => {
-                remove_module_hash(&to);
-                if let Some(dir) = to.parent() {
-                    let _ = std::fs::remove_dir(dir);
-                }
-                true
-            }
-            Err(_) => false,
-        }
-    } else {
-        remove_module_hash(&to);
-        true
-    };
+    let removed = crate::plugins::remove_files(state, &spec, active_worker);
     Ok(json!({
         "enabled": false,
         "removed": removed,
@@ -404,7 +257,8 @@ fn restart_plan(
 /// Cleanly stop any Footnote daemon or background worker for `state`, finish any pending GPU add-on removal, and wake
 /// interrupted `docs.embed` work on the newly configured device.
 pub fn restart_workers(state: &Path) -> Result<Value> {
-    let _lock = lock_change(state)?;
+    let _lock =
+        crate::plugins::change_lock(state, &crate::plugins::gpu_spec(env!("CARGO_PKG_VERSION")))?;
     let workers = worker_pids(state);
     #[cfg(feature = "library")]
     let was_docs_embedding = workers
@@ -429,7 +283,8 @@ pub fn restart_workers(state: &Path) -> Result<Value> {
     if !blocked && footnote_search::device::gpu_disabled_in(state) {
         let to = footnote_search::device::gpu_module_path(state);
         if to.is_file() && std::fs::remove_file(&to).is_ok() {
-            remove_module_hash(&to);
+            crate::plugins::remove_hash(&to);
+            crate::plugins::forget_receipt(state, crate::plugins::GPU_VULKAN);
             removed_pending = true;
             if let Some(dir) = to.parent() {
                 let _ = std::fs::remove_dir(dir);
@@ -894,7 +749,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let base = format!("http://{addr}");
         let release_json = json!({
-            "tag_name": "v0.9.0",
+            "tag_name": concat!("v", env!("CARGO_PKG_VERSION")),
             "assets": {"links": [
                 {"name": name, "direct_asset_url": format!("{base}/dll")},
                 {"name": sha_name, "direct_asset_url": format!("{base}/sha")},
@@ -905,9 +760,10 @@ mod tests {
         .into_bytes();
         let sha_body = format!("{sum}  {name}\n").into_bytes();
         let (pkcs8, public) = crate::signing::testkit::keypair();
-        let sig_body = crate::signing::sign_detached(&pkcs8, &name, "0.9.0", &sum)
-            .unwrap()
-            .into_bytes();
+        let sig_body =
+            crate::signing::sign_detached(&pkcs8, &name, env!("CARGO_PKG_VERSION"), &sum)
+                .unwrap()
+                .into_bytes();
         let dll_body = payload.to_vec();
         let srv = std::thread::spawn(move || {
             for _ in 0..8 {
@@ -951,7 +807,7 @@ mod tests {
             enable_with_keys(
                 state,
                 &format!("{base}/release"),
-                "0.9.0",
+                env!("CARGO_PKG_VERSION"),
                 true,
                 true,
                 &[&public],
@@ -978,6 +834,14 @@ mod tests {
         );
         assert!(!sidecar.with_extension("sha256.part").exists());
         assert!(footnote_search::device::gpu_backend_in(state).is_some());
+        // The plugin manager recorded the install (#388).
+        let receipt = crate::plugins::read_receipt(state, crate::plugins::GPU_VULKAN)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (receipt.version.as_str(), receipt.sha256.as_str()),
+            (env!("CARGO_PKG_VERSION"), sum.as_str())
+        );
 
         // Job was recorded as done.
         let jobs = footnote_core::jobs::list(state).unwrap();
@@ -1010,6 +874,11 @@ mod tests {
         assert!(!sidecar.exists());
         assert!(!mod_path.parent().unwrap().exists());
         assert!(footnote_search::device::gpu_disabled_in(state));
+        assert!(
+            crate::plugins::read_receipt(state, crate::plugins::GPU_VULKAN)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

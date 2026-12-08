@@ -99,10 +99,10 @@ const DEFAULT_MAX_FILES: usize = 250_000;
 #[cfg(feature = "library")]
 const DEFAULT_MAX_MIB: u64 = 4096;
 #[cfg(all(feature = "encryption", windows))]
-const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, jobs, personal\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory (health), memory-tag, memory-rescope, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-sync, code-map, code-io, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep\n  Lean & Usage:         run, output, gain, usage\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
+const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, plugins, jobs, personal\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory (health), memory-tag, memory-rescope, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-sync, code-map, code-io, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep\n  Lean & Usage:         run, output, gain, usage\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
 
 #[cfg(not(all(feature = "encryption", windows)))]
-const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, jobs\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory (health), memory-tag, memory-rescope, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-sync, code-map, code-io, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep\n  Lean & Usage:         run, output, gain, usage\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
+const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, plugins, jobs\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory (health), memory-tag, memory-rescope, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-sync, code-map, code-io, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep\n  Lean & Usage:         run, output, gain, usage\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
 
 #[derive(Parser)]
 #[command(
@@ -444,7 +444,7 @@ enum Action {
     #[command(display_order = 13)]
     Update {
         /// The new footnote binary (checked with `--version` before anything moves).
-        #[arg(long, required_unless_present_any = ["check", "download"])]
+        #[arg(long, required_unless_present_any = ["check", "download", "refresh_plugins"])]
         from: Option<PathBuf>,
         /// Only compare this version with the latest release.
         #[arg(long, conflicts_with_all = ["from", "download"])]
@@ -452,6 +452,9 @@ enum Action {
         /// Download the latest release's Windows installer into the state folder and verify it.
         #[arg(long, conflicts_with = "from")]
         download: bool,
+        /// Bring installed plugins to this engine's version (run by the new engine after an update).
+        #[arg(long, conflicts_with_all = ["from", "check", "download"])]
+        refresh_plugins: bool,
     },
     /// Put back the binary that the last `update` replaced.
     #[command(display_order = 14)]
@@ -693,6 +696,14 @@ enum Action {
     Gpu {
         #[command(subcommand)]
         action: GpuAction,
+    },
+    /// Optional engine plugins downloaded apart from the engine (list, install, remove, verify, upgrade).
+    ///
+    /// Nothing is downloaded without `--yes` or an organisation pre-approval; each file is checked against its SHA-256 and the signature of a pinned release key before it is placed and before it is used.
+    #[command(display_order = 19)]
+    Plugins {
+        #[command(subcommand)]
+        action: Option<PluginsAction>,
     },
     /// Build the code graph of a project.
     ///
@@ -1321,6 +1332,35 @@ enum ConfigAction {
     Get { key: Option<String> },
     /// Set an option, for example `footnote config set memory.enabled false`.
     Set { key: String, value: String },
+}
+#[derive(Subcommand)]
+enum PluginsAction {
+    /// Every plugin of this engine: installed or available, size, version, source, policy and last check.
+    List,
+    /// Install a plugin. Without `--yes`, shows what would be downloaded (name, reason, size, source) and fetches nothing.
+    Install {
+        /// Plugin id, as `plugins list` shows it (for example `gpu-vulkan`).
+        name: String,
+        /// Consent to the download.
+        #[arg(long)]
+        yes: bool,
+        /// Install from this local file instead of downloading (offline machines); no network request is made.
+        #[arg(long)]
+        from: Option<PathBuf>,
+        /// The file's signature, when it is not beside the file as `<file>.sig`.
+        #[arg(long, requires = "from")]
+        sig: Option<PathBuf>,
+    },
+    /// Remove an installed plugin and its install record.
+    Remove { name: String },
+    /// Check installed plugins against this engine (ABI, version) and their recorded SHA-256.
+    Verify { name: Option<String> },
+    /// Bring installed plugins to this engine's version; plugins that are not installed are left alone.
+    Upgrade {
+        /// Consent to the downloads.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 #[derive(Subcommand)]
 enum GpuAction {
@@ -2271,6 +2311,15 @@ fn execute(cli: Cli) -> Result<Value> {
         }
         Action::Update { check: true, .. } => return crate::update::check(),
         Action::Update { download: true, .. } => return crate::update::download(),
+        Action::Update {
+            refresh_plugins: true,
+            ..
+        } => {
+            return Ok(crate::plugins::upgrade_installed(
+                &crate::state::state_dir()?,
+                true,
+            ));
+        }
         Action::Update { from, .. } => {
             return crate::update::update(
                 from.as_deref()
@@ -2298,6 +2347,25 @@ fn execute(cli: Cli) -> Result<Value> {
                 GpuAction::Enable => crate::gpu::enable(&state),
                 GpuAction::Disable => crate::gpu::disable(&state),
                 GpuAction::Restart => crate::gpu::restart_workers(&state),
+            };
+        }
+        Action::Plugins { action } => {
+            let state = crate::state::state_dir()?;
+            return match action {
+                None | Some(PluginsAction::List) => Ok(crate::plugins::list(&state)),
+                Some(PluginsAction::Install {
+                    name,
+                    yes,
+                    from,
+                    sig,
+                }) => crate::plugins::install(&state, name, *yes, from.as_deref(), sig.as_deref()),
+                Some(PluginsAction::Remove { name }) => crate::plugins::remove(&state, name),
+                Some(PluginsAction::Verify { name }) => {
+                    crate::plugins::verify(&state, name.as_deref())
+                }
+                Some(PluginsAction::Upgrade { yes }) => {
+                    Ok(crate::plugins::upgrade_installed(&state, *yes))
+                }
             };
         }
         Action::Embed { model, kind } => {
@@ -2362,6 +2430,7 @@ fn execute(cli: Cli) -> Result<Value> {
         #[cfg(all(feature = "encryption", windows))]
         Action::Personal { .. } => unreachable!("dispatched before the database is opened"),
         Action::Gpu { .. } => unreachable!("dispatched before the database is opened"),
+        Action::Plugins { .. } => unreachable!("dispatched before the database is opened"),
         #[cfg(feature = "library")]
         Action::Index {
             folder,
@@ -3149,6 +3218,7 @@ fn action_name(a: &Action) -> &'static str {
         Action::Uninstall { .. } => "uninstall",
         Action::Config { .. } => "config",
         Action::Gpu { .. } => "gpu",
+        Action::Plugins { .. } => "plugins",
         Action::Update { .. } => "update",
         Action::Rollback => "rollback",
         Action::Embed { .. } => "embed",

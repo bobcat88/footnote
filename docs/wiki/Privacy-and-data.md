@@ -106,7 +106,7 @@ search that finds no good cached match (fetch on miss).
 | Call | When | Goes to | How to avoid |
 |---|---|---|---|
 | Model download | `footnote models install` | `huggingface.co`, pinned revisions checked by SHA-256 | Do not run it, or copy a prepared `models/` folder ([model guide](../MODELS.md)). Search then uses keywords only |
-| GPU add-on | `footnote gpu enable` | `gitlab.com` (release file, SHA-256 checked) | Do not run it |
+| GPU add-on and other plugins | `footnote gpu enable`, or `footnote plugins install <id> --yes` | `gitlab.com` (release file; SHA-256 and release signature checked). Without `--yes`, `plugins install` only shows the name, reason, size and source | Do not run it, or install from a file with `--from` |
 | Update check | `footnote update --check` or `--download`, and the Launcher on opening and every six hours | `gitlab.com` releases | `footnote config set launcher.update_check false`, or the switch in the Launcher's Options, stops the automatic check. Otherwise do not run it |
 | Docs crawl | `footnote docs add`, `docs refresh`, `crawl` | The docs site you name (respects `robots.txt`) | `footnote config set library.crawler_enabled false` |
 | Automatic docs | `footnote docs auto <project> --yes`, only after you agree for that project | `crates.io`, `pypi.org`, `registry.npmjs.org` and `pkg.go.dev` to find a library's docs, then the docs site | `library.crawler_enabled false`, or `library.auto_docs false` to stop the offer |
@@ -120,6 +120,7 @@ Memory cleaning is the one scheduled call that carries your content, and it goes
 
 For a strictly offline machine, install the models once, then run
 `footnote config set library.crawler_enabled false` and avoid the commands above. A company can also lock options
-with a `policy.json` file, whose location `footnote options` prints.
+with a `policy.json` file, whose location `footnote options` prints. Its `"plugins"` section forbids or pre-approves plugins, by id or for all with
+`"*"`: `{"plugins": {"*": {"action": "forbid", "reason": "..."}}}` (`forbid`, `allow` or `pre_approve`).
 
 Details: [Operations, privacy and recovery](../OPERATIONS.md) and the [security policy](../../SECURITY.md).

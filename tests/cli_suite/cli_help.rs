@@ -114,7 +114,7 @@ fn top_level_help_has_descriptions_groups_and_no_issue_tags() {
 #[test]
 fn key_subcommands_help_exit_zero() {
     let mut cmds = vec![
-        "corpora", "models", "config", "gpu", "install", "jobs", "audit",
+        "corpora", "models", "config", "gpu", "plugins", "install", "jobs", "audit",
     ];
     if cfg!(feature = "library") {
         cmds.extend(["docs", "skills"]);
@@ -138,7 +138,9 @@ fn parent_command_subcommands_in_help_are_real() {
     let top_commands: std::collections::BTreeMap<String, String> =
         parse_commands(&help).into_iter().collect();
 
-    let mut parents = vec!["config", "models", "gpu", "jobs", "audit", "corpora"];
+    let mut parents = vec![
+        "config", "models", "gpu", "plugins", "jobs", "audit", "corpora",
+    ];
     if cfg!(feature = "library") {
         parents.extend(["docs", "skills"]);
     }

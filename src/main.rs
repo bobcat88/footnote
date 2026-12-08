@@ -48,6 +48,7 @@ mod models;
 mod pack;
 #[cfg(all(feature = "encryption", windows))]
 mod personal;
+mod plugins;
 #[cfg(feature = "memory")]
 mod projects;
 #[cfg(feature = "code")]
