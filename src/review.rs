@@ -10,17 +10,137 @@ const OLD_DAYS: i64 = 30;
 /// Two memories of the same scope and kind whose word sets overlap this much read as one.
 const SAME: f64 = 0.8;
 
-fn words(text: &str) -> HashSet<String> {
-    text.split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.len() > 2)
-        .map(str::to_lowercase)
+/// Work done by [`near_duplicates`], so tests can check what the filters skip.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScanStats {
+    /// Pairs that share a prefix word and so reach the size check.
+    pub candidates: usize,
+    /// Candidates whose sizes alone rule out an overlap of `SAME`.
+    pub size_pruned: usize,
+    /// Candidates whose words were actually intersected.
+    pub intersections: usize,
+}
+
+/// Each text's distinct words (alphanumeric runs longer than 2 bytes, lowercased) as sorted, deduplicated ids shared across texts.
+fn intern<'a>(texts: impl IntoIterator<Item = &'a str>) -> Vec<Vec<u32>> {
+    let mut vocab: HashMap<String, u32> = HashMap::new();
+    texts
+        .into_iter()
+        .map(|text| {
+            let mut ids: Vec<u32> = text
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| w.len() > 2)
+                .map(|w| {
+                    let next = vocab.len() as u32;
+                    *vocab.entry(w.to_lowercase()).or_insert(next)
+                })
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        })
         .collect()
 }
 
-fn overlap(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
-    let inter = a.intersection(b).count() as f64;
-    let union = a.union(b).count() as f64;
-    if union == 0.0 { 0.0 } else { inter / union }
+// `SAME` is 4/5, so the overlap test runs on integers. Over word sets of sizes a and b sharing n words,
+// n / (a + b - n) >= 0.8 holds exactly when 9n >= 4(a + b) (the f64 form agrees: see the exhaustive test).
+// Since n <= min(a, b), a pair can only match when 5 * min >= 4 * max, and it shares at least ceil(4a / 5) words.
+
+/// Fewest shared words for two sets whose sizes sum to `total`.
+fn needed(total: usize) -> usize {
+    (4 * total).div_ceil(9)
+}
+
+/// Prefix filtering: a set of `len` words shares at least ceil(4 len / 5) with any match, so with every set sorted
+/// by one global order, the first shared word sits within the first `len - ceil(4 len / 5) + 1` words of both sets.
+fn prefix(len: usize) -> usize {
+    (len + 1 - (4 * len).div_ceil(5)).min(len)
+}
+
+/// Words shared by two sorted sets, or `None` once fewer than `need` can still be shared.
+fn shared_at_least(x: &[u32], y: &[u32], need: usize) -> Option<usize> {
+    let (mut i, mut j, mut n) = (0, 0, 0);
+    while i < x.len() && j < y.len() {
+        if n + (x.len() - i).min(y.len() - j) < need {
+            return None;
+        }
+        match x[i].cmp(&y[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => (n, i, j) = (n + 1, i + 1, j + 1),
+        }
+    }
+    (n >= need && n > 0).then_some(n)
+}
+
+/// Pairs `(i, j, overlap)` of one group (`idx`, indexes into `sets`) whose word sets overlap at least `SAME`,
+/// in the order of a pairwise scan of `idx`: `i` before `j`, by `i` then `j`. Only pairs sharing a rare
+/// prefix word and passing the size bound are intersected; the result is the same as comparing every pair.
+fn near_duplicates(
+    sets: &[Vec<u32>],
+    idx: &[usize],
+    stats: &mut ScanStats,
+) -> Vec<(usize, usize, f64)> {
+    // Rank the group's words rarest first, so prefixes hold rare words and posting lists stay short.
+    let mut df: HashMap<u32, u32> = HashMap::new();
+    for &i in idx {
+        for &w in &sets[i] {
+            *df.entry(w).or_default() += 1;
+        }
+    }
+    let mut order: Vec<(u32, u32)> = df.into_iter().map(|(w, f)| (f, w)).collect();
+    order.sort_unstable();
+    let rank: HashMap<u32, u32> = order
+        .iter()
+        .enumerate()
+        .map(|(r, &(_, w))| (w, r as u32))
+        .collect();
+    let local: Vec<Vec<u32>> = idx
+        .iter()
+        .map(|&i| {
+            let mut v: Vec<u32> = sets[i].iter().map(|w| rank[w]).collect();
+            v.sort_unstable();
+            v
+        })
+        .collect();
+
+    let mut postings: Vec<Vec<u32>> = vec![Vec::new(); order.len()];
+    let mut seen = vec![usize::MAX; local.len()];
+    let mut found = Vec::new();
+    for (b, y) in local.iter().enumerate() {
+        let head = &y[..prefix(y.len())];
+        for &w in head {
+            for &a in &postings[w as usize] {
+                let a = a as usize;
+                if seen[a] == b {
+                    continue;
+                }
+                seen[a] = b;
+                stats.candidates += 1;
+                let x = &local[a];
+                let (lo, hi) = (x.len().min(y.len()), x.len().max(y.len()));
+                if 5 * lo < 4 * hi {
+                    stats.size_pruned += 1;
+                    continue;
+                }
+                stats.intersections += 1;
+                let total = x.len() + y.len();
+                if let Some(n) = shared_at_least(x, y, needed(total)) {
+                    let o = n as f64 / (total - n) as f64;
+                    debug_assert!(o >= SAME);
+                    found.push((a, b, o));
+                }
+            }
+        }
+        for &w in head {
+            postings[w as usize].push(b as u32);
+        }
+    }
+    found.sort_unstable_by_key(|&(a, b, _)| (a, b));
+    found
+        .into_iter()
+        .map(|(a, b, o)| (idx[a], idx[b], o))
+        .collect()
 }
 
 const SKILLS_HOW: &str = "A pending skill change shows its line diff in `diff`, its hold cause in `review_reason`, and its files in `files`. Inspect the diff, then `footnote skills approve <name> [--project P]` serves it or `footnote skills reject <name> [--project P]` refuses it.";
@@ -63,19 +183,15 @@ fn review_in(state: &std::path::Path, limit: usize) -> Result<Value> {
     for (i, m) in live.iter().enumerate() {
         groups.entry((&m.1, &m.2)).or_default().push(i);
     }
-    let sets: Vec<HashSet<String>> = live.iter().map(|m| words(&m.4)).collect();
+    let sets = intern(live.iter().map(|m| m.4.as_str()));
     let mut duplicates = Vec::new();
+    let mut stats = ScanStats::default();
     for idx in groups.values() {
-        for (a, &i) in idx.iter().enumerate() {
-            for &j in &idx[a + 1..] {
-                let o = overlap(&sets[i], &sets[j]);
-                if o >= SAME {
-                    let (older, newer) = (&live[i], &live[j]); // ids grow with time
-                    duplicates.push(json!({"overlap": (o * 100.0).round() / 100.0,
-                        "older": item(older.0, &older.1, &older.2, &older.3, &older.4),
-                        "newer": item(newer.0, &newer.1, &newer.2, &newer.3, &newer.4)}));
-                }
-            }
+        for (i, j, o) in near_duplicates(&sets, idx, &mut stats) {
+            let (older, newer) = (&live[i], &live[j]); // ids grow with time
+            duplicates.push(json!({"overlap": (o * 100.0).round() / 100.0,
+                "older": item(older.0, &older.1, &older.2, &older.3, &older.4),
+                "newer": item(newer.0, &newer.1, &newer.2, &newer.3, &newer.4)}));
         }
     }
 
@@ -128,6 +244,228 @@ fn review_in(state: &std::path::Path, limit: usize) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
+
+    // The brute-force scan this module used before #575: the reference the fast scan must match.
+    fn words(text: &str) -> HashSet<String> {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() > 2)
+            .map(str::to_lowercase)
+            .collect()
+    }
+
+    fn overlap(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+        let inter = a.intersection(b).count() as f64;
+        let union = a.union(b).count() as f64;
+        if union == 0.0 { 0.0 } else { inter / union }
+    }
+
+    fn brute_force(texts: &[String], idx: &[usize]) -> Vec<(usize, usize, f64)> {
+        let sets: Vec<HashSet<String>> = texts.iter().map(|t| words(t)).collect();
+        let mut out = Vec::new();
+        for (a, &i) in idx.iter().enumerate() {
+            for &j in &idx[a + 1..] {
+                let o = overlap(&sets[i], &sets[j]);
+                if o >= SAME {
+                    out.push((i, j, o));
+                }
+            }
+        }
+        out
+    }
+
+    fn fast(texts: &[String], idx: &[usize]) -> (Vec<(usize, usize, f64)>, ScanStats) {
+        let sets = intern(texts.iter().map(String::as_str));
+        let mut stats = ScanStats::default();
+        (near_duplicates(&sets, idx, &mut stats), stats)
+    }
+
+    /// xorshift64: a small deterministic generator, so the corpus is the same on every run.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+        /// Skewed toward low ids, so a few words are common and most are rare, as in prose.
+        fn zipf(&mut self, n: usize) -> usize {
+            let r = self.below(n) + 1;
+            self.below(r)
+        }
+    }
+
+    fn word(i: usize) -> String {
+        format!("w{i:04}")
+    }
+
+    fn text(ids: &[usize]) -> String {
+        ids.iter().map(|&i| word(i)).collect::<Vec<_>>().join(" ")
+    }
+
+    /// Memories of 20 to 50 words over a skewed vocabulary; every fourth one is a reworded copy of an
+    /// earlier one (a few words dropped or added, one recased, punctuation changed).
+    fn corpus(n: usize, vocab: usize, seed: u64) -> Vec<String> {
+        let mut rng = Rng(seed);
+        let mut out: Vec<String> = Vec::with_capacity(n);
+        for k in 0..n {
+            if k > 0 && k % 4 == 0 {
+                let base = out[rng.below(k)].clone();
+                let mut ws: Vec<String> = base.split(' ').map(str::to_owned).collect();
+                for _ in 0..rng.below(4) {
+                    let at = rng.below(ws.len());
+                    ws.remove(at);
+                }
+                for _ in 0..rng.below(4) {
+                    ws.push(word(rng.zipf(vocab)));
+                }
+                if rng.below(2) == 0 {
+                    ws[0] = ws[0].to_uppercase();
+                }
+                out.push(format!("{}.", ws.join(", ")));
+            } else {
+                let len = 20 + rng.below(31);
+                let ids: Vec<usize> = (0..len).map(|_| rng.zipf(vocab)).collect();
+                out.push(text(&ids));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn integer_threshold_matches_the_f64_overlap_test() {
+        for a in 0..=120usize {
+            for b in 0..=120usize {
+                for n in 0..=a.min(b) {
+                    let union = a + b - n;
+                    let float = union > 0 && n as f64 / union as f64 >= SAME;
+                    let int = n > 0 && n >= needed(a + b);
+                    assert_eq!(float, int, "a={a} b={b} n={n}");
+                    if float {
+                        assert!(5 * a.min(b) >= 4 * a.max(b), "size bound a={a} b={b}");
+                        assert!(n >= (4 * a).div_ceil(5) && n >= (4 * b).div_ceil(5));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_scan_matches_brute_force_on_mixed_corpus() {
+        let mut texts = corpus(600, 400, 0x9e37_79b9_7f4a_7c15);
+        // Edge cases: empty and short-word texts, one-word texts, recased and punctuated copies.
+        texts.extend(
+            [
+                "",
+                "a an to",
+                "",
+                "alpha",
+                "ALPHA",
+                "beta",
+                "alpha beta",
+                "Alpha, beta!",
+            ]
+            .map(String::from),
+        );
+        // Boundary pairs: 800 of 1000 words shared reads as one, 799 of 1000 as two.
+        let shared: Vec<usize> = (5000..5800).collect();
+        let extra: Vec<usize> = (6000..6200).collect();
+        texts.push(text(&shared));
+        texts.push(text(&[&shared[..], &extra[..]].concat()));
+        texts.push(text(&shared[..799]));
+        texts.push(text(&[&shared[..799], &extra[..], &[7000]].concat()));
+        // 8 of 10 (exactly 0.8) and 7 of 9 (0.78).
+        texts.push(text(&(8000..8008).collect::<Vec<_>>()));
+        texts.push(text(&(8000..8010).collect::<Vec<_>>()));
+        texts.push(text(&(8100..8107).collect::<Vec<_>>()));
+        texts.push(text(&(8100..8109).collect::<Vec<_>>()));
+
+        let n = texts.len();
+        let all: Vec<usize> = (0..n).collect();
+        let (got, stats) = fast(&texts, &all);
+        let want = brute_force(&texts, &all);
+        assert_eq!(got, want);
+        assert!(want.len() > 100, "corpus has {} duplicates", want.len());
+        assert!(stats.intersections < n * (n - 1) / 20, "{stats:?}");
+        let pos = |t: &str| texts.iter().position(|x| x == t).unwrap();
+        let has = |i: usize, j: usize| want.iter().any(|&(a, b, _)| (a, b) == (i, j));
+        let base = n - 8;
+        assert!(has(base, base + 1) && !has(base + 2, base + 3));
+        assert!(has(base + 4, base + 5) && !has(base + 6, base + 7));
+        assert!(has(pos("alpha"), pos("ALPHA")) && has(pos("alpha beta"), pos("Alpha, beta!")));
+        assert!(
+            !want
+                .iter()
+                .any(|&(a, b, _)| texts[a].is_empty() || texts[b].is_empty())
+        );
+
+        // A group in scrambled order, as `review_in` may hand it over, keeps the pairwise-scan order.
+        let mut rng = Rng(7);
+        let mut idx: Vec<usize> = (0..n).filter(|_| rng.below(3) > 0).collect();
+        for k in (1..idx.len()).rev() {
+            idx.swap(k, rng.below(k + 1));
+        }
+        assert_eq!(fast(&texts, &idx).0, brute_force(&texts, &idx));
+    }
+
+    #[test]
+    fn fast_scan_matches_brute_force_across_random_corpora() {
+        for seed in 1..40u64 {
+            let texts = corpus(
+                80 + seed as usize * 3,
+                30 + seed as usize * 5,
+                seed * 0x2545_f491,
+            );
+            let idx: Vec<usize> = (0..texts.len()).collect();
+            assert_eq!(
+                fast(&texts, &idx).0,
+                brute_force(&texts, &idx),
+                "seed {seed}"
+            );
+        }
+    }
+
+    #[test]
+    fn pairs_outside_the_size_bound_are_never_intersected() {
+        // 4 words inside 10 (0.4) and 10 inside 13 (0.77): each shares every word of the smaller set. Fillers make
+        // words 4..13 common, so the rare shared words 0..4 lead every prefix and the pairs reach the size check.
+        let ws: Vec<usize> = (0..13).collect();
+        let mut texts = vec![text(&ws[..4]), text(&ws[..10]), text(&ws[..13])];
+        for f in 0..3 {
+            texts.push(text(
+                &[&ws[4..], &(100 + 40 * f..130 + 40 * f).collect::<Vec<_>>()].concat(),
+            ));
+        }
+        let idx: Vec<usize> = (0..texts.len()).collect();
+        let (got, stats) = fast(&texts, &idx);
+        assert!(got.is_empty() && brute_force(&texts, &idx).is_empty());
+        assert_eq!(stats.intersections, 0, "{stats:?}");
+        assert!(stats.size_pruned >= 3, "{stats:?}");
+    }
+
+    /// `cargo test --release --bin footnote bench_three_thousand -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark: run by hand in release mode"]
+    fn bench_three_thousand_memories_in_one_group() {
+        let texts = corpus(3000, 5000, 0xdead_beef_cafe_f00d);
+        let idx: Vec<usize> = (0..texts.len()).collect();
+        let t = Instant::now();
+        let want = brute_force(&texts, &idx);
+        let before = t.elapsed();
+        let t = Instant::now();
+        let (got, stats) = fast(&texts, &idx);
+        let after = t.elapsed();
+        assert_eq!(got, want);
+        println!(
+            "3000 memories, {} duplicates: brute force {before:?}, fast {after:?}, {stats:?}",
+            want.len()
+        );
+    }
+
     #[test]
     fn overlap_reads_reworded_copies_as_one_and_different_facts_as_two() {
         let a = words("Prune branches after their PR is merged, locally and on GitHub.");
