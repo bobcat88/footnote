@@ -10,10 +10,8 @@ import {
   nextLeanTier,
 } from "./lean.js";
 import { Switch, Tabs, Tip, toast } from "./ui.jsx";
+import { tokens, usd } from "./format.js";
 
-const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 2 });
-const tokens = (n) =>
-  n >= 1e9 ? `${(n / 1e9).toFixed(2)}B` : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : num(n);
 
 const AGENT_META = {
   "claude-code": { label: "Claude Code", color: "var(--c1)" },

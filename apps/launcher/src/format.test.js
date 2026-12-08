@@ -1,7 +1,7 @@
 // npm test
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { compactNum } from "./format.js";
+import { clip, compactNum, nameOf, tokens, usd } from "./format.js";
 
 test("compactNum keeps non-numbers as dash and small counts exact", () => {
   assert.equal(compactNum(undefined), "–");
@@ -27,4 +27,36 @@ test("compactNum supports custom compact thresholds for narrow badges", () => {
   assert.equal(compactNum(999, 1000), "999");
   assert.equal(compactNum(1139, 1000), "1.1K");
   assert.equal(compactNum(-15_804), "−15.8K");
+});
+
+test("usd formats dollars with at most two decimals", () => {
+  assert.equal(usd.format(0), "$0.00");
+  assert.equal(usd.format(1234.5), "$1,234.50");
+  assert.equal(usd.format(0.125), "$0.13");
+});
+
+test("tokens keeps small counts exact and suffixes k, M and B", () => {
+  assert.equal(tokens(0), "0");
+  assert.equal(tokens(999), "999");
+  assert.equal(tokens(1500), "1.5k");
+  assert.equal(tokens(2_340_000), "2.3M");
+  assert.equal(tokens(1_234_000_000), "1.23B");
+});
+
+test("clip cuts on a word with an ellipsis and passes short text through", () => {
+  assert.equal(clip("short", 10), "short");
+  assert.equal(clip(null, 10), "");
+  assert.equal(clip("one two three four", 15), "one two three…");
+  assert.equal(clip("abcdefghijklmnop", 5), "abcde…");
+  assert.equal(clip("alpha beta, gamma", 11), "alpha beta…");
+});
+
+test("nameOf takes the first sentence or line and tolerates null", () => {
+  assert.equal(nameOf(null), "");
+  assert.equal(nameOf(undefined), "");
+  assert.equal(nameOf("First sentence. Second one."), "First sentence.");
+  assert.equal(nameOf("Is it? Yes."), "Is it?");
+  assert.equal(nameOf("Line one\nLine two"), "Line one");
+  assert.equal(nameOf("word ".repeat(40)).length <= 141, true);
+  assert.ok(nameOf("word ".repeat(40)).endsWith("…"));
 });

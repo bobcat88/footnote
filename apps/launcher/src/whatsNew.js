@@ -1,13 +1,8 @@
 // Pure release-notes extractor for the updater hover card. Tested directly under `node --test`.
 
-/** Cut text to `max` characters on a word, with an ellipsis. */
-export function clip(text, max) {
-  const s = String(text ?? "");
-  if (s.length <= max) return s;
-  const cut = s.slice(0, max);
-  const space = cut.lastIndexOf(" ");
-  return `${(space > max * 0.6 ? cut.slice(0, space) : cut).replace(/[\s,.;:–-]+$/, "")}…`;
-}
+import { clip } from "./format.js";
+
+export { clip };
 
 function parseFenceOpen(line) {
   const m = line.match(/^[ ]{0,3}(`{3,}|~{3,})/);

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { ChevronLeft, ChevronRight, ChevronRight as Chev, FolderTree, Heart, Layers, Lightbulb, MessagesSquare, Search, Wrench } from "lucide-react";
 import { footnote, num } from "./data.js";
 import { Select, Tip, Trash, Verdict, clip } from "./ui.jsx";
+import { nameOf } from "./format.js";
 import MemoryHealth from "./MemoryHealth.jsx";
 
 const KINDS = ["", "preference", "fact", "fix", "session"];
@@ -19,9 +20,6 @@ export function KindIcon({ kind, small }) {
     </Tip>
   );
 }
-
-/** A memory has no title: its first sentence, cut to one line, stands for it. */
-const nameOf = (text) => clip(String(text).split(/(?<=[.!?])\s|\n/)[0], 140);
 
 export default function Memory({ refresh }) {
   const [project, setProject] = useState("");

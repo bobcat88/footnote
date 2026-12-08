@@ -21,30 +21,10 @@ import { cancelInstall, footnote, mb, num, openLicense, openProjectFolder, openR
 import { sessionName, takenLine, waitingTip } from "./asks.js";
 import AddProject, { ImportGguf } from "./Folders.jsx";
 import { KindIcon } from "./Memory.jsx";
-import { PathPill, Scroll, Select, Tabs, Tip, clip, toast } from "./ui.jsx";
+import { Failed, PathPill, Scroll, Select, Tabs, Tip, clip, toast, useRead } from "./ui.jsx";
 import { modelCards } from "./models.js";
 
 // The workspace screens: Projects, Models and Activity. Each reads its own engine command.
-
-function useRead(args, round = 0) {
-  const [state, setState] = useState({ loading: true });
-  const key = args.join(" ");
-  useEffect(() => {
-    let live = true;
-    setState({ loading: true });
-    footnote(...args).then(
-      (data) => live && setState({ data }),
-      (error) => live && setState({ error: String(error) }),
-    );
-    return () => { live = false; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, round]);
-  return state;
-}
-
-const Failed = ({ error }) => (
-  <p className="empty warn" role="alert">{error === "ENGINE_MISSING" ? "The Footnote engine was not found." : error}</p>
-);
 
 const NAME_MAX = 24;
 

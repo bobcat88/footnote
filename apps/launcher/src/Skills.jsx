@@ -12,7 +12,7 @@ import {
   skillsPrereqState,
   suggestionSwitchProps,
 } from "./skills.js";
-import { Switch, Tip, Verdict, toast } from "./ui.jsx";
+import { Failed, Switch, Tip, Verdict, toast } from "./ui.jsx";
 
 // Skills: whether agents may change the skills they use (`memory.skill_rewrite`, #457), whether prompts suggest
 // indexed skills (`memory.skills`, #126), and the changes to skill scripts that wait for the user.
@@ -84,10 +84,6 @@ const Text = ({ children }) =>
           the measurement <span aria-hidden="true">↗</span>
         </button>
       ) : <code key={i} className="mono">{part}</code>);
-
-const Failed = ({ error }) => (
-  <p className="empty warn" role="alert">{error === "ENGINE_MISSING" ? "The Footnote engine was not found." : error}</p>
-);
 
 /** The screen's shape while it reads: the option card, the heading and one change. */
 const Loading = () => (
