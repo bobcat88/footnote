@@ -116,10 +116,73 @@ pub fn gpu_backend() -> Option<PathBuf> {
     gpu_backend_in(&footnote_core::state::state_dir().ok()?)
 }
 
+/// Where `footnote gpu enable` records the module's verified SHA-256 (#482): the module's path with `.sha256` appended.
+pub fn gpu_module_hash_path(module: &Path) -> PathBuf {
+    let mut name = module.as_os_str().to_owned();
+    name.push(".sha256");
+    PathBuf::from(name)
+}
+
+/// The SHA-256 recorded beside `module`, when the sidecar is a plain file holding 64 hex digits.
+pub fn recorded_gpu_module_hash(module: &Path) -> Option<String> {
+    use std::io::Read as _;
+    let sidecar = gpu_module_hash_path(module);
+    footnote_core::no_links(&sidecar).ok()?;
+    if !std::fs::symlink_metadata(&sidecar).ok()?.is_file() {
+        return None;
+    }
+    let mut raw = String::new();
+    std::fs::File::open(&sidecar)
+        .ok()?
+        .take(256)
+        .read_to_string(&mut raw)
+        .ok()?;
+    let hex = raw.split_whitespace().next()?.to_ascii_lowercase();
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hex)
+}
+
+/// What one file's check found, keyed by the file's path, size, write time and recorded hash.
+type Verdict = ((PathBuf, u64, Option<std::time::SystemTime>, String), bool);
+
+/// The last module check: a process hashes an unchanged module once, not on every call (status, every batch).
+static VERIFIED: Mutex<Option<Verdict>> = Mutex::new(None);
+
+/// The Vulkan module in `state`, only when it is a plain file whose bytes match the SHA-256 recorded beside it (#482).
+/// A module with no recorded hash, or one whose bytes differ, is not loaded: documents stay on the CPU and a message says why.
 pub fn gpu_backend_in(state: &Path) -> Option<PathBuf> {
     let path = std::path::absolute(gpu_module_path(state)).ok()?;
     footnote_core::no_links(&path).ok()?;
-    path.is_file().then_some(path)
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let Some(expected) = recorded_gpu_module_hash(&path) else {
+        eprintln!(
+            "footnote: the GPU backend at {} has no recorded SHA-256; not loading it, embedding on the CPU (run `footnote gpu enable` again)",
+            path.display()
+        );
+        return None;
+    };
+    let key = (path.clone(), meta.len(), meta.modified().ok(), expected);
+    let mut last = VERIFIED.lock().unwrap_or_else(|e| e.into_inner());
+    let ok = match last.as_ref() {
+        Some((k, ok)) if *k == key => *ok,
+        _ => {
+            let ok = match crate::encoder::verify_file_hash(&path, &key.3, "ggml-vulkan module") {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!(
+                        "footnote: the GPU backend at {} does not match its recorded SHA-256 ({e:#}); not loading it, embedding on the CPU (run `footnote gpu enable` again)",
+                        path.display()
+                    );
+                    false
+                }
+            };
+            *last = Some((key, ok));
+            ok
+        }
+    };
+    ok.then_some(path)
 }
 
 /// Whether this engine can reach a Vulkan backend at all: it loads backend modules (`--features gpu-module`) and the Vulkan one
@@ -399,8 +462,40 @@ mod tests {
         assert_eq!(gpu_backend_in(&state), None);
         let file = gpu_module_path(&state);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::File::create(&file).unwrap();
+        std::fs::write(&file, b"module").unwrap();
+        std::fs::write(
+            gpu_module_hash_path(&file),
+            format!("{}\n", footnote_core::hash(b"module")),
+        )
+        .unwrap();
+        assert_eq!(gpu_backend_in(&state), Some(file.clone()));
+        // A second call with the module unchanged gives the same answer from the cached check.
         assert_eq!(gpu_backend_in(&state), Some(file));
+    }
+
+    #[test]
+    fn a_vulkan_module_that_differs_from_its_recorded_hash_is_not_loaded() {
+        let state = tempfile::tempdir().unwrap();
+        let state = state.path().canonicalize().unwrap();
+        let file = gpu_module_path(&state);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"module").unwrap();
+        std::fs::write(gpu_module_hash_path(&file), footnote_core::hash(b"module")).unwrap();
+        assert_eq!(gpu_backend_in(&state), Some(file.clone()));
+        std::fs::write(&file, b"another module").unwrap();
+        assert_eq!(gpu_backend_in(&state), None);
+    }
+
+    #[test]
+    fn a_vulkan_module_with_no_recorded_hash_is_not_loaded() {
+        let state = tempfile::tempdir().unwrap();
+        let state = state.path().canonicalize().unwrap();
+        let file = gpu_module_path(&state);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"module").unwrap();
+        assert_eq!(gpu_backend_in(&state), None);
+        std::fs::write(gpu_module_hash_path(&file), "not a hash").unwrap();
+        assert_eq!(gpu_backend_in(&state), None);
     }
 
     #[test]

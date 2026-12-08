@@ -14,6 +14,35 @@ pub fn asset_name() -> String {
     )
 }
 
+/// Record the module's verified SHA-256 beside it (`<module>.sha256`, #482); the engine refuses to load a module without it.
+/// Written to a private temp file and renamed over the old sidecar, so a reader sees the old hash or the new one.
+fn record_module_hash(module: &Path, sha256: &str) -> Result<()> {
+    use std::io::Write as _;
+    let sidecar = footnote_search::device::gpu_module_hash_path(module);
+    let tmp = sidecar.with_extension("sha256.part");
+    footnote_core::no_links(&sidecar)?;
+    let _ = std::fs::remove_file(&tmp);
+    let res = (|| -> Result<()> {
+        let mut f = footnote_core::state::create_private_file_new(&tmp)?;
+        f.write_all(format!("{sha256}\n").as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, &sidecar)
+            .with_context(|| format!("could not record {}", sidecar.display()))
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Remove the module's recorded hash and any half-written copy of it.
+fn remove_module_hash(module: &Path) {
+    let sidecar = footnote_search::device::gpu_module_hash_path(module);
+    let _ = std::fs::remove_file(sidecar.with_extension("sha256.part"));
+    let _ = std::fs::remove_file(sidecar);
+}
+
 fn release_url(version: &str) -> String {
     #[cfg(debug_assertions)]
     if let Some(override_url) = std::env::var("FOOTNOTE_GPU_RELEASE_URL")
@@ -149,6 +178,7 @@ pub fn enable_with(
     crate::state::ensure_private_dir(dir)?;
 
     if to.is_file() && crate::models::sha256_file(&to).is_ok_and(|got| got == expected) {
+        record_module_hash(&to, &expected)?;
         footnote_core::config::set_value(state, "library", "embed_gpu", json!(true))?;
         return Ok(json!({
             "enabled": true,
@@ -181,6 +211,7 @@ pub fn enable_with(
                 to.display()
             )
         })?;
+        record_module_hash(&to, &got)?;
         Ok(got)
     })();
     if res.is_err() {
@@ -213,6 +244,7 @@ pub fn disable(state: &Path) -> Result<Value> {
     } else if to.exists() {
         match std::fs::remove_file(&to) {
             Ok(()) => {
+                remove_module_hash(&to);
                 if let Some(dir) = to.parent() {
                     let _ = std::fs::remove_dir(dir);
                 }
@@ -221,6 +253,7 @@ pub fn disable(state: &Path) -> Result<Value> {
             Err(_) => false,
         }
     } else {
+        remove_module_hash(&to);
         true
     };
     Ok(json!({
@@ -349,6 +382,7 @@ pub fn restart_workers(state: &Path) -> Result<Value> {
     if !blocked && footnote_search::device::gpu_disabled_in(state) {
         let to = footnote_search::device::gpu_module_path(state);
         if to.is_file() && std::fs::remove_file(&to).is_ok() {
+            remove_module_hash(&to);
             removed_pending = true;
             if let Some(dir) = to.parent() {
                 let _ = std::fs::remove_dir(dir);
@@ -868,6 +902,14 @@ mod tests {
         assert!(mod_path.is_file());
         assert_eq!(std::fs::read(&mod_path).unwrap(), payload);
         assert!(!mod_path.with_extension("dll.part").exists());
+        // The verified hash is recorded beside the module, and the engine accepts the module against it (#482).
+        let sidecar = footnote_search::device::gpu_module_hash_path(&mod_path);
+        assert_eq!(
+            footnote_search::device::recorded_gpu_module_hash(&mod_path).as_deref(),
+            Some(sum.as_str())
+        );
+        assert!(!sidecar.with_extension("sha256.part").exists());
+        assert!(footnote_search::device::gpu_backend_in(state).is_some());
 
         // Job was recorded as done.
         let jobs = footnote_core::jobs::list(state).unwrap();
@@ -879,9 +921,15 @@ mod tests {
                 .any(|j| j["kind"] == "gpu.download" && j["state"] == "done")
         );
 
-        // Second call reuses the verified module without re-downloading.
+        // Second call reuses the verified module without re-downloading, and records a hash an older install lacks.
+        std::fs::remove_file(&sidecar).unwrap();
+        assert!(footnote_search::device::gpu_backend_in(state).is_none());
         let cached = enable_with(state, &format!("{base}/release"), "0.9.0", true, true).unwrap();
         assert_eq!(cached["cached"], true);
+        assert_eq!(
+            footnote_search::device::recorded_gpu_module_hash(&mod_path).as_deref(),
+            Some(sum.as_str())
+        );
 
         stop_server(&base, srv);
 
@@ -890,6 +938,8 @@ mod tests {
         assert_eq!(off["enabled"], false);
         assert_eq!(off["removed"], true);
         assert!(!mod_path.exists());
+        assert!(!sidecar.exists());
+        assert!(!mod_path.parent().unwrap().exists());
         assert!(footnote_search::device::gpu_disabled_in(state));
     }
 
@@ -957,6 +1007,7 @@ mod tests {
         assert!(!mod_path.exists());
         let part = mod_path.parent().unwrap().join(format!("{name}.part"));
         assert!(!part.exists(), "temp file must be deleted on mismatch");
+        assert!(!footnote_search::device::gpu_module_hash_path(&mod_path).exists());
         assert!(!state.join("library.json").exists());
         let jobs = footnote_core::jobs::list(state).unwrap();
         assert!(
