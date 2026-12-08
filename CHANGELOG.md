@@ -7,6 +7,8 @@ section is also its GitHub release notes.
 
 ## [Unreleased]
 
+## 0.17.0 - 2026-12-08
+
 ### Performance
 
 - **Faster `scripts/check.sh` pre-push gate without coverage loss (#598)**: consolidated `53` standalone root integration test binaries into `6` cohesive suites (`cli_suite`, `docs_suite`, `memory_suite`, `search_suite`, `code_suite`, `lean_suite`, keeping referenced binaries standalone), added `[profile.dev.package."*"]` (`opt-level = 2`, `debug = 0`) and `[profile.release-check]` (`lto = false`, `codegen-units = 16`, `strip = false`, keeping `[profile.release]`/`[profile.dist]` LTO intact with `FOOTNOTE_CHECK_RELEASE=1` opt-in), enabled parallel test execution via `.cargo/nextest.toml` with automatic `cargo test` fallback, filtered the `--features encryption` `footnote-search` run to encryption tests only, overlapped Node/Vitest/site/Launcher checks with root Rust tests, and fixed `5` unisolated or unbatched test cases (`tests/lean_suite/lean_log.rs`, `tests/docs_suite/docs_embed.rs`, `crates/memory/src/sweep/tests.rs`, `crates/memory/src/tests.rs`, `tests/search_suite/fr_en_eval.rs`), cutting incremental code-edit `scripts/check.sh` runtime from `6m58s` to `1m46s` (`-74.5%`).
@@ -23,6 +25,19 @@ section is also its GitHub release notes.
 
 ### Fixed
 
+- **Bounded core reads & symlink-refusing append sinks (#467)**: bounded line and key reads in `audit`, `routing`, `metrics`, and `state` (`64 KiB` / bounded limits) and refused symlinks/junctions when opening append sinks.
+- **HTTP download size caps (#561)**: enforced download size limits across model, binary updater, and GPU package downloaders.
+- **Strict MCP skill-edit taint tracking (#573)**: stopped falling back to `last_session` in `resolve_skill_provenance` so MCP skill edits keep accurate untrusted-session attribution.
+- **Approved-host enforcement in auto docs sync (#533)**: resolved and displayed documentation hosts before approval in `footnote docs auto`, gated registry and crawl requests on approved hosts, and kept disabled/declined previews offline.
+- **Atomic refactor apply & non-fatal re-index (#515)**: replaced refactor-edited source files atomically via sibling temp files (`flush` + `sync_all` + Windows retry) and returned `ApplyReport` with `reindexed: false` and a warning when post-apply re-indexing fails.
+- **Atomic live agent skill swaps (#571)**: swapped live skill folders through staged sibling directories guarded by `footnote_core::no_links` with backup rollback, Windows rename retries, metadata write ordering, and shared-lock synchronization in `serving`.
+- **Symbol-preserving dedup keys in `memory clean` (#557)**: retained symbols in deterministic duplicate keys so distinct symbol-bearing memories are not collapsed.
+- **Leading blank lines in `slice_guarded_text` (#505)**: tracked emitted line counts directly so leading blank lines are preserved across normal and byte-capped slices.
+- **Tantivy invalidation on memory rescope (#481)**: marked and invalidated cached Tantivy indexes when rescoping memories so updated scope headings appear immediately.
+- **Per-user `git` resolution from home or drive root (#465)**: allowed nested tool folders under `USERPROFILE`/`HOME` or drive roots when resolving `git` without exposing top-level checkout files.
+- **Quick Palette global shortcut diagnostics in Launcher (#570)**: stored startup hotkey registration and `config get` errors with retry, reported rollback failures, and surfaced `enabled && !registered` and error status warnings in Launcher Options.
+- **Unterminated valid audit tail normalization (#583)**: ensured a non-empty audit log whose valid final JSON line lacks a trailing newline gets terminated cleanly before the next append.
+- **Isolated worktree corpus registration in tests (#601)**: allowed transient-state test runs inside `.t3/worktrees` to register temporary corpora while keeping persistent user `corpora.json` clean.
 - **Installer symlink, permission, and Windows retry safety (#558)**: updated `backup` and `replace_atomically` in `src/install.rs` to resolve symlinked agent configs via `resolve_write_target`, write temp files beside the real target while preserving file permissions (and creating missing `.claude.json` and backups privately as `0600` / protected user ACL), and persist via `crate::atomic::persist_temp` with transient Windows sharing-violation retries.
 - **Secret-safe, ignore-aware, and streaming `read_cap` (#549)**: stopped embedding first/last file content lines in `PreToolUse` `read_cap` deny reasons (reporting only file size, line count, and slice/search guidance), skipped paths ignored by `.git/`, `.footnoteignore`, `.ignore`, `.gitignore`, or `.git/info/exclude` (including symlink targets) and files whose sampled edges trip `contains_secrets`, and replaced full-file transcript buffering in `user_named` with a streaming `64 KiB` reader capped at `2 MiB` per JSONL line.
 - **Lossy UTF-8 grep, unreadable-file counts, and symlink root errors (#545)**: switched `footnote grep` from `sinks::UTF8` to `sinks::Lossy` (keeping `NUL`-byte binary skipping intact) so invalid-UTF-8 bytes never truncate downstream matches in a file, counted and surfaced per-file read/walk errors in both text and JSON (`"errors"`) output, and returned explicit `no_links` errors instead of silent empty results on disallowed symlink/junction search roots.
