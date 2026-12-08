@@ -1108,6 +1108,49 @@ mod tests {
         assert_eq!(again, out);
     }
 
+    /// A hub with more callers than the walk keeps is reported as capped (#509).
+    #[test]
+    fn edit_impact_marks_a_hub_past_the_walk_cap_as_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("code.db");
+        let mut c = Connection::open(&db).unwrap();
+        c.execute_batch(super::super::SCHEMA).unwrap();
+        let tx = c.transaction().unwrap();
+        tx.execute_batch(
+            "INSERT INTO files(id, path, sha256) VALUES (1, 'src/lib.rs', 'h1'), (2, 'src/api.rs', 'h2');
+             INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 's1', 'hub', 'function', 'pub fn hub()', 1, 1, 5);",
+        )
+        .unwrap();
+        for i in 0..250_i64 {
+            tx.execute(
+                "INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES (?1, ?2, ?3, 'function', 'fn', 2, ?4, ?4)",
+                rusqlite::params![100 + i, format!("s{}", 100 + i), format!("c{i}"), 10 + i],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES (1, 2, ?1, ?2, 'compiler')",
+                rusqlite::params![10 + i, 100 + i],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        drop(c);
+        let ranges = [LineRange { start: 2, count: 1 }];
+        let out = edit_impact(
+            &db,
+            &[EditSite {
+                path: "src/lib.rs",
+                ranges: &ranges,
+                current: None,
+            }],
+        )
+        .unwrap();
+        assert_eq!(out.symbols.len(), 1, "{out:?}");
+        assert!(out.symbols[0].capped, "{out:?}");
+        assert_eq!(out.symbols[0].counts.callers, WALK_CAP);
+    }
+
     #[test]
     fn edit_without_callers_or_tests_says_so_and_unknown_or_stale_files_are_unmapped() {
         let dir = tempfile::tempdir().unwrap();

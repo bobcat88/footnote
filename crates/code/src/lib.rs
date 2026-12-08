@@ -2177,20 +2177,118 @@ fn walk_impact_callers_from(
     limit: usize,
     batch_from: usize,
 ) -> Result<(Vec<ImpactCaller>, (usize, usize))> {
-    let level_sql = |test: &str, own: &str, lead: &str, symbol_col: &str| {
-        format!(
-            "SELECT {symbol_col}r.caller_id, cs.name, cs.kind, cf.path, cs.line, min(r.line), r.origin,
-                    COALESCE(cs.file_id, r.file_id), cs.scip
-             FROM refs r
-             LEFT JOIN symbols cs ON cs.id = r.caller_id
-             JOIN files cf ON cf.id = COALESCE(cs.file_id, r.file_id)
-             WHERE {test} AND (r.caller_id IS NULL OR r.caller_id != {own})
-             GROUP BY {lead}r.caller_id, COALESCE(cs.file_id, r.file_id), r.origin
-             ORDER BY {lead}cf.path, COALESCE(cs.line, min(r.line)), COALESCE(cs.name, '<top-level>'), r.origin,
-                      COALESCE(r.caller_id, -1)"
-        )
-    };
-    let mut one_q = None;
+    walk_impact_callers_counted(c, seeds, depth, limit, batch_from)
+        .map(|(callers, graded, _)| (callers, graded))
+}
+
+/// The caller query of one level: `test` picks the frontier, `own` names the callee column, `lead` and `symbol_col`
+/// put `symbol_id` first in a batched query.
+fn impact_level_sql(test: &str, own: &str, lead: &str, symbol_col: &str) -> String {
+    format!(
+        "SELECT {symbol_col}r.caller_id, cs.name, cs.kind, cf.path, cs.line, min(r.line), r.origin,
+                COALESCE(cs.file_id, r.file_id), cs.scip
+         FROM refs r
+         LEFT JOIN symbols cs ON cs.id = r.caller_id
+         JOIN files cf ON cf.id = COALESCE(cs.file_id, r.file_id)
+         WHERE {test} AND (r.caller_id IS NULL OR r.caller_id != {own})
+         GROUP BY {lead}r.caller_id, COALESCE(cs.file_id, r.file_id), r.origin
+         ORDER BY {lead}cf.path, COALESCE(cs.line, min(r.line)), COALESCE(cs.name, '<top-level>'), r.origin,
+                  COALESCE(r.caller_id, -1)"
+    )
+}
+
+/// The per-symbol statements of the walk, prepared on first use: `limited` stops after `?2` rows, `all` reads the rest
+/// of a symbol whose limited read was cut short.
+#[derive(Default)]
+struct ProbeQueries<'c> {
+    limited: Option<rusqlite::Statement<'c>>,
+    all: Option<rusqlite::Statement<'c>>,
+}
+
+impl ImpactWalk<'_> {
+    /// Rows a read may have to skip before it adds `remaining` callers: every row past the already-seen callers and
+    /// file references adds one, so a read that returns fewer rows than this plus one was not cut short.
+    fn row_budget(&self, remaining: usize) -> usize {
+        remaining
+            .saturating_add(self.seen_syms.len())
+            .saturating_add(self.file_ref_idx.len())
+    }
+
+    /// Probe `symbols` one by one in frontier order, reading only as many rows as can still matter, and stop as soon as
+    /// the walk holds `max_walk` callers. Returns the rows read.
+    fn probe<'c>(
+        &mut self,
+        c: &'c Connection,
+        qs: &mut ProbeQueries<'c>,
+        (level, max_walk): (usize, usize),
+        symbols: &[(i64, i64)],
+        next: &mut Vec<(i64, i64)>,
+    ) -> Result<usize> {
+        let mut rows_read = 0;
+        for &(id, root_seed) in symbols {
+            if self.callers.len() >= max_walk {
+                break;
+            }
+            let row_limit = self
+                .row_budget(max_walk - self.callers.len())
+                .saturating_add(1);
+            let q = match &mut qs.limited {
+                Some(q) => q,
+                None => qs.limited.insert(c.prepare(&format!(
+                    "{} LIMIT ?2",
+                    impact_level_sql("r.symbol_id = ?1", "?1", "", "")
+                ))?),
+            };
+            let mut sym_rows = 0;
+            for row in q.query_map(params![id, row_limit as i64], |r| impact_row(r, 0))? {
+                sym_rows += 1;
+                rows_read += 1;
+                self.take(level, root_seed, row?, next)?;
+                if self.callers.len() >= max_walk {
+                    break;
+                }
+            }
+            // The limit cut this symbol's rows short before the walk was full (already-seen callers, both origins of
+            // one caller): read the rest, so no caller is lost.
+            if sym_rows == row_limit && self.callers.len() < max_walk {
+                let q = match &mut qs.all {
+                    Some(q) => q,
+                    None => qs.all.insert(c.prepare(&impact_level_sql(
+                        "r.symbol_id = ?1",
+                        "?1",
+                        "",
+                        "",
+                    ))?),
+                };
+                for row in q.query_map([id], |r| impact_row(r, 0))?.skip(sym_rows) {
+                    rows_read += 1;
+                    self.take(level, root_seed, row?, next)?;
+                    if self.callers.len() >= max_walk {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(rows_read)
+    }
+}
+
+/// The largest frontier chunk the walk asks for in one `IN (...)` query.
+const BATCH_CHUNK_MAX: usize = 64;
+
+/// [`walk_impact_callers_from`], also counting the caller rows read from SQLite (tests check the walk stays bounded).
+///
+/// The walk stops at `4 * limit` callers, mid-level if need be. A wide level is asked for in chunks of frontier symbols
+/// (8, doubling up to [`BATCH_CHUNK_MAX`]) with a row limit, since SQLite sorts a whole `IN (...)` query before its
+/// `LIMIT` applies; a chunk whose limit was reached is probed symbol by symbol instead, which stops at the cap exactly.
+fn walk_impact_callers_counted(
+    c: &Connection,
+    seeds: &[i64],
+    depth: usize,
+    limit: usize,
+    batch_from: usize,
+) -> Result<(Vec<ImpactCaller>, (usize, usize), usize)> {
+    let mut qs = ProbeQueries::default();
     let mut walk = ImpactWalk {
         mod_q: c.prepare(
             "SELECT name, line, end_line FROM symbols WHERE file_id = ?1 AND kind = 'module'",
@@ -2209,40 +2307,68 @@ fn walk_impact_callers_from(
         }
     }
     let max_walk = limit.max(1) * 4;
+    let mut rows_read = 0;
     for level in 1..=depth.max(1) {
         let mut next = Vec::new();
         if frontier.len() < batch_from {
-            let q = match &mut one_q {
-                Some(q) => q,
-                None => one_q.insert(c.prepare(&level_sql("r.symbol_id = ?1", "?1", "", ""))?),
-            };
-            for &(id, root_seed) in &frontier {
-                for row in q.query_map([id], |r| impact_row(r, 0))? {
-                    walk.take(level, root_seed, row?, &mut next)?;
-                }
-            }
+            rows_read += walk.probe(c, &mut qs, (level, max_walk), &frontier, &mut next)?;
         } else {
-            // The ids are our own integers, so they go into the statement text (a bound `json_each` list was no faster).
-            let list = frontier
-                .iter()
-                .map(|(id, _)| id.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
-            let mut q = c.prepare(&level_sql(
-                &format!("r.symbol_id IN ({list})"),
-                "r.symbol_id",
-                "r.symbol_id, ",
-                "r.symbol_id, ",
-            ))?;
-            let mut by_symbol: HashMap<i64, Vec<ImpactRow>> =
-                HashMap::with_capacity(frontier.len());
-            for row in q.query_map([], |r| Ok((r.get::<_, i64>(0)?, impact_row(r, 1)?)))? {
-                let (symbol, row) = row?;
-                by_symbol.entry(symbol).or_default().push(row);
-            }
-            for &(id, root_seed) in &frontier {
-                for row in by_symbol.remove(&id).unwrap_or_default() {
-                    walk.take(level, root_seed, row, &mut next)?;
+            let mut chunk_size = batch_from.max(BATCH_FRONTIER);
+            let mut offset = 0;
+            'chunks: while offset < frontier.len() {
+                if walk.callers.len() >= max_walk {
+                    break;
+                }
+                let chunk = &frontier[offset..(offset + chunk_size).min(frontier.len())];
+                offset += chunk.len();
+                if chunk.len() < batch_from {
+                    rows_read += walk.probe(c, &mut qs, (level, max_walk), chunk, &mut next)?;
+                    continue;
+                }
+                let wide_limit = walk
+                    .row_budget(max_walk - walk.callers.len())
+                    .max(max_walk)
+                    .saturating_add(1);
+                // The ids are our own integers, so they go into the statement text (a bound `json_each` list was no
+                // faster).
+                let list = chunk
+                    .iter()
+                    .map(|(id, _)| id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let mut q = c.prepare(&format!(
+                    "{} LIMIT ?1",
+                    impact_level_sql(
+                        &format!("r.symbol_id IN ({list})"),
+                        "r.symbol_id",
+                        "r.symbol_id, ",
+                        "r.symbol_id, ",
+                    )
+                ))?;
+                let mut by_symbol: HashMap<i64, Vec<ImpactRow>> =
+                    HashMap::with_capacity(chunk.len());
+                let mut chunk_rows = 0;
+                for row in q.query_map(params![wide_limit as i64], |r| {
+                    Ok((r.get::<_, i64>(0)?, impact_row(r, 1)?))
+                })? {
+                    let (symbol, row) = row?;
+                    chunk_rows += 1;
+                    by_symbol.entry(symbol).or_default().push(row);
+                }
+                rows_read += chunk_rows;
+                if chunk_rows < wide_limit {
+                    for &(id, root_seed) in chunk {
+                        for row in by_symbol.remove(&id).unwrap_or_default() {
+                            walk.take(level, root_seed, row, &mut next)?;
+                            if walk.callers.len() >= max_walk {
+                                break 'chunks;
+                            }
+                        }
+                    }
+                    chunk_size = (chunk_size * 2).min(BATCH_CHUNK_MAX);
+                } else {
+                    // Cut short: nothing was taken from it yet, so probe the chunk in frontier order instead.
+                    rows_read += walk.probe(c, &mut qs, (level, max_walk), chunk, &mut next)?;
                 }
             }
         }
@@ -2261,7 +2387,7 @@ fn walk_impact_callers_from(
             .then(a.call_line.cmp(&b.call_line))
             .then(a.origin.cmp(&b.origin))
     });
-    Ok((callers, graded))
+    Ok((callers, graded, rows_read))
 }
 
 /// The callers of `name` up to `depth` levels (see `impact_inner`), with the graph's `graph` block (#415).
@@ -4316,6 +4442,135 @@ diff --git a/src/foo.rs b/src/foo.rs
         // The default threshold (the frontier here is ten wide) is one of the two ways.
         let (callers, _) = walk_impact_callers(&c, &[1], 3, 1000).unwrap();
         assert_eq!(callers.len(), rows.len());
+    }
+
+    /// A code graph with `files` and the `symbols` (id, name, file, line) and `refs` (callee, file, line, caller, origin)
+    /// given, for the bounded-walk tests (#509).
+    fn walk_graph(
+        files: &[(i64, &str)],
+        symbols: &[(i64, String, i64, i64)],
+        refs: &[(i64, i64, i64, Option<i64>, &str)],
+    ) -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = Connection::open(dir.path().join("walk.db")).unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        let tx = c.transaction().unwrap();
+        for (id, path) in files {
+            tx.execute(
+                "INSERT INTO files(id, path, sha256) VALUES (?1, ?2, 'h')",
+                params![id, path],
+            )
+            .unwrap();
+        }
+        for (id, name, file, line) in symbols {
+            tx.execute(
+                "INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES (?1, ?2, ?3, 'function', 'fn', ?4, ?5, ?5)",
+                params![id, format!("s{id}"), name, file, line],
+            )
+            .unwrap();
+        }
+        for (callee, file, line, caller, origin) in refs {
+            tx.execute(
+                "INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![callee, file, line, caller, origin],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        (dir, c)
+    }
+
+    /// A hub with 1,500 callers, probed symbol by symbol: the walk stops at `4 * limit` callers and reads about as many
+    /// rows, not the whole level (#509).
+    #[test]
+    fn impact_walk_stops_a_narrow_level_at_the_cap() {
+        let mut symbols = vec![(1, "hub".to_string(), 1, 1)];
+        let mut refs = Vec::new();
+        for i in 0..1500_i64 {
+            symbols.push((1000 + i, format!("c{i}"), 1, 10 + i));
+            refs.push((1, 1, 10 + i, Some(1000 + i), "compiler"));
+        }
+        let (_dir, c) = walk_graph(&[(1, "src/a.rs")], &symbols, &refs);
+        let (limit, max_walk) = (20, 80);
+        let (callers, _, rows_read) =
+            walk_impact_callers_counted(&c, &[1], 3, limit, usize::MAX).unwrap();
+        assert_eq!(callers.len(), max_walk);
+        assert!(rows_read <= max_walk + 20, "read {rows_read} rows");
+    }
+
+    /// A hub with 20 callers, each called by 150 others (3,000 rows on the second level), asked for in batches: the walk
+    /// stops at `4 * limit` callers without reading the whole second level (#509).
+    #[test]
+    fn impact_walk_stops_a_wide_level_at_the_cap() {
+        let mut symbols = vec![(1, "hub".to_string(), 1, 1)];
+        let mut refs = Vec::new();
+        for i in 0..20_i64 {
+            let mid = 10 + i;
+            symbols.push((mid, format!("mid{i}"), 1, 10 + i));
+            refs.push((1, 1, 10 + i, Some(mid), "compiler"));
+            for j in 0..150_i64 {
+                let up = 1000 + i * 150 + j;
+                symbols.push((up, format!("up{i}_{j}"), 2, up));
+                refs.push((mid, 2, up, Some(up), "compiler"));
+            }
+        }
+        let (_dir, c) = walk_graph(&[(1, "src/a.rs"), (2, "src/b.rs")], &symbols, &refs);
+        let (limit, max_walk) = (20, 80);
+        let (callers, _, rows_read) =
+            walk_impact_callers_counted(&c, &[1], 2, limit, BATCH_FRONTIER).unwrap();
+        assert_eq!(callers.len(), max_walk);
+        assert!(rows_read <= 4 * max_walk, "read {rows_read} rows");
+    }
+
+    /// A frontier symbol whose first rows are callers already seen (each with both origins), more of them than the walk
+    /// has room left for, then new callers and file-scoped calls: the bounded walk still finds every caller an unbounded
+    /// one finds, probed one by one or batched (#509).
+    #[test]
+    fn impact_walk_keeps_callers_past_already_seen_rows() {
+        let mut symbols = vec![(1, "hub".to_string(), 1, 1)];
+        let mut refs = Vec::new();
+        // 45 callers of the hub; the first of them is called by the 44 others with both origins, and by the hub.
+        for i in 0..45_i64 {
+            symbols.push((10 + i, format!("a{i:02}"), 1, 10 + i));
+            refs.push((1, 1, 10 + i, Some(10 + i), "compiler"));
+            if i > 0 {
+                refs.push((10, 1, 10 + i, Some(10 + i), "compiler"));
+                refs.push((10, 1, 10 + i, Some(10 + i), "resolved"));
+            }
+        }
+        refs.push((10, 1, 1, Some(1), "compiler"));
+        // Then, in a file that sorts after, ten new callers with both origins and file-scoped calls.
+        for i in 0..10_i64 {
+            symbols.push((100 + i, format!("z{i}"), 2, 10 + i));
+            refs.push((10, 2, 10 + i, Some(100 + i), "compiler"));
+            refs.push((10, 2, 10 + i, Some(100 + i), "resolved"));
+        }
+        refs.push((10, 2, 1, None, "compiler"));
+        refs.push((10, 2, 2, None, "resolved"));
+        let (_dir, c) = walk_graph(&[(1, "src/a.rs"), (2, "src/z.rs")], &symbols, &refs);
+        let walk = |limit: usize, batch_from: usize| {
+            let (callers, graded, _) =
+                walk_impact_callers_counted(&c, &[1], 2, limit, batch_from).unwrap();
+            let rows: Vec<_> = callers
+                .into_iter()
+                .map(|k| (k.level, k.name, k.path, k.line, k.call_line, k.origin))
+                .collect();
+            (rows, graded)
+        };
+        let (unbounded, graded) = walk(10_000, usize::MAX);
+        assert_eq!(unbounded.len(), 45 + 10 + 2, "{unbounded:?}");
+        for batch_from in [usize::MAX, BATCH_FRONTIER] {
+            assert_eq!(
+                walk(20, batch_from),
+                (unbounded.clone(), graded),
+                "batch_from {batch_from}"
+            );
+            assert_eq!(
+                walk(10_000, batch_from),
+                (unbounded.clone(), graded),
+                "batch_from {batch_from}"
+            );
+        }
     }
 
     /// The call sites of a caller stay in the order the links were written, with the covering `refs_symbol` too: the index
