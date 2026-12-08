@@ -19,6 +19,7 @@ TAG = "v1.2.3"
 TOKEN = "tok-secret-0123"
 SETUP = "Footnote-Setup-1.2.3-x64.exe"
 SHA = SETUP + ".sha256"
+SIG = SETUP + ".sig"
 API_HOST = "api.github.com"
 UPLOAD_HOST = "uploads.github.com"
 
@@ -177,6 +178,7 @@ class GithubReleaseJob(unittest.TestCase):
         (tmp / "fake_curl.py").write_text(FAKE_CURL, encoding="utf-8")
         (work / "release" / SETUP).write_bytes(b"installer")
         (work / "release" / SHA).write_text("abc  " + SETUP + "\n", encoding="utf-8")
+        (work / "release" / SIG).write_text("footnote-sig-v1\n", encoding="utf-8")
         (work / "notes.md").write_text("Notes.\n", encoding="utf-8")
         (work / "job.sh").write_text(job_script(), encoding="utf-8", newline="\n")
         state = {"releases": releases, "next_id": 50, "next_asset": 500, "latest": "v0.14.0",
@@ -199,7 +201,7 @@ class GithubReleaseJob(unittest.TestCase):
         """The calls as `METHOD route`, ids and names kept so the order reads at a glance."""
         return [c["method"] + " " + c["path"].replace("/repos/bobcat88/footnote", "") for c in final["log"]]
 
-    def test_new_release_is_a_draft_until_both_files_are_up(self):
+    def test_new_release_is_a_draft_until_all_files_are_up(self):
         proc, final = self.run_job([old_release()])
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(self.steps(final), [
@@ -207,18 +209,19 @@ class GithubReleaseJob(unittest.TestCase):
             "POST /releases",
             "POST /releases/50/assets?name=" + SETUP,
             "POST /releases/50/assets?name=" + SHA,
+            "POST /releases/50/assets?name=" + SIG,
             "GET /releases/50",
             "PATCH /releases/50",
             "GET /releases/latest",
         ])
         # The race: while the files go up, the release is not published and latest is still the old one.
-        for call in final["log"][1:5]:
+        for call in final["log"][1:6]:
             self.assertEqual(call["latest_at_call"], "v0.14.0")
             self.assertNotIn(TAG, call["published_tag_at_call"])
         release = next(r for r in final["releases"] if r["tag_name"] == TAG)
         self.assertFalse(release["draft"])
         self.assertEqual(final["latest"], TAG)
-        self.assertEqual(sorted(a["name"] for a in release["assets"]), sorted([SETUP, SHA]))
+        self.assertEqual(sorted(a["name"] for a in release["assets"]), sorted([SETUP, SHA, SIG]))
 
     def test_credentials_only_go_to_github_apis_in_the_authorization_header(self):
         _, final = self.run_job([old_release()])
@@ -235,6 +238,7 @@ class GithubReleaseJob(unittest.TestCase):
         self.assertEqual(self.steps(final), [
             "GET /releases?per_page=100",
             "POST /releases/7/assets?name=" + SHA,
+            "POST /releases/7/assets?name=" + SIG,
             "GET /releases/7",
             "PATCH /releases/7",
             "GET /releases/latest",
@@ -262,7 +266,7 @@ class GithubReleaseJob(unittest.TestCase):
         self.assertIn("left as a draft", proc.stdout)
 
     def test_a_published_release_is_left_as_is_and_confirmed_latest(self):
-        done = draft(7, [asset(70, SETUP), asset(71, SHA)])
+        done = draft(7, [asset(70, SETUP), asset(71, SHA), asset(72, SIG)])
         done["draft"] = False
         proc, final = self.run_job([done, old_release()])
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)

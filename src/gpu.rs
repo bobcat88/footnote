@@ -55,23 +55,16 @@ fn release_url(version: &str) -> String {
 }
 
 fn get_text(url: &str) -> Result<String> {
+    ensure!(
+        crate::signing::valid_download_url(url),
+        "refused to read {url}: the GPU add-on comes over HTTPS only"
+    );
     let mut r = crate::models::agent()
         .get(url)
         .header("User-Agent", "footnote-gpu")
         .call()
         .with_context(|| format!("read {url}"))?;
     Ok(r.body_mut().read_to_string()?)
-}
-
-fn valid_download_url(url: &str) -> bool {
-    if url.starts_with("https://") {
-        return true;
-    }
-    #[cfg(debug_assertions)]
-    if url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:") {
-        return true;
-    }
-    false
 }
 
 fn check_policy() -> Result<()> {
@@ -105,8 +98,9 @@ fn lock_change(state: &Path) -> Result<ChangeLock> {
     Ok(ChangeLock(lock))
 }
 
-/// Enable GPU bulk embedding: check discrete GPU + Vulkan driver readiness, download `ggml-vulkan.dll` and its
-/// `.sha256` from the matching release, verify SHA-256 before atomic placement, and persist `library.embed_gpu = true`.
+/// Enable GPU bulk embedding: check discrete GPU + Vulkan driver readiness, download `ggml-vulkan.dll` with its `.sha256`
+/// and `.sig` from the matching release, verify the checksum and the signature by a pinned release key (#560) before atomic
+/// placement, and persist `library.embed_gpu = true`.
 pub fn enable(state: &Path) -> Result<Value> {
     let hw = crate::hardware::detect();
     let discrete = hw["discrete_gpu"].is_string();
@@ -128,6 +122,29 @@ pub fn enable_with(
     discrete_gpu: bool,
     vulkan_driver: bool,
 ) -> Result<Value> {
+    let keys = crate::signing::runtime_pinned_keys();
+    let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    enable_with_keys(
+        state,
+        release_api_url,
+        version,
+        discrete_gpu,
+        vulkan_driver,
+        &key_refs,
+        crate::signing::REVOKED_RELEASE_KEY_IDS,
+    )
+}
+
+fn enable_with_keys(
+    state: &Path,
+    release_api_url: &str,
+    version: &str,
+    discrete_gpu: bool,
+    vulkan_driver: bool,
+    pinned_keys: &[&str],
+    revoked_ids: &[&str],
+) -> Result<Value> {
+    use crate::signing::{fetch_small_text, valid_download_url, verify_detached};
     check_policy()?;
     ensure!(discrete_gpu, "no discrete GPU detected on this machine");
     ensure!(
@@ -148,6 +165,7 @@ pub fn enable_with(
 
     let dll_name = asset_name();
     let sha_name = format!("{dll_name}.sha256");
+    let sig_name = format!("{dll_name}.sig");
     let find_asset = |wanted: &str| -> Option<&Value> {
         assets.iter().find(|a| a["name"].as_str() == Some(wanted))
     };
@@ -155,15 +173,21 @@ pub fn enable_with(
         .with_context(|| format!("release v{version} does not publish {dll_name} yet"))?;
     let sha_asset = find_asset(&sha_name)
         .with_context(|| format!("release v{version} publishes no checksum ({sha_name})"))?;
+    let sig_asset = find_asset(&sig_name)
+        .with_context(|| format!("release v{version} publishes no signature ({sig_name})"))?;
 
     let dll_url = crate::update::asset_url(dll_asset).context("GPU add-on download URL missing")?;
     let sha_url = crate::update::asset_url(sha_asset).context("GPU add-on checksum URL missing")?;
+    let sig_url =
+        crate::update::asset_url(sig_asset).context("GPU add-on signature URL missing")?;
     ensure!(
-        valid_download_url(dll_url) && valid_download_url(sha_url),
-        "unexpected GPU add-on download URL scheme"
+        [dll_url, sha_url, sig_url]
+            .into_iter()
+            .all(valid_download_url),
+        "unexpected GPU add-on download URL scheme: the GPU add-on comes over HTTPS only"
     );
 
-    let expected = get_text(sha_url)?
+    let expected = fetch_small_text(sha_url, "footnote-gpu")?
         .split_whitespace()
         .next()
         .unwrap_or_default()
@@ -172,21 +196,40 @@ pub fn enable_with(
         expected.len() == 64 && expected.chars().all(|c| c.is_ascii_hexdigit()),
         "unreadable SHA-256 checksum for {dll_name}"
     );
+    let sig_text = fetch_small_text(sig_url, "footnote-gpu")?;
+    // Refuse a release whose signature does not cover this checksum before downloading anything.
+    verify_detached(
+        &sig_text,
+        &dll_name,
+        version,
+        &expected,
+        pinned_keys,
+        revoked_ids,
+    )
+    .with_context(|| format!("the signature of {dll_name} is not valid; nothing was downloaded"))?;
+    let verify =
+        |got: &str| verify_detached(&sig_text, &dll_name, version, got, pinned_keys, revoked_ids);
 
     let to = footnote_search::device::gpu_module_path(state);
     let dir = to.parent().context("GPU module directory")?;
     crate::state::ensure_private_dir(dir)?;
 
-    if to.is_file() && crate::models::sha256_file(&to).is_ok_and(|got| got == expected) {
-        record_module_hash(&to, &expected)?;
-        footnote_core::config::set_value(state, "library", "embed_gpu", json!(true))?;
-        return Ok(json!({
-            "enabled": true,
-            "path": to,
-            "version": version,
-            "sha256": expected,
-            "cached": true,
-        }));
+    if to.is_file() {
+        let got = crate::models::sha256_file(&to)?;
+        if got == expected
+            && let Ok(verified) = verify(&got)
+        {
+            record_module_hash(&to, &got)?;
+            footnote_core::config::set_value(state, "library", "embed_gpu", json!(true))?;
+            return Ok(json!({
+                "enabled": true,
+                "path": to,
+                "version": version,
+                "sha256": got,
+                "cached": true,
+                "signature_key_id": verified.key_id,
+            }));
+        }
     }
 
     let part = dir.join(format!("{dll_name}.part"));
@@ -197,7 +240,7 @@ pub fn enable_with(
         .filter(|&s| s > 0)
         .map(|s| s.saturating_add(s / 10 + 1024 * 1024))
         .unwrap_or(512 * 1024 * 1024);
-    let res: Result<String> = (|| {
+    let res: Result<(String, crate::signing::VerifiedSignature)> = (|| {
         crate::models::download(dll_url, &part, max_bytes, &mut job)?;
         let got = crate::models::sha256_file(&part)?;
         if got != expected {
@@ -205,6 +248,9 @@ pub fn enable_with(
                 "the GPU add-on's SHA-256 ({got}) does not match the release checksum ({expected}); nothing was kept"
             );
         }
+        let verified = verify(&got).with_context(|| {
+            format!("the signature of {dll_name} is not valid; nothing was kept")
+        })?;
         std::fs::rename(&part, &to).with_context(|| {
             format!(
                 "could not place {} (stop any running embedding worker and try again)",
@@ -212,13 +258,13 @@ pub fn enable_with(
             )
         })?;
         record_module_hash(&to, &got)?;
-        Ok(got)
+        Ok((got, verified))
     })();
     if res.is_err() {
         let _ = std::fs::remove_file(&part);
     }
     job.finish(&res);
-    let got = res?;
+    let (got, verified) = res?;
     footnote_core::config::set_value(state, "library", "embed_gpu", json!(true))?;
     Ok(json!({
         "enabled": true,
@@ -226,6 +272,7 @@ pub fn enable_with(
         "version": version,
         "sha256": got,
         "cached": false,
+        "signature_key_id": verified.key_id,
     }))
 }
 
@@ -851,11 +898,16 @@ mod tests {
             "assets": {"links": [
                 {"name": name, "direct_asset_url": format!("{base}/dll")},
                 {"name": sha_name, "direct_asset_url": format!("{base}/sha")},
+                {"name": format!("{name}.sig"), "direct_asset_url": format!("{base}/sig")},
             ]}
         })
         .to_string()
         .into_bytes();
         let sha_body = format!("{sum}  {name}\n").into_bytes();
+        let (pkcs8, public) = crate::signing::testkit::keypair();
+        let sig_body = crate::signing::sign_detached(&pkcs8, &name, "0.9.0", &sum)
+            .unwrap()
+            .into_bytes();
         let dll_body = payload.to_vec();
         let srv = std::thread::spawn(move || {
             for _ in 0..8 {
@@ -877,6 +929,7 @@ mod tests {
                 let body: &[u8] = match path {
                     "/release" => &release_json,
                     "/sha" => &sha_body,
+                    "/sig" => &sig_body,
                     "/dll" => &dll_body,
                     _ => b"",
                 };
@@ -894,10 +947,25 @@ mod tests {
             }
         });
 
-        let out = enable_with(state, &format!("{base}/release"), "0.9.0", true, true).unwrap();
+        let enable = || {
+            enable_with_keys(
+                state,
+                &format!("{base}/release"),
+                "0.9.0",
+                true,
+                true,
+                &[&public],
+                &[],
+            )
+        };
+        let out = enable().unwrap();
         assert_eq!(out["enabled"], true);
         assert_eq!(out["sha256"], sum);
         assert_eq!(out["cached"], false);
+        assert_eq!(
+            out["signature_key_id"],
+            crate::signing::testkit::id_of(&public)
+        );
         let mod_path = footnote_search::device::gpu_module_path(state);
         assert!(mod_path.is_file());
         assert_eq!(std::fs::read(&mod_path).unwrap(), payload);
@@ -924,7 +992,8 @@ mod tests {
         // Second call reuses the verified module without re-downloading, and records a hash an older install lacks.
         std::fs::remove_file(&sidecar).unwrap();
         assert!(footnote_search::device::gpu_backend_in(state).is_none());
-        let cached = enable_with(state, &format!("{base}/release"), "0.9.0", true, true).unwrap();
+        let cached = enable().unwrap();
+        assert_eq!(cached["signature_key_id"], out["signature_key_id"]);
         assert_eq!(cached["cached"], true);
         assert_eq!(
             footnote_search::device::recorded_gpu_module_hash(&mod_path).as_deref(),
@@ -958,12 +1027,17 @@ mod tests {
             "assets": {"links": [
                 {"name": name, "direct_asset_url": format!("{base}/dll")},
                 {"name": sha_name, "direct_asset_url": format!("{base}/sha")},
+                {"name": format!("{name}.sig"), "direct_asset_url": format!("{base}/sig")},
             ]}
         })
         .to_string()
         .into_bytes();
         let bad_sum = "0".repeat(64);
         let sha_body = format!("{bad_sum}  {name}\n").into_bytes();
+        let (pkcs8, public) = crate::signing::testkit::keypair();
+        let sig_body = crate::signing::sign_detached(&pkcs8, &name, "0.9.0", &bad_sum)
+            .unwrap()
+            .into_bytes();
         let dll_body = b"tampered-bytes".to_vec();
         let srv = std::thread::spawn(move || {
             for _ in 0..8 {
@@ -985,6 +1059,7 @@ mod tests {
                 let body: &[u8] = match path {
                     "/release" => &release_json,
                     "/sha" => &sha_body,
+                    "/sig" => &sig_body,
                     "/dll" => &dll_body,
                     _ => b"",
                 };
@@ -997,9 +1072,17 @@ mod tests {
             }
         });
 
-        let err = enable_with(state, &format!("{base}/release"), "0.9.0", true, true)
-            .unwrap_err()
-            .to_string();
+        let err = enable_with_keys(
+            state,
+            &format!("{base}/release"),
+            "0.9.0",
+            true,
+            true,
+            &[&public],
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
         stop_server(&base, srv);
 
         assert!(err.contains("SHA-256"), "{err}");
@@ -1033,6 +1116,147 @@ mod tests {
         stop_server(&base, srv);
         assert!(err.contains("does not publish"), "{err}");
         assert!(!footnote_search::device::gpu_module_path(state).exists());
+    }
+
+    /// A release of the GPU add-on at 0.9.0 serving `dll` with a matching `.sha256` and the given `.sig`; asset links point
+    /// at `link_base`, or at the server itself.
+    fn gpu_release(
+        dll: &[u8],
+        sig: Option<String>,
+        link_base: Option<&str>,
+    ) -> crate::signing::testkit::Server {
+        let name = asset_name();
+        let sum = sha256_hex(dll);
+        let dll = dll.to_vec();
+        crate::signing::testkit::Server::start(move |own: &str| {
+            let base = link_base.unwrap_or(own);
+            let mut links = vec![
+                json!({"name": name, "direct_asset_url": format!("{base}/dll")}),
+                json!({"name": format!("{name}.sha256"), "direct_asset_url": format!("{base}/sha")}),
+            ];
+            if sig.is_some() {
+                links.push(json!({"name": format!("{name}.sig"), "direct_asset_url": format!("{base}/sig")}));
+            }
+            let rel = json!({"tag_name": "v0.9.0", "assets": {"links": links}});
+            vec![
+                ("/release".to_string(), rel.to_string().into_bytes()),
+                ("/sha".to_string(), format!("{sum}  {name}\n").into_bytes()),
+                ("/sig".to_string(), sig.unwrap_or_default().into_bytes()),
+                ("/dll".to_string(), dll),
+            ]
+        })
+    }
+
+    /// Nothing placed, nothing half-written, no recorded hash, and `embed_gpu` never set.
+    fn untouched(state: &Path) -> bool {
+        let module = footnote_search::device::gpu_module_path(state);
+        let part = module
+            .parent()
+            .unwrap()
+            .join(format!("{}.part", asset_name()));
+        !module.exists()
+            && !part.exists()
+            && !footnote_search::device::gpu_module_hash_path(&module).exists()
+            && !state.join("library.json").exists()
+    }
+
+    fn enable_test(
+        state: &Path,
+        server: &crate::signing::testkit::Server,
+        public: &str,
+        revoked: &[&str],
+    ) -> Result<Value> {
+        enable_with_keys(
+            state,
+            &format!("{}/release", server.base),
+            "0.9.0",
+            true,
+            true,
+            &[public],
+            revoked,
+        )
+    }
+
+    #[test]
+    fn a_tampered_module_with_a_matching_checksum_is_refused() {
+        use crate::signing::sign_detached;
+        let (pkcs8, public) = crate::signing::testkit::keypair();
+        let (other, _) = crate::signing::testkit::keypair();
+        let genuine = b"genuine ggml-vulkan bytes";
+        let tampered = b"tampered ggml-vulkan bytes";
+        let name = asset_name();
+        let sig = |key: &[u8], bytes: &[u8], asset: &str, version: &str| {
+            Some(sign_detached(key, asset, version, &sha256_hex(bytes)).unwrap())
+        };
+        let cases = [
+            ("no signature", None),
+            (
+                "signature of the genuine file",
+                sig(&pkcs8, genuine, &name, "0.9.0"),
+            ),
+            ("unpinned key", sig(&other, tampered, &name, "0.9.0")),
+            ("other version", sig(&pkcs8, tampered, &name, "0.8.0")),
+            (
+                "other file",
+                sig(&pkcs8, tampered, "Footnote-Setup-0.9.0-x64.exe", "0.9.0"),
+            ),
+        ];
+        for (case, sig) in cases {
+            let t = tempfile::tempdir().unwrap();
+            let server = gpu_release(tampered, sig, None);
+            let err = enable_test(t.path(), &server, &public, &[]).unwrap_err();
+            assert!(format!("{err:#}").contains("signature"), "{case}: {err:#}");
+            assert!(untouched(t.path()), "{case}: something was kept");
+            assert!(
+                !server.hits().contains(&"/dll".to_string()),
+                "{case}: the module was downloaded"
+            );
+        }
+        // A revoked key is refused too.
+        let t = tempfile::tempdir().unwrap();
+        let server = gpu_release(genuine, sig(&pkcs8, genuine, &name, "0.9.0"), None);
+        let kid = crate::signing::testkit::id_of(&public);
+        let err = enable_test(t.path(), &server, &public, &[&kid]).unwrap_err();
+        assert!(format!("{err:#}").contains("revoked"), "{err:#}");
+        assert!(untouched(t.path()));
+    }
+
+    #[test]
+    fn a_cached_module_that_no_longer_matches_is_not_trusted() {
+        let (pkcs8, public) = crate::signing::testkit::keypair();
+        let genuine = b"genuine ggml-vulkan bytes";
+        let t = tempfile::tempdir().unwrap();
+        let module = footnote_search::device::gpu_module_path(t.path());
+        std::fs::create_dir_all(module.parent().unwrap()).unwrap();
+        std::fs::write(&module, b"swapped on disk").unwrap();
+        let sig =
+            crate::signing::sign_detached(&pkcs8, &asset_name(), "0.9.0", &sha256_hex(genuine))
+                .unwrap();
+        let server = gpu_release(genuine, Some(sig), None);
+        let out = enable_test(t.path(), &server, &public, &[]).unwrap();
+        assert_eq!(out["cached"], false);
+        assert_eq!(std::fs::read(&module).unwrap(), genuine);
+    }
+
+    #[test]
+    fn non_https_addresses_are_refused_before_any_request() {
+        let t = tempfile::tempdir().unwrap();
+        for bad in ["http://example.com/release", "file:///C:/release.json"] {
+            let err = enable_with_keys(t.path(), bad, "0.9.0", true, true, &[], &[]).unwrap_err();
+            assert!(format!("{err:#}").contains("HTTPS"), "{err:#}");
+        }
+        let (pkcs8, public) = crate::signing::testkit::keypair();
+        let genuine = b"genuine ggml-vulkan bytes";
+        let sig =
+            crate::signing::sign_detached(&pkcs8, &asset_name(), "0.9.0", &sha256_hex(genuine))
+                .unwrap();
+        for base in ["http://example.com", "file:///C:"] {
+            let server = gpu_release(genuine, Some(sig.clone()), Some(base));
+            let err = enable_test(t.path(), &server, &public, &[]).unwrap_err();
+            assert!(format!("{err:#}").contains("HTTPS"), "{err:#}");
+            assert_eq!(server.hits(), vec!["/release".to_string()]);
+        }
+        assert!(untouched(t.path()));
     }
 
     #[test]

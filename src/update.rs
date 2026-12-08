@@ -148,6 +148,10 @@ fn newer(latest: &str, current: &str) -> bool {
 }
 
 fn get_text(url: &str) -> Result<String> {
+    ensure!(
+        crate::signing::valid_download_url(url),
+        "refused to read {url}: updates come over HTTPS only"
+    );
     let mut r = crate::models::agent()
         .get(url)
         .header("User-Agent", "footnote-update")
@@ -158,8 +162,12 @@ fn get_text(url: &str) -> Result<String> {
 
 /// The latest release and its Windows installer asset.
 fn latest() -> Result<(String, Value, Option<Value>)> {
+    latest_from(LATEST)
+}
+
+fn latest_from(url: &str) -> Result<(String, Value, Option<Value>)> {
     let release: Value =
-        serde_json::from_str(&get_text(LATEST)?).context("GitLab's release answer")?;
+        serde_json::from_str(&get_text(url)?).context("GitLab's release answer")?;
     let tag = release["tag_name"]
         .as_str()
         .context("the release has no tag")?
@@ -261,11 +269,35 @@ pub fn check() -> Result<Value> {
 }
 
 /// `footnote update --download`: fetch the latest Windows installer into `<state>/updates` and check it against the
-/// release's own `.sha256` file. Nothing runs here; the launcher starts the installer and closes itself.
+/// release's `.sha256` file and its `.sig` signature by a pinned release key (#560). Nothing runs here; the launcher starts
+/// the installer and closes itself.
 pub fn download() -> Result<Value> {
-    let current = installed();
-    let current = current.as_str();
-    let (version, release, asset) = latest()?;
+    download_with(
+        &crate::state::state_dir()?,
+        LATEST,
+        &installed(),
+        crate::signing::PINNED_RELEASE_KEYS,
+        crate::signing::REVOKED_RELEASE_KEY_IDS,
+    )
+}
+
+/// The link named `name` among the release's assets, and where to fetch it.
+fn named_link<'a>(release: &'a Value, name: &str) -> Option<&'a str> {
+    asset_links(release)?
+        .iter()
+        .find(|x| x["name"].as_str() == Some(name))
+        .and_then(asset_url)
+}
+
+pub(crate) fn download_with(
+    state: &Path,
+    release_api_url: &str,
+    current: &str,
+    pinned_keys: &[&str],
+    revoked_ids: &[&str],
+) -> Result<Value> {
+    use crate::signing::{fetch_small_text, valid_download_url, verify_detached};
+    let (version, release, asset) = latest_from(release_api_url)?;
     if !newer(&version, current) {
         return Ok(json!({"up_to_date": true, "installed": current, "latest": version}));
     }
@@ -276,59 +308,89 @@ pub fn download() -> Result<Value> {
         "unexpected installer name {name}"
     );
     let url = asset_url(&asset).context("installer address")?;
-    let sum_url = asset_links(&release)
-        .and_then(|a| {
-            a.iter()
-                .find(|x| x["name"].as_str() == Some(&format!("{name}.sha256")))
-        })
-        .and_then(asset_url)
+    let sum_url = named_link(&release, &format!("{name}.sha256"))
         .context("this release publishes no checksum for its installer")?;
-    let expected = get_text(sum_url)?
+    let sig_url = named_link(&release, &format!("{name}.sig"))
+        .with_context(|| format!("this release publishes no signature ({name}.sig)"))?;
+    for u in [url, sum_url, sig_url] {
+        ensure!(
+            valid_download_url(u),
+            "refused update address {u}: updates come over HTTPS only"
+        );
+    }
+    let expected = fetch_small_text(sum_url, "footnote-update")?
         .split_whitespace()
         .next()
         .unwrap_or_default()
         .to_lowercase();
-    ensure!(expected.len() == 64, "unreadable checksum file");
-    let dir = crate::state::state_dir()?.join("updates");
+    ensure!(
+        expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
+        "unreadable checksum file"
+    );
+    let sig_text = fetch_small_text(sig_url, "footnote-update")?;
+    // Refuse a release whose signature does not cover this checksum before downloading anything large.
+    verify_detached(
+        &sig_text,
+        &name,
+        &version,
+        &expected,
+        pinned_keys,
+        revoked_ids,
+    )
+    .context("the installer's signature is not valid; nothing was downloaded")?;
+    let dir = state.join("updates");
     crate::state::ensure_private_dir(&dir)?;
     let to = dir.join(&name);
-    // Already fetched and verified (the launcher downloads first, then installs when the user restarts): reuse it.
-    if to.is_file() && crate::models::sha256_file(&to).is_ok_and(|got| got == expected) {
-        return Ok(
-            json!({"installer": to, "version": version, "sha256": expected, "cached": true}),
-        );
+    // Already fetched (the launcher downloads first, then installs when the user restarts): reuse it only if it still
+    // matches both the checksum and the signature.
+    if to.is_file() {
+        let got = crate::models::sha256_file(&to)?;
+        if got == expected
+            && let Ok(verified) =
+                verify_detached(&sig_text, &name, &version, &got, pinned_keys, revoked_ids)
+        {
+            return Ok(json!({
+                "installer": to, "version": version, "sha256": got, "cached": true,
+                "signature_key_id": verified.key_id,
+            }));
+        }
+        let _ = std::fs::remove_file(&to);
     }
     let part = dir.join(format!("{name}.part"));
-    let mut job = footnote_core::jobs::Job::start(
-        &crate::state::state_dir()?,
-        "update.download",
-        &name,
-        "bytes",
-    )?;
+    let _ = std::fs::remove_file(&part);
+    let mut job = footnote_core::jobs::Job::start(state, "update.download", &name, "bytes")?;
     let max_bytes = asset["size"]
         .as_u64()
         .filter(|&s| s > 0)
         .map(|s| s.saturating_add(s / 10 + 1024 * 1024))
         .unwrap_or(512 * 1024 * 1024);
-    let fetched = crate::models::download(url, &part, max_bytes, &mut job);
-    job.finish(&fetched);
-    if fetched.is_err() {
+    let res = (|| -> Result<(String, crate::signing::VerifiedSignature)> {
+        crate::models::download(url, &part, max_bytes, &mut job)?;
+        let got = crate::models::sha256_file(&part)?;
+        ensure!(
+            got == expected,
+            "the installer's SHA-256 does not match the release's checksum; nothing was kept"
+        );
+        let verified = verify_detached(&sig_text, &name, &version, &got, pinned_keys, revoked_ids)
+            .context("the installer's signature is not valid; nothing was kept")?;
+        std::fs::rename(&part, &to)?;
+        Ok((got, verified))
+    })();
+    if res.is_err() {
         let _ = std::fs::remove_file(&part);
     }
-    fetched?;
-    let got = crate::models::sha256_file(&part)?;
-    if got != expected {
-        let _ = std::fs::remove_file(&part);
-        bail!("the installer's SHA-256 does not match the release's checksum; nothing was kept");
-    }
-    std::fs::rename(&part, &to)?;
+    job.finish(&res);
+    let (got, verified) = res?;
     // Older downloads are not needed once a newer one is verified.
     for old in std::fs::read_dir(&dir)?.flatten() {
         if old.path() != to {
             let _ = std::fs::remove_file(old.path());
         }
     }
-    Ok(json!({"installer": to, "version": version, "sha256": got}))
+    Ok(json!({
+        "installer": to, "version": version, "sha256": got,
+        "signature_key_id": verified.key_id,
+    }))
 }
 
 /// Put the newest replaced binary back in place; the current one is set aside as a replaced copy too.
@@ -383,5 +445,165 @@ mod tests {
         assert_eq!(super::asset_url(&links[0]), Some("https://x/direct"));
         assert_eq!(super::asset_url(&links[1]), Some("https://x/only-url"));
         assert!(super::asset_links(&serde_json::json!({"assets": {}})).is_none());
+    }
+
+    use crate::signing::sign_detached;
+    use crate::signing::testkit::{Server, id_of, keypair};
+
+    const NAME: &str = "Footnote-Setup-9.9.9-x64.exe";
+    const GENUINE: &[u8] = b"genuine installer bytes";
+
+    /// Serve a release of `NAME` at 9.9.9 whose installer is `installer`, whose `.sha256` matches it, and whose `.sig`
+    /// (if any) is `sig`. Asset links point at `link_base` unless it is `None` (then at the server itself).
+    fn release(installer: &[u8], sig: Option<String>, link_base: Option<&str>) -> Server {
+        let sum = footnote_core::hash(installer);
+        let routes = move |base: &str| {
+            let mut links = vec![
+                serde_json::json!({"name": NAME, "direct_asset_url": format!("{base}/exe")}),
+                serde_json::json!({"name": format!("{NAME}.sha256"), "direct_asset_url": format!("{base}/sha")}),
+            ];
+            if sig.is_some() {
+                links.push(serde_json::json!({"name": format!("{NAME}.sig"), "direct_asset_url": format!("{base}/sig")}));
+            }
+            let rel = serde_json::json!({"tag_name": "v9.9.9", "assets": {"links": links}});
+            vec![
+                ("/release".to_string(), rel.to_string().into_bytes()),
+                ("/sha".to_string(), format!("{sum}  {NAME}\n").into_bytes()),
+                ("/exe".to_string(), installer.to_vec()),
+                (
+                    "/sig".to_string(),
+                    sig.clone().unwrap_or_default().into_bytes(),
+                ),
+            ]
+        };
+        Server::start(|own: &str| routes(link_base.unwrap_or(own)))
+    }
+
+    fn signed(pkcs8: &[u8], bytes: &[u8], asset: &str, version: &str) -> String {
+        sign_detached(pkcs8, asset, version, &footnote_core::hash(bytes)).unwrap()
+    }
+
+    fn run(
+        server: &Server,
+        state: &std::path::Path,
+        public: &str,
+        revoked: &[&str],
+    ) -> anyhow::Result<serde_json::Value> {
+        super::download_with(
+            state,
+            &format!("{}/release", server.base),
+            "0.1.0",
+            &[public],
+            revoked,
+        )
+    }
+
+    fn updates_is_clean(state: &std::path::Path) -> bool {
+        let dir = state.join("updates");
+        !dir.exists() || std::fs::read_dir(dir).unwrap().next().is_none()
+    }
+
+    #[test]
+    fn a_signed_installer_downloads_then_is_reused_from_cache() {
+        let (pkcs8, public) = keypair();
+        let t = tempfile::tempdir().unwrap();
+        let server = release(GENUINE, Some(signed(&pkcs8, GENUINE, NAME, "9.9.9")), None);
+        let out = run(&server, t.path(), &public, &[]).unwrap();
+        assert_eq!(out["signature_key_id"], id_of(&public));
+        assert_eq!(
+            std::fs::read(t.path().join("updates").join(NAME)).unwrap(),
+            GENUINE
+        );
+        let again = run(&server, t.path(), &public, &[]).unwrap();
+        assert_eq!(again["cached"], true);
+        assert_eq!(again["signature_key_id"], out["signature_key_id"]);
+        assert_eq!(server.hits().iter().filter(|p| *p == "/exe").count(), 1);
+    }
+
+    #[test]
+    fn a_tampered_installer_with_a_matching_checksum_is_refused() {
+        let (pkcs8, public) = keypair();
+        let (other, _) = keypair();
+        let tampered = b"tampered installer bytes";
+        let cases = [
+            ("no signature", None),
+            (
+                "signature of the genuine file",
+                Some(signed(&pkcs8, GENUINE, NAME, "9.9.9")),
+            ),
+            (
+                "signature by an unpinned key",
+                Some(signed(&other, tampered, NAME, "9.9.9")),
+            ),
+            (
+                "signature replayed from another version",
+                Some(signed(&pkcs8, tampered, NAME, "9.9.8")),
+            ),
+            (
+                "signature replayed from another file",
+                Some(signed(&pkcs8, tampered, "ggml-vulkan.dll", "9.9.9")),
+            ),
+            ("garbage", Some("footnote-sig-v1\n".to_string())),
+        ];
+        for (case, sig) in cases {
+            let t = tempfile::tempdir().unwrap();
+            let server = release(tampered, sig, None);
+            let err = run(&server, t.path(), &public, &[]).unwrap_err();
+            assert!(updates_is_clean(t.path()), "{case}: something was kept");
+            assert!(
+                !server.hits().contains(&"/exe".to_string()),
+                "{case}: the installer was downloaded"
+            );
+            assert!(format!("{err:#}").contains("signature"), "{case}: {err:#}");
+        }
+    }
+
+    #[test]
+    fn a_revoked_key_is_refused() {
+        let (pkcs8, public) = keypair();
+        let t = tempfile::tempdir().unwrap();
+        let server = release(GENUINE, Some(signed(&pkcs8, GENUINE, NAME, "9.9.9")), None);
+        let kid = id_of(&public);
+        let err = run(&server, t.path(), &public, &[&kid]).unwrap_err();
+        assert!(format!("{err:#}").contains("revoked"), "{err:#}");
+        assert!(updates_is_clean(t.path()));
+    }
+
+    #[test]
+    fn a_cached_installer_that_no_longer_matches_is_replaced() {
+        let (pkcs8, public) = keypair();
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("updates");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(NAME), b"swapped on disk").unwrap();
+        let server = release(GENUINE, Some(signed(&pkcs8, GENUINE, NAME, "9.9.9")), None);
+        let out = run(&server, t.path(), &public, &[]).unwrap();
+        assert_ne!(out["cached"], true);
+        assert_eq!(std::fs::read(dir.join(NAME)).unwrap(), GENUINE);
+    }
+
+    #[test]
+    fn non_https_addresses_are_refused_before_any_request() {
+        let t = tempfile::tempdir().unwrap();
+        for bad in ["http://example.com/release", "file:///C:/release.json"] {
+            let err = super::download_with(t.path(), bad, "0.1.0", &[], &[]).unwrap_err();
+            assert!(format!("{err:#}").contains("HTTPS"), "{err:#}");
+        }
+        let (pkcs8, public) = keypair();
+        for base in ["http://example.com", "file:///C:"] {
+            let server = release(
+                GENUINE,
+                Some(signed(&pkcs8, GENUINE, NAME, "9.9.9")),
+                Some(base),
+            );
+            let err = run(&server, t.path(), &public, &[]).unwrap_err();
+            assert!(format!("{err:#}").contains("HTTPS"), "{err:#}");
+            assert_eq!(
+                server.hits(),
+                vec!["/release".to_string()],
+                "only the release was read"
+            );
+        }
+        assert!(updates_is_clean(t.path()));
     }
 }

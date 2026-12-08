@@ -36,6 +36,10 @@ the release:
 (Get-FileHash .\Footnote-Setup-<version>-x64.exe -Algorithm SHA256).Hash
 ```
 
+It has no Authenticode signature, but each release publishes `Footnote-Setup-<version>-x64.exe.sig`, an Ed25519 signature
+that the in-app update checks before it keeps a download (#560). To check it by hand, see "Release signatures" in
+[docs/VERSIONING.md](../docs/VERSIONING.md).
+
 Where a company's Windows Application Control blocks unsigned programs, use the Docker image instead (#392).
 
 ## Silent install
