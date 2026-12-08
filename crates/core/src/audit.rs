@@ -396,6 +396,7 @@ impl Audit {
             if let Some(offset) = torn_tail_offset(locked.0)? {
                 drop_torn_tail(locked.0, offset, &self.path)?;
             }
+            ensure_trailing_newline(locked.0)?;
             self.head = last_entry(locked.0)?.unwrap_or_default();
         }
         if self.head.mac_version == MacVersion::FullEntry && self.key.is_none() {
@@ -516,6 +517,24 @@ fn drop_torn_tail(file: &mut File, offset: u64, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Ensure a non-empty log ends with `\n` so a valid final line without a newline
+/// does not glue the next append onto the same line.
+fn ensure_trailing_newline(file: &mut File) -> Result<()> {
+    let len = file.seek(SeekFrom::End(0))?;
+    if len == 0 {
+        return Ok(());
+    }
+    file.seek(SeekFrom::Start(len - 1))?;
+    let mut last = [0_u8; 1];
+    file.read_exact(&mut last)?;
+    if last[0] != b'\n' {
+        file.seek(SeekFrom::End(0))?;
+        file.write_all(b"\n")?;
+        file.flush()?;
+    }
+    Ok(())
+}
+
 /// At `open`: drop an unterminated final line left by a killed process, before verifying.
 fn recover_torn_tail(path: &Path) -> Result<()> {
     crate::no_links(path)?;
@@ -530,6 +549,7 @@ fn recover_torn_tail(path: &Path) -> Result<()> {
     if let Some(offset) = torn_tail_offset(locked.0)? {
         drop_torn_tail(locked.0, offset, path)?;
     }
+    ensure_trailing_newline(locked.0)?;
     Ok(())
 }
 
@@ -1537,5 +1557,35 @@ mod tests {
             utf8_err.to_string().contains("exceeds"),
             "expected overlong line error on UTF-8 straddle, got: {utf8_err}"
         );
+    }
+
+    #[test]
+    fn append_normalizes_valid_final_line_missing_trailing_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+
+        let mut log = Audit::open(&path, None).unwrap();
+        log.append("s1", "t1", &json!({}), true, &json!({}), 1)
+            .unwrap();
+        drop(log);
+
+        // Strip trailing newline from a valid final JSON line.
+        let content = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, content.trim_end_matches('\n')).unwrap();
+
+        // Re-opening and appending must not glue the next entry onto the same line.
+        let mut log = Audit::open(&path, None).unwrap();
+        log.append("s1", "t2", &json!({}), true, &json!({}), 2)
+            .unwrap();
+        let (count, _) = verify(&path, None).unwrap();
+        assert_eq!(count, 2);
+
+        // Also cover an already-open handle whose file lost its trailing newline externally.
+        let content = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, content.trim_end_matches('\n')).unwrap();
+        log.append("s1", "t3", &json!({}), true, &json!({}), 3)
+            .unwrap();
+        let (count, _) = verify(&path, None).unwrap();
+        assert_eq!(count, 3);
     }
 }
