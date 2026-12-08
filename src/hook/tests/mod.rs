@@ -10,6 +10,8 @@ mod core;
 
 mod delivery;
 
+mod events;
+
 mod tool;
 
 /// For tests that run git under the hook's deadline: long enough to hold while other builds load the machine (#342).
