@@ -1691,9 +1691,25 @@ fn emit_stdout_with_hint(
     text.len()
 }
 
-fn run_inner(opts: &RunOptions) -> Result<i32> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let (raw_output, exit_code, family) = if opts.stdin_mode {
+fn write_stdout(text: &str) {
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(text.as_bytes());
+    let _ = stdout.flush();
+}
+
+/// Where the input came from: a finished run to print as is, or output to filter.
+enum Input {
+    Done(i32),
+    Captured {
+        raw_output: String,
+        exit_code: i32,
+        family: CommandFamily,
+    },
+}
+
+/// Read stdin or run the command (behind the Windows Application Control circuit breaker).
+fn read_input(opts: &RunOptions, cwd: &Path) -> Result<Input> {
+    if opts.stdin_mode {
         let mut input = std::io::stdin().lock();
         let mut bytes = Vec::new();
         input
@@ -1704,51 +1720,56 @@ fn run_inner(opts: &RunOptions) -> Result<i32> {
             let mut output = std::io::stdout().lock();
             output.write_all(&bytes)?;
             std::io::copy(&mut input, &mut output)?;
-            return Ok(0);
+            return Ok(Input::Done(0));
         }
-        let buf = String::from_utf8(bytes).context("read stdin")?;
-        let fam = opts.family_override.unwrap_or(CommandFamily::Generic);
-        (buf, 0, fam)
-    } else {
-        if opts.command.is_empty() {
-            bail!("expected a command after `--` (e.g. `footnote run -- cargo test`)");
-        }
-        let fam = opts
-            .family_override
-            .unwrap_or_else(|| classify_command(&opts.command));
-        let cargo = matches!(fam, CommandFamily::CargoBuild | CommandFamily::CargoTest);
-        // A chain (`cargo clippy; cargo test`) goes on after a blocked build: the next cargo command in this folder would
-        // only raise the same Windows alerts again.
-        if cargo && let Some(blocked) = wac_blocked_recently(&cwd) {
-            let msg = format!(
-                "footnote: `{}` not run: `{blocked}` was just blocked by Windows Application Control (os error 4551) in this \
-                 folder, and would be again. Build in Docker or WSL 2 (HOW-TO.md), or run it again in {WAC_CIRCUIT_SECS} s.\n",
-                opts.command.join(" ")
-            );
-            let mut stdout = std::io::stdout().lock();
-            let _ = stdout.write_all(msg.as_bytes());
-            let _ = stdout.flush();
-            return Ok(101);
-        }
-        let (combined, code, blocked) = spawn_and_capture(&opts.command, opts.raw_stderr, cargo)?;
-        if blocked {
-            record_wac_block(&cwd, &opts.command);
-        }
-        let Some(output) = combined else {
-            return Ok(code);
-        };
-        (output, code, fam)
-    };
-
-    if opts.raw || raw_output.is_empty() {
-        let mut stdout = std::io::stdout().lock();
-        let _ = stdout.write_all(raw_output.as_bytes());
-        let _ = stdout.flush();
-        return Ok(exit_code);
+        let raw_output = String::from_utf8(bytes).context("read stdin")?;
+        let family = opts.family_override.unwrap_or(CommandFamily::Generic);
+        return Ok(Input::Captured {
+            raw_output,
+            exit_code: 0,
+            family,
+        });
     }
+    if opts.command.is_empty() {
+        bail!("expected a command after `--` (e.g. `footnote run -- cargo test`)");
+    }
+    let family = opts
+        .family_override
+        .unwrap_or_else(|| classify_command(&opts.command));
+    let cargo = matches!(family, CommandFamily::CargoBuild | CommandFamily::CargoTest);
+    // A chain (`cargo clippy; cargo test`) goes on after a blocked build: the next cargo command in this folder would
+    // only raise the same Windows alerts again.
+    if cargo && let Some(blocked) = wac_blocked_recently(cwd) {
+        write_stdout(&format!(
+            "footnote: `{}` not run: `{blocked}` was just blocked by Windows Application Control (os error 4551) in this \
+             folder, and would be again. Build in Docker or WSL 2 (HOW-TO.md), or run it again in {WAC_CIRCUIT_SECS} s.\n",
+            opts.command.join(" ")
+        ));
+        return Ok(Input::Done(101));
+    }
+    let (combined, exit_code, blocked) = spawn_and_capture(&opts.command, opts.raw_stderr, cargo)?;
+    if blocked {
+        record_wac_block(cwd, &opts.command);
+    }
+    Ok(match combined {
+        Some(raw_output) => Input::Captured {
+            raw_output,
+            exit_code,
+            family,
+        },
+        None => Input::Done(exit_code),
+    })
+}
 
-    let raw_bytes = raw_output.len();
-    let has_secrets = contains_secrets(&raw_output);
+/// Filter `raw_output`; a panic in a filter falls back to the raw text. Uniform JSON-array compaction reports as
+/// `JsonArray` so `footnote gain` attributes it cleanly (#381).
+fn filter_stage(
+    opts: &RunOptions,
+    family: CommandFamily,
+    raw_output: &str,
+    has_secrets: bool,
+    exit_code: i32,
+) -> (CommandFamily, String) {
     let shows_time = listing_shows_time(family, &opts.command);
     let family_sub = if family == CommandFamily::Listing {
         shows_time.then_some("time")
@@ -1757,22 +1778,205 @@ fn run_inner(opts: &RunOptions) -> Result<i32> {
     } else {
         subcommand_of(&opts.command)
     };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if matches!(family, CommandFamily::Generic | CommandFamily::JsonArray)
+            && !has_secrets
+            && let Some(compact) = filter_json_array(raw_output)
+        {
+            return (CommandFamily::JsonArray, compact);
+        }
+        (
+            family,
+            filter_output_for_exit(family, family_sub, raw_output, exit_code),
+        )
+    }))
+    .unwrap_or_else(|_| (family, raw_output.to_string()))
+}
 
-    // Track whether uniform JSON-array compaction fired so `footnote gain` attributes it cleanly (#381).
+/// Everything `emit_raw` and the stages need to know about the run.
+struct RunCtx<'a> {
+    opts: &'a RunOptions,
+    cwd: &'a Path,
+    raw_output: &'a str,
+    exit_code: i32,
+}
+
+/// Print `ctx.raw_output` unchanged and log it. When `fail_sig` is given (a failing diagnostic run that passed
+/// through raw), quietly keep a handle so an identical retry can emit a 3-line repeat delta without losing access to
+/// the full diagnostic (#381).
+fn emit_raw(ctx: &RunCtx, family: CommandFamily, fail_sig: Option<String>) -> i32 {
+    let raw_bytes = ctx.raw_output.len();
+    if let Some(sig) = fail_sig
+        && (512..=MAX_STORE_BYTES).contains(&raw_bytes)
+        && let Ok(id) = store_raw_output(ctx.raw_output)
+    {
+        record_repeat_entry(
+            ctx.cwd,
+            &ctx.opts.command,
+            sig,
+            id,
+            ctx.exit_code,
+            raw_bytes,
+        );
+    }
+    emit_stdout_with_hint(
+        ctx.raw_output,
+        ctx.cwd,
+        ctx.exit_code,
+        ctx.raw_output,
+        ctx.opts.stdin_mode,
+    );
+    log_lean_run(family, raw_bytes, raw_bytes, None, ctx.exit_code);
+    ctx.exit_code
+}
+
+/// The handle `decide` assumes while estimating the footer length before anything is stored.
+const PLACEHOLDER_HANDLE: &str = "h-000000000000";
+
+/// The closing `[footnote: …]` line, shared by the length estimate (placeholder handle) and the final text.
+fn build_footer(
+    family: CommandFamily,
+    raw_bytes: usize,
+    body_len: usize,
+    handle: Option<&str>,
+    no_footer: bool,
+    has_secrets: bool,
+) -> String {
+    if no_footer {
+        return "\n".to_string();
+    }
+    let pct = 100usize.saturating_sub(
+        body_len
+            .saturating_mul(100)
+            .checked_div(raw_bytes)
+            .unwrap_or(100),
+    );
+    let family = family.as_str();
+    match handle {
+        Some(id) => format!(
+            "\n[footnote: {family} {raw_bytes}B -> {body_len}B (-{pct}%) | full: footnote output {id} [--grep|--search pat]]\n"
+        ),
+        None if has_secrets => format!(
+            "\n[footnote: {family} {raw_bytes}B -> {body_len}B (-{pct}%) | full output not stored: potential credentials detected]\n"
+        ),
+        None => format!("\n[footnote: {family} {raw_bytes}B -> {body_len}B (-{pct}%)]\n"),
+    }
+}
+
+/// Whether the raw output is kept behind a handle: never with credentials, `--no-store` or beyond the size cap.
+fn stores_raw(opts: &RunOptions, has_secrets: bool, raw_bytes: usize) -> bool {
+    !has_secrets && !opts.no_store && raw_bytes <= MAX_STORE_BYTES
+}
+
+/// What `run_inner` prints for a filtered run.
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    /// The filtered text plus its footer is not shorter than the raw output.
+    Raw,
+    /// The trimmed filtered text to print with a footer.
+    Filtered(String),
+}
+
+/// Pure: does the filtered text, with its footer, save bytes? The footer is estimated with the real formatter, so the
+/// estimate cannot drift from the final text.
+fn decide(
+    family: CommandFamily,
+    raw_bytes: usize,
+    candidate: &str,
+    stores: bool,
+    no_footer: bool,
+    has_secrets: bool,
+) -> Outcome {
+    let body = candidate.trim_end();
+    let handle = stores.then_some(PLACEHOLDER_HANDLE);
+    let footer = build_footer(
+        family,
+        raw_bytes,
+        body.len(),
+        handle,
+        no_footer,
+        has_secrets,
+    );
+    if body.len() + footer.len() >= raw_bytes {
+        Outcome::Raw
+    } else {
+        Outcome::Filtered(body.to_string())
+    }
+}
+
+/// Repeat-failure delta (#381): collapse a repeated identical failing run to 3 lines referencing the prior handle.
+/// Returns the signature to record when the run passes through raw, or `Err(exit_code)` once the delta is printed.
+fn repeat_stage(
+    ctx: &RunCtx,
+    family: CommandFamily,
+    filtered_body: &str,
+    eligible: bool,
+) -> Result<Option<String>, i32> {
+    if !eligible {
+        return Ok(None);
+    }
+    let (cwd, command, exit_code, raw_bytes) = (
+        ctx.cwd,
+        &ctx.opts.command,
+        ctx.exit_code,
+        ctx.raw_output.len(),
+    );
+    if exit_code == 0 {
+        clear_repeat_entry(cwd, command);
+        return Ok(None);
+    }
+    let sig = failure_signature(filtered_body);
+    if let Some((prior_handle, count)) = check_and_bump_repeat(cwd, command, &sig, exit_code)
+        && let Some(repeat_out) = format_repeat_delta(
+            family,
+            command,
+            exit_code,
+            count,
+            filtered_body,
+            raw_bytes,
+            &prior_handle,
+        )
+        && repeat_out.len() < raw_bytes
+    {
+        let emitted = emit_stdout_with_hint(
+            &repeat_out,
+            cwd,
+            exit_code,
+            ctx.raw_output,
+            ctx.opts.stdin_mode,
+        );
+        log_lean_run(family, raw_bytes, emitted, None, exit_code);
+        return Err(exit_code);
+    }
+    Ok(Some(sig))
+}
+
+fn run_inner(opts: &RunOptions) -> Result<i32> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let (raw_output, exit_code, family) = match read_input(opts, &cwd)? {
+        Input::Done(code) => return Ok(code),
+        Input::Captured {
+            raw_output,
+            exit_code,
+            family,
+        } => (raw_output, exit_code, family),
+    };
+
+    if opts.raw || raw_output.is_empty() {
+        write_stdout(&raw_output);
+        return Ok(exit_code);
+    }
+
+    let raw_bytes = raw_output.len();
+    let has_secrets = contains_secrets(&raw_output);
     let (effective_family, filtered_body) =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if matches!(family, CommandFamily::Generic | CommandFamily::JsonArray)
-                && !has_secrets
-                && let Some(compact) = filter_json_array(&raw_output)
-            {
-                return (CommandFamily::JsonArray, compact);
-            }
-            (
-                family,
-                filter_output_for_exit(family, family_sub, &raw_output, exit_code),
-            )
-        }))
-        .unwrap_or_else(|_| (family, raw_output.clone()));
+        filter_stage(opts, family, &raw_output, has_secrets, exit_code);
+    let ctx = RunCtx {
+        opts,
+        cwd: &cwd,
+        raw_output: &raw_output,
+        exit_code,
+    };
 
     let repeat_eligible = !opts.stdin_mode
         && !opts.command.is_empty()
@@ -1785,49 +1989,13 @@ fn run_inner(opts: &RunOptions) -> Result<i32> {
                 | CommandFamily::TestRunner
                 | CommandFamily::Linter
         );
-
-    if repeat_eligible && exit_code == 0 {
-        clear_repeat_entry(&cwd, &opts.command);
-    }
-
-    // Consecutive identical failing run delta (#381): collapse repeat diagnostics to 3 lines referencing prior handle.
-    let fail_sig = if repeat_eligible && exit_code != 0 {
-        let sig = failure_signature(&filtered_body);
-        if let Some((prior_handle, count)) =
-            check_and_bump_repeat(&cwd, &opts.command, &sig, exit_code)
-            && let Some(repeat_out) = format_repeat_delta(
-                effective_family,
-                &opts.command,
-                exit_code,
-                count,
-                &filtered_body,
-                raw_bytes,
-                &prior_handle,
-            )
-            && repeat_out.len() < raw_bytes
-        {
-            let emitted =
-                emit_stdout_with_hint(&repeat_out, &cwd, exit_code, &raw_output, opts.stdin_mode);
-            log_lean_run(effective_family, raw_bytes, emitted, None, exit_code);
-            return Ok(exit_code);
-        }
-        Some(sig)
-    } else {
-        None
+    let fail_sig = match repeat_stage(&ctx, effective_family, &filtered_body, repeat_eligible) {
+        Ok(sig) => sig,
+        Err(code) => return Ok(code),
     };
 
     if filtered_body.len() >= raw_bytes {
-        // On a failing diagnostic run that passed through raw, quietly keep a handle so an identical retry
-        // can emit a 3-line repeat delta without losing access to the full diagnostic (#381).
-        if let Some(sig) = fail_sig
-            && (512..=MAX_STORE_BYTES).contains(&raw_bytes)
-            && let Ok(id) = store_raw_output(&raw_output)
-        {
-            record_repeat_entry(&cwd, &opts.command, sig, id, exit_code, raw_bytes);
-        }
-        emit_stdout_with_hint(&raw_output, &cwd, exit_code, &raw_output, opts.stdin_mode);
-        log_lean_run(effective_family, raw_bytes, raw_bytes, None, exit_code);
-        return Ok(exit_code);
+        return Ok(emit_raw(&ctx, effective_family, fail_sig));
     }
 
     #[cfg(feature = "code")]
@@ -1837,10 +2005,7 @@ fn run_inner(opts: &RunOptions) -> Result<i32> {
         String::new()
     };
     #[cfg(not(feature = "code"))]
-    let code_links = {
-        let _ = &cwd;
-        String::new()
-    };
+    let code_links = String::new();
 
     let candidate_without_footer = if code_links.is_empty() {
         filtered_body
@@ -1848,97 +2013,43 @@ fn run_inner(opts: &RunOptions) -> Result<i32> {
         format!("{}\n{code_links}", filtered_body.trim_end())
     };
 
-    // Estimate footer length before deciding whether to persist a handle.
-    let provisional_footer = if opts.no_footer {
-        "\n".to_string()
-    } else if has_secrets {
-        format!(
-            "\n[footnote: {} {}B -> {}B | full output not stored: potential credentials detected]\n",
-            effective_family.as_str(),
-            raw_bytes,
-            candidate_without_footer.len()
-        )
-    } else if opts.no_store || raw_bytes > MAX_STORE_BYTES {
-        format!(
-            "\n[footnote: {} {}B -> {}B | full output not stored]\n",
-            effective_family.as_str(),
-            raw_bytes,
-            candidate_without_footer.len()
-        )
-    } else {
-        format!(
-            "\n[footnote: {} {}B -> {}B (-99%) | full: footnote output h-000000000000 [--grep|--search pat]]\n",
-            effective_family.as_str(),
-            raw_bytes,
-            candidate_without_footer.len()
-        )
+    let stores = stores_raw(opts, has_secrets, raw_bytes);
+    let Outcome::Filtered(body) = decide(
+        effective_family,
+        raw_bytes,
+        &candidate_without_footer,
+        stores,
+        opts.no_footer,
+        has_secrets,
+    ) else {
+        return Ok(emit_raw(&ctx, effective_family, fail_sig));
     };
 
-    if candidate_without_footer.len() + provisional_footer.len() >= raw_bytes {
-        if let Some(sig) = fail_sig
-            && (512..=MAX_STORE_BYTES).contains(&raw_bytes)
-            && let Ok(id) = store_raw_output(&raw_output)
-        {
-            record_repeat_entry(&cwd, &opts.command, sig, id, exit_code, raw_bytes);
-        }
-        emit_stdout_with_hint(&raw_output, &cwd, exit_code, &raw_output, opts.stdin_mode);
-        log_lean_run(effective_family, raw_bytes, raw_bytes, None, exit_code);
-        return Ok(exit_code);
-    }
-
     // Only write handle after confirming shortening saves bytes and output is credential-free.
-    let handle_id = if !has_secrets && !opts.no_store && raw_bytes <= MAX_STORE_BYTES {
+    let handle_id = if stores {
         store_raw_output(&raw_output).ok()
     } else {
         None
     };
-
-    let body_trimmed = candidate_without_footer.trim_end();
-    let pct = 100usize.saturating_sub(
-        (body_trimmed.len().saturating_mul(100))
-            .checked_div(raw_bytes)
-            .unwrap_or(100),
+    let footer = build_footer(
+        effective_family,
+        raw_bytes,
+        body.len(),
+        handle_id.as_deref(),
+        opts.no_footer,
+        has_secrets,
     );
-    let footer = match &handle_id {
-        _ if opts.no_footer => "\n".to_string(),
-        Some(id) => format!(
-            "\n[footnote: {} {}B -> {}B (-{}%) | full: footnote output {} [--grep|--search pat]]\n",
-            effective_family.as_str(),
-            raw_bytes,
-            body_trimmed.len(),
-            pct,
-            id
-        ),
-        None if has_secrets => format!(
-            "\n[footnote: {} {}B -> {}B (-{}%) | full output not stored: potential credentials detected]\n",
-            effective_family.as_str(),
-            raw_bytes,
-            body_trimmed.len(),
-            pct
-        ),
-        None => format!(
-            "\n[footnote: {} {}B -> {}B (-{}%)]\n",
-            effective_family.as_str(),
-            raw_bytes,
-            body_trimmed.len(),
-            pct
-        ),
-    };
-
-    let final_out = format!("{body_trimmed}{footer}");
+    let final_out = format!("{body}{footer}");
     if final_out.len() >= raw_bytes {
         if let Some(id) = &handle_id {
             remove_handle(id);
         }
-        emit_stdout_with_hint(&raw_output, &cwd, exit_code, &raw_output, opts.stdin_mode);
-        log_lean_run(effective_family, raw_bytes, raw_bytes, None, exit_code);
-        return Ok(exit_code);
+        return Ok(emit_raw(&ctx, effective_family, None));
     }
 
     if let (Some(sig), Some(id)) = (fail_sig, &handle_id) {
         record_repeat_entry(&cwd, &opts.command, sig, id.clone(), exit_code, raw_bytes);
     }
-
     let emitted = emit_stdout_with_hint(&final_out, &cwd, exit_code, &raw_output, opts.stdin_mode);
     log_lean_run(
         effective_family,
@@ -7364,6 +7475,70 @@ fn log_hook_decision(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #540: the estimate and the final footer come from one formatter, so a stored footer with the placeholder
+    /// handle is as long as the real one (handles are `h-` plus 12 hex digits).
+    #[test]
+    fn build_footer_variants_and_placeholder_parity() {
+        let fam = CommandFamily::CargoTest;
+        let stored = build_footer(fam, 1000, 100, Some("h-abcdef012345"), false, false);
+        assert_eq!(
+            stored,
+            "\n[footnote: cargo-test 1000B -> 100B (-90%) | full: footnote output h-abcdef012345 [--grep|--search pat]]\n"
+        );
+        let provisional = build_footer(fam, 1000, 100, Some(PLACEHOLDER_HANDLE), false, false);
+        assert_eq!(provisional.len(), stored.len());
+
+        assert_eq!(
+            build_footer(fam, 1000, 100, None, false, true),
+            "\n[footnote: cargo-test 1000B -> 100B (-90%) | full output not stored: potential credentials detected]\n"
+        );
+        assert_eq!(
+            build_footer(fam, 1000, 100, None, false, false),
+            "\n[footnote: cargo-test 1000B -> 100B (-90%)]\n"
+        );
+        assert_eq!(
+            build_footer(fam, 1000, 100, Some("h-abcdef012345"), true, false),
+            "\n"
+        );
+        assert_eq!(
+            build_footer(fam, 0, 0, None, false, false),
+            "
+[footnote: cargo-test 0B -> 0B (-0%)]
+"
+        );
+    }
+
+    #[test]
+    fn decide_keeps_raw_unless_footer_saves_bytes() {
+        let fam = CommandFamily::CargoTest;
+        let body = "x".repeat(300);
+        let padded = format!(
+            "{body}
+
+"
+        );
+        assert_eq!(
+            decide(fam, 1000, &padded, true, false, false),
+            Outcome::Filtered(body.clone())
+        );
+        // The smallest raw size that saves bytes: one byte less passes through raw.
+        let first = (301..2000)
+            .find(|&raw| decide(fam, raw, &body, true, false, false) != Outcome::Raw)
+            .expect("a raw size that saves bytes");
+        let footer = build_footer(fam, first, 300, Some(PLACEHOLDER_HANDLE), false, false);
+        assert_eq!(300 + footer.len() + 1, first);
+        assert_eq!(
+            decide(fam, first - 1, &body, true, false, false),
+            Outcome::Raw
+        );
+        // No footer: only the newline counts.
+        assert_eq!(decide(fam, 301, &body, true, true, false), Outcome::Raw);
+        assert_eq!(
+            decide(fam, 302, &body, true, true, false),
+            Outcome::Filtered(body)
+        );
+    }
 
     /// #345: a quote in an argument without whitespace (`grep -n '"discover' f`) reached MSYS programs such as Git's
     /// grep unquoted, so they swallowed the next arguments into the pattern, then scanned `.` or waited on stdin.
