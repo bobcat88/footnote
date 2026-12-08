@@ -306,7 +306,7 @@ export default function App() {
  * Palette shortcut (off by default), the version, and help. */
 function Options({ version }) {
   const [palette, choose] = usePalette();
-  const [hotkey, setHotkey] = useState({ enabled: false, registered: false, supported: true, shortcut: "Ctrl+Shift+Space", locked: false, reason: null, error: null });
+  const [hotkey, setHotkey] = useState({ enabled: false, registered: false, supported: true, shortcut: "Ctrl+Shift+Space", locked: false, reason: null, error: null, unknown: false });
   const [hkBusy, setHkBusy] = useState(false);
   const [autoUpd, setAutoUpd] = useState({ value: true, locked: false, reason: null, error: null });
   const [autoBusy, setAutoBusy] = useState(false);
@@ -393,13 +393,20 @@ function Options({ version }) {
               <Switch
                 checked={Boolean(hotkey.enabled)}
                 label={`Global Quick Palette shortcut (${hotkey.shortcut})`}
-                disabled={hkBusy || !hotkey.supported}
+                disabled={hkBusy || !hotkey.supported || hotkey.unknown}
                 onChange={flipHotkey}
               />
             )}
           </div>
           {hotkey.locked && hotkey.reason && <p className="small warn">{hotkey.reason}</p>}
-          {hotkey.error && <p className="small warn" role="alert">{hotkey.error}</p>}
+          {hotkey.enabled && !hotkey.registered && (
+            <p className="small warn" role="alert">
+              Shortcut {hotkey.shortcut} is enabled but not registered{hotkey.error ? `: ${hotkey.error}` : "."}
+            </p>
+          )}
+          {(!hotkey.enabled || hotkey.registered) && hotkey.error && (
+            <p className="small warn" role="alert">{hotkey.error}</p>
+          )}
           {!hotkey.supported && <p className="small dimmed">Global shortcut is available on Windows.</p>}
           <button
             type="button"

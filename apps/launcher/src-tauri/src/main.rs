@@ -1454,18 +1454,51 @@ fn cursor_position() -> Option<(i32, i32)> {
     None
 }
 
-fn read_hotkey_config() -> (bool, bool, Option<String>) {
-    match footnote(vec![
+static HOTKEY_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn set_hotkey_error(err: Option<String>) {
+    *HOTKEY_ERROR.lock().unwrap_or_else(|p| p.into_inner()) = err;
+}
+
+fn last_hotkey_error() -> Option<String> {
+    HOTKEY_ERROR
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+}
+
+fn parse_hotkey_config(v: &Value) -> (bool, bool, Option<String>) {
+    (
+        v["value"].as_bool().unwrap_or(false),
+        v["locked"].as_bool().unwrap_or(false),
+        v["reason"].as_str().map(String::from),
+    )
+}
+
+fn read_hotkey_config() -> Result<(bool, bool, Option<String>), String> {
+    footnote(vec![
         "config".into(),
         "get".into(),
         "launcher.quick_palette_hotkey".into(),
-    ]) {
-        Ok(v) => (
-            v["value"].as_bool().unwrap_or(false),
-            v["locked"].as_bool().unwrap_or(false),
-            v["reason"].as_str().map(String::from),
-        ),
-        Err(_) => (false, false, None),
+    ])
+    .map(|v| parse_hotkey_config(&v))
+}
+
+fn read_hotkey_config_with_retry<F>(
+    mut fetch: F,
+    retry_delay: std::time::Duration,
+) -> Result<(bool, bool, Option<String>), String>
+where
+    F: FnMut() -> Result<(bool, bool, Option<String>), String>,
+{
+    match fetch() {
+        Ok(cfg) => Ok(cfg),
+        Err(_) => {
+            if !retry_delay.is_zero() {
+                std::thread::sleep(retry_delay);
+            }
+            fetch()
+        }
     }
 }
 
@@ -1474,6 +1507,7 @@ fn hotkey_status_json(
     locked: bool,
     reason: Option<String>,
     error: Option<String>,
+    unknown: bool,
 ) -> Value {
     serde_json::json!({
         "enabled": enabled,
@@ -1483,13 +1517,31 @@ fn hotkey_status_json(
         "locked": locked,
         "reason": reason,
         "error": error,
+        "unknown": unknown,
     })
+}
+
+fn build_hotkey_status(
+    config: Result<(bool, bool, Option<String>), String>,
+    last_error: Option<String>,
+) -> Value {
+    match config {
+        Ok((enabled, locked, reason)) => {
+            hotkey_status_json(enabled, locked, reason, last_error, false)
+        }
+        Err(err) => hotkey_status_json(
+            false,
+            false,
+            None,
+            Some(format!("Could not read shortcut setting: {err}")),
+            true,
+        ),
+    }
 }
 
 #[tauri::command(async)]
 fn get_quick_palette_hotkey() -> Value {
-    let (enabled, locked, reason) = read_hotkey_config();
-    hotkey_status_json(enabled, locked, reason, None)
+    build_hotkey_status(read_hotkey_config(), last_hotkey_error())
 }
 
 #[tauri::command(async)]
@@ -1502,24 +1554,30 @@ fn set_quick_palette_hotkey(app: tauri::AppHandle, enabled: bool) -> Result<Valu
             "true".into(),
         ])?;
         if let Err(err) = enable_global_hotkey(&app) {
-            let _ = footnote(vec![
+            set_hotkey_error(Some(err.clone()));
+            if let Err(rb_err) = footnote(vec![
                 "config".into(),
                 "set".into(),
                 "launcher.quick_palette_hotkey".into(),
                 "false".into(),
-            ]);
+            ]) {
+                eprintln!("footnote-launcher: failed to rollback quick_palette_hotkey: {rb_err}");
+                return Err(format!("{err} (failed to reset setting: {rb_err})"));
+            }
             return Err(err);
         }
-        Ok(hotkey_status_json(true, false, None, None))
+        set_hotkey_error(None);
+        Ok(hotkey_status_json(true, false, None, None, false))
     } else {
         disable_global_hotkey();
+        set_hotkey_error(None);
         footnote(vec![
             "config".into(),
             "set".into(),
             "launcher.quick_palette_hotkey".into(),
             "false".into(),
         ])?;
-        Ok(hotkey_status_json(false, false, None, None))
+        Ok(hotkey_status_json(false, false, None, None, false))
     }
 }
 
@@ -2200,9 +2258,21 @@ fn main() {
             // Register the global Ctrl+Shift+Space hotkey ONLY if the user explicitly opted in via config.
             let hotkey_app = app.handle().clone();
             std::thread::spawn(move || {
-                let (enabled, locked, _) = read_hotkey_config();
-                if enabled && !locked {
-                    let _ = enable_global_hotkey(&hotkey_app);
+                match read_hotkey_config_with_retry(
+                    read_hotkey_config,
+                    std::time::Duration::from_millis(250),
+                ) {
+                    Ok((enabled, locked, _)) => {
+                        if enabled && !locked {
+                            match enable_global_hotkey(&hotkey_app) {
+                                Ok(()) => set_hotkey_error(None),
+                                Err(err) => set_hotkey_error(Some(err)),
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        set_hotkey_error(Some(format!("Could not read shortcut setting: {err}")));
+                    }
                 }
             });
             // With `--tray`, no WebView2 window is created at startup.
@@ -2779,6 +2849,47 @@ mod tests {
         assert!(should_dismiss_palette_on_blur(None, now));
         assert!(hotkey_error_message(1409).contains("already used"));
         assert!(hotkey_error_message(5).contains("error 5"));
+    }
+
+    #[test]
+    fn hotkey_status_reports_failed_registration_and_unknown_config() {
+        let failed_reg =
+            super::build_hotkey_status(Ok((true, false, None)), Some(hotkey_error_message(1409)));
+        assert_eq!(failed_reg["enabled"], true);
+        assert_eq!(failed_reg["registered"], false);
+        assert_eq!(failed_reg["unknown"], false);
+        assert!(
+            failed_reg["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("already used")
+        );
+
+        let unknown = super::build_hotkey_status(Err("engine missing".into()), None);
+        assert_eq!(unknown["enabled"], false);
+        assert_eq!(unknown["locked"], false);
+        assert_eq!(unknown["unknown"], true);
+        assert!(
+            unknown["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Could not read shortcut setting")
+        );
+
+        let mut attempts = 0;
+        let retried = super::read_hotkey_config_with_retry(
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    Err("transient".into())
+                } else {
+                    Ok((true, false, None))
+                }
+            },
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(attempts, 2);
+        assert_eq!(retried, Ok((true, false, None)));
     }
 
     #[test]
