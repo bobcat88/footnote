@@ -347,6 +347,22 @@ fn try_extract_warm(python: &Path, source: &Path) -> Option<Result<Extraction>> 
     })
 }
 
+/// Marks an extraction error as environmental (helper missing, spawn failure, timeout, crash),
+/// not a verdict on the file's content. Test with [`is_transient`].
+#[derive(Debug)]
+pub(crate) struct TransientExtraction;
+
+impl std::fmt::Display for TransientExtraction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("extractor unavailable")
+    }
+}
+
+/// True when `err` came from the extractor environment, so the file's content was not judged.
+pub fn is_transient(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<TransientExtraction>().is_some()
+}
+
 pub fn extract(bytes: &[u8], ext: &str) -> Result<Extraction> {
     if crate::office::is_office_ext(ext) {
         return crate::office::extract_office(bytes, ext);
@@ -357,6 +373,10 @@ pub fn extract(bytes: &[u8], ext: &str) -> Result<Extraction> {
             crate::pdf::PdfOutcome::Unavailable | crate::pdf::PdfOutcome::NeedsOcr => {}
         }
     }
+    extract_with_helper(bytes, ext).map_err(|e| e.context(TransientExtraction))
+}
+
+fn extract_with_helper(bytes: &[u8], ext: &str) -> Result<Extraction> {
     let scratch = footnote_core::scratch_dir()?;
     let dir = tempfile::tempdir_in(scratch)?;
     let source = dir.path().join(format!("snapshot.{ext}"));
