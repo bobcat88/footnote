@@ -696,7 +696,7 @@ const pluginRow = (over = {}) => ({
   trigger: "Discrete GPU with Vulkan driver present", platform: "windows-x64", version: "0.17.0",
   installed_version: "0.17.0", abi_version: 1, required_abi_version: 1, estimated_bytes: 44_000_000, size_bytes: 43_912_704,
   source: PLUGIN_RELEASE, installed: true, enabled: true, verified: true, last_verified: hoursAgo(2), path: GPU_PATH,
-  policy: { action: "allow", reason: null }, needs_upgrade: false, abi_mismatch: false, ...over,
+  policy: { action: "allow", reason: null }, needs_upgrade: false, abi_mismatch: false, job_kind: "gpu.download", ...over,
 });
 /** A plugin before it is installed: no receipt, so every installed field is null. */
 const notInstalled = (over = {}) => pluginRow({ installed_version: null, abi_version: null, size_bytes: null, installed: false,
@@ -715,7 +715,7 @@ const nothingInstalled = { "plugins verify": { verified: true, plugins: [] }, "p
 /** A second catalog entry the sample states use to show allow and pre-approve side by side (invented sample data). */
 const ocrRow = (over = {}) => notInstalled({ id: "pdf-ocr", name: "Scanned PDF text recognition",
   purpose: "Read text from scanned PDF pages and images while a Library indexes them",
-  trigger: "A Library folder holds scanned PDFs or images", estimated_bytes: 61_000_000, ...over });
+  trigger: "A Library folder holds scanned PDFs or images", estimated_bytes: 61_000_000, job_kind: "plugins.pdf-ocr", ...over });
 const pluginReads = (list, extra = {}) => ({
   "plugins list": list,
   "plugins install gpu-vulkan": pluginOffer(notInstalled()),

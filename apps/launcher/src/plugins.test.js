@@ -112,6 +112,18 @@ describe("consent and upgrades", () => {
     assert.equal(progressPercent({ done: 5 }), null);
   });
 
+  it("follows the job kind the engine names for a plugin", () => {
+    const ocr = { id: "pdf-ocr", job_kind: "ocr.download" };
+    assert.equal(jobKind(ocr), "ocr.download");
+    assert.equal(jobKind({ id: "pdf-ocr", job_kind: "" }), "plugins.pdf-ocr");
+    assert.equal(jobKind({ id: "gpu-vulkan" }), "gpu.download");
+    const running = { kind: "ocr.download", state: "running", done: 3, total: 4 };
+    const jobs = { jobs: [{ kind: "plugins.pdf-ocr", state: "running" }, running] };
+    assert.equal(pluginJob(jobs, ocr), running);
+    assert.equal(pluginJob(jobs, "pdf-ocr").kind, "plugins.pdf-ocr");
+    assert.equal(pluginJob({ jobs: [{ ...running, state: "done" }] }, ocr), null);
+  });
+
   it("summarises verification results", () => {
     assert.ok(verifySummary(fixtures.ok["plugins verify"]).ok);
     assert.ok(verifySummary(fixtures.ok["plugins verify gpu-vulkan"]).text.startsWith("gpu-vulkan verified"));

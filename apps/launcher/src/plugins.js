@@ -127,15 +127,18 @@ export function restartNeeded(res) {
   return Boolean(res?.restart_required || res?.live_worker_blocks_removal);
 }
 
-/** The `jobs` kind a plugin's download reports under: the GPU add-on keeps its own (#677). */
-export function jobKind(id) {
+/** The `jobs` kind a plugin's download reports under: the engine's `job_kind` for a `plugins list` row, else the kind an
+ * engine without it uses (the GPU add-on keeps its own, #677). */
+export function jobKind(pluginOrId) {
+  if (typeof pluginOrId?.job_kind === "string" && pluginOrId.job_kind) return pluginOrId.job_kind;
+  const id = typeof pluginOrId === "string" ? pluginOrId : pluginOrId?.id;
   return id === "gpu-vulkan" ? "gpu.download" : `plugins.${id}`;
 }
 
-/** The running download of plugin `id` in a `jobs` answer, or null. */
-export function pluginJob(jobs, id) {
+/** The running download of a plugin (a `plugins list` row or its id) in a `jobs` answer, or null. */
+export function pluginJob(jobs, pluginOrId) {
   const list = Array.isArray(jobs) ? jobs : jobs?.jobs ?? [];
-  const kind = jobKind(id);
+  const kind = jobKind(pluginOrId);
   return list.find((j) => j?.kind === kind && j.state === "running") ?? null;
 }
 

@@ -55,7 +55,7 @@ export default function Plugins() {
   }, [round]);
 
   const plugins = state.data?.plugins ?? [];
-  const externalJob = plugins.some((p) => pluginJob(jobs, p.id) && !cancelled.has(p.id));
+  const externalJob = plugins.some((p) => pluginJob(jobs, p) && !cancelled.has(p.id));
   const polling = Boolean(download) || externalJob;
 
   // A download answers only when it ends: its bytes come from the engine's job list meanwhile.
@@ -328,7 +328,7 @@ export default function Plugins() {
 
       <ul className="plugin-list" aria-label="Engine plugins">
         {plugins.map((p) => {
-          const job = pluginJob(jobs, p.id);
+          const job = pluginJob(jobs, p);
           const mine = download
             && (download.id === p.id || (download.id === UPGRADE && (download.ids ?? []).includes(p.id)));
           const downloading = !cancelled.has(p.id) && (mine || Boolean(job));

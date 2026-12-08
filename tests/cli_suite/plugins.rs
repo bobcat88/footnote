@@ -79,6 +79,7 @@ fn list_offer_and_policy_fetch_nothing() {
     assert_eq!(gpu["required_abi_version"], 1);
     assert_eq!(gpu["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(gpu["policy"]["action"], "allow");
+    assert_eq!(gpu["job_kind"], "gpu.download");
 
     let (ok, offer) = run(
         &state,
@@ -101,6 +102,7 @@ fn list_offer_and_policy_fetch_nothing() {
         offer["plugin"]["command"],
         "footnote plugins install gpu-vulkan --yes"
     );
+    assert_eq!(offer["plugin"]["job_kind"], "gpu.download");
     assert!(listener.accept().is_err(), "the offer made a request");
     assert!(!state.join("gpu").exists());
 
