@@ -455,6 +455,114 @@ pub(crate) fn sha256_file(path: &Path) -> Result<String> {
     Ok(footnote_core::hash_reader(fs::File::open(path)?)?)
 }
 
+/// The SHA-256 a release's `.sha256` file names: its first token, which must be exactly 64 hex digits (returned lowercase).
+pub(crate) fn parse_checksum(text: &str) -> Result<String> {
+    let sum = text
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    ensure!(
+        sum.len() == 64 && sum.bytes().all(|b| b.is_ascii_hexdigit()),
+        "unreadable checksum file"
+    );
+    Ok(sum)
+}
+
+/// Read `url` as text, sending `user_agent`. The address is checked before any request: HTTPS only (and loopback in
+/// debug builds, for tests).
+pub(crate) fn get_text(url: &str, user_agent: &str) -> Result<String> {
+    ensure!(
+        crate::signing::valid_download_url(url),
+        "refused to read {url}: release files come over HTTPS only"
+    );
+    let mut r = agent()
+        .get(url)
+        .header("User-Agent", user_agent)
+        .call()
+        .with_context(|| format!("read {url}"))?;
+    Ok(r.body_mut().read_to_string()?)
+}
+
+/// One download checked before it is placed (see [`fetch_verified`]).
+pub(crate) struct VerifiedDownload<'a> {
+    pub state: &'a Path,
+    /// The job that reports progress (`footnote jobs`): its kind and label.
+    pub job_kind: &'a str,
+    pub label: &'a str,
+    pub url: &'a str,
+    /// Where the file ends up, and the partial file it is downloaded to first.
+    pub dest: &'a Path,
+    pub part: &'a Path,
+    pub max_bytes: u64,
+    /// The SHA-256 the file must have; `None` accepts any digest (it is still returned).
+    pub expected: Option<&'a str>,
+    /// Delete a `dest` that no longer passes before downloading again, instead of keeping it until the rename replaces it.
+    pub remove_stale: bool,
+}
+
+/// What [`fetch_verified`] placed: the file's SHA-256, what `check` returned, and whether `dest` was already there.
+pub(crate) struct Fetched<T> {
+    pub sha256: String,
+    pub checked: T,
+    pub cached: bool,
+}
+
+/// Download, verify and place one file. An existing `dest` whose SHA-256 matches `expected` and passes `check` is reused.
+/// Otherwise any stale `part` is removed, `url` is streamed into it (at most `max_bytes`) inside a job, its SHA-256 is
+/// held to `expected` (`mismatch(got)` is the error text), `check(part, got)` runs on the partial file, and only then is it
+/// renamed over `dest`. Every failure removes `part`, so nothing unverified is left behind.
+pub(crate) fn fetch_verified<T>(
+    d: &VerifiedDownload<'_>,
+    mismatch: impl Fn(&str) -> String,
+    check: impl Fn(&Path, &str) -> Result<T>,
+) -> Result<Fetched<T>> {
+    if d.dest.is_file() {
+        let got = sha256_file(d.dest)?;
+        if d.expected.is_none_or(|e| got == e)
+            && let Ok(checked) = check(d.dest, &got)
+        {
+            return Ok(Fetched {
+                sha256: got,
+                checked,
+                cached: true,
+            });
+        }
+        if d.remove_stale {
+            let _ = fs::remove_file(d.dest);
+        }
+    }
+    // A failed earlier attempt leaves nothing to trust: start over.
+    let _ = fs::remove_file(d.part);
+    let mut job = footnote_core::jobs::Job::start(d.state, d.job_kind, d.label, "bytes")?;
+    let res = (|| {
+        download(d.url, d.part, d.max_bytes, &mut job)?;
+        let got = sha256_file(d.part)?;
+        if let Some(expected) = d.expected
+            && got != expected
+        {
+            bail!("{}", mismatch(&got));
+        }
+        let checked = check(d.part, &got)?;
+        fs::rename(d.part, d.dest).with_context(|| {
+            format!(
+                "could not place {} (stop any process using it and try again)",
+                d.dest.display()
+            )
+        })?;
+        Ok(Fetched {
+            sha256: got,
+            checked,
+            cached: false,
+        })
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(d.part);
+    }
+    job.finish(&res);
+    res
+}
+
 /// The manifest exactly as the former Python script wrote it (`json.dumps(indent=2)` plus a newline, in text mode, so CRLF on
 /// Windows): a model's identity is the hash of these bytes.
 fn manifest_text(r: &Recipe, files: &[(&str, String, u64, String)]) -> Result<String> {
@@ -586,31 +694,27 @@ fn fetch(
         let mut partial = path.as_os_str().to_owned();
         partial.push(".partial");
         let partial = PathBuf::from(partial);
-        let _ = fs::remove_file(&partial);
-        let mut job = footnote_core::jobs::Job::start(
-            state,
-            "models.install",
-            &format!("{name} {file}"),
-            "bytes",
+        let fetched = fetch_verified(
+            &VerifiedDownload {
+                state,
+                job_kind: "models.install",
+                label: &format!("{name} {file}"),
+                url,
+                dest: path,
+                part: &partial,
+                max_bytes,
+                expected: pinned,
+                remove_stale: false,
+            },
+            |digest| {
+                format!(
+                    "{name}/{file}: sha256 {digest} does not match the pinned {}; file removed",
+                    pinned.unwrap_or_default()
+                )
+            },
+            |_, _| Ok(()),
         )?;
-        let res: Result<String> = (|| {
-            download(url, &partial, max_bytes, &mut job)?;
-            let digest = sha256_file(&partial)?;
-            if let Some(pinned) = pinned
-                && digest != pinned
-            {
-                bail!(
-                    "{name}/{file}: sha256 {digest} does not match the pinned {pinned}; file removed"
-                );
-            }
-            fs::rename(&partial, path)?;
-            Ok(digest)
-        })();
-        if res.is_err() {
-            let _ = fs::remove_file(&partial);
-        }
-        job.finish(&res);
-        return res;
+        return Ok(fetched.sha256);
     }
     let digest = sha256_file(path)?;
     if let Some(pinned) = pinned
@@ -1428,6 +1532,18 @@ mod tests {
         let _ = tx.send(());
         let _ = s_srv.join();
         assert!(matches!(err, ureq::Error::Timeout(_)), "{err:?}");
+    }
+
+    #[test]
+    fn parse_checksum_takes_64_hex_digits_lowercased() {
+        let sum = "AB".repeat(32);
+        assert_eq!(
+            super::parse_checksum(&format!("{sum}  file.exe\n")).unwrap(),
+            sum.to_lowercase()
+        );
+        for bad in ["", "abc", &"z".repeat(64), &"a".repeat(65), &"é".repeat(32)] {
+            assert!(super::parse_checksum(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
