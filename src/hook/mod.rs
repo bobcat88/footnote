@@ -54,7 +54,6 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
-    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 const SAVE: &str = r#"Footnote memory: before you stop, save what is worth remembering from the recent conversation with the footnote_remember tool (MCP server footnote-memory). Keep each memory concise (<= 450 characters, since recall clips past 500): one self-contained sentence that makes sense alone in a year, with absolute dates (today is {today}).
@@ -158,7 +157,7 @@ impl<'de> Deserialize<'de> for CosFloorSetting {
 
 /// `<state dir>/memory.json` (state dir: FOOTNOTE_STATE_DIR, else %LOCALAPPDATA%/footnote or ~/.local/state/footnote).
 /// db: memory database (default memory.db in the state dir); models: embedding model folders, so memories are found by meaning;
-/// every_turns: prompts between save requests (10); every_steps: completed tool calls between save requests (25, 0 off); recall_limit: memories per prompt (4); metrics: timings to metrics.jsonl;
+/// every_turns: prompts between save requests (10); every_steps: completed tool calls between save requests (25, 0 off); recall_limit: memories per prompt (4); metrics: timings to metrics.jsonl (read by footnote_core::metrics, not this struct);
 /// resident: recall by meaning through a daemon started on demand, gone after idle_seconds (1800). On by default; keyword answers when no daemon is ready.
 /// infer_tags: recall only among memories sharing a tag named in the prompt, plus untagged ones.
 /// enabled: false makes the hook do nothing (the launcher's switch). A company policy file overrides any of these
@@ -175,7 +174,6 @@ struct Settings {
     /// single-prompt session that does a lot of work is asked (#693); 0 asks by prompts only.
     every_steps: u64,
     recall_limit: usize,
-    metrics: bool,
     resident: bool,
     idle_seconds: u64,
     infer_tags: bool,
@@ -229,7 +227,6 @@ impl Default for Settings {
             every_turns: 10,
             every_steps: 25,
             recall_limit: 4, // short lines (#242) leave room for one more
-            metrics: false,
             resident: true,
             idle_seconds: 1800,
             infer_tags: false,
@@ -605,42 +602,26 @@ fn stop_ask(event: &Event, reason: String) -> Value {
     json!({"decision": decision, "reason": reason})
 }
 
-fn metric(state: &Path, on: bool, mut row: Value) {
-    if on {
-        row["t"] = json!(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64
-        );
-        row["pid"] = json!(std::process::id());
-        let _ = crate::state::append_line(&state.join("metrics.jsonl"), &row.to_string());
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SpanStart {
     Skip,
     Emit,
 }
 
-fn timed<T>(
-    state: &Path,
-    on: bool,
-    name: &str,
-    start: SpanStart,
-    body: impl FnOnce() -> Result<T>,
-) -> Result<T> {
-    if start == SpanStart::Emit {
-        metric(state, on, json!({"start": name}));
+/// One hook step through the shared metrics writer (`footnote_core::metrics`), so hook spans obey the same switch as every
+/// other span: a policy lock on `memory.metrics`, then `FOOTNOTE_METRICS`, then the user's `memory.metrics` setting.
+fn timed<T>(name: &str, start: SpanStart, body: impl FnOnce() -> Result<T>) -> Result<T> {
+    use footnote_core::metrics;
+    if !metrics::enabled() {
+        return body();
     }
-    let at = Instant::now();
+    if start == SpanStart::Emit {
+        metrics::start(name);
+    }
+    // Dropped by a panic unwinding through `body`, the span records "ok": false.
+    let span = metrics::Span::new(name);
     let result = body();
-    metric(
-        state,
-        on,
-        json!({"span": name, "ms": (at.elapsed().as_secs_f64() * 1e6).round() / 1e3, "ok": result.is_ok()}),
-    );
+    span.finish(result.is_ok());
     result
 }
 
@@ -701,9 +682,7 @@ fn trim_activity(path: &Path) {
 }
 
 fn now_unix_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
+    footnote_core::now_ms()
 }
 
 fn note(s: &Settings, dir: &Path, event: &str, project: &str, session: &str, v: &Value) {
@@ -928,7 +907,6 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
                     st.branch_hash = Some(facts.branch_context_hash());
                     if !binding
                         && let Some((title, branch_hits)) = collect_branch_cue_candidates(
-                            state,
                             &dir,
                             s,
                             &db,
@@ -1150,7 +1128,6 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
                 st.branch_hash = Some(current_hash);
                 if switched
                     && let Some((title, branch_hits)) = collect_branch_cue_candidates(
-                        state,
                         &dir,
                         s,
                         &db,
@@ -1256,7 +1233,7 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
                     let query = build_recall_query(&e.prompt, &signals);
                     let recall_limit = (s.recall_limit * 2).min(20);
                     // Twice the limit, so memories already shown in this session do not leave the prompt short.
-                    let mut hits = timed(state, s.metrics, "hook.recall", SpanStart::Skip, || {
+                    let mut hits = timed("hook.recall", SpanStart::Skip, || {
                         #[cfg(feature = "library")]
                         if s.skills && s.resident && !s.models.is_empty() {
                             let (hits, skills) = recall_and_skills_pipelined(
@@ -1815,10 +1792,8 @@ fn run_inner(state: &Path, embed: bool) -> Result<()> {
         if !s.enabled {
             return Ok(());
         }
-        return timed(state, s.metrics, "hook.embed", SpanStart::Emit, || {
-            run_hook_embed(&s, state)
-        })
-        .context("embedding");
+        return timed("hook.embed", SpanStart::Emit, || run_hook_embed(&s, state))
+            .context("embedding");
     }
     let mut input = String::new();
     std::io::stdin()

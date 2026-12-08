@@ -620,9 +620,7 @@ fn recalls_last_week(state: &Path) -> Value {
     let Ok(text) = std::fs::read_to_string(state.join("memory-hook/activity.jsonl")) else {
         return json!(0);
     };
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64);
+    let now_ms = footnote_core::now_ms();
     let since = now_ms.saturating_sub(7 * 24 * 3600 * 1000);
     let n = text
         .lines()

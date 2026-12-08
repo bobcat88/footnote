@@ -473,9 +473,7 @@ pub fn append(state: &Path, project: &str, w: &Watch, event: &str, ok: Option<bo
         let lines: Vec<&str> = text.lines().collect();
         let _ = fs::write(&path, lines[lines.len() / 2..].join("\n") + "\n");
     }
-    let t = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64);
+    let t = footnote_core::now_ms();
     let mut row =
         json!({"t": t, "project": project, "skill": w.name, "theme": w.theme, "event": event});
     if let Some(ok) = ok {

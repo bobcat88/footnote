@@ -4476,3 +4476,40 @@ fn diff_slice_cue_thresholds_lockfiles_budget_and_reset() {
         "0 should disable cue: {ctx5}"
     );
 }
+
+/// Hook spans go through `footnote_core::metrics` (#470): `FOOTNOTE_METRICS=1` and the `memory.metrics` setting both turn
+/// them on, and `FOOTNOTE_METRICS=0` keeps them off.
+#[test]
+fn hook_spans_use_the_shared_metrics_switch() {
+    fn hook_spans(state: &Path, env: Option<&str>) -> Vec<Value> {
+        let mut c = command(state);
+        match env {
+            Some(v) => c.env("FOOTNOTE_METRICS", v),
+            None => c.env_remove("FOOTNOTE_METRICS"),
+        };
+        c.arg("hook")
+            .write_stdin(event("UserPromptSubmit", "- benchmark tables gaps").to_string())
+            .assert()
+            .success();
+        fs::read_to_string(state.join("metrics.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|v| v["span"].as_str().is_some_and(|s| s.starts_with("hook.")))
+            .collect()
+    }
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    seed(state, &[]);
+    assert!(hook_spans(state, Some("0")).is_empty());
+    let on = hook_spans(state, Some("1"));
+    assert!(
+        on.iter()
+            .any(|v| v["span"] == "hook.recall" && v["ok"] == true && v["pid"].is_u64()),
+        "{on:?}"
+    );
+    // The settings switch that used to drive the hook's private writer still works.
+    let _ = fs::remove_file(state.join("metrics.jsonl"));
+    fs::write(state.join("memory.json"), r#"{"metrics":true}"#).unwrap();
+    assert!(!hook_spans(state, None).is_empty());
+}

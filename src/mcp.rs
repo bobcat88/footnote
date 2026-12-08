@@ -767,54 +767,17 @@ fn log_lean(tool: &str) {
     if before == 0 {
         return;
     }
-    let Ok(state) = crate::state::state_dir() else {
-        return;
-    };
-    let on = footnote_core::config::product_settings(&state, "usage")
-        .map_or(true, |v| v["lean_log"].as_bool().unwrap_or(true));
-    if !on {
-        return;
-    }
-    let path = state.join("usage").join("lean.jsonl");
-    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 512 * 1024) {
-        let _ = std::fs::rename(&path, path.with_extension("jsonl.old"));
-    }
-    let line =
-        json!({"t": footnote_core::audit::now_ms(), "tool": tool, "before": before, "after": after})
-            .to_string()
-            + "
-";
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent)
-            .and_then(|()| {
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path)
-            })
-            .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
-    }
+    crate::usage::append_lean_log(
+        &json!({"t": footnote_core::now_ms(), "tool": tool, "before": before, "after": after}),
+    );
 }
 
 /// Privacy-safe Lean C1 telemetry for `footnote_code` reads (#46): writes byte/token counts and
 /// mode metadata to `<state>/usage/lean.jsonl` (gated by `usage.lean_log`), never source text or paths.
 #[cfg(feature = "code")]
 fn log_lean_code(stats: &footnote_code::GraphReadStats) {
-    let Ok(state) = crate::state::state_dir() else {
-        return;
-    };
-    let on = footnote_core::config::product_settings(&state, "usage")
-        .map_or(true, |v| v["lean_log"].as_bool().unwrap_or(true));
-    if !on {
-        return;
-    }
-    let dir = state.join("usage");
-    let path = dir.join("lean.jsonl");
-    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 512 * 1024) {
-        let _ = std::fs::rename(&path, path.with_extension("jsonl.old"));
-    }
     let row = json!({
-        "t": footnote_core::audit::now_ms(),
+        "t": footnote_core::now_ms(),
         "tool": "footnote_code",
         "op": stats.op,
         "mode": stats.mode,
@@ -827,8 +790,7 @@ fn log_lean_code(stats: &footnote_code::GraphReadStats) {
         "symbols": stats.symbols_returned,
         "files": stats.files_touched,
     });
-    let _ = std::fs::create_dir_all(&dir)
-        .and_then(|()| crate::state::append_line(&path, &row.to_string()));
+    crate::usage::append_lean_log(&row);
 }
 
 fn tool_envelope(text: String, is_error: bool) -> Value {
@@ -4857,10 +4819,7 @@ fn route_tool_in(
     };
 
     let decision_id = new_decision_id()?;
-    let ts_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+    let ts_ms = footnote_core::now_ms();
     let task_sha256 = footnote_core::hash(task.as_bytes());
 
     let (provider, provider_source, chosen_model, out_seat, advisory, reason) =

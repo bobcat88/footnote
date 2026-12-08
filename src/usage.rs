@@ -17,6 +17,23 @@ use std::path::{Path, PathBuf};
 /// Changing a price: edit the row and `PRICES`; every file is then read again so old counts get the new prices.
 /// shortcut: batch, fast tier, US-only inference (x1.1), off-peak discounts and regional endpoints are not priced; add them when someone uses them.
 const PRICES: &str = "2026-11-25";
+
+/// Append one Lean telemetry row to `<state>/usage/lean.jsonl`, unless `usage.lean_log` is off. Every writer goes through
+/// here, so the log rotates to `lean.jsonl.old` past [`footnote_core::state::LOG_CAP`] whichever tool wrote last. Best effort.
+pub(crate) fn append_lean_log(row: &Value) {
+    let Ok(state) = crate::state::state_dir() else {
+        return;
+    };
+    let on = footnote_core::config::product_settings(&state, "usage")
+        .map_or(true, |v| v["lean_log"].as_bool().unwrap_or(true));
+    if on {
+        let _ = footnote_core::state::append_line_capped(
+            &state.join("usage").join("lean.jsonl"),
+            &row.to_string(),
+            footnote_core::state::LOG_CAP,
+        );
+    }
+}
 const LITELLM_URL: &str =
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
 const LITELLM_SITE: &str = "https://models.litellm.ai";

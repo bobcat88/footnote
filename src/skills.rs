@@ -604,11 +604,7 @@ pub(crate) fn mutes(state: &Path) -> Value {
         .unwrap_or_else(|| json!({"muted": {}, "unmuted": {}}))
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
+use footnote_core::now_ms;
 
 /// Mutes each of `names` that was checked `MUTE_AFTER` times, since it was last unmuted, without a single read (#448).
 /// "Checked" suggestions are those made in a session whose file the outcome scan reads, so agents whose files it cannot
