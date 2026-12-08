@@ -485,26 +485,14 @@ fn probe_command(entry: &McpEntry, root: &Path, home: &Path) -> Result<Command, 
 }
 
 /// Ends the probe and what it started. On Windows a `.cmd` shim starts the real server as a child, and a plain kill ends only
-/// the shim. `taskkill` costs a process, so it runs only for a shim that is still alive; a server that left on stdin EOF took
-/// its children with it.
+/// the shim. `taskkill` costs a process, so the tree kill runs only for a shim; a server that left on stdin EOF took its
+/// children with it.
 fn kill_tree(child: &mut std::process::Child, shim: bool) {
-    #[cfg(windows)]
-    if shim
-        && child.try_wait().is_ok_and(|status| status.is_none())
-        && let Ok(taskkill) = footnote_core::windows_system_executable("taskkill.exe")
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = Command::new(taskkill)
-            .args(["/F", "/T", "/PID", &child.id().to_string()])
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+    if shim {
+        footnote_core::kill_process_tree(child);
+    } else {
+        let _ = child.kill();
     }
-    #[cfg(not(windows))]
-    let _ = shim;
-    let _ = child.kill();
 }
 
 /// Probes every entry, at most `PROBE_WORKERS` at a time; the outcomes come back in `entries` order.

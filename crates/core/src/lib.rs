@@ -56,6 +56,28 @@ pub fn windows_system_executable(executable: &str) -> std::io::Result<std::path:
     Ok(path)
 }
 
+/// Ends a child and every process it started, then reaps it. On Windows a plain kill ends only the child, so a `.cmd`
+/// launcher's node or cargo's build scripts would go on; `taskkill /T` ends the tree first. It runs only while the child is
+/// alive: once it has exited, its PID may already belong to another process. Elsewhere this is a plain kill.
+pub fn kill_process_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    if child.try_wait().is_ok_and(|status| status.is_none())
+        && let Ok(taskkill) = windows_system_executable("taskkill.exe")
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        let _ = std::process::Command::new(taskkill)
+            .args(["/F", "/T", "/PID", &child.id().to_string()])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 #[cfg(windows)]
 fn windows_executable_extension(ext: &OsStr) -> bool {
     ["exe", "com", "bat", "cmd"]
@@ -685,6 +707,60 @@ mod no_links_tests {
         );
         assert!(crate::bounded_read(temp.path()).is_err());
         assert!(crate::bounded_read(&temp.path().join("missing.txt")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod kill_tests {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    /// A child that starts a grandchild and outlives the test unless killed.
+    fn sleeper() -> std::process::Child {
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut cmd = Command::new(crate::windows_system_executable("cmd.exe").unwrap());
+            cmd.args(["/D", "/C", "ping -n 60 127.0.0.1"]);
+            cmd
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "sleep 60; true"]);
+            cmd
+        };
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn kills_and_reaps_a_running_child() {
+        let mut child = sleeper();
+        let started = Instant::now();
+        crate::kill_process_tree(&mut child);
+        assert!(started.elapsed() < Duration::from_secs(20));
+        let status = child.try_wait().unwrap().expect("the child is reaped");
+        assert!(!status.success());
+        // A second call on the reaped child is a no-op.
+        crate::kill_process_tree(&mut child);
+    }
+
+    #[test]
+    fn leaves_an_exited_child_alone() {
+        #[cfg(windows)]
+        let mut cmd = Command::new(crate::windows_system_executable("cmd.exe").unwrap());
+        #[cfg(windows)]
+        cmd.args(["/D", "/C", "exit 0"]);
+        #[cfg(not(windows))]
+        let mut cmd = Command::new("true");
+        let mut child = cmd.stdin(Stdio::null()).spawn().unwrap();
+        let exited = child.wait().unwrap();
+        crate::kill_process_tree(&mut child);
+        assert_eq!(child.wait().unwrap(), exited);
+        assert!(exited.success());
     }
 }
 
