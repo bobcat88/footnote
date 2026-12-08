@@ -7,6 +7,10 @@ section is also its GitHub release notes.
 
 ## [Unreleased]
 
+### New
+
+- **Plugins screen in the launcher (#388)**: a new Setup screen lists the engine's optional plugins with their status (verified, not installed, update needed, ABI mismatch, blocked or pre-approved by company policy), size, version, ABI, HTTPS source, install path and last verification. Install first shows the engine's own offer (`footnote plugins install <id>`, no download) with the reason, size, source, Ed25519 key id and SHA-256 checks, and downloads only after you confirm. The screen also installs from a local file for offline machines, shows download progress with Cancel, verifies one or all plugins, asks before removing one and offers a worker restart when a worker still holds the file, and lists pending upgrades before they are downloaded. The window's engine allowlist accepts only these `plugins` commands, with plain plugin ids and local file paths.
+
 ## 0.17.0 - 2026-12-08
 
 ### Performance

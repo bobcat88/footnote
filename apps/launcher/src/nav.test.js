@@ -25,7 +25,7 @@ describe("launcher navigation structure (#150)", () => {
     );
     assert.deepEqual(
       SETUP_ITEMS.map((i) => i.id),
-      ["models", "projects", "enterprise"],
+      ["models", "plugins", "projects", "enterprise"],
     );
   });
 
@@ -56,6 +56,7 @@ describe("route compatibility & aliases", () => {
       "skills",
       "enterprise",
       "inbox",
+      "plugins",
     ];
     for (const screen of legacy) {
       assert.deepEqual(parseLauncherRoute(`#/${screen}`), [screen]);

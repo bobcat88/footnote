@@ -1,0 +1,246 @@
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { fixtures, mockFolders } from "./fixtures.js";
+
+const footnoteMock = vi.fn();
+const cancelMock = vi.fn(() => Promise.resolve(true));
+
+vi.mock("./data.js", () => ({
+  footnote: (...args) => footnoteMock(...args),
+  cancelInstall: () => cancelMock(),
+  pollVisible: (fn) => {
+    fn();
+    return () => {};
+  },
+  browseFolders: (path, opts) => Promise.resolve(mockFolders(path, opts)),
+  mb: (b) => `${Math.round(b / 1e6)} MB`,
+  num: (n) => String(n),
+}));
+
+import Plugins from "./Plugins.jsx";
+
+/** Answer each engine call from a fixture state, like the `?mock=1` mode: the longest matching key wins. */
+function engine(state, overrides = {}) {
+  const set = { ...fixtures[state], ...overrides };
+  footnoteMock.mockImplementation((...args) => {
+    const key = args.join(" ");
+    const hit = Object.keys(set).filter((k) => key === k || key.startsWith(`${k} `)).sort((a, b) => b.length - a.length)[0];
+    if (!hit) return Promise.reject(`no sample for ${key}`);
+    const val = set[hit];
+    if (typeof val === "function") return val(...args);
+    return typeof val?.error === "string" ? Promise.reject(val.error) : Promise.resolve(structuredClone(val));
+  });
+}
+
+const calls = () => footnoteMock.mock.calls.map((c) => c.join(" "));
+const card = async (name) => (await screen.findByRole("heading", { name, level: 3 })).closest("li");
+
+describe("Plugins screen (#388)", () => {
+  beforeEach(() => {
+    footnoteMock.mockReset();
+    cancelMock.mockClear();
+  });
+  afterEach(() => cleanup());
+
+  it("lists the engine, ABI, platform and an installed, verified plugin", async () => {
+    engine("ok");
+    render(<Plugins />);
+    const li = await card("Vulkan GPU acceleration");
+    expect(screen.getByRole("heading", { name: "1 of 1 installed" })).toBeTruthy();
+    expect(screen.getByText("windows-x64")).toBeTruthy();
+    expect(within(li).getByText("Verified")).toBeTruthy();
+    expect(within(li).getByText("44 MB")).toBeTruthy();
+    expect(within(li).getByText(/releases\/v0\.17\.0/)).toBeTruthy();
+    expect(within(li).getByText(/footnote\/gpu\/ggml-vulkan\.dll/)).toBeTruthy();
+    expect(within(li).getByText("2 h ago")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Upgrade installed" })).toBeNull();
+  });
+
+  it("asks the engine for the offer, shows it in full, and sends --yes only after confirmation", async () => {
+    const user = userEvent.setup();
+    engine("empty");
+    render(<Plugins />);
+    const li = await card("Vulkan GPU acceleration");
+    expect(within(li).getByText("Not installed")).toBeTruthy();
+    await user.click(within(li).getByRole("button", { name: /Install Vulkan GPU acceleration, 44 MB/ }));
+    const panel = await within(li).findByRole("group", { name: "Download Vulkan GPU acceleration?" });
+    expect(calls()).toContain("plugins install gpu-vulkan");
+    expect(calls().some((c) => c.includes("--yes"))).toBe(false);
+    expect(within(panel).getByText("Discrete GPU with Vulkan driver present")).toBeTruthy();
+    expect(within(panel).getByText(/Ed25519 signature by a pinned Footnote release key/)).toBeTruthy();
+    expect(within(panel).getByText("7c4e1a9b3f20d6e8")).toBeTruthy();
+    expect(within(panel).getByText(/SHA-256 of the file, pinned in this engine/)).toBeTruthy();
+    expect(within(panel).getByText("https://gitlab.com/johanproust/footnote/-/releases/v0.17.0")).toBeTruthy();
+
+    await user.click(within(panel).getByRole("button", { name: "Not now" }));
+    expect(within(li).queryByRole("group")).toBeNull();
+    expect(calls().some((c) => c.includes("--yes"))).toBe(false);
+
+    await user.click(within(li).getByRole("button", { name: /Install Vulkan GPU acceleration, 44 MB/ }));
+    const again = await within(li).findByRole("group", { name: "Download Vulkan GPU acceleration?" });
+    await user.click(within(again).getByRole("button", { name: /Download and install · 44 MB/ }));
+    await waitFor(() => expect(calls()).toContain("plugins install gpu-vulkan --yes"));
+  });
+
+  it("installs from a local file offline, with --yes --from and no download", async () => {
+    const user = userEvent.setup();
+    engine("empty");
+    render(<Plugins />);
+    const li = await card("Vulkan GPU acceleration");
+    await user.click(within(li).getByRole("button", { name: "Install Vulkan GPU acceleration from a local file" }));
+    const file = await screen.findByRole("button", { name: /^ggml-vulkan\.dll/ });
+    expect(screen.queryByRole("button", { name: /ggml-vulkan\.dll\.sig/ })).toBeNull();
+    await user.click(file);
+    await user.click(screen.getByRole("button", { name: "Install this file" }));
+    await waitFor(() => expect(calls()).toContain("plugins install gpu-vulkan --yes --from C:/Users/sample/ggml-vulkan.dll"));
+    expect(calls()).not.toContain("plugins install gpu-vulkan");
+  });
+
+  it("disables Install for a plugin the company forbids, with its reason, and installs a pre-approved one through --yes and reloads", async () => {
+    const user = userEvent.setup();
+    let installedOcr = false;
+    engine("policy", {
+      "plugins list": () => {
+        const list = structuredClone(fixtures.policy["plugins list"]);
+        if (installedOcr) {
+          list.plugins[1] = {
+            ...list.plugins[1],
+            installed: true,
+            enabled: true,
+            verified: true,
+            installed_version: "0.17.0",
+            abi_version: 1,
+            size_bytes: 61_000_000,
+            last_verified: list.plugins[0].last_verified ?? 1_700_000_000,
+            path: "C:/Users/sample/AppData/Local/footnote/plugins/pdf-ocr/pdf-ocr.dll",
+          };
+        }
+        return list;
+      },
+      "plugins install pdf-ocr --yes": () => {
+        installedOcr = true;
+        return structuredClone(fixtures.policy["plugins install pdf-ocr --yes"]);
+      },
+    });
+    render(<Plugins />);
+    const gpu = await card("Vulkan GPU acceleration");
+    expect(within(gpu).getByText("Blocked by policy")).toBeTruthy();
+    expect(within(gpu).getByText("Blocked by your company: managed laptops keep the GPU free for video calls")).toBeTruthy();
+    expect(within(gpu).getByRole("button", { name: /Install Vulkan GPU acceleration, 44 MB/ }).disabled).toBe(true);
+    expect(within(gpu).getByRole("button", { name: /from a local file/ }).disabled).toBe(true);
+
+    const ocr = await card("Scanned PDF text recognition");
+    expect(within(ocr).getByText("Pre-approved")).toBeTruthy();
+    await user.click(within(ocr).getByRole("button", { name: /Install Scanned PDF text recognition, 61 MB/ }));
+    await waitFor(() => expect(calls()).toContain("plugins install pdf-ocr --yes"));
+    expect(calls()).not.toContain("plugins install pdf-ocr");
+    await waitFor(() => expect(screen.getByRole("status").textContent).toMatch(/installed and verified under your company's pre-approval \(approved by IT/));
+    expect(await within(ocr).findByText("Verified")).toBeTruthy();
+  });
+
+  it("upgrades a pre-approved plugin through --yes without an offer prompt", async () => {
+    const user = userEvent.setup();
+    const list = structuredClone(fixtures.plugin_abi_mismatch["plugins list"]);
+    list.plugins[0].policy = { action: "pre_approve", reason: "IT auto-update" };
+    engine("plugin_abi_mismatch", { "plugins list": list });
+    render(<Plugins />);
+    await card("Vulkan GPU acceleration");
+    await user.click(screen.getByRole("button", { name: "Upgrade installed" }));
+    await waitFor(() => expect(calls()).toContain("plugins upgrade --yes"));
+    expect(calls()).not.toContain("plugins upgrade");
+    expect(await screen.findByText(/Upgraded gpu-vulkan to 0\.18\.0/)).toBeTruthy();
+    expect(screen.getByRole("status").textContent).toMatch(/Plugins upgraded and verified/);
+    expect(calls().filter((c) => c === "plugins list").length).toBe(2);
+  });
+
+  it("shows upgraded results and reloads when plugins upgrade executes pre-approved updates", async () => {
+    const user = userEvent.setup();
+    engine("plugin_abi_mismatch", {
+      "plugins upgrade": fixtures.plugin_abi_mismatch["plugins upgrade --yes"],
+    });
+    render(<Plugins />);
+    await card("Vulkan GPU acceleration");
+    await user.click(screen.getByRole("button", { name: "Upgrade installed" }));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toMatch(/Upgraded gpu-vulkan to 0\.18\.0/));
+    expect(screen.getAllByText(/Upgraded gpu-vulkan to 0\.18\.0/).length).toBe(2);
+    expect(screen.queryByText(/Installed plugins already match this engine/)).toBeNull();
+    expect(calls().filter((c) => c === "plugins list").length).toBe(2);
+  });
+
+  it("shows an ABI mismatch and upgrades only after the pending list is confirmed", async () => {
+    const user = userEvent.setup();
+    engine("plugin_abi_mismatch");
+    render(<Plugins />);
+    const li = await card("Vulkan GPU acceleration");
+    expect(within(li).getByText("ABI mismatch")).toBeTruthy();
+    expect(within(li).getByText(/engine loads 2/)).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Upgrade installed" }));
+    const panel = await screen.findByRole("group", { name: "Download 1 plugin upgrade?" });
+    expect(within(panel).getByText(/0\.17\.0 → 0\.18\.0/)).toBeTruthy();
+    expect(within(panel).getByText("https://gitlab.com/johanproust/footnote/-/releases/v0.18.0")).toBeTruthy();
+    expect(calls()).toContain("plugins upgrade");
+    expect(calls()).not.toContain("plugins upgrade --yes");
+    await user.click(within(panel).getByRole("button", { name: /Download and upgrade · 44 MB/ }));
+    await waitFor(() => expect(calls()).toContain("plugins upgrade --yes"));
+    expect(await screen.findByText(/Upgraded gpu-vulkan to 0\.18\.0/)).toBeTruthy();
+  });
+
+  it("shows verification success and failure inline", async () => {
+    const user = userEvent.setup();
+    engine("ok");
+    render(<Plugins />);
+    let li = await card("Vulkan GPU acceleration");
+    await user.click(within(li).getByRole("button", { name: "Verify Vulkan GPU acceleration" }));
+    expect(await within(li).findByText(/gpu-vulkan verified: version 0\.17\.0, ABI 1, SHA-256 9f2c41d07be3…/)).toBeTruthy();
+    cleanup();
+
+    engine("plugin_error");
+    render(<Plugins />);
+    li = await card("Vulkan GPU acceleration");
+    expect(within(li).getByText("Needs check")).toBeTruthy();
+    await user.click(within(li).getByRole("button", { name: "Verify Vulkan GPU acceleration" }));
+    expect((await within(li).findByRole("alert")).textContent).toMatch(/SHA-256 no longer matches/);
+    await user.click(screen.getByRole("button", { name: "Verify all" }));
+    await waitFor(() => expect(calls()).toContain("plugins verify"));
+  });
+
+  it("asks before removing, then offers a worker restart when a worker still holds the file", async () => {
+    const user = userEvent.setup();
+    engine("plugin_abi_mismatch");
+    render(<Plugins />);
+    const li = await card("Vulkan GPU acceleration");
+    await user.click(within(li).getByRole("button", { name: "Remove Vulkan GPU acceleration" }));
+    const ask = within(li).getByRole("group", { name: "Remove Vulkan GPU acceleration?" });
+    expect(calls().some((c) => c.startsWith("plugins remove"))).toBe(false);
+    await user.click(within(ask).getByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(calls()).toContain("plugins remove gpu-vulkan"));
+    const banner = await screen.findByRole("group", { name: /still loaded by a Footnote worker/ });
+    await user.click(within(banner).getByRole("button", { name: "Restart workers" }));
+    await waitFor(() => expect(calls()).toContain("gpu restart"));
+  });
+
+  it("shows a running download's bytes and cancels it", async () => {
+    const user = userEvent.setup();
+    engine("plugin_downloading");
+    render(<Plugins />);
+    const li = await card("Vulkan GPU acceleration");
+    expect(await within(li).findByText("18 MB / 44 MB")).toBeTruthy();
+    expect(within(li).getByText(/· 42 %/)).toBeTruthy();
+    expect(within(li).getByRole("button", { name: /Install Vulkan GPU acceleration, 44 MB/ }).disabled).toBe(true);
+    await user.click(within(li).getByRole("button", { name: "Cancel" }));
+    expect(cancelMock).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(within(li).queryByText("18 MB / 44 MB")).toBeNull());
+    expect(screen.getByRole("status").textContent).toMatch(/Download cancelled/);
+  });
+
+  it("reports a failed signature check after consent", async () => {
+    const user = userEvent.setup();
+    engine("plugin_error", { "plugins list": fixtures.empty["plugins list"] });
+    render(<Plugins />);
+    const li = await card("Vulkan GPU acceleration");
+    await user.click(within(li).getByRole("button", { name: /Install Vulkan GPU acceleration, 44 MB/ }));
+    await user.click(await within(li).findByRole("button", { name: /Download and install/ }));
+    expect((await within(li).findByRole("alert")).textContent).toMatch(/Ed25519 signature does not verify/);
+  });
+});

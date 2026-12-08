@@ -37,6 +37,13 @@ let mockPrunedMissing = false;
 const mockHealthState = { last: undefined, handoff: null, session: null };
 const mockSkillState = { rewrite: null, skills: null, synced: false };
 const mockLibraryState = { crawler: null, autoDocs: null, added: [], installed: [], reindexed: new Set() };
+const mockPluginState = new Map(); // plugin id -> "installed" | "removed", after a mock install, upgrade or remove
+const mockPluginRow = (p, how) => (how === "installed"
+  ? { ...p, installed: true, enabled: true, verified: true, needs_upgrade: false, abi_mismatch: false, installed_version: p.version,
+    abi_version: p.required_abi_version, size_bytes: p.estimated_bytes, last_verified: Math.floor(Date.now() / 1000),
+    path: p.path ?? `C:/Users/sample/AppData/Local/footnote/plugins/${p.id}/${p.id}.dll` }
+  : { ...p, installed: false, enabled: false, verified: false, needs_upgrade: false, abi_mismatch: false, installed_version: null,
+    abi_version: null, size_bytes: null, last_verified: null, path: null });
 const mockInboxState = {
   reviewedMemoryIds: new Set(),
   reviewedSkillKeys: new Set(),
@@ -98,7 +105,12 @@ export function classifyCommand(rawArgs) {
   if (cmd === "forget" || cmd === "memory-restore" || cmd === "remember") {
     return { kind: "mutation", domains: ["memory", "status", "activity", "projects"] };
   }
-  if (cmd === "gpu") return { kind: "mutation", domains: ["status", "options"] };
+  if (cmd === "gpu") return { kind: "mutation", domains: ["status", "options", "plugins"] };
+  if (cmd === "plugins") {
+    if (sub === "list") return { kind: "read", domain: "plugins" };
+    // Even without `--yes`, company `pre_approve` installs/upgrades at once, so invalidate caches.
+    return { kind: "mutation", domains: ["plugins", "status", "options"] };
+  }
   if (cmd === "code-index") return { kind: "mutation", domains: ["projects", "status", "code-map"] };
   if (cmd === "agent-ask" || cmd === "agent-commit") return { kind: "mutation", domains: ["projects", "activity"] };
   if (cmd === "install" || cmd === "uninstall") return { kind: "mutation", domains: ["status", "options"] };
@@ -235,6 +247,10 @@ async function execEngine(args) {
   if (mockState === "missing") return Promise.reject("ENGINE_MISSING");
   if (mockState === "installing" && args[0] === "models" && args[1] === "install") return new Promise(() => {});
   if (mockState === "gpu_downloading" && args[0] === "gpu" && args[1] === "enable") return new Promise(() => {});
+  // A consented plugin download never answers in this state, so its progress and Cancel stay on screen.
+  if (mockState === "plugin_downloading" && args[0] === "plugins" && args.includes("--yes") && !args.includes("--from")) {
+    return new Promise(() => {});
+  }
   if (mockState) {
     const { fixtures } = await loadFixtures();
     const key = args.join(" ");
@@ -284,6 +300,14 @@ async function execEngine(args) {
     const hit = Object.entries(set).filter(([k]) => key === k || key.startsWith(k + " ")).sort((a, b) => b[0].length - a[0].length)[0];
     if (!hit) return Promise.reject(`no sample for: footnote ${key}`);
     const val = structuredClone(hit[1]);
+    if (args[0] === "plugins" && typeof val?.error !== "string" && mockState !== "off") {
+      if (args[1] === "install" && val?.installed === true) mockPluginState.set(args[2], "installed");
+      if (args[1] === "remove" && val?.removed === true) mockPluginState.set(args[2], "removed");
+      if (args[1] === "upgrade") for (const u of val?.upgraded ?? []) mockPluginState.set(u.id, "installed");
+      if (args[1] === "list" && Array.isArray(val?.plugins)) {
+        val.plugins = val.plugins.map((p) => (mockPluginState.has(p.id) ? mockPluginRow(p, mockPluginState.get(p.id)) : p));
+      }
+    }
     // As the engine: only rows known to be gone (`exists: false`) are removed; rows it could not check (`null`) stay.
     if (args[0] === "corpora" && args[1] === "prune" && args[2] === "--missing") {
       mockPrunedMissing = true;
@@ -659,7 +683,7 @@ export function restartApp() {
   return inApp ? invokeTauri("restart_app") : Promise.resolve({ restarted: true });
 }
 
-/** Stop the model download in progress (the window keeps at most one). */
+/** Stop the model, GPU add-on or plugin download in progress (the window keeps at most one). */
 export function cancelInstall() {
   return inApp ? invokeTauri("cancel_install") : Promise.resolve(true);
 }
