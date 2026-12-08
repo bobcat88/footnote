@@ -323,7 +323,6 @@ installer:windows:
         if ($try -eq 2) { exit $LASTEXITCODE }
         Write-Host "build attempt $try failed; trying again"
       }
-      Remove-Item Env:\CMAKE_GENERATOR
       # llama-cpp-sys-2 leaves its libraries in its build folder: bin\ (llama, ggml, ggml-base) and backends\ (modules).
       $backends = Get-ChildItem "$env:CARGO_TARGET_DIR\release\build" -Recurse -Directory -Filter backends |
         Where-Object { Test-Path "$($_.FullName)\ggml-vulkan.dll" } | Select-Object -First 1
@@ -336,6 +335,33 @@ installer:windows:
       $engine = "$env:CARGO_TARGET_DIR\release\footnote.exe"
       $modules = (Resolve-Path modules).Path
       $gpuModule = (Resolve-Path gpu\ggml-vulkan.dll).Path
+      # The Vulkan module's SHA-256, for the launcher's GPU download (#677) and pinned into the engine (#388): the engine then
+      # refuses any other ggml-vulkan.dll, whatever the release's .sha256 says. Only footnote-search and footnote rebuild
+      # (option_env!); llama.cpp is already built, with the same CMAKE_GENERATOR, and must not change.
+      $gsha = (Get-FileHash $gpuModule -Algorithm SHA256).Hash.ToLower()
+      if ($gsha -notmatch '^[0-9a-f]{64}$') { throw "unexpected SHA-256 of ggml-vulkan.dll: $gsha" }
+      "$gsha  ggml-vulkan.dll" | Set-Content -NoNewline -Encoding ascii "$gpuModule.sha256"
+      $env:FOOTNOTE_PLUGIN_PINNED_SHA256_GPU_VULKAN = $gsha
+      cargo build --release --locked --features vulkan
+      if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      Remove-Item Env:\FOOTNOTE_PLUGIN_PINNED_SHA256_GPU_VULKAN
+      Remove-Item Env:\CMAKE_GENERATOR
+      if ((Get-FileHash "$($backends.FullName)\ggml-vulkan.dll" -Algorithm SHA256).Hash.ToLower() -ne $gsha) {
+        throw 'the pinned rebuild changed ggml-vulkan.dll'
+      }
+      # The engine must carry the pin: its offer (no --yes, so nothing is fetched) says so, and names its own version.
+      New-Item -ItemType Directory pincheck | Out-Null
+      $env:FOOTNOTE_STATE_DIR = (Resolve-Path pincheck).Path
+      $ErrorActionPreference = 'Continue'
+      $offer = & $engine plugins install gpu-vulkan 2>&1 | Out-String
+      $code = $LASTEXITCODE
+      $ErrorActionPreference = 'Stop'
+      Remove-Item Env:\FOOTNOTE_STATE_DIR
+      Write-Host $offer
+      if ($code) { exit $code }
+      if ($offer -notmatch 'SHA-256 pinned in this engine') { throw 'the engine was built without the GPU module''s pinned SHA-256' }
+      if ($offer -notmatch '"version":\s*"([^"]+)"') { throw 'the engine''s plugin offer names no version' }
+      $engineVersion = $Matches[1]
     - |
       # Visual C++ runtime for app-local deployment, from the Build Tools' redistributable folder (vswhere needs -products *
       # to see Build Tools). Fallback, with a warning: the same DLLs from System32, where the runner's VC++ runtime put them.
@@ -369,8 +395,25 @@ installer:windows:
       Save-Pinned $env:VULKAN_RT_URL $env:VULKAN_RT_SHA256 "$env:TEMP\vulkan-rt.zip"
       Expand-Archive "$env:TEMP\vulkan-rt.zip" "$env:TEMP\vulkan-rt"
       Copy-Item (Get-ChildItem "$env:TEMP\vulkan-rt" -Recurse -Filter vulkan-1.dll | Where-Object { $_.Directory.Name -eq 'x64' }).FullName probe\
-      Copy-Item $gpuModule probe\state\gpu\
+      # Since #388 the engine loads the module only with its recorded hash and an install receipt that matches this engine
+      # (id, ABI, version, platform, SHA-256), as `footnote plugins install gpu-vulkan --yes` writes them.
+      Copy-Item $gpuModule, "$gpuModule.sha256" probe\state\gpu\
+      New-Item -ItemType Directory probe\state\plugins\gpu-vulkan | Out-Null
+      $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+      [ordered]@{
+        id = 'gpu-vulkan'; name = 'Vulkan GPU acceleration'; platform = 'windows-x64'; version = $engineVersion
+        abi_version = 1; sha256 = $gsha; size_bytes = (Get-Item $gpuModule).Length; source = 'ci-probe'
+        path = (Resolve-Path probe\state\gpu\ggml-vulkan.dll).Path; installed_at = $now; verified_at = $now
+        signature_key_id = $null; manifest_verified = $false
+      } | ConvertTo-Json -Compress | Set-Content -NoNewline -Encoding ascii probe\state\plugins\gpu-vulkan\installed.json
       $env:FOOTNOTE_STATE_DIR = (Resolve-Path probe\state).Path
+      # The release engine verifies its own module and receipt against the SHA-256 pinned into it.
+      $ErrorActionPreference = 'Continue'
+      $verify = & probe\footnote.exe plugins verify gpu-vulkan 2>&1 | Out-String
+      $code = $LASTEXITCODE
+      $ErrorActionPreference = 'Stop'
+      Write-Host $verify
+      if ($code) { Remove-Item Env:\FOOTNOTE_STATE_DIR; throw "plugins verify gpu-vulkan failed with exit code $code" }
       # Windows PowerShell turns a native program's redirected stderr into errors; the engine notes the CPU fallback there.
       $ErrorActionPreference = 'Continue'
       $out = & probe\footnote.exe models list 2>&1 | Out-String
@@ -423,9 +466,9 @@ installer:windows:
       $sha = (Get-FileHash $setup.FullName -Algorithm SHA256).Hash.ToLower()
       "$sha  $($setup.Name)" | Set-Content -NoNewline -Encoding ascii "$($setup.FullName).sha256"
       Write-Host "$($setup.Name): $([math]::Round($setup.Length / 1MB, 1)) MB, sha256 $sha"
-      # The Vulkan module too, with its SHA-256, for the launcher's GPU download (#677)
-      $gsha = (Get-FileHash $gpuModule -Algorithm SHA256).Hash.ToLower()
-      "$gsha  ggml-vulkan.dll" | Set-Content -NoNewline -Encoding ascii "$gpuModule.sha256"
+      # The Vulkan module shipped with its SHA-256 (#677) must be the one pinned into the engine.
+      if ((Get-FileHash $gpuModule -Algorithm SHA256).Hash.ToLower() -ne $gsha) { throw 'gpu\ggml-vulkan.dll changed after it was pinned' }
+      if ((Get-Content -Raw "$gpuModule.sha256") -ne "$gsha  ggml-vulkan.dll") { throw 'gpu\ggml-vulkan.dll.sha256 does not record the pinned SHA-256' }
     - |
       # The launcher is a WebView2 app; Windows 10/11 ship the runtime, Windows Server 2022 does not. Install Microsoft's
       # Evergreen bootstrapper when it is missing, after checking its Authenticode signature.
