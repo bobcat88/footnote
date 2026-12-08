@@ -7,8 +7,12 @@
 //! 2. asking for consent: without `--yes` (or a pre-approval) nothing is fetched and the offer is returned instead;
 //! 3. reading the release over HTTPS, its `.sha256` and its Ed25519 `.sig` (#560), and refusing a checksum the signature
 //!    does not cover or that differs from a SHA-256 pinned in the engine, before the file itself is downloaded;
-//! 4. downloading to `<file>.part`, checking the file's SHA-256 and signature again, and renaming it into place;
-//! 5. recording `<file>.sha256` beside it and the install receipt `<state>/plugins/<id>/installed.json`.
+//! 4. when the release publishes `plugins-manifest.json`, checking its signature and refusing an entry for this plugin that
+//!    is missing, repeated or differs (name, version, ABI, SHA-256), also before the download; a manifest without its
+//!    `.sig`, or a `.sig` without its manifest, is refused;
+//! 5. downloading to `<file>.part` (no more than the manifest's size), checking the file's size, SHA-256 and signature
+//!    again, and renaming it into place;
+//! 6. recording `<file>.sha256` beside it and the install receipt `<state>/plugins/<id>/installed.json`.
 //!
 //! Offline machines install from a file (`--from`), with its `.sig` beside it or given with `--sig`; no request is made.
 //! Every change takes `<state>/plugins-change.lock`. Before use, `verify_readonly` checks the policy, the receipt against
@@ -32,6 +36,9 @@ const RELEASE_API_BASE: &str = "https://gitlab.com/api/v4/projects/johanproust%2
 const RELEASE_PAGE_BASE: &str = "https://gitlab.com/johanproust/footnote/-/releases";
 const USER_AGENT: &str = "footnote-plugins";
 const MAX_RECEIPT_BYTES: u64 = 16 * 1024;
+/// The signed list of the plugin files a release ships (`scripts/plugins_manifest.py`).
+const MANIFEST_NAME: &str = "plugins-manifest.json";
+const MANIFEST_FORMAT: u32 = 1;
 
 #[cfg(windows)]
 const GPU_ASSET: &str = "ggml-vulkan.dll";
@@ -204,16 +211,20 @@ impl Ctx {
         spec: &PluginSpec,
         sha256: &str,
     ) -> Result<crate::signing::VerifiedSignature> {
+        self.verify_asset(sig_text, spec.asset_name, &spec.version, sha256)
+    }
+
+    /// Check `sig_text` for the release file `asset` at `version` whose SHA-256 is `sha256`.
+    fn verify_asset(
+        &self,
+        sig_text: &str,
+        asset: &str,
+        version: &str,
+        sha256: &str,
+    ) -> Result<crate::signing::VerifiedSignature> {
         let pinned: Vec<&str> = self.pinned.iter().map(String::as_str).collect();
         let revoked: Vec<&str> = self.revoked.iter().map(String::as_str).collect();
-        crate::signing::verify_detached(
-            sig_text,
-            spec.asset_name,
-            &spec.version,
-            sha256,
-            &pinned,
-            &revoked,
-        )
+        crate::signing::verify_detached(sig_text, asset, version, sha256, &pinned, &revoked)
     }
 }
 
@@ -345,6 +356,9 @@ pub struct Receipt {
     /// Unix seconds of the last successful check.
     pub verified_at: u64,
     pub signature_key_id: Option<String>,
+    /// Whether the release's signed `plugins-manifest.json` listed this file. Receipts written before it read as `false`.
+    #[serde(default)]
+    pub manifest_verified: bool,
 }
 
 /// Write `bytes` to `path` through a private `<path>.part` renamed over it, so a reader sees the old file or the new one.
@@ -441,6 +455,8 @@ pub(crate) struct Installed {
     pub cached: bool,
     pub signature_key_id: Option<String>,
     pub source: String,
+    /// Whether the release's signed `plugins-manifest.json` listed this file.
+    pub manifest_verified: bool,
 }
 
 impl Installed {
@@ -448,6 +464,7 @@ impl Installed {
         json!({
             "id": spec.id, "path": self.path, "version": spec.version, "sha256": self.sha256,
             "cached": self.cached, "signature_key_id": self.signature_key_id, "source": self.source,
+            "manifest_verified": self.manifest_verified,
         })
     }
 }
@@ -471,6 +488,7 @@ fn record_install(state: &Path, spec: &PluginSpec, installed: &Installed) -> Res
             installed_at: now,
             verified_at: now,
             signature_key_id: installed.signature_key_id.clone(),
+            manifest_verified: installed.manifest_verified,
         },
     )
 }
@@ -501,13 +519,35 @@ fn get_text(url: &str) -> Result<String> {
     Ok(r.body_mut().read_to_string()?)
 }
 
-/// The three release files of a plugin: the file, its `.sha256` and its `.sig`.
+/// The release files of a plugin: the file, its `.sha256` and its `.sig`, and the release's signed plugin manifest.
 struct ReleaseFiles {
     file: String,
     sha256: String,
     sig: String,
     /// The size GitLab gives, when it gives one.
     size: Option<u64>,
+    /// The addresses of `plugins-manifest.json` and its `.sig`; `None` for a release published before the manifest.
+    manifest: Option<(String, String)>,
+}
+
+/// `plugins-manifest.json` as `scripts/plugins_manifest.py` writes it.
+#[derive(Debug, Deserialize)]
+struct Manifest {
+    format: u32,
+    version: String,
+    plugins: Vec<ManifestEntry>,
+}
+
+/// One plugin file of a release.
+#[derive(Debug, Clone, Deserialize)]
+struct ManifestEntry {
+    id: String,
+    platform: String,
+    asset: String,
+    version: String,
+    abi_version: u32,
+    size: u64,
+    sha256: String,
 }
 
 fn release_files(release_api_url: &str, spec: &PluginSpec) -> Result<ReleaseFiles> {
@@ -530,21 +570,35 @@ fn release_files(release_api_url: &str, spec: &PluginSpec) -> Result<ReleaseFile
         .with_context(|| format!("release v{version} publishes no checksum ({name}.sha256)"))?;
     let sig = find(&format!("{name}.sig"))
         .with_context(|| format!("release v{version} publishes no signature ({name}.sig)"))?;
-    let url = |asset: &Value, what: &str| -> Result<String> {
-        let url = crate::update::asset_url(asset)
-            .with_context(|| format!("{name} {what} URL missing"))?;
+    let url = |asset: &Value, of: &str, what: &str| -> Result<String> {
+        let url =
+            crate::update::asset_url(asset).with_context(|| format!("{of} {what} URL missing"))?;
         ensure!(
             crate::signing::valid_download_url(url),
-            "unexpected download URL scheme for {name}: plugins come over HTTPS only"
+            "unexpected download URL scheme for {of}: plugins come over HTTPS only"
         );
         Ok(url.to_string())
     };
+    let manifest = match (find(MANIFEST_NAME), find(&format!("{MANIFEST_NAME}.sig"))) {
+        (None, None) => None,
+        (Some(m), Some(s)) => Some((
+            url(m, MANIFEST_NAME, "download")?,
+            url(s, MANIFEST_NAME, "signature")?,
+        )),
+        (Some(_), None) => bail!(
+            "release v{version} publishes {MANIFEST_NAME} without its signature ({MANIFEST_NAME}.sig); nothing was downloaded"
+        ),
+        (None, Some(_)) => bail!(
+            "release v{version} publishes {MANIFEST_NAME}.sig without {MANIFEST_NAME}; nothing was downloaded"
+        ),
+    };
     // Every address is checked before any of them is requested.
     Ok(ReleaseFiles {
-        file: url(file, "download")?,
-        sha256: url(sha, "checksum")?,
-        sig: url(sig, "signature")?,
+        file: url(file, name, "download")?,
+        sha256: url(sha, name, "checksum")?,
+        sig: url(sig, name, "signature")?,
         size: file["size"].as_u64().filter(|&s| s > 0),
+        manifest,
     })
 }
 
@@ -569,6 +623,83 @@ fn fetch_checksum(url: &str, spec: &PluginSpec) -> Result<String> {
     Ok(expected)
 }
 
+fn is_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Fetch the release's `plugins-manifest.json` and its `.sig`, check the signature before reading any field, and return
+/// `spec`'s entry, which must be there once and agree with `spec` and with the signed checksum `expected`.
+fn verified_manifest_entry(
+    (manifest_url, sig_url): &(String, String),
+    spec: &PluginSpec,
+    expected: &str,
+    ctx: &Ctx,
+) -> Result<ManifestEntry> {
+    let raw = crate::signing::fetch_small_text(manifest_url, USER_AGENT)?;
+    let sig = crate::signing::fetch_small_text(sig_url, USER_AGENT)?;
+    let manifest_sha = footnote_core::hash(raw.as_bytes());
+    ctx.verify_asset(&sig, MANIFEST_NAME, &spec.version, &manifest_sha)
+        .with_context(|| format!("the signature of {MANIFEST_NAME} is not valid"))?;
+    let manifest: Manifest =
+        serde_json::from_str(&raw).with_context(|| format!("{MANIFEST_NAME} is not valid"))?;
+    ensure!(
+        manifest.format == MANIFEST_FORMAT,
+        "{MANIFEST_NAME} has format {}; this engine reads format {MANIFEST_FORMAT}",
+        manifest.format
+    );
+    ensure!(
+        manifest.version == spec.version,
+        "{MANIFEST_NAME} is for version {}, not {}",
+        manifest.version,
+        spec.version
+    );
+    let (id, platform) = (spec.id, spec.platform);
+    let mut matching = manifest
+        .plugins
+        .iter()
+        .filter(|e| e.id == id && e.platform == platform);
+    let entry = matching
+        .next()
+        .with_context(|| format!("{MANIFEST_NAME} lists no {id} for {platform}"))?;
+    ensure!(
+        matching.next().is_none(),
+        "{MANIFEST_NAME} lists {id} for {platform} more than once"
+    );
+    ensure!(
+        safe_name(&entry.id) && safe_name(&entry.asset),
+        "{MANIFEST_NAME} names an unexpected plugin or file for {id}"
+    );
+    ensure!(
+        entry.asset == spec.asset_name,
+        "{MANIFEST_NAME} names {} for {id}, not {}",
+        entry.asset,
+        spec.asset_name
+    );
+    ensure!(
+        entry.version == spec.version,
+        "{MANIFEST_NAME} lists {id} at version {}, not {}",
+        entry.version,
+        spec.version
+    );
+    ensure!(
+        entry.abi_version == spec.abi_version,
+        "{MANIFEST_NAME} lists {id} for ABI {}; this engine needs ABI {}",
+        entry.abi_version,
+        spec.abi_version
+    );
+    ensure!(entry.size > 0, "{MANIFEST_NAME} lists {id} with no size");
+    ensure!(
+        is_sha256(&entry.sha256),
+        "{MANIFEST_NAME} lists {id} with an unreadable SHA-256"
+    );
+    ensure!(
+        entry.sha256 == expected,
+        "{MANIFEST_NAME} lists {id} with SHA-256 {}, but the release checksum is {expected}",
+        entry.sha256
+    );
+    Ok(entry.clone())
+}
+
 /// Download `spec` from its release at `release_api_url`, verify it and place it (see the module comment).
 pub(crate) fn install_release(
     state: &Path,
@@ -588,6 +719,14 @@ pub(crate) fn install_release(
     // Refuse a release whose signature does not cover this checksum before downloading anything.
     verify(&expected)
         .with_context(|| format!("the signature of {name} is not valid; nothing was downloaded"))?;
+    // `fetch_checksum` already held `expected` to a SHA-256 pinned in the engine.
+    let manifest_entry = files
+        .manifest
+        .as_ref()
+        .map(|m| verified_manifest_entry(m, spec, &expected, ctx))
+        .transpose()
+        .context("nothing was downloaded")?;
+    let manifest_verified = manifest_entry.is_some();
 
     let to = spec.binary_path(state);
     let dir = to.parent().context("plugin directory")?;
@@ -598,6 +737,7 @@ pub(crate) fn install_release(
         cached,
         signature_key_id: Some(key_id),
         source: files.file.clone(),
+        manifest_verified,
     };
 
     // Already in place (a repeated enable, an upgrade to identical bytes): keep it only if it still matches both.
@@ -617,11 +757,23 @@ pub(crate) fn install_release(
     // A failed earlier attempt leaves nothing to trust: start over.
     let _ = std::fs::remove_file(&part);
     let mut job = footnote_core::jobs::Job::start(state, spec.job_kind, name, "bytes")?;
-    let max_bytes = files.size.map_or(512 * 1024 * 1024, |s| {
-        s.saturating_add(s / 10 + 1024 * 1024)
-    });
+    // The signed manifest's size is exact; without it, GitLab's size with some room, or a fixed ceiling.
+    let max_bytes = match &manifest_entry {
+        Some(entry) => entry.size,
+        None => files.size.map_or(512 * 1024 * 1024, |s| {
+            s.saturating_add(s / 10 + 1024 * 1024)
+        }),
+    };
     let res: Result<(String, crate::signing::VerifiedSignature)> = (|| {
         crate::models::download(&files.file, &part, max_bytes, &mut job)?;
+        if let Some(entry) = &manifest_entry {
+            let size = std::fs::metadata(&part)?.len();
+            ensure!(
+                size == entry.size,
+                "{name} is {size} bytes but {MANIFEST_NAME} lists {} bytes; nothing was kept",
+                entry.size
+            );
+        }
         let got = crate::models::sha256_file(&part)?;
         if got != expected {
             bail!(
@@ -757,6 +909,7 @@ pub(crate) fn install_file(
         cached: false,
         signature_key_id,
         source: format!("file:{}", std::path::absolute(from)?.display()),
+        manifest_verified: false,
     };
     record_install(state, spec, &done)?;
     Ok(done)
@@ -888,6 +1041,7 @@ fn entry(state: &Path, spec: &PluginSpec, policy_file: Option<PathBuf>) -> Value
         "policy": policy_json(&policy_rule(spec, policy_file)),
         "needs_upgrade": installed && needs_upgrade(spec, r),
         "abi_mismatch": r.is_some_and(|r| r.abi_version != spec.abi_version),
+        "job_kind": spec.job_kind,
     })
 }
 
@@ -959,6 +1113,7 @@ fn offer(spec: &PluginSpec) -> Value {
             "abi_version": spec.abi_version, "size_bytes": spec.estimated_bytes,
             "source": spec.release_page(), "verification": spec.verification(),
             "command": format!("footnote plugins install {} --yes", spec.id),
+            "job_kind": spec.job_kind,
         }
     })
 }
@@ -1634,9 +1789,344 @@ mod tests {
         assert_eq!(row["installed"], false);
         assert_eq!(row["policy"]["action"], "allow");
         assert_eq!(row["source"], spec.release_page());
+        assert_eq!(row["job_kind"], "plugin.download");
+        assert_eq!(offer(&spec)["plugin"]["job_kind"], "plugin.download");
         assert_eq!(listed["abi_version"], ABI_VERSION);
         assert_eq!(status_summary(&f.state()), json!([]));
         assert!(refresh_note(&f.state(), "99.0.0").is_null());
+    }
+
+    /// `plugins-manifest.json` listing `bytes` as `test-plugin.bin` at `version`, after `edit`.
+    fn manifest_json(bytes: &[u8], version: &str, edit: impl FnOnce(&mut Value)) -> String {
+        let mut m = json!({"format": 1, "version": version, "plugins": [{
+            "id": "test-plugin", "platform": current_platform(), "asset": "test-plugin.bin",
+            "version": version, "abi_version": ABI_VERSION, "size": bytes.len(),
+            "sha256": footnote_core::hash(bytes),
+        }]});
+        edit(&mut m);
+        format!("{}\n", serde_json::to_string_pretty(&m).unwrap())
+    }
+
+    fn sign_manifest(pkcs8: &[u8], raw: &str, version: &str) -> String {
+        sign_detached(
+            pkcs8,
+            MANIFEST_NAME,
+            version,
+            &footnote_core::hash(raw.as_bytes()),
+        )
+        .unwrap()
+    }
+
+    /// `release` that also publishes `manifest` and `manifest_sig` when given. `elsewhere` replaces the address of the
+    /// named links.
+    fn release_with_manifest(
+        bytes: &[u8],
+        sig: String,
+        manifest: Option<String>,
+        manifest_sig: Option<String>,
+        elsewhere: &'static [(&'static str, &'static str)],
+    ) -> Server {
+        let sum = footnote_core::hash(bytes);
+        let bytes = bytes.to_vec();
+        Server::start(move |base: &str| {
+            let link = |name: &str, route: &str| {
+                let url = elsewhere
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .map_or_else(|| format!("{base}{route}"), |(_, u)| (*u).to_string());
+                json!({"name": name, "direct_asset_url": url})
+            };
+            let mut links = vec![
+                link("test-plugin.bin", "/bin"),
+                link("test-plugin.bin.sha256", "/sha"),
+                link("test-plugin.bin.sig", "/sig"),
+            ];
+            if manifest.is_some() {
+                links.push(link(MANIFEST_NAME, "/manifest"));
+            }
+            if manifest_sig.is_some() {
+                links.push(link("plugins-manifest.json.sig", "/manifest.sig"));
+            }
+            let rel = json!({"tag_name": "v0", "assets": {"links": links}});
+            vec![
+                ("/release".to_string(), rel.to_string().into_bytes()),
+                (
+                    "/sha".to_string(),
+                    format!("{sum}  test-plugin.bin\n").into_bytes(),
+                ),
+                ("/sig".to_string(), sig.into_bytes()),
+                ("/bin".to_string(), bytes),
+                (
+                    "/manifest".to_string(),
+                    manifest.unwrap_or_default().into_bytes(),
+                ),
+                (
+                    "/manifest.sig".to_string(),
+                    manifest_sig.unwrap_or_default().into_bytes(),
+                ),
+            ]
+        })
+    }
+
+    #[test]
+    fn a_signed_manifest_is_checked_and_recorded() {
+        let f = Fixture::new();
+        let spec = test_spec("0.17.0");
+        let bytes = b"manifest plugin bytes";
+        let raw = manifest_json(bytes, "0.17.0", |_| {});
+        let server = release_with_manifest(
+            bytes,
+            signed(&f.pkcs8, bytes, "0.17.0"),
+            Some(raw.clone()),
+            Some(sign_manifest(&f.pkcs8, &raw, "0.17.0")),
+            &[],
+        );
+        let out = f.install(&spec, &server, true).unwrap();
+        assert_eq!(out["result"]["manifest_verified"], true, "{out}");
+        let hits = server.hits();
+        assert!(
+            hits.contains(&"/manifest".to_string()) && hits.contains(&"/manifest.sig".to_string()),
+            "{hits:?}"
+        );
+        let receipt = read_receipt(&f.state(), spec.id).unwrap().unwrap();
+        assert!(receipt.manifest_verified);
+        assert_eq!(std::fs::read(spec.binary_path(&f.state())).unwrap(), bytes);
+        assert!(verify_readonly(&f.state(), &spec, Some(f.policy())).is_ok());
+
+        // A repeated install of identical bytes keeps the file and still records the manifest check.
+        let again = f.install(&spec, &server, true).unwrap();
+        assert_eq!(again["result"]["cached"], true, "{again}");
+        assert_eq!(again["result"]["manifest_verified"], true, "{again}");
+    }
+
+    #[test]
+    fn a_release_without_a_manifest_still_installs_unverified_by_it() {
+        let f = Fixture::new();
+        let spec = test_spec("0.17.0");
+        let bytes = b"older release bytes";
+        let server = release(bytes, None, signed(&f.pkcs8, bytes, "0.17.0"));
+        let out = f.install(&spec, &server, true).unwrap();
+        assert_eq!(out["result"]["manifest_verified"], false, "{out}");
+        assert!(
+            !read_receipt(&f.state(), spec.id)
+                .unwrap()
+                .unwrap()
+                .manifest_verified
+        );
+        // A receipt written before the field existed reads as not verified by a manifest.
+        let mut old: Value =
+            serde_json::from_slice(&std::fs::read(receipt_path(&f.state(), spec.id)).unwrap())
+                .unwrap();
+        old.as_object_mut().unwrap().remove("manifest_verified");
+        std::fs::write(receipt_path(&f.state(), spec.id), old.to_string()).unwrap();
+        let receipt = read_receipt(&f.state(), spec.id).unwrap().unwrap();
+        assert!(!receipt.manifest_verified);
+        assert!(verify_readonly(&f.state(), &spec, Some(f.policy())).is_ok());
+    }
+
+    #[test]
+    fn a_manifest_or_its_signature_alone_is_refused_before_any_download() {
+        let f = Fixture::new();
+        let spec = test_spec("0.17.0");
+        let bytes = b"half published bytes";
+        let raw = manifest_json(bytes, "0.17.0", |_| {});
+        let manifest_sig = sign_manifest(&f.pkcs8, &raw, "0.17.0");
+        for (manifest, sig, says) in [
+            (Some(raw.clone()), None, "without its signature"),
+            (
+                None,
+                Some(manifest_sig.clone()),
+                "without plugins-manifest.json",
+            ),
+        ] {
+            let server =
+                release_with_manifest(bytes, signed(&f.pkcs8, bytes, "0.17.0"), manifest, sig, &[]);
+            let err = f.install(&spec, &server, true).unwrap_err();
+            assert!(format!("{err:#}").contains(says), "{err:#}");
+            assert_eq!(server.hits(), vec!["/release".to_string()]);
+            assert!(nothing_placed(&f.state(), &spec));
+        }
+    }
+
+    #[test]
+    fn a_manifest_address_not_over_https_is_refused_before_any_request() {
+        let f = Fixture::new();
+        let spec = test_spec("0.17.0");
+        let bytes = b"https only bytes";
+        let raw = manifest_json(bytes, "0.17.0", |_| {});
+        let manifest_sig = sign_manifest(&f.pkcs8, &raw, "0.17.0");
+        const MANIFEST: &[(&str, &str)] = &[(MANIFEST_NAME, "http://example.com/m.json")];
+        const SIG: &[(&str, &str)] = &[("plugins-manifest.json.sig", "file:///etc/passwd")];
+        for elsewhere in [MANIFEST, SIG] {
+            let server = release_with_manifest(
+                bytes,
+                signed(&f.pkcs8, bytes, "0.17.0"),
+                Some(raw.clone()),
+                Some(manifest_sig.clone()),
+                elsewhere,
+            );
+            let err = f.install(&spec, &server, true).unwrap_err();
+            assert!(format!("{err:#}").contains("HTTPS only"), "{err:#}");
+            assert_eq!(server.hits(), vec!["/release".to_string()]);
+            assert!(nothing_placed(&f.state(), &spec));
+        }
+    }
+
+    #[test]
+    fn a_manifest_that_is_tampered_or_disagrees_is_refused_before_the_download() {
+        let f = Fixture::new();
+        let spec = test_spec("0.17.0");
+        let bytes = b"checked plugin bytes";
+        let entry = |m: &mut Value| m["plugins"][0].clone();
+        type Edit = Box<dyn Fn(&mut Value)>;
+        let cases: Vec<(&str, Edit, &str)> = vec![
+            ("format", Box::new(|m| m["format"] = json!(2)), "format 2"),
+            (
+                "version",
+                Box::new(|m| m["version"] = json!("0.18.0")),
+                "is for version 0.18.0",
+            ),
+            (
+                "entry version",
+                Box::new(|m| m["plugins"][0]["version"] = json!("0.16.0")),
+                "at version 0.16.0",
+            ),
+            (
+                "abi",
+                Box::new(|m| m["plugins"][0]["abi_version"] = json!(ABI_VERSION + 1)),
+                "this engine needs ABI",
+            ),
+            (
+                "asset",
+                Box::new(|m| m["plugins"][0]["asset"] = json!("other.bin")),
+                "names other.bin",
+            ),
+            (
+                "unsafe asset",
+                Box::new(|m| m["plugins"][0]["asset"] = json!("../test-plugin.bin")),
+                "unexpected plugin or file",
+            ),
+            (
+                "missing id",
+                Box::new(|m| m["plugins"][0]["id"] = json!("other-plugin")),
+                "lists no test-plugin",
+            ),
+            (
+                "missing platform",
+                Box::new(|m| m["plugins"][0]["platform"] = json!("plan9-mips")),
+                "lists no test-plugin",
+            ),
+            (
+                "duplicate",
+                Box::new(move |m| {
+                    let e = entry(m);
+                    m["plugins"].as_array_mut().unwrap().push(e);
+                }),
+                "more than once",
+            ),
+            (
+                "sha256",
+                Box::new(|m| m["plugins"][0]["sha256"] = json!(ZEROS)),
+                "but the release checksum is",
+            ),
+            (
+                "unreadable sha256",
+                Box::new(|m| m["plugins"][0]["sha256"] = json!("ABC")),
+                "unreadable SHA-256",
+            ),
+            (
+                "size",
+                Box::new(|m| m["plugins"][0]["size"] = json!(0)),
+                "with no size",
+            ),
+            (
+                "schema",
+                Box::new(|m| {
+                    m["plugins"][0].as_object_mut().unwrap().remove("size");
+                }),
+                "is not valid",
+            ),
+        ];
+        for (what, edit, says) in cases {
+            let raw = manifest_json(bytes, "0.17.0", |m| {
+                edit(m);
+            });
+            let server = release_with_manifest(
+                bytes,
+                signed(&f.pkcs8, bytes, "0.17.0"),
+                Some(raw.clone()),
+                Some(sign_manifest(&f.pkcs8, &raw, "0.17.0")),
+                &[],
+            );
+            let err = f.install(&spec, &server, true).unwrap_err();
+            let text = format!("{err:#}");
+            assert!(text.contains(says), "{what}: {text}");
+            assert!(text.contains("nothing was downloaded"), "{what}: {text}");
+            assert!(!server.hits().contains(&"/bin".to_string()), "{what}");
+            assert!(nothing_placed(&f.state(), &spec), "{what}");
+        }
+
+        // A manifest changed after it was signed, or signed by another key, is refused before any field is read.
+        let raw = manifest_json(bytes, "0.17.0", |_| {});
+        let tampered = manifest_json(bytes, "0.17.0", |m| m["format"] = json!(2));
+        let (other, _) = keypair();
+        for (served, sig) in [
+            (tampered, sign_manifest(&f.pkcs8, &raw, "0.17.0")),
+            (raw.clone(), sign_manifest(&other, &raw, "0.17.0")),
+            (raw.clone(), sign_manifest(&f.pkcs8, &raw, "0.16.0")),
+        ] {
+            let server = release_with_manifest(
+                bytes,
+                signed(&f.pkcs8, bytes, "0.17.0"),
+                Some(served),
+                Some(sig),
+                &[],
+            );
+            let err = f.install(&spec, &server, true).unwrap_err();
+            let text = format!("{err:#}");
+            assert!(
+                text.contains("the signature of plugins-manifest.json is not valid"),
+                "{text}"
+            );
+            assert!(!text.contains("format 2"), "{text}");
+            assert!(!server.hits().contains(&"/bin".to_string()));
+            assert!(nothing_placed(&f.state(), &spec));
+        }
+    }
+
+    #[test]
+    fn a_download_of_another_size_than_the_manifest_is_not_kept() {
+        let f = Fixture::new();
+        let spec = test_spec("0.17.0");
+        let bytes = b"sized plugin bytes";
+        for size in [bytes.len() - 1, bytes.len() + 5] {
+            let raw = manifest_json(bytes, "0.17.0", |m| m["plugins"][0]["size"] = json!(size));
+            let server = release_with_manifest(
+                bytes,
+                signed(&f.pkcs8, bytes, "0.17.0"),
+                Some(raw.clone()),
+                Some(sign_manifest(&f.pkcs8, &raw, "0.17.0")),
+                &[],
+            );
+            assert!(f.install(&spec, &server, true).is_err(), "size {size}");
+            assert!(nothing_placed(&f.state(), &spec), "size {size}");
+        }
+        // The error names the size when the file is shorter than listed.
+        let raw = manifest_json(bytes, "0.17.0", |m| {
+            m["plugins"][0]["size"] = json!(bytes.len() + 5)
+        });
+        let server = release_with_manifest(
+            bytes,
+            signed(&f.pkcs8, bytes, "0.17.0"),
+            Some(raw.clone()),
+            Some(sign_manifest(&f.pkcs8, &raw, "0.17.0")),
+            &[],
+        );
+        let err = f.install(&spec, &server, true).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("bytes but plugins-manifest.json lists"),
+            "{err:#}"
+        );
     }
 
     #[test]

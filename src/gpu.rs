@@ -58,6 +58,7 @@ fn turn_on(state: &Path, done: &crate::plugins::Installed, version: &str) -> Res
         "sha256": done.sha256,
         "cached": done.cached,
         "signature_key_id": done.signature_key_id,
+        "manifest_verified": done.manifest_verified,
     }))
 }
 

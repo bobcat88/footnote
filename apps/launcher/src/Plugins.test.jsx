@@ -234,6 +234,20 @@ describe("Plugins screen (#388)", () => {
     expect(screen.getByRole("status").textContent).toMatch(/Download cancelled/);
   });
 
+  it("shows the download of a plugin under the job kind the engine names", async () => {
+    const list = structuredClone(fixtures.policy["plugins list"]);
+    list.plugins[1] = { ...list.plugins[1], job_kind: "ocr.download" };
+    engine("policy", {
+      "plugins list": list,
+      jobs: { jobs: [{ kind: "ocr.download", label: "pdf-ocr.bin", state: "running", unit: "bytes", done: 30_500_000, total: 61_000_000 }], total: 1, hidden: 0 },
+    });
+    render(<Plugins />);
+    const li = await card("Scanned PDF text recognition");
+    expect(await within(li).findByText("31 MB / 61 MB")).toBeTruthy();
+    expect(within(li).getByText(/· 50 %/)).toBeTruthy();
+    expect(within(await card("Vulkan GPU acceleration")).queryByText(/ MB \/ /)).toBeNull();
+  });
+
   it("reports a failed signature check after consent", async () => {
     const user = userEvent.setup();
     engine("plugin_error", { "plugins list": fixtures.empty["plugins list"] });
