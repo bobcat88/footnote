@@ -5718,19 +5718,25 @@ fn apply_plan_inner(
                 hook(&format!("edit:{}", pe.rel_path))?;
             }
             validate_apply_path(root, &canon_root, &pe.abs_path, true)?;
-            let mut file = OpenOptions::new()
-                .write(true)
-                .open(&pe.abs_path)
-                .with_context(|| format!("failed to open edited file `{}`", pe.rel_path))?;
-            rollback.edited_files.push(pe);
-            file.set_len(0)
-                .with_context(|| format!("failed to truncate edited file `{}`", pe.rel_path))?;
+            let parent = pe.abs_path.parent().context("edited path has no parent")?;
+            let mut tmp = tempfile::Builder::new()
+                .prefix(".footnote-refactor-")
+                .suffix(".tmp")
+                .tempfile_in(parent)
+                .with_context(|| format!("failed to create temp file for `{}`", pe.rel_path))?;
+            if let Ok(meta) = fs::metadata(&pe.abs_path) {
+                let _ = tmp.as_file().set_permissions(meta.permissions());
+            }
+            tmp.write_all(&pe.new_bytes)
+                .and_then(|()| tmp.flush())
+                .and_then(|()| tmp.as_file().sync_all())
+                .with_context(|| format!("failed to write edited file `{}`", pe.rel_path))?;
             if let Some(hook) = fail_hook.as_mut() {
                 hook(&format!("write:{}", pe.rel_path))?;
             }
-            file.write_all(&pe.new_bytes)
-                .and_then(|()| file.flush())
-                .with_context(|| format!("failed to write edited file `{}`", pe.rel_path))?;
+            persist_temp_file(tmp, &pe.abs_path)
+                .with_context(|| format!("failed to replace edited file `{}`", pe.rel_path))?;
+            rollback.edited_files.push(pe);
         }
 
         for pc in &prepared_creates {
@@ -5778,13 +5784,16 @@ fn apply_plan_inner(
     }
 
     let reindexed = if let Some(db_path) = db.filter(|p| p.is_file()) {
-        crate::index(root, db_path).with_context(|| {
-            format!(
-                "refactor applied, but re-indexing `{}` failed",
-                db_path.display()
-            )
-        })?;
-        true
+        match crate::index(root, db_path) {
+            Ok(_) => true,
+            Err(err) => {
+                eprintln!(
+                    "footnote: warning: refactor applied, but re-indexing `{}` failed: {err:#}",
+                    db_path.display()
+                );
+                false
+            }
+        }
     } else {
         false
     };
@@ -5804,6 +5813,41 @@ fn apply_plan_inner(
         deleted,
         reindexed,
     })
+}
+
+fn persist_temp_file(tmp: tempfile::NamedTempFile, target: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        let mut temp_path = tmp.into_temp_path();
+        let mut attempt = 0_u8;
+        loop {
+            match temp_path.persist(target) {
+                Ok(()) => return Ok(()),
+                Err(e)
+                    if e.error.kind() == std::io::ErrorKind::PermissionDenied && attempt < 50 =>
+                {
+                    attempt += 1;
+                    temp_path = e.path;
+                    if attempt <= 5 {
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+                Err(e) => {
+                    return Err(e.error).with_context(|| format!("persist {}", target.display()));
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        tmp.into_temp_path()
+            .persist(target)
+            .map_err(|e| e.error)
+            .with_context(|| format!("persist {}", target.display()))?;
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -6029,7 +6073,7 @@ mod tests {
         let original = fs::read(root.join(path)).unwrap();
         let mut fail_write = |step: &str| {
             if step == "write:src/file.rs" {
-                assert_eq!(fs::metadata(root.join(path)).unwrap().len(), 0);
+                assert_eq!(fs::read(root.join(path)).unwrap(), original);
                 bail!("injected edit write failure");
             }
             Ok(())
@@ -6932,5 +6976,51 @@ pub fn label() -> &'static str { "helper" }
         let json_val = plan.to_json();
         let parsed = RefactorPlan::from_json(&json_val).unwrap();
         assert_eq!(plan, parsed);
+    }
+
+    #[test]
+    fn apply_plan_write_failure_leaves_original_file_intact() {
+        let t = tempfile::tempdir().unwrap();
+        let original = "pub fn alpha() -> u32 { 1 }\n";
+        write_file(t.path(), "src/lib.rs", original);
+        let plan = plan_refactor(None, t.path(), RefactorKind::Rename, "alpha", "omega").unwrap();
+        assert!(plan.safe);
+
+        let mut hook = |step: &str| -> Result<()> {
+            if step.starts_with("write:") {
+                anyhow::bail!("injected write failure");
+            }
+            Ok(())
+        };
+        let err = apply_plan_inner(t.path(), None, &plan, Some(&mut hook)).unwrap_err();
+        assert!(
+            err.to_string().contains("injected write failure"),
+            "{err:#}"
+        );
+
+        let on_disk = fs::read_to_string(t.path().join("src/lib.rs")).unwrap();
+        assert_eq!(on_disk, original);
+    }
+
+    #[test]
+    fn apply_plan_reindex_failure_reports_reindexed_false() {
+        let t = tempfile::tempdir().unwrap();
+        write_file(t.path(), "src/lib.rs", "pub fn alpha() -> u32 { 1 }\n");
+        let bad_db = t.path().join("not-a-sqlite-db.db");
+        fs::write(&bad_db, b"corrupt database header").unwrap();
+        let mut perms = fs::metadata(&bad_db).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&bad_db, perms).unwrap();
+
+        let plan = plan_refactor(None, t.path(), RefactorKind::Rename, "alpha", "omega").unwrap();
+        assert!(plan.safe);
+
+        let report = apply_plan(t.path(), Some(&bad_db), &plan).unwrap();
+        assert!(report.ok);
+        assert!(!report.reindexed);
+        assert_eq!(report.applied_files, 1);
+
+        let on_disk = fs::read_to_string(t.path().join("src/lib.rs")).unwrap();
+        assert!(on_disk.contains("pub fn omega()"), "{on_disk}");
     }
 }
