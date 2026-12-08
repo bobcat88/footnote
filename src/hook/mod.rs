@@ -757,6 +757,36 @@ fn is_subagent_event(event: &Value, e: &Event) -> bool {
         || std::env::var_os("FOOTNOTE_SUBAGENT").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
+/// What a session event handler reads: fixed for the whole hook call.
+#[derive(Clone, Copy)]
+struct HookEnv<'a> {
+    state: &'a Path,
+    s: &'a Settings,
+    e: &'a Event,
+    repo: &'a Repo,
+    project: &'a str,
+    dir: &'a Path,
+    path: &'a Path,
+    session_id: &'a str,
+    db: &'a Path,
+}
+
+/// The session counters as loaded, before this event changed them.
+#[derive(Clone, Copy)]
+struct Observed {
+    reset_epoch: u64,
+    turn_epoch: u64,
+    turns: u64,
+}
+
+/// One session event: the fixed environment, the session it changes and the delivery sync opened for it.
+struct EventCtx<'a> {
+    env: HookEnv<'a>,
+    st: &'a mut Session,
+    sync: &'a mut Option<SharedDeliverySync>,
+    observed: Observed,
+}
+
 fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
     let e = Event::normalize(event);
     if e.name == "PreToolUse" {
@@ -792,8 +822,11 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
         };
     let mut st = load_session(&path);
     st.subagent |= is_subagent_event(event, &e);
-    let (observed_reset_epoch, observed_turn_epoch, observed_turns) =
-        (st.reset_epoch, st.turn_epoch, st.turns);
+    let observed = Observed {
+        reset_epoch: st.reset_epoch,
+        turn_epoch: st.turn_epoch,
+        turns: st.turns,
+    };
     let mut session_saved = false;
     if st.started_at == 0 {
         st.started_at = time::OffsetDateTime::now_utc()
@@ -822,866 +855,64 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
     } else {
         None
     };
-    let mut out = None;
-    match e.name.as_str() {
-        "SessionStart" => {
-            // Best effort, once per session (#209): a failure must not cost the agent its memory pack.
-            let _ = crate::state::fix_private_dir(state);
-            let main_root = primary_root_of_repo(&e.cwd, &repo);
-            // Best effort: the project list must never cost the agent its memory pack.
-            if !matches!(project.as_str(), "" | "global" | "personal") {
-                let _ = crate::projects::seen(state, &project, &main_root, agent_of(&e));
-            }
-            embed_in_background(s, &db)?;
-            // Best effort: a cleaning that cannot start must not cost the agent its memory pack.
-            let _ = crate::clean::start_if_due(state, s.clean_days);
-            st.handoff_asked = false; // after a compaction the context is small again
-            st.diff_slice_shown = false;
-            st.idle_handoff_due = None;
-            st.turn_prompt_hash = None;
-            st.turn_key = None;
-            st.turn_emitted_bytes = 0;
-            st.turn_epoch = 0;
-            st.skills_shown.clear();
-            st.docs_shown.clear();
-            st.impact_shown.clear();
-            st.guardrail_shown.clear();
-            st.shown.clear();
-            let binding = s.subagent_context == "binding" || st.subagent;
-            let mut alloc = TurnAllocator::new(s.session_start_budget(binding));
-            let mut delivered_handoff: Option<i64> = None;
-            let mut had_branch_candidates = false;
-            if db.exists() {
-                let conn = crate::app::open(&db, false)?;
-                use crate::memory::PackMode;
-                let (mode, max_chars) = if binding {
-                    (PackMode::Binding, 800)
-                } else if s.startup_pack == "full" {
-                    (PackMode::Full, 3000)
-                } else {
-                    (PackMode::Compact, 3000)
-                };
-                let (memories, handoff_id) = crate::app::startup_memory_pack(
-                    &conn,
-                    Some(&project),
-                    max_chars,
-                    usize::MAX,
-                    mode,
-                )?;
-                delivered_handoff = handoff_id;
-                let pack_title = if binding {
-                    "Binding rules for this user and project"
-                } else {
-                    "What you remember about this user and project"
-                };
-                alloc.set_title(TurnSection::StartupPack, pack_title);
-                let pack_style = if binding {
-                    MemoryLineStyle::ShortRecall
-                } else {
-                    MemoryLineStyle::FullPack
-                };
-                let mut pack_ids: Vec<i64> = Vec::new();
-                for (idx, m) in memories["memories"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .enumerate()
-                {
-                    if let Some(id) = m["id"].as_i64() {
-                        pack_ids.push(id);
-                    }
-                    alloc.push_memory(
-                        TurnSection::StartupPack,
-                        startup_memory_score(m, idx, mode, delivered_handoff),
-                        idx,
-                        m.clone(),
-                        pack_style,
-                        if binding {
-                            MemoryFitPolicy::FullOrPointer
-                        } else {
-                            MemoryFitPolicy::FullOnly
-                        },
-                    );
-                }
-                if let Repo::Read(facts) = &repo {
-                    st.branch_hash = Some(facts.branch_context_hash());
-                    if !binding
-                        && let Some((title, branch_hits)) = collect_branch_cue_candidates(
-                            &dir,
-                            s,
-                            &db,
-                            Some(&conn),
-                            &project,
-                            &session_id,
-                            facts,
-                            &pack_ids,
-                        )?
-                    {
-                        had_branch_candidates = !branch_hits.is_empty();
-                        alloc.set_title(TurnSection::BranchCue, title);
-                        let full_top_k = if s.pointer_packing {
-                            s.recall_full_top_k.min(2)
-                        } else {
-                            BRANCH_CUE_LIMIT
-                        };
-                        for (idx, m) in branch_hits.into_iter().enumerate() {
-                            let fit = if idx >= full_top_k {
-                                MemoryFitPolicy::PointerOnly
-                            } else {
-                                MemoryFitPolicy::FullOrPointer
-                            };
-                            alloc.push_memory(
-                                TurnSection::BranchCue,
-                                branch_cue_score(&m, idx),
-                                idx,
-                                m,
-                                MemoryLineStyle::ShortRecall,
-                                fit,
-                            );
-                        }
-                    }
-                }
-                if !binding && (!pack_ids.is_empty() || had_branch_candidates) {
-                    alloc.push_block(TurnSection::VisibilityNote, 0.91, 0, VISIBLE.to_string());
-                }
-                if !binding {
-                    let waiting = crate::memory::public_pending_count(&conn).unwrap_or(0);
-                    if waiting >= REVIEW_AT {
-                        alloc.push_block(
-                            TurnSection::ReviewNotice,
-                            0.89,
-                            0,
-                            REVIEW.replace("{n}", &waiting.to_string()),
-                        );
-                    }
-                    // An agent's change to a skill's scripts waits for the user (#445): every one is worth a line.
-                    #[cfg(feature = "library")]
-                    {
-                        let skills = crate::agent_skills::pending(state).len();
-                        if skills > 0 {
-                            alloc.push_block(
-                                TurnSection::SkillsReviewNotice,
-                                0.88,
-                                0,
-                                SKILLS_REVIEW.replace("{n}", &skills.to_string()),
-                            );
-                        }
-                    }
-                }
-            } else if let Repo::Read(facts) = &repo {
-                st.branch_hash = Some(facts.branch_context_hash());
-            }
-            if let Some(model) = unloadable_model(&s.models) {
-                alloc.push_block(
-                    TurnSection::KeywordOnlyNotice,
-                    0.94,
-                    0,
-                    KEYWORD_ONLY.replace("{model}", &model.display().to_string()),
-                );
-            }
-            if !binding && s.lean_rules {
-                alloc.push_block(
-                    TurnSection::LeanRules,
-                    0.86,
-                    0,
-                    render_lean_rules_for(&s.lean_prose, e.agy),
-                );
-            }
-            #[cfg(feature = "code")]
-            if !binding
-                && let Some(cap_line) =
-                    probe_workspace_capabilities(state, Path::new(&main_root), Path::new(&e.cwd))
-                        .or_else(|| {
-                            s.lean_rules
-                                .then(|| probe_cold_workspace_orientation(Path::new(&main_root)))
-                                .flatten()
-                        })
-            {
-                alloc.push_block(
-                    TurnSection::WorkspaceCapabilities,
-                    WORKSPACE_CAPABILITIES_SCORE,
-                    0,
-                    cap_line,
-                );
-            }
-            let allocated = alloc.allocate();
-            let mut pack_selected_vals: Vec<Value> = Vec::new();
-            let mut branch_selected_vals: Vec<Value> = Vec::new();
-            for (section, m, delivered) in &allocated.memories {
-                if let Some(id) = m["id"].as_i64()
-                    && !st.shown.contains(&id)
-                {
-                    st.shown.push(id);
-                }
-                if let Some(sync) = sync.as_mut() {
-                    sync.note(m, delivered);
-                }
-                match section {
-                    TurnSection::StartupPack => pack_selected_vals.push(m.clone()),
-                    TurnSection::BranchCue => branch_selected_vals.push(m["id"].clone()),
-                    _ => {}
-                }
-            }
-            if !pack_selected_vals.is_empty() {
-                note(
-                    s,
-                    &dir,
-                    "pack",
-                    &project,
-                    &session_id,
-                    &json!({"memories": pack_selected_vals}),
-                );
-            }
-            if !branch_selected_vals.is_empty() {
-                note_recall_outcome(
-                    s,
-                    &dir,
-                    "branch_cue",
-                    &project,
-                    &session_id,
-                    &branch_selected_vals,
-                    Some("session_start"),
-                    branch_selected_vals.len(),
-                );
-            } else if had_branch_candidates {
-                note_recall_outcome(
-                    s,
-                    &dir,
-                    "branch_cue_skip",
-                    &project,
-                    &session_id,
-                    &[],
-                    Some("budget_full"),
-                    0,
-                );
-            }
-            // Compaction can replay the handoff this session just saved for the next one.
-            if let Some(id) = delivered_handoff
-                && e.source != "compact"
-                && st.shown.contains(&id)
-            {
-                let _ = crate::app::open(&db, true)
-                    .and_then(|mut w| crate::memory::consume_handoffs(&mut w, &project, id));
-            }
-            out = context(&e, allocated.text);
-        }
+    let cx = EventCtx {
+        env: HookEnv {
+            state,
+            s,
+            e: &e,
+            repo: &repo,
+            project: &project,
+            dir: &dir,
+            path: &path,
+            session_id: &session_id,
+            db: &db,
+        },
+        st: &mut st,
+        sync: &mut sync,
+        observed,
+    };
+    let out = match e.name.as_str() {
+        "SessionStart" => handle_session_start(cx)?,
         "UserPromptSubmit" | "PreInvocation" => {
-            if e.name == "PreInvocation" {
-                // Antigravity runs no transcript scan: each model step of a turn is a unit of work (#693).
-                st.steps = st.steps.saturating_add(1);
-            }
-            let trimmed_prompt = e.prompt.trim();
-            let h = prompt_hash(&e.prompt);
-            let same_turn = if e.name == "PreInvocation" {
-                if let Some(ref k) = e.turn_key {
-                    if st.turn_key.as_deref() == Some(k.as_str())
-                        || (st.turn_key.is_none()
-                            && !h.is_empty()
-                            && st.turn_prompt_hash.as_deref() == Some(h.as_str()))
-                    {
-                        true
-                    } else {
-                        st.turn_prompt_hash = (!h.is_empty()).then_some(h);
-                        false
-                    }
-                } else if h.is_empty() || st.turn_prompt_hash.as_deref() == Some(h.as_str()) {
-                    true
-                } else {
-                    st.turn_prompt_hash = Some(h);
-                    false
-                }
-            } else {
-                if !h.is_empty() && !trimmed_prompt.starts_with('/') && db.exists() {
-                    // Record the prompt hash so an immediately following `PreInvocation` on the
-                    // same turn does not double-count `st.turns` or duplicate recall (#60).
-                    st.turn_prompt_hash = Some(h);
-                }
-                false
-            };
-            let ceiling = s.host_turn_budget();
-            let intent = if !same_turn {
-                TurnIntent::PromptStart {
-                    key: e.turn_key.clone(),
-                    observed_reset_epoch,
-                    observed_turns,
-                }
-            } else {
-                TurnIntent::TurnEvent {
-                    key: e.turn_key.clone(),
-                    observed_reset_epoch,
-                    observed_turn_epoch,
-                    observed_turns,
-                }
-            };
-            let mut alloc = TurnAllocator::new(ceiling);
-            let mut had_branch_candidates = false;
-            let mut branch_candidate_ids: Vec<i64> = Vec::new();
-            if db.exists()
-                && !trimmed_prompt.starts_with('/')
-                && let Repo::Read(facts) = &repo
-            {
-                let current_hash = facts.branch_context_hash();
-                let switched = st
-                    .branch_hash
-                    .as_deref()
-                    .is_some_and(|prev| prev != current_hash);
-                st.branch_hash = Some(current_hash);
-                if switched
-                    && let Some((title, branch_hits)) = collect_branch_cue_candidates(
-                        &dir,
-                        s,
-                        &db,
-                        None,
-                        &project,
-                        &session_id,
-                        facts,
-                        &st.shown,
-                    )?
-                {
-                    had_branch_candidates = !branch_hits.is_empty();
-                    alloc.set_title(TurnSection::BranchCue, title);
-                    let full_top_k = if s.pointer_packing {
-                        s.recall_full_top_k.min(2)
-                    } else {
-                        BRANCH_CUE_LIMIT
-                    };
-                    for (idx, m) in branch_hits.into_iter().enumerate() {
-                        if let Some(id) = m["id"].as_i64() {
-                            branch_candidate_ids.push(id);
-                        }
-                        let fit = if idx >= full_top_k {
-                            MemoryFitPolicy::PointerOnly
-                        } else {
-                            MemoryFitPolicy::FullOrPointer
-                        };
-                        alloc.push_memory(
-                            TurnSection::BranchCue,
-                            branch_cue_score(&m, idx),
-                            idx,
-                            m,
-                            MemoryLineStyle::ShortRecall,
-                            fit,
-                        );
-                    }
-                }
-            }
-            let mut recall_reason: Option<&'static str> = None;
-            let mut recall_candidates_present = false;
-            if !same_turn {
-                st.turns = st.turns.saturating_add(1);
-                st.embed |= trimmed_prompt.to_lowercase().starts_with("/remember");
-                let tail = (!e.transcript.is_empty())
-                    .then(|| transcript_tail(Path::new(&e.transcript)))
-                    .flatten();
-                let push_ctx = PushOrPullContext::from_session(st.turns, tail.map(|t| t.tokens));
-                if !st.handoff_asked
-                    && let Some(tail) = tail
-                    && let Some(idle_min) = idle_handoff_minutes_hit(
-                        s,
-                        tail,
-                        time::OffsetDateTime::now_utc().unix_timestamp(),
-                    )
-                {
-                    st.idle_handoff_due = Some((idle_min, tail.tokens));
-                    alloc.push_block(
-                        TurnSection::IdleNotice,
-                        0.93,
-                        0,
-                        format!(
-                            "Footnote: prompt cache expired ({idle_min} min idle, {}k context). Finish concisely so Stop can save a handoff and let the user /clear.",
-                            tail.tokens / 1000
-                        ),
-                    );
-                }
-                #[cfg(feature = "library")]
-                let mut prefetched_skills: Option<Vec<Value>> = None;
-                if !db.exists() {
-                    note_recall_outcome(
-                        s,
-                        &dir,
-                        "recall_skip",
-                        &project,
-                        &session_id,
-                        &[],
-                        Some("no_db"),
-                        0,
-                    );
-                } else if trimmed_prompt.is_empty() {
-                    note_recall_outcome(
-                        s,
-                        &dir,
-                        "recall_skip",
-                        &project,
-                        &session_id,
-                        &[],
-                        Some("empty_prompt"),
-                        0,
-                    );
-                } else if trimmed_prompt.starts_with('/') {
-                    note_recall_outcome(
-                        s,
-                        &dir,
-                        "recall_skip",
-                        &project,
-                        &session_id,
-                        &[],
-                        Some("slash_command"),
-                        0,
-                    );
-                } else {
-                    let signals = extract_task_signals(&e.prompt, &e.cwd);
-                    let query = build_recall_query(&e.prompt, &signals);
-                    let recall_limit = (s.recall_limit * 2).min(20);
-                    // Twice the limit, so memories already shown in this session do not leave the prompt short.
-                    let mut hits = timed("hook.recall", SpanStart::Skip, || {
-                        #[cfg(feature = "library")]
-                        if s.skills && s.resident && !s.models.is_empty() {
-                            let (hits, skills) = recall_and_skills_pipelined(
-                                state,
-                                &db,
-                                s,
-                                &project,
-                                &query,
-                                &signals.anchors,
-                                recall_limit,
-                                &e.prompt,
-                                &st.skills_shown,
-                            )?;
-                            prefetched_skills = Some(skills);
-                            return Ok(hits);
-                        }
-                        recall(s, &db, &project, &query, &signals.anchors, recall_limit)
-                    })?;
-                    let (mut raw_total, mut after_floors) = (0usize, 0usize);
-                    if let Some(list) = hits["memories"].as_array_mut() {
-                        raw_total = list.len();
-                        list.retain(|m| passes_floors(m, s.effective_cos_floor(), s.inject_floor));
-                        after_floors = list.len();
-                        list.retain(|m| {
-                            m["id"].as_i64().is_none_or(|id| {
-                                !st.shown.contains(&id) && !branch_candidate_ids.contains(&id)
-                            })
-                        });
-                        list.truncate(s.recall_limit);
-                        if s.follow_up_recall
-                            && e.name == "UserPromptSubmit"
-                            && signals.anchors.is_empty()
-                            && list.iter().filter(|m| m["scope"] == project).count()
-                                < s.recall_limit
-                            && let Some(mut contextual) =
-                                follow_up_hits(s, &e, &db, &project, &st.shown)
-                        {
-                            contextual.retain(|m| !list.iter().any(|old| old["id"] == m["id"]));
-                            if !contextual.is_empty() {
-                                list.retain(|m| m["scope"] == project);
-                                list.extend(contextual);
-                                list.truncate(s.recall_limit);
-                                recall_reason = Some("previous_reply");
-                            }
-                        }
-                    }
-                    let mut kept_after_push_or_pull = 0usize;
-                    alloc.set_title(TurnSection::RecalledMemories, "Possibly relevant memories");
-                    for (idx, m) in hits["memories"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .enumerate()
-                    {
-                        let p_need = recall_relevance_prob(m, idx);
-                        let text = m["text"].as_str().unwrap_or_default();
-                        let full_cut = text
-                            .char_indices()
-                            .nth(FULL_RECALL_CHARS)
-                            .map_or(text.len(), |(i, _)| i);
-                        let ptr_cut = text
-                            .char_indices()
-                            .nth(POINTER_RECALL_CHARS)
-                            .map_or(text.len(), |(i, _)| i);
-                        let decision = push_ctx.decide(p_need, full_cut, ptr_cut);
-                        if decision == PushDecision::Omit {
-                            continue;
-                        }
-                        kept_after_push_or_pull += 1;
-                        let fit = if decision == PushDecision::Pointer
-                            || (s.pointer_packing && idx >= s.recall_full_top_k)
-                        {
-                            MemoryFitPolicy::PointerOnly
-                        } else {
-                            MemoryFitPolicy::FullOrPointer
-                        };
-                        alloc.push_memory(
-                            TurnSection::RecalledMemories,
-                            p_need,
-                            idx,
-                            m.clone(),
-                            MemoryLineStyle::ShortRecall,
-                            fit,
-                        );
-                    }
-                    recall_candidates_present = kept_after_push_or_pull > 0;
-                    if !recall_candidates_present {
-                        if raw_total == 0 {
-                            note_recall_outcome(
-                                s,
-                                &dir,
-                                "recall_miss",
-                                &project,
-                                &session_id,
-                                &[],
-                                Some("no_match"),
-                                0,
-                            );
-                        } else if after_floors == 0
-                            || kept_after_push_or_pull == 0
-                                && after_floors > 0
-                                && hits["memories"].as_array().is_some_and(|a| !a.is_empty())
-                        {
-                            note_recall_outcome(
-                                s,
-                                &dir,
-                                "recall_miss",
-                                &project,
-                                &session_id,
-                                &[],
-                                Some("below_floor"),
-                                0,
-                            );
-                        } else {
-                            note_recall_outcome(
-                                s,
-                                &dir,
-                                "recall_skip",
-                                &project,
-                                &session_id,
-                                &[],
-                                Some("already_shown"),
-                                0,
-                            );
-                        }
-                    }
-                }
-                #[cfg(feature = "library")]
-                if s.skills && !trimmed_prompt.is_empty() && !trimmed_prompt.starts_with('/') {
-                    let picked = match prefetched_skills.take() {
-                        Some(list) => list,
-                        None => {
-                            suggest_skills(state, &db, s, &e.prompt, &project, &st.skills_shown)
-                        }
-                    };
-                    alloc.set_title(
-                        TurnSection::Skills,
-                        "Skills that may fit this prompt (load one only if it does):",
-                    );
-                    for (idx, skill) in picked.into_iter().enumerate() {
-                        alloc.push_skill((0.84 - (idx as f64) * 0.06).max(0.50), idx, skill);
-                    }
-                }
-            }
-            if !same_turn
-                && s.diff_slice_lines > 0
-                && !st.diff_slice_shown
-                && !trimmed_prompt.starts_with('/')
-                && matches!(repo, Repo::Read(_))
-                && let Some(lines) = git::uncommitted_diff_lines(&e.cwd)
-                && lines >= s.diff_slice_lines
-            {
-                alloc.push_block(
-                    TurnSection::DiffSliceCue,
-                    0.78,
-                    0,
-                    format!(
-                        "Footnote: uncommitted diff is {lines} lines (threshold {}). Consider checking and committing this slice before continuing.",
-                        s.diff_slice_lines
-                    ),
-                );
-            }
-            let prompt_on_alloc = |st: &mut Session, allocated: &AllocatedTurn| {
-                if allocated.diff_slice_selected {
-                    st.diff_slice_shown = true;
-                }
-                #[cfg(feature = "library")]
-                if !allocated.skills.is_empty() {
-                    st.skills_shown.extend(
-                        allocated
-                            .skills
-                            .iter()
-                            .filter_map(|v| v["name"].as_str().map(String::from)),
-                    );
-                    if s.activity {
-                        watch_skills(state, st, &e, &project, &allocated.skills);
-                    }
-                }
-            };
-            let Some(sync_handle) = sync.take() else {
-                anyhow::bail!("sync not opened for prompt event");
-            };
-            let allocated = sync_handle.allocate_and_commit(
+            // The prompt handler commits and saves the session itself.
+            let out = handle_prompt_submit(cx)?;
+            session_saved = true;
+            out
+        }
+        "Stop" => handle_stop(cx)?,
+        _ => None,
+    };
+    let out = deliver_queued_request(state, &e, &project, st.skill_edit_asked, out);
+    if !session_saved {
+        if let Some(sync) = sync {
+            sync.commit_and_save(&dir, &path, &mut st, &db)?;
+        } else if e.name == "Stop" && !e.stop_active && out.is_none() {
+            save_session_ending_turn(
                 &dir,
                 &path,
                 &mut st,
-                &db,
-                &intent,
-                ceiling,
-                ceiling,
-                alloc,
-                &[],
-                true,
-                prompt_on_alloc,
+                observed.reset_epoch,
+                observed.turn_epoch,
+                observed.turns,
             )?;
-            session_saved = true;
-            let mut recalled_ids: Vec<Value> = Vec::new();
-            let mut recalled_anchor_hits = 0usize;
-            let mut branch_ids: Vec<Value> = Vec::new();
-            for (section, m, _) in &allocated.memories {
-                match section {
-                    TurnSection::RecalledMemories => {
-                        if m["match"] == "anchor" {
-                            recalled_anchor_hits += 1;
-                        }
-                        recalled_ids.push(m["id"].clone());
-                    }
-                    TurnSection::BranchCue => {
-                        branch_ids.push(m["id"].clone());
-                    }
-                    _ => {}
-                }
-            }
-            if !branch_ids.is_empty() {
-                note_recall_outcome(
-                    s,
-                    &dir,
-                    "branch_cue",
-                    &project,
-                    &session_id,
-                    &branch_ids,
-                    Some("branch_switch"),
-                    branch_ids.len(),
-                );
-            } else if had_branch_candidates {
-                note_recall_outcome(
-                    s,
-                    &dir,
-                    "branch_cue_skip",
-                    &project,
-                    &session_id,
-                    &[],
-                    Some("budget_full"),
-                    0,
-                );
-            }
-            if !recalled_ids.is_empty() {
-                note_recall_outcome(
-                    s,
-                    &dir,
-                    "recall",
-                    &project,
-                    &session_id,
-                    &recalled_ids,
-                    recall_reason,
-                    recalled_anchor_hits,
-                );
-            } else if recall_candidates_present {
-                note_recall_outcome(
-                    s,
-                    &dir,
-                    "recall_skip",
-                    &project,
-                    &session_id,
-                    &[],
-                    Some("budget_full"),
-                    0,
-                );
-            }
-            out = context(&e, allocated.text);
+        } else {
+            save_session_preserving_delivery(&dir, &path, &mut st)?;
         }
-        "Stop" => {
-            #[cfg(feature = "library")]
-            scan_untrusted_transcript(state, &mut st, &e, &project);
-            if s.activity {
-                scan_skills(state, &mut st, &e, &project);
-            }
-            // Trials of agents' skill edits end here, from the outcome log (#447). Off with `skill_rewrite`. Best effort.
-            #[cfg(feature = "library")]
-            if s.skill_rewrite {
-                let _ = crate::agent_skills::end_trials(state, s.skill_trial_uses);
-            }
-            // Skills this session watched that are never read stop being suggested (#448). Free; best effort.
-            #[cfg(feature = "library")]
-            if s.activity && !st.skill_watch.is_empty() {
-                let names: Vec<String> = st.skill_watch.iter().map(|w| w.name.clone()).collect();
-                let _ = crate::skills::mute_unread(state, &names);
-            }
-            // What the transcript shows since the last Stop: finished tool calls, edited files, a commit, and a test that
-            // failed and then passed after an edit (#693). A Stop that continues for a hook request does not read it, so
-            // the agent's reply to a request is counted at the next one.
-            let mut recovery = None;
-            if !e.stop_active
-                && !st.embed
-                && !e.agy
-                && let Some(capture) = st.fix_capture.as_mut()
-            {
-                let scan = capture.scan(&e.transcript, &e.cwd);
-                recovery = scan.offer;
-                if recovery.is_some() {
-                    write_activity_row(
-                        s,
-                        &dir,
-                        &json!({"t": now_unix_ms(), "event": "fix_recovery", "project": project, "session": session_id}),
-                    );
-                }
-                st.steps = st.steps.saturating_add(scan.steps);
-                if scan.gap {
-                    // Too much happened since the last Stop to read it all: that counts as a full interval of work.
-                    st.steps = st.steps.saturating_add(s.every_steps);
-                }
-                for file in &scan.touched {
-                    crate::fix_capture::remember_recent(&mut st.touched, file);
-                }
-                st.commit_seen |= scan.commit;
-            }
-            let agy_non_normal =
-                e.agy && !e.termination_reason.is_empty() && e.termination_reason != "NO_TOOL_CALL";
-            let disposable_subagent = st.subagent;
-            let allow_handoff = !disposable_subagent;
-            let tail = (allow_handoff && !st.handoff_asked && !e.transcript.is_empty())
-                .then(|| transcript_tail(Path::new(&e.transcript)))
-                .flatten();
-            let size_handoff = (allow_handoff && s.handoff_tokens > 0 && !st.handoff_asked)
-                .then(|| tail.map(|t| t.tokens))
-                .flatten()
-                .filter(|&n| n >= s.handoff_tokens);
-            let idle_handoff = if allow_handoff && !st.handoff_asked {
-                st.idle_handoff_due.or_else(|| {
-                    let t = tail?;
-                    let mins = idle_handoff_minutes_hit(
-                        s,
-                        t,
-                        time::OffsetDateTime::now_utc().unix_timestamp(),
-                    )?;
-                    Some((mins, t.tokens))
-                })
-            } else {
-                None
-            };
-            if e.stop_active || st.embed {
-                st.embed = false;
-                st.turn_prompt_hash = None;
-                embed_in_background(s, &db)?;
-            } else if agy_non_normal {
-                st.turn_prompt_hash = None;
-            } else if let Some(tokens) = size_handoff {
-                // A long session: every call re-reads all of it (83% of a week's cost was on calls past 200k, #238).
-                st.handoff_asked = true;
-                st.idle_handoff_due = None;
-                st.mark_asked(); // the handoff stands in for the periodic save
-                let today = time::OffsetDateTime::now_local()?.date().to_string();
-                let reason = HANDOFF
-                    .replace("{tokens}", &format!("{}k", tokens / 1000))
-                    .replace("{today}", &today)
-                    .replace("{project}", &project)
-                    + &changed_hint(&stop_git_status(&e.cwd).unwrap_or_default(), &st.touched);
-                out = Some(stop_ask(&e, reason));
-            } else if let Some((idle_min, tokens)) = idle_handoff {
-                // Resumed after 1h cache expiry with a large context (#379): hand off before paying repeated cold cache writes.
-                st.handoff_asked = true;
-                st.idle_handoff_due = None;
-                st.mark_asked();
-                let today = time::OffsetDateTime::now_local()?.date().to_string();
-                let reason = IDLE_HANDOFF
-                    .replace("{idle_min}", &idle_min.to_string())
-                    .replace("{tokens}", &format!("{}k", tokens / 1000))
-                    .replace("{today}", &today)
-                    .replace("{project}", &project)
-                    + &changed_hint(&stop_git_status(&e.cwd).unwrap_or_default(), &st.touched);
-                out = Some(stop_ask(&e, reason));
-            } else if let Some(w) = (s.skill_rewrite && !st.skill_edit_asked)
-                .then(|| st.skill_watch.iter().find(|w| w.read && w.failed))
-                .flatten()
-            {
-                // Evidence only (#446): the agent read the skill and one of its scripts failed. Once per session, never
-                // with another request. It goes before the periodic save, while the failure is fresh; the save waits one
-                // Stop (the agent's own Stop after a request is `stop_active`, so a save first could starve it).
-                st.skill_edit_asked = true;
-                let path = Path::new(&w.dir).join("SKILL.md");
-                let (failure, target) = w.failed_script.as_deref().map_or_else(
-                    || {
-                        (
-                            "a command using it".to_string(),
-                            "the failing step".to_string(),
-                        )
-                    },
-                    |s| {
-                        (
-                            format!("its script scripts/{s}"),
-                            format!("the step that runs scripts/{s}"),
-                        )
-                    },
-                );
-                let reason = SKILL_EDIT
-                    .replace("{failure}", &failure)
-                    .replace("{target}", &target)
-                    .replace("{name}", &w.name)
-                    .replace("{path}", &path.to_string_lossy())
-                    .replace("{project}", &project);
-                out = Some(stop_ask(&e, reason));
-            } else if let Some(files) = recovery {
-                st.mark_asked();
-                for file in &files {
-                    if !st.recovered.contains(file) {
-                        st.recovered.push(file.clone());
-                    }
-                }
-                let today = time::OffsetDateTime::now_local()?.date();
-                let reason = format!(
-                    "Footnote memory: a test failed, files were edited, and the same test passed. If you learned a durable fix that is not already remembered, use footnote_remember once with kind \"fix\", project scope {project:?}, and observed_at \"{today}\". Describe the problem, cause, and fix in one sentence. These are candidate repo-relative paths from completed edits. Keep only the paths the fix actually concerns in \"code\": {}. Skip routine retries or uncertain causes, then finish the turn.",
-                    json!(files)
-                );
-                out = Some(stop_ask(&e, reason));
-            } else if let Some((shas, files)) = std::mem::take(&mut st.commit_seen)
-                .then(|| fix_commits_since(&e.cwd, st.started_at, &st.fix_commits))
-                .flatten()
-            {
-                // A `fix:` commit of this session (#693): once per SHA, and not when the test recovery already asked for the
-                // files it landed.
-                for sha in shas {
-                    if st.fix_commits.len() == 32 {
-                        st.fix_commits.remove(0);
-                    }
-                    st.fix_commits.push(sha);
-                }
-                if files.iter().any(|f| st.recovered.contains(f)) {
-                    st.turn_prompt_hash = None;
-                } else {
-                    st.mark_asked();
-                    let today = time::OffsetDateTime::now_local()?.date();
-                    let reason = format!(
-                        "Footnote memory: this session committed a fix. If you learned a durable fix that is not already remembered, use footnote_remember once with kind \"fix\", project scope {project:?}, and observed_at \"{today}\". Describe the problem, cause, and fix in one sentence. These are the repo-relative files of the commit. Keep only the paths the fix actually concerns in \"code\": {}. Skip a routine or uncertain change, then finish the turn.",
-                        json!(files)
-                    );
-                    out = Some(stop_ask(&e, reason));
-                }
-            } else if !disposable_subagent
-                && (st.turns.saturating_sub(st.asked_at) >= s.every_turns
-                    || st.work_due(s.every_steps))
-            {
-                st.mark_asked();
-                let today = time::OffsetDateTime::now_local()?.date().to_string();
-                let reason = SAVE
-                    .replace("{today}", &today)
-                    .replace("{project}", &project)
-                    + &changed_hint(&stop_git_status(&e.cwd).unwrap_or_default(), &st.touched);
-                out = Some(stop_ask(&e, reason));
-            } else {
-                st.turn_prompt_hash = None;
-            }
-        }
-        _ => {}
     }
-    // A request the user queued from the window for this project (`footnote agent-ask`) goes to the project's last session
-    // (the one that started a turn there last, recorded here): with a session start or a prompt, beside what else is
-    // given; at the end of a turn, as the reason to continue, but only when nothing else was asked and the agent is not
-    // already continuing for a hook. Another session ending its turn there does not take it.
+    Ok(out)
+}
+
+/// A request the user queued from the window for this project (`footnote agent-ask`) goes to the project's last session
+/// (the one that started a turn there last, recorded here): with a session start or a prompt, beside what else is
+/// given; at the end of a turn, as the reason to continue, but only when nothing else was asked and the agent is not
+/// already continuing for a hook. Another session ending its turn there does not take it.
+fn deliver_queued_request(
+    state: &Path,
+    e: &Event,
+    project: &str,
+    skill_edit_asked: bool,
+    mut out: Option<Value>,
+) -> Option<Value> {
     let ends_turn = e.name == "Stop";
     let starts_turn = matches!(
         e.name.as_str(),
@@ -1694,16 +925,16 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
                 .flatten()
         })
     };
-    if (starts_turn || (ends_turn && st.skill_edit_asked && out.is_some()))
-        && !matches!(project.as_str(), "" | "global" | "personal")
+    if (starts_turn || (ends_turn && skill_edit_asked && out.is_some()))
+        && !matches!(project, "" | "global" | "personal")
     {
         // Best effort: the record must never cost the agent its turn.
         let model = session_model();
         let _ = crate::projects::turn_with_model(
             state,
-            &project,
+            project,
             &e.session,
-            agent_of(&e),
+            agent_of(e),
             model.as_deref(),
         );
     }
@@ -1713,29 +944,963 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
         _ => "prompt",
     };
     if (starts_turn || (ends_turn && out.is_none() && !e.stop_active))
-        && let Some(text) = crate::projects::take(state, &project, &e.session, via)
+        && let Some(text) = crate::projects::take(state, project, &e.session, via)
     {
         out = if ends_turn {
-            Some(stop_ask(&e, text))
+            Some(stop_ask(e, text))
         } else {
-            with_context(&e, out, text)
+            with_context(e, out, text)
         };
     }
-    if !session_saved {
-        if let Some(sync) = sync {
-            sync.commit_and_save(&dir, &path, &mut st, &db)?;
-        } else if e.name == "Stop" && !e.stop_active && out.is_none() {
-            save_session_ending_turn(
-                &dir,
-                &path,
-                &mut st,
-                observed_reset_epoch,
-                observed_turn_epoch,
-                observed_turns,
-            )?;
-        } else {
-            save_session_preserving_delivery(&dir, &path, &mut st)?;
+    out
+}
+
+/// `SessionStart`: clears what the new context has not seen and gives the startup pack, the branch cue and the notices.
+/// The caller commits the delivery sync and saves the session.
+fn handle_session_start(cx: EventCtx<'_>) -> Result<Option<Value>> {
+    let EventCtx { env, st, sync, .. } = cx;
+    let HookEnv {
+        state,
+        s,
+        e,
+        repo,
+        project,
+        dir,
+        session_id,
+        db,
+        ..
+    } = env;
+    // Best effort, once per session (#209): a failure must not cost the agent its memory pack.
+    let _ = crate::state::fix_private_dir(state);
+    let main_root = primary_root_of_repo(&e.cwd, repo);
+    // Best effort: the project list must never cost the agent its memory pack.
+    if !matches!(project, "" | "global" | "personal") {
+        let _ = crate::projects::seen(state, project, &main_root, agent_of(e));
+    }
+    embed_in_background(s, db)?;
+    // Best effort: a cleaning that cannot start must not cost the agent its memory pack.
+    let _ = crate::clean::start_if_due(state, s.clean_days);
+    st.handoff_asked = false; // after a compaction the context is small again
+    st.diff_slice_shown = false;
+    st.idle_handoff_due = None;
+    st.turn_prompt_hash = None;
+    st.turn_key = None;
+    st.turn_emitted_bytes = 0;
+    st.turn_epoch = 0;
+    st.skills_shown.clear();
+    st.docs_shown.clear();
+    st.impact_shown.clear();
+    st.guardrail_shown.clear();
+    st.shown.clear();
+    let binding = s.subagent_context == "binding" || st.subagent;
+    let mut alloc = TurnAllocator::new(s.session_start_budget(binding));
+    let (delivered_handoff, had_branch_candidates) =
+        push_startup_pack(env, st, binding, &mut alloc)?;
+    if let Some(model) = unloadable_model(&s.models) {
+        alloc.push_block(
+            TurnSection::KeywordOnlyNotice,
+            0.94,
+            0,
+            KEYWORD_ONLY.replace("{model}", &model.display().to_string()),
+        );
+    }
+    if !binding && s.lean_rules {
+        alloc.push_block(
+            TurnSection::LeanRules,
+            0.86,
+            0,
+            render_lean_rules_for(&s.lean_prose, e.agy),
+        );
+    }
+    #[cfg(feature = "code")]
+    if !binding
+        && let Some(cap_line) =
+            probe_workspace_capabilities(state, Path::new(&main_root), Path::new(&e.cwd)).or_else(
+                || {
+                    s.lean_rules
+                        .then(|| probe_cold_workspace_orientation(Path::new(&main_root)))
+                        .flatten()
+                },
+            )
+    {
+        alloc.push_block(
+            TurnSection::WorkspaceCapabilities,
+            WORKSPACE_CAPABILITIES_SCORE,
+            0,
+            cap_line,
+        );
+    }
+    let allocated = alloc.allocate();
+    let mut pack_selected_vals: Vec<Value> = Vec::new();
+    let mut branch_selected_vals: Vec<Value> = Vec::new();
+    for (section, m, delivered) in &allocated.memories {
+        if let Some(id) = m["id"].as_i64()
+            && !st.shown.contains(&id)
+        {
+            st.shown.push(id);
         }
+        if let Some(sync) = sync.as_mut() {
+            sync.note(m, delivered);
+        }
+        match section {
+            TurnSection::StartupPack => pack_selected_vals.push(m.clone()),
+            TurnSection::BranchCue => branch_selected_vals.push(m["id"].clone()),
+            _ => {}
+        }
+    }
+    if !pack_selected_vals.is_empty() {
+        note(
+            s,
+            dir,
+            "pack",
+            project,
+            session_id,
+            &json!({"memories": pack_selected_vals}),
+        );
+    }
+    if !branch_selected_vals.is_empty() {
+        note_recall_outcome(
+            s,
+            dir,
+            "branch_cue",
+            project,
+            session_id,
+            &branch_selected_vals,
+            Some("session_start"),
+            branch_selected_vals.len(),
+        );
+    } else if had_branch_candidates {
+        note_recall_outcome(
+            s,
+            dir,
+            "branch_cue_skip",
+            project,
+            session_id,
+            &[],
+            Some("budget_full"),
+            0,
+        );
+    }
+    // Compaction can replay the handoff this session just saved for the next one.
+    if let Some(id) = delivered_handoff
+        && e.source != "compact"
+        && st.shown.contains(&id)
+    {
+        let _ = crate::app::open(db, true)
+            .and_then(|mut w| crate::memory::consume_handoffs(&mut w, project, id));
+    }
+    Ok(context(e, allocated.text))
+}
+
+/// Pushes the startup memory pack, the branch cue and the review notices, and records the branch hash. Returns the
+/// handoff the pack delivered and whether the branch cue had candidates.
+fn push_startup_pack(
+    env: HookEnv<'_>,
+    st: &mut Session,
+    binding: bool,
+    alloc: &mut TurnAllocator,
+) -> Result<(Option<i64>, bool)> {
+    let HookEnv {
+        s,
+        repo,
+        project,
+        dir,
+        session_id,
+        db,
+        ..
+    } = env;
+    let mut delivered_handoff: Option<i64> = None;
+    let mut had_branch_candidates = false;
+    if db.exists() {
+        let conn = crate::app::open(db, false)?;
+        use crate::memory::PackMode;
+        let (mode, max_chars) = if binding {
+            (PackMode::Binding, 800)
+        } else if s.startup_pack == "full" {
+            (PackMode::Full, 3000)
+        } else {
+            (PackMode::Compact, 3000)
+        };
+        let (memories, handoff_id) =
+            crate::app::startup_memory_pack(&conn, Some(project), max_chars, usize::MAX, mode)?;
+        delivered_handoff = handoff_id;
+        let pack_title = if binding {
+            "Binding rules for this user and project"
+        } else {
+            "What you remember about this user and project"
+        };
+        alloc.set_title(TurnSection::StartupPack, pack_title);
+        let pack_style = if binding {
+            MemoryLineStyle::ShortRecall
+        } else {
+            MemoryLineStyle::FullPack
+        };
+        let mut pack_ids: Vec<i64> = Vec::new();
+        for (idx, m) in memories["memories"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            if let Some(id) = m["id"].as_i64() {
+                pack_ids.push(id);
+            }
+            alloc.push_memory(
+                TurnSection::StartupPack,
+                startup_memory_score(m, idx, mode, delivered_handoff),
+                idx,
+                m.clone(),
+                pack_style,
+                if binding {
+                    MemoryFitPolicy::FullOrPointer
+                } else {
+                    MemoryFitPolicy::FullOnly
+                },
+            );
+        }
+        if let Repo::Read(facts) = repo {
+            st.branch_hash = Some(facts.branch_context_hash());
+            if !binding
+                && let Some((title, branch_hits)) = collect_branch_cue_candidates(
+                    dir,
+                    s,
+                    db,
+                    Some(&conn),
+                    project,
+                    session_id,
+                    facts,
+                    &pack_ids,
+                )?
+            {
+                had_branch_candidates = !branch_hits.is_empty();
+                alloc.set_title(TurnSection::BranchCue, title);
+                let full_top_k = if s.pointer_packing {
+                    s.recall_full_top_k.min(2)
+                } else {
+                    BRANCH_CUE_LIMIT
+                };
+                for (idx, m) in branch_hits.into_iter().enumerate() {
+                    let fit = if idx >= full_top_k {
+                        MemoryFitPolicy::PointerOnly
+                    } else {
+                        MemoryFitPolicy::FullOrPointer
+                    };
+                    alloc.push_memory(
+                        TurnSection::BranchCue,
+                        branch_cue_score(&m, idx),
+                        idx,
+                        m,
+                        MemoryLineStyle::ShortRecall,
+                        fit,
+                    );
+                }
+            }
+        }
+        if !binding && (!pack_ids.is_empty() || had_branch_candidates) {
+            alloc.push_block(TurnSection::VisibilityNote, 0.91, 0, VISIBLE.to_string());
+        }
+        if !binding {
+            let waiting = crate::memory::public_pending_count(&conn).unwrap_or(0);
+            if waiting >= REVIEW_AT {
+                alloc.push_block(
+                    TurnSection::ReviewNotice,
+                    0.89,
+                    0,
+                    REVIEW.replace("{n}", &waiting.to_string()),
+                );
+            }
+            // An agent's change to a skill's scripts waits for the user (#445): every one is worth a line.
+            #[cfg(feature = "library")]
+            {
+                let skills = crate::agent_skills::pending(env.state).len();
+                if skills > 0 {
+                    alloc.push_block(
+                        TurnSection::SkillsReviewNotice,
+                        0.88,
+                        0,
+                        SKILLS_REVIEW.replace("{n}", &skills.to_string()),
+                    );
+                }
+            }
+        }
+    } else if let Repo::Read(facts) = repo {
+        st.branch_hash = Some(facts.branch_context_hash());
+    }
+    Ok((delivered_handoff, had_branch_candidates))
+}
+
+/// `UserPromptSubmit` and `PreInvocation`: counts the turn and gives the branch cue, recalled memories, skills and
+/// notices. Commits the delivery sync and saves the session itself, so the caller must not save it again.
+fn handle_prompt_submit(cx: EventCtx<'_>) -> Result<Option<Value>> {
+    let EventCtx {
+        env,
+        st,
+        sync,
+        observed,
+    } = cx;
+    let HookEnv {
+        s,
+        e,
+        repo,
+        dir,
+        path,
+        db,
+        ..
+    } = env;
+    if e.name == "PreInvocation" {
+        // Antigravity runs no transcript scan: each model step of a turn is a unit of work (#693).
+        st.steps = st.steps.saturating_add(1);
+    }
+    let trimmed_prompt = e.prompt.trim();
+    let same_turn = prompt_same_turn(e, st, db);
+    let ceiling = s.host_turn_budget();
+    let intent = if !same_turn {
+        TurnIntent::PromptStart {
+            key: e.turn_key.clone(),
+            observed_reset_epoch: observed.reset_epoch,
+            observed_turns: observed.turns,
+        }
+    } else {
+        TurnIntent::TurnEvent {
+            key: e.turn_key.clone(),
+            observed_reset_epoch: observed.reset_epoch,
+            observed_turn_epoch: observed.turn_epoch,
+            observed_turns: observed.turns,
+        }
+    };
+    let mut alloc = TurnAllocator::new(ceiling);
+    let (had_branch_candidates, branch_candidate_ids) =
+        push_switched_branch_cue(env, st, &mut alloc)?;
+    let mut recall_reason: Option<&'static str> = None;
+    let mut recall_candidates_present = false;
+    if !same_turn {
+        st.turns = st.turns.saturating_add(1);
+        st.embed |= trimmed_prompt.to_lowercase().starts_with("/remember");
+        let tail = (!e.transcript.is_empty())
+            .then(|| transcript_tail(Path::new(&e.transcript)))
+            .flatten();
+        let push_ctx = PushOrPullContext::from_session(st.turns, tail.map(|t| t.tokens));
+        if !st.handoff_asked
+            && let Some(tail) = tail
+            && let Some(idle_min) =
+                idle_handoff_minutes_hit(s, tail, time::OffsetDateTime::now_utc().unix_timestamp())
+        {
+            st.idle_handoff_due = Some((idle_min, tail.tokens));
+            alloc.push_block(
+                TurnSection::IdleNotice,
+                0.93,
+                0,
+                format!(
+                    "Footnote: prompt cache expired ({idle_min} min idle, {}k context). Finish concisely so Stop can save a handoff and let the user /clear.",
+                    tail.tokens / 1000
+                ),
+            );
+        }
+        let recalled =
+            push_recalled_memories(env, st, &branch_candidate_ids, push_ctx, &mut alloc)?;
+        recall_reason = recalled.reason;
+        recall_candidates_present = recalled.candidates_present;
+        #[cfg(feature = "library")]
+        if s.skills && !trimmed_prompt.is_empty() && !trimmed_prompt.starts_with('/') {
+            let picked = match recalled.prefetched_skills {
+                Some(list) => list,
+                None => suggest_skills(env.state, db, s, &e.prompt, env.project, &st.skills_shown),
+            };
+            alloc.set_title(
+                TurnSection::Skills,
+                "Skills that may fit this prompt (load one only if it does):",
+            );
+            for (idx, skill) in picked.into_iter().enumerate() {
+                alloc.push_skill((0.84 - (idx as f64) * 0.06).max(0.50), idx, skill);
+            }
+        }
+    }
+    if !same_turn
+        && s.diff_slice_lines > 0
+        && !st.diff_slice_shown
+        && !trimmed_prompt.starts_with('/')
+        && matches!(repo, Repo::Read(_))
+        && let Some(lines) = git::uncommitted_diff_lines(&e.cwd)
+        && lines >= s.diff_slice_lines
+    {
+        alloc.push_block(
+            TurnSection::DiffSliceCue,
+            0.78,
+            0,
+            format!(
+                "Footnote: uncommitted diff is {lines} lines (threshold {}). Consider checking and committing this slice before continuing.",
+                s.diff_slice_lines
+            ),
+        );
+    }
+    let prompt_on_alloc = |st: &mut Session, allocated: &AllocatedTurn| {
+        if allocated.diff_slice_selected {
+            st.diff_slice_shown = true;
+        }
+        #[cfg(feature = "library")]
+        if !allocated.skills.is_empty() {
+            st.skills_shown.extend(
+                allocated
+                    .skills
+                    .iter()
+                    .filter_map(|v| v["name"].as_str().map(String::from)),
+            );
+            if s.activity {
+                watch_skills(env.state, st, e, env.project, &allocated.skills);
+            }
+        }
+    };
+    let Some(sync_handle) = sync.take() else {
+        anyhow::bail!("sync not opened for prompt event");
+    };
+    let allocated = sync_handle.allocate_and_commit(
+        dir,
+        path,
+        st,
+        db,
+        &intent,
+        ceiling,
+        ceiling,
+        alloc,
+        &[],
+        true,
+        prompt_on_alloc,
+    )?;
+    note_prompt_outcomes(
+        env,
+        &allocated,
+        had_branch_candidates,
+        recall_reason,
+        recall_candidates_present,
+    );
+    Ok(context(e, allocated.text))
+}
+
+/// Whether this prompt event belongs to the turn already counted, recording the prompt hash that marks a new one.
+fn prompt_same_turn(e: &Event, st: &mut Session, db: &Path) -> bool {
+    let trimmed_prompt = e.prompt.trim();
+    let h = prompt_hash(&e.prompt);
+    if e.name == "PreInvocation" {
+        if let Some(ref k) = e.turn_key {
+            if st.turn_key.as_deref() == Some(k.as_str())
+                || (st.turn_key.is_none()
+                    && !h.is_empty()
+                    && st.turn_prompt_hash.as_deref() == Some(h.as_str()))
+            {
+                true
+            } else {
+                st.turn_prompt_hash = (!h.is_empty()).then_some(h);
+                false
+            }
+        } else if h.is_empty() || st.turn_prompt_hash.as_deref() == Some(h.as_str()) {
+            true
+        } else {
+            st.turn_prompt_hash = Some(h);
+            false
+        }
+    } else {
+        if !h.is_empty() && !trimmed_prompt.starts_with('/') && db.exists() {
+            // Record the prompt hash so an immediately following `PreInvocation` on the
+            // same turn does not double-count `st.turns` or duplicate recall (#60).
+            st.turn_prompt_hash = Some(h);
+        }
+        false
+    }
+}
+
+/// On a prompt after a branch switch, pushes the new branch's cue and records the branch hash. Returns whether the
+/// cue had candidates and their ids, which recall then leaves out.
+fn push_switched_branch_cue(
+    env: HookEnv<'_>,
+    st: &mut Session,
+    alloc: &mut TurnAllocator,
+) -> Result<(bool, Vec<i64>)> {
+    let HookEnv {
+        s,
+        e,
+        repo,
+        project,
+        dir,
+        session_id,
+        db,
+        ..
+    } = env;
+    let mut had_branch_candidates = false;
+    let mut branch_candidate_ids: Vec<i64> = Vec::new();
+    if db.exists()
+        && !e.prompt.trim().starts_with('/')
+        && let Repo::Read(facts) = repo
+    {
+        let current_hash = facts.branch_context_hash();
+        let switched = st
+            .branch_hash
+            .as_deref()
+            .is_some_and(|prev| prev != current_hash);
+        st.branch_hash = Some(current_hash);
+        if switched
+            && let Some((title, branch_hits)) = collect_branch_cue_candidates(
+                dir, s, db, None, project, session_id, facts, &st.shown,
+            )?
+        {
+            had_branch_candidates = !branch_hits.is_empty();
+            alloc.set_title(TurnSection::BranchCue, title);
+            let full_top_k = if s.pointer_packing {
+                s.recall_full_top_k.min(2)
+            } else {
+                BRANCH_CUE_LIMIT
+            };
+            for (idx, m) in branch_hits.into_iter().enumerate() {
+                if let Some(id) = m["id"].as_i64() {
+                    branch_candidate_ids.push(id);
+                }
+                let fit = if idx >= full_top_k {
+                    MemoryFitPolicy::PointerOnly
+                } else {
+                    MemoryFitPolicy::FullOrPointer
+                };
+                alloc.push_memory(
+                    TurnSection::BranchCue,
+                    branch_cue_score(&m, idx),
+                    idx,
+                    m,
+                    MemoryLineStyle::ShortRecall,
+                    fit,
+                );
+            }
+        }
+    }
+    Ok((had_branch_candidates, branch_candidate_ids))
+}
+
+/// What the recall step leaves for the prompt's outcome notes and skill suggestions.
+struct RecallPush {
+    reason: Option<&'static str>,
+    candidates_present: bool,
+    #[cfg(feature = "library")]
+    prefetched_skills: Option<Vec<Value>>,
+}
+
+/// Recalls memories for a new prompt and pushes the ones worth showing, or notes why recall was skipped or missed.
+fn push_recalled_memories(
+    env: HookEnv<'_>,
+    st: &Session,
+    branch_candidate_ids: &[i64],
+    push_ctx: PushOrPullContext,
+    alloc: &mut TurnAllocator,
+) -> Result<RecallPush> {
+    let HookEnv {
+        s,
+        e,
+        project,
+        dir,
+        session_id,
+        db,
+        ..
+    } = env;
+    let trimmed_prompt = e.prompt.trim();
+    let mut out = RecallPush {
+        reason: None,
+        candidates_present: false,
+        #[cfg(feature = "library")]
+        prefetched_skills: None,
+    };
+    let skip = if !db.exists() {
+        Some("no_db")
+    } else if trimmed_prompt.is_empty() {
+        Some("empty_prompt")
+    } else if trimmed_prompt.starts_with('/') {
+        Some("slash_command")
+    } else {
+        None
+    };
+    if let Some(reason) = skip {
+        note_recall_outcome(
+            s,
+            dir,
+            "recall_skip",
+            project,
+            session_id,
+            &[],
+            Some(reason),
+            0,
+        );
+        return Ok(out);
+    }
+    let signals = extract_task_signals(&e.prompt, &e.cwd);
+    let query = build_recall_query(&e.prompt, &signals);
+    let recall_limit = (s.recall_limit * 2).min(20);
+    // Twice the limit, so memories already shown in this session do not leave the prompt short.
+    let mut hits = timed("hook.recall", SpanStart::Skip, || {
+        #[cfg(feature = "library")]
+        if s.skills && s.resident && !s.models.is_empty() {
+            let (hits, skills) = recall_and_skills_pipelined(
+                env.state,
+                db,
+                s,
+                project,
+                &query,
+                &signals.anchors,
+                recall_limit,
+                &e.prompt,
+                &st.skills_shown,
+            )?;
+            out.prefetched_skills = Some(skills);
+            return Ok(hits);
+        }
+        recall(s, db, project, &query, &signals.anchors, recall_limit)
+    })?;
+    let (mut raw_total, mut after_floors) = (0usize, 0usize);
+    if let Some(list) = hits["memories"].as_array_mut() {
+        raw_total = list.len();
+        list.retain(|m| passes_floors(m, s.effective_cos_floor(), s.inject_floor));
+        after_floors = list.len();
+        list.retain(|m| {
+            m["id"]
+                .as_i64()
+                .is_none_or(|id| !st.shown.contains(&id) && !branch_candidate_ids.contains(&id))
+        });
+        list.truncate(s.recall_limit);
+        if s.follow_up_recall
+            && e.name == "UserPromptSubmit"
+            && signals.anchors.is_empty()
+            && list.iter().filter(|m| m["scope"] == project).count() < s.recall_limit
+            && let Some(mut contextual) = follow_up_hits(s, e, db, project, &st.shown)
+        {
+            contextual.retain(|m| !list.iter().any(|old| old["id"] == m["id"]));
+            if !contextual.is_empty() {
+                list.retain(|m| m["scope"] == project);
+                list.extend(contextual);
+                list.truncate(s.recall_limit);
+                out.reason = Some("previous_reply");
+            }
+        }
+    }
+    let mut kept_after_push_or_pull = 0usize;
+    alloc.set_title(TurnSection::RecalledMemories, "Possibly relevant memories");
+    for (idx, m) in hits["memories"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let p_need = recall_relevance_prob(m, idx);
+        let text = m["text"].as_str().unwrap_or_default();
+        let full_cut = text
+            .char_indices()
+            .nth(FULL_RECALL_CHARS)
+            .map_or(text.len(), |(i, _)| i);
+        let ptr_cut = text
+            .char_indices()
+            .nth(POINTER_RECALL_CHARS)
+            .map_or(text.len(), |(i, _)| i);
+        let decision = push_ctx.decide(p_need, full_cut, ptr_cut);
+        if decision == PushDecision::Omit {
+            continue;
+        }
+        kept_after_push_or_pull += 1;
+        let fit = if decision == PushDecision::Pointer
+            || (s.pointer_packing && idx >= s.recall_full_top_k)
+        {
+            MemoryFitPolicy::PointerOnly
+        } else {
+            MemoryFitPolicy::FullOrPointer
+        };
+        alloc.push_memory(
+            TurnSection::RecalledMemories,
+            p_need,
+            idx,
+            m.clone(),
+            MemoryLineStyle::ShortRecall,
+            fit,
+        );
+    }
+    out.candidates_present = kept_after_push_or_pull > 0;
+    if !out.candidates_present {
+        let (event, reason) = if raw_total == 0 {
+            ("recall_miss", "no_match")
+        } else if after_floors == 0
+            || kept_after_push_or_pull == 0
+                && after_floors > 0
+                && hits["memories"].as_array().is_some_and(|a| !a.is_empty())
+        {
+            ("recall_miss", "below_floor")
+        } else {
+            ("recall_skip", "already_shown")
+        };
+        note_recall_outcome(s, dir, event, project, session_id, &[], Some(reason), 0);
+    }
+    Ok(out)
+}
+
+/// Logs which branch-cue and recalled memories a prompt delivered, or that the budget left them out.
+fn note_prompt_outcomes(
+    env: HookEnv<'_>,
+    allocated: &AllocatedTurn,
+    had_branch_candidates: bool,
+    recall_reason: Option<&'static str>,
+    recall_candidates_present: bool,
+) {
+    let HookEnv {
+        s,
+        project,
+        dir,
+        session_id,
+        ..
+    } = env;
+    let mut recalled_ids: Vec<Value> = Vec::new();
+    let mut recalled_anchor_hits = 0usize;
+    let mut branch_ids: Vec<Value> = Vec::new();
+    for (section, m, _) in &allocated.memories {
+        match section {
+            TurnSection::RecalledMemories => {
+                if m["match"] == "anchor" {
+                    recalled_anchor_hits += 1;
+                }
+                recalled_ids.push(m["id"].clone());
+            }
+            TurnSection::BranchCue => {
+                branch_ids.push(m["id"].clone());
+            }
+            _ => {}
+        }
+    }
+    if !branch_ids.is_empty() {
+        note_recall_outcome(
+            s,
+            dir,
+            "branch_cue",
+            project,
+            session_id,
+            &branch_ids,
+            Some("branch_switch"),
+            branch_ids.len(),
+        );
+    } else if had_branch_candidates {
+        note_recall_outcome(
+            s,
+            dir,
+            "branch_cue_skip",
+            project,
+            session_id,
+            &[],
+            Some("budget_full"),
+            0,
+        );
+    }
+    if !recalled_ids.is_empty() {
+        note_recall_outcome(
+            s,
+            dir,
+            "recall",
+            project,
+            session_id,
+            &recalled_ids,
+            recall_reason,
+            recalled_anchor_hits,
+        );
+    } else if recall_candidates_present {
+        note_recall_outcome(
+            s,
+            dir,
+            "recall_skip",
+            project,
+            session_id,
+            &[],
+            Some("budget_full"),
+            0,
+        );
+    }
+}
+
+/// `Stop`: reads what the turn did and asks for at most one thing: a handoff, a skill fix, a fix memory or the
+/// periodic save. The caller saves the session.
+fn handle_stop(cx: EventCtx<'_>) -> Result<Option<Value>> {
+    let EventCtx { env, st, .. } = cx;
+    let HookEnv {
+        state,
+        s,
+        e,
+        project,
+        dir,
+        session_id,
+        db,
+        ..
+    } = env;
+    let mut out = None;
+    #[cfg(feature = "library")]
+    scan_untrusted_transcript(state, st, e, project);
+    if s.activity {
+        scan_skills(state, st, e, project);
+    }
+    // Trials of agents' skill edits end here, from the outcome log (#447). Off with `skill_rewrite`. Best effort.
+    #[cfg(feature = "library")]
+    if s.skill_rewrite {
+        let _ = crate::agent_skills::end_trials(state, s.skill_trial_uses);
+    }
+    // Skills this session watched that are never read stop being suggested (#448). Free; best effort.
+    #[cfg(feature = "library")]
+    if s.activity && !st.skill_watch.is_empty() {
+        let names: Vec<String> = st.skill_watch.iter().map(|w| w.name.clone()).collect();
+        let _ = crate::skills::mute_unread(state, &names);
+    }
+    // What the transcript shows since the last Stop: finished tool calls, edited files, a commit, and a test that
+    // failed and then passed after an edit (#693). A Stop that continues for a hook request does not read it, so
+    // the agent's reply to a request is counted at the next one.
+    let mut recovery = None;
+    if !e.stop_active
+        && !st.embed
+        && !e.agy
+        && let Some(capture) = st.fix_capture.as_mut()
+    {
+        let scan = capture.scan(&e.transcript, &e.cwd);
+        recovery = scan.offer;
+        if recovery.is_some() {
+            write_activity_row(
+                s,
+                dir,
+                &json!({"t": now_unix_ms(), "event": "fix_recovery", "project": project, "session": session_id}),
+            );
+        }
+        st.steps = st.steps.saturating_add(scan.steps);
+        if scan.gap {
+            // Too much happened since the last Stop to read it all: that counts as a full interval of work.
+            st.steps = st.steps.saturating_add(s.every_steps);
+        }
+        for file in &scan.touched {
+            crate::fix_capture::remember_recent(&mut st.touched, file);
+        }
+        st.commit_seen |= scan.commit;
+    }
+    let agy_non_normal =
+        e.agy && !e.termination_reason.is_empty() && e.termination_reason != "NO_TOOL_CALL";
+    let disposable_subagent = st.subagent;
+    let allow_handoff = !disposable_subagent;
+    let tail = (allow_handoff && !st.handoff_asked && !e.transcript.is_empty())
+        .then(|| transcript_tail(Path::new(&e.transcript)))
+        .flatten();
+    let size_handoff = (allow_handoff && s.handoff_tokens > 0 && !st.handoff_asked)
+        .then(|| tail.map(|t| t.tokens))
+        .flatten()
+        .filter(|&n| n >= s.handoff_tokens);
+    let idle_handoff = if allow_handoff && !st.handoff_asked {
+        st.idle_handoff_due.or_else(|| {
+            let t = tail?;
+            let mins =
+                idle_handoff_minutes_hit(s, t, time::OffsetDateTime::now_utc().unix_timestamp())?;
+            Some((mins, t.tokens))
+        })
+    } else {
+        None
+    };
+    if e.stop_active || st.embed {
+        st.embed = false;
+        st.turn_prompt_hash = None;
+        embed_in_background(s, db)?;
+    } else if agy_non_normal {
+        st.turn_prompt_hash = None;
+    } else if let Some(tokens) = size_handoff {
+        // A long session: every call re-reads all of it (83% of a week's cost was on calls past 200k, #238).
+        st.handoff_asked = true;
+        st.idle_handoff_due = None;
+        st.mark_asked(); // the handoff stands in for the periodic save
+        let today = time::OffsetDateTime::now_local()?.date().to_string();
+        let reason = HANDOFF
+            .replace("{tokens}", &format!("{}k", tokens / 1000))
+            .replace("{today}", &today)
+            .replace("{project}", project)
+            + &changed_hint(&stop_git_status(&e.cwd).unwrap_or_default(), &st.touched);
+        out = Some(stop_ask(e, reason));
+    } else if let Some((idle_min, tokens)) = idle_handoff {
+        // Resumed after 1h cache expiry with a large context (#379): hand off before paying repeated cold cache writes.
+        st.handoff_asked = true;
+        st.idle_handoff_due = None;
+        st.mark_asked();
+        let today = time::OffsetDateTime::now_local()?.date().to_string();
+        let reason = IDLE_HANDOFF
+            .replace("{idle_min}", &idle_min.to_string())
+            .replace("{tokens}", &format!("{}k", tokens / 1000))
+            .replace("{today}", &today)
+            .replace("{project}", project)
+            + &changed_hint(&stop_git_status(&e.cwd).unwrap_or_default(), &st.touched);
+        out = Some(stop_ask(e, reason));
+    } else if let Some(w) = (s.skill_rewrite && !st.skill_edit_asked)
+        .then(|| st.skill_watch.iter().find(|w| w.read && w.failed))
+        .flatten()
+    {
+        // Evidence only (#446): the agent read the skill and one of its scripts failed. Once per session, never
+        // with another request. It goes before the periodic save, while the failure is fresh; the save waits one
+        // Stop (the agent's own Stop after a request is `stop_active`, so a save first could starve it).
+        st.skill_edit_asked = true;
+        let path = Path::new(&w.dir).join("SKILL.md");
+        let (failure, target) = w.failed_script.as_deref().map_or_else(
+            || {
+                (
+                    "a command using it".to_string(),
+                    "the failing step".to_string(),
+                )
+            },
+            |s| {
+                (
+                    format!("its script scripts/{s}"),
+                    format!("the step that runs scripts/{s}"),
+                )
+            },
+        );
+        let reason = SKILL_EDIT
+            .replace("{failure}", &failure)
+            .replace("{target}", &target)
+            .replace("{name}", &w.name)
+            .replace("{path}", &path.to_string_lossy())
+            .replace("{project}", project);
+        out = Some(stop_ask(e, reason));
+    } else if let Some(files) = recovery {
+        st.mark_asked();
+        for file in &files {
+            if !st.recovered.contains(file) {
+                st.recovered.push(file.clone());
+            }
+        }
+        let today = time::OffsetDateTime::now_local()?.date();
+        let reason = format!(
+            "Footnote memory: a test failed, files were edited, and the same test passed. If you learned a durable fix that is not already remembered, use footnote_remember once with kind \"fix\", project scope {project:?}, and observed_at \"{today}\". Describe the problem, cause, and fix in one sentence. These are candidate repo-relative paths from completed edits. Keep only the paths the fix actually concerns in \"code\": {}. Skip routine retries or uncertain causes, then finish the turn.",
+            json!(files)
+        );
+        out = Some(stop_ask(e, reason));
+    } else if let Some((shas, files)) = std::mem::take(&mut st.commit_seen)
+        .then(|| fix_commits_since(&e.cwd, st.started_at, &st.fix_commits))
+        .flatten()
+    {
+        // A `fix:` commit of this session (#693): once per SHA, and not when the test recovery already asked for the
+        // files it landed.
+        for sha in shas {
+            if st.fix_commits.len() == 32 {
+                st.fix_commits.remove(0);
+            }
+            st.fix_commits.push(sha);
+        }
+        if files.iter().any(|f| st.recovered.contains(f)) {
+            st.turn_prompt_hash = None;
+        } else {
+            st.mark_asked();
+            let today = time::OffsetDateTime::now_local()?.date();
+            let reason = format!(
+                "Footnote memory: this session committed a fix. If you learned a durable fix that is not already remembered, use footnote_remember once with kind \"fix\", project scope {project:?}, and observed_at \"{today}\". Describe the problem, cause, and fix in one sentence. These are the repo-relative files of the commit. Keep only the paths the fix actually concerns in \"code\": {}. Skip a routine or uncertain change, then finish the turn.",
+                json!(files)
+            );
+            out = Some(stop_ask(e, reason));
+        }
+    } else if !disposable_subagent
+        && (st.turns.saturating_sub(st.asked_at) >= s.every_turns || st.work_due(s.every_steps))
+    {
+        st.mark_asked();
+        let today = time::OffsetDateTime::now_local()?.date().to_string();
+        let reason = SAVE
+            .replace("{today}", &today)
+            .replace("{project}", project)
+            + &changed_hint(&stop_git_status(&e.cwd).unwrap_or_default(), &st.touched);
+        out = Some(stop_ask(e, reason));
+    } else {
+        st.turn_prompt_hash = None;
     }
     Ok(out)
 }
