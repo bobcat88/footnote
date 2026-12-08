@@ -119,6 +119,17 @@ fn switch_from(
 
 static SINK: OnceLock<Option<Mutex<File>>> = OnceLock::new();
 
+fn open_metrics_sink(dir: &Path) -> Option<File> {
+    crate::state::ensure_private_dir(dir).ok()?;
+    let metrics_path = dir.join("metrics.jsonl");
+    crate::no_links(&metrics_path).ok()?;
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(metrics_path)
+        .ok()
+}
+
 fn write(mut v: Value) {
     let sink = SINK.get_or_init(|| {
         // Started by `cargo test` without its own state folder: never write into the user's real metrics file.
@@ -128,12 +139,7 @@ fn write(mut v: Value) {
             return None;
         }
         let dir = crate::state::state_dir().ok()?;
-        crate::state::ensure_private_dir(&dir).ok()?;
-        let f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join("metrics.jsonl"));
-        f.ok().map(Mutex::new)
+        open_metrics_sink(&dir).map(Mutex::new)
     });
     v["t"] = json!(unix_ms());
     v["pid"] = json!(std::process::id());
@@ -336,11 +342,15 @@ fn summarize(path: &Path, top: usize, now: u64) -> Value {
             .metadata()
             .map_or(0, |m| m.len())
             .saturating_sub(TAIL_BYTES);
+        const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
         let mut reader = BufReader::with_capacity(1 << 16, file);
         let (mut line, mut offset, mut valid) = (Vec::new(), 0u64, true);
         loop {
             line.clear();
-            let Ok(n) = reader.read_until(b'\n', &mut line) else {
+            let Ok(n) = (&mut reader)
+                .take((MAX_LINE_BYTES + 1) as u64)
+                .read_until(b'\n', &mut line)
+            else {
                 break;
             };
             if n == 0 {
@@ -348,6 +358,14 @@ fn summarize(path: &Path, top: usize, now: u64) -> Value {
             }
             let start = offset;
             offset += n as u64;
+            if line.len() > MAX_LINE_BYTES {
+                if !line.ends_with(b"\n")
+                    && let Ok(skipped) = crate::state::discard_until_newline(&mut reader)
+                {
+                    offset += skipped;
+                }
+                continue;
+            }
             let text = String::from_utf8_lossy(&line);
             // A file that is not valid UTF-8 has never produced a step table.
             valid &= matches!(text, std::borrow::Cow::Borrowed(_));
@@ -707,5 +725,54 @@ mod tests {
         assert!(s.done);
         let d = Span::new("y");
         drop(d); // records ok:false; must not panic
+    }
+
+    #[test]
+    fn summarize_skips_overlong_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("metrics.jsonl");
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&path).unwrap();
+            let overlong = format!(
+                "{{\"span\":\"too_big\",\"ms\":1.0,\"ok\":true,\"pad\":\"{}\"}}\n",
+                "a".repeat(4 * 1024 * 1024 + 64)
+            );
+            f.write_all(overlong.as_bytes()).unwrap();
+            f.write_all(br#"{"span":"ok_step","ms":12.5,"ok":true,"t":1000,"pid":1}"#)
+                .unwrap();
+            f.write_all(b"\n").unwrap();
+        }
+        let s = summarize(&path, 10, 2000).to_string();
+        assert!(s.contains("ok_step"), "expected ok_step in summary:\n{s}");
+        assert!(!s.contains("too_big"), "expected too_big to be skipped");
+    }
+
+    #[test]
+    fn open_metrics_sink_refuses_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_dir = dir.path().join("target");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let link_dir = dir.path().join("link");
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &link_dir.to_string_lossy(),
+                    &target_dir.to_string_lossy(),
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target_dir, &link_dir).unwrap();
+        }
+        assert!(open_metrics_sink(&link_dir).is_none());
+        assert!(open_metrics_sink(&target_dir).is_some());
     }
 }

@@ -35,8 +35,39 @@ pub fn session_id() -> String {
 
 /// Load a MAC key. Accepts 64 hex characters or raw bytes of at least 32 bytes.
 pub fn load_key(path: &Path) -> Result<Vec<u8>> {
+    const MAX_KEY_BYTES: u64 = 1024;
     crate::no_links(path)?;
-    let raw = std::fs::read(path).with_context(|| format!("read MAC key {}", path.display()))?;
+    let leaf_meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("stat MAC key {}", path.display()))?;
+    if !leaf_meta.file_type().is_file() {
+        bail!("MAC key {} must be a regular file", path.display());
+    }
+    let file = File::open(path).with_context(|| format!("read MAC key {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("stat MAC key {}", path.display()))?;
+    if !meta.is_file() {
+        bail!("MAC key {} must be a regular file", path.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        if mode & 0o077 != 0 {
+            eprintln!(
+                "footnote: MAC key {} has overly permissive permissions ({:03o}); consider chmod 600",
+                path.display(),
+                mode & 0o777
+            );
+        }
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_KEY_BYTES + 1)
+        .read_to_end(&mut raw)
+        .with_context(|| format!("read MAC key {}", path.display()))?;
+    if raw.len() as u64 > MAX_KEY_BYTES {
+        bail!("MAC key {} exceeds {MAX_KEY_BYTES} bytes", path.display());
+    }
     let trimmed: Vec<u8> = raw
         .iter()
         .copied()
@@ -563,24 +594,32 @@ fn verify_with_len(path: &Path, key: Option<&[u8]>) -> Result<(AuditHead, u64)> 
         .with_context(|| format!("lock audit log {}", path.display()))?;
     let key = key.map(hmac_key);
     let mut head = AuditHead::default();
+    const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
     let mut reader = BufReader::new(file);
-    // One buffer for every line. `read_line` keeps the `\n`, which `trim` and `from_str` ignore.
-    let mut line = String::new();
+    // One buffer for every line. Reading raw bytes first avoids failing with UTF-8 errors when
+    // a multi-byte code point straddles MAX_LINE_BYTES + 1.
+    let mut buf = Vec::new();
     let mut number = 0_usize;
     loop {
-        line.clear();
+        buf.clear();
         number += 1;
-        let read = reader
-            .read_line(&mut line)
+        let read = (&mut reader)
+            .take((MAX_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut buf)
             .with_context(|| format!("read audit line {number}"))?;
         if read == 0 {
             break;
         }
+        if buf.len() > MAX_LINE_BYTES {
+            bail!("audit line {number}: exceeds {MAX_LINE_BYTES} bytes");
+        }
+        let line = std::str::from_utf8(&buf)
+            .with_context(|| format!("audit line {number}: invalid UTF-8"))?;
         if line.trim().is_empty() {
             continue;
         }
-        let entry: Value = serde_json::from_str(&line)
-            .with_context(|| format!("audit line {number}: not JSON"))?;
+        let entry: Value =
+            serde_json::from_str(line).with_context(|| format!("audit line {number}: not JSON"))?;
         let seq = entry["seq"].as_u64().unwrap_or(0);
         if seq != head.seq + 1 {
             bail!(
@@ -1458,6 +1497,45 @@ mod tests {
         assert!(
             per_session.values().all(|&n| n == PER_WRITER),
             "{per_session:?}"
+        );
+    }
+
+    #[test]
+    fn load_key_rejects_oversized_file_and_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.key");
+        std::fs::write(&big, vec![b'a'; 1025]).unwrap();
+        let err = load_key(&big).unwrap_err();
+        assert!(
+            err.to_string().contains("1024"),
+            "expected size limit error, got: {err}"
+        );
+        assert!(load_key(dir.path()).is_err());
+    }
+
+    #[test]
+    fn verify_rejects_overlong_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let mut big = vec![b'x'; 4 * 1024 * 1024 + 16];
+        big.push(b'\n');
+        std::fs::write(&path, &big).unwrap();
+        let err = verify(&path, None).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds"),
+            "expected overlong line error, got: {err}"
+        );
+
+        // Multi-byte UTF-8 char straddling MAX_LINE_BYTES + 1 must still report the size error.
+        let utf8_path = dir.path().join("audit_utf8.jsonl");
+        let mut straddle = vec![b'x'; 4 * 1024 * 1024];
+        straddle.extend_from_slice("é".as_bytes());
+        straddle.push(b'\n');
+        std::fs::write(&utf8_path, &straddle).unwrap();
+        let utf8_err = verify(&utf8_path, None).unwrap_err();
+        assert!(
+            utf8_err.to_string().contains("exceeds"),
+            "expected overlong line error on UTF-8 straddle, got: {utf8_err}"
         );
     }
 }
