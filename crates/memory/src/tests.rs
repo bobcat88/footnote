@@ -2921,11 +2921,53 @@ fn remember_rejects_superseding_retired_memory() {
         "mcp",
     )
     .expect_err("superseding a retired memory must be rejected");
+    // #479: one shared live-memory guard, one message.
     let msg = err.to_string();
-    assert!(
-        msg.contains("deleted") || msg.contains("supersede"),
-        "unexpected error: {msg}"
+    assert!(msg.contains("is not live"), "unexpected error: {msg}");
+}
+
+#[test]
+fn live_memory_guard_gives_one_message_for_every_write_on_a_retired_memory() {
+    let (_dir, mut c) = test_db();
+    let ids = save_test(
+        &mut c,
+        serde_json::json!([
+            {"text": "Retired fact for issue 479 on src/guard.rs.", "kind": "fact", "scope": "global", "observed_at": "2026-12-01"},
+            {"text": "Private fact for issue 479 on src/guard.rs.", "kind": "fact", "scope": "personal", "observed_at": "2026-12-01"}
+        ]),
     );
+    let (retired, personal) = (ids[0], ids[1]);
+    super::archive_memory(&mut c, retired).unwrap();
+    let status = status_by_chunk(&c, retired);
+    assert_ne!(status, "indexed");
+    let expected = format!("memory {retired} is not live (status: {status})");
+
+    let errors = [
+        super::reanchor(&mut c, retired, "src/guard.rs", "src/live.rs").unwrap_err(),
+        super::undo_reanchor(&mut c, retired).unwrap_err(),
+        super::supersede_memory(&mut c, retired, "Replacement for issue 479.", None, &[])
+            .unwrap_err(),
+        super::archive_memory(&mut c, retired).unwrap_err(),
+        mcp_supersede(&mut c, "global", "fact", retired).unwrap_err(),
+    ];
+    for err in &errors {
+        assert_eq!(err.to_string(), expected);
+    }
+
+    // Visibility rules still come first: agent paths never see a personal memory.
+    let hidden = format!("no agent memory with id {personal}");
+    let errors = [
+        super::reanchor(&mut c, personal, "src/guard.rs", "src/live.rs").unwrap_err(),
+        super::undo_reanchor(&mut c, personal).unwrap_err(),
+        super::supersede_memory(&mut c, personal, "Replacement for issue 479.", None, &[])
+            .unwrap_err(),
+        super::archive_memory(&mut c, personal).unwrap_err(),
+        mcp_supersede(&mut c, "personal", "fact", personal).unwrap_err(),
+    ];
+    for err in &errors {
+        assert_eq!(err.to_string(), hidden);
+    }
+    assert_eq!(status_by_chunk(&c, personal), "indexed");
 }
 
 fn mcp_supersede(

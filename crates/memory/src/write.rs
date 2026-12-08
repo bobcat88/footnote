@@ -5,9 +5,9 @@ use super::{
     MEMORY_SCOPE, MemoryTtl, PUBLIC_MEMORY, PathBuf, RECALL_SNIPPET_LIMIT, Result,
     SUPERSESSION_COSINE_THRESHOLD, Value, anchor_list, attach_possible_supersedes, bail,
     current_utc_date, date, end_of_day, expired_sessions, extract_text_anchors, field, has_files,
-    has_tags, json, lexical, memory_source, mentions_project, normalize_scope, now_secs, params,
-    project_scope, reindex, retire, retire_status, semantic, sensitive_content_reason,
-    source_status, tag_list, undo_merges,
+    has_tags, json, lexical, live_memory_source, memory_source, mentions_project, normalize_scope,
+    now_secs, params, project_scope, reindex, retire, retire_status, semantic,
+    sensitive_content_reason, source_status, tag_list, undo_merges,
 };
 use crate::store_ops::{
     MemoryRecord, RecurrenceState, agent_memory_source, ensure_write_tables, write_memory_tx,
@@ -484,12 +484,7 @@ pub(crate) fn parse_remember_item<'a>(
         Value::Null => None,
         v => {
             let target_chunk = v.as_i64().context("`supersedes` must be a memory id")?;
-            let (source, private) = memory_source(tx, target_chunk, origin == "mcp")?;
-            let status = source_status(tx, source)?;
-            anyhow::ensure!(
-                status == "indexed",
-                "cannot supersede memory {target_chunk} with status `{status}`"
-            );
+            let (source, private) = live_memory_source(tx, target_chunk, origin == "mcp")?;
             anyhow::ensure!(
                 private == (scope == "personal"),
                 "supersession crosses the personal scope boundary"

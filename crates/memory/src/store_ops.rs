@@ -211,6 +211,19 @@ pub(crate) fn source_status(c: &Connection, source: i64) -> Result<String> {
     )
 }
 
+/// Source id and privacy flag of a live (`indexed`) memory from its chunk id (#479).
+/// Rejects unknown ids (and `personal` ids when `agent` is true) via [`memory_source`],
+/// and rejects any non-live status with one consistent message.
+pub(crate) fn live_memory_source(c: &Connection, chunk: i64, agent: bool) -> Result<(i64, bool)> {
+    let (source, private) = memory_source(c, chunk, agent)?;
+    let status = source_status(c, source)?;
+    anyhow::ensure!(
+        status == "indexed",
+        "memory {chunk} is not live (status: {status})"
+    );
+    Ok((source, private))
+}
+
 pub(crate) fn chunk_of(c: &Connection, source: i64) -> Result<i64> {
     Ok(c.query_row(
         "SELECT min(id) FROM chunks WHERE source_id=?1",
