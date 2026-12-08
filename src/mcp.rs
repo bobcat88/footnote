@@ -1248,165 +1248,11 @@ fn dispatch(
     match name {
         "footnote_route" => route_tool(shared, args, session_meta),
         "footnote_route_outcome" => route_outcome_tool(shared, args),
-        "footnote_recall" => {
-            #[allow(unused_mut)]
-            let mut results = recall(db, args, session_meta)?;
-            #[cfg(feature = "memory")]
-            if let Some(binding) = session_meta.context_binding.as_ref() {
-                let effective_project = args["project"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty())
-                    .or(session_project);
-                let delivery = crate::hook::load_shared_delivery(db, binding, effective_project);
-                let mut newly_shown: Vec<(i64, String)> = Vec::new();
-                if let Some(hits) = results["results"].as_array_mut() {
-                    for hit in hits {
-                        let already = delivery.as_ref().is_some_and(|d| d.mark(hit));
-                        if !already
-                            && let (Some(id), Some(text), Some(path)) = (
-                                hit["id"].as_i64(),
-                                hit["text"].as_str(),
-                                hit["path"].as_str(),
-                            )
-                            && path.starts_with(footnote_search::store::MEMORY_PREFIX)
-                            && (hit["status"].is_null() || hit["status"] == "indexed")
-                        {
-                            newly_shown.push((id, text.to_string()));
-                        }
-                    }
-                }
-                if !newly_shown.is_empty()
-                    && let Ok(c) = read_db(db)
-                    && is_memory_store(db, &c).unwrap_or(false)
-                {
-                    let verified =
-                        verify_public_project_memories(&c, binding.project(), &newly_shown);
-                    crate::hook::record_mcp_shown(db, binding, &verified);
-                }
-            }
-            Ok(compact_unless_verbose(results, args))
-        }
+        "footnote_recall" => recall_tool(db, args, session_meta),
         // Not listed in tools/list: the memory hook's per-prompt recall through the resident daemon (models stay loaded).
         #[cfg(feature = "memory")]
         "footnote_memory_recall" => memory_recall(db, args),
-        "footnote_get" => {
-            let c = read_db(db)?;
-            let record = enum_arg(args, "kind", &["chunk", "record"], "chunk")? == "record";
-            let is_mem = is_memory_store(db, &c)?;
-            #[cfg(feature = "memory")]
-            let delivery = if is_mem
-                && args["full"] != true
-                && let Some(binding) = session_meta.context_binding.as_ref()
-            {
-                crate::hook::load_shared_delivery(db, binding, None)
-            } else {
-                None
-            };
-            let one = |id| -> Result<(Value, bool)> {
-                if record {
-                    #[allow(unused_mut)]
-                    let mut hit = record_by_id(&c, id, session_project)?;
-                    let is_chunk = hit["resolved_kind"] == "chunk";
-                    #[cfg(feature = "memory")]
-                    if is_chunk && let Some(delivery) = &delivery {
-                        delivery.mark(&mut hit);
-                    }
-                    Ok((hit, is_chunk))
-                } else {
-                    // A forgotten, superseded or other-project memory reads as an unknown id (#534).
-                    #[cfg(feature = "memory")]
-                    if is_mem && !crate::memory::agent_can_read(&c, id, session_project)? {
-                        bail!("chunk not found: id={id}");
-                    }
-                    #[allow(unused_mut)]
-                    let mut hit = chunk_by_id(&c, id)?;
-                    #[cfg(feature = "memory")]
-                    if let Some(delivery) = &delivery {
-                        delivery.mark(&mut hit);
-                    }
-                    Ok((hit, true))
-                }
-            };
-            // Several ids in one call, so reading the memories a prompt pointed to is one round trip (#511).
-            let Value::Array(list) = &args["id"] else {
-                let req_id = int_arg(args, "id")?;
-                let (hit, is_chunk_hit) = one(req_id)?;
-                #[cfg(feature = "memory")]
-                if is_mem && is_chunk_hit {
-                    let logged_id = hit["id"].as_i64().unwrap_or(req_id);
-                    log_mcp_activity(db, &c, "get", None, session_meta, vec![logged_id]);
-                    if let Some(binding) = session_meta.context_binding.as_ref()
-                        && hit["already_shown"] != true
-                        && let (Some(id), Some(text), Some(path)) = (
-                            hit["id"].as_i64(),
-                            hit["text"].as_str(),
-                            hit["path"].as_str(),
-                        )
-                        && path.starts_with(footnote_search::store::MEMORY_PREFIX)
-                    {
-                        let verified = verify_public_project_memories(
-                            &c,
-                            binding.project(),
-                            &[(id, text.to_string())],
-                        );
-                        crate::hook::record_mcp_shown(db, binding, &verified);
-                    }
-                }
-                #[cfg(not(feature = "memory"))]
-                let _ = (is_mem, is_chunk_hit);
-                return Ok(compact_unless_verbose(hit, args));
-            };
-            ensure!(
-                (1..=MAX_LIMIT).contains(&list.len()),
-                "`id` takes 1 to {MAX_LIMIT} ids"
-            );
-            let mut hits = Vec::with_capacity(list.len());
-            let mut is_chunk_flags = Vec::with_capacity(list.len());
-            for v in list {
-                let id = v.as_i64().context("`id` entries must be integers")?;
-                let (hit, is_chunk) = one(id)
-                    .unwrap_or_else(|e| (json!({"id": id, "error": format!("{e:#}")}), false));
-                hits.push(hit);
-                is_chunk_flags.push(is_chunk);
-            }
-            #[cfg(feature = "memory")]
-            if is_mem {
-                let ids: Vec<i64> = hits
-                    .iter()
-                    .zip(is_chunk_flags.iter())
-                    .filter(|(h, is_chunk)| **is_chunk && h["error"].is_null())
-                    .filter_map(|(h, _)| h["id"].as_i64())
-                    .collect();
-                if !ids.is_empty() {
-                    log_mcp_activity(db, &c, "get", None, session_meta, ids);
-                }
-                if let Some(binding) = session_meta.context_binding.as_ref() {
-                    let newly_shown: Vec<(i64, String)> = hits
-                        .iter()
-                        .zip(is_chunk_flags.iter())
-                        .filter(|(h, is_chunk)| {
-                            **is_chunk && h["error"].is_null() && h["already_shown"] != true
-                        })
-                        .filter_map(|(h, _)| {
-                            let id = h["id"].as_i64()?;
-                            let text = h["text"].as_str()?;
-                            let path = h["path"].as_str()?;
-                            path.starts_with(footnote_search::store::MEMORY_PREFIX)
-                                .then(|| (id, text.to_string()))
-                        })
-                        .collect();
-                    if !newly_shown.is_empty() {
-                        let verified =
-                            verify_public_project_memories(&c, binding.project(), &newly_shown);
-                        crate::hook::record_mcp_shown(db, binding, &verified);
-                    }
-                }
-            }
-            #[cfg(not(feature = "memory"))]
-            let _ = (is_mem, is_chunk_flags);
-            Ok(compact_unless_verbose(Value::Array(hits), args))
-        }
+        "footnote_get" => get_tool(db, args, session_meta),
         // Backward-compatible alias for `footnote_get(kind="record")`.
         "footnote_get_record" => {
             let c = read_db(db)?;
@@ -1469,235 +1315,357 @@ fn dispatch(
             )
         }
         #[cfg(feature = "code")]
-        "footnote_code" => {
-            let root = match args["root"].as_str() {
-                Some(r) => std::path::PathBuf::from(footnote_core::path_map::map_host_path(r)),
-                None => std::env::current_dir()?,
-            };
-            // Only projects Footnote knows (hook-recorded or code-indexed), never any folder on the machine (#211, #345).
-            if !known_project(&crate::state::state_dir()?, &root) {
-                bail!(
-                    "{} is not a project Footnote knows: run `footnote code-index` or start an agent session there and try again",
-                    root.display()
-                );
-            }
-            let op = enum_arg(
-                args,
-                "op",
-                &[
-                    "symbol",
-                    "read",
-                    "impact",
-                    "outline",
-                    "unresolved",
-                    "map",
-                    "io",
-                    "stack",
-                    "frame",
-                    "refactor",
-                    "search",
-                ],
-                "symbol",
-            )?;
-            let target_batch = parse_target_batch(args, "target", 20, 300)?;
-            let target = if target_batch.is_some() {
-                None
-            } else {
-                optional_text(args, "target", 300)?
-            };
-            let to = optional_text(args, "to", 300)?;
-            let kind_arg = optional_text(args, "kind", 32)?;
-            let base = base_ref_arg(args)?;
-            if op != "impact" && base.is_some() {
-                bail!("`base` is only supported for op=impact");
-            }
-            if op != "refactor" && (to.is_some() || kind_arg.is_some()) {
-                bail!("`to` and `kind` are only supported for op=refactor");
-            }
-            let need = |what: &str| {
-                target
-                    .as_deref()
-                    .with_context(|| format!("op={op} needs `target`, {what}"))
-            };
-            let number = |key: &str, max: u64, default: u64| -> Result<usize> {
-                match args.get(key) {
-                    None | Some(Value::Null) => Ok(default as usize),
-                    Some(v) => Ok(v
-                        .as_u64()
-                        .filter(|n| (1..=max).contains(n))
-                        .with_context(|| format!("`{key}` must be 1 to {max} for op={op}"))?
-                        as usize),
-                }
-            };
-            if let Some(batch) = target_batch {
-                return code_batch(&root, &op, &batch, args, &number);
-            }
-            if op == "read"
-                && let Some(t) = target.as_deref()
-            {
-                let (expanded, _) = expand_read_targets(&[t.to_string()]);
-                if expanded.len() > 1 {
-                    return code_batch(&root, "read", &[t.to_string()], args, &number);
-                }
-            }
-            match op.as_str() {
-                "search" => {
-                    let pat = need("a regex or literal search pattern")?;
-                    let limit = number("limit", 50, 50)?;
-                    code_search(&root, &[pat.to_string()], limit)
-                }
-                // Architecture map (blocks, inter-block links, outside packages) (#345); `target` keeps one block (#529).
-                "map" => {
-                    let mut map = footnote_code::map(
-                        &app::code_db_fresh(&root)?,
-                        number("depth", 5, 2)?,
-                        target.as_deref(),
-                    )?;
-                    crate::find::add_block_memories(&mut map, &root);
-                    Ok(map)
-                }
-                // On-demand inputs and outputs map (files, config, env vars, tables, routes) (#16).
-                "io" => {
-                    let db = app::code_db(&root).ok();
-                    footnote_code::io_map(
-                        db.as_deref(),
-                        &root,
-                        footnote_code::IoMapOptions {
-                            target,
-                            limit: number("limit", 200, footnote_code::DEFAULT_IO_LIMIT as u64)?,
-                        },
-                    )
-                }
-                // The libraries the project uses, from manifests, else imports; reports the difference from the recorded
-                // stack but records nothing (recording is `footnote stack` on the command line).
-                "stack" => crate::stack::run(&root, &[], false),
-                // Readiness score and open questions; read-only (answers are given with `footnote frame --set`).
-                "frame" => crate::frame::run(&root, &[], false),
-                // Unified graph-first read (#46): symbol body+callers+callees in one call, outline-first for large files,
-                // guarded line slices (`path:start-end`), or clean fallback to normal Read/Grep/Glob.
-                "read" => {
-                    let opts = footnote_code::ReadOptions {
-                        limit: number("limit", 100, 30)?,
-                        caller_snippets: optional_bool(args, "callers")?,
-                        ..footnote_code::ReadOptions::default()
-                    };
-                    let db = app::code_db_fresh(&root)?;
-                    let target_read = need("a symbol, file path, or path:start-end slice")?;
-                    let (mut v, mut stats) = crate::code_pool::global_pool()
-                        .with_conn(&db, |c| {
-                            footnote_code::graph_read_in(c, &db, &root, target_read, opts)
-                        })?;
-                    if let Some((query, files)) = read_related_target(&v) {
-                        let related = crate::find::related(&query, &files, 3);
-                        if let Some(bytes) = attach_bounded_related(&mut v, related, MAX_RESPONSE) {
-                            stats.returned_bytes = bytes;
-                        }
-                    }
-                    log_lean_code(&stats);
-                    Ok(v)
-                }
-                // A file's definitions and line ranges, to read one of them instead of the whole file (#46, #240).
-                "outline" => {
-                    let db = app::code_db_fresh(&root)?;
-                    let path_arg = need("a file path")?;
-                    let lim = number("limit", 200, 150)?;
-                    let (v, stats) = crate::code_pool::global_pool().with_conn(&db, |c| {
-                        footnote_code::outline_bounded_in(c, &db, &root, path_arg, lim)
-                    })?;
-                    log_lean_code(&stats);
-                    Ok(v)
-                }
-                // Calls in a file or function the graph could not link, with candidates to grep.
-                "unresolved" => footnote_code::unresolved(
-                    &app::code_db_fresh(&root)?,
-                    need("a file or function")?,
-                    50,
-                ),
-                // The callers up to `depth` levels, the tests reached and the anchored memories, before a change.
-                // When `target` is omitted or `"diff"`, analyze the git diff against `base` (or working tree vs HEAD).
-                "impact" => {
-                    let depth = number("depth", 6, 3)?;
-                    let limit = number("limit", 100, 30)?;
-                    match target.as_deref() {
-                        None | Some("diff") => {
-                            app::code_impact_diff(&root, base.as_deref(), depth, limit)
-                        }
-                        Some(sym) => {
-                            ensure!(
-                                base.is_none(),
-                                "`base` applies only to diff impact (omit `target` or set `target=\"diff\"`)"
-                            );
-                            app::code_impact(&root, sym, depth, limit)
-                        }
-                    }
-                }
-                // Read-only atomic refactor planner (#53): returns deterministic plan + conflicts; never writes files.
-                "refactor" => {
-                    let raw_target = need("a target symbol or repo-relative source path")?;
-                    let new_target = to
-                        .as_deref()
-                        .context("op=refactor needs `to` (new symbol name or destination path)")?;
-                    let (refactor_kind, clean_target) =
-                        parse_mcp_refactor_kind(kind_arg.as_deref(), raw_target)?;
-                    let db = app::code_db(&root).ok().filter(|p| p.is_file());
-                    let plan = footnote_code::plan_refactor(
-                        db.as_deref(),
-                        &root,
-                        refactor_kind,
-                        clean_target,
-                        new_target,
-                    )?;
-                    Ok(plan.to_json())
-                }
-                _ => {
-                    let view = match (args["body"] == true, args["targeted"] == true) {
-                        (true, true) => bail!("use only one of `body` and `targeted`"),
-                        (true, false) => app::CodeView::Body,
-                        (false, true) => app::CodeView::Targeted,
-                        (false, false) => app::CodeView::Full,
-                    };
-                    let body_mode = match view {
-                        app::CodeView::Full => footnote_code::BodyMode::None,
-                        app::CodeView::Body => footnote_code::BodyMode::Full,
-                        app::CodeView::Targeted => footnote_code::BodyMode::Preview,
-                    };
-                    let name = need("a symbol name")?;
-                    let opts = footnote_code::ReadOptions {
-                        limit: number("limit", 100, 30)?,
-                        body: body_mode,
-                        caller_snippets: optional_bool(args, "callers")?,
-                        ..footnote_code::ReadOptions::default()
-                    };
-                    let db = app::code_db_fresh(&root)?;
-                    let (mut v, stats) = crate::code_pool::global_pool().with_conn(&db, |c| {
-                        footnote_code::lookup_with_stats_in(c, &db, &root, name, opts)
-                    })?;
-                    log_lean_code(&stats);
-                    if view == app::CodeView::Targeted {
-                        v["expand"] = json!(
-                            "Read path:lines (1-based, inclusive). Repeat without targeted for full links and related context. Re-index stale files first."
-                        );
-                        return Ok(v);
-                    }
-                    if v["symbols"].as_array().is_some_and(|s| !s.is_empty()) {
-                        let files: Vec<String> = v["symbols"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|s| s["path"].as_str().map(String::from))
-                            .collect();
-                        v["related"] = crate::find::related(name, &files, 3);
-                    }
-                    Ok(v)
-                }
-            }
-        }
+        "footnote_code" => code_tool(args),
         // Hidden internal RPCs for hook-to-daemon code-graph pooling and coalescing sync (#597); omitted from tools/list.
         #[cfg(feature = "code")]
         "footnote_code_sync_queue" => code_sync_queue_rpc(args),
         #[cfg(feature = "code")]
         "footnote_edit_impact" => edit_impact_rpc(args),
         other => bail!("unknown tool: {other}"),
+    }
+}
+
+/// `footnote_recall` on one product; marks and records the memories it shows (#60, #526).
+fn recall_tool(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Value> {
+    #[allow(unused_mut)]
+    let mut results = recall(db, args, session_meta)?;
+    #[cfg(feature = "memory")]
+    if let Some(binding) = session_meta.context_binding.as_ref() {
+        let effective_project = args["project"]
+            .as_str()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .or(session_meta.project.as_deref());
+        let delivery = crate::hook::load_shared_delivery(db, binding, effective_project);
+        if let Some(hits) = results["results"].as_array_mut() {
+            if let Some(delivery) = &delivery {
+                for hit in hits.iter_mut() {
+                    delivery.mark(hit);
+                }
+            }
+            if hits.iter().any(|h| h["already_shown"] != true)
+                && let Ok(c) = read_db(db)
+                && is_memory_store(db, &c).unwrap_or(false)
+            {
+                record_shown_hits(db, &c, binding, hits.iter());
+            }
+        }
+    }
+    Ok(compact_unless_verbose(results, args))
+}
+
+/// `footnote_get`: one id or a list of ids, as chunks or records; records the memories it shows (#511, #534).
+fn get_tool(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Value> {
+    let session_project = session_meta.project.as_deref();
+    let c = read_db(db)?;
+    let record = enum_arg(args, "kind", &["chunk", "record"], "chunk")? == "record";
+    let is_mem = is_memory_store(db, &c)?;
+    #[cfg(feature = "memory")]
+    let delivery = if is_mem
+        && args["full"] != true
+        && let Some(binding) = session_meta.context_binding.as_ref()
+    {
+        crate::hook::load_shared_delivery(db, binding, None)
+    } else {
+        None
+    };
+    let one = |id| -> Result<(Value, bool)> {
+        if record {
+            #[allow(unused_mut)]
+            let mut hit = record_by_id(&c, id, session_project)?;
+            let is_chunk = hit["resolved_kind"] == "chunk";
+            #[cfg(feature = "memory")]
+            if is_chunk && let Some(delivery) = &delivery {
+                delivery.mark(&mut hit);
+            }
+            Ok((hit, is_chunk))
+        } else {
+            // A forgotten, superseded or other-project memory reads as an unknown id (#534).
+            #[cfg(feature = "memory")]
+            if is_mem && !crate::memory::agent_can_read(&c, id, session_project)? {
+                bail!("chunk not found: id={id}");
+            }
+            #[allow(unused_mut)]
+            let mut hit = chunk_by_id(&c, id)?;
+            #[cfg(feature = "memory")]
+            if let Some(delivery) = &delivery {
+                delivery.mark(&mut hit);
+            }
+            Ok((hit, true))
+        }
+    };
+    // Several ids in one call, so reading the memories a prompt pointed to is one round trip (#511).
+    let Value::Array(list) = &args["id"] else {
+        let req_id = int_arg(args, "id")?;
+        let (hit, is_chunk_hit) = one(req_id)?;
+        #[cfg(feature = "memory")]
+        if is_mem && is_chunk_hit {
+            let logged_id = hit["id"].as_i64().unwrap_or(req_id);
+            log_mcp_activity(db, &c, "get", None, session_meta, vec![logged_id]);
+            if let Some(binding) = session_meta.context_binding.as_ref() {
+                record_shown_hits(db, &c, binding, [&hit]);
+            }
+        }
+        #[cfg(not(feature = "memory"))]
+        let _ = (is_mem, is_chunk_hit);
+        return Ok(compact_unless_verbose(hit, args));
+    };
+    ensure!(
+        (1..=MAX_LIMIT).contains(&list.len()),
+        "`id` takes 1 to {MAX_LIMIT} ids"
+    );
+    let mut hits = Vec::with_capacity(list.len());
+    let mut is_chunk_flags = Vec::with_capacity(list.len());
+    for v in list {
+        let id = v.as_i64().context("`id` entries must be integers")?;
+        let (hit, is_chunk) =
+            one(id).unwrap_or_else(|e| (json!({"id": id, "error": format!("{e:#}")}), false));
+        hits.push(hit);
+        is_chunk_flags.push(is_chunk);
+    }
+    #[cfg(feature = "memory")]
+    if is_mem {
+        let ids: Vec<i64> = hits
+            .iter()
+            .zip(is_chunk_flags.iter())
+            .filter(|(h, is_chunk)| **is_chunk && h["error"].is_null())
+            .filter_map(|(h, _)| h["id"].as_i64())
+            .collect();
+        if !ids.is_empty() {
+            log_mcp_activity(db, &c, "get", None, session_meta, ids);
+        }
+        if let Some(binding) = session_meta.context_binding.as_ref() {
+            let chunk_hits = hits
+                .iter()
+                .zip(&is_chunk_flags)
+                .filter(|(h, is_chunk)| **is_chunk && h["error"].is_null())
+                .map(|(h, _)| h);
+            record_shown_hits(db, &c, binding, chunk_hits);
+        }
+    }
+    #[cfg(not(feature = "memory"))]
+    let _ = (is_mem, is_chunk_flags);
+    Ok(compact_unless_verbose(Value::Array(hits), args))
+}
+
+/// `footnote_code`: validates the arguments, then runs one graph op or a batch on a known project.
+#[cfg(feature = "code")]
+fn code_tool(args: &Value) -> Result<Value> {
+    let root = match args["root"].as_str() {
+        Some(r) => std::path::PathBuf::from(footnote_core::path_map::map_host_path(r)),
+        None => std::env::current_dir()?,
+    };
+    // Only projects Footnote knows (hook-recorded or code-indexed), never any folder on the machine (#211, #345).
+    if !known_project(&crate::state::state_dir()?, &root) {
+        bail!(
+            "{} is not a project Footnote knows: run `footnote code-index` or start an agent session there and try again",
+            root.display()
+        );
+    }
+    let op = enum_arg(
+        args,
+        "op",
+        &[
+            "symbol",
+            "read",
+            "impact",
+            "outline",
+            "unresolved",
+            "map",
+            "io",
+            "stack",
+            "frame",
+            "refactor",
+            "search",
+        ],
+        "symbol",
+    )?;
+    let target_batch = parse_target_batch(args, "target", 20, 300)?;
+    let target = if target_batch.is_some() {
+        None
+    } else {
+        optional_text(args, "target", 300)?
+    };
+    let to = optional_text(args, "to", 300)?;
+    let kind_arg = optional_text(args, "kind", 32)?;
+    let base = base_ref_arg(args)?;
+    if op != "impact" && base.is_some() {
+        bail!("`base` is only supported for op=impact");
+    }
+    if op != "refactor" && (to.is_some() || kind_arg.is_some()) {
+        bail!("`to` and `kind` are only supported for op=refactor");
+    }
+    let need = |what: &str| {
+        target
+            .as_deref()
+            .with_context(|| format!("op={op} needs `target`, {what}"))
+    };
+    let number = |key: &str, max: u64, default: u64| -> Result<usize> {
+        match args.get(key) {
+            None | Some(Value::Null) => Ok(default as usize),
+            Some(v) => Ok(v
+                .as_u64()
+                .filter(|n| (1..=max).contains(n))
+                .with_context(|| format!("`{key}` must be 1 to {max} for op={op}"))?
+                as usize),
+        }
+    };
+    if let Some(batch) = target_batch {
+        return code_batch(&root, &op, &batch, args, &number);
+    }
+    if op == "read"
+        && let Some(t) = target.as_deref()
+    {
+        let (expanded, _) = expand_read_targets(&[t.to_string()]);
+        if expanded.len() > 1 {
+            return code_batch(&root, "read", &[t.to_string()], args, &number);
+        }
+    }
+    match op.as_str() {
+        "search" => {
+            let pat = need("a regex or literal search pattern")?;
+            let limit = number("limit", 50, 50)?;
+            code_search(&root, &[pat.to_string()], limit)
+        }
+        // Architecture map (blocks, inter-block links, outside packages) (#345); `target` keeps one block (#529).
+        "map" => {
+            let mut map = footnote_code::map(
+                &app::code_db_fresh(&root)?,
+                number("depth", 5, 2)?,
+                target.as_deref(),
+            )?;
+            crate::find::add_block_memories(&mut map, &root);
+            Ok(map)
+        }
+        // On-demand inputs and outputs map (files, config, env vars, tables, routes) (#16).
+        "io" => {
+            let db = app::code_db(&root).ok();
+            footnote_code::io_map(
+                db.as_deref(),
+                &root,
+                footnote_code::IoMapOptions {
+                    target,
+                    limit: number("limit", 200, footnote_code::DEFAULT_IO_LIMIT as u64)?,
+                },
+            )
+        }
+        // The libraries the project uses, from manifests, else imports; reports the difference from the recorded
+        // stack but records nothing (recording is `footnote stack` on the command line).
+        "stack" => crate::stack::run(&root, &[], false),
+        // Readiness score and open questions; read-only (answers are given with `footnote frame --set`).
+        "frame" => crate::frame::run(&root, &[], false),
+        // Unified graph-first read (#46): symbol body+callers+callees in one call, outline-first for large files,
+        // guarded line slices (`path:start-end`), or clean fallback to normal Read/Grep/Glob.
+        "read" => {
+            let opts = footnote_code::ReadOptions {
+                limit: number("limit", 100, 30)?,
+                caller_snippets: optional_bool(args, "callers")?,
+                ..footnote_code::ReadOptions::default()
+            };
+            let db = app::code_db_fresh(&root)?;
+            let target_read = need("a symbol, file path, or path:start-end slice")?;
+            let (mut v, mut stats) = crate::code_pool::global_pool().with_conn(&db, |c| {
+                footnote_code::graph_read_in(c, &db, &root, target_read, opts)
+            })?;
+            if let Some((query, files)) = read_related_target(&v) {
+                let related = crate::find::related(&query, &files, 3);
+                if let Some(bytes) = attach_bounded_related(&mut v, related, MAX_RESPONSE) {
+                    stats.returned_bytes = bytes;
+                }
+            }
+            log_lean_code(&stats);
+            Ok(v)
+        }
+        // A file's definitions and line ranges, to read one of them instead of the whole file (#46, #240).
+        "outline" => {
+            let db = app::code_db_fresh(&root)?;
+            let path_arg = need("a file path")?;
+            let lim = number("limit", 200, 150)?;
+            let (v, stats) = crate::code_pool::global_pool().with_conn(&db, |c| {
+                footnote_code::outline_bounded_in(c, &db, &root, path_arg, lim)
+            })?;
+            log_lean_code(&stats);
+            Ok(v)
+        }
+        // Calls in a file or function the graph could not link, with candidates to grep.
+        "unresolved" => {
+            footnote_code::unresolved(&app::code_db_fresh(&root)?, need("a file or function")?, 50)
+        }
+        // The callers up to `depth` levels, the tests reached and the anchored memories, before a change.
+        // When `target` is omitted or `"diff"`, analyze the git diff against `base` (or working tree vs HEAD).
+        "impact" => {
+            let depth = number("depth", 6, 3)?;
+            let limit = number("limit", 100, 30)?;
+            match target.as_deref() {
+                None | Some("diff") => app::code_impact_diff(&root, base.as_deref(), depth, limit),
+                Some(sym) => {
+                    ensure!(
+                        base.is_none(),
+                        "`base` applies only to diff impact (omit `target` or set `target=\"diff\"`)"
+                    );
+                    app::code_impact(&root, sym, depth, limit)
+                }
+            }
+        }
+        // Read-only atomic refactor planner (#53): returns deterministic plan + conflicts; never writes files.
+        "refactor" => {
+            let raw_target = need("a target symbol or repo-relative source path")?;
+            let new_target = to
+                .as_deref()
+                .context("op=refactor needs `to` (new symbol name or destination path)")?;
+            let (refactor_kind, clean_target) =
+                parse_mcp_refactor_kind(kind_arg.as_deref(), raw_target)?;
+            let db = app::code_db(&root).ok().filter(|p| p.is_file());
+            let plan = footnote_code::plan_refactor(
+                db.as_deref(),
+                &root,
+                refactor_kind,
+                clean_target,
+                new_target,
+            )?;
+            Ok(plan.to_json())
+        }
+        _ => {
+            let view = match (args["body"] == true, args["targeted"] == true) {
+                (true, true) => bail!("use only one of `body` and `targeted`"),
+                (true, false) => app::CodeView::Body,
+                (false, true) => app::CodeView::Targeted,
+                (false, false) => app::CodeView::Full,
+            };
+            let body_mode = match view {
+                app::CodeView::Full => footnote_code::BodyMode::None,
+                app::CodeView::Body => footnote_code::BodyMode::Full,
+                app::CodeView::Targeted => footnote_code::BodyMode::Preview,
+            };
+            let name = need("a symbol name")?;
+            let opts = footnote_code::ReadOptions {
+                limit: number("limit", 100, 30)?,
+                body: body_mode,
+                caller_snippets: optional_bool(args, "callers")?,
+                ..footnote_code::ReadOptions::default()
+            };
+            let db = app::code_db_fresh(&root)?;
+            let (mut v, stats) = crate::code_pool::global_pool().with_conn(&db, |c| {
+                footnote_code::lookup_with_stats_in(c, &db, &root, name, opts)
+            })?;
+            log_lean_code(&stats);
+            if view == app::CodeView::Targeted {
+                v["expand"] = json!(
+                    "Read path:lines (1-based, inclusive). Repeat without targeted for full links and related context. Re-index stale files first."
+                );
+                return Ok(v);
+            }
+            if v["symbols"].as_array().is_some_and(|s| !s.is_empty()) {
+                let files: Vec<String> = v["symbols"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|s| s["path"].as_str().map(String::from))
+                    .collect();
+                v["related"] = crate::find::related(name, &files, 3);
+            }
+            Ok(v)
+        }
     }
 }
 
@@ -3129,6 +3097,48 @@ fn configured_memory_models() -> Result<Vec<PathBuf>> {
 }
 
 #[cfg(feature = "memory")]
+/// Record the memory hits an MCP reply showed in the session's shown-log, so hooks and later calls skip them
+/// (#60). The one rule for `footnote_recall`, `footnote_get` (one id or a list) and the joined recall (#526).
+fn record_shown_hits<'a>(
+    db: &Path,
+    conn: &Connection,
+    binding: &crate::session_context::Binding,
+    hits: impl IntoIterator<Item = &'a Value>,
+) {
+    let verified = shown_hits(conn, binding.project(), hits);
+    crate::hook::record_mcp_shown(db, binding, &verified);
+}
+
+#[cfg(feature = "memory")]
+/// The hits [`record_shown_hits`] records: not `already_shown`, under `MEMORY_PREFIX`, with a null or `indexed`
+/// status, then confirmed by [`verify_public_project_memories`]. The status rule applies to every caller: get hits
+/// carry their source status too, and the SQLite check already refuses any source that is not `indexed`, so the
+/// rule only skips a lookup that would fail. It never widens what gets recorded.
+fn shown_hits<'a>(
+    conn: &Connection,
+    project: &str,
+    hits: impl IntoIterator<Item = &'a Value>,
+) -> Vec<(i64, String, String)> {
+    let newly_shown: Vec<(i64, String)> = hits
+        .into_iter()
+        .filter(|h| h["already_shown"] != true)
+        .filter(|h| h["status"].is_null() || h["status"] == "indexed")
+        .filter_map(|h| {
+            let id = h["id"].as_i64()?;
+            let text = h["text"].as_str()?;
+            h["path"]
+                .as_str()?
+                .starts_with(footnote_search::store::MEMORY_PREFIX)
+                .then(|| (id, text.to_string()))
+        })
+        .collect();
+    if newly_shown.is_empty() {
+        return Vec::new();
+    }
+    verify_public_project_memories(conn, project, &newly_shown)
+}
+
+#[cfg(feature = "memory")]
 /// Verify in SQLite that each `(chunk_id, text)` pair is an active, public (`PUBLIC_MEMORY`,
 /// never `personal`) memory matching `expected_project` before recording it in the shared shown-log.
 fn verify_public_project_memories(
@@ -4002,10 +4012,14 @@ fn joined_recall_response(db: &Path, args: &Value, session_meta: &SessionMeta) -
             .into_iter()
             .filter(|(id, _)| surviving.contains(id))
             .collect();
-        if !delivered.is_empty() {
-            let verified = verify_public_project_memories(mem_conn, binding.project(), &delivered);
-            crate::hook::record_mcp_shown(mem_db, binding, &verified);
-        }
+        // The joined view drops path and status, so each delivered memory goes back in as a memory hit.
+        let delivered: Vec<Value> = delivered
+            .into_iter()
+            .map(|(id, text)| {
+                json!({"id": id, "text": text, "path": footnote_search::store::MEMORY_PREFIX})
+            })
+            .collect();
+        record_shown_hits(mem_db, mem_conn, binding, &delivered);
     }
     Ok(out)
 }
@@ -5857,6 +5871,65 @@ mod tests {
         )
         .unwrap();
         assert_eq!(live["id"], beta);
+    }
+
+    /// #526: recall and get fed their own copy of the "newly shown" filter, and the copies drifted. Both now go through
+    /// `shown_hits`, so the same memory hit, read either way, records the same set.
+    #[cfg(feature = "memory")]
+    #[test]
+    fn recall_and_get_record_the_same_shown_memories() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("memory.db");
+        let mut conn = crate::app::open(&db, true).unwrap();
+        let saved = crate::memory::remember(
+            &mut conn,
+            &json!([
+                {"text": "Alpha deploys run from the release branch.", "kind": "fact", "scope": "alpha", "observed_at": "2026-12-08"},
+                {"text": "Alpha deploys skip the personal notes.", "kind": "fact", "scope": "personal", "observed_at": "2026-12-08"},
+            ]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        let public = saved["stored"][0]["id"].as_i64().unwrap();
+        drop(conn);
+
+        let meta = SessionMeta {
+            project: Some("alpha".into()),
+            ..Default::default()
+        };
+        let recalled = recall(
+            &db,
+            &json!({"query": "alpha deploys", "project": "alpha", "mode": "lexical"}),
+            &meta,
+        )
+        .unwrap();
+        let recalled_hits = recalled["results"].as_array().unwrap();
+        assert!(
+            recalled_hits.iter().any(|h| h["id"] == public),
+            "{recalled}"
+        );
+
+        let c = read_db(&db).unwrap();
+        let from_recall: Vec<_> = shown_hits(&c, "alpha", recalled_hits)
+            .into_iter()
+            .filter(|(id, ..)| *id == public)
+            .collect();
+        let from_get = shown_hits(&c, "alpha", [&chunk_by_id(&c, public).unwrap()]);
+        let from_get_record = shown_hits(
+            &c,
+            "alpha",
+            [&record_by_id(&c, public, Some("alpha")).unwrap()],
+        );
+        assert_eq!(from_recall.len(), 1, "{recalled}");
+        assert_eq!(from_recall, from_get);
+        assert_eq!(from_get, from_get_record);
+        // The personal memory is never recorded, whichever tool showed it.
+        assert!(
+            shown_hits(&c, "alpha", recalled_hits)
+                .iter()
+                .all(|(id, scope, _)| *id == public && scope == "alpha")
+        );
     }
 
     #[cfg(all(feature = "memory", feature = "library"))]
