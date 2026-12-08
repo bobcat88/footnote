@@ -324,6 +324,11 @@ pub fn corpora(state: &Path) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+fn should_skip_auto_corpus(db: &Path, state: &Path) -> bool {
+    db.starts_with(std::env::temp_dir())
+        || (is_transient_corpus_path(db) && !is_transient_corpus_path(state))
+}
+
 /// Add a corpus database to the list (absolute path, once). A failure here never fails the index or install that called it.
 pub fn record_corpus(db: &Path) {
     let Ok(state) = crate::state::state_dir() else {
@@ -332,7 +337,7 @@ pub fn record_corpus(db: &Path) {
     let db = std::path::absolute(db).unwrap_or_else(|_| db.to_path_buf());
     // shortcut: skip temp folders, bench/work artifacts, and worktree scratch directories so transient test/benchmark runs
     // do not pollute `corpora.json`; explicit `footnote corpora add` still registers any valid corpus.
-    if is_transient_corpus_path(&db) {
+    if should_skip_auto_corpus(&db, &state) {
         return;
     }
     // A list that cannot be read is left as it is (the error is not this command's to report).
@@ -1705,6 +1710,28 @@ fn code(_: &Path, _: &str, _: usize, _: &FindTiming) -> Value {
 
 #[cfg(test)]
 mod tests {
+    /// #601: transient DBs are skipped for persistent state, but registered when `state_dir` is also transient/isolated.
+    #[test]
+    fn transient_db_is_skipped_only_for_non_transient_state() {
+        use std::path::PathBuf;
+
+        let temp_db = std::env::temp_dir().join("footnote-test-601").join("k.db");
+        let temp_state = std::env::temp_dir().join("footnote-state-601");
+        let wt_db = PathBuf::from(r"C:\repo\.t3\worktrees\Footnote\wt1\target\tmp\k.db");
+        let wt_state = PathBuf::from(r"C:\repo\.t3\worktrees\Footnote\wt1\target\tmp\state");
+        let real_state = PathBuf::from(r"C:\Users\alice\AppData\Local\footnote");
+        let real_db = PathBuf::from(r"C:\Users\alice\notes\k.db");
+
+        assert!(super::should_skip_auto_corpus(&temp_db, &real_state));
+        assert!(super::should_skip_auto_corpus(&temp_db, &temp_state));
+        assert!(super::should_skip_auto_corpus(&temp_db, &wt_state));
+        assert!(super::should_skip_auto_corpus(&wt_db, &real_state));
+
+        assert!(!super::should_skip_auto_corpus(&wt_db, &wt_state));
+        assert!(!super::should_skip_auto_corpus(&wt_db, &temp_state));
+        assert!(!super::should_skip_auto_corpus(&real_db, &real_state));
+    }
+
     /// #425: a folder's indexing job blocks its own corpus only, never one whose slug merely starts the same.
     #[test]
     fn a_folder_slug_owns_its_database_names_only() {
