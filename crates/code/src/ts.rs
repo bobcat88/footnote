@@ -5195,12 +5195,39 @@ fn import_counts_with(
     max_files: usize,
     max_bytes: u64,
 ) -> Vec<((&'static str, String), usize)> {
+    import_counts_with_stats(root, max_files, max_bytes).0
+}
+
+/// CommonJS `require("x")`: a call to the identifier `require` whose first argument is a string. The JavaScript, TypeScript
+/// and TSX grammars share these node kinds, so the query compiles against each of them.
+const REQUIRE_QUERY: &str =
+    "(call_expression function: (identifier) @f arguments: (arguments . (string) @s))";
+
+/// How much work an import scan did, so a test can check that queries are compiled once per language and files parsed once (#520).
+#[derive(Default)]
+struct ImportScanStats {
+    imp_queries_compiled: usize,
+    require_queries_compiled: usize,
+    parses: usize,
+}
+
+/// Package counts keyed by (language, package), as `import_counts` returns them.
+type ImportCounts = Vec<((&'static str, String), usize)>;
+/// A file the import scan reads: its path, language and bytes.
+type ImportFile = (String, Lang, Vec<u8>);
+
+/// `import_counts_with`, also returning what the scan did.
+fn import_counts_with_stats(
+    root: &Path,
+    max_files: usize,
+    max_bytes: u64,
+) -> (ImportCounts, ImportScanStats) {
     let all = candidates(root);
     let tsconfigs = load_tsconfigs(root, &all);
     let canon_root = std::fs::canonicalize(root).ok();
     let mut clean_dirs = HashSet::new();
     let mut bad_dirs = HashSet::new();
-    let mut files: Vec<(String, Lang, Vec<u8>)> = Vec::new();
+    let mut files: Vec<ImportFile> = Vec::new();
     let mut js_stems: HashSet<String> = HashSet::new();
     let mut held: u64 = 0;
     for rel in &all {
@@ -5265,106 +5292,117 @@ fn import_counts_with(
                 .collect::<Vec<_>>()
         })
         .collect();
-    let js = tree_sitter_javascript::LANGUAGE.into();
-    let require = Query::new(
-        &js,
-        "(call_expression function: (identifier) @f arguments: (arguments . (string) @s))",
-    )
-    .ok();
+    let mut stats = ImportScanStats::default();
     let mut found: std::collections::BTreeMap<(&'static str, String), usize> = Default::default();
+    // One grammar, import query and (for JavaScript and TypeScript) require query per language, compiled before any file is
+    // read; files are then taken a language at a time so the parser switches grammar once per language, not once per file.
+    let mut by_lang: Vec<(Lang, Vec<&ImportFile>)> = Vec::new();
+    for f in &files {
+        match by_lang.iter_mut().find(|(l, _)| *l == f.1) {
+            Some((_, group)) => group.push(f),
+            None => by_lang.push((f.1, vec![f])),
+        }
+    }
     let mut parser = Parser::new();
-    for (rel, l, src) in &files {
-        let Some((lang, _, imp)) = grammar(*l) else {
+    let mut cur = QueryCursor::new();
+    for (l, group) in &by_lang {
+        let l = *l;
+        let Some((lang, _, imp)) = grammar(l) else {
             continue;
         };
+        stats.imp_queries_compiled += 1;
         let Ok(q) = Query::new(&lang, imp) else {
             continue;
+        };
+        let require = if matches!(l, Lang::Js | Lang::Ts | Lang::Tsx) {
+            stats.require_queries_compiled += 1;
+            Query::new(&lang, REQUIRE_QUERY).ok()
+        } else {
+            None
         };
         if parser.set_language(&lang).is_err() {
             continue;
         }
-        let Some(tree) = parser.parse(src, None) else {
-            continue;
-        };
-        let mut modules: Vec<String> = Vec::new();
-        let mut cur = QueryCursor::new();
-        let mut it = cur.matches(&q, tree.root_node(), src.as_slice());
-        while let Some(m) = it.next() {
-            for c in m.captures() {
-                if let Ok(text) = c.node.utf8_text(src) {
-                    modules.extend(bindings(*l, text).into_iter().map(|(_, m)| m));
-                }
-            }
-        }
-        // CommonJS `require("x")`; the JavaScript grammar parses a TypeScript file's calls the same way.
-        if let (Some(rq), Lang::Js | Lang::Ts | Lang::Tsx) = (&require, *l)
-            && parser.set_language(&js).is_ok()
-            && let Some(tree) = parser.parse(src, None)
-        {
-            let mut cur = QueryCursor::new();
-            let mut it = cur.matches(rq, tree.root_node(), src.as_slice());
-            while let Some(m) = it.next() {
-                let t: Vec<&str> = m
-                    .captures()
-                    .iter()
-                    .map(|c| c.node.utf8_text(src).unwrap_or(""))
-                    .collect();
-                if let [f, s] = t[..]
-                    && f == "require"
-                {
-                    modules.push(s.trim_matches(['"', '\'', '`']).to_string());
-                }
-            }
-        }
-        for m in modules {
-            let head = first(&m);
-            let aliased_local = matches!(*l, Lang::Ts | Lang::Tsx | Lang::Js)
-                && resolve_js_alias(&tsconfigs, rel, &m, &js_stems).is_some();
-            let outside = !m.is_empty()
-                && !m.starts_with(['.', '/', '~', '#'])
-                && !m.starts_with("@/")
-                && !aliased_local
-                && !stems.contains(&head.replace('-', "_"));
-            let (name, outside) = match l {
-                Lang::Rust => (
-                    "rust",
-                    outside
-                        && ![
-                            "crate",
-                            "self",
-                            "super",
-                            "std",
-                            "core",
-                            "alloc",
-                            "proc_macro",
-                            "test",
-                        ]
-                        .contains(&head)
-                        && !own.contains(&head.replace('-', "_")),
-                ),
-                Lang::Python => (
-                    "python",
-                    outside && !PY_STDLIB.split(' ').any(|s| s == head),
-                ),
-                Lang::Go => (
-                    "go",
-                    outside
-                        && m.split('/').next().is_some_and(|h| h.contains('.'))
-                        && !own.iter().any(|o| m.starts_with(o.as_str())),
-                ),
-                _ => (
-                    "javascript",
-                    outside
-                        && !m.starts_with("node:")
-                        && !NODE_BUILTINS.split(' ').any(|s| s == head),
-                ),
+        for (rel, _, src) in group {
+            stats.parses += 1;
+            let Some(tree) = parser.parse(src, None) else {
+                continue;
             };
-            if outside {
-                *found.entry((name, package_of(*l, &m))).or_default() += 1;
+            let mut modules: Vec<String> = Vec::new();
+            let mut it = cur.matches(&q, tree.root_node(), src.as_slice());
+            while let Some(m) = it.next() {
+                for c in m.captures() {
+                    if let Ok(text) = c.node.utf8_text(src) {
+                        modules.extend(bindings(l, text).into_iter().map(|(_, m)| m));
+                    }
+                }
+            }
+            // CommonJS `require("x")`, read from the same tree.
+            if let Some(rq) = &require {
+                let mut it = cur.matches(rq, tree.root_node(), src.as_slice());
+                while let Some(m) = it.next() {
+                    let t: Vec<&str> = m
+                        .captures()
+                        .iter()
+                        .map(|c| c.node.utf8_text(src).unwrap_or(""))
+                        .collect();
+                    if let [f, s] = t[..]
+                        && f == "require"
+                    {
+                        modules.push(s.trim_matches(['"', '\'', '`']).to_string());
+                    }
+                }
+            }
+            for m in modules {
+                let head = first(&m);
+                let aliased_local = matches!(l, Lang::Ts | Lang::Tsx | Lang::Js)
+                    && resolve_js_alias(&tsconfigs, rel, &m, &js_stems).is_some();
+                let outside = !m.is_empty()
+                    && !m.starts_with(['.', '/', '~', '#'])
+                    && !m.starts_with("@/")
+                    && !aliased_local
+                    && !stems.contains(&head.replace('-', "_"));
+                let (name, outside) = match l {
+                    Lang::Rust => (
+                        "rust",
+                        outside
+                            && ![
+                                "crate",
+                                "self",
+                                "super",
+                                "std",
+                                "core",
+                                "alloc",
+                                "proc_macro",
+                                "test",
+                            ]
+                            .contains(&head)
+                            && !own.contains(&head.replace('-', "_")),
+                    ),
+                    Lang::Python => (
+                        "python",
+                        outside && !PY_STDLIB.split(' ').any(|s| s == head),
+                    ),
+                    Lang::Go => (
+                        "go",
+                        outside
+                            && m.split('/').next().is_some_and(|h| h.contains('.'))
+                            && !own.iter().any(|o| m.starts_with(o.as_str())),
+                    ),
+                    _ => (
+                        "javascript",
+                        outside
+                            && !m.starts_with("node:")
+                            && !NODE_BUILTINS.split(' ').any(|s| s == head),
+                    ),
+                };
+                if outside {
+                    *found.entry((name, package_of(l, &m))).or_default() += 1;
+                }
             }
         }
     }
-    found.into_iter().collect()
+    (found.into_iter().collect(), stats)
 }
 
 #[cfg(test)]
@@ -5453,6 +5491,55 @@ mod tests {
             import_counts(t.path()).len(),
             2,
             "the default budget keeps all of them"
+        );
+    }
+
+    /// #520: the import scan compiles each language's queries once and parses each file once, `require` calls included.
+    #[test]
+    fn import_counts_compile_queries_once_per_language() {
+        let t = tempfile::tempdir().unwrap();
+        let sources = [
+            ("rs", "use serde::Serialize;\nuse anyhow::Result;\n"),
+            ("py", "import numpy\nfrom requests import get\n"),
+            (
+                "js",
+                "import React from \"react\";\nconst _ = require(\"lodash\");\n",
+            ),
+            (
+                "ts",
+                "import { z } from \"zod\";\nconst n: number = 1;\ninterface P { a: string }\nconst e = require(\"express\");\n",
+            ),
+            (
+                "tsx",
+                "import React from \"react\";\nconst C = (): JSX.Element => <div>{1}</div>;\nconst m = require('moment');\n",
+            ),
+        ];
+        for (ext, src) in sources {
+            for i in 1..=3 {
+                std::fs::write(t.path().join(format!("f{i}.{ext}")), src).unwrap();
+            }
+        }
+        let (counts, stats) = import_counts_with_stats(t.path(), MAX_FILES, MAX_TOTAL_BYTES);
+        assert_eq!(stats.imp_queries_compiled, 5);
+        assert_eq!(stats.require_queries_compiled, 3);
+        assert_eq!(stats.parses, 15);
+        let got: Vec<(&str, &str, usize)> = counts
+            .iter()
+            .map(|((l, p), n)| (*l, p.as_str(), *n))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("javascript", "express", 3),
+                ("javascript", "lodash", 3),
+                ("javascript", "moment", 3),
+                ("javascript", "react", 6),
+                ("javascript", "zod", 3),
+                ("python", "numpy", 3),
+                ("python", "requests", 3),
+                ("rust", "anyhow", 3),
+                ("rust", "serde", 3),
+            ]
         );
     }
 
