@@ -506,19 +506,6 @@ fn check_pinned(spec: &PluginSpec, got: &str) -> Result<()> {
 
 // --- Install from the release ---------------------------------------------------------------------------------------------
 
-fn get_text(url: &str) -> Result<String> {
-    ensure!(
-        crate::signing::valid_download_url(url),
-        "refused to read {url}: plugins come over HTTPS only"
-    );
-    let mut r = crate::models::agent()
-        .get(url)
-        .header("User-Agent", USER_AGENT)
-        .call()
-        .with_context(|| format!("read {url}"))?;
-    Ok(r.body_mut().read_to_string()?)
-}
-
 /// The release files of a plugin: the file, its `.sha256` and its `.sig`, and the release's signed plugin manifest.
 struct ReleaseFiles {
     file: String,
@@ -552,7 +539,7 @@ struct ManifestEntry {
 
 fn release_files(release_api_url: &str, spec: &PluginSpec) -> Result<ReleaseFiles> {
     let version = &spec.version;
-    let raw = get_text(release_api_url).with_context(|| {
+    let raw = crate::models::get_text(release_api_url, USER_AGENT).with_context(|| {
         format!(
             "could not read release v{version} on GitLab (the release or its {} may not be published yet)",
             spec.name
@@ -603,16 +590,9 @@ fn release_files(release_api_url: &str, spec: &PluginSpec) -> Result<ReleaseFile
 }
 
 fn fetch_checksum(url: &str, spec: &PluginSpec) -> Result<String> {
-    let expected = crate::signing::fetch_small_text(url, USER_AGENT)?
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .to_lowercase();
-    ensure!(
-        expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
-        "unreadable SHA-256 checksum for {}",
-        spec.asset_name
-    );
+    let expected =
+        crate::models::parse_checksum(&crate::signing::fetch_small_text(url, USER_AGENT)?)
+            .with_context(|| format!("unreadable SHA-256 checksum for {}", spec.asset_name))?;
     if let Some(pinned) = spec.pinned_sha256 {
         ensure!(
             expected == pinned,
@@ -740,23 +720,7 @@ pub(crate) fn install_release(
         manifest_verified,
     };
 
-    // Already in place (a repeated enable, an upgrade to identical bytes): keep it only if it still matches both.
-    if to.is_file() {
-        let got = crate::models::sha256_file(&to)?;
-        if got == expected
-            && let Ok(verified) = verify(&got)
-        {
-            record_hash(&to, &got)?;
-            let done = placed(got, verified.key_id, true);
-            record_install(state, spec, &done)?;
-            return Ok(done);
-        }
-    }
-
     let part = dir.join(format!("{name}.part"));
-    // A failed earlier attempt leaves nothing to trust: start over.
-    let _ = std::fs::remove_file(&part);
-    let mut job = footnote_core::jobs::Job::start(state, spec.job_kind, name, "bytes")?;
     // The signed manifest's size is exact; without it, GitLab's size with some room, or a fixed ceiling.
     let max_bytes = match &manifest_entry {
         Some(entry) => entry.size,
@@ -764,40 +728,41 @@ pub(crate) fn install_release(
             s.saturating_add(s / 10 + 1024 * 1024)
         }),
     };
-    let res: Result<(String, crate::signing::VerifiedSignature)> = (|| {
-        crate::models::download(&files.file, &part, max_bytes, &mut job)?;
-        if let Some(entry) = &manifest_entry {
-            let size = std::fs::metadata(&part)?.len();
-            ensure!(
-                size == entry.size,
-                "{name} is {size} bytes but {MANIFEST_NAME} lists {} bytes; nothing was kept",
-                entry.size
-            );
-        }
-        let got = crate::models::sha256_file(&part)?;
-        if got != expected {
-            bail!(
-                "the SHA-256 of {name} ({got}) does not match the release checksum ({expected}); nothing was kept"
-            );
-        }
-        check_pinned(spec, &got)?;
-        let verified = verify(&got)
-            .with_context(|| format!("the signature of {name} is not valid; nothing was kept"))?;
-        std::fs::rename(&part, &to).with_context(|| {
+    // Already in place (a repeated enable, an upgrade to identical bytes): kept only if it still passes every check below.
+    // A new download is checked for size, SHA-256, pin and signature on `.part`, before it replaces anything.
+    let fetched = crate::models::fetch_verified(
+        &crate::models::VerifiedDownload {
+            state,
+            job_kind: spec.job_kind,
+            label: name,
+            url: &files.file,
+            dest: &to,
+            part: &part,
+            max_bytes,
+            expected: Some(&expected),
+            remove_stale: false,
+        },
+        |got| {
             format!(
-                "could not place {} (stop any process using it and try again)",
-                to.display()
+                "the SHA-256 of {name} ({got}) does not match the release checksum ({expected}); nothing was kept"
             )
-        })?;
-        record_hash(&to, &got)?;
-        Ok((got, verified))
-    })();
-    if res.is_err() {
-        let _ = std::fs::remove_file(&part);
-    }
-    job.finish(&res);
-    let (got, verified) = res?;
-    let done = placed(got, verified.key_id, false);
+        },
+        |file, got| {
+            if let Some(entry) = &manifest_entry {
+                let size = std::fs::metadata(file)?.len();
+                ensure!(
+                    size == entry.size,
+                    "{name} is {size} bytes but {MANIFEST_NAME} lists {} bytes; nothing was kept",
+                    entry.size
+                );
+            }
+            check_pinned(spec, got)?;
+            verify(got)
+                .with_context(|| format!("the signature of {name} is not valid; nothing was kept"))
+        },
+    )?;
+    record_hash(&to, &fetched.sha256)?;
+    let done = placed(fetched.sha256, fetched.checked.key_id, fetched.cached);
     record_install(state, spec, &done)?;
     Ok(done)
 }

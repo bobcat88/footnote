@@ -150,27 +150,14 @@ fn newer(latest: &str, current: &str) -> bool {
     }
 }
 
-fn get_text(url: &str) -> Result<String> {
-    ensure!(
-        crate::signing::valid_download_url(url),
-        "refused to read {url}: updates come over HTTPS only"
-    );
-    let mut r = crate::models::agent()
-        .get(url)
-        .header("User-Agent", "footnote-update")
-        .call()
-        .with_context(|| format!("read {url}"))?;
-    Ok(r.body_mut().read_to_string()?)
-}
-
 /// The latest release and its Windows installer asset.
 fn latest() -> Result<(String, Value, Option<Value>)> {
     latest_from(LATEST)
 }
 
 fn latest_from(url: &str) -> Result<(String, Value, Option<Value>)> {
-    let release: Value =
-        serde_json::from_str(&get_text(url)?).context("GitLab's release answer")?;
+    let release: Value = serde_json::from_str(&crate::models::get_text(url, "footnote-update")?)
+        .context("GitLab's release answer")?;
     let tag = release["tag_name"]
         .as_str()
         .context("the release has no tag")?
@@ -329,15 +316,7 @@ pub(crate) fn download_with(
             "refused update address {u}: updates come over HTTPS only"
         );
     }
-    let expected = fetch_small_text(sum_url, "footnote-update")?
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .to_lowercase();
-    ensure!(
-        expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
-        "unreadable checksum file"
-    );
+    let expected = crate::models::parse_checksum(&fetch_small_text(sum_url, "footnote-update")?)?;
     let sig_text = fetch_small_text(sig_url, "footnote-update")?;
     // Refuse a release whose signature does not cover this checksum before downloading anything large.
     verify_detached(
@@ -352,46 +331,41 @@ pub(crate) fn download_with(
     let dir = state.join("updates");
     crate::state::ensure_private_dir(&dir)?;
     let to = dir.join(&name);
-    // Already fetched (the launcher downloads first, then installs when the user restarts): reuse it only if it still
-    // matches both the checksum and the signature.
-    if to.is_file() {
-        let got = crate::models::sha256_file(&to)?;
-        if got == expected
-            && let Ok(verified) =
-                verify_detached(&sig_text, &name, &version, &got, pinned_keys, revoked_ids)
-        {
-            return Ok(json!({
-                "installer": to, "version": version, "sha256": got, "cached": true,
-                "signature_key_id": verified.key_id,
-            }));
-        }
-        let _ = std::fs::remove_file(&to);
-    }
     let part = dir.join(format!("{name}.part"));
-    let _ = std::fs::remove_file(&part);
-    let mut job = footnote_core::jobs::Job::start(state, "update.download", &name, "bytes")?;
     let max_bytes = asset["size"]
         .as_u64()
         .filter(|&s| s > 0)
         .map(|s| s.saturating_add(s / 10 + 1024 * 1024))
         .unwrap_or(512 * 1024 * 1024);
-    let res = (|| -> Result<(String, crate::signing::VerifiedSignature)> {
-        crate::models::download(url, &part, max_bytes, &mut job)?;
-        let got = crate::models::sha256_file(&part)?;
-        ensure!(
-            got == expected,
-            "the installer's SHA-256 does not match the release's checksum; nothing was kept"
-        );
-        let verified = verify_detached(&sig_text, &name, &version, &got, pinned_keys, revoked_ids)
-            .context("the installer's signature is not valid; nothing was kept")?;
-        std::fs::rename(&part, &to)?;
-        Ok((got, verified))
-    })();
-    if res.is_err() {
-        let _ = std::fs::remove_file(&part);
+    // Already fetched (the launcher downloads first, then installs when the user restarts): reuse it only if it still
+    // matches both the checksum and the signature; otherwise it is removed and fetched again.
+    let fetched = crate::models::fetch_verified(
+        &crate::models::VerifiedDownload {
+            state,
+            job_kind: "update.download",
+            label: &name,
+            url,
+            dest: &to,
+            part: &part,
+            max_bytes,
+            expected: Some(&expected),
+            remove_stale: true,
+        },
+        |_| {
+            "the installer's SHA-256 does not match the release's checksum; nothing was kept".into()
+        },
+        |_, got| {
+            verify_detached(&sig_text, &name, &version, got, pinned_keys, revoked_ids)
+                .context("the installer's signature is not valid; nothing was kept")
+        },
+    )?;
+    let (got, verified) = (fetched.sha256, fetched.checked);
+    if fetched.cached {
+        return Ok(json!({
+            "installer": to, "version": version, "sha256": got, "cached": true,
+            "signature_key_id": verified.key_id,
+        }));
     }
-    job.finish(&res);
-    let (got, verified) = res?;
     // Older downloads are not needed once a newer one is verified.
     for old in std::fs::read_dir(&dir)?.flatten() {
         if old.path() != to {
@@ -591,6 +565,72 @@ mod tests {
         let out = run(&server, t.path(), &public, &[]).unwrap();
         assert_ne!(out["cached"], true);
         assert_eq!(std::fs::read(dir.join(NAME)).unwrap(), GENUINE);
+    }
+
+    /// Serve a release of `NAME` with an explicit checksum file, signature and installer route (`None`: a 404).
+    fn release_with(sum: String, sig: String, installer: Option<&'static [u8]>) -> Server {
+        Server::start(move |base: &str| {
+            let links = vec![
+                serde_json::json!({"name": NAME, "direct_asset_url": format!("{base}/exe")}),
+                serde_json::json!({"name": format!("{NAME}.sha256"), "direct_asset_url": format!("{base}/sha")}),
+                serde_json::json!({"name": format!("{NAME}.sig"), "direct_asset_url": format!("{base}/sig")}),
+            ];
+            let rel = serde_json::json!({"tag_name": "v9.9.9", "assets": {"links": links}});
+            let mut routes = vec![
+                ("/release".to_string(), rel.to_string().into_bytes()),
+                ("/sha".to_string(), sum.into_bytes()),
+                ("/sig".to_string(), sig.into_bytes()),
+            ];
+            if let Some(bytes) = installer {
+                routes.push(("/exe".to_string(), bytes.to_vec()));
+            }
+            routes
+        })
+    }
+
+    #[test]
+    fn a_failed_or_mismatching_download_leaves_no_part_file() {
+        let (pkcs8, public) = keypair();
+        let sum = format!("{}  {NAME}\n", footnote_core::hash(GENUINE));
+        let sig = signed(&pkcs8, GENUINE, NAME, "9.9.9");
+        let cases: [(&str, Option<&'static [u8]>, &str); 2] = [
+            ("mismatching", Some(b"other bytes"), "does not match"),
+            ("failed", None, "download"),
+        ];
+        for (case, installer, says) in cases {
+            let t = tempfile::tempdir().unwrap();
+            let dir = t.path().join("updates");
+            std::fs::create_dir_all(&dir).unwrap();
+            let part = dir.join(format!("{NAME}.part"));
+            std::fs::write(&part, b"stale partial bytes").unwrap();
+            let server = release_with(sum.clone(), sig.clone(), installer);
+            let err = run(&server, t.path(), &public, &[]).unwrap_err();
+            assert!(format!("{err:#}").contains(says), "{case}: {err:#}");
+            assert!(
+                server.hits().contains(&"/exe".to_string()),
+                "{case}: the installer was not requested"
+            );
+            assert!(!part.exists(), "{case}: the .part file was left behind");
+            assert!(updates_is_clean(t.path()), "{case}: something was kept");
+        }
+    }
+
+    #[test]
+    fn a_non_hex_checksum_is_refused_before_downloading() {
+        let (pkcs8, public) = keypair();
+        let t = tempfile::tempdir().unwrap();
+        let server = release_with(
+            format!("{}  {NAME}\n", "z".repeat(64)),
+            signed(&pkcs8, GENUINE, NAME, "9.9.9"),
+            Some(GENUINE),
+        );
+        let err = run(&server, t.path(), &public, &[]).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unreadable checksum file"),
+            "{err:#}"
+        );
+        assert!(!server.hits().contains(&"/exe".to_string()));
+        assert!(updates_is_clean(t.path()));
     }
 
     #[test]
