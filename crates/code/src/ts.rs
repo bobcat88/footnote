@@ -4107,8 +4107,16 @@ fn rebinds(t: &str, name: &str) -> bool {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test probe: how many times this thread parsed `.footnoteignore`.
+    pub(crate) static IGNORE_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Load `.footnoteignore` rules from `<root>/.footnoteignore` when present.
 pub(crate) fn load_footnote_ignore(root: &Path) -> ignore::gitignore::Gitignore {
+    #[cfg(test)]
+    IGNORE_LOADS.with(|c| c.set(c.get() + 1));
     let mut ig = ignore::gitignore::GitignoreBuilder::new(root);
     let ignore_path = root.join(IGNORE_FILE);
     if ignore_path.is_file() {
