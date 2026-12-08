@@ -163,6 +163,7 @@ pub(crate) fn ready_sites_from(
     entries: &[(String, String, PathBuf)],
     libs: &[(String, String)],
     include_generic: bool,
+    skip: &[String],
 ) -> Vec<String> {
     if entries.is_empty() || libs.is_empty() {
         return Vec::new();
@@ -172,6 +173,10 @@ pub(crate) fn ready_sites_from(
         std::collections::BTreeMap::new();
     let mut last_checked: Option<(&str, bool)> = None;
     for (site, _version, db) in entries {
+        // Sites in `skip` (already shown this session) never reach the jobs list or a corpus open (#536).
+        if skip.iter().any(|s| s.eq_ignore_ascii_case(site)) {
+            continue;
+        }
         let is_match = match last_checked {
             Some((prev, m)) if prev == site.as_str() => m,
             _ => {
@@ -212,19 +217,21 @@ pub(crate) fn ready_matching_sites_from(
     entries: &[(String, String, PathBuf)],
     libs: &[(String, String)],
 ) -> Vec<String> {
-    ready_sites_from(state, entries, libs, true)
+    ready_sites_from(state, entries, libs, true, &[])
 }
 
 /// Sorted, deduplicated cached doc site names directly matching one of the imported libraries in
-/// `libs` (excluding generic language books) that have at least one ready corpus database on disk.
+/// `libs` (excluding generic language books) that have at least one ready corpus database on disk. Sites named in
+/// `skip` (case-insensitive) are dropped before any readiness probe.
 #[cfg(feature = "memory")]
 #[must_use]
 pub(crate) fn ready_direct_sites_from(
     state: &Path,
     entries: &[(String, String, PathBuf)],
     libs: &[(String, String)],
+    skip: &[String],
 ) -> Vec<String> {
-    ready_sites_from(state, entries, libs, false)
+    ready_sites_from(state, entries, libs, false, skip)
 }
 
 pub fn list(state: &Path) -> Result<Value> {

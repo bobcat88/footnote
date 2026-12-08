@@ -494,9 +494,8 @@ pub(super) fn probe_jit_doc_hints_with_text(
     if imports.is_empty() {
         return Vec::new();
     }
-    crate::docs::ready_direct_sites_from(state, &entries, &imports)
+    crate::docs::ready_direct_sites_from(state, &entries, &imports, already_shown)
         .into_iter()
-        .filter(|site| !already_shown.iter().any(|s| s.eq_ignore_ascii_case(site)))
         .take(JIT_DOCS_MAX_SITES)
         .collect()
 }

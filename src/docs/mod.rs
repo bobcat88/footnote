@@ -446,6 +446,52 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "memory")]
+    #[test]
+    fn ready_direct_sites_skip_shown_before_any_probe() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let serde_db = root(state).join("serde").join("1.0.db");
+        let tokio_db = root(state).join("docsrs-tokio").join("1.0.db");
+        for db in [&serde_db, &tokio_db] {
+            make_corpus_with_chunks(db, "async serialization docs", 1);
+            let c = crate::app::open(db, true).unwrap();
+            c.execute(
+                "INSERT INTO embedding_models(identity, manifest, helper_sha256, dimension) VALUES('m', '{}', 'h', 2)",
+                [],
+            )
+            .unwrap();
+            c.execute_batch(
+                "INSERT INTO embeddings(model, kind, id, signature, vector)
+                 SELECT 'm', 'chunk', id, 'sig', '[1.0,0.0]' FROM chunks;",
+            )
+            .unwrap();
+        }
+        let libs = vec![
+            ("cargo".to_string(), "serde".to_string()),
+            ("cargo".to_string(), "tokio".to_string()),
+        ];
+        let all = entries(state);
+
+        // Every matching site already shown: no jobs read, no corpus opened.
+        let before = probe_counts();
+        let shown = vec!["SERDE".to_string(), "docsrs-tokio".to_string()];
+        assert!(ready_direct_sites_from(state, &all, &libs, &shown).is_empty());
+        assert_eq!(probe_counts(), before, "shown sites must not be probed");
+
+        // One site shown: the other is still probed and reported exactly as without a skip list.
+        let before = probe_counts();
+        assert_eq!(
+            ready_direct_sites_from(state, &all, &libs, &["serde".to_string()]),
+            vec!["docsrs-tokio".to_string()]
+        );
+        assert_eq!(probe_counts(), (before.0 + 1, before.1 + 1));
+        assert_eq!(
+            ready_direct_sites_from(state, &all, &libs, &[]),
+            vec!["docsrs-tokio".to_string(), "serde".to_string()]
+        );
+    }
+
     #[test]
     fn remove_deletes_one_version_or_whole_site_and_unregisters_corpora() {
         let t = tempfile::tempdir().unwrap();
