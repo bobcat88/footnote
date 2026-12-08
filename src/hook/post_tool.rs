@@ -344,7 +344,6 @@ pub(super) fn branch_cue_rank(m: &Value) -> u8 {
 /// without rendering them, so they compete directly in the unified `TurnAllocator` (#60, #88).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn collect_branch_cue_candidates(
-    state: &Path,
     dir: &Path,
     s: &Settings,
     db: &Path,
@@ -361,7 +360,7 @@ pub(super) fn collect_branch_cue_candidates(
     if anchors.is_empty() {
         return Ok(None);
     }
-    let mut hits = timed(state, s.metrics, "hook.branch_cue", SpanStart::Skip, || {
+    let mut hits = timed("hook.branch_cue", SpanStart::Skip, || {
         if let Some(conn) = existing_conn {
             crate::memory::anchored_in_scope(conn, &anchors, Some(project), 64)
         } else {
@@ -522,17 +521,8 @@ pub(super) fn handle_post_tool_branch_switch(
         return Ok(None);
     }
     let sync = SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false);
-    let Some((title, hits)) = collect_branch_cue_candidates(
-        state,
-        &dir,
-        s,
-        &db,
-        None,
-        &project,
-        &session_id,
-        facts,
-        &st.shown,
-    )?
+    let Some((title, hits)) =
+        collect_branch_cue_candidates(&dir, s, &db, None, &project, &session_id, facts, &st.shown)?
     else {
         save_session_preserving_delivery(&dir, &path, &mut st)?;
         return Ok(None);
@@ -827,22 +817,16 @@ pub(super) fn handle_post_tool_failure(
     }
     let sync = SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false);
     let signals = extract_task_signals(&combined, &e.cwd);
-    let mut list = timed(
-        state,
-        s.metrics,
-        "hook.failed_command",
-        SpanStart::Skip,
-        || {
-            let conn = crate::app::open(&db, false)?;
-            crate::memory::match_error_signatures(
-                &conn,
-                &signatures,
-                &signals.anchors,
-                Some(&project),
-                TOOL_MOMENT_LIMIT * 4,
-            )
-        },
-    )?;
+    let mut list = timed("hook.failed_command", SpanStart::Skip, || {
+        let conn = crate::app::open(&db, false)?;
+        crate::memory::match_error_signatures(
+            &conn,
+            &signatures,
+            &signals.anchors,
+            Some(&project),
+            TOOL_MOMENT_LIMIT * 4,
+        )
+    })?;
     list.retain(|m| {
         is_non_personal_in_scope(m, &project)
             && passes_floors(m, s.effective_cos_floor(), s.inject_floor)

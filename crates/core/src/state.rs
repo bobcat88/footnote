@@ -53,6 +53,27 @@ pub fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
         .write_all(buf.as_bytes())
 }
 
+/// Size past which a capped log ([`append_line_capped`]) moves to `<name>.old` and starts over.
+pub const LOG_CAP: u64 = 512 * 1024;
+
+/// [`append_line`] to a log that keeps at most two generations: once the file is past `cap` bytes it is renamed to
+/// `<path>.old` (replacing an older one) and the line starts a new file. Creates the parent folder. Refuses links, both
+/// for the log and for the `.old` name, so a planted link cannot redirect the write or the rename.
+pub fn append_line_capped(path: &Path, line: &str, cap: u64) -> std::io::Result<()> {
+    crate::no_links(path).map_err(std::io::Error::other)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > cap) {
+        let mut old = path.as_os_str().to_owned();
+        old.push(".old");
+        let old = PathBuf::from(old);
+        crate::no_links(&old).map_err(std::io::Error::other)?;
+        std::fs::rename(path, &old)?;
+    }
+    append_line(path, line)
+}
+
 /// Discard bytes up to and including the next newline using only `reader`'s internal buffer.
 pub(crate) fn discard_until_newline<R: std::io::BufRead>(reader: &mut R) -> std::io::Result<u64> {
     let mut discarded = 0_u64;
@@ -999,6 +1020,62 @@ mod append_tests {
             text.lines()
                 .all(|l| serde_json::from_str::<serde_json::Value>(l).is_ok())
         );
+    }
+
+    #[test]
+    fn capped_log_rotates_to_old_past_the_cap() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("usage").join("lean.jsonl");
+        let old = t.path().join("usage").join("lean.jsonl.old");
+        let line = "x".repeat(10);
+        // 11 bytes per line: two lines (22 bytes) stay under a 25-byte cap, and the folder is created on demand.
+        super::append_line_capped(&path, &line, 25).unwrap();
+        super::append_line_capped(&path, &line, 25).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 2);
+        assert!(!old.exists());
+        // The third line lands at 33 bytes, past the cap; the fourth rotates those three lines to `.old`.
+        super::append_line_capped(&path, &line, 25).unwrap();
+        super::append_line_capped(&path, "new", 25).unwrap();
+        assert_eq!(std::fs::read_to_string(&old).unwrap().lines().count(), 3);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capped_log_refuses_links() {
+        let t = tempfile::tempdir().unwrap();
+        let target = t.path().join("target.jsonl");
+        std::fs::write(&target, "").unwrap();
+        let link = t.path().join("lean.jsonl");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(super::append_line_capped(&link, "row", super::LOG_CAP).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "");
+        // A link planted at the `.old` name blocks the rotation instead of being followed.
+        let real = t.path().join("real.jsonl");
+        std::fs::write(&real, "x".repeat(40)).unwrap();
+        std::os::unix::fs::symlink(&target, t.path().join("real.jsonl.old")).unwrap();
+        assert!(super::append_line_capped(&real, "row", 10).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn capped_log_refuses_links() {
+        let t = tempfile::tempdir().unwrap();
+        let target = t.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let junction = t.path().join("junction");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "mklink /J failed");
+        assert!(
+            super::append_line_capped(&junction.join("lean.jsonl"), "row", super::LOG_CAP).is_err()
+        );
+        assert!(!target.join("lean.jsonl").exists());
     }
 }
 

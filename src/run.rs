@@ -6376,21 +6376,8 @@ fn log_lean_run(
     handle: Option<&str>,
     exit_code: i32,
 ) {
-    let Ok(state) = crate::state::state_dir() else {
-        return;
-    };
-    let on = footnote_core::config::product_settings(&state, "usage")
-        .map_or(true, |v| v["lean_log"].as_bool().unwrap_or(true));
-    if !on {
-        return;
-    }
-    let dir = state.join("usage");
-    let path = dir.join("lean.jsonl");
-    if fs::metadata(&path).is_ok_and(|m| m.len() > 512 * 1024) {
-        let _ = fs::rename(&path, path.with_extension("jsonl.old"));
-    }
     let row = json!({
-        "t": footnote_core::audit::now_ms(),
+        "t": footnote_core::now_ms(),
         "tool": "run",
         "family": family.as_str(),
         "before": before,
@@ -6399,31 +6386,19 @@ fn log_lean_run(
         "handle": handle,
         "exit_code": exit_code,
     });
-    let _ =
-        fs::create_dir_all(&dir).and_then(|()| crate::state::append_line(&path, &row.to_string()));
+    crate::usage::append_lean_log(&row);
 }
 
 fn log_lean_retrieve(handle: &str, returned_bytes: usize) {
-    let Ok(state) = crate::state::state_dir() else {
-        return;
-    };
-    let on = footnote_core::config::product_settings(&state, "usage")
-        .map_or(true, |v| v["lean_log"].as_bool().unwrap_or(true));
-    if !on {
-        return;
-    }
-    let dir = state.join("usage");
-    let path = dir.join("lean.jsonl");
     let row = json!({
-        "t": footnote_core::audit::now_ms(),
+        "t": footnote_core::now_ms(),
         "tool": "output",
         "handle": handle,
         "miss": true,
         "before": 0,
         "after": returned_bytes,
     });
-    let _ =
-        fs::create_dir_all(&dir).and_then(|()| crate::state::append_line(&path, &row.to_string()));
+    crate::usage::append_lean_log(&row);
 }
 
 /// Handle a PreToolUse hook event from Claude Code, Codex or Antigravity:
@@ -7350,7 +7325,10 @@ fn log_hook_decision(
         }
         Err(_) => return,
     };
-    if file.metadata().is_ok_and(|m| m.len() >= 512 * 1024) {
+    if file
+        .metadata()
+        .is_ok_and(|m| m.len() >= footnote_core::state::LOG_CAP)
+    {
         drop(file);
         let _ = fs::rename(&path, path.with_extension("jsonl.old"));
         let Ok(next) = open() else { return };

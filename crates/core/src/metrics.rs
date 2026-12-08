@@ -19,7 +19,7 @@ use std::{
         Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::Instant,
 };
 
 /// Time an expression that returns a `Result`, recording whether it succeeded. The name is only built when metrics are on.
@@ -58,11 +58,7 @@ pub fn keep_fresh() {
     FRESH.store(true, Ordering::Relaxed);
 }
 
-fn unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
+use crate::now_ms as unix_ms;
 
 /// Metrics are on for this process. Cheap: the settings file is read once, then again at most once a minute.
 #[must_use]
@@ -141,16 +137,53 @@ fn write(mut v: Value) {
         let dir = crate::state::state_dir().ok()?;
         open_metrics_sink(&dir).map(Mutex::new)
     });
-    v["t"] = json!(unix_ms());
-    v["pid"] = json!(std::process::id());
     if let Some(Ok(mut f)) = sink.as_ref().map(|m| m.lock()) {
         // One write per line (see state::append_line); observability never breaks the operation it observes.
-        let mut line = Vec::with_capacity(128);
-        if serde_json::to_writer(&mut line, &v).is_ok() {
-            line.push(b'\n');
+        if let Some(line) = stamped_line(&mut v) {
             let _ = f.write_all(&line);
         }
     }
+}
+
+/// Add the time and process id, then serialize as one newline-terminated line.
+fn stamped_line(v: &mut Value) -> Option<Vec<u8>> {
+    v["t"] = json!(unix_ms());
+    v["pid"] = json!(std::process::id());
+    let mut line = Vec::with_capacity(128);
+    serde_json::to_writer(&mut line, &*v).ok()?;
+    line.push(b'\n');
+    Some(line)
+}
+
+fn elapsed_ms(at: Instant) -> f64 {
+    (at.elapsed().as_secs_f64() * 1e6).round() / 1e3
+}
+
+/// One timed step written to `<dir>/metrics.jsonl` when `on`, outside the process-wide sink and switch, for callers (and
+/// tests) that name their own folder. Same lines as [`timed!`]: an optional start line, then the span with `"ok"`.
+pub fn timed_in<T>(
+    dir: &Path,
+    on: bool,
+    name: &str,
+    emit_start: bool,
+    body: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    if !on {
+        return body();
+    }
+    let mut sink = open_metrics_sink(dir);
+    let mut put = |mut v: Value| {
+        if let (Some(f), Some(line)) = (sink.as_mut(), stamped_line(&mut v)) {
+            let _ = f.write_all(&line);
+        }
+    };
+    if emit_start {
+        put(json!({"start": name}));
+    }
+    let at = Instant::now();
+    let result = body();
+    put(json!({"span": name, "ms": elapsed_ms(at), "ok": result.is_ok()}));
+    result
 }
 
 pub fn start(name: impl Into<String>) {
@@ -180,8 +213,7 @@ impl Span {
     }
     fn record(&mut self, ok: bool) {
         self.done = true;
-        let ms = (self.at.elapsed().as_secs_f64() * 1e6).round() / 1e3;
-        write(json!({"span": std::mem::take(&mut self.name), "ms": ms, "ok": ok}));
+        write(json!({"span": std::mem::take(&mut self.name), "ms": elapsed_ms(self.at), "ok": ok}));
     }
 }
 impl Drop for Span {

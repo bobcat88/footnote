@@ -7,7 +7,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 const KEEP_FINISHED: u64 = 7 * 24 * 3600 * 1000;
@@ -20,11 +20,7 @@ const TERMINAL_WRITE: Duration = Duration::from_secs(5);
 const MAX_RECORD_BYTES: u64 = 1024 * 1024;
 static NEXT_JOB: AtomicU64 = AtomicU64::new(0);
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
+use crate::now_ms;
 
 pub struct Job {
     path: PathBuf,

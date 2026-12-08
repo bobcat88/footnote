@@ -203,6 +203,14 @@ fn is_executable_file(program: &Path) -> bool {
 }
 
 pub const MAX_FILE: u64 = 16 * 1024 * 1024;
+
+/// Wall-clock time in Unix milliseconds; 0 if the clock is set before 1970.
+#[must_use]
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
 #[must_use]
 pub fn hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
