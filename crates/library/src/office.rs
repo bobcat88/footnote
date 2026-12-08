@@ -550,78 +550,75 @@ fn extract_pptx(bytes: &[u8]) -> Result<Vec<Page>> {
     Ok(pages)
 }
 
-fn is_cell_empty(cell: &Data) -> bool {
-    match cell {
-        Data::Empty => true,
-        Data::String(s) | Data::DateTimeIso(s) | Data::DurationIso(s) => s.trim().is_empty(),
+/// Borrowed view of a calamine cell, shared by owned `Data` and streamed `DataRef`.
+enum CellView<'a> {
+    Empty,
+    Text(&'a str),
+    Float(f64),
+    Int(i64),
+    Bool(bool),
+    Other(&'a dyn std::fmt::Display),
+}
+
+impl<'a> From<&'a Data> for CellView<'a> {
+    fn from(cell: &'a Data) -> Self {
+        match cell {
+            Data::Empty => CellView::Empty,
+            Data::String(s) | Data::DateTimeIso(s) | Data::DurationIso(s) => CellView::Text(s),
+            Data::Float(f) => CellView::Float(*f),
+            Data::Int(i) => CellView::Int(*i),
+            Data::Bool(b) => CellView::Bool(*b),
+            Data::DateTime(dt) => CellView::Other(dt),
+            Data::Error(e) => CellView::Other(e),
+        }
+    }
+}
+
+impl<'a> From<&'a DataRef<'_>> for CellView<'a> {
+    fn from(cell: &'a DataRef<'_>) -> Self {
+        match cell {
+            DataRef::Empty => CellView::Empty,
+            DataRef::String(s) | DataRef::DateTimeIso(s) | DataRef::DurationIso(s) => {
+                CellView::Text(s)
+            }
+            DataRef::SharedString(s) => CellView::Text(s),
+            DataRef::Float(f) => CellView::Float(*f),
+            DataRef::Int(i) => CellView::Int(*i),
+            DataRef::Bool(b) => CellView::Bool(*b),
+            DataRef::DateTime(dt) => CellView::Other(dt),
+            DataRef::Error(e) => CellView::Other(e),
+        }
+    }
+}
+
+fn is_cell_empty<'a>(cell: impl Into<CellView<'a>>) -> bool {
+    match cell.into() {
+        CellView::Empty => true,
+        CellView::Text(s) => s.trim().is_empty(),
         _ => false,
     }
 }
 
-fn write_formatted_cell(cell: &Data, out: &mut String) {
+fn write_formatted_cell<'a>(cell: impl Into<CellView<'a>>, out: &mut String) {
     use std::fmt::Write as _;
-    match cell {
-        Data::Empty => {}
-        Data::String(s) | Data::DateTimeIso(s) | Data::DurationIso(s) => out.push_str(s.trim()),
-        Data::Float(f) => {
+    match cell.into() {
+        CellView::Empty => {}
+        CellView::Text(s) => out.push_str(s.trim()),
+        CellView::Float(f) => {
             if f.fract() == 0.0 && f.abs() < 1e15 {
-                let _ = write!(out, "{}", *f as i64);
+                let _ = write!(out, "{}", f as i64);
             } else {
                 let _ = write!(out, "{f}");
             }
         }
-        Data::Int(i) => {
+        CellView::Int(i) => {
             let _ = write!(out, "{i}");
         }
-        Data::Bool(b) => {
+        CellView::Bool(b) => {
             let _ = write!(out, "{b}");
         }
-        Data::DateTime(dt) => {
-            let _ = write!(out, "{dt}");
-        }
-        Data::Error(e) => {
-            let _ = write!(out, "{e}");
-        }
-    }
-}
-
-fn is_cell_ref_empty(cell: &DataRef<'_>) -> bool {
-    match cell {
-        DataRef::Empty => true,
-        DataRef::String(s) | DataRef::DateTimeIso(s) | DataRef::DurationIso(s) => {
-            s.trim().is_empty()
-        }
-        DataRef::SharedString(s) => s.trim().is_empty(),
-        _ => false,
-    }
-}
-
-fn write_formatted_cell_ref(cell: &DataRef<'_>, out: &mut String) {
-    use std::fmt::Write as _;
-    match cell {
-        DataRef::Empty => {}
-        DataRef::String(s) | DataRef::DateTimeIso(s) | DataRef::DurationIso(s) => {
-            out.push_str(s.trim());
-        }
-        DataRef::SharedString(s) => out.push_str(s.trim()),
-        DataRef::Float(f) => {
-            if f.fract() == 0.0 && f.abs() < 1e15 {
-                let _ = write!(out, "{}", *f as i64);
-            } else {
-                let _ = write!(out, "{f}");
-            }
-        }
-        DataRef::Int(i) => {
-            let _ = write!(out, "{i}");
-        }
-        DataRef::Bool(b) => {
-            let _ = write!(out, "{b}");
-        }
-        DataRef::DateTime(dt) => {
-            let _ = write!(out, "{dt}");
-        }
-        DataRef::Error(e) => {
-            let _ = write!(out, "{e}");
+        CellView::Other(v) => {
+            let _ = write!(out, "{v}");
         }
     }
 }
@@ -1357,7 +1354,7 @@ fn stream_xlsx_sheet(
             return Ok(None);
         }
         last_position = Some((r, c));
-        if is_cell_ref_empty(val) {
+        if is_cell_empty(val) {
             continue;
         }
         if let Some((prev_row, prev_col)) = last_written
@@ -1376,7 +1373,7 @@ fn stream_xlsx_sheet(
             }
             row_starts.push((text.len(), c));
         }
-        write_formatted_cell_ref(val, &mut text);
+        write_formatted_cell(val, &mut text);
         last_written = Some((r, c));
         if total + text.len() >= MAX_UTF8_BYTES {
             bail!("extracted text limit exceeded"); // reserve the last newline
@@ -1476,6 +1473,82 @@ mod tests {
     use super::*;
     use std::io::Write;
     use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn xlsx_cell_view_formats_data_and_data_ref_identically() {
+        use calamine::{CellErrorType, ExcelDateTime, ExcelDateTimeType};
+        let dt = ExcelDateTime::new(45000.5, ExcelDateTimeType::DateTime, false);
+        let pairs: Vec<(Data, DataRef<'static>)> = vec![
+            (Data::Empty, DataRef::Empty),
+            (
+                Data::String("  hi  ".into()),
+                DataRef::String("  hi  ".into()),
+            ),
+            (Data::String(" 	 ".into()), DataRef::String(" 	 ".into())),
+            (
+                Data::String(" shared ".into()),
+                DataRef::SharedString(" shared "),
+            ),
+            (Data::String("   ".into()), DataRef::SharedString("   ")),
+            (
+                Data::DateTimeIso(" 2024-01-02T03:04:05 ".into()),
+                DataRef::DateTimeIso(" 2024-01-02T03:04:05 ".into()),
+            ),
+            (
+                Data::DurationIso(" PT1H ".into()),
+                DataRef::DurationIso(" PT1H ".into()),
+            ),
+            (Data::Float(42.0), DataRef::Float(42.0)),
+            (Data::Float(-7.0), DataRef::Float(-7.0)),
+            (Data::Float(3.25), DataRef::Float(3.25)),
+            (Data::Float(1e15), DataRef::Float(1e15)),
+            (Data::Float(2.5e16), DataRef::Float(2.5e16)),
+            (Data::Int(-12), DataRef::Int(-12)),
+            (Data::Bool(true), DataRef::Bool(true)),
+            (Data::Bool(false), DataRef::Bool(false)),
+            (Data::DateTime(dt), DataRef::DateTime(dt)),
+            (
+                Data::Error(CellErrorType::Div0),
+                DataRef::Error(CellErrorType::Div0),
+            ),
+        ];
+        let expected = [
+            "",
+            "hi",
+            "",
+            "shared",
+            "",
+            "2024-01-02T03:04:05",
+            "PT1H",
+            "42",
+            "-7",
+            "3.25",
+            "1000000000000000",
+            "25000000000000000",
+            "-12",
+            "true",
+            "false",
+        ];
+        for (i, (data, data_ref)) in pairs.iter().enumerate() {
+            assert_eq!(
+                is_cell_empty(data),
+                is_cell_empty(data_ref),
+                "empty mismatch at {i}"
+            );
+            let mut a = String::new();
+            let mut b = String::new();
+            write_formatted_cell(data, &mut a);
+            write_formatted_cell(data_ref, &mut b);
+            assert_eq!(a, b, "format mismatch at {i}");
+            if let Some(want) = expected.get(i) {
+                assert_eq!(a, *want, "unexpected output at {i}");
+                assert_eq!(is_cell_empty(data), want.is_empty(), "empty flag at {i}");
+            } else {
+                assert!(!a.is_empty(), "non-empty output expected at {i}");
+                assert!(!is_cell_empty(data));
+            }
+        }
+    }
 
     fn build_zip(entries: &[(&str, &str)]) -> Vec<u8> {
         let mut buf = Cursor::new(Vec::new());
