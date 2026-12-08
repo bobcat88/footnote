@@ -753,16 +753,18 @@ pub fn search(
     let mut fresh = FreshnessCache::new();
     let mut results = Vec::new();
     let mut cap = PerSource::new(filters.per_source);
-    let mut accept = |row: &rusqlite::Row<'_>, results: &mut Vec<Value>| -> rusqlite::Result<()> {
-        if cap.allow(row.get_ref(1)?.as_str()?) {
-            results.push(cached_hit(row, false, &mut fresh)?);
-        }
-        Ok(())
-    };
-    if let Some(ids) = crate::metrics::timed!(
+    // The Tantivy index is append-only, so deleted, superseded and duplicate chunks rank with live ones and SQL drops them.
+    // Widen the window while hydration leaves too few hits and Tantivy filled the last one (#480); ids already
+    // checked are skipped, and equal scores rank by chunk id, so the order of earlier hits does not change.
+    let mut window = (limit * 30).max(100);
+    let mut seen = HashSet::new();
+    let mut ranked = false;
+    while let Some(ids) = crate::metrics::timed!(
         "search.keywords",
-        crate::lexical::filtered_hits(c, q, (limit * 30).max(100), only, Some(&private))
+        crate::lexical::filtered_hits(c, q, window, only, Some(&private))
     )? {
+        let full = ids.len() >= window;
+        let ids: Vec<_> = ids.into_iter().filter(|(id, _)| seen.insert(*id)).collect();
         if !ids.is_empty() {
             let mut hydrated = HashMap::with_capacity(ids.len());
             for batch in ids.chunks(900) {
@@ -790,10 +792,25 @@ pub fn search(
                 }
             }
         }
+        ranked = true;
+        if results.len() < text_limit && full {
+            window = window.saturating_mul(4);
+            continue;
+        }
+        break;
+    }
+    // A later, wider query that finds no index keeps the hits already ranked instead of mixing in FTS5.
+    if ranked {
         return Ok(
             json!({"mode":"lexical_bm25","results":lean(results),"records":records,"trust":TRUST}),
         );
     }
+    let mut accept = |row: &rusqlite::Row<'_>, results: &mut Vec<Value>| -> rusqlite::Result<()> {
+        if cap.allow(row.get_ref(1)?.as_str()?) {
+            results.push(cached_hit(row, false, &mut fresh)?);
+        }
+        Ok(())
+    };
     let sql = format!(
         "{HIT} JOIN search_fts f ON f.rowid=c.id WHERE search_fts MATCH ?1 AND (?3 IS NULL OR c.id IN (SELECT value FROM json_each(?3))) AND {public} AND s.status='indexed' AND c.id=(SELECT min(c2.id) FROM chunks c2 JOIN sources s2 ON s2.id=c2.source_id WHERE s2.sha256=s.sha256 AND s2.status='indexed' AND c2.heading=c.heading AND c2.page IS c.page AND c2.line=c.line AND c2.text=c.text) ORDER BY bm25(search_fts),c.id LIMIT ?2"
     );
@@ -918,6 +935,71 @@ mod chunk_tests {
             Some([1].into_iter().collect())
         );
         assert_eq!(private, [2].into_iter().collect());
+    }
+
+    /// Indexes `dead` copies of a chunk in Tantivy, then deletes them from SQLite, as re-indexing a source does.
+    fn dead_copies(c: &Connection, source_id: i64, text: &str, dead: usize) {
+        for _ in 0..dead {
+            c.execute(
+                "INSERT INTO chunks(source_id,heading,line,text) VALUES(?1,'h',1,?2)",
+                params![source_id, text],
+            )
+            .unwrap();
+        }
+        assert!(crate::lexical::sync(c).unwrap().is_some());
+        c.execute("DELETE FROM chunks WHERE source_id=?1", [source_id])
+            .unwrap();
+    }
+
+    fn source(c: &Connection, path: &str) -> i64 {
+        c.execute(
+            "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('r',?1,?1,1,'indexed','md')",
+            [path],
+        )
+        .unwrap();
+        c.last_insert_rowid()
+    }
+
+    /// #480: more dead copies than the first Tantivy window must not hide the live chunk.
+    #[test]
+    fn reindexed_source_still_finds_its_live_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = open(&dir.path().join("reindex.db"), true).unwrap();
+        let id = source(&c, "note.md");
+        dead_copies(&c, id, "zebrafish note", 5 * 30 + 50);
+        c.execute(
+            "INSERT INTO chunks(source_id,heading,line,text) VALUES(?1,'h',1,'zebrafish note')",
+            [id],
+        )
+        .unwrap();
+        let out = search(&c, "zebrafish", 5, &crate::records::Filters::default()).unwrap();
+        assert_eq!(out["mode"], "lexical_bm25");
+        assert_eq!(out["results"].as_array().unwrap().len(), 1, "{out}");
+    }
+
+    /// #480: dead chunks that outrank every live match must not shorten the result list.
+    #[test]
+    fn dead_chunks_do_not_take_the_place_of_live_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = open(&dir.path().join("outranked.db"), true).unwrap();
+        let old = source(&c, "old.md");
+        dead_copies(&c, old, "zebrafish zebrafish zebrafish", 400);
+        for n in 0..7 {
+            let id = source(&c, &format!("live{n}.md"));
+            c.execute(
+                "INSERT INTO chunks(source_id,heading,line,text) VALUES(?1,'h',1,?2)",
+                params![
+                    id,
+                    format!(
+                        "a longer note {n} that mentions zebrafish once among many other words"
+                    )
+                ],
+            )
+            .unwrap();
+        }
+        let out = search(&c, "zebrafish", 5, &crate::records::Filters::default()).unwrap();
+        assert_eq!(out["mode"], "lexical_bm25");
+        assert_eq!(out["results"].as_array().unwrap().len(), 5, "{out}");
     }
 
     #[cfg(feature = "encryption")]
