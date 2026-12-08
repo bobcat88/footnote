@@ -141,7 +141,64 @@ fn every_tool_call_is_logged_chained_and_bound_to_its_response() {
     let report = verify_ok(&audit, Some(&key));
     assert_eq!(report["entries"], 2);
     assert_eq!(report["mac"], "verified");
+    assert_eq!(report["legacy_partial"], 0);
     assert_eq!(report["head"], "not_checked");
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    footnote_core::hex_lower(ring::digest::digest(&ring::digest::SHA256, data).as_ref())
+}
+
+/// A pre-v2 entry: its MAC covers only `seq|result_sha256|prev`, and `hash` chains the rest without a key.
+fn legacy_line(key: &[u8], seq: u64, prev: &str, tool: &str) -> (String, String) {
+    let result_sha = sha256_hex(b"legacy result");
+    let mut entry = json!({
+        "seq": seq, "prev": prev, "ts_ms": 100, "session": "legacy session",
+        "tool": tool, "args_sha256": sha256_hex(b"legacy args"), "ok": true,
+        "result_sha256": result_sha, "elapsed_ms": 7,
+        "mac": footnote_core::audit::hmac_sha256(key, format!("{seq}|{result_sha}|{prev}").as_bytes()),
+    });
+    let hash = sha256_hex(format!("{prev}|{entry}").as_bytes());
+    entry["hash"] = json!(hash);
+    (format!("{entry}\n"), hash)
+}
+
+/// #466: an attacker without the key can rewrite `tool` on a legacy entry and re-chain the hashes. A keyed verify must not
+/// call that "verified": it fails unless --allow-legacy is passed, and then reports the weaker guarantee.
+#[test]
+fn legacy_macs_need_allow_legacy_and_are_reported_as_partial() {
+    let t = tmp();
+    let audit = t.path().join("audit.jsonl");
+    let key = key_file(&t, "key.txt", KEY_HEX);
+    let raw = footnote_core::audit::load_key(&key).unwrap();
+    let (first, head) = legacy_line(&raw, 1, footnote_core::audit::GENESIS, "footnote_stats");
+    let (second, _) = legacy_line(&raw, 2, &head, "forged_tool");
+    fs::write(&audit, format!("{first}{second}")).unwrap();
+
+    let out = verify(&audit, Some(&key), None);
+    assert!(!out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("2 legacy_partial") && stdout.contains("--allow-legacy"),
+        "{stdout}"
+    );
+
+    let mut cmd = bin();
+    cmd.args(["audit", "verify", "--allow-legacy", "--file"])
+        .arg(&audit)
+        .arg("--mac-key")
+        .arg(&key);
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "verify failed: {out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["entries"], 2);
+    assert_eq!(report["mac"], "partial_legacy");
+    assert_eq!(report["legacy_partial"], 2);
+
+    // Without a key nothing is authenticated, and the report says so as before.
+    let report = verify_ok(&audit, None);
+    assert_eq!(report["mac"], "not_checked");
+    assert_eq!(report["legacy_partial"], 0);
 }
 
 #[test]
