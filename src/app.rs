@@ -1513,14 +1513,272 @@ fn run_window_read(args: &[&str]) -> Result<String> {
     Ok(encoded)
 }
 
-fn execute(cli: Cli) -> Result<Value> {
-    // MCP stdio opens the database lazily, read-only, per request, so a missing
-    // or not-yet-migrated database is reported as a tool error instead of
-    // aborting the server before the client can call tools/list. Audit-log
-    // verification is a pure file operation and also needs no database.
-    match &cli.command {
+/// Whether `command` needs the database open before it runs. This is the one place that sorts every command into
+/// "runs without the database" (`run_without_db`) or "runs on the opened database" (`run_with_db`). The match has no
+/// wildcard arm, so a new `Action` fails to compile until it is placed here.
+fn needs_db(command: &Action, has_db: bool) -> bool {
+    #[cfg(not(feature = "library"))]
+    let _ = has_db;
+    match command {
+        // `index` without `--db` builds a corpus in the state folder and opens its own database.
+        #[cfg(feature = "library")]
+        Action::Index { .. } => has_db,
+        Action::RebuildEmbeddings { .. }
+        | Action::Search { .. }
+        | Action::Get { .. }
+        | Action::Propose { .. }
+        | Action::Validate { .. }
+        | Action::GetRecord { .. }
+        | Action::Backup { .. }
+        | Action::Stats => true,
+        #[cfg(feature = "memory")]
+        Action::Remember { .. }
+        | Action::Forget { .. }
+        | Action::MemoryRestore { .. }
+        | Action::MemoryTag { .. }
+        | Action::MemoryRescope { .. }
+        | Action::MemoryList { .. }
+        | Action::MemoryPack { .. }
+        | Action::MemoryRecall { .. } => true,
         #[cfg(all(feature = "encryption", windows))]
-        Action::Personal { .. } => unreachable!("personal actions are handled before JSON output"),
+        Action::Personal { .. } => false,
+        Action::Serve { .. }
+        | Action::Mcp
+        | Action::Install { .. }
+        | Action::Update { .. }
+        | Action::Rollback
+        | Action::Uninstall { .. }
+        | Action::Hook { .. }
+        | Action::Embed { .. }
+        | Action::Metrics { .. }
+        | Action::Status
+        | Action::Jobs { .. }
+        | Action::Corpora { .. }
+        | Action::Pack { .. }
+        | Action::Find { .. }
+        | Action::Usage { .. }
+        | Action::Gain { .. }
+        | Action::Models { .. }
+        | Action::Options
+        | Action::Config { .. }
+        | Action::Gpu { .. }
+        | Action::Plugins { .. }
+        | Action::Grep { .. }
+        | Action::Audit { .. }
+        | Action::AuditPrefix { .. }
+        | Action::Run { .. }
+        | Action::Output { .. } => false,
+        #[cfg(feature = "library")]
+        Action::PdfExtract { .. }
+        | Action::Crawl { .. }
+        | Action::Docs { .. }
+        | Action::Skills { .. } => false,
+        #[cfg(feature = "memory")]
+        Action::MemoryReview { .. }
+        | Action::MemoryClean { .. }
+        | Action::Projects { .. }
+        | Action::AgentAsk { .. }
+        | Action::AgentCommit { .. }
+        | Action::Memory { .. }
+        | Action::Activity { .. } => false,
+        #[cfg(feature = "code")]
+        Action::CodeIndex { .. }
+        | Action::CodeSync { .. }
+        | Action::CodeMap { .. }
+        | Action::CodeIo { .. }
+        | Action::Code { .. }
+        | Action::CodeUnresolved { .. }
+        | Action::Frame { .. }
+        | Action::Stack { .. }
+        | Action::CodeImpact { .. }
+        | Action::CodeRefactor { .. } => false,
+    }
+}
+
+fn execute(cli: Cli) -> Result<Value> {
+    if needs_db(&cli.command, cli.db.is_some()) {
+        run_with_db(cli)
+    } else {
+        run_without_db(&cli)
+    }
+}
+
+/// Which `install` step the flags select. Decided by `install_plan` alone, so the flag rules are testable without a `Cli`.
+#[derive(Debug, PartialEq, Eq)]
+enum InstallPlan {
+    /// `--add-to-path` alone: only the PATH entry.
+    PathOnly,
+    /// Memory and lean together: `--memory --lean`, or no flag at all.
+    MemoryAndLean,
+    Lean,
+    RemoveRtk,
+    Memory,
+    /// `--db <DB>`: register the corpus database.
+    Database,
+}
+
+/// The `install` flags that choose a plan.
+#[derive(Clone, Copy)]
+struct InstallFlags {
+    memory: bool,
+    lean: bool,
+    remove_rtk: bool,
+    add_to_path: bool,
+    has_db: bool,
+}
+
+/// The flag decision tree for `install` (`--agent` is handled before it). `--add-to-path` adds the PATH entry to any
+/// plan except `PathOnly`, which is only the PATH entry.
+fn install_plan(flags: InstallFlags) -> InstallPlan {
+    let InstallFlags {
+        memory,
+        lean,
+        remove_rtk,
+        add_to_path,
+        has_db,
+    } = flags;
+    let no_target = !memory && !lean && !remove_rtk && !has_db;
+    if add_to_path && no_target {
+        InstallPlan::PathOnly
+    } else if (memory && lean) || no_target {
+        InstallPlan::MemoryAndLean
+    } else if lean {
+        InstallPlan::Lean
+    } else if remove_rtk && !memory {
+        InstallPlan::RemoveRtk
+    } else if memory {
+        InstallPlan::Memory
+    } else {
+        InstallPlan::Database
+    }
+}
+
+fn install_command(
+    db: &Option<PathBuf>,
+    dry_run: bool,
+    agent: Option<&str>,
+    flags: InstallFlags,
+) -> Result<Value> {
+    if let Some(name) = agent {
+        #[cfg(feature = "memory")]
+        return crate::install::memory(dry_run, Some(name));
+        #[cfg(not(feature = "memory"))]
+        bail!("this build has no Footnote Memory for {name}");
+    }
+    let plan = install_plan(flags);
+    let mut out = match plan {
+        InstallPlan::PathOnly => return crate::install::add_to_path(dry_run),
+        InstallPlan::MemoryAndLean => {
+            #[cfg(feature = "memory")]
+            {
+                let mut m = crate::install::memory(dry_run, None)?;
+                m["lean"] = crate::install::lean(dry_run, flags.remove_rtk)?;
+                m
+            }
+            #[cfg(not(feature = "memory"))]
+            {
+                if flags.memory {
+                    bail!("this build has no Footnote Memory");
+                }
+                crate::install::lean(dry_run, flags.remove_rtk)?
+            }
+        }
+        InstallPlan::Lean => crate::install::lean(dry_run, flags.remove_rtk)?,
+        InstallPlan::RemoveRtk => crate::install::remove_rtk(dry_run)?,
+        InstallPlan::Memory => {
+            #[cfg(feature = "memory")]
+            {
+                crate::install::memory(dry_run, None)?
+            }
+            #[cfg(not(feature = "memory"))]
+            bail!("this build has no Footnote Memory")
+        }
+        InstallPlan::Database => crate::install::run(db, dry_run)?,
+    };
+    if flags.add_to_path {
+        out["path"] = crate::install::add_to_path(dry_run)?;
+    }
+    Ok(out)
+}
+
+fn serve_command(
+    db: &Option<PathBuf>,
+    mcp: bool,
+    daemon: bool,
+    audit: &Option<PathBuf>,
+    mac_key: &Option<PathBuf>,
+    no_audit: bool,
+    idle_seconds: Option<u64>,
+) -> Result<Value> {
+    let db = require_db(db)?;
+    if daemon {
+        let (audit_path, key_path) = managed_audit(no_audit, audit, mac_key)?;
+        let shared = crate::mcp::Shared::new(
+            db,
+            crate::mcp::open_audit(audit_path.as_deref(), key_path.as_deref())?,
+            Some(crate::state::load_or_create_token()?),
+        );
+        crate::daemon::run(shared, idle_seconds.map(std::time::Duration::from_secs))?;
+        return Ok(Value::Null);
+    }
+    crate::mcp::serve(db, mcp, audit.as_deref(), mac_key.as_deref())
+}
+
+fn mcp_command(db: &Option<PathBuf>) -> Result<Value> {
+    let db = require_db(db)?;
+    let (audit_path, key_path) = managed_audit(false, &None, &None)?;
+    let shared = crate::mcp::Shared::new_lazy_audit(db, audit_path, key_path);
+    crate::daemon::proxy(&shared)?;
+    Ok(Value::Null)
+}
+
+fn uninstall_command(dry_run: bool, memory: bool, lean: bool) -> Result<Value> {
+    if !memory && !lean {
+        bail!("pass `--memory` and/or `--lean` to `footnote uninstall`");
+    }
+    if lean && !memory {
+        return crate::install::uninstall_lean(dry_run);
+    }
+    if memory && !lean {
+        #[cfg(feature = "memory")]
+        return crate::install::uninstall_memory(dry_run);
+        #[cfg(not(feature = "memory"))]
+        bail!("this build has no Footnote Memory");
+    }
+    let lean_out = crate::install::uninstall_lean(dry_run)?;
+    #[cfg(feature = "memory")]
+    let mem_out = crate::install::uninstall_memory(dry_run)?;
+    #[cfg(not(feature = "memory"))]
+    let mem_out = json!({"error": "this build has no Footnote Memory"});
+    Ok(json!({"dry_run": dry_run, "memory": mem_out, "lean": lean_out}))
+}
+
+fn update_command(
+    from: &Option<PathBuf>,
+    check: bool,
+    download: bool,
+    refresh_plugins: bool,
+) -> Result<Value> {
+    if check {
+        crate::update::check()
+    } else if download {
+        crate::update::download()
+    } else if refresh_plugins {
+        Ok(crate::plugins::upgrade_installed(
+            &crate::state::state_dir()?,
+            true,
+        ))
+    } else {
+        crate::update::update(
+            from.as_deref()
+                .ok_or_else(|| anyhow::anyhow!("--from names the new binary"))?,
+        )
+    }
+}
+
+/// The commands `needs_db` marks as database-free: each arm calls one handler.
+fn run_without_db(cli: &Cli) -> Result<Value> {
+    match &cli.command {
         Action::Serve {
             mcp,
             daemon,
@@ -1528,27 +1786,16 @@ fn execute(cli: Cli) -> Result<Value> {
             mac_key,
             no_audit,
             idle_seconds,
-        } => {
-            let db = require_db(&cli.db)?;
-            if *daemon {
-                let (audit_path, key_path) = managed_audit(*no_audit, audit, mac_key)?;
-                let shared = crate::mcp::Shared::new(
-                    db,
-                    crate::mcp::open_audit(audit_path.as_deref(), key_path.as_deref())?,
-                    Some(crate::state::load_or_create_token()?),
-                );
-                crate::daemon::run(shared, idle_seconds.map(std::time::Duration::from_secs))?;
-                return Ok(Value::Null);
-            }
-            return crate::mcp::serve(db, *mcp, audit.as_deref(), mac_key.as_deref());
-        }
-        Action::Mcp => {
-            let db = require_db(&cli.db)?;
-            let (audit_path, key_path) = managed_audit(false, &None, &None)?;
-            let shared = crate::mcp::Shared::new_lazy_audit(db, audit_path, key_path);
-            crate::daemon::proxy(&shared)?;
-            return Ok(Value::Null);
-        }
+        } => serve_command(
+            &cli.db,
+            *mcp,
+            *daemon,
+            audit,
+            mac_key,
+            *no_audit,
+            *idle_seconds,
+        ),
+        Action::Mcp => mcp_command(&cli.db),
         Action::Install {
             dry_run,
             memory,
@@ -1556,52 +1803,19 @@ fn execute(cli: Cli) -> Result<Value> {
             lean,
             remove_rtk,
             add_to_path,
-        } => {
-            if let Some(name) = agent.as_deref() {
-                #[cfg(feature = "memory")]
-                return crate::install::memory(*dry_run, Some(name));
-                #[cfg(not(feature = "memory"))]
-                bail!("this build has no Footnote Memory for {name}");
-            }
-            if *add_to_path && !*memory && !*lean && !*remove_rtk && cli.db.is_none() {
-                return crate::install::add_to_path(*dry_run);
-            }
-            let install_all = !*memory && !*lean && !*remove_rtk && cli.db.is_none();
-            let mut out = if (*memory && *lean) || install_all {
-                #[cfg(feature = "memory")]
-                {
-                    let mut m = crate::install::memory(*dry_run, None)?;
-                    m["lean"] = crate::install::lean(*dry_run, *remove_rtk)?;
-                    m
-                }
-                #[cfg(not(feature = "memory"))]
-                {
-                    if *memory {
-                        bail!("this build has no Footnote Memory");
-                    }
-                    crate::install::lean(*dry_run, *remove_rtk)?
-                }
-            } else if *lean {
-                crate::install::lean(*dry_run, *remove_rtk)?
-            } else if *remove_rtk && !*memory {
-                crate::install::remove_rtk(*dry_run)?
-            } else if *memory {
-                #[cfg(feature = "memory")]
-                {
-                    crate::install::memory(*dry_run, None)?
-                }
-                #[cfg(not(feature = "memory"))]
-                bail!("this build has no Footnote Memory")
-            } else {
-                crate::install::run(&cli.db, *dry_run)?
-            };
-            if *add_to_path {
-                out["path"] = crate::install::add_to_path(*dry_run)?;
-            }
-            return Ok(out);
-        }
-        Action::Audit { action } => return audit_command(action),
-        Action::Run { .. } => unreachable!("run is dispatched before JSON output"),
+        } => install_command(
+            &cli.db,
+            *dry_run,
+            agent.as_deref(),
+            InstallFlags {
+                memory: *memory,
+                lean: *lean,
+                remove_rtk: *remove_rtk,
+                add_to_path: *add_to_path,
+                has_db: cli.db.is_some(),
+            },
+        ),
+        Action::Audit { action } => audit_command(action),
         Action::Output {
             id,
             grep,
@@ -1611,18 +1825,16 @@ fn execute(cli: Cli) -> Result<Value> {
             search,
             regex,
             skip,
-        } => {
-            return crate::run::output_cli(&crate::run::OutputQuery {
-                id: id.clone(),
-                grep: grep.clone(),
-                head: *head,
-                tail: *tail,
-                lines: lines.clone(),
-                search: search.clone(),
-                regex: *regex,
-                skip: skip.unwrap_or(0),
-            });
-        }
+        } => crate::run::output_cli(&crate::run::OutputQuery {
+            id: id.clone(),
+            grep: grep.clone(),
+            head: *head,
+            tail: *tail,
+            lines: lines.clone(),
+            search: search.clone(),
+            regex: *regex,
+            skip: skip.unwrap_or(0),
+        }),
         #[cfg(feature = "code")]
         Action::CodeIndex {
             root,
@@ -1630,106 +1842,41 @@ fn execute(cli: Cli) -> Result<Value> {
             yes,
             no_install,
             precise_upgrade,
-        } => {
-            use std::io::IsTerminal;
-            let abs = canonical(root)?;
-            let db = code_db(root)?;
-            if *precise_upgrade {
-                return footnote_code::upgrade_precise(&abs, &db);
-            }
-            let (out, spawn_precise) = if *deep {
-                let mode = if *yes {
-                    footnote_code::deep::Mode::Yes
-                } else if *no_install || !std::io::stdin().is_terminal() {
-                    footnote_code::deep::Mode::Report
-                } else {
-                    footnote_code::deep::Mode::Ask
-                };
-                let report = footnote_code::deep::prepare(
-                    &abs,
-                    mode,
-                    &mut footnote_code::deep::System::new(&abs),
-                );
-                let mut v = footnote_code::index(&abs, &db)?;
-                v["deep"] = serde_json::json!({"indexers": report, "compiler_graph": v["origin"] == "compiler"});
-                (v, false)
-            } else {
-                footnote_code::index_fast(&abs, &db)?
-            };
-            #[cfg(feature = "library")]
-            let mut out = out;
-            #[cfg(feature = "library")]
-            {
-                let state = crate::state::state_dir()?;
-                if let Ok(auto) = crate::docs_auto::on_code_index(&state, &abs) {
-                    out["auto_docs"] = auto;
-                }
-            }
-            if spawn_precise {
-                let _ = spawn_precise_upgrade(&abs);
-            }
-            return Ok(out);
-        }
+        } => code_index_command(root, *deep, *yes, *no_install, *precise_upgrade),
         #[cfg(feature = "code")]
-        Action::CodeSync { root, queued } => {
-            let (abs, db) = (canonical(root)?, code_db(root)?);
-            if *queued {
-                return Ok(footnote_code::sync::sync_queued(&abs, &db)?.unwrap_or_else(
-                    || serde_json::json!({"sync": "queued behind a running sync"}),
-                ));
-            }
-            return footnote_code::sync(&abs, &db);
-        }
+        Action::CodeSync { root, queued } => code_sync_command(root, *queued),
         #[cfg(feature = "code")]
         Action::CodeMap {
             root,
             depth,
             block,
             io,
-        } => {
-            if *io || *depth == 0 {
-                let abs = canonical(root)?;
-                let db = code_db(root).ok();
-                return footnote_code::io_map(
-                    db.as_deref(),
-                    &abs,
-                    footnote_code::IoMapOptions {
-                        target: block.clone(),
-                        limit: footnote_code::DEFAULT_IO_LIMIT,
-                    },
-                );
-            }
-            let mut map =
-                footnote_code::map(&code_db_fresh(root)?, (*depth).max(1), block.as_deref())?;
-            crate::find::add_block_memories(&mut map, &canonical(root)?);
-            return Ok(map);
-        }
+        } => code_map_command(root, *depth, block.as_deref(), *io),
         #[cfg(feature = "code")]
         Action::CodeIo {
             root,
             target,
             limit,
         } => {
-            let abs = canonical(root)?;
-            let db = code_db(root).ok();
-            return footnote_code::io_map(
+            let (abs, db) = (canonical(root)?, code_db(root).ok());
+            footnote_code::io_map(
                 db.as_deref(),
                 &abs,
                 footnote_code::IoMapOptions {
                     target: target.clone(),
                     limit: usize::from(*limit),
                 },
-            );
+            )
         }
         #[cfg(feature = "code")]
         Action::Stack {
             write: Some(StackWrite::Write { path, yes }),
             ..
-        } => return crate::stack::write(path, *yes),
+        } => crate::stack::write(path, *yes),
         #[cfg(feature = "code")]
-        Action::Frame { path, set } => return crate::frame::run(path, set, true),
+        Action::Frame { path, set } => crate::frame::run(path, set, true),
         #[cfg(feature = "code")]
-        Action::Stack { path, library, .. } => return crate::stack::run(path, library, true),
+        Action::Stack { path, library, .. } => crate::stack::run(path, library, true),
         #[cfg(feature = "code")]
         Action::CodeImpact {
             name,
@@ -1737,22 +1884,13 @@ fn execute(cli: Cli) -> Result<Value> {
             root,
             depth,
             limit,
-        } => {
-            if let Some(base) = diff.as_deref() {
-                let base = (!base.trim().is_empty()).then_some(base.trim());
-                return code_impact_diff(root, base, *depth, *limit);
-            }
-            let name = name
-                .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("provide a symbol <name> or pass --diff [BASE]"))?;
-            return code_impact(root, name, *depth, *limit);
-        }
+        } => code_impact_command(name.as_deref(), diff.as_deref(), root, *depth, *limit),
         #[cfg(feature = "code")]
         Action::CodeUnresolved {
             target,
             root,
             limit,
-        } => return footnote_code::unresolved(&code_db_fresh(root)?, target, *limit),
+        } => footnote_code::unresolved(&code_db_fresh(root)?, target, *limit),
         #[cfg(feature = "code")]
         Action::Code {
             name,
@@ -1765,7 +1903,7 @@ fn execute(cli: Cli) -> Result<Value> {
             } else {
                 CodeView::Full
             };
-            return code_lookup(root, name, *limit, view);
+            code_lookup(root, name, *limit, view)
         }
         #[cfg(feature = "code")]
         Action::CodeRefactor {
@@ -1778,19 +1916,17 @@ fn execute(cli: Cli) -> Result<Value> {
             root,
             apply,
             dry_run: _,
-        } => {
-            return code_refactor(
-                rename.as_deref(),
-                move_from.as_deref(),
-                dissolve.as_deref(),
-                to.as_deref(),
-                plan.as_deref(),
-                out.as_deref(),
-                root.as_deref(),
-                *apply,
-            );
-        }
-        Action::Status => return crate::status::status(),
+        } => code_refactor(
+            rename.as_deref(),
+            move_from.as_deref(),
+            dissolve.as_deref(),
+            to.as_deref(),
+            plan.as_deref(),
+            out.as_deref(),
+            root.as_deref(),
+            *apply,
+        ),
+        Action::Status => crate::status::status(),
         #[cfg(feature = "library")]
         Action::Crawl {
             url,
@@ -1798,92 +1934,22 @@ fn execute(cli: Cli) -> Result<Value> {
             max_pages,
             exclude,
             concurrency,
-        } => {
-            let state = crate::state::state_dir()?;
-            anyhow::ensure!(
-                crate::docs::crawler_enabled(&state),
-                "web crawler is disabled (`library.crawler_enabled = false`); enable it with `footnote config set library.crawler_enabled true`"
-            );
-            // Each host's last concurrency level, so a site that slowed us down starts low next time.
-            let hosts_file = state.join("crawl-hosts.json");
-            let mut hosts: serde_json::Map<String, Value> = std::fs::read_to_string(&hosts_file)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default();
-            let host = url::Url::parse(url)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_string))
-                .unwrap_or_default();
-            let remembered = hosts.get(&host).and_then(Value::as_u64).map(|n| n as usize);
-            let options = footnote_library::crawl::Options {
-                start: url,
-                max_pages: *max_pages,
-                exclude: exclude.as_deref().map(regex::Regex::new).transpose()?,
-                concurrency: concurrency.map(usize::from).or(remembered).unwrap_or(2),
-                pin_host: false,
-                allowed_hosts: None,
-            };
-            let mut job = footnote_core::jobs::Job::start(&state, "library.crawl", url, "pages")?;
-            let done = footnote_library::crawl::crawl(out, &options, &mut |pages, _| {
-                job.progress(pages, Some(*max_pages as u64))
-            });
-            job.finish(&done);
-            if let Ok(v) = &done
-                && let Some(level) = v["concurrency"].as_u64()
-                && !host.is_empty()
-            {
-                hosts.insert(host, json!(level));
-                std::fs::write(&hosts_file, serde_json::to_string_pretty(&hosts)?)?;
-            }
-            return done;
-        }
-        Action::Jobs { action } => {
-            let state = crate::state::state_dir()?;
-            return match action {
-                None => {
-                    #[cfg_attr(not(feature = "library"), allow(unused_mut))]
-                    let mut out = footnote_core::jobs::list(&state)?;
-                    #[cfg(feature = "library")]
-                    crate::docs::attach_embed_queue(&state, &mut out);
-                    Ok(out)
-                }
-                Some(JobsAction::Cancel { id }) => {
-                    #[cfg(feature = "library")]
-                    return crate::docs::cancel_job(&state, id);
-                    #[cfg(not(feature = "library"))]
-                    {
-                        let _ = id;
-                        anyhow::bail!("job cancellation requires the library feature")
-                    }
-                }
-            };
-        }
+        } => crawl_command(url, out, *max_pages, exclude, *concurrency),
+        Action::Jobs { action } => jobs_command(action),
         #[cfg(feature = "memory")]
-        Action::Projects { action, quick } => {
-            let state = crate::state::state_dir()?;
-            return match action {
-                Some(ProjectsAction::Add { folder }) => crate::projects::add(&state, folder),
-                Some(ProjectsAction::Ignore { project }) => {
-                    crate::projects::ignore(&state, project, true)
-                }
-                Some(ProjectsAction::Unignore { project }) => {
-                    crate::projects::ignore(&state, project, false)
-                }
-                None => crate::projects::list(&state, *quick),
-            };
-        }
+        Action::Projects { action, quick } => projects_command(action, *quick),
         #[cfg(feature = "memory")]
         Action::AgentCommit { project } => {
-            return crate::projects::commit_now(&crate::state::state_dir()?, project);
+            crate::projects::commit_now(&crate::state::state_dir()?, project)
         }
         #[cfg(feature = "memory")]
         Action::AgentAsk { project, cancel } => {
-            return crate::projects::ask(&crate::state::state_dir()?, project, *cancel);
+            crate::projects::ask(&crate::state::state_dir()?, project, *cancel)
         }
         #[cfg(feature = "memory")]
-        Action::Activity { days } => return crate::activity::activity(*days),
+        Action::Activity { days } => crate::activity::activity(*days),
         #[cfg(feature = "memory")]
-        Action::MemoryReview { limit } => return crate::review::review(usize::from(*limit)),
+        Action::MemoryReview { limit } => crate::review::review(usize::from(*limit)),
         #[cfg(feature = "memory")]
         Action::Memory {
             action:
@@ -1892,23 +1958,11 @@ fn execute(cli: Cli) -> Result<Value> {
                     dry_run,
                     last,
                 },
-        } => {
-            return crate::memory_health::run(cli.db.as_deref(), *handoff_ttl, *dry_run, *last);
-        }
+        } => crate::memory_health::run(cli.db.as_deref(), *handoff_ttl, *dry_run, *last),
         #[cfg(feature = "memory")]
         Action::Memory {
             action: MemoryAction::Recurrences { project, limit },
-        } => {
-            let db = match cli.db.as_deref() {
-                Some(p) => p.to_path_buf(),
-                None => crate::status::memory_db(&crate::state::state_dir()?)?,
-            };
-            if !db.exists() {
-                return Ok(json!({"recurrences": [], "total": 0}));
-            }
-            let c = open(&db, false)?;
-            return crate::memory::recurrences(&c, project.as_deref(), usize::from(*limit));
-        }
+        } => memory_recurrences_command(&cli.db, project, *limit),
         #[cfg(feature = "memory")]
         Action::MemoryClean {
             dry_run,
@@ -1929,52 +1983,37 @@ fn execute(cli: Cli) -> Result<Value> {
             agent,
             model,
             scheduled,
-        } => {
-            return crate::clean::run_with_options(&crate::clean::Options {
-                db: cli.db.as_deref(),
-                dry_run: *dry_run,
-                agent: agent.as_deref(),
-                model: model.as_deref(),
-                scheduled: *scheduled,
-                merge: *merge,
-                approve,
-                stale_anchors: *stale_anchors,
-                root: root.as_deref(),
-                project: project.as_deref(),
-                code_db: code_db.as_deref(),
-                reanchor: *reanchor,
-                from: from.as_deref(),
-                to: to.as_deref(),
-                undo_reanchor: *undo_reanchor,
-                supersede: *supersede,
-                text: text.as_deref(),
-                anchors: anchor,
-                archive: *archive,
-            });
-        }
+        } => crate::clean::run_with_options(&crate::clean::Options {
+            db: cli.db.as_deref(),
+            dry_run: *dry_run,
+            agent: agent.as_deref(),
+            model: model.as_deref(),
+            scheduled: *scheduled,
+            merge: *merge,
+            approve,
+            stale_anchors: *stale_anchors,
+            root: root.as_deref(),
+            project: project.as_deref(),
+            code_db: code_db.as_deref(),
+            reanchor: *reanchor,
+            from: from.as_deref(),
+            to: to.as_deref(),
+            undo_reanchor: *undo_reanchor,
+            supersede: *supersede,
+            text: text.as_deref(),
+            anchors: anchor,
+            archive: *archive,
+        }),
         Action::Usage {
             days,
             file,
             sync_prices,
-        } => {
-            if *sync_prices {
-                let synced = crate::usage::sync_prices()?;
-                if file.is_none() {
-                    let mut out = crate::usage::usage(*days)?;
-                    out["synced"] = synced;
-                    return Ok(out);
-                }
-            }
-            return match file {
-                Some(f) => crate::usage::session(f),
-                None => crate::usage::usage(*days),
-            };
-        }
+        } => usage_command(*days, file, *sync_prices),
         Action::Gain {
             days,
             attrib,
             missed,
-        } => return crate::usage::gain(*days, *attrib, *missed),
+        } => crate::usage::gain(*days, *attrib, *missed),
         Action::Grep {
             pattern,
             path,
@@ -1983,231 +2022,26 @@ fn execute(cli: Cli) -> Result<Value> {
             fixed_strings,
             limit,
             json,
-        } => {
-            return crate::grep::run(&crate::grep::Options {
-                pattern,
-                path,
-                glob: glob.as_deref(),
-                ignore_case: *ignore_case,
-                fixed_strings: *fixed_strings,
-                limit: *limit,
-                json: *json,
-            });
-        }
+        } => crate::grep::run(&crate::grep::Options {
+            pattern,
+            path,
+            glob: glob.as_deref(),
+            ignore_case: *ignore_case,
+            fixed_strings: *fixed_strings,
+            limit: *limit,
+            json: *json,
+        }),
         Action::AuditPrefix {
             root,
             agent,
             probe_mcp,
             timeout_secs,
-        } => return crate::audit_prefix::run(root, agent, *probe_mcp, *timeout_secs),
+        } => crate::audit_prefix::run(root, agent, *probe_mcp, *timeout_secs),
         #[cfg(feature = "library")]
-        Action::Docs { action } => {
-            let state = crate::state::state_dir()?;
-            return match action {
-                DocsAction::Add {
-                    url,
-                    from,
-                    site,
-                    version,
-                    max_pages,
-                    model,
-                    no_embed,
-                    force,
-                } => crate::docs::add(
-                    &state,
-                    &crate::docs::Add {
-                        url: url.as_deref(),
-                        from: from.as_deref(),
-                        site: site.as_deref(),
-                        version: version.as_deref(),
-                        max_pages: *max_pages,
-                        models: model,
-                        no_embed: *no_embed,
-                        force: *force,
-                    },
-                ),
-                DocsAction::Ingest {
-                    urls,
-                    project,
-                    max_pages,
-                    model,
-                    no_embed,
-                } => crate::docs::ingest(
-                    &state,
-                    urls,
-                    &crate::docs::Add {
-                        url: None,
-                        from: None,
-                        site: None,
-                        version: None,
-                        max_pages: *max_pages,
-                        models: model,
-                        no_embed: *no_embed,
-                        force: false,
-                    },
-                    project.as_deref(),
-                ),
-                DocsAction::Refresh {
-                    library,
-                    model,
-                    no_embed,
-                    max_pages,
-                } => crate::refresh::run(
-                    &state,
-                    library.as_deref(),
-                    &crate::refresh::TokenDiff::default(),
-                    &crate::docs::Add {
-                        url: None,
-                        from: None,
-                        site: None,
-                        version: None,
-                        max_pages: max_pages.unwrap_or(0),
-                        models: model,
-                        no_embed: *no_embed,
-                        force: false,
-                    },
-                    *max_pages,
-                ),
-                DocsAction::Embed { model, skip, dbs } => {
-                    if !skip.is_empty() && dbs.is_empty() && model.is_empty() {
-                        crate::docs::skip_embed(&state, skip)
-                    } else {
-                        if !skip.is_empty() {
-                            let _ = crate::docs::skip_embed(&state, skip);
-                        }
-                        crate::docs::embed(&state, dbs, model)
-                    }
-                }
-                DocsAction::List => crate::docs::list(&state),
-                #[cfg(feature = "code")]
-                DocsAction::Auto {
-                    project,
-                    yes,
-                    no,
-                    no_embed,
-                    max_pages,
-                    model,
-                } => crate::docs_auto::run(
-                    &state,
-                    project.as_deref(),
-                    *yes,
-                    *no,
-                    &crate::docs::Add {
-                        url: None,
-                        from: None,
-                        site: None,
-                        version: None,
-                        max_pages: *max_pages,
-                        models: model,
-                        no_embed: *no_embed,
-                        force: false,
-                    },
-                ),
-                DocsAction::Pause => crate::docs::pause(&state),
-                DocsAction::Resume { model } => crate::docs::resume(&state, model),
-                DocsAction::Prune => crate::docs::prune(&state),
-                DocsAction::Remove { site, version } => {
-                    crate::docs::remove(&state, site, version.as_deref())
-                }
-                DocsAction::Reindex { site, version } => {
-                    crate::docs::reindex(&state, site, version.as_deref())
-                }
-                DocsAction::Licence {
-                    library,
-                    version,
-                    name,
-                    redistributable,
-                    url,
-                } => crate::bundle::licence(
-                    &state,
-                    library,
-                    version.as_deref(),
-                    name,
-                    *redistributable,
-                    url,
-                ),
-                DocsAction::Keygen { file } => crate::bundle::keygen(file),
-                DocsAction::Bundle {
-                    library,
-                    version,
-                    key,
-                    out,
-                } => {
-                    crate::bundle::bundle(&state, library, version.as_deref(), key, out.as_deref())
-                }
-                DocsAction::Install { source, trust_key } => {
-                    crate::bundle::install(&state, source, trust_key)
-                }
-            };
-        }
+        Action::Docs { action } => docs_command(action),
         #[cfg(feature = "library")]
-        Action::Skills { action } => {
-            let state = crate::state::state_dir()?;
-            return match action {
-                SkillsAction::Index { theme, folders } => {
-                    crate::skills::index(&state, theme, folders)
-                }
-                SkillsAction::List => crate::skills::list(&state),
-                SkillsAction::Sync => crate::skills::sync(&state),
-                SkillsAction::Remove { theme } => crate::skills::remove(&state, theme),
-                SkillsAction::Stats => crate::skill_outcomes::stats(&state).map(|mut v| {
-                    // Agents' skill edits still on trial (#447); each kept or rolled-back result is in its revision.
-                    v["trials"] = json!(crate::agent_skills::trials(&state));
-                    // Skills no longer suggested because agents never read them (#448); `unmute` brings one back.
-                    v["muted"] = crate::skills::mutes(&state)["muted"].clone();
-                    v
-                }),
-                SkillsAction::Unmute { name } => crate::skills::unmute(&state, name),
-                SkillsAction::Revise {
-                    name,
-                    project,
-                    reason,
-                } => {
-                    let mut input = String::new();
-                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
-                    let changes: serde_json::Map<String, Value> = anyhow::Context::context(
-                        serde_json::from_str(&input),
-                        "stdin: a JSON object of path -> new text",
-                    )?;
-                    let scope = project.as_deref().unwrap_or("global");
-                    crate::agent_skills::revise(&state, name, scope, &changes, reason)
-                }
-                SkillsAction::Revisions { name, project } => crate::agent_skills::revisions(
-                    &state,
-                    name,
-                    project.as_deref().unwrap_or("global"),
-                ),
-                SkillsAction::Restore {
-                    name,
-                    revision,
-                    project,
-                } => crate::agent_skills::restore(
-                    &state,
-                    name,
-                    project.as_deref().unwrap_or("global"),
-                    *revision,
-                ),
-                SkillsAction::Drop { name, project } => crate::agent_skills::drop_version(
-                    &state,
-                    name,
-                    project.as_deref().unwrap_or("global"),
-                ),
-                SkillsAction::Approve { name, project } => crate::agent_skills::approve(
-                    &state,
-                    name,
-                    project.as_deref().unwrap_or("global"),
-                ),
-                SkillsAction::Diff { name, project } => {
-                    crate::agent_skills::diff(&state, name, project.as_deref().unwrap_or("global"))
-                }
-                SkillsAction::Reject { name, project } => crate::agent_skills::reject(
-                    &state,
-                    name,
-                    project.as_deref().unwrap_or("global"),
-                ),
-            };
-        }
-        Action::Find { query, limit } => return crate::find::find(query, usize::from(*limit)),
+        Action::Skills { action } => skills_command(action),
+        Action::Find { query, limit } => crate::find::find(query, usize::from(*limit)),
         Action::Pack {
             task,
             root,
@@ -2215,169 +2049,27 @@ fn execute(cli: Cli) -> Result<Value> {
             project,
             budget,
             format,
-        } => {
-            let output_format = if format == "markdown" {
-                crate::pack::OutputFormat::Markdown
-            } else {
-                crate::pack::OutputFormat::Json
-            };
-            return crate::pack::run_cli(&crate::pack::PackOptions {
-                task: task.clone(),
-                root: root.clone(),
-                files: files.clone(),
-                project: project.clone(),
-                budget: *budget,
-                db: cli.db.clone(),
-                format: output_format,
-                allow_fs_read: true,
-            });
-        }
-        Action::Corpora { action } => {
-            return match action {
-                None => crate::find::corpora_command(None),
-                Some(CorporaAction::Add { db }) => {
-                    crate::find::corpora_command(Some(("add", db.as_path())))
-                }
-                #[cfg(feature = "library")]
-                Some(CorporaAction::Index { folder, no_embed }) => {
-                    crate::find::corpora_index(&crate::state::state_dir()?, folder, *no_embed)
-                }
-                Some(CorporaAction::Remove { db }) => {
-                    crate::find::corpora_command(Some(("remove", db.as_path())))
-                }
-                Some(CorporaAction::Reindex { db }) => {
-                    crate::find::corpora_reindex(&crate::state::state_dir()?, db)
-                }
-                Some(CorporaAction::Unused) => {
-                    crate::find::corpora_unused(&crate::state::state_dir()?)
-                }
-                Some(CorporaAction::Prune { dry_run, missing }) => {
-                    let state = crate::state::state_dir()?;
-                    let mut out = if *missing {
-                        crate::find::corpora_prune_missing(&state, *dry_run)?
-                    } else {
-                        crate::find::corpora_prune(&state, *dry_run)?
-                    };
-                    // The disk an interrupted build left behind (#286), freed whichever list prune ran.
-                    out["orphan_indexes"] = crate::find::sweep_orphan_indexes(&state, *dry_run);
-                    Ok(out)
-                }
-            };
-        }
-        Action::Options => return footnote_core::config::options(&crate::state::state_dir()?),
-        Action::Models { action } => {
-            let state = crate::state::state_dir()?;
-            return match action {
-                ModelsAction::List => crate::models::list(&state).map(|mut r| {
-                    // The only place that probes the machine for a GPU: a build with Vulkan creates a Vulkan instance here.
-                    let (device, why) = footnote_search::device::describe();
-                    r["embedding_device"] =
-                        json!({"documents": device, "detail": why, "queries": "cpu"});
-                    r
-                }),
-                ModelsAction::Install { names } => crate::models::install(&state, names),
-                ModelsAction::Use { names } => crate::models::use_models(&state, names),
-                ModelsAction::Remove { name } => crate::models::remove(&state, name),
-                ModelsAction::Import { file } => crate::models::import(&state, file),
-                ModelsAction::Recommend {
-                    commercial,
-                    language,
-                } => crate::models::recommend(cli.db.as_deref(), *commercial, language.as_deref()),
-            };
-        }
+        } => pack_command(task, root, files, project, *budget, format, &cli.db),
+        Action::Corpora { action } => corpora_command(action),
+        Action::Options => footnote_core::config::options(&crate::state::state_dir()?),
+        Action::Models { action } => models_command(action, &cli.db),
         Action::Uninstall {
             dry_run,
             memory,
             lean,
-        } => {
-            if !*memory && !*lean {
-                bail!("pass `--memory` and/or `--lean` to `footnote uninstall`");
-            }
-            if *lean && !*memory {
-                return crate::install::uninstall_lean(*dry_run);
-            }
-            if *memory && !*lean {
-                #[cfg(feature = "memory")]
-                return crate::install::uninstall_memory(*dry_run);
-                #[cfg(not(feature = "memory"))]
-                bail!("this build has no Footnote Memory");
-            }
-            let lean_out = crate::install::uninstall_lean(*dry_run)?;
-            #[cfg(feature = "memory")]
-            let mem_out = crate::install::uninstall_memory(*dry_run)?;
-            #[cfg(not(feature = "memory"))]
-            let mem_out = json!({"error": "this build has no Footnote Memory"});
-            return Ok(json!({"dry_run": dry_run, "memory": mem_out, "lean": lean_out}));
-        }
-        Action::Update { check: true, .. } => return crate::update::check(),
-        Action::Update { download: true, .. } => return crate::update::download(),
+        } => uninstall_command(*dry_run, *memory, *lean),
         Action::Update {
-            refresh_plugins: true,
-            ..
-        } => {
-            return Ok(crate::plugins::upgrade_installed(
-                &crate::state::state_dir()?,
-                true,
-            ));
-        }
-        Action::Update { from, .. } => {
-            return crate::update::update(
-                from.as_deref()
-                    .ok_or_else(|| anyhow::anyhow!("--from names the new binary"))?,
-            );
-        }
-        Action::Rollback => return crate::update::rollback(),
-        Action::Config { action } => {
-            let state = crate::state::state_dir()?;
-            return match action {
-                ConfigAction::Get { key } => footnote_core::config::get(&state, key.as_deref()),
-                ConfigAction::Set { key, value } => {
-                    let out = footnote_core::config::set(&state, key, value)?;
-                    #[cfg(feature = "library")]
-                    if key == "library.embed_paused" && out["value"] == false {
-                        let _ = crate::docs::wake(&state);
-                    }
-                    Ok(out)
-                }
-            };
-        }
-        Action::Gpu { action } => {
-            let state = crate::state::state_dir()?;
-            return match action {
-                GpuAction::Enable => crate::gpu::enable(&state),
-                GpuAction::Disable => crate::gpu::disable(&state),
-                GpuAction::Restart => crate::gpu::restart_workers(&state),
-            };
-        }
-        Action::Plugins { action } => {
-            let state = crate::state::state_dir()?;
-            return match action {
-                None | Some(PluginsAction::List) => Ok(crate::plugins::list(&state)),
-                Some(PluginsAction::Install {
-                    name,
-                    yes,
-                    from,
-                    sig,
-                }) => crate::plugins::install(&state, name, *yes, from.as_deref(), sig.as_deref()),
-                Some(PluginsAction::Remove { name }) => crate::plugins::remove(&state, name),
-                Some(PluginsAction::Verify { name }) => {
-                    crate::plugins::verify(&state, name.as_deref())
-                }
-                Some(PluginsAction::Upgrade { yes }) => {
-                    Ok(crate::plugins::upgrade_installed(&state, *yes))
-                }
-            };
-        }
-        Action::Embed { model, kind } => {
-            let mut input = String::new();
-            std::io::Read::read_to_string(
-                &mut std::io::Read::take(std::io::stdin(), 64_000_000),
-                &mut input,
-            )?;
-            let texts: Vec<String> = serde_json::from_str(&input)?;
-            return crate::semantic::embed(model, &texts, kind);
-        }
-        Action::Metrics { top } => return crate::metrics::summary(*top),
+            from,
+            check,
+            download,
+            refresh_plugins,
+        } => update_command(from, *check, *download, *refresh_plugins),
+        Action::Rollback => crate::update::rollback(),
+        Action::Config { action } => config_command(action),
+        Action::Gpu { action } => gpu_command(action),
+        Action::Plugins { action } => plugins_command(action),
+        Action::Embed { model, kind } => embed_command(model, kind),
+        Action::Metrics { top } => crate::metrics::summary(*top),
         #[cfg(feature = "library")]
         Action::Index {
             folder,
@@ -2387,23 +2079,16 @@ fn execute(cli: Cli) -> Result<Value> {
             max_mib,
             rehash,
             no_embed,
-        } if cli.db.is_none() => {
-            let target_root = folder
-                .as_deref()
-                .or(root.as_deref())
-                .ok_or_else(|| anyhow::anyhow!("pass a folder or `--root <FOLDER>`"))?;
-            return crate::find::corpora_index_with(
-                &crate::state::state_dir()?,
-                target_root,
-                allow,
-                *max_files,
-                *max_mib,
-                *rehash,
-                *no_embed,
-            );
-        }
-        _ => {}
+        } => library_index_command(
+            folder, root, allow, *max_files, *max_mib, *rehash, *no_embed,
+        ),
+        // `main` runs these before it builds JSON output; the rest belong to `run_with_db` (see `needs_db`).
+        _ => unreachable!("not a database-free command: {}", action_name(&cli.command)),
     }
+}
+
+/// The commands `needs_db` marks as database users: pick the database, open it, run the handler.
+fn run_with_db(cli: Cli) -> Result<Value> {
     #[cfg(feature = "memory")]
     let default_mem_db;
     let db = match &cli.db {
@@ -2427,10 +2112,6 @@ fn execute(cli: Cli) -> Result<Value> {
     }
     let mut c = open(db, writes(&cli.command))?;
     match cli.command {
-        #[cfg(all(feature = "encryption", windows))]
-        Action::Personal { .. } => unreachable!("dispatched before the database is opened"),
-        Action::Gpu { .. } => unreachable!("dispatched before the database is opened"),
-        Action::Plugins { .. } => unreachable!("dispatched before the database is opened"),
         #[cfg(feature = "library")]
         Action::Index {
             folder,
@@ -2440,56 +2121,16 @@ fn execute(cli: Cli) -> Result<Value> {
             max_mib,
             rehash,
             no_embed: _,
-        } => {
-            let target_root = folder
-                .or(root)
-                .ok_or_else(|| anyhow::anyhow!("pass a folder or `--root <FOLDER>`"))?;
-            let effective_allow = if allow.is_empty() {
-                vec![target_root.clone()]
-            } else {
-                allow
-            };
-            let mut job = footnote_core::jobs::Job::start(
-                &crate::state::state_dir()?,
-                "library.index",
-                &target_root.to_string_lossy(),
-                "files",
-            )?;
-            let scan = if rehash { Scan::Full } else { Scan::default() };
-            let indexed = index_with(
-                &mut c,
-                &target_root,
-                &effective_allow,
-                max_files,
-                max_mib,
-                scan,
-                &mut |files, _| job.progress(files, None),
-            );
-            job.finish(&indexed);
-            let mut report = indexed?;
-            crate::find::record_corpus(db);
-            // Build the lexical index at index time; a failure only means searches fall back to FTS5.
-            report["lexical_index"] =
-                match crate::metrics::timed!("lexical.sync", crate::lexical::sync(&c)) {
-                    Ok(Some(_)) => json!("ready"),
-                    Ok(None) => json!("not_applicable"),
-                    Err(e) => json!(format!("unavailable: {e:#}")),
-                };
-            Ok(report)
-        }
-        Action::RebuildEmbeddings { model } => {
-            // A bulk run: a build with a GPU backend may use it (#657), and says which device embedded.
-            footnote_search::device::allow_gpu_for_bulk();
-            // A foreground run the user waits on: the docs worker's High rule, every core but one (#658).
-            #[cfg(feature = "library")]
-            crate::cores::apply(crate::cores::Effort::High);
-            let mut report = crate::semantic::rebuild(&mut c, &model)?;
-            if let Some(used) = footnote_search::device::used() {
-                report["device"] = json!(used);
-                crate::status::note_embed_device(&crate::state::state_dir()?);
-            }
-            Ok(report)
-        }
+        } => index_command(
+            &mut c,
+            db,
+            folder.or(root),
+            allow,
+            max_files,
+            max_mib,
+            rehash,
+        ),
+        Action::RebuildEmbeddings { model } => rebuild_embeddings_command(&mut c, &model),
         Action::Search {
             query,
             mode,
@@ -2598,95 +2239,661 @@ fn execute(cli: Cli) -> Result<Value> {
             limit,
             model,
             resident,
-            mut tag,
+            tag,
             infer_tags,
-        } => {
-            if resident {
-                let models: Vec<String> = model
-                    .iter()
-                    .map(|m| m.to_string_lossy().into_owned())
-                    .collect();
-                crate::daemon::call(
-                    db,
-                    "footnote_memory_recall",
-                    &json!({"query": query, "project": project, "limit": limit, "tags": tag, "infer_tags": infer_tags, "model": if models.is_empty() { Value::Null } else { json!(models) }}),
-                )
-            } else {
-                if infer_tags && tag.is_empty() {
-                    tag = crate::memory::prompt_tags(&c, &query)?;
-                }
-                crate::memory::recall(&c, &query, project.as_deref(), limit.into(), &model, &tag)
+        } => memory_recall_command(
+            &c, db, &query, project, limit, &model, resident, tag, infer_tags,
+        ),
+        // `needs_db` sends every other command to `run_without_db`.
+        _ => unreachable!("not a database command: {}", action_name(&cli.command)),
+    }
+}
+
+#[cfg(feature = "library")]
+fn index_command(
+    c: &mut rusqlite::Connection,
+    db: &Path,
+    target_root: Option<PathBuf>,
+    allow: Vec<PathBuf>,
+    max_files: usize,
+    max_mib: u64,
+    rehash: bool,
+) -> Result<Value> {
+    let target_root =
+        target_root.ok_or_else(|| anyhow::anyhow!("pass a folder or `--root <FOLDER>`"))?;
+    let effective_allow = if allow.is_empty() {
+        vec![target_root.clone()]
+    } else {
+        allow
+    };
+    let mut job = footnote_core::jobs::Job::start(
+        &crate::state::state_dir()?,
+        "library.index",
+        &target_root.to_string_lossy(),
+        "files",
+    )?;
+    let scan = if rehash { Scan::Full } else { Scan::default() };
+    let indexed = index_with(
+        c,
+        &target_root,
+        &effective_allow,
+        max_files,
+        max_mib,
+        scan,
+        &mut |files, _| job.progress(files, None),
+    );
+    job.finish(&indexed);
+    let mut report = indexed?;
+    crate::find::record_corpus(db);
+    // Build the lexical index at index time; a failure only means searches fall back to FTS5.
+    report["lexical_index"] = match crate::metrics::timed!("lexical.sync", crate::lexical::sync(c))
+    {
+        Ok(Some(_)) => json!("ready"),
+        Ok(None) => json!("not_applicable"),
+        Err(e) => json!(format!("unavailable: {e:#}")),
+    };
+    Ok(report)
+}
+
+fn rebuild_embeddings_command(c: &mut rusqlite::Connection, model: &[PathBuf]) -> Result<Value> {
+    // A bulk run: a build with a GPU backend may use it (#657), and says which device embedded.
+    footnote_search::device::allow_gpu_for_bulk();
+    // A foreground run the user waits on: the docs worker's High rule, every core but one (#658).
+    #[cfg(feature = "library")]
+    crate::cores::apply(crate::cores::Effort::High);
+    let mut report = crate::semantic::rebuild(c, model)?;
+    if let Some(used) = footnote_search::device::used() {
+        report["device"] = json!(used);
+        crate::status::note_embed_device(&crate::state::state_dir()?);
+    }
+    Ok(report)
+}
+
+#[cfg(feature = "memory")]
+#[allow(clippy::too_many_arguments)]
+fn memory_recall_command(
+    c: &rusqlite::Connection,
+    db: &Path,
+    query: &str,
+    project: Option<String>,
+    limit: u8,
+    model: &[PathBuf],
+    resident: bool,
+    mut tag: Vec<String>,
+    infer_tags: bool,
+) -> Result<Value> {
+    if resident {
+        let models: Vec<String> = model
+            .iter()
+            .map(|m| m.to_string_lossy().into_owned())
+            .collect();
+        crate::daemon::call(
+            db,
+            "footnote_memory_recall",
+            &json!({"query": query, "project": project, "limit": limit, "tags": tag, "infer_tags": infer_tags, "model": if models.is_empty() { Value::Null } else { json!(models) }}),
+        )
+    } else {
+        if infer_tags && tag.is_empty() {
+            tag = crate::memory::prompt_tags(c, query)?;
+        }
+        crate::memory::recall(c, query, project.as_deref(), limit.into(), model, &tag)
+    }
+}
+
+#[cfg(feature = "code")]
+fn code_sync_command(root: &Path, queued: bool) -> Result<Value> {
+    let (abs, db) = (canonical(root)?, code_db(root)?);
+    if queued {
+        return Ok(footnote_code::sync::sync_queued(&abs, &db)?
+            .unwrap_or_else(|| serde_json::json!({"sync": "queued behind a running sync"})));
+    }
+    footnote_code::sync(&abs, &db)
+}
+
+#[cfg(feature = "code")]
+fn code_map_command(root: &Path, depth: usize, block: Option<&str>, io: bool) -> Result<Value> {
+    if io || depth == 0 {
+        let abs = canonical(root)?;
+        let db = code_db(root).ok();
+        return footnote_code::io_map(
+            db.as_deref(),
+            &abs,
+            footnote_code::IoMapOptions {
+                target: block.map(str::to_string),
+                limit: footnote_code::DEFAULT_IO_LIMIT,
+            },
+        );
+    }
+    let mut map = footnote_code::map(&code_db_fresh(root)?, depth.max(1), block)?;
+    crate::find::add_block_memories(&mut map, &canonical(root)?);
+    Ok(map)
+}
+
+#[cfg(feature = "code")]
+fn code_impact_command(
+    name: Option<&str>,
+    diff: Option<&str>,
+    root: &Path,
+    depth: usize,
+    limit: usize,
+) -> Result<Value> {
+    if let Some(base) = diff {
+        let base = (!base.trim().is_empty()).then_some(base.trim());
+        return code_impact_diff(root, base, depth, limit);
+    }
+    let name =
+        name.ok_or_else(|| anyhow::anyhow!("provide a symbol <name> or pass --diff [BASE]"))?;
+    code_impact(root, name, depth, limit)
+}
+
+#[cfg(feature = "library")]
+fn crawl_command(
+    url: &str,
+    out: &Path,
+    max_pages: usize,
+    exclude: &Option<String>,
+    concurrency: Option<u8>,
+) -> Result<Value> {
+    let state = crate::state::state_dir()?;
+    anyhow::ensure!(
+        crate::docs::crawler_enabled(&state),
+        "web crawler is disabled (`library.crawler_enabled = false`); enable it with `footnote config set library.crawler_enabled true`"
+    );
+    // Each host's last concurrency level, so a site that slowed us down starts low next time.
+    let hosts_file = state.join("crawl-hosts.json");
+    let mut hosts: serde_json::Map<String, Value> = std::fs::read_to_string(&hosts_file)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let host = url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_default();
+    let remembered = hosts.get(&host).and_then(Value::as_u64).map(|n| n as usize);
+    let options = footnote_library::crawl::Options {
+        start: url,
+        max_pages,
+        exclude: exclude.as_deref().map(regex::Regex::new).transpose()?,
+        concurrency: concurrency.map(usize::from).or(remembered).unwrap_or(2),
+        pin_host: false,
+        allowed_hosts: None,
+    };
+    let mut job = footnote_core::jobs::Job::start(&state, "library.crawl", url, "pages")?;
+    let done = footnote_library::crawl::crawl(out, &options, &mut |pages, _| {
+        job.progress(pages, Some(max_pages as u64))
+    });
+    job.finish(&done);
+    if let Ok(v) = &done
+        && let Some(level) = v["concurrency"].as_u64()
+        && !host.is_empty()
+    {
+        hosts.insert(host, json!(level));
+        std::fs::write(&hosts_file, serde_json::to_string_pretty(&hosts)?)?;
+    }
+    done
+}
+
+fn jobs_command(action: &Option<JobsAction>) -> Result<Value> {
+    let state = crate::state::state_dir()?;
+    match action {
+        None => {
+            #[cfg_attr(not(feature = "library"), allow(unused_mut))]
+            let mut out = footnote_core::jobs::list(&state)?;
+            #[cfg(feature = "library")]
+            crate::docs::attach_embed_queue(&state, &mut out);
+            Ok(out)
+        }
+        Some(JobsAction::Cancel { id }) => {
+            #[cfg(feature = "library")]
+            return crate::docs::cancel_job(&state, id);
+            #[cfg(not(feature = "library"))]
+            {
+                let _ = id;
+                anyhow::bail!("job cancellation requires the library feature")
             }
         }
-        // Dispatched above, before the database is opened; MCP serves its
-        // read-only tools by opening the database lazily per request.
-        Action::Serve { .. } => unreachable!("serve is dispatched before the database is opened"),
-        Action::Mcp => unreachable!("mcp is dispatched before the database is opened"),
-        #[cfg(feature = "memory")]
-        Action::Activity { .. }
-        | Action::Memory { .. }
-        | Action::MemoryReview { .. }
-        | Action::MemoryClean { .. } => {
-            unreachable!("dispatched before the database is opened")
+    }
+}
+
+#[cfg(feature = "memory")]
+fn projects_command(action: &Option<ProjectsAction>, quick: bool) -> Result<Value> {
+    let state = crate::state::state_dir()?;
+    match action {
+        Some(ProjectsAction::Add { folder }) => crate::projects::add(&state, folder),
+        Some(ProjectsAction::Ignore { project }) => crate::projects::ignore(&state, project, true),
+        Some(ProjectsAction::Unignore { project }) => {
+            crate::projects::ignore(&state, project, false)
         }
-        Action::Usage { .. }
-        | Action::Find { .. }
-        | Action::Pack { .. }
-        | Action::Corpora { .. } => {
-            unreachable!("dispatched before the database is opened")
-        }
-        #[cfg(feature = "library")]
-        Action::Crawl { .. } => unreachable!("dispatched before the database is opened"),
-        #[cfg(feature = "library")]
-        Action::Docs { .. } | Action::Skills { .. } => {
-            unreachable!("dispatched before the database is opened")
-        }
-        #[cfg(feature = "code")]
-        Action::CodeIndex { .. }
-        | Action::CodeSync { .. }
-        | Action::Code { .. }
-        | Action::CodeMap { .. }
-        | Action::CodeIo { .. }
-        | Action::CodeImpact { .. }
-        | Action::CodeRefactor { .. }
-        | Action::CodeUnresolved { .. }
-        | Action::Stack { .. }
-        | Action::Frame { .. } => {
-            unreachable!("dispatched before the database is opened")
-        }
-        Action::Audit { .. }
-        | Action::AuditPrefix { .. }
-        | Action::Grep { .. }
-        | Action::Options
-        | Action::Config { .. }
-        | Action::Models { .. }
-        | Action::Status
-        | Action::Jobs { .. } => {
-            unreachable!("dispatched before the database is opened")
-        }
-        #[cfg(feature = "memory")]
-        Action::Projects { .. } => unreachable!("dispatched before the database is opened"),
-        #[cfg(feature = "memory")]
-        Action::AgentAsk { .. } => unreachable!("dispatched before the database is opened"),
-        #[cfg(feature = "memory")]
-        Action::AgentCommit { .. } => unreachable!("dispatched before the database is opened"),
-        Action::Hook { .. } => unreachable!("the hook is dispatched before the database is opened"),
-        #[cfg(feature = "library")]
-        Action::PdfExtract { .. } => unreachable!("dispatched before the database is opened"),
-        Action::Install { .. }
-        | Action::Uninstall { .. }
-        | Action::Gain { .. }
-        | Action::Embed { .. }
-        | Action::Update { .. }
-        | Action::Rollback
-        | Action::Run { .. }
-        | Action::Output { .. } => {
-            unreachable!("dispatched before the database is opened")
-        }
-        Action::Metrics { .. } => {
-            unreachable!("metrics is dispatched before the database is opened")
+        None => crate::projects::list(&state, quick),
+    }
+}
+
+#[cfg(feature = "memory")]
+fn memory_recurrences_command(
+    db: &Option<PathBuf>,
+    project: &Option<String>,
+    limit: u16,
+) -> Result<Value> {
+    let db = match db.as_deref() {
+        Some(p) => p.to_path_buf(),
+        None => crate::status::memory_db(&crate::state::state_dir()?)?,
+    };
+    if !db.exists() {
+        return Ok(json!({"recurrences": [], "total": 0}));
+    }
+    let c = open(&db, false)?;
+    crate::memory::recurrences(&c, project.as_deref(), usize::from(limit))
+}
+
+fn usage_command(days: u16, file: &Option<PathBuf>, sync_prices: bool) -> Result<Value> {
+    if sync_prices {
+        let synced = crate::usage::sync_prices()?;
+        if file.is_none() {
+            let mut out = crate::usage::usage(days)?;
+            out["synced"] = synced;
+            return Ok(out);
         }
     }
+    match file {
+        Some(f) => crate::usage::session(f),
+        None => crate::usage::usage(days),
+    }
+}
+
+#[cfg(feature = "library")]
+fn docs_command(action: &DocsAction) -> Result<Value> {
+    let state = crate::state::state_dir()?;
+    match action {
+        DocsAction::Add {
+            url,
+            from,
+            site,
+            version,
+            max_pages,
+            model,
+            no_embed,
+            force,
+        } => crate::docs::add(
+            &state,
+            &crate::docs::Add {
+                url: url.as_deref(),
+                from: from.as_deref(),
+                site: site.as_deref(),
+                version: version.as_deref(),
+                max_pages: *max_pages,
+                models: model,
+                no_embed: *no_embed,
+                force: *force,
+            },
+        ),
+        DocsAction::Ingest {
+            urls,
+            project,
+            max_pages,
+            model,
+            no_embed,
+        } => crate::docs::ingest(
+            &state,
+            urls,
+            &crate::docs::Add {
+                url: None,
+                from: None,
+                site: None,
+                version: None,
+                max_pages: *max_pages,
+                models: model,
+                no_embed: *no_embed,
+                force: false,
+            },
+            project.as_deref(),
+        ),
+        DocsAction::Refresh {
+            library,
+            model,
+            no_embed,
+            max_pages,
+        } => crate::refresh::run(
+            &state,
+            library.as_deref(),
+            &crate::refresh::TokenDiff::default(),
+            &crate::docs::Add {
+                url: None,
+                from: None,
+                site: None,
+                version: None,
+                max_pages: max_pages.unwrap_or(0),
+                models: model,
+                no_embed: *no_embed,
+                force: false,
+            },
+            *max_pages,
+        ),
+        DocsAction::Embed { model, skip, dbs } => {
+            if !skip.is_empty() && dbs.is_empty() && model.is_empty() {
+                crate::docs::skip_embed(&state, skip)
+            } else {
+                if !skip.is_empty() {
+                    let _ = crate::docs::skip_embed(&state, skip);
+                }
+                crate::docs::embed(&state, dbs, model)
+            }
+        }
+        DocsAction::List => crate::docs::list(&state),
+        #[cfg(feature = "code")]
+        DocsAction::Auto {
+            project,
+            yes,
+            no,
+            no_embed,
+            max_pages,
+            model,
+        } => crate::docs_auto::run(
+            &state,
+            project.as_deref(),
+            *yes,
+            *no,
+            &crate::docs::Add {
+                url: None,
+                from: None,
+                site: None,
+                version: None,
+                max_pages: *max_pages,
+                models: model,
+                no_embed: *no_embed,
+                force: false,
+            },
+        ),
+        DocsAction::Pause => crate::docs::pause(&state),
+        DocsAction::Resume { model } => crate::docs::resume(&state, model),
+        DocsAction::Prune => crate::docs::prune(&state),
+        DocsAction::Remove { site, version } => {
+            crate::docs::remove(&state, site, version.as_deref())
+        }
+        DocsAction::Reindex { site, version } => {
+            crate::docs::reindex(&state, site, version.as_deref())
+        }
+        DocsAction::Licence {
+            library,
+            version,
+            name,
+            redistributable,
+            url,
+        } => crate::bundle::licence(
+            &state,
+            library,
+            version.as_deref(),
+            name,
+            *redistributable,
+            url,
+        ),
+        DocsAction::Keygen { file } => crate::bundle::keygen(file),
+        DocsAction::Bundle {
+            library,
+            version,
+            key,
+            out,
+        } => crate::bundle::bundle(&state, library, version.as_deref(), key, out.as_deref()),
+        DocsAction::Install { source, trust_key } => {
+            crate::bundle::install(&state, source, trust_key)
+        }
+    }
+}
+
+#[cfg(feature = "library")]
+fn skills_command(action: &SkillsAction) -> Result<Value> {
+    let state = crate::state::state_dir()?;
+    match action {
+        SkillsAction::Index { theme, folders } => crate::skills::index(&state, theme, folders),
+        SkillsAction::List => crate::skills::list(&state),
+        SkillsAction::Sync => crate::skills::sync(&state),
+        SkillsAction::Remove { theme } => crate::skills::remove(&state, theme),
+        SkillsAction::Stats => crate::skill_outcomes::stats(&state).map(|mut v| {
+            // Agents' skill edits still on trial (#447); each kept or rolled-back result is in its revision.
+            v["trials"] = json!(crate::agent_skills::trials(&state));
+            // Skills no longer suggested because agents never read them (#448); `unmute` brings one back.
+            v["muted"] = crate::skills::mutes(&state)["muted"].clone();
+            v
+        }),
+        SkillsAction::Unmute { name } => crate::skills::unmute(&state, name),
+        SkillsAction::Revise {
+            name,
+            project,
+            reason,
+        } => {
+            let mut input = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
+            let changes: serde_json::Map<String, Value> = anyhow::Context::context(
+                serde_json::from_str(&input),
+                "stdin: a JSON object of path -> new text",
+            )?;
+            let scope = project.as_deref().unwrap_or("global");
+            crate::agent_skills::revise(&state, name, scope, &changes, reason)
+        }
+        SkillsAction::Revisions { name, project } => {
+            crate::agent_skills::revisions(&state, name, project.as_deref().unwrap_or("global"))
+        }
+        SkillsAction::Restore {
+            name,
+            revision,
+            project,
+        } => crate::agent_skills::restore(
+            &state,
+            name,
+            project.as_deref().unwrap_or("global"),
+            *revision,
+        ),
+        SkillsAction::Drop { name, project } => {
+            crate::agent_skills::drop_version(&state, name, project.as_deref().unwrap_or("global"))
+        }
+        SkillsAction::Approve { name, project } => {
+            crate::agent_skills::approve(&state, name, project.as_deref().unwrap_or("global"))
+        }
+        SkillsAction::Diff { name, project } => {
+            crate::agent_skills::diff(&state, name, project.as_deref().unwrap_or("global"))
+        }
+        SkillsAction::Reject { name, project } => {
+            crate::agent_skills::reject(&state, name, project.as_deref().unwrap_or("global"))
+        }
+    }
+}
+
+fn pack_command(
+    task: &str,
+    root: &Path,
+    files: &[PathBuf],
+    project: &Option<String>,
+    budget: usize,
+    format: &str,
+    db: &Option<PathBuf>,
+) -> Result<Value> {
+    let output_format = if format == "markdown" {
+        crate::pack::OutputFormat::Markdown
+    } else {
+        crate::pack::OutputFormat::Json
+    };
+    crate::pack::run_cli(&crate::pack::PackOptions {
+        task: task.to_string(),
+        root: root.to_path_buf(),
+        files: files.to_vec(),
+        project: project.clone(),
+        budget,
+        db: db.clone(),
+        format: output_format,
+        allow_fs_read: true,
+    })
+}
+
+fn corpora_command(action: &Option<CorporaAction>) -> Result<Value> {
+    match action {
+        None => crate::find::corpora_command(None),
+        Some(CorporaAction::Add { db }) => {
+            crate::find::corpora_command(Some(("add", db.as_path())))
+        }
+        #[cfg(feature = "library")]
+        Some(CorporaAction::Index { folder, no_embed }) => {
+            crate::find::corpora_index(&crate::state::state_dir()?, folder, *no_embed)
+        }
+        Some(CorporaAction::Remove { db }) => {
+            crate::find::corpora_command(Some(("remove", db.as_path())))
+        }
+        Some(CorporaAction::Reindex { db }) => {
+            crate::find::corpora_reindex(&crate::state::state_dir()?, db)
+        }
+        Some(CorporaAction::Unused) => crate::find::corpora_unused(&crate::state::state_dir()?),
+        Some(CorporaAction::Prune { dry_run, missing }) => {
+            let state = crate::state::state_dir()?;
+            let mut out = if *missing {
+                crate::find::corpora_prune_missing(&state, *dry_run)?
+            } else {
+                crate::find::corpora_prune(&state, *dry_run)?
+            };
+            // The disk an interrupted build left behind (#286), freed whichever list prune ran.
+            out["orphan_indexes"] = crate::find::sweep_orphan_indexes(&state, *dry_run);
+            Ok(out)
+        }
+    }
+}
+
+fn models_command(action: &ModelsAction, db: &Option<PathBuf>) -> Result<Value> {
+    let state = crate::state::state_dir()?;
+    match action {
+        ModelsAction::List => crate::models::list(&state).map(|mut r| {
+            // The only place that probes the machine for a GPU: a build with Vulkan creates a Vulkan instance here.
+            let (device, why) = footnote_search::device::describe();
+            r["embedding_device"] = json!({"documents": device, "detail": why, "queries": "cpu"});
+            r
+        }),
+        ModelsAction::Install { names } => crate::models::install(&state, names),
+        ModelsAction::Use { names } => crate::models::use_models(&state, names),
+        ModelsAction::Remove { name } => crate::models::remove(&state, name),
+        ModelsAction::Import { file } => crate::models::import(&state, file),
+        ModelsAction::Recommend {
+            commercial,
+            language,
+        } => crate::models::recommend(db.as_deref(), *commercial, language.as_deref()),
+    }
+}
+
+fn config_command(action: &ConfigAction) -> Result<Value> {
+    let state = crate::state::state_dir()?;
+    match action {
+        ConfigAction::Get { key } => footnote_core::config::get(&state, key.as_deref()),
+        ConfigAction::Set { key, value } => {
+            let out = footnote_core::config::set(&state, key, value)?;
+            #[cfg(feature = "library")]
+            if key == "library.embed_paused" && out["value"] == false {
+                let _ = crate::docs::wake(&state);
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn gpu_command(action: &GpuAction) -> Result<Value> {
+    let state = crate::state::state_dir()?;
+    match action {
+        GpuAction::Enable => crate::gpu::enable(&state),
+        GpuAction::Disable => crate::gpu::disable(&state),
+        GpuAction::Restart => crate::gpu::restart_workers(&state),
+    }
+}
+
+fn plugins_command(action: &Option<PluginsAction>) -> Result<Value> {
+    let state = crate::state::state_dir()?;
+    match action {
+        None | Some(PluginsAction::List) => Ok(crate::plugins::list(&state)),
+        Some(PluginsAction::Install {
+            name,
+            yes,
+            from,
+            sig,
+        }) => crate::plugins::install(&state, name, *yes, from.as_deref(), sig.as_deref()),
+        Some(PluginsAction::Remove { name }) => crate::plugins::remove(&state, name),
+        Some(PluginsAction::Verify { name }) => crate::plugins::verify(&state, name.as_deref()),
+        Some(PluginsAction::Upgrade { yes }) => Ok(crate::plugins::upgrade_installed(&state, *yes)),
+    }
+}
+
+fn embed_command(model: &Path, kind: &str) -> Result<Value> {
+    let mut input = String::new();
+    std::io::Read::read_to_string(
+        &mut std::io::Read::take(std::io::stdin(), 64_000_000),
+        &mut input,
+    )?;
+    let texts: Vec<String> = serde_json::from_str(&input)?;
+    crate::semantic::embed(model, &texts, kind)
+}
+
+#[cfg(feature = "code")]
+#[allow(clippy::fn_params_excessive_bools)]
+fn code_index_command(
+    root: &Path,
+    deep: bool,
+    yes: bool,
+    no_install: bool,
+    precise_upgrade: bool,
+) -> Result<Value> {
+    use std::io::IsTerminal;
+    let abs = canonical(root)?;
+    let db = code_db(root)?;
+    if precise_upgrade {
+        return footnote_code::upgrade_precise(&abs, &db);
+    }
+    let (out, spawn_precise) = if deep {
+        let mode = if yes {
+            footnote_code::deep::Mode::Yes
+        } else if no_install || !std::io::stdin().is_terminal() {
+            footnote_code::deep::Mode::Report
+        } else {
+            footnote_code::deep::Mode::Ask
+        };
+        let report =
+            footnote_code::deep::prepare(&abs, mode, &mut footnote_code::deep::System::new(&abs));
+        let mut v = footnote_code::index(&abs, &db)?;
+        v["deep"] =
+            serde_json::json!({"indexers": report, "compiler_graph": v["origin"] == "compiler"});
+        (v, false)
+    } else {
+        footnote_code::index_fast(&abs, &db)?
+    };
+    #[cfg(feature = "library")]
+    let mut out = out;
+    #[cfg(feature = "library")]
+    {
+        let state = crate::state::state_dir()?;
+        if let Ok(auto) = crate::docs_auto::on_code_index(&state, &abs) {
+            out["auto_docs"] = auto;
+        }
+    }
+    if spawn_precise {
+        let _ = spawn_precise_upgrade(&abs);
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "library")]
+fn library_index_command(
+    folder: &Option<PathBuf>,
+    root: &Option<PathBuf>,
+    allow: &[PathBuf],
+    max_files: usize,
+    max_mib: u64,
+    rehash: bool,
+    no_embed: bool,
+) -> Result<Value> {
+    let target_root = folder
+        .as_deref()
+        .or(root.as_deref())
+        .ok_or_else(|| anyhow::anyhow!("pass a folder or `--root <FOLDER>`"))?;
+    crate::find::corpora_index_with(
+        &crate::state::state_dir()?,
+        target_root,
+        allow,
+        max_files,
+        max_mib,
+        rehash,
+        no_embed,
+    )
 }
 /// Commands that open the database for writing (and migrate it).
 fn writes(a: &Action) -> bool {
@@ -3477,5 +3684,111 @@ mod hook_fast_path_tests {
         ] {
             assert!(hook_fast_path(args).is_none(), "{args:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+
+    /// Flags as letters: m memory, l lean, r remove-rtk, p add-to-path, d `--db` given.
+    fn plan(flags: &str) -> InstallPlan {
+        install_plan(InstallFlags {
+            memory: flags.contains('m'),
+            lean: flags.contains('l'),
+            remove_rtk: flags.contains('r'),
+            add_to_path: flags.contains('p'),
+            has_db: flags.contains('d'),
+        })
+    }
+
+    #[test]
+    fn install_without_flags_registers_memory_and_lean() {
+        assert_eq!(plan(""), InstallPlan::MemoryAndLean);
+        // `--add-to-path` with no target flag is only the PATH entry.
+        assert_eq!(plan("p"), InstallPlan::PathOnly);
+    }
+
+    #[test]
+    fn install_single_flags_pick_one_step() {
+        assert_eq!(plan("m"), InstallPlan::Memory);
+        assert_eq!(plan("l"), InstallPlan::Lean);
+        assert_eq!(plan("r"), InstallPlan::RemoveRtk);
+        assert_eq!(plan("d"), InstallPlan::Database);
+    }
+
+    #[test]
+    fn install_flag_pairs() {
+        assert_eq!(plan("ml"), InstallPlan::MemoryAndLean);
+        assert_eq!(plan("mlr"), InstallPlan::MemoryAndLean);
+        // `--remove-rtk` with `--memory` is the memory step; the rtk removal is not run.
+        assert_eq!(plan("mr"), InstallPlan::Memory);
+        // Lean wins over `--remove-rtk`, which it applies itself.
+        assert_eq!(plan("lr"), InstallPlan::Lean);
+    }
+
+    #[test]
+    fn install_db_picks_the_corpus_unless_a_flag_narrows_it() {
+        assert_eq!(plan("pd"), InstallPlan::Database);
+        assert_eq!(plan("md"), InstallPlan::Memory);
+        assert_eq!(plan("ld"), InstallPlan::Lean);
+        assert_eq!(plan("rd"), InstallPlan::RemoveRtk);
+        assert_eq!(plan("mld"), InstallPlan::MemoryAndLean);
+    }
+
+    #[test]
+    fn install_add_to_path_only_stands_alone_without_other_flags() {
+        for others in ["m", "l", "r", "d"] {
+            assert_ne!(plan(&format!("{others}p")), InstallPlan::PathOnly);
+        }
+    }
+
+    /// Parsing the full `Cli` needs the 8 MB stack the command thread gets (#265); a test thread has 2 MB.
+    fn needs(args: &[&str]) -> bool {
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(8 << 20)
+                .spawn_scoped(scope, || {
+                    let cli = Cli::try_parse_from(
+                        std::iter::once("footnote").chain(args.iter().copied()),
+                    )
+                    .expect("valid arguments");
+                    needs_db(&cli.command, cli.db.is_some())
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        })
+    }
+
+    #[test]
+    fn database_free_commands_skip_the_database() {
+        for args in [
+            &["status"][..],
+            &["install"],
+            &["usage"],
+            &["config", "get"],
+            &["options"],
+        ] {
+            assert!(!needs(args), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn database_commands_open_it() {
+        for args in [
+            &["--db", "x.db", "stats"][..],
+            &["--db", "x.db", "search", "q"],
+            &["--db", "x.db", "get", "1"],
+        ] {
+            assert!(needs(args), "{args:?}");
+        }
+    }
+
+    #[cfg(feature = "library")]
+    #[test]
+    fn index_opens_the_database_only_when_one_is_given() {
+        assert!(!needs(&["index", "docs"]));
+        assert!(needs(&["--db", "x.db", "index", "docs"]));
     }
 }
